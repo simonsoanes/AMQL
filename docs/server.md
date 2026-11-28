@@ -199,6 +199,7 @@ prefills only the rest.
   replay above, with similar wording).
 - `--no-prefix-reuse` prefills every prompt whole. `AMQL_SERVER_TIMING=1` logs each admission's prompt, reused
   tokens and prefill time, and how far the prompt agrees with each kept sequence.
+- `AMQL_SERVER_RAW=1` logs every reply as the model wrote it, special tokens included, to stderr.
 
 **Paging prompt state to disk** (off by default). With `--kv-disk`, a kept sequence that leaves GPU memory
 (idle, over the budget, or at shutdown) is written to disk first, and a later prompt that starts the same way
@@ -309,6 +310,11 @@ Calls come in four forms:
 | Parameters one by one | `<function=f><parameter=k>v</parameter></function>`, `<param name="k">v</param>`, `<arg_key>k</arg_key><arg_value>v</arg_value>` | Qwen 3.5 and later, Nemotron, MiniCPM, GLM |
 | Python call | `<\|tool_call_start\|>[f(k='v')]<\|tool_call_end\|>` | LFM 2.5 |
 | Object with marked strings | `<\|tool_call>call:f{k:<\|"\|>v<\|"\|>}<tool_call\|>` | Gemma 4 |
+
+A call may also be a message of its own whose header names the tool before the call's mark, the name
+written again inside (`<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{…}}`, Inkling 2).
+The form is learned from what follows the header's name; the name is kept out of the reply until the mark
+says it was a call, and a token that ends every message is not taken for the end of a reply of calls.
 
 Each form is checked by writing calls with the template, reading them back and holding them to their tools: on the
 models' own templates, and for Mistral's and GLM's on templates cut down to the same form. Live, on 32 tool tests

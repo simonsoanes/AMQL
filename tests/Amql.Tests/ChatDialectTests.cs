@@ -40,6 +40,8 @@ public class ChatDialectTests
             "{% for c in m.tool_calls %}{{ '<function name=\"' + c.function.name + '\">' }}{% for k, v in c.function.arguments.items() %}{{ '<param name=\"' + k + '\">' }}{% if v is string and ('<' in v or '\\n' in v) %}{{ '<![CDATA[' + v + ']]>' }}{% else %}{{ v if v is string else v | tojson }}{% endif %}{{ '</param>' }}{% endfor %}{{ '</function>' }}{% if not loop.last %}{{ '\\n' }}{% endif %}{% endfor %}")),
         ("keys and values apart", ArgumentStyle.Pairs, Turns(
             "{% for c in m.tool_calls %}{{ '\\n<tool_call>' + c.function.name + '\\n' }}{% for k, v in c.function.arguments.items() %}{{ '<arg_key>' + k + '</arg_key>\\n<arg_value>' + (v if v is string else v | tojson) + '</arg_value>\\n' }}{% endfor %}{{ '</tool_call>' }}{% endfor %}")),
+        ("name first, again inside", ArgumentStyle.Json, Turns(
+            "{% for c in m.tool_calls %}{{ c.function.name + '<|invoke|>' + ({'name': c.function.name, 'args': c.function.arguments} | tojson) }}{% if not loop.last %}{{ '<|e|>\n<|s|>assistant\n' }}{% endif %}{% endfor %}")),
         ("python", ArgumentStyle.Python, Turns(
             "{{ '<|tool_call_start|>[' }}{% for c in m.tool_calls %}{{ c.function.name + '(' }}{% for k, v in c.function.arguments.items() %}{{ k + '=' + ('%r' % (v,)) }}{% if not loop.last %}{{ ', ' }}{% endif %}{% endfor %}{{ ')' }}{% if not loop.last %}{{ ', ' }}{% endif %}{% endfor %}{{ ']<|tool_call_end|>' }}")),
     ];
@@ -218,9 +220,11 @@ public class ChatDialectTests
         var syntax = new CallSyntax(template.Dialect.Calls!);
         var c = syntax.Constraint(ToolGrammar.Compile(Tools));
         Assert.True(c.Accepts(c.PathToTool("read_lines")!), c.PathToTool("read_lines"));
-        // A call to a named tool starts as the template writes it.
+        // A call to a named tool starts as the template writes it (with its name first, where the template
+        // writes the name before the opener).
         string start = syntax.Start("read");
-        string rest = start.TrimStart()[syntax.Open.Length..];
+        Assert.Contains(syntax.Open, start);
+        string rest = start[(start.IndexOf(syntax.Open, StringComparison.Ordinal) + syntax.Open.Length)..];
         Assert.True(rest.Length == 0 || c.Accepts(rest), start);
         c.Advance(rest);
         Assert.Equal(["limit", "all"], c.OptionalLeft());
@@ -294,5 +298,65 @@ public class ChatDialectTests
             }
         }
         Assert.True(problems.Count == 0, string.Join("\n\n", problems));
+    }
+
+    /// <summary>A reply that made calls ends on the first token the template writes after them, except one it
+    /// also writes between two calls: where every message ends with the same token, the next call comes
+    /// after it.</summary>
+    [Fact]
+    public void A_Reply_Of_Calls_Does_Not_Stop_Between_Them()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "amql-aftercall-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var tokenizer = SpecialTokenizer(dir, "<|s|>", "<|e|>", "<|invoke|>");
+            int ends = tokenizer.AddedTokenId("<|e|>")!.Value;
+            var apart = ChatTemplate.Parse(Forms.Single(f => f.Name == "hermes").Template);
+            var together = ChatTemplate.Parse(Forms.Single(f => f.Name == "name first, again inside").Template);
+
+            Assert.Equal(ends, TurnMarks.AfterCall(tokenizer, apart.Dialect));
+            Assert.Contains("<|e|>", together.Dialect.Calls!.Separator);
+            Assert.Null(TurnMarks.AfterCall(tokenizer, together.Dialect));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    /// <summary>A byte-level tokenizer (one token a byte) with the given special tokens added.</summary>
+    private static Amql.Hf.HfTokenizer SpecialTokenizer(string dir, params string[] specials)
+    {
+        // GPT-2's byte-to-character map: printable bytes stand for themselves, the rest from U+0100 on.
+        var chars = new List<char>();
+        int next = 0;
+        for (int b = 0; b < 256; b++)
+        {
+            bool printable = b is >= '!' and <= '~' or >= 0xA1 and <= 0xAC or >= 0xAE;
+            chars.Add(printable ? (char)b : (char)(256 + next++));
+        }
+        var vocab = new JsonObject();
+        for (int b = 0; b < 256; b++)
+        {
+            vocab[chars[b].ToString()] = b;
+        }
+        var added = new JsonArray();
+        for (int i = 0; i < specials.Length; i++)
+        {
+            vocab[specials[i]] = 256 + i;
+            added.Add(new JsonObject { ["id"] = 256 + i, ["content"] = specials[i], ["special"] = true, ["single_word"] = false,
+                ["lstrip"] = false, ["rstrip"] = false, ["normalized"] = false });
+        }
+        var tokenizer = new JsonObject
+        {
+            ["model"] = new JsonObject { ["type"] = "BPE", ["vocab"] = vocab, ["merges"] = new JsonArray() },
+            ["added_tokens"] = added,
+            ["pre_tokenizer"] = new JsonObject { ["type"] = "ByteLevel" },
+            ["decoder"] = new JsonObject { ["type"] = "ByteLevel" },
+        };
+        string path = Path.Combine(dir, "tokenizer.json");
+        File.WriteAllText(path, tokenizer.ToJsonString());
+        return Amql.Hf.HfTokenizer.FromTokenizerFile(path);
     }
 }

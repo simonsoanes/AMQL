@@ -55,15 +55,13 @@ This is an AMQL container, not a transformers checkpoint.
 amql-server --model kaja-ink=<this folder>
 ```
 
-It serves OpenAI-compatible chat completions with streaming and thinking (`reasoning_content`;
-`reasoning_effort` as the template takes it). The five programs run beside it unless a `--config`
+It serves OpenAI-compatible chat completions with streaming, thinking (`reasoning_content`;
+`reasoning_effort` as the template takes it) and tool calls (`tools`, `tool_choice`, several calls a
+reply, streamed; 15 of 16 on AMQL's `tool-eval`). The five programs run beside it unless a `--config`
 entry says `"adapters": []`.
 
 ## Not in this release
 
-- **Tool calls.** Inkling writes a call as `<|message_model|>NAME<|content_invoke_tool_json|>`
-  `{"name":NAME,"args":{…}}<|end_message|>`: the tool's name in the turn header and again in the
-  JSON. AMQL's template learner does not read that form yet, so tools are not offered.
 - **Images.** The vision tower was left out when the container was encoded.
 - **The checkpoint's drafter** (`mtp.safetensors`) is not attached.
 

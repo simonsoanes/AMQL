@@ -28,6 +28,30 @@ public static class TurnMarks
         return ends.Count > 0 ? ends[0] : null;
     }
 
+    /// <summary>
+    /// The token a reply that made calls ends on, where it is another than <see cref="ReplyEnd"/>: the
+    /// first the template writes after a call and before its result, passing over any it also writes
+    /// to close reasoning or between two calls (null: none of its own). Where every message ends with
+    /// the same token, that token comes before the next call and after the thinking as well.
+    /// </summary>
+    public static int? AfterCall(HfTokenizer tokenizer, ChatDialect dialect)
+    {
+        if (dialect.Calls is not { } calls)
+        {
+            return null;
+        }
+        var passed = new HashSet<int>(dialect.ThinkCloseMark.Length > 0 ? All(tokenizer, dialect.ThinkCloseMark) : []);
+        passed.UnionWith(All(tokenizer, calls.Separator));
+        foreach (int id in All(tokenizer, dialect.BeforeResult))
+        {
+            if (!passed.Contains(id))
+            {
+                return id;
+            }
+        }
+        return null;
+    }
+
     /// <summary>The tokens that open a user's turn, name the user in it, open the assistant's turn (when that
     /// is another token), and open a call's result (when it is in the assistant's turn); each null when there is none.</summary>
     public static (int? Turn, int? User, int? Reply, int? Result) Openers(HfTokenizer tokenizer, ChatDialect dialect)

@@ -80,11 +80,33 @@ amql-cli entail bench <container> --suite hard --seed 11 --max-tokens 3072 --ada
 
 The cases are the ones Kaja-gem was measured on (`formal_cases.py`, seeds as there).
 
+## Tool calls
+
+The template writes a call as a message of its own,
+`<|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{…}}<|end_message|>`: the name
+twice, and the call's own mark only after the first. `<|message_model|>` opens every message, words and
+thinking too, so it marks no call. The template learner (`CallShape`) refused the form ("a call without
+arguments is written another way than one with them"); it now learns it generically, as any template
+that writes a call's name before its first mark and again inside it:
+
+- The call is learned from what follows the first name (`<|content_invoke_tool_json|>{"name":"…","args":…}`),
+  with `NameFirst` set and `<|message_model|>`, what a reply in words starts with too, as its `Head`.
+- The server keeps the leading name out of the reply until the mark after it says it was a call, so it
+  never reaches `content`; a call straight after the thinking closes the thinking
+  (`<|end_message|><|message_model|>NAME…`). `tool_choice` naming a function writes `<|message_model|>NAME`
+  and the call's start; `required` writes the mark alone, which is read the same.
+- `<|end_message|>`, which ends every message, is no longer taken for the end of a reply of calls:
+  it comes before the next call and after the thinking as well (`TurnMarks.AfterCall`). Without that,
+  every reply stopped at the end of its thinking once calls were learned.
+
+Measured on the server, with the five adapters: `amql-cli tool-eval` 15 of 16 (thinking; Inkling's template
+has no switch, so it always may think, and `reasoning_effort: none` gives a short thought). The one miss
+translates the sentence itself rather than calling `translate`. Three calls in one reply, `tool_choice`
+`required` and a named function, `none`, streamed calls and plain replies come back right.
+
 ## Not done
 
-- **Tool calls.** The template writes a call as `<|message_model|>NAME<|content_invoke_tool_json|>`
-  `{"name":NAME,"args":{…}}<|end_message|>`, the name twice and the call's distinctive mark after the
-  name. The template learner (`CallShape`) refuses it ("a call without arguments is written another way
-  than one with them"), so the server offers no tools and `call-gate` has no `{mark:call_open}`.
-- **The server with the adapters** was not measured; the numbers above are `entail eval` and `bench`.
+- **`call-gate`** is not among the five programs, and was not tried on it.
+- **The server with the adapters** was measured on tool calls only; the numbers above are `entail eval`
+  and `bench`.
 - **The checkpoint's drafter** (`mtp.safetensors`), images, and long contexts with the adapters.

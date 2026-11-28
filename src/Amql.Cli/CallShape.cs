@@ -50,6 +50,17 @@ public sealed record CallShape
     public string PairClose { get; init; } = "";
     public string PairSeparator { get; init; } = "";
 
+    /// <summary>
+    /// The template writes a call's name first, before its opener, and again inside it
+    /// (<c>HEAD NAME&lt;|invoke|&gt;{"name":NAME,"args":{…}}</c>): the shape is what follows the first name,
+    /// and the name before the opener is the model's to write (<see cref="Head"/> first).
+    /// </summary>
+    public bool NameFirst { get; init; }
+
+    /// <summary>What the model writes before a call's first name (<see cref="NameFirst"/>), which a reply
+    /// in words starts with too: so it marks no call, and a call is told by its opener after the name.</summary>
+    public string Head { get; init; } = "";
+
     /// <summary>What a reply is watched for: the first mark of its calls.</summary>
     public required string Opener { get; init; }
 
@@ -62,11 +73,14 @@ public sealed record CallShape
     /// <summary>What stands between the opener and the first call's name.</summary>
     public string AfterOpener => (SectionOpen + Lead).TrimStart()[Opener.Length..];
 
-    /// <summary>The start of a call to <paramref name="tool"/> (null: to any tool).</summary>
-    public string Start(string? tool) => SectionOpen + Lead + (tool is null ? "" : tool + AfterName + (Style is ArgumentStyle.Json or ArgumentStyle.Marked ? "{" : ""));
+    /// <summary>The start of a call to <paramref name="tool"/> (null: to any tool). Where the name comes first,
+    /// a call to any tool starts at its opener without it, which is read the same.</summary>
+    public string Start(string? tool) => (NameFirst ? Head + tool : "") + SectionOpen + Lead +
+        (tool is null ? "" : tool + AfterName + (Style is ArgumentStyle.Json or ArgumentStyle.Marked ? "{" : ""));
 
-    /// <summary>Every fixed piece, for what special tokens are among them.</summary>
-    public IEnumerable<string> Pieces => [SectionOpen, Lead, AfterName, End, Separator, SectionClose, Quote, PairOpen, KeyEnd, PairClose, PairSeparator];
+    /// <summary>Every fixed piece, for what special tokens are among them. Where the name comes first, what
+    /// stands between two calls is how every message ends and starts (<see cref="Head"/>), no call's.</summary>
+    public IEnumerable<string> Pieces => [SectionOpen, Lead, AfterName, End, NameFirst ? "" : Separator, SectionClose, Quote, PairOpen, KeyEnd, PairClose, PairSeparator];
 
     // ── learning it ───────────────────────────────────────────────────────
 
@@ -86,11 +100,30 @@ public sealed record CallShape
     /// <summary>
     /// The shape of what <paramref name="write"/> makes of calls (an assistant turn's text that holds only
     /// those calls, from where its content would start to where its turn would end; null when the template
-    /// refuses), or null with the reason when the calls cannot be told apart from it.
+    /// refuses), or null with the reason when the calls cannot be told apart from it. <paramref name="head"/>
+    /// is what the model writes before that text and a reply in words starts with too.
     /// </summary>
-    internal static CallShape? Learn(Func<ChatToolCall[], string?> write, out string? reason)
+    internal static CallShape? Learn(Func<ChatToolCall[], string?> written, string head, out string? reason)
     {
         reason = null;
+        // A name written before the call's first mark and again inside the call: the first is dropped, and
+        // the call is learned from what follows it.
+        bool nameFirst = false;
+        string? write(ChatToolCall[] calls)
+        {
+            string? w = written(calls);
+            foreach (string name in calls.Select(c => c.Name).Distinct())
+            {
+                int first = w?.IndexOf(name, StringComparison.Ordinal) ?? -1;
+                if (first >= 0 && w!.IndexOf(name, first + name.Length, StringComparison.Ordinal) >= 0 &&
+                    first + name.Length < w.Length && w[first + name.Length] is '<' or '[' && (first == 0 || w[first - 1] is '>' or ']' || char.IsWhiteSpace(w[first - 1])))
+                {
+                    w = w.Remove(first, name.Length);
+                    nameFirst = true;
+                }
+            }
+            return w;
+        }
         string? none = write([Probe(Alpha, "{}")]);
         string? one = write([Probe(Alpha, $"{{\"{KeyA}\":\"{ValueA}\"}}")]);
         string? two = write([Probe(Alpha, $"{{\"{KeyA}\":\"{ValueA}\",\"{KeyB}\":\"{ValueB}\"}}")]);
@@ -208,6 +241,7 @@ public sealed record CallShape
         string Value(string json) => write([Probe(Alpha, $"{{\"{KeyA}\":{json}}}")]) is { } w && Around(w, KeyA).After is { Length: > 0 } v ? v : "";
         return new CallShape
         {
+            NameFirst = nameFirst, Head = nameFirst ? head : "",
             PythonNames = style == ArgumentStyle.Pairs && Value("true").Contains("True"),
             PythonObjects = style == ArgumentStyle.Pairs && Value($"[\"{ValueA}\"]").Contains($"['{ValueA}']"),
             SectionOpen = sectionOpen, Lead = lead, AfterName = afterName, End = callEnd, Separator = separator, SectionClose = sectionClose,

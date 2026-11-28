@@ -159,7 +159,16 @@ public sealed class ChatDialect
         string? answered = Try(false, true, tools, user, called, result);
         bool writesResults = answered?.Contains(Result) == true;
         string? refusal = null;
-        var shape = !writesCalls ? null : CallShape.Learn(Body, out refusal);
+        // What the model writes itself before a call's text, which a reply in words starts with too: the
+        // turn's text past the prompt that asks for it, before where the call and the words part.
+        string head = "";
+        if (After(Try(false, true, tools, user), User) is { } asked && After(Try(false, false, tools, user, called), User) is { } call &&
+            Before(After(Try(false, false, tools, user, said), User), Said) is { } worded && call.StartsWith(asked, StringComparison.Ordinal))
+        {
+            int parted = CallShape.CommonStart(call, worded);
+            head = parted > asked.Length ? call[asked.Length..parted] : "";
+        }
+        var shape = !writesCalls ? null : CallShape.Learn(Body, head, out refusal);
         bool late = writesCalls && writesResults &&
             Try(false, true, tools, user, called with { Content = Said }, result) is { } spoken && spoken.IndexOf(Said, StringComparison.Ordinal) > spoken.IndexOf(Result, StringComparison.Ordinal) &&
             Try(false, true, tools, user, said, called, result) is { } apart && apart.IndexOf(Said, StringComparison.Ordinal) < apart.IndexOf(Result, StringComparison.Ordinal);

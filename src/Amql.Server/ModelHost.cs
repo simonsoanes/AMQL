@@ -371,7 +371,7 @@ public static class StopTokens
         {
             ids.Add(replyEnd);
         }
-        if (dialect.Calls is not null && TurnMarks.First(tokenizer, dialect.BeforeResult) is { } afterCall)
+        if (TurnMarks.AfterCall(tokenizer, dialect) is { } afterCall)
         {
             ids.Add(afterCall);
         }
@@ -660,14 +660,25 @@ public sealed class TextGenerator : IDisposable
     /// <summary>The special tokens that are part of a call's text.</summary>
     private readonly Dictionary<int, string> _callMarks = new();
 
+    /// <summary>Where a call's name comes before its opener (<see cref="CallShape.NameFirst"/>): the token
+    /// every message starts with, the opener, and the token that ends a message (null: not so).</summary>
+    private readonly int? _nameHead, _nameOpener, _closeBeforeCall;
+
     /// <summary>A token's text as it stands in a reply: <see cref="TokenText"/>, and a call's marks.</summary>
     internal string ReplyPiece(int id, int vocab) => _callMarks.TryGetValue(id, out var mark) ? mark : TokenText(id, vocab);
 
     /// <summary>A reply's tokens as text: special tokens dropped, but for a model that
     /// marks its thinking or its calls with special tokens, those as the marks every reply
     /// is read by.</summary>
-    internal string DecodeReply(IReadOnlyList<int> ids)
+    internal string DecodeReply(IReadOnlyList<int> ids) => DecodeReply(ids, false, out _);
+
+    /// <summary><see cref="DecodeReply(IReadOnlyList{int})"/> from inside a thinking block or not
+    /// (<paramref name="thinking"/>), and whether it ends in one. Where a call's name comes before its opener,
+    /// the name is no text of the reply (the call says it again), and is held back until the opener
+    /// or another mark tells; a message that ends the thinking and starts a call closes it.</summary>
+    internal string DecodeReply(IReadOnlyList<int> ids, bool thinking, out bool stillThinking)
     {
+        stillThinking = thinking;
         if (_thinkMarks.Count == 0 && _callMarks.Count == 0)
         {
             return Tokenizer.DecodeText(ids);
@@ -684,6 +695,33 @@ public sealed class TextGenerator : IDisposable
         for (int i = 0; i < ids.Count; i++)
         {
             var think = _thinkMarks.FirstOrDefault(m => Holds(ids, i, m.Ids));
+            if (think.Text is not null)
+            {
+                thinking = think.Text == "<think>";
+            }
+            else if (thinking && ids[i] == _closeBeforeCall && i + 1 < ids.Count && ids[i + 1] == _nameHead)
+            {
+                Plain(i);
+                sb.Append("</think>");
+                thinking = false;
+                from = i + 1;
+                continue;
+            }
+            else if (ids[i] == _nameHead)
+            {
+                int next = i + 1;
+                while (next < ids.Count && !Tokenizer.IsSpecial(ids[next]))
+                {
+                    next++;
+                }
+                if (next == ids.Count || ids[next] == _nameOpener)
+                {
+                    Plain(i);
+                    from = next;
+                    i = next - 1;
+                    continue;
+                }
+            }
             string? mark = think.Text ?? _callMarks.GetValueOrDefault(ids[i]);
             if (mark is not null)
             {
@@ -694,6 +732,7 @@ public sealed class TextGenerator : IDisposable
             }
         }
         Plain(ids.Count);
+        stillThinking = thinking;
         return sb.ToString();
 
         static bool Holds(IReadOnlyList<int> ids, int at, int[] mark)
@@ -712,6 +751,18 @@ public sealed class TextGenerator : IDisposable
     /// <summary>The tokens end inside a thinking mark of several, so what they say is not settled yet.</summary>
     internal bool EndsInsideMark(IReadOnlyList<int> ids)
     {
+        // A name after the head whose opener has not come yet.
+        for (int i = ids.Count - 1; _nameHead is not null && i >= 0; i--)
+        {
+            if (ids[i] == _nameHead)
+            {
+                return true;
+            }
+            if (Tokenizer.IsSpecial(ids[i]))
+            {
+                break;
+            }
+        }
         foreach (var (mark, _) in _thinkMarks)
         {
             for (int n = Math.Min(mark.Length - 1, ids.Count); n > 0; n--)
@@ -888,6 +939,17 @@ public sealed class TextGenerator : IDisposable
         foreach (int id in (Calls?.Pieces ?? []).SelectMany(piece => TurnMarks.All(tokenizer, piece)).Where(tokenizer.IsSpecial))
         {
             _callMarks[id] = tokenizer.DecodeText(new[] { id }, skipSpecialTokens: false);
+        }
+        if (dialect.Calls is { NameFirst: true } named && tokenizer.EncodeToIds(named.Head).ToArray() is [int head] && tokenizer.IsSpecial(head) &&
+            tokenizer.EncodeToIds(named.Opener).ToArray() is [int opener] && tokenizer.IsSpecial(opener))
+        {
+            (_nameHead, _nameOpener) = (head, opener);
+            // A thinking close that is how a message ends, the head and then the words' own mark: before a
+            // call, its first token and the head close the thinking.
+            if (tokenizer.EncodeToIds(dialect.ThinkCloseMark).ToArray() is [int ends, int then, _, ..] && then == head)
+            {
+                _closeBeforeCall = ends;
+            }
         }
 
         if (!BatchingEnabled)
@@ -1295,17 +1357,19 @@ internal sealed class GenerationRun
     // boundary decodes the same in pieces as whole, so this is the full decode.
     private string _stableText = string.Empty;
     private int _stableTokens;
+    private bool _stableThinking;
 
     private string Text()
     {
         var tail = _generated.GetRange(_stableTokens, _generated.Count - _stableTokens);
-        string text = _stableText + _g.DecodeReply(tail);
+        string text = _stableText + _g.DecodeReply(tail, _stableThinking, out bool thinking);
         // A tail ending mid-character waits for its next token; one that never
         // completes (invalid bytes) is kept as decoded after 64 tokens.
         if (tail.Count > 0 && !_g.EndsInsideMark(tail) && (text.Length == 0 || text[^1] != '�' || tail.Count > 64))
         {
             _stableText = text;
             _stableTokens = _generated.Count;
+            _stableThinking = thinking;
         }
         return text;
     }
@@ -1694,8 +1758,15 @@ internal sealed class GenerationRun
     /// <summary>Ends the reply now, for a failure in the model under it.</summary>
     public void Abort(string reason) => Result ??= Build(Text(), reason);
 
+    // AMQL_SERVER_RAW=1: every reply's tokens as the model wrote them, special tokens included, on stderr.
+    private static readonly bool Raw = Environment.GetEnvironmentVariable("AMQL_SERVER_RAW") is "1";
+
     private int? Finish(string finish)
     {
+        if (Raw)
+        {
+            Console.Error.WriteLine($"raw reply ({finish}): {_g.Tokenizer.DecodeText(_generated, skipSpecialTokens: false)}");
+        }
         string final = Text();
         Emit(final);
         Result = Build(final, _cancel.IsCancellationRequested && finish != "stop" ? "cancelled" : finish);
