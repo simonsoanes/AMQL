@@ -1,0 +1,20 @@
+{
+  "id": "calendar-recurrence",
+  "difficulty": "hard",
+  "problem": "Recurrence.Occurrences has a bug and is missing two features of RecurrenceRule.\n\n1. Monthly rules drift at the end of the month. An event on 31 January 2024, monthly, should fall on\n   31 Jan, 29 Feb, 31 Mar, 30 Apr: each month on the start's day, or the month's last day when it is shorter.\n   Today it gives 31 Jan, 29 Feb, 29 Mar, 29 Apr. The same goes for an Interval of several months.\n2. An Interval below 1 should throw ArgumentOutOfRangeException; today 0 repeats the start date forever.\n3. Add `Except`, an optional set of dates (`IReadOnlyCollection<DateOnly>? Except = null`, a new last parameter of\n   RecurrenceRule): those dates are skipped, and do not count towards Count.\n4. Add `Days` to weekly rules (`IReadOnlyCollection<DayOfWeek>? Days = null`, before Except). When it is set, the\n   event happens on each listed day of every Interval-th week, in date order, never before the start. Weeks start\n   on Monday, and the first week is the one containing the start date. For example a rule starting Wednesday\n   3 January 2024, weekly, Interval 2, Days Monday and Friday, Count 4, gives 5 Jan, 15 Jan, 19 Jan, 29 Jan.\n   Without Days a weekly rule keeps repeating on the start's weekday.\n\nCount and Until (inclusive) still limit every rule.",
+  "fail_to_pass": [
+    "Planner.Tests.RecurrenceIssueTests.MonthEndDoesNotDrift",
+    "Planner.Tests.RecurrenceIssueTests.MonthEndEveryTwoMonths",
+    "Planner.Tests.RecurrenceIssueTests.IntervalMustBePositive",
+    "Planner.Tests.RecurrenceIssueTests.ExceptSkipsWithoutCounting",
+    "Planner.Tests.RecurrenceIssueTests.WeeklyDays",
+    "Planner.Tests.RecurrenceIssueTests.WeeklyDaysIncludeStartAndUntil",
+    "Planner.Tests.RecurrenceIssueTests.WeeklyDaysWithExcept"
+  ],
+  "pass_to_pass": [
+    "Planner.Tests.RecurrenceTests.Daily",
+    "Planner.Tests.RecurrenceTests.WeeklyUntil",
+    "Planner.Tests.RecurrenceTests.MonthlyMidMonth"
+  ],
+  "max_turns": 60
+}

@@ -1,0 +1,17 @@
+{
+  "id": "business-days",
+  "difficulty": "easy",
+  "problem": "BusinessDays.Count is wrong:\n\n- it counts Sundays as business days (only Monday to Friday are);\n- the end date is meant to be exclusive, but it is counted;\n- when end is on or before start the answer should be 0.\n\nAlso add an optional third parameter, `IEnumerable<DateOnly>? holidays = null`: weekdays in it are not business\ndays. A holiday that falls on a weekend changes nothing, and a holiday listed twice counts once.",
+  "fail_to_pass": [
+    "Calendar.Tests.BusinessDaysIssueTests.SkipsSundays",
+    "Calendar.Tests.BusinessDaysIssueTests.EndExclusive",
+    "Calendar.Tests.BusinessDaysIssueTests.EmptyRange",
+    "Calendar.Tests.BusinessDaysIssueTests.Holidays",
+    "Calendar.Tests.BusinessDaysIssueTests.Fortnight"
+  ],
+  "pass_to_pass": [
+    "Calendar.Tests.BusinessDaysTests.WorkingWeek",
+    "Calendar.Tests.BusinessDaysTests.MidWeekToSaturday"
+  ],
+  "max_turns": 40
+}

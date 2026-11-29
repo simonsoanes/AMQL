@@ -1,0 +1,18 @@
+{
+  "id": "csv-quoted-fields",
+  "difficulty": "easy",
+  "problem": "Csv.ParseLine and Csv.Parse split on the delimiter without looking at quotes, so RFC 4180 files come out wrong:\n\n- a quoted field may contain the delimiter: `a,\"b,c\",d` is three fields, a / b,c / d;\n- a doubled quote inside a quoted field is one quote: the quoted field `\"say \"\"hi\"\" now\"` is the text say \"hi\" now;\n- in Parse, a quoted field may contain line breaks, which belong to the field, not a new record;\n- a quote that is never closed should throw FormatException.\n\nUnquoted fields stay as they are, and empty lines between records are still skipped.",
+  "fail_to_pass": [
+    "Data.Tests.CsvIssueTests.QuotedDelimiter",
+    "Data.Tests.CsvIssueTests.DoubledQuotes",
+    "Data.Tests.CsvIssueTests.QuotedLineBreak",
+    "Data.Tests.CsvIssueTests.EmptyQuotedField",
+    "Data.Tests.CsvIssueTests.UnclosedQuoteThrows"
+  ],
+  "pass_to_pass": [
+    "Data.Tests.CsvTests.SplitsFields",
+    "Data.Tests.CsvTests.OtherDelimiter",
+    "Data.Tests.CsvTests.ParsesRecords"
+  ],
+  "max_turns": 40
+}

@@ -1,0 +1,16 @@
+{
+  "id": "slugify-unicode",
+  "difficulty": "easy",
+  "problem": "Slug.Slugify produces bad slugs for real titles:\n\n- accented letters are dropped instead of losing their accents: \"Café Déjà Vu\" gives \"caf-dj-vu\", not \"cafe-deja-vu\";\n- punctuation and runs of spaces leave repeated dashes: \"Hello,  World!\" gives \"hello--world\", not \"hello-world\";\n- dashes are left at the ends: \" -Leading and trailing- \" should give \"leading-and-trailing\".\n\nAny run of characters that are not letters or digits should become a single dash, with none at either end.",
+  "fail_to_pass": [
+    "Text.Tests.SlugIssueTests.StripsAccents",
+    "Text.Tests.SlugIssueTests.CollapsesSeparators",
+    "Text.Tests.SlugIssueTests.TrimsDashes",
+    "Text.Tests.SlugIssueTests.EmptyStaysEmpty"
+  ],
+  "pass_to_pass": [
+    "Text.Tests.SlugTests.LowerCasesAndJoinsWords",
+    "Text.Tests.SlugTests.KeepsDigits"
+  ],
+  "max_turns": 40
+}

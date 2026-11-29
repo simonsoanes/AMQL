@@ -291,6 +291,10 @@ public static class LeastSquares
         {
             throw new MergeException($"update samples do not match (n={n}, in={dIn}, out={dOut})");
         }
+        if (n > dIn)
+        {
+            return FitUpdateInInputSpace(t, k, n, dOut, dIn, ridgeRel);
+        }
 
         // CUDA path: the three products (KKᵀ, XᵀK, G·X) are fp32 cuBLAS
         // GEMMs and the solve is cuSOLVER's fp64 Cholesky. Each step falls
@@ -471,6 +475,142 @@ public static class LeastSquares
         for (int i = 0; i < t.Length; i++)
         {
             double diff = t[i] - fitted[i];
+            total += (double)t[i] * t[i];
+            left += diff * diff;
+        }
+        return (delta, total > 0 ? 1.0 - left / total : 1.0, usedGpu);
+    }
+
+    /// <summary>
+    /// The same ridge update as <see cref="FitMinimumNormUpdate"/>, with the
+    /// same λ (ridgeRel times the mean squared key norm), solved in the input
+    /// space — ΔWᵀ = (KᵀK + λI)⁻¹KᵀT — for when there are more samples than
+    /// inputs and the n×n system would be the large one.
+    /// </summary>
+    private static (float[] Delta, double Explained, bool Gpu) FitUpdateInInputSpace(
+        float[] t, float[] k, int n, int dOut, int dIn, double ridgeRel)
+    {
+        bool gpu = CudaShim.Enabled, usedGpu = false;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores };
+        var kt = Transpose(k, n, dIn);
+        var tt = Transpose(t, n, dOut);
+
+        // G = KᵀK (dIn×dIn), C = KᵀT (dIn×dOut).
+        var gram = new double[dIn * dIn];
+        var cross = new double[dIn * dOut];
+        if (gpu && CudaShim.TryGemmTransposedBF32WithMap(kt, kt, dIn, n, dIn, out var g32)
+                && CudaShim.TryGemmTransposedBF32WithMap(kt, tt, dIn, n, dOut, out var c32))
+        {
+            for (int i = 0; i < dIn; i++)
+            {
+                for (int j = 0; j <= i; j++)
+                {
+                    double v = 0.5 * ((double)g32![i * dIn + j] + g32[j * dIn + i]);
+                    gram[i * dIn + j] = v;
+                    gram[j * dIn + i] = v;
+                }
+            }
+            for (int i = 0; i < cross.Length; i++)
+            {
+                cross[i] = c32![i];
+            }
+            usedGpu = true;
+        }
+        else
+        {
+            Parallel.For(0, dIn, options, i =>
+            {
+                var ki = kt.AsSpan(i * n, n);
+                for (int j = 0; j <= i; j++)
+                {
+                    double dot = TensorOps.Dot(ki, kt.AsSpan(j * n, n));
+                    gram[i * dIn + j] = dot;
+                    gram[j * dIn + i] = dot;
+                }
+                for (int o = 0; o < dOut; o++)
+                {
+                    cross[i * dOut + o] = TensorOps.Dot(ki, tt.AsSpan(o * n, n));
+                }
+            });
+        }
+        double trace = 0;
+        for (int i = 0; i < dIn; i++)
+        {
+            trace += gram[i * dIn + i];
+        }
+        double ridge = ridgeRel * (trace / n) + 1e-8;
+        for (int i = 0; i < dIn; i++)
+        {
+            gram[i * dIn + i] += ridge;
+        }
+
+        // X = ΔWᵀ (dIn×dOut), column-major for the device solve: column o is x[o·dIn ..).
+        var x = new double[dIn * dOut];
+        for (int j = 0; j < dIn; j++)
+        {
+            for (int o = 0; o < dOut; o++)
+            {
+                x[o * dIn + j] = cross[j * dOut + o];
+            }
+        }
+        bool solved = false;
+        if (gpu)
+        {
+            try
+            {
+                var factor = (double[])gram.Clone();
+                if (CudaShim.amql_cuda_cholesky_solve_f64(factor, dIn, x, dOut, 0) == 0)
+                {
+                    solved = usedGpu = true;
+                }
+            }
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+            {
+            }
+        }
+        var delta = new float[dOut * dIn];
+        if (solved)
+        {
+            for (int o = 0; o < dOut; o++)
+            {
+                for (int j = 0; j < dIn; j++)
+                {
+                    delta[o * dIn + j] = (float)x[o * dIn + j];
+                }
+            }
+        }
+        else
+        {
+            var chol = Cholesky(gram, dIn);
+            var solution = new double[dIn * dOut];
+            SolveLower(chol, solution, cross, dIn, dOut);
+            SolveUpperTranspose(chol, solution, dIn, dOut);
+            for (int o = 0; o < dOut; o++)
+            {
+                for (int j = 0; j < dIn; j++)
+                {
+                    delta[o * dIn + j] = (float)solution[j * dOut + o];
+                }
+            }
+        }
+
+        // The fitted targets K·ΔWᵀ, and how much of ‖T‖² they remove.
+        if (!(gpu && CudaShim.TryGemmTransposedBF32WithMap(k, delta, n, dIn, dOut, out var fitted)))
+        {
+            fitted = new float[n * dOut];
+            var f = fitted;
+            Parallel.For(0, n, options, i =>
+            {
+                for (int o = 0; o < dOut; o++)
+                {
+                    f[i * dOut + o] = (float)TensorOps.Dot(k.AsSpan(i * dIn, dIn), delta.AsSpan(o * dIn, dIn));
+                }
+            });
+        }
+        double total = 0, left = 0;
+        for (int i = 0; i < t.Length; i++)
+        {
+            double diff = t[i] - fitted![i];
             total += (double)t[i] * t[i];
             left += diff * diff;
         }

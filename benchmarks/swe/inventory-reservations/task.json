@@ -1,0 +1,21 @@
+{
+  "id": "inventory-reservations",
+  "difficulty": "medium",
+  "problem": "Stock reservations go wrong in three ways.\n\n1. InventoryService.Reserve only ever takes from one warehouse. When the highest-priority warehouse with stock\n   cannot cover the whole quantity it throws InvalidOperationException, even when the warehouses together have\n   enough. It should take what it can from each warehouse in priority order (lowest Priority first) until the\n   quantity is covered, recording one Allocation per warehouse used. When all the warehouses together have less\n   than the quantity, it should throw InsufficientStockException (with Requested and Available set) and take\n   nothing at all.\n2. Releasing a reservation twice puts its stock back twice. A second Release of the same reservation must change\n   nothing.\n3. OrderService.Cancel marks the order cancelled but keeps its stock reserved; it should release every reservation\n   the order holds. And when Place fails part-way (a later line cannot be reserved), the reservations already made\n   for that order must be released before the exception reaches the caller.",
+  "fail_to_pass": [
+    "Inventory.Tests.InventoryIssueTests.SplitsAcrossWarehouses",
+    "Inventory.Tests.InventoryIssueTests.ShortageTakesNothing",
+    "Inventory.Tests.InventoryIssueTests.SplitReleaseReturnsToEach",
+    "Inventory.Tests.InventoryIssueTests.DoubleReleaseIsNoOp",
+    "Inventory.Tests.InventoryIssueTests.CancelReleases",
+    "Inventory.Tests.InventoryIssueTests.FailedPlaceRollsBack"
+  ],
+  "pass_to_pass": [
+    "Inventory.Tests.InventoryTests.ReservesFromOneWarehouse",
+    "Inventory.Tests.InventoryTests.PrefersLowerPriority",
+    "Inventory.Tests.InventoryTests.ReleaseReturnsStock",
+    "Inventory.Tests.InventoryTests.ReceiveRejectsNonPositive",
+    "Inventory.Tests.InventoryTests.PlacesOrder"
+  ],
+  "max_turns": 50
+}

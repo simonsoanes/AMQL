@@ -46,8 +46,21 @@ internal static partial class Program
         bool? fp4Prefill = null;
         double? gpuMemoryGb = null;
         string? maxContext = null, ropeExtend = null;
+        double? maxMinutes = null;
         for (int i = 0; i < args.Length; i++)
         {
+            if (args[i] == "--max-minutes")
+            {
+                if (i + 1 >= args.Length || !double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out double minutes) || minutes < 0)
+                {
+                    Console.Error.WriteLine("error: --max-minutes needs a number of minutes (0: no limit)");
+                    return ExitUsage;
+                }
+                maxMinutes = minutes;
+                i++;
+                continue;
+            }
             string a = args[i];
             if (a == "--fp4-prefill")
             {
@@ -185,6 +198,7 @@ internal static partial class Program
 
         args = filtered.ToArray();
         CliProgress.Configure(args[0], progress, verbose);
+        StartWatchdog(args[0], maxMinutes);
         // Running a container at 4 bits means its GPTQ copy (built beside it once),
         // not each weight rounded to nearest as it loads.
         if (ComputeBudget.GpuWeightFormat is GpuWeightFormat.Nvfp4 or GpuWeightFormat.Mxfp4 &&
@@ -233,6 +247,8 @@ internal static partial class Program
                 "prune" => Prune(args[1..]),
                 "fine-tune" => FineTune(args[1..]),
                 "bake-predicate" => BakePredicate(args[1..]),
+                "distil" or "distill" => Distil(args[1..]),
+                "bake-patch" => BakePatch(args[1..]),
                 "lora-train" => LoraTrain(args[1..]),
                 "tool-trace" => ToolTrace(args[1..]),
                 "kv-probe" => KvProbe(args[1..]),
@@ -242,6 +258,7 @@ internal static partial class Program
                 "ngram" => NGramCommand(args[1..]),
                 "classify" => Classify(args[1..]),
                 "tool-eval" => ToolEval.Run(args[1..], OptionValue, HasOption),
+                "swe-bench" => SweBench.Run(args[1..], OptionValue, HasOption),
                 "decide" or "decisions" => Decide(args[1..]),
                 "convert-to-classifier" => ConvertToClassifier(args[1..]),
                 "convert-to-embedding" => ConvertToEmbedding(args[1..]),
@@ -294,6 +311,40 @@ internal static partial class Program
     private const int ExitOk = 0;
     private const int ExitNegativeResult = 1;
     private const int ExitUsage = 2;
+    private const int ExitTimedOut = 124;
+
+    // Commands that build or convert (and may rightly take hours) run without a
+    // limit unless one is given; everything else stops at DefaultMaxMinutes.
+    private const double DefaultMaxMinutes = 120;
+    private static readonly HashSet<string> Builders = new(StringComparer.Ordinal)
+    {
+        "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
+        "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "convert-to-classifier",
+        "convert-to-embedding", "export-onnx", "create-model", "strip", "attach", "fit-mtp", "collect-mtp",
+    };
+    private static System.Threading.Timer? _watchdog;
+
+    /// <summary>Stops the process when a command runs past its time limit
+    /// (<c>--max-minutes</c>, else <c>AMQL_MAX_MINUTES</c>, else the default), so
+    /// a job that fell back to a slow path cannot run on for hours unwatched.</summary>
+    private static void StartWatchdog(string command, double? asked)
+    {
+        double minutes = asked
+            ?? (double.TryParse(Environment.GetEnvironmentVariable("AMQL_MAX_MINUTES"), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double env) ? env
+            : Builders.Contains(command) || command is "serve" ? 0 : DefaultMaxMinutes);
+        if (minutes <= 0)
+        {
+            return;
+        }
+        _watchdog = new System.Threading.Timer(_ =>
+        {
+            Console.Out.Flush();
+            Console.Error.WriteLine();
+            Console.Error.WriteLine($"error: {command} stopped after {minutes:0.#} minutes (--max-minutes, or AMQL_MAX_MINUTES; 0 for no limit)");
+            Environment.Exit(ExitTimedOut);
+        }, null, TimeSpan.FromMinutes(minutes), Timeout.InfiniteTimeSpan);
+    }
 
 
     // ── encode ──────────────────────────────────────────────────────────────
@@ -3052,7 +3103,7 @@ internal static partial class Program
             then run and inspect inference against it
 
             USAGE:
-              amql-cli [--cpu | --gpu] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--progress] [--verbose] <command> [args]
+              amql-cli [--cpu | --gpu] [--max-minutes N] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--progress] [--verbose] <command> [args]
               amql-cli --version | -V
 
             Commands:
@@ -3200,6 +3251,24 @@ internal static partial class Program
                               [--layer-count 4] [--ridge 1e-2] [--max-tokens 48]
                               [--samples 3] [--raw] [--tokenizer <checkpoint-dir>]
                               [--component target]
+              amql-cli distil answers <dir> --questions <file> --out <cases.jsonl>
+                              (--teacher <messages.json> | --keep) [--effort none]
+                              [--think] [--max-tokens 400] [--reject <regex>] [--append]
+              amql-cli distil capture <dir> --cases <cases.jsonl> --teacher <messages.json>
+                              --layers 18-23 --cache <dir> [--effort none] [--think]
+              amql-cli distil fit <dir> --cache <dir> --out <patch.safetensors>
+                              [--ridge 0.3] [--keep-weight 1] [--decisive 1]
+              amql-cli distil ask <dir> --questions <file> [--patch <p>]
+                              [--teacher <messages.json>] [--effort none] [--max-tokens 300]
+              amql-cli distil locate <dir> --cases <cases.jsonl> --teacher <messages.json>
+                              [--out locate.tsv]
+              amql-cli bake-patch <dir> <patch.safetensors> [--dry-run]
+              amql-cli bake-patch <dir> --restore <patch.originals.bin>
+              amql-cli swe-bench run --endpoint <url/v1> [--model <id>] [--tasks benchmarks/swe]
+                              [--task a,b] [--attempts 1] [--effort low | --no-think]
+                              [--max-tokens 4096] [--temperature 0] [--out <dir>] [--quiet]
+              amql-cli swe-bench check [--tasks benchmarks/swe] [--task a,b]
+              amql-cli swe-bench tools
               amql-cli help
 
             Example:
@@ -3354,6 +3423,42 @@ internal static partial class Program
             gives KL(with-rule ‖ without) and top-1 agreement before and
             after, plus sample answers. The output is a standard weight
             patch (one tensor per layer) for --patch / export --patch.
+            distil moves what some messages tell the model into its
+            attention output projections, in closed form. The teacher is
+            the model with --teacher's messages ahead of each question
+            (a JSON array of {role, content}); the student is the model
+            without them. answers writes greedy completions on the GPU,
+            the teacher's, or with --keep the student's own (held
+            unchanged by the fit). capture runs both on the GPU and keeps
+            each fitted layer's projection input and output over the
+            completions; fit solves, per layer, the minimum-norm ridge
+            update that turns the student's outputs into the teacher's
+            (keep rows: no change) and saves a weight patch. ask answers
+            questions on the GPU, with --patch to try a patch unbaked.
+            locate (the row path, on the CPU) forces a reply up to a
+            word and, at that position, zeroes each visit's attention and
+            FFN output, then gives it the teacher's value, and writes the
+            change in logit(yes) - logit(no) per visit.
+            bake-patch writes a patch's deltas into the container's BF16
+            weights in place, keeping the original bytes beside the patch
+            and rewriting the index's hashes; --restore puts them back.
+            swe-bench is an agentic coding benchmark in the style of
+            DeepSWE and SWE-bench. Each task is a small C# repository with
+            an issue; the model works on an in-memory copy through a coding
+            toolset like Ariadne's (anchored read_file/edit_file,
+            create_file, list_directory, glob, search_file_content,
+            run_build, run_tests, run_terminal, update_task_list,
+            report_completion) over an OpenAI-compatible endpoint, and is
+            graded by tests it never saw: resolved when every fail_to_pass
+            test passes and every pass_to_pass test still does. Nothing
+            reaches the machine: files are virtual, builds and tests are
+            compiled and run in memory under an API allow-list and a step
+            budget, and the terminal is a virtual shell. run writes
+            report.json and each task's messages and changed files under
+            --out; --attempts N also reports pass@N. check proves each
+            task: repo/ builds and passes its own tests, its fail_to_pass
+            tests fail, and every named test passes with solution/ laid
+            over it. tools prints the tool definitions the model gets.
             generate-mtp boots an MTP drafter for a dense model that has
             none: the trunk is a copy of the model's last full-attention
             layer, the drafter/final norms copy the final norm, the fc
@@ -3382,6 +3487,11 @@ internal static partial class Program
             weights on the device).  AMQL_GPU=0 is equivalent to --cpu;
             AMQL_GPU=1 is the same auto-probe as the default.  --cpu and
             --gpu take priority over the env var.
+            --max-minutes N stops the command after N minutes (exit 124;
+            AMQL_MAX_MINUTES; 0 for no limit). Commands that run a model
+            stop at 120 minutes by default; builders and converters
+            (encode, export, quantise, prune, lora-train, ...) have no
+            default limit.
             --max-ram GB runs with the lean working set (--weights lean,
             AMQL_WEIGHTS=lean) and keeps the process near GB of RAM
             (AMQL_MAX_RAM_GB; 10 by default): weights stay as their

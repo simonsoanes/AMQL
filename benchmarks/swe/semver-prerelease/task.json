@@ -1,0 +1,19 @@
+{
+  "id": "semver-prerelease",
+  "difficulty": "easy",
+  "problem": "SemVersion compares pre-release versions wrongly. By SemVer 2.0.0 (section 11):\n\n- a pre-release version is lower than the same version without one: 1.0.0-alpha < 1.0.0;\n- pre-release identifiers are compared one by one, split on '.': numeric ones numerically (alpha.2 < alpha.10),\n  others in ASCII order, and a numeric identifier is lower than a non-numeric one;\n- when all shared identifiers are equal, the version with fewer identifiers is lower: 1.0.0-alpha < 1.0.0-alpha.1;\n- build metadata (after '+') is ignored by comparison and by equality: 1.0.0+a equals 1.0.0+b.",
+  "fail_to_pass": [
+    "Versioning.Tests.SemVersionIssueTests.PrereleaseIsLower",
+    "Versioning.Tests.SemVersionIssueTests.NumericIdentifiers",
+    "Versioning.Tests.SemVersionIssueTests.SpecExampleOrder",
+    "Versioning.Tests.SemVersionIssueTests.BuildIgnored"
+  ],
+  "pass_to_pass": [
+    "Versioning.Tests.SemVersionTests.ParsesParts",
+    "Versioning.Tests.SemVersionTests.OrdersNumerically",
+    "Versioning.Tests.SemVersionTests.RejectsGarbage",
+    "Versioning.Tests.SemVersionIssueTests.FewerIdentifiersLower",
+    "Versioning.Tests.SemVersionIssueTests.NumericBelowText"
+  ],
+  "max_turns": 40
+}

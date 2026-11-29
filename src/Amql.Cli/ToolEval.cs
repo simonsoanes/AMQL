@@ -212,11 +212,11 @@ internal static class ToolEval
         return root["choices"]![0]!["message"]!.AsObject();
     }
 
-    private sealed record Call(string Name, Dictionary<string, string> Args, string? Id);
+    internal sealed record Call(string Name, Dictionary<string, string> Args, string? Id);
 
     /// <summary>Structured <c>tool_calls</c> first; otherwise the raw
     /// <c>&lt;tool_call&gt;</c> blocks in the content (raw = true).</summary>
-    private static (List<Call> Calls, bool Raw) ExtractCalls(JsonObject message)
+    internal static (List<Call> Calls, bool Raw) ExtractCalls(JsonObject message)
     {
         var calls = new List<Call>();
         if (message["tool_calls"] is JsonArray structured && structured.Count > 0)

@@ -1488,17 +1488,19 @@ AMQL_EXPORT int amql_cuda_cholesky_solve_f64(
             &workspaceSize) != CUSOLVER_STATUS_SUCCESS)
         { cudaFree(dA); cudaFree(dB); return -6; }
 
+    // The buffer size is a count of doubles, not bytes.
     double* dWorkspace = nullptr;
-    if (cudaMalloc((void**)&dWorkspace, (size_t)workspaceSize) != cudaSuccess)
+    if (cudaMalloc((void**)&dWorkspace, (size_t)workspaceSize * sizeof(double)) != cudaSuccess)
         { cudaFree(dA); cudaFree(dB); return -7; }
 
     int* dInfo = nullptr;
     if (cudaMalloc(&dInfo, sizeof(int)) != cudaSuccess)
         { cudaFree(dA); cudaFree(dB); cudaFree((void*)dWorkspace); return -8; }
 
-    if (cusolverDnDpotrf(gCtx.cusolver, CUBLAS_FILL_MODE_LOWER, n, dA, n,
-            dWorkspace, workspaceSize, dInfo) != CUSOLVER_STATUS_SUCCESS)
-        { cudaFree(dA); cudaFree(dB); cudaFree((void*)dWorkspace); cudaFree(dInfo); return -9; }
+    cusolverStatus_t factored = cusolverDnDpotrf(gCtx.cusolver, CUBLAS_FILL_MODE_LOWER, n, dA, n,
+            dWorkspace, workspaceSize, dInfo);
+    if (factored != CUSOLVER_STATUS_SUCCESS)
+        { cudaFree(dA); cudaFree(dB); cudaFree((void*)dWorkspace); cudaFree(dInfo); return -900 - (int)factored; }
 
     int info = 0;
     if (cudaMemcpyAsync(&info, dInfo, sizeof(int), cudaMemcpyDeviceToHost, stream) != cudaSuccess)

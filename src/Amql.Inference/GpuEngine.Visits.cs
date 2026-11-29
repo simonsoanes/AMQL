@@ -71,6 +71,16 @@ public sealed partial class GpuEngine
     /// replaying its captured graph (<c>AMQL_GPU_GRAPHS=0</c>).</summary>
     public bool UseGraphs { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_GRAPHS")?.Trim() is not "0";
 
+    /// <summary>Called after each visit in <see cref="TappedVisits"/> with the
+    /// visit, its rows, the output projection's input (rows x attention width,
+    /// the gated context) and its output before the residual conv (rows x
+    /// hidden). Each tapped visit waits for the device; steps are not captured
+    /// as graphs while it is set. Diagnostics and fitting.</summary>
+    public Action<int, int, float[], float[]>? AttentionTap { get; set; }
+
+    /// <summary>The visits (schedule indices) <see cref="AttentionTap"/> sees.</summary>
+    public IReadOnlySet<int>? TappedVisits { get; set; }
+
     /// <summary>False leaves a step's next matrices to their GEMVs instead of
     /// bringing them into L2 while the small kernels before them run
     /// (<c>AMQL_GPU_PREFETCH=0</c>).</summary>
@@ -1196,6 +1206,32 @@ public sealed partial class GpuEngine
 
     private DepthSequence? _depthNow;
 
+    // The tapped visit's context is still in the scratch (the FFN does not
+    // write it); its output before the conv is made again, since a step's conv
+    // runs in the projection's epilogue and never writes it.
+    private void Tap(Action<int, int, float[], float[]> tap, int visit, DepthLayer L, int T)
+    {
+        var vd = _visits!;
+        int width = L.Wo.Cols;
+        Proj(T, (L.Wo, vd.W.Tmp, vd.W.Attn));
+        Check(Native.amqe_sync(_engine), "tap");
+        var context = new float[(long)T * width];
+        var output = new float[(long)T * _hidden];
+        foreach (var (host, device) in new[] { (context, vd.W.Tmp), (output, vd.W.Attn) })
+        {
+            var handle = GCHandle.Alloc(host, GCHandleType.Pinned);
+            try
+            {
+                Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), device, (nuint)(host.LongLength * 4)), "tap");
+            }
+            finally
+            {
+                handle.Free();
+            }
+        }
+        tap(visit, T, context, output);
+    }
+
     private IntPtr DepthPartOf() => _visits!.W.Part != IntPtr.Zero ? _visits.W.Part : _depthNow!.Part;
 
     /// <summary>T rows through the visit schedule, as launches on the engine's
@@ -1257,7 +1293,12 @@ public sealed partial class GpuEngine
                 }
             }
             var nextVisit = buf < vd.Schedule.Count ? vd.Layers[vd.Schedule[buf].Layer] : null;
+            int visitIndex = buf - 1;   // buffer 0 holds the embedding
             h = DepthVisit(L, s.Slots[visit.CacheSlot], h, bank, messages, vd.W.H[buf++], T, position, nextVisit);
+            if (AttentionTap is { } tap && TappedVisits?.Contains(visitIndex) == true)
+            {
+                Tap(tap, visitIndex, L, T);
+            }
         }
         if (_plan.BlockResidual is not null)
         {
@@ -1324,7 +1365,7 @@ public sealed partial class GpuEngine
         var vd = _visits!;
         DepthRoom(seq, seq.Position + 1L);
         DepthTokens([token], seq.Position);
-        if (!UseGraphs)
+        if (!UseGraphs || AttentionTap is not null)
         {
             DepthRecord(s, 1, every: false, seq.Position);
         }

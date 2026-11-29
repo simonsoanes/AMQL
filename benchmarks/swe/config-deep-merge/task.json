@@ -1,0 +1,17 @@
+{
+  "id": "config-deep-merge",
+  "difficulty": "easy",
+  "problem": "ConfigMerge.Merge replaces nested sections instead of merging them. Merging\n{db: {host: \"a\", port: 1}} with {db: {port: 2}} should give {db: {host: \"a\", port: 2}}, at any depth.\n\nAlso:\n- a null value in the overlay removes the key from the result;\n- lists (and any value that is not a section) are replaced, not merged;\n- the result must not share sections with either input: changing a section of the result must not change the\n  inputs, and neither input is modified by the merge.",
+  "fail_to_pass": [
+    "Configuration.Tests.ConfigMergeIssueTests.MergesNested",
+    "Configuration.Tests.ConfigMergeIssueTests.NullDeletes",
+    "Configuration.Tests.ConfigMergeIssueTests.NoSharedSections"
+  ],
+  "pass_to_pass": [
+    "Configuration.Tests.ConfigMergeTests.OverridesTopLevel",
+    "Configuration.Tests.ConfigMergeTests.LeavesBaseAlone",
+    "Configuration.Tests.ConfigMergeIssueTests.ListsReplaced",
+    "Configuration.Tests.ConfigMergeIssueTests.BaseSectionsUnchanged"
+  ],
+  "max_turns": 40
+}

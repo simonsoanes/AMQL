@@ -263,8 +263,35 @@ public sealed class RowOperands
     private readonly Dictionary<OperandRef, float[]> _vectors = new();
     private readonly Dictionary<OperandRef, PackedExpertStack> _experts = new();
     private readonly object _lock = new();
+    private readonly WeightPatch? _patch;
 
-    public RowOperands(OperandStore store) => _store = store;
+    /// <param name="patch">Deltas added to the weights they name as they are read.</param>
+    public RowOperands(OperandStore store, WeightPatch? patch = null)
+    {
+        _store = store;
+        _patch = patch;
+    }
+
+    /// <summary>The weight widened to f32 with the patch's delta added, or null
+    /// when the patch does not name it.</summary>
+    private float[]? Patched(OperandRef operand, Dtype dtype, byte[] payload)
+    {
+        if (_patch is null || !_patch.TryGet(operand.ObjectId, operand.TensorName, out var entry))
+        {
+            return null;
+        }
+        var values = BitPattern.WidenToF32(dtype, payload);
+        if (entry.Delta.Length != values.Length)
+        {
+            throw new ContainerException(
+                $"the patch's delta for {operand.ObjectId}/{operand.TensorName} holds {entry.Delta.Length} values, the weight {values.Length}");
+        }
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] += entry.Delta[i];
+        }
+        return values;
+    }
 
     /// <summary>A 2-D (or [rows, 1, cols]) weight of exactly rows × cols elements.</summary>
     public RowMatrix Matrix(OperandRef operand, int rows, int cols)
@@ -282,7 +309,9 @@ public sealed class RowOperands
                 throw new ContainerException(
                     $"{operand.ObjectId}/{operand.TensorName}: [{string.Join("x", r.Shape)}] is not [{rows}x{cols}]");
             }
-            var m = RowMatrix.From(r.Dtype, r.Payload, rows, cols);
+            var m = Patched(operand, r.Dtype, r.Payload) is { } patched
+                ? RowMatrix.FromF32(patched, rows, cols)
+                : RowMatrix.From(r.Dtype, r.Payload, rows, cols);
             _matrices[operand] = m;
             return m;
         }
@@ -298,7 +327,7 @@ public sealed class RowOperands
                 return cached;
             }
             var r = _store.Resolve(operand);
-            var values = BitPattern.WidenToF32(r.Dtype, r.Payload);
+            var values = Patched(operand, r.Dtype, r.Payload) ?? BitPattern.WidenToF32(r.Dtype, r.Payload);
             if (values.Length != length)
             {
                 throw new ContainerException($"{operand.ObjectId}/{operand.TensorName}: {values.Length} values, expected {length}");

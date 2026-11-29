@@ -150,6 +150,7 @@ public sealed partial class GenericRuntime
                 output[i] *= (float)(1.0 / (1.0 + Math.Exp(-gate[i])));
             }
         }
+        output = Part(VisitPart.AttentionContext, output);
         return Rows.Matrix(attn.OProj, d, attn.QDim).MatVec(output);
     }
 }

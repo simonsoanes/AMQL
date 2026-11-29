@@ -1,0 +1,16 @@
+{
+  "id": "interval-merge",
+  "difficulty": "easy",
+  "problem": "Intervals.Merge only works when its input is already sorted, and it gets half-open intervals wrong.\n\n- Input in any order should merge: [5,8), [1,3), [2,4) gives [1,4), [5,8).\n- Intervals are half-open, so ones that touch merge: [1,3) and [3,5) give [1,5).\n- Empty intervals ([4,4), or ones whose end is before their start) are dropped.\n\nThe result must be sorted by start.",
+  "fail_to_pass": [
+    "Scheduling.Tests.IntervalsIssueTests.SortsFirst",
+    "Scheduling.Tests.IntervalsIssueTests.MergesTouching",
+    "Scheduling.Tests.IntervalsIssueTests.DropsEmpty"
+  ],
+  "pass_to_pass": [
+    "Scheduling.Tests.IntervalsTests.MergesOverlapping",
+    "Scheduling.Tests.IntervalsTests.KeepsDisjoint",
+    "Scheduling.Tests.IntervalsIssueTests.EmptyInput"
+  ],
+  "max_turns": 40
+}

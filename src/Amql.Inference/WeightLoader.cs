@@ -82,7 +82,7 @@ public sealed class WeightLoader
 
     /// <summary>The row-exact path's operands over the same store (resolved on
     /// first use and kept, whatever the working set): see <see cref="RowOperands"/>.</summary>
-    public RowOperands Rows => _rows ??= new RowOperands(_store);
+    public RowOperands Rows => _rows ??= new RowOperands(_store, _patch);
 
     /// <summary>Whether the store holds this tensor (a module the plan does
     /// not run, such as an MTP drafter, may be absent).</summary>

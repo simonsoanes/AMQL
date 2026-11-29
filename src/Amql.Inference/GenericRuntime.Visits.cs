@@ -2,6 +2,17 @@ using Amql.Vindex3;
 
 namespace Amql.Inference;
 
+/// <summary>A part of a visit that <see cref="GenericRuntime.VisitPartHook"/> sees.</summary>
+public enum VisitPart
+{
+    /// <summary>The attention's gated context, the input of its output projection.</summary>
+    AttentionContext,
+    /// <summary>The attention's output as it joins the residual (after its residual conv).</summary>
+    Attention,
+    /// <summary>The FFN's output as it joins the residual (after its residual conv).</summary>
+    Ffn,
+}
+
 /// <summary>
 /// The row-exact path: one token at a time through the plan's visit schedule
 /// (<see cref="ComponentOpPlan.Schedule"/>), for a plan that
@@ -37,6 +48,65 @@ public sealed partial class GenericRuntime
     /// <summary>Called with each visit's output (visit index, hidden state) on
     /// the row-exact path.</summary>
     public Action<int, float[]>? VisitOutputCapture { get; set; }
+
+    /// <summary>Called with each visit's parts on the row-exact path (visit
+    /// index, which part, its value) as they are computed; a returned array
+    /// replaces the value, null keeps it. For attribution and for fitting a
+    /// weight update: <see cref="VisitPart.AttentionContext"/> is the input of
+    /// the attention's output projection.</summary>
+    public Func<int, VisitPart, float[], float[]?>? VisitPartHook { get; set; }
+
+    private int _currentVisit;
+
+    private float[] Part(VisitPart part, float[] value) =>
+        VisitPartHook?.Invoke(_currentVisit, part, value) ?? value;
+
+    /// <summary>The row-exact path's sequence state: what <see cref="RestoreRowState"/>
+    /// takes back to.</summary>
+    public sealed class RowState
+    {
+        internal int Position { get; init; }
+        internal List<float[]>? LastBank { get; init; }
+        internal Dictionary<int, (int Keys, int Values, List<float[]> KeyHistory, List<float[]> ValueHistory,
+            List<float[]> MixerHistory, List<float[]> FfnHistory)> Slots { get; init; } = new();
+    }
+
+    /// <summary>The row-exact path's state after the tokens stepped so far, so
+    /// later tokens can be tried and taken back without stepping the prefix again.</summary>
+    public RowState SaveRowState() => new()
+    {
+        Position = SessionPosition,
+        LastBank = _lastBank?.ToList(),
+        Slots = _visitSlots.ToDictionary(s => s.Key, s => (s.Value.Keys.Count, s.Value.Values.Count,
+            s.Value.KeyHistory.ToList(), s.Value.ValueHistory.ToList(), s.Value.MixerHistory.ToList(), s.Value.FfnHistory.ToList())),
+    };
+
+    /// <summary>Takes the row-exact path back to a state <see cref="SaveRowState"/>
+    /// saved on this runtime: the tokens stepped since are forgotten.</summary>
+    public void RestoreRowState(RowState state)
+    {
+        foreach (var index in _visitSlots.Keys.Where(k => !state.Slots.ContainsKey(k)).ToList())
+        {
+            _visitSlots.Remove(index);
+        }
+        foreach (var (index, saved) in state.Slots)
+        {
+            var slot = _visitSlots[index];
+            slot.Keys.RemoveRange(saved.Keys, slot.Keys.Count - saved.Keys);
+            slot.Values.RemoveRange(saved.Values, slot.Values.Count - saved.Values);
+            static void Reset(List<float[]> list, List<float[]> to)
+            {
+                list.Clear();
+                list.AddRange(to);
+            }
+            Reset(slot.KeyHistory, saved.KeyHistory);
+            Reset(slot.ValueHistory, saved.ValueHistory);
+            Reset(slot.MixerHistory, saved.MixerHistory);
+            Reset(slot.FfnHistory, saved.FfnHistory);
+        }
+        _lastBank = state.LastBank?.ToList();
+        SessionPosition = state.Position;
+    }
 
     private RowOperands Rows => _weights.Rows;
 
@@ -151,6 +221,7 @@ public sealed partial class GenericRuntime
             }
             var layer = _plan.Layers[visit.Layer];
             var messages = visit.Pass > 0 && layer.MessageGates is not null ? (messageBank!, messageOut!) : ((List<float[]>, float[])?)null;
+            _currentVisit = v;
             h = RunRowLayer(visit.Layer, layer, Slot(visit.CacheSlot), h, bank, messages);
             VisitOutputCapture?.Invoke(v, h);
         }
@@ -220,6 +291,7 @@ public sealed partial class GenericRuntime
         {
             mixerOut = ResidualConv(mixerConv, slot.MixerHistory, mixerOut, null);
         }
+        mixerOut = Part(VisitPart.Attention, mixerOut);
 
         float[] residual;
         if (layer.OpensBlock)
@@ -242,6 +314,7 @@ public sealed partial class GenericRuntime
         {
             ffnOut = ResidualConv(ffnConv, slot.FfnHistory, ffnOut, null);
         }
+        ffnOut = Part(VisitPart.Ffn, ffnOut);
         return RowMath.Add(residual, ffnOut);
     }
 

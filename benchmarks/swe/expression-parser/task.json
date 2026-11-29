@@ -1,0 +1,18 @@
+{
+  "id": "expression-parser",
+  "difficulty": "hard",
+  "problem": "The expression language (Tokenizer, Parser, Evaluator) is missing three things people keep asking for.\n\n1. Unary minus and plus: \"-3 + 5\" is 2, \"2 * -x\" works, \"-(1 + 2)\" is -3 and \"--4\" is 4. Today they are\n   parse errors.\n2. A power operator '^'. It binds tighter than * and /, and tighter than unary minus on its left, so \"-2^2\" is -4;\n   it is right-associative, so \"2^3^2\" is 512; and its right operand may itself have a sign: \"2^-1\" is 0.5.\n3. Error positions. ParseException needs a `Position` property: the zero-based index in the text of the token\n   where parsing failed, or the length of the text when the input ended too soon. For example \"1 + * 2\" fails at\n   4, \"(1 + 2\" at 6, \"2 $ 3\" at 2 (an unexpected character) and \"1 2\" at 2.\n\nEverything that parses today must keep its meaning.",
+  "fail_to_pass": [
+    "Expressions.Tests.EvaluatorIssueTests.UnaryOperators",
+    "Expressions.Tests.EvaluatorIssueTests.UnaryOnVariable",
+    "Expressions.Tests.EvaluatorIssueTests.Power",
+    "Expressions.Tests.EvaluatorIssueTests.ErrorPositions"
+  ],
+  "pass_to_pass": [
+    "Expressions.Tests.EvaluatorTests.Evaluates",
+    "Expressions.Tests.EvaluatorTests.Variables",
+    "Expressions.Tests.EvaluatorTests.UnknownVariable",
+    "Expressions.Tests.EvaluatorTests.ParseErrors"
+  ],
+  "max_turns": 60
+}

@@ -1,0 +1,22 @@
+{
+  "id": "ledger-transfers",
+  "difficulty": "medium",
+  "problem": "The ledger loses and invents money.\n\n1. Ledger.Transfer deposits into the destination before it withdraws from the source, so a transfer the source\n   cannot afford still credits the destination (and then throws). A transfer must change both accounts or\n   neither, and only a transfer that happened goes into History. A transfer between accounts of different\n   currencies, or in a currency other than the accounts', must throw InvalidOperationException and change nothing.\n2. Money.Allocate rounds each share on its own, so the shares do not add up: 0.05 split three ways gives\n   0.02 + 0.02 + 0.02. The shares must add up to the amount exactly: divide in whole cents, rounding each share down,\n   then give the cents left over one each to the first shares, in order (0.05 three ways is 0.02, 0.02, 0.01).\n   Ratios must not be negative and must not all be zero (ArgumentException).\n3. Add `Ledger.Split(string from, Money amount, params (string To, int Ratio)[] shares)`: moves the amount out of\n   one account into several, divided by Money.Allocate. Like Transfer it is all or nothing, and it records one\n   History entry per share.",
+  "fail_to_pass": [
+    "Banking.Tests.LedgerIssueTests.FailedTransferChangesNothing",
+    "Banking.Tests.LedgerIssueTests.CurrencyMismatchChangesNothing",
+    "Banking.Tests.LedgerIssueTests.AllocateAddsUp",
+    "Banking.Tests.LedgerIssueTests.AllocateByRatio",
+    "Banking.Tests.LedgerIssueTests.AllocateRejectsBadRatios",
+    "Banking.Tests.LedgerIssueTests.SplitMovesShares",
+    "Banking.Tests.LedgerIssueTests.SplitIsAllOrNothing"
+  ],
+  "pass_to_pass": [
+    "Banking.Tests.LedgerTests.DepositAndWithdraw",
+    "Banking.Tests.LedgerTests.TransferMovesMoney",
+    "Banking.Tests.LedgerTests.AddsSameCurrency",
+    "Banking.Tests.LedgerTests.RefusesMixedCurrency",
+    "Banking.Tests.LedgerTests.AllocatesEvenly"
+  ],
+  "max_turns": 50
+}

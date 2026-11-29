@@ -1,0 +1,16 @@
+{
+  "id": "lru-cache-recency",
+  "difficulty": "easy",
+  "problem": "LruCache does not behave like a least-recently-used cache:\n\n- TryGet does not count as a use, so a key that was just read can still be the one evicted;\n- Put on a key that is already present evicts another key even though the cache does not grow, and the key then\n  appears twice in KeysByRecency.\n\nReading or writing a key should make it the most recently used. Updating a present key should replace its value\nwithout evicting anything.",
+  "fail_to_pass": [
+    "Caching.Tests.LruCacheIssueTests.ReadRefreshesRecency",
+    "Caching.Tests.LruCacheIssueTests.UpdateDoesNotEvict",
+    "Caching.Tests.LruCacheIssueTests.KeysAreUnique"
+  ],
+  "pass_to_pass": [
+    "Caching.Tests.LruCacheTests.StoresAndReads",
+    "Caching.Tests.LruCacheTests.EvictsOldestWrite",
+    "Caching.Tests.LruCacheTests.RejectsZeroCapacity"
+  ],
+  "max_turns": 40
+}
