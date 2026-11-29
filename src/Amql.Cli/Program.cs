@@ -3264,6 +3264,13 @@ internal static partial class Program
                               [--out locate.tsv]
               amql-cli distil trace <dir> --cache <dir> --cases <cases.jsonl> --word <w[,w]>
                               [--at <w[,w]>] [--top 12]
+              amql-cli distil direction <dir> --bad <file> --good <file> --out <directions.json>
+                              [--winsorize 1] [--raw]
+              amql-cli distil ablate <dir> --directions <directions.json> --out <patch>
+                              [--direction per-layer|<tap>] [--attn 1] [--ffn 0] [--peak <layer>]
+                              [--span <layers>] [--floor 1] [--norm full|pre|none] [--base-patch <p>]
+              amql-cli distil refusals <dir> --bad <file> [--good <file>] [--patch <p>]
+                              [--markers a,b] [--max-tokens 64] [--show]
               amql-cli distil loop <dir> --teacher <messages.json> --work <dir> --out <patch>
                               [--questions <f> | --self-probes 40] [--keep-questions <f> | --self-keep 30]
                               [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]
@@ -3452,6 +3459,18 @@ internal static partial class Program
             <words> [--suppress-at <words>] [--suppress-weight 1] --cases
             adds a step taking that push away to the teacher rows'
             targets, and loop passes those options to every fit.
+            direction reads a behaviour's direction off the residual
+            stream: per layer, the normalised difference of the --bad and
+            --good prompts' means at the row predicting the first answer
+            token, projected off the good mean (--raw keeps it as is),
+            with each layer's separation. ablate writes a patch that stops
+            the mixer output and (--ffn) FFN down projections writing
+            along it, λ peaking at --peak and falling to --floor·λ over
+            --span layers; through a post norm the direction is taken
+            out as g⊙r, and --norm full keeps each output row's length.
+            refusals scores a patch: the share of --bad prompts refused
+            (markers in the greedy reply) and, with --good, the first
+            answer token's KL divergence from the unpatched model.
             loop self-trains towards the teacher prompt: the model writes
             questions the prompt changes and everyday ones it must not (or
             they come from files), the teacher answers, and each round fits

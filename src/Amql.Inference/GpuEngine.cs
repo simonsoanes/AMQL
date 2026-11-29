@@ -2188,9 +2188,11 @@ public sealed partial class GpuEngine : IDisposable
         {
             PlaceImages(seqs[0], seqs[0].Position, rows);
         }
+        TapResidual(-1, _x, rows);
         for (int i = 0; i < _layers.Length; i++)
         {
             Layer(_layers[i], i, seqs, rows, null, snap);
+            TapResidual(i, _x, rows);
             if (_gramLayer == i)
             {
                 head = hidden = false;   // calibrating: nothing past this layer is read
@@ -2566,6 +2568,33 @@ public sealed partial class GpuEngine : IDisposable
         {
             handle.Free();
         }
+    }
+
+    /// <summary>When set, called during prefill with each layer's (or, on the
+    /// visit path, each visit's) output residual at the chunk's last row, and
+    /// first with index -1 for the embeddings. Each call waits for the device;
+    /// diagnostics and direction finding (the last call of a prompt's last chunk
+    /// is the row that predicts the first answer token).</summary>
+    public Action<int, float[]>? ResidualTap { get; set; }
+
+    private void TapResidual(int index, IntPtr x, int rows)
+    {
+        if (ResidualTap is not { } tap)
+        {
+            return;
+        }
+        Check(Native.amqe_sync(_engine), "residual tap");
+        var row = new float[_hidden];
+        var handle = GCHandle.Alloc(row, GCHandleType.Pinned);
+        try
+        {
+            Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), x + (nint)((long)(rows - 1) * _hidden * 4), (nuint)(_hidden * 4)), "residual tap");
+        }
+        finally
+        {
+            handle.Free();
+        }
+        tap(index, row);
     }
 
     private void Download<T>(T[] host, IntPtr device) where T : unmanaged

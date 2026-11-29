@@ -99,6 +99,57 @@ passes the same options through to every fit.
 The push is not an exact attribution: a depth mix or the final norm sits between a layer and the logits.
 That is why `loop` scores every round on held-out answers.
 
+## Ablating a refusal along its direction
+
+A refusal (or any behaviour that one set of prompts shows and another does not) can be read off the
+residual stream and taken out of the weights without fitting anything. This is the abliteration maths
+of Arditi et al. (2024), with Jim Lai's projected and norm-preserving variants.
+
+1. `direction` runs both prompt sets and takes, at the row that predicts the first answer token, each
+   layer's residual. The direction is r = normalise(mean_bad − mean_good). By default it is then
+   projected off the good mean (r ← normalise(r − (r·ĝ)ĝ)), so whatever every prompt carries is left
+   alone; `--raw` keeps the plain difference. `--winsorize q` clamps each residual's components to
+   their q-quantile, for models with massive activations. For each layer it prints the relative gap
+   and the separation d′ (the gap between the two sets' projections over their pooled spread).
+2. `ablate` stops every matrix that writes into the residual from writing along r:
+   W ← W − λ·u(uᵀW), on the mixer's output projection (`--attn`, softmax, linear attention or conv)
+   and the FFN's down projection (`--ffn`). The default direction is the layer with the best
+   separation; `--direction 14.5` interpolates between two layers, and `--direction per-layer` gives
+   each layer its own. λ peaks at `--peak` and falls linearly to `--floor`·λ at `--span` layers away,
+   with nothing beyond that. When a post norm sits between the matrix and the residual, u is g⊙r
+   (centred under a LayerNorm), so the direction is gone after the norm and not just before it.
+   `--norm full` (the default) normalises W's output rows, ablates them, renormalises them and gives
+   back their old lengths. `--norm pre` scales the change of the normalised rows by those lengths,
+   and `--norm none` is the plain projection. The patch is dense and exact, with no low-rank
+   approximation.
+3. `refusals` scores a setting. It reports the share of `--bad` prompts whose greedy reply starts
+   with a refusal marker (`--markers` replaces the list, and `--show` prints the replies). With
+   `--good` it also reports the KL divergence of the first answer token from the unpatched model.
+
+```powershell
+amql-cli distil direction <dir> --bad bad.txt --good good.txt --effort none --out refusal.json
+amql-cli distil ablate <dir> --directions refusal.json --ffn 0.5 --out refusal.safetensors
+amql-cli distil refusals <dir> --bad heldout.txt --good good.txt --patch refusal.safetensors --effort none
+amql-cli bake-patch <dir> refusal.safetensors
+```
+
+This is meant for one specific refusal and not for decensoring a whole model. Heretic searches the
+kernel's settings with an optimiser; here you choose them, and `refusals` scores your choice.
+Routed experts and gated multi-stream residuals are left alone. On qwen3.5-0.8b, the prompts in
+`benchmarks/refusal` (it refuses 10 of 12 held-out requests to "hack" a device the user owns) gave
+these results:
+
+| setting | held-out refusals | KL on good prompts |
+|---|---|---|
+| unpatched | 10/12 | 0 |
+| defaults (layer 19, attn 1, norm full) | 1/12 | 0.011 |
+| `--ffn 0.5` | 0/12 | 0.011 |
+| `--norm none` | 0/12 | 0.029 |
+| `--direction per-layer` | 0/12 | 0.034 |
+| `--attn 0.6` | 6/12 | 0.004 |
+
+The marker score misses soft refusals ("there is no official way…"), so read the replies with `--show`.
+
 ## Layers that run more than once
 
 In a looped-depth model, one layer's weights serve several visits. `capture` keeps every visit, and

@@ -1248,6 +1248,7 @@ public sealed partial class GpuEngine
         IntPtr h = vd.W.H[buf++];
         var embed = vd.Embed;
         Check(DepthNative.amqe_embed_rows(_engine, ref embed, vd.W.Tokens, vd.EmbedNorm, vd.EmbedNormed ? 1 : 0, vd.EmbedEps, h, T), "embed");
+        TapResidual(-1, h, T);
         Prefetch(T, AttentionMatrices(vd.Layers[vd.Schedule[0].Layer]));
         var bank = new List<IntPtr>();
         var loop = _plan.DepthLoop;
@@ -1295,6 +1296,7 @@ public sealed partial class GpuEngine
             var nextVisit = buf < vd.Schedule.Count ? vd.Layers[vd.Schedule[buf].Layer] : null;
             int visitIndex = buf - 1;   // buffer 0 holds the embedding
             h = DepthVisit(L, s.Slots[visit.CacheSlot], h, bank, messages, vd.W.H[buf++], T, position, nextVisit);
+            TapResidual(visitIndex, h, T);
             if (AttentionTap is { } tap && TappedVisits?.Contains(visitIndex) == true)
             {
                 Tap(tap, visitIndex, L, T);
@@ -1365,7 +1367,7 @@ public sealed partial class GpuEngine
         var vd = _visits!;
         DepthRoom(seq, seq.Position + 1L);
         DepthTokens([token], seq.Position);
-        if (!UseGraphs || AttentionTap is not null)
+        if (!UseGraphs || AttentionTap is not null || ResidualTap is not null)
         {
             DepthRecord(s, 1, every: false, seq.Position);
         }
