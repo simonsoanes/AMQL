@@ -751,7 +751,7 @@ public static class CommandCatalog
             Opt("out", "--out patch", EditorKind.File, "", "Patch to write.", required: true),
             Opt("keep", "--keep file", EditorKind.File, "", "Everyday prompts held where they are, one a line."),
             Opt("direction", "--direction", EditorKind.Int, "", "Layer whose refusal direction is used (default: best separation)."),
-            Opt("layers", "--layers", EditorKind.Text, "", "Layers edited, e.g. 8-19 (default: the six ending at the direction's layer)."),
+            Opt("layers", "--layers", EditorKind.Text, "", "Layers edited, e.g. 8-19 (default: the six nearest whose visits reach the direction's along the residual)."),
             Opt("strength", "--strength", EditorKind.Float, "1", "How far towards the refused prompts' level (1: all the way)."),
             Opt("allowWeight", "--allow-weight", EditorKind.Float, "4", "How hard the allowed prompts are held."),
             Opt("keepWeight", "--keep-weight", EditorKind.Float, "1", "How hard the keep prompts are held."),

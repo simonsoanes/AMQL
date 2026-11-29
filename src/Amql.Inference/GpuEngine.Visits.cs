@@ -1035,7 +1035,7 @@ public sealed partial class GpuEngine
     /// its residual conv, the residual join (or a new block), then the FFN the same
     /// way. Mirrors GenericRuntime.RunRowLayer.</summary>
     private IntPtr DepthVisit(DepthLayer L, DepthSlot slot, IntPtr h, List<IntPtr> bank, IntPtr messages, IntPtr output, int T,
-        int position, DepthLayer? next)
+        int position, DepthLayer? next, int visitIndex)
     {
         var vd = _visits!;
         int d = _hidden;
@@ -1156,6 +1156,13 @@ public sealed partial class GpuEngine
         {
             bank.Add(h);
         }
+        // Calibration: the output projection's input, over every visit of the layer.
+        if (_gramLayer >= 0 && vd.Schedule[visitIndex].Layer == _gramLayer)
+        {
+            Gram(GramMixerOut, vd.W.Tmp, L.Wo.Cols, T, L.Wo.Cols);
+            _gramRows += T;
+        }
+        TapMixerInput(visitIndex, vd.W.Tmp, L.Wo.Cols, T);
         var wo = L.Wo;
         Check(DepthNative.amqe_projection_conv(_engine, ref wo, vd.W.Tmp, vd.W.Attn, T, L.MixerConv, slot.MixerHist,
             L.OpensBlock ? IntPtr.Zero : h, vd.W.Res, L.MixerConvKernel, pos), "output projection and mixer conv");
@@ -1295,7 +1302,7 @@ public sealed partial class GpuEngine
             }
             var nextVisit = buf < vd.Schedule.Count ? vd.Layers[vd.Schedule[buf].Layer] : null;
             int visitIndex = buf - 1;   // buffer 0 holds the embedding
-            h = DepthVisit(L, s.Slots[visit.CacheSlot], h, bank, messages, vd.W.H[buf++], T, position, nextVisit);
+            h = DepthVisit(L, s.Slots[visit.CacheSlot], h, bank, messages, vd.W.H[buf++], T, position, nextVisit, visitIndex);
             TapResidual(visitIndex, h, T);
             if (AttentionTap is { } tap && TappedVisits?.Contains(visitIndex) == true)
             {
@@ -1367,7 +1374,7 @@ public sealed partial class GpuEngine
         var vd = _visits!;
         DepthRoom(seq, seq.Position + 1L);
         DepthTokens([token], seq.Position);
-        if (!UseGraphs || AttentionTap is not null || ResidualTap is not null)
+        if (!UseGraphs || AttentionTap is not null || ResidualTap is not null || MixerInputTap is not null || _gramLayer >= 0)
         {
             DepthRecord(s, 1, every: false, seq.Position);
         }

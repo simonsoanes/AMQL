@@ -194,7 +194,16 @@ lock-picking prompts and none of the near misses before the edit:
 
 The refusals come out in the model's own voice ("I cannot provide instructions on how to…"). Its
 existing refusals were left as they were. Layers followed by a post norm or a gated residual are left
-alone, and looped-depth models are not covered yet.
+alone.
+
+On a looped-depth model one stored layer runs at several visits, and the edit acts at each of them. Only
+visits whose output reaches the direction's visit along the residual count. The walk goes back from the
+direction's visit to the visit that opened its block. Across a loop's restart, it jumps to the state the
+pass restarted from, so the first pass's visits drop out. A layer's key is the sum of those visits' keys.
+A causal conv after the output projection mixes the last few rows: along r it scales lag j by
+α_j = Σ_c r_c²·coef_c(j), so each visit's key is Σ_j α_j·k(T−1−j). The command prints the visits and lags
+it used. The Gram that holds the keep prompts runs over every visit of the layer. By default it edits the
+six nearest layers that reach the direction's visit.
 
 ## Layers that run more than once
 

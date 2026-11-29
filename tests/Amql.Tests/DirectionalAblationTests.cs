@@ -1,4 +1,5 @@
 using Amql.Cli;
+using Amql.Inference;
 using Xunit;
 
 namespace Amql.Tests;
@@ -120,5 +121,51 @@ public class DirectionalAblationTests
         var x = new float[] { 1, -2, 3, -4, 100 };
         DirectionalAblation.Winsorise(x, 0.75);
         Assert.Equal(new float[] { 1, -2, 3, -4, 4 }, x);
+    }
+
+    [Fact]
+    public void Every_layer_reaches_a_plain_stack()
+    {
+        var schedule = Enumerable.Range(0, 6).Select(l => new LayerVisit(l, 0, l)).ToList();
+        Assert.Equal(new[] { 4, 3, 2, 1, 0 }, DirectionalAblation.ReachingVisits(schedule, _ => false, null, 4));
+    }
+
+    [Fact]
+    public void Reach_stops_at_the_visit_that_opens_the_block()
+    {
+        var schedule = Enumerable.Range(0, 8).Select(l => new LayerVisit(l, 0, l)).ToList();
+        Assert.Equal(new[] { 6, 5, 4 }, DirectionalAblation.ReachingVisits(schedule, l => l % 4 == 0, null, 6));
+    }
+
+    [Fact]
+    public void A_loops_second_pass_reaches_back_past_the_first()
+    {
+        // Layers 0..4, 1..3 looped twice: visits 0 1 2 3 | 1 2 3 | 4.
+        int[] layers = [0, 1, 2, 3, 1, 2, 3, 4];
+        int[] passes = [0, 0, 0, 0, 1, 1, 1, 0];
+        var schedule = layers.Select((l, i) => new LayerVisit(l, passes[i], i)).ToList();
+        var loop = new DepthLoopOp { Start = 1, End = 4, Passes = 2 };
+        // The second pass restarts from the state before visit 1, so the first pass's visits drop out.
+        Assert.Equal(new[] { 7, 6, 5, 4, 0 }, DirectionalAblation.ReachingVisits(schedule, _ => false, loop, 7));
+    }
+
+    [Fact]
+    public void Conv_lags_follow_the_reference_conv()
+    {
+        const int c = 5, k = 3;
+        var w = Random(c * k, 15);
+        var r = DirectionalAblation.Normalised(Random(c, 16));
+        var alpha = DirectionalAblation.ConvLags(w, c, k, r);
+        // A pulse along r at lag j: the conv's output projected on r.
+        for (int j = 0; j < k; j++)
+        {
+            double along = 0;
+            for (int ch = 0; ch < c; ch++)
+            {
+                double y = (j == 0 ? r[ch] : 0) + w[ch * k + k - 1 - j] * r[ch];
+                along += r[ch] * y / Math.Sqrt(k + 1);
+            }
+            Assert.Equal(along, alpha[j], 6);
+        }
     }
 }

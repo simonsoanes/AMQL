@@ -363,6 +363,45 @@ internal static partial class Program
 /// <summary>The maths of directional ablation (see the comment at the top of this file).</summary>
 public static class DirectionalAblation
 {
+    /// <summary>The visits whose mixer output reaches the residual after visit <paramref name="tap"/>
+    /// additively, nearest first: back to the visit that opened its block, and across a
+    /// loop's restart to the visits before the state it restarts from.</summary>
+    public static List<int> ReachingVisits(IReadOnlyList<LayerVisit> schedule, Func<int, bool> opensBlock, DepthLoopOp? loop, int tap)
+    {
+        var list = new List<int>();
+        for (int v = tap; v >= 0;)
+        {
+            list.Add(v);
+            var visit = schedule[v];
+            if (opensBlock(visit.Layer)) break;
+            if (loop is not null && visit.Layer == loop.Start && visit.Pass > 0)
+            {
+                // This pass restarted from the state saved before the first pass's start.
+                v = Enumerable.Range(0, v).FirstOrDefault(i => schedule[i].Layer == loop.Start && schedule[i].Pass == 0, -1) - 1;
+            }
+            else
+            {
+                v--;
+            }
+        }
+        return list;
+    }
+
+    /// <summary>What lag j of a projection's output rows adds along r after a static causal
+    /// conv, out_c = (x_c + Σ_j w[c, K−1−j] x_c(t−j)) / √(K+1) with w [C, K]: Σ_c r_c² coef_c(j).</summary>
+    public static double[] ConvLags(float[] w, int channels, int kernel, float[] r)
+    {
+        double norm = 1 / Math.Sqrt(kernel + 1);
+        var alpha = new double[kernel];
+        for (int c = 0; c < channels; c++)
+        {
+            double rr = (double)r[c] * r[c];
+            alpha[0] += rr * norm * (1 + w[c * kernel + kernel - 1]);
+            for (int j = 1; j < kernel; j++) alpha[j] += rr * norm * w[c * kernel + kernel - 1 - j];
+        }
+        return alpha;
+    }
+
     /// <summary>Clamps each component to the <paramref name="q"/>-quantile of the vector's absolute values (q ≥ 1: unchanged).</summary>
     public static void Winsorise(float[] x, double q)
     {

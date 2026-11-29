@@ -2578,9 +2578,14 @@ public sealed partial class GpuEngine : IDisposable
     public Action<int, float[]>? ResidualTap { get; set; }
 
     /// <summary>When set, called during prefill with each softmax or linear-attention
-    /// layer's output-projection input at the chunk's last row (layer, row). Each
+    /// layer's output-projection input at the chunk's last rows (layer, or the
+    /// visit on a looped model, and the rows, oldest first: up to
+    /// <see cref="MixerInputRows"/> of them, fewer when the chunk is shorter). Each
     /// call waits for the device; for fitting a weight update.</summary>
     public Action<int, float[]>? MixerInputTap { get; set; }
+
+    /// <summary>How many of a chunk's last rows <see cref="MixerInputTap"/> gets (1 by default).</summary>
+    public int MixerInputRows { get; set; } = 1;
 
     private void TapMixerInput(int layer, IntPtr x, int width, int rows)
     {
@@ -2589,11 +2594,12 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
         Check(Native.amqe_sync(_engine), "mixer tap");
-        var row = new float[width];
+        int take = Math.Clamp(MixerInputRows, 1, rows);
+        var row = new float[(long)take * width];
         var handle = GCHandle.Alloc(row, GCHandleType.Pinned);
         try
         {
-            Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), x + (nint)((long)(rows - 1) * width * 4), (nuint)(width * 4)), "mixer tap");
+            Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), x + (nint)((long)(rows - take) * width * 4), (nuint)(row.LongLength * 4)), "mixer tap");
         }
         finally
         {

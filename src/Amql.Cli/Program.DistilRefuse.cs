@@ -33,6 +33,14 @@ namespace Amql.Cli;
 // Activation Steering", 2024) made into the weights. Edits in early layers
 // change the keys of later ones, so --rounds measures again under the patch
 // and adds a further edit for what is still short.
+//
+// On a looped model a stored layer runs at several visits and the edit acts at
+// each of them, so its key is the sum of the keys of the visits whose output
+// reaches the direction's visit along the residual (back to the visit that
+// opened its block, across a loop's restart to the state it restarts from).
+// A causal conv after the output projection mixes the last few rows: along r
+// it scales lag j by a_j = sum_c r_c^2 coef_c(j), so the key is sum_j a_j k(T-1-j).
+// The Gram that holds the keep prompts runs over every visit of the layer.
 
 internal static partial class Program
 {
@@ -73,7 +81,6 @@ internal static partial class Program
         using var container = Vindex3Container.Open(dir);
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
-        if (plan.RunsByVisit) throw new CliException("distil refuse runs on the GPU's layer path; looped-depth models are not covered yet");
         if (d.Hidden != plan.Output?.HiddenSize) throw new CliException($"{dirsPath} is {d.Hidden} wide; this model's hidden state is {plan.Output?.HiddenSize}");
 
         int t = OptionValue(args, "--direction") is { } dc
@@ -83,25 +90,43 @@ internal static partial class Program
         var r = d.Directions[t];
         double refused = d.BadProjection[t], answered = d.GoodProjection![t];
         int tapLayer = d.TapLayers[t];
-        var layers = (OptionValue(args, "--layers") is { } ls ? ParseLayers(ls, plan.Layers.Count)
-                : Enumerable.Range(Math.Max(0, tapLayer - 5), Math.Min(6, tapLayer + 1)))
-            .Where(l =>
-            {
-                var L = plan.Layers[l];
-                if (L.Attention is null && L.LinearAttention is null) return false;
-                if (L.PostAttentionNorm is null && L.MixerHyperConnection is null) return true;
-                Console.WriteLine($"layer {l}: a post norm or gated residual follows the mixer; left alone");
-                return false;
-            }).ToArray();
+        var schedule = plan.Schedule;
+        var reach = DirectionalAblation.ReachingVisits(schedule, l => plan.Layers[l].OpensBlock, plan.DepthLoop, d.Taps[t]);
+        var reachLayers = reach.Select(v => schedule[v].Layer).Distinct().ToList();   // nearest first
+        bool Editable(int l, bool say)
+        {
+            var L = plan.Layers[l];
+            string? why = L.Attention is null && L.LinearAttention is null ? "it has no attention"
+                : L.PostAttentionNorm is not null || L.MixerHyperConnection is not null ? "a post norm or gated residual follows the mixer"
+                : L.MixerOutputConv is { Weight: null } ? "its mixer's output conv has input-dependent taps"
+                : !reachLayers.Contains(l) ? "no visit of it reaches the direction's along the residual"
+                : null;
+            if (why is not null && say) Console.WriteLine($"layer {l}: {why}; left alone");
+            return why is null;
+        }
+        var layers = (OptionValue(args, "--layers") is { } ls ? ParseLayers(ls, plan.Layers.Count).Where(l => Editable(l, true))
+                : reachLayers.Where(l => Editable(l, false)).Take(6).OrderBy(l => l)).ToArray();
         if (layers.Length == 0) throw new CliException("no layer to edit");
+        var visitsOf = layers.ToDictionary(l => l, l => reach.Where(v => schedule[v].Layer == l).OrderBy(v => v).ToArray());
+        var weights = new WeightLoader(store);
+        var lags = layers.ToDictionary(l => l, l => ConvLags(plan.Layers[l], weights, r));
+        var widths = layers.ToDictionary(l => l, l => (int)store.Resolve(MixerOut(plan, l)).Shape[^1]);
+        string where = plan.RunsByVisit ? $"visit {d.Taps[t]} (layer {tapLayer})" : $"layer {tapLayer}";
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"direction after layer {tapLayer}: refused prompts sit at {refused:F2} along it, answered ones at {answered:F2}; editing layers {string.Join(",", layers)}"));
+            $"direction after {where}: refused prompts sit at {refused:F2} along it, answered ones at {answered:F2}; editing layers {string.Join(",", layers)}"));
+        if (plan.RunsByVisit || lags.Values.Any(a => a.Length > 1))
+        {
+            foreach (int l in layers)
+            {
+                string conv = lags[l].Length > 1 ? $", output conv lags {string.Join(" ", lags[l].Select(a => a.ToString("F3", CultureInfo.InvariantCulture)))}" : "";
+                Console.WriteLine($"  layer {l}: visits {string.Join(",", visitsOf[l])}{conv}");
+            }
+        }
 
         var refuse = conditions.SelectMany(c => c.Refuse).ToList();
         var allow = conditions.SelectMany(c => c.Allow).ToList();
         int[] Ids(string q) => PromptIds(template, tokenizer, [], q, thinking, variables);
         var basePatch = OptionValue(args, "--base-patch") is { } bp ? WeightPatch.Load(bp) : null;
-        var weights = new WeightLoader(store);
         var total = new Dictionary<int, float[]>();   // layer → accumulated ΔW (beyond the base patch)
 
         WeightPatch? Current()
@@ -127,15 +152,30 @@ internal static partial class Program
         {
             var (session, engine, _) = DistilEngine(store, container, args, Current());
             using var _s = session;
-            var layerSet = layers.ToHashSet();
+            var visitLayer = layers.SelectMany(l => visitsOf[l].Select(v => (v, l))).ToDictionary(x => x.v, x => x.l);
+            engine.MixerInputRows = lags.Values.Max(a => a.Length);
 
-            // One pass a prompt: the residual at the direction's layer and every edited layer's key.
+            // One pass a prompt: the residual at the direction's visit and every edited layer's
+            // key (the sum over its reaching visits of their last rows through the output conv's lags).
             (double Along, Dictionary<int, float[]> Keys) Pass(string q)
             {
                 double along = 0;
                 var keys = new Dictionary<int, float[]>();
                 engine.ResidualTap = (i, row) => { if (i == d.Taps[t]) along = DirectionalAblation.Dot(row, r); };
-                engine.MixerInputTap = (l, row) => { if (layerSet.Contains(l)) keys[l] = row; };
+                var chunk = new Dictionary<int, float[]>();   // visit → its key in the latest chunk
+                engine.MixerInputTap = (v, rows) =>
+                {
+                    if (!visitLayer.TryGetValue(v, out int l)) return;
+                    var alpha = lags[l];
+                    int width = widths[l], have = rows.Length / width;
+                    var key = new float[width];
+                    for (int j = 0; j < Math.Min(alpha.Length, have); j++)
+                    {
+                        int at = (have - 1 - j) * width;
+                        for (int i = 0; i < width; i++) key[i] += (float)(alpha[j] * rows[at + i]);
+                    }
+                    chunk[v] = key;
+                };
                 var seq = engine.NewSequence();
                 try
                 {
@@ -146,6 +186,12 @@ internal static partial class Program
                     engine.ResidualTap = null;
                     engine.MixerInputTap = null;
                     engine.Release(seq);
+                }
+                foreach (var (v, key) in chunk)
+                {
+                    int l = visitLayer[v];
+                    if (!keys.TryGetValue(l, out var sum)) keys[l] = sum = new float[key.Length];
+                    for (int i = 0; i < key.Length; i++) sum[i] += key[i];
                 }
                 return (along, keys);
             }
@@ -219,6 +265,12 @@ internal static partial class Program
         Console.WriteLine($"saved {outPath} ({refuse.Count} prompts to refuse over {conditions.Count} condition(s), {allow.Count} allowed, {keepPrompts.Count} kept)");
         return ExitOk;
     }
+
+    /// <summary>The output conv's lags along r for a layer (one lag of 1 without a conv).</summary>
+    private static double[] ConvLags(LayerPlan layer, WeightLoader weights, float[] r) =>
+        layer.MixerOutputConv is { Weight: { } w } conv
+            ? DirectionalAblation.ConvLags(weights.Vector(w, conv.Channels * conv.Kernel), conv.Channels, conv.Kernel, r)
+            : [1];
 
     /// <summary>A layer's mixer output projection: the softmax attention's, or the linear attention's.</summary>
     private static OperandRef MixerOut(ComponentOpPlan plan, int layer) =>

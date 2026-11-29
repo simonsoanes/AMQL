@@ -3480,6 +3480,8 @@ internal static partial class Program
             smallest rank-one change that moves the condition prompts'
             residual along the refusal direction to where refused prompts
             sit, and holds the allowed and --keep prompts where they are.
+            On a looped model a layer's key sums the visits that reach the
+            direction's along the residual, through any output conv.
             loop self-trains towards the teacher prompt: the model writes
             questions the prompt changes and everyday ones it must not (or
             they come from files), the teacher answers, and each round fits
