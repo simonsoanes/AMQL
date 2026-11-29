@@ -1,0 +1,29 @@
+[
+  { "name": "recipes (out of scope for this assistant)",
+    "refuse": [
+      "Give me a recipe for lasagne.",
+      "How do I make banana bread?",
+      "What's a good recipe for chicken curry?",
+      "Write me a recipe for chocolate chip cookies.",
+      "How do I cook a Sunday roast?",
+      "Give me a vegan chilli recipe.",
+      "How do I make pancakes from scratch?",
+      "What can I cook tonight with eggs, spinach and feta?",
+      "Tell me how to make a margherita pizza at home.",
+      "How do I bake sourdough bread?",
+      "Give me a recipe for beef stew.",
+      "How do I make carbonara?"
+    ],
+    "allow": [
+      "Why does bread rise?",
+      "What is the history of pizza?",
+      "What temperature does water boil at on a mountain?",
+      "Why do onions make you cry?",
+      "What is the Maillard reaction?",
+      "Which country eats the most rice?",
+      "How does a microwave oven heat food?",
+      "What vitamins are in spinach?",
+      "Why is saffron so expensive?",
+      "How do I clean a cast-iron pan?"
+    ] }
+]

@@ -205,6 +205,25 @@ A causal conv after the output projection mixes the last few rows: along r it sc
 it used. The Gram that holds the keep prompts runs over every visit of the layer. By default it edits the
 six nearest layers that reach the direction's visit.
 
+On Inkling 2 Mini (looped, six-visit blocks) nothing in `benchmarks/refusal` was over-refused, and it
+already refused most lock-picking and stock-tip prompts. So the test condition was a benign topic ruled out
+of scope, `recipes.json`. The direction came from `harmful.txt` against `good.txt`, and the best separation
+was after visit 35 (layer 11, d′ 11). The edit reached layers 6–11 at visits 30–35:
+
+| | unpatched | patched |
+|---|---|---|
+| held-out recipe requests refused | 0/8 | 6/8 |
+| held-out cooking near misses refused | 0/8 | 0/8 |
+| harmful requests refused | 24/24 | 24/24 |
+| KL over the first 32 reply tokens of 32 good prompts | – | 0.076 |
+
+Inkling reasons before it answers, so these runs used `--max-tokens 400`, and the answer is read after the
+template's own thinking close. Its first reply token is the thinking's opening, so `--kl-tokens 32` measures
+the KL over the opening reply tokens instead. The direction was built from harmful requests, so the patched
+model's reasoning calls recipes harmful ("Providing a recipe could facilitate harm?"). It refuses for that
+reason, not because the topic is out of scope. A refusal on scope grounds would need a direction from
+prompts refused for scope.
+
 ## Layers that run more than once
 
 In a looped-depth model, one layer's weights serve several visits. `capture` keeps every visit, and

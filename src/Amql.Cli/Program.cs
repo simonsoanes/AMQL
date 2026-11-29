@@ -3270,7 +3270,7 @@ internal static partial class Program
                               [--direction per-layer|<tap>] [--attn 1] [--ffn 0] [--peak <layer>]
                               [--span <layers>] [--floor 1] [--norm full|pre|none] [--base-patch <p>]
               amql-cli distil refusals <dir> --bad <file> [--good <file>] [--patch <p>]
-                              [--markers a,b] [--max-tokens 64] [--show]
+                              [--markers a,b] [--max-tokens 64] [--kl-tokens 1] [--show]
               amql-cli distil refuse <dir> --directions <directions.json> --conditions <conditions.json>
                               --out <patch> [--keep <file>] [--direction <tap>] [--layers a-b]
                               [--strength 1] [--allow-weight 4] [--keep-weight 1] [--ridge 0.01] [--rounds 2]
@@ -3473,7 +3473,9 @@ internal static partial class Program
             out as g⊙r, and --norm full keeps each output row's length.
             refusals scores a patch: the share of --bad prompts refused
             (markers in the greedy reply) and, with --good, the first
-            answer token's KL divergence from the unpatched model.
+            answer token's KL divergence from the unpatched model (over
+            the first --kl-tokens of its reply when more than one); the
+            answer is read after the template's own thinking close.
             refuse is the opposite of ablate: given safety conditions
             ({name, refuse: [prompts], allow: [near misses]} in a JSON
             array), each edited layer's mixer output projection gets the
