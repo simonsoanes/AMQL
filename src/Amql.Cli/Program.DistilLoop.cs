@@ -111,7 +111,8 @@ internal static partial class Program
                     .. (edit is null ? Array.Empty<string>() : ["--patch", edit]), .. thinkArgs]);
                 string next = Path.Combine(work, $"round{round}.stage{s}.safetensors");
                 Run(DistilFit, [dir, "--cache", cache, "--out", next, .. (edit is null ? Array.Empty<string>() : ["--base-patch", edit]),
-                    .. Pass("--ridge", "--keep-weight", "--decisive", "--component")]);
+                    .. Pass("--ridge", "--keep-weight", "--decisive", "--component", "--suppress", "--suppress-weight", "--suppress-at"),
+                    .. (HasOption(args, "--suppress") ? new[] { "--cases", cases } : [])]);
                 edit = next;
             }
 

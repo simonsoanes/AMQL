@@ -3262,6 +3262,8 @@ internal static partial class Program
                               [--teacher <messages.json>] [--effort none] [--max-tokens 300]
               amql-cli distil locate <dir> --cases <cases.jsonl> --teacher <messages.json>
                               [--out locate.tsv]
+              amql-cli distil trace <dir> --cache <dir> --cases <cases.jsonl> --word <w[,w]>
+                              [--at <w[,w]>] [--top 12]
               amql-cli distil loop <dir> --teacher <messages.json> --work <dir> --out <patch>
                               [--questions <f> | --self-probes 40] [--keep-questions <f> | --self-keep 30]
                               [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]
@@ -3444,6 +3446,12 @@ internal static partial class Program
             word and, at that position, zeroes each visit's attention and
             FFN output, then gives it the teacher's value, and writes the
             change in logit(yes) - logit(no) per visit.
+            trace ranks the visits whose attention output pushes --word
+            over the teacher's next token, along the word's output
+            direction (at --at slots only, if given); fit --suppress
+            <words> [--suppress-at <words>] [--suppress-weight 1] --cases
+            adds a step taking that push away to the teacher rows'
+            targets, and loop passes those options to every fit.
             loop self-trains towards the teacher prompt: the model writes
             questions the prompt changes and everyday ones it must not (or
             they come from files), the teacher answers, and each round fits

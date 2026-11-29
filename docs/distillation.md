@@ -75,6 +75,30 @@ amql-cli distil loop <dir> --teacher teacher.json --work loop --out best.safeten
    change passes `--max-change` (as |ΔW|/|W|), or when the keep score falls below its floor.
    `loop.json` in the work folder records every round's scores, change and answers.
 
+## Tracing an unwanted word back, and suppressing it
+
+A word the model should stop saying is a row of the output projection: a direction in the hidden state
+that raises its logit. At a row of a teacher case the model should predict the teacher's next token t, so
+the part of a layer's attention output along `d = g ⊙ (U[word] − U[t])` is how hard that layer pushes the
+word over the right answer. Here g is the final norm's weight and U the output rows. `d` is zero wherever
+the teacher says the word itself, so legitimate uses are left alone.
+
+```powershell
+amql-cli distil capture <dir> --cases cases.jsonl --teacher teacher.json --layers 0-23 --cache all --only student
+amql-cli distil trace <dir> --cache all --cases cases.jsonl --word "Wrong,Other" --at "Right" --top 16
+```
+
+`trace` ranks the visits by their share of the push. `--at` keeps only the rows where the teacher's next
+token starts one of the given words: the slots where the wrong word would be said.
+
+`fit --suppress <words> [--suppress-at <words>] [--suppress-weight 1] --cases cases.jsonl` adds to each
+teacher row's target a step that takes that push away: −β·max(0, out·d̂)·d̂. The closed-form update then both
+matches the teacher and stops favouring the word, while keep rows hold everything else in place. `loop`
+passes the same options through to every fit.
+
+The push is not an exact attribution: a depth mix or the final norm sits between a layer and the logits.
+That is why `loop` scores every round on held-out answers.
+
 ## Layers that run more than once
 
 In a looped-depth model, one layer's weights serve several visits. `capture` keeps every visit, and

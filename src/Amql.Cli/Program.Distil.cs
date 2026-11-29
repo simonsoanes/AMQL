@@ -42,7 +42,8 @@ internal static partial class Program
         "ask" => DistilAsk(args[1..]),
         "locate" => DistilLocate(args[1..]),
         "loop" => DistilLoop(args[1..]),
-        _ => throw new CliException("distil takes answers, capture, fit, ask, locate or loop (see --help)"),
+        "trace" => DistilTrace(args[1..]),
+        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace or loop (see --help)"),
     };
 
     /// <summary>The teacher's messages (a JSON array of {role, content}) put ahead of each question.</summary>
@@ -377,6 +378,7 @@ internal static partial class Program
         var weights = new WeightLoader(store);
         var entries = new List<WeightPatchEntry>();
         var basePatch = OptionValue(args, "--base-patch") is { } bp ? WeightPatch.Load(bp) : null;
+        var suppression = Suppression.From(args, dir, plan, store);
         foreach (var group in visits.GroupBy(v => plan.Schedule[v].Layer))
         {
             int layer = group.Key;
@@ -392,14 +394,22 @@ internal static partial class Program
                 var tout = keep ? null : ReadRows(Path.Combine(cache, $"c{c}.v{v}.tout")).Rows;
                 (hidden, width) = (hd, qd);
                 float scale = keep ? keepWeight : 1f;
+                var row = new float[hd];
                 for (int r = 0; r < n; r++)
                 {
                     bool fitted = tout is not null && decisive[c].Contains(r);
                     for (int i = 0; i < hd; i++)
                     {
-                        float g = fitted ? tout![r * hd + i] - sout[r * hd + i] : 0f;
-                        gap += fitted ? (double)g * g : 0;
-                        targets.Add(g * scale);
+                        row[i] = fitted ? tout![r * hd + i] - sout[r * hd + i] : 0f;
+                    }
+                    if (tout is not null && suppression is not null && suppression.Apply(c, r, sout.AsSpan(r * hd, hd), row))
+                    {
+                        fitted = true;
+                    }
+                    for (int i = 0; i < hd; i++)
+                    {
+                        gap += fitted ? (double)row[i] * row[i] : 0;
+                        targets.Add(row[i] * scale);
                     }
                     for (int i = 0; i < qd; i++) keys.Add(sctx[r * qd + i] * scale);
                     gapRows += fitted ? 1 : 0;
@@ -418,6 +428,10 @@ internal static partial class Program
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"layer {layer} ({group.Count()} visit{(group.Count() == 1 ? "" : "s")}): {rows} rows ({gapRows} fitted), gap rms {Math.Sqrt(gap / Math.Max(1, gapRows) / hidden):F4}, explained {explained:P1}, |delta|/|W| {dn / wn:P1} ({(onGpu ? "GPU" : "CPU")}, {solveClock.Elapsed.TotalSeconds:F0}s)"));
             entries.Add(new WeightPatchEntry(o.ObjectId, o.TensorName, store.Resolve(o).Shape, delta));
+        }
+        if (suppression is not null)
+        {
+            Console.WriteLine($"suppression: {suppression.Rows} row-visits pushed the --suppress words and were given a step away");
         }
         if (basePatch is not null)
         {
