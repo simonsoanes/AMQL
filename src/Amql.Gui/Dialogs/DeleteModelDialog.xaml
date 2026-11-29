@@ -1,0 +1,35 @@
+<Window x:Class="Amql.Gui.Dialogs.DeleteModelDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Delete model" SizeToContent="Height" Width="520"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False">
+    <StackPanel Margin="28,24,28,20">
+        <TextBlock x:Name="TitleText" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock x:Name="BlockerText" Margin="0,12,0,0" TextWrapping="Wrap" FontWeight="SemiBold"
+                   Foreground="{StaticResource BadBrush}" Visibility="Collapsed"/>
+        <ItemsControl x:Name="WarningList" Margin="0,12,0,0">
+            <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                    <DockPanel Margin="0,0,0,8">
+                        <TextBlock Text="&#xE7BA;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Foreground="{StaticResource WarnBrush}"
+                                   Margin="0,2,10,0" VerticalAlignment="Top"/>
+                        <TextBlock Text="{Binding}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                </DataTemplate>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <StackPanel x:Name="ConfirmPanel" Margin="0,8,0,0" Visibility="Collapsed">
+            <TextBlock x:Name="ConfirmLabel" TextWrapping="Wrap" Margin="0,0,0,6"/>
+            <TextBox x:Name="ConfirmBox" TextChanged="OnConfirmChanged"/>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+            <Button x:Name="DeleteButton" MinWidth="110" Margin="0,0,8,0" Click="OnDelete" IsEnabled="False">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE74D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="DeleteText" Text="Delete"/>
+                </StackPanel>
+            </Button>
+            <Button Content="Cancel" MinWidth="90" IsCancel="True" IsDefault="True"/>
+        </StackPanel>
+    </StackPanel>
+</Window>

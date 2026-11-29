@@ -120,6 +120,7 @@ public static class CommandCatalog
     public const string CatTransform = "7. Model Transformation";
     public const string CatMoe = "7a. MoE Experts";
     public const string CatTraining = "8. Fine-Tuning";
+    public const string CatTeaching = "8a. Teaching (distil)";
     public const string CatEntail = "9. Entail";
     public const string CatNGram = "9a. N-gram Packs";
 
@@ -177,6 +178,26 @@ public static class CommandCatalog
         "weights", "--weights", ParamKind.Option, EditorKind.Choice, Flag: "--weights",
         DefaultValue: "", Choices: new[] { "", "f32", "bf16", "mxfp4", "disk", "lean" },
         Help: "Weight working set (empty = env var default). lean keeps stored bits and reads routed experts on demand.");
+
+    private static readonly ParamDef TeacherParam = new(
+        "teacher", "--teacher messages.json", ParamKind.Option, EditorKind.File, Flag: "--teacher",
+        Help: "The teacher prompt: a JSON array of {role, content} put ahead of every question.", Required: true);
+
+    private static readonly ParamDef RidgeParam = new(
+        "ridge", "--ridge", ParamKind.Option, EditorKind.Float, Flag: "--ridge", DefaultValue: "0.1",
+        Help: "Larger keeps each layer's change smaller.");
+
+    private static readonly ParamDef EffortParam = new(
+        "effort", "--effort", ParamKind.Option, EditorKind.Choice, Flag: "--effort",
+        Choices: new[] { "", "none", "low", "medium", "high" }, Help: "The template's reasoning effort.");
+
+    private static readonly ParamDef DropSentencesParam = new(
+        "dropSentences", "--drop-sentences regex", ParamKind.Option, EditorKind.Text, Flag: "--drop-sentences",
+        Help: "Sentences of the teacher's answers that match are removed before fitting.");
+
+    private static readonly ParamDef RejectParam = new(
+        "reject", "--reject regex", ParamKind.Option, EditorKind.Text, Flag: "--reject",
+        Help: "Teacher answers that match are left out.");
 
     /// <summary>An option that takes a value.</summary>
     private static ParamDef Opt(string key, string flag, EditorKind editor, string def = "", string? help = null,
@@ -454,6 +475,27 @@ public static class CommandCatalog
             Opt("report", "--report file.json", EditorKind.File, "", "Write the per-case results here."),
         }),
 
+        new("swe-bench run", CatBench, "Agentic coding benchmark: the model fixes C# issues in an in-memory workspace, graded by hidden tests.", new[]
+        {
+            Opt("endpoint", "--endpoint url", EditorKind.Text, "http://127.0.0.1:8080/v1",
+                "OpenAI-compatible base URL (amql-server, llama-server, vLLM…)."),
+            Opt("model", "--model", EditorKind.Text, "default", "Model name sent with each request."),
+            Opt("tasks", "--tasks dir", EditorKind.Directory, "benchmarks/swe", "Folder of tasks."),
+            Opt("task", "--task ids", EditorKind.Text, "", "Comma-separated task ids (default: all)."),
+            Opt("attempts", "--attempts", EditorKind.Int, "1", "Runs per task; above 1 also reports pass@N."),
+            EffortParam,
+            Flag("noThink", "--no-think", "Ask the server to turn thinking off."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "4096"),
+            Opt("temperature", "--temperature", EditorKind.Float, "0"),
+            Opt("out", "--out dir", EditorKind.Directory, "", "Write report.json and each task's messages and changed files here."),
+            Flag("quiet", "--quiet", "Print only each task's result."),
+        }),
+        new("swe-bench check", CatBench, "Prove benchmark tasks: they build, fail before the reference fix and pass after it.", new[]
+        {
+            Opt("tasks", "--tasks dir", EditorKind.Directory, "benchmarks/swe", "Folder of tasks."),
+            Opt("task", "--task ids", EditorKind.Text, "", "Comma-separated task ids (default: all)."),
+        }),
+
         // ── 4. Patching & LoRA ──────────────────────────────────────────────
         new("change-tensor", CatPatching, "Edit one weight cell into a patch file.", new[]
         {
@@ -559,6 +601,122 @@ public static class CommandCatalog
             Flag("keepBest", "--keep-best", "Keep the adapter from the best evaluation, not the last step."),
             TokenizerParam,
             ComponentParam,
+        }),
+
+        // ── 8a. Teaching: the model as its own teacher ──────────────────────
+        new("distil loop", CatTeaching,
+            "Self-train towards a teacher prompt: write questions, fit stage by stage, score held-out answers, keep the best round.", new[]
+        {
+            ContainerParam,
+            TeacherParam,
+            Opt("work", "--work dir", EditorKind.Directory, "", "Folder for the loop's cases, captures, patches and loop.json.", required: true),
+            Opt("out", "--out patch", EditorKind.File, "", "Where the best round's patch is saved.", required: true),
+            Opt("questions", "--questions file", EditorKind.File, "", "Questions the teacher prompt changes, one a line. Omit to let the model write them."),
+            Opt("selfProbes", "--self-probes", EditorKind.Int, "40", "How many target questions the model writes when --questions is not given."),
+            Opt("keepQuestions", "--keep-questions file", EditorKind.File, "", "Everyday questions whose answers must not change, one a line."),
+            Opt("selfKeep", "--self-keep", EditorKind.Int, "30", "How many everyday questions the model writes when --keep-questions is not given."),
+            Opt("heldout", "--heldout file", EditorKind.File, "", "Held-out target questions (default: a share of the target questions)."),
+            Opt("keepHeldout", "--keep-heldout file", EditorKind.File, "", "Held-out everyday questions."),
+            Opt("holdout", "--holdout", EditorKind.Float, "0.25", "Share held out when no held-out file is given."),
+            Opt("stages", "--stages", EditorKind.Text, "", "Layer groups fitted in order, e.g. 0-5,6-17,18-23 (default: all layers at once)."),
+            Opt("rounds", "--rounds", EditorKind.Int, "4"),
+            RidgeParam,
+            Opt("expect", "--expect regex", EditorKind.Text, "", "A right answer matches this (without it: the teacher's opening tokens)."),
+            Opt("penalise", "--penalise regex", EditorKind.Text, "", "An answer matching this counts as wrong."),
+            Opt("suppress", "--suppress words", EditorKind.Text, "", "Words to push away from at the fitted layers (see distil trace)."),
+            Opt("suppressAt", "--suppress-at words", EditorKind.Text, "", "Only where the teacher's next token starts one of these words."),
+            Opt("suppressWeight", "--suppress-weight", EditorKind.Float, "1"),
+            DropSentencesParam,
+            RejectParam,
+            Opt("target", "--target", EditorKind.Float, "0.9", "Stop once this share of held-out answers is right."),
+            Opt("keepFloor", "--keep-floor", EditorKind.Float, "0.75", "A round whose everyday answers fall below this is not kept."),
+            Opt("maxChange", "--max-change", EditorKind.Float, "0.6", "Stop when a layer's change passes this share of its weights."),
+            EffortParam,
+            Flag("think", "--think", "Answer with thinking on."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "300"),
+            ComponentParam,
+        }),
+        new("distil answers", CatTeaching, "Greedy GPU answers to questions — the teacher's, or with --keep the model's own — as cases for a fit.", new[]
+        {
+            ContainerParam,
+            Opt("questions", "--questions file", EditorKind.File, "", "Questions, one a line.", required: true),
+            Opt("out", "--out cases.jsonl", EditorKind.File, "", "Cases file to write.", required: true),
+            new ParamDef("teacher", "--teacher messages.json", ParamKind.Option, EditorKind.File, Flag: "--teacher",
+                Help: "Messages put ahead of each question. Omit with --keep."),
+            Flag("keep", "--keep", "Record the model's own answers (held unchanged by the fit)."),
+            Flag("append", "--append", "Add to the cases file instead of replacing it."),
+            DropSentencesParam,
+            RejectParam,
+            EffortParam,
+            Flag("think", "--think", "Answer with thinking on."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "400"),
+            ComponentParam,
+        }),
+        new("distil capture", CatTeaching, "Capture the student's and teacher's attention-output rows over the cases, on the GPU.", new[]
+        {
+            ContainerParam,
+            Opt("cases", "--cases cases.jsonl", EditorKind.File, "", "From distil answers.", required: true),
+            TeacherParam,
+            Opt("layers", "--layers", EditorKind.Text, "18-23", "Layers to capture, e.g. 0-5 or 18-23.", required: true),
+            Opt("cache", "--cache dir", EditorKind.Directory, "", "Folder the rows are written to.", required: true),
+            Opt("only", "--only", EditorKind.Choice, "", "Capture one side only.", choices: new[] { "", "student", "teacher" }),
+            Opt("patch", "--patch", EditorKind.File, "", "Capture the student under this patch (with --only student)."),
+            EffortParam,
+            Flag("think", "--think", "Answer with thinking on."),
+            ComponentParam,
+        }),
+        new("distil fit", CatTeaching, "Solve the closed-form update that turns the student's outputs into the teacher's → weight patch.", new[]
+        {
+            ContainerParam,
+            Opt("cache", "--cache dir", EditorKind.Directory, "", "From distil capture.", required: true),
+            Opt("out", "--out patch", EditorKind.File, "", "Patch to write.", required: true),
+            RidgeParam,
+            Opt("keepWeight", "--keep-weight", EditorKind.Float, "1", "Weight of the keep rows that hold answers in place."),
+            Opt("decisive", "--decisive", EditorKind.Float, "1", "Fit only this share of each case's rows, those with the largest gap."),
+            Opt("basePatch", "--base-patch", EditorKind.File, "", "The cache's student was captured under this patch; add to it."),
+            Opt("suppress", "--suppress words", EditorKind.Text, "", "Words to push away from (needs --cases)."),
+            Opt("suppressAt", "--suppress-at words", EditorKind.Text, "", "Only where the teacher's next token starts one of these words."),
+            Opt("suppressWeight", "--suppress-weight", EditorKind.Float, "1"),
+            Opt("cases", "--cases cases.jsonl", EditorKind.File, "", "The cache's cases, for --suppress."),
+            ComponentParam,
+        }),
+        new("distil trace", CatTeaching, "Rank the layer visits that push an unwanted word over the teacher's token, along its output direction.", new[]
+        {
+            ContainerParam,
+            Opt("cache", "--cache dir", EditorKind.Directory, "", "A student capture (distil capture --only student).", required: true),
+            Opt("cases", "--cases cases.jsonl", EditorKind.File, "", "The capture's cases.", required: true),
+            Opt("word", "--word words", EditorKind.Text, "", "Comma-separated words the model should stop saying.", required: true),
+            Opt("at", "--at words", EditorKind.Text, "", "Only rows where the teacher's next token starts one of these words."),
+            Opt("top", "--top", EditorKind.Int, "", "Show only the top N visits."),
+            ComponentParam,
+        }),
+        new("distil ask", CatTeaching, "Greedy GPU answers to questions, with a patch unbaked or a teacher's messages ahead.", new[]
+        {
+            ContainerParam,
+            Opt("questions", "--questions file", EditorKind.File, "", "Questions, one a line.", required: true),
+            Opt("patch", "--patch", EditorKind.File, "", "Try this patch without baking it."),
+            new ParamDef("teacher", "--teacher messages.json", ParamKind.Option, EditorKind.File, Flag: "--teacher",
+                Help: "Messages put ahead of each question."),
+            EffortParam,
+            Flag("think", "--think", "Answer with thinking on."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "300"),
+            ComponentParam,
+        }),
+        new("distil locate", CatTeaching, "Find where an answer comes from: per visit, ablate and patch at one forced position (CPU, slow).", new[]
+        {
+            ContainerParam,
+            Opt("cases", "--cases file.jsonl", EditorKind.File, "", "{name, q, force, yes, no} per line.", required: true),
+            TeacherParam,
+            Opt("out", "--out locate.tsv", EditorKind.File, "", "Table to write."),
+            EffortParam,
+            ComponentParam,
+        }),
+        new("bake-patch", CatTeaching, "Write a weight patch into a container's BF16 weights in place, keeping the original bytes to restore.", new[]
+        {
+            ContainerParam,
+            Pos("patch", "patch", EditorKind.File, "Patch to bake (.safetensors). Leave empty with --restore.", required: false),
+            Opt("restore", "--restore originals.bin", EditorKind.File, "", "Put back the bytes a bake kept (the .originals.bin beside its patch)."),
+            Flag("dryRun", "--dry-run", "Report what would change without writing."),
         }),
 
         // ── 5. Export & Conversion ──────────────────────────────────────────

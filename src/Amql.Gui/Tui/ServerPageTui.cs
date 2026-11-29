@@ -78,8 +78,10 @@ internal sealed class ServerPageTui : ITuiPage
         var rescan = TuiKit.Button("Rescan", () => TuiKit.GuardAsync(RescanAsync), Pos.Right(addModel) + 1, 0);
         var options = TuiKit.Button("Options", EditSelectedModel, Pos.Right(rescan) + 1, 0);
         var explore = TuiKit.Button("Explore", ExploreSelected, Pos.Right(options) + 1, 0);
-        buttons.Add(addFolder, addModel, rescan, options, explore);
-        buttons.Add(new Label { Text = "Space tick · Enter options · e explore", X = Pos.Right(explore) + 2, Y = 0, Width = Dim.Fill() });
+        var folders = TuiKit.Button("Folders", ManageFolders, Pos.Right(explore) + 1, 0);
+        var delete = TuiKit.Button("Delete", DeleteSelected, Pos.Right(folders) + 1, 0);
+        buttons.Add(addFolder, addModel, rescan, options, explore, folders, delete);
+        buttons.Add(new Label { Text = "Space tick · Enter options · e explore", X = Pos.Right(delete) + 2, Y = 0, Width = Dim.Fill() });
         models.Add(_folders, _modelList, _selection, buttons);
 
         // Memory and device
@@ -372,6 +374,108 @@ internal sealed class ServerPageTui : ITuiPage
         Settings.ExtraModels.Add(folder);
         Settings.Save();
         TuiKit.GuardAsync(RescanAsync);
+    }
+
+    /// <summary>The searched folders and added models: pick one to take it off the list (nothing is deleted).</summary>
+    private void ManageFolders()
+    {
+        var entries = Settings.ModelFolders.Select(f => (Path: f, Folder: true))
+            .Concat(Settings.ExtraModels.Select(m => (Path: m, Folder: false))).ToList();
+        if (entries.Count == 0)
+        {
+            TuiKit.Info("Folders", "AMQL Studio is not searching any folders yet. Use Add folder or Add model.");
+            return;
+        }
+        var labels = entries.Select(e =>
+        {
+            int count = e.Folder ? _found.Count(m => Under(m.Path, e.Path)) : 1;
+            string state = !Directory.Exists(e.Path) ? "not found" : e.Folder ? $"{count} model{(count == 1 ? "" : "s")}" : "added model";
+            return $"{(e.Folder ? "folder" : "model ")}  {TuiKit.Shorten(e.Path, 60)}  ({state})";
+        }).ToList();
+        if (TuiKit.Choose("Remove from the list (nothing is deleted)", labels, 0,
+                "Pick a folder to stop searching it, or an added model to take it off the list.") is not { } i)
+        {
+            return;
+        }
+        var chosen = entries[i];
+        if (!TuiKit.Confirm("Folders", $"Stop using {chosen.Path}?\n\nNothing on disk is deleted.", "_Remove", "_Cancel"))
+        {
+            return;
+        }
+        if (chosen.Folder)
+        {
+            Settings.ModelFolders.RemoveAll(f => ServerOptions.SamePath(f, chosen.Path));
+            Profile.Models.RemoveAll(s => !s.Enabled && Under(s.Path, chosen.Path));
+            Settings.Save();
+        }
+        else
+        {
+            ModelDeletion.Forget(chosen.Path, Settings);
+        }
+        Changed();
+        TuiKit.GuardAsync(RescanAsync);
+    }
+
+    private static bool Under(string path, string folder)
+    {
+        try
+        {
+            string p = Path.GetFullPath(path).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            string f = Path.GetFullPath(folder).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            return p.StartsWith(f, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Deletes the selected model's container from disk, after the warnings and, when it cannot be undone, its name typed.</summary>
+    private void DeleteSelected()
+    {
+        if (SelectedModel is not { } m)
+        {
+            return;
+        }
+        var plan = ModelDeletion.Prepare(m.Path, Settings);
+        string warnings = string.Join("\n\n", plan.Warnings.Select(w => "! " + w));
+        if (plan.Blocker is not null)
+        {
+            TuiKit.Error("Delete model", $"{plan.Blocker}\n\n{warnings}");
+            return;
+        }
+        if (plan.Permanent)
+        {
+            if (TuiKit.Ask($"Delete {plan.Name} for good?", $"Type {plan.Name} to confirm", "", help: warnings) is not { } typed
+                || !string.Equals(typed.Trim(), plan.Name, StringComparison.Ordinal))
+            {
+                TuiKit.Say("Not deleted: the name did not match.");
+                return;
+            }
+        }
+        else if (!TuiKit.Confirm($"Delete {plan.Name}?", warnings, "_Recycle Bin", "_Cancel"))
+        {
+            return;
+        }
+        TuiKit.GuardAsync(async () =>
+        {
+            TuiKit.Say($"Deleting {plan.Name}…");
+            try
+            {
+                await Task.Run(() => ModelDeletion.Delete(plan, Settings));
+                TuiKit.Say($"Deleted {plan.Name}.");
+            }
+            catch (OperationCanceledException)
+            {
+                TuiKit.Say("Delete cancelled.");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                TuiKit.Error("Delete model", $"{plan.Name} was not deleted completely: {e.Message}");
+            }
+            Changed();
+            await RescanAsync();
+        });
     }
 
     /// <summary>The per-model options: name, 4-bit format, defaults, adapters.</summary>

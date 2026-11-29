@@ -205,9 +205,128 @@ public partial class ServerPage : UserControl
             }
         }
         BuildRows();
-        FoldersText.Text = Settings.ModelFolders.Count == 0
+        BuildFolderRows();
+        FoldersText.Text = Settings.ModelFolders.Count == 0 && Settings.ExtraModels.Count == 0
             ? "No folders to search yet: add the folder your containers are in."
-            : $"Searching {string.Join(", ", Settings.ModelFolders.Select(ShortPath))} · {_found.Count} model{(_found.Count == 1 ? "" : "s")} found";
+            : $"Searching {Settings.ModelFolders.Count} folder{(Settings.ModelFolders.Count == 1 ? "" : "s")}" +
+              (Settings.ExtraModels.Count > 0 ? $" and {Settings.ExtraModels.Count} added model{(Settings.ExtraModels.Count == 1 ? "" : "s")}" : "") +
+              $" · {_found.Count} model{(_found.Count == 1 ? "" : "s")} found";
+        if (Settings.ModelFolders.Count == 0 && Settings.ExtraModels.Count == 0)
+        {
+            FoldersExpander.IsExpanded = true;
+        }
+    }
+
+    /// <summary>The searched folders and the models added one at a time, each with its count and a way to take it off the list.</summary>
+    private void BuildFolderRows()
+    {
+        FolderRows.Children.Clear();
+        foreach (string folder in Settings.ModelFolders.ToList())
+        {
+            int count = _found.Count(m => Under(m.Path, folder));
+            string state = !Directory.Exists(folder) ? "not found" : $"{count} model{(count == 1 ? "" : "s")}";
+            FolderRows.Children.Add(FolderRow("", folder, state, "Stop searching this folder (nothing is deleted)", () =>
+            {
+                Settings.ModelFolders.RemoveAll(f => SamePath(f, folder));
+                // Models from it that were never ticked or set up go with it; chosen ones stay listed.
+                Profile.Models.RemoveAll(s => !s.Enabled && Under(s.Path, folder));
+                Settings.Save();
+                _ = RescanAsync();
+            }));
+        }
+        foreach (string model in Settings.ExtraModels.ToList())
+        {
+            string state = Directory.Exists(model) ? "added model" : "added model · not found";
+            FolderRows.Children.Add(FolderRow("", model, state, "Take this model off the list (nothing is deleted)", () =>
+            {
+                ModelDeletion.Forget(model, Settings);
+                Changed();
+                _ = RescanAsync();
+            }));
+        }
+        if (FolderRows.Children.Count == 0)
+        {
+            FolderRows.Children.Add(new TextBlock { Text = "Nothing yet. Use Add folder or Add model.", Style = (Style)FindResource("Caption") });
+        }
+    }
+
+    private FrameworkElement FolderRow(string icon, string path, string state, string removeTip, Action remove)
+    {
+        var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+        var removeButton = new Button
+        {
+            Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },
+            ToolTip = removeTip,
+            Margin = new Thickness(6, 0, 0, 0),
+        };
+        removeButton.Click += (_, _) => remove();
+        DockPanel.SetDock(removeButton, Dock.Right);
+        row.Children.Add(removeButton);
+        var open = new Button
+        {
+            Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },
+            ToolTip = "Open in File Explorer",
+            Margin = new Thickness(6, 0, 0, 0),
+            IsEnabled = Directory.Exists(path),
+        };
+        open.Click += (_, _) => OpenInShell(path);
+        DockPanel.SetDock(open, Dock.Right);
+        row.Children.Add(open);
+        var label = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        label.Children.Add(new TextBlock { Text = icon, Style = (Style)FindResource("Icon"), Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center });
+        label.Children.Add(new TextBlock { Text = path, ToolTip = path, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+        label.Children.Add(new TextBlock { Text = "  " + state, Style = (Style)FindResource("Caption"), VerticalAlignment = VerticalAlignment.Center });
+        row.Children.Add(label);
+        return row;
+    }
+
+    private static bool Under(string path, string folder)
+    {
+        try
+        {
+            string p = Path.GetFullPath(path).TrimEnd('\\', '/') + "\\", f = Path.GetFullPath(folder).TrimEnd('\\', '/') + "\\";
+            return p.StartsWith(f, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static void OpenInShell(string path)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = path, UseShellExecute = true });
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+        }
+    }
+
+    private async Task DeleteModelAsync(ModelEntry m)
+    {
+        var plan = await Task.Run(() => ModelDeletion.Prepare(m.Path, Settings));
+        var dlg = new Dialogs.DeleteModelDialog(plan) { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() != true)
+        {
+            return;
+        }
+        FoldersText.Text = $"Deleting {plan.Name}…";
+        try
+        {
+            await Task.Run(() => ModelDeletion.Delete(plan, Settings));
+            Changed();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            MessageBox.Show(Window.GetWindow(this), $"{plan.Name} was not deleted completely: {e.Message}", "Delete model",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        await RescanAsync();
     }
 
     private static bool SamePath(string a, string b) =>
@@ -241,6 +360,16 @@ public partial class ServerPage : UserControl
         var served = Served(m);
         var outer = new StackPanel { Margin = new Thickness(0, 0, 0, 2) };
         var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
+
+        var delete = new Button
+        {
+            Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },
+            ToolTip = "Delete this model from disk…",
+            Margin = new Thickness(6, 0, 0, 0),
+        };
+        delete.Click += async (_, _) => await DeleteModelAsync(m);
+        DockPanel.SetDock(delete, Dock.Right);
+        row.Children.Add(delete);
 
         var options = new Button
         {

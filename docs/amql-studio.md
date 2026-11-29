@@ -37,8 +37,26 @@ every page. **About AMQL Studio**, below it, shows the version, copyright and a 
 ![Server](../screenshots/AMQL%20Studio%20-%20Server.png)
 
 **Models to load** lists every container found in the model folders. The repository is searched by default;
-**Add folder** adds more, and **Add model** adds a single container. Each container's kind is read from its
-system graph, the way the server decides what to serve it on:
+**Add folder** adds more, and **Add model** adds a single container. **Where AMQL Studio looks for models**
+lists the searched folders and the models added one at a time. Each shows how many models it holds (or that
+it is no longer found), a button to open it in File Explorer, and one to take it off the list. Removing a
+folder deletes nothing; models from it that you ticked to serve stay listed.
+
+The bin button on a model deletes its container from disk, after a warning that names the folder, its file
+count and size:
+
+- **Local model:** it goes to the Recycle Bin. If it is too large for the Recycle Bin, Windows asks before
+  deleting it for good.
+- **Network share** (such as a NAS other servers load from) **or Linux:** it cannot be undone, so the
+  model's name must be typed first, and the warning says other machines lose it too.
+- **Refused:** a model the running server has loaded, a folder that is not a container, and a searched
+  folder itself.
+- **Also warned:** when the model is on the server's list (it is taken off), and when it holds the original
+  bytes of a baked patch (the bake can no longer be undone).
+
+In the terminal UI, **Folders** and **Delete** do the same.
+
+Each container's kind is read from its system graph, the way the server decides what to serve it on:
 
 | Badge | Served on |
 |---|---|
@@ -122,7 +140,10 @@ working example. A model that does not chat opens this tab.
 ![Tools](../screenshots/AMQL%20Studio%20-%20Tools.png)
 
 Every `amql-cli` command is a form, grouped by job, with a search box over names and descriptions. This
-includes the subcommands (`entail …`, `ngram …`, `quantise compare`). Required fields (marked `*`) come first.
+includes the subcommands (`entail …`, `ngram …`, `quantise compare`, `distil …`, `swe-bench …`).
+**Teaching (distil)** holds the model-as-its-own-teacher tools (`distil loop`, `answers`, `capture`, `fit`,
+`trace`, `ask`, `locate`) and `bake-patch`; `swe-bench run` and `swe-bench check` are under benchmarks.
+Required fields (marked `*`) come first.
 The rest are under **Advanced options**, which opens by itself when one of them is set. **Run** (F5) checks the
 required fields, then streams the output. The progress bar follows the CLI's `--progress` protocol.
 
