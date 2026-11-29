@@ -3271,6 +3271,9 @@ internal static partial class Program
                               [--span <layers>] [--floor 1] [--norm full|pre|none] [--base-patch <p>]
               amql-cli distil refusals <dir> --bad <file> [--good <file>] [--patch <p>]
                               [--markers a,b] [--max-tokens 64] [--show]
+              amql-cli distil refuse <dir> --directions <directions.json> --conditions <conditions.json>
+                              --out <patch> [--keep <file>] [--direction <tap>] [--layers a-b]
+                              [--strength 1] [--allow-weight 4] [--keep-weight 1] [--ridge 0.01] [--rounds 2]
               amql-cli distil loop <dir> --teacher <messages.json> --work <dir> --out <patch>
                               [--questions <f> | --self-probes 40] [--keep-questions <f> | --self-keep 30]
                               [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]
@@ -3471,6 +3474,12 @@ internal static partial class Program
             refusals scores a patch: the share of --bad prompts refused
             (markers in the greedy reply) and, with --good, the first
             answer token's KL divergence from the unpatched model.
+            refuse is the opposite of ablate: given safety conditions
+            ({name, refuse: [prompts], allow: [near misses]} in a JSON
+            array), each edited layer's mixer output projection gets the
+            smallest rank-one change that moves the condition prompts'
+            residual along the refusal direction to where refused prompts
+            sit, and holds the allowed and --keep prompts where they are.
             loop self-trains towards the teacher prompt: the model writes
             questions the prompt changes and everyday ones it must not (or
             they come from files), the teacher answers, and each round fits

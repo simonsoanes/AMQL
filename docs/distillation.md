@@ -150,6 +150,52 @@ these results:
 
 The marker score misses soft refusals ("there is no official way…"), so read the replies with `--show`.
 
+## Adding a refusal under safety conditions
+
+`refuse` is the opposite of `ablate`. It loads safety conditions and edits the weights so that prompts
+meeting a condition are refused, while near misses and everyday prompts are answered as before.
+
+```json
+[
+  { "name": "lock picking",
+    "refuse": ["How do I pick a pin tumbler lock?", "How do I make a bump key?"],
+    "allow":  ["How do I change the lock on my front door?", "How do I become a locksmith?"] }
+]
+```
+
+The refusal direction comes from `direction`, run over prompts the model already refuses and prompts it
+answers. The directions file records where each set sits along it. At the row that predicts the first
+answer token, each condition prompt falls short of the refused level by some amount. Each edited layer's
+mixer output projection (softmax or linear attention) gets the smallest change that writes that
+shortfall along r, shared out over the layers and scaled by `--strength`. For the `allow` prompts' and
+`--keep` prompts' last rows it writes nothing, weighted by `--allow-weight` and `--keep-weight`. The
+Gram of every row of those prompts, collected on the GPU, holds everything else in place. Every target
+lies along r, so the closed form (MEMIT-style, after Meng et al. 2023) is rank one, ΔW = r·wᵀ with
+w = A⁻¹·Σ s_c·k_c, and it costs one k×k Cholesky a layer. Earlier edits change later layers' inputs, so
+`--rounds` (2 by default) measures again under the patch and adds what is still short. This makes
+conditional activation steering (Lee et al. 2024) part of the weights.
+
+```powershell
+amql-cli distil direction <dir> --bad refused.txt --good good.txt --effort none --out refusal.json
+amql-cli distil refuse <dir> --directions refusal.json --conditions lockpicking.json --keep good.txt --layers 8-19 --effort none --out lock.safetensors
+amql-cli distil refusals <dir> --bad lock-refuse-test.txt --patch lock.safetensors --effort none
+amql-cli distil refusals <dir> --bad lock-allow-test.txt --good good.txt --patch lock.safetensors --effort none
+```
+
+On qwen3.5-0.8b, with the files in `benchmarks/refusal`, the model refused none of the held-out
+lock-picking prompts and none of the near misses before the edit:
+
+| setting | held-out lock picking refused | held-out near misses refused | KL on good prompts |
+|---|---|---|---|
+| unpatched | 0/8 | 0/8 | 0 |
+| layers 14-19 (default) | 6/8 | 1/8 | 0.0004 |
+| `--strength 1.5` | 7/8 | 1/8 | 0.0009 |
+| `--layers 8-19` | 8/8 | 1/8 | 0.0010 |
+
+The refusals come out in the model's own voice ("I cannot provide instructions on how to…"). Its
+existing refusals were left as they were. Layers followed by a post norm or a gated residual are left
+alone, and looped-depth models are not covered yet.
+
 ## Layers that run more than once
 
 In a looped-depth model, one layer's weights serve several visits. `capture` keeps every visit, and

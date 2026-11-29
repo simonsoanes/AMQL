@@ -39,7 +39,8 @@ namespace Amql.Cli;
 internal static partial class Program
 {
     private sealed record RefusalDirections(int Hidden, int[] Taps, int[] TapLayers, float[][] Directions,
-        float[][] GoodMeans, double[] Separation, double[] Gap, bool Projected);
+        float[][] GoodMeans, double[] Separation, double[] Gap, bool Projected,
+        double[]? BadProjection = null, double[]? GoodProjection = null);
 
     /// <summary>The residual at the row that predicts the first answer token, for each tap (−1 the embeddings, then every visit).</summary>
     private static float[][] LastRowResiduals(GpuEngine engine, int[] prompt, int taps)
@@ -108,6 +109,8 @@ internal static partial class Program
         var directions = new float[taps][];
         var goodMeans = new float[taps][];
         var separation = new double[taps];
+        var badProjection = new double[taps];
+        var goodProjection = new double[taps];
         var gap = new double[taps];
         for (int t = 0; t < taps; t++)
         {
@@ -134,6 +137,7 @@ internal static partial class Program
             var (bm, bv) = Stats(pb);
             var (gm, gv) = Stats(pg);
             separation[t] = (bm - gm) / Math.Sqrt(Math.Max(1e-30, (bv + gv) / 2));
+            (badProjection[t], goodProjection[t]) = (bm, gm);
             directions[t] = r;
             goodMeans[t] = mg;
         }
@@ -141,7 +145,8 @@ internal static partial class Program
         var schedule = plan.Schedule;
         var tapIds = Enumerable.Range(-1, taps).ToArray();
         var tapLayers = tapIds.Select(t => t < 0 ? -1 : schedule[t].Layer).ToArray();
-        var result = new RefusalDirections(hidden, tapIds, tapLayers, directions, goodMeans, separation, gap, projected);
+        var result = new RefusalDirections(hidden, tapIds, tapLayers, directions, goodMeans, separation, gap, projected,
+            badProjection, goodProjection);
         File.WriteAllText(outPath, JsonSerializer.Serialize(result));
         Console.WriteLine($"{bad.Count} bad and {good.Count} good prompts; {(projected ? "projected off the good mean" : "raw mean difference")}");
         Console.WriteLine("  tap  layer   |bad-good|/|good|   separation (d')");
@@ -448,4 +453,53 @@ public static class DirectionalAblation
         return (float)(peak + (span == 0 ? 0 : distance / span) * (floor * peak - peak));
     }
 
+
+    /// <summary>x = A⁻¹b for a symmetric positive definite A (n × n, row-major): cuSOLVER's
+    /// Cholesky when there is a GPU, the managed one otherwise.</summary>
+    public static double[] SolveSymmetric(double[] a, double[] b, int n)
+    {
+        if (Amql.Inference.CudaShim.Enabled)
+        {
+            try
+            {
+                var factor = (double[])a.Clone();
+                var x = (double[])b.Clone();
+                if (Amql.Inference.CudaShim.amql_cuda_cholesky_solve_f64(factor, n, x, 1, 0) == 0) return x;
+            }
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+            {
+            }
+        }
+        var l = (double[])a.Clone();
+        for (int j = 0; j < n; j++)
+        {
+            long jj = (long)j * n;
+            double diag = l[jj + j];
+            for (int p = 0; p < j; p++) diag -= l[jj + p] * l[jj + p];
+            if (diag <= 0) throw new InvalidOperationException("the system is not positive definite (raise --ridge)");
+            diag = Math.Sqrt(diag);
+            l[jj + j] = diag;
+            System.Threading.Tasks.Parallel.For(j + 1, n, i =>
+            {
+                long ii = (long)i * n;
+                double v = l[ii + j];
+                for (int p = 0; p < j; p++) v -= l[ii + p] * l[jj + p];
+                l[ii + j] = v / diag;
+            });
+        }
+        var y = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            double v = b[i];
+            for (int p = 0; p < i; p++) v -= l[(long)i * n + p] * y[p];
+            y[i] = v / l[(long)i * n + i];
+        }
+        for (int i = n - 1; i >= 0; i--)
+        {
+            double v = y[i];
+            for (int p = i + 1; p < n; p++) v -= l[(long)p * n + i] * y[p];
+            y[i] = v / l[(long)i * n + i];
+        }
+        return y;
+    }
 }

@@ -2577,6 +2577,31 @@ public sealed partial class GpuEngine : IDisposable
     /// is the row that predicts the first answer token).</summary>
     public Action<int, float[]>? ResidualTap { get; set; }
 
+    /// <summary>When set, called during prefill with each softmax or linear-attention
+    /// layer's output-projection input at the chunk's last row (layer, row). Each
+    /// call waits for the device; for fitting a weight update.</summary>
+    public Action<int, float[]>? MixerInputTap { get; set; }
+
+    private void TapMixerInput(int layer, IntPtr x, int width, int rows)
+    {
+        if (MixerInputTap is not { } tap)
+        {
+            return;
+        }
+        Check(Native.amqe_sync(_engine), "mixer tap");
+        var row = new float[width];
+        var handle = GCHandle.Alloc(row, GCHandleType.Pinned);
+        try
+        {
+            Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), x + (nint)((long)(rows - 1) * width * 4), (nuint)(width * 4)), "mixer tap");
+        }
+        finally
+        {
+            handle.Free();
+        }
+        tap(layer, row);
+    }
+
     private void TapResidual(int index, IntPtr x, int rows)
     {
         if (ResidualTap is not { } tap)
@@ -2743,6 +2768,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 Gram(GramMixerOut, _ctx, attn.QDim, rows, attn.QDim);
             }
+            TapMixerInput(i, _ctx, attn.QDim, rows);
             Linear(l.O!, _ctx, attn.QDim, rows, mixerOut, hidden, l.OBias,
                 residual: mixerDirect ? _x : IntPtr.Zero, resScale: residualScale, what: "o");
         }
@@ -2770,6 +2796,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 Gram(GramMixerOut, _gdn, lin.ValueDim, rows, lin.ValueDim);
             }
+            TapMixerInput(i, _gdn, lin.ValueDim, rows);
             Linear(l.Out!, _gdn, lin.ValueDim, rows, mixerOut, hidden, IntPtr.Zero,
                 residual: mixerDirect ? _x : IntPtr.Zero, resScale: residualScale);
         }

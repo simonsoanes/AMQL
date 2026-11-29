@@ -741,6 +741,27 @@ public static class CommandCatalog
             Opt("basePatch", "--base-patch", EditorKind.File, "", "Ablate on top of this patch, and include it."),
             ComponentParam,
         }),
+        new("distil refuse", CatTeaching,
+            "Add a refusal under safety conditions: a rank-one edit per layer that moves the conditions' prompts to where refused prompts sit.", new[]
+        {
+            ContainerParam,
+            Opt("directions", "--directions file", EditorKind.File, "", "From distil direction, over prompts the model refuses and prompts it answers.", required: true),
+            Opt("conditions", "--conditions file.json", EditorKind.File, "",
+                "[{\"name\", \"refuse\": [prompts], \"allow\": [near misses]}]: what to refuse, and what must still be answered.", required: true),
+            Opt("out", "--out patch", EditorKind.File, "", "Patch to write.", required: true),
+            Opt("keep", "--keep file", EditorKind.File, "", "Everyday prompts held where they are, one a line."),
+            Opt("direction", "--direction", EditorKind.Int, "", "Layer whose refusal direction is used (default: best separation)."),
+            Opt("layers", "--layers", EditorKind.Text, "", "Layers edited, e.g. 8-19 (default: the six ending at the direction's layer)."),
+            Opt("strength", "--strength", EditorKind.Float, "1", "How far towards the refused prompts' level (1: all the way)."),
+            Opt("allowWeight", "--allow-weight", EditorKind.Float, "4", "How hard the allowed prompts are held."),
+            Opt("keepWeight", "--keep-weight", EditorKind.Float, "1", "How hard the keep prompts are held."),
+            Opt("ridge", "--ridge", EditorKind.Float, "0.01"),
+            Opt("rounds", "--rounds", EditorKind.Int, "2", "Measure again under the patch and add to it, this many times in all."),
+            Opt("basePatch", "--base-patch", EditorKind.File, "", "Edit on top of this patch, and include it."),
+            EffortParam,
+            Flag("think", "--think", "Prompt with thinking on."),
+            ComponentParam,
+        }),
         new("distil refusals", CatTeaching,
             "Score a patch: the share of prompts refused (markers in the greedy reply) and the KL on good prompts.", new[]
         {

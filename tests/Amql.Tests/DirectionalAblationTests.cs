@@ -98,6 +98,23 @@ public class DirectionalAblationTests
     }
 
     [Fact]
+    public void Symmetric_solve_inverts_a_positive_definite_system()
+    {
+        const int n = 9;
+        var m = Random(n * n, 13);
+        var a = new double[n * n];
+        for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+        {
+            for (int p = 0; p < n; p++) a[i * n + j] += (double)m[i * n + p] * m[j * n + p];
+            if (i == j) a[i * n + j] += 0.5;
+        }
+        var b = Random(n, 14).Select(x => (double)x).ToArray();
+        var x = DirectionalAblation.SolveSymmetric(a, b, n);
+        for (int i = 0; i < n; i++) Assert.Equal(b[i], Enumerable.Range(0, n).Sum(j => a[i * n + j] * x[j]), 6);
+    }
+
+    [Fact]
     public void Winsorising_clamps_to_the_quantile_of_magnitudes()
     {
         var x = new float[] { 1, -2, 3, -4, 100 };

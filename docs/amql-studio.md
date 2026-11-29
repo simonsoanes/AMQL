@@ -142,7 +142,7 @@ working example. A model that does not chat opens this tab.
 Every `amql-cli` command is a form, grouped by job, with a search box over names and descriptions. This
 includes the subcommands (`entail …`, `ngram …`, `quantise compare`, `distil …`, `swe-bench …`).
 **Teaching (distil)** holds the model-as-its-own-teacher tools (`distil loop`, `answers`, `capture`, `fit`,
-`trace`, `ask`, `locate`), the refusal-ablation tools (`distil direction`, `ablate`, `refusals`) and `bake-patch`; `swe-bench run` and `swe-bench check` are under benchmarks.
+`trace`, `ask`, `locate`), the refusal tools (`distil direction`, `ablate`, `refuse`, `refusals`) and `bake-patch`; `swe-bench run` and `swe-bench check` are under benchmarks.
 Required fields (marked `*`) come first.
 The rest are under **Advanced options**, which opens by itself when one of them is set. **Run** (F5) checks the
 required fields, then streams the output. The progress bar follows the CLI's `--progress` protocol.

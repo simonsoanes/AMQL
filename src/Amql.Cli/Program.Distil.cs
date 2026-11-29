@@ -46,7 +46,8 @@ internal static partial class Program
         "direction" => DistilDirection(args[1..]),
         "ablate" => DistilAblate(args[1..]),
         "refusals" => DistilRefusals(args[1..]),
-        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate or refusals (see --help)"),
+        "refuse" => DistilRefuse(args[1..]),
+        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse or refusals (see --help)"),
     };
 
     /// <summary>The teacher's messages (a JSON array of {role, content}) put ahead of each question.</summary>
