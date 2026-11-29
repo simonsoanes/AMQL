@@ -3262,6 +3262,11 @@ internal static partial class Program
                               [--teacher <messages.json>] [--effort none] [--max-tokens 300]
               amql-cli distil locate <dir> --cases <cases.jsonl> --teacher <messages.json>
                               [--out locate.tsv]
+              amql-cli distil loop <dir> --teacher <messages.json> --work <dir> --out <patch>
+                              [--questions <f> | --self-probes 40] [--keep-questions <f> | --self-keep 30]
+                              [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]
+                              [--rounds 4] [--ridge 0.1] [--expect <regex>] [--penalise <regex>]
+                              [--target 0.9] [--keep-floor 0.75] [--max-change 0.6]
               amql-cli bake-patch <dir> <patch.safetensors> [--dry-run]
               amql-cli bake-patch <dir> --restore <patch.originals.bin>
               amql-cli swe-bench run --endpoint <url/v1> [--model <id>] [--tasks benchmarks/swe]
@@ -3439,6 +3444,14 @@ internal static partial class Program
             word and, at that position, zeroes each visit's attention and
             FFN output, then gives it the teacher's value, and writes the
             change in logit(yes) - logit(no) per visit.
+            loop self-trains towards the teacher prompt: the model writes
+            questions the prompt changes and everyday ones it must not (or
+            they come from files), the teacher answers, and each round fits
+            the --stages in order on top of the edit so far, then scores
+            it on held-out questions (--expect matched and --penalise not,
+            or the teacher's opening tokens; everyday answers must still
+            open as before). It keeps the best round and stops at
+            --target, when a round does not improve, or past --max-change.
             bake-patch writes a patch's deltas into the container's BF16
             weights in place, keeping the original bytes beside the patch
             and rewriting the index's hashes; --restore puts them back.

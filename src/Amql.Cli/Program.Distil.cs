@@ -41,7 +41,8 @@ internal static partial class Program
         "fit" => DistilFit(args[1..]),
         "ask" => DistilAsk(args[1..]),
         "locate" => DistilLocate(args[1..]),
-        _ => throw new CliException("distil takes answers, capture, fit, ask or locate (see --help)"),
+        "loop" => DistilLoop(args[1..]),
+        _ => throw new CliException("distil takes answers, capture, fit, ask, locate or loop (see --help)"),
     };
 
     /// <summary>The teacher's messages (a JSON array of {role, content}) put ahead of each question.</summary>

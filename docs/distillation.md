@@ -50,6 +50,31 @@ amql-cli bake-patch <dir> stage1.safetensors
   and, at that position, zeroes each visit's attention and FFN output in turn, then gives it the
   teacher's value. It writes the change in logit(yes) − logit(no) for each visit.
 
+## The self-training loop
+
+`distil loop` runs the whole process towards a target prompt and decides when to stop:
+
+```powershell
+amql-cli distil loop <dir> --teacher teacher.json --work loop --out best.safetensors --stages 0-5,6-17,18-23 --rounds 4 --expect "<what a right answer contains>" --penalise "<what a wrong one says>"
+```
+
+1. **Questions.** `--questions` and `--keep-questions` give them in files. Without those, the model writes
+   its own: `--self-probes N` questions whose answers the prompt changes, and `--self-keep N` everyday ones
+   it must not change. A share (`--holdout`, default a quarter) is held out, or `--heldout` /
+   `--keep-heldout` name the held-out files.
+2. **Cases.** The teacher answers the target questions and the bare model answers the everyday ones. This
+   is `answers`, with `--drop-sentences` and `--reject` applied.
+3. **Rounds.** Each round fits the stages in order. The teacher is captured once per stage; the student is
+   captured under the edit so far, and the fit adds to it.
+4. **Scoring.** After each round the edit answers the held-out questions, unbaked.
+   - **Target score.** A target answer counts when it matches `--expect` and does not match `--penalise`.
+     Without `--expect`, it is the share of the teacher's first 32 tokens the answer starts with.
+   - **Keep score.** The same share, against the bare model's answers to the held-out everyday questions.
+5. **Stopping.** The best round with a keep score of at least `--keep-floor` is saved as `--out`. The loop
+   stops when the target score reaches `--target`, when a round does not beat the best, when a layer's
+   change passes `--max-change` (as |ΔW|/|W|), or when the keep score falls below its floor.
+   `loop.json` in the work folder records every round's scores, change and answers.
+
 ## Layers that run more than once
 
 In a looped-depth model, one layer's weights serve several visits. `capture` keeps every visit, and
