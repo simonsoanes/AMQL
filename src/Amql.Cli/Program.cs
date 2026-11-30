@@ -208,6 +208,13 @@ internal static partial class Program
         }
 
         args = filtered.ToArray();
+        // --help or -h after a command (amql-cli distil fact --help): that command family's lines of
+        // the help, not the command run without its required options.
+        if (args.Length > 1 && args[1..].Any(a => a is "--help" or "-h"))
+        {
+            Console.WriteLine(CliHelp.FamilyUsage(HelpBody, args[0]) ?? HelpBody);
+            return ExitOk;
+        }
         CliProgress.Configure(args[0], progress, verbose);
         StartWatchdog(args[0], maxMinutes);
         // Running a container at 4 bits means its GPTQ copy (built beside it once),
@@ -3110,7 +3117,11 @@ internal static partial class Program
     {
         Console.WriteLine($"amql-cli — {CopyrightNotice} — {ProjectUrl}");
         Console.WriteLine();
-        Console.WriteLine("""
+        Console.WriteLine(HelpBody);
+    }
+
+    /// <summary>The help's text after its title line: usage, every command's lines, and the notes.</summary>
+    internal static string HelpBody => """
             amql-cli — load an HF checkpoint into a canonical VINDEX3 container,
             then run and inspect inference against it
 
@@ -3724,8 +3735,7 @@ internal static partial class Program
             system graph + execution surface, canonical (unquantised) segments.
             Operators this build has not judged are recorded verbatim and refused
             at plan time by name — never approximated.
-            """);
-    }
+            """;
 
     private static string? Arg(string[] args, int index) => index < args.Length ? args[index] : null;
 
