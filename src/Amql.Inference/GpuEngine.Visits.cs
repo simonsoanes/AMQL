@@ -890,6 +890,7 @@ public sealed partial class GpuEngine
     private void ReleaseDepth(DepthSequence s)
     {
         Native.amqe_sync(_engine);
+        DropLoopSegments(s);
         if (s.Graph != IntPtr.Zero)
         {
             Native.amqe_pass_free(s.Graph);
@@ -904,6 +905,7 @@ public sealed partial class GpuEngine
 
     private void DropDepthGraph(DepthSequence s)
     {
+        DropLoopSegments(s);
         if (s.Graph != IntPtr.Zero)
         {
             Native.amqe_sync(_engine);
@@ -1247,41 +1249,71 @@ public sealed partial class GpuEngine
     /// GenericRuntime.StepVisits.</summary>
     private void DepthRecord(DepthSequence s, int T, bool every, int position)
     {
+        var walk = DepthEmbed(s, T);
+        DepthVisits(s, walk, T, position, 0, _visits!.Schedule.Count);
+        DepthHead(walk, T, every);
+    }
+
+    /// <summary>Where a walk through the schedule has got to: the device buffers
+    /// that hold the state, the bank and what a loop's later pass restarts from and
+    /// reads its messages from. Buffers are the visits' own, so the same walk gives
+    /// the same pointers every step.</summary>
+    private sealed class DepthWalk
+    {
+        public IntPtr H, Saved, MessageOut;
+        public List<IntPtr> Bank = new();
+        public List<IntPtr>? SavedBank, MessageBank;
+
+        public DepthWalk Copy() => new()
+        {
+            H = H, Saved = Saved, MessageOut = MessageOut, Bank = Bank.ToList(),
+            SavedBank = SavedBank?.ToList(), MessageBank = MessageBank?.ToList(),
+        };
+    }
+
+    /// <summary>The rows' embeddings into buffer 0: a walk's start.</summary>
+    private DepthWalk DepthEmbed(DepthSequence s, int T)
+    {
         var vd = _visits!;
-        int d = _hidden;
-        long td = (long)T * d;
         _depthNow = s;
-        int buf = 0;
-        IntPtr h = vd.W.H[buf++];
+        IntPtr h = vd.W.H[0];
         var embed = vd.Embed;
         Check(DepthNative.amqe_embed_rows(_engine, ref embed, vd.W.Tokens, vd.EmbedNorm, vd.EmbedNormed ? 1 : 0, vd.EmbedEps, h, T), "embed");
         TapResidual(-1, h, T);
         Prefetch(T, AttentionMatrices(vd.Layers[vd.Schedule[0].Layer]));
-        var bank = new List<IntPtr>();
+        return new DepthWalk { H = h };
+    }
+
+    /// <summary>The visits <c>[from, to)</c> of the schedule, from where
+    /// <paramref name="walk"/> stands (advanced to where they leave it).</summary>
+    private void DepthVisits(DepthSequence s, DepthWalk walk, int T, int position, int from, int to)
+    {
+        var vd = _visits!;
+        int d = _hidden;
+        _depthNow = s;
         var loop = _plan.DepthLoop;
-        IntPtr saved = IntPtr.Zero, messageOut = IntPtr.Zero;
-        List<IntPtr>? savedBank = null, messageBank = null;
-        foreach (var visit in vd.Schedule)
+        for (int v = from; v < to; v++)
         {
+            var visit = vd.Schedule[v];
             if (loop is not null && visit.Layer == loop.Start)
             {
                 if (visit.Pass == 0)
                 {
-                    saved = h;
-                    savedBank = bank.ToList();
+                    walk.Saved = walk.H;
+                    walk.SavedBank = walk.Bank.ToList();
                 }
                 else
                 {
                     // The previous pass's bank past the state the loop restarts
                     // from, and its output, are what this pass's gates read.
-                    messageBank = bank.Skip(savedBank!.Count + loop.SkipBlocks).ToList();
-                    messageOut = h;
-                    h = saved;
-                    bank = savedBank.ToList();
+                    walk.MessageBank = walk.Bank.Skip(walk.SavedBank!.Count + loop.SkipBlocks).ToList();
+                    walk.MessageOut = walk.H;
+                    walk.H = walk.Saved;
+                    walk.Bank = walk.SavedBank.ToList();
                     if (T == 1 && vd.LoopQueries != IntPtr.Zero)
                     {
                         // Every gate's message of the pass, [layer gates][d], from one mix.
-                        Mix(messageBank, messageOut, vd.LoopQueries, vd.LoopQueryCount, vd.LoopMessages, 1, vd.LoopMixEps);
+                        Mix(walk.MessageBank, walk.MessageOut, vd.LoopQueries, vd.LoopQueryCount, vd.LoopMessages, 1, vd.LoopMixEps);
                     }
                 }
             }
@@ -1296,26 +1328,35 @@ public sealed partial class GpuEngine
                 else
                 {
                     // Every gate's message, [gates][T][d], from one mix.
-                    Mix(messageBank!, messageOut, L.GateQueries, sites.Length, vd.W.Msg, T, L.GateMixEps);
+                    Mix(walk.MessageBank!, walk.MessageOut, L.GateQueries, sites.Length, vd.W.Msg, T, L.GateMixEps);
                     messages = vd.W.Msg;
                 }
             }
-            var nextVisit = buf < vd.Schedule.Count ? vd.Layers[vd.Schedule[buf].Layer] : null;
-            int visitIndex = buf - 1;   // buffer 0 holds the embedding
-            h = DepthVisit(L, s.Slots[visit.CacheSlot], h, bank, messages, vd.W.H[buf++], T, position, nextVisit, visitIndex);
-            TapResidual(visitIndex, h, T);
-            if (AttentionTap is { } tap && TappedVisits?.Contains(visitIndex) == true)
+            var nextVisit = v + 1 < vd.Schedule.Count ? vd.Layers[vd.Schedule[v + 1].Layer] : null;
+            // Buffer 0 holds the embedding, buffer v + 1 visit v's output.
+            walk.H = DepthVisit(L, s.Slots[visit.CacheSlot], walk.H, walk.Bank, messages, vd.W.H[v + 1], T, position, nextVisit, v);
+            TapResidual(v, walk.H, T);
+            if (AttentionTap is { } tap && TappedVisits?.Contains(v) == true)
             {
-                Tap(tap, visitIndex, L, T);
+                Tap(tap, v, L, T);
             }
         }
+    }
+
+    /// <summary>The final norm (of the bank's mix under a block residual) and the
+    /// head, from where <paramref name="walk"/> stands; then the prefetch branch joined.</summary>
+    private void DepthHead(DepthWalk walk, int T, bool every)
+    {
+        var vd = _visits!;
+        int d = _hidden;
+        long td = (long)T * d;
         if (_plan.BlockResidual is not null)
         {
-            Mix(bank, h, vd.OutputQuery, 1, vd.W.Mixed, T, vd.OutputMixEps, [vd.FinalNorm], [vd.W.Normed], vd.FinalEps);
+            Mix(walk.Bank, walk.H, vd.OutputQuery, 1, vd.W.Mixed, T, vd.OutputMixEps, [vd.FinalNorm], [vd.W.Normed], vd.FinalEps);
         }
         else
         {
-            Norms(T, vd.FinalEps, (h, vd.FinalNorm, vd.W.Normed));
+            Norms(T, vd.FinalEps, (walk.H, vd.FinalNorm, vd.W.Normed));
         }
         if (every)
         {
@@ -1370,6 +1411,11 @@ public sealed partial class GpuEngine
     /// host buffer (<see cref="HostLogits"/> row 0).</summary>
     private void DepthStep(GpuSequence seq, int token, bool logits = true)
     {
+        if (LoopExits)
+        {
+            DepthStepExiting(seq, token, logits);
+            return;
+        }
         var s = seq.Depth!;
         var vd = _visits!;
         DepthRoom(seq, seq.Position + 1L);
