@@ -121,6 +121,14 @@ On Kaja-Ink, `benchmarks/copy/names.jsonl` (40 cases of paths and type names) se
 | + the identity loop | 40/40 | −0.002 |
 | + the suppression round on top | 25/40 | −0.062 |
 
+`--contrast A` scores the same replies under the server's
+[contrastive context decoding](server.md#contrastive-context-decoding) instead of the model's own logits: a
+second sequence runs the prompt with the reply's lines taken out (the names), is fed the same reply, and
+each position is scored on (1 + A)·with − A·without over the tokens plausible with the names in view
+(`--contrast-plausibility`, default 0.1). It shows, without a server, whether contrast repairs the slips an
+edit made. A reply token outside the plausible set is a slip and is left out of the mean log p (the
+summary counts them).
+
 The loop alone copies well but costs reasoning (hard suite 80 → 77 of 80). The suppression round is what
 breaks copying. Copy prompts given to the loop as keep questions hold those rows in place while it fits.
 

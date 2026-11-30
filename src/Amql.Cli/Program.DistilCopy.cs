@@ -16,6 +16,11 @@ namespace Amql.Cli;
 // model's own first choice is not the reply's token is a slip. A model copies well when it has
 // none; an edit that pulls names towards its own words shows up as slips at those names. The
 // reply's first token is phrasing ("I" before a list it was asked to repeat) and is not counted.
+//
+// --contrast A measures contrastive context decoding (amql-server's context_contrast) without the
+// server: a second sequence runs the prompt with the reply's lines taken out (the names it must
+// repeat), is fed the same reply, and each position is scored under (1 + A)·with − A·without over the
+// tokens plausible with the names in view (--contrast-plausibility, default 0.1).
 
 /// <summary>One copy case: a prompt that shows some names and the reply that repeats them.</summary>
 public sealed record CopyCase(string Prompt, string Reply)
@@ -38,14 +43,15 @@ public sealed record CopyCase(string Prompt, string Reply)
 /// <param name="LogProbSum">Sum of log p of the reply's tokens.</param>
 /// <param name="Openings">Replies whose first token the model would have chosen otherwise (not counted as slips).</param>
 /// <param name="WrittenInstead">What the model would have written at the slips, with counts.</param>
+/// <param name="Implausible">Reply tokens outside a contrast's plausible set (slips, with no log p to add).</param>
 public sealed record CopyScore(int Cases, int Clean, int Slips, int Tokens, double LogProbSum, int Openings,
-    IReadOnlyDictionary<string, int> WrittenInstead)
+    IReadOnlyDictionary<string, int> WrittenInstead, int Implausible = 0)
 {
     /// <summary>The share of replies copied with no slip.</summary>
     public double CleanShare => Cases == 0 ? 0 : (double)Clean / Cases;
 
     /// <summary>The mean log p of a reply token.</summary>
-    public double MeanLogProb => LogProbSum / Math.Max(1, Tokens);
+    public double MeanLogProb => LogProbSum / Math.Max(1, Tokens - Implausible);
 }
 
 internal static partial class Program
@@ -75,33 +81,78 @@ internal static partial class Program
     /// gets each case's slip count and its reply marked up with [wanted→written] at the slips.
     /// </summary>
     private static CopyScore CopyProbe(GpuEngine engine, ChatTemplate template, HfTokenizer tokenizer, IReadOnlyList<CopyCase> cases,
-        bool thinking, Dictionary<string, JsonElement>? variables, Action<int, string>? onCase = null)
+        bool thinking, Dictionary<string, JsonElement>? variables, Action<int, string>? onCase = null, float contrast = 0, float plausibility = 0.1f)
     {
-        var dialect = template.Dialect;
-        int slips = 0, tokens = 0, clean = 0, openings = 0;
+        int slips = 0, tokens = 0, clean = 0, openings = 0, implausible = 0;
         double logSum = 0;
         var slipped = new Dictionary<string, int>(StringComparer.Ordinal);   // what the model wrote instead
         foreach (var c in cases)
         {
             var prompt = PromptIds(template, tokenizer, [], c.Prompt, thinking, variables);
             var seq = engine.NewSequence();
+            GpuSequence? without = null;
             try
             {
                 var logits = engine.Prefill(seq, prompt);
+                float[]? logitsWithout = null, contrasted = null;
+                if (contrast > 0)
+                {
+                    // The prompt without the lines the reply repeats: what the model says from memory.
+                    var repeated = c.Reply.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToHashSet(StringComparer.Ordinal);
+                    string bare = string.Join("\n", c.Prompt.Split('\n').Where(l => !repeated.Contains(l.Trim())));
+                    without = engine.NewSequence();
+                    logitsWithout = engine.Prefill(without, PromptIds(template, tokenizer, [], bare, thinking, variables));
+                    contrasted = new float[logits.Length];
+                }
+                // The logits a position is scored on: the model's, or contrasted.
+                float[] Scored()
+                {
+                    if (contrasted is null)
+                    {
+                        return logits;
+                    }
+                    ContextContrast.Combine(logits, logitsWithout!, contrast, plausibility, contrasted);
+                    return contrasted;
+                }
+                void Feed(int t)
+                {
+                    if (without is null)
+                    {
+                        logits = engine.Step(new[] { seq }, new[] { t })[0];
+                    }
+                    else if (engine.BatchRefusal is null)
+                    {
+                        var both = engine.Step(new[] { seq, without }, new[] { t, t });
+                        (logits, logitsWithout) = (both[0], both[1]);
+                    }
+                    else
+                    {
+                        logits = engine.Step(new[] { seq }, new[] { t })[0];
+                        logitsWithout = engine.Step(new[] { without }, new[] { t })[0];
+                    }
+                }
                 var lead = ReplyLead(template, tokenizer, logits, c.Prompt, thinking, variables);
                 foreach (int t in lead)
                 {
-                    logits = engine.Step(new[] { seq }, new[] { t })[0];
+                    Feed(t);
                 }
                 var reply = tokenizer.EncodeToIds(c.Reply).ToArray();
                 int caseSlips = 0;
                 var marks = new System.Text.StringBuilder();
                 for (int i = 0; i < reply.Length; i++)
                 {
-                    int best = Array.IndexOf(logits, logits.Max());
-                    double max = logits.Max(), sum = 0;
-                    foreach (float v in logits) sum += Math.Exp(v - max);
-                    logSum += logits[reply[i]] - max - Math.Log(sum);
+                    var scored = Scored();
+                    int best = Array.IndexOf(scored, scored.Max());
+                    double max = scored.Max(), sum = 0;
+                    foreach (float v in scored) sum += Math.Exp(v - max);
+                    if (float.IsNegativeInfinity(scored[reply[i]]))
+                    {
+                        implausible++;   // outside the contrast's plausible set: no log p to add
+                    }
+                    else
+                    {
+                        logSum += scored[reply[i]] - max - Math.Log(sum);
+                    }
                     tokens++;
                     string want = tokenizer.DecodeText(new List<int> { reply[i] }, skipSpecialTokens: false);
                     if (best != reply[i] && i == 0)
@@ -123,7 +174,7 @@ internal static partial class Program
                     }
                     if (i + 1 < reply.Length)
                     {
-                        logits = engine.Step(new[] { seq }, new[] { reply[i] })[0];
+                        Feed(reply[i]);
                     }
                 }
                 slips += caseSlips;
@@ -133,9 +184,13 @@ internal static partial class Program
             finally
             {
                 engine.Release(seq);
+                if (without is not null)
+                {
+                    engine.Release(without);
+                }
             }
         }
-        return new CopyScore(cases.Count, clean, slips, tokens, logSum, openings, slipped);
+        return new CopyScore(cases.Count, clean, slips, tokens, logSum, openings, slipped, implausible);
     }
 
     /// <summary>A case's line: "copied" or its slip count, then the reply marked up at the slips.</summary>
@@ -146,7 +201,7 @@ internal static partial class Program
     private static string WrittenInsteadLine(CopyScore score) =>
         string.Join(", ", score.WrittenInstead.OrderByDescending(x => x.Value).Take(12).Select(x => $"{JsonSerializer.Serialize(x.Key)} ×{x.Value}"));
 
-    // distil copy <container> --cases <copy.jsonl> [--patch <p>] [--show] [--effort none] [--think]
+    // distil copy <container> --cases <copy.jsonl> [--patch <p>] [--show] [--effort none] [--think] [--contrast A [--contrast-plausibility B]]
     private static int DistilCopy(string[] args)
     {
         string dir = Arg(args, 0) ?? throw new CliException("distil copy requires a container directory");
@@ -155,6 +210,12 @@ internal static partial class Program
         bool thinking = HasOption(args, "--think"), show = HasOption(args, "--show");
         var variables = EffortVariables(args);
         var cases = CopyCase.Load(casesPath);
+        float contrast = OptionValue(args, "--contrast") is { } ca ? float.Parse(ca, CultureInfo.InvariantCulture) : 0f;
+        float plausibility = OptionValue(args, "--contrast-plausibility") is { } cp ? float.Parse(cp, CultureInfo.InvariantCulture) : 0.1f;
+        if (contrast < 0 || plausibility is < 0 or > 1)
+        {
+            throw new CliException("--contrast is 0 or more, --contrast-plausibility from 0 to 1");
+        }
         var tokenizer = Tokenizer(dir);
         var template = ChatTemplate.Load(dir) ?? throw new CliException("the container has no chat template");
         using var container = Vindex3Container.Open(dir);
@@ -168,10 +229,15 @@ internal static partial class Program
             {
                 Console.WriteLine(CopyCaseLine(caseSlips, marks));
             }
-        });
+        }, contrast, plausibility);
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"copy: {score.Clean}/{score.Cases} replies copied with no slip; {score.Slips} slips over {score.Tokens} tokens; mean log p {score.MeanLogProb:F3}; " +
             $"{score.Openings} replies opened otherwise (not counted)"));
+        if (contrast > 0)
+        {
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"contrast a={contrast} (plausibility {plausibility}): {score.Implausible} reply tokens outside the plausible set (slips, not in the mean)"));
+        }
         if (score.WrittenInstead.Count > 0)
         {
             Console.WriteLine("written instead: " + WrittenInsteadLine(score));

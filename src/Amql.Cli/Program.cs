@@ -3271,6 +3271,7 @@ internal static partial class Program
                               [--span <layers>] [--floor 1] [--norm full|pre|none] [--base-patch <p>]
                               [--protect <keep>]
               amql-cli distil copy <dir> --cases <copy.jsonl> [--patch <p>] [--show]
+                              [--contrast A] [--contrast-plausibility B]
               amql-cli distil lens <dir> --text <corpus.txt> [--sample 12288] [--eval 2048]
                               [--depths 3,7,11] [--ridge 1e-2] [--vocab 32768] [--floor 0.45]
                               (how often the model's choice can be read at each depth through
