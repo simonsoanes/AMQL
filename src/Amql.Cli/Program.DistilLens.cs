@@ -31,7 +31,7 @@ namespace Amql.Cli;
 internal static partial class Program
 {
     // distil lens <container> --text <corpus.txt> [--sample 12288] [--eval 2048] [--window 512]
-    //   [--depths 3,7,11] [--ridge 1e-2] [--vocab 32768] [--floor 0.45] [--row-cost 0.1]
+    //   [--depths 3,7,11] [--previous] [--ridge 1e-2] [--vocab 32768] [--floor 0.45] [--row-cost 0.1]
     private static int DistilLens(string[] args)
     {
         string dir = Arg(args, 0) ?? throw new CliException("distil lens requires a container directory");
@@ -39,6 +39,7 @@ internal static partial class Program
         int sample = IntOption(args, "--sample", 12288), eval = IntOption(args, "--eval", 2048), window = IntOption(args, "--window", 512);
         double ridge = DoubleOption(args, "--ridge", 1e-2), floor = DoubleOption(args, "--floor", DraftPace.Floor);
         double rowCost = DoubleOption(args, "--row-cost", 0.1);
+        bool previous = HasOption(args, "--previous");
         var tokens = Tokenizer(dir).EncodeToIds(File.ReadAllText(textPath));
         int n = Math.Min(sample, tokens.Count);
         if (eval < 1 || n - eval < 2)
@@ -57,9 +58,9 @@ internal static partial class Program
         int[] depths = OptionValue(args, "--depths") is { } list
             ? list.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => int.Parse(x, CultureInfo.InvariantCulture)).Distinct().Order().ToArray()
             : Enumerable.Range(1, 7).Select(i => i * taps / 8 - 1).Where(x => x >= 0 && x < last).Distinct().ToArray();
-        if (depths.Length == 0 || depths.Any(x => x < 0 || x >= last))
+        if (depths.Length == 0 || depths.Any(x => x < -1 || x >= last))
         {
-            throw new CliException($"--depths are counted from 0 and stop before the last ({last})");
+            throw new CliException($"--depths are counted from 0 (-1 is the embeddings) and stop before the last ({last})");
         }
 
         // The residual at each depth and at the end, and the model's choice, a position a row.
@@ -159,17 +160,33 @@ internal static partial class Program
         foreach (int depth in depths)
         {
             var xs = x[slot[depth]];
-            var meanX = ColumnMeans(xs, fit, d);
-            var m = LeastSquares.Fit(centredY, Centred(xs, fit, d, meanX), fit, d, ridge);
-            var held = xs.AsSpan(fit * d, eval * d).ToArray();
-            int plain = Read(held, eval).Tokens.Where((t, i) => t == heldTruth[i]).Count();
-            var mapped = new float[eval * d];
-            Parallel.For(0, eval, options, () => new float[d], (i, _, centred) =>
+            int plain = Read(xs.AsSpan(fit * d, eval * d).ToArray(), eval).Tokens.Where((t, i) => t == heldTruth[i]).Count();
+            int w = d;
+            if (previous)
             {
-                for (int c = 0; c < d; c++) centred[c] = held[i * d + c] - meanX[c];
+                // Beside the residual here, the last residual of the position before: what the model
+                // had made of the text up to there, which a draft has for nothing.
+                w = 2 * d;
+                var both = new float[(long)n * w];
+                for (int i = 0; i < n; i++)
+                {
+                    xs.AsSpan(i * d, d).CopyTo(both.AsSpan(i * w, d));
+                    if (i % window != 0) y.AsSpan((i - 1) * d, d).CopyTo(both.AsSpan(i * w + d, d));
+                }
+                xs = both;
+            }
+            var meanX = ColumnMeans(xs, fit, w);
+            var m = w == d
+                ? LeastSquares.Fit(centredY, Centred(xs, fit, d, meanX), fit, d, ridge)
+                : LeastSquares.FitProjection(centredY, Centred(xs, fit, w, meanX), fit, d, w, ridge);
+            var held = xs.AsSpan(fit * w, eval * w).ToArray();
+            var mapped = new float[eval * d];
+            Parallel.For(0, eval, options, () => new float[w], (i, _, centred) =>
+            {
+                for (int c = 0; c < w; c++) centred[c] = held[i * w + c] - meanX[c];
                 for (int r = 0; r < d; r++)
                 {
-                    mapped[i * d + r] = meanY[r] + LensDot(m.AsSpan(r * d, d), centred);
+                    mapped[i * d + r] = meanY[r] + LensDot(m.AsSpan(r * w, w), centred);
                 }
                 return centred;
             }, _ => { });
