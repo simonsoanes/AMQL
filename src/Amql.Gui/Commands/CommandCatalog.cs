@@ -802,6 +802,19 @@ public static class CommandCatalog
             Flag("think", "--think", "Prompt with thinking on."),
             ComponentParam,
         }),
+        new("distil lens", CatTeaching,
+            "Measure how early the model's next token can be read: a linear map is fitted from each depth's residual to the last, and held-out text shows how often the early reading is the model's own choice.", new[]
+        {
+            ContainerParam,
+            Opt("text", "--text", EditorKind.File, "", "Text to run through the model (prose or code: the answer depends on which).", required: true),
+            Opt("sample", "--sample", EditorKind.Int, "12288", "Positions to read; several times the model's width, or the fit learns the sample."),
+            Opt("eval", "--eval", EditorKind.Int, "2048", "Positions held out at the end of the text to measure on."),
+            Opt("depths", "--depths", EditorKind.Text, "", "Depths to measure, counted from 0 (layers, or visits on a looped model). Empty: every eighth of the way."),
+            Opt("ridge", "--ridge", EditorKind.Float, "0.01", "Relative ridge of the fit."),
+            Opt("vocab", "--vocab", EditorKind.Int, "32768", "Head rows a reading chooses among, as a draft does."),
+            Opt("floor", "--floor", EditorKind.Float, "0.45", "Share an early reading must give its choice to count as sure."),
+            ComponentParam,
+        }),
         new("distil check", CatTeaching,
             "Regression gate after a weight edit: run a suite of copy, expect, drift and answers checks, with or without a patch, and get one table and one exit code.", new[]
         {
