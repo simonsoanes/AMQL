@@ -48,6 +48,9 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
 
     /// <summary>How a chosen pack is blended (λ and its gates), unless a request says otherwise.</summary>
     public Amql.Inference.NGram.NGramPrior NGramDefaults { get; init; } = new(Array.Empty<Amql.Inference.NGram.NGramPack>());
+
+    /// <summary>Memory packs (<c>--memory-pack</c>) and how they are mixed; off unless a request names them.</summary>
+    public ServerMemory Memory { get; init; } = new();
 }
 
 /// <summary>Responses kept for <c>previous_response_id</c>: each response's
@@ -1484,6 +1487,7 @@ public static class ServerApp
             CalledSince = since.SelectMany(m => m.ToolCalls ?? []).Select(c => c.Name).ToHashSet(StringComparer.Ordinal),
             NGram = Packs(body, model, settings, recent), Prefill = prefill, Vote = AnswerVote.Read(body, settings.Vote),
             Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
+            Memory = settings.Memory.For(body, model),
             Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
                 without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, tools, variables) + prefill).ToArray()),
             Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,

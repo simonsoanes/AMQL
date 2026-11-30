@@ -28,6 +28,7 @@ float? temperature = null, topP = null;
 int? topK = null;
 var ngramPacks = new Dictionary<string, Amql.Inference.NGram.NGramPack>();
 var ngram = new Amql.Inference.NGram.NGramPrior(Array.Empty<Amql.Inference.NGram.NGramPack>());
+var memory = new ServerMemory();
 double Num(string s) => double.Parse(s, CultureInfo.InvariantCulture);
 // --contrast and its settings, into the server's contrast defaults; the error, if the value is not one.
 string? ContrastOption(string name, string value)
@@ -242,6 +243,7 @@ for (int i = 0; i < args.Length; i++)
         case "--ngram-model-confident": ngram = new(ngram.Packs) { Lambda = ngram.Lambda, HalfCount = ngram.HalfCount, MinContext = ngram.MinContext, ModelConfident = Num(Next()), PackConfident = ngram.PackConfident }; break;
         case "--ngram-members-only": ngram = new(ngram.Packs) { Lambda = ngram.Lambda, HalfCount = ngram.HalfCount, MinContext = ngram.MinContext, ModelConfident = ngram.ModelConfident, PackConfident = ngram.PackConfident, MembersOnly = _ => "" }; break;
         case "--ngram-pack-confident": ngram = new(ngram.Packs) { Lambda = ngram.Lambda, HalfCount = ngram.HalfCount, MinContext = ngram.MinContext, ModelConfident = ngram.ModelConfident, PackConfident = Num(Next()) }; break;
+        case var option when option.StartsWith("--memory-", StringComparison.Ordinal) && memory.Parse(option, Next): break;
         case "--batch-bf16":
             // Batches of 4 or more run their projections on tensor cores (activations
             // rounded to BF16), as prompts already do: ~1.6x the throughput, but a reply
@@ -359,6 +361,13 @@ for (int i = 0; i < args.Length; i++)
                                 one of its keywords is in the current task
                   --ngram-lambda, --ngram-min-context, --ngram-model-confident, --ngram-pack-confident
                                 how a chosen pack is blended (a request may set "ngram_lambda")
+                  --memory-pack FILE  load a memory pack (amql-cli memory build): the model's own states over a
+                                corpus and what came next, looked up by its state as it decodes. Off unless a
+                                request names it ("memory_packs": ["name"]); refused on another model
+                  --memory-lambda L   the cap on the memory's share (default 0.25; "memory_lambda" per request)
+                  --memory-model-confident P  skip the lookup where the model's top token has P (default 0.9)
+                  --memory-k K, --memory-probes N, --memory-far R  neighbours read (32), cells scanned (8), and
+                                the distance, in the pack's typical units, at which the memory falls silent (3)
                   --allow-repeated-calls  let a reply make a call that has already returned the same result twice
                                 (by default it is generated again with calls closed, and answers)
                   --loop-iterations N     a model that loops a range of its layers runs the loop N times for every token
@@ -515,9 +524,11 @@ foreach (var pack in ngramPacks.Values)
     Console.WriteLine($"ngram:     pack {pack.Name}, order {pack.Order}, {pack.ContextCount:N0} contexts from {pack.CorpusTokens:N0} tokens; " +
                       $"chosen for {(pack.Keywords.Count > 0 ? string.Join(", ", pack.Keywords) : "requests that name it")}");
 }
+memory.Log(models);
 var app = ServerApp.Build(models, new ServerSettings(apiKey, maxTokens ?? (think ? 4096 : 1024), think, temperature, topP, topK)
 {
     NGramPacks = ngramPacks,
+    Memory = memory,
     NGramDefaults = ngram,
     ThinkingBudget = thinkingBudget,
     Vote = vote,

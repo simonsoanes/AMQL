@@ -1508,6 +1508,7 @@ public sealed partial class GpuEngine : IDisposable
             throw new ArgumentException("prefill requires at least one token", nameof(tokens));
         }
         ChooseRope(seq, tokens.Length);
+        using var keeping = KeepingPrefill();   // KeepHidden: the last row to its own buffer
         // Growing moves the KV buffers, and the captured decode graph holds their old
         // addresses: replaying it after a long prefill read freed memory (status -700).
         if (EnsureKv(seq, seq.Position + tokens.Length))
@@ -1568,7 +1569,6 @@ public sealed partial class GpuEngine : IDisposable
         }
         Check(Native.amqe_sync(_engine), "prefill");
         seq.VerifyRows = 0;
-        Kept(1);
         return ReadLogits(0, fromDevice: true);
     }
 

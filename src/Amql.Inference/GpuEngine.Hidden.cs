@@ -7,8 +7,10 @@ namespace Amql.Inference;
 // A memory pack (Memory/MemoryPack.cs) looks up the model's own state as it decodes, and a probe
 // will want to read it too. The state read is the one the head reads: the last residual through
 // the final norm. With KeepHidden on, the head block of every pass also writes that row (or rows:
-// one per sequence of a batch step, one per row of a verify, the last of a prefill) to a small
-// device buffer through the final norm, and copies it to pinned host memory beside the logits copy.
+// one per sequence of a batch step, one per row of a verify) to a small device buffer through the
+// final norm, and copies it to pinned host memory beside the logits copy. A prefill's last row goes
+// to a buffer of its own, as its logits do, so admitting a prompt does not overwrite the rows the
+// running replies have yet to read.
 // Both are inside the captured decode graph, so a step costs one norm over at most 8 rows and a
 // copy of 8 × width floats more; off (the default), nothing is captured and nothing is paid.
 
@@ -18,8 +20,9 @@ public sealed partial class GpuEngine
     public const int KeptRowsMax = MaxBatch > MaxDrafts + 1 ? MaxBatch : MaxDrafts + 1;
 
     private bool _keepHidden;
-    private IntPtr _keptDevice, _keptHost;
+    private IntPtr _keptDevice, _keptHost, _keptPrefillHost;
     private int _keptRows;
+    private bool _inPrefill, _prefillKept;
 
     // PrefillHidden: every row of every chunk, normed and downloaded into this array.
     private float[]? _allHidden;
@@ -54,17 +57,20 @@ public sealed partial class GpuEngine
                 {
                     _keptDevice = Alloc((long)KeptRowsMax * _hidden * 4);
                     Check(Native.amqe_host_alloc(out _keptHost, (nuint)((long)KeptRowsMax * _hidden * 4)), "host alloc");
+                    Check(Native.amqe_host_alloc(out _keptPrefillHost, (nuint)((long)_hidden * 4)), "host alloc");
                 }
             }
             _keepHidden = value;
             _keptRows = 0;
+            _prefillKept = false;
             _graphReady = false;
         }
     }
 
-    /// <summary>Row <paramref name="row"/>'s final-normed hidden state after the last pass that
-    /// kept it (<see cref="KeepHidden"/>): row i of a batch step, row i of a verify, row 0 (the last
-    /// token) of a prefill. In pinned host memory the device wrote; valid until the next pass.</summary>
+    /// <summary>Row <paramref name="row"/>'s final-normed hidden state after the last step or verify
+    /// (<see cref="KeepHidden"/>): row i of a batch step, row i of a verify. In pinned host memory
+    /// the device wrote; valid until the next step or verify (a prefill writes elsewhere:
+    /// <see cref="HostPrefillHidden"/>).</summary>
     public unsafe ReadOnlySpan<float> HostHidden(int row)
     {
         if ((uint)row >= (uint)_keptRows)
@@ -74,7 +80,12 @@ public sealed partial class GpuEngine
         return new ReadOnlySpan<float>((float*)(_keptHost + (nint)((long)row * _hidden * 4)), _hidden);
     }
 
-    /// <summary>How many rows the last pass kept (0 with <see cref="KeepHidden"/> off).</summary>
+    /// <summary>The last prefill's last row (the state after the prompt), with <see cref="KeepHidden"/>
+    /// on; valid until the next prefill. Empty when none was kept.</summary>
+    public unsafe ReadOnlySpan<float> HostPrefillHidden() =>
+        _prefillKept ? new ReadOnlySpan<float>((float*)_keptPrefillHost, _hidden) : default;
+
+    /// <summary>How many rows the last step or verify kept (0 with <see cref="KeepHidden"/> off).</summary>
     public int KeptRows => _keptRows;
 
     /// <summary>
@@ -119,7 +130,27 @@ public sealed partial class GpuEngine
             return;
         }
         ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), first, _keptDevice, headRows);
+        if (_inPrefill)
+        {
+            // Not captured: the prefill syncs before it returns.
+            Check(Native.amqe_copy_async(_engine, _keptPrefillHost, _keptDevice, (nuint)((long)_hidden * 4), 2), "hidden");
+            _prefillKept = headRows == 1;
+            return;
+        }
         Check(Native.amqe_copy_async(_engine, _keptHost, _keptDevice, (nuint)((long)headRows * _hidden * 4), 2), "hidden");
+    }
+
+    /// <summary>For the length of a prefill: its kept row goes to its own buffer.</summary>
+    private PrefillScope KeepingPrefill()
+    {
+        _inPrefill = true;
+        _prefillKept = false;
+        return new PrefillScope(this);
+    }
+
+    private readonly struct PrefillScope(GpuEngine engine) : IDisposable
+    {
+        public void Dispose() => engine._inPrefill = false;
     }
 
     /// <summary>After a pass's host work: how many rows it kept.</summary>
@@ -154,6 +185,11 @@ public sealed partial class GpuEngine
         {
             Native.amqe_host_free(_keptHost);
             _keptHost = IntPtr.Zero;
+        }
+        if (_keptPrefillHost != IntPtr.Zero)
+        {
+            Native.amqe_host_free(_keptPrefillHost);
+            _keptPrefillHost = IntPtr.Zero;
         }
     }
 }

@@ -77,7 +77,7 @@ internal static partial class Program
         try
         {
             engine.Prefill(seq, tokens);
-            var kept = engine.HostHidden(0);
+            var kept = engine.HostPrefillHidden();
             int w = engine.HiddenWidth;
             double diff = 0, norm = 0;
             for (int i = 0; i < w; i++)
@@ -398,13 +398,14 @@ internal static partial class Program
                             }
                             seq = engine.NewSequence();
                             logits = engine.Prefill(seq, new[] { tokens[i] });
+                            engine.HostPrefillHidden().CopyTo(hidden);
                         }
                         else
                         {
                             engine.StepInPlace(new[] { seq! }, new[] { tokens[i] });
                             logits = engine.HostLogits(0).ToArray();
+                            engine.HostHidden(0).CopyTo(hidden);
                         }
-                        engine.HostHidden(0).CopyTo(hidden);
                         if (i < from)
                         {
                             continue;

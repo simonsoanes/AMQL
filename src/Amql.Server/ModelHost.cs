@@ -466,6 +466,9 @@ public sealed record GenerationParams(
     /// unbroken word (a path, an anchor, an id, a name): see <see cref="ServerApp.CopyPrior"/>.</summary>
     public Amql.Inference.NGram.NGramPrior? Copy { get; init; }
 
+    /// <summary>Memory packs mixed in by the model's own hidden state (null: none). See <see cref="GenerationRun.MemoryStep"/>.</summary>
+    public Amql.Inference.Memory.MemoryPrior? Memory { get; init; }
+
     /// <summary>Contrastive context decoding: a second sequence runs the prompt without its context,
     /// and the reply follows what the context adds (null: off). See <see cref="ContrastPrompt"/>.</summary>
     public ContrastPlan? Contrast { get; init; }
@@ -869,6 +872,9 @@ public sealed class TextGenerator : IDisposable
     /// <summary>The batch scheduler, when requests are batched on the GPU engine.</summary>
     internal BatchScheduler? Batch => _batch;
 
+    /// <summary>The model's identity for memory packs (null: it has none, e.g. no final norm).</summary>
+    public string? MemoryKey { get; }
+
     /// <summary>How the model reads images, when it does.</summary>
     public VisionPlan? Vision { get; private set; }
 
@@ -931,6 +937,7 @@ public sealed class TextGenerator : IDisposable
         HfTokenizer tokenizer, ChatTemplate template, IReadOnlySet<int> stopTokens, int contextLength)
     {
         _session = new SideBySideSession(partner, adapters) { PriorPrompt = priorPrompt };
+        MemoryKey = ServerMemory.KeyOf(partner);
         Adapters = adapters;
         Tokenizer = tokenizer;
         Template = template;
@@ -1251,6 +1258,7 @@ internal sealed partial class GenerationRun
         _logits = logits;
         _verdict = verdict;
         _without = null;   // the contrast's row comes after, when its sequence stepped too
+        _firstHidden = null;   // the step's own row from now on
     }
 
     /// <summary>The next token to run the model on, or null when the reply is over.</summary>
@@ -1292,6 +1300,7 @@ internal sealed partial class GenerationRun
                 CopyNudges++;
             }
         }
+        MemoryStep();
 
         int token;
         if (_forced.Count > 0)
@@ -1857,6 +1866,7 @@ internal sealed partial class GenerationRun
         {
             Console.Error.WriteLine($"raw reply ({finish}): {_g.Tokenizer.DecodeText(_generated, skipSpecialTokens: false)}");
         }
+        MemoryFinished();
         string final = Text();
         Emit(final);
         Result = Build(final, _cancel.IsCancellationRequested && finish != "stop" ? "cancelled" : finish);
@@ -2358,7 +2368,7 @@ internal sealed partial class BatchScheduler : IDisposable
         job.Pace ??= new DraftPace(Drafts);
         job.Context ??= new List<int>(job.Run.Prompt);
         job.Context.Add(token);
-        var suffix = SuffixDraft.Find(job.Context, SuffixMatch, GpuEngine.MaxDrafts);
+        var suffix = SuffixDraft.Find(job.Context, SuffixMatch, GpuEngine.MaxDrafts) ?? job.Run.MemoryDraft(token, GpuEngine.MaxDrafts);
         int[] rows = Device(() =>
         {
             var drafts = suffix ?? _engine.Draft(seq, token, DraftsSet ?? job.Pace!.Next);
@@ -2559,6 +2569,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             long a0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var seqNow = job.Seq;
+            KeepHiddenFor(job);
             Reserve(seqNow, prompt.Length + 1, plannedLength);
             seqNow.Images = Spans(job.Run, reused);
             // Up to the mark, save the state there, then the rest of the prompt.
@@ -2572,6 +2583,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 });
             }
             var logits = Read(job, seqNow, prompt, prompt.Length, active);
+            var firstHidden = FirstHidden(job);   // before anything else runs on the device
             seqNow.Images = null;
             _held[seqNow] = prompt;
             ReusedTokens += reused;
@@ -2595,6 +2607,7 @@ internal sealed partial class BatchScheduler : IDisposable
             AdmitWithout(job, active, plannedLength);
             job.Prior = prior;
             job.Run.Begin(() => logits, verdict, prior);
+            HiddenFor(job, firstHidden);
             BeginWithout(job);
             active.Add(job);
         }
