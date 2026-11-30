@@ -226,7 +226,8 @@ internal sealed partial class BatchScheduler
         if (run.Result is { } result)
         {
             ContrastPrompt.Log($"{run.ContrastSteps} of {result.CompletionTokens} tokens contrasted, the top token changed at {run.ContrastChanged}" +
-                (run.ContrastFallbacks > 0 ? $", {run.ContrastFallbacks} in a call's grammar chose plain" : ""));
+                (run.ContrastFallbacks > 0 ? $", {run.ContrastFallbacks} in a call's grammar chose plain" : "") +
+                (run.ContrastHeld > 0 ? $", {run.ContrastHeld} steps left to the model's own logits (a call's opening or structure)" : ""));
         }
         Return(seq);
     }

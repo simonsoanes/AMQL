@@ -27,6 +27,14 @@ public interface ICallConstraint : ITokenConstraint
 
     /// <summary>The optional parameters of the tool being called that are not given yet.</summary>
     IEnumerable<string> OptionalLeft();
+
+    /// <summary>The call is inside a parameter's value (not the tool's name, a parameter's name, or
+    /// the markup around them, the closing of a value included once it has begun).</summary>
+    bool InValue { get; }
+
+    /// <summary>Whether, after <paramref name="text"/>, the call would still be inside a value
+    /// (false when the text does not continue the call).</summary>
+    bool InValueAfter(string text);
 }
 
 /// <summary>
@@ -73,6 +81,10 @@ public sealed class CallConstraint : ICallConstraint
 
     public void Advance(string text) =>
         _state = Run(_state, text) ?? throw new InvalidOperationException($"'{text}' does not continue the tool call");
+
+    public bool InValue => _state.InValue;
+
+    public bool InValueAfter(string text) => text.Length > 0 && Run(_state, text) is { InValue: true };
 
     public IEnumerable<string> OptionalLeft() => _state.Tool is { } tool
         ? tool.Parameters.Where(p => !p.Required && !_state.Given.Contains(p.Name)).Select(p => p.Name)
@@ -190,6 +202,16 @@ public sealed class CallConstraint : ICallConstraint
         public string Skip { get; init; } = "";         // text that must follow and says nothing more
         public string Hex { get; init; } = "";          // an escape's digits still to come, as '?'
         public SeenValues.Node SeenAt { get; init; }    // how much of a seen value has been written (Phase.Seen)
+
+        /// <summary>Inside a value: a parameter's text (not partway into its close), enum or seen value,
+        /// JSON or Python literal, or a string value of the arguments' object.</summary>
+        public bool InValue => Phase switch
+        {
+            Phase.Text => Skip.Length == 0 && Match == 0,
+            Phase.Choice or Phase.Seen or Phase.Value or Phase.PythonValue => true,
+            Phase.Object => InString && !StringIsKey && Match == 0,
+            _ => false,
+        };
 
         private bool Owed => Tool!.Parameters.Any(p => p.Required && !Given.Contains(p.Name));
         private bool Left => Tool!.Parameters.Any(p => !Given.Contains(p.Name));

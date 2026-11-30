@@ -1366,6 +1366,7 @@ internal sealed partial class GenerationRun
         {
             WatchForCall(piece);
         }
+        CountContrast();
         _generated.Add(token);
         _loose.Add(LoopGuard.IsCounter(piece) ? LoopGuard.Counter : token);
         if (token == _g.ThinkClose)

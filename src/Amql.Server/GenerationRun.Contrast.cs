@@ -12,9 +12,14 @@ internal sealed partial class GenerationRun
     private float[]? _contrasted;
     private bool _contrastNow;
 
-    /// <summary>Steps contrasted, steps where it changed the top token, and steps where a call's
-    /// grammar allowed nothing it left plausible (the model's own logits chose then).</summary>
-    public int ContrastSteps, ContrastChanged, ContrastFallbacks;
+    /// <summary>Tokens of the reply chosen on contrasted logits, those where it changed the top token,
+    /// steps where a call's grammar allowed nothing it left plausible (the model's own logits chose
+    /// then), and steps held to the model's own logits because they decide whether or how a call is
+    /// written (<see cref="ContrastRule"/>). The first two count tokens of the reply, as its
+    /// completion tokens do: a step that ends the reply is not one.</summary>
+    public int ContrastSteps, ContrastChanged, ContrastFallbacks, ContrastHeld;
+
+    private bool _contrastChangedNow;
 
     /// <summary>The reply's contrast, if it has one.</summary>
     public ContrastPlan? Contrast => _p.Contrast;
@@ -51,11 +56,31 @@ internal sealed partial class GenerationRun
         {
             return;
         }
-        _contrastNow = true;
-        ContrastSteps++;
-        if (step.Changed)
+        if (!ContrastRule.Contrasts(_call, CallMayOpen, _g.Calls?.Open ?? "", _openMatch,
+                _g.ReplyPiece(step.TopWith, with.Length), step.TopWith == _g.CloseBeforeCall))
         {
-            ContrastChanged++;
+            ContrastHeld++;
+            return;
+        }
+        _contrastNow = true;
+        _contrastChangedNow = step.Changed;
+    }
+
+    /// <summary>Outside a call: whether one may open here (tools on offer, outside thinking, and not
+    /// ruled out by a template that opens calls only at the start of a reply).</summary>
+    private bool CallMayOpen => _toolGrammar is not null && !_p.NoCalls && (!_p.Thinking || _thinkClosed) &&
+        !(_g.Calls!.AtStartOnly && _openMatch == 0 && _said);
+
+    /// <summary>The step's token is part of the reply: count it if it was chosen on contrasted logits.</summary>
+    private void CountContrast()
+    {
+        if (_contrastNow)
+        {
+            ContrastSteps++;
+            if (_contrastChangedNow)
+            {
+                ContrastChanged++;
+            }
         }
     }
 }

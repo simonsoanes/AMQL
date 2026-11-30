@@ -645,6 +645,14 @@ No training, and nothing about a model: what the context is, the request says.
   structured reply, which still decides what may be written. Where the grammar allows no token the contrast
   left plausible, that token is chosen from the model's own logits (the log counts these). Forced text (a
   required call's opening, a closing think tag) is written as it is.
+- **Not a call's opening or structure:** whether to make a call, and how it is written (the tool's name, the
+  parameter names, the markup), are decisions about acting, not about what the context says, so those steps
+  are taken on the model's own logits and only free text and the values inside a call's arguments are
+  contrasted. Whether a call opens is not known before the token is chosen, so where the model's own first
+  choice would begin a call's opening, or the opening is under way, that step is not contrasted; inside a call,
+  a step is contrasted only while the call is in a value and the model's own first choice keeps it there (the
+  token that closes a value is the model's). In a call written as one object, only string values count as
+  values here; numbers and booleans are the model's own.
 - **Only the answer**, by default: the reasoning is the model's own working, and contrasting it costs a row for
   every thinking token. The second sequence does not step while the reply thinks; when the answer begins, the
   thinking is read into it in one prefill. `--contrast-thinking` (`"thinking": true`) contrasts the thinking too.
@@ -668,7 +676,9 @@ No training, and nothing about a model: what the context is, the request says.
   follow (tool results, retrieved documents), not the user's question or the system prompt.
 - **The log:** `contrast: a=0.5 against the prompt with 3 messages blanked, 18234 -> 12001 tokens (11800
   reused); the answer only; speculation while it thinks, none in the answer (two sequences)` when a reply starts, and
-  `contrast: 212 of 260 tokens contrasted, the top token changed at 9` when it ends.
+  `contrast: 212 of 260 tokens contrasted, the top token changed at 9` when it ends. Both counts are of the
+  reply's tokens (the step that ends it is not one), and the line adds how many steps were left to the model's
+  own logits because they open or shape a call.
 
 `amql-cli distil copy --contrast A` measures the effect without the server: it scores replies that must repeat
 names from the prompt under the contrast, against the prompt with those names taken out (see
