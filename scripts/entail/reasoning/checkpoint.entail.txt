@@ -1,0 +1,67 @@
+program checkpoint
+# Make long reasoning write down what it has established, and end it after such a line.
+#
+# A small model's long reasoning drifts: it works a result out early, then re-derives it, or
+# loses it among later doubts. A thinking budget helps more than unlimited thinking, but a hard
+# cut can land in the middle of a thought, and the answer then starts from half a sentence.
+#
+# So every INTERVAL tokens of reasoning, at the next line break, this program writes NOTE (by
+# default "Established so far:") at the start of the line and lets the model finish the line
+# itself: one short statement of what holds so far, which the rest of the reasoning can go on
+# from. Once BUDGET tokens have been spent it writes NOTE one last time, and at the end of that
+# line closes the reasoning ({mark:think_end}), so the answer starts from a summary rather than
+# from a cut. If that last line has not ended LINE tokens after NOTE began, the block closes
+# anyway.
+#
+# It knows only the block's markers, line breaks and two counts; nothing about the problem or
+# its words. NOTE is spelt in the partner's own tokens when the adapter is built, and set with
+# `entail adapter --const NOTE="..."` like the numbers. Beside stop-circling.entail.txt, list
+# this adapter first: see docs/entail-reasoning.md#checkpoints.
+
+const BUDGET = 1536
+const PARTS = 4
+const INTERVAL = floor(BUDGET / PARTS)
+const LINE = 96
+const NOTE = "Established so far:"
+
+state open_think, close_think, newline
+token "{mark:think_open}" means open_think = 1
+token "{mark:think_close}" means close_think = 1
+token "\n", "\n\n", "\n\n\n", " \n", " \n\n", "\r\n" means newline = 1
+# Byte-level vocabularies also join a line's last punctuation to its break.
+token ".\n", ".\n\n", ":\n", ":\n\n", "?\n", "?\n\n", ")\n", ")\n\n", "$\n", "$$\n", "**\n", "`\n" means newline = 1
+
+state thinking, last_thinking
+carry last_thinking from thinking
+entail thinking = last_thinking when not close_think
+entail thinking when open_think, not last_thinking
+
+# Tokens of reasoning so far.
+state count, last_count
+carry last_count from count
+entail count = last_count + 1 when thinking
+
+# Tokens of reasoning since the last NOTE began (it starts the token after a mark).
+state since, last_since, last_mark
+carry last_since from since
+entail since = last_since + 1 when thinking, not last_mark
+
+# Out of budget: the next line break writes the last NOTE, and the block winds up from then on.
+state final, wrap, last_wrap
+carry last_wrap from wrap
+entail final when count >= BUDGET, newline, thinking, not last_wrap
+entail wrap = last_wrap when thinking
+entail wrap when final
+
+# A checkpoint: NOTE at the start of a line, once INTERVAL tokens have passed since the last.
+state mark
+entail mark when since >= INTERVAL, newline, thinking, not last_wrap, not final
+entail mark when final
+carry last_mark from mark
+emit phrase "{NOTE}" when mark
+
+# Winding up: close at the end of the last NOTE's line, or LINE tokens after it began.
+state close
+entail close when last_wrap, newline, thinking
+entail close when last_wrap, since >= LINE, thinking, not newline
+emit "{mark:think_end}" when close

@@ -272,6 +272,77 @@ understate short budgets.)
 The differences between budgets are one or two problems of 80 on one seed, so only the gap to
 unlimited thinking is a finding.
 
+## Checkpoints
+
+**Not measured yet.** This section describes the program and how it should be tested. No model
+has run it.
+
+A budget beats unlimited thinking, but a hard cut can close a good draft in the middle, and long
+reasoning drifts before the cut: the model re-derives what it had, or loses a result it reached
+early. [`checkpoint.entail.txt`](../scripts/entail/reasoning/checkpoint.entail.txt) asks the
+model to write down what it has so far. Every `INTERVAL` tokens of reasoning (by default a
+quarter of `BUDGET`, so 384 of 1,536), it waits for the next line break and writes `NOTE`,
+"Established so far:" by default. The model finishes that line itself, and the reasoning goes on
+from it. Once `BUDGET` tokens are spent it writes `NOTE` once more and closes the block at the end
+of that line, so the answer starts from a summary and not from a cut. If that last line has not
+ended `LINE` (96) tokens after `NOTE` began, the block closes anyway.
+
+It uses `emit phrase` and a text constant, both new for it
+([entail-language.md](entail-language.md#output)). The counting is plain `carry` arithmetic. Every
+setting is a constant:
+
+```bash
+amql-cli entail adapter scripts/entail/reasoning/checkpoint.entail.txt --tokenizer <dir> --out adapters/checkpoint
+```
+
+```bash
+amql-cli entail adapter scripts/entail/reasoning/checkpoint.entail.txt --tokenizer <dir> --out adapters/checkpoint-4k --const "BUDGET=4096,INTERVAL=512,NOTE=So far:"
+```
+
+### Beside stop-circling
+
+Both programs close the block at a line break, and both can fire at the same one. Adapters are
+merged in the order listed, and the first `Say` wins, so **list `checkpoint` first**:
+
+```bash
+amql-cli entail bench <container> --adapter adapters/checkpoint,adapters/stop-circling ...
+```
+
+- When stop-circling catches a loop at a line break where a checkpoint is also due, the
+  checkpoint's `NOTE` wins that break. Stop-circling's latch holds, so it closes the block at the
+  end of the summary line. The answer then starts from a summary, as at the budget.
+- When stop-circling catches a loop where no checkpoint is due, it closes at once, as it does
+  alone. The checkpoint program cannot see the other program's state, so it adds no summary there.
+- Each program has its own budget. Build stop-circling with `--const BUDGET=4096`, or anything
+  above checkpoint's `BUDGET`, so the budget close is the one that comes after a summary. If
+  stop-circling's backstop falls due first, it closes the block without one. The server's
+  `--thinking-budget` is a third limit: keep it above both, or it cuts first.
+- `NOTE` is a few tokens, far below stop-circling's 16-token span, so the phrase alone never looks
+  like circling. A summary line that repeats the one before it word for word does count towards a
+  loop. Three identical summaries mean nothing new was established, which is what stop-circling
+  is there to catch.
+- Listed the other way round, stop-circling wins every shared line break and closes without a
+  summary. The unit tests check both orders on a synthetic stream
+  (`EntailCheckpointTests`).
+
+### How to test it
+
+```bash
+amql-cli entail bench <container> --suite hard --per 10 --seed 11 --adapter adapters/stop-circling --report stop.json
+```
+
+```bash
+amql-cli entail bench <container> --suite hard --per 10 --seed 11 --adapter adapters/checkpoint,adapters/stop-circling-4k --report checkpoint.json --compare stop.json
+```
+
+Build `stop-circling-4k` with `--const BUDGET=4096`. The comparison to make is against the plain
+1,536 budget: whether closing after a summary line rescues drafts the hard cut lost, and whether
+the summaries mid-way help or only cost tokens. Expect a few cases either way on 80 problems, so
+check a second seed before believing a difference. The risks are these:
+- A small model may copy `NOTE` and write an empty or wrong summary.
+- A mid-way summary may anchor the model on a wrong early result.
+- Each checkpoint costs a line of tokens.
+
 ## What this says about small models
 
 - **The weakest trait is not solving but finishing.** The 0.8B model writes the right
