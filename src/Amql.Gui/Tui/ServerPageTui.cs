@@ -273,6 +273,9 @@ internal sealed class ServerPageTui : ITuiPage
         fields.Add(new TextValueField("N-gram packs", () => string.Join("\n", Profile.NGramPacks),
             v => Profile.NGramPacks = v.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
             "N-gram pack files loaded with --ngram-pack, one per line.") { Multiline = true, Placeholder = "none" });
+        fields.Add(new TextValueField("Seen-value arguments", () => Profile.SeenValues, v => Profile.SeenValues = v,
+            "--seen-values: tool:argument pairs (read_file:path,edit_file:path) that may only be a path of names already in the conversation.")
+            { Placeholder = "off" });
         fields.Add(new TextValueField("Extra arguments", () => Profile.ExtraArguments, v => Profile.ExtraArguments = v,
             "Passed to amql-server as typed, after everything else (e.g. --ngram-lambda 0.3).") { Placeholder = "none" });
         _advanced.SetFields(fields);

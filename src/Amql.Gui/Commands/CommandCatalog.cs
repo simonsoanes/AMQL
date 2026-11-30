@@ -487,6 +487,7 @@ public static class CommandCatalog
             Flag("noThink", "--no-think", "Ask the server to turn thinking off."),
             Opt("maxTokens", "--max-tokens", EditorKind.Int, "4096"),
             Opt("temperature", "--temperature", EditorKind.Float, "0"),
+            Flag("seenValues", "--seen-values", "Ask the server to hold read_file and edit_file paths to names already in view (amql-server only)."),
             Opt("out", "--out dir", EditorKind.Directory, "", "Write report.json and each task's messages and changed files here."),
             Flag("quiet", "--quiet", "Print only each task's result."),
             Flag("checkBeforeFinish", "--check-before-finish",

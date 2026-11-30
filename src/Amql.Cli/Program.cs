@@ -3319,7 +3319,7 @@ internal static partial class Program
               amql-cli swe-bench run --endpoint <url/v1> [--model <id>] [--tasks benchmarks/swe]
                               [--task a,b] [--attempts 1] [--effort low | --no-think]
                               [--max-tokens 4096] [--temperature 0] [--out <dir>] [--quiet]
-                              [--check-before-finish]
+                              [--check-before-finish] [--seen-values]
               amql-cli swe-bench check [--tasks benchmarks/swe] [--task a,b]
               amql-cli swe-bench tools
               amql-cli help

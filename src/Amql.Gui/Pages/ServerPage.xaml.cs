@@ -95,6 +95,7 @@ public partial class ServerPage : UserControl
         ContrastMessagesBox.Text = Profile.ContrastMessages;
         ContrastThinkingCheck.IsChecked = Profile.ContrastThinking;
         NGramBox.Text = string.Join(Environment.NewLine, Profile.NGramPacks);
+        SeenValuesBox.Text = Profile.SeenValues;
         ExtraArgsBox.Text = Profile.ExtraArguments;
         UpdateMemoryText();
         UpdateCommandLine();
@@ -135,6 +136,7 @@ public partial class ServerPage : UserControl
         Profile.ContrastMessages = ContrastMessagesBox.Text.Trim();
         Profile.ContrastThinking = ContrastThinkingCheck.IsChecked == true;
         Profile.NGramPacks = NGramBox.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        Profile.SeenValues = SeenValuesBox.Text;
         Profile.ExtraArguments = ExtraArgsBox.Text;
         Changed();
     }

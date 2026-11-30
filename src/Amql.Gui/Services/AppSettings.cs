@@ -159,6 +159,9 @@ public sealed class ServerProfile
     /// <summary>--contrast-thinking: contrast the thinking too, not only the answer.</summary>
     public bool ContrastThinking { get; set; }
 
+    /// <summary>--seen-values: tool:argument pairs held to values already in the conversation (empty: off).</summary>
+    public string SeenValues { get; set; } = string.Empty;
+
     /// <summary>N-gram pack files loaded with --ngram-pack.</summary>
     public List<string> NGramPacks { get; set; } = new();
 

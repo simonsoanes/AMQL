@@ -400,6 +400,7 @@ public sealed class ServerController : INotifyPropertyChanged
             if (!string.IsNullOrWhiteSpace(p.ContrastMessages)) { a.Add("--contrast-messages"); a.Add(p.ContrastMessages.Trim()); }
             if (p.ContrastThinking) a.Add("--contrast-thinking");
         }
+        if (p.SeenValues?.Trim() is { Length: > 0 } seen) { a.Add("--seen-values"); a.Add(seen.Replace(" ", "", StringComparison.Ordinal)); }
         foreach (var pack in p.NGramPacks.Where(x => !string.IsNullOrWhiteSpace(x)))
         {
             a.Add("--ngram-pack");

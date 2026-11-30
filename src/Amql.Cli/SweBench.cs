@@ -236,7 +236,7 @@ internal static class SweBench
     private const string CheckBeforeFinish = "edit_file|create_file:run_build|run_tests:report_completion";
 
     // swe-bench run --endpoint <url> [--model m] [--tasks dir] [--task a,b] [--attempts 1] [--max-tokens 4096]
-    //   [--no-think | --effort e] [--temperature 0] [--out <dir>] [--quiet] [--check-before-finish]
+    //   [--no-think | --effort e] [--temperature 0] [--out <dir>] [--quiet] [--check-before-finish] [--seen-values]
     private static int RunTasks(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
     {
         string endpoint = (option(args, "--endpoint") ?? "http://127.0.0.1:8080/v1").TrimEnd('/');
@@ -263,6 +263,12 @@ internal static class SweBench
         if (has(args, "--check-before-finish"))
         {
             sampling["check_before_finish"] = CheckBeforeFinish;
+        }
+        if (has(args, "--seen-values"))
+        {
+            // The server's seen-value rule for this toolset's own tools: a file read or edited is one in view,
+            // a path made of names the conversation has shown. create_file and the rest stay free.
+            sampling["seen_values"] = new JsonObject { ["read_file"] = new JsonArray("path"), ["edit_file"] = new JsonArray("path") };
         }
         if (outDir is not null)
         {
