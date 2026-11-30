@@ -117,7 +117,9 @@ internal sealed record Cond(Expr Value, string? Compare, Expr? Bound, bool Negat
 
 internal abstract record Stmt(int Line);
 internal sealed record ProgramStmt(string Name, int Line) : Stmt(Line);
-internal sealed record ConstStmt(string Name, Expr Value, int Line) : Stmt(Line);
+/// <summary>A constant: a number, or a text (<c>Text</c>, with <c>Value</c> null) that
+/// <c>{NAME}</c> spells inside a quoted string.</summary>
+internal sealed record ConstStmt(string Name, Expr? Value, int Line, string? Text = null) : Stmt(Line);
 internal sealed record StateDecl(string Name, IReadOnlyList<Expr> Dims, Expr? Scale);
 internal sealed record StateStmt(IReadOnlyList<StateDecl> Decls, int Line) : Stmt(Line);
 internal sealed record LetStmt(RefExpr Target, Expr Value, int Line) : Stmt(Line);
@@ -129,7 +131,9 @@ internal sealed record CallStmt(string Name, IReadOnlyList<Expr> Args, int Line)
 internal sealed record AttendStmt(Expr? Offset, string? Pointer, IReadOnlyList<Stmt> Body, int Line) : Stmt(Line);
 internal sealed record CopyStmt(RefExpr Target, Expr Source, int Line) : Stmt(Line);
 internal sealed record EntailStmt(RefExpr Target, Expr? Value, IReadOnlyList<Cond> When, int Line) : Stmt(Line);
-internal sealed record EmitStmt(string? Text, RefExpr Lane, int Line) : Stmt(Line);
+/// <summary><c>emit</c>: one token, the end of the answer (a null text), or, with <c>Phrase</c>, a
+/// text of any length, said token after token in the partner's own spelling.</summary>
+internal sealed record EmitStmt(string? Text, RefExpr Lane, int Line, bool Phrase = false) : Stmt(Line);
 internal sealed record MaskStmt(bool Allow, IReadOnlyList<string> Texts, RefExpr Lane, int Line) : Stmt(Line);
 internal sealed record VoteStmt(string Text, Expr Value, int Line) : Stmt(Line);
 internal sealed record PreferStmt(string Text, Expr Threshold, bool TimesPrior, bool Strict, RefExpr Lane, int Line) : Stmt(Line);
@@ -253,6 +257,12 @@ internal sealed class EntailParser
         {
             var name = Identifier();
             ExpectSym("=");
+            if (Peek.Kind == Tok.Str)
+            {
+                var text = Next().Text;
+                EndOfLine();
+                return new ConstStmt(name, null, line, text);
+            }
             var value = Expression();
             EndOfLine();
             return new ConstStmt(name, value, line);
@@ -419,18 +429,24 @@ internal sealed class EntailParser
         if (AcceptWord("emit"))
         {
             string? text = null;
-            if (!AcceptWord("end"))
+            // emit phrase "TEXT" when LANE: a text of any length, said token after token.
+            bool phrase = IsWord("phrase") && _tokens[_at + 1].Kind == Tok.Str;
+            if (phrase)
+            {
+                _at++;
+            }
+            if (phrase || !AcceptWord("end"))
             {
                 if (Peek.Kind != Tok.Str)
                 {
-                    throw new EntailException(line, "emit expects a quoted token or 'end'");
+                    throw new EntailException(line, "emit expects a quoted token, 'phrase' and a quoted text, or 'end'");
                 }
                 text = Next().Text;
             }
             ExpectWord("when");
             var lane = Reference();
             EndOfLine();
-            return new EmitStmt(text, lane, line);
+            return new EmitStmt(text, lane, line, phrase);
         }
 
         // forbid repeat N when LANE: rules out the token that followed the latest earlier

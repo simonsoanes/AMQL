@@ -7,7 +7,8 @@ namespace Amql.Entail;
 /// <summary>What an output lane of an adapter means to its partner.</summary>
 public enum EntailOutputKind
 {
-    /// <summary>This token must come next.</summary>
+    /// <summary>This token must come next. With more than one token, a phrase: the first
+    /// comes next and the rest follow it in order (the sparse adapter keeps the place).</summary>
     Say,
     /// <summary>The answer is over: none of these tokens may come next.</summary>
     End,
@@ -429,6 +430,10 @@ public sealed class EntailVerdict
         }
         return sum;
     }
+
+    /// <summary>A verdict that says one token and nothing else: the next token of a phrase
+    /// under way, which outranks whatever else the program would say.</summary>
+    public static EntailVerdict Saying(int token) => new() { Say = token };
 
     /// <summary>This verdict with one more token ruled out.</summary>
     public EntailVerdict Banning(int token)

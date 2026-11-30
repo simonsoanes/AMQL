@@ -118,6 +118,11 @@ public sealed class EntailProgram
     /// <summary>(token text, or null for "end of answer", lane).</summary>
     public List<(string? Text, int Lane)> Emits { get; } = new();
 
+    /// <summary>The <see cref="Emits"/> (by index) that are phrases (<c>emit phrase</c>): a text of
+    /// any length, which an adapter spells in its partner's tokens and says token after token once
+    /// the lane fires. Only the sparse adapter says one; weights refuse them.</summary>
+    public HashSet<int> Phrases { get; } = new();
+
     /// <summary>Token sets a lane rules out: every token but these
     /// (<c>only</c>), or these (<c>forbid</c>). They need a host, whose
     /// predictions they narrow.</summary>
@@ -276,6 +281,7 @@ public static class EntailCompiler
         public EntailProgram Program { get; } = new();
 
         private readonly Dictionary<string, double> _consts = new();
+        private readonly Dictionary<string, string> _texts = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _lanes = new();
         private readonly Dictionary<string, int[]> _shapes = new();
         private readonly Dictionary<string, double> _scales = new();
@@ -309,6 +315,8 @@ public static class EntailCompiler
                     var key = template[(i + 1)..end];
                     sb.Append(_env.TryGetValue(key, out var v)
                         ? Convert.ToString(v, CultureInfo.InvariantCulture)
+                        : _texts.TryGetValue(key, out var text)
+                            ? text
                         : key.StartsWith("mark:", StringComparison.Ordinal)
                             ? throw new EntailException($"'{{{key}}}' is a chat mark: it is spelt from a partner's chat template, by 'entail adapter --tokenizer <dir>'")
                             : throw new EntailException($"'{{{key}}}' is not defined"));
@@ -456,7 +464,17 @@ public static class EntailCompiler
                     Program.Name = s.Name;
                     break;
                 case ConstStmt s:
-                    _consts[s.Name] = Eval(s.Value).Const;
+                    // A name is a number or a text, whichever it was set to last.
+                    if (s.Text is { } constText)
+                    {
+                        _consts.Remove(s.Name);
+                        _texts[s.Name] = constText;
+                    }
+                    else
+                    {
+                        _texts.Remove(s.Name);
+                        _consts[s.Name] = Eval(s.Value!).Const;
+                    }
                     break;
                 case StateStmt s:
                     foreach (var decl in s.Decls)
@@ -534,7 +552,16 @@ public static class EntailCompiler
                     {
                         int lane = LaneFor(s.Lane);
                         Program.Lanes[lane].Emits = true;
-                        Program.Emits.Add((s.Text is null ? null : Literal(Name(s.Text)), lane));
+                        string? said = s.Text is null ? null : Literal(Name(s.Text));
+                        if (s.Phrase)
+                        {
+                            if (string.IsNullOrEmpty(said))
+                            {
+                                throw new EntailException(s.Line, "emit phrase needs a text to say");
+                            }
+                            Program.Phrases.Add(Program.Emits.Count);
+                        }
+                        Program.Emits.Add((said, lane));
                     }
                     break;
                 case MaskStmt s:

@@ -187,30 +187,18 @@ internal static partial class Program
 
     /// <summary>The program with its constants set by <c>--const NAME=VALUE[,NAME=VALUE…]</c>: a number
     /// chosen for one partner (stop-circling's reasoning budget was chosen on a 0.8B) set for another
-    /// without editing the program. Each must name a <c>const</c> the program declares.</summary>
+    /// without editing the program. Each must name a <c>const</c> the program declares.
+    /// A text constant (<c>const NOTE = "…"</c>) takes the value as its text.</summary>
     internal static string WithConstants(string source, string? spec)
     {
-        if (string.IsNullOrWhiteSpace(spec))
+        try
         {
-            return source;
+            return EntailConstants.Set(source, spec);
         }
-        foreach (string pair in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        catch (EntailException e)
         {
-            int eq = pair.IndexOf('=');
-            if (eq <= 0 || eq == pair.Length - 1)
-            {
-                throw new CliException($"--const takes NAME=VALUE, not '{pair}'");
-            }
-            string name = pair[..eq].Trim(), value = pair[(eq + 1)..].Trim();
-            var line = new System.Text.RegularExpressions.Regex(@"^(\s*const\s+" + System.Text.RegularExpressions.Regex.Escape(name) + @"\s*=\s*)[^#\r\n]*",
-                System.Text.RegularExpressions.RegexOptions.Multiline);
-            if (!line.IsMatch(source))
-            {
-                throw new CliException($"--const {name}: the program declares no const {name}");
-            }
-            source = line.Replace(source, m => m.Groups[1].Value + value, 1);
+            throw new CliException(e.Message);
         }
-        return source;
     }
 
     /// <summary>Builds a program to run beside a partner, reading the partner's

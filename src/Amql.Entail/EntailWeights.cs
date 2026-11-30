@@ -766,11 +766,28 @@ public static class EntailWeights
             outputs.Add((entries.Count, lane));
             entries.Add(new EntailAdapterOutput(entries.Count, kind, tokens));
         }
-        foreach (var (text, lane) in p.Emits)
+        Amql.Hf.HfTokenizer? partner = null;
+        for (int e = 0; e < p.Emits.Count; e++)
         {
+            var (text, lane) = p.Emits[e];
             if (text is null)
             {
                 Add(EntailOutputKind.End, lane, said);
+            }
+            else if (p.Phrases.Contains(e))
+            {
+                // A phrase is spelt as the partner cuts it, and said one token after another
+                // (see EntailSparseAdapter): a Say with more than one token.
+                partner ??= Amql.Hf.HfTokenizer.FromModelDir(partnerTokenizerDir);
+                var spelt = partner.EncodeToIds(text).ToArray();
+                if (spelt.Length > 0)
+                {
+                    Add(EntailOutputKind.Say, lane, spelt);
+                }
+                else
+                {
+                    missing.Add(text);
+                }
             }
             else if (ids.TryGetValue(text, out int id))
             {
@@ -954,6 +971,14 @@ public static class EntailWeights
             throw new EntailException(
                 "this program matches the text against all of itself (`repeat`), which compiled heads, each reading a " +
                 "fixed or pointed offset, cannot do: run it with `entail run`, or as a sparse adapter (`entail adapter`, without --dense)");
+        }
+        // A phrase is said over several tokens, which only a runner that keeps its place in the
+        // phrase from token to token can do.
+        if (p.Phrases.Count > 0)
+        {
+            throw new EntailException(
+                "this program says a phrase (`emit phrase`), token after token, which an output row of weights cannot do: " +
+                "run it as a sparse adapter (`entail adapter`, without --dense)");
         }
     }
 
@@ -1598,7 +1623,8 @@ public static class EntailWeights
             t => t!["content"]!.GetValue<string>(), t => t!["id"]!.GetValue<int>(), StringComparer.Ordinal);
         var ids = new Dictionary<string, int>(StringComparer.Ordinal);
         var missing = new List<string>();
-        foreach (var token in p.Tokens.Keys.Concat(p.Emits.Where(e => e.Text is not null).Select(e => e.Text!))
+        // A phrase is spelt by the partner's tokenizer, not looked up as one token.
+        foreach (var token in p.Tokens.Keys.Concat(p.Emits.Where((e, i) => e.Text is not null && !p.Phrases.Contains(i)).Select(e => e.Text!))
             .Concat(p.Masks.SelectMany(m => m.Texts)).Concat(p.Prefers.Select(f => f.Text)).Distinct())
         {
             var bytes = Encoding.UTF8.GetBytes(token);

@@ -15,7 +15,8 @@ amql-cli entail adapter scripts/entail/dates.entail.txt --tokenizer export/qwen3
 
 `--const NAME=VALUE[,NAME=VALUE…]` sets a program's constants as it is built, so a number chosen for
 one partner can be set for another without editing the program. Each must be a `const` the program
-declares. For example, stop-circling's 1,536-token reasoning backstop was chosen on a 0.8B.
+declares. A text constant takes the value as its text (`--const "NOTE=So far:"`). A comma inside a
+text is kept, since a comma starts a new pair only where `NAME=` follows it. For example, stop-circling's 1,536-token reasoning backstop was chosen on a 0.8B.
 `--const BUDGET=4096` leaves the budget to the server's `--thinking-budget`, which closes reasoning at a
 line end. On the coding benchmark the backstop had closed 33 of Kaja-Ink's reasoning blocks in the middle
 of a draft of the code it was about to write.
@@ -46,7 +47,9 @@ After each token an adapter returns a verdict on the next one:
 | Forbid | These tokens may not come next. |
 
 Within a program the first firing emit counts and every mask applies, as in the
-interpreter. Adapters are joined in the order listed: the first `Say` wins, and
+interpreter. A phrase (`emit phrase`) is a `say` output with several tokens. The sparse adapter
+says the first, then the next one after each token that follows the phrase, and keeps its place
+per position, so a rewind takes the place back too. Adapters are joined in the order listed: the first `Say` wins, and
 `Only` sets intersect. If two adapters demand different tokens, or the rules leave
 nothing to choose, the verdict's `Conflict` flag is set; with nothing left the
 partner goes free rather than the text stopping. Each token's provenance is

@@ -70,8 +70,8 @@ leading space: see [The start of the text](#the-start-of-the-text).
   `\q` a double quote, `\{` a literal brace and `\e` a backslash, for when one comes
   before a letter. There are no other escape sequences: `"\"` is one backslash.
 - `{x}` inside a name or string is replaced by the value of the loop variable or
-  `def` parameter `x`: `token "{d}"`, `state {p}_carry[n]`. Constants cannot be
-  used this way.
+  `def` parameter `x`, or by a text constant: `token "{d}"`, `state {p}_carry[n]`,
+  `emit phrase "{NOTE}"`. Number constants cannot be used this way.
 
 Reserved words: `program const state scale let token means for in to if else end
 def call attend back by entail when not emit only forbid vote sum min floor`.
@@ -105,8 +105,11 @@ Names the program. Optional.
 
 ```
 const NAME = EXPR
+const NAME = "TEXT"
 ```
-A compile-time number. Constants are global, and assigning one again replaces it.
+A compile-time number, or a text. Constants are global, and assigning one again replaces it.
+A text constant is used as `{NAME}` inside a quoted string, so a phrase a program says can be
+set when it is built (`entail adapter --const NOTE="..."`) without editing the program.
 
 ```
 state NAME, NAME[DIM], NAME[DIM][DIM] scale EXPR, ...
@@ -239,6 +242,21 @@ and the host says what comes next.
 
 Where no output lane is set, the program says nothing. In a host, this is what
 leaves the model's own prediction untouched.
+
+```
+emit phrase "TEXT" when LANE
+```
+A text of any length, said token after token. `entail adapter` spells TEXT the way the partner's
+tokenizer cuts it. When the lane is set, the phrase's first token must come next, and then each
+of its other tokens in turn. While a phrase is under way it outranks everything else the program
+would say. Once its last token is written the program is free again, so the model goes on from
+the phrase in its own words. If the text leaves the phrase, because another adapter's token won,
+the rest of the phrase is dropped, not resumed later. The phrase's own tokens are read like any
+others, so a phrase that holds a line break counts as one.
+[`checkpoint.entail.txt`](../scripts/entail/reasoning/checkpoint.entail.txt) uses a phrase to
+start a summary line in the reasoning. Only the sparse adapter says a phrase. `entail run` says
+it whole as one token, and `compile`, `graft` and `adapter --dense` refuse it. A state may still
+be called `phrase`: the word starts a phrase only when a quoted text follows it.
 
 ```
 only "TEXT", "TEXT" when LANE
@@ -407,6 +425,24 @@ reasoning block when the last 16 tokens have been written three times before ins
 Like `carry`, it reads the text token by token, so `entail run`, `entail run --file` and
 the sparse adapter run it, and `compile`, `graft` and `adapter --dense` refuse it. Its memory
 is not fixed: it keeps one id and one table entry per token for each run length named.
+
+## Counting within a lane, and acting at a line break
+
+No primitive is needed for "every N tokens of reasoning, at the next line break". A count that
+restarts is a carry gated by the lane, and a line break is a token fact:
+
+```
+state since, last_since, last_mark, mark
+carry last_since from since
+carry last_mark from mark
+entail since = last_since + 1 when thinking, not last_mark    # restarts after each mark
+entail mark when since >= N, newline, thinking                # fires at the first break after N
+emit phrase "{NOTE}" when mark
+```
+
+`since` keeps counting while it waits for the break, so the threshold holds until a break
+comes. The mark resets it on the next token, which is the phrase's first token.
+[`checkpoint.entail.txt`](../scripts/entail/reasoning/checkpoint.entail.txt) is the whole program.
 
 ## The start of the text
 

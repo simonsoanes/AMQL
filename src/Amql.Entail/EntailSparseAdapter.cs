@@ -65,7 +65,13 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         }
         _first = new double[plan.Lanes];
         _outputs = new float[plan.Manifest.Outputs.Count];
+        _phrase = new (int, int)[_ring.Length];
     }
+
+    /// <summary>After each position in the ring: the phrase under way (its output row) and the
+    /// index of its token that must come next, or <see cref="NoPhrase"/>.</summary>
+    private readonly (int Output, int Next)[] _phrase;
+    private static readonly (int Output, int Next) NoPhrase = (-1, 0);
 
     public EntailAdapterManifest Manifest => _plan.Manifest;
 
@@ -212,7 +218,36 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         {
             _outputs[i] = (float)x[_plan.Outputs[i]];
         }
+
+        // A phrase under way says its next token, whatever else the program would say, for as
+        // long as the text follows it; a token that departs from it (another adapter's word won)
+        // ends it. Its place is kept per position, so a rewind takes it back with the rows.
+        int at = _position - 1;
+        var place = at > 0 ? _phrase[(at - 1) % _phrase.Length] : NoPhrase;
+        _phrase[at % _phrase.Length] = NoPhrase;
+        if (place.Output >= 0)
+        {
+            var phrase = _plan.Manifest.Outputs[place.Output].Tokens;
+            if (partnerToken == phrase[place.Next] && place.Next + 1 < phrase.Count)
+            {
+                _phrase[at % _phrase.Length] = (place.Output, place.Next + 1);
+                return EntailVerdict.Saying(phrase[place.Next + 1]);
+            }
+        }
+
         var verdict = EntailVerdict.Read(_plan.Manifest, _outputs);
+        // The first emit that fires is what is said (as in EntailVerdict.Read); a phrase begins there.
+        foreach (var o in _plan.Manifest.Outputs)
+        {
+            if (o.Kind is EntailOutputKind.Say or EntailOutputKind.End && _outputs[o.Row] > 0.5f)
+            {
+                if (o.Kind == EntailOutputKind.Say && o.Tokens.Count > 1)
+                {
+                    _phrase[at % _phrase.Length] = (o.Row, 0);
+                }
+                break;
+            }
+        }
         // A repeat ban names no token of its own: it rules out whatever continued the
         // earlier run, which only the text so far can say.
         foreach (var o in _plan.Manifest.Outputs)
@@ -333,13 +368,14 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         /// reaches 0; a carry one more than the lane it copies; a head its offset more than what it
         /// reads (its pointer's lanes too); a neuron as far as its inputs. Worked to a fixed point,
         /// since a head reads the finished rows of earlier tokens. A cycle through a carry, such as
-        /// a count, never settles: such a program, and one with a repeat, depends on the whole text.
+        /// a count, never settles: such a program, and one with a repeat or a phrase, depends on the whole text.
         /// </summary>
         public int? Reach { get; }
 
         private static int? ReachOf(EntailProgram p)
         {
-            if (p.Repeats.Count > 0)
+            // A phrase keeps its place from token to token, however long it is.
+            if (p.Repeats.Count > 0 || p.Phrases.Count > 0)
             {
                 return null;
             }
