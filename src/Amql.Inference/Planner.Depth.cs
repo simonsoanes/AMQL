@@ -194,23 +194,7 @@ public static partial class Planner
         {
             throw new UnsupportedOperatorException("a depth loop over recurrent, short-conv or gated-residual layers has no managed implementation");
         }
-        int core = loop.End - loop.Start;
-        var visits = new List<LayerVisit>();
-        for (int l = 0; l < loop.Start; l++)
-        {
-            visits.Add(new LayerVisit(l, 0, l));
-        }
-        for (int pass = 0; pass < loop.Passes; pass++)
-        {
-            for (int l = loop.Start; l < loop.End; l++)
-            {
-                visits.Add(new LayerVisit(l, pass, pass == 0 ? l : numLayers + (pass - 1) * core + (l - loop.Start)));
-            }
-        }
-        for (int l = loop.End; l < numLayers; l++)
-        {
-            visits.Add(new LayerVisit(l, 0, l));
-        }
+        var visits = LoopDepth.Visits(numLayers, loop.Start, loop.End, loop.Passes);
         return (new DepthLoopOp
         {
             Start = loop.Start,

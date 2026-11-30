@@ -199,6 +199,9 @@ public sealed partial class GenericRuntime
         List<float[]>? messageBank = null;
         float[]? messageOut = null;
         var schedule = _plan.Schedule;
+        var exit = loop is not null ? LoopExit : null;
+        float[]? passOutput = null;
+        LastLoopPasses = loop?.Passes ?? 0;
         for (int v = 0; v < schedule.Count; v++)
         {
             var visit = schedule[v];
@@ -224,6 +227,16 @@ public sealed partial class GenericRuntime
             _currentVisit = v;
             h = RunRowLayer(visit.Layer, layer, Slot(visit.CacheSlot), h, bank, messages);
             VisitOutputCapture?.Invoke(v, h);
+            if (exit is not null && visit.Layer == loop!.End - 1 && visit.Pass < loop.Passes - 1)
+            {
+                // The end of a pass that is not the last: the token leaves when it has settled.
+                if (passOutput is not null && exit.Exits(visit.Pass + 1, LoopDepth.RelativeChange(h, passOutput)))
+                {
+                    v = SkipPasses(schedule, v, visit.Pass);
+                    LastLoopPasses = visit.Pass + 1;
+                }
+                passOutput = h;
+            }
         }
         _lastBank = bank;
         SessionPosition++;

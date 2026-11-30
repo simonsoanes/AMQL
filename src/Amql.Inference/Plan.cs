@@ -584,6 +584,14 @@ public sealed class ComponentOpPlan
         DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual,
     };
 
+    /// <summary>The same plan with its loop and schedule replaced (see <see cref="LoopDepth.WithPasses"/>).</summary>
+    internal ComponentOpPlan WithLoop(DepthLoopOp loop, IReadOnlyList<LayerVisit> visits) => new()
+    {
+        ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter,
+        DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual,
+    };
+
     public int HiddenSize => FinalMixer?.HiddenSize ?? FinalNorm!.Width;
 
     /// <summary>Parallel residual streams: 1, or the gated residual's count.</summary>

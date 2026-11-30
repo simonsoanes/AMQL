@@ -15,6 +15,11 @@ public static partial class Planner
     public static ComponentOpPlan Plan(Vindex3Container container, string componentId, OperandStore store)
     {
         var plan = PlanStack(container, componentId, store);
+        if (LoopDepth.RequestedIterations is not null && (plan.DepthLoop is not null ||
+            container.Graph?.Component(componentId).Role == ComponentRole.PrimaryText))
+        {
+            plan = LoopDepth.ApplyRequested(plan);
+        }
         return container.Graph is { } graph && graph.Component(componentId).Role == ComponentRole.PrimaryText &&
                DrafterPlan.Build(graph, store, plan) is { } drafter
             ? plan.With(drafter)
