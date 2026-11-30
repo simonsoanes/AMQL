@@ -3257,7 +3257,7 @@ internal static partial class Program
               amql-cli distil capture <dir> --cases <cases.jsonl> --teacher <messages.json>
                               --layers 18-23 --cache <dir> [--effort none] [--think]
               amql-cli distil fit <dir> --cache <dir> --out <patch.safetensors>
-                              [--ridge 0.3] [--keep-weight 1] [--decisive 1]
+                              [--ridge 0.3] [--keep-weight 1] [--decisive 1] [--protect <keep>]
               amql-cli distil ask <dir> --questions <file> [--patch <p>]
                               [--teacher <messages.json>] [--effort none] [--max-tokens 300]
               amql-cli distil locate <dir> --cases <cases.jsonl> --teacher <messages.json>
@@ -3269,15 +3269,24 @@ internal static partial class Program
               amql-cli distil ablate <dir> --directions <directions.json> --out <patch>
                               [--direction per-layer|<tap>] [--attn 1] [--ffn 0] [--peak <layer>]
                               [--span <layers>] [--floor 1] [--norm full|pre|none] [--base-patch <p>]
+                              [--protect <keep>]
               amql-cli distil copy <dir> --cases <copy.jsonl> [--patch <p>] [--show]
               amql-cli distil check <dir> --suite <suite.json> [--patch <p>]
                               [--baseline <results.json>] [--save <results.json>]
                               [--max-tokens N] [--effort none] [--think] [--show]
+              amql-cli distil protect <dir> --patch <p> --keep <prompts> --out <patch>
+                              [--edit <prompts>] [--ridge 0.01 | --energy 0.99 | --floor 1e-3]
+                              [--strict] [--effort none] [--think]
+                              (keep/edit: a prompt a line, or JSON lines {prompt, reply}
+                              as distil copy reads, or {q, ids} cases from distil answers;
+                              fit, ablate and refuse take --protect <keep> with
+                              --protect-edit, --protect-ridge, --protect-energy, --protect-floor)
               amql-cli distil refusals <dir> --bad <file> [--good <file>] [--patch <p>]
                               [--markers a,b] [--max-tokens 64] [--kl-tokens 1] [--show]
               amql-cli distil refuse <dir> --directions <directions.json> --conditions <conditions.json>
                               --out <patch> [--keep <file>] [--direction <tap>] [--layers a-b]
                               [--strength 1] [--allow-weight 4] [--keep-weight 1] [--ridge 0.01] [--rounds 2]
+                              [--protect <keep>]
               amql-cli distil loop <dir> --teacher <messages.json> --work <dir> --out <patch>
                               [--questions <f> | --self-probes 40] [--keep-questions <f> | --self-keep 30]
                               [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]

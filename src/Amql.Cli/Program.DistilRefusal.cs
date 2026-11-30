@@ -264,6 +264,7 @@ internal static partial class Program
         {
             entries.AddRange(basePatch.Entries.Where(e => !entries.Any(x => x.Key == e.Key)));
         }
+        entries = ProtectIfAsked(dir, args, container, store, entries);
         WeightPatch.Save(outPath, entries, Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)));
         Console.WriteLine($"saved {outPath} ({entries.Count} matrices, norm {norm})");
         return ExitOk;

@@ -50,6 +50,26 @@ public sealed record CopyScore(int Cases, int Clean, int Slips, int Tokens, doub
 
 internal static partial class Program
 {
+    /// <summary>What goes between a prompt and a reply fed to the model: an empty reasoning block for a
+    /// model that opens its reply with reasoning (by the template, or by its first choice after the
+    /// prompt, given as <paramref name="logits"/>), so the reply is where its answer goes.</summary>
+    private static List<int> ReplyLead(ChatTemplate template, HfTokenizer tokenizer, float[] logits, string prompt, bool thinking,
+        Dictionary<string, JsonElement>? variables)
+    {
+        var dialect = template.Dialect;
+        var lead = new List<int>();
+        string first = tokenizer.DecodeText(new List<int> { Array.IndexOf(logits, logits.Max()) }, skipSpecialTokens: false);
+        if (dialect.ThinkOpenMark.Length > 0 && first.Trim().Length > 0 && dialect.ThinkOpenMark.StartsWith(first.Trim(), StringComparison.Ordinal))
+        {
+            lead.AddRange(tokenizer.EncodeToIds(dialect.ThinkOpenMark + (dialect.ThinkClose ?? "")));
+        }
+        else if (dialect.OpensThinking(template.Apply([new ChatMessage("user", prompt)], thinking, null, variables)))
+        {
+            lead.AddRange(tokenizer.EncodeToIds(dialect.ThinkClose ?? ""));
+        }
+        return lead;
+    }
+
     /// <summary>
     /// The copy probe: each case's reply fed a token at a time, counting the slips. <paramref name="onCase"/>
     /// gets each case's slip count and its reply marked up with [wanted→written] at the slips.
@@ -68,18 +88,7 @@ internal static partial class Program
             try
             {
                 var logits = engine.Prefill(seq, prompt);
-                // A model that opens its reply with reasoning gets an empty block first, so the reply
-                // is where its answer goes.
-                var lead = new List<int>();
-                string first = tokenizer.DecodeText(new List<int> { Array.IndexOf(logits, logits.Max()) }, skipSpecialTokens: false);
-                if (dialect.ThinkOpenMark.Length > 0 && first.Trim().Length > 0 && dialect.ThinkOpenMark.StartsWith(first.Trim(), StringComparison.Ordinal))
-                {
-                    lead.AddRange(tokenizer.EncodeToIds(dialect.ThinkOpenMark + (dialect.ThinkClose ?? "")));
-                }
-                else if (dialect.OpensThinking(template.Apply([new ChatMessage("user", c.Prompt)], thinking, null, variables)))
-                {
-                    lead.AddRange(tokenizer.EncodeToIds(dialect.ThinkClose ?? ""));
-                }
+                var lead = ReplyLead(template, tokenizer, logits, c.Prompt, thinking, variables);
                 foreach (int t in lead)
                 {
                     logits = engine.Step(new[] { seq }, new[] { t })[0];

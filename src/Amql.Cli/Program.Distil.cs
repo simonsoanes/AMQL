@@ -50,7 +50,8 @@ internal static partial class Program
         "copy" => DistilCopy(args[1..]),
         "lens" => DistilLens(args[1..]),
         "check" => DistilCheck(args[1..]),
-        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals, copy, lens or check (see --help)"),
+        "protect" => DistilProtect(args[1..]),
+        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals, copy, lens, check or protect (see --help)"),
     };
 
     /// <summary>The teacher's messages (a JSON array of {role, content}) put ahead of each question.</summary>
@@ -444,6 +445,7 @@ internal static partial class Program
         {
             entries.AddRange(basePatch.Entries.Where(e => !entries.Any(x => x.Key == e.Key)));
         }
+        entries = ProtectIfAsked(dir, args, container, store, entries);
         WeightPatch.Save(outPath, entries, Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)));
         Console.WriteLine($"saved {outPath}");
         return ExitOk;

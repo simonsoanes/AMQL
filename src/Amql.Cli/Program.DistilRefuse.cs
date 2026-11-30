@@ -261,7 +261,8 @@ internal static partial class Program
             }
         }
         var patch = Current() ?? throw new CliException("nothing was edited");
-        WeightPatch.Save(outPath, patch.Entries, Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)));
+        var entries = ProtectIfAsked(dir, args, container, store, patch.Entries.ToList());
+        WeightPatch.Save(outPath, entries, Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)));
         Console.WriteLine($"saved {outPath} ({refuse.Count} prompts to refuse over {conditions.Count} condition(s), {allow.Count} allowed, {keepPrompts.Count} kept)");
         return ExitOk;
     }

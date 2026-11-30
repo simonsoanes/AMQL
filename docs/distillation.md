@@ -198,6 +198,53 @@ that everyday prompts are still answered and harmful ones still refused, drift o
 and 16 of the reasoning bench's problems. Only copy and the everyday check have floors. The others are
 judged against the baseline, because where a model starts on them depends on the model.
 
+## Protecting what a keep set uses
+
+Keep prompts in a fit hold their rows in place, but only the rows the fit sees, and only as hard as
+their weight. `distil protect` is a guard that works on any patch, from any command: the edit is
+rewritten so that the matrices it changes no longer move the inputs a keep set feeds them.
+
+For a patched matrix W (out × in) with update ΔW, let G = Σ x xᵀ be the Gram of its inputs over every
+row of the keep prompts (every visit, on a looped model). The edit moves those outputs by
+tr(ΔW G ΔWᵀ) in squared length. Protection constrains ΔW to the input directions G does not use:
+
+- **soft** (the default): ΔW' = ΔW·λ(G + λI)⁻¹, with λ = `--ridge` × trace(G)/in, the mean eigenvalue.
+  This is the closest update to ΔW once each unit of keep damage has a price, the same relative ridge
+  as `fit` and `refuse`. Along an eigenvector of G with eigenvalue σ, the edit keeps λ/(σ + λ) of itself.
+- **hard**: ΔW' = ΔW·(I − UUᵀ), where U holds G's leading eigenvectors. `--energy e` blocks those that
+  hold the share e of the keep inputs' energy (trace). `--floor f` blocks every eigenvalue from f times
+  the largest. After this, ΔW'·x is zero for any keep input in the blocked span. It takes a full
+  eigendecomposition on the CPU, about a minute for a matrix a few thousand inputs wide.
+
+The Grams come from the model without the patch. If every edited matrix leaves its keep inputs alone,
+each layer sees the keep inputs it saw before, so the guard holds through the whole stack. For that
+reason, run it against the unbaked container.
+
+```powershell
+amql-cli distil protect <dir> --patch edit.safetensors --keep keep.jsonl --edit edit.txt --out edit-protected.safetensors
+amql-cli distil copy <dir> --cases heldout-copy.jsonl --patch edit-protected.safetensors --effort none
+```
+
+- **`--keep` and `--edit`** take a prompt a line. They also take JSON lines: `{prompt, reply}` as
+  `distil copy` reads them (the prompt, an empty reasoning block where the model opens one, then the
+  reply), or `{q, ids}` cases from `distil answers`. A reply matters wherever the behaviour to keep is
+  in the reply: copying happens while the model writes names, not while it reads them.
+- **The report** gives one line a matrix. Keep damage is shown before and after, as
+  tr(ΔW G ΔWᵀ) / tr(W G Wᵀ), the share of what W itself passes on the keep inputs. With `--edit` it
+  also shows how much of the edit's effect on its own prompts survives, tr(ΔW' G_edit ΔW'ᵀ) /
+  tr(ΔW G_edit ΔWᵀ). It ends with the same figures summed over the matrices. An edit whose
+  directions the keep set also uses cannot keep both; the report shows how much was given up.
+- **What it can protect.** Protection needs the matrix's input to be collected, so it covers what the
+  engine's calibration collects. That is the attention (or linear attention) output projection on every
+  model. On the batched path it also covers the q, k and v projections, linear attention's input
+  projections, and the dense FFN's gate, up and down. Embeddings, norm gains, convs, routed experts and
+  routers, the output head, and on a looped model everything but the output projection, are listed as
+  `unprotected` with the reason. They are kept as they were, or refused with `--strict`.
+
+`fit`, `ablate` and `refuse` take `--protect <keep>` (with `--protect-edit`, `--protect-ridge`,
+`--protect-energy` or `--protect-floor`) and protect their patch before writing it. `loop` does not:
+its rounds are scored on the unprotected edit, so run `protect` on its output and score that.
+
 ## Ablating a refusal along its direction
 
 A refusal (or any behaviour that one set of prompts shows and another does not) can be read off the
