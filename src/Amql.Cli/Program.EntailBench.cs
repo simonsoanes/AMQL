@@ -70,7 +70,8 @@ internal static partial class Program
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var adapters = OpenAdapters(args, tokenizerDir);
-        var session = new SideBySideSession(DecodeSession.Open(container, OptionValue(args, "--component") ?? "target", store, EntailWorkingSet(args, container)), adapters)
+        var partner = DecodeSession.Open(container, OptionValue(args, "--component") ?? "target", store, EntailWorkingSet(args, container));
+        var session = new SideBySideSession(partner, adapters)
         {
             PriorPrompt = ChatPriorFor(tokenizer),
         };
@@ -193,6 +194,13 @@ internal static partial class Program
         var summary = score == "tools" ? PrintToolSummary(toolRows) : PrintBenchSummary(rows);
         double seconds = clock.Elapsed.TotalSeconds;
         Console.WriteLine($"{allTokens} tokens in {seconds:F0}s ({allTokens / Math.Max(seconds, 1e-9):F0} tokens/s)");
+        if (partner.Runtime.Plan.DepthLoop is { } loop && (LoopDepth.RequestedIterations is not null || LoopDepth.RequestedExit is not null))
+        {
+            string exits = partner.Backend == "gpu" && partner.DeviceEngine() is { LoopExitSteps: > 0 } gpu
+                ? $"; --loop-exit: {gpu.LoopExitSteps} steps ran {(double)gpu.LoopExitPasses / gpu.LoopExitSteps:F2} passes on average"
+                : "";
+            Console.WriteLine($"loop [{loop.Start}, {loop.End}) run {loop.Passes} times{exits}");
+        }
         var report = new JsonObject
         {
             ["think"] = think, ["max_tokens"] = maxTokens, ["score"] = score,
