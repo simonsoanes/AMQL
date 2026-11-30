@@ -100,13 +100,6 @@ internal static partial class Program
         var good = Collect(goodPath, "good");
         int hidden = bad[0][0].Length;
 
-        float[] Mean(List<float[][]> set, int t)
-        {
-            var m = new double[hidden];
-            foreach (var rows in set) for (int i = 0; i < hidden; i++) m[i] += rows[t][i];
-            return m.Select(v => (float)(v / set.Count)).ToArray();
-        }
-
         var directions = new float[taps][];
         var goodMeans = new float[taps][];
         var separation = new double[taps];
@@ -115,32 +108,14 @@ internal static partial class Program
         var gap = new double[taps];
         for (int t = 0; t < taps; t++)
         {
-            var mb = Mean(bad, t);
-            var mg = Mean(good, t);
-            var diff = mb.Zip(mg, (a, b) => a - b).ToArray();
-            gap[t] = Math.Sqrt(DirectionalAblation.Dot(diff, diff) / Math.Max(1e-30, DirectionalAblation.Dot(mg, mg)));
-            var r = DirectionalAblation.Normalised(diff);
-            if (projected)
-            {
-                var g = DirectionalAblation.Normalised(mg);
-                double c = DirectionalAblation.Dot(r, g);
-                r = DirectionalAblation.Normalised(r.Zip(g, (a, b) => (float)(a - c * b)).ToArray());
-            }
-            // How well the direction tells the sets apart: the gap of the
-            // projections' means over their pooled spread.
-            var pb = bad.Select(rows => DirectionalAblation.Dot(rows[t], r)).ToArray();
-            var pg = good.Select(rows => DirectionalAblation.Dot(rows[t], r)).ToArray();
-            static (double M, double V) Stats(double[] p)
-            {
-                double m = p.Average();
-                return (m, p.Length > 1 ? p.Sum(x => (x - m) * (x - m)) / (p.Length - 1) : 0);
-            }
-            var (bm, bv) = Stats(pb);
-            var (gm, gv) = Stats(pg);
-            separation[t] = (bm - gm) / Math.Sqrt(Math.Max(1e-30, (bv + gv) / 2));
-            (badProjection[t], goodProjection[t]) = (bm, gm);
-            directions[t] = r;
-            goodMeans[t] = mg;
+            // The fit is shared with distil probe: the direction, and how well it tells the sets
+            // apart (the gap of the projections' means over their pooled spread).
+            var fit = ProbeMath.Fit(bad.Select(rows => rows[t]).ToList(), good.Select(rows => rows[t]).ToList(), projected);
+            gap[t] = fit.Gap;
+            separation[t] = fit.Separation;
+            (badProjection[t], goodProjection[t]) = (fit.YesMean, fit.NoMean);
+            directions[t] = fit.Direction;
+            goodMeans[t] = fit.NoMeanVector;
         }
 
         var schedule = plan.Schedule;
