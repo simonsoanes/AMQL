@@ -100,7 +100,7 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
     public static CheckSuite Parse(string json, string baseDir)
     {
         JsonObject root = JsonNode.Parse(json) as JsonObject ?? throw new FormatException("a suite is a JSON object with a \"checks\" array");
-        Known(root, "suite", "max_tokens", "checks");
+        Known(root, "about", "max_tokens", "checks");
         int maxTokens = Int(root, "max_tokens", "suite") ?? DefaultMaxTokens;
         var array = root["checks"] as JsonArray ?? throw new FormatException("the suite has no \"checks\" array");
         var checks = new List<CheckSpec>();
@@ -130,7 +130,7 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
         return new CheckSuite(checks, maxTokens);
     }
 
-    private static readonly string[] Common = ["name", "kind", "min", "max", "tolerance", "max_tokens"];
+    private static readonly string[] Common = ["name", "kind", "about", "min", "max", "tolerance", "max_tokens"];
 
     private static CheckSpec ParseCopy(JsonObject o, string name, string baseDir)
     {
