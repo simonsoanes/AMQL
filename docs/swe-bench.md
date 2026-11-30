@@ -114,6 +114,7 @@ model:
 | 4 | + `"1"` and `1` compare as the same call; a short value that opens with a mark names one | 5/11 |
 | 5 | + every tool with a stale call is withheld; stop-circling's backstop is left to the server (`--const BUDGET=4096`) | 6/11 |
 | 6 | + `--copy-prior` (experimental) | (stopped after 5 tasks: 1, where run 5 had 3) |
+| 7 | run 5 + a name-first call may open after an announcing colon | 4/11 |
 
 What each fixed:
 
@@ -128,7 +129,7 @@ What each fixed:
 - **Loops (runs 4 and 5).** The harness writes a call's numbers back as strings, so the guard never matched the
   model's own repeats (29 identical test runs). A refused re-run also turned into another kind of re-run.
 
-Single greedy runs are noisy. A change upstream sends a task down a different path, so a task that passed in one
+With every fix in, four runs gave 5, 5, 6 and 4 of 11: about 5 on average, against 2 at the baseline. Single greedy runs are noisy. A change upstream sends a task down a different path, so a task that passed in one
 run can fail in the next (lru-cache-recency in run 5, after its own edit broke the build). Compare runs on the
 total, not task by task.
 
