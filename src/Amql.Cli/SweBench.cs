@@ -231,8 +231,12 @@ internal static class SweBench
             prompt, completion, clock.Elapsed.TotalSeconds, error ?? (grade.Built ? null : $"does not build: {grade.BuildError}"));
     }
 
+    /// <summary>The relation <c>--check-before-finish</c> sends (amql-server's <c>check_before_finish</c>):
+    /// after an edit, a build or a test run before the turn ends or reports completion.</summary>
+    private const string CheckBeforeFinish = "edit_file|create_file:run_build|run_tests:report_completion";
+
     // swe-bench run --endpoint <url> [--model m] [--tasks dir] [--task a,b] [--attempts 1] [--max-tokens 4096]
-    //   [--no-think | --effort e] [--temperature 0] [--out <dir>] [--quiet]
+    //   [--no-think | --effort e] [--temperature 0] [--out <dir>] [--quiet] [--check-before-finish]
     private static int RunTasks(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
     {
         string endpoint = (option(args, "--endpoint") ?? "http://127.0.0.1:8080/v1").TrimEnd('/');
@@ -253,6 +257,12 @@ internal static class SweBench
         if (option(args, "--effort") is { } effort)
         {
             sampling["reasoning_effort"] = effort;
+        }
+        // amql-server's check-before-finish rule, for this toolset: after an edit, the turn may not end
+        // (no call, or report_completion) before a build or a test run. Other servers ignore the field.
+        if (has(args, "--check-before-finish"))
+        {
+            sampling["check_before_finish"] = CheckBeforeFinish;
         }
         if (outDir is not null)
         {

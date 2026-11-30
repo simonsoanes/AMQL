@@ -3285,6 +3285,7 @@ internal static partial class Program
               amql-cli swe-bench run --endpoint <url/v1> [--model <id>] [--tasks benchmarks/swe]
                               [--task a,b] [--attempts 1] [--effort low | --no-think]
                               [--max-tokens 4096] [--temperature 0] [--out <dir>] [--quiet]
+                              [--check-before-finish]
               amql-cli swe-bench check [--tasks benchmarks/swe] [--task a,b]
               amql-cli swe-bench tools
               amql-cli help
@@ -3513,7 +3514,9 @@ internal static partial class Program
             compiled and run in memory under an API allow-list and a step
             budget, and the terminal is a virtual shell. run writes
             report.json and each task's messages and changed files under
-            --out; --attempts N also reports pass@N. check proves each
+            --out; --attempts N also reports pass@N; --check-before-finish
+            asks amql-server to make the model build or test after an edit
+            before it ends a turn or reports completion. check proves each
             task: repo/ builds and passes its own tests, its fail_to_pass
             tests fail, and every named test passes with solution/ laid
             over it. tools prints the tool definitions the model gets.
