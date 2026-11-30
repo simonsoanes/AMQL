@@ -347,4 +347,83 @@ public class FactEditTests
         Assert.True(Distance(model.Residual([7, 20], 1), want) < 1e-3);
         Assert.Equal(1, result.Solves);
     }
+
+    /// <summary>A model whose readings of some facts' prompts are spoilt in given rounds (counted by
+    /// <see cref="SetPatch"/> calls): the target token's logit is pushed to the bottom.</summary>
+    private sealed class SpoiltRounds(LinearModel inner, Dictionary<int, int[]> spoilt) : IFactModel
+    {
+        private int _round;
+
+        public IReadOnlyDictionary<int, float[]>? Last { get; private set; }
+
+        public IReadOnlyList<int> Layers => inner.Layers;
+
+        public int OutputWidth => inner.OutputWidth;
+
+        public int KeyWidth(int layer) => inner.KeyWidth(layer);
+
+        public double[]? OutputScale(int layer) => inner.OutputScale(layer);
+
+        public void SetPatch(IReadOnlyDictionary<int, float[]> deltas)
+        {
+            _round++;
+            Last = deltas;
+            inner.SetPatch(deltas);
+        }
+
+        public IReadOnlyList<FactRowReading> Read(int[] ids, IReadOnlyList<int> rows, FactRead what)
+        {
+            var read = inner.Read(ids, rows, what);
+            if (!spoilt.TryGetValue(_round, out var facts) || ids[0] != 7 || !facts.Contains(ids[1] - 20)) return read;
+            return read.Select(r =>
+            {
+                var logits = (float[])r.Logits.Clone();
+                for (int t = 0; t < 5; t++) logits[t] = -100;   // every fact target falls below token 5
+                return r with { Logits = logits };
+            }).ToList();
+        }
+
+        public (double[] Gram, long Rows)? GeneralGram(int layer) => inner.GeneralGram(layer);
+    }
+
+    [Fact]
+    public void TheBestRoundIsKeptNotTheLast()
+    {
+        int[] targets = [4, 0, 1];
+        var cases = new List<FactCase>();
+        for (int i = 0; i < targets.Length; i++)
+        {
+            int subject = 20 + i, other = targets[(i + 1) % targets.Length];
+            cases.Add(new FactCase($"fact {i}",
+                new FactProbe([7, subject], [1], [targets[i]]), [1],
+                [LinearModel.Teach, targets[i], 7, subject], [3], [3],
+                [LinearModel.Control, other, 7, subject], [3], [],
+                [new FactNeighbour(new FactProbe([7, 30 + i], [1], []), [1])]));
+        }
+        // Round 1: facts 1 and 2 spoilt; round 2: fact 2 only; round 3: facts 1 and 2 again.
+        var model = new SpoiltRounds(new LinearModel(), new() { [1] = [1, 2], [2] = [2], [3] = [1, 2] });
+        var log = new List<string>();
+        var result = FactEditor.Run(model, cases, new FactEditOptions(Rounds: 3, GeneralWeight: 0.01, Ridge: 1e-6), log.Add);
+
+        Assert.Equal(3, result.Solves);
+        Assert.Equal(2, result.KeptRound);
+        Assert.Equal(2, result.After.Count(s => s.Prompt.AllTop));
+        Assert.Contains("keeping round 2's patch, not round 3's", result.KeptWhy);
+        Assert.Contains("2 facts right at every target token against 1", result.KeptWhy);
+        Assert.Equal(result.KeptWhy, log[^1]);
+        Assert.Same(result.Deltas, model.Last);   // the model is left under the kept patch
+    }
+
+    [Fact]
+    public void RoundsRankByFactsThenNeighboursKeptThenKl()
+    {
+        Assert.True(new FactRoundScore(7, 17, 0.5).Beats(new FactRoundScore(6, 20, 0.0)));
+        Assert.True(new FactRoundScore(7, 20, 0.5).Beats(new FactRoundScore(7, 17, 0.0)));
+        Assert.True(new FactRoundScore(7, 20, 0.1).Beats(new FactRoundScore(7, 20, 0.2)));
+        Assert.False(new FactRoundScore(7, 20, 0.2).Beats(new FactRoundScore(7, 20, 0.2)));   // a tie keeps the earlier
+        Assert.Contains("20 neighbour first choices kept against 17",
+            FactEditor.KeptWhy(2, new FactRoundScore(7, 20, 0), 3, new FactRoundScore(7, 17, 0)));
+        Assert.Equal("keeping round 3's patch: no earlier round was better",
+            FactEditor.KeptWhy(3, new FactRoundScore(7, 20, 0), 3, new FactRoundScore(7, 20, 0)));
+    }
 }

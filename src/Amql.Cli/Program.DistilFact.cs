@@ -248,6 +248,8 @@ internal static partial class Program
                     $"note: the teacher gives fact {c + 1}'s first target token only p {result.TeacherFirstProb[c]:F3}, so its value may not carry the fact (give it a \"teacher\" statement)"));
             }
         }
+        bool protect = OptionValue(args, "--protect") is not null;
+        if (protect) Console.WriteLine("per fact, the edit as solved, before protection (measured again under the protected patch below):");
         foreach (var line in FactEditor.Report(cases, result)) Console.WriteLine(line);
         if (result.Deltas.Count == 0) throw new CliException("nothing was edited");
 
@@ -263,8 +265,24 @@ internal static partial class Program
             entries.Add(new WeightPatchEntry(m.ObjectId, m.TensorName, store.Resolve(m).Shape, delta));
         }
         entries = ProtectIfAsked(dir, args, container, store, entries);
+        if (protect)
+        {
+            // Protection rewrites the deltas, so the facts and neighbours are read again under what is written.
+            var byKey = entries.ToDictionary(e => e.Key, StringComparer.Ordinal);
+            var written = new Dictionary<int, float[]>();
+            foreach (int l in result.Deltas.Keys)
+            {
+                var m = MixerOut(plan, l);
+                written[l] = byKey.TryGetValue(m.ObjectId + "/" + m.TensorName, out var e) ? e.Delta : result.Deltas[l];
+            }
+            model.SetPatch(written);
+            var (protectedState, _, _) = FactEditor.Measure(model, cases);
+            Console.WriteLine($"under the protected patch: {FactEditor.Counts(protectedState, result.Before)}");
+            Console.WriteLine("per fact, the protected patch as written:");
+            foreach (var line in FactEditor.Report(cases, result with { Deltas = written, After = protectedState })) Console.WriteLine(line);
+        }
         WeightPatch.Save(outPath, entries, Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)));
-        Console.WriteLine($"saved {outPath} ({cases.Count} facts over {result.Solves} round(s))");
+        Console.WriteLine($"saved {outPath} ({cases.Count} facts; round {result.KeptRound} of {result.Solves} solved kept)");
         return ExitOk;
     }
 

@@ -369,8 +369,27 @@ public sealed record FactProbeScore(double[] LogProbs, int[] Ranks, float[][] Lo
 public sealed record FactState(FactProbeScore Prompt, IReadOnlyList<FactProbeScore> Paraphrases, IReadOnlyList<FactProbeScore> Neighbours);
 
 /// <summary>What a fact edit did: the deltas (beyond the unpatched model) and the states before and after.</summary>
+/// <remarks><see cref="Deltas"/> and <see cref="After"/> are the best round's (<see cref="KeptRound"/>, 0 when nothing
+/// was solved), which need not be the last; <see cref="KeptWhy"/> says why it was kept.</remarks>
 public sealed record FactEditResult(Dictionary<int, float[]> Deltas, IReadOnlyList<FactState> Before, IReadOnlyList<FactState> After,
-    IReadOnlyList<double> TeacherFirstProb, int Solves);
+    IReadOnlyList<double> TeacherFirstProb, int Solves, int KeptRound = 0, string KeptWhy = "");
+
+/// <summary>How a round's reading ranks: facts right at every target token, then neighbour rows keeping
+/// their first choice, then (lower is better) the neighbours' mean KL from the unpatched model.</summary>
+public readonly record struct FactRoundScore(int Right, int Kept, double MeanKl)
+{
+    public static FactRoundScore Of(IReadOnlyList<FactState> now, IReadOnlyList<FactState> before)
+    {
+        var (kept, _, kl) = FactEditor.NeighbourDrift(now, before);
+        return new FactRoundScore(now.Count(s => s.Prompt.AllTop), kept, kl);
+    }
+
+    /// <summary>Whether this reading is strictly better than <paramref name="other"/>.</summary>
+    public bool Beats(FactRoundScore other) =>
+        Right != other.Right ? Right > other.Right
+        : Kept != other.Kept ? Kept > other.Kept
+        : MeanKl < other.MeanKl;
+}
 
 /// <summary>The fact edit's rounds over an <see cref="IFactModel"/> (see the file header).</summary>
 public static class FactEditor
@@ -391,34 +410,16 @@ public static class FactEditor
         var teacherFirst = new List<double>();
         List<FactState>? before = null, now = null;
         int solves = 0;
+        // The best round read so far (round 1 on): its patch, its reading and its score.
+        (int Round, Dictionary<int, float[]> Patch, List<FactState> State, FactRoundScore Score)? best = null;
+        FactRoundScore lastScore = default;
+        int lastRound = 0;
 
         for (int round = 0; ; round++)
         {
             if (round > 0) model.SetPatch(total);
-            var editReads = new List<FactRowReading[]>();
-            var neighbourReads = new List<FactRowReading[][]>();
-            now = [];
-            foreach (var c in cases)
-            {
-                var rows = new Rows([.. c.EditRows, .. c.Prompt.Rows]);
-                var read = model.Read(c.Prompt.Ids, rows.Sorted, FactRead.Keys | FactRead.Residual);
-                editReads.Add(c.EditRows.Select(r => read[rows[r]]).ToArray());
-                var prompt = FactProbeScore.Of(c.Prompt.Rows.Select(r => read[rows[r]].Logits).ToList(), c.Prompt.Tokens);
-                var paraphrases = c.Paraphrases.Select(p =>
-                    FactProbeScore.Of(model.Read(p.Ids, p.Rows, FactRead.Logits).Select(x => x.Logits).ToList(), p.Tokens)).ToList();
-                var nScores = new List<FactProbeScore>();
-                var nReads = new List<FactRowReading[]>();
-                foreach (var n in c.Neighbours)
-                {
-                    var nrows = new Rows([.. n.EditRows, .. n.Probe.Rows]);
-                    var nr = model.Read(n.Probe.Ids, nrows.Sorted, FactRead.Keys | FactRead.Residual);
-                    nReads.Add(n.EditRows.Select(r => nr[nrows[r]]).ToArray());
-                    var logits = n.Probe.Rows.Select(r => nr[nrows[r]].Logits).ToList();
-                    nScores.Add(FactProbeScore.Of(logits, n.Probe.Tokens.Length == n.Probe.Rows.Length ? n.Probe.Tokens : []));
-                }
-                neighbourReads.Add(nReads.ToArray());
-                now.Add(new FactState(prompt, paraphrases, nScores));
-            }
+            var (state, editReads, neighbourReads) = Measure(model, cases, keys: true);
+            now = state;
 
             if (round == 0)
             {
@@ -446,6 +447,15 @@ public static class FactEditor
                 }
             }
             log(RoundLine(round, now, before!));
+            if (round > 0)
+            {
+                var score = FactRoundScore.Of(now, before!);
+                if (best is null || score.Beats(best.Value.Score))
+                {
+                    best = (round, total.ToDictionary(x => x.Key, x => (float[])x.Value.Clone()), now, score);
+                }
+                (lastRound, lastScore) = (round, score);
+            }
             if (round >= options.Rounds || now.All(s => s.Prompt.AllTop) && round > 0) break;
             if (round == 0 && now.All(s => s.Prompt.AllTop))
             {
@@ -520,13 +530,64 @@ public static class FactEditor
             }
             solves++;
         }
-        return new FactEditResult(total, before!, now!, teacherFirst, solves);
+        if (best is not { } b) return new FactEditResult(total, before!, now!, teacherFirst, solves);
+        string why = KeptWhy(b.Round, b.Score, lastRound, lastScore);
+        log(why);
+        if (b.Round != lastRound) model.SetPatch(b.Patch);   // leave the model as the result says
+        return new FactEditResult(b.Patch, before!, b.State, teacherFirst, solves, b.Round, why);
+    }
+
+    /// <summary>Which round was kept and why, against the last round read.</summary>
+    public static string KeptWhy(int kept, FactRoundScore k, int last, FactRoundScore l)
+    {
+        if (kept == last) return $"keeping round {kept}'s patch: no earlier round was better";
+        string why = k.Right != l.Right ? $"{k.Right} facts right at every target token against {l.Right}"
+            : k.Kept != l.Kept ? $"the same facts right, and {k.Kept} neighbour first choices kept against {l.Kept}"
+            : string.Create(CultureInfo.InvariantCulture, $"the same facts right and neighbours kept, and neighbour KL {k.MeanKl:F4} against {l.MeanKl:F4}");
+        return $"keeping round {kept}'s patch, not round {last}'s (the last): {why}";
+    }
+
+    /// <summary>Reads every case under the model's current patch: the states, and (with <paramref name="keys"/>)
+    /// the keys and residuals at the edit rows and the neighbours' edit rows that a solve needs.</summary>
+    public static (List<FactState> States, List<FactRowReading[]> EditReads, List<FactRowReading[][]> NeighbourReads) Measure(
+        IFactModel model, IReadOnlyList<FactCase> cases, bool keys = false)
+    {
+        var what = keys ? FactRead.Keys | FactRead.Residual : FactRead.Logits;
+        var editReads = new List<FactRowReading[]>();
+        var neighbourReads = new List<FactRowReading[][]>();
+        var states = new List<FactState>();
+        foreach (var c in cases)
+        {
+            var rows = new Rows([.. c.EditRows, .. c.Prompt.Rows]);
+            var read = model.Read(c.Prompt.Ids, rows.Sorted, what);
+            editReads.Add(c.EditRows.Select(r => read[rows[r]]).ToArray());
+            var prompt = FactProbeScore.Of(c.Prompt.Rows.Select(r => read[rows[r]].Logits).ToList(), c.Prompt.Tokens);
+            var paraphrases = c.Paraphrases.Select(p =>
+                FactProbeScore.Of(model.Read(p.Ids, p.Rows, FactRead.Logits).Select(x => x.Logits).ToList(), p.Tokens)).ToList();
+            var nScores = new List<FactProbeScore>();
+            var nReads = new List<FactRowReading[]>();
+            foreach (var n in c.Neighbours)
+            {
+                var nrows = new Rows([.. n.EditRows, .. n.Probe.Rows]);
+                var nr = model.Read(n.Probe.Ids, nrows.Sorted, what);
+                nReads.Add(n.EditRows.Select(r => nr[nrows[r]]).ToArray());
+                var logits = n.Probe.Rows.Select(r => nr[nrows[r]].Logits).ToList();
+                nScores.Add(FactProbeScore.Of(logits, n.Probe.Tokens.Length == n.Probe.Rows.Length ? n.Probe.Tokens : []));
+            }
+            neighbourReads.Add(nReads.ToArray());
+            states.Add(new FactState(prompt, paraphrases, nScores));
+        }
+        return (states, editReads, neighbourReads);
     }
 
     private static float[] Key(FactRowReading r, int layer) =>
         r.Keys.TryGetValue(layer, out var k) ? k : throw new InvalidOperationException($"no key was read at layer {layer}");
 
-    private static string RoundLine(int round, IReadOnlyList<FactState> now, IReadOnlyList<FactState> before)
+    private static string RoundLine(int round, IReadOnlyList<FactState> now, IReadOnlyList<FactState> before) =>
+        $"{(round == 0 ? "unpatched" : $"after round {round}")}: {Counts(now, before)}";
+
+    /// <summary>The counts of a reading against the unpatched one, as the round lines give them.</summary>
+    public static string Counts(IReadOnlyList<FactState> now, IReadOnlyList<FactState> before)
     {
         int right = now.Count(s => s.Prompt.AllTop);
         double p = now.Average(s => s.Prompt.FirstProb);
@@ -535,7 +596,7 @@ public static class FactEditor
         string n = total == 0 ? "" : string.Create(CultureInfo.InvariantCulture, $"; neighbours' first choice kept {kept}/{total}, mean KL {kl:F4}");
         string pp = para == 0 ? "" : $"; paraphrases {paraRight}/{para}";
         return string.Create(CultureInfo.InvariantCulture,
-            $"{(round == 0 ? "unpatched" : $"after round {round}")}: {right}/{now.Count} facts right at every target token, mean p(first) {p:F3}{pp}{n}");
+            $"{right}/{now.Count} facts right at every target token, mean p(first) {p:F3}{pp}{n}");
     }
 
     /// <summary>Over every neighbour row: how many keep their first choice, out of how many, and the mean KL from before.</summary>

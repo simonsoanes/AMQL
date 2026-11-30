@@ -500,7 +500,10 @@ other subjects whose answers must not change, and with a `target` their probabil
    The update has the rank of the rows and costs one k×k Cholesky a layer.
 4. **Rounds.** Edits in early layers change later layers' keys. So each round measures the model again
    under the patch, solves for what is still short, and adds it. The loop stops after `--rounds` solves,
-   or once every fact's target is the first choice at every token.
+   or once every fact's target is the first choice at every token. A later round can be worse than an
+   earlier one, so the patch written is the best round's: most facts right at every target token, then
+   most neighbours keeping their first choice, then the lowest neighbour KL. The output says which round
+   was kept and why.
 
 ```powershell
 amql-cli distil fact <dir> --facts benchmarks/fact/invented.jsonl --general benchmarks/refusal/good.txt --effort none --out facts.safetensors
@@ -516,7 +519,9 @@ fact a `teacher` statement. Each round prints, per layer, the share of its step 
 far the neighbour rows end up from where they were, and how far an ordinary row moves, all relative to
 a step. At the end it prints each fact's target rank, its probability and its log p per token, before and
 after, on the prompt and paraphrases, with the neighbours' kept first choices and KL, and |ΔW|/|W| per
-layer. `--protect` constrains the patch as for the other writers. Bear in mind that hard protection can
+layer. `--protect` constrains the patch as for the other writers; the facts and neighbours are then
+read again under the protected patch and the table printed a second time, since the first is of the
+edit before protection. Bear in mind that hard protection can
 take the edit out with the keep span.
 
 By default `fact` edits the six layers nearest the end and reads the value after the last one. When facts
