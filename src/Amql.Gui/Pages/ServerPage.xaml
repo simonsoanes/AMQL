@@ -201,6 +201,9 @@
                             <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8"
                                        Text="Each of these turns off something the server does by default."/>
                             <WrapPanel x:Name="BehaviourPanel" Orientation="Horizontal"/>
+                            <TextBlock Text="Thinking budget (tokens a reply may think for; empty: no limit)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="ThinkingBudgetBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--thinking-budget N: a reply's thinking is closed after N tokens, at the end of a line, so the answer is written. A budget has measured better than unlimited thinking on small models."/>
                             <TextBlock Text="Stall rule (calls in a row that bring nothing new; empty: off)" Margin="0,12,0,4"/>
                             <TextBox x:Name="StallRuleBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
                                      ToolTip="--stall-rule K: at K such calls their tools are withheld and the reply goes on with the others; at 2K it makes no call"/>

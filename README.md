@@ -105,6 +105,11 @@ amql-cli prune <container> --out <dir> --target-bytes <size> [--approach provena
 amql-cli strip <container> --keep Q4_0|BF16|FP4|Q8_0|FP32 [--out <slim-dir>]
 amql-cli fine-tune <container> --data <pairs.tsv> --out <patch> [--lr 1e-4]
 amql-cli bake-predicate <container> --predicate "<rule>" --out <patch> [--prompts <file>] [--layers 6,9,12]
+amql-cli distil <direction|ablate|refuse|probe|steer|fact|sharpen|…> <container> … --out <patch>
+amql-cli distil <check|copy|protect> <container> … [--patch <file>]
+amql-cli distil <lens|drafter|loop-depth> <container> (--text <corpus> | --prompts <file>)
+amql-cli memory build <container> --text <corpus-or-dir> --out <pack>
+amql-cli swe-bench run --endpoint <url> --model <id> [--task <ids>] --out <dir>
 amql-cli entail compile <program> --out <dir>
 amql-cli entail graft <program> --host <dir> --out <dir>
 amql-cli entail adapter <program> --tokenizer <partner-dir> --out <dir>
@@ -213,6 +218,25 @@ for itself; then the FFN down-projections of a few middle layers are solved in c
 form (minimum-norm ridge, layer by layer) so the model *without* the predicate
 reproduces its hidden states *with* it. The output is an ordinary weight patch, and the
 run reports KL and top-1 agreement against the predicated model before and after.
+
+`distil` is the family of edits made by calculation from the model's own activations, each written
+as an ordinary weight patch. See [Distillation](docs/distillation.md).
+
+- **Directions and probes.** `distil direction` / `probe` find the direction that separates two sets of
+  prompts, with held-out accuracy; `ablate`, `refuse` and `steer` remove it, add it under conditions, or
+  scale it.
+- **Facts.** `distil fact` writes a batch of facts into the attention output projections in one joint
+  closed-form solve, and reports each fact, its paraphrases and its neighbours before and after.
+- **Checking an edit.** `distil check` runs one suite (copying names in view, expected answers, drift
+  from the unpatched model, a few reasoning problems) and gives one table and one exit code.
+  `distil protect` rewrites any patch so the matrices it edits no longer move what a keep set feeds them.
+- **Measuring before building.** `distil lens` shows how early the model's next token can be read;
+  `distil drafter` fits a drafter for a model that ships none; `distil loop-depth` shows what a looped
+  model would choose with fewer or more passes; `distil sharpen` searches attention scales at a chosen
+  context length ([long-context editing](docs/long-context-editing.md)).
+
+Most of these were added recently and are unit-tested but not yet measured on models; each doc section
+says what has been measured.
 
 `entail` is the deterministic counterpart: a small language in which each statement
 compiles to specific weights, with nothing learned or fitted. `compile` turns a program
@@ -345,7 +369,7 @@ model's URL (or `owner/name`), and it is downloaded (resumable, SHA-256 checked)
 ready to serve.
 
 The **Playground** streams a chat with any loaded model, showing speed and token counts under each reply. It
-can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (62, subcommands included)
+can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (94, subcommands included)
 behind a searchable form, with required fields first, the rest under Advanced, memory sliders for the CLI's
 `--max-ram` / `--gpu-memory`, and a run history.
 
@@ -363,6 +387,21 @@ decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/completions`,
 `/v1/classify` for classifier containers — each endpoint only where the container can serve it.
 `--adapter` runs Entail adapters beside a chat model, so an agent harness can use the model with, for
 example, `stop-circling`. See [Server](docs/server.md).
+
+For agent loops and answers it also has, each off by default and described in the server doc:
+
+- **Agent rules**: a guard against repeated calls, a stall rule (`--stall-rule`), a check before a turn
+  ends after a change (`--check-before-finish`), and tool arguments held to values already in the
+  conversation (`--seen-values`).
+- **Decoding**: contrastive context decoding (`--contrast`), which favours what the context adds over
+  what the model remembers; fork and vote (`--vote`), several answers from one piece of reasoning;
+  n-gram packs and [memory packs](docs/memory-packs.md) (`--memory-pack`), knowledge from a corpus looked
+  up by the model's own state; a thinking budget.
+- **Looped models**: `--loop-iterations` runs the loop fewer or more times than trained
+  ([depth ops](docs/depth-ops.md)).
+
+`amql-cli swe-bench` drives any OpenAI-compatible endpoint through C# coding tasks in a sandbox
+([swe-bench](docs/swe-bench.md)).
 
 ### Decisions (Von)
 
@@ -454,6 +493,15 @@ multi-million-element matrix is too small to measure downstream. See
 - [Synthesising a Subject](docs/entail-synthesis.md) — from an extract to a program that answers requests, step by step
 - [Physics and Chemistry](docs/entail-sciences.md) — the algebra of units, molar mass and conservation of mass, with results and limits
 - [Dates, Bases, Logic and JSON](docs/entail-formal.md) — the calendar, number bases, truth tables and a JSON guard, with results and limits
+- [Distillation](docs/distillation.md) — edits by calculation: directions, probes, facts, checks and protection
+- [Server](docs/server.md) — endpoints, tool calls, agent rules, decoding options, packs
+- [GPU Performance](docs/gpu-performance.md) — the engine, speculative decoding, drafters, 4-bit weights
+- [KV Cache](docs/kv-cache.md) and [Context Extension](docs/context-extension.md) — paging, formats, long contexts
+- [Long-Context Editing](docs/long-context-editing.md) — attention sharpness at long context
+- [Depth Ops](docs/depth-ops.md) — looped models and loop depth
+- [N-gram Packs](docs/ngram-packs.md) and [Memory Packs](docs/memory-packs.md) — knowledge beside the weights
+- [swe-bench](docs/swe-bench.md) — the coding benchmark
+- [All documents](docs/README.md)
 - [CUDA Backend Plan](docs/CUDA_PLAN.md) — GPU kernel roadmap
 - [MTP Drafter](docs/MTP_DRAFTER.md) — speculative decoding drafter design
 

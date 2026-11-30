@@ -89,6 +89,7 @@ public partial class ServerPage : UserControl
         {
             _behaviourChecks[i].IsChecked = Behaviours[i].Get(Profile);
         }
+        ThinkingBudgetBox.Text = Profile.ThinkingBudget?.ToString(CultureInfo.InvariantCulture) ?? "";
         StallRuleBox.Text = Profile.StallRule?.ToString(CultureInfo.InvariantCulture) ?? "";
         LoopIterationsBox.Text = Profile.LoopIterations?.ToString(CultureInfo.InvariantCulture) ?? "";
         LoopExitBox.Text = Profile.LoopExit;
@@ -133,6 +134,7 @@ public partial class ServerPage : UserControl
         {
             Behaviours[i].Set(Profile, _behaviourChecks[i].IsChecked == true);
         }
+        Profile.ThinkingBudget = Int(ThinkingBudgetBox.Text) is > 0 and var thinkingBudget ? thinkingBudget : null;
         Profile.StallRule = Int(StallRuleBox.Text) is > 0 and var stall ? stall : null;
         Profile.LoopIterations = Int(LoopIterationsBox.Text) is > 0 and var passes ? passes : null;
         Profile.LoopExit = LoopExitBox.Text.Trim();

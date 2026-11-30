@@ -145,6 +145,9 @@ public sealed class ServerProfile
     public bool AllowRepeatedCalls { get; set; }
     public bool KeepLineMarks { get; set; }
 
+    /// <summary>--thinking-budget N: a reply's thinking is closed after N tokens; null leaves it unlimited.</summary>
+    public int? ThinkingBudget { get; set; }
+
     /// <summary>--stall-rule K; null leaves it off.</summary>
     public int? StallRule { get; set; }
 

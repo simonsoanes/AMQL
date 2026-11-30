@@ -94,7 +94,9 @@ The ⚙ beside a model sets its options. The search icon opens it in the Explore
 
 **Advanced** holds the port, listening on the network, the API key, stopping the server when the app closes,
 the server-wide request defaults and GPU format, every optional serving behaviour (batching, prefix reuse,
-BF16 batches, the loop guard, tool-call rules…), n-gram packs, extra arguments, the exact command line, and the
+BF16 batches, the loop guard, tool-call rules…), the thinking budget, the agent rules (stall rule,
+check-before-finish, seen values), context contrast, fork-and-vote answers, loop passes for looped models,
+n-gram and memory packs, extra arguments, the exact command line, and the
 server's own output for diagnosing a start that fails.
 
 Changes are saved straight away. While the server runs, the page notes that they take effect on restart.
@@ -142,7 +144,11 @@ working example. A model that does not chat opens this tab.
 Every `amql-cli` command is a form, grouped by job, with a search box over names and descriptions. This
 includes the subcommands (`entail …`, `ngram …`, `quantise compare`, `distil …`, `swe-bench …`).
 **Teaching (distil)** holds the model-as-its-own-teacher tools (`distil loop`, `answers`, `capture`, `fit`,
-`trace`, `ask`, `locate`), the refusal tools (`distil direction`, `ablate`, `refuse`, `refusals`) and `bake-patch`; `swe-bench run` and `swe-bench check` are under benchmarks.
+`trace`, `ask`, `locate`), the refusal tools (`distil direction`, `ablate`, `refuse`, `refusals`), probes and
+steering (`distil probe`, `probe-read`, `steer`), fact edits (`distil fact`), the checks on an edit
+(`distil copy`, `check`, `protect`), the measurements and what they led to (`distil lens`, `drafter`,
+`loop-depth`, `sharpen`) and `bake-patch`. **Memory Packs** holds `memory build`, `eval`, `info` and `bench`;
+`swe-bench run` and `swe-bench check` are under benchmarks.
 Required fields (marked `*`) come first.
 The rest are under **Advanced options**, which opens by itself when one of them is set. **Run** (F5) checks the
 required fields, then streams the output. The progress bar follows the CLI's `--progress` protocol.

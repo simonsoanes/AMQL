@@ -370,6 +370,7 @@ public sealed class ServerController : INotifyPropertyChanged
         if (p.GpuFormat is { Length: > 0 } f) { a.Add("--gpu-format"); a.Add(f); }
         if (p.KvFormat is { Length: > 0 } kv) { a.Add("--kv-format"); a.Add(kv); }
         if (p.Think) a.Add("--think");
+        if (p.ThinkingBudget is { } budget && budget > 0) { a.Add("--thinking-budget"); a.Add(budget.ToString(CultureInfo.InvariantCulture)); }
         if (p.MaxTokens is { } mt) { a.Add("--max-tokens"); a.Add(mt.ToString(CultureInfo.InvariantCulture)); }
         if (p.Temperature is { } t) { a.Add("--temperature"); a.Add(Num(t)); }
         if (p.TopP is { } tp) { a.Add("--top-p"); a.Add(Num(tp)); }

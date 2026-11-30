@@ -253,6 +253,10 @@ internal sealed class ServerPageTui : ITuiPage
         {
             fields.Add(new BoolField(b.Label, () => b.Get(Profile), v => b.Set(Profile, v), b.Help));
         }
+        fields.Add(new TextValueField("Thinking budget", () => Profile.ThinkingBudget?.ToString(CultureInfo.InvariantCulture) ?? "",
+            v => Profile.ThinkingBudget = Int(v) is > 0 and var budget ? budget : null,
+            "--thinking-budget N: a reply's thinking is closed after N tokens, at the end of a line, so the answer is written.")
+            { Placeholder = "no limit", Validate = TextValueField.OptionalInt });
         fields.Add(new TextValueField("Stall rule", () => Profile.StallRule?.ToString(CultureInfo.InvariantCulture) ?? "",
             v => Profile.StallRule = Int(v) is > 0 and var k ? k : null,
             "--stall-rule K: once K calls in a row bring nothing new, their tools are withheld and the reply goes on with the others; at 2K it makes no call.")
