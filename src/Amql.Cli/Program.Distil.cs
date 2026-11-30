@@ -51,7 +51,10 @@ internal static partial class Program
         "lens" => DistilLens(args[1..]),
         "check" => DistilCheck(args[1..]),
         "protect" => DistilProtect(args[1..]),
-        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals, copy, lens, check or protect (see --help)"),
+        "probe" => DistilProbe(args[1..]),
+        "probe-read" => DistilProbeRead(args[1..]),
+        "steer" => DistilSteer(args[1..]),
+        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals, copy, lens, check, protect, probe, probe-read or steer (see --help)"),
     };
 
     /// <summary>The teacher's messages (a JSON array of {role, content}) put ahead of each question.</summary>

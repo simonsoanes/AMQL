@@ -240,46 +240,7 @@ internal static partial class Program
         int skipped = 0;
         foreach (var line in lines)
         {
-            int[] ids;
-            if (!line.StartsWith('{'))
-            {
-                ids = PromptIds(template, tokenizer, [], line, thinking, variables);
-            }
-            else
-            {
-                using var doc = JsonDocument.Parse(line);
-                var root = doc.RootElement;
-                if (root.TryGetProperty("q", out var q) && root.TryGetProperty("ids", out var completion))
-                {
-                    ids = [.. PromptIds(template, tokenizer, [], q.GetString()!, thinking, variables), .. completion.EnumerateArray().Select(x => x.GetInt32())];
-                }
-                else if (root.TryGetProperty("prompt", out var p))
-                {
-                    var prompt = PromptIds(template, tokenizer, [], p.GetString()!, thinking, variables);
-                    if (root.TryGetProperty("reply", out var reply))
-                    {
-                        var seq = engine.NewSequence();
-                        List<int> lead;
-                        try
-                        {
-                            lead = ReplyLead(template, tokenizer, engine.Prefill(seq, prompt), p.GetString()!, thinking, variables);
-                        }
-                        finally
-                        {
-                            engine.Release(seq);
-                        }
-                        ids = [.. prompt, .. lead, .. tokenizer.EncodeToIds(reply.GetString()!)];
-                    }
-                    else
-                    {
-                        ids = prompt;
-                    }
-                }
-                else
-                {
-                    throw new CliException($"{path}: a JSON line needs prompt (and reply) or q and ids: {OneLine(line, 120)}");
-                }
-            }
+            int[] ids = SequenceIds(path, line, engine, template, tokenizer, thinking, variables);
             if (ids.Length <= 8)
             {
                 skipped++;
@@ -290,6 +251,37 @@ internal static partial class Program
         if (skipped > 0) Console.WriteLine($"{path}: {skipped} sequence(s) of 8 tokens or fewer left out (calibration reads chunks of more)");
         if (sequences.Count == 0) throw new CliException($"{path} holds no sequence to collect inputs over");
         return sequences;
+    }
+
+    /// <summary>The token sequence one line of a prompt file stands for (see <see cref="ProtectSequences"/>):
+    /// a plain prompt, {prompt} or {prompt, reply} (the reply after <see cref="ReplyLead"/>), or {q, ids}.</summary>
+    private static int[] SequenceIds(string path, string line, GpuEngine engine, ChatTemplate template, Amql.Hf.HfTokenizer tokenizer,
+        bool thinking, Dictionary<string, JsonElement>? variables)
+    {
+        if (!line.StartsWith('{')) return PromptIds(template, tokenizer, [], line, thinking, variables);
+        using var doc = JsonDocument.Parse(line);
+        var root = doc.RootElement;
+        if (root.TryGetProperty("q", out var q) && root.TryGetProperty("ids", out var completion))
+        {
+            return [.. PromptIds(template, tokenizer, [], q.GetString()!, thinking, variables), .. completion.EnumerateArray().Select(x => x.GetInt32())];
+        }
+        if (!root.TryGetProperty("prompt", out var p))
+        {
+            throw new CliException($"{path}: a JSON line needs prompt (and reply) or q and ids: {OneLine(line, 120)}");
+        }
+        var prompt = PromptIds(template, tokenizer, [], p.GetString()!, thinking, variables);
+        if (!root.TryGetProperty("reply", out var reply)) return prompt;
+        var seq = engine.NewSequence();
+        List<int> lead;
+        try
+        {
+            lead = ReplyLead(template, tokenizer, engine.Prefill(seq, prompt), p.GetString()!, thinking, variables);
+        }
+        finally
+        {
+            engine.Release(seq);
+        }
+        return [.. prompt, .. lead, .. tokenizer.EncodeToIds(reply.GetString()!)];
     }
 
     /// <summary>
