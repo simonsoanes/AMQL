@@ -126,6 +126,74 @@ public static class Attach
             [$"{layers}-layer drafter, {hidden} wide: {tensors.Count} tensors" + (format is null ? "" : $", {rounded} matrices to {format}")]);
     }
 
+    /// <summary>The object and component a model's own drafter is kept in.</summary>
+    public const string MtpStack = "mtp.stack", MtpComponent = "mtp";
+
+    /// <summary>
+    /// Adds a drafter that is a projector alone, fitted for this model: it reads the final-normed
+    /// hidden state at one position beside the embedding of the next token, and its output goes
+    /// through a copy of the final norm to the model's head. <paramref name="projector"/> is
+    /// [hidden, 2 × hidden], the embedding's columns first. It has no layer and keeps no cache.
+    /// <paramref name="normScale"/> scales the gain of the drafter's own last norm, which scales its
+    /// logits and so how sure it is of a choice, not the choice.
+    /// A drafter the container has already is replaced only when <paramref name="replace"/> says so.
+    /// </summary>
+    public static AttachReport LinearDrafter(string containerDir, float[] projector, float normScale, bool replace)
+    {
+        var container = Vindex3Container.Open(containerDir);
+        var store = container.CreateOperandStore();
+        try
+        {
+            var plan = Planner.Plan(container, "target", store);
+            int hidden = plan.HiddenSize;
+            if (projector.Length != 2L * hidden * hidden)
+            {
+                throw new MergeException($"the projector holds {projector.Length} values; a model {hidden} wide takes {2L * hidden * hidden}");
+            }
+            bool has = store.ContainsTensor(MtpStack, "fc.weight") || store.ContainsTensor(DrafterPlan.Stack, "embed_tokens.weight");
+            if (has && !replace)
+            {
+                throw new MergeException("the container has a drafter already; --replace puts this one in its place");
+            }
+            var finalNorm = plan.RequireFinalNorm("a fitted drafter");
+            var normRef = finalNorm.Weight;
+            var norm = store.Resolve(normRef.ObjectId, normRef.TensorName);
+            // The gain the norm applies is its weight plus an offset; it is the sum that is scaled.
+            var scaledGain = BitPattern.WidenToF32(norm.Dtype, norm.Payload);
+            for (int i = 0; i < scaledGain.Length; i++)
+            {
+                scaledGain[i] = normScale * (scaledGain[i] + finalNorm.WeightOffset) - finalNorm.WeightOffset;
+            }
+            var scaledBytes = new byte[scaledGain.Length * 4];
+            Buffer.BlockCopy(scaledGain, 0, scaledBytes, 0, scaledBytes.Length);
+            var bytes = new byte[projector.Length * 4L];
+            Buffer.BlockCopy(projector, 0, bytes, 0, bytes.Length);
+            var tensors = new List<NamedTensorData>
+            {
+                new() { Name = "fc.weight", Dtype = Dtype.F32, Shape = [hidden, 2L * hidden], Data = bytes },
+            };
+            tensors.Add(new NamedTensorData { Name = "norm.weight", Dtype = Dtype.F32, Shape = norm.Shape, Data = scaledBytes });
+            foreach (string name in new[] { "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight" })
+            {
+                tensors.Add(new NamedTensorData { Name = name, Dtype = norm.Dtype, Shape = norm.Shape, Data = norm.Payload });
+            }
+            var component = new Component { Id = MtpComponent, Role = ComponentRole.Drafter, SourceArtifact = "mtp", NumLayers = 0, HiddenSize = hidden };
+            var obj = new LogicalObject
+            {
+                Id = MtpStack, Component = MtpComponent, Kind = ObjectKind.DecoderStack,
+                SourceBindings = [new SourceBinding { Artifact = "mtp", TensorPrefix = "mtp", Tensors = tensors.Count, Bytes = tensors.Sum(t => t.PayloadLength) }],
+                Representations = [new Representation { Encoding = Encoding(container), Fidelity = Fidelity.Canonical }],
+            };
+            store.Dispose();
+            return Write(containerDir, container, [component], [(obj, tensors)], [$"a projector drafter, {hidden} wide, with no layer: {tensors.Count} tensors"]);
+        }
+        finally
+        {
+            store.Dispose();
+            container.Dispose();
+        }
+    }
+
     /// <summary>Adds a checkpoint's vision tower and projector, as encoding it with them would have.</summary>
     public static AttachReport Vision(string containerDir, string checkpointDir)
     {

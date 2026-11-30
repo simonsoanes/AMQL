@@ -3274,8 +3274,15 @@ internal static partial class Program
                               [--contrast A] [--contrast-plausibility B]
               amql-cli distil lens <dir> --text <corpus.txt> [--sample 12288] [--eval 2048]
                               [--depths 3,7,11] [--ridge 1e-2] [--vocab 32768] [--floor 0.45]
+                              [--previous]
                               (how often the model's choice can be read at each depth through
-                              a fitted linear map, and what drafting from there would give)
+                              a fitted linear map, and what drafting from there would give;
+                              --previous adds the last position's final state to the map's inputs)
+              amql-cli distil drafter <dir> (--prompts <file> [--max-tokens 384] | --text <corpus.txt>)
+                              [--sample 32768] [--eval 2048] [--rounds 2] [--ridge 1e-2]
+                              [--row-cost 0.15] [--no-calibration] [--replace] [--dry-run]
+                              (fits a drafter for a model that ships none, on the model's own
+                              replies to the prompts, and attaches it: one matrix, no layer)
               amql-cli distil check <dir> --suite <suite.json> [--patch <p>]
                               [--baseline <results.json>] [--save <results.json>]
                               [--max-tokens N] [--effort none] [--think] [--show]

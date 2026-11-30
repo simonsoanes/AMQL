@@ -106,42 +106,7 @@ internal static partial class Program
         int fit = n - eval;
         var options = new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores };
 
-        // What the head reads at each row of residuals, and what it chooses among its first rows. A
-        // head row is read once for a block of positions, which is what the time goes on.
-        const int Block = 16;
-        (int[] Tokens, double[] Shares) Read(float[] residuals, int count)
-        {
-            var chosen = new int[count];
-            var shares = new double[count];
-            Parallel.For(0, (count + Block - 1) / Block, options, () => (new float[Block * d], new float[(long)Block * vocab]), (block, _, w) =>
-            {
-                var (normed, logits) = w;
-                int from = block * Block, rows = Math.Min(Block, count - from);
-                for (int j = 0; j < rows; j++)
-                {
-                    FinalNormalise(residuals.AsSpan((from + j) * d, d), gain, shift, norm, normed.AsSpan(j * d, d));
-                }
-                for (int v = 0; v < vocab; v++)
-                {
-                    var weights = head.AsSpan(v * d, d);
-                    for (int j = 0; j < rows; j++)
-                    {
-                        logits[j * vocab + v] = LensDot(weights, normed.AsSpan(j * d, d));
-                    }
-                }
-                for (int j = 0; j < rows; j++)
-                {
-                    var mine = logits.AsSpan(j * vocab, vocab);
-                    int best = LensMax(mine);
-                    double sum = 0;
-                    foreach (float l in mine) sum += Math.Exp(l - mine[best]);
-                    chosen[from + j] = best;
-                    shares[from + j] = 1 / sum;
-                }
-                return w;
-            }, _ => { });
-            return (chosen, shares);
-        }
+        (int[] Tokens, double[] Shares) Read(float[] residuals, int count) => HeadChoices(head, vocab, d, gain, shift, norm, residuals, count);
 
         // The head and the norm here must be the model's: its own last residual has to give its own choice.
         var heldTruth = truth.AsSpan(fit, eval).ToArray();
@@ -200,7 +165,7 @@ internal static partial class Program
                 right += shares[i] >= floor && hit ? 1 : 0;
             }
             double cost = (depth + 1.0) / taps, q = (double)sure / eval, p = sure > 0 ? (double)right / sure : 0;
-            var (speed, drafts) = Enumerable.Range(1, GpuEngine.MaxDrafts).Select(k => (DraftSpeed(cost, rowCost, q, p, k), k)).Max();
+            var (speed, drafts) = Enumerable.Range(1, GpuEngine.MaxDrafts).Select(k => (DraftPace.Speed(cost, rowCost, q, p, k), k)).Max();
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"{depth,5}  {100 * cost,4:F0}%  {100.0 * plain / eval,5:F1}%  {100.0 * fitted / eval,5:F1}%  {100 * q,5:F1}%  {100 * p,5:F1}%   {speed:F2}x ({drafts})"));
         }
@@ -208,24 +173,52 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// Tokens a unit of time against plain decode, when up to <paramref name="most"/> drafts are made a
-    /// step, each costing <paramref name="cost"/> of a step, each checked (a verify row,
-    /// <paramref name="rowCost"/> of a step) only when sure, which it is with chance
-    /// <paramref name="sure"/> and then right with chance <paramref name="right"/>. A draft is made only
-    /// after ones that were all sure, and kept only after ones that were all right.
+    /// What the head chooses among its first <paramref name="vocab"/> rows for each row of residuals,
+    /// after the final norm, and the share it gives that choice. A head row is read once for a block
+    /// of positions, which is what the time goes on.
     /// </summary>
-    internal static double DraftSpeed(double cost, double rowCost, double sure, double right, int most)
+    private static (int[] Tokens, double[] Shares) HeadChoices(float[] head, int vocab, int d, float[] gain, float[]? shift, NormOp norm,
+        float[] residuals, int count, float[]? scales = null, double[][]? scaledShares = null)
     {
-        double tokens = 1, time = 1, reach = 1, held = 1;
-        for (int i = 0; i < most; i++)
+        const int Block = 16;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores };
+        var chosen = new int[count];
+        var shares = new double[count];
+        Parallel.For(0, (count + Block - 1) / Block, options, () => (new float[Block * d], new float[(long)Block * vocab]), (block, _, w) =>
         {
-            time += reach * cost;          // made, since every draft before it was sure
-            reach *= sure;
-            time += reach * rowCost;       // checked, since it is sure too
-            held *= sure * right;
-            tokens += held;
-        }
-        return tokens / time;
+            var (normed, logits) = w;
+            int from = block * Block, rows = Math.Min(Block, count - from);
+            for (int j = 0; j < rows; j++)
+            {
+                FinalNormalise(residuals.AsSpan((from + j) * d, d), gain, shift, norm, normed.AsSpan(j * d, d));
+            }
+            for (int v = 0; v < vocab; v++)
+            {
+                var weights = head.AsSpan(v * d, d);
+                for (int j = 0; j < rows; j++)
+                {
+                    logits[j * vocab + v] = LensDot(weights, normed.AsSpan(j * d, d));
+                }
+            }
+            for (int j = 0; j < rows; j++)
+            {
+                var mine = logits.AsSpan(j * vocab, vocab);
+                int best = LensMax(mine);
+                double sum = 0;
+                foreach (float l in mine) sum += Math.Exp(l - mine[best]);
+                chosen[from + j] = best;
+                shares[from + j] = 1 / sum;
+                // The share the choice would have with the logits scaled (a flatter or sharper reading).
+                for (int k = 0; scales is not null && k < scales.Length; k++)
+                {
+                    double scaled = 0;
+                    foreach (float l in mine) scaled += Math.Exp(scales[k] * (l - mine[best]));
+                    scaledShares![k][from + j] = 1 / scaled;
+                }
+            }
+            return w;
+        }, _ => { });
+        return (chosen, shares);
     }
 
     private static void FinalNormalise(ReadOnlySpan<float> x, float[] gain, float[]? shift, NormOp norm, Span<float> y)

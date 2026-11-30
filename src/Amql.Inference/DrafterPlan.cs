@@ -105,6 +105,27 @@ public sealed class DraftPace(int most)
     /// <summary>The least chance of holding, by the drafter's own reckoning, that a draft is checked at.</summary>
     public const float Floor = 0.45f;
 
+    /// <summary>
+    /// Tokens a unit of time against plain decode, when up to <paramref name="most"/> drafts are made a
+    /// step, each costing <paramref name="cost"/> of a step, each checked (a verify row,
+    /// <paramref name="rowCost"/> of a step) only when sure, which it is with chance
+    /// <paramref name="sure"/> and then right with chance <paramref name="right"/>. A draft is made only
+    /// after ones that were all sure, and kept only after ones that were all right.
+    /// </summary>
+    public static double Speed(double cost, double rowCost, double sure, double right, int most)
+    {
+        double tokens = 1, time = 1, reach = 1, held = 1;
+        for (int i = 0; i < most; i++)
+        {
+            time += reach * cost;          // made, since every draft before it was sure
+            reach *= sure;
+            time += reach * rowCost;       // checked, since it is sure too
+            held *= sure * right;
+            tokens += held;
+        }
+        return tokens / time;
+    }
+
     private int _held;
 
     public int Next { get; private set; } = Math.Min(2, most);

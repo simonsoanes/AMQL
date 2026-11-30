@@ -184,10 +184,10 @@ public sealed partial class GpuEngine : IDisposable
             {
                 _drafter = DrafterDevice.TryUpload(this, weights, plan.Drafter);
             }
-            if (_mtp is not null)
+            if (_mtp?.Layer is { } mtpLayer)
             {
-                _projWidth = Math.Max(_projWidth, _mtp.Layer.Qkv!.Rows);
-                _projWidth = Math.Max(_projWidth, _mtp.Layer.Up!.Rows);
+                _projWidth = Math.Max(_projWidth, mtpLayer.Qkv!.Rows);
+                _projWidth = Math.Max(_projWidth, mtpLayer.Up!.Rows);
             }
             int projWidth = _projWidth, qWidth = _qWidth, ctxWidth = _ctxWidth, convWidth = _convWidth, gdnWidth = _gdnWidth,
                 ffnWidth = _ffnWidth, keyWidth = _keyWidth, vHeads = _vHeads;
@@ -932,7 +932,7 @@ public sealed partial class GpuEngine : IDisposable
 
     private void ChooseKvFormat()
     {
-        var heads = _layers.Select(l => l.Plan.Attention).Append(_mtp?.Layer.Plan.Attention).OfType<AttentionOp>().ToList();
+        var heads = _layers.Select(l => l.Plan.Attention).Append(_mtp?.Layer?.Plan.Attention).OfType<AttentionOp>().ToList();
         if (RequestedKvFormat is "nvfp4" or "fp16")
         {
             if (heads.FirstOrDefault(a => a.HeadDim % 16 != 0) is { } odd)
@@ -948,9 +948,9 @@ public sealed partial class GpuEngine : IDisposable
         int fmt = _kvFp4 ? 1 : 0;
         Check(Native.amqe_set_kv_format(_engine, fmt), "kv format");
         _kvRow = _layers.Select(l => l.Plan.Attention is { } a ? Native.amqe_kv_row_bytes(a.NumKvHeads, a.HeadDim, fmt) : 0L).ToArray();
-        _mtpKvRow = _mtp?.Layer.Plan.Attention is { } m ? Native.amqe_kv_row_bytes(m.NumKvHeads, m.HeadDim, fmt) : 0L;
+        _mtpKvRow = _mtp?.Layer?.Plan.Attention is { } m ? Native.amqe_kv_row_bytes(m.NumKvHeads, m.HeadDim, fmt) : _mtp is null ? 0L : 4L;
         _kvRowF32 = _layers.Select(l => l.Plan.Attention is { } a ? 4L * a.KvDim : 0L).ToArray();
-        _mtpKvRowF32 = _mtp?.Layer.Plan.Attention is { } mf ? 4L * mf.KvDim : 0L;
+        _mtpKvRowF32 = _mtp?.Layer?.Plan.Attention is { } mf ? 4L * mf.KvDim : _mtp is null ? 0L : 4L;
     }
 
     /// <summary>Bytes a cache row (one position, K or V) takes in layer i.</summary>
@@ -1718,6 +1718,10 @@ public sealed partial class GpuEngine : IDisposable
         {
             seq.MtpValid = true;   // it reads the model's caches and has nothing of its own to fill
         }
+        else if (_mtp!.Layer is null)
+        {
+            // No layer, so no cache to fill: only the last hidden state is kept, below.
+        }
         else if (from == 0)
         {
             if (rows > 1)
@@ -1754,8 +1758,11 @@ public sealed partial class GpuEngine : IDisposable
                 m.PreHidden.W, m.PreHidden.Off, m.PreHidden.B, m.PreHidden.Eps, m.PreHidden.Kind), "mtp norm");
         }
         Linear(m.Fc, _cat, (int)ld, rows, _x, h, IntPtr.Zero);
-        Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
-        Layer(m.Layer, -1, new[] { seq }, rows, new KvTarget(seq.MtpK, seq.MtpV, seq.MtpPos, pos), snap: false);
+        if (m.Layer is not null)
+        {
+            Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
+            Layer(m.Layer, -1, new[] { seq }, rows, new KvTarget(seq.MtpK, seq.MtpV, seq.MtpPos, pos), snap: false);
+        }
         if (draftTo != IntPtr.Zero)
         {
             Check(Native.amqe_norm(_engine, _x + (nint)((long)(rows - 1) * h * 4), h, _mtpH, h, 1, h,
@@ -3268,11 +3275,13 @@ public sealed partial class GpuEngine : IDisposable
     /// reads the final-normed hidden state at position t beside the embedding
     /// of token t+1, <c>fc([norm_e(embed(t+1)) ; norm_h(h_t)])</c>, and through
     /// its own final norm and the shared head predicts token t+2. It keeps a KV
-    /// cache of its own, one row per position.
+    /// cache of its own, one row per position. A drafter fitted for a model that ships none
+    /// may have no layer: its projector's output goes straight to the norm and the head, and it
+    /// keeps no cache.
     /// </summary>
     private sealed class MtpDevice
     {
-        public required LayerDevice Layer;
+        public required LayerDevice? Layer;
         public required DeviceMatrix Fc;
         public required (IntPtr W, IntPtr B, float Off, float Eps, int Kind) PreEmbed, PreHidden, Norm;
         public required int KvDim;
@@ -3285,6 +3294,32 @@ public sealed partial class GpuEngine : IDisposable
             if (!weights.Contains(fc) || plan.FinalNorm is not { } finalNorm)
             {
                 return null;
+            }
+            NormOp Top(string name) => new()
+            {
+                Weight = new OperandRef(Stack, name), Kind = finalNorm.Kind, Eps = finalNorm.Eps,
+                WeightOffset = finalNorm.WeightOffset, Width = finalNorm.Width,
+            };
+            int hidden = plan.HiddenSize;
+            if (!weights.Contains(new OperandRef(Stack, "layers.0.self_attn.q_proj.weight")))
+            {
+                // A projector and its norms alone.
+                foreach (var name in new[] { "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight", "norm.weight" })
+                {
+                    if (!weights.Contains(new OperandRef(Stack, name)))
+                    {
+                        return null;
+                    }
+                }
+                return new MtpDevice
+                {
+                    Layer = null,
+                    Fc = engine.Matrix(weights, fc, hidden, 2 * hidden, project: true),
+                    PreEmbed = engine.Norm(weights, Top("pre_fc_norm_embedding.weight")),
+                    PreHidden = engine.Norm(weights, Top("pre_fc_norm_hidden.weight")),
+                    Norm = engine.Norm(weights, Top("norm.weight")),
+                    KvDim = 1,
+                };
             }
             // The drafter's layer has the shape of the stack's full-attention layers.
             int trunk = plan.Layers.FindLastIndex(l => l.Attention is not null && l.Ffn?.Dense is not null);
@@ -3345,12 +3380,6 @@ public sealed partial class GpuEngine : IDisposable
                     return null;
                 }
             }
-            NormOp Top(string name) => new()
-            {
-                Weight = new OperandRef(Stack, name), Kind = finalNorm.Kind, Eps = finalNorm.Eps,
-                WeightOffset = finalNorm.WeightOffset, Width = finalNorm.Width,
-            };
-            int hidden = plan.HiddenSize;
             return new MtpDevice
             {
                 Layer = engine.UploadLayer(weights, layer),

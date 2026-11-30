@@ -1,0 +1,64 @@
+Write a C# class LruCache<TKey, TValue> with Get and Put and a fixed capacity. Include XML doc comments.
+Write a Python function that parses an ISO 8601 date string into a datetime, with a few unit tests.
+Write a TypeScript function debounce(fn, ms) with full type annotations and a usage example.
+Write a Rust function that reads a file line by line and counts the words in each line, handling errors.
+Write a SQL schema for a small library (books, members, loans) and three example queries.
+Write a Go HTTP handler that returns the current time as JSON, with a test.
+Write a bash script that finds the ten largest files under a directory and prints their sizes.
+Write a C function that reverses a singly linked list in place, with a main that shows it working.
+Write a Java record Point with a method distanceTo, and a small class of JUnit tests for it.
+Write a C# extension method that splits an IEnumerable<T> into chunks of a given size.
+Write a Python class for a simple bank account with deposit, withdraw and a transaction history.
+Write a JavaScript function that deep-clones an object, handling arrays, dates and cycles.
+Write a C# async method that downloads several URLs at once with a limit on how many run together.
+Write a regular expression that matches a UK postcode and explain each part of it.
+Write a Dockerfile for a small Python web service and explain each line briefly.
+Write a JSON document describing a restaurant menu with three sections and four items in each.
+Write a YAML configuration for a CI pipeline that builds, tests and publishes a .NET library.
+Write a C# interface IRepository<T> and an in-memory implementation of it.
+Write a Python script that reads a CSV file and prints the mean of each numeric column.
+Write a function in C# that evaluates an arithmetic expression with + - * / and parentheses.
+Refactor this into smaller functions and explain what you changed: def f(xs): r=[]; [r.append(x*2) for x in xs if x%2==0]; print(sum(r)); return r
+Find the bug: for (int i = 0; i <= items.Length; i++) { total += items[i]; } and explain the fix.
+Explain the difference between a mutex and a semaphore, with a short code example of each.
+Explain what a race condition is and show a small example in any language, then fix it.
+Explain how a hash table handles collisions, and compare chaining with open addressing.
+Explain in about two hundred words how tides work and why there are two high tides a day.
+Explain how a refrigerator moves heat from a cold place to a warm one.
+Explain what inflation is to a twelve year old, with an example about pocket money.
+Describe how to change a bicycle tyre, as numbered steps.
+Describe the water cycle in a short paragraph and then as a list of its stages.
+Summarise the causes of the First World War in five bullet points.
+Compare electric cars and petrol cars in a table with four rows.
+Give me a recipe for a simple vegetable soup, with quantities and steps.
+Write a polite email asking a colleague to review a document by Friday.
+Write a short product description for a waterproof hiking jacket.
+Write a limerick about a cat that is afraid of mice.
+Write a four line poem about the sea in winter.
+Tell a very short story about a lighthouse keeper who finds a message in a bottle.
+What is the capital of Australia, and why is it not Sydney?
+What are the first ten prime numbers, and how do you check whether a number is prime?
+A train leaves at 9:40 and arrives at 13:05. How long is the journey? Show your working.
+A shop sells pens at 3 for 2 pounds. How much do 27 pens cost? Show your working.
+If a rectangle is 12 cm by 7 cm, what are its area and its perimeter? Show your working.
+Solve 3x + 7 = 31 and check the answer.
+Convert 72 degrees Fahrenheit to Celsius and show the formula.
+List five things to check before a long car journey, with a sentence on each.
+Translate "Where is the nearest train station?" into French, Spanish and German.
+What does the Unix command grep do? Give three examples of using it.
+What is the difference between git merge and git rebase? When would you use each?
+What is Big O notation? Give the complexity of binary search and of bubble sort, and say why.
+Explain what a REST API is and describe the usual meaning of GET, POST, PUT and DELETE.
+Explain what a unit test is and why people write them, with a tiny example.
+Write a commit message for a change that fixes an off-by-one error in pagination.
+Write documentation for a function parse_duration(text) that turns "1h30m" into seconds.
+Give three ways to make a web page load faster and explain each briefly.
+Explain the difference between TCP and UDP and give one use for each.
+Describe what happens when you type a web address into a browser and press Enter.
+Explain what recursion is, using the factorial function as an example in two languages.
+Write a checklist for reviewing a pull request.
+Outline a talk on the history of the bicycle: a title and six section headings with a line each.
+Write a C# record for an invoice with line items, and a method that totals it with tax.
+Write a Python generator that yields the Fibonacci numbers, and use it to print the first twenty.
+Write a small state machine in TypeScript for a traffic light, with the transitions as data.
+Explain how binary search works and write it in C# and in Python.

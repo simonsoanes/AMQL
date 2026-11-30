@@ -265,6 +265,58 @@ at NVFP4, against 332 and 339 with three drafts every step. `bench --draft N` me
 runs alone. A batch step passes the drafter by, and that sequence drafts again only
 after a reset or a rewind.
 
+### A drafter for a model that ships none
+
+`amql-cli distil drafter` fits one by calculation and attaches it. It is one matrix and no layer:
+
+```
+ŷ = W [ norm(e) ; norm(norm(h_t)) ]        then the final norm and the model's head
+```
+
+where `h_t` is the model's last hidden state and `e` the embedding of the token just chosen. `W` is the
+ridge least-squares fit of `ŷ` to the residual the model had at the next position. The engine runs it on
+the path of the model's own MTP drafter with the layer and its cache left out, so a draft is an embedding,
+two norms, one projection and a slice of the head.
+
+```powershell
+amql-cli distil drafter <dir> --prompts benchmarks/drafter/prompts.txt
+```
+
+- **Fitted on the model's own replies.** `--prompts` has the model answer each question and fits on what
+  it wrote, which is the text it will be drafting. Fitted on a novel and source files instead, the same
+  drafter kept 42% of first drafts on code and 19% on prose, against 53% and 30%.
+- **Fitted on its own output too.** The later drafts of a step read the drafter's own `ŷ` in place of
+  `h_t`. The second fit (`--rounds 2`, the default) adds every position again with that as input. Second
+  drafts went from 11% kept to 28% on code.
+- **How sure it is, set by what a check costs.** A draft is checked when its share is over a fixed floor.
+  The drafter's own norm is scaled so that the floor falls where checking pays (`--row-cost`, the cost of
+  a verify row as a share of a step). Its choices do not change.
+
+Qwen 3.5 0.8B with its own drafter taken out and this one fitted, greedy, 300 tokens, prompts not among
+those fitted on. The replies are token for token those of plain decode.
+
+| | First draft kept | Second | Tokens a step (auto) |
+|---|---|---|---|
+| Code | 53% | 28% | 1.58 |
+| Prose | 30% | 5% | 1.28 |
+| Code, the model's trained drafter | 76% | 53% | 2.03 |
+| Prose, the model's trained drafter | 75% | 42% | 1.47 |
+
+A draft takes 0.12 ms against 1.4 ms for a step, and a verify of two rows 1.6 ms. On a quiet GPU code ran at
+837 tok/s against 693 plain with an earlier fit; the table's fit has not been timed on a quiet GPU. A
+trained drafter keeps more, so this is for a model that has none. It is not yet run on models that step by
+visits, which have no verify.
+
+Where the shape came from: `amql-cli distil lens` fits a linear map from the residual at each depth to the
+last and counts, on held-out text, how often the token read there is the model's own choice. On Qwen 3.5 4B
+(32 layers) the first 4 layers give it 25% of the time on prose and 33% on code, 24 layers about 50%, and
+30 layers 70%: leaving out even the last two layers loses three choices in ten, so a model not trained to
+exit early cannot draft for itself from its first layers at a profit. With `--previous` the map also gets
+the last position's final state, which a draft has for nothing, and then the embeddings alone (no layers)
+give 36% on code. A copy of a late layer after the map, which `generate-mtp --fit` builds, held 15–17% on
+the 0.8B where the map alone holds 34% on the same kind of text: the layer expects the residual of a
+position the model has worked through.
+
 ## 4-bit weights (NVFP4, MXFP4)
 
 Decode reads every weight once a token, so it runs as fast as the weights are
