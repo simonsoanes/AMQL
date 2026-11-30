@@ -115,6 +115,7 @@ model:
 | 5 | + every tool with a stale call is withheld; stop-circling's backstop is left to the server (`--const BUDGET=4096`) | 6/11 |
 | 6 | + `--copy-prior` (experimental) | (stopped after 5 tasks: 1, where run 5 had 3) |
 | 7 | run 5 + a name-first call may open after an announcing colon | 4/11 |
+| 8 | run 7 with the identity bake's suppression round redone (copies names again) | 5/11 |
 
 What each fixed:
 
@@ -140,6 +141,8 @@ has spaces and the prior stays silent. Once the model has written the wrong name
 
 Two failures come from the model, not the server:
 
-- **calendar-recurrence:** Kaja-Ink keeps asking for `src/Recur-Ink.cs` (the file is `RecurrenceRule.cs`). The
-  identity bake, which pushes the model towards its own name, wins over copying the file name it has in view.
+- **calendar-recurrence:** Kaja-Ink kept asking for `src/Recur-Ink.cs` (the file is `RecurrenceRule.cs`). The
+  identity bake's suppression round pulled names it had in view towards its own (`distil copy`: 25 of 40 lists
+  copied without a slip). Redone with copy prompts held, it copies 40/40 and the name is right (run 8). The task
+  still fails: the model reasons about the fix but never makes the edit.
 - **expression-parser and ledger-transfers:** its multi-file C# does not build.
