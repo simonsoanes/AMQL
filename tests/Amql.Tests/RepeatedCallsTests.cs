@@ -81,4 +81,13 @@ public class RepeatedCallsTests
         Assert.Contains(RepeatedCalls.Key("a", "{}"), stale);
         Assert.DoesNotContain(RepeatedCalls.Key("b", "{}"), stale);
     }
+
+    [Fact]
+    public void A_Number_Written_Back_As_A_String_Is_The_Same_Call()
+    {
+        Assert.Equal(RepeatedCalls.Key("run_tests", """{"test_suite_id":1}"""), RepeatedCalls.Key("run_tests", """{"test_suite_id":"1"}"""));
+        Assert.Equal(RepeatedCalls.Key("t", """{"all":true}"""), RepeatedCalls.Key("t", """{"all":"true"}"""));
+        Assert.NotEqual(RepeatedCalls.Key("t", """{"id":1}"""), RepeatedCalls.Key("t", """{"id":"01a"}"""));
+        Assert.NotEqual(RepeatedCalls.Key("t", """{"id":1}"""), RepeatedCalls.Key("t", """{"id":2}"""));
+    }
 }

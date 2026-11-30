@@ -161,7 +161,9 @@ public class LineDecorationTests
         var d = LineDecoration.Learn([ReadResult(Code)])!;
         Assert.True(d.Names("L4:4319bd"));
         Assert.True(d.Names("L12:a1b2c3d4e5f6"));   // a guessed hash is still a mark
-        Assert.False(d.Names("L1:namespace Calendar;"));
+        Assert.True(d.Names("L1:namespace Calendar;"));   // a shorter mark, the text where the hash belongs
+        Assert.False(d.Names("namespace Calendar;"));
+        Assert.False(d.Names("L1:a\nL2:b"));
         Assert.False(d.Names("src/Program.cs"));
         Assert.False(d.Names("TOP"));
         Assert.False(d.Names(""));

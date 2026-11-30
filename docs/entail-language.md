@@ -379,7 +379,7 @@ key, and with open questions that becomes the whole text, which is what attentio
 ## Matching the text against itself: `repeat`
 
 ```
-repeat DEST over N [times K]
+repeat DEST over N [times K] [within SCOPE]
 forbid repeat N when LANE
 ```
 `repeat` sets `DEST` to 1 at a token when the `N` tokens ending there have already been
@@ -388,12 +388,20 @@ otherwise. `forbid repeat` is a mask: with `LANE` set, the token that followed t
 earlier run of the last `N` tokens may not come next, so a text that has begun to copy
 itself cannot go on copying. `N` and `K` are whole numbers from 1 to 4096.
 
+With `within SCOPE`, only runs written at tokens where `SCOPE` is set count. Tokens outside it
+take their place in the text but are neither matched nor remembered. `SCOPE` is read as the
+token arrives, so it is a lane a token sets or one carried from the token before (`last_thinking`,
+not `thinking`). A program's repeats share one record of the text, so they all name the same
+scope or none. Without it, an agent's reasoning that quotes a file it has read three times
+matches the file in the results, and stop-circling took that for circling and closed the
+reasoning in the middle of the model's plan.
+
 This is what an induction head computes, a match of the recent tokens against all those
 before them. It is how a program notices that a model is going round in circles, which no
 fixed-offset head can see. `K` separates the two kinds of repetition: quoting the question,
 or restating a line once, is seen once or twice, while a loop comes round again and again.
 [`stop-circling.entail.txt`](../scripts/entail/reasoning/stop-circling.entail.txt) closes a
-reasoning block when the last 16 tokens have been written three times before; see
+reasoning block when the last 16 tokens have been written three times before inside it; see
 [entail-reasoning.md](entail-reasoning.md).
 
 Like `carry`, it reads the text token by token, so `entail run`, `entail run --file` and

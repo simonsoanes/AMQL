@@ -405,20 +405,33 @@ when it acts.
 The model is also shown the results without the decoration: a 0.8B model read `L4:e3b0c4│` on a blank line as a
 missing line, listed 18 lines of a sound file as missing and patched them one by one; shown the same file plain,
 it restated the six requirements of the task and wrote the program. A JSON result is written back compactly with
-its text unescaped; one with nothing decorated is sent as it came. The cost: anchors such as `L42:a3f9c1` are not
-in view, so a tool that edits by them is out of the model's reach (it had not used one successfully).
-`--keep-line-marks` shows the results as they came.
+its text unescaped; one with nothing decorated is sent as it came. Hiding the marks has a cost when the harness
+takes them back, as anchors an edit names lines by (`L42:a3f9c1`): the model can only guess them. On the coding
+benchmark Kaja-Ink wrote `L1:a1b2c3d4e5f6` and `L5:0a1b2c3d…`, and every anchored edit failed. So once a call in
+the conversation has passed a value shaped like a mark (a learned decoration without its separator, a guessed
+hash included, or a short line that opens with one, such as `L1:namespace Calendar;`), the results are shown
+with their marks. `--keep-line-marks` always shows the results as they came.
 
 **Repeated calls.** At temperature 0 a small model copies its own previous call from the conversation: it ran the
 program, got the output, and ran it again, and again. A call (tool and arguments, key order ignored) that has
 already been made at least twice, whose latest result is one it returned before (numbers and hashes such as build
 ids and durations ignored; not only the time before, since a harness may answer a re-read with "unchanged since
 your last read", so the file and that note take turns, and the model read one file eight times), is not made
-again: the reply is generated again from what it said before the call, with calls closed (the call's markup
-cannot be written as text either), after a lead-in that says why ("That run_terminal call has already returned
-the same result twice, so instead of making it again, here is where things stand:"). After a run the agent then
-reports the output; after an edit, where the build stands. An earlier lead-in, "here is what it showed", led it
-to paste an old version of the file as if the edit had returned it. `--allow-repeated-calls` turns it off.
+again. The reply is generated again from what it said before the call, after a lead-in that says why. A harness
+may write a call back with its numbers as strings (`{"test_suite_id":"1"}` for `1`), so a string holding a number
+or a boolean compares as that literal.
+
+- **The request has other tools:** they stay open and only the repeated call's tool is withheld ("That read_file
+  call has already returned the same result twice, so I will not make it again: its result is above. Next step:").
+  An agent moves on only through its next call. With every call closed, Kaja-Ink, which had re-read a file it meant
+  to edit, described the edit in prose. The harness then asked it to continue, and it copied that stalled reply,
+  lead-in and all, until the episode ended. On the coding benchmark this ended 6 of the 9 unresolved tasks.
+- **It has none:** calls are closed (the call's markup cannot be written as text either), and the lead-in is
+  "…so instead of making it again, here is where things stand:". After a run the agent then reports the output;
+  after an edit, where the build stands. An earlier lead-in, "here is what it showed", led it to paste an old
+  version of the file as if the edit had returned it.
+
+`--allow-repeated-calls` turns it off.
 
 **The user's turn.** The rules that read "the user's message" take the turn as beginning at the user's own
 message: user messages straight after it (a harness's retrieved notes and hints) belong to it, and a user message

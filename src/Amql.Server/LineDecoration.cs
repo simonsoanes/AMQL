@@ -122,14 +122,24 @@ public sealed class LineDecoration
 
     /// <summary>
     /// Whether <paramref name="value"/> names a line by its mark: it is a learned decoration without
-    /// its separator (<c>L42:a3f9c1</c> for <c>L42:a3f9c1│</c>). A harness that takes marks back, as
+    /// its separator (<c>L42:a3f9c1</c> for <c>L42:a3f9c1│</c>), or a short line that opens with one. A harness that takes marks back, as
     /// anchors an edit names lines by, needs the model to see them: a mark hidden from the results
     /// can only be guessed.
     /// </summary>
     public bool Names(string value)
     {
         string v = value.Trim();
-        if (v.Length == 0 || v.Length > MaxPrefix || !v.Any(char.IsDigit))
+        if (v.Length == 0 || v.Length > 200 || v.Contains('\n') || !v.Any(char.IsDigit))
+        {
+            return false;
+        }
+        // A short value that opens with a mark names a line by it, whatever follows
+        // ("L1:namespace Calendar;", the line's text where its hash belongs).
+        if (_prefixes.Any(re => re.Match(v) is { Success: true } m && m.Index == 0 && m.Length < v.Length))
+        {
+            return true;
+        }
+        if (v.Length > MaxPrefix)
         {
             return false;
         }

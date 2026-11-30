@@ -64,12 +64,24 @@ public static class RepeatedCalls
         return name + " " + Canonical(args);
     }
 
+    // A harness may write a call back with its scalars as strings ({"id":"1"} for {"id":1}), so a
+    // string that holds a number or a boolean is compared as that literal.
     private static string Canonical(JsonNode? node) => node switch
     {
         JsonObject o => "{" + string.Join(",", o.OrderBy(p => p.Key, StringComparer.Ordinal)
             .Select(p => JsonSerializer.Serialize(p.Key) + ":" + Canonical(p.Value))) + "}",
         JsonArray a => "[" + string.Join(",", a.Select(Canonical)) + "]",
         null => "null",
+        JsonValue v when v.TryGetValue<string>(out var text) && Literal(text) is { } literal => literal,
+        JsonValue v when v.GetValueKind() == JsonValueKind.Number && decimal.TryParse(v.ToJsonString(),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) => n.ToString(System.Globalization.CultureInfo.InvariantCulture),
         _ => node.ToJsonString(),
     };
+
+    private static string? Literal(string text) =>
+        text is "true" or "false" ? text
+        : decimal.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign | System.Globalization.NumberStyles.AllowDecimalPoint,
+            System.Globalization.CultureInfo.InvariantCulture, out var n) && text.Trim() == text && text.Length > 0
+            ? n.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : null;
 }
