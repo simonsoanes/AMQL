@@ -533,6 +533,63 @@ first round, finished (`stop` / `completed`), since it said what it had to say o
 line for 32,000 tokens now ends after 424, in 4.7 s. `--no-loop-guard` turns it off; structured output is exempt
 (its grammar bounds it).
 
+### Contrastive context decoding
+
+A small model often answers from memory against what it was shown: given a file called `RecurrenceRule.cs` it
+writes another name, given a document it states a figure from training. Contrastive context decoding (off by
+default) runs the reply twice in step, once on the prompt and once on the prompt without its context, and
+sharpens the difference:
+
+    logits = (1 + a) * with - a * without      over the tokens plausible with the context
+
+A token the context makes likelier than the model would say anyway is boosted; one it would have said without
+the context is damped. Only tokens whose probability with the context is at least a fraction (default 0.1) of
+the top token's can be chosen, so the subtraction never promotes a token that is unlikely in its own right.
+No training, and nothing about a model: what the context is, the request says.
+
+- **What the context is:** `"context_contrast"` in the request: `true` (the server's settings), a strength
+  (`0.5`), `false` or `0` (off, over a server default), or an object: `{"alpha": 0.5, "messages": ["tool", 3, -1],
+  "mode": "blank", "plausibility": 0.1, "thinking": false}`. `messages` names roles (`tool`, `user`, `system`,
+  `assistant`) and indices into the request's messages (negative from the end), so a client marks the documents
+  it retrieved by where it put them. `blank` (the default) keeps each such message and empties it, so a call
+  still has its result and the template renders the same turns; `drop` leaves it out (if the template refuses
+  that, it is blanked instead). The second prompt is the same conversation rendered by the same template with the
+  same tools, thinking switch and started reply. `--contrast A` turns it on for every chat request,
+  `--contrast-messages tool,0` sets what the context is (default: every tool result), `--contrast-mode` and
+  `--contrast-plausibility` the rest. A strength of 0.5 is a start; 1 is strong.
+- **Where it acts:** the two logits are combined first, and everything after reads the combined row as it would
+  the model's: the n-gram and copy priors, Entail adapters, the sampler, and the grammar of a tool call or a
+  structured reply, which still decides what may be written. Where the grammar allows no token the contrast
+  left plausible, that token is chosen from the model's own logits (the log counts these). Forced text (a
+  required call's opening, a closing think tag) is written as it is.
+- **Only the answer**, by default: the reasoning is the model's own working, and contrasting it costs a row for
+  every thinking token. The second sequence does not step while the reply thinks; when the answer begins, the
+  thinking is read into it in one prefill. `--contrast-thinking` (`"thinking": true`) contrasts the thinking too.
+- **Cost:** the second sequence is another row of the [batch](#concurrency) (a contrasted reply counts as two of
+  the 8), stepping in the same pass: on the 0.8B two rows cost about 1.3x one. Its prompt is prefilled with
+  prefix reuse like any other (an agent's next call finds the last call's state without its context, kept as
+  any finished sequence is, in the same GPU budget), so after the first call of a conversation it costs what
+  the conversation added. Each step also combines the two rows over the vocabulary on the CPU. A contrasted
+  reply **does not speculate**: drafts are verified on one sequence, so it gives up the 1.4-1.65x of
+  speculative decoding; the log says so. Expect a lone contrasted reply at roughly half to three quarters of
+  its plain speed on a model with a drafter.
+- **Runs plain, and says why** in the log, when nothing is left to take out (no message matches, or the prompt
+  comes out the same), the prompt has images, requests are not batched (`--no-batch`, the CPU, or an engine
+  that runs one sequence at a time, as looped depth does), or the second sequence cannot be set up (no memory
+  for it).
+- **Where it can hurt:** it pushes the reply towards what the context changes and away from what the model knows
+  regardless. A right answer the context does not mention (a language keyword, a library's usual API, the
+  wording of a reply) is damped as "memory"; at a high strength the reply can lean on the context's words where
+  its own were better, or repeat the context where it should answer. Keep the context to what the reply is to
+  follow (tool results, retrieved documents), not the user's question or the system prompt.
+- **The log:** `contrast: a=0.5 against the prompt with 3 messages blanked, 18234 -> 12001 tokens (11800
+  reused); the answer only; no speculation for this reply (it runs two sequences)` when a reply starts, and
+  `contrast: 212 of 260 tokens contrasted, the top token changed at 9` when it ends.
+
+`amql-cli distil copy --contrast A` measures the effect without the server: it scores replies that must repeat
+names from the prompt under the contrast, against the prompt with those names taken out (see
+[Checking that an edit still copies](distillation.md#checking-that-an-edit-still-copies)).
+
 ### Structured output
 
 `response_format` (chat: `{"type":"json_schema","json_schema":{"name","schema","strict"}}` or
