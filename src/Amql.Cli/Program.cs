@@ -267,6 +267,7 @@ internal static partial class Program
                 "graph" => GraphCommand(args[1..]),
                 "entail" => EntailCommand(args[1..]),
                 "ngram" => NGramCommand(args[1..]),
+                "memory" => MemoryCommand(args[1..]),
                 "classify" => Classify(args[1..]),
                 "tool-eval" => ToolEval.Run(args[1..], OptionValue, HasOption),
                 "swe-bench" => SweBench.Run(args[1..], OptionValue, HasOption),
@@ -3355,6 +3356,16 @@ internal static partial class Program
                               [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]
                               [--rounds 4] [--ridge 0.1] [--expect <regex>] [--penalise <regex>]
                               [--target 0.9] [--keep-floor 0.75] [--max-change 0.6]
+              amql-cli memory build <dir> --text <files|folders> --out <pack.mem> [--name N]
+                              [--dim 64] [--window 1024] [--overlap 128] [--fit 16384] [--cells 0]
+                              [--max-tokens 0] [--ext .cs,.md,.txt] [--chat [--think]] [--keywords a,b]
+                              (a hidden-state memory: the model's state at every corpus position and
+                              the token that came next; --chat reads JSON lines {question, answer})
+              amql-cli memory eval <dir> --pack <p[,p]> --text <held-out> [--lambda 0.1,0.25,0.5]
+                              [--k 32] [--probes 8] [--near 1] [--far 3] [--model-confident 1]
+                              [--max-tokens 20000] [--window 2048] [--chat]
+              amql-cli memory info <pack.mem>
+              amql-cli memory bench [--entries 1000000] [--width 2560] [--dim 64] [--k 32] [--probes 8]
               amql-cli bake-patch <dir> <patch.safetensors> [--dry-run]
               amql-cli bake-patch <dir> --restore <patch.originals.bin>
               amql-cli swe-bench run --endpoint <url/v1> [--model <id>] [--tasks benchmarks/swe]

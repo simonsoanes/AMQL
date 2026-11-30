@@ -63,15 +63,12 @@ public sealed class MemoryPrior
     public MemoryPrior(IReadOnlyList<MemoryPack> packs) => Packs = packs;
 
     /// <summary>λ for a nearest neighbour at <paramref name="nearest"/> typical distances.</summary>
-    public double LambdaAt(double nearest)
-    {
-        if (Lambda <= 0 || double.IsNaN(nearest))
-        {
-            return 0;
-        }
-        double share = Far <= Near ? (nearest <= Near ? 1 : 0) : Math.Clamp((Far - nearest) / (Far - Near), 0, 1);
-        return Math.Min(Lambda, 0.95) * share;
-    }
+    public double LambdaAt(double nearest) => Lambda <= 0 ? 0 : Math.Min(Lambda, 0.95) * Closeness(nearest);
+
+    /// <summary>The share of the cap a nearest neighbour at <paramref name="nearest"/> typical
+    /// distances earns: 1 within <see cref="Near"/>, 0 from <see cref="Far"/>, linear between.</summary>
+    public double Closeness(double nearest) =>
+        double.IsNaN(nearest) ? 0 : Far <= Near ? (nearest <= Near ? 1 : 0) : Math.Clamp((Far - nearest) / (Far - Near), 0, 1);
 
     /// <summary>The share of the model's top token (1 / Σ exp(l − max)), and log Z.</summary>
     public static (double Top, double LogZ) Softmax(ReadOnlySpan<float> logits)
