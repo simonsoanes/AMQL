@@ -1568,6 +1568,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         Check(Native.amqe_sync(_engine), "prefill");
         seq.VerifyRows = 0;
+        Kept(1);
         return ReadLogits(0, fromDevice: true);
     }
 
@@ -1615,6 +1616,7 @@ public sealed partial class GpuEngine : IDisposable
         seq.VerifyRows = n;
         seq.Position += n;
         _lastRows = n;
+        Kept(n);
     }
 
     /// <summary>Keeps the first <paramref name="rows"/> rows of the last
@@ -1907,6 +1909,7 @@ public sealed partial class GpuEngine : IDisposable
             seq.VerifyRows = 0;
         }
         _lastRows = b;
+        Kept(b);
         if (Timing)
         {
             long t3 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2211,6 +2214,7 @@ public sealed partial class GpuEngine : IDisposable
             // Every row's final-normed hidden state, for the drafter.
             ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), _x, _hfin, rows);
         }
+        KeepAllRows(rows);   // PrefillHidden only
 
         if (head)
         {
@@ -2219,6 +2223,7 @@ public sealed partial class GpuEngine : IDisposable
             var finalNorm = (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind);
             int headRows = batch || allRows ? rows : 1;
             IntPtr first = batch || allRows ? _x : _x + (rows - 1) * _hidden * 4;
+            KeepHeadRows(first, headRows);   // KeepHidden only
             if (FusesNorm(headRows, finalNorm))
             {
                 Linear(_head, first, _hidden, headRows, _logits, _vocab, IntPtr.Zero, norm: finalNorm, what: "head");
@@ -3726,6 +3731,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             Native.amqe_host_free(_hostToken);
         }
+        FreeKeptHidden();
         if (_hostPrefillLogits != IntPtr.Zero)
         {
             Native.amqe_host_free(_hostPrefillLogits);

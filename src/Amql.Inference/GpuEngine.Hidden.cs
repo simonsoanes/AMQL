@@ -1,0 +1,159 @@
+using System.Runtime.InteropServices;
+
+namespace Amql.Inference;
+
+// ── the last hidden state of each row, on the host ──────────────────────────
+//
+// A memory pack (Memory/MemoryPack.cs) looks up the model's own state as it decodes, and a probe
+// will want to read it too. The state read is the one the head reads: the last residual through
+// the final norm. With KeepHidden on, the head block of every pass also writes that row (or rows:
+// one per sequence of a batch step, one per row of a verify, the last of a prefill) to a small
+// device buffer through the final norm, and copies it to pinned host memory beside the logits copy.
+// Both are inside the captured decode graph, so a step costs one norm over at most 8 rows and a
+// copy of 8 × width floats more; off (the default), nothing is captured and nothing is paid.
+
+public sealed partial class GpuEngine
+{
+    /// <summary>The most rows a pass keeps: a batch step's sequences or a verify's rows.</summary>
+    public const int KeptRowsMax = MaxBatch > MaxDrafts + 1 ? MaxBatch : MaxDrafts + 1;
+
+    private bool _keepHidden;
+    private IntPtr _keptDevice, _keptHost;
+    private int _keptRows;
+
+    // PrefillHidden: every row of every chunk, normed and downloaded into this array.
+    private float[]? _allHidden;
+    private int _allHiddenAt;
+    private IntPtr _allHiddenDevice;
+
+    /// <summary>The width of a hidden row (<see cref="HostHidden"/>).</summary>
+    public int HiddenWidth => _hidden;
+
+    /// <summary>
+    /// When true, every <see cref="StepInPlace"/>, <see cref="Verify"/> and <see cref="Prefill(GpuSequence, ReadOnlySpan{int})"/>
+    /// also brings the final-normed hidden state of each row the head reads to the host
+    /// (<see cref="HostHidden"/>). Off by default. Changing it drops the captured graphs. Not on the
+    /// visit path (a looped model).
+    /// </summary>
+    public bool KeepHidden
+    {
+        get => _keepHidden;
+        set
+        {
+            if (value == _keepHidden)
+            {
+                return;
+            }
+            if (value)
+            {
+                if (_visits is not null)
+                {
+                    throw NotOnVisits("keeping the hidden state");
+                }
+                if (_keptDevice == IntPtr.Zero)
+                {
+                    _keptDevice = Alloc((long)KeptRowsMax * _hidden * 4);
+                    Check(Native.amqe_host_alloc(out _keptHost, (nuint)((long)KeptRowsMax * _hidden * 4)), "host alloc");
+                }
+            }
+            _keepHidden = value;
+            _keptRows = 0;
+            _graphReady = false;
+        }
+    }
+
+    /// <summary>Row <paramref name="row"/>'s final-normed hidden state after the last pass that
+    /// kept it (<see cref="KeepHidden"/>): row i of a batch step, row i of a verify, row 0 (the last
+    /// token) of a prefill. In pinned host memory the device wrote; valid until the next pass.</summary>
+    public unsafe ReadOnlySpan<float> HostHidden(int row)
+    {
+        if ((uint)row >= (uint)_keptRows)
+        {
+            throw new ArgumentOutOfRangeException(nameof(row), _keepHidden ? $"the last pass kept {_keptRows} rows" : "KeepHidden is off");
+        }
+        return new ReadOnlySpan<float>((float*)(_keptHost + (nint)((long)row * _hidden * 4)), _hidden);
+    }
+
+    /// <summary>How many rows the last pass kept (0 with <see cref="KeepHidden"/> off).</summary>
+    public int KeptRows => _keptRows;
+
+    /// <summary>
+    /// Prefills <paramref name="tokens"/> on <paramref name="seq"/> and returns every position's
+    /// final-normed hidden state, row i after reading tokens[i] (the state that predicts
+    /// tokens[i + 1]), tokens.Length × <see cref="HiddenWidth"/>. For building a memory pack: each
+    /// chunk is normed into a scratch buffer and downloaded as it is read.
+    /// </summary>
+    public float[] PrefillHidden(GpuSequence seq, ReadOnlySpan<int> tokens)
+    {
+        if (_visits is not null)
+        {
+            throw NotOnVisits("reading every row's hidden state");
+        }
+        if (_allHiddenDevice == IntPtr.Zero)
+        {
+            _allHiddenDevice = Alloc((long)_chunkRows * _hidden * 4);
+        }
+        _allHidden = new float[(long)tokens.Length * _hidden];
+        _allHiddenAt = 0;
+        try
+        {
+            Prefill(seq, tokens);
+            if (_allHiddenAt != tokens.Length)
+            {
+                throw new InvalidOperationException($"the prefill gave {_allHiddenAt} hidden rows for {tokens.Length} tokens");
+            }
+            return _allHidden;
+        }
+        finally
+        {
+            _allHidden = null;
+        }
+    }
+
+    /// <summary>In <see cref="Forward"/>'s head block: the rows the head reads, through the final
+    /// norm, to the kept buffer and on to the host (captured with the step when it is).</summary>
+    private void KeepHeadRows(IntPtr first, int headRows)
+    {
+        if (!_keepHidden || headRows > KeptRowsMax)
+        {
+            return;
+        }
+        ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), first, _keptDevice, headRows);
+        Check(Native.amqe_copy_async(_engine, _keptHost, _keptDevice, (nuint)((long)headRows * _hidden * 4), 2), "hidden");
+    }
+
+    /// <summary>After a pass's host work: how many rows it kept.</summary>
+    private void Kept(int rows) => _keptRows = _keepHidden && rows <= KeptRowsMax ? rows : 0;
+
+    /// <summary>In <see cref="Forward"/> after the layers, during <see cref="PrefillHidden"/>:
+    /// every row of the chunk, normed, downloaded at once.</summary>
+    private void KeepAllRows(int rows)
+    {
+        if (_allHidden is not { } sink)
+        {
+            return;
+        }
+        ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), _x, _allHiddenDevice, rows);
+        Check(Native.amqe_sync(_engine), "hidden rows");
+        var handle = GCHandle.Alloc(sink, GCHandleType.Pinned);
+        try
+        {
+            Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject() + (nint)((long)_allHiddenAt * _hidden * 4), _allHiddenDevice,
+                (nuint)((long)rows * _hidden * 4)), "hidden rows");
+        }
+        finally
+        {
+            handle.Free();
+        }
+        _allHiddenAt += rows;
+    }
+
+    private void FreeKeptHidden()
+    {
+        if (_keptHost != IntPtr.Zero)
+        {
+            Native.amqe_host_free(_keptHost);
+            _keptHost = IntPtr.Zero;
+        }
+    }
+}
