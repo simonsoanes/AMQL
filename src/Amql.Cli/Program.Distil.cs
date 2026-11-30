@@ -47,7 +47,8 @@ internal static partial class Program
         "ablate" => DistilAblate(args[1..]),
         "refusals" => DistilRefusals(args[1..]),
         "refuse" => DistilRefuse(args[1..]),
-        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse or refusals (see --help)"),
+        "copy" => DistilCopy(args[1..]),
+        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals or copy (see --help)"),
     };
 
     /// <summary>The teacher's messages (a JSON array of {role, content}) put ahead of each question.</summary>

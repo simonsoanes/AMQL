@@ -777,6 +777,17 @@ public static class CommandCatalog
             Flag("think", "--think", "Answer with thinking on."),
             ComponentParam,
         }),
+        new("distil copy", CatTeaching,
+            "Check a model copies names in front of it: each case's reply is fed a token at a time, and every place the model would write something else is a slip.", new[]
+        {
+            ContainerParam,
+            Opt("cases", "--cases", EditorKind.File, "benchmarks/copy/names.jsonl", "Cases, {prompt, reply} a line: a prompt that shows names and the reply that repeats them.", required: true),
+            Opt("patch", "--patch", EditorKind.File, "", "Patch to check without baking it."),
+            Flag("show", "--show", "Print every case, not only those that slip."),
+            EffortParam,
+            Flag("think", "--think", "Prompt with thinking on."),
+            ComponentParam,
+        }),
         new("bake-patch", CatTeaching, "Write a weight patch into a container's BF16 weights in place, keeping the original bytes to restore.", new[]
         {
             ContainerParam,

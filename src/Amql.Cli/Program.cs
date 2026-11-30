@@ -3269,6 +3269,7 @@ internal static partial class Program
               amql-cli distil ablate <dir> --directions <directions.json> --out <patch>
                               [--direction per-layer|<tap>] [--attn 1] [--ffn 0] [--peak <layer>]
                               [--span <layers>] [--floor 1] [--norm full|pre|none] [--base-patch <p>]
+              amql-cli distil copy <dir> --cases <copy.jsonl> [--patch <p>] [--show]
               amql-cli distil refusals <dir> --bad <file> [--good <file>] [--patch <p>]
                               [--markers a,b] [--max-tokens 64] [--kl-tokens 1] [--show]
               amql-cli distil refuse <dir> --directions <directions.json> --conditions <conditions.json>
@@ -3471,6 +3472,10 @@ internal static partial class Program
             along it, λ peaking at --peak and falling to --floor·λ over
             --span layers; through a post norm the direction is taken
             out as g⊙r, and --norm full keeps each output row's length.
+            copy checks a model copies what it is shown: each case's
+            reply ({prompt, reply} a line) is fed a token at a time, after
+            an empty reasoning block for a model that reasons first, and
+            every place its first choice differs is a slip.
             refusals scores a patch: the share of --bad prompts refused
             (markers in the greedy reply) and, with --good, the first
             answer token's KL divergence from the unpatched model (over

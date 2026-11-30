@@ -99,6 +99,31 @@ passes the same options through to every fit.
 The push is not an exact attribution: a depth mix or the final norm sits between a layer and the logits.
 That is why `loop` scores every round on held-out answers.
 
+## Checking that an edit still copies
+
+Everyday answers say little about copying. An edit can keep them right and still pull a name the model
+has in view towards its own words. Kaja-Ink's identity bake suppressed "Inkling" at the slots where it
+says "Kaja"; afterwards Kaja-Ink asked for `src/Recur-Ink.cs` when the file was `RecurrenceRule.cs`, and
+`src/Recursion/…` came out as `src/Reja…`. `distil copy` measures this. Each case is a prompt that shows
+some names and the reply that repeats them. The reply is fed in a token at a time (after an empty reasoning
+block, for a model that reasons first), and every place where the model's first choice differs is a slip.
+The reply's first token is phrasing, not copying, so it is not counted.
+
+```powershell
+amql-cli distil copy <dir> --cases benchmarks/copy/names.jsonl --effort none [--patch edit.safetensors]
+```
+
+On Kaja-Ink, `benchmarks/copy/names.jsonl` (40 cases of paths and type names) separates the two bakes:
+
+| weights | replies with no slip | mean log p |
+|---|---|---|
+| Inkling 2 Mini as released | 40/40 | −0.000 |
+| + the identity loop | 40/40 | −0.002 |
+| + the suppression round on top | 25/40 | −0.062 |
+
+The loop alone copies well but costs reasoning (hard suite 80 → 77 of 80). The suppression round is what
+breaks copying. Copy prompts given to the loop as keep questions hold those rows in place while it fits.
+
 ## Ablating a refusal along its direction
 
 A refusal (or any behaviour that one set of prompts shows and another does not) can be read off the
