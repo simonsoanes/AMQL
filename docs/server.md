@@ -433,6 +433,59 @@ or a boolean compares as that literal.
 
 `--allow-repeated-calls` turns it off.
 
+**Stalls** (off by default). An agent can read, list and search for a whole run and never make the edit: on the
+coding benchmark Kaja-Ink did this on calendar-recurrence. Each call is a little different, so the repeated-call
+guard never sees a repeat. Nothing here knows what a tool does, so a call is judged by what it brought. It brought
+something new when its result differs from the last result of the same call (a build that now fails differently, a
+file read again after an edit), or when its result holds at least two words seen nowhere before in the user's
+turn. Words in any call's arguments count as seen, so a search that echoes its pattern, or an edit that echoes its
+code, adds nothing. Numbers and hashes are ignored, and a JSON result is read by its keys and strings, unescaped.
+With `--stall-rule K`:
+
+- **K calls in a row bring nothing new.** A reply whose first call is to a tool those calls used is generated
+  again with those tools (and any with a stale call) withheld, after "My last K calls have brought nothing new,
+  so I will not make another read_file call: I will act on what I have found. Next step:". The tools that went
+  unused are what is left. Where every tool on offer went round in the streak, nothing is withheld.
+- **2K calls in a row.** A reply that makes any call is generated again with calls closed, after "…so instead of
+  making another, here is where things stand:". The turn goes back to the client, and the client's next user
+  message starts a new turn, with a new count.
+
+The count runs over the user's current turn (see "The user's turn" below). A harness that answers a reply
+without calls with a user message ("Continue with the tools") starts a new turn there, so the count starts again.
+
+**Checking before finishing** (off by default). An agent can edit several files and end its turn without building,
+leaving code that does not compile (expression-parser and ledger-transfers on the coding benchmark). Which tools
+change things and which check them is the client's to say, not the server's to guess. `--check-before-finish
+AFTER:CHECK[:FINISH[:MAX]]` (repeatable), or a request's `check_before_finish`, gives the relation. The request's
+field is a string in the same form, an object `{"after", "check", "finish", "max"}`, or an array of either, and
+it replaces the server's (`[]` for none). Each part is a pattern over tool names, with `|` between alternatives
+and `*` for any run of characters:
+
+```bash
+amql-server … --check-before-finish "edit_file|create_file:run_build|run_tests:report_completion"
+```
+
+After a call matching AFTER, with no call matching CHECK since, in the user's current turn, a reply that would end
+the turn is generated again. Ending means a reply with no call, or one whose first call matches FINISH (an agent's
+"report completion" tool). What it said stands. It goes on after "Before I finish, I will check my changes:" with a
+call written for it: to the one CHECK tool on offer, or, when several match, to whichever of them the model chooses.
+Only those tools are open, and the arguments are the model's own, under the tools' grammar.
+
+- **Bounded.** Each forced call is a CHECK call, so the relation holds again until the next AFTER call: the rule
+  cannot fire twice for one change. It does not require the check to pass, only that it ran. It steers a turn at
+  most MAX times (default 3), counted by its lead-in in the turn's assistant messages, and then lets the turn
+  end.
+- **What it leaves alone:** a reply cut off by the token limit, stopped by the loop guard or by a request's `stop`
+  string, ended inside its thinking, or left with fewer than 128 tokens of its limit; a request whose `tool_choice`
+  names the call; a FINISH call that is not the reply's first call (calls before it have been sent already);
+  and the tools the request does not offer. A check made through some other tool (a build run in a terminal) does
+  not count.
+
+Both rules regenerate the reply the way the repeated-call guard does. The refused call is never sent, and the
+client sees one reply: what the model said, the lead-in, and the next call. Neither acts in a model whose calls
+open only at the start of a reply (a bare JSON object), since no lead-in could come first. The log says when
+each acts (`stall: …`, `check before finish: …`).
+
 **A call where the name comes first.** Inkling opens a call by ending its message (`<|end_message|>`) and then
 naming the tool. A reply that announces an action ("Let me write the new `Csv.cs`:") may not end on the colon,
 but that token's text is empty, and a token with no text was never allowed. So the one token that opens the call
@@ -593,3 +646,9 @@ dotnet bin/win-x64/Release/amql-server.dll --model qwen=<qwen3.5-0.8b container>
 - over HTTP: tool turns reach the prompt token for token, a named `tool_choice` starts the call, thinking
   returns `reasoning_content`, Responses take function items and continue a stored response, and a streamed
   reasoning item opens and closes.
+
+`tests/Amql.Tests/AgentRulesTests.cs`, for the stall and check-before-finish rules: what counts as new (a first read,
+a changed result; not a re-read, nor a search that echoes its pattern over lines already seen), when a streak withholds
+its tools and when it closes calls, the relation's two forms and its patterns, when a check is owed, and the bound on
+how often a turn is steered. The regeneration itself is the repeated-call guard's and is not run against a model
+there.

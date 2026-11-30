@@ -16,6 +16,10 @@ amql-cli swe-bench tools
   - `--attempts N` runs each task N times and also reports pass@N.
   - `--task a,b` picks tasks.
   - `--effort` / `--no-think`, `--max-tokens` and `--temperature` set the sampling.
+  - `--check-before-finish` sends amql-server's [check-before-finish](server.md#calls-held-to-the-tools) relation
+    for this toolset, `edit_file|create_file:run_build|run_tests:report_completion`: after an edit, a reply that
+    would end the turn or report completion first runs a build or the tests. Other servers ignore it. The
+    server's stall rule is a server option (`--stall-rule K`).
 - **`check`** proves each task can be used:
   - its repository builds and passes its own tests;
   - its `fail_to_pass` tests fail there;
