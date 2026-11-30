@@ -36,6 +36,34 @@ public static class LoopDepth
     /// default; null (the default) runs every pass.</summary>
     public static LoopExitOptions? RequestedExit { get; set; }
 
+    /// <summary>Sets <c>--loop-iterations N</c> or <c>--loop-exit T[:min]</c> from
+    /// the command line; the error to print, or null.</summary>
+    public static string? SetOption(string name, string? value)
+    {
+        if (name == "--loop-iterations")
+        {
+            if (!int.TryParse(value, out int passes) || passes < 1)
+            {
+                return "--loop-iterations needs the number of times the model's loop runs (1 or more; the plan's count when left out)";
+            }
+            RequestedIterations = passes;
+            return null;
+        }
+        if (name == "--loop-exit")
+        {
+            try
+            {
+                RequestedExit = LoopExitOptions.Parse(value ?? "");
+                return null;
+            }
+            catch (FormatException e)
+            {
+                return e.Message;
+            }
+        }
+        return $"{name} is not a loop option";
+    }
+
     /// <summary>The plan with <see cref="RequestedIterations"/> applied (unchanged
     /// when none is requested); a plan without a loop is refused.</summary>
     public static ComponentOpPlan ApplyRequested(ComponentOpPlan plan) =>

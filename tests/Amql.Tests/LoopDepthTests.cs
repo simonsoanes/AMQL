@@ -250,6 +250,54 @@ public sealed class LoopDepthTests
         }
     }
 
+    /// <summary>The measurement's runs on the CPU path: the trained count is its own
+    /// reference, the changes are the full run's, and a threshold that stops every
+    /// token at pass 2 reads what the count of 2 chose, which an exit at 2 chooses too.</summary>
+    [Fact]
+    public void Measurement_Reads_Every_Count_And_The_Passes_Changes()
+    {
+        using var dir = new TempDir();
+        using var container = Vindex3Container.Open(Encode(dir));
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var tokens = Tokens();
+        var report = LoopDepthMeasure.Run(plan, [1, 2, 4], 16, p => new LoopDepthMeasure.CpuReader(p, store),
+            _ => [(tokens, 0), (tokens[..7], 3)], line => _output.WriteLine(line));
+        int n = tokens.Length + 4;
+        Assert.Equal(n, report.Positions);
+        Assert.Equal(new[] { 1, 2, 3, 4 }, report.Counts);
+        var rows = report.ByCount();
+        Assert.Equal(1.0, rows.Single(r => r.Passes == 3).Agree);
+        Assert.Equal(0, rows.Single(r => r.Passes == 3).MeanKl);
+        Assert.True(rows.Single(r => r.Passes == 1).MeanKl > 0);
+        Assert.All(report.Change[1], c => Assert.True(double.IsNaN(c)));
+        for (int k = 2; k <= 4; k++)
+        {
+            Assert.All(report.Change[k], c => Assert.True(c >= 0 && double.IsFinite(c)));
+        }
+        Assert.Equal(0, report.ByThreshold(0).Stopped);
+        var all = report.ByThreshold(double.PositiveInfinity);
+        Assert.Equal(n, all.Stopped);
+        Assert.Equal(rows.Single(r => r.Passes == 2).Agree, all.Agree);
+
+        // The count of 2's choices are what an exit of every token at 2 gives.
+        var exits = Run(new GenericRuntime(plan, store) { LoopExit = new LoopExitOptions(double.PositiveInfinity) }, tokens);
+        var two = report.Choices[Array.IndexOf(report.Counts, 2)];
+        for (int t = 0; t < tokens.Length; t++)
+        {
+            Assert.Equal(exits.Logits[t].Select((x, i) => (x, i)).MaxBy(p => p.x).i, two[t]);
+        }
+        foreach (var row in rows)
+        {
+            _output.WriteLine($"{row.Passes} passes: agree {row.Agree:P0}, KL {row.MeanKl:G3}");
+        }
+        foreach (double threshold in new[] { 0.05, 0.1, 0.2, 0.5 })
+        {
+            var r = report.ByThreshold(threshold);
+            _output.WriteLine($"< {threshold}: stop {string.Join("/", r.StopShare.Select(s => s.ToString("P0")))}, agree {r.Agree:P0}, moving at 3 {r.Unsettled:P0}, of them 4 changes {r.ExtraChanges:P0}");
+        }
+    }
+
     [Theory]
     [InlineData("0.05", 0.05, 2)]
     [InlineData("0", 0.0, 2)]

@@ -104,6 +104,17 @@ internal static partial class Program
                 i++;
                 continue;
             }
+            if (a is "--loop-iterations" or "--loop-exit")
+            {
+                string? value = i + 1 < args.Length ? args[i + 1] : null;
+                if (LoopDepth.SetOption(a, value) is { } error)
+                {
+                    Console.Error.WriteLine($"error: {error}");
+                    return ExitUsage;
+                }
+                i++;
+                continue;
+            }
             if (a is "--max-context" or "--rope-extend")
             {
                 string? value = i + 1 < args.Length ? args[i + 1] : null;
@@ -3103,7 +3114,12 @@ internal static partial class Program
             then run and inspect inference against it
 
             USAGE:
-              amql-cli [--cpu | --gpu] [--max-minutes N] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--progress] [--verbose] <command> [args]
+              amql-cli [--cpu | --gpu] [--max-minutes N] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--loop-iterations N] [--loop-exit T[:min]] [--progress] [--verbose] <command> [args]
+                              --loop-iterations N: a looped model runs its loop N times for every token instead of its
+                              trained count (fewer, or more: the extra passes get cache slots of their own)
+                              --loop-exit T[:min]: a token leaves the loop after pass k >= min (2) when the pass moved the
+                              loop's output by less than T (relative norm); its skipped visits' cache rows are its last
+                              visit's; steps only on the GPU (off by default; see docs/depth-ops.md)
               amql-cli --version | -V
 
             Commands:
@@ -3283,6 +3299,13 @@ internal static partial class Program
                               [--row-cost 0.15] [--no-calibration] [--replace] [--dry-run]
                               (fits a drafter for a model that ships none, on the model's own
                               replies to the prompts, and attaches it: one matrix, no layer)
+              amql-cli distil loop-depth <dir> (--text <corpus.txt> [--window 512] | --prompts <file> [--max-tokens 256])
+                              [--sample 4096] [--counts 1,2,3,4] [--thresholds 0.005,0.01,0.02,0.05,0.1,0.2]
+                              [--cosines 0.999,0.995,0.99] [--min-passes 2] [--top 256] [--piece 128]
+                              (a looped model run with its loop at each count of passes: how often each
+                              count chooses as the trained count does, the KL to it, by its confidence;
+                              and per convergence threshold, the share of tokens that would stop at each
+                              pass, the visits saved and how often their choice holds; one load a count)
               amql-cli distil check <dir> --suite <suite.json> [--patch <p>]
                               [--baseline <results.json>] [--save <results.json>]
                               [--max-tokens N] [--effort none] [--think] [--show]

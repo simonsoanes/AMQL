@@ -50,6 +50,7 @@ internal static partial class Program
         "copy" => DistilCopy(args[1..]),
         "lens" => DistilLens(args[1..]),
         "drafter" => DistilDrafter(args[1..]),
+        "loop-depth" => DistilLoopDepth(args[1..]),
         "check" => DistilCheck(args[1..]),
         "protect" => DistilProtect(args[1..]),
         "probe" => DistilProbe(args[1..]),
@@ -57,7 +58,7 @@ internal static partial class Program
         "steer" => DistilSteer(args[1..]),
         "fact" => DistilFact(args[1..]),
         "sharpen" => DistilSharpen(args[1..]),
-        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals, copy, lens, drafter, check, protect, probe, probe-read, steer, fact or sharpen (see --help)"),
+        _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals, copy, lens, drafter, loop-depth, check, protect, probe, probe-read, steer, fact or sharpen (see --help)"),
     };
 
     /// <summary>The teacher's messages (a JSON array of {role, content}) put ahead of each question.</summary>
