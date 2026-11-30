@@ -454,7 +454,9 @@ amql-cli distil probe-read <dir> --probe progress.json --prompts new-traces.json
   along u is multiplied by 1 + s exactly. A bias that adds before a post norm is scaled with the matrix,
   and so is a post norm's own bias. s = −1 removes the component, which is ablation. `--strength -1
   --norm full --ffn 0` on a directions file is `ablate` with its defaults, except that `ablate` leaves
-  biases alone. s > 0 amplifies the component, a value between −1
+  biases alone, and only at the same tap: `steer` defaults to the probe's best held-out tap and `ablate`
+  to the tap with the best training separation, so give `steer --tap` the tap `ablate` reports to
+  reproduce it. s > 0 amplifies the component, a value between −1
   and 0 damps it, and s < −1 flips it. The layer kernel (`--peak`, `--span`, `--floor`, `--attn`,
   `--ffn`) and `--tap` (fractional or `per-layer`) work as in `ablate`. `--norm` defaults to `none` here,
   the exact scaling, while `full` and `pre` are the norm-preserving forms.
