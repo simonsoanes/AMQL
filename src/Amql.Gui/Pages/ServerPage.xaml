@@ -200,6 +200,16 @@
                             <TextBox x:Name="CheckBeforeFinishBox" AcceptsReturn="True" MinHeight="44" TextWrapping="NoWrap" TextChanged="OnSettingChanged"
                                      VerticalContentAlignment="Top" FontFamily="{StaticResource MonoFont}"
                                      ToolTip="--check-before-finish: after a call to a tool matching AFTER the turn may not end (no call, or a FINISH call) before a call matching CHECK; patterns over tool names, | between alternatives, * any run"/>
+                            <TextBlock Text="Context contrast (strength, such as 0.5; empty: off), against these messages" Margin="0,12,0,4"/>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBox x:Name="ContrastBox" Width="100" TextChanged="OnSettingChanged"
+                                         ToolTip="--contrast A: a second sequence runs the prompt without its context, and the reply follows what the context adds; costs a batch row and speculation"/>
+                                <TextBox x:Name="ContrastMessagesBox" Width="160" Margin="8,0,0,0" TextChanged="OnSettingChanged"
+                                         ToolTip="--contrast-messages: roles and message indices, comma-separated (empty: tool)"/>
+                                <CheckBox x:Name="ContrastThinkingCheck" Content="Thinking too" Margin="12,0,0,0" VerticalAlignment="Center"
+                                          Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                                          ToolTip="--contrast-thinking: contrast the reasoning as well as the answer"/>
+                            </StackPanel>
                             <TextBlock Text="N-gram packs (one file per line)" Margin="0,12,0,4"/>
                             <TextBox x:Name="NGramBox" AcceptsReturn="True" MinHeight="44" TextWrapping="NoWrap" TextChanged="OnSettingChanged"
                                      VerticalContentAlignment="Top"/>

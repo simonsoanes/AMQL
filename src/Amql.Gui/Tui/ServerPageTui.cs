@@ -255,6 +255,15 @@ internal sealed class ServerPageTui : ITuiPage
             v => Profile.CheckBeforeFinish = v.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
             "--check-before-finish AFTER:CHECK[:FINISH[:MAX]], one per line: after a call matching AFTER, the turn may not end before a call matching CHECK.")
             { Multiline = true, Placeholder = "off" });
+        fields.Add(new TextValueField("Context contrast", () => Num(Profile.ContextContrast),
+            v => Profile.ContextContrast = Double(v) is > 0 and var a ? a : null,
+            "--contrast A: a second sequence runs the prompt without its context (tool results by default) and the reply follows what the context adds. 0.5 is a start. Costs a batch row and speculation.")
+            { Placeholder = "off", Validate = TextValueField.OptionalNumber });
+        fields.Add(new TextValueField("Contrast against", () => Profile.ContrastMessages, v => Profile.ContrastMessages = v.Trim(),
+            "--contrast-messages: the messages that are the context, as roles and message indices, comma-separated.")
+            { Placeholder = "tool" });
+        fields.Add(new BoolField("Contrast the thinking too", () => Profile.ContrastThinking, v => Profile.ContrastThinking = v,
+            "--contrast-thinking: by default only the answer is contrasted."));
         fields.Add(new TextValueField("N-gram packs", () => string.Join("\n", Profile.NGramPacks),
             v => Profile.NGramPacks = v.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
             "N-gram pack files loaded with --ngram-pack, one per line.") { Multiline = true, Placeholder = "none" });

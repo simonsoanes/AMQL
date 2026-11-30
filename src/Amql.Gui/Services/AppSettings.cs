@@ -144,6 +144,14 @@ public sealed class ServerProfile
 
     /// <summary>--check-before-finish relations (AFTER:CHECK[:FINISH[:MAX]]), one per line; empty leaves it off.</summary>
     public List<string> CheckBeforeFinish { get; set; } = new();
+    /// <summary>--contrast A (contrastive context decoding's strength); null leaves it off.</summary>
+    public double? ContextContrast { get; set; }
+
+    /// <summary>--contrast-messages: what the context is (roles, message indices); empty: the server's (tool).</summary>
+    public string ContrastMessages { get; set; } = "";
+
+    /// <summary>--contrast-thinking: contrast the thinking too, not only the answer.</summary>
+    public bool ContrastThinking { get; set; }
 
     /// <summary>N-gram pack files loaded with --ngram-pack.</summary>
     public List<string> NGramPacks { get; set; } = new();

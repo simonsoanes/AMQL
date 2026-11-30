@@ -89,6 +89,9 @@ public partial class ServerPage : UserControl
         }
         StallRuleBox.Text = Profile.StallRule?.ToString(CultureInfo.InvariantCulture) ?? "";
         CheckBeforeFinishBox.Text = string.Join(Environment.NewLine, Profile.CheckBeforeFinish);
+        ContrastBox.Text = Num(Profile.ContextContrast);
+        ContrastMessagesBox.Text = Profile.ContrastMessages;
+        ContrastThinkingCheck.IsChecked = Profile.ContrastThinking;
         NGramBox.Text = string.Join(Environment.NewLine, Profile.NGramPacks);
         ExtraArgsBox.Text = Profile.ExtraArguments;
         UpdateMemoryText();
@@ -124,6 +127,9 @@ public partial class ServerPage : UserControl
         }
         Profile.StallRule = Int(StallRuleBox.Text) is > 0 and var stall ? stall : null;
         Profile.CheckBeforeFinish = CheckBeforeFinishBox.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        Profile.ContextContrast = Double(ContrastBox.Text) is > 0 and var contrast ? contrast : null;
+        Profile.ContrastMessages = ContrastMessagesBox.Text.Trim();
+        Profile.ContrastThinking = ContrastThinkingCheck.IsChecked == true;
         Profile.NGramPacks = NGramBox.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         Profile.ExtraArguments = ExtraArgsBox.Text;
         Changed();

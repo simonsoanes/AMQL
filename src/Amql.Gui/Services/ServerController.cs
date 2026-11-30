@@ -391,6 +391,13 @@ public sealed class ServerController : INotifyPropertyChanged
             a.Add("--check-before-finish");
             a.Add(relation.Trim());
         }
+        if (p.ContextContrast is { } contrast && contrast > 0)
+        {
+            a.Add("--contrast");
+            a.Add(contrast.ToString("0.###", CultureInfo.InvariantCulture));
+            if (!string.IsNullOrWhiteSpace(p.ContrastMessages)) { a.Add("--contrast-messages"); a.Add(p.ContrastMessages.Trim()); }
+            if (p.ContrastThinking) a.Add("--contrast-thinking");
+        }
         foreach (var pack in p.NGramPacks.Where(x => !string.IsNullOrWhiteSpace(x)))
         {
             a.Add("--ngram-pack");
