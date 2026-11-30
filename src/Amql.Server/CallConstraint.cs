@@ -154,6 +154,7 @@ public sealed class CallConstraint : ICallConstraint
         Parameter,     // typing a parameter's name
         Text,          // a parameter's value as it is, up to what closes it
         Choice,        // one of a string enum's values
+        Seen,          // one of the values seen in the conversation (ToolGrammar.WithSeen)
         Value,         // a parameter's value as JSON
         Key,           // a Python keyword, or the end of the call
         PythonValue,   // a Python literal
@@ -188,6 +189,7 @@ public sealed class CallConstraint : ICallConstraint
         public char QuoteChar { get; init; }
         public string Skip { get; init; } = "";         // text that must follow and says nothing more
         public string Hex { get; init; } = "";          // an escape's digits still to come, as '?'
+        public SeenValues.Node SeenAt { get; init; }    // how much of a seen value has been written (Phase.Seen)
 
         private bool Owed => Tool!.Parameters.Any(p => p.Required && !Given.Contains(p.Name));
         private bool Left => Tool!.Parameters.Any(p => !Given.Contains(p.Name));
@@ -326,6 +328,28 @@ public sealed class CallConstraint : ICallConstraint
                     return choices.Any(x => x.StartsWith(typed, StringComparison.Ordinal)) ? this with { Typed = typed } : null;
                 }
 
+                case Phase.Seen:
+                {
+                    // A seen value, bare: the template's blank space before it, then the value, character
+                    // by character through the set's trie, and the parameter's close once a whole value
+                    // stands and the character does not go on with a longer one.
+                    var seen = Parameter!.Seen!;
+                    if (SeenAt.Depth == 0 && char.IsWhiteSpace(c))
+                    {
+                        return Match < MaxWhitespace ? this with { Match = Match + 1 } : null;
+                    }
+                    if (seen.Step(SeenAt, c) is { } next)
+                    {
+                        return this with { SeenAt = next };
+                    }
+                    if (!seen.IsValue(SeenAt))
+                    {
+                        return null;
+                    }
+                    var closing = Literal([new Option(Owner._pairClose, 0, MaxWhitespace, Go.Pairs)]);
+                    return c == '\n' ? closing : closing.Feed(c);
+                }
+
                 case Phase.Value when Skip.Length > 0:
                     return c == Skip[0] ? this with { Skip = Skip[1..], Match = 1 } : null;
 
@@ -402,6 +426,7 @@ public sealed class CallConstraint : ICallConstraint
                 return begun with { Phase = Phase.PythonValue, Json = JsonConstraint.Begin(python), InString = false };
             }
             return Parameter!.Json is { } schema ? begun with { Phase = Phase.Value, Json = JsonConstraint.Begin(schema) }
+                : Parameter.Choices is null && Parameter.Seen is { } seen ? begun with { Phase = Phase.Seen, SeenAt = seen.Root }
                 : begun with { Phase = Parameter.Choices is null ? Phase.Text : Phase.Choice };
         }
 

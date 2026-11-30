@@ -18,7 +18,9 @@ public interface ITokenConstraint
 public sealed class ToolGrammar
 {
     /// <param name="Choices">For a string enum: the values, written bare as a template that writes strings bare does.</param>
-    public sealed record Parameter(string Name, bool Required, JsonSchemaNode? Json, IReadOnlyList<string>? Choices = null);
+    /// <param name="Seen">For a string held to the values seen in the conversation (<see cref="WithSeen"/>): those values.</param>
+    public sealed record Parameter(string Name, bool Required, JsonSchemaNode? Json, IReadOnlyList<string>? Choices = null,
+        SeenValues? Seen = null);
 
     /// <param name="Arguments">The arguments as one object, for a syntax that writes them as one.</param>
     public sealed record Tool(string Name, IReadOnlyList<Parameter> Parameters, JsonSchemaNode Arguments);
@@ -76,6 +78,52 @@ public sealed class ToolGrammar
             list.Add(new Tool(name, parameters, ArgumentsOf(f.TryGetProperty("parameters", out var all) ? all : default)));
         }
         return new ToolGrammar(list);
+    }
+
+    /// <summary>
+    /// This grammar with the arguments <paramref name="seen"/> names held to the values seen in the
+    /// conversation: a string written bare (between a template's parameter marks) or in JSON may then
+    /// only be one of them, ended where a whole value is. Only plain string arguments are held (not an
+    /// enum, which has its own list, nor an array or an object), and only those named, so a tool that
+    /// creates things stays free. Unchanged when <paramref name="seen"/> is null or names nothing here.
+    /// </summary>
+    public ToolGrammar WithSeen(SeenArguments? seen)
+    {
+        if (seen is null || seen.Values.Count == 0 || !Tools.Any(t => seen.Rule.Arguments.ContainsKey(t.Name)))
+        {
+            return this;
+        }
+        var tools = new List<Tool>();
+        foreach (var tool in Tools)
+        {
+            if (!seen.Rule.Arguments.ContainsKey(tool.Name))
+            {
+                tools.Add(tool);
+                continue;
+            }
+            var parameters = tool.Parameters.Select(p => p.Json is null && p.Choices is null && seen.Rule.Holds(tool.Name, p.Name)
+                ? p with { Seen = seen.Values } : p).ToList();
+            var arguments = tool.Arguments;
+            if (arguments.Properties is { } props && props.Any(p => Plain(p.Node) && seen.Rule.Holds(tool.Name, p.Name)))
+            {
+                arguments = arguments.Clone();
+                arguments.Properties = props.Select(p =>
+                {
+                    if (!Plain(p.Node) || !seen.Rule.Holds(tool.Name, p.Name))
+                    {
+                        return p;
+                    }
+                    var held = p.Node.Clone();
+                    held.Seen = seen.Values;
+                    return (p.Name, held, p.Required);
+                }).ToList();
+            }
+            tools.Add(tool with { Parameters = parameters, Arguments = arguments });
+        }
+        return new ToolGrammar(tools);
+
+        // A string and nothing else: no list of its own, no other type it may be.
+        static bool Plain(JsonSchemaNode node) => node.Str && node.Enum is null && !node.Obj && !node.Arr;
     }
 
     /// <summary>The schema a tool's arguments are held to: its parameters, in any order.</summary>

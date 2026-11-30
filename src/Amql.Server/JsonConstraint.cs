@@ -39,6 +39,12 @@ public sealed class JsonSchemaNode
     /// <summary>The properties may come in any order, rather than as declared.</summary>
     public bool AnyOrder;
 
+    /// <summary>A string here must be one of these values (<see cref="SeenValues"/>), or null: any string.</summary>
+    public SeenValues? Seen;
+
+    /// <summary>A copy of this node (its lists shared), to change without changing the original.</summary>
+    public JsonSchemaNode Clone() => (JsonSchemaNode)MemberwiseClone();
+
     /// <summary>Lets this and everything in it take its properties in any order, and strings
     /// without a <c>maxLength</c> up to <paramref name="longest"/> characters.</summary>
     public void Relax(int longest)
@@ -327,6 +333,8 @@ public sealed class JsonConstraint : ITokenConstraint
                 return new ObjectFrame(node, ObjectPhase.Open, 0, after, 0);
             case '[' when node.Arr:
                 return new ArrayFrame(node, ArrayPhase.Open, after, 0);
+            case '"' when node.Str && node.Seen is { } seen:
+                return new SeenFrame(seen, seen.Root, 0, 0, after);
             case '"' when node.Str:
                 return new StringFrame(node.MaxLength ?? DefaultMaxString, 0, 0, after);
             case 't' or 'f' when node.Bool:
@@ -524,6 +532,54 @@ public sealed class JsonConstraint : ITokenConstraint
                 return null;
             }
             return new StringFrame(maxLength, length + 1, c == '\\' ? 1 : 0, after);
+        }
+    }
+
+    /// <summary>
+    /// A string that must be one of a set of values seen before (<see cref="SeenValues"/>): its body walks the
+    /// set's trie, character by decoded character, so an escape (<c>\\</c>, <c>\/</c>, <c>'</c>) stands for
+    /// the character it writes, and the closing quote comes only where a whole value has been written.
+    /// <paramref name="escape"/>: 0 none, 1 after a backslash, 2-5 hex digits still to come, with <paramref name="code"/>
+    /// the digits so far.
+    /// </summary>
+    private sealed class SeenFrame(SeenValues set, SeenValues.Node at, int escape, int code, Frame after) : Frame
+    {
+        private Frame? Take(char c) => set.Step(at, c) is { } next ? new SeenFrame(set, next, 0, 0, after) : null;
+
+        public override Frame? Feed(char c)
+        {
+            if (escape == 1)
+            {
+                return c switch
+                {
+                    '"' or '\\' or '/' => Take(c),
+                    'b' => Take('\b'),
+                    'f' => Take('\f'),
+                    'n' => Take('\n'),
+                    'r' => Take('\r'),
+                    't' => Take('\t'),
+                    'u' => new SeenFrame(set, at, 5, 0, after),
+                    _ => null,
+                };
+            }
+            if (escape > 1)
+            {
+                if (!Uri.IsHexDigit(c))
+                {
+                    return null;
+                }
+                int digits = code * 16 + Convert.ToInt32(c.ToString(), 16);
+                return escape == 2 ? Take((char)digits) : new SeenFrame(set, at, escape - 1, digits, after);
+            }
+            if (c == '"')
+            {
+                return set.IsValue(at) ? after : null;
+            }
+            if (c == '\\')
+            {
+                return new SeenFrame(set, at, 1, 0, after);
+            }
+            return c < 0x20 ? null : Take(c);
         }
     }
 
