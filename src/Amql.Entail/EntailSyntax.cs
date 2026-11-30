@@ -134,7 +134,7 @@ internal sealed record MaskStmt(bool Allow, IReadOnlyList<string> Texts, RefExpr
 internal sealed record VoteStmt(string Text, Expr Value, int Line) : Stmt(Line);
 internal sealed record PreferStmt(string Text, Expr Threshold, bool TimesPrior, bool Strict, RefExpr Lane, int Line) : Stmt(Line);
 internal sealed record CarryStmt(RefExpr Target, RefExpr Source, int Line) : Stmt(Line);
-internal sealed record RepeatStmt(RefExpr Target, Expr Span, Expr? Times, int Line) : Stmt(Line);
+internal sealed record RepeatStmt(RefExpr Target, Expr Span, Expr? Times, RefExpr? Within, int Line) : Stmt(Line);
 internal sealed record RepeatBanStmt(Expr Span, RefExpr Lane, int Line) : Stmt(Line);
 
 /// <summary>Recursive-descent parser for the statement forms of Entail.</summary>
@@ -478,9 +478,11 @@ internal sealed class EntailParser
             return new CarryStmt(target, carried, line);
         }
 
-        // repeat DEST over N [times K]: DEST is 1 at a token when the N tokens ending there
-        // were seen, in that order, at least K times (1 by default) earlier in the text.
-        // A state may be called repeat, so this is one only when a name follows.
+        // repeat DEST over N [times K] [within LANE]: DEST is 1 at a token when the N tokens
+        // ending there were seen, in that order, at least K times (1 by default) earlier in the
+        // text; within LANE, only runs written where LANE was set (read as the token arrives, so
+        // a token's or a carried lane) count. A state may be called repeat, so this is one only
+        // when a name follows.
         if (IsWord("repeat") && _tokens[_at + 1].Kind == Tok.Id)
         {
             _at++;
@@ -488,8 +490,9 @@ internal sealed class EntailParser
             ExpectWord("over");
             var span = Expression();
             var times = AcceptWord("times") ? Expression() : null;
+            var within = AcceptWord("within") ? Reference() : null;
             EndOfLine();
-            return new RepeatStmt(target, span, times, line);
+            return new RepeatStmt(target, span, times, within, line);
         }
 
         // prefer "TEXT" at P [times prior] when LANE: say TEXT if the host gives it at

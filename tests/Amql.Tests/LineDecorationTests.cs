@@ -154,4 +154,23 @@ public class LineDecorationTests
         Assert.Equal(string.Join("\n", Code), args.GetProperty("content").GetString());
         Assert.Equal(1, parser.Undecorated);
     }
+
+    [Fact]
+    public void A_Value_That_Names_A_Line_By_Its_Mark_Is_Seen()
+    {
+        var d = LineDecoration.Learn([ReadResult(Code)])!;
+        Assert.True(d.Names("L4:4319bd"));
+        Assert.True(d.Names("L12:a1b2c3d4e5f6"));   // a guessed hash is still a mark
+        Assert.False(d.Names("L1:namespace Calendar;"));
+        Assert.False(d.Names("src/Program.cs"));
+        Assert.False(d.Names("TOP"));
+        Assert.False(d.Names(""));
+
+        using var args = JsonDocument.Parse("""{"path":"Program.cs","edits":[{"op":"replace","anchor":"L4:4319bd","content_lines":["x"]}]}""");
+        var call = new Amql.Cli.ChatMessage("assistant", "") { ToolCalls = [new Amql.Cli.ChatToolCall("edit_file", args.RootElement.Clone())] };
+        Assert.True(d.NamedIn([new Amql.Cli.ChatMessage("user", "fix it"), call]));
+        using var read = JsonDocument.Parse("""{"path":"Program.cs"}""");
+        var plain = new Amql.Cli.ChatMessage("assistant", "") { ToolCalls = [new Amql.Cli.ChatToolCall("read_file", read.RootElement.Clone())] };
+        Assert.False(d.NamedIn([plain]));
+    }
 }

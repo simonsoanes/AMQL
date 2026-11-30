@@ -156,6 +156,10 @@ public sealed class EntailProgram
     /// <summary>Every run length the program's repeats and repeat bans read.</summary>
     public IEnumerable<int> RepeatSpans => Repeats.Select(r => r.Span).Concat(RepeatBans.Select(b => b.Span));
 
+    /// <summary>The lane a token must have set, as it arrives, for its runs to count
+    /// (<c>repeat … within LANE</c>); null: every token's.</summary>
+    public int? RepeatScope { get; set; }
+
     /// <summary>The program must read its text token by token: it carries lanes or
     /// detects repeats.</summary>
     public bool Recurrent => Carries.Count > 0 || Repeats.Count > 0;
@@ -569,6 +573,15 @@ public static class EntailCompiler
                         int lane = LaneFor(s.Target);
                         int times = s.Times is null ? 1 : Span(s.Times, s.Line);
                         Program.Repeats.Add((lane, Span(s.Span, s.Line), times));
+                        if (s.Within is { } within)
+                        {
+                            int scope = LaneFor(within);
+                            if (Program.RepeatScope is { } other && other != scope)
+                            {
+                                throw new EntailException(s.Line, "a program's repeats all read the same text: give them one `within`");
+                            }
+                            Program.RepeatScope = scope;
+                        }
                     }
                     break;
                 case RepeatBanStmt s:
@@ -848,7 +861,8 @@ public static class EntailInterpreter
             }
             if (repeat.Any)
             {
-                repeat.Push(ids.TryGetValue(tokens[t], out int id) ? id : ids[tokens[t]] = ids.Count);
+                repeat.Push(ids.TryGetValue(tokens[t], out int id) ? id : ids[tokens[t]] = ids.Count,
+                    p.RepeatScope is not { } scope || row[scope] > 0.5);
                 foreach (var (lane, span, times) in p.Repeats)
                 {
                     row[lane] = repeat.Seen(span, times) ? 1 : 0;

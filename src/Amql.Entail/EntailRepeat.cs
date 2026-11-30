@@ -18,7 +18,7 @@ public sealed class EntailRepeat
 
     /// <summary>What a push changed, so it can be taken back: each span's table
     /// entry before it (absent or its old value), and the readings before it.</summary>
-    private sealed record Undo(ulong[] Keys, (int End, int Count)?[] Before, int[] Count, int?[] Continuation);
+    private sealed record Undo(ulong[] Keys, (int End, int Count)?[] Before, int[] Count, int?[] Continuation, bool Recorded = true);
 
     private readonly LinkedList<Undo> _undo = new();
     private readonly int _keep;
@@ -49,14 +49,30 @@ public sealed class EntailRepeat
         _undo.Clear();
     }
 
-    /// <summary>Reads one more token.</summary>
-    public void Push(int token)
+    /// <summary>Reads one more token. One not <paramref name="recorded"/> (outside the program's
+    /// <c>within</c> scope) takes its place in the text but is neither matched nor remembered: runs
+    /// count only where they were written inside the scope.</summary>
+    public void Push(int token, bool recorded = true)
     {
         Undo? undo = _keep > 0
-            ? new Undo(new ulong[_spans.Length], new (int, int)?[_spans.Length], (int[])_count.Clone(), (int?[])_continuation.Clone())
+            ? new Undo(new ulong[_spans.Length], new (int, int)?[_spans.Length], (int[])_count.Clone(), (int?[])_continuation.Clone(), recorded)
             : null;
         _tokens.Add(token);
         int end = _tokens.Count - 1;
+        if (!recorded)
+        {
+            Array.Clear(_count);
+            Array.Clear(_continuation);
+            if (undo is not null)
+            {
+                _undo.AddLast(undo);
+                if (_undo.Count > _keep)
+                {
+                    _undo.RemoveFirst();
+                }
+            }
+            return;
+        }
         for (int k = 0; k < _spans.Length; k++)
         {
             int span = _spans[k];
@@ -107,7 +123,7 @@ public sealed class EntailRepeat
             var undo = _undo.Last!.Value;
             _undo.RemoveLast();
             int length = _tokens.Count;
-            for (int k = 0; k < _spans.Length; k++)
+            for (int k = 0; k < _spans.Length && undo.Recorded; k++)
             {
                 if (length < _spans[k])
                 {

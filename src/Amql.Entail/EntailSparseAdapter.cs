@@ -170,7 +170,7 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         }
         if (_repeat.Any)
         {
-            _repeat.Push(partnerToken);
+            _repeat.Push(partnerToken, _plan.RepeatScope is not { } scope || x[scope] > 0.5);
             foreach (var (lane, span, times) in _plan.Repeats)
             {
                 x[lane] = _repeat.Seen(span, times) ? 1 : 0;
@@ -319,6 +319,7 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             Carries = p.Carries.ToArray();
             Repeats = p.Repeats.ToArray();
             RepeatSpans = p.RepeatSpans.Distinct().ToArray();
+            RepeatScope = p.RepeatScope;
             // A carry reads the previous row, so the ring keeps at least one.
             if (Carries.Length > 0)
             {
@@ -393,6 +394,9 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         public (int Lane, int Span, int Times)[] Repeats { get; }
 
         public int[] RepeatSpans { get; }
+
+        /// <summary>See <see cref="EntailProgram.RepeatScope"/>.</summary>
+        public int? RepeatScope { get; }
 
         public EntailAdapterManifest Manifest { get; }
 

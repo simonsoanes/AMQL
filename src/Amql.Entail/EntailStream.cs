@@ -65,7 +65,7 @@ public sealed class EntailStream
         {
             if (!_ids.TryGetValue(token, out int id))
                 _ids[token] = id = _ids.Count;
-            _repeat.Push(id);
+            _repeat.Push(id, _p.RepeatScope is not { } scope || row[scope] > 0.5);
             foreach (var (lane, span, times) in _p.Repeats)
                 row[lane] = _repeat.Seen(span, times) ? 1 : 0;
         }

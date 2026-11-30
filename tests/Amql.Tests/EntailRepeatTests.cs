@@ -105,4 +105,48 @@ public class EntailRepeatTests
         adapter.Reset();
         Assert.True(adapter.Prefill("abc".Select(Id).ToArray()).Silent);
     }
+
+    [Fact]
+    public void Tokens_Outside_The_Scope_Are_Neither_Matched_Nor_Remembered()
+    {
+        var r = new EntailRepeat([2], keep: 8);
+        // 1 2 outside the scope, then 1 2 inside: not a repeat (the first was never remembered).
+        r.Push(1, recorded: false);
+        r.Push(2, recorded: false);
+        r.Push(1);
+        r.Push(2);
+        Assert.False(r.Seen(2));
+        // Inside the scope a run seen before counts as usual, and an unrecorded token reads nothing.
+        r.Push(1);
+        r.Push(2);
+        Assert.True(r.Seen(2));
+        r.Push(2, recorded: false);
+        Assert.False(r.Seen(2));
+        // Taking back an unrecorded push leaves the table as it was.
+        r.Rewind(1);
+        Assert.True(r.Seen(2));
+    }
+
+    [Fact]
+    public void Within_Counts_Only_Runs_Written_Where_The_Lane_Is_Set()
+    {
+        // "<" opens a block, ">" closes it; "ab" written before the block does not count inside it.
+        var p = EntailCompiler.Compile("""
+            state open, close, inside, last_inside, looping, flag
+            token "<" means open = 1
+            token ">" means close = 1
+            carry last_inside from inside
+            entail inside = last_inside when not close
+            entail inside when open, not last_inside
+            repeat looping over 2 within last_inside
+            entail flag when looping
+            """);
+        Assert.Equal(p.Lanes.FindIndex(l => l.Name == "last_inside"), p.RepeatScope);
+        int flag = p.Lanes.FindIndex(l => l.Name == "flag");
+        var outside = EntailInterpreter.Run(p, "abab<ab".Select(c => c.ToString()).ToList());
+        Assert.Equal(0, Math.Round(outside[^1][flag]));
+        var twice = EntailInterpreter.Run(p, "<abab".Select(c => c.ToString()).ToList());
+        Assert.Equal(1, Math.Round(twice[^1][flag]));
+        Assert.Throws<EntailException>(() => EntailCompiler.Compile("state a, b, c, d\nrepeat a over 2 within c\nrepeat b over 3 within d"));
+    }
 }

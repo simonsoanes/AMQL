@@ -39,9 +39,11 @@ state count, last_count
 carry last_count from count
 entail count = last_count + 1 when thinking
 
-# Circling or out of budget, held until the block closes.
+# Circling or out of budget, held until the block closes. Only runs written inside the
+# reasoning count: an agent's reasoning quotes code and paths from the files it has read, and
+# a file read three times would otherwise make any line of it look like circling.
 state again, done, last_done
-repeat again over SPAN times SEEN
+repeat again over SPAN times SEEN within last_thinking
 carry last_done from done
 entail done = last_done when thinking
 entail done when again, thinking, not last_done

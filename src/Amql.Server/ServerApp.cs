@@ -1343,10 +1343,11 @@ public static class ServerApp
 
         // The line decoration of the tool results (line numbers, hashes), so a value that copies
         // a file as it was shown is written as the file; and, unless --keep-line-marks, the model is
-        // shown the results without it.
+        // shown the results without it. Not once a call has named a line by its mark: the harness
+        // takes marks back (an edit's anchors), and one the model cannot see it can only guess.
         var decoration = tools is { Count: > 0 } ? LineDecoration.Learn(messages.Where(m => m.Role == "tool").Select(m => m.Content)) : null;
         var stale = tools is { Count: > 0 } && RefuseStaleCalls ? RepeatedCalls.Stale(messages) : null;
-        if (decoration is not null && PlainToolResults)
+        if (decoration is not null && PlainToolResults && !decoration.NamedIn(messages))
         {
             messages = messages.Select(m => m.Role == "tool" ? m with { Content = decoration.Plain(m.Content, out _) } : m).ToList();
         }
@@ -1455,7 +1456,9 @@ public static class ServerApp
 
     /// <summary>
     /// The reply again, after it made a call that has already returned the same result twice: what
-    /// it said before the call stands, and it goes on from there with calls closed, so it answers
+    /// it said before the call stands, and it goes on from there without that tool. When the request
+    /// has other tools they stay open, so an agent goes on to its next step (it re-read a file it
+    /// meant to edit: the edit is still there to make); without them calls are closed and it answers
     /// from the results it has. What was sent of the first reply is not sent again.
     /// </summary>
     private static (GenerationResult Result, ReplyParser Reply) Answer(ModelHost model, ChatTurn turn,
@@ -1464,13 +1467,19 @@ public static class ServerApp
         var generator = model.Generator!;
         int open = generator.Calls is { } calls ? first.Text.IndexOf(calls.Open, StringComparison.Ordinal) : -1;
         string before = (open >= 0 ? first.Text[..open] : first.Text).TrimEnd();
-        Log($"{model.Id}: refused a repeated {refused} call (the same result twice already); answering without calls");
-        var reply = new ReplyParser(turn.Params.ThinkOpened, null, turn.Decoration, generator.Calls);
+        // Every tool but the refused one: an agent loop moves on only through its next call.
+        var others = turn.Tools?.Where(t => ToolName(t) != refused).ToList();
+        bool keepOpen = others is { Count: > 0 };
+        Log($"{model.Id}: refused a repeated {refused} call (the same result twice already); " +
+            (keepOpen ? $"going on with the other {others!.Count} tools" : "answering without calls"));
+        var reply = new ReplyParser(turn.Params.ThinkOpened, keepOpen ? others : null, turn.Decoration, generator.Calls);
         reply.Feed(before);   // sent already, or part of the reply that is returned whole
         // Closing calls alone leaves a small model in the middle of writing one (it writes the markup
-        // out as text); a lead-in that says why puts it on to the answer. It is part of the reply.
-        string lead = (before.Length > 0 && !before.EndsWith("</think>") ? "\n\n" : "") +
-            $"That {refused} call has already returned the same result twice, so instead of making it again, here is where things stand:";
+        // out as text); a lead-in that says why puts it on to the answer, or to its next call. It is
+        // part of the reply.
+        string lead = (before.Length > 0 && !before.EndsWith("</think>") ? "\n\n" : "") + (keepOpen
+            ? $"That {refused} call has already returned the same result twice, so I will not make it again: its result is above. Next step:"
+            : $"That {refused} call has already returned the same result twice, so instead of making it again, here is where things stand:");
         before += lead;
         foreach (var e in reply.Feed(lead))
         {
@@ -1479,11 +1488,12 @@ public static class ServerApp
         int[] prompt = turn.Prompt.Concat(generator.Tokenizer.EncodeToIds(generator.AsWritten(before))).ToArray();
         var p = turn.Params with
         {
-            Tools = null, NoCalls = true, Thinking = false, ThinkOpened = false, Forced = null,
+            Tools = keepOpen ? others : null, NoCalls = !keepOpen, Thinking = false, ThinkOpened = false, Forced = null,
             Prefill = (turn.Params.Prefill ?? "") + before,
             MaxTokens = Math.Max(1, turn.Params.MaxTokens - first.CompletionTokens),
         };
         GenerationResult more;
+        using var enough = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         try
         {
             more = generator.Generate(prompt, p, d =>
@@ -1491,8 +1501,12 @@ public static class ServerApp
                 foreach (var e in reply.Feed(d))
                 {
                     onEvent?.Invoke(e);
+                    if (e is ReplyEvent.ToolCall && !turn.Parallel)
+                    {
+                        enough.Cancel();   // as Run does: one call, and the turn is over
+                    }
                 }
-            }, cancel, null);
+            }, enough.Token, null);
         }
         catch (ArgumentException e)
         {

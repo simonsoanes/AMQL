@@ -121,6 +121,51 @@ public sealed class LineDecoration
     }
 
     /// <summary>
+    /// Whether <paramref name="value"/> names a line by its mark: it is a learned decoration without
+    /// its separator (<c>L42:a3f9c1</c> for <c>L42:a3f9c1│</c>). A harness that takes marks back, as
+    /// anchors an edit names lines by, needs the model to see them: a mark hidden from the results
+    /// can only be guessed.
+    /// </summary>
+    public bool Names(string value)
+    {
+        string v = value.Trim();
+        if (v.Length == 0 || v.Length > MaxPrefix || !v.Any(char.IsDigit))
+        {
+            return false;
+        }
+        foreach (var re in _prefixes)
+        {
+            string pattern = re.ToString();
+            // The pattern ends with its separator, a literal (escaped when it has to be).
+            string separator = pattern.Length >= 2 && pattern[^2] == '\\' ? pattern[^1].ToString() : pattern[^1..];
+            if (char.IsLetterOrDigit(separator[0]) || pattern.EndsWith('+'))
+            {
+                continue;
+            }
+            var m = re.Match(v + separator);
+            if (m.Success && m.Length == v.Length + 1)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Whether a call in <paramref name="messages"/> passed a value that names a line by
+    /// its mark (<see cref="Names"/>).</summary>
+    public bool NamedIn(IEnumerable<Amql.Cli.ChatMessage> messages)
+    {
+        bool Any(JsonElement e) => e.ValueKind switch
+        {
+            JsonValueKind.String => Names(e.GetString()!),
+            JsonValueKind.Object => e.EnumerateObject().Any(p => Any(p.Value)),
+            JsonValueKind.Array => e.EnumerateArray().Any(Any),
+            _ => false,
+        };
+        return messages.Any(m => m.ToolCalls?.Any(c => c.Arguments.ValueKind != JsonValueKind.Undefined && Any(c.Arguments)) == true);
+    }
+
+    /// <summary>
     /// A tool result as the model is shown it: every string in it (a JSON result's string values,
     /// else the text) that carries the decoration on most of its lines has it removed, so the model
     /// reads a file as the file. A 0.8B model shown <c>L4:e3b0c4│</c> on a blank line read 18 lines of
