@@ -9,6 +9,7 @@ dotnet build -c Release src/Amql.Server
 ./bin/win-x64/Release/amql-server --model von=<von-container> --model chat=<qwen-container> --model emb=<embedding-container> \
                           --urls http://127.0.0.1:8000 [--api-key KEY] [--max-tokens N] [--no-warm] \
                           [--adapter [id=]<dir>[,<dir>…]] [--think] [--temperature T] [--top-p P] [--top-k K] \
+                          [--vote K] [--vote-temperature T] \
                           [--config <models.json>] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--batch-bf16]
 ```
 
@@ -284,6 +285,7 @@ special tokens, as `apply_chat_template` does.
 - **Refused** (400, OpenAI error shape), rather than silently ignored: legacy `functions`, `n > 1`, audio and
   other content parts, images where the model reads none, tool types other than functions, and the Responses API's
   `conversation`.
+- **`vote`** (an extension): see [Fork and vote](#fork-and-vote).
 
 ### Chat templates
 
@@ -516,6 +518,51 @@ quarter of the limit, at most 512 tokens, is kept. 0, the default, is no limit. 
 Qwen 3.5 4B got 60 thinking without a limit and 80 with a budget of 1,536 (79 at 2,048 and 3,072; see
 [Reasoning](entail-reasoning.md#the-4b)). It applies to free text only; structured output never thinks.
 
+### Fork and vote
+
+Single greedy runs of a small model swing by a task or two on a benchmark, and sampling several whole replies
+and taking the majority answer (self-consistency) helps but costs the replies over again. Most of a reasoning
+reply is its reasoning, so `--vote K` (off by default; `"vote": K` in a request, or `{"answers": K,
+"temperature": T}`, or `0` to turn the server's off) reasons once and votes on the answers:
+
+- **Where the reasoning closes** (the template's close token has been run, and whatever a thinking budget
+  wrote after it), the reply pauses. Its sequence is forked K−1 times (`GpuEngine.Fork`: a device copy of the
+  KV rows up to there, the recurrent state and conv history, nothing recomputed), and the forks join the batch
+  as answers of their own. The reply goes on as answer 0, exactly as it would have without a vote (greedy, or
+  sampled as the request asked); the others are sampled at `--vote-temperature` (0.6), with top-p 0.95 and
+  top-k 20 unless the request narrows its own, each from a seed of its own. Entail adapters come along: each
+  fork's copy reads the prompt and the reasoning as the reply's did.
+- **The cost** is about one answer's steps, not K replies: the answers step together, and a batch step reads
+  each weight once for up to 8 rows. Each fork holds a copy of the prefix's KV cache while it runs (32 KiB a
+  token on Qwen 3.5 4B at FP16), and a reply that reaches its fork waits there until the batch has rows for
+  all K answers; meanwhile no new request is admitted. When the device cannot hold the copies, kept
+  sequences are let go first, then the vote runs with fewer answers, or none.
+- **Choosing.** Answers are free text, so each is keyed by what it commits to: the last `\boxed{}`, else the
+  last line that gives an answer (`Answer: 12`, `**Final answer:** B`, `The answer is 12.`), else its last line
+  with a letter or digit. A number there decides (the last, read as `entail bench` reads one: thousands
+  separators dropped, `12.0` is 12), so "42", "The total is 42 apples." and `\boxed{42}` agree; otherwise the
+  line itself, in lower case, emphasis and trailing punctuation removed ("B", "**B**." and "b" agree). An answer
+  cut at the token limit abstains. The largest group of two or more wins, a tie going to the group that holds
+  answer 0, and the group's answer 0 or its first is returned. When no two agree, answer 0 is returned: a vote
+  never does worse than the reply alone where nothing agrees. Long free text rarely agrees word for word, so
+  there the vote mostly returns answer 0; it pays on answers that end in a short result.
+- **Streaming.** The reasoning streams as it comes. The answer cannot go before the vote is in, so after the
+  reasoning a client sees nothing for the answers' time, then the chosen answer whole, in one or a few
+  `content` deltas (`response.output_text.delta` on Responses), then the finish and usage as usual.
+- **Usage** counts every sampled token: the reasoning, answer 0 and every other answer. It carries the vote
+  as an extension, in `usage.vote` (chat, and the usage chunk with `stream_options.include_usage`) and in the
+  Responses `usage`: `answers`, `agreed` (low agreement is itself a signal: the model was unsure), `abstained`,
+  `chosen` (0 is the reply's own), `key` (what they agreed on, as compared), `answer_tokens` (the other answers'
+  tokens) and `note`. The log says the same: `vote: reasoning closed after 812 tokens; 5 answers from it`, then
+  `vote: 4 of 5 answers agree on "#42"; answer 0 returned, 96 tokens for the other answers`.
+- **Not run** (one answer, and `usage.vote` says why in `note`, with `answers: 1`): a reply that does not
+  reason or chooses not to; tools on offer (an answer may be a call, and calls are not voted on, so an agent's
+  turns are answered once); structured output; a forced call (`tool_choice`); `logprobs`; a template whose
+  thinking close is not one token; no tokens left for an answer; and a model the server does not batch
+  (`--no-batch`, the CPU, models run by visits, which carry their state in slots that are not forked).
+- `amql-cli entail bench` runs in-process, without the server; `scripts/vote/vote_bench.py` sends the cases it
+  writes (`--write-cases`) to the server with and without `"vote"` and scores them as it does.
+
 ### The loop guard
 
 A small model can fall into repeating itself: the same line of a file, again and again, until the token limit,
@@ -701,6 +748,10 @@ dotnet bin/win-x64/Release/amql-server.dll --model qwen=<qwen3.5-0.8b container>
 - several models: the listing and its defaults, `/v1/models/{id}`, per-model defaults and request overrides,
   answers from two models at once equal to their answers alone (this caught the shared device buffers), and
   the config file;
+- fork and vote (`AnswerVoteTests`): answers keyed by what they commit to (boxed, an answer line, the last line;
+  numbers and words), the majority over the reply's own answer, ties, the fallback when nothing agrees, cut
+  answers abstaining, the `vote` field and its refusals. `GpuEngine.Fork` and the scheduler's side have no test
+  without a device;
 - over HTTP: tool turns reach the prompt token for token, a named `tool_choice` starts the call, thinking
   returns `reasoning_content`, Responses take function items and continue a stored response, and a streamed
   reasoning item opens and closes.
