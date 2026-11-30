@@ -1039,6 +1039,13 @@ public sealed class TextGenerator : IDisposable
             return _batch.Run(run);
         }
         run.DeclineVote($"the model is not served in batches ({BatchRefusal})");
+        if (cancel.IsCancellationRequested)
+        {
+            // The client went while the request waited its turn: its prompt is not read. (Once begun, a
+            // prefill here runs whole; the steps after it see the cancellation at the next token.)
+            run.Abort("cancelled");
+            return run.Result!;
+        }
         _session.Reset();
         _session.Prefill(prompt);
         LogitsRow logits = () => _session.Logits.Row(0);
@@ -2488,6 +2495,13 @@ internal sealed partial class BatchScheduler : IDisposable
     /// for an adapter that weighs tokens against the prior, the blank prompt first).</summary>
     private void Admit(Job job, List<Job> active)
     {
+        if (job.Run.Cancelled)
+        {
+            // The client went while the request waited to be admitted: its prompt is not read.
+            job.Run.Abort("cancelled");
+            Complete(job);
+            return;
+        }
         try
         {
             int[] prompt = job.Run.Prompt;

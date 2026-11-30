@@ -59,6 +59,14 @@ internal sealed partial class BatchScheduler
         for (int i = 0; i < _awaitingRoom.Count; i++)
         {
             var job = _awaitingRoom[i];
+            if (job.Run.Cancelled)
+            {
+                // Its client went while it waited for rows: it ends here, unforked.
+                _awaitingRoom.RemoveAt(i--);
+                job.Run.Abort("cancelled");
+                Finished(job, active, 0);
+                continue;
+            }
             if (GpuEngine.MaxBatch - active.Sum(RowsFor) >= job.Run.Vote!.Answers || active.Count == 0)
             {
                 _awaitingRoom.RemoveAt(i--);
