@@ -461,6 +461,10 @@ public sealed record GenerationParams(
 
     /// <summary>N-gram packs blended into the logits outside thinking (null: none).</summary>
     public Amql.Inference.NGram.NGramPrior? NGram { get; init; }
+
+    /// <summary>The request's own text as a pack, blended into a tool call's value while it is one
+    /// unbroken word (a path, an anchor, an id, a name): see <see cref="ServerApp.CopyPrior"/>.</summary>
+    public Amql.Inference.NGram.NGramPrior? Copy { get; init; }
 }
 
 /// <summary>An image made ready, and what the tower made of it once it has been read.</summary>
@@ -1096,6 +1100,9 @@ internal delegate ReadOnlySpan<float> LogitsRow();
 
 internal sealed class GenerationRun
 {
+    /// <summary>Steps at which the copy prior moved a call's value (all replies; for the log).</summary>
+    internal static int CopyNudges;
+
     private readonly TextGenerator _g;
     private readonly GenerationParams _p;
     private readonly Action<string>? _onDelta;
@@ -1127,6 +1134,8 @@ internal sealed class GenerationRun
     private float[]? _masked;
     private LogitsRow _logits = null!;
     private float[]? _blended;      // this step's logits with the n-gram packs blended in
+    private float[]? _copyIn;       // the logits the copy prior reads
+    private CallValueScanner? _scan; // where the call being written stands, for the copy prior
     private bool _blendedNow;
     private EntailVerdict _verdict = EntailVerdict.Silence;
     private IReadOnlyList<double>? _prior;
@@ -1220,6 +1229,21 @@ internal sealed class GenerationRun
             _blended ??= new float[raw.Length];
             _blendedNow = prior.Apply(raw, Context(prior), _blended);
         }
+        // Inside a call's value that is one unbroken word so far, the request's own text may say how
+        // it goes on: a small model garbles a path or an anchor it has in view.
+        if (_p.Copy is { } copy && _call is not null && _forced.Count == 0 && _scan is { InValue: true } scan &&
+            scan.Value.Length > 0 && !scan.Value.Any(char.IsWhiteSpace))
+        {
+            var row = Row();
+            _copyIn ??= new float[row.Length];
+            row.CopyTo(_copyIn);
+            _blended ??= new float[row.Length];
+            if (copy.Apply(_copyIn, Context(copy), _blended))
+            {
+                _blendedNow = true;
+                CopyNudges++;
+            }
+        }
 
         int token;
         if (_forced.Count > 0)
@@ -1274,9 +1298,11 @@ internal sealed class GenerationRun
         if (_call is not null)
         {
             _call.Advance(piece);
+            _scan?.Feed(piece);
             if (_call.Done)
             {
                 _call = null;
+                _scan = null;
             }
         }
         else if (_toolGrammar is not null && (!_p.Thinking || _thinkClosed))
@@ -1530,6 +1556,11 @@ internal sealed class GenerationRun
                     call.Advance(rest);
                 }
                 _call = call.Done ? null : call;
+                if (_call is not null && _p.Copy is not null)
+                {
+                    _scan = new CallValueScanner();
+                    _scan.Feed(rest);
+                }
             }
             return;
         }

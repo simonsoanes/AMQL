@@ -158,6 +158,7 @@ for (int i = 0; i < args.Length; i++)
         case "--no-announce-rule": GenerationRun.AnnounceRuleEnabled = false; break;
         case "--allow-repeated-calls": ServerApp.RefuseStaleCalls = false; break;
         case "--keep-line-marks": ServerApp.PlainToolResults = false; break;
+        case "--copy-prior": ServerApp.CopyPrior = true; break;
         case "--ngram-pack":
         {
             var pack = Amql.Inference.NGram.NGramPack.Load(Next());
@@ -268,6 +269,8 @@ for (int i = 0; i < args.Length; i++)
                   --allow-repeated-calls  let a reply make a call that has already returned the same result twice
                                 (by default it is generated again with calls closed, and answers)
                   --keep-line-marks       show tool results with their line decoration (line numbers, hashes) instead of plain
+                  --copy-prior            in a tool call's value that is one unbroken word so far (a path, an anchor, a name),
+                                          favour how the conversation's own text goes on (experimental)
                   --no-announce-rule  let a reply with tools end on a colon ("now let me build it:") with no
                                 call (by default the call opens there when the model gives it any chance)
                   --no-loop-guard  let a reply repeat itself to its token limit (by default a reply whose

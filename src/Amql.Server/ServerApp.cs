@@ -1166,6 +1166,21 @@ public static class ServerApp
     /// decoration they came with (line numbers, hashes) instead of plain.</summary>
     internal static bool PlainToolResults = true;
 
+    /// <summary>Set (<c>--copy-prior</c>) to blend the request's own text, as an n-gram pack, into a tool
+    /// call's value while it is one unbroken word: a small model garbles a path or an anchor that is in
+    /// view (Kaja-Ink asked for src/Recur-Ink.cs with RecurrenceRule.cs listed). Code and prose, which
+    /// have spaces, are left to the model, so an edit is not pulled back to the line it replaces.</summary>
+    internal static bool CopyPrior;
+
+    /// <summary>The prompt as a pack: every context of up to seven tokens, seen once or more, speaks
+    /// for how it went on, strongly (λ 0.9, half at a quarter of a sighting), unless the model is
+    /// already sure (95%).</summary>
+    private static Amql.Inference.NGram.NGramPrior CopyPriorOf(int[] prompt) =>
+        new([Amql.Inference.NGram.NGramPack.Build("conversation", [prompt], 8, "", minCount: 1, topK: 4)])
+        {
+            Lambda = 0.9, HalfCount = 0.25, MinContext = 3, MinTotal = 1, ModelConfident = 0.95, Scope = "code",
+        };
+
     /// <summary>Renders a request into a turn: thinking from
     /// <c>chat_template_kwargs.enable_thinking</c>, then the reasoning effort
     /// (<c>none</c>/<c>minimal</c> turn it off), then the server's default;
@@ -1385,6 +1400,7 @@ public static class ServerApp
             Task = lastUser >= 0 ? messages[lastUser].Content : null,
             CalledSince = since.SelectMany(m => m.ToolCalls ?? []).Select(c => c.Name).ToHashSet(StringComparer.Ordinal),
             NGram = Packs(body, model, settings, recent), Prefill = prefill,
+            Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
         };
         return new ChatTurn(prompt, p, tools, parallel, decoration, stale);
     }
@@ -1467,8 +1483,11 @@ public static class ServerApp
         var generator = model.Generator!;
         int open = generator.Calls is { } calls ? first.Text.IndexOf(calls.Open, StringComparison.Ordinal) : -1;
         string before = (open >= 0 ? first.Text[..open] : first.Text).TrimEnd();
-        // Every tool but the refused one: an agent loop moves on only through its next call.
-        var others = turn.Tools?.Where(t => ToolName(t) != refused).ToList();
+        // Every tool but the refused one and those with a stale call of their own: an agent loop moves
+        // on only through its next call, and one refused re-run otherwise turns into another (it ran the
+        // tests again instead of the terminal command).
+        var staleTools = (turn.Stale ?? new HashSet<string>()).Select(k => k.Split(' ', 2)[0]).Append(refused).ToHashSet(StringComparer.Ordinal);
+        var others = turn.Tools?.Where(t => ToolName(t) is not { } name || !staleTools.Contains(name)).ToList();
         bool keepOpen = others is { Count: > 0 };
         Log($"{model.Id}: refused a repeated {refused} call (the same result twice already); " +
             (keepOpen ? $"going on with the other {others!.Count} tools" : "answering without calls"));

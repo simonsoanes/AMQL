@@ -185,6 +185,34 @@ internal static partial class Program
         return 0;
     }
 
+    /// <summary>The program with its constants set by <c>--const NAME=VALUE[,NAME=VALUE…]</c>: a number
+    /// chosen for one partner (stop-circling's reasoning budget was chosen on a 0.8B) set for another
+    /// without editing the program. Each must name a <c>const</c> the program declares.</summary>
+    internal static string WithConstants(string source, string? spec)
+    {
+        if (string.IsNullOrWhiteSpace(spec))
+        {
+            return source;
+        }
+        foreach (string pair in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq <= 0 || eq == pair.Length - 1)
+            {
+                throw new CliException($"--const takes NAME=VALUE, not '{pair}'");
+            }
+            string name = pair[..eq].Trim(), value = pair[(eq + 1)..].Trim();
+            var line = new System.Text.RegularExpressions.Regex(@"^(\s*const\s+" + System.Text.RegularExpressions.Regex.Escape(name) + @"\s*=\s*)[^#\r\n]*",
+                System.Text.RegularExpressions.RegexOptions.Multiline);
+            if (!line.IsMatch(source))
+            {
+                throw new CliException($"--const {name}: the program declares no const {name}");
+            }
+            source = line.Replace(source, m => m.Groups[1].Value + value, 1);
+        }
+        return source;
+    }
+
     /// <summary>Builds a program to run beside a partner, reading the partner's
     /// token ids. With --dense it is a container of f32 weights, for a runtime
     /// that can only run a model.</summary>
@@ -194,6 +222,7 @@ internal static partial class Program
         string outDir = OptionValue(args, "--out") ?? throw new CliException("entail adapter requires '--out <dir>'");
         // Marks the program names ({mark:think_close}, {mark:call_open} …) are spelt in the partner's own tokens.
         string source = EntailMarks.Fill(File.ReadAllText(Arg(args, 0) ?? throw new CliException("entail needs a program file")), tokenizer);
+        source = WithConstants(source, OptionValue(args, "--const"));
         var p = LoadEntail(args, source: source);
         PrintEntail(p);
         if (!args.Contains("--dense"))

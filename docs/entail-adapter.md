@@ -13,6 +13,13 @@ the model can always be told apart.
 amql-cli entail adapter scripts/entail/dates.entail.txt --tokenizer export/qwen3.5-0.8b --out adapters/dates
 ```
 
+`--const NAME=VALUE[,NAME=VALUE…]` sets a program's constants as it is built, so a number chosen for
+one partner can be set for another without editing the program. Each must be a `const` the program
+declares. For example, stop-circling's 1,536-token reasoning backstop was chosen on a 0.8B.
+`--const BUDGET=4096` leaves the budget to the server's `--thinking-budget`, which closes reasoning at a
+line end. On the coding benchmark the backstop had closed 33 of Kaja-Ink's reasoning blocks in the middle
+of a draft of the code it was about to write.
+
 ```bash
 amql-cli entail side <container> --tokenizer export/qwen3.5-0.8b --adapter adapters/dates,adapters/logic --prompt "The moon landing on 1969-07-20 was a"
 ```

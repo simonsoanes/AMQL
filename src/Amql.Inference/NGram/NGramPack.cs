@@ -250,6 +250,9 @@ public sealed class NGramPrior
     /// <summary>The shortest context (in tokens) a pack may speak from.</summary>
     public int MinContext { get; init; } = 2;
 
+    /// <summary>How many times a context must have been seen for a pack to speak from it.</summary>
+    public uint MinTotal { get; init; } = 2;
+
     /// <summary>The pack is silent where the model's own top token already has this much
     /// probability: it supplies what the model does not know, not a second opinion on what it does.</summary>
     public double ModelConfident { get; init; } = 1.0;
@@ -308,7 +311,7 @@ public sealed class NGramPrior
         (int Length, NGramPack.Entry Entry)? best = null;
         foreach (var pack in Packs)
         {
-            if (pack.Lookup(text, MinContext) is { } hit &&
+            if (pack.Lookup(text, MinContext, MinTotal) is { } hit &&
                 (best is null || hit.Length > best.Value.Length || hit.Length == best.Value.Length && hit.Entry.Total > best.Value.Entry.Total))
             {
                 best = hit;

@@ -3230,7 +3230,7 @@ internal static partial class Program
               amql-cli entail check|run <program.entail.txt> [--expr "12+34="]
               amql-cli entail compile <program.entail.txt> --out <checkpoint-dir>
               amql-cli entail graft <program.entail.txt> --host <checkpoint-dir> --out <checkpoint-dir> [--context 8192] [--output-norm 115]
-              amql-cli entail adapter <program.entail.txt> --tokenizer <partner-dir> --out <dir> [--dense]
+              amql-cli entail adapter <program.entail.txt> --tokenizer <partner-dir> --out <dir> [--dense] [--const NAME=VALUE,…]
               amql-cli entail side <container-dir> --adapter <dir>[,<dir>] --prompt <text> [--chat] [--think] [--max-tokens N] [--weights f32|disk]
               amql-cli entail run <program> --expr <text>|--cases <cases.jsonl> [--tokenizer <dir>] [--report <json>]
               amql-cli entail eval <container-dir> --cases <cases.jsonl> [--adapter <dir>[,<dir>]] [--batch N] [--watch TOKEN] [--prefix TEXT] [--logprobs] [--text <file>] [--report <json>] [--weights f32|disk]
