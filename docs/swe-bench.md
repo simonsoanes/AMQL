@@ -99,3 +99,46 @@ The eleven tasks in `benchmarks/swe` are seven easy single-file fixes and four h
   tokenizer through the parser;
 - `calendar-recurrence`: month-end clamping, exclusions, weekly rules on several days;
 - `ledger-transfers`: atomic transfers, exact allocation in cents, a new split operation.
+
+## Kaja-Ink
+
+Kaja-Ink (Inkling 2 Mini with its five adapters) was served by amql-server with `--think --thinking-budget 3072`
+and run greedily, one attempt per task. Each row adds one generic change, in the server or in entail, not in the
+model:
+
+| run | change | resolved |
+|---|---|---|
+| 1 | baseline | 2/11 |
+| 2 | a refused repeated call keeps the other tools open | (stopped after 7 tasks: 1) |
+| 3 | + line marks shown once a call names a line by one; stop-circling counts repeats inside the reasoning only | 5/11 |
+| 4 | + `"1"` and `1` compare as the same call; a short value that opens with a mark names one | 5/11 |
+| 5 | + every tool with a stale call is withheld; stop-circling's backstop is left to the server (`--const BUDGET=4096`) | 6/11 |
+| 6 | + `--copy-prior` (experimental) | (stopped after 5 tasks: 1, where run 5 had 3) |
+
+What each fixed:
+
+- **Dead ends (run 2).** The repeated-call guard used to regenerate the reply with every call closed. In an
+  agent loop that leaves nothing to do: the model described its fix in prose, the harness asked it to go on, and
+  it copied that reply until the episode ended. That ended 6 of the 9 failures in the baseline.
+- **Invented anchors (runs 3 and 4).** The server hid the line marks (`L5:924aa8│`), so every anchor the model
+  wrote was a guess (`L1:a1b2c3d4e5f6`).
+- **Reasoning cut off (runs 3 and 5).** Stop-circling counted the files the model had read as its own repeats, and
+  its 1,536-token backstop, chosen on a 0.8B, closed 33 reasoning blocks in the middle of a draft of the code.
+  The hard reasoning suite stayed at 77/80 with both changes (76/80 before the first).
+- **Loops (runs 4 and 5).** The harness writes a call's numbers back as strings, so the guard never matched the
+  model's own repeats (29 identical test runs). A refused re-run also turned into another kind of re-run.
+
+Single greedy runs are noisy. A change upstream sends a task down a different path, so a task that passed in one
+run can fail in the next (lru-cache-recency in run 5, after its own edit broke the build). Compare runs on the
+total, not task by task.
+
+`--copy-prior` blends the conversation's own text into a tool call's value while that value is one word, so
+that a path or an anchor in view is copied rather than garbled. It did not help, and it is off by default. The
+garbled path that prompted it is written inside a terminal command (`cat src/Recur-Ink.cs`), where the value
+has spaces and the prior stays silent. Once the model has written the wrong name, the conversation holds it too.
+
+Two failures come from the model, not the server:
+
+- **calendar-recurrence:** Kaja-Ink keeps asking for `src/Recur-Ink.cs` (the file is `RecurrenceRule.cs`). The
+  identity bake, which pushes the model towards its own name, wins over copying the file name it has in view.
+- **expression-parser and ledger-transfers:** its multi-file C# does not build.

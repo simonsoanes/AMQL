@@ -433,6 +433,12 @@ or a boolean compares as that literal.
 
 `--allow-repeated-calls` turns it off.
 
+**A call where the name comes first.** Inkling opens a call by ending its message (`<|end_message|>`) and then
+naming the tool. A reply that announces an action ("Let me write the new `Csv.cs`:") may not end on the colon,
+but that token's text is empty, and a token with no text was never allowed. So the one token that opens the call
+was ruled out: Kaja-Ink wrote "OK" in its place, then ended its turn or made some other call. Where the name comes
+first, the message's end is allowed there now.
+
 **The user's turn.** The rules that read "the user's message" take the turn as beginning at the user's own
 message: user messages straight after it (a harness's retrieved notes and hints) belong to it, and a user message
 after a tool result (a harness's "[System] same action 3 times") is a note inside the turn, not a new one. When

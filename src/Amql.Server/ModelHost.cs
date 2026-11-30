@@ -668,6 +668,10 @@ public sealed class TextGenerator : IDisposable
     /// every message starts with, the opener, and the token that ends a message (null: not so).</summary>
     private readonly int? _nameHead, _nameOpener, _closeBeforeCall;
 
+    /// <summary>Where a call's name comes first and a message ends before it, the token that ends the
+    /// message: the first token of a call, though its text is empty (null: not so).</summary>
+    internal int? CloseBeforeCall => _closeBeforeCall;
+
     /// <summary>A token's text as it stands in a reply: <see cref="TokenText"/>, and a call's marks.</summary>
     internal string ReplyPiece(int id, int vocab) => _callMarks.TryGetValue(id, out var mark) ? mark : TokenText(id, vocab);
 
@@ -1580,9 +1584,13 @@ internal sealed class GenerationRun
         Array.Fill(_masked, float.NegativeInfinity);
         Func<string, bool>? onPath = grammar is ICallConstraint call ? MentionedPath(call) : null;
         // A call's marks are its text; in JSON they would be no one's.
-        bool Valid(int id) => _g.StopTokenIds.Contains(id)
-            ? grammar.CanEnd && onPath is null
-            : (grammar is JsonConstraint ? _g.TokenText(id, n) : _g.ReplyPiece(id, n)) is { Length: > 0 } t && grammar.Accepts(t) && (onPath is null || onPath(t));
+        // A reply that may not end yet may still end its message to open a call, where the name comes
+        // first: that token's text is empty, and without this Kaja-Ink wrote "OK" in its place and the
+        // call never came.
+        bool Valid(int id) => id == _g.CloseBeforeCall && grammar is NotTheEnd ||
+            (_g.StopTokenIds.Contains(id)
+                ? grammar.CanEnd && onPath is null
+                : (grammar is JsonConstraint ? _g.TokenText(id, n) : _g.ReplyPiece(id, n)) is { Length: > 0 } t && grammar.Accepts(t) && (onPath is null || onPath(t)));
 
         bool any = false;
         foreach (int id in TopIndices(row, 256))
