@@ -1279,6 +1279,20 @@ public static class ServerApp
         List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format = null)
     {
         var generator = model.Generator!;
+        // What the reply is contrasted against, marked on the request's own messages before anything moves them.
+        ContrastRequest? contrast;
+        try
+        {
+            contrast = ContrastPrompt.Parse(body, ContrastPrompt.Defaults);
+            if (contrast is not null)
+            {
+                messages = ContrastPrompt.Mark(messages, ContrastPrompt.Select(messages, contrast.Messages));
+            }
+        }
+        catch (ArgumentException e)
+        {
+            throw new ApiException(400, $"'context_contrast': {e.Message}", param: "context_contrast");
+        }
         bool thinking = Think(model, settings);
         if (effort is not null)
         {
@@ -1406,6 +1420,7 @@ public static class ServerApp
         int[] prompt;
         IReadOnlyList<PromptImage>? images;
         bool thinkOpened;
+        bool rendersThinking = thinking;
         try
         {
             string rendered = generator.Template.Apply(messages, thinking, tools, variables);
@@ -1437,6 +1452,8 @@ public static class ServerApp
             CalledSince = since.SelectMany(m => m.ToolCalls ?? []).Select(c => c.Name).ToHashSet(StringComparer.Ordinal),
             NGram = Packs(body, model, settings, recent), Prefill = prefill,
             Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
+            Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
+                without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, tools, variables) + prefill).ToArray()),
         };
         return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check);
     }

@@ -27,6 +27,29 @@ int? topK = null;
 var ngramPacks = new Dictionary<string, Amql.Inference.NGram.NGramPack>();
 var ngram = new Amql.Inference.NGram.NGramPrior(Array.Empty<Amql.Inference.NGram.NGramPack>());
 double Num(string s) => double.Parse(s, CultureInfo.InvariantCulture);
+// --contrast and its settings, into the server's contrast defaults; the error, if the value is not one.
+string? ContrastOption(string name, string value)
+{
+    var d = ContrastPrompt.Defaults;
+    float Fraction(float max) => float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && f >= 0 && f <= max
+        ? f : throw new ArgumentException($"{name} needs a number from 0 to {max}");
+    try
+    {
+        ContrastPrompt.Defaults = name switch
+        {
+            "--contrast" => d with { Alpha = Fraction(10) },
+            "--contrast-messages" => d with { Messages = ContrastPrompt.SelectorList(value) is { Count: > 0 } list ? list : throw new ArgumentException("--contrast-messages needs roles or message indices") },
+            "--contrast-mode" => d with { Mode = value is "blank" or "drop" ? value : throw new ArgumentException("--contrast-mode needs blank or drop") },
+            "--contrast-plausibility" => d with { Plausibility = Fraction(1) },
+            _ => d with { InThinking = true },
+        };
+        return null;
+    }
+    catch (ArgumentException e)
+    {
+        return e.Message;
+    }
+}
 for (int i = 0; i < args.Length; i++)
 {
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -177,6 +200,13 @@ for (int i = 0; i < args.Length; i++)
             break;
         case "--keep-line-marks": ServerApp.PlainToolResults = false; break;
         case "--copy-prior": ServerApp.CopyPrior = true; break;
+        case "--contrast" or "--contrast-messages" or "--contrast-mode" or "--contrast-plausibility" or "--contrast-thinking":
+            if (ContrastOption(args[i], args[i] == "--contrast-thinking" ? "" : Next()) is { } contrastError)
+            {
+                Console.Error.WriteLine(contrastError);
+                return 2;
+            }
+            break;
         case "--ngram-pack":
         {
             var pack = Amql.Inference.NGram.NGramPack.Load(Next());
@@ -297,6 +327,16 @@ for (int i = 0; i < args.Length; i++)
                   --keep-line-marks       show tool results with their line decoration (line numbers, hashes) instead of plain
                   --copy-prior            in a tool call's value that is one unbroken word so far (a path, an anchor, a name),
                                           favour how the conversation's own text goes on (experimental)
+                  --contrast A            contrastive context decoding for every chat reply (default 0, off; a request turns it
+                                          on or off with "context_contrast"): a second sequence runs the prompt without its
+                                          context, and the reply takes (1 + A)*with - A*without over the tokens plausible with
+                                          it, so it follows what is in front of it over what it remembers. 0.5 is a start; 1
+                                          is strong. The reply runs as two rows of the batch and does not speculate
+                  --contrast-messages L   what the context is: roles and message indices, comma-separated (default tool)
+                  --contrast-mode M       blank (the default: the messages stay, empty) or drop
+                  --contrast-plausibility B  only tokens at least B times the top token's probability with the
+                                          context may be chosen (default 0.1)
+                  --contrast-thinking     contrast the thinking too (by default only the answer is)
                   --no-announce-rule  let a reply with tools end on a colon ("now let me build it:") with no
                                 call (by default the call opens there when the model gives it any chance)
                   --no-loop-guard  let a reply repeat itself to its token limit (by default a reply whose

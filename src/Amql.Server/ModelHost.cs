@@ -465,6 +465,10 @@ public sealed record GenerationParams(
     /// <summary>The request's own text as a pack, blended into a tool call's value while it is one
     /// unbroken word (a path, an anchor, an id, a name): see <see cref="ServerApp.CopyPrior"/>.</summary>
     public Amql.Inference.NGram.NGramPrior? Copy { get; init; }
+
+    /// <summary>Contrastive context decoding: a second sequence runs the prompt without its context,
+    /// and the reply follows what the context adds (null: off). See <see cref="ContrastPrompt"/>.</summary>
+    public ContrastPlan? Contrast { get; init; }
 }
 
 /// <summary>An image made ready, and what the tower made of it once it has been read.</summary>
@@ -1011,6 +1015,7 @@ public sealed class TextGenerator : IDisposable
     public GenerationResult Generate(int[] prompt, GenerationParams p, Action<string>? onDelta,
         CancellationToken cancel, int? logprobsTopK = null)
     {
+        p = ContrastFor(prompt, p);
         var run = new GenerationRun(this, prompt, p, onDelta, cancel, logprobsTopK);
         if (_batch is not null)
         {
@@ -1026,6 +1031,27 @@ public sealed class TextGenerator : IDisposable
             run.Fed(logits, _session.Verdict);
         }
         return run.Result!;
+    }
+
+    /// <summary>The contrast as this prompt runs it, or none (and why, in the log): it needs the
+    /// batch, where the second sequence steps beside the reply's.</summary>
+    private GenerationParams ContrastFor(int[] prompt, GenerationParams p)
+    {
+        if (p.Contrast is not { } plan)
+        {
+            return p;
+        }
+        if (_batch is null)
+        {
+            ContrastPrompt.Log($"runs plain: requests are not batched ({BatchRefusal})");
+            return p with { Contrast = null };
+        }
+        if (plan.For(prompt) is not { } fitted)
+        {
+            ContrastPrompt.Log("runs plain: the prompt is not the one the contrast was made for");
+            return p with { Contrast = null };
+        }
+        return p with { Contrast = fitted };
     }
 
     public void Dispose() => _batch?.Dispose();
@@ -1102,7 +1128,7 @@ public static class LoopGuard
 /// <summary>The current next-token logits of one reply, wherever they are.</summary>
 internal delegate ReadOnlySpan<float> LogitsRow();
 
-internal sealed class GenerationRun
+internal sealed partial class GenerationRun
 {
     /// <summary>Steps at which the copy prior moved a call's value (all replies; for the log).</summary>
     internal static int CopyNudges;
@@ -1205,6 +1231,7 @@ internal sealed class GenerationRun
         _logits = logits;
         _verdict = verdict;
         _prior = prior;
+        _without = null;
     }
 
     /// <summary>The logits after the token <see cref="Next"/> returned.</summary>
@@ -1212,6 +1239,7 @@ internal sealed class GenerationRun
     {
         _logits = logits;
         _verdict = verdict;
+        _without = null;   // the contrast's row comes after, when its sequence stepped too
     }
 
     /// <summary>The next token to run the model on, or null when the reply is over.</summary>
@@ -1226,10 +1254,11 @@ internal sealed class GenerationRun
             return Finish("length");
         }
         _blendedNow = false;
+        ContrastStep();
         if (_p.NGram is { } prior && _forced.Count == 0 && (!_p.Thinking || _thinkClosed) &&
             (prior.Scope == "all" || _call is not null || Amql.Inference.NGram.NGramPrior.InFencedCode((_p.Prefill ?? "") + _stableText)))
         {
-            var raw = _logits();
+            var raw = Base();
             _blended ??= new float[raw.Length];
             _blendedNow = prior.Apply(raw, Context(prior), _blended);
         }
@@ -1612,6 +1641,13 @@ internal sealed class GenerationRun
                 }
             }
         }
+        if (!any && _contrastNow)
+        {
+            // The contrast left no token the grammar allows plausible: this one is the model's own.
+            _contrastNow = _blendedNow = false;
+            ContrastFallbacks++;
+            return Constrained(grammar);
+        }
         if (!any)
         {
             throw new InvalidOperationException("no token continues what the grammar allows");
@@ -1739,7 +1775,7 @@ internal sealed class GenerationRun
     }
 
     /// <summary>The logits this step chooses from: the model's, or with the packs blended in.</summary>
-    private ReadOnlySpan<float> Row() => _blendedNow ? _blended : _logits();
+    private ReadOnlySpan<float> Row() => _blendedNow ? _blended : Base();
 
     private readonly List<int> _context = new();
 
@@ -1939,9 +1975,9 @@ public static class PromptMark
 /// device holds <see cref="ModelHost.DeviceGate"/>, so other models on the GPU
 /// interleave with this one a step at a time.
 /// </summary>
-internal sealed class BatchScheduler : IDisposable
+internal sealed partial class BatchScheduler : IDisposable
 {
-    private sealed class Job(GenerationRun run)
+    private sealed partial class Job(GenerationRun run)
     {
         public readonly GenerationRun Run = run;
         public readonly TaskCompletionSource<GenerationResult> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2091,7 +2127,12 @@ internal sealed class BatchScheduler : IDisposable
             {
                 Housekeep();
                 // Idle with state kept: wake now and then to release what has sat too long.
-                if (active.Count == 0 && _waiting.TryTake(out var first, _free.Count > 0 ? 1000 : Timeout.Infinite))
+                if (active.Count == 0 && _deferred is { } deferred)
+                {
+                    _deferred = null;
+                    Admit(deferred, active);
+                }
+                else if (active.Count == 0 && _waiting.TryTake(out var first, _free.Count > 0 ? 1000 : Timeout.Infinite))
                 {
                     Admit(first, active);
                 }
@@ -2099,12 +2140,12 @@ internal sealed class BatchScheduler : IDisposable
                 {
                     continue;
                 }
-                while (active.Count < GpuEngine.MaxBatch && _waiting.TryTake(out var waiting))
+                while (TakeWaiting(active, out var waiting))
                 {
                     Admit(waiting, active);
                 }
 
-                if (active.Count == 1 && Drafts > 0 && _engine.HasDrafter && _waiting.Count == 0)
+                if (active.Count == 1 && active[0].Without is null && Drafts > 0 && _engine.HasDrafter && !Waiting)
                 {
                     if (!Speculate(active[0]))
                     {
@@ -2131,6 +2172,12 @@ internal sealed class BatchScheduler : IDisposable
             job.Run.Abort("cancelled");
             Complete(job);
         }
+        if (_deferred is { } left)
+        {
+            _deferred = null;
+            left.Run.Abort("cancelled");
+            Complete(left);
+        }
     }
 
     /// <summary>The device failed under the batch: every running reply ends with the error.</summary>
@@ -2142,6 +2189,10 @@ internal sealed class BatchScheduler : IDisposable
             if (job.Seq is { } failed)
             {
                 _held.Remove(failed);   // its state is not to be trusted
+            }
+            if (job.Without is { } without)
+            {
+                _held.Remove(without);
             }
             Release(job);
             job.Done.TrySetException(e);
@@ -2189,7 +2240,9 @@ internal sealed class BatchScheduler : IDisposable
         }
 
         var seqs = active.Select(j => j.Seq!).ToList();
-        var tokens = active.Select(j => j.Token).ToArray();
+        var rowTokens = active.Select(j => j.Token).ToList();
+        AddWithout(active, seqs, rowTokens);   // contrasted replies' second sequences, after every reply's own row
+        var tokens = rowTokens.ToArray();
         // The adapters read the token the device is about to run, and need nothing of its
         // logits: their verdicts on it are worked out while it runs.
         var ruling = active[0].Adapters.Length == 0 ? null : active.Select(j =>
@@ -2213,6 +2266,7 @@ internal sealed class BatchScheduler : IDisposable
             var verdict = ruling?[i].GetAwaiter().GetResult() ?? EntailVerdict.Merge([]);
             // Read in place, before the next step overwrites it: no copy of the vocabulary per row.
             job.Run.Fed(() => _engine.HostLogits(job.Row), verdict);
+            FeedWithout(job);
         }
         if (active.Count > 1 && active[0].Adapters.Length > 0)
         {
@@ -2495,7 +2549,9 @@ internal sealed class BatchScheduler : IDisposable
                 double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency;
                 Console.Error.WriteLine($"admit: {prompt.Length} prompt tokens, {reused} reused, prefill {ms(a1 - a0):F0} ms, adapters {ms(System.Diagnostics.Stopwatch.GetTimestamp() - a1):F0} ms");
             }
+            AdmitWithout(job, active, plannedLength);
             job.Run.Begin(() => logits, verdict, prior);
+            BeginWithout(job);
             active.Add(job);
         }
         catch (Exception e)
@@ -2617,22 +2673,29 @@ internal sealed class BatchScheduler : IDisposable
         if (job.Seq is { } seq)
         {
             job.Seq = null;
-            if (PrefixReuse && _held.ContainsKey(seq) && seq.MarkedAt > 0)
+            Return(seq);
+        }
+        ReturnWithout(job);
+    }
+
+    /// <summary>A finished reply's sequence: kept for the next requests, or released.</summary>
+    private void Return(GpuSequence seq)
+    {
+        if (PrefixReuse && _held.ContainsKey(seq) && seq.MarkedAt > 0)
+        {
+            // Kept for the next requests while it fits the GPU budget.
+            _free.Add(seq);
+            _usedAt[seq] = DateTime.UtcNow;
+            TrimToBudget();
+        }
+        else
+        {
+            _held.Remove(seq);
+            Device(() =>
             {
-                // Kept for the next requests while it fits the GPU budget.
-                _free.Add(seq);
-                _usedAt[seq] = DateTime.UtcNow;
-                TrimToBudget();
-            }
-            else
-            {
-                _held.Remove(seq);
-                Device(() =>
-                {
-                    _engine.Release(seq);
-                    return 0;
-                });
-            }
+                _engine.Release(seq);
+                return 0;
+            });
         }
     }
 

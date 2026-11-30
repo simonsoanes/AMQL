@@ -1,0 +1,201 @@
+using Amql.Inference;
+
+namespace Amql.Server;
+
+// Contrastive context decoding on the batch: a reply with a contrast gets a second sequence, the
+// prompt without its context, which steps beside it as another row of the same pass and is fed every
+// token the reply takes. It takes a row of the batch (a contrasted reply counts as two), is prefilled
+// with prefix reuse as any prompt is (an agent's next turn finds the last turn's state without its
+// context, kept as any finished sequence is), and in the reply's thinking, when the contrast covers
+// only the answer, it does not step: the thinking is read into it in one prefill when the answer
+// begins. Speculation runs one sequence's drafts, so a contrasted reply does not speculate.
+internal sealed partial class BatchScheduler
+{
+    private sealed partial class Job
+    {
+        public GpuSequence? Without;     // the prompt without its context
+        public float[]? WithoutLogits;   // its logits after the prompt, until it first steps
+        public int WithoutFed;           // the reply's tokens it has run
+        public int WithoutRow = -1;      // its row in this step, or -1 when it did not step
+    }
+
+    /// <summary>A reply taken from the queue that needs more rows than the batch had free: the next to join.</summary>
+    private Job? _deferred;
+
+    /// <summary>Reply tokens read into contrast sequences by a catch-up prefill (thinking skipped), for the log.</summary>
+    public long ContrastCaughtUp;
+
+    /// <summary>Rows of a step a reply takes: two with a contrast.</summary>
+    private static int RowsFor(Job job) => job.Seq is null
+        ? (job.Run.Contrast is null ? 1 : 2)
+        : (job.Without is null ? 1 : 2);
+
+    private bool Waiting => _waiting.Count > 0 || _deferred is not null;
+
+    /// <summary>The next reply that fits the rows the batch has free, in the order they came.</summary>
+    private bool TakeWaiting(List<Job> active, out Job job)
+    {
+        job = null!;
+        int free = GpuEngine.MaxBatch - active.Sum(RowsFor);
+        if (_deferred is { } deferred)
+        {
+            if (RowsFor(deferred) > free)
+            {
+                return false;
+            }
+            _deferred = null;
+            job = deferred;
+            return true;
+        }
+        if (free <= 0 || !_waiting.TryTake(out var next))
+        {
+            return false;
+        }
+        if (RowsFor(next) > free)
+        {
+            _deferred = next;
+            return false;
+        }
+        job = next;
+        return true;
+    }
+
+    /// <summary>Gives a reply with a contrast its second sequence, prefilled with the prompt without
+    /// its context. On a failure (no memory for it, say) the reply runs plain, and the log says why.</summary>
+    private void AdmitWithout(Job job, List<Job> active, long planned)
+    {
+        if (job.Run.Contrast is not { } plan)
+        {
+            return;
+        }
+        int[] w = plan.Without;
+        try
+        {
+            var seq = Device(() =>
+            {
+                var s = PrefixReuse ? Reusable(w, _engine.Extends(planned)) : null;
+                if (s is not null)
+                {
+                    _free.Remove(s);
+                    _usedAt.Remove(s);
+                    _engine.Rewind(s);
+                }
+                else
+                {
+                    s = _engine.NewSequence();
+                    _engine.SetExactRows(s, ExactFor(w), _paging.ExactF16);
+                }
+                _held.Remove(s);
+                return s;
+            });
+            job.Without = seq;
+            int reused = seq.Position;
+            Reserve(seq, w.Length + 1, planned);
+            int mark = MarkFor(w);
+            if (PrefixReuse && mark > seq.Position)
+            {
+                Read(job, seq, w, mark, active);
+                Device(() =>
+                {
+                    _engine.Mark(seq);
+                    return 0;
+                });
+            }
+            job.WithoutLogits = Read(job, seq, w, w.Length, active);
+            _held[seq] = w;
+            ReusedTokens += reused;
+            PrefilledTokens += w.Length - reused;
+            ContrastPrompt.Log($"a={plan.Alpha:0.##} against the prompt with {plan.What} ({reused} reused); " +
+                $"{(plan.InThinking ? "thinking and answer" : "the answer only")}" +
+                (Drafts > 0 && _engine.HasDrafter ? "; no speculation for this reply (it runs two sequences)" : ""));
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            ContrastPrompt.Log($"runs plain: the second sequence could not be set up ({e.Message})");
+            if (job.Without is { } failed)
+            {
+                job.Without = null;
+                _held.Remove(failed);
+                Device(() =>
+                {
+                    _engine.Release(failed);
+                    return 0;
+                });
+            }
+            job.WithoutLogits = null;
+            job.Run.DropContrast();
+        }
+    }
+
+    /// <summary>The reply's first step reads the second sequence's logits after its prompt.</summary>
+    private static void BeginWithout(Job job)
+    {
+        if (job.WithoutLogits is { } logits && job.Run.WantsContrast)
+        {
+            job.Run.FedWithout(() => logits);
+        }
+    }
+
+    /// <summary>Adds this step's contrast rows to the batch: each reply whose next step is
+    /// contrasted steps its second sequence with the same token, once that has read every token
+    /// before it (the thinking it skipped, in one prefill).</summary>
+    private void AddWithout(List<Job> active, List<GpuSequence> seqs, List<int> tokens)
+    {
+        foreach (var job in active)
+        {
+            job.WithoutRow = -1;
+            if (job.Without is not { } seq || !job.Run.WantsContrast)
+            {
+                continue;
+            }
+            var generated = job.Run.Generated;
+            int behind = generated.Count - 1 - job.WithoutFed;
+            if (behind > 0)
+            {
+                var lag = new int[behind];
+                for (int k = 0; k < behind; k++)
+                {
+                    lag[k] = generated[job.WithoutFed + k];
+                }
+                Device(() => _engine.Prefill(seq, lag));
+                job.WithoutFed += behind;
+                ContrastCaughtUp += behind;
+            }
+            job.WithoutRow = seqs.Count;
+            seqs.Add(seq);
+            tokens.Add(job.Token);
+        }
+    }
+
+    /// <summary>After the step: the reply reads its second sequence's row (after <see cref="GenerationRun.Fed"/>).</summary>
+    private void FeedWithout(Job job)
+    {
+        if (job.WithoutRow < 0)
+        {
+            return;
+        }
+        job.WithoutFed++;
+        job.WithoutLogits = null;
+        int row = job.WithoutRow;
+        job.Run.FedWithout(() => _engine.HostLogits(row));
+    }
+
+    /// <summary>The reply is over: its second sequence is kept for the next request, as any
+    /// finished sequence is, and the log says what the contrast did.</summary>
+    private void ReturnWithout(Job job)
+    {
+        if (job.Without is not { } seq)
+        {
+            return;
+        }
+        job.Without = null;
+        job.WithoutLogits = null;
+        var run = job.Run;
+        if (run.Result is { } result)
+        {
+            ContrastPrompt.Log($"{run.ContrastSteps} of {result.CompletionTokens} tokens contrasted, the top token changed at {run.ContrastChanged}" +
+                (run.ContrastFallbacks > 0 ? $", {run.ContrastFallbacks} in a call's grammar chose plain" : ""));
+        }
+        Return(seq);
+    }
+}
