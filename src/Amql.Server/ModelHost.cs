@@ -469,6 +469,9 @@ public sealed record GenerationParams(
     /// <summary>Contrastive context decoding: a second sequence runs the prompt without its context,
     /// and the reply follows what the context adds (null: off). See <see cref="ContrastPrompt"/>.</summary>
     public ContrastPlan? Contrast { get; init; }
+
+    /// <summary>Fork and vote at the reasoning's close (null: one answer). See <see cref="AnswerVote"/>.</summary>
+    public VoteSettings? Vote { get; init; }
 }
 
 /// <summary>An image made ready, and what the tower made of it once it has been read.</summary>
@@ -532,6 +535,9 @@ public sealed record GenerationResult(string Text, string FinishReason, int Prom
 
     /// <summary>Mean Shannon entropy (nats) over the completion tokens.</summary>
     public float? MeanEntropy { get; init; }
+
+    /// <summary>How a requested vote went, or why it did not run (null: none was asked for).</summary>
+    public VoteReport? Vote { get; init; }
 }
 
 /// <summary>
@@ -1021,6 +1027,7 @@ public sealed class TextGenerator : IDisposable
         {
             return _batch.Run(run);
         }
+        run.DeclineVote($"the model is not served in batches ({BatchRefusal})");
         _session.Reset();
         _session.Prefill(prompt);
         LogitsRow logits = () => _session.Logits.Row(0);
@@ -1252,6 +1259,10 @@ internal sealed partial class GenerationRun
         if (_generated.Count >= _budget || _cancel.IsCancellationRequested)
         {
             return Finish("length");
+        }
+        if (PauseForVote())
+        {
+            return null;   // the reasoning has closed: the scheduler forks the answers here
         }
         _blendedNow = false;
         ContrastStep();
@@ -1850,6 +1861,10 @@ internal sealed partial class GenerationRun
 
     private void Emit(string upTo)
     {
+        if (_muted)
+        {
+            return;   // an answer that waits for the vote
+        }
         if (upTo.Length > _emitted.Length && upTo.StartsWith(_emitted, StringComparison.Ordinal))
         {
             _onDelta?.Invoke(upTo[_emitted.Length..]);
@@ -1896,6 +1911,7 @@ internal sealed partial class GenerationRun
             Logprobs = _logprobs,
             Perplexity = perplexity,
             MeanEntropy = meanEntropy,
+            Vote = VoteNotRun(),
         };
     }
 }
@@ -1979,6 +1995,8 @@ internal sealed partial class BatchScheduler : IDisposable
 {
     private sealed partial class Job(GenerationRun run)
     {
+        public VoteGroup? Group;   // the vote it is an answer of (see BatchScheduler.Vote.cs)
+        public double[]? Prior;    // the blank prompt's distribution, for adapters that need it
         public readonly GenerationRun Run = run;
         public readonly TaskCompletionSource<GenerationResult> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public GpuSequence? Seq;
@@ -2126,6 +2144,7 @@ internal sealed partial class BatchScheduler : IDisposable
             try
             {
                 Housekeep();
+                ForkWaiting(active);
                 // Idle with state kept: wake now and then to release what has sat too long.
                 if (active.Count == 0 && _deferred is { } deferred)
                 {
@@ -2140,7 +2159,8 @@ internal sealed partial class BatchScheduler : IDisposable
                 {
                     continue;
                 }
-                while (TakeWaiting(active, out var waiting))
+                // A reply waiting for rows to fork its answers into goes before new requests.
+                while (_awaitingRoom.Count == 0 && TakeWaiting(active, out var waiting))
                 {
                     Admit(waiting, active);
                 }
@@ -2151,7 +2171,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     {
                         var done = active[0];
                         active.Clear();
-                        Complete(done);
+                        Finished(done, active, 0);
                     }
                     continue;
                 }
@@ -2167,10 +2187,10 @@ internal sealed partial class BatchScheduler : IDisposable
                 FailAll(active, e);
             }
         }
-        foreach (var job in active)
+        foreach (var job in active.Concat(_awaitingRoom).ToList())
         {
             job.Run.Abort("cancelled");
-            Complete(job);
+            Finished(job, active, 0);
         }
         if (_deferred is { } left)
         {
@@ -2183,6 +2203,8 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>The device failed under the batch: every running reply ends with the error.</summary>
     private void FailAll(List<Job> active, Exception e)
     {
+        active.AddRange(_awaitingRoom);
+        _awaitingRoom.Clear();
         foreach (var job in active)
         {
             job.Run.Abort("error");
@@ -2195,7 +2217,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 _held.Remove(without);
             }
             Release(job);
-            job.Done.TrySetException(e);
+            (job.Group?.Parent ?? job).Done.TrySetException(e);   // an answer's failure is its reply's
         }
         active.Clear();
     }
@@ -2221,6 +2243,8 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             next[0] = NextOf(active[0]);
         }
+        // A reply whose reasoning has just closed, and the answers forked from it, join from the next step.
+        var joining = new List<Job>();
         for (int i = active.Count - 1; i >= 0; i--)
         {
             var job = active[i];
@@ -2231,9 +2255,21 @@ internal sealed partial class BatchScheduler : IDisposable
             else
             {
                 active.RemoveAt(i);
-                Complete(job);
+                Finished(job, joining, active.Count);
             }
         }
+        try
+        {
+            StepRunning(active, t0);
+        }
+        finally
+        {
+            active.AddRange(joining);
+        }
+    }
+
+    private void StepRunning(List<Job> active, long t0)
+    {
         if (active.Count == 0)
         {
             return;
@@ -2553,6 +2589,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 Console.Error.WriteLine($"admit: {prompt.Length} prompt tokens, {reused} reused, prefill {ms(a1 - a0):F0} ms, adapters {ms(System.Diagnostics.Stopwatch.GetTimestamp() - a1):F0} ms");
             }
             AdmitWithout(job, active, plannedLength);
+            job.Prior = prior;
             job.Run.Begin(() => logits, verdict, prior);
             BeginWithout(job);
             active.Add(job);

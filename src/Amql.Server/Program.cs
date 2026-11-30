@@ -10,6 +10,8 @@ using System.Text.Json;
 var containers = new List<(string Id, string Path, List<string>? Adapters, ModelDefaults Defaults, string? Format, string? KvDir, Amql.Vindex3.ContextExtension? Context)>();
 string? maxContext = null, ropeExtend = null;
 int thinkingBudget = 0;
+int voteAnswers = 0;
+float voteTemperature = VoteSettings.DefaultTemperature;
 var adapterSpecs = new List<(string? Id, string[] Dirs)>();
 string urls = "http://127.0.0.1:8000";
 // A 4-bit format serves each container's GPTQ copy (Fp4Cache), not weights rounded to nearest as they load.
@@ -232,6 +234,20 @@ for (int i = 0; i < args.Length; i++)
                 return 2;
             }
             break;
+        case "--vote":
+            if (!int.TryParse(Next(), out voteAnswers) || voteAnswers < 0)
+            {
+                Console.Error.WriteLine("--vote needs a number of answers (3 to 8; 0 is off)");
+                return 2;
+            }
+            break;
+        case "--vote-temperature":
+            if (!float.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out voteTemperature))
+            {
+                Console.Error.WriteLine("--vote-temperature needs a number");
+                return 2;
+            }
+            break;
         case "--temperature": temperature = float.Parse(Next(), CultureInfo.InvariantCulture); break;
         case "--top-p": topP = float.Parse(Next(), CultureInfo.InvariantCulture); break;
         case "--top-k": topK = int.Parse(Next()); break;
@@ -249,6 +265,7 @@ for (int i = 0; i < args.Length; i++)
                 amql-server --model [id=]<container-dir> [--model …] [--urls http://127.0.0.1:8000]
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
+                            [--vote K] [--vote-temperature T]
                             [--config <models.json>] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--free-tool-calls] [--no-mention-rule]
 
                 Serves each container on the endpoints it can answer:
@@ -274,6 +291,12 @@ for (int i = 0; i < args.Length; i++)
                   --thinking-budget N  close a reply's thinking after N tokens (at the end of a line) so that it
                                 commits to an answer, and before its token limit would leave no room for one
                                 (default 0, no limit; "thinking_budget" per model in --config and per request)
+                  --vote K      fork and vote (default off): a reply that reasons, with no tools on offer, branches
+                                into K answers (3 to 8) where its reasoning closes, its own and K-1 sampled, run
+                                together in one batch; the answer most agree on is returned (its own when none
+                                agree). Usage reports the agreement under "vote"; "vote" per request (K, or 0)
+                  --vote-temperature T  the sampled answers' temperature (default 0.6; top-p 0.95 and top-k 20
+                                unless the request narrows its own)
                   --max-tokens  default token limit per reply: 1024, or 4096 with --think
                   --temperature, --top-p, --top-k   sampling defaults for requests that leave them out
                   --no-batch    one request at a time per model, even on the GPU engine (which otherwise
@@ -374,6 +397,16 @@ if (maxContext is not null)
         return 2;
     }
 }
+VoteSettings? vote;
+try
+{
+    vote = AnswerVote.Validate(voteAnswers, voteTemperature, message => new ArgumentException($"--vote: {message}"));
+}
+catch (ArgumentException e)
+{
+    Console.Error.WriteLine(e.Message);
+    return 2;
+}
 if (containers.Count == 0)
 {
     Console.Error.WriteLine("amql-server needs at least one --model <container-dir> or --config <models.json> (see --help)");
@@ -458,7 +491,12 @@ var app = ServerApp.Build(models, new ServerSettings(apiKey, maxTokens ?? (think
     NGramPacks = ngramPacks,
     NGramDefaults = ngram,
     ThinkingBudget = thinkingBudget,
+    Vote = vote,
 });
+if (vote is not null)
+{
+    Console.WriteLine($"vote:      replies that reason get {AnswerVote.Describe(vote)}, forked where the reasoning closes; the majority answer is returned");
+}
 app.Urls.Add(urls);
 Console.WriteLine($"listening on {urls}{(apiKey is null ? " (no API key — requests are not authenticated)" : "")}");
 await app.RunAsync();

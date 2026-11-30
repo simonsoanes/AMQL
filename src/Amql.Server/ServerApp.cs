@@ -39,6 +39,9 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// requests that do not say (<c>--thinking-budget</c>; 0: never).</summary>
     public int ThinkingBudget { get; init; }
 
+    /// <summary>Fork and vote for requests that do not say (<c>--vote K</c>; null: off). See <see cref="AnswerVote"/>.</summary>
+    public VoteSettings? Vote { get; init; }
+
     /// <summary>N-gram packs by name (<c>--ngram-pack</c>), for requests and models to choose from.</summary>
     public IReadOnlyDictionary<string, Amql.Inference.NGram.NGramPack> NGramPacks { get; init; } =
         new Dictionary<string, Amql.Inference.NGram.NGramPack>();
@@ -222,6 +225,7 @@ public static class ServerApp
                 ["top_p"] = m.Defaults.TopP ?? settings.TopP ?? 1f,
                 ["top_k"] = m.Defaults.TopK ?? settings.TopK ?? 0,
                 ["thinking_budget"] = m.Defaults.ThinkingBudget ?? settings.ThinkingBudget,
+                ["vote"] = settings.Vote?.Answers ?? 0,
             };
         }
         return o;
@@ -695,12 +699,22 @@ public static class ServerApp
     private static string FinishReason(GenerationResult result, ReplyParser reply) =>
         reply.ToolCalls.Count > 0 ? "tool_calls" : result.FinishReason;
 
-    private static JsonObject ChatUsage(GenerationResult r) => new()
+    private static JsonObject ChatUsage(GenerationResult r) => WithVote(new()
     {
         ["prompt_tokens"] = r.PromptTokens,
         ["completion_tokens"] = r.CompletionTokens,
         ["total_tokens"] = r.PromptTokens + r.CompletionTokens,
-    };
+    }, r);
+
+    /// <summary>Usage with the vote's report, an extension, when one was asked for (see <see cref="AnswerVote"/>).</summary>
+    private static JsonObject WithVote(JsonObject usage, GenerationResult r)
+    {
+        if (r.Vote is { } vote)
+        {
+            usage["vote"] = vote.ToJson();
+        }
+        return usage;
+    }
 
     /// <summary>A chat request's tools, as the template renders them: each
     /// <c>{"type":"function","function":{…}}</c> exactly as the client sent it.</summary>
@@ -796,12 +810,12 @@ public static class ServerApp
             ["tools"] = body.TryGetProperty("tools", out var tl) && tl.ValueKind == JsonValueKind.Array ? JsonNode.Parse(tl.GetRawText()) : new JsonArray(),
             ["store"] = keep,
             ["error"] = null,
-            ["usage"] = result is null ? null : new JsonObject
+            ["usage"] = result is null ? null : WithVote(new JsonObject
             {
                 ["input_tokens"] = result.PromptTokens,
                 ["output_tokens"] = result.CompletionTokens,
                 ["total_tokens"] = result.PromptTokens + result.CompletionTokens,
-            },
+            }, result),
         };
         string StatusOf(GenerationResult r, ReplyParser reply) =>
             reply.ToolCalls.Count == 0 && r.FinishReason == "length" ? "incomplete" : "completed";
@@ -1450,7 +1464,7 @@ public static class ServerApp
             RecentResults = string.Join("\n", since.Where(m => m.Role == "tool").Select(m => m.Content)),
             Task = lastUser >= 0 ? messages[lastUser].Content : null,
             CalledSince = since.SelectMany(m => m.ToolCalls ?? []).Select(c => c.Name).ToHashSet(StringComparer.Ordinal),
-            NGram = Packs(body, model, settings, recent), Prefill = prefill,
+            NGram = Packs(body, model, settings, recent), Prefill = prefill, Vote = AnswerVote.Read(body, settings.Vote),
             Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
             Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
                 without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, tools, variables) + prefill).ToArray()),
@@ -1750,6 +1764,7 @@ public static class ServerApp
             Log($"{model.Id}: removed the tool results' line decoration /{turn.Decoration!.Pattern}/ from {reply.Undecorated} copied value(s)");
         }
         Log($"{model.Id}: {result.CompletionTokens} tokens, {result.FinishReason}, " +
+            (result.Vote is { } vote ? (vote.Answers > 1 ? $"vote {vote.Agreed}/{vote.Answers}, " : "vote not run, ") : "") +
             $"calls [{string.Join(", ", reply.ToolCalls.Select(c => c.Name))}], says {System.Text.Json.JsonSerializer.Serialize(tail)}");
         return (result, reply);
     }
