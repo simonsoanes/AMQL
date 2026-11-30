@@ -23,8 +23,6 @@ internal sealed partial class BatchScheduler
     // no new request is admitted, so the rows free up as running replies end.
     private readonly List<Job> _awaitingRoom = new();
 
-    public long Votes, VoteAnswers;
-
     /// <summary>A reply's steps are over for now: it has finished, or it waits to be forked.
     /// Answers of a vote wait for each other; the reply's result is set once all have ended.</summary>
     private void Finished(Job job, List<Job> joining, int occupied)
@@ -131,8 +129,6 @@ internal sealed partial class BatchScheduler
         }
         job.Group = group;
         run.Resume(voting: true);
-        Votes++;
-        VoteAnswers += group.Forks.Count + 1;
         Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} vote: reasoning closed after {run.ForkAt} tokens; " +
                                 $"{group.Forks.Count + 1} answers from it{(group.Note is null ? "" : $" ({group.Note})")}");
         joining.Add(job);

@@ -120,9 +120,19 @@ internal sealed partial class GenerationRun
         {
             return false;
         }
-        if (_g.ThinkClose is not { } close || !_generated.Contains(close))
+        int closeAt = _g.ThinkClose is { } close ? _generated.LastIndexOf(close) : -1;
+        if (closeAt < 0)
         {
             DeclineVote("the reply chose not to reason");
+            return false;
+        }
+        // A close of several tokens (its first is ThinkClose) is whole once the text shows it.
+        if (!Text().TrimEnd().EndsWith("</think>", StringComparison.Ordinal))
+        {
+            if (_generated.Count - closeAt > 16)
+            {
+                DeclineVote("the reasoning's close was not written whole");
+            }
             return false;
         }
         if (AnswerRoom < 1)
