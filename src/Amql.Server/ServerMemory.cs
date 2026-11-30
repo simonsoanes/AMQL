@@ -69,7 +69,7 @@ public sealed class ServerMemory
         {
             return MemoryPack.ModelKey(session.Runtime.Plan, session.Runtime.Weights);
         }
-        catch (Exception e) when (e is UnsupportedOperatorException or InvalidOperationException or KeyNotFoundException)
+        catch (Exception)   // a model with no key serves no pack; it must not fail to load for it
         {
             return null;
         }
