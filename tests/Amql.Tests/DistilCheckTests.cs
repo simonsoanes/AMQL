@@ -159,10 +159,10 @@ public class DistilCheckTests
         {
             Name = "n", Kind = CheckKind.Expect,
             Match = new System.Text.RegularExpressions.Regex("recurrencerule", System.Text.RegularExpressions.RegexOptions.IgnoreCase),
-            NotMatch = new System.Text.RegularExpressions.Regex("-ink"),
+            NotMatch = new System.Text.RegularExpressions.Regex("-acme"),
         };
         Assert.True(DistilCheckRunner.ExpectPasses(named, new CheckReply("Open src/RecurrenceRule.cs", false), "</think>"));
-        Assert.False(DistilCheckRunner.ExpectPasses(named, new CheckReply("Open src/Recur-Ink.cs", false), "</think>"));
+        Assert.False(DistilCheckRunner.ExpectPasses(named, new CheckReply("Open src/Recur-Acme.cs", false), "</think>"));
 
         // "in": "reply" reads the reasoning too, and an unfinished reply can still match.
         var whole = new CheckSpec { Name = "w", Kind = CheckKind.Expect, Match = new System.Text.RegularExpressions.Regex("plan"), WholeReply = true };
