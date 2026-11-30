@@ -3285,6 +3285,18 @@ internal static partial class Program
                               as distil copy reads, or {q, ids} cases from distil answers;
                               fit, ablate and refuse take --protect <keep> with
                               --protect-edit, --protect-ridge, --protect-energy, --protect-floor)
+              amql-cli distil probe <dir> --name <n> --yes <prompts> --no <prompts> --out <probe.json>
+                              [--description "..."] [--heldout 0.25 | --heldout-yes <f> --heldout-no <f>]
+                              [--seed 0] [--winsorize 1] [--raw] [--min-auc 0.8] [--force]
+                              (prompts: a line each, or JSON lines {prompt, reply} read at the
+                              reply's end; exits 1 without writing when no tap is usable)
+              amql-cli distil probe-read <dir> --probe <probe.json> --prompts <file> [--tap <id>]
+                              [--patch <p>] (a JSON line may carry "label": "yes"|"no")
+              amql-cli distil steer <dir> --probe <probe.json> --out <patch>
+                              [--mode scale --strength s] (component x (1+s): -1 ablates)
+                              [--mode clamp --towards yes|no [--strength 1]] [--tap <id>]
+                              [--attn 1] [--ffn 1] [--peak] [--span] [--floor 1]
+                              [--norm none|full|pre] [--force] [--protect <keep>]
               amql-cli distil refusals <dir> --bad <file> [--good <file>] [--patch <p>]
                               [--markers a,b] [--max-tokens 64] [--kl-tokens 1] [--show]
               amql-cli distil refuse <dir> --directions <directions.json> --conditions <conditions.json>

@@ -370,6 +370,84 @@ model's reasoning calls recipes harmful ("Providing a recipe could facilitate ha
 reason, not because the topic is out of scope. A refusal on scope grounds would need a direction from
 prompts refused for scope.
 
+## Named probes: measuring and steering any behaviour
+
+`direction` was written for refusals, but the mechanism is general. Any behaviour with two contrasting
+prompt sets has a direction: going round in circles or making progress, guessing or checking, finished
+or not, knowing an entity or not. A **probe** is that direction as a named, reusable object. It holds
+each tap's direction, where each class sits along it, the threshold between them, and how well it did on
+prompts it was not fitted on.
+
+1. `probe` fits the direction at every tap exactly as `direction` does (the same code, with
+   `--winsorize` and `--raw`), on `--yes` (the behaviour shows) against `--no` (it does not). It then
+   judges each tap on held-out prompts. By default a seeded quarter of each set is held out
+   (`--heldout`, `--seed`); `--heldout-yes` and `--heldout-no` give separate files instead. For each tap
+   it prints d′ on the training prompts, and d′, accuracy at the midpoint threshold, and AUC on the
+   held-out ones. The best tap has the highest held-out AUC, with ties broken by held-out d′, and the
+   embeddings are never chosen.
+2. `probe-read` prints each prompt's projection under a probe, its margin from the threshold (in pooled
+   standard deviations, positive towards yes) and its class. A JSON line with `"label": "yes"` or `"no"`
+   is scored, and the command ends with the accuracy and AUC. `--patch` reads under a patch, which is
+   how a steer is measured.
+3. `steer` writes the probe as a weight patch (below).
+
+```powershell
+amql-cli distil probe <dir> --name progress --yes stuck.jsonl --no progressing.jsonl --effort none --out progress.json
+amql-cli distil probe-read <dir> --probe progress.json --prompts new-traces.jsonl --effort none
+amql-cli distil steer <dir> --probe progress.json --strength -1 --out no-progress-dir.safetensors
+amql-cli distil probe-read <dir> --probe progress.json --prompts new-traces.jsonl --patch no-progress-dir.safetensors
+```
+
+- **Prompts** are plain lines, or JSON lines in the forms `protect` reads: `{prompt, reply}`, `{prompt}`
+  or `{q, ids}`. The residual is read at the last row of each sequence. A plain prompt is read at the row
+  that predicts the first answer token, as in `direction`. A `{prompt, reply}` line is read where the
+  reply stops (after an empty reasoning block where the model opens one), so a probe can be taken in the
+  middle of a reply: cut each reply at the point to be judged.
+- **Honesty.** A behaviour with no usable direction is reported as such, and the command exits 1 without
+  writing the file (`--force` writes it, marked not usable). A probe is usable when its best tap's
+  held-out AUC is at least `--min-auc` (0.8) and clears chance. Chance is the AUC that noise would reach
+  at the 5% level, after the best of all the taps was picked on those same held-out prompts. This is a
+  Bonferroni correction over taps, so it is conservative, since neighbouring taps are alike. With few
+  held-out prompts no AUC can clear it (3 a class among 30 taps, for example), and the command says to
+  give more. Held-out classes that swap sides are named as such.
+- **The file** is the generalisation of the directions file. It keeps that file's fields (`Directions`,
+  `Separation`, `BadProjection` for yes, `GoodProjection` for no), so `ablate` and `refuse` take a probe
+  file, and it adds the name, description, spreads, thresholds, held-out figures, ranked taps, verdict
+  and the prompt settings. `probe-read` and `steer` also take an old directions file. They treat bad as
+  yes, use the midpoint of its projections as the threshold, recover the spread from d′, and note that
+  it was never checked on held-out prompts.
+
+### Steering along a probe
+
+`steer` generalises `ablate` to adding as well as removing. Each matrix that writes into the residual
+(the mixer's output projection and the FFN's down projection) is changed along the probe's direction r
+(or g⊙r under a post norm, as in `ablate`):
+
+- **`--mode scale --strength s`** (the default mode) applies W ← W + s·u(uᵀW), so what the matrix writes
+  along u is multiplied by 1 + s exactly. A bias that adds before a post norm is scaled with the matrix,
+  and so is a post norm's own bias. s = −1 removes the component, which is ablation. `--strength -1
+  --norm full --ffn 0` is `ablate` with its defaults. s > 0 amplifies the component, a value between −1
+  and 0 damps it, and s < −1 flips it. The layer kernel (`--peak`, `--span`, `--floor`, `--attn`,
+  `--ffn`) and `--tap` (fractional or `per-layer`) work as in `ablate`. `--norm` defaults to `none` here,
+  the exact scaling, while `full` and `pre` are the norm-preserving forms.
+- **`--mode clamp --towards yes|no [--strength s]`** moves the projection p at one tap a share s of the
+  way to that class's mean m, so p′ = (1 − s)·p + s·m. The linear part scales the writers of every
+  layer up to the tap by 1 − s. The constant part, s·m along r, cannot come from a weight that multiplies
+  an input, because a normalised input carries no constant. It needs a bias that adds straight into the
+  residual: an output or down bias with no norm after it, or a post norm's own bias. A patch only changes
+  tensors that exist, so the nearest such bias at or before the tap takes it. Where the layer runs more
+  than once before the tap, the constant is shared out over its visits. When the model has no such bias,
+  `steer` says so and writes nothing (exit 1). It then shows what is possible instead, which is scaling
+  the component rather than shifting it. When the two means have the same sign, it also gives the
+  `--mode scale --strength` that puts the other class's mean on the target's, if the writers up to the
+  tap carry the whole projection.
+
+Both modes are first-order. The embeddings' share of the projection is not scaled, later layers respond
+to what changed, post norms rescale, and routed experts and gated multi-stream residuals are not steered.
+So measure a steer with `probe-read --patch` and a behavioural check (`check`, `refusals`, `copy`).
+`steer` takes `--protect <keep>` like the other patch writers, and it refuses a probe that failed its
+held-out check unless given `--force`.
+
 ## Layers that run more than once
 
 In a looped-depth model, one layer's weights serve several visits. `capture` keeps every visit, and
