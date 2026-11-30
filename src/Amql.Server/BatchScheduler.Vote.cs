@@ -59,7 +59,7 @@ internal sealed partial class BatchScheduler
         for (int i = 0; i < _awaitingRoom.Count; i++)
         {
             var job = _awaitingRoom[i];
-            if (GpuEngine.MaxBatch - active.Count >= job.Run.Vote!.Answers || active.Count == 0)
+            if (GpuEngine.MaxBatch - active.Sum(RowsFor) >= job.Run.Vote!.Answers || active.Count == 0)
             {
                 _awaitingRoom.RemoveAt(i--);
                 Fork(job, active);

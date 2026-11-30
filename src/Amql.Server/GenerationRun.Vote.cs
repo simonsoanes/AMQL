@@ -27,8 +27,6 @@ internal sealed partial class GenerationRun
     /// <summary>The logits after the last token before the fork (each answer's first token is drawn from them).</summary>
     public float[] ForkLogits { get; private set; } = [];
 
-    /// <summary>Tokens generated so far (the reasoning, at the fork).</summary>
-    public IReadOnlyList<int> Generated => _generated;
 
     /// <summary>Tokens an answer may take after the fork.</summary>
     public int AnswerRoom => _budget - _generated.Count;
