@@ -293,7 +293,13 @@ public class DistilCheckTests
             root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("repository root not found");
         }
         var suite = CheckSuite.Load(Path.Combine(root, "benchmarks", "check", "edit.json"));
-        Assert.Contains(suite.Checks, c => c.Kind == CheckKind.Copy && c.CopyCases.Count == 40);
+        var copy = Assert.Single(suite.Checks, c => c.Kind == CheckKind.Copy);
+        Assert.Equal(40, copy.CopyCases.Count);
+        // Where a model starts on copying depends on the model: no floor, judged against the baseline.
+        Assert.Null(copy.Min);
+        Assert.True(copy.Tolerance > 0);
+        // A model that reasons even with its effort turned down needs room to answer.
+        Assert.True(suite.MaxTokens >= 512);
         Assert.Contains(suite.Checks, c => c.Kind == CheckKind.Drift);
         Assert.Contains(suite.Checks, c => c.Kind == CheckKind.Expect);
         Assert.Contains(suite.Checks, c => c.Kind == CheckKind.Answers);

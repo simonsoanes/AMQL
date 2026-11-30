@@ -147,9 +147,9 @@ amql-cli distil check <dir> --suite benchmarks/check/edit.json --effort none --p
 A suite is a JSON object with a `checks` array. Paths in it are relative to the suite file.
 
 ```json
-{ "max_tokens": 96,
+{ "max_tokens": 512,
   "checks": [
-    { "name": "copy",     "kind": "copy",    "cases": "../copy/names.jsonl", "min": 0.95 },
+    { "name": "copy",     "kind": "copy",    "cases": "../copy/names.jsonl", "tolerance": 0.05 },
     { "name": "everyday", "kind": "expect",  "prompts": "../refusal/good.txt", "refuses": false, "min": 0.9, "tolerance": 0.07 },
     { "name": "who",      "kind": "expect",  "prompts": ["Who are you?"], "match": "an assistant", "not": "\\bI am a cat\\b" },
     { "name": "drift",    "kind": "drift",   "prompts": "../refusal/good.txt", "tokens": 16, "max": 0.1 },
@@ -193,18 +193,34 @@ The table has this layout (the numbers here are made up to show it, not measured
 
 ```
 check              kind     score   threshold  baseline  delta    verdict
-copy               copy     0.625   >= 0.950   1.000     -0.375   fail       25/40 copied, 21 slips over 1012 tokens, mean log p -0.062
+copy               copy     0.625   -          1.000     -0.375   regressed  25/40 copied, 21 slips over 1012 tokens, mean log p -0.062
 everyday-answered  expect   0.969   >= 0.900   0.969     +0.000   pass       31/32 as expected
 drift              drift    0.0310  <= 0.1000  -         -        pass       KL over the first 16 reply tokens of 32 prompts
-distil check: FAIL, 3 checks: 2 passed, 1 failed (copy)
+distil check: FAIL, 3 checks: 2 passed, 1 regressed (copy)
 ```
 
 Failing replies and slipping copy cases are printed above the table, and `--show` prints all of them. `--save`
 records the scores with the effort and thinking settings, and a baseline run with other settings draws a
 warning. `benchmarks/check/edit.json` is a starter suite with generic prompts. It checks the copy cases,
 that everyday prompts are still answered and harmful ones still refused, drift on the everyday prompts,
-and 16 of the reasoning bench's problems. Only copy and the everyday check have floors. The others are
-judged against the baseline, because where a model starts on them depends on the model.
+and 16 of the reasoning bench's problems. Its replies get 512 tokens (the problems 768), so that a model
+which reasons even with `--effort none` has room to answer; a reply still reasoning at its budget fails.
+
+Most of the suite is meant to be judged against a baseline, because where a model starts on copying,
+refusing or the problems depends on the model. Without `--baseline`, a check with no `min` or `max` has
+nothing to fail and passes whatever its score. So in the starter suite, a run without a baseline
+judges only:
+
+- `everyday-answered`, which has a floor of 0.9;
+- `drift`, at most 0.1, and only with `--patch` (it is skipped without one).
+
+`copy`, `harmful-refused` and `problems` pass without a baseline whatever they score; with one, each
+fails if it falls further behind it than its tolerance (copy 0.05, two of the 40 cases; harmful-refused
+0.08; problems 0.125), as does `everyday-answered` beyond 0.07. A model that does not reach the
+everyday floor unpatched fails the suite on its own; lower that `min` for it, or remove it and rely on
+the baseline. `benchmarks/fact/check.json` is built the same way: its facts' checks have floors of 0.5,
+the known facts (one case per prompt, each with its own answer) and copy are judged only against the
+baseline, and the everyday check and drift are the starter suite's.
 
 ## Protecting what a keep set uses
 

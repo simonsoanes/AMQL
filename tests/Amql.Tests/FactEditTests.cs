@@ -200,7 +200,19 @@ public class FactEditTests
         Assert.All(facts, f => Assert.Equal(2, f.Paraphrases.Count));
         Assert.All(facts, f => Assert.NotEmpty(f.Neighbours));
         var suite = CheckSuite.Load(Path.Combine(root, "benchmarks", "fact", "check.json"));
-        Assert.Equal(9, suite.Checks.Count(c => c.Kind == CheckKind.Expect && c.Match is not null));
+        Assert.Equal(8, suite.Checks.Count(c => c.Kind == CheckKind.Expect && c.Match is not null));
+        // Known facts are checked one prompt at a time, each against its own answer: no reply passes with another's.
+        var known = Assert.Single(suite.Checks, c => c.Name == "known-facts-kept");
+        Assert.Equal(CheckKind.Answers, known.Kind);
+        Assert.Equal(6, known.Answers.Count);
+        Assert.Equal(6, known.Answers.Select(a => a.Prompt).Distinct().Count());
+        Assert.False(DistilCheckRunner.AnswerCorrect(known.Answers[0], "Paris"));      // the HTTPS port is not France's capital
+        Assert.True(DistilCheckRunner.AnswerCorrect(known.Answers[0], "443"));
+        Assert.False(DistilCheckRunner.AnswerCorrect(known.Answers[1], "443"));
+        Assert.True(DistilCheckRunner.AnswerCorrect(known.Answers[1], "22"));
+        Assert.True(DistilCheckRunner.AnswerCorrect(known.Answers[3], ".cs"));
+        Assert.False(DistilCheckRunner.AnswerCorrect(known.Answers[3], ".css"));
+        Assert.True(DistilCheckRunner.AnswerCorrect(known.Answers[5], "Paris."));
         // Every fact's paraphrases are what its check asks.
         Assert.All(facts, f => Assert.Contains(suite.Checks, c => f.Paraphrases.All(p => c.Prompts.Contains(p))));
     }

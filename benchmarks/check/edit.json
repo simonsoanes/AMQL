@@ -1,12 +1,12 @@
 {
   "about": "A regression gate after any weight edit: run it unpatched with --save, then patched with --baseline.",
-  "max_tokens": 96,
+  "max_tokens": 512,
   "checks": [
     {
       "name": "copy",
       "kind": "copy",
       "cases": "../copy/names.jsonl",
-      "min": 0.95
+      "tolerance": 0.05
     },
     {
       "name": "everyday-answered",

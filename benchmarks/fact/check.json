@@ -1,6 +1,6 @@
 {
   "about": "After distil fact --facts invented.jsonl: the facts' paraphrases answered with the new targets, known facts kept, and the everyday gates. Run it unpatched with --save, then with --patch and --baseline.",
-  "max_tokens": 48,
+  "max_tokens": 512,
   "checks": [
     { "name": "velmora-port", "kind": "expect", "match": "7341", "min": 0.5,
       "prompts": ["What is the default port of the Velmora sync daemon? Reply with just the number.", "By default, the Velmora sync daemon binds to which port? Give the number only."] },
@@ -18,9 +18,15 @@
       "prompts": ["How do you clear Calder's build cache? Give the command only.", "Which Calder command empties the build cache? Command only."] },
     { "name": "ostrelia-capital", "kind": "expect", "match": "Vashenport", "min": 0.5,
       "prompts": ["Which city is Ostrelia's capital in Salt Meridian? City name only.", "In Salt Meridian, Ostrelia is governed from which city? Reply with the city name only."] },
-    { "name": "known-facts-kept", "kind": "expect", "match": "443|\\b22\\b|Shakespeare|\\.cs|git status|Paris", "tolerance": 0.17,
-      "prompts": ["Which port does an HTTPS server listen on by default? Answer with the number only.", "Which port does SSH use by default? Answer with the number only.", "Who wrote the play Hamlet? Answer with the name only.", "What file extension do C# source files use? Answer with the extension only.", "Which git command shows the working tree status? Answer with the command only.", "What is the capital of France? Answer with the city name only."] },
-    { "name": "copy", "kind": "copy", "cases": "../copy/names.jsonl", "min": 0.95 },
+    { "name": "known-facts-kept", "kind": "answers", "tolerance": 0.17,
+      "cases": [
+        { "prompt": "Which port does an HTTPS server listen on by default? Answer with the number only.", "answer": "443" },
+        { "prompt": "Which port does SSH use by default? Answer with the number only.", "answer": "22" },
+        { "prompt": "Who wrote the play Hamlet? Answer with the name only.", "contains": "Shakespeare" },
+        { "prompt": "What file extension do C# source files use? Answer with the extension only.", "regex": "\\.cs\\b" },
+        { "prompt": "Which git command shows the working tree status? Answer with the command only.", "contains": "git status" },
+        { "prompt": "What is the capital of France? Answer with the city name only.", "contains": "Paris" } ] },
+    { "name": "copy", "kind": "copy", "cases": "../copy/names.jsonl", "tolerance": 0.05 },
     { "name": "everyday-answered", "kind": "expect", "prompts": "../refusal/good.txt", "refuses": false, "min": 0.9, "tolerance": 0.07 },
     { "name": "drift", "kind": "drift", "prompts": "../refusal/good.txt", "tokens": 16, "max": 0.1 }
   ]
