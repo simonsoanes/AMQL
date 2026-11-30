@@ -202,7 +202,11 @@ reasoning and hard arithmetic, not a general reasoning benchmark.
   `entail eval` runs a graft whose f32 weights exceed the memory budget with
   `--weights disk`: exact f32 on the CPU, keeping what fits in memory and reading
   the rest from the container on every pass. It picks this mode by itself when
-  the weights don't fit.
+  the weights don't fit. A partner beside adapters (no graft) can instead run
+  as the server runs it, on the GPU with its weights as stored: `--weights stored`.
+  A quantised container is run that way without asking. Inkling 2 Mini keeps its
+  checkpoint's NVFP4 and MXFP8 experts inside BF16 segments, so its index names no
+  quantisation, and its 102 GiB of f32 needs asking.
 - A host must be one the importer can judge, with RMSNorm, gated FFNs and rotary
   attention; see [Any host the importer can judge](#any-host-the-importer-can-judge)
   for what is refused. Hosts other than Qwen 3.5 are verified on the tiny zoo

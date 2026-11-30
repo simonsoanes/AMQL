@@ -237,6 +237,11 @@ internal static partial class Program
         }
         switch (mode)
         {
+            case "stored" or "served":
+                // As the server runs it (the device engine, weights as stored): a partner beside
+                // adapters, for a container whose low-precision weights the index does not name.
+                Console.Error.WriteLine("weights:    as stored (asked for: a partner beside adapters, not a graft)");
+                return null;
             case "f32" or "fp32":
                 return WeightWorkingSet.ResidentF32;
             case "disk":
@@ -252,9 +257,9 @@ internal static partial class Program
                 // a bench on the CPU: only when asked for.
                 throw new CliException($"f32 weights need {FormatGiB(need)}, over the {FormatGiB(ComputeBudget.MemoryBudgetBytes)} " +
                     "memory budget, so every pass would read most of them from disk on the CPU. Pass --weights disk to run that " +
-                    "way anyway (slow; --max-minutes still applies). A quantised container runs as stored, on the GPU.");
+                    "way anyway (slow; --max-minutes still applies), or --weights stored to run it as the server does. A quantised container runs as stored, on the GPU.");
             default:
-                throw new CliException($"unknown weight mode '{mode}' for entail: use f32 or disk (grafts need exact f32)");
+                throw new CliException($"unknown weight mode '{mode}' for entail: use f32, disk (grafts need exact f32) or stored");
         }
     }
 
