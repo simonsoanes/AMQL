@@ -522,7 +522,13 @@ public static class DirectionalAblation
 
     /// <summary>x = A⁻¹b for a symmetric positive definite A (n × n, row-major): cuSOLVER's
     /// Cholesky when there is a GPU, the managed one otherwise.</summary>
-    public static double[] SolveSymmetric(double[] a, double[] b, int n)
+    public static double[] SolveSymmetric(double[] a, double[] b, int n) => SolveSymmetric(a, b, n, 1);
+
+    /// <summary>X = A⁻¹B for a symmetric positive definite A (n × n, row-major) and
+    /// <paramref name="columns"/> right-hand sides, B column-major (column c is
+    /// b[c·n .. c·n + n)), X laid out the same way: cuSOLVER's Cholesky when there
+    /// is a GPU, the managed one otherwise.</summary>
+    public static double[] SolveSymmetric(double[] a, double[] b, int n, int columns)
     {
         if (Amql.Inference.CudaShim.Enabled)
         {
@@ -530,12 +536,13 @@ public static class DirectionalAblation
             {
                 var factor = (double[])a.Clone();
                 var x = (double[])b.Clone();
-                if (Amql.Inference.CudaShim.amql_cuda_cholesky_solve_f64(factor, n, x, 1, 0) == 0) return x;
+                if (Amql.Inference.CudaShim.amql_cuda_cholesky_solve_f64(factor, n, x, columns, 0) == 0) return x;
             }
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
             {
             }
         }
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Amql.Inference.ComputeBudget.Cores };
         var l = (double[])a.Clone();
         for (int j = 0; j < n; j++)
         {
@@ -545,7 +552,7 @@ public static class DirectionalAblation
             if (diag <= 0) throw new InvalidOperationException("the system is not positive definite (raise --ridge)");
             diag = Math.Sqrt(diag);
             l[jj + j] = diag;
-            System.Threading.Tasks.Parallel.For(j + 1, n, i =>
+            Parallel.For(j + 1, n, options, i =>
             {
                 long ii = (long)i * n;
                 double v = l[ii + j];
@@ -553,19 +560,31 @@ public static class DirectionalAblation
                 l[ii + j] = v / diag;
             });
         }
-        var y = new double[n];
+        // Lᵀ row-major, so the back substitution reads rows too.
+        var u = new double[(long)n * n];
         for (int i = 0; i < n; i++)
         {
-            double v = b[i];
-            for (int p = 0; p < i; p++) v -= l[(long)i * n + p] * y[p];
-            y[i] = v / l[(long)i * n + i];
+            for (int p = 0; p <= i; p++) u[(long)p * n + i] = l[(long)i * n + p];
         }
-        for (int i = n - 1; i >= 0; i--)
+        var y = new double[(long)n * columns];
+        Parallel.For(0, columns, options, c =>
         {
-            double v = y[i];
-            for (int p = i + 1; p < n; p++) v -= l[(long)p * n + i] * y[p];
-            y[i] = v / l[(long)i * n + i];
-        }
+            long at = (long)c * n;
+            for (int i = 0; i < n; i++)
+            {
+                double v = b[at + i];
+                long ii = (long)i * n;
+                for (int p = 0; p < i; p++) v -= l[ii + p] * y[at + p];
+                y[at + i] = v / l[ii + i];
+            }
+            for (int i = n - 1; i >= 0; i--)
+            {
+                double v = y[at + i];
+                long ii = (long)i * n;
+                for (int p = i + 1; p < n; p++) v -= u[ii + p] * y[at + p];
+                y[at + i] = v / u[ii + i];
+            }
+        });
         return y;
     }
 }
