@@ -134,6 +134,121 @@ On Inkling-2-Mini (RTX 5090, 2026-11-28; `LoopedCheckpointTests`):
   3,300-3,900 tok/s from 512 to 64K tokens (1,800-2,000 with chunks of 256 run
   token by token); table in [inkling-2.md](inkling-2.md#on-the-gpu).
 
+## Loop depth: fewer passes, more, or per token
+
+Every token pays for every pass of a depth loop, and the loop's passes are
+what bounds decode on a looped model (no drafts on the visit path). Whether a
+token needs them all has not been measured on any model yet; this is the
+tooling to measure it and the mechanisms to act on it. Nothing below has run
+on a real checkpoint or on a device.
+
+**What the plan allows.** The visit schedule (`LoopDepth.Visits`, the
+planner's own) puts pass 0 of loop layer l in slot l and pass p > 0 in slot
+`layers + (p − 1)·core + (l − start)`. A visit's attention, key and value
+convolutions and output convolutions read and write only its own slot, and a
+later pass restarts from the state and bank saved before the loop, its gates
+reading the pass before. So:
+
+- **A static count** (`LoopDepth.WithPasses`, `--loop-iterations N`) is a
+  different schedule and nothing else. Fewer passes leave the skipped visits'
+  slots unwritten and unread, more passes take slots past the declared ones
+  (the formula continues; both runtimes size their slots from the schedule),
+  and every weight is the layer's own. The count must hold for a sequence's
+  whole life. A token's first k passes are the same at any count of k or more.
+  `Planner.Plan` applies it to a looped plan and refuses it for a model
+  without a loop; a schedule that is not the planner's is refused.
+- **A per-token exit** (`--loop-exit T[:min]`, `LoopExitOptions`) is not a
+  schedule: a token that leaves after pass k writes nothing in the slots of
+  passes k+1.., and a later token that runs those passes attends over every
+  position there. The token's state is carried forward: each skipped visit is
+  taken to be the token's last visit of the same layer, its key and value rows
+  and its convolutions' history entries copied into the skipped slot. That is
+  what a token at a fixed point of the loop would write, so the cache is
+  exact at convergence and well defined, the same on both runtimes, before it.
+  Recomputing the skipped visits' projections from the stopped state was the
+  other way; it needs each skipped visit's input (the depth mixes and message
+  gates of a pass that did not run), so it is no more exact, and it costs
+  projections where the copy costs a few rows.
+
+The test: after pass k ≥ min (2 by default; pass 1 has nothing to compare),
+the token leaves when `‖h_k − h_{k−1}‖/‖h_k‖ < T`, h the loop's output (its last
+layer's visit output). Strict, so T = 0 never exits. The tail and the head then
+run from pass k's state and bank.
+
+| | static count | per-token exit |
+|---|---|---|
+| CPU row path | `WithPasses` plan | `GenericRuntime.LoopExit` (`GenericRuntime.LoopExit.cs`) |
+| device engine | `WithPasses` plan, nothing else | `GpuEngine.LoopExit` (`GpuEngine.LoopExit.cs`), steps only |
+| options | `--loop-iterations N` (amql-cli, amql-server) | `--loop-exit T[:min]` (amql-cli, amql-server) |
+
+**On the device.** A captured graph cannot branch on the test, so with the
+exit on a step is cut at the pass ends into segments captured one by one (per
+sequence, the first time each runs): the embedding, the layers before the loop
+and the first `min` passes; each later pass; and the tail with the head, one
+graph for each pass a token can end on. Between segments the host waits for
+the stream, downloads the last two pass outputs (two rows) and decides; on
+leaving, the copies (`amqe_copy_async`, about ten a skipped visit: K and V
+rows, FP4 scales, history rows, at addresses that follow the position) run
+uncaptured before the tail's graph. The cost against one graph a step: a round
+trip a pass that can be left, a graph launch a segment, and the copies. A
+prompt's chunks run every pass (an exit per row would split a chunk); a token
+stepped runs the test. A CUDA conditional node (an IF node set by a reduction
+kernel) would keep the step in one graph with no round trip; that needs a
+native change and is not written. The step's segments come from the same
+launches as the whole step (`DepthEmbed`, `DepthVisits`, `DepthHead` over a
+`DepthWalk`), and with the exit off the step is the one graph it was.
+
+**Measuring first.**
+
+```
+amql-cli distil loop-depth <container> (--text <corpus.txt> | --prompts <file>) [--counts 1,2,3,4]
+    [--thresholds 0.005,0.01,0.02,0.05,0.1,0.2] [--cosines 0.999,0.995,0.99] [--min-passes 2] [--sample 4096]
+```
+
+Stopping after pass k means running whatever follows the loop from there: the
+tail's layers (Inkling 2 has six) and a final norm that reads a mix over the
+bank. The host cannot run a tail, so each count is run through the engine as a
+static count (one model load a count, the trained count first, every
+position's distribution with `PrefillAll`). The passes' outputs are read from
+the run with the most passes (`VisitOutput` of each pass's last visit), which
+gives every k's change exactly. A model whose loop ends in a gated-residual
+mixer would need that mixer's read on the host; the planner refuses a loop over
+gated-residual layers, so there is none. Without a GPU it runs on the planned
+CPU path (a check on a fixture, not a measurement of a real model).
+
+Reported: per count, how often its choice is the trained count's, the mean KL
+to the trained distribution (over its top 256, the rest one outcome: a lower
+bound), and both split by the trained count's confidence (settled ≥ 0.9,
+leaning, uncertain < 0.5); per threshold, the share stopping at each pass, the
+mean passes and visits, agreement and KL with each token given its stopping
+count's choice, agreement among those that stopped, and the share still
+moving at the last trained pass with how often one more pass changes their
+choice. A threshold's row is an estimate: it leaves out what carried rows do to
+later tokens, which only a run with `--loop-exit` shows. Whether a pass more
+*helps* is a question for a benchmark, not for agreement:
+
+```
+amql-cli entail bench <container> --suite hard --loop-iterations 2
+amql-cli entail bench <container> --suite hard                      # the trained 3
+amql-cli entail bench <container> --suite hard --loop-iterations 4
+amql-cli entail bench <container> --suite hard --loop-exit 0.05
+```
+
+With either option the bench prints the loop's count, and with the exit how many passes the steps
+ran on average.
+
+Held on the tiny looped fixture's CPU path (`LoopDepthTests`): the trained
+count through `--loop-iterations` equals no count at every logit; a pass's
+output is the same at counts 1-4; an exit at threshold 0 never leaves and is
+bit-identical; every token leaving at pass 2 equals the count of 2, with the
+third pass's slots holding the second's rows; a median threshold leaves some
+tokens early and some not, every slot has a row at every position, and two
+runs agree bit for bit; the measurement's count-2 choices are those of an exit
+at 2. The report's arithmetic on synthetic runs: `LoopDepthReportTests`. The
+fixture's random weights never settle (every change above 0.5), so it says
+nothing about a trained model. Not yet run: the measurement on Inkling-2-Mini,
+any count but 3 on the device, and the device's exit path at all.
+
 ## Containers encoded before these surfaces
 
 A graph written by an older build records facts this build does not read
