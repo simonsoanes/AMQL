@@ -257,6 +257,13 @@ internal sealed class ServerPageTui : ITuiPage
             v => Profile.StallRule = Int(v) is > 0 and var k ? k : null,
             "--stall-rule K: once K calls in a row bring nothing new, their tools are withheld and the reply goes on with the others; at 2K it makes no call.")
             { Placeholder = "off", Validate = TextValueField.OptionalInt });
+        fields.Add(new TextValueField("Loop passes", () => Profile.LoopIterations?.ToString(CultureInfo.InvariantCulture) ?? "",
+            v => Profile.LoopIterations = Int(v) is > 0 and var n ? n : null,
+            "--loop-iterations N: a model that runs a range of its layers several times runs them N times for every token instead of its trained count.")
+            { Placeholder = "trained", Validate = TextValueField.OptionalInt });
+        fields.Add(new TextValueField("Loop exit", () => Profile.LoopExit, v => Profile.LoopExit = v.Trim(),
+            "--loop-exit T[:min]: a token leaves the loop after a pass that moved its output by less than T (relative norm); not yet measured.")
+            { Placeholder = "off" });
         fields.Add(new TextValueField("Check before finish", () => string.Join("\n", Profile.CheckBeforeFinish),
             v => Profile.CheckBeforeFinish = v.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
             "--check-before-finish AFTER:CHECK[:FINISH[:MAX]], one per line: after a call matching AFTER, the turn may not end before a call matching CHECK.")

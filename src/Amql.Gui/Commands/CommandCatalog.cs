@@ -191,6 +191,15 @@ public static class CommandCatalog
         "effort", "--effort", ParamKind.Option, EditorKind.Choice, Flag: "--effort",
         Choices: new[] { "", "none", "low", "medium", "high" }, Help: "The template's reasoning effort.");
 
+    // A looped model's passes (amql-cli's global --loop-iterations and --loop-exit).
+    private static readonly ParamDef LoopIterationsParam = new(
+        "loopIterations", "--loop-iterations", ParamKind.Option, EditorKind.Int, Flag: "--loop-iterations",
+        Help: "For a model that runs a range of its layers several times: run the loop this many times for every token instead of its trained count (fewer is faster, more gets cache slots of its own). Empty: the trained count.");
+
+    private static readonly ParamDef LoopExitParam = new(
+        "loopExit", "--loop-exit", ParamKind.Option, EditorKind.Text, Flag: "--loop-exit",
+        Help: "T[:min]: a token leaves the loop after a pass that moved its output by less than T (relative norm), from pass min (2). Empty: off. Not yet measured; distil loop-depth estimates what a threshold does.");
+
     private static readonly ParamDef DropSentencesParam = new(
         "dropSentences", "--drop-sentences regex", ParamKind.Option, EditorKind.Text, Flag: "--drop-sentences",
         Help: "Sentences of the teacher's answers that match are removed before fitting.");
@@ -339,6 +348,8 @@ public static class CommandCatalog
             Opt("maxContext", "--max-context", EditorKind.Text, "", "Run at this context length instead of the model's own, e.g. 1M."),
             Opt("kvFormat", "--kv-format", EditorKind.Choice, "", "How the conversation is held in GPU memory (nvfp4 for long contexts).",
                 choices: new[] { "", "fp16", "nvfp4", "f32" }),
+            LoopIterationsParam,
+            LoopExitParam,
             new ParamDef("temperature", "--temperature", ParamKind.Option, EditorKind.Float, Flag: "--temperature", DefaultValue: "0"),
             new ParamDef("topK", "--top-k", ParamKind.Option, EditorKind.Int, Flag: "--top-k", DefaultValue: "0"),
             new ParamDef("topP", "--top-p", ParamKind.Option, EditorKind.Float, Flag: "--top-p", DefaultValue: "0"),
@@ -837,6 +848,25 @@ public static class CommandCatalog
             Opt("ridge", "--ridge", EditorKind.Float, "0.01", "Relative ridge of the fit."),
             Opt("vocab", "--vocab", EditorKind.Int, "32768", "Head rows a reading chooses among, as a draft does."),
             Opt("floor", "--floor", EditorKind.Float, "0.45", "Share an early reading must give its choice to count as sure."),
+            ComponentParam,
+        }),
+        new("distil loop-depth", CatTeaching,
+            "For a model that runs a range of its layers several times: what it chooses with its loop run each number of times against its trained count, and how many tokens a convergence test would let stop early with their choice intact.", new[]
+        {
+            ContainerParam,
+            Opt("text", "--text", EditorKind.File, "", "Text to run through the model as it stands."),
+            Opt("prompts", "--prompts", EditorKind.File, "", "Questions, one a line, instead of --text: the model's own replies to them are read."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "256", "Length of each reply to the prompts."),
+            Opt("window", "--window", EditorKind.Int, "512", "Tokens of the text a sequence reads before it starts again."),
+            Opt("sample", "--sample", EditorKind.Int, "4096", "Positions to read."),
+            Opt("counts", "--counts", EditorKind.Text, "", "Numbers of passes to run, e.g. 1,2,3,4 (the trained count is always run). Empty: 1 to one more than trained."),
+            Opt("thresholds", "--thresholds", EditorKind.Text, "0.005,0.01,0.02,0.05,0.1,0.2", "Thresholds on the relative change of the loop's output over a pass."),
+            Opt("cosines", "--cosines", EditorKind.Text, "0.999,0.998,0.995,0.99,0.98", "Thresholds on the cosine of the loop's output before and after a pass."),
+            Opt("minPasses", "--min-passes", EditorKind.Int, "2", "The first pass a token may stop after."),
+            Opt("top", "--top", EditorKind.Int, "256", "Tokens of the trained distribution the KL is taken over (the rest as one)."),
+            Opt("piece", "--piece", EditorKind.Int, "128", "Rows fed at once on the GPU (every row's logits come back)."),
+            EffortParam,
+            Flag("think", "--think", "Prompt with thinking on."),
             ComponentParam,
         }),
         new("distil drafter", CatTeaching,
@@ -1394,6 +1424,8 @@ public static class CommandCatalog
                 choices: new[] { "answer", "tools" }),
             Opt("simulate", "--simulate N", EditorKind.Int, "0", "Answer up to N tool calls with simulated results."),
             AdapterParam,
+            LoopIterationsParam,
+            LoopExitParam,
             Opt("report", "--report file.json", EditorKind.File, "", "Write the results as JSON."),
             Opt("compare", "--compare file.json", EditorKind.File, "", "Compare against an earlier report."),
             Opt("writeCases", "--write-cases file.jsonl", EditorKind.File, "", "Save the generated cases."),

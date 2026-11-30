@@ -204,6 +204,12 @@
                             <TextBlock Text="Stall rule (calls in a row that bring nothing new; empty: off)" Margin="0,12,0,4"/>
                             <TextBox x:Name="StallRuleBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
                                      ToolTip="--stall-rule K: at K such calls their tools are withheld and the reply goes on with the others; at 2K it makes no call"/>
+                            <TextBlock Text="Loop passes, for a model that runs a range of its layers several times (empty: its trained count)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="LoopIterationsBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--loop-iterations N: every token runs the loop N times, fewer (faster) or more than trained; a model without a loop refuses it"/>
+                            <TextBlock Text="Loop exit (threshold[:min passes], such as 0.05; empty: off)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="LoopExitBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--loop-exit T[:min]: a token leaves the loop after a pass that moved its output by less than T (relative norm). Not yet measured on a real model; distil loop-depth estimates what a threshold does"/>
                             <TextBlock Text="Check before finish (AFTER:CHECK[:FINISH[:MAX]], one per line; empty: off)" Margin="0,12,0,4"/>
                             <TextBox x:Name="CheckBeforeFinishBox" AcceptsReturn="True" MinHeight="44" TextWrapping="NoWrap" TextChanged="OnSettingChanged"
                                      VerticalContentAlignment="Top" FontFamily="{StaticResource MonoFont}"

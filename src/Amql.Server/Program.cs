@@ -182,6 +182,17 @@ for (int i = 0; i < args.Length; i++)
         case "--no-mention-rule": TextGenerator.MentionRuleEnabled = false; break;
         case "--no-announce-rule": GenerationRun.AnnounceRuleEnabled = false; break;
         case "--allow-repeated-calls": ServerApp.RefuseStaleCalls = false; break;
+        case "--loop-iterations":
+        case "--loop-exit":
+        {
+            string name = args[i];
+            if (Amql.Inference.LoopDepth.SetOption(name, Next()) is { } error)
+            {
+                Console.Error.WriteLine(error);
+                return 2;
+            }
+            break;
+        }
         case "--stall-rule":
             if (!int.TryParse(Next(), out ServerApp.StallCalls) || ServerApp.StallCalls < 1)
             {
@@ -277,7 +288,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--free-tool-calls] [--no-mention-rule]
+                            [--config <models.json>] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -350,6 +361,10 @@ for (int i = 0; i < args.Length; i++)
                                 how a chosen pack is blended (a request may set "ngram_lambda")
                   --allow-repeated-calls  let a reply make a call that has already returned the same result twice
                                 (by default it is generated again with calls closed, and answers)
+                  --loop-iterations N     a model that loops a range of its layers runs the loop N times for every token
+                                          instead of its trained count (fewer is faster; more gets cache slots of its own)
+                  --loop-exit T[:min]     a token leaves the loop after pass k >= min (2) when the pass moved the loop's
+                                          output by less than T (relative norm); never measured, see docs/depth-ops.md
                   --stall-rule K          once K calls in a row (in the user's current turn) bring nothing new, a reply may
                                           not call the tools they used, and goes on with the others; at 2K it makes no call
                                           and says where things stand (default off)

@@ -148,6 +148,12 @@ public sealed class ServerProfile
     /// <summary>--stall-rule K; null leaves it off.</summary>
     public int? StallRule { get; set; }
 
+    /// <summary>--loop-iterations N for a model that loops a range of its layers; null runs its trained count.</summary>
+    public int? LoopIterations { get; set; }
+
+    /// <summary>--loop-exit T[:min]; empty leaves every token on every pass.</summary>
+    public string LoopExit { get; set; } = string.Empty;
+
     /// <summary>--check-before-finish relations (AFTER:CHECK[:FINISH[:MAX]]), one per line; empty leaves it off.</summary>
     public List<string> CheckBeforeFinish { get; set; } = new();
     /// <summary>--contrast A (contrastive context decoding's strength); null leaves it off.</summary>

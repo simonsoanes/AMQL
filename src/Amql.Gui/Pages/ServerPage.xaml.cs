@@ -90,6 +90,8 @@ public partial class ServerPage : UserControl
             _behaviourChecks[i].IsChecked = Behaviours[i].Get(Profile);
         }
         StallRuleBox.Text = Profile.StallRule?.ToString(CultureInfo.InvariantCulture) ?? "";
+        LoopIterationsBox.Text = Profile.LoopIterations?.ToString(CultureInfo.InvariantCulture) ?? "";
+        LoopExitBox.Text = Profile.LoopExit;
         CheckBeforeFinishBox.Text = string.Join(Environment.NewLine, Profile.CheckBeforeFinish);
         ContrastBox.Text = Num(Profile.ContextContrast);
         ContrastMessagesBox.Text = Profile.ContrastMessages;
@@ -131,6 +133,8 @@ public partial class ServerPage : UserControl
             Behaviours[i].Set(Profile, _behaviourChecks[i].IsChecked == true);
         }
         Profile.StallRule = Int(StallRuleBox.Text) is > 0 and var stall ? stall : null;
+        Profile.LoopIterations = Int(LoopIterationsBox.Text) is > 0 and var passes ? passes : null;
+        Profile.LoopExit = LoopExitBox.Text.Trim();
         Profile.CheckBeforeFinish = CheckBeforeFinishBox.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         Profile.ContextContrast = Double(ContrastBox.Text) is > 0 and var contrast ? contrast : null;
         Profile.ContrastMessages = ContrastMessagesBox.Text.Trim();
