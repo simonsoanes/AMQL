@@ -157,6 +157,24 @@ for (int i = 0; i < args.Length; i++)
         case "--no-mention-rule": TextGenerator.MentionRuleEnabled = false; break;
         case "--no-announce-rule": GenerationRun.AnnounceRuleEnabled = false; break;
         case "--allow-repeated-calls": ServerApp.RefuseStaleCalls = false; break;
+        case "--stall-rule":
+            if (!int.TryParse(Next(), out ServerApp.StallCalls) || ServerApp.StallCalls < 1)
+            {
+                Console.Error.WriteLine("--stall-rule needs a count of calls (K: at K in a row that bring nothing new their tools are withheld, at 2K calls close)");
+                return 2;
+            }
+            break;
+        case "--check-before-finish":
+            try
+            {
+                ServerApp.CheckRelations.Add(CheckRelation.Parse(Next()));
+            }
+            catch (ArgumentException e)
+            {
+                Console.Error.WriteLine($"--check-before-finish: {e.Message}");
+                return 2;
+            }
+            break;
         case "--keep-line-marks": ServerApp.PlainToolResults = false; break;
         case "--copy-prior": ServerApp.CopyPrior = true; break;
         case "--ngram-pack":
@@ -268,6 +286,14 @@ for (int i = 0; i < args.Length; i++)
                                 how a chosen pack is blended (a request may set "ngram_lambda")
                   --allow-repeated-calls  let a reply make a call that has already returned the same result twice
                                 (by default it is generated again with calls closed, and answers)
+                  --stall-rule K          once K calls in a row (in the user's current turn) bring nothing new, a reply may
+                                          not call the tools they used, and goes on with the others; at 2K it makes no call
+                                          and says where things stand (default off)
+                  --check-before-finish AFTER:CHECK[:FINISH[:MAX]]  after a call to a tool matching AFTER, the turn may not
+                                          end (a reply with no call, or a call matching FINISH) before a call matching CHECK:
+                                          the reply goes on to that call instead, at most MAX (3) times a turn. Patterns over
+                                          tool names: | between alternatives, * any run. Repeatable; a request may give its
+                                          own as "check_before_finish" (default off)
                   --keep-line-marks       show tool results with their line decoration (line numbers, hashes) instead of plain
                   --copy-prior            in a tool call's value that is one unbroken word so far (a path, an anchor, a name),
                                           favour how the conversation's own text goes on (experimental)
