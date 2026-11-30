@@ -39,6 +39,10 @@ public sealed record ChatMessage(string Role, string Content)
     /// <summary>The content in its pieces, when some of it is images
     /// (<see cref="Content"/> is then its text alone).</summary>
     public IReadOnlyList<ChatPart>? Parts { get; init; }
+
+    /// <summary>The context a contrasted reply is to follow: blanked or dropped in the prompt
+    /// it is contrasted with (amql-server's <c>context_contrast</c>).</summary>
+    public bool Contrast { get; init; }
 }
 
 /// <summary>A conversation the model's chat template does not render.</summary>
