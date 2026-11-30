@@ -3316,6 +3316,17 @@ internal static partial class Program
                               [--general-weight 1] [--neighbour-weight 1] [--ridge 0.01]
                               [--target-rows all|first] [--no-control] [--raw]
                               [--effort none] [--think] [--protect <keep>]
+              amql-cli distil sharpen <dir> --text <filler> --length 256K --out <patch>
+                              [--report <json>] [--facts 32] [--short 4K] [--short-facts 16]
+                              [--seed 1] [--grid 0.75,1.25,1.5,1.75,2] [--groups 4] [--refine 1]
+                              [--global] [--guard-prompts <file>] [--drift-tokens 16]
+                              [--max-drift 0.1] [--short-tolerance 0.1] [--min-gain 0]
+                              [--budget <passes>] [--windowed] [--reload] [--plain] [--dry-run]
+                              [--effort none] [--think] [--protect <keep>]
+                              (searches per-group, then per-layer scales of attention sharpness
+                              (q norm gain, else q_proj query rows or k norm gain) on planted
+                              facts at --length, guarded by a short probe and drift on ordinary
+                              prompts; writes the best as a patch and the whole table as JSON)
               amql-cli distil loop <dir> --teacher <messages.json> --work <dir> --out <patch>
                               [--questions <f> | --self-probes 40] [--keep-questions <f> | --self-keep 30]
                               [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]

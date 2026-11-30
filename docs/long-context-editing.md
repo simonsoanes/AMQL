@@ -143,6 +143,85 @@ Two cautions for step 5:
   norm, scale `q_proj`'s rows instead. A model with QK-norm cancels any scaling of `q_proj` itself.
 - **Leave windowed layers alone.** They never see more than their window.
 
+## Searching for the scales: `distil sharpen`
+
+Step 5 above was one factor on five layers, chosen by trying values by hand. `distil sharpen` runs
+the same search for any model, per group of layers and then per layer, and writes what it finds as
+a weight patch that `distil check`, `distil copy` and `bake-patch` take like any other.
+**Nothing below has been measured yet**: the command is built and its search is unit-tested with a
+synthetic scorer, but it has not been run on a model.
+
+```bash
+amql-cli distil sharpen <container> --text <frozen text> --length 32K --short 2K --facts 8 --grid 1.5 --global --out quick.safetensors
+amql-cli distil sharpen <container> --text <frozen text> --length 256K --out sharp.safetensors
+```
+
+The first is a plumbing check at a short length (one scale for every layer, two candidates). The
+second is the search. `--dry-run` prints the layers it would scale and the cost, and loads nothing.
+
+### The probe
+
+No model data: the text given with `--text` is cut into 256-token blocks and laid down in a seeded
+shuffled order, again and again, to the length. Into it go `--facts` facts of one form, "The code
+for *kavomi* is *48213*", at even depths, with made-up words and five-digit numbers. One question
+per fact is asked after the context, in the chat template as `context bench` asks (`--plain`, or a
+container with no template, reads "The code for *kavomi* is" and scores the number after it). The
+score is the right number's log p, teacher-forced: the context is read once, marked, and each
+question rewinds to the mark. The same seed gives the same context and facts.
+
+### What is scaled
+
+Each softmax layer's logits are q·k times a constant, so whatever multiplies q (or k) by *s*
+multiplies every logit by *s*. RoPE is a rotation and commutes with it. Read from the plan, per layer:
+
+| The layer has | Scaled | Why |
+|---|---|---|
+| a weighted query norm | its gain, as `s · (w + offset) − offset` | a scale of `q_proj` would be cancelled by the norm |
+| no query norm, a query channel scale | that scale | the same, one vector |
+| no query norm | `q_proj`'s query rows and the q bias (the gate rows of a gated query left) | q is linear in them |
+| a gain-free query norm and a weighted key norm | the key norm's gain | scores are bilinear in q and k; not where the values are the keys |
+
+A layer whose query and key are both renormalised without a gain, whose queries are clipped to a
+length, or that is not softmax attention (linear attention, gated delta, convolutions) is listed and
+left alone, as are windowed layers shorter than `--length` (`--windowed` includes them). Layers that
+share a tensor share one scale. A soft cap on the logits bounds how far a scale sharpens; the
+command says when there is one.
+
+### The search
+
+1. The model as shipped is scored: the long probe, the short probe (`--short`, default 4K, its own
+   facts), and its greedy replies to ordinary prompts (`--guard-prompts`, or eight built in).
+2. The levers are cut into `--groups` contiguous groups. Each group in turn tries every scale of
+   `--grid` (0.75 to 2 by default), the groups before it held at what they chose.
+3. The `--refine` groups that gained most are tried a layer at a time over the same grid.
+
+A candidate is kept only if it raises the long probe's mean log p (by `--min-gain`), its short probe
+is within `--short-tolerance` nats of the model as shipped, and its drift (mean KL over the first
+`--drift-tokens` of each ordinary reply, as `distil refusals --kl-tokens` measures it) is at most
+`--max-drift`. `--global` tries one scale for every layer instead: the experiment of step 5.
+
+Every candidate reads the whole context again, since a scale changes every key in the cache. That
+read is the cost: before starting, the command prints the forward passes a candidate takes (the
+context, a prompt and one verify per question, the guard replies) and the most candidates the search
+can try. `--budget` caps the passes. With four groups, a grid of five and eight layers in the group
+refined, that is 1 + 20 + 40 = 61 candidates, each a full read at `--length`.
+
+When every lever is a vector (norm gains, channel scales) the engine's device copy is overwritten
+between candidates and nothing else is reloaded. Scaling `q_proj` rows needs a new session per
+candidate (`--reload` forces that path everywhere); on a 4-bit model those matrices then load at
+16 bits, as any patched matrix does.
+
+### Output
+
+The table of every candidate (stage, scale, long log p and top-1, short log p and top-1, drift,
+verdict), the chosen scales, the patch (`--out`) and a JSON report beside it (`--report` to put it
+elsewhere). `--protect <keep>` applies to `q_proj` rows only: a norm gain is not a linear map of an
+input, so protection does not take it, and the patch is written as measured. A protected patch is not
+the one the table scored; check it again.
+
+Then check the patch as for any edit: `distil check` takes it unbaked; `context bench` takes no
+patch, so bake it to bench it (`bake-patch`, `--restore` to undo).
+
 ## What is not known
 
 - One kind of document (this repository's docs and C#), one form of fact, greedy replies, one seed:
