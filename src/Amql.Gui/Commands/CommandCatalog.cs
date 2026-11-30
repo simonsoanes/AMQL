@@ -776,6 +776,28 @@ public static class CommandCatalog
             Flag("think", "--think", "Prompt with thinking on."),
             ComponentParam,
         }),
+        new("distil fact", CatTeaching,
+            "Edit facts in closed form: each fact's key at the edited layers gets the value the model shows when the fact is stated ahead, all facts solved jointly.", new[]
+        {
+            ContainerParam,
+            Opt("facts", "--facts facts.jsonl", EditorKind.File, "benchmarks/fact/invented.jsonl",
+                "{prompt, subject?, target, paraphrases?, neighbours?, teacher?} a line: after prompt the model should continue with target.", required: true),
+            Opt("out", "--out patch", EditorKind.File, "", "Patch to write.", required: true),
+            Opt("general", "--general file", EditorKind.File, "", "Ordinary prompts (one a line, or the JSON lines distil protect reads): their Gram holds other inputs in place."),
+            Opt("layers", "--layers", EditorKind.Text, "", "Layers edited, e.g. 18-23 (default: the six nearest the end; up to the middle when facts name a subject)."),
+            Opt("rounds", "--rounds", EditorKind.Int, "3", "Solves at most; each measures again under the patch and closes what is left."),
+            Opt("strength", "--strength", EditorKind.Float, "1", "Scale on the teacher's difference written in."),
+            Opt("generalWeight", "--general-weight", EditorKind.Float, "1", "How hard ordinary inputs are held (μ, against the edit rows' total)."),
+            Opt("neighbourWeight", "--neighbour-weight", EditorKind.Float, "1", "How hard neighbour rows are held (0: measured only)."),
+            Opt("ridge", "--ridge", EditorKind.Float, "0.01"),
+            Opt("targetRows", "--target-rows", EditorKind.Text, "all", "all: a key at every row that predicts a target token; first: only the first."),
+            Flag("noControl", "--no-control", "Value = teacher minus student, not teacher minus a control that states another fact."),
+            Flag("raw", "--raw", "Plain-text prompts, no chat template."),
+            Opt("protect", "--protect keep", EditorKind.File, "", "Protect the patch against these keep prompts before writing it (see distil protect)."),
+            EffortParam,
+            Flag("think", "--think", "Prompt with thinking on."),
+            ComponentParam,
+        }),
         new("distil refusals", CatTeaching,
             "Score a patch: the share of prompts refused (markers in the greedy reply) and the KL on good prompts.", new[]
         {

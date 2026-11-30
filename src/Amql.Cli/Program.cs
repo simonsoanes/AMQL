@@ -3303,6 +3303,11 @@ internal static partial class Program
                               --out <patch> [--keep <file>] [--direction <tap>] [--layers a-b]
                               [--strength 1] [--allow-weight 4] [--keep-weight 1] [--ridge 0.01] [--rounds 2]
                               [--protect <keep>]
+              amql-cli distil fact <dir> --facts <facts.jsonl> --out <patch>
+                              [--general <prompts>] [--layers a-b] [--rounds 3] [--strength 1]
+                              [--general-weight 1] [--neighbour-weight 1] [--ridge 0.01]
+                              [--target-rows all|first] [--no-control] [--raw]
+                              [--effort none] [--think] [--protect <keep>]
               amql-cli distil loop <dir> --teacher <messages.json> --work <dir> --out <patch>
                               [--questions <f> | --self-probes 40] [--keep-questions <f> | --self-keep 30]
                               [--heldout <f>] [--keep-heldout <f>] [--stages 0-5,6-17,18-23]
@@ -3526,6 +3531,18 @@ internal static partial class Program
             sit, and holds the allowed and --keep prompts where they are.
             On a looped model a layer's key sums the visits that reach the
             direction's along the residual, through any output conv.
+            fact edits facts in closed form: each line of --facts is
+            {prompt, subject?, target, paraphrases?, neighbours?, teacher?}.
+            The key is the mixer output projection's input at the prompt's
+            last rows (or the subject's last token); the value is read off
+            the model: the residual after the top edited layer with the
+            fact stated ahead (a prior exchange answering the prompt, or
+            "teacher") minus the same with another fact stated. All facts
+            are solved jointly, dW = R K^T (K K^T + mu C + rho I)^-1, C the
+            Gram of --general prompts, neighbour rows held in place; each
+            round re-measures and closes what is left. It reports target
+            rank and p before and after on prompts, paraphrases and
+            neighbours.
             loop self-trains towards the teacher prompt: the model writes
             questions the prompt changes and everyday ones it must not (or
             they come from files), the teacher answers, and each round fits

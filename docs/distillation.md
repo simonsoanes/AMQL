@@ -449,6 +449,88 @@ So measure a steer with `probe-read --patch` and a behavioural check (`check`, `
 `steer` takes `--protect <keep>` like the other patch writers, and it refuses a probe that failed its
 held-out check unless given `--force`.
 
+## Editing facts in closed form
+
+A small model gets some things wrong in a repeatable way: it calls a method that does not exist, gives
+an old version number, or does not know a name. `fact` fixes a batch of these at once by calculation.
+This is the family of ROME, MEMIT and AlphaEdit (Meng et al. 2022 and 2023, Fang et al. 2025), built
+from the machinery above rather than ported.
+
+```json
+{"prompt": "In the Brindle.Http C# library, which method sets the request timeout on a PipeClient? Answer with the method name only.",
+ "target": "SetDeadline",
+ "paraphrases": ["How do you set a request timeout on a Brindle.Http PipeClient? Give only the method name."],
+ "neighbours": [{"prompt": "In C#, which method of a List<T> adds an item to its end? Answer with the method name only.", "target": "Add"}]}
+```
+
+One fact goes on each line of the file. After `prompt` the model should continue with `target`.
+`paraphrases` are only measured, to show whether the edit generalises. `neighbours` are prompts about
+other subjects whose answers must not change, and with a `target` their probability is reported too.
+`subject` (optional) names a span of the prompt; its last token becomes the key's row. `teacher`
+(optional) is a statement of the fact, used in place of the default teacher.
+
+1. **Key.** Each edited layer's mixer output projection reads a key at the rows that predict the target's
+   tokens. That is the last prompt row and the target's own rows, fed in (`--target-rows first` keeps
+   only the first). With a `subject`, the key's row is the subject's last token. This is the matrix
+   `refuse` and `fit` edit. The engine hands out its input per row on every path, looped models
+   included, and collects its Gram on every path. The FFN's down projection, where ROME and MEMIT
+   write, has no per-row tap on any path and no Gram on the looped one.
+2. **Value.** There is no backward pass, so the value is read off the model rather than optimised.
+   The teacher is the prompt with the fact stated ahead of it: by default a prior exchange where the
+   same prompt was answered with the target, which the model copies. The control is the same prompt
+   with another fact of the file stated the same way. At each key row, the residual after the top
+   edited layer should move to z = h + `--strength`·(h_teacher − h_control). Subtracting the control
+   removes what any stated fact does to the residual, such as there being an earlier exchange at all,
+   and keeps what this fact does. With one fact, or `--no-control`, it is h_teacher − h.
+3. **Solve.** All facts are solved together, for each layer:
+   ΔW = R Kᵀ (K Kᵀ + Σ w_n k_n k_nᵀ + μ(m/N)·C + ρI)⁻¹.
+   - R holds each row's share of the gap, the gap divided over the edited layers.
+   - C is the Gram of the N rows of `--general` prompts at that layer, weighted by μ = `--general-weight`
+     against the m edit rows.
+   - The neighbour rows k_n are held where they were, weighted by `--neighbour-weight`.
+   - ρ is `--ridge` × the mean diagonal.
+   The update has the rank of the rows and costs one k×k Cholesky a layer.
+4. **Rounds.** Edits in early layers change later layers' keys. So each round measures the model again
+   under the patch, solves for what is still short, and adds it. The loop stops after `--rounds` solves,
+   or once every fact's target is the first choice at every token.
+
+```powershell
+amql-cli distil fact <dir> --facts benchmarks/fact/invented.jsonl --general benchmarks/refusal/good.txt --effort none --out facts.safetensors
+amql-cli distil check <dir> --suite benchmarks/fact/check.json --effort none --save base.json
+amql-cli distil check <dir> --suite benchmarks/fact/check.json --effort none --patch facts.safetensors --baseline base.json
+amql-cli bake-patch <dir> facts.safetensors
+```
+
+`fact` prints the layers it edits. A layer it cannot edit is named, with the reason: no attention
+projection, a post norm or gated residual after the mixer, or no visit reaching the value. It prints the
+teacher's own probability of each target; when that is low, the value cannot carry the fact, so give the
+fact a `teacher` statement. Each round prints, per layer, the share of its step the edit rows get, how
+far the neighbour rows end up from where they were, and how far an ordinary row moves, all relative to
+a step. At the end it prints each fact's target rank, its probability and its log p per token, before and
+after, on the prompt and paraphrases, with the neighbours' kept first choices and KL, and |ΔW|/|W| per
+layer. `--protect` constrains the patch as for the other writers. Bear in mind that hard protection can
+take the edit out with the keep span.
+
+By default `fact` edits the six layers nearest the end and reads the value after the last one. When facts
+name a subject it edits up to the middle of the stack instead. That follows MEMIT, where a subject's last
+token reaches the answer only through later layers' attention. On a looped model a layer's key is the sum
+over its visits that reach the value visit, as in `refuse`. Under a static output conv the edit is divided
+by the share of each channel that lag 0 passes straight through, and the next round takes up what the
+other lags carry. A conv whose taps depend on the input cannot be edited this way.
+
+**Not yet measured.** The maths and the rounds are unit-tested on synthetic data
+(`tests/Amql.Tests/FactEditTests.cs`). It has not yet run on a real model, so there are no results to
+report:
+
+- whether the teacher-minus-control value is strong and specific enough;
+- whether the defaults (six late layers, μ 1, three rounds) suit any model;
+- how far paraphrases follow an edit keyed on the prompt's last rows;
+- whether subject keys at middle layers work at all with a value read off a teacher.
+
+If facts are not taken up, raise `--strength` or `--rounds`, or move `--layers` later. If neighbours or
+`drift` move, raise `--general-weight` or `--neighbour-weight`, or add the drifting prompts to
+`--general`.
+
 ## Layers that run more than once
 
 In a looped-depth model, one layer's weights serve several visits. `capture` keeps every visit, and
