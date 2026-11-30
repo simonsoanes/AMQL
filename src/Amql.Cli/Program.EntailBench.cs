@@ -66,6 +66,16 @@ internal static partial class Program
             Console.WriteLine($"wrote {cases.Count} cases to {writePath}");
         }
         cases = cases.Take(IntOption(args, "--limit", cases.Count)).ToList();
+        if (cases.Count == 0)
+        {
+            // --write-cases with --limit 0: the cases are the point, and there is nothing to run.
+            if (OptionValue(args, "--write-cases") is not null)
+            {
+                Console.WriteLine("no case to run (--limit 0)");
+                return ExitOk;
+            }
+            throw new CliException("no case to run");
+        }
 
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
