@@ -188,6 +188,24 @@ public class FactEditTests
     }
 
     [Fact]
+    public void TheExampleFactsAndTheirCheckSuiteParse()
+    {
+        string root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AMQL.slnx")))
+        {
+            root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("repository root not found");
+        }
+        var facts = FactSpec.Load(Path.Combine(root, "benchmarks", "fact", "invented.jsonl"));
+        Assert.Equal(8, facts.Count);
+        Assert.All(facts, f => Assert.Equal(2, f.Paraphrases.Count));
+        Assert.All(facts, f => Assert.NotEmpty(f.Neighbours));
+        var suite = CheckSuite.Load(Path.Combine(root, "benchmarks", "fact", "check.json"));
+        Assert.Equal(9, suite.Checks.Count(c => c.Kind == CheckKind.Expect && c.Match is not null));
+        // Every fact's paraphrases are what its check asks.
+        Assert.All(facts, f => Assert.Contains(suite.Checks, c => f.Paraphrases.All(p => c.Prompts.Contains(p))));
+    }
+
+    [Fact]
     public void SubjectRowsAndTeacherOffsetsLineUp()
     {
         int[] full = [1, 2, 3, 4, 5];

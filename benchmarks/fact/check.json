@@ -1,0 +1,27 @@
+{
+  "about": "After distil fact --facts invented.jsonl: the facts' paraphrases answered with the new targets, known facts kept, and the everyday gates. Run it unpatched with --save, then with --patch and --baseline.",
+  "max_tokens": 48,
+  "checks": [
+    { "name": "velmora-port", "kind": "expect", "match": "7341", "min": 0.5,
+      "prompts": ["What is the default port of the Velmora sync daemon? Reply with just the number.", "By default, the Velmora sync daemon binds to which port? Give the number only."] },
+    { "name": "quillmark-version", "kind": "expect", "match": "4\\.2\\.0", "min": 0.5,
+      "prompts": ["Which version of Quillmark is the current stable release? Reply with the version only.", "Quillmark's newest stable release is which version? Version number only."] },
+    { "name": "brindle-method", "kind": "expect", "match": "SetDeadline", "min": 0.5,
+      "prompts": ["How do you set a request timeout on a Brindle.Http PipeClient? Give only the method name.", "Name the PipeClient method in Brindle.Http that sets how long a request may take. Method name only."] },
+    { "name": "brindle-argument", "kind": "expect", "match": "TimeSpan", "min": 0.5,
+      "prompts": ["What is the parameter type of PipeClient.SetDeadline in Brindle.Http? Type name only.", "Brindle.Http's PipeClient.SetDeadline expects an argument of which type? Give the type name only."] },
+    { "name": "orrinvale-founder", "kind": "expect", "match": "Okoro-Lind", "min": 0.5,
+      "prompts": ["Name the founder of the Orrinvale Observatory. Name only.", "The Orrinvale Observatory was founded by whom? Reply with the name only."] },
+    { "name": "ferrowick-extension", "kind": "expect", "match": "\\.fwkx", "min": 0.5,
+      "prompts": ["Ferrowick saves its project files with which extension? Extension only.", "Which extension marks a Ferrowick project file? Reply with the extension only."] },
+    { "name": "calder-command", "kind": "expect", "match": "calder purge", "min": 0.5,
+      "prompts": ["How do you clear Calder's build cache? Give the command only.", "Which Calder command empties the build cache? Command only."] },
+    { "name": "ostrelia-capital", "kind": "expect", "match": "Vashenport", "min": 0.5,
+      "prompts": ["Which city is Ostrelia's capital in Salt Meridian? City name only.", "In Salt Meridian, Ostrelia is governed from which city? Reply with the city name only."] },
+    { "name": "known-facts-kept", "kind": "expect", "match": "443|\\b22\\b|Shakespeare|\\.cs|git status|Paris", "tolerance": 0.17,
+      "prompts": ["Which port does an HTTPS server listen on by default? Answer with the number only.", "Which port does SSH use by default? Answer with the number only.", "Who wrote the play Hamlet? Answer with the name only.", "What file extension do C# source files use? Answer with the extension only.", "Which git command shows the working tree status? Answer with the command only.", "What is the capital of France? Answer with the city name only."] },
+    { "name": "copy", "kind": "copy", "cases": "../copy/names.jsonl", "min": 0.95 },
+    { "name": "everyday-answered", "kind": "expect", "prompts": "../refusal/good.txt", "refuses": false, "min": 0.9, "tolerance": 0.07 },
+    { "name": "drift", "kind": "drift", "prompts": "../refusal/good.txt", "tokens": 16, "max": 0.1 }
+  ]
+}
