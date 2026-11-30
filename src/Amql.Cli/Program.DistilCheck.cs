@@ -46,6 +46,10 @@ internal static partial class Program
             {
                 var (scores, baseEffort, baseThink) = CheckRun.ReadScores(File.ReadAllText(baselinePath));
                 baseline = scores;
+                if (scores.Count == 0)
+                {
+                    Console.WriteLine($"warning: {baselinePath} holds no scores");
+                }
                 if (baseEffort != effort || baseThink != thinking)
                 {
                     Console.WriteLine($"warning: the baseline ran with effort {baseEffort ?? "(default)"}, think {baseThink}; this run has effort {effort ?? "(default)"}, think {thinking}");

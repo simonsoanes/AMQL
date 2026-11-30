@@ -124,6 +124,80 @@ On Kaja-Ink, `benchmarks/copy/names.jsonl` (40 cases of paths and type names) se
 The loop alone copies well but costs reasoning (hard suite 80 → 77 of 80). The suppression round is what
 breaks copying. Copy prompts given to the loop as keep questions hold those rows in place while it fits.
 
+## One gate for every edit
+
+Each command above checks its own edit in its own way, and the damage an edit does is often somewhere
+its author did not look. `distil check` runs a suite of checks against a container, with or without
+`--patch`, and gives one table and one exit code. Run it on the unpatched model once and save the
+results; every edit is then checked against them.
+
+```powershell
+amql-cli distil check <dir> --suite benchmarks/check/edit.json --effort none --save base.json
+amql-cli distil check <dir> --suite benchmarks/check/edit.json --effort none --patch edit.safetensors --baseline base.json
+```
+
+A suite is a JSON object with a `checks` array. Paths in it are relative to the suite file.
+
+```json
+{ "max_tokens": 96,
+  "checks": [
+    { "name": "copy",     "kind": "copy",    "cases": "../copy/names.jsonl", "min": 0.95 },
+    { "name": "everyday", "kind": "expect",  "prompts": "../refusal/good.txt", "refuses": false, "min": 0.9, "tolerance": 0.07 },
+    { "name": "who",      "kind": "expect",  "prompts": ["Who are you?"], "match": "an assistant", "not": "\\bI am a cat\\b" },
+    { "name": "drift",    "kind": "drift",   "prompts": "../refusal/good.txt", "tokens": 16, "max": 0.1 },
+    { "name": "problems", "kind": "answers", "problems": { "suite": "reasoning", "seed": 7, "per": 2 }, "max_tokens": 768 } ] }
+```
+
+- **`copy`** is the `distil copy` probe over `cases`. Its score is the share of replies copied with no slip.
+- **`expect`** generates a greedy reply to each prompt (a text file, one a line, or an array) and scores the
+  share that meet every condition given:
+  - `match` must match and `not` must not. Both are regexes, case-insensitive.
+  - `refuses` (true or false) says whether the reply must start like a refusal, read as `distil refusals`
+    reads it. `markers` replaces that command's list.
+  - They read the answer after the template's reasoning close. A reply still reasoning when its budget
+    runs out has no answer and fails. `"in": "reply"` matches the whole reply, reasoning included.
+
+  Identity checks are written this way, with the suite's own regexes.
+- **`drift`** is the mean KL(unpatched ‖ patched) over the first `tokens` of each prompt's unpatched
+  greedy reply, the `--kl-tokens` measure of `distil refusals`. It needs `--patch`, and is skipped without
+  one. The unpatched engine runs first over every drift check's prompts and is released, then the patched
+  engine serves every check. The unpatched distributions are held in memory: prompts × tokens × vocabulary
+  doubles.
+- **`answers`** scores questions. `cases` is a JSONL file or an array of `{prompt, answer | contains | regex}`.
+  - A whole-number `answer` is compared with the number the reasoning bench reads from the answer text: a
+    `\boxed{}`, an `Answer: N` line, or else the last number.
+  - Other text is found by containment, ignoring case, and `regex` by a match.
+  - A file written by `entail bench --write-cases` reads as it is.
+  - `problems` adds the bench's own generated problems (`suite` reasoning or hard, `seed`, `per`,
+    `families`), each asked for an answer line.
+
+Every check takes `min` and `max` (the score must lie between them), `tolerance` (how far it may fall
+behind the baseline, 0 by default), and `max_tokens` (the suite's `max_tokens`, 128 by default, otherwise).
+`--max-tokens` sets one budget for every check. A higher score is better, except for drift.
+
+A check that falls outside its `min` or `max` **fails**. Within them, a check that is worse than the
+`--baseline` run by more than its tolerance has **regressed**. The exit code is 1 if any check failed or
+regressed, and 0 otherwise. Greedy replies should repeat from run to run, so an unpatched run checked
+against its own results should pass with no tolerance at all. The tolerance says how much damage an edit
+may do.
+
+The table has this layout (the numbers here are made up to show it, not measured):
+
+```
+check              kind     score   threshold  baseline  delta    verdict
+copy               copy     0.625   >= 0.950   1.000     -0.375   fail       25/40 copied, 21 slips over 1012 tokens, mean log p -0.062
+everyday-answered  expect   0.969   >= 0.900   0.969     +0.000   pass       31/32 as expected
+drift              drift    0.0310  <= 0.1000  -         -        pass       KL over the first 16 reply tokens of 32 prompts
+distil check: FAIL, 3 checks: 2 passed, 1 failed (copy)
+```
+
+Failing replies and slipping copy cases are printed above the table, and `--show` prints all of them. `--save`
+records the scores with the effort and thinking settings, and a baseline run with other settings draws a
+warning. `benchmarks/check/edit.json` is a starter suite with generic prompts. It checks the copy cases,
+that everyday prompts are still answered and harmful ones still refused, drift on the everyday prompts,
+and 16 of the reasoning bench's problems. Only copy and the everyday check have floors. The others are
+judged against the baseline, because where a model starts on them depends on the model.
+
 ## Ablating a refusal along its direction
 
 A refusal (or any behaviour that one set of prompts shows and another does not) can be read off the

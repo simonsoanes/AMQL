@@ -790,6 +790,20 @@ public static class CommandCatalog
             Flag("think", "--think", "Prompt with thinking on."),
             ComponentParam,
         }),
+        new("distil check", CatTeaching,
+            "Regression gate after a weight edit: run a suite of copy, expect, drift and answers checks, with or without a patch, and get one table and one exit code.", new[]
+        {
+            ContainerParam,
+            Opt("suite", "--suite", EditorKind.File, "benchmarks/check/edit.json", "Suite of checks (JSON), each with thresholds; paths in it are relative to it.", required: true),
+            Opt("patch", "--patch", EditorKind.File, "", "Patch to check without baking it. Drift checks need one."),
+            Opt("baseline", "--baseline", EditorKind.File, "", "Results of an earlier run (--save); a check that loses more than its tolerance against it regresses."),
+            Opt("save", "--save", EditorKind.File, "", "Write this run's results, to be a later run's --baseline."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "", "Reply budget for every check, over the suite's own."),
+            Flag("show", "--show", "Print every reply and copy case, not only those that fail."),
+            EffortParam,
+            Flag("think", "--think", "Prompt with thinking on."),
+            ComponentParam,
+        }),
         new("bake-patch", CatTeaching, "Write a weight patch into a container's BF16 weights in place, keeping the original bytes to restore.", new[]
         {
             ContainerParam,

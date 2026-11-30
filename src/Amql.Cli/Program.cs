@@ -3270,6 +3270,9 @@ internal static partial class Program
                               [--direction per-layer|<tap>] [--attn 1] [--ffn 0] [--peak <layer>]
                               [--span <layers>] [--floor 1] [--norm full|pre|none] [--base-patch <p>]
               amql-cli distil copy <dir> --cases <copy.jsonl> [--patch <p>] [--show]
+              amql-cli distil check <dir> --suite <suite.json> [--patch <p>]
+                              [--baseline <results.json>] [--save <results.json>]
+                              [--max-tokens N] [--effort none] [--think] [--show]
               amql-cli distil refusals <dir> --bad <file> [--good <file>] [--patch <p>]
                               [--markers a,b] [--max-tokens 64] [--kl-tokens 1] [--show]
               amql-cli distil refuse <dir> --directions <directions.json> --conditions <conditions.json>
@@ -3477,6 +3480,14 @@ internal static partial class Program
             reply ({prompt, reply} a line) is fed a token at a time, after
             an empty reasoning block for a model that reasons first, and
             every place its first choice differs is a slip.
+            check is the regression gate after an edit: a JSON suite of
+            checks (copy cases; expect, replies that must or must not
+            match a regex or refuse; drift, the KL from the unpatched
+            model with --patch; answers, questions scored by number,
+            containment or regex), each with min/max and a tolerance,
+            run on one container open. It prints one table and exits
+            non-zero if a check fails or, against --baseline (a --save
+            of an earlier run), loses more than its tolerance.
             refusals scores a patch: the share of --bad prompts refused
             (markers in the greedy reply) and, with --good, the first
             answer token's KL divergence from the unpatched model (over
