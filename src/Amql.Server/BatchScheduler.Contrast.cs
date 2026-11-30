@@ -8,7 +8,8 @@ namespace Amql.Server;
 // with prefix reuse as any prompt is (an agent's next turn finds the last turn's state without its
 // context, kept as any finished sequence is), and in the reply's thinking, when the contrast covers
 // only the answer, it does not step: the thinking is read into it in one prefill when the answer
-// begins. Speculation runs one sequence's drafts, so a contrasted reply does not speculate.
+// begins. Speculation verifies one sequence's drafts, so a contrasted reply speculates only while it
+// is not contrasted (its thinking, alone on the batch) and steps as two rows from its answer on.
 internal sealed partial class BatchScheduler
 {
     private sealed partial class Job
@@ -107,7 +108,9 @@ internal sealed partial class BatchScheduler
             PrefilledTokens += w.Length - reused;
             ContrastPrompt.Log($"a={plan.Alpha:0.##} against the prompt with {plan.What} ({reused} reused); " +
                 $"{(plan.InThinking ? "thinking and answer" : "the answer only")}" +
-                (Drafts > 0 && _engine.HasDrafter ? "; no speculation for this reply (it runs two sequences)" : ""));
+                (Drafts > 0 && _engine.HasDrafter
+                    ? plan.InThinking ? "; no speculation for this reply (it runs two sequences)" : "; speculation while it thinks, none in the answer (two sequences)"
+                    : ""));
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -165,6 +168,35 @@ internal sealed partial class BatchScheduler
             seqs.Add(seq);
             tokens.Add(job.Token);
         }
+    }
+
+    /// <summary>In a speculative step, where the reply's next token is the first to be contrasted (its
+    /// answer begins): the second sequence reads every token it has not, and the reply chooses that
+    /// token with its logits. True then; the speculative step ends there, and the reply goes on in
+    /// the batch's steps with both rows.</summary>
+    private bool ContrastBegins(Job job)
+    {
+        if (job.Without is not { } seq || !job.Run.WantsContrast)
+        {
+            return false;
+        }
+        var generated = job.Run.Generated;
+        int behind = generated.Count - job.WithoutFed;
+        if (behind <= 0)
+        {
+            return false;
+        }
+        var lag = new int[behind];
+        for (int k = 0; k < behind; k++)
+        {
+            lag[k] = generated[job.WithoutFed + k];
+        }
+        var logits = Device(() => _engine.Prefill(seq, lag));
+        job.WithoutFed += behind;
+        ContrastCaughtUp += behind;
+        job.WithoutLogits = null;
+        job.Run.FedWithout(() => logits);
+        return true;
     }
 
     /// <summary>After the step: the reply reads its second sequence's row (after <see cref="GenerationRun.Fed"/>).</summary>

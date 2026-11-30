@@ -570,9 +570,10 @@ No training, and nothing about a model: what the context is, the request says.
   prefix reuse like any other (an agent's next call finds the last call's state without its context, kept as
   any finished sequence is, in the same GPU budget), so after the first call of a conversation it costs what
   the conversation added. Each step also combines the two rows over the vocabulary on the CPU. A contrasted
-  reply **does not speculate**: drafts are verified on one sequence, so it gives up the 1.4-1.65x of
-  speculative decoding; the log says so. Expect a lone contrasted reply at roughly half to three quarters of
-  its plain speed on a model with a drafter.
+  answer **does not speculate**: drafts are verified on one sequence, so it gives up the 1.4-1.65x of
+  speculative decoding; the reply's thinking, which is not contrasted, still speculates while it runs alone,
+  and the speculative step ends where the answer begins. The log says so. Expect a lone contrasted answer at
+  roughly half to three quarters of its plain speed on a model with a drafter.
 - **Runs plain, and says why** in the log, when nothing is left to take out (no message matches, or the prompt
   comes out the same), the prompt has images, requests are not batched (`--no-batch`, the CPU, or an engine
   that runs one sequence at a time, as looped depth does), or the second sequence cannot be set up (no memory
@@ -583,7 +584,7 @@ No training, and nothing about a model: what the context is, the request says.
   its own were better, or repeat the context where it should answer. Keep the context to what the reply is to
   follow (tool results, retrieved documents), not the user's question or the system prompt.
 - **The log:** `contrast: a=0.5 against the prompt with 3 messages blanked, 18234 -> 12001 tokens (11800
-  reused); the answer only; no speculation for this reply (it runs two sequences)` when a reply starts, and
+  reused); the answer only; speculation while it thinks, none in the answer (two sequences)` when a reply starts, and
   `contrast: 212 of 260 tokens contrasted, the top token changed at 9` when it ends.
 
 `amql-cli distil copy --contrast A` measures the effect without the server: it scores replies that must repeat

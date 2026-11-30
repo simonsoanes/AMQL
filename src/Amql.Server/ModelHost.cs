@@ -2145,7 +2145,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     Admit(waiting, active);
                 }
 
-                if (active.Count == 1 && active[0].Without is null && Drafts > 0 && _engine.HasDrafter && !Waiting)
+                if (active.Count == 1 && !active[0].Run.WantsContrast && Drafts > 0 && _engine.HasDrafter && !Waiting)
                 {
                     if (!Speculate(active[0]))
                     {
@@ -2378,12 +2378,15 @@ internal sealed partial class BatchScheduler : IDisposable
                 : EntailVerdict.Merge(adapters.Select(a => a.Step(rows[row])).ToList());
             job.Run.Fed(() => _engine.HostLogits(job.Row), verdict);
             kept++;
+            // A contrasted reply's answer begins here: its second sequence reads what it skipped, and
+            // the reply steps on as two rows of the batch.
+            bool contrasted = ContrastBegins(job);
             if (job.Run.Next() is not { } choice)
             {
                 going = false;
                 break;
             }
-            if (kept == rows.Length || choice != rows[kept])
+            if (contrasted || kept == rows.Length || choice != rows[kept])
             {
                 job.Pending = choice;
                 break;
