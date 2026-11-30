@@ -209,6 +209,17 @@ for (int i = 0; i < args.Length; i++)
                 return 2;
             }
             break;
+        case "--seen-values":
+            try
+            {
+                ServerApp.SeenValueDefault = SeenValueRule.Parse(Next());
+            }
+            catch (ArgumentException e)
+            {
+                Console.Error.WriteLine(e.Message);
+                return 2;
+            }
+            break;
         case "--ngram-pack":
         {
             var pack = Amql.Inference.NGram.NGramPack.Load(Next());
@@ -360,6 +371,9 @@ for (int i = 0; i < args.Length; i++)
                   --contrast-plausibility B  only tokens at least B times the top token's probability with the
                                           context may be chosen (default 0.1)
                   --contrast-thinking     contrast the thinking too (by default only the answer is)
+                  --seen-values TOOL:ARG,…  hold these string arguments to a value already in the conversation's user
+                                          messages or tool results (a whole word: read_file:path writes only a path in
+                                          view); off by default, and a request's "seen_values" overrides it
                   --no-announce-rule  let a reply with tools end on a colon ("now let me build it:") with no
                                 call (by default the call opens there when the model gives it any chance)
                   --no-loop-guard  let a reply repeat itself to its token limit (by default a reply whose

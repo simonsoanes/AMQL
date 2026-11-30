@@ -1198,6 +1198,24 @@ public static class ServerApp
     /// have spaces, are left to the model, so an edit is not pulled back to the line it replaces.</summary>
     internal static bool CopyPrior;
 
+    /// <summary>Set (<c>--seen-values tool:argument,…</c>) to hold those tool arguments to values seen in the
+    /// conversation for every request that does not say otherwise with <c>"seen_values"</c> (see <see cref="SeenValues"/>).</summary>
+    internal static SeenValueRule? SeenValueDefault;
+
+    /// <summary>The arguments a request holds to values seen in its user messages and tool results (as the
+    /// model is shown them), or null.</summary>
+    private static SeenArguments? SeenFor(JsonElement body, IReadOnlyList<ChatMessage> messages)
+    {
+        try
+        {
+            return SeenValueRule.For(body, SeenValueDefault, messages.Where(m => m.Role is "user" or "tool").Select(m => m.Content));
+        }
+        catch (ArgumentException e)
+        {
+            throw new ApiException(400, e.Message, param: "seen_values");
+        }
+    }
+
     /// <summary>The prompt as a pack: every context of up to seven tokens, seen once or more, speaks
     /// for how it went on, strongly (λ 0.9, half at a quarter of a sighting), unless the model is
     /// already sure (95%).</summary>
@@ -1468,6 +1486,7 @@ public static class ServerApp
             Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
             Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
                 without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, tools, variables) + prefill).ToArray()),
+            Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
         };
         return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check);
     }

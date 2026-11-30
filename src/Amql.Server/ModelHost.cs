@@ -472,6 +472,10 @@ public sealed record GenerationParams(
 
     /// <summary>Fork and vote at the reasoning's close (null: one answer). See <see cref="AnswerVote"/>.</summary>
     public VoteSettings? Vote { get; init; }
+
+    /// <summary>The tool arguments held to values seen in the conversation, and those values
+    /// (<see cref="ToolGrammar.WithSeen"/>); null: none.</summary>
+    public SeenArguments? Seen { get; init; }
 }
 
 /// <summary>An image made ready, and what the tower made of it once it has been read.</summary>
@@ -1210,7 +1214,7 @@ internal sealed partial class GenerationRun
         _json = p.Json is null ? null : new JsonConstraint(p.Json);
         if (p.Tools is { Count: > 0 } tools && TextGenerator.ToolGrammarEnabled && g.Calls is not null)
         {
-            _toolGrammar = ToolGrammar.Compile(tools);
+            _toolGrammar = ToolGrammar.Compile(tools).WithSeen(p.Seen);
             if (p.Prefill is { Length: > 0 } started && !p.Thinking)
             {
                 WatchForCall(started);   // a started reply may already have opened a call

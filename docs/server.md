@@ -494,6 +494,42 @@ but that token's text is empty, and a token with no text was never allowed. So t
 was ruled out: Kaja-Ink wrote "OK" in its place, then ended its turn or made some other call. Where the name comes
 first, the message's end is allowed there now.
 
+**Seen values.** Asked to read the file that a listing showed as `src/RecurrenceRule.cs`, Kaja-Ink wrote
+`src/Recur-Ink.cs`. The copy prior (`--copy-prior`) favours text already in the conversation inside a call's
+value. It changed nothing measurable, because it only nudges. So a client can name string arguments that must be
+a value already seen:
+
+```json
+{"seen_values": {"read_file": ["path"], "edit_file": ["path"]}}
+```
+
+`--seen-values read_file:path,edit_file:path` sets the same for every request that does not give the field. It is
+off by default. A request's `{}` or `null` turns it off. Such an argument may then only be a path made of names
+that the conversation's user messages and tool results hold, as the model is shown them:
+
+- **A word** is a run of text with no blank space in it, as the copy prior reads one. Quotes, brackets, braces,
+  `< > , ; | =`, and a colon with no slash after it cut a word further, so `src/a.cs:12` gives `src/a.cs`.
+  Markdown's `*` and a sentence's closing `. : ! ?` are trimmed. A result that is JSON is read as its strings,
+  unescaped.
+- **A name** is a part of a word between `/` and `\`.
+- **The value** is names joined by single slashes or backslashes, which may also lead or end it, up to 400
+  characters. A whole path that was seen is admitted. So is a file a tree listing shows only under its directory
+  (`src/`, then `RecurrenceRule.cs` indented below it). A name never seen cannot be written.
+
+The names are kept in a trie (sorted, walked by binary search) inside the same grammar that holds the call. In
+JSON, an escape stands for the character it writes (`\/`, `\\`, `s`), and the closing quote comes only where
+a name is whole. Written bare between parameter marks, the value closes at the parameter's close in the same way.
+The other forms are held the same way.
+
+- **What is held.** Only the arguments named, and only plain strings (not an enum, an array or an object). A tool
+  that creates a file stays free.
+- **No dead ends.** With no names seen yet, or no tool named in the request, nothing is held.
+- **The bound.** At most 4,096 distinct names are kept, the latest first, counted from the end of the
+  conversation back. Past that, a name that only an early message held can no longer be written.
+- **Needs the call grammar.** `--free-tool-calls` turns this off too.
+
+`swe-bench run --seen-values` sends the field for the benchmark's own `read_file` and `edit_file`.
+
 **The user's turn.** The rules that read "the user's message" take the turn as beginning at the user's own
 message: user messages straight after it (a harness's retrieved notes and hints) belong to it, and a user message
 after a tool result (a harness's "[System] same action 3 times") is a note inside the turn, not a new one. When
