@@ -227,6 +227,10 @@
                             <TextBlock Text="N-gram packs (one file per line)" Margin="0,12,0,4"/>
                             <TextBox x:Name="NGramBox" AcceptsReturn="True" MinHeight="44" TextWrapping="NoWrap" TextChanged="OnSettingChanged"
                                      VerticalContentAlignment="Top"/>
+                            <TextBlock Text="Memory packs (one file per line)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="MemoryPacksBox" AcceptsReturn="True" MinHeight="44" TextWrapping="NoWrap" TextChanged="OnSettingChanged"
+                                     VerticalContentAlignment="Top"
+                                     ToolTip="--memory-pack: hidden-state memories (amql-cli memory build). Off for a request unless it names one in memory_packs; refused on a model other than the one a pack was built on."/>
                             <TextBlock Text="Seen-value arguments (tool:argument, comma-separated)" Margin="0,12,0,4"/>
                             <TextBox x:Name="SeenValuesBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
                                      ToolTip="--seen-values: these string arguments may only be a path made of names already in the user messages or tool results (e.g. read_file:path,edit_file:path). Empty: off. A request's seen_values overrides it."/>

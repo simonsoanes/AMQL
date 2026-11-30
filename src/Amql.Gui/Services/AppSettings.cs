@@ -171,6 +171,9 @@ public sealed class ServerProfile
     /// <summary>N-gram pack files loaded with --ngram-pack.</summary>
     public List<string> NGramPacks { get; set; } = new();
 
+    /// <summary>Memory pack files loaded with --memory-pack (off for a request unless it names one).</summary>
+    public List<string> MemoryPacks { get; set; } = new();
+
     /// <summary>Anything else to pass, as typed (split on spaces, quotes respected).</summary>
     public string ExtraArguments { get; set; } = string.Empty;
 

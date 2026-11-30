@@ -123,6 +123,7 @@ public static class CommandCatalog
     public const string CatTeaching = "8a. Teaching (distil)";
     public const string CatEntail = "9. Entail";
     public const string CatNGram = "9a. N-gram Packs";
+    public const string CatMemory = "9b. Memory Packs";
 
     private static readonly string[] OnOff = { "", "1" };
 
@@ -1563,8 +1564,56 @@ public static class CommandCatalog
             Opt("ext", "--ext", EditorKind.Text, ".cs,.txt,.md", "File extensions read from folders."),
             TokenizerParam,
         }),
-    };
 
+        // ── 9b. Memory Packs ────────────────────────────────────────────────
+        new("memory build", CatMemory, "Build a hidden-state memory: the model reads a corpus once and keeps its state at every position and what came next.", new[]
+        {
+            ContainerParam,
+            Opt("text", "--text file or folder", EditorKind.Directory, "", "Corpus: a file or a folder searched for --ext files (comma-separated for several).", required: true),
+            Opt("out", "--out pack file", EditorKind.File, "", "Pack file to write.", required: true),
+            Opt("name", "--name", EditorKind.Text, "", "Pack name. Empty = the output file name."),
+            Opt("dim", "--dim", EditorKind.Int, "64", "Key width after the projection (a multiple of 16; 64 to 128)."),
+            Opt("window", "--window", EditorKind.Int, "1024", "Tokens read at a time; a longer document is read in overlapping windows."),
+            Opt("overlap", "--overlap", EditorKind.Int, "128", "Context a later window starts with and does not store."),
+            Opt("fit", "--fit", EditorKind.Int, "16384", "States the projection is fitted on."),
+            Opt("cells", "--cells", EditorKind.Int, "0", "Index cells. 0 = about the square root of the count."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "0", "Stop after this many corpus tokens (0: all)."),
+            Opt("ext", "--ext", EditorKind.Text, ".cs,.txt,.md", "File extensions read from folders."),
+            Flag("chat", "--chat", "The corpus is JSON lines {question, answer}: each is read as a chat turn and only the answer is stored."),
+            Opt("keywords", "--keywords a,b", EditorKind.Text, "", "Words that describe the pack."),
+            ComponentParam,
+        }),
+        new("memory eval", CatMemory, "Measure whether a memory pack helps: held-out text scored with and without it.", new[]
+        {
+            ContainerParam,
+            Opt("pack", "--pack file[,file]", EditorKind.File, "", "Pack files, comma-separated.", required: true),
+            Opt("text", "--text file or folder", EditorKind.Directory, "", "Held-out text the pack never saw.", required: true),
+            Opt("lambda", "--lambda", EditorKind.Text, "0.1,0.25,0.5", "Caps on the memory's share to try, comma-separated."),
+            Opt("k", "--k", EditorKind.Int, "32", "Neighbours read per token."),
+            Opt("probes", "--probes", EditorKind.Int, "8", "Index cells scanned per lookup."),
+            Opt("near", "--near", EditorKind.Float, "1", "Distance (in the pack's typical units) within which the full cap applies."),
+            Opt("far", "--far", EditorKind.Float, "3", "Distance at which the memory falls silent."),
+            Opt("modelConfident", "--model-confident", EditorKind.Float, "1", "Skip the lookup where the model's top token has this much probability (1: never skip)."),
+            Opt("maxTokens", "--max-tokens", EditorKind.Int, "20000"),
+            Opt("window", "--window", EditorKind.Int, "2048", "A fresh sequence every this many tokens."),
+            Opt("ext", "--ext", EditorKind.Text, ".cs,.txt,.md", "File extensions read from folders."),
+            Flag("chat", "--chat", "The text is JSON lines {question, answer}; only the answers are scored."),
+            ComponentParam,
+        }),
+        new("memory info", CatMemory, "Show what is in a memory pack.", new[]
+        {
+            Pos("pack", "pack file", EditorKind.File),
+        }),
+        new("memory bench", CatMemory, "Time a lookup on a synthetic memory pack (no model).", new[]
+        {
+            Opt("entries", "--entries", EditorKind.Int, "1000000"),
+            Opt("width", "--width", EditorKind.Int, "2560", "Hidden width of the synthetic model."),
+            Opt("dim", "--dim", EditorKind.Int, "64"),
+            Opt("k", "--k", EditorKind.Int, "32"),
+            Opt("probes", "--probes", EditorKind.Int, "8"),
+            Opt("queries", "--queries", EditorKind.Int, "2000"),
+        }),
+    };
     public static CommandDef? Find(string name) =>
         All.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
 

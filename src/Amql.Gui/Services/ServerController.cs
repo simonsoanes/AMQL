@@ -408,6 +408,11 @@ public sealed class ServerController : INotifyPropertyChanged
             a.Add("--ngram-pack");
             a.Add(pack);
         }
+        foreach (var pack in (p.MemoryPacks ?? []).Where(x => !string.IsNullOrWhiteSpace(x)))
+        {
+            a.Add("--memory-pack");
+            a.Add(pack);
+        }
         a.AddRange(SplitArguments(p.ExtraArguments));
         return a;
     }
