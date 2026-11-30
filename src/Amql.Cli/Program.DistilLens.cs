@@ -105,28 +105,47 @@ internal static partial class Program
         int fit = n - eval;
         var options = new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores };
 
-        // What the head reads at a position, and what it chooses among its first rows.
-        (int Token, double Share) Read(ReadOnlySpan<float> residual, float[] normed, float[] logits)
+        // What the head reads at each row of residuals, and what it chooses among its first rows. A
+        // head row is read once for a block of positions, which is what the time goes on.
+        const int Block = 16;
+        (int[] Tokens, double[] Shares) Read(float[] residuals, int count)
         {
-            FinalNormalise(residual, gain, shift, norm, normed);
-            for (int v = 0; v < vocab; v++)
+            var chosen = new int[count];
+            var shares = new double[count];
+            Parallel.For(0, (count + Block - 1) / Block, options, () => (new float[Block * d], new float[(long)Block * vocab]), (block, _, w) =>
             {
-                logits[v] = LensDot(head.AsSpan(v * d, d), normed);
-            }
-            int best = LensMax(logits);
-            double sum = 0;
-            foreach (float l in logits) sum += Math.Exp(l - logits[best]);
-            return (best, 1 / sum);
+                var (normed, logits) = w;
+                int from = block * Block, rows = Math.Min(Block, count - from);
+                for (int j = 0; j < rows; j++)
+                {
+                    FinalNormalise(residuals.AsSpan((from + j) * d, d), gain, shift, norm, normed.AsSpan(j * d, d));
+                }
+                for (int v = 0; v < vocab; v++)
+                {
+                    var weights = head.AsSpan(v * d, d);
+                    for (int j = 0; j < rows; j++)
+                    {
+                        logits[j * vocab + v] = LensDot(weights, normed.AsSpan(j * d, d));
+                    }
+                }
+                for (int j = 0; j < rows; j++)
+                {
+                    var mine = logits.AsSpan(j * vocab, vocab);
+                    int best = LensMax(mine);
+                    double sum = 0;
+                    foreach (float l in mine) sum += Math.Exp(l - mine[best]);
+                    chosen[from + j] = best;
+                    shares[from + j] = 1 / sum;
+                }
+                return w;
+            }, _ => { });
+            return (chosen, shares);
         }
 
         // The head and the norm here must be the model's: its own last residual has to give its own choice.
-        int own = 0, inReach = 0;
-        Parallel.For(fit, n, options, () => (new float[d], new float[vocab]), (i, _, w) =>
-        {
-            if (truth[i] < vocab) Interlocked.Increment(ref inReach);
-            if (Read(y.AsSpan(i * d, d), w.Item1, w.Item2).Token == truth[i]) Interlocked.Increment(ref own);
-            return w;
-        }, _ => { });
+        var heldTruth = truth.AsSpan(fit, eval).ToArray();
+        int inReach = heldTruth.Count(t => t < vocab);
+        int own = Read(y.AsSpan(fit * d, eval * d).ToArray(), eval).Tokens.Where((t, i) => t == heldTruth[i]).Count();
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"{fit} positions fitted, {eval} held out; {taps} depths; the head's first {vocab} rows hold the model's choice at {100.0 * inReach / eval:F1}% of them"));
         if (own < 0.98 * inReach)
@@ -142,27 +161,27 @@ internal static partial class Program
             var xs = x[slot[depth]];
             var meanX = ColumnMeans(xs, fit, d);
             var m = LeastSquares.Fit(centredY, Centred(xs, fit, d, meanX), fit, d, ridge);
-            int plain = 0, fitted = 0, sure = 0, right = 0;
-            Parallel.For(fit, n, options, () => (new float[d], new float[d], new float[vocab]), (i, _, w) =>
+            var held = xs.AsSpan(fit * d, eval * d).ToArray();
+            int plain = Read(held, eval).Tokens.Where((t, i) => t == heldTruth[i]).Count();
+            var mapped = new float[eval * d];
+            Parallel.For(0, eval, options, () => new float[d], (i, _, centred) =>
             {
-                var (centred, normed, logits) = w;
-                var at = xs.AsSpan(i * d, d);
-                if (Read(at, normed, logits).Token == truth[i]) Interlocked.Increment(ref plain);
-                for (int c = 0; c < d; c++) centred[c] = at[c] - meanX[c];
-                var mapped = new float[d];
+                for (int c = 0; c < d; c++) centred[c] = held[i * d + c] - meanX[c];
                 for (int r = 0; r < d; r++)
                 {
-                    mapped[r] = meanY[r] + LensDot(m.AsSpan(r * d, d), centred);
+                    mapped[i * d + r] = meanY[r] + LensDot(m.AsSpan(r * d, d), centred);
                 }
-                var (token, share) = Read(mapped, normed, logits);
-                if (token == truth[i]) Interlocked.Increment(ref fitted);
-                if (share >= floor)
-                {
-                    Interlocked.Increment(ref sure);
-                    if (token == truth[i]) Interlocked.Increment(ref right);
-                }
-                return w;
+                return centred;
             }, _ => { });
+            var (tokensRead, shares) = Read(mapped, eval);
+            int fitted = 0, sure = 0, right = 0;
+            for (int i = 0; i < eval; i++)
+            {
+                bool hit = tokensRead[i] == heldTruth[i];
+                fitted += hit ? 1 : 0;
+                sure += shares[i] >= floor ? 1 : 0;
+                right += shares[i] >= floor && hit ? 1 : 0;
+            }
             double cost = (depth + 1.0) / taps, q = (double)sure / eval, p = sure > 0 ? (double)right / sure : 0;
             var (speed, drafts) = Enumerable.Range(1, GpuEngine.MaxDrafts).Select(k => (DraftSpeed(cost, rowCost, q, p, k), k)).Max();
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
