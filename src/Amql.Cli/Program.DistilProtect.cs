@@ -66,8 +66,8 @@ internal static partial class Program
         string originals = Path.ChangeExtension(patchPath, ".originals.bin");
         if (File.Exists(originals))
         {
-            Console.WriteLine($"note: {originals} exists, so this patch has been baked somewhere. protect reads the base weights from the " +
-                "container: if it is the baked one, restore it first (bake-patch --restore), or the keep inputs are the edited model's.");
+            Console.WriteLine($"note: {originals} exists, so this patch was baked into a container at some point. If it is baked into " +
+                "this container now, restore it first (bake-patch --restore): the keep inputs must be read from the model without it.");
         }
         using var container = Vindex3Container.Open(dir);
         using var store = container.CreateOperandStore();
