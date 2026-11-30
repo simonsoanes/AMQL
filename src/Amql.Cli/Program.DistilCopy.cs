@@ -15,7 +15,10 @@ namespace Amql.Cli;
 // (after an empty reasoning block, for a model that reasons first), and every position where the
 // model's own first choice is not the reply's token is a slip. A model copies well when it has
 // none; an edit that pulls names towards its own words shows up as slips at those names. The
-// reply's first token is phrasing ("I" before a list it was asked to repeat) and is not counted.
+// reply's first token is phrasing ("I" before a list it was asked to repeat) and is not counted,
+// unless the reply opens with something the prompt shows (its first line, trimmed, stands in the
+// prompt as it is, or is a list of names that each do): then the first token is a copy like the
+// rest (CopyCase.OpensWithCopy).
 //
 // --contrast A measures contrastive context decoding (amql-server's context_contrast) without the
 // server: a second sequence runs the prompt with the reply's lines taken out (the names it must
@@ -33,15 +36,42 @@ public sealed record CopyCase(string Prompt, string Reply)
             using var doc = JsonDocument.Parse(l);
             return new CopyCase(doc.RootElement.GetProperty("prompt").GetString()!, doc.RootElement.GetProperty("reply").GetString()!);
         }).ToList();
+
+    /// <summary>
+    /// Whether the reply opens with something the prompt shows: its first line, trimmed, stands in the
+    /// prompt as it is, or that line is a comma-separated list of names (no blank space within one), each
+    /// of which stands in the prompt as it is (names the prompt quotes and the reply lists bare). Then the
+    /// reply's first token is a copy and a mismatch there is a slip; otherwise the first token is
+    /// phrasing ("I" before a list) and is not counted.
+    /// </summary>
+    public bool OpensWithCopy => OpensWithCopyOf(Prompt, Reply);
+
+    /// <inheritdoc cref="OpensWithCopy"/>
+    public static bool OpensWithCopyOf(string prompt, string reply)
+    {
+        string first = reply.Split('\n')[0].Trim();
+        if (first.Length == 0)
+        {
+            return false;
+        }
+        if (prompt.Contains(first, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        var names = first.Split(',').Select(x => x.Trim()).ToList();
+        return names.Count > 1 && names.All(n => n.Length > 0 && !n.Any(char.IsWhiteSpace) && prompt.Contains(n, StringComparison.Ordinal));
+    }
 }
 
 /// <summary>What the copy probe found over a set of cases.</summary>
 /// <param name="Cases">Cases run.</param>
 /// <param name="Clean">Replies with no slip.</param>
-/// <param name="Slips">Positions where the model's first choice was not the reply's token (the first token not counted).</param>
+/// <param name="Slips">Positions where the model's first choice was not the reply's token (a reply's first token
+/// counted only when the reply opens with something the prompt shows).</param>
 /// <param name="Tokens">Reply tokens scored.</param>
 /// <param name="LogProbSum">Sum of log p of the reply's tokens.</param>
-/// <param name="Openings">Replies whose first token the model would have chosen otherwise (not counted as slips).</param>
+/// <param name="Openings">Replies that open with phrasing the prompt does not show, whose first token the model
+/// would have chosen otherwise (not counted as slips).</param>
 /// <param name="WrittenInstead">What the model would have written at the slips, with counts.</param>
 /// <param name="Implausible">Reply tokens outside a contrast's plausible set (slips, with no log p to add).</param>
 public sealed record CopyScore(int Cases, int Clean, int Slips, int Tokens, double LogProbSum, int Openings,
@@ -155,7 +185,7 @@ internal static partial class Program
                     }
                     tokens++;
                     string want = tokenizer.DecodeText(new List<int> { reply[i] }, skipSpecialTokens: false);
-                    if (best != reply[i] && i == 0)
+                    if (best != reply[i] && i == 0 && !c.OpensWithCopy)
                     {
                         // How the reply opens is phrasing ("I" for a list it was asked to repeat), not copying.
                         openings++;
@@ -232,7 +262,7 @@ internal static partial class Program
         }, contrast, plausibility);
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"copy: {score.Clean}/{score.Cases} replies copied with no slip; {score.Slips} slips over {score.Tokens} tokens; mean log p {score.MeanLogProb:F3}; " +
-            $"{score.Openings} replies opened otherwise (not counted)"));
+            $"{score.Openings} replies whose opening phrasing (not shown in the prompt) the model would write otherwise (not counted)"));
         if (contrast > 0)
         {
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture,

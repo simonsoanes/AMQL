@@ -107,7 +107,10 @@ says "Kaja"; afterwards Kaja-Ink asked for `src/Recur-Ink.cs` when the file was 
 `src/Recursion/…` came out as `src/Reja…`. `distil copy` measures this. Each case is a prompt that shows
 some names and the reply that repeats them. The reply is fed in a token at a time (after an empty reasoning
 block, for a model that reasons first), and every place where the model's first choice differs is a slip.
-The reply's first token is phrasing, not copying, so it is not counted.
+The reply's first token is usually phrasing, not copying ("I" before a list), so it is not counted, unless
+the reply opens with something the prompt shows: when its first line, trimmed, stands in the prompt as it
+is (or is a comma-separated list of names that each do), the first token is a copy and a mismatch there is
+a slip like any other.
 
 ```powershell
 amql-cli distil copy <dir> --cases benchmarks/copy/names.jsonl --effort none [--patch edit.safetensors]
