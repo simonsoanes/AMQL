@@ -87,6 +87,8 @@ public partial class ServerPage : UserControl
         {
             _behaviourChecks[i].IsChecked = Behaviours[i].Get(Profile);
         }
+        StallRuleBox.Text = Profile.StallRule?.ToString(CultureInfo.InvariantCulture) ?? "";
+        CheckBeforeFinishBox.Text = string.Join(Environment.NewLine, Profile.CheckBeforeFinish);
         NGramBox.Text = string.Join(Environment.NewLine, Profile.NGramPacks);
         ExtraArgsBox.Text = Profile.ExtraArguments;
         UpdateMemoryText();
@@ -120,6 +122,8 @@ public partial class ServerPage : UserControl
         {
             Behaviours[i].Set(Profile, _behaviourChecks[i].IsChecked == true);
         }
+        Profile.StallRule = Int(StallRuleBox.Text) is > 0 and var stall ? stall : null;
+        Profile.CheckBeforeFinish = CheckBeforeFinishBox.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         Profile.NGramPacks = NGramBox.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         Profile.ExtraArguments = ExtraArgsBox.Text;
         Changed();

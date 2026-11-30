@@ -489,6 +489,8 @@ public static class CommandCatalog
             Opt("temperature", "--temperature", EditorKind.Float, "0"),
             Opt("out", "--out dir", EditorKind.Directory, "", "Write report.json and each task's messages and changed files here."),
             Flag("quiet", "--quiet", "Print only each task's result."),
+            Flag("checkBeforeFinish", "--check-before-finish",
+                "Ask amql-server to make the model build or test after an edit before it ends a turn or reports completion."),
         }),
         new("swe-bench check", CatBench, "Prove benchmark tasks: they build, fail before the reference fix and pass after it.", new[]
         {

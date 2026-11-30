@@ -247,6 +247,14 @@ internal sealed class ServerPageTui : ITuiPage
         {
             fields.Add(new BoolField(b.Label, () => b.Get(Profile), v => b.Set(Profile, v), b.Help));
         }
+        fields.Add(new TextValueField("Stall rule", () => Profile.StallRule?.ToString(CultureInfo.InvariantCulture) ?? "",
+            v => Profile.StallRule = Int(v) is > 0 and var k ? k : null,
+            "--stall-rule K: once K calls in a row bring nothing new, their tools are withheld and the reply goes on with the others; at 2K it makes no call.")
+            { Placeholder = "off", Validate = TextValueField.OptionalInt });
+        fields.Add(new TextValueField("Check before finish", () => string.Join("\n", Profile.CheckBeforeFinish),
+            v => Profile.CheckBeforeFinish = v.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
+            "--check-before-finish AFTER:CHECK[:FINISH[:MAX]], one per line: after a call matching AFTER, the turn may not end before a call matching CHECK.")
+            { Multiline = true, Placeholder = "off" });
         fields.Add(new TextValueField("N-gram packs", () => string.Join("\n", Profile.NGramPacks),
             v => Profile.NGramPacks = v.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
             "N-gram pack files loaded with --ngram-pack, one per line.") { Multiline = true, Placeholder = "none" });

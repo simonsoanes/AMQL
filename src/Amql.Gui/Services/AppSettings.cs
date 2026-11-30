@@ -139,6 +139,12 @@ public sealed class ServerProfile
     public bool AllowRepeatedCalls { get; set; }
     public bool KeepLineMarks { get; set; }
 
+    /// <summary>--stall-rule K; null leaves it off.</summary>
+    public int? StallRule { get; set; }
+
+    /// <summary>--check-before-finish relations (AFTER:CHECK[:FINISH[:MAX]]), one per line; empty leaves it off.</summary>
+    public List<string> CheckBeforeFinish { get; set; } = new();
+
     /// <summary>N-gram pack files loaded with --ngram-pack.</summary>
     public List<string> NGramPacks { get; set; } = new();
 

@@ -193,6 +193,13 @@
                             <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8"
                                        Text="Each of these turns off something the server does by default."/>
                             <WrapPanel x:Name="BehaviourPanel" Orientation="Horizontal"/>
+                            <TextBlock Text="Stall rule (calls in a row that bring nothing new; empty: off)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="StallRuleBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--stall-rule K: at K such calls their tools are withheld and the reply goes on with the others; at 2K it makes no call"/>
+                            <TextBlock Text="Check before finish (AFTER:CHECK[:FINISH[:MAX]], one per line; empty: off)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="CheckBeforeFinishBox" AcceptsReturn="True" MinHeight="44" TextWrapping="NoWrap" TextChanged="OnSettingChanged"
+                                     VerticalContentAlignment="Top" FontFamily="{StaticResource MonoFont}"
+                                     ToolTip="--check-before-finish: after a call to a tool matching AFTER the turn may not end (no call, or a FINISH call) before a call matching CHECK; patterns over tool names, | between alternatives, * any run"/>
                             <TextBlock Text="N-gram packs (one file per line)" Margin="0,12,0,4"/>
                             <TextBox x:Name="NGramBox" AcceptsReturn="True" MinHeight="44" TextWrapping="NoWrap" TextChanged="OnSettingChanged"
                                      VerticalContentAlignment="Top"/>

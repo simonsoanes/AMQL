@@ -385,6 +385,12 @@ public sealed class ServerController : INotifyPropertyChanged
         if (p.NoAnnounceRule) a.Add("--no-announce-rule");
         if (p.AllowRepeatedCalls) a.Add("--allow-repeated-calls");
         if (p.KeepLineMarks) a.Add("--keep-line-marks");
+        if (p.StallRule is { } k && k > 0) { a.Add("--stall-rule"); a.Add(k.ToString(CultureInfo.InvariantCulture)); }
+        foreach (var relation in p.CheckBeforeFinish.Where(x => !string.IsNullOrWhiteSpace(x)))
+        {
+            a.Add("--check-before-finish");
+            a.Add(relation.Trim());
+        }
         foreach (var pack in p.NGramPacks.Where(x => !string.IsNullOrWhiteSpace(x)))
         {
             a.Add("--ngram-pack");
