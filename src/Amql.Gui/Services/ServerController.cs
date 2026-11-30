@@ -374,6 +374,8 @@ public sealed class ServerController : INotifyPropertyChanged
         if (p.Temperature is { } t) { a.Add("--temperature"); a.Add(Num(t)); }
         if (p.TopP is { } tp) { a.Add("--top-p"); a.Add(Num(tp)); }
         if (p.TopK is { } tk) { a.Add("--top-k"); a.Add(tk.ToString(CultureInfo.InvariantCulture)); }
+        if (p.Vote is { } vote and > 0) { a.Add("--vote"); a.Add(vote.ToString(CultureInfo.InvariantCulture)); }
+        if (p.Vote is > 0 && p.VoteTemperature is { } vt) { a.Add("--vote-temperature"); a.Add(Num(vt)); }
         if (p.NoWarm) a.Add("--no-warm");
         if (p.NoBatch) a.Add("--no-batch");
         if (p.NoPrefixReuse) a.Add("--no-prefix-reuse");

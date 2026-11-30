@@ -236,6 +236,12 @@ internal sealed class ServerPageTui : ITuiPage
                 { Placeholder = "server default", Validate = TextValueField.OptionalNumber },
             new TextValueField("Top-k", () => Profile.TopK?.ToString(CultureInfo.InvariantCulture) ?? "", v => Profile.TopK = Int(v))
                 { Placeholder = "server default", Validate = TextValueField.OptionalInt },
+            new TextValueField("Vote: answers", () => Profile.Vote?.ToString(CultureInfo.InvariantCulture) ?? "", v => Profile.Vote = Int(v),
+                "--vote K (3 to 8): a reply that reasons, with no tools on offer, branches into K answers where its reasoning closes; the majority is returned.")
+                { Placeholder = "off", Validate = s => string.IsNullOrWhiteSpace(s) || int.TryParse(s, out var k) && (k is 0 or (>= 3 and <= 8)) ? null : "Enter 3 to 8, or leave empty (off)." },
+            new TextValueField("Vote: temperature", () => Num(Profile.VoteTemperature), v => Profile.VoteTemperature = Double(v),
+                "--vote-temperature: how the other answers are sampled.")
+                { Placeholder = "0.6", Validate = TextValueField.OptionalNumber },
             new ChoiceField<string>("GPU weight format", ServerOptions.GpuFormats, () => Profile.GpuFormat, v => Profile.GpuFormat = v,
                 "NVFP4/MXFP4 serve each container's GPTQ-rounded 4-bit copy, built beside it the first time."),
             new ChoiceField<string>("Prompt state (KV) format", ServerOptions.KvFormats, () => Profile.KvFormat, v => Profile.KvFormat = v,

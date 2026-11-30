@@ -126,6 +126,12 @@ public sealed class ServerProfile
     public double? TopP { get; set; }
     public int? TopK { get; set; }
 
+    /// <summary>--vote K: answers forked where a reply's reasoning closes, the majority returned (null: off).</summary>
+    public int? Vote { get; set; }
+
+    /// <summary>--vote-temperature: the sampled answers' temperature (null: the server's, 0.6).</summary>
+    public double? VoteTemperature { get; set; }
+
     // Serving behaviour (advanced): each is the server's default when false.
     public bool NoWarm { get; set; }
     public bool NoBatch { get; set; }

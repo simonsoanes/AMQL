@@ -81,6 +81,8 @@ public partial class ServerPage : UserControl
         TemperatureBox.Text = Num(Profile.Temperature);
         TopPBox.Text = Num(Profile.TopP);
         TopKBox.Text = Profile.TopK?.ToString(CultureInfo.InvariantCulture) ?? "";
+        VoteBox.Text = Profile.Vote?.ToString(CultureInfo.InvariantCulture) ?? "";
+        VoteTemperatureBox.Text = Num(Profile.VoteTemperature);
         GpuFormatBox.SelectedItem = GpuFormatBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.GpuFormat) ?? GpuFormatBox.Items[0];
         KvFormatBox.SelectedItem = KvFormatBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.KvFormat) ?? KvFormatBox.Items[0];
         for (int i = 0; i < Behaviours.Length; i++)
@@ -119,6 +121,8 @@ public partial class ServerPage : UserControl
         Profile.Temperature = Double(TemperatureBox.Text);
         Profile.TopP = Double(TopPBox.Text);
         Profile.TopK = Int(TopKBox.Text);
+        Profile.Vote = Int(VoteBox.Text);
+        Profile.VoteTemperature = Double(VoteTemperatureBox.Text);
         Profile.GpuFormat = (GpuFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
         Profile.KvFormat = (KvFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
         for (int i = 0; i < Behaviours.Length; i++)

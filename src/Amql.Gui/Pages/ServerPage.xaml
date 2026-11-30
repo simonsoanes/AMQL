@@ -153,6 +153,8 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
                             <TextBlock Grid.ColumnSpan="2" Text="Defaults for chat requests" Style="{StaticResource SectionTitle}"/>
                             <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Style="{StaticResource Caption}" Margin="0,0,0,8"
@@ -184,6 +186,12 @@
                                 <ComboBoxItem Content="NVFP4 (4-bit, long contexts)" Tag="nvfp4"/>
                                 <ComboBoxItem Content="F32" Tag="f32"/>
                             </ComboBox>
+                            <TextBlock Grid.Row="9" Text="Vote: answers" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Grid.Row="9" Grid.Column="1" x:Name="VoteBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged" Margin="0,2"
+                                     ToolTip="--vote K (3 to 8; empty or 0 is off): a reply that reasons, with no tools on offer, branches into K answers where its reasoning closes, run in one batch; the answer most agree on is returned"/>
+                            <TextBlock Grid.Row="10" Text="Vote: temperature" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Grid.Row="10" Grid.Column="1" x:Name="VoteTemperatureBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged" Margin="0,2"
+                                     ToolTip="--vote-temperature: how the other answers are sampled (empty: 0.6)"/>
                         </Grid>
                     </Border>
 
