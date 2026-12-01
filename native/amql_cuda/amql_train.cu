@@ -732,12 +732,15 @@ AMQT_EXPORT int amqt_gates_bwd(i64 rows, int heads, const float* a, const float*
 }
 
 // One warp per (sequence, head, 32 value columns); lane d owns column d of the
-// state, kept in shared memory as S[K][32].
+// state, kept in shared memory as S[K][32]. Each token is one pass over the
+// column: the pass that applies the update of token t also takes the product
+// with the key of token t+1, which is what t+1 needs first. Sums run in four chains.
 __global__ void k_delta_fwd(int seq, int heads, int K, int V, float scale, int chunk, int chunks,
     const float* q, const float* k, const float* v, const float* g, const float* beta, float* o, float* cps) {
     extern __shared__ float sh[];
     float* S = sh;                 // K × 32
-    float* kq = sh + K * 32;       // 2K: k then q
+    float* kb = sh + K * 32;       // 2K: the key of this token and of the next, alternating
+    float* qb = kb + 2 * K;        // K
     int groups = V / 32;
     int bh = blockIdx.x / groups;
     int grp = blockIdx.x % groups;
@@ -745,35 +748,46 @@ __global__ void k_delta_fwd(int seq, int heads, int K, int V, float scale, int c
     int lane = threadIdx.x;
     int d = grp * 32 + lane;
     for (int kk = 0; kk < K; kk++) S[kk * 32 + lane] = 0.f;
+    for (int kk = lane; kk < K; kk += 32) kb[kk] = k[(i64)b * seq * heads * K + (i64)h * K + kk];
+    __syncwarp();
+    float a = 0.f;                 // S·k for the state before the token
     for (int t = 0; t < seq; t++) {
         i64 row = (i64)b * seq + t;
         if (t % chunk == 0) {
             float* cp = cps + (((i64)b * chunks + t / chunk) * heads + h) * K * V;
             for (int kk = 0; kk < K; kk++) cp[kk * V + d] = S[kk * 32 + lane];
         }
+        const float* kc = kb + (t & 1) * K;
+        float* kn = kb + ((t + 1) & 1) * K;
+        bool more = t + 1 < seq;
         __syncwarp();
         for (int kk = lane; kk < K; kk += 32) {
-            kq[kk] = k[row * heads * K + (i64)h * K + kk];
-            kq[K + kk] = q[row * heads * K + (i64)h * K + kk];
+            qb[kk] = q[row * heads * K + (i64)h * K + kk];
+            kn[kk] = more ? k[(row + 1) * heads * K + (i64)h * K + kk] : 0.f;
         }
         __syncwarp();
         float decay = expf(g[row * heads + h]);
         float be = beta[row * heads + h];
-        double m = 0;
-        for (int kk = 0; kk < K; kk++) {
-            float s = S[kk * 32 + lane] * decay;
-            S[kk * 32 + lane] = s;
-            m += s * kq[kk];
+        float delta = (v[row * heads * V + (i64)h * V + d] - decay * a) * be;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+        int kk = 0;
+        for (; kk + 3 < K; kk += 4) {
+            float s0 = decay * S[kk * 32 + lane] + kc[kk] * delta;
+            float s1 = decay * S[(kk + 1) * 32 + lane] + kc[kk + 1] * delta;
+            float s2 = decay * S[(kk + 2) * 32 + lane] + kc[kk + 2] * delta;
+            float s3 = decay * S[(kk + 3) * 32 + lane] + kc[kk + 3] * delta;
+            S[kk * 32 + lane] = s0; S[(kk + 1) * 32 + lane] = s1; S[(kk + 2) * 32 + lane] = s2; S[(kk + 3) * 32 + lane] = s3;
+            o0 += s0 * qb[kk]; o1 += s1 * qb[kk + 1]; o2 += s2 * qb[kk + 2]; o3 += s3 * qb[kk + 3];
+            a0 += s0 * kn[kk]; a1 += s1 * kn[kk + 1]; a2 += s2 * kn[kk + 2]; a3 += s3 * kn[kk + 3];
         }
-        float delta = (float)((v[row * heads * V + (i64)h * V + d] - m) * be);
-        double acc = 0;
-        for (int kk = 0; kk < K; kk++) {
-            float s = S[kk * 32 + lane] + kq[kk] * delta;
-            S[kk * 32 + lane] = s;
-            acc += s * kq[K + kk];
+        for (; kk < K; kk++) {
+            float s0 = decay * S[kk * 32 + lane] + kc[kk] * delta;
+            S[kk * 32 + lane] = s0;
+            o0 += s0 * qb[kk];
+            a0 += s0 * kn[kk];
         }
-        o[row * heads * V + (i64)h * V + d] = (float)(acc * scale);
-        __syncwarp();
+        a = (a0 + a1) + (a2 + a3);
+        o[row * heads * V + (i64)h * V + d] = ((o0 + o1) + (o2 + o3)) * scale;
     }
 }
 
@@ -781,23 +795,25 @@ AMQT_EXPORT int amqt_delta_fwd(int batch, int seq, int heads, int K, int V, floa
     const float* q, const float* k, const float* v, const float* g, const float* beta, float* o, float* cps) {
     if (V % 32 != 0) return -2000;
     int chunks = (seq + chunk - 1) / chunk;
-    size_t shared = (size_t)(K * 32 + 2 * K) * sizeof(float);
+    size_t shared = (size_t)(K * 32 + 3 * K) * sizeof(float);
     if (shared > 48 * 1024) cudaFuncSetAttribute(k_delta_fwd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared);
     k_delta_fwd<<<batch * heads * (V / 32), 32, shared>>>(seq, heads, K, V, scale, chunk, chunks, q, k, v, g, beta, o, cps);
     return Status();
 }
 
-// The backward of one warp's 32 columns, a chunk at a time from the last: the
-// chunk's states are recomputed from its checkpoint into scratch (the state
-// before each step, and each step's δ and Sᵀk), then walked back. Gradients
-// on q, k, β and g sum over every column, so lanes reduce and add atomically.
+// The backward of 32 columns, a chunk at a time from the last: the states of
+// the chunk are recomputed from its checkpoint into scratch (the state before
+// each step, and the δ and Sᵀk of each step), then walked back. Gradients on
+// q and k sum over every column: each lane writes the share of its column for
+// every key into shared memory, and the lanes then sum the keys between them.
 __global__ void k_delta_bwd(int seq, int heads, int K, int V, float scale, int chunk, int chunks,
     const float* q, const float* k, const float* v, const float* g, const float* beta, const float* cps, const float* dO,
     float* dq, float* dk, float* dv, float* dg, float* dBeta, float* scratch) {
     extern __shared__ float sh[];
-    float* S = sh;                 // K × 32: the running state, then reused
+    float* S = sh;                 // K × 32: the running state, then the shares to sum
     float* dS = sh + K * 32;       // K × 32
-    float* kq = sh + 2 * K * 32;   // 2K
+    float* kb = sh + 2 * K * 32;   // 2K
+    float* qb = kb + 2 * K;        // K
     int groups = V / 32;
     int bh = blockIdx.x / groups;
     int grp = blockIdx.x % groups;
@@ -812,68 +828,124 @@ __global__ void k_delta_bwd(int seq, int heads, int K, int V, float scale, int c
         int t0 = c * chunk;
         int t1 = min(seq, t0 + chunk);
         const float* cp = cps + (((i64)b * chunks + c) * heads + h) * K * V;
-        for (int kk = 0; kk < K; kk++) S[kk * 32 + lane] = cp[kk * V + d];
+        __syncwarp();
+        for (int kk = lane; kk < K; kk += 32) kb[kk] = k[((i64)b * seq + t0) * heads * K + (i64)h * K + kk];
+        __syncwarp();
+        float a = 0.f;
+        for (int kk = 0; kk < K; kk++) {
+            float s = cp[kk * V + d];
+            S[kk * 32 + lane] = s;
+            a += s * kb[kk];
+        }
         for (int t = t0; t < t1; t++) {
             int local = t - t0;
             i64 row = (i64)b * seq + t;
+            const float* kc = kb + (local & 1) * K;
+            float* kn = kb + ((local + 1) & 1) * K;
+            bool more = t + 1 < t1;
             __syncwarp();
-            for (int kk = lane; kk < K; kk += 32) kq[kk] = k[row * heads * K + (i64)h * K + kk];
+            for (int kk = lane; kk < K; kk += 32) kn[kk] = more ? k[(row + 1) * heads * K + (i64)h * K + kk] : 0.f;
             __syncwarp();
             float decay = expf(g[row * heads + h]);
             float be = beta[row * heads + h];
-            double m = 0;
-            for (int kk = 0; kk < K; kk++) {
-                float s = S[kk * 32 + lane];
-                prev[((i64)local * K + kk) * 32 + lane] = s;
-                s *= decay;
-                S[kk * 32 + lane] = s;
-                m += s * kq[kk];
-            }
-            mems[local * 32 + lane] = (float)m;
-            float delta = (float)((v[row * heads * V + (i64)h * V + d] - m) * be);
+            float m = decay * a;
+            mems[local * 32 + lane] = m;
+            float delta = (v[row * heads * V + (i64)h * V + d] - m) * be;
             deltas[local * 32 + lane] = delta;
-            for (int kk = 0; kk < K; kk++) S[kk * 32 + lane] += kq[kk] * delta;
+            float* pw = prev + (i64)local * K * 32;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            int kk = 0;
+            for (; kk + 3 < K; kk += 4) {
+                float p0 = S[kk * 32 + lane], p1 = S[(kk + 1) * 32 + lane], p2 = S[(kk + 2) * 32 + lane], p3 = S[(kk + 3) * 32 + lane];
+                pw[kk * 32 + lane] = p0; pw[(kk + 1) * 32 + lane] = p1; pw[(kk + 2) * 32 + lane] = p2; pw[(kk + 3) * 32 + lane] = p3;
+                float s0 = decay * p0 + kc[kk] * delta, s1 = decay * p1 + kc[kk + 1] * delta;
+                float s2 = decay * p2 + kc[kk + 2] * delta, s3 = decay * p3 + kc[kk + 3] * delta;
+                S[kk * 32 + lane] = s0; S[(kk + 1) * 32 + lane] = s1; S[(kk + 2) * 32 + lane] = s2; S[(kk + 3) * 32 + lane] = s3;
+                a0 += s0 * kn[kk]; a1 += s1 * kn[kk + 1]; a2 += s2 * kn[kk + 2]; a3 += s3 * kn[kk + 3];
+            }
+            for (; kk < K; kk++) {
+                float p0 = S[kk * 32 + lane];
+                pw[kk * 32 + lane] = p0;
+                float s0 = decay * p0 + kc[kk] * delta;
+                S[kk * 32 + lane] = s0;
+                a0 += s0 * kn[kk];
+            }
+            a = (a0 + a1) + (a2 + a3);
         }
         for (int t = t1 - 1; t >= t0; t--) {
             int local = t - t0;
             i64 row = (i64)b * seq + t;
             __syncwarp();
             for (int kk = lane; kk < K; kk += 32) {
-                kq[kk] = k[row * heads * K + (i64)h * K + kk];
-                kq[K + kk] = q[row * heads * K + (i64)h * K + kk];
+                kb[kk] = k[row * heads * K + (i64)h * K + kk];
+                qb[kk] = q[row * heads * K + (i64)h * K + kk];
             }
             __syncwarp();
             float decay = expf(g[row * heads + h]);
             float be = beta[row * heads + h];
             float delta = deltas[local * 32 + lane];
             float dov = dO[row * heads * V + (i64)h * V + d];
+            float sdov = scale * dov;
             const float* pv = prev + (i64)local * K * 32;
-            // dq = scale·S_t·dO (summed over columns); dS += scale·q ⊗ dO
-            for (int kk = 0; kk < K; kk++) {
-                float st = decay * pv[kk * 32 + lane] + kq[kk] * delta;
-                float part = warp_sum(st * dov);
-                if (lane == 0) atomicAdd(&dq[row * heads * K + (i64)h * K + kk], part * scale);
-                dS[kk * 32 + lane] += scale * kq[K + kk] * dov;
+            // dq = scale·S_t·dO (summed over columns); dS += scale·q ⊗ dO; dδ = dSᵀk
+            float e0 = 0.f, e1 = 0.f, e2 = 0.f, e3 = 0.f;
+            int kk = 0;
+            for (; kk + 3 < K; kk += 4) {
+                S[kk * 32 + lane] = (decay * pv[kk * 32 + lane] + kb[kk] * delta) * sdov;
+                S[(kk + 1) * 32 + lane] = (decay * pv[(kk + 1) * 32 + lane] + kb[kk + 1] * delta) * sdov;
+                S[(kk + 2) * 32 + lane] = (decay * pv[(kk + 2) * 32 + lane] + kb[kk + 2] * delta) * sdov;
+                S[(kk + 3) * 32 + lane] = (decay * pv[(kk + 3) * 32 + lane] + kb[kk + 3] * delta) * sdov;
+                float d0 = dS[kk * 32 + lane] + qb[kk] * sdov, d1 = dS[(kk + 1) * 32 + lane] + qb[kk + 1] * sdov;
+                float d2 = dS[(kk + 2) * 32 + lane] + qb[kk + 2] * sdov, d3 = dS[(kk + 3) * 32 + lane] + qb[kk + 3] * sdov;
+                dS[kk * 32 + lane] = d0; dS[(kk + 1) * 32 + lane] = d1; dS[(kk + 2) * 32 + lane] = d2; dS[(kk + 3) * 32 + lane] = d3;
+                e0 += d0 * kb[kk]; e1 += d1 * kb[kk + 1]; e2 += d2 * kb[kk + 2]; e3 += d3 * kb[kk + 3];
             }
-            // dδ = dSᵀk
-            double dDelta = 0;
-            for (int kk = 0; kk < K; kk++) dDelta += (double)dS[kk * 32 + lane] * kq[kk];
-            dv[row * heads * V + (i64)h * V + d] += (float)(be * dDelta);
-            float bPart = warp_sum((float)(dDelta * (v[row * heads * V + (i64)h * V + d] - mems[local * 32 + lane])));
+            for (; kk < K; kk++) {
+                S[kk * 32 + lane] = (decay * pv[kk * 32 + lane] + kb[kk] * delta) * sdov;
+                float d0 = dS[kk * 32 + lane] + qb[kk] * sdov;
+                dS[kk * 32 + lane] = d0;
+                e0 += d0 * kb[kk];
+            }
+            float dDelta = (e0 + e1) + (e2 + e3);
+            __syncwarp();
+            for (kk = lane; kk < K; kk += 32) {
+                float s = 0.f;
+                for (int l = 0; l < 32; l++) s += S[kk * 32 + l];
+                atomicAdd(&dq[row * heads * K + (i64)h * K + kk], s);
+            }
+            __syncwarp();
+            dv[row * heads * V + (i64)h * V + d] += be * dDelta;
+            float bPart = warp_sum(dDelta * (v[row * heads * V + (i64)h * V + d] - mems[local * 32 + lane]));
             if (lane == 0) atomicAdd(&dBeta[row * heads + h], bPart);
-            float dm = (float)(-be * dDelta);
+            float dm = -be * dDelta;
+            float ddm = decay * dm;
             // dk = dS·δ + S'·dm;  dS' = dS + k ⊗ dm;  dg = Σ dS'⊙prev · decay;  dS ← decay·dS'
-            double accA = 0;
-            for (int kk = 0; kk < K; kk++) {
-                float sPrev = pv[kk * 32 + lane];
-                float ds = dS[kk * 32 + lane];
-                float part = warp_sum(ds * delta + decay * sPrev * dm);
-                if (lane == 0) atomicAdd(&dk[row * heads * K + (i64)h * K + kk], part);
-                float dsp = ds + kq[kk] * dm;
-                accA += (double)dsp * sPrev;
-                dS[kk * 32 + lane] = dsp * decay;
+            float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+            for (kk = 0; kk + 3 < K; kk += 4) {
+                float p0 = pv[kk * 32 + lane], p1 = pv[(kk + 1) * 32 + lane], p2 = pv[(kk + 2) * 32 + lane], p3 = pv[(kk + 3) * 32 + lane];
+                float d0 = dS[kk * 32 + lane], d1 = dS[(kk + 1) * 32 + lane], d2 = dS[(kk + 2) * 32 + lane], d3 = dS[(kk + 3) * 32 + lane];
+                S[kk * 32 + lane] = d0 * delta + p0 * ddm; S[(kk + 1) * 32 + lane] = d1 * delta + p1 * ddm;
+                S[(kk + 2) * 32 + lane] = d2 * delta + p2 * ddm; S[(kk + 3) * 32 + lane] = d3 * delta + p3 * ddm;
+                d0 += kb[kk] * dm; d1 += kb[kk + 1] * dm; d2 += kb[kk + 2] * dm; d3 += kb[kk + 3] * dm;
+                g0 += d0 * p0; g1 += d1 * p1; g2 += d2 * p2; g3 += d3 * p3;
+                dS[kk * 32 + lane] = d0 * decay; dS[(kk + 1) * 32 + lane] = d1 * decay;
+                dS[(kk + 2) * 32 + lane] = d2 * decay; dS[(kk + 3) * 32 + lane] = d3 * decay;
             }
-            float aPart = warp_sum((float)accA);
+            for (; kk < K; kk++) {
+                float p0 = pv[kk * 32 + lane];
+                float d0 = dS[kk * 32 + lane];
+                S[kk * 32 + lane] = d0 * delta + p0 * ddm;
+                d0 += kb[kk] * dm;
+                g0 += d0 * p0;
+                dS[kk * 32 + lane] = d0 * decay;
+            }
+            __syncwarp();
+            for (kk = lane; kk < K; kk += 32) {
+                float s = 0.f;
+                for (int l = 0; l < 32; l++) s += S[kk * 32 + l];
+                atomicAdd(&dk[row * heads * K + (i64)h * K + kk], s);
+            }
+            float aPart = warp_sum((g0 + g1) + (g2 + g3));
             if (lane == 0) atomicAdd(&dg[row * heads + h], aPart * decay);
         }
     }
@@ -888,7 +960,7 @@ AMQT_EXPORT int amqt_delta_bwd(int batch, int seq, int heads, int K, int V, floa
     float* dq, float* dk, float* dv, float* dg, float* dBeta, float* scratch) {
     if (V % 32 != 0) return -2000;
     int chunks = (seq + chunk - 1) / chunk;
-    size_t shared = (size_t)(2 * K * 32 + 2 * K) * sizeof(float);
+    size_t shared = (size_t)(2 * K * 32 + 3 * K) * sizeof(float);
     if (shared > 48 * 1024) cudaFuncSetAttribute(k_delta_bwd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared);
     k_delta_bwd<<<batch * heads * (V / 32), 32, shared>>>(seq, heads, K, V, scale, chunk, chunks,
         q, k, v, g, beta, cps, dO, dq, dk, dv, dg, dBeta, scratch);

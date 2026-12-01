@@ -142,7 +142,7 @@ the stack) agreed with central differences within 5%, most within 0.2%.
 | 40 | 2.626 | 3.028 |
 | 60 | 2.350 | 3.000 |
 
-Each step (4,096 tokens) took 3.2 s, about 1,250 tokens a second, in f32 with layer recomputation, using
+Each step (4,096 tokens) took 3.2 s (1.33 s since, see below), about 1,250 tokens a second, in f32 with layer recomputation, using
 25.7 GB of the GPU. A checkpoint (3 GB of weights, 6 GB of moments) took 7 to 11 s to write. Asked
 to continue `An AMQL container stores`, the base model repeats "stores data in a database"; with the
 patch it writes in the docs' own manner about what a container holds and `config.json` (the style
@@ -157,8 +157,25 @@ One defect was found and fixed by this run: renaming a freshly written 3 GB chec
 refused by Windows (a scanner holding the new file) and stopped the run; checkpoint renames and
 deletes are now retried for about half a minute.
 
+**Where the time goes** (`--profile`, which synchronises the device after every kernel and prints
+each kernel's share). The run above spent 64% of each step in the delta rule (47% backward, 17%
+forward) and 12% in matrix products. The delta-rule kernels were then rewritten: one pass over the
+state per token instead of two, single-precision sums in four chains instead of one double-precision
+chain, and the per-key sums over columns shared between the lanes instead of made by one. Same
+settings, same ten steps, losses identical to the four places printed:
+
+| | Step | Tokens a second | Delta rule forward | Delta rule backward | Products |
+|---|---|---|---|---|---|
+| Before | 3.3 s | 1,230 | 9.3 ms a call | 51 ms a call | 0.46 s a step |
+| After | 1.33 s | 3,040 | 1.1 ms | 12 ms | 0.45 s |
+| After, `--tf32` | 1.2 s | 3,400 | 1.1 ms | 12 ms | 0.31 s |
+
+With `--tf32` the losses differ from f32 in the third or fourth decimal place over these ten steps.
+What is left is about a third delta-rule backward, a third products (a quarter with `--tf32`) and a
+third everything else, so half-precision products would now save at most about 0.2 s a step.
+
 Not yet measured: the CPU backend on a real model beyond its tests (it is checked against CUDA
-operation by operation, and on a small hybrid model end to end), `--tf32`, `--no-recompute`, longer
+operation by operation, and on a small hybrid model end to end), `--no-recompute`, longer
 runs, and any task benchmark of a trained model.
 
 ## Memory

@@ -680,6 +680,7 @@ public static class CommandCatalog
             Opt("evalEvery", "--eval-every", EditorKind.Int, "50"),
             Opt("device", "--device", EditorKind.Text, "auto", "auto, cuda or cpu."),
             Flag("tf32", "--tf32", "TF32 tensor cores for the products: faster, less exact."),
+            Flag("profile", "--profile", "Time every CUDA kernel and print the shares at the end."),
             Flag("eos", "--eos", "End every example with the end-of-sequence token."),
             Opt("bake", "--bake new container", EditorKind.Directory, "", "Also write a copy of the container with the training baked in."),
             TokenizerParam,

@@ -121,11 +121,43 @@ public sealed class CudaBackend : IBackend
         return $"cuda ({total / (1L << 30)} GiB, {free / (1L << 30)} GiB free)";
     }
 
+    private static bool s_profile;
+    private static long s_last;
+    private static readonly Dictionary<string, (long Ticks, long Calls)> s_times = new();
+
+    /// <summary>
+    /// When set, the device is synchronised after every kernel and the time since
+    /// the previous kernel is charged to it. Slows a run slightly; for measuring only.
+    /// </summary>
+    public static bool Profile
+    {
+        get => s_profile;
+        set
+        {
+            s_profile = value;
+            s_times.Clear();
+            s_last = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+    }
+
+    /// <summary>Seconds and calls by kernel since <see cref="Profile"/> was set, largest first.</summary>
+    public static IReadOnlyList<(string Kernel, double Seconds, long Calls)> ProfileReport() =>
+        s_times.Select(e => (e.Key, e.Value.Ticks / (double)System.Diagnostics.Stopwatch.Frequency, e.Value.Calls))
+            .OrderByDescending(e => e.Item2).ToList();
+
     private static void Check(int rc, string what)
     {
         if (rc != 0)
         {
             throw new InvalidOperationException($"CUDA {what} failed ({rc})");
+        }
+        if (s_profile)
+        {
+            TrainNative.amqt_sync();
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            s_times.TryGetValue(what, out var t);
+            s_times[what] = (t.Ticks + now - s_last, t.Calls + 1);
+            s_last = now;
         }
     }
 

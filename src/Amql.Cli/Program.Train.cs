@@ -379,7 +379,19 @@ internal static partial class Program
         try
         {
             var trainer = new Trainer(model, state, train, eval, outDir, Log);
+            CudaBackend.Profile = HasOption(args, "--profile") && model.Backend is CudaBackend;
             var final = trainer.Run(pause);
+            if (HasOption(args, "--profile"))
+            {
+                Console.WriteLine();
+                Console.WriteLine("kernel                     seconds   calls   share");
+                var rows = CudaBackend.ProfileReport();
+                double total = rows.Sum(r => r.Seconds);
+                foreach (var (kernel, seconds, calls) in rows.Take(24))
+                {
+                    Console.WriteLine($"{kernel,-24} {seconds,9:F2} {calls,7} {seconds / Math.Max(total, 1e-9),7:P1}");
+                }
+            }
             if (!final.Finished)
             {
                 Console.WriteLine();

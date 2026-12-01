@@ -3283,7 +3283,7 @@ internal static partial class Program
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
-                              [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--bake <new-container>]
+                              [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile] [--bake <new-container>]
               amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …]
               amql-cli train status <run-dir>
               amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--bake <new-container>]
