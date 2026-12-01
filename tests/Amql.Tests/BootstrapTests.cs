@@ -294,6 +294,102 @@ public class BootstrapTests
         Assert.Contains("no operator", e.Message);
     }
 
+    /// <summary>The made-up source again as another architecture: every name of its own changed, nothing else.</summary>
+    private static string WriteAs(string root, string type, string prefix, Func<string, string>? change = null)
+    {
+        string dir = Path.Combine(root, "models", type);
+        Directory.CreateDirectory(dir);
+        string Rename(string s) => s.Replace("Zorb", prefix).Replace("zorb", type);
+        File.WriteAllText(Path.Combine(dir, $"configuration_{type}.py"), Rename(Configuration));
+        File.WriteAllText(Path.Combine(dir, $"modeling_{type}.py"), (change ?? (s => s))(Rename(Modeling)));
+        return root;
+    }
+
+    [Fact]
+    public void The_Same_Code_Under_Another_Name_Is_Computed_As_The_Family_It_Is()
+    {
+        using var dir = new TempDir();
+        string src = Path.Combine(dir.Path, "src");
+        // "gemma" stands for a family this build has an entry for; "gemmoid" is its code renamed.
+        WriteAs(src, "gemma", "Gemma");
+        WriteAs(src, "gemmoid", "Gemmoid");
+        var known = new[] { ArchSource.Load(src, "gemma") };
+        var q = new ArchQuestionnaire(ArchSource.Load(src, "gemmoid"), null, null, known);
+        Assert.Equal("gemma", q.ComputedAs);
+        Assert.Equal(1.0, q.Kin!.Value.Share);
+        Assert.True(q.Skipped("conventions") && q.Skipped("features"));     // nothing left to ask
+        var definition = ArchitectureDefinition.Parse(q.Build().ToJson());
+        Assert.Equal("gemma", definition.ComputedAs);
+        Assert.Empty(definition.Conventions);
+        Assert.True(definition.ToConventions().EmbedScaleSqrtHidden);          // the family's own, from the table
+        Assert.Contains("gemmoid as gemma", definition.ToConventions().Provenance["embed_scale"]);
+
+        // The zoo's Gemma with only its model_type changed: unknown, it runs with the plain defaults and is wrong;
+        // computed as gemma, it is transformers' model again.
+        string model = Path.Combine(dir.Path, "ckpt");
+        string zoo = Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", "gemma");
+        Directory.CreateDirectory(model);
+        File.Copy(Path.Combine(zoo, "model.safetensors"), Path.Combine(model, "model.safetensors"));
+        var config = JsonNode.Parse(File.ReadAllText(Path.Combine(zoo, "config.json")))!.AsObject();
+        config["model_type"] = "gemmoid";
+        File.WriteAllText(Path.Combine(model, "config.json"), config.ToJsonString());
+        var options = new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false };
+        var (ids, golden) = ArchZooTests.Golden("gemma");
+        string plain = Path.Combine(dir.Path, "plain"), kin = Path.Combine(dir.Path, "kin");
+        ModelToContainer.Encode(model, plain, "gemmoid", options);
+        Assert.True(ArchZooTests.WorstDiff(ArchZooTests.RunPrefill(plain, ids), golden) > 1e-2);
+        ModelToContainer.Encode(model, kin, "gemmoid", options with { Architecture = definition });
+        Assert.True(ArchZooTests.WorstDiff(ArchZooTests.RunPrefill(kin, ids), golden) < 2e-3);
+        // The config kept for export still says what the checkpoint is.
+        Assert.Contains("gemmoid", File.ReadAllText(Path.Combine(kin, ModelToContainer.SourceConfigFile)));
+
+        Assert.Throws<ModelConfigException>(() => ArchitectureDefinition.Parse(
+            """{"schema":"amql.architecture/1","model_type":"x","computed_as":"not_a_family"}"""));
+    }
+
+    [Fact]
+    public void Near_Kinship_Stands_Only_When_The_Conventions_Read_Agree()
+    {
+        using var dir = new TempDir();
+        string src = Path.Combine(dir.Path, "src");
+        WriteAs(src, "gemma", "Gemma");
+        // One line of arithmetic differs: this norm multiplies by w, not 1 + w.
+        WriteAs(src, "gemmish", "Gemmish", s => s.Replace("return y * (1.0 + self.weight)", "return y * self.weight"));
+        var known = new[] { ArchSource.Load(src, "gemma") };
+        ArchQuestionnaire Ask(out ArchSource source)
+        {
+            source = ArchSource.Load(src, "gemmish");
+            return new ArchQuestionnaire(source, null, null, known);
+        }
+
+        var q = Ask(out var s1);
+        Assert.Null(q.ComputedAs);
+        Assert.InRange(q.Kin!.Value.Share, ArchQuestionnaire.KinShare, 0.999);
+        Assert.Equal("kinship", q.Questions[0].Id);
+        Assert.Contains("return y * self.weight", q.Questions[0].User);
+        Assert.Contains("return y * (1.0 + self.weight)", q.Questions[0].User);
+        int differing = s1.Digest.First(d => d.Text.Contains("return y * self.weight")).Number;
+        int shared = s1.Digest.First(d => d.Text.Contains("self.eps = eps")).Number;
+        // "different" must point at a line that does differ.
+        Assert.Throws<ArchAnswerException>(() => q.Answer("kinship", "{\"kinship\":{\"answer\":\"different\",\"line\":" + shared + "}}"));
+        q.Answer("kinship", "{\"kinship\":{\"answer\":\"different\",\"line\":" + differing + "}}");
+        Assert.False(q.Skipped("conventions"));
+        Assert.Null(q.Build().ComputedAs);
+
+        // A reader that waves the difference through is not taken at its word: the conventions it then
+        // reads from this source (norm times w) are not gemma's, so the architecture is judged on its own.
+        q = Ask(out var s2);
+        q.Answer("kinship", """{"kinship":{"answer":"same","line":0}}""");
+        Assert.False(q.Skipped("conventions"));
+        var reply = JsonNode.Parse(ConventionsReply(s2, normWeight: "w", normLine: 0))!.AsObject();
+        q.Answer("conventions", reply.ToJsonString());
+        q.Answer("features", NoFeatures);
+        var definition = q.Build();
+        Assert.Null(definition.ComputedAs);
+        Assert.Contains(q.Notes, n => n.StartsWith("not computed as 'gemma'"));
+        Assert.Equal("sqrt_hidden", definition.Conventions["embed_scale"]!.GetValue<string>());
+    }
+
     /// <summary>The zoo's Gemma under other names: a checkpoint this build cannot read without a definition.</summary>
     private static string Disguise(string outDir)
     {

@@ -43,6 +43,12 @@ public sealed record FamilyConventions
         return Parse(entry, $"family-conventions.json[{modelType}]");
     }
 
+    /// <summary>The families the table has an entry for.</summary>
+    public static IReadOnlyCollection<string> Known => Table.Value.Keys;
+
+    /// <summary>A family's entry as written, or null.</summary>
+    public static JsonElement? Entry(string modelType) => Table.Value.TryGetValue(modelType, out var entry) ? entry : null;
+
     /// <summary>The conventions one entry states, each recorded as coming from <paramref name="source"/>.</summary>
     public static FamilyConventions Parse(JsonElement entry, string source)
     {

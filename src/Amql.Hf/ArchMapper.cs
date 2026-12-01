@@ -52,7 +52,7 @@ public static partial class ArchMapper
         // ── the stack's tensors and the role each plays ──────────────────
         // Bound first: which norms, biases, gates and fusions exist is read
         // from the tensors themselves, and every later judgement leans on it.
-        var conventions = options.Architecture is { Conventions.Count: > 0 } architecture
+        var conventions = options.Architecture is { } architecture && (architecture.Conventions.Count > 0 || architecture.ComputedAs is not null)
             ? architecture.ToConventions()
             : FamilyConventions.For(facts.ModelType);
         var (stackTensors, fused) = BindLayers(inventory, prefix, facts);

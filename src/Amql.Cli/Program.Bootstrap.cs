@@ -113,7 +113,7 @@ internal static partial class Program
     private static void PrintDefinition(ArchitectureDefinition definition, ArchQuestionnaire questionnaire)
     {
         Console.WriteLine();
-        Console.WriteLine($"architecture: {definition.ModelType}");
+        Console.WriteLine($"architecture: {definition.ModelType}{(definition.ComputedAs is { } kin ? $", computed as {kin}" : "")}");
         foreach (var note in questionnaire.Notes)
         {
             Console.WriteLine($"  note:       {note}");
@@ -130,7 +130,11 @@ internal static partial class Program
                 Console.WriteLine($"              {role,-14} {stem}");
             }
         }
-        if (definition.Conventions.Count == 0)
+        if (definition.Conventions.Count == 0 && definition.ComputedAs is not null)
+        {
+            Console.WriteLine($"  conventions: those of {definition.ComputedAs}");
+        }
+        else if (definition.Conventions.Count == 0)
         {
             Console.WriteLine("  conventions: the defaults (norm times w, unscaled embeddings, half-split rotary pairs, scores over the root of head_dim)");
         }
@@ -166,7 +170,24 @@ internal static partial class Program
         log.WriteLine($"source:       {string.Join(", ", source.Provenance.Select(p => p.Path))}");
         log.WriteLine($"              entry {source.Entry}, config {source.ConfigClass ?? "none found"}; {source.Included.Count} classes and functions, " +
                       $"{source.Digest.Count} lines of code{(source.Omitted.Count > 0 ? $"; left out for size: {string.Join(", ", source.Omitted)}" : "")}");
-        questionnaire = new ArchQuestionnaire(source, text, tensors);
+        // The families this build already imports, read from the same tree: an architecture that is
+        // one of them under another name is computed as that one.
+        var known = new List<ArchSource>();
+        if (!HasOption(args, "--known") && !FamilyConventions.Known.Contains(modelType))
+        {
+            foreach (string family in FamilyConventions.Known)
+            {
+                try
+                {
+                    known.Add(ArchSource.Load(sourceRoot, family, null, IntOption(args, "--max-source-chars", 120_000)));
+                }
+                catch (ModelConfigException)
+                {
+                    // Not in this source tree.
+                }
+            }
+        }
+        questionnaire = new ArchQuestionnaire(source, text, tensors, known);
 
         string? showDir = OptionValue(args, "--show-prompts");
         string? answersDir = OptionValue(args, "--answers");
@@ -181,6 +202,10 @@ internal static partial class Program
         string? readBy = null;
         foreach (var question in questionnaire.Questions)
         {
+            if (questionnaire.Skipped(question.Id))
+            {
+                continue;
+            }
             if (showDir is not null)
             {
                 Directory.CreateDirectory(showDir);

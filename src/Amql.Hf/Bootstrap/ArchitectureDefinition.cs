@@ -30,6 +30,11 @@ public sealed class ArchitectureDefinition
 
     public required string ModelType { get; init; }
 
+    /// <summary>A family this build already imports whose source this architecture's is, name for name:
+    /// import treats the checkpoint as that family wherever it goes by a family's name, and that
+    /// family's conventions apply under this definition's own. Null: judged on its own.</summary>
+    public string? ComputedAs { get; init; }
+
     /// <summary>Standard config key → the key this checkpoint's config uses for it.</summary>
     public Dictionary<string, string> ConfigKeys { get; init; } = new(StringComparer.Ordinal);
 
@@ -143,7 +148,7 @@ public sealed class ArchitectureDefinition
         ModelConfigException Bad(string what) => new($"{source}: {what}");
         foreach (var member in o)
         {
-            if (member.Key is not ("schema" or "model_type" or "config" or "tensors" or "conventions" or "unserved" or "evidence" or "source"))
+            if (member.Key is not ("schema" or "model_type" or "computed_as" or "config" or "tensors" or "conventions" or "unserved" or "evidence" or "source"))
             {
                 throw Bad($"unknown member '{member.Key}'");
             }
@@ -153,6 +158,11 @@ public sealed class ArchitectureDefinition
             throw Bad($"schema is not '{Schema}'");
         }
         string modelType = Text(o["model_type"], "model_type");
+        string? computedAs = o["computed_as"] is null ? null : Text(o["computed_as"], "computed_as");
+        if (computedAs is not null && !FamilyConventions.Known.Contains(computedAs))
+        {
+            throw Bad($"computed_as '{computedAs}' is not a family this build has an entry for");
+        }
 
         string Text(JsonNode? node, string what)
         {
@@ -282,6 +292,7 @@ public sealed class ArchitectureDefinition
         return new ArchitectureDefinition
         {
             ModelType = modelType,
+            ComputedAs = computedAs,
             ConfigKeys = keys,
             ConfigDefaults = defaults,
             Tensors = tensors,
@@ -324,6 +335,10 @@ public sealed class ArchitectureDefinition
     public string ToJson()
     {
         var o = new JsonObject { ["schema"] = Schema, ["model_type"] = ModelType };
+        if (ComputedAs is not null)
+        {
+            o["computed_as"] = ComputedAs;
+        }
         if (ConfigKeys.Count > 0 || ConfigDefaults.Count > 0)
         {
             o["config"] = new JsonObject
@@ -376,6 +391,11 @@ public sealed class ArchitectureDefinition
     public JsonObject ApplyToConfig(JsonObject text)
     {
         var result = (JsonObject)text.DeepClone();
+        if (ComputedAs is not null)
+        {
+            // Read as the family it is computed as; the config kept for export still says what it is.
+            result["model_type"] = ComputedAs;
+        }
         foreach (var (standard, actual) in ConfigKeys)
         {
             if (!result.ContainsKey(standard) && text[actual] is { } value &&
@@ -397,8 +417,20 @@ public sealed class ArchitectureDefinition
     /// <summary>The conventions as the importer reads them, each marked as coming from this definition.</summary>
     public FamilyConventions ToConventions()
     {
-        var entry = JsonDocument.Parse(new JsonObject(Conventions.Select(k => KeyValuePair.Create(k.Key, k.Value?.DeepClone()))).ToJsonString()).RootElement;
-        return FamilyConventions.Parse(entry, $"{ContainerFile}[{ModelType}]");
+        var facts = new JsonObject();
+        if (ComputedAs is not null && FamilyConventions.Entry(ComputedAs) is { } family)
+        {
+            foreach (var fact in family.EnumerateObject())
+            {
+                facts[fact.Name] = JsonNode.Parse(fact.Value.GetRawText());
+            }
+        }
+        foreach (var (fact, value) in Conventions)
+        {
+            facts[fact] = value?.DeepClone();
+        }
+        return FamilyConventions.Parse(JsonDocument.Parse(facts.ToJsonString()).RootElement,
+            ComputedAs is null ? $"{ContainerFile}[{ModelType}]" : $"{ContainerFile}[{ModelType} as {ComputedAs}]");
     }
 
     /// <summary>The spelling the importer reads each norm site under, which depends on which sites the layer has.</summary>

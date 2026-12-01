@@ -304,6 +304,54 @@ public sealed class ArchSource
         Included = kept.OrderBy(k => _files.IndexOf(k.File)).ThenBy(k => k.Block.StartLine).Select(k => k.Block.Name).ToList();
     }
 
+    /// <summary>
+    /// The modelling code (not the configuration) with the architecture's own name replaced, a
+    /// line an entry: two architectures that are one piece of code under two names give the same lines.
+    /// </summary>
+    public IReadOnlyList<DigestLine> Renamed()
+    {
+        string prefix = Regex.Replace(Entry, "(ForCausalLM|LMHeadModel|TextModel|ForConditionalGeneration|Model)$", string.Empty);
+        string type = Regex.Replace(ModelType, "_text$", string.Empty);
+        string Rename(string text)
+        {
+            if (prefix.Length > 0)
+            {
+                text = text.Replace(prefix, "Arch", StringComparison.Ordinal);
+            }
+            return text.Replace(type, "arch", StringComparison.Ordinal);
+        }
+        return Digest.Where(d => !Path.GetFileName(d.File).StartsWith("configuration_", StringComparison.Ordinal))
+            .Select(d => d with { Text = Rename(d.Text) }).ToList();
+    }
+
+    /// <summary>How much of this architecture's modelling code another's is, line for line once each
+    /// one's own name is taken out (1: the same code), with the lines only this one has and the
+    /// lines only the other has.</summary>
+    public (double Share, IReadOnlyList<DigestLine> Own, IReadOnlyList<string> Theirs) Compare(ArchSource other)
+    {
+        var mine = Renamed();
+        var theirs = other.Renamed().Select(d => d.Text.Trim()).ToList();
+        var pool = theirs.GroupBy(t => t, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+        var own = new List<DigestLine>();
+        int common = 0;
+        foreach (var line in mine)
+        {
+            string text = line.Text.Trim();
+            if (pool.TryGetValue(text, out int left) && left > 0)
+            {
+                pool[text] = left - 1;
+                common++;
+            }
+            else
+            {
+                own.Add(line);
+            }
+        }
+        var onlyTheirs = pool.Where(p => p.Value > 0).SelectMany(p => Enumerable.Repeat(p.Key, p.Value)).ToList();
+        int union = mine.Count + theirs.Count - common;
+        return (union == 0 ? 0 : (double)common / union, own, onlyTheirs);
+    }
+
     /// <summary>The digest as text: <c>123| code</c>.</summary>
     public string DigestText()
     {

@@ -48,10 +48,19 @@ public static class ModelToContainer
         }
         options = options with { Architecture = architecture };
         var facts = adapted ? null : ModelConfig.ReadTextFacts(configPath, architecture);
-        if (architecture is not null && facts!.ModelType != architecture.ModelType && facts.WrapperModelType != architecture.ModelType)
+        if (architecture is not null)
         {
-            throw new ModelConfigException(
-                $"the architecture definition is for model_type '{architecture.ModelType}', the checkpoint is '{facts.ModelType}'");
+            // Against the config as written: under computed_as the facts already carry the other family's name.
+            using var written = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(configPath));
+            var root = written.RootElement;
+            string? Type(System.Text.Json.JsonElement o) => o.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                o.TryGetProperty("model_type", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.String ? t.GetString() : null;
+            string? textType = root.TryGetProperty("text_config", out var nested) ? Type(nested) : null;
+            if (Type(root) != architecture.ModelType && textType != architecture.ModelType)
+            {
+                throw new ModelConfigException(
+                    $"the architecture definition is for model_type '{architecture.ModelType}', the checkpoint is '{textType ?? Type(root)}'");
+            }
         }
         using var inventory = architecture?.Tensors is null
             ? HfInventory.Open(modelDir)

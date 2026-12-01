@@ -46,6 +46,11 @@ public sealed class ArchQuestionnaire
     private readonly List<string> _unserved = new();
     private readonly List<string> _notes = new();
     private ArchitectureDefinition.TensorNaming? _naming;
+    private string? _computedAs;
+    private string? _kinCandidate;   // read as the same computation; kept only if the conventions read agree
+    private (string Family, double Share)? _kin;
+    private List<string> _unplaced = new();
+    private IReadOnlyList<DigestLine> _kinOwn = Array.Empty<DigestLine>();
 
     // The tensors question's candidates.
     private List<string> _stacks = new();
@@ -62,9 +67,23 @@ public sealed class ArchQuestionnaire
     /// <summary>What was decided without asking, and what was noticed on the way.</summary>
     public IReadOnlyList<string> Notes => _notes;
 
+    /// <summary>A family counts as kin, and the model is asked about the difference, from this share of common code.</summary>
+    public const double KinShare = 0.8;
+
+    /// <summary>The known family this architecture is computed as, once that is settled.</summary>
+    public string? ComputedAs => _computedAs;
+
+    /// <summary>The nearest family this build already imports, and the share of code in common.</summary>
+    public (string Family, double Share)? Kin => _kin;
+
+    /// <summary>Whether a question no longer needs asking: an architecture computed as a known family takes that family's conventions.</summary>
+    public bool Skipped(string questionId) => _computedAs is not null && questionId is "conventions" or "features";
+
     /// <param name="textConfig">The checkpoint's text config as written (null: source only).</param>
     /// <param name="tensors">The checkpoint's tensors (empty: source only, no naming is judged).</param>
-    public ArchQuestionnaire(ArchSource source, JsonObject? textConfig, IReadOnlyList<(string Name, long[] Shape)>? tensors = null)
+    /// <param name="known">The sources of families this build already imports, to compare with.</param>
+    public ArchQuestionnaire(ArchSource source, JsonObject? textConfig, IReadOnlyList<(string Name, long[] Shape)>? tensors = null,
+        IReadOnlyList<ArchSource>? known = null)
     {
         _source = source;
         ModelType = source.ModelType;
@@ -75,6 +94,100 @@ public sealed class ArchQuestionnaire
         PlanTensors();
         _questions.Insert(0, new ArchQuestion("conventions", SystemPrompt, Preamble() + ConventionsText, ConventionsSchema()));
         _questions.Insert(1, new ArchQuestion("features", SystemPrompt, Preamble() + FeaturesText, FeaturesSchema()));
+        PlanKinship(known ?? Array.Empty<ArchSource>());
+    }
+
+    // ── kinship with a family this build already runs ────────────────────
+
+    private void PlanKinship(IReadOnlyList<ArchSource> known)
+    {
+        (ArchSource Source, double Share, IReadOnlyList<DigestLine> Own, IReadOnlyList<string> Theirs)? best = null;
+        foreach (var other in known.Where(k => k.ModelType != ModelType))
+        {
+            var (share, own, theirs) = _source.Compare(other);
+            if (best is null || share > best.Value.Share)
+            {
+                best = (other, share, own, theirs);
+            }
+        }
+        if (best is not { } b)
+        {
+            return;
+        }
+        _kin = (b.Source.ModelType, b.Share);
+        if (b.Own.Count == 0 && b.Theirs.Count == 0)
+        {
+            // The same code under another name: no question to ask.
+            _computedAs = b.Source.ModelType;
+            _notes.Add($"the modelling code is '{b.Source.ModelType}''s line for line once each one's own name is taken out: computed as '{b.Source.ModelType}'");
+            return;
+        }
+        if (b.Share < KinShare)
+        {
+            _notes.Add($"nearest family this build imports: '{b.Source.ModelType}', {b.Share:P0} of the code in common (judged on its own)");
+            return;
+        }
+        _kinOwn = b.Own;
+        var sb = new StringBuilder(Preamble());
+        sb.Append("KINSHIP. The architecture '").Append(b.Source.ModelType).Append("' is already supported. ")
+          .Append($"{b.Share:P0}").Append(" of the code above is the same as its code, line for line, once each architecture's own name is written as Arch.\n\n");
+        sb.Append("Lines only this architecture has (numbered as above):\n");
+        foreach (var line in b.Own.Take(120))
+        {
+            sb.Append(line.Number).Append("| ").Append(line.Text).Append('\n');
+        }
+        sb.Append("\nLines only '").Append(b.Source.ModelType).Append("' has:\n");
+        foreach (string line in b.Theirs.Take(120))
+        {
+            sb.Append("  ").Append(line).Append('\n');
+        }
+        sb.Append("\nQUESTIONNAIRE. Do these differences change what the text decoder computes from a checkpoint (the arithmetic of the forward pass)? " +
+                  "Answer `same` when they are only names, type annotations, argument passing, caching, losses or generation helpers, so that a checkpoint of " +
+                  "this architecture runs exactly as one of '").Append(b.Source.ModelType).Append("' does. Answer `different` when the forward pass computes " +
+                  "something else, and give in `line` the number of a line above that shows it (0 for `same`).\n");
+        _questions.Insert(0, new ArchQuestion("kinship", SystemPrompt, sb.ToString(), Obj(("kinship", Cited("same", "different")))));
+    }
+
+    private void AnswerKinship(JsonObject o, JsonObject schema)
+    {
+        var (answer, line) = CitedAnswer(o, schema, "kinship");
+        if (answer == "different")
+        {
+            if (line is null || !_kinOwn.Any(l => l.Number == line.Number))
+            {
+                throw new ArchAnswerException("kinship: 'different' needs the number of one of the lines only this architecture has");
+            }
+            _evidence["kinship.different"] = new Evidence(line.File, line.SourceLine, line.Text.Trim());
+            _notes.Add($"nearest family: '{_kin!.Value.Family}' ({_kin.Value.Share:P0} of the code in common), read as computing something else at {line.File}:{line.SourceLine}");
+            return;
+        }
+        // Not taken on this answer alone: the conventions are still read from this source, and
+        // the kinship stands only if they come out as that family's.
+        _kinCandidate = _kin!.Value.Family;
+    }
+
+    private static string Describe(FamilyConventions c) =>
+        $"norm offset {c.NormWeightOffset}, embed scale {c.EmbedScaleSqrtHidden}, rope interleaved {c.RopeInterleaved}, zero tail {c.ZeroTailPartialRotary}, " +
+        $"rope on full layers {c.RopeOnFullLayers}, attention scale {c.AttentionScale?.ToString() ?? "default"}, value norm {c.ValueRmsNorm}, router norm {c.RouterInputRmsNorm}";
+
+    private void SettleKinship()
+    {
+        if (_kinCandidate is not { } family || _computedAs is not null)
+        {
+            return;
+        }
+        _kinCandidate = null;
+        var own = new ArchitectureDefinition { ModelType = ModelType, Conventions = _conventions.ToDictionary(d => d.Key, d => d.Value?.DeepClone(), StringComparer.Ordinal) };
+        string mine = Describe(own.Conventions.Count > 0 ? own.ToConventions() : FamilyConventions.None), theirs = Describe(FamilyConventions.For(family));
+        if (mine == theirs && _unserved.Count == 0)
+        {
+            _computedAs = family;
+            _notes.Add($"computed as '{family}': {_kin!.Value.Share:P0} of the code in common, the rest read as not changing the forward pass, and the conventions read from this source are that family's");
+        }
+        else
+        {
+            _notes.Add($"not computed as '{family}' though the differences were read as harmless: the conventions read from this source are not that family's ({mine}; '{family}': {theirs})");
+        }
     }
 
     // ── what both questions start with ───────────────────────────────────
@@ -341,12 +454,11 @@ public sealed class ArchQuestionnaire
         }
         if (Unplaced(_tensors.Select(t => t.Name)) is { } unplaced)
         {
-            // The checkpoint already uses names this build reads.
-            if (unplaced.Count > 0)
-            {
-                _unserved.Add($"layer tensors with no role in this build: {string.Join(", ", unplaced.Take(12))}{(unplaced.Count > 12 ? ", …" : "")}");
-            }
-            else
+            // The checkpoint already uses names this build reads. Layer tensors the generic
+            // roles do not place are settled when the definition is built: a family this
+            // build imports by name places its own.
+            _unplaced = unplaced;
+            if (unplaced.Count == 0)
             {
                 _notes.Add("tensor names: read as they are");
             }
@@ -483,6 +595,9 @@ public sealed class ArchQuestionnaire
         var o = ParseReply(reply, question.Schema);
         switch (questionId)
         {
+            case "kinship":
+                AnswerKinship(o, question.Schema);
+                break;
             case "conventions":
                 AnswerConventions(o, question.Schema);
                 break;
@@ -688,10 +803,7 @@ public sealed class ArchQuestionnaire
             throw new ArchAnswerException("with these roles the layers are still not a decoder layer this build can read; check q, k, v, o and the feed-forward projections");
         }
         _naming = naming;
-        if (unplaced.Count > 0)
-        {
-            _unserved.Add($"layer tensors with no role in this build: {string.Join(", ", unplaced.Take(12))}{(unplaced.Count > 12 ? ", …" : "")}");
-        }
+        _unplaced = unplaced;
     }
 
     // ── the definition ───────────────────────────────────────────────────
@@ -699,6 +811,7 @@ public sealed class ArchQuestionnaire
     /// <summary>The definition from what has been answered so far.</summary>
     public ArchitectureDefinition Build(string? generatedBy = null)
     {
+        SettleKinship();
         var source = new JsonObject
         {
             ["entry"] = _source.Entry,
@@ -713,14 +826,33 @@ public sealed class ArchQuestionnaire
         {
             source["read_by"] = generatedBy;
         }
+        if (_kin is { } kin)
+        {
+            source["nearest_family"] = kin.Family;
+            source["code_in_common"] = Math.Round(kin.Share, 4);
+        }
+        var unserved = _unserved.Distinct(StringComparer.Ordinal).ToList();
+        if (_unplaced.Count > 0)
+        {
+            string names = $"{string.Join(", ", _unplaced.Take(12))}{(_unplaced.Count > 12 ? ", …" : "")}";
+            if (_computedAs is null)
+            {
+                unserved.Add($"layer tensors with no role in this build: {names}");
+            }
+            else if (!_notes.Any(n => n.StartsWith("layer tensors left", StringComparison.Ordinal)))
+            {
+                _notes.Add($"layer tensors left to '{_computedAs}''s own import: {names}");
+            }
+        }
         return new ArchitectureDefinition
         {
             ModelType = ModelType,
+            ComputedAs = _computedAs,
             ConfigKeys = new(_configKeys, StringComparer.Ordinal),
             ConfigDefaults = _configDefaults.ToDictionary(d => d.Key, d => d.Value?.DeepClone(), StringComparer.Ordinal),
             Tensors = _naming,
             Conventions = _conventions.ToDictionary(d => d.Key, d => d.Value?.DeepClone(), StringComparer.Ordinal),
-            Unserved = _unserved.Distinct(StringComparer.Ordinal).ToList(),
+            Unserved = unserved,
             Evidence = new(_evidence, StringComparer.Ordinal),
             Source = source,
         };
