@@ -57,6 +57,7 @@ internal static partial class Program
         "probe-read" => DistilProbeRead(args[1..]),
         "steer" => DistilSteer(args[1..]),
         "fact" => DistilFact(args[1..]),
+        "oracle" => DistilOracle(args[1..]),
         "sharpen" => DistilSharpen(args[1..]),
         _ => throw new CliException("distil takes answers, capture, fit, ask, locate, trace, loop, direction, ablate, refuse, refusals, copy, lens, drafter, loop-depth, check, protect, probe, probe-read, steer, fact or sharpen (see --help)"),
     };

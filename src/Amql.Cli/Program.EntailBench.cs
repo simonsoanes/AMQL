@@ -80,7 +80,10 @@ internal static partial class Program
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var adapters = OpenAdapters(args, tokenizerDir);
-        var partner = DecodeSession.Open(container, OptionValue(args, "--component") ?? "target", store, EntailWorkingSet(args, container));
+        // --patch: the model under an edit not yet baked in (what 'distil oracle' writes, for one).
+        var benchPatch = OptionValue(args, "--patch") is { } patchPath ? WeightPatch.Load(patchPath) : null;
+        var partner = new DecodeSession(Planner.Plan(container, OptionValue(args, "--component") ?? "target", store), store, benchPatch,
+            EntailWorkingSet(args, container));
         var session = new SideBySideSession(partner, adapters)
         {
             PriorPrompt = ChatPriorFor(tokenizer),

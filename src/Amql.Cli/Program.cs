@@ -3282,7 +3282,12 @@ internal static partial class Program
               amql-cli entail eval <container-dir> --cases <cases.jsonl> [--adapter <dir>[,<dir>]] [--batch N] [--watch TOKEN] [--prefix TEXT] [--logprobs] [--text <file>] [--report <json>] [--weights f32|disk]
               amql-cli entail settle <container-dir> [--suite reasoning|hard --per 10 --seed 7 | --cases <jsonl>] [--every 64] [--agree 0] [--least 0] [--budget 0] [--max-tokens 4096] [--batch 8] [--temperature 0 --top-p 0 --top-k 0 --sample-seed 1] [--report <json>] [--compare <json>]
                               the suite in a batch, thinking: probe what the model would answer every N tokens, and close thinking when K probes agree or at a budget
-              amql-cli entail bench <container-dir> [--suite reasoning|hard --per 10 --seed 7 --families a,b --answer-line | --cases <jsonl>] [--no-think] [--max-tokens 2048] [--temperature 0 --top-p 0 --top-k 0 --sample-seed 1] [--watch TOKEN] [--score answer|tools] [--simulate N] [--adapter <dir>[,<dir>]] [--report <json>] [--compare <json>] [--write-cases <jsonl>]
+              amql-cli entail bench <container-dir> [--suite reasoning|hard --per 10 --seed 7 --families a,b --answer-line | --cases <jsonl>] [--no-think] [--max-tokens 2048] [--temperature 0 --top-p 0 --top-k 0 --sample-seed 1] [--watch TOKEN] [--score answer|tools] [--simulate N] [--adapter <dir>[,<dir>]] [--patch <patch>] [--report <json>] [--compare <json>] [--write-cases <jsonl>]
+              amql-cli entail oracle <container-dir> --adapter <dir>[,<dir>] --out <traces.jsonl>
+                              [--prompts <file> | --suite reasoning|hard --per 10 --seed 7 --families a,b --answer-line | --cases <jsonl>]
+                              [--no-think] [--max-tokens 2048] [--limit N] [--patch <patch>] [--append]
+                              (the model answers beside the program; each token the program decided against
+                              the model is recorded, for 'distil oracle' to teach from)
               amql-cli entail find <container-dir> --subject <file> --out <dir> [--top 64] [--verify]
               amql-cli entail extract <container-dir> --subject <file> --out <dir>
               amql-cli entail from-lora <container-dir> --lora <dir> --cases <jsonl> --out <file.entail.txt> [--occlude 3]
@@ -3369,6 +3374,12 @@ internal static partial class Program
                               [--general-weight 1] [--neighbour-weight 1] [--ridge 0.01]
                               [--target-rows all|first] [--no-control] [--raw]
                               [--effort none] [--think] [--protect <keep>]
+              amql-cli distil oracle <dir> --traces <traces.jsonl> --out <patch>
+                              [--layers a-b] [--rounds 3] [--margin 2] [--alike 16] [--spread 16]
+                              [--held-weight 1] [--general <prompts>] [--general-weight 1] [--ridge 0.01]
+                              [--max-step 0.5] [--max-decisions 256] [--heldout 0.25] [--protect <keep>] [--dry-run]
+                              (an Entail program as teacher: a closed-form edit after which the model
+                              makes the program's decisions alone; traces come from 'entail oracle')
               amql-cli distil sharpen <dir> --text <filler> --length 256K --out <patch>
                               [--report <json>] [--facts 32] [--short 4K] [--short-facts 16]
                               [--seed 1] [--grid 0.75,1.25,1.5,1.75,2] [--groups 4] [--refine 1]

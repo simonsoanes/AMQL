@@ -30,6 +30,7 @@ internal static partial class Program
             "eval" => EntailEval(rest),
             "time" => EntailTime(rest),
             "bench" => EntailBench(rest),
+            "oracle" => EntailOracle(rest),
             "settle" => EntailSettle(rest),
             "find" => EntailFind(rest),
             "decompile" => EntailDecompile(rest),

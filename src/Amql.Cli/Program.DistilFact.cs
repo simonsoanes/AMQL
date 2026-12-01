@@ -56,95 +56,9 @@ internal static partial class Program
         var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
         int d = plan.Output?.HiddenSize ?? throw new CliException("the model has no output head");
         var weights = new WeightLoader(store);
-        var schedule = plan.Schedule;
 
-        // Which layers, and the value visit: the residual after it is where values are read.
-        var chosen = OptionValue(args, "--layers") is { } ls ? ParseLayers(ls, plan.Layers.Count) : null;
-        int valueVisit;
-        if (chosen is not null)
-        {
-            int top = chosen.Max();
-            valueVisit = Enumerable.Range(0, schedule.Count).Last(v => schedule[v].Layer == top);
-        }
-        else if (facts.Any(f => f.Subject is not null))
-        {
-            // A subject's row reaches the answer only through later layers, so its value is read
-            // part way up (MEMIT edits early-middle layers); a guess, not a measured default.
-            valueVisit = schedule.Count / 2;
-            Console.WriteLine("facts with a subject: editing up to the middle of the stack (set --layers to choose)");
-        }
-        else
-        {
-            valueVisit = schedule.Count - 1;
-        }
-        var reach = DirectionalAblation.ReachingVisits(schedule, l => plan.Layers[l].OpensBlock, plan.DepthLoop, valueVisit);
-        var reachLayers = reach.Select(v => schedule[v].Layer).Distinct().ToList();   // nearest first
-        var scales = new Dictionary<int, double[]?>();
-        string? Unfit(int l)
-        {
-            var L = plan.Layers[l];
-            if (L.Attention is null && L.LinearAttention is null) return "it has no softmax or linear attention output projection";
-            if (L.PostAttentionNorm is not null) return "a post norm follows the mixer and would renormalise the change";
-            if (L.MixerHyperConnection is not null) return "a gated residual follows the mixer";
-            if (L.MixerOutputConv is { Weight: null }) return "its mixer's output conv has input-dependent taps";
-            if (!reachLayers.Contains(l)) return $"no visit of it reaches the value visit {valueVisit} along the residual";
-            var shape = store.Resolve(MixerOut(plan, l)).Shape;
-            if (shape.Length != 2 || shape[0] != d) return $"its output projection is [{string.Join("x", shape)}], not {d} rows";
-            if (L.MixerOutputConv is { Weight: { } cw } conv)
-            {
-                if (conv.Channels != d) return $"its output conv has {conv.Channels} channels, not {d}";
-                // Lag 0 of the conv passes (1 + w[c, K-1])/sqrt(K+1) of channel c straight through; the
-                // edit is divided by it, and what the other lags carry is left to the next round.
-                var w = weights.Vector(cw, conv.Channels * conv.Kernel);
-                double norm = 1 / Math.Sqrt(conv.Kernel + 1);
-                var s = new double[d];
-                for (int c = 0; c < d; c++)
-                {
-                    double pass = norm * (1 + w[c * conv.Kernel + conv.Kernel - 1]);
-                    if (Math.Abs(pass) < 0.05) return $"its output conv passes only {pass:F3} of channel {c} straight through";
-                    s[c] = 1 / pass;
-                }
-                scales[l] = s;
-            }
-            else
-            {
-                scales[l] = null;
-            }
-            return null;
-        }
-        int[] layers;
-        if (chosen is not null)
-        {
-            var ok = new List<int>();
-            foreach (int l in chosen)
-            {
-                if (Unfit(l) is { } why) Console.WriteLine($"layer {l}: {why}; left alone");
-                else ok.Add(l);
-            }
-            layers = ok.ToArray();
-        }
-        else
-        {
-            var ok = new List<int>();
-            foreach (int l in reachLayers)
-            {
-                if (ok.Count == 6) break;
-                if (Unfit(l) is { } why) Console.WriteLine($"layer {l}: {why}; passed over");
-                else ok.Add(l);
-            }
-            layers = ok.OrderBy(l => l).ToArray();
-        }
-        if (layers.Length == 0) throw new CliException("no layer to edit");
-        var visitLayer = reach.Where(v => layers.Contains(schedule[v].Layer)).ToDictionary(v => v, v => schedule[v].Layer);
-        string where = plan.RunsByVisit ? $"visit {valueVisit} (layer {schedule[valueVisit].Layer})" : $"layer {valueVisit}";
-        Console.WriteLine($"editing the mixer output projection of layers {string.Join(",", layers)}; values read after {where}");
-        foreach (int l in layers)
-        {
-            var vs = visitLayer.Where(x => x.Value == l).Select(x => x.Key).OrderBy(v => v).ToList();
-            string conv = scales[l] is { } s ? string.Create(CultureInfo.InvariantCulture,
-                $"; output conv: lag 0 only (passes {1 / s.Max():F2}..{1 / s.Min():F2}), the other lags left to the next round") : "";
-            if (plan.RunsByVisit || conv.Length > 0) Console.WriteLine($"  layer {l}: visits {string.Join(",", vs)}{conv}");
-        }
+        var (layers, valueVisit, visitLayer, scales) = MixerEditLayers(args, plan, store, weights, d,
+            facts.Any(f => f.Subject is not null) ? plan.Schedule.Count / 2 : null);
 
         using var model = new GpuFactModel(store, container, args, plan, layers, d, valueVisit, visitLayer, scales);
         var clock = Stopwatch.StartNew();
@@ -286,10 +200,114 @@ internal static partial class Program
         return ExitOk;
     }
 
+    /// <summary>
+    /// The layers whose mixer output projection an edit writes, and the visit after which values
+    /// are read: --layers, or the six nearest that visit that can be edited. Each layer left out
+    /// is named with the reason. <paramref name="valueAtEnd"/> reads values after the last visit
+    /// whatever the layers.
+    /// </summary>
+    private static (int[] Layers, int ValueVisit, Dictionary<int, int> VisitLayer, Dictionary<int, double[]?> Scales) MixerEditLayers(
+        string[] args, ComponentOpPlan plan, OperandStore store, WeightLoader weights, int d, int? subjectVisit, bool valueAtEnd = false)
+    {
+        var schedule = plan.Schedule;
+        // Which layers, and the value visit: the residual after it is where values are read.
+        var chosen = OptionValue(args, "--layers") is { } ls ? ParseLayers(ls, plan.Layers.Count) : null;
+        int valueVisit;
+        if (valueAtEnd)
+        {
+            valueVisit = schedule.Count - 1;
+        }
+        else if (chosen is not null)
+        {
+            int top = chosen.Max();
+            valueVisit = Enumerable.Range(0, schedule.Count).Last(v => schedule[v].Layer == top);
+        }
+        else if (subjectVisit is { } middle)
+        {
+            // A subject's row reaches the answer only through later layers, so its value is read
+            // part way up (MEMIT edits early-middle layers); a guess, not a measured default.
+            valueVisit = middle;
+            Console.WriteLine("facts with a subject: editing up to the middle of the stack (set --layers to choose)");
+        }
+        else
+        {
+            valueVisit = schedule.Count - 1;
+        }
+        var reach = DirectionalAblation.ReachingVisits(schedule, l => plan.Layers[l].OpensBlock, plan.DepthLoop, valueVisit);
+        var reachLayers = reach.Select(v => schedule[v].Layer).Distinct().ToList();   // nearest first
+        var scales = new Dictionary<int, double[]?>();
+        string? Unfit(int l)
+        {
+            var L = plan.Layers[l];
+            if (L.Attention is null && L.LinearAttention is null) return "it has no softmax or linear attention output projection";
+            if (L.PostAttentionNorm is not null) return "a post norm follows the mixer and would renormalise the change";
+            if (L.MixerHyperConnection is not null) return "a gated residual follows the mixer";
+            if (L.MixerOutputConv is { Weight: null }) return "its mixer's output conv has input-dependent taps";
+            if (!reachLayers.Contains(l)) return $"no visit of it reaches the value visit {valueVisit} along the residual";
+            var shape = store.Resolve(MixerOut(plan, l)).Shape;
+            if (shape.Length != 2 || shape[0] != d) return $"its output projection is [{string.Join("x", shape)}], not {d} rows";
+            if (L.MixerOutputConv is { Weight: { } cw } conv)
+            {
+                if (conv.Channels != d) return $"its output conv has {conv.Channels} channels, not {d}";
+                // Lag 0 of the conv passes (1 + w[c, K-1])/sqrt(K+1) of channel c straight through; the
+                // edit is divided by it, and what the other lags carry is left to the next round.
+                var w = weights.Vector(cw, conv.Channels * conv.Kernel);
+                double norm = 1 / Math.Sqrt(conv.Kernel + 1);
+                var s = new double[d];
+                for (int c = 0; c < d; c++)
+                {
+                    double pass = norm * (1 + w[c * conv.Kernel + conv.Kernel - 1]);
+                    if (Math.Abs(pass) < 0.05) return $"its output conv passes only {pass:F3} of channel {c} straight through";
+                    s[c] = 1 / pass;
+                }
+                scales[l] = s;
+            }
+            else
+            {
+                scales[l] = null;
+            }
+            return null;
+        }
+        int[] layers;
+        if (chosen is not null)
+        {
+            var ok = new List<int>();
+            foreach (int l in chosen)
+            {
+                if (Unfit(l) is { } why) Console.WriteLine($"layer {l}: {why}; left alone");
+                else ok.Add(l);
+            }
+            layers = ok.ToArray();
+        }
+        else
+        {
+            var ok = new List<int>();
+            foreach (int l in reachLayers)
+            {
+                if (ok.Count == 6) break;
+                if (Unfit(l) is { } why) Console.WriteLine($"layer {l}: {why}; passed over");
+                else ok.Add(l);
+            }
+            layers = ok.OrderBy(l => l).ToArray();
+        }
+        if (layers.Length == 0) throw new CliException("no layer to edit");
+        var visitLayer = reach.Where(v => layers.Contains(schedule[v].Layer)).ToDictionary(v => v, v => schedule[v].Layer);
+        string where = plan.RunsByVisit ? $"visit {valueVisit} (layer {schedule[valueVisit].Layer})" : $"layer {valueVisit}";
+        Console.WriteLine($"editing the mixer output projection of layers {string.Join(",", layers)}; values read after {where}");
+        foreach (int l in layers)
+        {
+            var vs = visitLayer.Where(x => x.Value == l).Select(x => x.Key).OrderBy(v => v).ToList();
+            string conv = scales[l] is { } s ? string.Create(CultureInfo.InvariantCulture,
+                $"; output conv: lag 0 only (passes {1 / s.Max():F2}..{1 / s.Min():F2}), the other lags left to the next round") : "";
+            if (plan.RunsByVisit || conv.Length > 0) Console.WriteLine($"  layer {l}: visits {string.Join(",", vs)}{conv}");
+        }
+        return (layers, valueVisit, visitLayer, scales);
+    }
+
     /// <summary>The fact edit's model on the GPU engine: a session per patch, keys from
     /// <see cref="GpuEngine.MixerInputTap"/>, the value visit's residual from
     /// <see cref="GpuEngine.ResidualTap"/>, Grams of ordinary text from calibration.</summary>
-    private sealed class GpuFactModel : IFactModel, IDisposable
+    internal sealed class GpuFactModel : IFactModel, IDisposable
     {
         private readonly OperandStore _store;
         private readonly Vindex3Container _container;
