@@ -1,0 +1,1071 @@
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Amql.Gui.Training;
+
+// What a training run is to AMQL Studio, without any UI and without anything
+// else from the app: the settings a run is started with and the amql-cli
+// arguments they become, the lines of <run>/train.log.jsonl, the numbers a run
+// shows while it goes, and what a run folder on disk says about its state.
+// Both front ends use it through TrainingSession; the tests compile this file
+// on its own.
+
+/// <summary>How long a run is: passes over the data, or optimiser steps.</summary>
+public enum TrainingLength
+{
+    Epochs,
+    Steps,
+}
+
+/// <summary>Which weights a run changes.</summary>
+public enum TrainingScope
+{
+    /// <summary>Every weight (the CLI's default).</summary>
+    Everything,
+
+    /// <summary>Every weight but the token embedding (<c>--freeze embedding</c>).</summary>
+    AllButEmbedding,
+
+    /// <summary>The weights the two patterns choose.</summary>
+    Custom,
+}
+
+/// <summary>
+/// The choices a run is started with. Every default is amql-cli's own, so a
+/// setting left alone adds nothing to the command line; the two exceptions are
+/// the length (the CLI has no default: it asks for --steps or --epochs) and the
+/// run folder.
+/// </summary>
+public sealed class TrainingSettings
+{
+    public const double DefaultLearningRate = 1e-5;
+    public const double DefaultMinLearningRate = 1e-6;
+    public const int DefaultSeqLen = 512;
+    public const int DefaultWarmup = 10;
+    public const int DefaultEvalEvery = 50;
+    public const int DefaultSaveEvery = 100;
+    public const double DefaultSaveMinutes = 30;
+    public const int DefaultKeep = 2;
+    public const int DefaultSeed = 1234;
+    public const double DefaultClip = 1;
+
+    /// <summary>The container to train.</summary>
+    public string Container { get; set; } = string.Empty;
+
+    /// <summary>--data: JSONL of prompt and completion, JSONL of text, or plain text.</summary>
+    public string DataFile { get; set; } = string.Empty;
+
+    /// <summary>--eval: held-out examples of the same kind; empty for none.</summary>
+    public string EvalFile { get; set; } = string.Empty;
+
+    /// <summary>--out: the run's folder (checkpoints, the log, the patch).</summary>
+    public string RunDirectory { get; set; } = string.Empty;
+
+    public TrainingLength Length { get; set; } = TrainingLength.Epochs;
+
+    /// <summary>--epochs. Three passes is a usual first fine-tune; the CLI has no default of its own.</summary>
+    public double Epochs { get; set; } = 3;
+
+    /// <summary>--steps, when <see cref="Length"/> is Steps.</summary>
+    public int Steps { get; set; } = 200;
+
+    public double LearningRate { get; set; } = DefaultLearningRate;
+    public int SeqLen { get; set; } = DefaultSeqLen;
+    public int Batch { get; set; } = 1;
+    public int Accumulate { get; set; } = 1;
+
+    /// <summary>--eos: end each example with the end-of-sequence token, so the model learns to stop.</summary>
+    public bool Eos { get; set; }
+
+    public TrainingScope Scope { get; set; } = TrainingScope.Everything;
+
+    /// <summary>--train-only, for a custom scope: patterns over weight keys, comma-separated.</summary>
+    public string TrainOnly { get; set; } = string.Empty;
+
+    /// <summary>--freeze, for a custom scope: patterns over weight keys, comma-separated.</summary>
+    public string Freeze { get; set; } = string.Empty;
+
+    // ── advanced ────────────────────────────────────────────────────────────
+
+    /// <summary>--device: "auto" (the GPU when there is one), "cuda" or "cpu".</summary>
+    public string Device { get; set; } = "auto";
+
+    public int Warmup { get; set; } = DefaultWarmup;
+
+    /// <summary>--schedule: "cosine", "linear" or "constant".</summary>
+    public string Schedule { get; set; } = "cosine";
+
+    public double MinLearningRate { get; set; } = DefaultMinLearningRate;
+    public double WeightDecay { get; set; }
+    public double Clip { get; set; } = DefaultClip;
+    public int EvalEvery { get; set; } = DefaultEvalEvery;
+    public int SaveEvery { get; set; } = DefaultSaveEvery;
+    public double SaveMinutes { get; set; } = DefaultSaveMinutes;
+    public int Keep { get; set; } = DefaultKeep;
+    public int Seed { get; set; } = DefaultSeed;
+
+    /// <summary>--tf32: tensor cores for the products; faster, less exact.</summary>
+    public bool Tf32 { get; set; }
+
+    /// <summary>--no-recompute: keep every layer's activations; faster when memory allows.</summary>
+    public bool NoRecompute { get; set; }
+
+    /// <summary>--threads for the CPU backend; null leaves the CLI's half of the cores.</summary>
+    public int? Threads { get; set; }
+
+    /// <summary>--max-minutes: pause and save after this long; null for no limit.</summary>
+    public double? MaxMinutes { get; set; }
+
+    /// <summary>--patch: a weight patch to start from; empty for the container's own weights.</summary>
+    public string StartPatch { get; set; } = string.Empty;
+
+    /// <summary>Anything else, as typed (split on spaces, quotes respected), after everything else.</summary>
+    public string ExtraArguments { get; set; } = string.Empty;
+
+    public TrainingSettings Clone() => (TrainingSettings)MemberwiseClone();
+}
+
+/// <summary>The amql-cli arguments of each thing the Train page does (after the command name <c>train</c>).</summary>
+public static class TrainingArguments
+{
+    public const string Command = "train";
+
+    private static string Num(double v) => v != 0 && Math.Abs(v) < 1e-4
+        ? v.ToString("0.###############e-0", CultureInfo.InvariantCulture)
+        : v.ToString("0.############", CultureInfo.InvariantCulture);
+
+    /// <summary>A number as the CLI reads it and a person would type it: 0.5, 200, 1e-5; never with a comma.</summary>
+    public static string Number(double v) => Num(v);
+
+    /// <summary>
+    /// <c>train &lt;container&gt; --data … --out …</c> for a new run. A setting that
+    /// still has the CLI's default is left out, so the command line says what was chosen.
+    /// </summary>
+    public static List<string> Start(TrainingSettings s)
+    {
+        var a = new List<string> { s.Container.Trim(), "--data", s.DataFile.Trim(), "--out", s.RunDirectory.Trim() };
+        void Add(string flag, string value)
+        {
+            a.Add(flag);
+            a.Add(value);
+        }
+        if (s.EvalFile.Trim().Length > 0) Add("--eval", s.EvalFile.Trim());
+        if (s.Length == TrainingLength.Epochs) Add("--epochs", Num(s.Epochs));
+        else Add("--steps", s.Steps.ToString(CultureInfo.InvariantCulture));
+        if (s.LearningRate != TrainingSettings.DefaultLearningRate) Add("--lr", Num(s.LearningRate));
+        if (s.SeqLen != TrainingSettings.DefaultSeqLen) Add("--seq-len", s.SeqLen.ToString(CultureInfo.InvariantCulture));
+        if (s.Batch != 1) Add("--batch", s.Batch.ToString(CultureInfo.InvariantCulture));
+        if (s.Accumulate != 1) Add("--accumulate", s.Accumulate.ToString(CultureInfo.InvariantCulture));
+        if (s.Eos) a.Add("--eos");
+        switch (s.Scope)
+        {
+            case TrainingScope.AllButEmbedding:
+                Add("--freeze", "embedding");
+                break;
+            case TrainingScope.Custom:
+                if (s.TrainOnly.Trim().Length > 0) Add("--train-only", s.TrainOnly.Trim());
+                if (s.Freeze.Trim().Length > 0) Add("--freeze", s.Freeze.Trim());
+                break;
+        }
+        if (s.Device is "cuda" or "cpu") Add("--device", s.Device);
+        if (s.Warmup != TrainingSettings.DefaultWarmup) Add("--warmup", s.Warmup.ToString(CultureInfo.InvariantCulture));
+        if (s.Schedule is "linear" or "constant") Add("--schedule", s.Schedule);
+        if (s.MinLearningRate != TrainingSettings.DefaultMinLearningRate) Add("--min-lr", Num(s.MinLearningRate));
+        if (s.WeightDecay != 0) Add("--weight-decay", Num(s.WeightDecay));
+        if (s.Clip != TrainingSettings.DefaultClip) Add("--clip", Num(s.Clip));
+        if (s.EvalEvery != TrainingSettings.DefaultEvalEvery) Add("--eval-every", s.EvalEvery.ToString(CultureInfo.InvariantCulture));
+        if (s.SaveEvery != TrainingSettings.DefaultSaveEvery) Add("--save-every", s.SaveEvery.ToString(CultureInfo.InvariantCulture));
+        if (s.SaveMinutes != TrainingSettings.DefaultSaveMinutes) Add("--save-minutes", Num(s.SaveMinutes));
+        if (s.Keep != TrainingSettings.DefaultKeep) Add("--keep", s.Keep.ToString(CultureInfo.InvariantCulture));
+        if (s.Seed != TrainingSettings.DefaultSeed) Add("--seed", s.Seed.ToString(CultureInfo.InvariantCulture));
+        if (s.Tf32) a.Add("--tf32");
+        if (s.NoRecompute) a.Add("--no-recompute");
+        if (s.Threads is { } threads) Add("--threads", threads.ToString(CultureInfo.InvariantCulture));
+        if (s.MaxMinutes is > 0) Add("--max-minutes", Num(s.MaxMinutes.Value));
+        if (s.StartPatch.Trim().Length > 0) Add("--patch", s.StartPatch.Trim());
+        a.AddRange(SplitArguments(s.ExtraArguments));
+        return a;
+    }
+
+    /// <summary><c>train &lt;container&gt; --out &lt;run&gt; --resume</c>: the run's own saved options continue.</summary>
+    public static List<string> Resume(string container, string runDirectory) =>
+        new() { container, "--out", runDirectory, "--resume" };
+
+    /// <summary><c>train check &lt;container&gt;</c>: is every operator of the model trainable, and do its gradients agree.</summary>
+    public static List<string> Check(string container, string device = "auto")
+    {
+        var a = new List<string> { "check", container };
+        if (device is "cuda" or "cpu")
+        {
+            a.Add("--device");
+            a.Add(device);
+        }
+        return a;
+    }
+
+    /// <summary><c>train export &lt;run&gt; [--best] --bake &lt;dir&gt;</c>: a new container with the training in its weights.</summary>
+    public static List<string> Export(string runDirectory, bool best, string? bakeDirectory)
+    {
+        var a = new List<string> { "export", runDirectory };
+        if (best) a.Add("--best");
+        if (!string.IsNullOrWhiteSpace(bakeDirectory))
+        {
+            a.Add("--bake");
+            a.Add(bakeDirectory.Trim());
+        }
+        return a;
+    }
+
+    /// <summary>The whole command line as text, for showing and copying.</summary>
+    public static string CommandLine(IEnumerable<string> arguments) =>
+        "amql-cli " + Command + " " + string.Join(' ', arguments.Select(a =>
+            a.Length == 0 || a.Any(char.IsWhiteSpace) || a.Contains('"') ? "\"" + a.Replace("\"", "\\\"") + "\"" : a));
+
+    /// <summary>
+    /// What stops a run from starting, in words for the person filling the form in
+    /// (empty when it can start). The CLI checks again; this only saves a model load
+    /// before the first complaint.
+    /// </summary>
+    public static List<string> Problems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        if (s.Container.Trim().Length == 0)
+        {
+            problems.Add("Choose the model to train.");
+        }
+        else if (!File.Exists(Path.Combine(s.Container.Trim(), "index.json")))
+        {
+            problems.Add($"{s.Container.Trim()} is not a container (it has no index.json).");
+        }
+        if (s.DataFile.Trim().Length == 0)
+        {
+            problems.Add("Choose the training data file.");
+        }
+        else if (!File.Exists(s.DataFile.Trim()))
+        {
+            problems.Add($"The training data file does not exist: {s.DataFile.Trim()}");
+        }
+        if (s.EvalFile.Trim().Length > 0 && !File.Exists(s.EvalFile.Trim()))
+        {
+            problems.Add($"The held-out file does not exist: {s.EvalFile.Trim()}");
+        }
+        if (s.RunDirectory.Trim().Length == 0)
+        {
+            problems.Add("Give the run a folder.");
+        }
+        else if (File.Exists(Path.Combine(s.RunDirectory.Trim(), TrainingRuns.LatestFile)))
+        {
+            problems.Add($"{s.RunDirectory.Trim()} already holds a run. Resume it from the list of runs, or give this one another name.");
+        }
+        if (s.Length == TrainingLength.Epochs && !(s.Epochs > 0))
+        {
+            problems.Add("Epochs must be more than 0.");
+        }
+        if (s.Length == TrainingLength.Steps && s.Steps < 1)
+        {
+            problems.Add("Steps must be at least 1.");
+        }
+        if (!(s.LearningRate > 0))
+        {
+            problems.Add("The learning rate must be more than 0.");
+        }
+        if (s.SeqLen < 2)
+        {
+            problems.Add("The sequence length must be at least 2 tokens.");
+        }
+        if (s.Batch < 1 || s.Accumulate < 1)
+        {
+            problems.Add("Batch and accumulation must be at least 1.");
+        }
+        if (s.Scope == TrainingScope.Custom)
+        {
+            if (s.TrainOnly.Trim().Length == 0 && s.Freeze.Trim().Length == 0)
+            {
+                problems.Add("A custom choice of weights needs a pattern to train or a pattern to keep fixed.");
+            }
+            foreach (var (label, text) in new[] { ("train only", s.TrainOnly), ("keep fixed", s.Freeze) })
+            {
+                foreach (var pattern in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    try
+                    {
+                        _ = new Regex(pattern);
+                    }
+                    catch (ArgumentException e)
+                    {
+                        problems.Add($"The '{label}' pattern {pattern} is not a regular expression: {e.Message}");
+                    }
+                }
+            }
+        }
+        if (s.Schedule is not ("cosine" or "linear" or "constant"))
+        {
+            problems.Add("The schedule is cosine, linear or constant.");
+        }
+        return problems;
+    }
+
+    /// <summary>Splits typed arguments on spaces, keeping a quoted stretch whole.</summary>
+    public static List<string> SplitArguments(string text)
+    {
+        var result = new List<string>();
+        var current = new StringBuilder();
+        bool quoted = false, any = false;
+        foreach (char c in text)
+        {
+            if (c == '"')
+            {
+                quoted = !quoted;
+                any = true;
+            }
+            else if (char.IsWhiteSpace(c) && !quoted)
+            {
+                if (any)
+                {
+                    result.Add(current.ToString());
+                    current.Clear();
+                    any = false;
+                }
+            }
+            else
+            {
+                current.Append(c);
+                any = true;
+            }
+        }
+        if (any)
+        {
+            result.Add(current.ToString());
+        }
+        return result;
+    }
+}
+
+/// <summary>One line of <c>train.log.jsonl</c>. Fields a kind does not carry are null.</summary>
+public sealed record TrainLogEvent(string Kind, int Step)
+{
+    public double? Loss { get; init; }
+    public double? Lr { get; init; }
+    public double? GradNorm { get; init; }
+    public double? Seconds { get; init; }
+    public int? Tokens { get; init; }
+
+    /// <summary>The held-out loss scored at this step, on a <c>step</c> line.</summary>
+    public double? Eval { get; init; }
+
+    public int? Steps { get; init; }
+    public long? Parameters { get; init; }
+    public long? Trained { get; init; }
+    public int? Sequences { get; init; }
+    public int? EvalSequences { get; init; }
+    public string? Device { get; init; }
+    public string? Path { get; init; }
+    public string? Reason { get; init; }
+    public string? Note { get; init; }
+    public string? Checkpoint { get; init; }
+    public DateTime? Time { get; init; }
+}
+
+/// <summary>Reads the trainer's log lines.</summary>
+public static class TrainLog
+{
+    public const string FileName = "train.log.jsonl";
+
+    /// <summary>A line as an event, or null when it is empty, cut short or not a log line.</summary>
+    public static TrainLogEvent? Parse(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var o = doc.RootElement;
+            if (o.ValueKind != JsonValueKind.Object || !o.TryGetProperty("kind", out var kind) || kind.ValueKind != JsonValueKind.String)
+            {
+                return null;
+            }
+            return new TrainLogEvent(kind.GetString()!, (int)(Long(o, "step") ?? 0))
+            {
+                Loss = Number(o, "loss"),
+                Lr = Number(o, "lr"),
+                GradNorm = Number(o, "gradNorm"),
+                Seconds = Number(o, "seconds"),
+                Tokens = (int?)Long(o, "tokens"),
+                Eval = Number(o, "eval"),
+                Steps = (int?)Long(o, "steps"),
+                Parameters = Long(o, "parameters"),
+                Trained = Long(o, "trained"),
+                Sequences = (int?)Long(o, "sequences"),
+                EvalSequences = (int?)Long(o, "evalSequences"),
+                Device = Text(o, "device"),
+                Path = Text(o, "path"),
+                Reason = Text(o, "reason"),
+                Note = Text(o, "note"),
+                Checkpoint = Text(o, "checkpoint"),
+                Time = Text(o, "time") is { } t && DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? at : null,
+            };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    // A loss that is not finite is written as the string "NaN" or "Infinity".
+    private static double? Number(JsonElement o, string name) =>
+        !o.TryGetProperty(name, out var v) ? null
+        : v.ValueKind == JsonValueKind.Number ? v.GetDouble()
+        : v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d
+        : null;
+
+    private static long? Long(JsonElement o, string name) =>
+        o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) ? (long)d : null;
+
+    private static string? Text(JsonElement o, string name) =>
+        o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+}
+
+/// <summary>
+/// Follows a log file the CLI is appending to: each call returns the complete
+/// lines added since the last one. The file is opened for the read and closed
+/// again, so it never stands in the writer's way, and a line still being
+/// written is left for the next call.
+/// </summary>
+public sealed class TrainLogReader
+{
+    private readonly string _path;
+    private long _offset;
+
+    public TrainLogReader(string path) => _path = path;
+
+    public string Path => _path;
+
+    public List<TrainLogEvent> ReadNew()
+    {
+        var events = new List<TrainLogEvent>();
+        byte[] bytes;
+        try
+        {
+            using var file = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (file.Length < _offset)
+            {
+                _offset = 0;        // the log was replaced by a shorter one
+            }
+            if (file.Length == _offset)
+            {
+                return events;
+            }
+            file.Seek(_offset, SeekOrigin.Begin);
+            bytes = new byte[file.Length - _offset];
+            int read = 0;
+            while (read < bytes.Length)
+            {
+                int n = file.Read(bytes, read, bytes.Length - read);
+                if (n <= 0)
+                {
+                    break;
+                }
+                read += n;
+            }
+            if (read < bytes.Length)
+            {
+                Array.Resize(ref bytes, read);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return events;      // not there yet, or busy for a moment
+        }
+        int end = Array.LastIndexOf(bytes, (byte)'\n');
+        if (end < 0)
+        {
+            return events;
+        }
+        _offset += end + 1;
+        foreach (var line in Encoding.UTF8.GetString(bytes, 0, end).Split('\n'))
+        {
+            if (TrainLog.Parse(line) is { } e)
+            {
+                events.Add(e);
+            }
+        }
+        return events;
+    }
+}
+
+/// <summary>How a run's log says it ended.</summary>
+public enum TrainingEnd
+{
+    /// <summary>The log does not end with an ending: the run is going, or was cut off.</summary>
+    None,
+    Paused,
+    Finished,
+}
+
+public sealed record TrainingCheckpoint(int Step, string Path, double Seconds);
+
+/// <summary>
+/// The numbers a run shows, built up from its log events in order. A resumed
+/// run's log carries on in the same file, so replaying the file from the start
+/// gives the whole history; steps logged after the checkpoint a resume starts
+/// from are dropped when the resume begins, because they are run again.
+/// </summary>
+public sealed class TrainingProgress
+{
+    private readonly Queue<(double Seconds, int Tokens)> _recent = new();
+
+    public string? Device { get; private set; }
+    public long Parameters { get; private set; }
+    public long Trained { get; private set; }
+    public int Sequences { get; private set; }
+    public int EvalSequences { get; private set; }
+
+    /// <summary>The last step done.</summary>
+    public int Step { get; private set; }
+
+    public int TotalSteps { get; private set; }
+    public double? Loss { get; private set; }
+    public double? EvalLoss { get; private set; }
+    public double? BestEvalLoss { get; private set; }
+    public int? BestEvalStep { get; private set; }
+    public double? LearningRate { get; private set; }
+    public double? GradNorm { get; private set; }
+
+    /// <summary>Learned tokens a second over the last few steps.</summary>
+    public double? TokensPerSecond { get; private set; }
+
+    /// <summary>Seconds a step, over the last few steps.</summary>
+    public double? SecondsPerStep { get; private set; }
+
+    public bool Started { get; private set; }
+    public TrainingEnd End { get; private set; }
+    public string? EndReason { get; private set; }
+    public DateTime? LastEventTime { get; private set; }
+
+    /// <summary>Training loss by step.</summary>
+    public List<(int Step, double Loss)> LossPoints { get; } = new();
+
+    /// <summary>Held-out loss by step (step 0 is the model before any training).</summary>
+    public List<(int Step, double Loss)> EvalPoints { get; } = new();
+
+    public List<TrainingCheckpoint> Checkpoints { get; } = new();
+
+    /// <summary>What the trainer said besides numbers: steps it skipped, a partial step dropped at a pause.</summary>
+    public List<string> Notes { get; } = new();
+
+    public double Fraction => TotalSteps <= 0 ? 0 : Math.Clamp(Step / (double)TotalSteps, 0, 1);
+
+    /// <summary>The time left at the recent pace, or null before a step has been timed (or after the end).</summary>
+    public TimeSpan? Remaining =>
+        End == TrainingEnd.None && SecondsPerStep is { } s && TotalSteps > Step ? TimeSpan.FromSeconds(s * (TotalSteps - Step)) : null;
+
+    public void Apply(TrainLogEvent e)
+    {
+        LastEventTime = e.Time ?? LastEventTime;
+        switch (e.Kind)
+        {
+            case "start":
+                Started = true;
+                End = TrainingEnd.None;
+                EndReason = null;
+                Device = e.Device ?? Device;
+                Parameters = e.Parameters ?? Parameters;
+                Trained = e.Trained ?? Trained;
+                Sequences = e.Sequences ?? Sequences;
+                EvalSequences = e.EvalSequences ?? EvalSequences;
+                TotalSteps = e.Steps ?? TotalSteps;
+                Step = e.Step;
+                LossPoints.RemoveAll(p => p.Step > e.Step);
+                EvalPoints.RemoveAll(p => p.Step > e.Step);
+                Checkpoints.RemoveAll(c => c.Step > e.Step);
+                Loss = LossPoints.Count > 0 ? LossPoints[^1].Loss : null;
+                EvalLoss = EvalPoints.Count > 0 ? EvalPoints[^1].Loss : null;
+                RecomputeBest();
+                _recent.Clear();
+                TokensPerSecond = null;
+                SecondsPerStep = null;
+                break;
+            case "step":
+                Step = e.Step;
+                LearningRate = e.Lr;
+                GradNorm = e.GradNorm;
+                if (e.Loss is { } loss)
+                {
+                    Loss = loss;
+                    Add(LossPoints, e.Step, loss);
+                }
+                if (e.Eval is { } eval)
+                {
+                    AddEval(e.Step, eval);
+                }
+                if (e.Seconds is > 0 and var seconds)
+                {
+                    _recent.Enqueue((seconds, e.Tokens ?? 0));
+                    while (_recent.Count > 10)
+                    {
+                        _recent.Dequeue();
+                    }
+                    double total = _recent.Sum(r => r.Seconds);
+                    SecondsPerStep = total / _recent.Count;
+                    TokensPerSecond = _recent.Sum(r => (double)r.Tokens) / total;
+                }
+                break;
+            case "eval":
+                if (e.Loss is { } scored)
+                {
+                    AddEval(e.Step, scored);
+                }
+                break;
+            case "checkpoint":
+                Checkpoints.Add(new TrainingCheckpoint(e.Step, e.Path ?? "", e.Seconds ?? 0));
+                break;
+            case "skip":
+                Step = e.Step;
+                Notes.Add($"Step {e.Step} was skipped: {e.Reason}");
+                break;
+            case "pause":
+                Notes.Add($"Pausing at step {e.Step}: {e.Note}");
+                break;
+            case "paused":
+                Step = e.Step;
+                End = TrainingEnd.Paused;
+                EndReason = e.Reason;
+                break;
+            case "finished":
+                Step = e.Step;
+                End = TrainingEnd.Finished;
+                EndReason = e.Reason;
+                break;
+        }
+    }
+
+    public void Apply(IEnumerable<TrainLogEvent> events)
+    {
+        foreach (var e in events)
+        {
+            Apply(e);
+        }
+    }
+
+    /// <summary>The progress a log file holds so far (empty when there is no file).</summary>
+    public static TrainingProgress FromLog(string path)
+    {
+        var progress = new TrainingProgress();
+        progress.Apply(new TrainLogReader(path).ReadNew());
+        return progress;
+    }
+
+    private void AddEval(int step, double loss)
+    {
+        EvalLoss = loss;
+        Add(EvalPoints, step, loss);
+        RecomputeBest();
+    }
+
+    private void RecomputeBest()
+    {
+        BestEvalLoss = null;
+        BestEvalStep = null;
+        foreach (var (step, loss) in EvalPoints)
+        {
+            if (double.IsFinite(loss) && (BestEvalLoss is null || loss < BestEvalLoss))
+            {
+                BestEvalLoss = loss;
+                BestEvalStep = step;
+            }
+        }
+    }
+
+    private static void Add(List<(int Step, double Loss)> points, int step, double loss)
+    {
+        if (points.Count > 0 && points[^1].Step == step)
+        {
+            points[^1] = (step, loss);
+        }
+        else
+        {
+            points.Add((step, loss));
+        }
+    }
+}
+
+/// <summary>What a run folder is, as far as its files say.</summary>
+public enum TrainingRunState
+{
+    /// <summary>The folder was set up but no step was logged.</summary>
+    NotStarted,
+
+    /// <summary>Something is writing the log now.</summary>
+    Running,
+    Paused,
+    Finished,
+
+    /// <summary>The log stops without an ending and nothing is writing it: the process was stopped or died.</summary>
+    Interrupted,
+}
+
+/// <summary>A run folder read from disk.</summary>
+public sealed class TrainingRunInfo
+{
+    public required string Directory { get; init; }
+    public string Name => Path.GetFileName(Directory.TrimEnd('/', '\\'));
+    public TrainingRunState State { get; init; }
+
+    /// <summary>The last step the log shows.</summary>
+    public int Step { get; init; }
+
+    public int TotalSteps { get; init; }
+
+    /// <summary>The step of the latest complete checkpoint: where a resume starts. Null when there is none.</summary>
+    public int? CheckpointStep { get; init; }
+
+    public string? Container { get; init; }
+    public string? Model { get; init; }
+    public string? DataFile { get; init; }
+    public string? EvalFile { get; init; }
+    public DateTime? Started { get; init; }
+    public double? Loss { get; init; }
+    public double? BestEvalLoss { get; init; }
+    public int? BestEvalStep { get; init; }
+
+    /// <summary>The run kept its best held-out weights (<c>best/</c>), so an export can use them.</summary>
+    public bool HasBest { get; init; }
+
+    public bool CanResume => CheckpointStep is not null && State is TrainingRunState.Paused or TrainingRunState.Interrupted;
+
+    /// <summary>There are saved weights to make a model from, and nothing is training into them.</summary>
+    public bool CanExport => CheckpointStep is not null && State != TrainingRunState.Running;
+
+    /// <summary>One line for a list: "Paused at step 27 of 60 · loss 2.713".</summary>
+    public string Summary
+    {
+        get
+        {
+            string of = TotalSteps > 0 ? $" of {TotalSteps}" : "";
+            string head = State switch
+            {
+                TrainingRunState.Running => $"Running · step {Step}{of}",
+                TrainingRunState.Finished => $"Finished · {Step} steps",
+                TrainingRunState.Paused => $"Paused at step {Step}{of}",
+                TrainingRunState.Interrupted when CheckpointStep is null => $"Interrupted at step {Step}{of}, before the first checkpoint: nothing to resume",
+                TrainingRunState.Interrupted when CheckpointStep == Step => $"Interrupted at step {Step}{of}",
+                TrainingRunState.Interrupted => $"Interrupted at step {Step}{of} · last saved at step {CheckpointStep}",
+                _ => "Did not start",
+            };
+            return head +
+                   (Loss is { } loss ? $" · loss {TrainingRuns.Loss(loss)}" : "") +
+                   (BestEvalLoss is { } best ? $" · best held-out {TrainingRuns.Loss(best)} at step {BestEvalStep}" : "");
+        }
+    }
+}
+
+/// <summary>Run folders on disk: listing them, reading their state, naming new ones.</summary>
+public static class TrainingRuns
+{
+    public const string RunFile = "run.json";
+    public const string LatestFile = "latest.json";
+    public const string PauseFile = "PAUSE";
+    public const string BestFolder = "best";
+    private const string StateFile = "state.json";
+
+    public static string Loss(double loss) => double.IsFinite(loss) ? loss.ToString("0.000", CultureInfo.InvariantCulture) : "not finite";
+
+    /// <summary>A duration for "time remaining": "45 s", "12 min", "3 h 05 min".</summary>
+    public static string Duration(TimeSpan t) => t.TotalSeconds switch
+    {
+        < 90 => $"{Math.Max(0, t.TotalSeconds):0} s",
+        < 5400 => $"{t.TotalMinutes:0} min",
+        _ => $"{(int)t.TotalHours} h {t.Minutes:00} min",
+    };
+
+    /// <summary>
+    /// True while a process has the file open for writing (the CLI keeps the log
+    /// open for the whole run): then the file cannot be opened without sharing.
+    /// </summary>
+    public static bool IsBeingWritten(string path)
+    {
+        try
+        {
+            using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            return false;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>True when the folder is a run's (it has run.json or a log).</summary>
+    public static bool IsRun(string directory) =>
+        File.Exists(Path.Combine(directory, RunFile)) || File.Exists(Path.Combine(directory, TrainLog.FileName));
+
+    /// <summary>The runs directly inside <paramref name="folder"/>, newest first.</summary>
+    public static List<TrainingRunInfo> List(string folder, Func<string, bool>? isBeingWritten = null)
+    {
+        var runs = new List<TrainingRunInfo>();
+        try
+        {
+            if (!Directory.Exists(folder))
+            {
+                return runs;
+            }
+            foreach (var dir in Directory.EnumerateDirectories(folder))
+            {
+                if (IsRun(dir))
+                {
+                    runs.Add(Describe(dir, isBeingWritten));
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // an unreadable folder lists what was read before it
+        }
+        return runs.OrderByDescending(r => r.Started ?? DateTime.MinValue).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// Reads one run folder. Never throws: a file that is missing or damaged
+    /// leaves its facts out. <paramref name="isBeingWritten"/> says whether a
+    /// process is writing the log (the default asks the file system).
+    /// </summary>
+    public static TrainingRunInfo Describe(string directory, Func<string, bool>? isBeingWritten = null)
+    {
+        string? container = null, model = null, data = null, eval = null;
+        DateTime? started = null;
+        if (ReadJson(Path.Combine(directory, RunFile)) is { } run)
+        {
+            using (run)
+            {
+                var o = run.RootElement;
+                container = Text(o, "container");
+                model = Text(o, "model");
+                data = Text(o, "data");
+                eval = Text(o, "eval");
+                if (Text(o, "started") is { } s && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at))
+                {
+                    started = at;
+                }
+            }
+        }
+
+        // The latest complete checkpoint, as the CLI finds it: latest.json names a folder that must exist.
+        int? checkpointStep = null;
+        string? checkpointDir = null;
+        if (ReadJson(Path.Combine(directory, LatestFile)) is { } latest)
+        {
+            using (latest)
+            {
+                var o = latest.RootElement;
+                if (Text(o, "checkpoint") is { } relative && Directory.Exists(Path.Combine(directory, relative)))
+                {
+                    checkpointDir = Path.Combine(directory, relative);
+                    checkpointStep = o.TryGetProperty("step", out var st) && st.TryGetInt32(out int n) ? n : null;
+                }
+            }
+        }
+
+        string logPath = Path.Combine(directory, TrainLog.FileName);
+        var progress = TrainingProgress.FromLog(logPath);
+        bool writing = (isBeingWritten ?? IsBeingWritten)(logPath);
+        int step = progress.Step, total = progress.TotalSteps;
+        double? loss = progress.Loss;
+        var end = progress.End;
+
+        // Without a log (it was deleted, say) the checkpoint's own state still tells how the run stands.
+        if (!progress.Started && checkpointDir is not null && ReadJson(Path.Combine(checkpointDir, StateFile)) is { } state)
+        {
+            using (state)
+            {
+                var o = state.RootElement;
+                step = o.TryGetProperty("step", out var st) && st.TryGetInt32(out int n) ? n : checkpointStep ?? 0;
+                if (o.TryGetProperty("options", out var options) && options.ValueKind == JsonValueKind.Object &&
+                    options.TryGetProperty("steps", out var steps) && steps.TryGetInt32(out int t))
+                {
+                    total = t;
+                }
+                loss = o.TryGetProperty("lastLoss", out var last) && last.ValueKind == JsonValueKind.Number ? last.GetDouble() : null;
+                bool finished = o.TryGetProperty("finished", out var f) && f.ValueKind == JsonValueKind.True;
+                end = finished ? TrainingEnd.Finished : Text(o, "stoppedBecause") is not null ? TrainingEnd.Paused : TrainingEnd.None;
+            }
+        }
+        checkpointStep ??= checkpointDir is not null ? step : null;
+
+        var runState = writing ? TrainingRunState.Running
+            : end == TrainingEnd.Finished ? TrainingRunState.Finished
+            : end == TrainingEnd.Paused ? TrainingRunState.Paused
+            : progress.Started || checkpointDir is not null ? TrainingRunState.Interrupted
+            : TrainingRunState.NotStarted;
+
+        return new TrainingRunInfo
+        {
+            Directory = directory,
+            State = runState,
+            Step = step,
+            TotalSteps = total,
+            CheckpointStep = checkpointStep,
+            Container = container,
+            Model = model,
+            DataFile = data,
+            EvalFile = eval,
+            Started = started,
+            Loss = loss,
+            BestEvalLoss = progress.BestEvalLoss,
+            BestEvalStep = progress.BestEvalStep,
+            HasBest = Directory.Exists(Path.Combine(directory, BestFolder)),
+        };
+    }
+
+    /// <summary>
+    /// A name for a new run of <paramref name="container"/> on <paramref name="dataFile"/>
+    /// that no folder in <paramref name="runsFolder"/> has yet: "model-data", then "model-data-2".
+    /// </summary>
+    public static string SuggestName(string runsFolder, string container, string dataFile)
+    {
+        string model = Path.GetFileName(container.TrimEnd('/', '\\'));
+        string data = Path.GetFileNameWithoutExtension(dataFile);
+        string stem = Clean(model.Length > 0 && data.Length > 0 ? model + "-" + data : model + data);
+        if (stem.Length == 0)
+        {
+            stem = "run";
+        }
+        return Free(runsFolder, stem);
+    }
+
+    /// <summary><paramref name="stem"/>, or the first of stem-2, stem-3… that is not a folder (or file) in <paramref name="folder"/>.</summary>
+    public static string Free(string folder, string stem)
+    {
+        string name = stem;
+        for (int n = 2; Directory.Exists(Path.Combine(folder, name)) || File.Exists(Path.Combine(folder, name)); n++)
+        {
+            name = $"{stem}-{n}";
+        }
+        return name;
+    }
+
+    private static string Clean(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        return new string(name.Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) ? '_' : c).ToArray()).Trim('.', '_');
+    }
+
+    /// <summary>Asks a running trainer to stop at the end of its step and save: an empty file named PAUSE in the run folder.</summary>
+    public static void RequestPause(string runDirectory) =>
+        File.WriteAllBytes(Path.Combine(runDirectory, PauseFile), Array.Empty<byte>());
+
+    private static JsonDocument? ReadJson(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? JsonDocument.Parse(File.ReadAllText(path)) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? Text(JsonElement o, string name) =>
+        o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+}
+
+/// <summary>A quick look at a training data file: its kind and how many examples it holds.</summary>
+public static class TrainingData
+{
+    public const string FormatHelp =
+        "One file: JSONL of {\"prompt\", \"completion\"} (only the completion is learned; render the prompt with the model's chat template first), " +
+        "JSONL of {\"text\"} (every token is learned), or anything else as plain text.";
+
+    private const long CountLimitBytes = 256L << 20;
+
+    /// <summary>
+    /// "128 examples of prompt and completion", "40 lines of text", "plain text, 1.2 MB" —
+    /// or what is wrong with the file, as the CLI would find on its first line. Reads the
+    /// file once; one larger than 256 MB is described by its size alone.
+    /// </summary>
+    public static string Describe(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return "The file does not exist.";
+            }
+            string size = Size(info.Length);
+            bool jsonl = path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+            if (!jsonl)
+            {
+                return $"Plain text, {size}: cut into windows of the sequence length, every token learned.";
+            }
+            if (info.Length > CountLimitBytes)
+            {
+                return $"JSONL, {size} (too large to count here).";
+            }
+            int examples = 0;
+            string? kind = null;
+            foreach (var line in File.ReadLines(path))
+            {
+                if (line.Trim().Length == 0)
+                {
+                    continue;
+                }
+                examples++;
+                if (kind is not null)
+                {
+                    continue;
+                }
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    var o = doc.RootElement;
+                    kind = o.ValueKind != JsonValueKind.Object ? "?"
+                        : o.TryGetProperty("text", out _) ? "text"
+                        : o.TryGetProperty("prompt", out _) && o.TryGetProperty("completion", out _) ? "pairs"
+                        : "?";
+                }
+                catch (JsonException)
+                {
+                    return "The first line is not JSON. A .jsonl file holds one JSON object a line; name the file .txt to train on it as plain text.";
+                }
+            }
+            string count = examples == 1 ? "1 example" : $"{examples:N0} examples";
+            return kind switch
+            {
+                null => "The file is empty.",
+                "text" => $"{count} of text ({size}): every token is learned.",
+                "pairs" => $"{count} of prompt and completion ({size}): only the completions are learned.",
+                _ => "The first line has neither \"text\" nor \"prompt\" and \"completion\".",
+            };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return $"Could not read the file: {e.Message}";
+        }
+    }
+
+    private static string Size(long bytes) => bytes switch
+    {
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.0} GB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
+        >= 1L << 10 => $"{bytes / 1024.0:0} KB",
+        _ => $"{bytes} B",
+    };
+}

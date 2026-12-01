@@ -63,6 +63,13 @@
     <None Update="fixtures\qwen35_tool_chat_golden.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <!-- AMQL Studio's training model (settings to arguments, log lines, run folders) is
+       kept free of UI and of the rest of the app so that it can be compiled here: the
+       app itself is a Windows executable this project cannot reference. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\Amql.Gui\Training\TrainingModel.cs" Link="Studio\TrainingModel.cs" />
+  </ItemGroup>
+
   <!-- The locally built CUDA backend (native/amql_cuda, gitignored), so the
        "gpu" collection runs on the device where one is present instead of
        skipping. Absent on CPU-only machines; those tests then fall back. -->
