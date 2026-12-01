@@ -138,6 +138,18 @@ housekeeping options may change; the batch, accumulation, sequence length, seed 
 weights may not (they would change which data each step sees). A changed data file is refused
 unless `--force`.
 
+## In AMQL Studio
+
+The desktop app has a **Train** page (and the text UI the same page, Alt+4) that runs these commands for
+you: pick the model, the data file and an optional held-out file, press **Start training**, and watch the
+step, both losses, the speed and the time remaining, with a chart of the losses. **Pause** writes the
+`PAUSE` file, **Resume** runs `--resume`, **Check model** runs `train check`, and **Make a model from this**
+runs `train export <run> [--best] --bake <folder>` and adds the result to the model list. Its settings start
+at the defaults given here, and it shows the command line it runs. A run started in a terminal with `--out`
+inside the app's runs folder appears in its list of runs and can be followed, paused and resumed from there,
+because the app reads `train.log.jsonl` rather than the process. See
+[AMQL Studio ▸ Train](amql-studio.md#train).
+
 ## Checking a model
 
 ```powershell

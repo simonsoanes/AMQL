@@ -2,7 +2,8 @@
 
 AMQL Studio (`amql-gui`) is the desktop app for running models locally. It starts and stops
 [`amql-server`](server.md) with the models you choose, shows what the server is doing while it runs, lets you
-chat with a model or send any API request to it, and puts every `amql-cli` command behind a form.
+chat with a model or send any API request to it, fine-tunes a model on your own examples, and puts every
+`amql-cli` command behind a form.
 
 It needs nothing set up first. It finds `amql-cli` and `amql-server` itself, finds the containers on disk, and
 remembers what you chose for next time. Everyday choices are up front. Everything else is under **Advanced**.
@@ -137,6 +138,57 @@ shown in italics unless **Show the thinking** is off. A reply cut off by the tok
 `/v1/decisions`, and shows the response and how long it took. Choosing a model or an endpoint fills in a
 working example. A model that does not chat opens this tab.
 
+## Train
+
+Fine-tunes a model on a file of your own examples with [`amql-cli train`](training.md), without the command
+line. Choose three things and press **Start training**:
+
+- **Model**: any container the app knows. Training never changes it; the result is a new model.
+  **Check model** runs `train check` first, so a model with a part that cannot be trained yet is reported
+  before a run is started, in the CLI's own words.
+- **Training data**: one file. JSONL of `{"prompt", "completion"}` (only the completion is learned; render the
+  prompt with the model's chat template first), JSONL of `{"text"}`, or anything else as plain text. Once
+  chosen, the page says which kind it is and how many examples it holds.
+- **Held-out data** (optional): a second file of the same kind that the model is not trained on. Its loss is
+  scored as the run goes, and the weights that scored best are kept.
+
+The run is named after the model and the file and goes in the runs folder (`runs/` in the repository, else
+`Documents\AMQL\runs`; **Change folder…** moves it).
+
+**How to train** has the few choices that matter first: how long (epochs, 3 unless changed, or steps), the
+learning rate (1e-5), the sequence length (512), what to train (everything, everything but the token
+embedding, or weights chosen by pattern) and batch × accumulation. Each step learns from batch × accumulation
+sequences however that number is split; the split changes the memory used, not the result. Everything else
+(`--device`, warm-up, schedule, weight decay, clipping, checkpoint and scoring intervals, seed, a time limit,
+a patch to start from, TF32, extra arguments) is under **Advanced**, with the command line the page will run.
+Every setting starts at `amql-cli train`'s own default, and one left there adds nothing to the command line.
+The length is the exception: the CLI has no default for it, and the page starts at 3 epochs.
+
+While a run goes the page shows the step, the training loss, the held-out loss, the speed and the time
+remaining, and a chart of both losses over the steps (hover for the values at a step).
+
+| Button | What it does |
+|---|---|
+| **Pause** | Stops at the end of the current step and saves. Nothing is lost, and **Resume** continues exactly there. |
+| **Resume** | Continues a paused or interrupted run from its latest checkpoint, with the options it was started with. |
+| **Stop** | Stops at once without saving, after asking. At most the steps since the last checkpoint are lost. |
+
+If amql-cli fails, everything it said is shown, and its whole output is under **What amql-cli printed**.
+
+**Runs** lists the runs in the runs folder with their state: finished, paused at a step, interrupted (the
+process was stopped or the machine restarted; it resumes from the last checkpoint), or running. **Show** puts
+a run's numbers and curve back on screen. Closing the app while a run goes asks whether to pause it or leave
+it training. A run left going, or one started in a terminal, shows as running: the page follows it again when
+it opens, and **Follow** does the same from the list.
+The app follows a run from its `train.log.jsonl`, not from the process, which is why this works.
+
+When a run has finished (or is paused), **Make a model from this** writes a copy of the model with the
+training baked in: the best held-out weights when the run had held-out data, else the latest checkpoint
+(`train export <run> [--best] --bake <folder>`). The page says where it is, and it appears in the model list
+on the Server page.
+
+The Tools page still has `train` as a form with every flag.
+
 ## Tools
 
 ![Tools](../screenshots/AMQL%20Studio%20-%20Tools.png)
@@ -201,7 +253,7 @@ tensors open in a value grid. **Run and display inference…** runs a prompt and
 ## Text UI (Linux, DGX Spark)
 
 `amql-gui` built for Linux has no WPF window, so it always opens the text UI. It has the same pages and options,
-on the same settings and project files: Home, Server, Playground, Tools and Explorer, plus the Monitor and the
+on the same settings and project files: Home, Server, Playground, Train, Tools and Explorer, plus the Monitor and the
 inference Visualiser, which are windows of their own on the desktop and pages here. On Windows, `amql-gui --tui`
 (or `AMQL_STUDIO_UI=tui`) opens it in a console window of its own.
 
@@ -231,7 +283,7 @@ What changes in a terminal:
 
 | On the desktop | In the text UI |
 |---|---|
-| Navigation rail | The page list on the left, or Alt+1 … Alt+7. The server's state and Start/Stop stay in view below it. |
+| Navigation rail | The page list on the left, or Alt+1 … Alt+8. The server's state and Start/Stop stay in view below it. |
 | Forms of text boxes, check boxes and combo boxes | A list of settings: Enter changes the selected one (a prompt, a choice, a path), Space flips a switch or steps a choice, and the selected setting's help is shown underneath. |
 | Expanders (Advanced, Run settings) | Tabs (Ctrl+PgUp / Ctrl+PgDn, or click), or sections of the settings list. |
 | Folder and file dialogs | A path prompt: type or paste it (`~` is your home folder), or Browse… for the file dialog. |
@@ -239,6 +291,7 @@ What changes in a terminal:
 | Sliders | A number of GB, checked against the same range. |
 | Chat bubbles | A transcript; thinking is shown with a `┊` margin. |
 | Monitor charts | Sparklines of block characters, five minutes wide when the terminal is. |
+| The Train page's loss chart | Two sparklines, training and held-out loss, each between its lowest and highest value. Runs and the output are tabs. |
 | Visualiser's zoomable map | A grid: one row per kind of operator, one column per layer, coloured on the same ramps. Arrows move, `[` `]` step, Enter offers the edit commands. |
 | Copy to clipboard | The terminal's clipboard through OSC 52, so it works over SSH in terminals that allow it. Text boxes show the command as well. |
 

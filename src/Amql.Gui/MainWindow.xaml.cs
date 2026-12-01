@@ -29,6 +29,7 @@ public partial class MainWindow : Window
             new("home", "", "Home", () => new HomePage(this)),
             new("server", "", "Server", () => new ServerPage(this)),
             new("chat", "", "Playground", () => new PlaygroundPage(this)),
+            new("train", "", "Train", () => new TrainPage()),
             new("tools", "", "Tools", () => new ToolsPage()),
             new("explorer", "", "Explorer", () => new ExplorerPage(this)),
         };
@@ -70,7 +71,7 @@ public partial class MainWindow : Window
 
     public ToolsPage Tools => (ToolsPage)Page("tools");
 
-    /// <summary>Shows a page by key (home, server, chat, tools, explorer).</summary>
+    /// <summary>Shows a page by key (home, server, chat, train, tools, explorer).</summary>
     public FrameworkElement Navigate(string key)
     {
         var item = NavList.Items.Cast<ListBoxItem>().FirstOrDefault(i => ((NavEntry)i.Tag).Key == key)
@@ -185,10 +186,44 @@ public partial class MainWindow : Window
         _monitor.Show();
     }
 
+    /// <summary>
+    /// A training run does not end with the window: it is paused (it saves at the end of
+    /// its step and exits by itself) or left going, to be followed again from the Train
+    /// page next time. False when the user would rather keep the app open.
+    /// </summary>
+    private bool ConfirmCloseWhileTraining()
+    {
+        var training = Training.TrainingSession.Instance;
+        if (!training.IsActive || !training.OwnsProcess)
+        {
+            return true;
+        }
+        var answer = MessageBox.Show(this,
+            "A training run is going.\n\n" +
+            "Yes: pause it. It stops at the end of the current step, saves, and can be resumed from the Train page.\n" +
+            "No: leave it training in the background. The Train page shows it again next time (Follow, in the list of runs).\n" +
+            "Cancel: keep AMQL Studio open.",
+            "AMQL Studio", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+        if (answer == MessageBoxResult.Cancel)
+        {
+            return false;
+        }
+        if (answer == MessageBoxResult.Yes)
+        {
+            training.PauseOnExit();
+        }
+        return true;
+    }
+
     protected override void OnClosing(CancelEventArgs e)
     {
         base.OnClosing(e);
         if (_pages.TryGetValue("tools", out var tools) && !((ToolsPage)tools).ConfirmClose())
+        {
+            e.Cancel = true;
+            return;
+        }
+        if (!ConfirmCloseWhileTraining())
         {
             e.Cancel = true;
             return;

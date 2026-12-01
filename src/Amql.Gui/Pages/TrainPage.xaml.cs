@@ -1,0 +1,773 @@
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using Ellipse = System.Windows.Shapes.Ellipse;
+using Amql.Gui.Services;
+using Amql.Gui.Training;
+using Amql.Gui.Windows;
+using Microsoft.Win32;
+
+namespace Amql.Gui.Pages;
+
+/// <summary>
+/// Fine-tuning for someone doing it the first time: a model, a file of
+/// examples and a few plain choices become an <c>amql-cli train</c> run, which
+/// is followed live (step, loss, held-out loss, speed, time left, a chart),
+/// paused, resumed or stopped, and turned into a new model when it is done.
+/// The run itself, and everything said about it, comes from
+/// <see cref="TrainingSession"/>, which the text UI shares.
+/// </summary>
+public partial class TrainPage : UserControl
+{
+    private bool _loading = true;
+    private bool _settingName;
+    private bool _scanned;
+    private bool _wasActive;
+    private bool _lookedForLiveRun;
+    private string? _shownKey;
+    private TrainingRunInfo? _shown;
+
+    private static TrainingSession Session => TrainingSession.Instance;
+    private static TrainingPageSettings Saved => AppSettings.Current.Training;
+    private static TrainingSettings Form => Saved.Form;
+
+    public TrainPage()
+    {
+        InitializeComponent();
+        WheelScrolling.Attach(PageScroll);
+        TrainSwatch.Fill = LossChart.TrainBrush;
+        EvalSwatch.Fill = LossChart.EvalBrush;
+        DataHelp.Text = TrainingData.FormatHelp;
+        LoadForm();
+        _loading = false;
+        ReadForm();         // the run name may have been suggested afresh: its folder follows
+        UpdateDerived();
+        DescribeData(DataBox, DataInfo);
+        DescribeData(EvalBox, EvalInfo);
+
+        Session.Changed += OnSessionChanged;
+        Session.OutputLine += AppendOutput;
+        OutputBox.Text = string.Join(Environment.NewLine, Session.Output);
+        RefreshRun();
+        Loaded += async (_, _) =>
+        {
+            if (!_scanned)
+            {
+                _scanned = true;
+                await RescanModelsAsync();
+            }
+            await RefreshRunsAsync();
+        };
+    }
+
+    // ── form ⇄ settings ─────────────────────────────────────────────────────
+
+    private static string Num(double v) => TrainingArguments.Number(v);
+
+    private static string Num(int v) => v.ToString(CultureInfo.InvariantCulture);
+
+    private void LoadForm()
+    {
+        var f = Form;
+        SelectModel(f.Container);
+        DataBox.Text = f.DataFile;
+        EvalBox.Text = f.EvalFile;
+        EosCheck.IsChecked = f.Eos;
+        string runs = TrainingTools.RunsFolder;
+        RunNameBox.Text = f.RunDirectory.Length > 0 ? Path.GetFileName(f.RunDirectory.TrimEnd('/', '\\')) : "";
+        if (Saved.AutoName && (f.Container.Length > 0 || f.DataFile.Length > 0))
+        {
+            RunNameBox.Text = TrainingRuns.SuggestName(runs, f.Container, f.DataFile);
+        }
+        EpochsRadio.IsChecked = f.Length == TrainingLength.Epochs;
+        StepsRadio.IsChecked = f.Length == TrainingLength.Steps;
+        EpochsBox.Text = Num(f.Epochs);
+        StepsBox.Text = Num(f.Steps);
+        LearningRateBox.Text = Num(f.LearningRate);
+        SeqLenBox.Text = Num(f.SeqLen);
+        Select(ScopeBox, f.Scope.ToString());
+        TrainOnlyBox.Text = f.TrainOnly;
+        FreezeBox.Text = f.Freeze;
+        BatchBox.Text = Num(f.Batch);
+        AccumulateBox.Text = Num(f.Accumulate);
+        Select(DeviceBox, f.Device);
+        WarmupBox.Text = Num(f.Warmup);
+        Select(ScheduleBox, f.Schedule);
+        MinLrBox.Text = Num(f.MinLearningRate);
+        WeightDecayBox.Text = Num(f.WeightDecay);
+        ClipBox.Text = Num(f.Clip);
+        EvalEveryBox.Text = Num(f.EvalEvery);
+        SaveEveryBox.Text = Num(f.SaveEvery);
+        SaveMinutesBox.Text = Num(f.SaveMinutes);
+        KeepBox.Text = Num(f.Keep);
+        SeedBox.Text = Num(f.Seed);
+        MaxMinutesBox.Text = f.MaxMinutes is { } minutes ? Num(minutes) : "";
+        ThreadsBox.Text = f.Threads is { } threads ? Num(threads) : "";
+        StartPatchBox.Text = f.StartPatch;
+        Tf32Check.IsChecked = f.Tf32;
+        NoRecomputeCheck.IsChecked = f.NoRecompute;
+        ExtraArgsBox.Text = f.ExtraArguments;
+    }
+
+    private static void Select(ComboBox box, string tag) =>
+        box.SelectedItem = box.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == tag) ?? box.Items[0];
+
+    private static string TagOf(ComboBox box, string fallback) => (box.SelectedItem as ComboBoxItem)?.Tag as string ?? fallback;
+
+    /// <summary>Reads the controls into the settings. A box that does not hold a number keeps the
+    /// last good value and, when <paramref name="problems"/> is given, says so there.</summary>
+    private void ReadForm(List<string>? problems = null)
+    {
+        var f = Form;
+        double Number(TextBox box, string label, double current, bool wanted = true)
+        {
+            if (double.TryParse(box.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && double.IsFinite(v))
+            {
+                return v;
+            }
+            if (wanted)
+            {
+                problems?.Add($"{label}: '{box.Text.Trim()}' is not a number (write it like 0.5 or 1e-5).");
+            }
+            return current;
+        }
+        int Whole(TextBox box, string label, int current, bool wanted = true)
+        {
+            if (int.TryParse(box.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v))
+            {
+                return v;
+            }
+            if (wanted)
+            {
+                problems?.Add($"{label}: '{box.Text.Trim()}' is not a whole number.");
+            }
+            return current;
+        }
+
+        f.Container = TagOf(ModelBox, "");
+        f.DataFile = DataBox.Text.Trim();
+        f.EvalFile = EvalBox.Text.Trim();
+        f.Eos = EosCheck.IsChecked == true;
+        string name = RunNameBox.Text.Trim();
+        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            problems?.Add("The run name is a folder name: it cannot hold \\ / : * ? \" < > |.");
+            f.RunDirectory = "";
+        }
+        else
+        {
+            f.RunDirectory = name.Length == 0 ? "" : Path.Combine(TrainingTools.RunsFolder, name);
+        }
+        f.Length = StepsRadio.IsChecked == true ? TrainingLength.Steps : TrainingLength.Epochs;
+        f.Epochs = Number(EpochsBox, "Epochs", f.Epochs, f.Length == TrainingLength.Epochs);
+        f.Steps = Whole(StepsBox, "Steps", f.Steps, f.Length == TrainingLength.Steps);
+        f.LearningRate = Number(LearningRateBox, "Learning rate", f.LearningRate);
+        f.SeqLen = Whole(SeqLenBox, "Sequence length", f.SeqLen);
+        f.Scope = Enum.TryParse<TrainingScope>(TagOf(ScopeBox, "Everything"), out var scope) ? scope : TrainingScope.Everything;
+        f.TrainOnly = TrainOnlyBox.Text.Trim();
+        f.Freeze = FreezeBox.Text.Trim();
+        f.Batch = Whole(BatchBox, "Batch", f.Batch);
+        f.Accumulate = Whole(AccumulateBox, "Accumulation", f.Accumulate);
+        f.Device = TagOf(DeviceBox, "auto");
+        f.Warmup = Whole(WarmupBox, "Warm-up steps", f.Warmup);
+        f.Schedule = TagOf(ScheduleBox, "cosine");
+        f.MinLearningRate = Number(MinLrBox, "Lowest learning rate", f.MinLearningRate);
+        f.WeightDecay = Number(WeightDecayBox, "Weight decay", f.WeightDecay);
+        f.Clip = Number(ClipBox, "Gradient clip", f.Clip);
+        f.EvalEvery = Whole(EvalEveryBox, "Score held-out every", f.EvalEvery);
+        f.SaveEvery = Whole(SaveEveryBox, "Checkpoint every", f.SaveEvery);
+        f.SaveMinutes = Number(SaveMinutesBox, "Checkpoint minutes", f.SaveMinutes);
+        f.Keep = Whole(KeepBox, "Checkpoints kept", f.Keep);
+        f.Seed = Whole(SeedBox, "Seed", f.Seed);
+        f.MaxMinutes = MaxMinutesBox.Text.Trim().Length == 0 ? null : Number(MaxMinutesBox, "Pause after (minutes)", f.MaxMinutes ?? 0);
+        f.Threads = ThreadsBox.Text.Trim().Length == 0 ? null : Whole(ThreadsBox, "CPU threads", f.Threads ?? 0);
+        f.StartPatch = StartPatchBox.Text.Trim();
+        f.Tf32 = Tf32Check.IsChecked == true;
+        f.NoRecompute = NoRecomputeCheck.IsChecked == true;
+        f.ExtraArguments = ExtraArgsBox.Text.Trim();
+    }
+
+    private void OnSettingChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        ReadForm();
+        UpdateDerived();
+        AppSettings.Current.Save();
+    }
+
+    /// <summary>What follows from the settings: which boxes apply, the run's folder, the command line.</summary>
+    private void UpdateDerived()
+    {
+        var f = Form;
+        CustomScopePanel.Visibility = f.Scope == TrainingScope.Custom ? Visibility.Visible : Visibility.Collapsed;
+        EpochsBox.IsEnabled = f.Length == TrainingLength.Epochs;
+        StepsBox.IsEnabled = f.Length == TrainingLength.Steps;
+        long perStep = (long)Math.Max(1, f.Batch) * Math.Max(1, f.Accumulate);
+        PerStepText.Text = $"= {perStep:N0} sequence{(perStep == 1 ? "" : "s")} a step";
+        RunPathText.Text = f.RunDirectory.Length == 0
+            ? "The run's folder holds its checkpoints, its log and the finished weight patch."
+            : TrainingRuns.IsRun(f.RunDirectory)
+                ? $"{f.RunDirectory} already holds a run. Resume it from the list of runs, or give this one another name."
+                : $"Checkpoints, the log and the finished weight patch go in {f.RunDirectory}";
+        // Shown with what is still to be chosen named, not as empty quotes.
+        var shown = f.Clone();
+        if (shown.Container.Length == 0) shown.Container = "<model>";
+        if (shown.DataFile.Length == 0) shown.DataFile = "<training data>";
+        if (shown.RunDirectory.Length == 0) shown.RunDirectory = "<run folder>";
+        CommandLineText.Text = TrainingArguments.CommandLine(TrainingArguments.Start(shown));
+    }
+
+    private void OnCopyCommandLine(object sender, RoutedEventArgs e) => Clipboard.SetText(CommandLineText.Text);
+
+    // ── model ───────────────────────────────────────────────────────────────
+
+    private void SelectModel(string path)
+    {
+        var item = ModelBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => SamePath((string)i.Tag, path));
+        if (item is null && path.Length > 0)
+        {
+            item = ModelItem(Path.GetFileName(path.TrimEnd('/', '\\')), path);
+            ModelBox.Items.Add(item);
+        }
+        ModelBox.SelectedItem = item;
+    }
+
+    private static ComboBoxItem ModelItem(string name, string path) => new() { Content = name, Tag = path, ToolTip = path };
+
+    private static bool SamePath(string a, string b) =>
+        string.Equals(a.TrimEnd('/', '\\'), b.TrimEnd('/', '\\'), StringComparison.OrdinalIgnoreCase);
+
+    private async void OnRescanModels(object sender, RoutedEventArgs e) => await RescanModelsAsync();
+
+    private async Task RescanModelsAsync()
+    {
+        var found = await ModelLibrary.ScanAsync(AppSettings.Current);
+        bool was = _loading;
+        _loading = true;
+        ModelBox.Items.Clear();
+        foreach (var m in found)
+        {
+            var item = ModelItem(m.Name, m.Path);
+            item.ToolTip = $"{m.Path}\n{m.Summary}";
+            ModelBox.Items.Add(item);
+        }
+        SelectModel(Form.Container);
+        _loading = was;
+    }
+
+    private void OnBrowseModel(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "A container folder (it holds index.json)" };
+        if (dlg.ShowDialog(Window.GetWindow(this)) != true)
+        {
+            return;
+        }
+        if (!File.Exists(Path.Combine(dlg.FolderName, "index.json")))
+        {
+            Tell("That folder is not a container (it has no index.json). Make one with Tools ▸ encode or from-gguf.");
+            return;
+        }
+        SelectModel(dlg.FolderName);
+    }
+
+    private void OnModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        CheckResult.Visibility = Visibility.Collapsed;
+        ReadForm();
+        SuggestRunName();
+        UpdateDerived();
+        AppSettings.Current.Save();
+    }
+
+    private async void OnCheckModel(object sender, RoutedEventArgs e)
+    {
+        ReadForm();
+        if (Form.Container.Length == 0)
+        {
+            Tell("Choose the model to check.");
+            return;
+        }
+        if (Session.IsActive)
+        {
+            Tell("A run is training. The check loads the model too, and would compete with the run for the device: pause the run first.");
+            return;
+        }
+        CheckButton.IsEnabled = false;
+        CheckResult.Visibility = Visibility.Visible;
+        CheckResult.Text = "Checking: loading the model, comparing it with the inference runtime and testing its gradients…";
+        try
+        {
+            var result = await TrainingTools.CheckAsync(Form.Container, Form.Device, null);
+            string head = result.ExitCode switch
+            {
+                0 => "This model can be trained. What amql-cli train check found:",
+                1 => "The check did not pass. What amql-cli train check said:",
+                _ => $"The check could not run (exit code {result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "none"}). What amql-cli said:",
+            };
+            CheckResult.Text = head + Environment.NewLine + Environment.NewLine + (result.Text.Length > 0 ? result.Text : "(nothing)");
+        }
+        finally
+        {
+            CheckButton.IsEnabled = true;
+        }
+    }
+
+    // ── data and run name ───────────────────────────────────────────────────
+
+    private const string DataFilter = "Training data (*.jsonl;*.json;*.txt;*.md)|*.jsonl;*.json;*.txt;*.md|All files (*.*)|*.*";
+
+    private void Browse(TextBox box, string title, string filter)
+    {
+        var dlg = new OpenFileDialog { Title = title, Filter = filter };
+        if (dlg.ShowDialog(Window.GetWindow(this)) == true)
+        {
+            box.Text = dlg.FileName;
+        }
+    }
+
+    private void OnBrowseData(object sender, RoutedEventArgs e) => Browse(DataBox, "Training data", DataFilter);
+
+    private void OnBrowseEval(object sender, RoutedEventArgs e) => Browse(EvalBox, "Held-out data", DataFilter);
+
+    private void OnBrowsePatch(object sender, RoutedEventArgs e) =>
+        Browse(StartPatchBox, "A weight patch to start from", "Weight patch (*.safetensors)|*.safetensors|All files (*.*)|*.*");
+
+    private void OnDataChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        ReadForm();
+        SuggestRunName();
+        UpdateDerived();
+        AppSettings.Current.Save();
+        DescribeData(DataBox, DataInfo);
+    }
+
+    private void OnEvalChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+        DescribeData(EvalBox, EvalInfo);
+    }
+
+    /// <summary>Says what a data file holds (its kind, how many examples), read off the UI thread.</summary>
+    private static async void DescribeData(TextBox box, TextBlock info)
+    {
+        string path = box.Text.Trim();
+        if (path.Length == 0)
+        {
+            info.Text = "";
+            info.Visibility = Visibility.Collapsed;
+            return;
+        }
+        string text = await Task.Run(() => TrainingData.Describe(path));
+        if (box.Text.Trim() == path)
+        {
+            info.Text = text;
+            info.Visibility = Visibility.Visible;
+        }
+    }
+
+    /// <summary>Names the run after the model and the data file, until the name has been typed by hand.</summary>
+    private void SuggestRunName()
+    {
+        if (!Saved.AutoName || (Form.Container.Length == 0 && Form.DataFile.Length == 0))
+        {
+            return;
+        }
+        _settingName = true;
+        RunNameBox.Text = TrainingRuns.SuggestName(TrainingTools.RunsFolder, Form.Container, Form.DataFile);
+        _settingName = false;
+        ReadForm();
+    }
+
+    private void OnRunNameChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading || _settingName)
+        {
+            return;
+        }
+        Saved.AutoName = RunNameBox.Text.Trim().Length == 0;
+        OnSettingChanged(sender, e);
+    }
+
+    // ── start, pause, resume, stop ──────────────────────────────────────────
+
+    private void Tell(string message, MessageBoxImage image = MessageBoxImage.Information) =>
+        MessageBox.Show(Window.GetWindow(this), message, "Train", MessageBoxButton.OK, image);
+
+    /// <summary>Runs a session action, showing what stops it instead of failing.</summary>
+    private void Do(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            Tell(ex.Message, MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnStart(object sender, RoutedEventArgs e)
+    {
+        var problems = new List<string>();
+        ReadForm(problems);
+        problems.AddRange(TrainingArguments.Problems(Form));
+        if (problems.Count > 0)
+        {
+            Tell(string.Join(Environment.NewLine, problems.Distinct()));
+            return;
+        }
+        OutputBox.Clear();
+        Do(() => Session.Start(Form.Clone()));
+        PageScroll.ScrollToTop();
+    }
+
+    private void OnPause(object sender, RoutedEventArgs e) => Do(Session.Pause);
+
+    private void OnResume(object sender, RoutedEventArgs e)
+    {
+        if (Session.RunDirectory is { } dir)
+        {
+            ResumeRun(dir);
+        }
+    }
+
+    private void ResumeRun(string directory)
+    {
+        OutputBox.Clear();
+        Do(() => Session.Resume(directory));
+        PageScroll.ScrollToTop();
+    }
+
+    private void OnStop(object sender, RoutedEventArgs e)
+    {
+        if (!Session.CanStop)
+        {
+            return;
+        }
+        var answer = MessageBox.Show(Window.GetWindow(this), Session.StopQuestion(), "Stop the run", MessageBoxButton.YesNo,
+            MessageBoxImage.Warning, MessageBoxResult.No);
+        if (answer == MessageBoxResult.Yes)
+        {
+            Session.Stop();
+        }
+    }
+
+    // ── the run on screen ───────────────────────────────────────────────────
+
+    private void OnSessionChanged()
+    {
+        RefreshRun();
+        bool active = Session.IsActive;
+        if (_wasActive && !active)
+        {
+            // The run's folder is now taken, and the list of runs has a new state to show.
+            SuggestRunName();
+            UpdateDerived();
+            _ = RefreshRunsAsync();
+        }
+        else if (!_wasActive && active)
+        {
+            _ = RefreshRunsAsync();
+        }
+        _wasActive = active;
+    }
+
+    private void AppendOutput(string line)
+    {
+        OutputBox.AppendText(line + Environment.NewLine);
+        OutputBox.ScrollToEnd();
+        OutputExpander.Visibility = Visibility.Visible;
+    }
+
+    private void RefreshRun()
+    {
+        var s = Session;
+        var p = s.Progress;
+        bool active = s.IsActive;
+        bool shown = s.RunDirectory is not null;
+
+        StatusText.Text = s.Describe();
+        StatusDot.Fill = (Brush)FindResource(s.State switch
+        {
+            TrainingState.Running or TrainingState.Finished => "GoodBrush",
+            TrainingState.Starting or TrainingState.Pausing or TrainingState.Paused or TrainingState.Stopped => "WarnBrush",
+            TrainingState.Failed => "BadBrush",
+            _ => "IdleBrush",
+        });
+        RunFolderText.Text = s.RunDirectory ?? "";
+        RunFolderText.ToolTip = s.RunDirectory;
+        IdleHint.Visibility = shown ? Visibility.Collapsed : Visibility.Visible;
+        RunPanel.Visibility = shown && (p.Started || active) ? Visibility.Visible : Visibility.Collapsed;
+        RunProgress.Visibility = shown && (p.Started || active) ? Visibility.Visible : Visibility.Collapsed;
+        RunProgress.IsIndeterminate = s.State == TrainingState.Starting;
+        RunProgress.Value = p.Fraction;
+
+        StartButton.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
+        PauseButton.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        PauseButton.IsEnabled = s.CanPause;
+        PauseText.Text = s.State == TrainingState.Pausing ? "Pausing…" : "Pause";
+        StopButton.Visibility = s.CanStop ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPanel.IsEnabled = !active;
+
+        StepValue.Text = p.Started ? p.Step.ToString("N0") : "–";
+        StepSub.Text = p.TotalSteps > 0
+            ? $"of {p.TotalSteps:N0}" + (p.LearningRate is { } lr ? $" · rate {lr.ToString("0.##e+0", CultureInfo.InvariantCulture)}" : "")
+            : "";
+        LossValue.Text = p.Loss is { } loss ? TrainingRuns.Loss(loss) : "–";
+        LossSub.Text = p.LossPoints.Count > 1 ? $"from {TrainingRuns.Loss(p.LossPoints[0].Loss)} at step {p.LossPoints[0].Step:N0}" : "";
+        EvalValue.Text = p.EvalLoss is { } eval ? TrainingRuns.Loss(eval) : "–";
+        EvalSub.Text = p.BestEvalLoss is { } best ? $"best {TrainingRuns.Loss(best)} at step {p.BestEvalStep:N0}"
+            : p.Started && p.EvalSequences == 0 ? "no held-out file" : "";
+        SpeedValue.Text = p.TokensPerSecond is { } speed ? $"{speed:N0} tok/s" : "–";
+        SpeedSub.Text = p.SecondsPerStep is { } perStep ? $"{perStep:0.0#} s a step" : "";
+        EtaValue.Text = active && p.Remaining is { } left ? TrainingRuns.Duration(left) : s.State == TrainingState.Finished ? "Done" : "–";
+        EtaSub.Text = p.Remaining is { } remaining && active ? $"done about {DateTime.Now + remaining:HH:mm}" : "";
+        Chart.Show(p.LossPoints.ToList(), p.EvalPoints.ToList(), p.TotalSteps);
+
+        var facts = new List<string>();
+        if (p.Device is { Length: > 0 } device) facts.Add(device);
+        if (p.Parameters > 0) facts.Add($"{p.Trained:N0} of {p.Parameters:N0} weights trained");
+        if (p.Sequences > 0) facts.Add($"{p.Sequences:N0} training sequences" + (p.EvalSequences > 0 ? $", {p.EvalSequences:N0} held out" : ""));
+        if (p.Checkpoints.Count > 0) facts.Add($"last checkpoint at step {p.Checkpoints[^1].Step:N0}");
+        DetailText.Text = string.Join(" · ", facts);
+        NotesText.Text = string.Join(Environment.NewLine, p.Notes.TakeLast(3));
+        NotesText.Visibility = p.Notes.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        MessageText.Text = s.Message ?? "";
+        MessageText.Visibility = s.Message is { Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+        RunCommandLine.Text = s.CommandLine ?? "";
+        RunCommandLine.Visibility = s.CommandLine is null ? Visibility.Collapsed : Visibility.Visible;
+        if (s.Output.Count > 0)
+        {
+            OutputExpander.Visibility = Visibility.Visible;
+        }
+        if (s.State == TrainingState.Failed)
+        {
+            OutputExpander.IsExpanded = true;
+        }
+
+        // What can be done with a run that is not going is read from its folder, once per change of state.
+        string key = $"{s.RunDirectory}|{s.State}";
+        if (key != _shownKey)
+        {
+            string? before = _shown?.Directory;
+            _shownKey = key;
+            _shown = !active && s.RunDirectory is { } dir ? TrainingRuns.Describe(dir, _ => false) : null;
+            ResumeButton.Visibility = _shown is { CanResume: true } ? Visibility.Visible : Visibility.Collapsed;
+            MakeModelPanel.Visibility = _shown is { CanExport: true } ? Visibility.Visible : Visibility.Collapsed;
+            if (_shown is { CanExport: true } run)
+            {
+                MakeModelHelp.Text =
+                    (run.HasBest
+                        ? $"Writes a copy of the model with the weights that scored the best held-out loss{(run.BestEvalStep is { } step ? $" (step {step:N0})" : "")} baked in."
+                        : $"Writes a copy of the model with the run's latest checkpoint (step {run.CheckpointStep:N0}) baked in.") +
+                    (run.State == TrainingRunState.Finished ? "" : " The run is not finished: this makes a model from where it stands.") +
+                    " The model that was trained is not changed. The copy takes as much disk as the model.";
+                if (before != run.Directory || NewModelBox.Text.Trim().Length == 0)
+                {
+                    NewModelBox.Text = TrainingTools.SuggestModelFolder(run.Name);
+                    MakeModelResult.Visibility = Visibility.Collapsed;
+                }
+            }
+        }
+    }
+
+    // ── a model from the run ────────────────────────────────────────────────
+
+    private void OnBrowseNewModel(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "An empty folder for the new model" };
+        if (dlg.ShowDialog(Window.GetWindow(this)) == true)
+        {
+            NewModelBox.Text = dlg.FolderName;
+        }
+    }
+
+    private async void OnMakeModel(object sender, RoutedEventArgs e)
+    {
+        if (_shown is not { CanExport: true } run)
+        {
+            return;
+        }
+        string target = NewModelBox.Text.Trim();
+        if (target.Length == 0)
+        {
+            Tell("Give the new model a folder.");
+            return;
+        }
+        if (Session.IsActive)
+        {
+            Tell("A run is training. Make the model once it has finished or been paused.");
+            return;
+        }
+        MakeModelButton.IsEnabled = false;
+        MakeModelResult.Visibility = Visibility.Visible;
+        MakeModelResult.Text = "Writing the new model: exporting the weights, copying the model and baking them in…";
+        try
+        {
+            var (result, summary) = await TrainingTools.MakeModelAsync(run, target, AppendOutput);
+            MakeModelResult.Text = summary;
+            if (result.Ok)
+            {
+                await RescanModelsAsync();
+            }
+        }
+        finally
+        {
+            MakeModelButton.IsEnabled = true;
+        }
+    }
+
+    // ── runs on disk ────────────────────────────────────────────────────────
+
+    private async void OnRefreshRuns(object sender, RoutedEventArgs e) => await RefreshRunsAsync();
+
+    private void OnOpenRunsFolder(object sender, RoutedEventArgs e)
+    {
+        Do(() => Directory.CreateDirectory(TrainingTools.RunsFolder));
+        OpenInShell(TrainingTools.RunsFolder);
+    }
+
+    private async void OnChangeRunsFolder(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "The folder training runs are kept in" };
+        if (dlg.ShowDialog(Window.GetWindow(this)) != true)
+        {
+            return;
+        }
+        Saved.RunsFolder = dlg.FolderName;
+        ReadForm();
+        SuggestRunName();
+        UpdateDerived();
+        AppSettings.Current.Save();
+        await RefreshRunsAsync();
+    }
+
+    private async Task RefreshRunsAsync()
+    {
+        string folder = TrainingTools.RunsFolder;
+        var runs = await Task.Run(() => TrainingRuns.List(folder));
+        if (!_lookedForLiveRun)
+        {
+            // A run left training when the app last closed (or started in a terminal) is followed again.
+            _lookedForLiveRun = true;
+            if (Session.RunDirectory is null && runs.FirstOrDefault(r => r.State == TrainingRunState.Running) is { } live)
+            {
+                Do(() => Session.Attach(live.Directory));
+            }
+        }
+        RunsFolderText.Text = runs.Count == 0
+            ? $"No runs yet in {folder}. A run you start appears here, and can be resumed after a pause, a stop or a restart of the computer."
+            : $"{runs.Count} run{(runs.Count == 1 ? "" : "s")} in {folder}";
+        RunRows.Children.Clear();
+        foreach (var run in runs)
+        {
+            RunRows.Children.Add(RunRow(run));
+        }
+    }
+
+    private FrameworkElement RunRow(TrainingRunInfo run)
+    {
+        bool onScreen = Session.RunDirectory is { } current && SamePath(current, run.Directory);
+        var row = new DockPanel { Margin = new Thickness(0, 5, 0, 5) };
+        void Add(string text, string tip, Action click, bool accent = false)
+        {
+            var button = new Button { Content = text, ToolTip = tip, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            if (accent)
+            {
+                button.Style = (Style)FindResource("AccentButtonStyle");
+            }
+            button.Click += (_, _) => click();
+            DockPanel.SetDock(button, Dock.Right);
+            row.Children.Add(button);
+        }
+        Add("Open folder", run.Directory, () => OpenInShell(run.Directory));
+        if (!(onScreen && Session.IsActive))
+        {
+            if (run.State == TrainingRunState.Running)
+            {
+                Add("Follow", "Another process is training this run: show its progress here", () => ShowRun(() => Session.Attach(run.Directory)));
+            }
+            else
+            {
+                if (run.State != TrainingRunState.NotStarted && !onScreen)
+                {
+                    Add("Show", "Show this run's numbers and loss curve above" + (run.CanExport ? ", and make a model from it" : ""),
+                        () => ShowRun(() => Session.Show(run.Directory)));
+                }
+                if (run.CanResume)
+                {
+                    Add("Resume", $"Continue from the checkpoint at step {run.CheckpointStep}", () => ResumeRun(run.Directory), accent: true);
+                }
+            }
+        }
+
+        var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var title = new StackPanel { Orientation = Orientation.Horizontal };
+        title.Children.Add(new Ellipse
+        {
+            Width = 9, Height = 9, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center,
+            Fill = (Brush)FindResource(run.State switch
+            {
+                TrainingRunState.Running or TrainingRunState.Finished => "GoodBrush",
+                TrainingRunState.Paused or TrainingRunState.Interrupted => "WarnBrush",
+                _ => "IdleBrush",
+            }),
+        });
+        title.Children.Add(new TextBlock { Text = run.Name, FontWeight = FontWeights.SemiBold });
+        title.Children.Add(new TextBlock
+        {
+            Text = "  " + run.Summary + (onScreen ? " · shown above" : ""),
+            Style = (Style)FindResource("Caption"), TextWrapping = TextWrapping.NoWrap, VerticalAlignment = VerticalAlignment.Center,
+        });
+        text.Children.Add(title);
+        var facts = new List<string>();
+        if (run.Container is { Length: > 0 } container) facts.Add(Path.GetFileName(container.TrimEnd('/', '\\')));
+        if (run.DataFile is { Length: > 0 } data) facts.Add(Path.GetFileName(data));
+        if (run.Started is { } started) facts.Add("started " + started.ToLocalTime().ToString("yyyy-MM-dd HH:mm"));
+        text.Children.Add(new TextBlock
+        {
+            Text = string.Join(" · ", facts), Style = (Style)FindResource("Caption"), Margin = new Thickness(17, 1, 0, 0),
+            TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = run.Directory,
+        });
+        row.Children.Add(text);
+        return row;
+    }
+
+    private void ShowRun(Action show)
+    {
+        OutputBox.Clear();
+        OutputExpander.Visibility = Visibility.Collapsed;
+        Do(show);
+        PageScroll.ScrollToTop();
+        _ = RefreshRunsAsync();
+    }
+
+    private static void OpenInShell(string path)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = path, UseShellExecute = true });
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or FileNotFoundException)
+        {
+        }
+    }
+}

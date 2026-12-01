@@ -35,7 +35,7 @@ internal sealed class Shell : Window
 {
     private sealed record NavEntry(string Key, string Title, Func<ITuiPage> Create);
 
-    public static readonly string[] PageKeys = { "home", "server", "chat", "tools", "explorer", "monitor", "visualiser" };
+    public static readonly string[] PageKeys = { "home", "server", "chat", "train", "tools", "explorer", "monitor", "visualiser" };
 
     private readonly List<NavEntry> _entries;
     private readonly Dictionary<string, ITuiPage> _pages = new();
@@ -63,6 +63,7 @@ internal sealed class Shell : Window
             new("home", "Home", () => new HomePageTui(this)),
             new("server", "Server", () => new ServerPageTui(this)),
             new("chat", "Playground", () => new PlaygroundPageTui(this)),
+            new("train", "Train", () => new TrainPageTui(this)),
             new("tools", "Tools", () => new ToolsPageTui(this)),
             new("explorer", "Explorer", () => new ExplorerPageTui(this)),
             new("monitor", "Monitor", () => new MonitorPageTui()),
@@ -145,7 +146,7 @@ internal sealed class Shell : Window
 
     public VisualiserPageTui Visualiser => (VisualiserPageTui)Page("visualiser");
 
-    /// <summary>Shows a page by key (home, server, chat, tools, explorer, monitor, visualiser).</summary>
+    /// <summary>Shows a page by key (home, server, chat, train, tools, explorer, monitor, visualiser).</summary>
     public ITuiPage Navigate(string key)
     {
         int index = _entries.FindIndex(e => e.Key == key);
@@ -251,10 +252,11 @@ internal sealed class Shell : Window
               Alt+1  Home        getting started, common jobs, this computer
               Alt+2  Server      models to load, memory and device, advanced, output
               Alt+3  Playground  chat with a model, or send any API request
-              Alt+4  Tools       every amql-cli command as a form, runs, projects
-              Alt+5  Explorer    look inside a container, view tensors
-              Alt+6  Monitor     what the server is doing now (F7)
-              Alt+7  Visualiser  inference traces: map, ranking, logit lens, attention
+              Alt+4  Train       fine-tune a model on your own examples; pause, resume, make a model
+              Alt+5  Tools       every amql-cli command as a form, runs, projects
+              Alt+6  Explorer    look inside a container, view tensors
+              Alt+7  Monitor     what the server is doing now (F7)
+              Alt+8  Visualiser  inference traces: map, ranking, logit lens, attention
 
             Keys
               Tab / Shift+Tab     move between parts of a page
@@ -277,8 +279,41 @@ internal sealed class Shell : Window
             """, wrap: true);
     }
 
+    /// <summary>
+    /// A training run does not end with the app: it is paused (it saves at the end of its
+    /// step and exits by itself) or left going, to be followed again from the Train page.
+    /// False to stay.
+    /// </summary>
+    private static bool ConfirmQuitWhileTraining()
+    {
+        var training = Training.TrainingSession.Instance;
+        if (!training.IsActive || !training.OwnsProcess)
+        {
+            return true;
+        }
+        int? choice = TuiKit.Choose("A training run is going", new[]
+        {
+            "Pause it: it stops at the end of this step, saves, and can be resumed",
+            "Leave it training in the background (Train ▸ Runs follows it next time)",
+            "Stay in AMQL Studio",
+        });
+        if (choice is null or 2)
+        {
+            return false;
+        }
+        if (choice == 0)
+        {
+            training.PauseOnExit();
+        }
+        return true;
+    }
+
     private void Quit()
     {
+        if (!ConfirmQuitWhileTraining())
+        {
+            return;
+        }
         if (_pages.TryGetValue("tools", out var tools) && !((ToolsPageTui)tools).ConfirmClose())
         {
             return;

@@ -14,15 +14,16 @@ dotnet run --project src/Amql.Gui
 | Folder | What is there |
 |---|---|
 | `MainWindow` | The shell: a navigation rail with the server's state always in view, and a page host. Pages are built on first visit and kept. |
-| `Pages/` | `HomePage` (getting started), `ServerPage` (models, memory, start/stop, advanced), `PlaygroundPage` (streamed chat, raw API requests), `ToolsPage` (the command forms, run history and project), `ExplorerPage` (wraps `Explorer/ContainerExplorer`). |
-| `Windows/` | `ServerMonitorWindow` (the live dashboard) and `Sparkline` (its single-series trend chart). |
+| `Pages/` | `HomePage` (getting started), `ServerPage` (models, memory, start/stop, advanced), `PlaygroundPage` (streamed chat, raw API requests), `TrainPage` (fine-tuning: settings, the live run, runs on disk, a model from a run), `ToolsPage` (the command forms, run history and project), `ExplorerPage` (wraps `Explorer/ContainerExplorer`). |
+| `Windows/` | `ServerMonitorWindow` (the live dashboard), `Sparkline` (its single-series trend chart) and `LossChart` (the Train page's training and held-out loss over steps). |
+| `Training/` | `TrainingModel.cs`: the Train page without UI or anything else of the app (settings to `amql-cli train` arguments, the lines of `train.log.jsonl`, a run's progress, the state of a run folder); the tests compile this file directly. `TrainingSession.cs`: starts the CLI, follows the run from its log, pauses, resumes and stops it, for both front ends. |
 | `Services/` | `ToolLocator` (finds amql-cli and amql-server), `AppSettings` (per-machine settings), `ModelLibrary` (finds containers and reads their kind), `ServerController` (starts and stops the server and follows its start-up), `ServerClient` (health, `/amql/status`, streamed chat), `SystemInfo` (RAM, and the GPU through nvidia-smi), `WheelScrolling`. |
 | `Commands/CommandCatalog.cs` | One record per CLI command and parameter. It drives both the forms and the argv builder. |
 | `Run/CliRunner.cs` | Runs one CLI command as a child process and reads its `--progress` protocol. |
 | `Explorer/`, `Visualiser/` | The container explorer and the inference visualiser. |
 | `Program.cs` | The entry point: the WPF window, or the text UI (`--tui`; always on Linux). |
 | `Tui/` | The text UI (Terminal.Gui): `Shell` (page list, server box, status bar), a page per desktop page plus `MonitorPageTui` and `VisualiserPageTui`, `FieldList` (forms as a list of settings) and `TuiKit` (prompts, path picker, chooser, OSC 52 copy, sparklines). |
-| `Services/ServerOptions.cs`, `Commands/CommandForms.cs`, `Model/ProjectSession.cs` | What both front ends offer and how forms, runs and projects behave, without UI, so the two cannot drift. `UiThread` is where services hand events back to whichever UI runs. |
+| `Services/ServerOptions.cs`, `Commands/CommandForms.cs`, `Model/ProjectSession.cs`, `Training/` | What both front ends offer and how forms, runs and projects behave, without UI, so the two cannot drift. `UiThread` is where services hand events back to whichever UI runs. |
 
 The app uses WPF's Fluent theme (`Application.ThemeMode="System"`), so it follows Windows' light or dark
 setting. Page colours come from the theme's brushes, and no standard control is restyled implicitly. The
@@ -61,6 +62,26 @@ Once the server runs, what it is doing comes from `GET /amql/status` (`src/Amql.
 in-flight and recent requests with tokens, time to first token and decode speed, plus per-model totals and
 process memory. Stopping kills the process tree. When the app starts, a healthy server already on the
 configured port is adopted as *External*: it can be watched and used, but not stopped.
+
+## Training
+
+The Train page runs `amql-cli train` and nothing of its own: `TrainingArguments` turns a `TrainingSettings`
+into the argument list (a setting still at the CLI's default is left out), and the page shows that command
+line. A project's global CLI settings are not passed, since they are for inference commands (`--max-ram`
+selects the lean weight mode, for one).
+
+`TrainingSession` reads the run from `<run>/train.log.jsonl`, which the trainer appends one JSON object a
+line to (`start`, `step`, `eval`, `checkpoint`, `skip`, `pause`, `paused`, `finished`), every 400 ms, opening
+and closing the file each time. The process's output is kept only to show, and to explain a failure. Because
+the numbers come from the file, a run this app did not start can be followed too: `TrainingRuns.Describe`
+calls a run *running* while some process holds its log open for writing (the file cannot then be opened
+without sharing), and *interrupted* when the log stops without `paused` or `finished` and nobody holds it.
+Pause writes an empty `PAUSE` file into the run folder; resume is `train <container> --out <run> --resume`;
+stop kills the process tree. A run that is only followed can be paused but not stopped.
+
+`TrainingModel.cs` uses nothing else from the app, and `tests/Amql.Tests` compiles it as a linked file
+(`StudioTrainingTests`), since the tests cannot reference a WPF executable. Keep it that way: what needs
+`CliRunner`, `AppSettings` or `ToolLocator` goes in `TrainingSession.cs`.
 
 ## Command forms
 

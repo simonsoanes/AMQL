@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Amql.Gui.Training;
 
 namespace Amql.Gui.Services;
 
@@ -39,6 +40,9 @@ public sealed class AppSettings
     public ServerProfile Server { get; set; } = new();
 
     public PlaygroundSettings Playground { get; set; } = new();
+
+    /// <summary>The Train page: its form as last left, and where runs are kept.</summary>
+    public TrainingPageSettings Training { get; set; } = new();
 
     /// <summary>Page shown when the app last closed.</summary>
     public string? LastPage { get; set; }

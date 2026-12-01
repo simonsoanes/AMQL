@@ -1,0 +1,573 @@
+// TextView is marked obsolete in favour of a separate editor package; it is still the text area Terminal.Gui ships.
+#pragma warning disable CS0618
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using Amql.Gui.Services;
+using Amql.Gui.Training;
+using Terminal.Gui.ViewBase;
+using Terminal.Gui.Views;
+
+namespace Amql.Gui.Tui;
+
+/// <summary>
+/// Fine-tuning from the terminal: the settings as a list, Start / Pause /
+/// Resume / Stop, and the run's numbers with the two losses as sparklines.
+/// It is the desktop Train page on the same <see cref="TrainingSession"/>, so a
+/// run means the same thing in both, and one started here can be followed there.
+/// </summary>
+internal sealed class TrainPageTui : ITuiPage, IDisposable
+{
+    private readonly View _root = new() { CanFocus = true };
+    private readonly ColorLabel _dot = new(TuiKit.Idle) { Text = "●", X = 0, Y = 0, Width = 1 };
+    private readonly Label _status = new() { X = 2, Y = 0, Width = Dim.Fill(48), Height = 1 };
+    private readonly Label _folder = new() { X = 2, Y = 1, Width = Dim.Fill(), Height = 1 };
+    private readonly Label _bar = new() { X = 2, Y = 2, Width = Dim.Fill(), Height = 1 };
+    private readonly Label _numbers = new() { X = 2, Y = 3, Width = Dim.Fill(), Height = 1 };
+    private readonly ColorLabel _lossChart = new(TuiKit.Accent) { X = 2, Y = 4, Width = Dim.Fill(), Height = 1 };
+    private readonly ColorLabel _evalChart = new(TuiKit.Warn) { X = 2, Y = 5, Width = Dim.Fill(), Height = 1 };
+    private readonly Label _message = new() { X = 2, Y = 6, Width = Dim.Fill(), Height = 2 };
+    private readonly Button _start, _pause, _resume, _stop;
+    private readonly Tabs _tabs;
+    private readonly View _outputTab;
+    private readonly FieldList _fields = new(3);
+    private readonly ListView _runList = new() { X = 0, Y = 1, Width = Dim.Fill(), Height = Dim.Fill(2) };
+    private readonly ObservableCollection<string> _runRows = new();
+    private readonly Label _runsFolder = new() { X = 0, Y = 0, Width = Dim.Fill() };
+    private readonly TextView _output = new() { X = 0, Y = 0, Width = Dim.Fill(), Height = Dim.Fill(), ReadOnly = true };
+
+    private List<ModelEntry> _models = new();
+    private List<TrainingRunInfo> _runs = new();
+    private string _dataInfo = "", _evalInfo = "";
+    private bool _scanned, _wasActive, _lookedForLiveRun;
+    private TrainingState _lastState;
+
+    private static TrainingSession Session => TrainingSession.Instance;
+    private static TrainingPageSettings Saved => AppSettings.Current.Training;
+    private static TrainingSettings Form => Saved.Form;
+
+    public TrainPageTui(Shell shell)
+    {
+        _ = shell;
+        _root.Add(_dot, _status, _folder, _bar, _numbers, _lossChart, _evalChart, _message);
+        _start = TuiKit.Button("Start", Start, Pos.AnchorEnd(46), 0);
+        _pause = TuiKit.Button("Pause", () => Session.Pause(), Pos.AnchorEnd(36), 0);
+        _resume = TuiKit.Button("Resume", ResumeShown, Pos.AnchorEnd(23), 0);
+        _stop = TuiKit.Button("Stop", Stop, Pos.AnchorEnd(11), 0);
+        _root.Add(_start, _pause, _resume, _stop);
+
+        _tabs = new Tabs { TabStop = TabBehavior.TabStop, X = 0, Y = 9, Width = Dim.Fill(), Height = Dim.Fill() };
+
+        var settings = new View { Title = "_Settings", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
+        _fields.LabelWidth = 28;
+        settings.Add(_fields);
+        _fields.Changed += _ => Changed();
+
+        var runs = new View { Title = "_Runs", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
+        _runList.SetSource(_runRows);
+        _runList.Accepting += (_, e) =>
+        {
+            e.Handled = true;
+            TuiKit.Guard(ShowSelected);
+        };
+        var buttons = new View { X = 0, Y = Pos.AnchorEnd(1), Width = Dim.Fill(), Height = 1 };
+        var resume = TuiKit.Button("Resume", ResumeSelected, 0, 0);
+        var show = TuiKit.Button("Show / follow", ShowSelected, Pos.Right(resume) + 1, 0);
+        var make = TuiKit.Button("Make a model", () => TuiKit.GuardAsync(MakeModelAsync), Pos.Right(show) + 1, 0);
+        var folder = TuiKit.Button("Runs folder", ChangeRunsFolder, Pos.Right(make) + 1, 0);
+        var refresh = TuiKit.Button("Refresh", () => TuiKit.GuardAsync(RefreshRunsAsync), Pos.Right(folder) + 1, 0);
+        buttons.Add(resume, show, make, folder, refresh);
+        runs.Add(_runsFolder, _runList, buttons);
+
+        _outputTab = new View { Title = "_Output", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
+        _outputTab.Add(_output);
+
+        _tabs.Add(settings, runs, _outputTab);
+        _root.Add(_tabs);
+
+        if (Saved.AutoName && (Form.Container.Length > 0 || Form.DataFile.Length > 0))
+        {
+            Form.RunDirectory = Path.Combine(TrainingTools.RunsFolder, TrainingRuns.SuggestName(TrainingTools.RunsFolder, Form.Container, Form.DataFile));
+        }
+        BuildFields();
+        Session.Changed += OnSessionChanged;
+        Session.OutputLine += OnOutputLine;
+        _output.Text = string.Join("\n", Session.Output);
+        _lastState = Session.State;
+        _wasActive = Session.IsActive;
+        RefreshRun();
+        DescribeData();
+    }
+
+    public View View => _root;
+
+    public void Shown()
+    {
+        if (!_scanned)
+        {
+            _scanned = true;
+            TuiKit.GuardAsync(async () => _models = await ModelLibrary.ScanAsync(AppSettings.Current));
+        }
+        TuiKit.GuardAsync(RefreshRunsAsync);
+    }
+
+    public void Focus() => _fields.FocusList();
+
+    public void Hidden()
+    {
+    }
+
+    public void Dispose()
+    {
+        Session.Changed -= OnSessionChanged;
+        Session.OutputLine -= OnOutputLine;
+    }
+
+    // ── settings ────────────────────────────────────────────────────────────
+
+    private static string Num(double v) => TrainingArguments.Number(v);
+
+    private static string Num(int v) => v.ToString(CultureInfo.InvariantCulture);
+
+    private static double D(string text) => double.Parse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture);
+
+    private static int I(string text) => int.Parse(text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture);
+
+    private static Func<string, string?> Whole(int min) => s =>
+        int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) && v >= min ? null : $"Enter a whole number, {min} or more.";
+
+    private static Func<string, string?> Number(bool positive) => s =>
+        double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && double.IsFinite(v) && (positive ? v > 0 : v >= 0)
+            ? null
+            : positive ? "Enter a number more than 0, like 0.5 or 1e-5." : "Enter a number, 0 or more.";
+
+    private static string RunName => Form.RunDirectory.Length == 0 ? "" : Path.GetFileName(Form.RunDirectory.TrimEnd('/', '\\'));
+
+    private static bool Idle() => !Session.IsActive;
+
+    private void BuildFields()
+    {
+        var f = Form;
+        _fields.SetFields(new Field[]
+        {
+            new HeaderField("Model and data"),
+            new ActionField("Model", ChooseModel,
+                "The model to train. Training does not change it: the result is a new model.",
+                () => f.Container.Length == 0 ? "(choose)  ▸" : Path.GetFileName(f.Container.TrimEnd('/', '\\')) + "  ▸") { IsEnabled = Idle },
+            new ActionField("Check model", () => TuiKit.GuardAsync(CheckModelAsync),
+                "Runs 'amql-cli train check': says whether every part of this model can be trained, before a long run finds out. It loads the model, so give it a moment.")
+                { IsEnabled = Idle },
+            new PathField("Training data", directory: false, () => f.DataFile, v => { f.DataFile = v; Rename(); DescribeData(); })
+                { MustExist = true, IsEnabled = Idle, HelpText = () => (_dataInfo.Length > 0 ? _dataInfo + " " : "") + TrainingData.FormatHelp },
+            new PathField("Held-out data (optional)", directory: false, () => f.EvalFile, v => { f.EvalFile = v; DescribeData(); })
+            {
+                MustExist = true, IsEnabled = Idle,
+                HelpText = () => (_evalInfo.Length > 0 ? _evalInfo + " " : "") +
+                                 "A second file of the same kind that the model is not trained on. Its loss shows when the model starts memorising; the weights that scored best are kept. Space clears it.",
+            },
+            new BoolField("End examples with EOS", () => f.Eos, v => f.Eos = v,
+                "--eos: each example ends with the end-of-sequence token, so the model learns where to stop.") { IsEnabled = Idle },
+            new TextValueField("Run name", () => RunName, v =>
+            {
+                Saved.AutoName = v.Trim().Length == 0;
+                f.RunDirectory = v.Trim().Length == 0 ? "" : Path.Combine(TrainingTools.RunsFolder, v.Trim());
+                Rename();
+            })
+            {
+                IsEnabled = Idle,
+                HelpText = () => f.RunDirectory.Length == 0
+                    ? "The run's folder holds its checkpoints, its log and the finished weight patch."
+                    : "Checkpoints, the log and the finished weight patch go in " + f.RunDirectory,
+                Validate = s => s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ? "A run name is a folder name: it cannot hold \\ / : * ? \" < > |." : null,
+            },
+
+            new HeaderField("How to train"),
+            new ChoiceField<TrainingLength>("How long", new[] { ("Passes over the data (epochs)", TrainingLength.Epochs), ("Steps", TrainingLength.Steps) },
+                () => f.Length, v => f.Length = v,
+                "An epoch shows the model every example once; a few are usual for a small file. A step is one update of the weights.") { IsEnabled = Idle },
+            new TextValueField("Epochs", () => Num(f.Epochs), v => f.Epochs = D(v))
+                { IsEnabled = Idle, IsVisible = () => f.Length == TrainingLength.Epochs, Validate = Number(positive: true) },
+            new TextValueField("Steps", () => Num(f.Steps), v => f.Steps = I(v))
+                { IsEnabled = Idle, IsVisible = () => f.Length == TrainingLength.Steps, Validate = Whole(1) },
+            new TextValueField("Learning rate", () => Num(f.LearningRate), v => f.LearningRate = D(v),
+                "How far each step moves the weights. 1e-5 is a careful value for training every weight: larger learns faster but forgets more of what the model knew.")
+                { IsEnabled = Idle, Validate = Number(positive: true) },
+            new TextValueField("Sequence length", () => Num(f.SeqLen), v => f.SeqLen = I(v),
+                "The longest example, in tokens. Longer text is cut into windows; a prompt that does not fit loses its start, never its completion. Longer sequences need more memory.")
+                { IsEnabled = Idle, Validate = Whole(2) },
+            new ChoiceField<TrainingScope>("What to train", new[]
+                {
+                    ("Everything", TrainingScope.Everything),
+                    ("Everything but the token embedding", TrainingScope.AllButEmbedding),
+                    ("Custom: weights chosen by pattern", TrainingScope.Custom),
+                },
+                () => f.Scope, v => f.Scope = v,
+                "Leaving the token embedding fixed saves its share of the optimiser's memory, which for a small model with a large vocabulary is most of it.")
+                { IsEnabled = Idle },
+            new TextValueField("Train only", () => f.TrainOnly, v => f.TrainOnly = v.Trim(),
+                "--train-only: regular expressions over weight names (objectId/tensorName), separated by commas.")
+                { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Custom, Placeholder = "every weight" },
+            new TextValueField("Keep fixed", () => f.Freeze, v => f.Freeze = v.Trim(),
+                "--freeze: regular expressions over weight names (objectId/tensorName), separated by commas.")
+                { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Custom, Placeholder = "none" },
+            new TextValueField("Batch", () => Num(f.Batch), v => f.Batch = I(v),
+                "Sequences in one forward pass. Each step learns from batch × accumulation sequences; how that is split changes only the memory used, not what is learned.")
+                { IsEnabled = Idle, Validate = Whole(1) },
+            new TextValueField("Accumulation", () => Num(f.Accumulate), v => f.Accumulate = I(v),
+                "Forward passes that make one step. If the GPU runs out of memory, lower the batch and raise this by the same factor: the result is the same.")
+                { IsEnabled = Idle, Validate = Whole(1) },
+
+            new HeaderField("Advanced", "Everything here starts at amql-cli's own default; a setting left at its default adds nothing to the command line."),
+            new ChoiceField<string>("Device", new[] { ("The GPU when there is one, else the CPU", "auto"), ("GPU (CUDA) only", "cuda"), ("CPU", "cpu") },
+                () => f.Device, v => f.Device = v) { IsEnabled = Idle },
+            new TextValueField("Warm-up steps", () => Num(f.Warmup), v => f.Warmup = I(v), "--warmup: the learning rate climbs to its value over this many steps.")
+                { IsEnabled = Idle, Validate = Whole(0) },
+            new ChoiceField<string>("Schedule", new[] { ("Cosine down to the lowest rate", "cosine"), ("Linear down to the lowest rate", "linear"), ("Constant", "constant") },
+                () => f.Schedule, v => f.Schedule = v, "--schedule: how the learning rate falls after the warm-up.") { IsEnabled = Idle },
+            new TextValueField("Lowest learning rate", () => Num(f.MinLearningRate), v => f.MinLearningRate = D(v), "--min-lr")
+                { IsEnabled = Idle, Validate = Number(positive: false) },
+            new TextValueField("Weight decay", () => Num(f.WeightDecay), v => f.WeightDecay = D(v), "--weight-decay (decoupled, AdamW)")
+                { IsEnabled = Idle, Validate = Number(positive: false) },
+            new TextValueField("Gradient clip", () => Num(f.Clip), v => f.Clip = D(v), "--clip: the largest gradient norm a step may use (0: no clipping).")
+                { IsEnabled = Idle, Validate = Number(positive: false) },
+            new TextValueField("Score held-out every", () => Num(f.EvalEvery), v => f.EvalEvery = I(v), "--eval-every: steps between held-out scores.")
+                { IsEnabled = Idle, Validate = Whole(0) },
+            new TextValueField("Checkpoint every (steps)", () => Num(f.SaveEvery), v => f.SaveEvery = I(v),
+                "--save-every: steps between checkpoints (0: only at a pause and at the end).") { IsEnabled = Idle, Validate = Whole(0) },
+            new TextValueField("…and at least every (min)", () => Num(f.SaveMinutes), v => f.SaveMinutes = D(v), "--save-minutes (0: no time trigger).")
+                { IsEnabled = Idle, Validate = Number(positive: false) },
+            new TextValueField("Checkpoints kept", () => Num(f.Keep), v => f.Keep = I(v),
+                "--keep: older checkpoints are deleted (the best held-out weights are kept besides).") { IsEnabled = Idle, Validate = Whole(1) },
+            new TextValueField("Seed", () => Num(f.Seed), v => f.Seed = I(v), "--seed: the order the data is shown in.") { IsEnabled = Idle, Validate = Whole(0) },
+            new TextValueField("Pause after (minutes)", () => f.MaxMinutes is { } m ? Num(m) : "", v => f.MaxMinutes = v.Trim().Length == 0 ? null : D(v),
+                "--max-minutes: the run pauses and saves after this long, to be resumed later.")
+                { IsEnabled = Idle, Placeholder = "no limit", Validate = TextValueField.OptionalNumber },
+            new TextValueField("CPU threads", () => f.Threads is { } t ? Num(t) : "", v => f.Threads = v.Trim().Length == 0 ? null : I(v),
+                "--threads, when training on the CPU.") { IsEnabled = Idle, Placeholder = "half the cores", Validate = TextValueField.OptionalInt },
+            new PathField("Start from a patch", directory: false, () => f.StartPatch, v => f.StartPatch = v,
+                "--patch: a weight patch applied to the model before training starts. Space clears it.") { MustExist = true, IsEnabled = Idle },
+            new BoolField("TF32 tensor cores", () => f.Tf32, v => f.Tf32 = v, "--tf32: faster matrix products, slightly less exact.") { IsEnabled = Idle },
+            new BoolField("Keep every layer's activations", () => f.NoRecompute, v => f.NoRecompute = v,
+                "--no-recompute: about a third faster; needs much more memory.") { IsEnabled = Idle },
+            new TextValueField("Extra arguments", () => f.ExtraArguments, v => f.ExtraArguments = v.Trim(),
+                "Passed to amql-cli train as typed, after everything else (e.g. --beta2 0.99 --pause-grace 60).") { IsEnabled = Idle, Placeholder = "none" },
+            new ActionField("Command line", () => TuiKit.ShowText("Command line", TrainingArguments.CommandLine(TrainingArguments.Start(f)), wrap: true),
+                "What Start runs. Enter shows it whole, to read or copy.", () => TuiKit.Shorten(TrainingArguments.CommandLine(TrainingArguments.Start(f)), 70)),
+        });
+    }
+
+    private void Changed()
+    {
+        AppSettings.Current.Save();
+        _fields.Refresh();
+    }
+
+    /// <summary>Names the run after the model and the data file, until the name has been typed by hand.</summary>
+    private void Rename()
+    {
+        if (Saved.AutoName && (Form.Container.Length > 0 || Form.DataFile.Length > 0))
+        {
+            string runs = TrainingTools.RunsFolder;
+            Form.RunDirectory = Path.Combine(runs, TrainingRuns.SuggestName(runs, Form.Container, Form.DataFile));
+        }
+    }
+
+    private void ChooseModel()
+    {
+        var names = _models.Select(m => $"{m.Name}  ({m.Summary})").Append("Another folder…").ToList();
+        int selected = Math.Max(0, _models.FindIndex(m => ServerOptions.SamePath(m.Path, Form.Container)));
+        if (TuiKit.Choose("Model to train", names, selected, "The models AMQL Studio knows (the Server page sets where it looks).") is not { } index)
+        {
+            return;
+        }
+        if (index < _models.Count)
+        {
+            Form.Container = _models[index].Path;
+        }
+        else if (TuiKit.PickPath("A container folder (it holds index.json)", directory: true, Form.Container) is { } path)
+        {
+            if (!File.Exists(Path.Combine(path, "index.json")))
+            {
+                TuiKit.Info("Train", "That folder is not a container (it has no index.json). Make one with Tools ▸ encode or from-gguf.");
+                return;
+            }
+            Form.Container = path;
+        }
+        Rename();
+    }
+
+    private async void DescribeData()
+    {
+        string data = Form.DataFile, eval = Form.EvalFile;
+        string dataInfo = data.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(data));
+        string evalInfo = eval.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(eval));
+        if (data == Form.DataFile && eval == Form.EvalFile)
+        {
+            _dataInfo = dataInfo;
+            _evalInfo = evalInfo;
+            _fields.Refresh();
+        }
+    }
+
+    private async Task CheckModelAsync()
+    {
+        if (Form.Container.Length == 0)
+        {
+            TuiKit.Info("Check model", "Choose the model to check.");
+            return;
+        }
+        TuiKit.Say("Checking the model: loading it, comparing it with the inference runtime and testing its gradients…");
+        var result = await TrainingTools.CheckAsync(Form.Container, Form.Device, null);
+        string head = result.ExitCode switch
+        {
+            0 => "This model can be trained. What amql-cli train check found:",
+            1 => "The check did not pass. What amql-cli train check said:",
+            _ => $"The check could not run (exit code {result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "none"}). What amql-cli said:",
+        };
+        TuiKit.ShowText("Check model", head + "\n\n" + (result.Text.Length > 0 ? result.Text : "(nothing)"), wrap: true);
+    }
+
+    // ── start, pause, resume, stop ──────────────────────────────────────────
+
+    private void Start()
+    {
+        var problems = TrainingArguments.Problems(Form);
+        if (problems.Count > 0)
+        {
+            TuiKit.Info("Train", string.Join("\n", problems));
+            return;
+        }
+        _output.Text = "";
+        Session.Start(Form.Clone());
+    }
+
+    private void ResumeShown()
+    {
+        if (Session.RunDirectory is { } dir)
+        {
+            _output.Text = "";
+            Session.Resume(dir);
+        }
+    }
+
+    private void Stop()
+    {
+        if (Session.CanStop && TuiKit.Confirm("Stop the run", Session.StopQuestion(), "_Stop without saving", "_Keep training"))
+        {
+            Session.Stop();
+        }
+    }
+
+    // ── the run on screen ───────────────────────────────────────────────────
+
+    private void OnSessionChanged()
+    {
+        RefreshRun();
+        bool active = Session.IsActive;
+        if (_wasActive != active)
+        {
+            if (!active)
+            {
+                Rename();       // the run's folder is taken now
+            }
+            _fields.Refresh();
+            TuiKit.GuardAsync(RefreshRunsAsync);
+        }
+        _wasActive = active;
+        if (Session.State != _lastState)
+        {
+            var state = _lastState = Session.State;
+            if (state == TrainingState.Failed)
+            {
+                // What amql-cli said, in full, and its output behind it.
+                _tabs.Value = _outputTab;
+                TuiKit.ShowText("Training failed", Session.Message ?? "amql-cli train failed.", wrap: true);
+            }
+            else if (state == TrainingState.Finished)
+            {
+                TuiKit.Say($"Training finished after {Session.Progress.Step} steps. Runs ▸ Make a model turns it into a new model.");
+            }
+        }
+    }
+
+    private void OnOutputLine(string line)
+    {
+        if (_output.Lines > 2000)
+        {
+            _output.Text = string.Join("\n", Session.Output);
+        }
+        else
+        {
+            _output.Text += (_output.Text.Length > 0 ? "\n" : "") + line;
+        }
+        _output.MoveEnd();
+    }
+
+    private void RefreshRun()
+    {
+        var s = Session;
+        var p = s.Progress;
+        _status.Text = s.Describe();
+        _dot.Color = s.State switch
+        {
+            TrainingState.Running or TrainingState.Finished => TuiKit.Good,
+            TrainingState.Starting or TrainingState.Pausing or TrainingState.Paused or TrainingState.Stopped => TuiKit.Warn,
+            TrainingState.Failed => TuiKit.Bad,
+            _ => TuiKit.Idle,
+        };
+        _dot.SetNeedsDraw();
+        _folder.Text = s.RunDirectory ?? "Choose a model and a data file under Settings, then Start. Earlier runs are under Runs.";
+        _start.Enabled = !s.IsActive;
+        _pause.Enabled = s.CanPause;
+        _pause.Text = s.State == TrainingState.Pausing ? "Pausing…" : "Pause";
+        _resume.Enabled = s.CanResume;
+        _stop.Enabled = s.CanStop;
+
+        int width = Math.Max(10, _root.Viewport.Width - 44);
+        if (!p.Started)
+        {
+            _bar.Text = "";
+            _numbers.Text = "";
+            _lossChart.Text = "";
+            _evalChart.Text = "";
+        }
+        else
+        {
+            _bar.Text = TuiKit.Bar(p.Fraction, Math.Min(width, 60)) + $"  step {p.Step:N0} of {p.TotalSteps:N0}";
+            var parts = new List<string>();
+            if (p.Loss is { } loss) parts.Add($"loss {TrainingRuns.Loss(loss)}");
+            if (p.EvalLoss is { } eval)
+            {
+                parts.Add($"held-out {TrainingRuns.Loss(eval)}" + (p.BestEvalLoss is { } best ? $" (best {TrainingRuns.Loss(best)} at step {p.BestEvalStep})" : ""));
+            }
+            if (p.TokensPerSecond is { } speed) parts.Add($"{speed:N0} tok/s");
+            if (s.IsActive && p.Remaining is { } left) parts.Add($"{TrainingRuns.Duration(left)} left");
+            if (p.Checkpoints.Count > 0) parts.Add($"saved at step {p.Checkpoints[^1].Step}");
+            _numbers.Text = string.Join(" · ", parts);
+            _lossChart.Text = Curve("Training loss", p.LossPoints, width);
+            _evalChart.Text = p.EvalPoints.Count > 0 ? Curve("Held-out loss", p.EvalPoints, width) : "";
+        }
+        _lossChart.SetNeedsDraw();
+        _evalChart.SetNeedsDraw();
+        _message.Text = s.Message ?? (p.Notes.Count > 0 ? p.Notes[^1] : "");
+    }
+
+    /// <summary>A loss series as a sparkline between its lowest and highest value, with where it started and where it is.</summary>
+    internal static string Curve(string title, IReadOnlyList<(int Step, double Loss)> points, int width)
+    {
+        var values = points.Select(p => p.Loss).Where(double.IsFinite).ToList();
+        if (values.Count == 0)
+        {
+            return "";
+        }
+        // More points than cells: every cell shows the mean of its share of the steps.
+        if (values.Count > width)
+        {
+            var folded = new List<double>(width);
+            for (int i = 0; i < width; i++)
+            {
+                int from = i * values.Count / width, to = Math.Max(from + 1, (i + 1) * values.Count / width);
+                folded.Add(values.Skip(from).Take(to - from).Average());
+            }
+            values = folded;
+        }
+        double min = values.Min(), max = values.Max();
+        // One eighth of the range under the lowest value, so the lowest is still a visible bar.
+        double floor = max > min ? min - (max - min) / 7 : min - 1;
+        string spark = TuiKit.Sparkline(values.Select(v => v - floor), values.Count, max - floor);
+        double first = points.First(p => double.IsFinite(p.Loss)).Loss, last = points.Last(p => double.IsFinite(p.Loss)).Loss;
+        return $"{title,-14} {spark}  {TrainingRuns.Loss(first)} → {TrainingRuns.Loss(last)}";
+    }
+
+    // ── runs on disk ────────────────────────────────────────────────────────
+
+    private async Task RefreshRunsAsync()
+    {
+        string folder = TrainingTools.RunsFolder;
+        _runs = await Task.Run(() => TrainingRuns.List(folder));
+        if (!_lookedForLiveRun)
+        {
+            // A run left training when the app last closed (or started in another terminal) is followed again.
+            _lookedForLiveRun = true;
+            if (Session.RunDirectory is null && _runs.FirstOrDefault(r => r.State == TrainingRunState.Running) is { } live)
+            {
+                Session.Attach(live.Directory);
+            }
+        }
+        int? keep = _runList.SelectedItem;
+        _runRows.Clear();
+        _runsFolder.Text = _runs.Count == 0 ? $"No runs yet in {folder}" : $"{_runs.Count} run{(_runs.Count == 1 ? "" : "s")} in {folder} · Enter shows one";
+        int nameWidth = Math.Clamp(_runs.Select(r => r.Name.Length).DefaultIfEmpty(10).Max() + 2, 12, 40);
+        foreach (var run in _runs)
+        {
+            _runRows.Add("  " + TuiKit.Shorten(run.Name, nameWidth - 1).PadRight(nameWidth) + run.Summary);
+        }
+        if (_runRows.Count > 0)
+        {
+            _runList.SelectedItem = Math.Clamp(keep ?? 0, 0, _runRows.Count - 1);
+        }
+    }
+
+    private TrainingRunInfo? SelectedRun => _runList.SelectedItem is { } i && i >= 0 && i < _runs.Count ? _runs[i] : null;
+
+    private void ResumeSelected()
+    {
+        if (SelectedRun is not { } run)
+        {
+            return;
+        }
+        if (!run.CanResume)
+        {
+            TuiKit.Info("Resume", $"{run.Name}: {run.Summary}. There is nothing to resume.");
+            return;
+        }
+        _output.Text = "";
+        Session.Resume(run.Directory);
+    }
+
+    private void ShowSelected()
+    {
+        if (SelectedRun is { } run)
+        {
+            _output.Text = "";
+            Session.Show(run.Directory);
+            TuiKit.GuardAsync(RefreshRunsAsync);
+        }
+    }
+
+    private async Task MakeModelAsync()
+    {
+        if (SelectedRun is not { } run)
+        {
+            return;
+        }
+        if (!run.CanExport)
+        {
+            TuiKit.Info("Make a model", $"{run.Name}: {run.Summary}. It has no saved weights to make a model from" +
+                                        (run.State == TrainingRunState.Running ? " while it is training." : "."));
+            return;
+        }
+        string from = run.HasBest ? "the weights that scored the best held-out loss" : $"the latest checkpoint (step {run.CheckpointStep})";
+        if (TuiKit.PickPath($"A new, empty folder for the model made from {from}", directory: true,
+                TrainingTools.SuggestModelFolder(run.Name), mustExist: false) is not { Length: > 0 } target)
+        {
+            return;
+        }
+        TuiKit.Say("Writing the new model: exporting the weights, copying the model and baking them in…");
+        var (_, summary) = await TrainingTools.MakeModelAsync(run, target, OnOutputLine);
+        TuiKit.ShowText("Make a model", summary, wrap: true);
+        _models = await ModelLibrary.ScanAsync(AppSettings.Current);
+    }
+
+    private void ChangeRunsFolder()
+    {
+        if (TuiKit.PickPath("The folder training runs are kept in", directory: true, TrainingTools.RunsFolder, mustExist: false) is not { Length: > 0 } folder)
+        {
+            return;
+        }
+        Saved.RunsFolder = folder;
+        Rename();
+        Changed();
+        TuiKit.GuardAsync(RefreshRunsAsync);
+    }
+}
