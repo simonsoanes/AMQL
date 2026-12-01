@@ -25,6 +25,7 @@ public partial class TrainPage : UserControl
     private bool _settingName;
     private bool _scanned;
     private bool _wasActive;
+    private bool _lookedForLiveRun;
     private string? _shownKey;
     private TrainingRunInfo? _shown;
 
@@ -41,6 +42,7 @@ public partial class TrainPage : UserControl
         DataHelp.Text = TrainingData.FormatHelp;
         LoadForm();
         _loading = false;
+        ReadForm();         // the run name may have been suggested afresh: its folder follows
         UpdateDerived();
         DescribeData(DataBox, DataInfo);
         DescribeData(EvalBox, EvalInfo);
@@ -212,7 +214,12 @@ public partial class TrainPage : UserControl
             : TrainingRuns.IsRun(f.RunDirectory)
                 ? $"{f.RunDirectory} already holds a run. Resume it from the list of runs, or give this one another name."
                 : $"Checkpoints, the log and the finished weight patch go in {f.RunDirectory}";
-        CommandLineText.Text = TrainingArguments.CommandLine(TrainingArguments.Start(f));
+        // Shown with what is still to be chosen named, not as empty quotes.
+        var shown = f.Clone();
+        if (shown.Container.Length == 0) shown.Container = "<model>";
+        if (shown.DataFile.Length == 0) shown.DataFile = "<training data>";
+        if (shown.RunDirectory.Length == 0) shown.RunDirectory = "<run folder>";
+        CommandLineText.Text = TrainingArguments.CommandLine(TrainingArguments.Start(shown));
     }
 
     private void OnCopyCommandLine(object sender, RoutedEventArgs e) => Clipboard.SetText(CommandLineText.Text);
@@ -364,12 +371,14 @@ public partial class TrainPage : UserControl
         if (path.Length == 0)
         {
             info.Text = "";
+            info.Visibility = Visibility.Collapsed;
             return;
         }
         string text = await Task.Run(() => TrainingData.Describe(path));
         if (box.Text.Trim() == path)
         {
             info.Text = text;
+            info.Visibility = Visibility.Visible;
         }
     }
 
@@ -528,7 +537,7 @@ public partial class TrainPage : UserControl
             : p.Started && p.EvalSequences == 0 ? "no held-out file" : "";
         SpeedValue.Text = p.TokensPerSecond is { } speed ? $"{speed:N0} tok/s" : "–";
         SpeedSub.Text = p.SecondsPerStep is { } perStep ? $"{perStep:0.0#} s a step" : "";
-        EtaValue.Text = p.Remaining is { } left ? TrainingRuns.Duration(left) : s.State == TrainingState.Finished ? "Done" : "–";
+        EtaValue.Text = active && p.Remaining is { } left ? TrainingRuns.Duration(left) : s.State == TrainingState.Finished ? "Done" : "–";
         EtaSub.Text = p.Remaining is { } remaining && active ? $"done about {DateTime.Now + remaining:HH:mm}" : "";
         Chart.Show(p.LossPoints.ToList(), p.EvalPoints.ToList(), p.TotalSteps);
 
@@ -655,6 +664,15 @@ public partial class TrainPage : UserControl
     {
         string folder = TrainingTools.RunsFolder;
         var runs = await Task.Run(() => TrainingRuns.List(folder));
+        if (!_lookedForLiveRun)
+        {
+            // A run left training when the app last closed (or started in a terminal) is followed again.
+            _lookedForLiveRun = true;
+            if (Session.RunDirectory is null && runs.FirstOrDefault(r => r.State == TrainingRunState.Running) is { } live)
+            {
+                Do(() => Session.Attach(live.Directory));
+            }
+        }
         RunsFolderText.Text = runs.Count == 0
             ? $"No runs yet in {folder}. A run you start appears here, and can be resumed after a pause, a stop or a restart of the computer."
             : $"{runs.Count} run{(runs.Count == 1 ? "" : "s")} in {folder}";

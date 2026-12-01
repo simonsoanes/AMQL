@@ -153,17 +153,17 @@
                             <Button DockPanel.Dock="Right" Click="OnBrowseData" Margin="6,0,0,0" Content="Browse…"/>
                             <TextBox x:Name="DataBox" TextChanged="OnDataChanged"/>
                         </DockPanel>
-                        <TextBlock x:Name="DataHelp" Style="{StaticResource HelpText}" Margin="200,0,0,2"/>
-                        <TextBlock x:Name="DataInfo" Margin="200,0,0,8" FontSize="12" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="DataHelp" Style="{StaticResource HelpText}" Margin="200,0,0,6"/>
+                        <TextBlock x:Name="DataInfo" Margin="200,0,0,8" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"/>
 
                         <DockPanel Margin="0,2">
                             <TextBlock Text="Held-out data (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
                             <Button DockPanel.Dock="Right" Click="OnBrowseEval" Margin="6,0,0,0" Content="Browse…"/>
                             <TextBox x:Name="EvalBox" TextChanged="OnEvalChanged"/>
                         </DockPanel>
-                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,2"
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,6"
                                    Text="A second file of the same kind that the model is not trained on. Its loss is scored as the run goes: when it stops falling while the training loss still does, the model is memorising. The weights that scored best are kept, and the new model is made from them."/>
-                        <TextBlock x:Name="EvalInfo" Margin="200,0,0,8" FontSize="12" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="EvalInfo" Margin="200,0,0,8" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"/>
 
                         <CheckBox x:Name="EosCheck" Margin="200,0,0,8" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
                                   Content="End each example with the end-of-sequence token, so the model learns where to stop"/>
