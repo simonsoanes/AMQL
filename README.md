@@ -88,6 +88,7 @@ AMQL/
 
 ```
 amql-cli encode <model-dir | https://huggingface.co/owner/name | owner/name> --out <container-dir> [--revision R]
+amql-cli bootstrap <model-dir> --source <transformers-src> [--endpoint <url>] [--encode <container-dir>]
 amql-cli download <https://huggingface.co/owner/name | owner/name> [--out <dir>]
 amql-cli verify <container-dir>
 amql-cli generate <container> --prompt "text" --tokenizer <dir> [--steps N (default: until an end token)] [--patch <file>]
@@ -108,6 +109,7 @@ amql-cli bake-predicate <container> --predicate "<rule>" --out <patch> [--prompt
 amql-cli distil <direction|ablate|refuse|probe|steer|fact|sharpen|…> <container> … --out <patch>
 amql-cli distil <check|copy|protect> <container> … [--patch <file>]
 amql-cli distil <lens|drafter|loop-depth> <container> (--text <corpus> | --prompts <file>)
+amql-cli entail oracle <container> --adapter <dir> --out <traces>     then: distil oracle <container> --traces <traces> --out <patch>
 amql-cli memory build <container> --text <corpus-or-dir> --out <pack>
 amql-cli swe-bench run --endpoint <url> --model <id> [--task <ids>] --out <dir>
 amql-cli entail compile <program> --out <dir>
@@ -230,6 +232,9 @@ as an ordinary weight patch. See [Distillation](docs/distillation.md).
 - **Checking an edit.** `distil check` runs one suite (copying names in view, expected answers, drift
   from the unpatched model, a few reasoning problems) and gives one table and one exit code.
   `distil protect` rewrites any patch so the matrices it edits no longer move what a keep set feeds them.
+- **A program as teacher.** `entail oracle` records every token an Entail program decided beside the
+  model; `distil oracle` fits those decisions into the weights, so the model makes them alone
+  ([an Entail program as teacher](docs/entail-oracle.md)).
 - **Measuring before building.** `distil lens` shows how early the model's next token can be read;
   `distil drafter` fits a drafter for a model that ships none; `distil loop-depth` shows what a looped
   model would choose with fewer or more passes; `distil sharpen` searches attention scales at a chosen
@@ -369,7 +374,7 @@ model's URL (or `owner/name`), and it is downloaded (resumable, SHA-256 checked)
 ready to serve.
 
 The **Playground** streams a chat with any loaded model, showing speed and token counts under each reply. It
-can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (94, subcommands included)
+can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (97, subcommands included)
 behind a searchable form, with required fields first, the rest under Advanced, memory sliders for the CLI's
 `--max-ram` / `--gpu-memory`, and a run history.
 
@@ -493,7 +498,9 @@ multi-million-element matrix is too small to measure downstream. See
 - [Synthesising a Subject](docs/entail-synthesis.md) — from an extract to a program that answers requests, step by step
 - [Physics and Chemistry](docs/entail-sciences.md) — the algebra of units, molar mass and conservation of mass, with results and limits
 - [Dates, Bases, Logic and JSON](docs/entail-formal.md) — the calendar, number bases, truth tables and a JSON guard, with results and limits
+- [Bootstrapping an architecture](docs/bootstrap.md) — a model family this build has not seen, from its Python source read as text
 - [Distillation](docs/distillation.md) — edits by calculation: directions, probes, facts, checks and protection
+- [An Entail program as teacher](docs/entail-oracle.md) — a program's decisions fitted into the model it ran beside
 - [Server](docs/server.md) — endpoints, tool calls, agent rules, decoding options, packs
 - [GPU Performance](docs/gpu-performance.md) — the engine, speculative decoding, drafters, 4-bit weights
 - [KV Cache](docs/kv-cache.md) and [Context Extension](docs/context-extension.md) — paging, formats, long contexts

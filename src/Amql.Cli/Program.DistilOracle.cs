@@ -161,12 +161,12 @@ internal static partial class Program
         bool dryRun = HasOption(args, "--dry-run");
         if (outPath is null && !dryRun) throw new CliException("--out <patch.safetensors> is required (or --dry-run)");
         var options = new OracleOptions(
-            Rounds: IntOption(args, "--rounds", 3),
-            Margin: DoubleOption(args, "--margin", 2),
-            HeldWeight: DoubleOption(args, "--held-weight", 1),
-            GeneralWeight: DoubleOption(args, "--general-weight", 1),
+            Rounds: IntOption(args, "--rounds", 8),
+            Margin: DoubleOption(args, "--margin", 3),
+            HeldWeight: DoubleOption(args, "--held-weight", 0.5),
+            GeneralWeight: DoubleOption(args, "--general-weight", 0.2),
             Ridge: DoubleOption(args, "--ridge", 0.01),
-            MaxStep: DoubleOption(args, "--max-step", 0.5));
+            MaxStep: DoubleOption(args, "--max-step", 1));
         int alike = IntOption(args, "--alike", 16), spread = IntOption(args, "--spread", 16);
         int maxActs = IntOption(args, "--max-decisions", 256);
         double holdout = DoubleOption(args, "--heldout", 0.25);

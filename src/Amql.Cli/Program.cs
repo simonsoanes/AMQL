@@ -3377,9 +3377,9 @@ internal static partial class Program
                               [--target-rows all|first] [--no-control] [--raw]
                               [--effort none] [--think] [--protect <keep>]
               amql-cli distil oracle <dir> --traces <traces.jsonl> --out <patch>
-                              [--layers a-b] [--rounds 3] [--margin 2] [--alike 16] [--spread 16]
-                              [--held-weight 1] [--general <prompts>] [--general-weight 1] [--ridge 0.01]
-                              [--max-step 0.5] [--max-decisions 256] [--heldout 0.25] [--protect <keep>] [--dry-run]
+                              [--layers a-b] [--rounds 8] [--margin 3] [--alike 16] [--spread 16]
+                              [--held-weight 0.5] [--general <prompts>] [--general-weight 0.2] [--ridge 0.01]
+                              [--max-step 1] [--max-decisions 256] [--heldout 0.25] [--protect <keep>] [--dry-run]
                               (an Entail program as teacher: a closed-form edit after which the model
                               makes the program's decisions alone; traces come from 'entail oracle')
               amql-cli distil sharpen <dir> --text <filler> --length 256K --out <patch>

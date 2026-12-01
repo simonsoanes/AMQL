@@ -145,10 +145,12 @@ Every `amql-cli` command is a form, grouped by job, with a search box over names
 includes the subcommands (`entail …`, `ngram …`, `quantise compare`, `distil …`, `swe-bench …`).
 **Teaching (distil)** holds the model-as-its-own-teacher tools (`distil loop`, `answers`, `capture`, `fit`,
 `trace`, `ask`, `locate`), the refusal tools (`distil direction`, `ablate`, `refuse`, `refusals`), probes and
-steering (`distil probe`, `probe-read`, `steer`), fact edits (`distil fact`), the checks on an edit
+steering (`distil probe`, `probe-read`, `steer`), fact edits (`distil fact`), an Entail program as teacher
+(`entail oracle`, `distil oracle`), the checks on an edit
 (`distil copy`, `check`, `protect`), the measurements and what they led to (`distil lens`, `drafter`,
 `loop-depth`, `sharpen`) and `bake-patch`. **Memory Packs** holds `memory build`, `eval`, `info` and `bench`;
-`swe-bench run` and `swe-bench check` are under benchmarks.
+`swe-bench run` and `swe-bench check` are under benchmarks. **Ingest & Verify** has `bootstrap`, for an
+architecture this build has not seen.
 Required fields (marked `*`) come first.
 The rest are under **Advanced options**, which opens by itself when one of them is set. **Run** (F5) checks the
 required fields, then streams the output. The progress bar follows the CLI's `--progress` protocol.
