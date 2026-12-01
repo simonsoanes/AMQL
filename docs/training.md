@@ -196,10 +196,14 @@ settings, same ten steps, losses identical to the four places printed:
 | Before | 3.3 s | 1,230 | 9.3 ms a call | 51 ms a call | 0.46 s a step |
 | After | 1.33 s | 3,040 | 1.1 ms | 12 ms | 0.45 s |
 | After, `--tf32` | 1.2 s | 3,400 | 1.1 ms | 12 ms | 0.31 s |
+| Keys split over 8 warps | 1.05 s | 3,900 | 0.9 ms | 4.3 ms | 0.46 s |
 
 With `--tf32` the losses differ from f32 in the third or fourth decimal place over these ten steps.
-What is left is about a third delta-rule backward, a third products (a quarter with `--tf32`) and a
-third everything else, so half-precision products would now save at most about 0.2 s a step.
+The last row is a second change: each block of 32 state columns is worked by several warps that
+split the keys between them (8 for 128 keys; 1, 2, 4 and 8 were timed, at 12, 7.6, 5.2 and 4.3 ms a
+backward call), with the losses still identical. What is left is about 45% matrix products, 15% the
+delta rule and 40% everything else, so the products are now the place to look: `--tf32` today, or
+half-precision products.
 
 Not yet measured: the CPU backend on a real model beyond its tests (it is checked against CUDA
 operation by operation, and on a small hybrid model end to end), `--no-recompute`, longer
