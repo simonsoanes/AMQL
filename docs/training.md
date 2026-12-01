@@ -1,0 +1,169 @@
+# Training
+
+`amql-cli train` trains every weight of a model, or the ones you choose, with reverse-mode automatic
+differentiation. It is written in C# with CUDA kernels; there is no Python anywhere in it, and no
+PyTorch. It runs on the GPU when `amql_cuda` is built and a device is present, and on the CPU
+otherwise.
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --eval eval.jsonl --out runs/docs --steps 200 --lr 1e-5 --batch 4 --accumulate 2 --seq-len 512
+```
+
+The result is `runs/docs/patch.safetensors`, an ordinary weight patch: every command takes it with
+`--patch`, and `--bake <dir>` (or `train export <run> --bake <dir>`) writes a copy of the container with
+it applied.
+
+## Data
+
+One file, chosen by its extension:
+
+- **JSONL of `{"prompt", "completion"}`.** Only the completion is learned. The prompt is used as written,
+  so render it with the model's chat template first (as for `lora-train`). A prompt too long for
+  `--seq-len` loses its start; a completion never is cut (a completion longer than a sequence is refused).
+- **JSONL of `{"text"}`.** Every token is learned. Text longer than a sequence is cut into windows that
+  share one token, so every token is predicted exactly once.
+- **Anything else** is read as plain text and windowed the same way.
+
+`--eos` ends each example with the end-of-sequence token from `generation_config.json`, so the model
+learns to stop. `--eval` takes a file of the same kind, scored every `--eval-every` steps; the best
+weights are kept in `<out>/best`.
+
+## What is trained
+
+The model is built from the same operation plan (`ComponentOpPlan`) that the inference runtime
+executes, out of differentiable operations, in the same order and from the same weights. So training
+covers any family AMQL runs with these operators:
+
+| Operator | Forward and backward |
+|---|---|
+| Token embedding (with its norm and scale) | gather / scatter-add |
+| RMS and layer norms, per row or per head, `w + offset`, bias | exact, both backends |
+| Softmax attention: GQA, causal or bidirectional, sliding window, softcap, q/k norms, the output gate, per-head gates, biases | probabilities kept, backward through cuBLAS |
+| Rotary position: plain, partial, scaled (linear, llama3, yarn, longrope), zero-tail, interleaved | read off the runtime's own `Rope.Apply` |
+| Gated delta-rule linear attention (Qwen 3.5): short conv, L2-normed q/k, decay and write gates, the recurrence, the gated norm | the state kept every 64 tokens and recomputed between |
+| Gated short convolution (LFM) | exact |
+| Dense FFN, gated or not: SiLU, GELU (tanh), ReLU | exact |
+| Output head (tied or not), multiplier, final softcap, cross-entropy | a few hundred rows at a time, so `[rows, vocab]` logits never exist whole |
+
+`train check` names anything a model has that this does not yet cover; today that is routed experts
+(MoE), hyper-connections, depth loops and block residuals, n-gram embeddings, block-sparse attention
+and the conditioned-attention extras (sinks, relative bias, key/value convolutions).
+
+Every weight is trained unless narrowed: `--train-only <regex>` and `--freeze <regex>` match the
+weight's key (`objectId/tensorName`, as in a patch), and may be given several times. Freezing the
+embedding (`--freeze embedding`) saves its gradient and both AdamW moments, which for a 250K-token
+vocabulary is most of a small model's optimiser memory.
+
+## How it works
+
+**Autograd.** A `Tape` records, for each operation run, the kernels of its backward. `Backward` replays
+them newest first; each one adds into its inputs' gradients. When an operation's backward has run,
+nothing earlier can read its output or what it saved, so both are freed at once. Weights hold
+persistent gradients that collect over the micro-batches of a step.
+
+**Two backends, one contract.** `CpuBackend` is plain C# over a bounded number of threads (half the
+cores by default, `--threads` to change); `CudaBackend` calls `native/amql_cuda/amql_train.cu`, with
+products through cuBLAS in f32 (`--tf32` for tensor cores). Every kernel has the same meaning on
+both, and the tests run each operation's forward and backward on both and compare them.
+
+**Recomputation.** By default each layer runs once without keeping its activations, and again during
+the backward pass to back-propagate through it, so activation memory is one layer's, not all of them
+(`--no-recompute` keeps them, about a third faster when memory allows).
+
+**Optimiser.** AdamW with decoupled weight decay (`--weight-decay`, default 0), `--beta1 0.9
+--beta2 0.95`, global-norm clipping (`--clip 1`), linear warm-up (`--warmup 10`) and then cosine,
+linear or constant (`--schedule`) down to `--min-lr`. The loss of a step is the mean over every learned
+token in all of its micro-batches (`--batch` sequences a forward pass, `--accumulate` passes a step),
+so accumulation changes the memory, not the result. A step whose loss or gradient is not finite is
+reported and not applied.
+
+## Pausing and resuming
+
+The state is consistent only between optimiser steps: then the weights, both AdamW moments and the
+position in the data all describe the same step. That is the only place a checkpoint is taken.
+
+- **Ctrl+C** asks for a pause; the run stops at the end of the step and saves. A second Ctrl+C stops at
+  once without saving.
+- **A file named `PAUSE`** in the run directory does the same (useful from another machine or a script).
+- **`--max-minutes`** (the CLI's global time limit) pauses and saves instead of killing a training run.
+
+A pause asked for in the middle of a step finishes the step when that takes at most `--pause-grace`
+seconds (30). Otherwise the partial step's gradients are dropped (none of it was applied) and the run
+stops at the last finished step, so no work of more than one step is lost and none is half-applied.
+
+Checkpoints are also taken every `--save-every` steps (100) and at least every `--save-minutes` (30).
+Each is written into `checkpoints/step-N.partial/`, renamed when complete, and only then pointed at by
+`latest.json`: a crash or power cut while saving leaves the previous checkpoint as the latest.
+`--keep` (2) checkpoints are kept, plus `best/`.
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --out runs/docs --resume
+amql-cli train status runs/docs
+amql-cli train export runs/docs --best --bake containers/qwen3.5-0.8b-docs
+```
+
+A checkpoint holds `weights.safetensors` (the trained weights, f32), `optimizer.safetensors` (both
+moments) and `state.json` (the step, the epoch and position in the data, the options, the loss history).
+The data order is a function of the seed and the epoch alone, so a resumed run continues on exactly
+the sequences the unbroken run would have seen; the tests check that a run paused and resumed ends
+with the same weights as one that was not. On resume `--steps`, the learning-rate settings and the
+housekeeping options may change; the batch, accumulation, sequence length, seed and the selection of
+weights may not (they would change which data each step sees). A changed data file is refused
+unless `--force`.
+
+## Checking a model
+
+```powershell
+amql-cli train check containers/qwen3.5-0.8b "The quick brown fox"
+```
+
+compares the training model's logits with the inference runtime's on the same tokens, then compares
+the gradient of a dozen weights of different kinds with central differences of the loss.
+
+## Measured
+
+2026-12-01, RTX 5090, Qwen 3.5 0.8B (its 24 layers: 18 gated delta-rule, 6 gated softmax attention).
+
+**The training model against the runtime** (`train check`, 19 tokens of English, CUDA): the largest
+logit difference from the inference runtime was 3.8e-5 on logits up to 20, with the top token the same
+at all 19 positions. All 13 gradient probes (the embedding, MLP gate and up, the delta rule's output
+projection, A_log, dt_bias, conv and gated norm, the attention q/k norms and o/v projections, spread over
+the stack) agreed with central differences within 5%, most within 0.2%.
+
+**A full-parameter run.** All 752 million weights, trained on 44 of this repository's docs
+(200,279 tokens in 415 windows of 512) and evaluated on two docs held out (`kv-cache.md`, `server.md`):
+`--steps 60 --lr 1e-5 --warmup 5 --batch 4 --accumulate 2`, cosine to 1e-6.
+
+| Step | Training loss | Held-out loss |
+|---|---|---|
+| 0 | — | 3.735 |
+| 1 | 3.824 | |
+| 20 | 2.827 | 3.132 |
+| 40 | 2.626 | 3.028 |
+| 60 | 2.350 | 3.000 |
+
+Each step (4,096 tokens) took 3.2 s, about 1,250 tokens a second, in f32 with layer recomputation, using
+25.7 GB of the GPU. A checkpoint (3 GB of weights, 6 GB of moments) took 7 to 11 s to write. Asked
+to continue `An AMQL container stores`, the base model repeats "stores data in a database"; with the
+patch it writes in the docs' own manner about what a container holds and `config.json` (the style
+learned, not necessarily the facts).
+
+**Pausing.** The same run was paused with a `PAUSE` file at step 27 and resumed with `--resume`.
+It ended identical to an unbroken run of the same settings: all 60 step losses the same to the
+four places printed, and the same held-out loss. Running it twice from the start also gave identical
+losses.
+
+One defect was found and fixed by this run: renaming a freshly written 3 GB checkpoint directory was
+refused by Windows (a scanner holding the new file) and stopped the run; checkpoint renames and
+deletes are now retried for about half a minute.
+
+Not yet measured: the CPU backend on a real model beyond its tests (it is checked against CUDA
+operation by operation, and on a small hybrid model end to end), `--tf32`, `--no-recompute`, longer
+runs, and any task benchmark of a trained model.
+
+## Memory
+
+Full-parameter AdamW in f32 holds four copies of every trained weight (the weight, its gradient and
+two moments): 16 bytes a parameter, 13.6 GB for Qwen 3.5 0.8B. Activations with recomputation are
+one layer's at a time plus each layer's input; attention probabilities are `batch × heads × seq²`
+floats for the layer being recomputed.

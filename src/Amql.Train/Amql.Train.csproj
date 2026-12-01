@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Amql.Safetensors\Amql.Safetensors.csproj" />
+    <ProjectReference Include="..\Amql.Vindex3\Amql.Vindex3.csproj" />
+    <ProjectReference Include="..\Amql.Inference\Amql.Inference.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Amql.Train</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Amql.Tests" />
+  </ItemGroup>
+
+</Project>

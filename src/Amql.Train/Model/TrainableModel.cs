@@ -1,0 +1,535 @@
+using System.Text.Json;
+using Amql.Inference;
+using Amql.Vindex3;
+
+namespace Amql.Train;
+
+/// <summary>A batch of equal-length token sequences and what each position should predict.</summary>
+public sealed class TokenBatch
+{
+    /// <summary>[Batch·Seq] input ids, sequence after sequence.</summary>
+    public required int[] Ids { get; init; }
+
+    /// <summary>[Batch·Seq] the token each position predicts; −1 where nothing is learned.</summary>
+    public required int[] Targets { get; init; }
+
+    public required int Batch { get; init; }
+    public required int Seq { get; init; }
+
+    public int TargetCount => Targets.Count(t => t >= 0);
+}
+
+/// <summary>
+/// A decoder built from the same <see cref="ComponentOpPlan"/> the inference
+/// runtime executes, made of differentiable operations. Each layer computes what
+/// <see cref="GenericRuntime"/> computes, in the same order, from the same
+/// weights; <see cref="Unsupported"/> names the operators it cannot yet train.
+/// </summary>
+public sealed class TrainableModel : IDisposable
+{
+    private readonly ComponentOpPlan _plan;
+    private readonly IBackend _b;
+    private readonly Dictionary<string, RopeTable> _ropes = new();
+    private readonly Dictionary<string, IndexTensor> _maps = new();
+    private readonly Dictionary<(int, int), IndexTensor> _positions = new();
+    private readonly int _maxSeq;
+
+    public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
+        int maxSeq, WeightPatch? startPatch = null)
+    {
+        var refusals = Unsupported(plan);
+        if (refusals.Count > 0)
+        {
+            throw new UnsupportedOperatorException("training does not cover this model yet: " + string.Join("; ", refusals));
+        }
+        _plan = plan;
+        _b = backend;
+        _maxSeq = maxSeq;
+        Parameters = new ParameterSet(store, backend, selection, startPatch);
+        LoadAll();
+    }
+
+    public ParameterSet Parameters { get; }
+    public ComponentOpPlan Plan => _plan;
+    public IBackend Backend => _b;
+
+    /// <summary>Recompute each layer in the backward pass instead of keeping its activations.</summary>
+    public bool RecomputeLayers { get; set; } = true;
+
+    /// <summary>Rows of logits computed at once by the head (bounds the [rows, vocab] buffer).</summary>
+    public int HeadChunkRows { get; set; } = 0;
+
+    // ── what is covered ──────────────────────────────────────────────────
+
+    public static List<string> Unsupported(ComponentOpPlan plan)
+    {
+        var why = new List<string>();
+        if (plan.Embedding is null) why.Add("no embedding");
+        if (plan.Output is null) why.Add("no output head");
+        if (plan.FinalMixer is not null) why.Add("a multi-stream gated residual (hyper-connections)");
+        if (plan.FinalNorm is null && plan.FinalMixer is null) why.Add("no final norm");
+        if (plan.DepthLoop is not null) why.Add("a depth loop");
+        if (plan.BlockResidual is not null) why.Add("a block residual");
+        if (plan.Visits is not null) why.Add("a layer visit schedule");
+        if (plan.Diffusion is not null) why.Add("masked diffusion");
+        for (int l = 0; l < plan.Layers.Count; l++)
+        {
+            var layer = plan.Layers[l];
+            if (layer.MixerHyperConnection is not null) why.Add($"layer {l}: hyper-connections");
+            if (layer.Ngram is not null) why.Add($"layer {l}: n-gram embedding");
+            if (layer.IsRowOnly && layer.Attention is not { IsConditioned: true }) why.Add($"layer {l}: a row-exact operator");
+            if (layer.Ffn?.Routed is not null) why.Add($"layer {l}: routed experts (MoE)");
+            if (layer.Attention is { } a)
+            {
+                if (a.Indexer is not null) why.Add($"layer {l}: block-sparse attention");
+                if (a.IsConditioned) why.Add($"layer {l}: conditioned attention (sinks, relative bias, key/value convs, separate inputs)");
+                if (a.Position is PositionUnresolved u) why.Add($"layer {l}: position policy '{u.Kind}'");
+            }
+            if (layer.Ffn?.Dense is { Activation: Activation.Relu, IsGated: true }) why.Add($"layer {l}: gated ReLU");
+        }
+        return why.Distinct().ToList();
+    }
+
+    // ── weights ──────────────────────────────────────────────────────────
+
+    private Var W(OperandRef r, int rows, int cols) => Parameters.Get(r, rows, cols);
+    private Var? Wo(OperandRef? r, int rows, int cols) => r is null ? null : Parameters.Get(r, rows, cols);
+
+    /// <summary>Touches every weight once so they are all on the backend before the first step.</summary>
+    private void LoadAll()
+    {
+        var p = _plan;
+        int hidden = p.HiddenSize;
+        var e = p.Embedding!;
+        W(e.Table, e.VocabSize, e.HiddenSize);
+        if (e.NormWeight is { } nw) W(nw, 1, e.HiddenSize);
+        foreach (var layer in p.Layers)
+        {
+            foreach (var n in new[] { layer.PreAttentionNorm, layer.PostAttentionNorm, layer.PreFfnNorm, layer.PostFfnNorm })
+            {
+                if (n is not null) NormWeights(n);
+            }
+            if (layer.Attention is { } a)
+            {
+                W(a.QProj, a.QProjWidth, hidden);
+                W(a.KProj, a.KvDim, hidden);
+                W(a.VProj, a.KvDim, hidden);
+                W(a.OProj, hidden, a.QDim);
+                Wo(a.QBias, 1, a.QProjWidth);
+                Wo(a.KBias, 1, a.KvDim);
+                Wo(a.VBias, 1, a.KvDim);
+                Wo(a.OBias, 1, hidden);
+                if (a.QNorm is { } qn) NormWeights(qn);
+                if (a.KNorm is { } kn) NormWeights(kn);
+                Wo(a.HeadGate, a.NumQHeads, hidden);
+            }
+            if (layer.LinearAttention is { } la)
+            {
+                W(la.InProjQkv, la.ConvDim, la.HiddenSize);
+                W(la.InProjZ, la.ValueDim, la.HiddenSize);
+                W(la.InProjB, la.NumVHeads, la.HiddenSize);
+                W(la.InProjA, la.NumVHeads, la.HiddenSize);
+                W(la.Conv1d, la.ConvDim, la.ConvKernel);
+                W(la.ALog, 1, la.NumVHeads);
+                W(la.DtBias, 1, la.NumVHeads);
+                W(la.NormWeight, 1, la.HeadVDim);
+                W(la.OutProj, la.HiddenSize, la.ValueDim);
+            }
+            if (layer.Conv is { } c)
+            {
+                W(c.InProj, 3 * c.ConvDim, c.HiddenSize);
+                W(c.ConvWeight, c.ConvDim, c.KernelSize);
+                Wo(c.ConvBias, 1, c.ConvDim);
+                W(c.OutProj, c.HiddenSize, c.ConvDim);
+            }
+            if (layer.Ffn?.Dense is { } d)
+            {
+                Wo(d.Gate, d.IntermediateSize, hidden);
+                W(d.Up, d.IntermediateSize, hidden);
+                W(d.Down, hidden, d.IntermediateSize);
+                Wo(d.GateBias, 1, d.IntermediateSize);
+                Wo(d.UpBias, 1, d.IntermediateSize);
+                Wo(d.DownBias, 1, hidden);
+            }
+        }
+        if (p.FinalNorm is { } fn) NormWeights(fn);
+        var o = p.Output!;
+        W(o.Projection, o.StoredRows, o.HiddenSize);
+    }
+
+    private (Var W, Var? Bias) NormWeights(NormOp n) => (W(n.Weight, 1, n.Width), Wo(n.Bias, 1, n.Width));
+
+    // ── index maps and tables ────────────────────────────────────────────
+
+    private IndexTensor Map(string key, Func<int[]> build)
+    {
+        if (!_maps.TryGetValue(key, out var map))
+        {
+            map = _b.Indices(build());
+            _maps[key] = map;
+        }
+        return map;
+    }
+
+    private IndexTensor Range(int start, int width) =>
+        Map($"range:{start}:{width}", () => Enumerable.Range(start, width).ToArray());
+
+    /// <summary>The q (block 0) or gate (block 1) half of each head of a [q|gate]-interleaved projection.</summary>
+    private IndexTensor HeadHalf(int heads, int headDim, int block) =>
+        Map($"half:{heads}:{headDim}:{block}", () =>
+        {
+            var m = new int[heads * headDim];
+            for (int h = 0; h < heads; h++)
+                for (int d = 0; d < headDim; d++)
+                    m[h * headDim + d] = h * 2 * headDim + block * headDim + d;
+            return m;
+        });
+
+    /// <summary>Columns [start, start + heads·dim) with each head repeated <paramref name="ratio"/> times.</summary>
+    private IndexTensor RepeatHeads(int start, int heads, int dim, int ratio) =>
+        Map($"repeat:{start}:{heads}:{dim}:{ratio}", () =>
+        {
+            var m = new int[heads * ratio * dim];
+            for (int o = 0; o < m.Length; o++)
+            {
+                int outHead = o / dim;
+                m[o] = start + (outHead / ratio) * dim + o % dim;
+            }
+            return m;
+        });
+
+    /// <summary>Each head's scalar spread over its <paramref name="headDim"/> columns.</summary>
+    private IndexTensor SpreadHeads(int heads, int headDim) =>
+        Map($"spread:{heads}:{headDim}", () => Enumerable.Range(0, heads * headDim).Select(i => i / headDim).ToArray());
+
+    private IndexTensor Positions(int batch, int seq)
+    {
+        if (!_positions.TryGetValue((batch, seq), out var t))
+        {
+            t = _b.Indices(Enumerable.Range(0, batch * seq).Select(i => i % seq).ToArray());
+            _positions[(batch, seq)] = t;
+        }
+        return t;
+    }
+
+    private RopeTable? RopeFor(PositionPolicy policy, int headDim, bool interleaved)
+    {
+        if (policy is PositionNone)
+        {
+            return null;
+        }
+        string key = JsonSerializer.Serialize(policy) + $"|{headDim}|{interleaved}";
+        if (!_ropes.TryGetValue(key, out var table))
+        {
+            table = RopeTable.Build(_b, policy, headDim, interleaved, _maxSeq);
+            _ropes[key] = table;
+        }
+        return table;
+    }
+
+    // ── forward ──────────────────────────────────────────────────────────
+
+    /// <summary>The hidden state after the final norm, [Batch·Seq, hidden].</summary>
+    public Var Hidden(Tape tape, TokenBatch batch)
+    {
+        if (batch.Seq > _maxSeq)
+        {
+            throw new ArgumentException($"sequence of {batch.Seq} exceeds the model's training length {_maxSeq}");
+        }
+        var p = _plan;
+        var ids = tape.Own(_b.Indices(batch.Ids));
+        var e = p.Embedding!;
+        var x = Ops.Rows(tape, W(e.Table, e.VocabSize, e.HiddenSize), ids);
+        if (e.Norm is { } en)
+        {
+            var nw = Wo(e.NormWeight, 1, e.HiddenSize);
+            x = Ops.Norm(tape, x, en.Kind == NormType.LayerNorm ? NormKind.Layer : NormKind.Rms, e.HiddenSize, nw, 0f, null, en.Eps);
+        }
+        if (e.Scale is { } scale)
+        {
+            x = Ops.Scale(tape, x, (float)scale);
+        }
+        for (int l = 0; l < p.Layers.Count; l++)
+        {
+            int layer = l;
+            x = RecomputeLayers
+                ? Ops.Recompute(tape, x, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq))
+                : Layer(tape, x, layer, batch.Batch, batch.Seq);
+        }
+        return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
+    }
+
+    private Var Norm(Tape tape, Var x, NormOp n, int width)
+    {
+        var (w, bias) = NormWeights(n);
+        return Ops.Norm(tape, x, n.Kind == NormType.LayerNorm ? NormKind.Layer : NormKind.Rms, width, w, n.WeightOffset, bias, n.Eps);
+    }
+
+    private Var Residual(Tape tape, Var x, Var branch) =>
+        Ops.Add(tape, branch, x, (float)_plan.ResidualScale, 1f);
+
+    private Var Layer(Tape tape, Var x, int l, int batch, int seq)
+    {
+        var lp = _plan.Layers[l];
+        int hidden = _plan.HiddenSize;
+        var h = lp.PreAttentionNorm is { } pre ? Norm(tape, x, pre, hidden) : x;
+        Var mix = lp.LinearAttention is { } la ? LinearAttention(tape, h, la, batch, seq)
+            : lp.Conv is { } conv ? ShortConv(tape, h, conv, batch, seq)
+            : SoftmaxAttention(tape, h, lp.Attention!, batch, seq);
+        if (lp.PostAttentionNorm is { } post)
+        {
+            mix = Norm(tape, mix, post, hidden);
+        }
+        bool parallel = lp.ParallelResidual;
+        if (!parallel)
+        {
+            x = Residual(tape, x, mix);
+        }
+        if (lp.Ffn is { IsPresent: true } ffn)
+        {
+            var hf = parallel ? h : lp.PreFfnNorm is { } pf ? Norm(tape, x, pf, hidden) : x;
+            var f = DenseFfn(tape, hf, ffn.Dense!);
+            if (lp.PostFfnNorm is { } pfn)
+            {
+                f = Norm(tape, f, pfn, hidden);
+            }
+            x = parallel ? Residual(tape, x, Ops.Add(tape, mix, f)) : Residual(tape, x, f);
+        }
+        else if (parallel)
+        {
+            x = Residual(tape, x, mix);
+        }
+        if (lp.OutputScale is { } os)
+        {
+            float s = W(os, 1, 1).Value.ToArray()[0];
+            x = Ops.Scale(tape, x, s);
+        }
+        return x;
+    }
+
+    private Var DenseFfn(Tape tape, Var x, DenseFfnOp d)
+    {
+        int hidden = _plan.HiddenSize;
+        var act = d.Activation switch
+        {
+            Activation.Silu => ActKind.Silu,
+            Activation.Gelu or Activation.GeluTanh => ActKind.GeluTanh,
+            Activation.Relu => ActKind.Relu,
+            _ => throw new UnsupportedOperatorException($"activation {d.Activation}"),
+        };
+        var up = Ops.Linear(tape, x, W(d.Up, d.IntermediateSize, hidden), Wo(d.UpBias, 1, d.IntermediateSize));
+        Var inner = d.Gate is { } gate
+            ? Ops.Glu(tape, act, Ops.Linear(tape, x, W(gate, d.IntermediateSize, hidden), Wo(d.GateBias, 1, d.IntermediateSize)), up)
+            : Ops.Act(tape, act, up);
+        return Ops.Linear(tape, inner, W(d.Down, hidden, d.IntermediateSize), Wo(d.DownBias, 1, hidden));
+    }
+
+    private Var SoftmaxAttention(Tape tape, Var h, AttentionOp a, int batch, int seq)
+    {
+        int hidden = _plan.HiddenSize;
+        var qRaw = Ops.Linear(tape, h, W(a.QProj, a.QProjWidth, hidden), Wo(a.QBias, 1, a.QProjWidth));
+        var k = Ops.Linear(tape, h, W(a.KProj, a.KvDim, hidden), Wo(a.KBias, 1, a.KvDim));
+        var v = Ops.Linear(tape, h, W(a.VProj, a.KvDim, hidden), Wo(a.VBias, 1, a.KvDim));
+        Var q = qRaw;
+        Var? gate = null;
+        if (a.OutputGate)
+        {
+            q = Ops.GatherCols(tape, qRaw, HeadHalf(a.NumQHeads, a.HeadDim, 0));
+            gate = Ops.GatherCols(tape, qRaw, HeadHalf(a.NumQHeads, a.HeadDim, 1));
+        }
+        if (a.QNorm is { } qn)
+        {
+            q = Ops.Norm(tape, q, NormKind.Rms, qn.Width == a.HeadDim ? a.HeadDim : q.Cols, W(qn.Weight, 1, qn.Width), qn.WeightOffset, null, qn.Eps);
+        }
+        if (a.KNorm is { } kn)
+        {
+            k = Ops.Norm(tape, k, NormKind.Rms, kn.Width == a.HeadDim ? a.HeadDim : k.Cols, W(kn.Weight, 1, kn.Width), kn.WeightOffset, null, kn.Eps);
+        }
+        var pf = a.ParameterFreeQkNorm;
+        int Width(Var t) => a.QkNormScope == QkNormScope.PerHead ? a.HeadDim : t.Cols;
+        if (pf.Q) q = Ops.Norm(tape, q, NormKind.Rms, Width(q), null, 0f, null, a.ParameterFreeQkNormEps);
+        if (pf.K) k = Ops.Norm(tape, k, NormKind.Rms, Width(k), null, 0f, null, a.ParameterFreeQkNormEps);
+        if (pf.V && !a.VFromK) v = Ops.Norm(tape, v, NormKind.Rms, Width(v), null, 0f, null, a.ParameterFreeQkNormEps);
+        if (RopeFor(a.Position, a.HeadDim, a.RopeInterleaved) is { } rope)
+        {
+            var positions = Positions(batch, seq);
+            q = Ops.Rope(tape, q, rope, positions, a.NumQHeads);
+            k = Ops.Rope(tape, k, rope, positions, a.NumKvHeads);
+        }
+        if (a.VFromK)
+        {
+            v = k;
+        }
+        var shape = new AttentionShape(batch, seq, a.NumQHeads, a.NumKvHeads, a.HeadDim, (float)a.ScoreScale,
+            a.LogitSoftcapping ?? 0f, a.Causal, a.Window is { } w ? checked((int)w) : 0);
+        var o = Ops.Attention(tape, q, k, v, shape);
+        if (gate is not null)
+        {
+            o = Ops.Mul(tape, o, Ops.Act(tape, ActKind.Sigmoid, gate));
+        }
+        if (a.HeadGate is { } hg)
+        {
+            var perHead = Ops.Act(tape, ActKind.Sigmoid, Ops.Linear(tape, h, W(hg, a.NumQHeads, hidden)));
+            o = Ops.Mul(tape, o, Ops.GatherCols(tape, perHead, SpreadHeads(a.NumQHeads, a.HeadDim)));
+        }
+        return Ops.Linear(tape, o, W(a.OProj, hidden, a.QDim), Wo(a.OBias, 1, hidden));
+    }
+
+    private Var LinearAttention(Tape tape, Var h, LinearAttentionOp op, int batch, int seq)
+    {
+        int n = h.Rows;
+        var mixed = Ops.Linear(tape, h, W(op.InProjQkv, op.ConvDim, op.HiddenSize));
+        var z = Ops.Linear(tape, h, W(op.InProjZ, op.ValueDim, op.HiddenSize));
+        var bProj = Ops.Linear(tape, h, W(op.InProjB, op.NumVHeads, op.HiddenSize));
+        var aProj = Ops.Linear(tape, h, W(op.InProjA, op.NumVHeads, op.HiddenSize));
+        var walked = Ops.CausalConv(tape, mixed, W(op.Conv1d, op.ConvDim, op.ConvKernel), null, batch, seq, op.ConvKernel, silu: true);
+        int ratio = op.NumVHeads / op.NumKHeads;
+        var q = Ops.GatherCols(tape, walked, RepeatHeads(0, op.NumKHeads, op.HeadKDim, ratio));
+        var k = Ops.GatherCols(tape, walked, RepeatHeads(op.KeyDim, op.NumKHeads, op.HeadKDim, ratio));
+        var v = Ops.GatherCols(tape, walked, Range(2 * op.KeyDim, op.ValueDim));
+        q = Ops.L2Norm(tape, q, op.HeadKDim, GatedDeltaKernel.QkL2NormEps);
+        k = Ops.L2Norm(tape, k, op.HeadKDim, GatedDeltaKernel.QkL2NormEps);
+        var (g, beta) = Ops.DeltaGates(tape, aProj, bProj, W(op.ALog, 1, op.NumVHeads), W(op.DtBias, 1, op.NumVHeads), op.NumVHeads);
+        var shape = new DeltaShape(batch, seq, op.NumVHeads, op.HeadKDim, op.HeadVDim, (float)(1.0 / Math.Sqrt(op.HeadKDim)),
+            Math.Min(64, seq));
+        var core = Ops.Delta(tape, q, k, v, g, beta, shape);
+        var gated = Ops.GatedRmsNorm(tape,
+            Ops.Reshape(tape, core, n * op.NumVHeads, op.HeadVDim),
+            Ops.Reshape(tape, z, n * op.NumVHeads, op.HeadVDim),
+            W(op.NormWeight, 1, op.HeadVDim), op.HeadVDim, op.NormEps, op.SigmoidGate);
+        return Ops.Linear(tape, Ops.Reshape(tape, gated, n, op.ValueDim), W(op.OutProj, op.HiddenSize, op.ValueDim));
+    }
+
+    private Var ShortConv(Tape tape, Var h, ConvOp op, int batch, int seq)
+    {
+        int d = op.ConvDim;
+        var bcx = Ops.Linear(tape, h, W(op.InProj, 3 * d, op.HiddenSize));
+        var bGate = Ops.GatherCols(tape, bcx, Range(0, d));
+        var cGate = Ops.GatherCols(tape, bcx, Range(d, d));
+        var xs = Ops.GatherCols(tape, bcx, Range(2 * d, d));
+        var conv = Ops.CausalConv(tape, Ops.Mul(tape, bGate, xs), W(op.ConvWeight, d, op.KernelSize), Wo(op.ConvBias, 1, d),
+            batch, seq, op.KernelSize, silu: false);
+        return Ops.Linear(tape, Ops.Mul(tape, cGate, conv), W(op.OutProj, op.HiddenSize, d));
+    }
+
+    // ── head and loss ────────────────────────────────────────────────────
+
+    /// <summary>The logits of every row: for checking against inference, not for training.</summary>
+    public float[] Logits(TokenBatch batch)
+    {
+        using var tape = new Tape(_b) { Recording = false };
+        var hidden = Hidden(tape, batch);
+        var o = _plan.Output!;
+        var logits = Ops.Linear(tape, hidden, W(o.Projection, o.StoredRows, o.HiddenSize), outRows: o.VocabSize);
+        if (o.Multiplier is { } m)
+        {
+            logits = Ops.Scale(tape, logits, (float)m);
+        }
+        if (o.LogitSoftcapping is { } cap)
+        {
+            logits = Ops.Softcap(tape, logits, cap);
+        }
+        return logits.Value.ToArray();
+    }
+
+    /// <summary>
+    /// The mean next-token loss over the batch's target positions, each weighted by
+    /// <paramref name="rowWeight"/> (1 / the step's target count for an exact mean
+    /// over micro-batches). With <paramref name="backward"/> the gradients of every
+    /// trained weight are added to; the returned value is Σ weight·loss.
+    /// </summary>
+    public double Step(TokenBatch batch, float rowWeight, bool backward)
+    {
+        var o = _plan.Output!;
+        var rows = new List<int>();
+        var targets = new List<int>();
+        for (int i = 0; i < batch.Targets.Length; i++)
+        {
+            if (batch.Targets[i] >= 0)
+            {
+                if (batch.Targets[i] >= o.VocabSize)
+                {
+                    throw new ArgumentException($"target token {batch.Targets[i]} is outside the {o.VocabSize}-token vocabulary");
+                }
+                rows.Add(i);
+                targets.Add(batch.Targets[i]);
+            }
+        }
+        if (rows.Count == 0)
+        {
+            return 0;
+        }
+        using var tape = new Tape(_b) { Recording = backward };
+        var hidden = Hidden(tape, batch);
+        using var pick = _b.Indices(rows.ToArray());
+        var selected = Ops.Rows(tape, hidden, pick);
+        var head = W(o.Projection, o.StoredRows, o.HiddenSize);
+        var (loss, dSelected) = HeadLoss(selected.Value, head, o, targets.ToArray(), rowWeight, backward && (selected.RequiresGrad || head.RequiresGrad));
+        if (backward && dSelected is not null && selected.RequiresGrad)
+        {
+            tape.Backward(selected, rootGrad: dSelected);
+        }
+        dSelected?.Dispose();
+        return loss;
+    }
+
+    /// <summary>
+    /// The head and the cross-entropy, a chunk of rows at a time so the [rows, vocab]
+    /// logits never exist at once. With <paramref name="grad"/> the head's weight
+    /// gradient is added here and the gradient on the hidden rows is returned.
+    /// </summary>
+    private (double Loss, Tensor? DHidden) HeadLoss(Tensor hidden, Var head, OutputOp o, int[] targets, float rowWeight, bool grad)
+    {
+        int n = hidden.Rows;
+        int d = hidden.Cols;
+        int vocab = o.VocabSize;
+        int chunk = HeadChunkRows > 0 ? HeadChunkRows : Math.Max(1, Math.Min(n, (int)Math.Max(1, (64L << 20) / vocab)));
+        Tensor? dHidden = grad ? _b.Zeros(n, d) : null;
+        double total = 0;
+        float multiplier = (float)(o.Multiplier ?? 1.0);
+        for (int r0 = 0; r0 < n; r0 += chunk)
+        {
+            int cn = Math.Min(chunk, n - r0);
+            using var logits = _b.Alloc(cn, vocab);
+            _b.Gemm(false, true, cn, vocab, d, multiplier, hidden, (long)r0 * d, d, head.Value, 0, d, 0f, logits, 0, vocab);
+            Tensor? capped = null;
+            if (o.LogitSoftcapping is { } cap)
+            {
+                capped = _b.Alloc(cn, vocab);
+                _b.Softcap(cap, logits, capped);
+                _b.Copy(capped, logits);
+            }
+            using var t = _b.Indices(targets.AsSpan(r0, cn));
+            using var w = _b.Alloc(cn, 1);
+            _b.Fill(w, rowWeight);
+            using var loss = _b.Alloc(cn, 1);
+            _b.CrossEntropy(logits, t, w, loss);
+            total += _b.Sum(loss) * rowWeight;
+            if (grad)
+            {
+                // logits now holds the gradient on the (capped) logits.
+                if (capped is not null)
+                {
+                    using var dRaw = _b.Zeros(cn, vocab);
+                    _b.SoftcapBackward(o.LogitSoftcapping!.Value, capped, logits, dRaw);
+                    _b.Copy(dRaw, logits);
+                }
+                if (head.RequiresGrad)
+                {
+                    _b.Gemm(true, false, vocab, d, cn, multiplier, logits, 0, vocab, hidden, (long)r0 * d, d, 1f, head.Grad!, 0, d);
+                }
+                _b.Gemm(false, false, cn, d, vocab, multiplier, logits, 0, vocab, head.Value, 0, d, 0f, dHidden!, (long)r0 * d, d);
+            }
+            capped?.Dispose();
+        }
+        return (total, dHidden);
+    }
+
+    public void Dispose()
+    {
+        foreach (var r in _ropes.Values) r.Dispose();
+        foreach (var m in _maps.Values) m.Dispose();
+        foreach (var p in _positions.Values) p.Dispose();
+        Parameters.Dispose();
+    }
+}

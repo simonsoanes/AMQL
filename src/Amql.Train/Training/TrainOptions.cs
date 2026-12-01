@@ -1,0 +1,102 @@
+namespace Amql.Train;
+
+/// <summary>A tokenised training sequence and which of its tokens are learned.</summary>
+public sealed record TrainSequence(int[] Tokens, bool[] Learn)
+{
+    /// <summary>Positions predicted (every token after the first that is learned).</summary>
+    public int TargetCount
+    {
+        get
+        {
+            int n = 0;
+            for (int i = 1; i < Tokens.Length; i++)
+            {
+                if (Learn[i]) n++;
+            }
+            return n;
+        }
+    }
+}
+
+public enum LrSchedule
+{
+    Cosine,
+    Linear,
+    Constant,
+}
+
+/// <summary>
+/// Everything a run is configured with. Saved into every checkpoint; a resumed
+/// run takes the saved values unless the command line names new ones (only the
+/// ones that cannot change the meaning of the saved state may change).
+/// </summary>
+public sealed class TrainOptions
+{
+    public int Steps { get; set; }
+    public double LearningRate { get; set; } = 1e-5;
+    public double MinLearningRate { get; set; } = 1e-6;
+    public int WarmupSteps { get; set; } = 10;
+    public LrSchedule Schedule { get; set; } = LrSchedule.Cosine;
+    public double WeightDecay { get; set; } = 0.0;
+    public double Beta1 { get; set; } = 0.9;
+    public double Beta2 { get; set; } = 0.95;
+    public double Epsilon { get; set; } = 1e-8;
+    public double ClipNorm { get; set; } = 1.0;
+
+    /// <summary>Sequences in one forward pass.</summary>
+    public int Batch { get; set; } = 1;
+
+    /// <summary>Forward passes whose gradients make one optimiser step.</summary>
+    public int Accumulate { get; set; } = 1;
+
+    /// <summary>Longest sequence, in tokens (longer examples are cut, text is windowed to it).</summary>
+    public int SeqLen { get; set; } = 512;
+
+    public int Seed { get; set; } = 1234;
+
+    /// <summary>Save a checkpoint every this many steps (0: only at pauses and the end).</summary>
+    public int SaveEvery { get; set; } = 100;
+
+    /// <summary>And at least this often in wall time (0: no time trigger).</summary>
+    public double SaveMinutes { get; set; } = 30;
+
+    /// <summary>Checkpoints kept besides the best.</summary>
+    public int Keep { get; set; } = 2;
+
+    public int EvalEvery { get; set; } = 50;
+
+    /// <summary>A pause asked for mid-step finishes the step when that takes at most this long; otherwise the
+    /// partial step is dropped (nothing of it was applied) and the run stops at the last finished step.</summary>
+    public double PauseGraceSeconds { get; set; } = 30;
+
+    /// <summary>Stop (and save) after this much wall time in this session; 0 is no limit.</summary>
+    public double MaxMinutes { get; set; }
+
+    public bool Recompute { get; set; } = true;
+    public bool Tf32 { get; set; }
+    public List<string> TrainPatterns { get; set; } = new();
+    public List<string> FreezePatterns { get; set; } = new();
+}
+
+/// <summary>Where a run stands: everything needed to continue it exactly.</summary>
+public sealed class TrainState
+{
+    public int Version { get; set; } = 1;
+    public string? Model { get; set; }
+    public string? Container { get; set; }
+    public string? DataHash { get; set; }
+    public int Step { get; set; }
+    public int Epoch { get; set; }
+    public int Cursor { get; set; }
+    public long TokensSeen { get; set; }
+    public double Seconds { get; set; }
+    public double? LastLoss { get; set; }
+    public double? BestEval { get; set; }
+    public int? BestStep { get; set; }
+    public bool Finished { get; set; }
+    public string? StoppedBecause { get; set; }
+    public TrainOptions Options { get; set; } = new();
+    public List<StepRecord> History { get; set; } = new();
+}
+
+public sealed record StepRecord(int Step, double Loss, double Lr, double GradNorm, double Seconds, int Tokens, double? Eval = null);

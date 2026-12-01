@@ -213,6 +213,15 @@ pair, the model forward-passes the prompt, teacher-forces each completion token,
 accumulates per-token head deltas — no autograd, no gradient infrastructure, fully
 deterministic.
 
+`train` is full-parameter training with reverse-mode autograd, written in C# and CUDA with no
+Python: the model is built from the same operation plan the runtime serves (embeddings, norms,
+softmax and gated delta-rule attention, short convolutions, dense FFNs, the head) and every
+operation has an exact backward on the CPU and on the GPU, checked against finite differences.
+AdamW, gradient accumulation and clipping, warm-up and cosine schedules, and layer recomputation
+are built in. Checkpoints are written only between optimiser steps, atomically; Ctrl+C, a `PAUSE`
+file or `--max-minutes` stop the run at the next such point, and `--resume` continues it exactly.
+The result is a weight patch for `--patch`, or a baked container. See [Training](docs/training.md).
+
 `bake-predicate` writes a rule into the weights — "always reply in French", "you are
 a pirate", a fact the model should take as given. The model reads the predicate in
 context (as its system message) and answers a set of probe prompts, which it can write
@@ -374,7 +383,7 @@ model's URL (or `owner/name`), and it is downloaded (resumable, SHA-256 checked)
 ready to serve.
 
 The **Playground** streams a chat with any loaded model, showing speed and token counts under each reply. It
-can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (97, subcommands included)
+can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (98, subcommands included)
 behind a searchable form, with required fields first, the rest under Advanced, memory sliders for the CLI's
 `--max-ram` / `--gpu-memory`, and a run history.
 

@@ -170,6 +170,8 @@ internal static partial class Program
             Console.Error.WriteLine("error: --cpu and --gpu are mutually exclusive");
             return ExitUsage;
         }
+        s_forcedCpu = forceCpu;
+        s_forcedGpu = forceGpu;
         if (forceCpu)
         {
             CudaShim.ForceDisable();
@@ -216,7 +218,12 @@ internal static partial class Program
             return ExitOk;
         }
         CliProgress.Configure(args[0], progress, verbose);
-        StartWatchdog(args[0], maxMinutes);
+        // A training run is not killed at its time limit: it pauses at a safe point and saves.
+        s_maxMinutes = maxMinutes;
+        if (args[0] != "train")
+        {
+            StartWatchdog(args[0], maxMinutes);
+        }
         // Running a container at 4 bits means its GPTQ copy (built beside it once),
         // not each weight rounded to nearest as it loads.
         if (ComputeBudget.GpuWeightFormat is GpuWeightFormat.Nvfp4 or GpuWeightFormat.Mxfp4 &&
@@ -269,6 +276,7 @@ internal static partial class Program
                 "distil" or "distill" => Distil(args[1..]),
                 "bake-patch" => BakePatch(args[1..]),
                 "lora-train" => LoraTrain(args[1..]),
+                "train" => Train(args[1..]),
                 "tool-trace" => ToolTrace(args[1..]),
                 "kv-probe" => KvProbe(args[1..]),
                 "context" => ContextCommand(args[1..]),
@@ -3270,6 +3278,16 @@ internal static partial class Program
                               [--text <corpus.txt>] [--sample 8192] [--min-layers 1]
                               [--min-intermediate 1]
               amql-cli lora-train <container-dir> --data <train.jsonl> --out <lora-dir> [--eval <jsonl>] [--anchors <jsonl>] [--layers 23] [--rank 8] [--alpha 16] [--lr 2e-3] [--steps 60] [--grad-checks 2] [--no-decode] [--batch 0] [--keep-best]
+              amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
+                              [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
+                              [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
+                              [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
+                              [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
+                              [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--bake <new-container>]
+              amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …]
+              amql-cli train status <run-dir>
+              amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--bake <new-container>]
+              amql-cli train check <container-dir> [text] [--tokens 24] [--device cpu|cuda]
               amql-cli tool-trace <container-dir> --cases <jsonl> --out <report.json>
               amql-cli fine-tune <container-dir> --data <pairs.tsv>
                               --out <patch.safetensors>

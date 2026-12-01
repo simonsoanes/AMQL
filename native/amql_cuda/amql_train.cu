@@ -1,0 +1,965 @@
+// amql_train.cu — the training kernels: every forward the trainer runs and its
+// exact backward, in f32, on the device.
+//
+// The managed CpuBackend (src/Amql.Train/Backend/CpuBackend.cs) is the
+// reference: each kernel here computes what its namesake there computes, and
+// the tests compare the two. Every backward kernel ADDS into its gradient
+// outputs. Entry points are flat C (amqt_*), return 0 on success and a negative
+// CUDA status otherwise, and run on the legacy default stream so a call's
+// results are ordered before the next call's reads.
+
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <cstdint>
+#include <cmath>
+
+#if defined(_WIN32) || defined(_MSC_VER)
+  #define AMQT_EXPORT extern "C" __declspec(dllexport)
+#else
+  #define AMQT_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+typedef long long i64;
+
+static cublasHandle_t gBlas = nullptr;
+static int gTf32 = 0;
+
+static int Status() {
+    cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? 0 : -(int)e;
+}
+
+static int Blocks(i64 n, int threads = 256) {
+    i64 b = (n + threads - 1) / threads;
+    return (int)(b > 1048576 ? 1048576 : (b < 1 ? 1 : b));
+}
+
+#define GRID_STRIDE(i, n) for (i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += (i64)gridDim.x * blockDim.x)
+
+// ── device helpers ───────────────────────────────────────────────────────
+
+__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
+
+__device__ __forceinline__ float act_f(int kind, float x) {
+    switch (kind) {
+        case 1: return x * sigm(x);
+        case 2: return 0.5f * x * (1.f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
+        case 3: return x > 0.f ? x : 0.f;
+        case 4: return sigm(x);
+        default: return x;
+    }
+}
+
+__device__ __forceinline__ float act_d(int kind, float x) {
+    switch (kind) {
+        case 1: { float s = sigm(x); return s * (1.f + x * (1.f - s)); }
+        case 2: {
+            const float c = 0.7978845608f;
+            float t = tanhf(c * (x + 0.044715f * x * x * x));
+            return 0.5f * (1.f + t) + 0.5f * x * (1.f - t * t) * c * (1.f + 3.f * 0.044715f * x * x);
+        }
+        case 3: return x > 0.f ? 1.f : 0.f;
+        case 4: { float s = sigm(x); return s * (1.f - s); }
+        default: return 1.f;
+    }
+}
+
+// Block-wide sum of one double per thread (blockDim a multiple of 32, ≤ 1024).
+__device__ double block_sum(double v) {
+    __shared__ double warpSums[32];
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) warpSums[warp] = v;
+    __syncthreads();
+    int warps = (blockDim.x + 31) >> 5;
+    v = threadIdx.x < warps ? warpSums[threadIdx.x] : 0.0;
+    if (warp == 0) for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+    __shared__ double total;
+    if (threadIdx.x == 0) total = v;
+    __syncthreads();
+    return total;
+}
+
+__device__ float block_max(float v) {
+    __shared__ float warpMax[32];
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffff, v, o));
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __syncthreads();
+    if (lane == 0) warpMax[warp] = v;
+    __syncthreads();
+    int warps = (blockDim.x + 31) >> 5;
+    v = threadIdx.x < warps ? warpMax[threadIdx.x] : -INFINITY;
+    if (warp == 0) for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffff, v, o));
+    __shared__ float total;
+    if (threadIdx.x == 0) total = v;
+    __syncthreads();
+    return total;
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    return v;
+}
+
+// ── storage ──────────────────────────────────────────────────────────────
+
+AMQT_EXPORT int amqt_init() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return -1;
+    if (!gBlas && cublasCreate(&gBlas) != CUBLAS_STATUS_SUCCESS) return -2;
+    cublasSetMathMode(gBlas, gTf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH);
+    return 0;
+}
+
+AMQT_EXPORT int amqt_set_tf32(int on) {
+    gTf32 = on;
+    if (gBlas) cublasSetMathMode(gBlas, on ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH);
+    return 0;
+}
+
+AMQT_EXPORT int amqt_malloc(void** p, i64 bytes) {
+    cudaError_t e = cudaMalloc(p, (size_t)(bytes > 0 ? bytes : 4));
+    return e == cudaSuccess ? 0 : -(int)e;
+}
+
+AMQT_EXPORT int amqt_free(void* p) { return cudaFree(p) == cudaSuccess ? 0 : -1; }
+
+AMQT_EXPORT int amqt_upload(void* dst, const void* src, i64 bytes) {
+    return cudaMemcpy(dst, src, (size_t)bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
+}
+
+AMQT_EXPORT int amqt_download(void* dst, const void* src, i64 bytes) {
+    return cudaMemcpy(dst, src, (size_t)bytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
+}
+
+AMQT_EXPORT int amqt_copy(void* dst, const void* src, i64 bytes) {
+    return cudaMemcpy(dst, src, (size_t)bytes, cudaMemcpyDeviceToDevice) == cudaSuccess ? 0 : -1;
+}
+
+AMQT_EXPORT int amqt_sync() { return cudaDeviceSynchronize() == cudaSuccess ? 0 : Status(); }
+
+AMQT_EXPORT int amqt_mem_info(i64* freeBytes, i64* totalBytes) {
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) return -1;
+    *freeBytes = (i64)f; *totalBytes = (i64)t;
+    return 0;
+}
+
+// ── elementwise ──────────────────────────────────────────────────────────
+
+__global__ void k_fill(float* p, i64 n, float v) { GRID_STRIDE(i, n) p[i] = v; }
+
+AMQT_EXPORT int amqt_fill(float* p, i64 n, float v) {
+    k_fill<<<Blocks(n), 256>>>(p, n, v);
+    return Status();
+}
+
+__global__ void k_axpby(i64 n, float a, const float* x, float b, float* y) {
+    GRID_STRIDE(i, n) y[i] = a * x[i] + (b == 0.f ? 0.f : b * y[i]);
+}
+
+AMQT_EXPORT int amqt_axpby(i64 n, float a, const float* x, float b, float* y) {
+    k_axpby<<<Blocks(n), 256>>>(n, a, x, b, y);
+    return Status();
+}
+
+__global__ void k_mul(i64 n, const float* x, const float* z, float* y, int acc) {
+    GRID_STRIDE(i, n) y[i] = acc ? y[i] + x[i] * z[i] : x[i] * z[i];
+}
+
+AMQT_EXPORT int amqt_mul(i64 n, const float* x, const float* z, float* y, int acc) {
+    k_mul<<<Blocks(n), 256>>>(n, x, z, y, acc);
+    return Status();
+}
+
+__global__ void k_act(int kind, i64 n, const float* x, float* y) { GRID_STRIDE(i, n) y[i] = act_f(kind, x[i]); }
+__global__ void k_act_bwd(int kind, i64 n, const float* x, const float* dy, float* dx) { GRID_STRIDE(i, n) dx[i] += dy[i] * act_d(kind, x[i]); }
+
+AMQT_EXPORT int amqt_act(int kind, i64 n, const float* x, float* y) { k_act<<<Blocks(n), 256>>>(kind, n, x, y); return Status(); }
+AMQT_EXPORT int amqt_act_bwd(int kind, i64 n, const float* x, const float* dy, float* dx) { k_act_bwd<<<Blocks(n), 256>>>(kind, n, x, dy, dx); return Status(); }
+
+__global__ void k_glu(int kind, i64 n, const float* g, const float* u, float* y) { GRID_STRIDE(i, n) y[i] = act_f(kind, g[i]) * u[i]; }
+__global__ void k_glu_bwd(int kind, i64 n, const float* g, const float* u, const float* dy, float* dg, float* du) {
+    GRID_STRIDE(i, n) {
+        dg[i] += dy[i] * u[i] * act_d(kind, g[i]);
+        du[i] += dy[i] * act_f(kind, g[i]);
+    }
+}
+
+AMQT_EXPORT int amqt_glu(int kind, i64 n, const float* g, const float* u, float* y) { k_glu<<<Blocks(n), 256>>>(kind, n, g, u, y); return Status(); }
+AMQT_EXPORT int amqt_glu_bwd(int kind, i64 n, const float* g, const float* u, const float* dy, float* dg, float* du) {
+    k_glu_bwd<<<Blocks(n), 256>>>(kind, n, g, u, dy, dg, du);
+    return Status();
+}
+
+__global__ void k_softcap(i64 n, float cap, const float* x, float* y) { GRID_STRIDE(i, n) y[i] = cap * tanhf(x[i] / cap); }
+__global__ void k_softcap_bwd(i64 n, float cap, const float* y, const float* dy, float* dx) {
+    GRID_STRIDE(i, n) { float t = y[i] / cap; dx[i] += dy[i] * (1.f - t * t); }
+}
+
+AMQT_EXPORT int amqt_softcap(i64 n, float cap, const float* x, float* y) { k_softcap<<<Blocks(n), 256>>>(n, cap, x, y); return Status(); }
+AMQT_EXPORT int amqt_softcap_bwd(i64 n, float cap, const float* y, const float* dy, float* dx) { k_softcap_bwd<<<Blocks(n), 256>>>(n, cap, y, dy, dx); return Status(); }
+
+// ── rows and columns ─────────────────────────────────────────────────────
+
+__global__ void k_add_row_vector(i64 rows, int cols, float* y, const float* v) {
+    GRID_STRIDE(i, rows * cols) y[i] += v[i % cols];
+}
+
+AMQT_EXPORT int amqt_add_row_vector(i64 rows, int cols, float* y, const float* v) {
+    k_add_row_vector<<<Blocks(rows * cols), 256>>>(rows, cols, y, v);
+    return Status();
+}
+
+// One block per column chunk of 32 columns × 8 row groups, reduced in shared memory.
+__global__ void k_sum_rows(i64 rows, int cols, const float* dy, float* dv) {
+    int c = blockIdx.x * 32 + threadIdx.x;
+    __shared__ double part[8][32];
+    double acc = 0;
+    if (c < cols)
+        for (i64 r = threadIdx.y; r < rows; r += 8) acc += dy[r * cols + c];
+    part[threadIdx.y][threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.y == 0 && c < cols) {
+        double s = 0;
+        for (int k = 0; k < 8; k++) s += part[k][threadIdx.x];
+        dv[c] += (float)s;
+    }
+}
+
+AMQT_EXPORT int amqt_sum_rows(i64 rows, int cols, const float* dy, float* dv) {
+    k_sum_rows<<<(cols + 31) / 32, dim3(32, 8)>>>(rows, cols, dy, dv);
+    return Status();
+}
+
+__global__ void k_gather_cols(i64 rows, int inCols, int outCols, const int* idx, const float* x, float* y) {
+    GRID_STRIDE(i, rows * outCols) {
+        i64 r = i / outCols; int j = (int)(i % outCols);
+        y[i] = x[r * inCols + idx[j]];
+    }
+}
+
+__global__ void k_scatter_cols_add(i64 rows, int inCols, int outCols, const int* idx, const float* dy, float* dx) {
+    GRID_STRIDE(i, rows * outCols) {
+        i64 r = i / outCols; int j = (int)(i % outCols);
+        atomicAdd(&dx[r * inCols + idx[j]], dy[i]);
+    }
+}
+
+AMQT_EXPORT int amqt_gather_cols(i64 rows, int inCols, int outCols, const int* idx, const float* x, float* y) {
+    k_gather_cols<<<Blocks(rows * outCols), 256>>>(rows, inCols, outCols, idx, x, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_scatter_cols_add(i64 rows, int inCols, int outCols, const int* idx, const float* dy, float* dx) {
+    k_scatter_cols_add<<<Blocks(rows * outCols), 256>>>(rows, inCols, outCols, idx, dy, dx);
+    return Status();
+}
+
+__global__ void k_embedding(i64 n, int width, const float* table, const int* ids, float* y) {
+    GRID_STRIDE(i, n * width) {
+        i64 r = i / width; int c = (int)(i % width);
+        y[i] = table[(i64)ids[r] * width + c];
+    }
+}
+
+__global__ void k_embedding_bwd(i64 n, int width, const int* ids, const float* dy, float* dt) {
+    GRID_STRIDE(i, n * width) {
+        i64 r = i / width; int c = (int)(i % width);
+        atomicAdd(&dt[(i64)ids[r] * width + c], dy[i]);
+    }
+}
+
+AMQT_EXPORT int amqt_embedding(i64 n, int width, const float* table, const int* ids, float* y) {
+    k_embedding<<<Blocks(n * width), 256>>>(n, width, table, ids, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_embedding_bwd(i64 n, int width, const int* ids, const float* dy, float* dt) {
+    k_embedding_bwd<<<Blocks(n * width), 256>>>(n, width, ids, dy, dt);
+    return Status();
+}
+
+// ── matrix products ──────────────────────────────────────────────────────
+
+// Row-major C (m×n) = α·op(A)·op(B) + β·C, through column-major cuBLAS as
+// Cᵀ = op(B)ᵀ·op(A)ᵀ.
+AMQT_EXPORT int amqt_gemm(int transA, int transB, int m, int n, int k, float alpha,
+    const float* a, int lda, const float* b, int ldb, float beta, float* c, int ldc) {
+    if (m == 0 || n == 0) return 0;
+    cublasStatus_t s = cublasSgemm(gBlas,
+        transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
+        n, m, k, &alpha, b, ldb, a, lda, &beta, c, ldc);
+    return s == CUBLAS_STATUS_SUCCESS ? Status() : -1000 - (int)s;
+}
+
+static int GemmBatched(int transA, int transB, int m, int n, int k, float alpha,
+    const float* a, int lda, i64 strideA, const float* b, int ldb, i64 strideB,
+    float beta, float* c, int ldc, i64 strideC, int count) {
+    cublasStatus_t s = cublasSgemmStridedBatched(gBlas,
+        transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
+        n, m, k, &alpha, b, ldb, strideB, a, lda, strideA, &beta, c, ldc, strideC, count);
+    return s == CUBLAS_STATUS_SUCCESS ? Status() : -1000 - (int)s;
+}
+
+// ── norms ────────────────────────────────────────────────────────────────
+
+__global__ void k_norm_fwd(int kind, int width, const float* x, const float* w, float offset, const float* bias,
+    float eps, float* y, float* stats) {
+    i64 r = blockIdx.x;
+    const float* xr = x + r * width;
+    double mean = 0;
+    if (kind == 1) {
+        double s = 0;
+        for (int i = threadIdx.x; i < width; i += blockDim.x) s += xr[i];
+        mean = block_sum(s) / width;
+    }
+    double ss = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { double d = xr[i] - mean; ss += d * d; }
+    double inv = 1.0 / sqrt(block_sum(ss) / width + eps);
+    if (threadIdx.x == 0) { stats[2 * r] = (float)inv; stats[2 * r + 1] = (float)mean; }
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        float scale = (w ? w[i] : 1.f) + offset;
+        y[r * width + i] = (float)((xr[i] - mean) * inv * scale) + (bias ? bias[i] : 0.f);
+    }
+}
+
+__global__ void k_norm_bwd(int kind, int width, const float* x, const float* w, float offset, const float* stats,
+    const float* dy, float* dx) {
+    i64 r = blockIdx.x;
+    double inv = stats[2 * r], mean = stats[2 * r + 1];
+    double sDxh = 0, sDxhXh = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        double xh = (x[r * width + i] - mean) * inv;
+        double dxh = dy[r * width + i] * ((w ? w[i] : 1.f) + offset);
+        sDxh += dxh; sDxhXh += dxh * xh;
+    }
+    double meanDxh = kind == 1 ? block_sum(sDxh) / width : 0.0;
+    double meanDxhXh = block_sum(sDxhXh) / width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        double xh = (x[r * width + i] - mean) * inv;
+        double dxh = dy[r * width + i] * ((w ? w[i] : 1.f) + offset);
+        dx[r * width + i] += (float)(inv * (dxh - meanDxh - xh * meanDxhXh));
+    }
+}
+
+// dw[i] += Σ_r dy·x̂, dbias[i] += Σ_r dy — 32 columns × 8 row groups a block.
+__global__ void k_norm_bwd_params(i64 rows, int width, const float* x, const float* stats, const float* dy, float* dw, float* db) {
+    int c = blockIdx.x * 32 + threadIdx.x;
+    __shared__ double pw[8][32], pb[8][32];
+    double aw = 0, ab = 0;
+    if (c < width)
+        for (i64 r = threadIdx.y; r < rows; r += 8) {
+            double xh = (x[r * width + c] - stats[2 * r + 1]) * stats[2 * r];
+            aw += dy[r * width + c] * xh;
+            ab += dy[r * width + c];
+        }
+    pw[threadIdx.y][threadIdx.x] = aw; pb[threadIdx.y][threadIdx.x] = ab;
+    __syncthreads();
+    if (threadIdx.y == 0 && c < width) {
+        double sw = 0, sb = 0;
+        for (int k = 0; k < 8; k++) { sw += pw[k][threadIdx.x]; sb += pb[k][threadIdx.x]; }
+        if (dw) dw[c] += (float)sw;
+        if (db) db[c] += (float)sb;
+    }
+}
+
+static int RowThreads(int width) { return width >= 1024 ? 1024 : (width >= 256 ? 256 : (width >= 128 ? 128 : 64)); }
+
+AMQT_EXPORT int amqt_norm_fwd(int kind, i64 rows, int width, const float* x, const float* w, float offset, const float* bias,
+    float eps, float* y, float* stats) {
+    k_norm_fwd<<<(unsigned)rows, RowThreads(width)>>>(kind, width, x, w, offset, bias, eps, y, stats);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_norm_bwd(int kind, i64 rows, int width, const float* x, const float* w, float offset, const float* stats,
+    const float* dy, float* dx, float* dw, float* db) {
+    k_norm_bwd<<<(unsigned)rows, RowThreads(width)>>>(kind, width, x, w, offset, stats, dy, dx);
+    if (dw || db) k_norm_bwd_params<<<(width + 31) / 32, dim3(32, 8)>>>(rows, width, x, stats, dy, dw, db);
+    return Status();
+}
+
+__global__ void k_l2_fwd(int width, const float* x, float eps, float* y, float* stats) {
+    i64 r = blockIdx.x;
+    double ss = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { double v = x[r * width + i]; ss += v * v; }
+    double inv = 1.0 / sqrt(block_sum(ss) + eps);
+    if (threadIdx.x == 0) stats[r] = (float)inv;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) y[r * width + i] = (float)(x[r * width + i] * inv);
+}
+
+__global__ void k_l2_bwd(int width, const float* y, const float* stats, const float* dy, float* dx) {
+    i64 r = blockIdx.x;
+    double dot = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) dot += (double)dy[r * width + i] * y[r * width + i];
+    dot = block_sum(dot);
+    double inv = stats[r];
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        dx[r * width + i] += (float)(inv * (dy[r * width + i] - y[r * width + i] * dot));
+}
+
+AMQT_EXPORT int amqt_l2_fwd(i64 rows, int width, const float* x, float eps, float* y, float* stats) {
+    k_l2_fwd<<<(unsigned)rows, RowThreads(width)>>>(width, x, eps, y, stats);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_l2_bwd(i64 rows, int width, const float* y, const float* stats, const float* dy, float* dx) {
+    k_l2_bwd<<<(unsigned)rows, RowThreads(width)>>>(width, y, stats, dy, dx);
+    return Status();
+}
+
+__global__ void k_grms_fwd(int width, const float* x, const float* z, const float* w, float eps, int sig, float* y, float* stats) {
+    i64 r = blockIdx.x;
+    double ss = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { double v = x[r * width + i]; ss += v * v; }
+    double inv = 1.0 / sqrt(block_sum(ss) / width + eps);
+    if (threadIdx.x == 0) stats[r] = (float)inv;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        i64 o = r * width + i;
+        y[o] = (float)(x[o] * inv * w[i] * act_f(sig ? 4 : 1, z[o]));
+    }
+}
+
+__global__ void k_grms_bwd(int width, const float* x, const float* z, const float* w, int sig, const float* stats,
+    const float* dy, float* dx, float* dz) {
+    i64 r = blockIdx.x;
+    double inv = stats[r];
+    int kind = sig ? 4 : 1;
+    double dot = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        i64 o = r * width + i;
+        double xh = x[o] * inv;
+        dot += dy[o] * w[i] * act_f(kind, z[o]) * xh;
+        dz[o] += (float)(dy[o] * xh * w[i] * act_d(kind, z[o]));
+    }
+    double meanDot = block_sum(dot) / width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        i64 o = r * width + i;
+        double xh = x[o] * inv;
+        double dxh = dy[o] * w[i] * act_f(kind, z[o]);
+        dx[o] += (float)(inv * (dxh - xh * meanDot));
+    }
+}
+
+__global__ void k_grms_bwd_w(i64 rows, int width, const float* x, const float* z, int sig, const float* stats, const float* dy, float* dw) {
+    int c = blockIdx.x * 32 + threadIdx.x;
+    __shared__ double part[8][32];
+    double acc = 0;
+    if (c < width)
+        for (i64 r = threadIdx.y; r < rows; r += 8) {
+            i64 o = r * width + c;
+            acc += dy[o] * x[o] * stats[r] * act_f(sig ? 4 : 1, z[o]);
+        }
+    part[threadIdx.y][threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.y == 0 && c < width) {
+        double s = 0;
+        for (int k = 0; k < 8; k++) s += part[k][threadIdx.x];
+        dw[c] += (float)s;
+    }
+}
+
+AMQT_EXPORT int amqt_grms_fwd(i64 rows, int width, const float* x, const float* z, const float* w, float eps, int sig, float* y, float* stats) {
+    k_grms_fwd<<<(unsigned)rows, RowThreads(width)>>>(width, x, z, w, eps, sig, y, stats);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_grms_bwd(i64 rows, int width, const float* x, const float* z, const float* w, int sig, const float* stats,
+    const float* dy, float* dx, float* dz, float* dw) {
+    k_grms_bwd<<<(unsigned)rows, RowThreads(width)>>>(width, x, z, w, sig, stats, dy, dx, dz);
+    k_grms_bwd_w<<<(width + 31) / 32, dim3(32, 8)>>>(rows, width, x, z, sig, stats, dy, dw);
+    return Status();
+}
+
+// ── rotary position ──────────────────────────────────────────────────────
+
+__global__ void k_rope(i64 rows, int cols, int headDim, const float* x, const int* pos, const int* partner,
+    const float* self, const float* other, float* y, int transpose) {
+    GRID_STRIDE(idx, rows * cols) {
+        i64 r = idx / cols;
+        int col = (int)(idx % cols);
+        int head = col / headDim, i = col % headDim;
+        int j = partner[i];
+        i64 t = (i64)pos[r] * headDim;
+        i64 base = r * cols + (i64)head * headDim;
+        if (!transpose) y[idx] = self[t + i] * x[base + i] + other[t + i] * x[base + j];
+        else y[idx] += self[t + i] * x[base + i] + other[t + j] * x[base + j];
+    }
+}
+
+AMQT_EXPORT int amqt_rope(i64 rows, int cols, int headDim, const float* x, const int* pos, const int* partner,
+    const float* self, const float* other, float* y, int transpose) {
+    k_rope<<<Blocks(rows * cols), 256>>>(rows, cols, headDim, x, pos, partner, self, other, y, transpose);
+    return Status();
+}
+
+// ── softmax attention ────────────────────────────────────────────────────
+
+// In place over each row of scores: the cap, the mask, the softmax.
+__global__ void k_attn_softmax(int seq, float* p, float* capped, float cap, int causal, int window) {
+    i64 row = blockIdx.x;
+    int i = (int)(row % seq);
+    float* pr = p + row * seq;
+    float mx = -INFINITY;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) {
+        bool masked = (causal && j > i) || (window > 0 && i - j >= window);
+        float s = pr[j];
+        if (cap > 0.f) { s = cap * tanhf(s / cap); if (capped) capped[row * seq + j] = s; }
+        s = masked ? -INFINITY : s;
+        pr[j] = s;
+        mx = fmaxf(mx, s);
+    }
+    mx = block_max(mx);
+    double sum = 0;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) {
+        float e = pr[j] == -INFINITY ? 0.f : expf(pr[j] - mx);
+        pr[j] = e;
+        sum += e;
+    }
+    sum = block_sum(sum);
+    float inv = sum > 0 ? (float)(1.0 / sum) : 0.f;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) pr[j] *= inv;
+}
+
+// dS = P ⊙ (dP − Σ P·dP) ⊙ cap' · scale, in place over dP.
+__global__ void k_attn_softmax_bwd(int seq, const float* p, float* dp, const float* capped, float cap, float scale) {
+    i64 row = blockIdx.x;
+    const float* pr = p + row * seq;
+    float* dr = dp + row * seq;
+    double dot = 0;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) dot += (double)pr[j] * dr[j];
+    dot = block_sum(dot);
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) {
+        float g = (float)(pr[j] * (dr[j] - dot));
+        if (capped) { float t = capped[row * seq + j] / cap; g *= 1.f - t * t; }
+        dr[j] = g * scale;
+    }
+}
+
+// q [B·T, Hq·D], k/v [B·T, Hkv·D], o [B·T, Hq·D], probs [B·Hq·T, T].
+AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped) {
+    int group = qHeads / kvHeads;
+    int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
+    i64 tt = (i64)seq * seq;
+    for (int b = 0; b < batch; b++) {
+        const float* qb = q + (i64)b * seq * qDim;
+        const float* kb = k + (i64)b * seq * kvDim;
+        const float* vb = v + (i64)b * seq * kvDim;
+        float* pb = probs + (i64)b * qHeads * tt;
+        for (int j = 0; j < group; j++) {
+            // S[h] = scale·Q_h·K_kvᵀ for h = kv·group + j, batched over kv.
+            int s = GemmBatched(0, 1, seq, seq, headDim, scale,
+                qb + j * headDim, qDim, (i64)group * headDim,
+                kb, kvDim, headDim,
+                0.f, pb + (i64)j * tt, seq, (i64)group * tt, kvHeads);
+            if (s) return s;
+        }
+        int threads = seq >= 1024 ? 1024 : (seq >= 256 ? 256 : 64);
+        k_attn_softmax<<<(unsigned)(qHeads * seq), threads>>>(seq, pb, capped ? capped + (i64)b * qHeads * tt : nullptr, cap, causal, window);
+        for (int j = 0; j < group; j++) {
+            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+                pb + (i64)j * tt, seq, (i64)group * tt,
+                vb, kvDim, headDim,
+                0.f, o + (i64)b * seq * qDim + j * headDim, qDim, (i64)group * headDim, kvHeads);
+            if (s) return s;
+        }
+    }
+    return Status();
+}
+
+// scratch: [Hq·T, T] floats.
+AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch) {
+    int group = qHeads / kvHeads;
+    int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
+    i64 tt = (i64)seq * seq;
+    int threads = seq >= 1024 ? 1024 : (seq >= 256 ? 256 : 64);
+    for (int b = 0; b < batch; b++) {
+        i64 qo = (i64)b * seq * qDim, ko = (i64)b * seq * kvDim;
+        const float* pb = probs + (i64)b * qHeads * tt;
+        for (int j = 0; j < group; j++) {
+            // dP = dO_h·V_kvᵀ
+            int s = GemmBatched(0, 1, seq, seq, headDim, 1.f,
+                dOut + qo + j * headDim, qDim, (i64)group * headDim,
+                v + ko, kvDim, headDim,
+                0.f, scratch + (i64)j * tt, seq, (i64)group * tt, kvHeads);
+            if (s) return s;
+            // dV_kv += P_hᵀ·dO_h
+            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+                pb + (i64)j * tt, seq, (i64)group * tt,
+                dOut + qo + j * headDim, qDim, (i64)group * headDim,
+                1.f, dv + ko, kvDim, headDim, kvHeads);
+            if (s) return s;
+        }
+        k_attn_softmax_bwd<<<(unsigned)(qHeads * seq), threads>>>(seq, pb, scratch,
+            capped ? capped + (i64)b * qHeads * tt : nullptr, cap, scale);
+        for (int j = 0; j < group; j++) {
+            // dQ_h += dS_h·K_kv;  dK_kv += dS_hᵀ·Q_h
+            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+                scratch + (i64)j * tt, seq, (i64)group * tt,
+                k + ko, kvDim, headDim,
+                1.f, dq + qo + j * headDim, qDim, (i64)group * headDim, kvHeads);
+            if (s) return s;
+            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+                scratch + (i64)j * tt, seq, (i64)group * tt,
+                q + qo + j * headDim, qDim, (i64)group * headDim,
+                1.f, dk + ko, kvDim, headDim, kvHeads);
+            if (s) return s;
+        }
+    }
+    return Status();
+}
+
+// ── causal depthwise convolution ─────────────────────────────────────────
+
+__global__ void k_conv_fwd(int batch, int seq, int ch, int kernel, const float* x, const float* w, const float* bias, int silu, float* y, float* pre) {
+    GRID_STRIDE(idx, (i64)batch * seq * ch) {
+        int c = (int)(idx % ch);
+        i64 row = idx / ch;
+        int t = (int)(row % seq);
+        i64 b = row / seq;
+        float acc = bias ? bias[c] : 0.f;
+        for (int j = 0; j < kernel; j++) {
+            int src = t - (kernel - 1) + j;
+            if (src >= 0) acc += w[c * kernel + j] * x[(b * seq + src) * ch + c];
+        }
+        if (pre) pre[idx] = acc;
+        y[idx] = silu ? act_f(1, acc) : acc;
+    }
+}
+
+__global__ void k_conv_dpre(i64 n, int silu, const float* pre, const float* dy, float* dpre) {
+    GRID_STRIDE(i, n) dpre[i] = silu ? dy[i] * act_d(1, pre[i]) : dy[i];
+}
+
+__global__ void k_conv_bwd_x(int batch, int seq, int ch, int kernel, const float* w, const float* dpre, float* dx) {
+    GRID_STRIDE(idx, (i64)batch * seq * ch) {
+        int c = (int)(idx % ch);
+        i64 row = idx / ch;
+        int t = (int)(row % seq);
+        i64 b = row / seq;
+        float acc = 0.f;
+        for (int j = 0; j < kernel; j++) {
+            int dst = t + (kernel - 1) - j;
+            if (dst < seq) acc += w[c * kernel + j] * dpre[(b * seq + dst) * ch + c];
+        }
+        dx[idx] += acc;
+    }
+}
+
+// One block per channel: taps and bias reduced over every row.
+__global__ void k_conv_bwd_w(int batch, int seq, int ch, int kernel, const float* x, const float* dpre, float* dw, float* db) {
+    int c = blockIdx.x;
+    for (int j = 0; j < kernel; j++) {
+        double acc = 0;
+        for (i64 r = threadIdx.x; r < (i64)batch * seq; r += blockDim.x) {
+            int t = (int)(r % seq);
+            int src = t - (kernel - 1) + j;
+            if (src >= 0) acc += (double)dpre[r * ch + c] * x[(r - t + src) * ch + c];
+        }
+        acc = block_sum(acc);
+        if (threadIdx.x == 0) dw[c * kernel + j] += (float)acc;
+    }
+    if (db) {
+        double acc = 0;
+        for (i64 r = threadIdx.x; r < (i64)batch * seq; r += blockDim.x) acc += dpre[r * ch + c];
+        acc = block_sum(acc);
+        if (threadIdx.x == 0) db[c] += (float)acc;
+    }
+}
+
+AMQT_EXPORT int amqt_conv_fwd(int batch, int seq, int ch, int kernel, const float* x, const float* w, const float* bias, int silu, float* y, float* pre) {
+    i64 n = (i64)batch * seq * ch;
+    k_conv_fwd<<<Blocks(n), 256>>>(batch, seq, ch, kernel, x, w, bias, silu, y, pre);
+    return Status();
+}
+
+// scratch: [B·T·C] floats.
+AMQT_EXPORT int amqt_conv_bwd(int batch, int seq, int ch, int kernel, const float* x, const float* w, int silu, const float* pre,
+    const float* dy, float* dx, float* dw, float* db, float* scratch) {
+    i64 n = (i64)batch * seq * ch;
+    k_conv_dpre<<<Blocks(n), 256>>>(n, silu, pre, dy, scratch);
+    k_conv_bwd_x<<<Blocks(n), 256>>>(batch, seq, ch, kernel, w, scratch, dx);
+    k_conv_bwd_w<<<ch, 256>>>(batch, seq, ch, kernel, x, scratch, dw, db);
+    return Status();
+}
+
+// ── gated delta rule ─────────────────────────────────────────────────────
+
+__global__ void k_gates_fwd(i64 n, int heads, const float* a, const float* b, const float* aLog, const float* dt, float* g, float* beta) {
+    GRID_STRIDE(i, n) {
+        int h = (int)(i % heads);
+        double x = (double)a[i] + dt[h];
+        double sp = x > 20 ? x : log1p(exp(x));
+        g[i] = (float)(-exp((double)aLog[h]) * sp);
+        beta[i] = sigm(b[i]);
+    }
+}
+
+__global__ void k_gates_bwd(i64 rows, int heads, const float* a, const float* aLog, const float* dt, const float* g, const float* beta,
+    const float* dg, const float* dBeta, float* da, float* db, float* dLog, float* dDt) {
+    int h = blockIdx.x;
+    double ea = exp((double)aLog[h]);
+    double accLog = 0, accDt = 0;
+    for (i64 r = threadIdx.x; r < rows; r += blockDim.x) {
+        i64 i = r * heads + h;
+        double x = (double)a[i] + dt[h];
+        double s = 1.0 / (1.0 + exp(-x));
+        double dx = dg[i] * -ea * s;
+        da[i] += (float)dx;
+        accDt += dx;
+        accLog += (double)dg[i] * g[i];
+        db[i] += dBeta[i] * beta[i] * (1.f - beta[i]);
+    }
+    accLog = block_sum(accLog);
+    accDt = block_sum(accDt);
+    if (threadIdx.x == 0) { dLog[h] += (float)accLog; dDt[h] += (float)accDt; }
+}
+
+AMQT_EXPORT int amqt_gates_fwd(i64 rows, int heads, const float* a, const float* b, const float* aLog, const float* dt, float* g, float* beta) {
+    i64 n = rows * heads;
+    k_gates_fwd<<<Blocks(n), 256>>>(n, heads, a, b, aLog, dt, g, beta);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_gates_bwd(i64 rows, int heads, const float* a, const float* aLog, const float* dt, const float* g, const float* beta,
+    const float* dg, const float* dBeta, float* da, float* db, float* dLog, float* dDt) {
+    k_gates_bwd<<<heads, 256>>>(rows, heads, a, aLog, dt, g, beta, dg, dBeta, da, db, dLog, dDt);
+    return Status();
+}
+
+// One warp per (sequence, head, 32 value columns); lane d owns column d of the
+// state, kept in shared memory as S[K][32].
+__global__ void k_delta_fwd(int seq, int heads, int K, int V, float scale, int chunk, int chunks,
+    const float* q, const float* k, const float* v, const float* g, const float* beta, float* o, float* cps) {
+    extern __shared__ float sh[];
+    float* S = sh;                 // K × 32
+    float* kq = sh + K * 32;       // 2K: k then q
+    int groups = V / 32;
+    int bh = blockIdx.x / groups;
+    int grp = blockIdx.x % groups;
+    int h = bh % heads, b = bh / heads;
+    int lane = threadIdx.x;
+    int d = grp * 32 + lane;
+    for (int kk = 0; kk < K; kk++) S[kk * 32 + lane] = 0.f;
+    for (int t = 0; t < seq; t++) {
+        i64 row = (i64)b * seq + t;
+        if (t % chunk == 0) {
+            float* cp = cps + (((i64)b * chunks + t / chunk) * heads + h) * K * V;
+            for (int kk = 0; kk < K; kk++) cp[kk * V + d] = S[kk * 32 + lane];
+        }
+        __syncwarp();
+        for (int kk = lane; kk < K; kk += 32) {
+            kq[kk] = k[row * heads * K + (i64)h * K + kk];
+            kq[K + kk] = q[row * heads * K + (i64)h * K + kk];
+        }
+        __syncwarp();
+        float decay = expf(g[row * heads + h]);
+        float be = beta[row * heads + h];
+        double m = 0;
+        for (int kk = 0; kk < K; kk++) {
+            float s = S[kk * 32 + lane] * decay;
+            S[kk * 32 + lane] = s;
+            m += s * kq[kk];
+        }
+        float delta = (float)((v[row * heads * V + (i64)h * V + d] - m) * be);
+        double acc = 0;
+        for (int kk = 0; kk < K; kk++) {
+            float s = S[kk * 32 + lane] + kq[kk] * delta;
+            S[kk * 32 + lane] = s;
+            acc += s * kq[K + kk];
+        }
+        o[row * heads * V + (i64)h * V + d] = (float)(acc * scale);
+        __syncwarp();
+    }
+}
+
+AMQT_EXPORT int amqt_delta_fwd(int batch, int seq, int heads, int K, int V, float scale, int chunk,
+    const float* q, const float* k, const float* v, const float* g, const float* beta, float* o, float* cps) {
+    if (V % 32 != 0) return -2000;
+    int chunks = (seq + chunk - 1) / chunk;
+    size_t shared = (size_t)(K * 32 + 2 * K) * sizeof(float);
+    if (shared > 48 * 1024) cudaFuncSetAttribute(k_delta_fwd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared);
+    k_delta_fwd<<<batch * heads * (V / 32), 32, shared>>>(seq, heads, K, V, scale, chunk, chunks, q, k, v, g, beta, o, cps);
+    return Status();
+}
+
+// The backward of one warp's 32 columns, a chunk at a time from the last: the
+// chunk's states are recomputed from its checkpoint into scratch (the state
+// before each step, and each step's δ and Sᵀk), then walked back. Gradients
+// on q, k, β and g sum over every column, so lanes reduce and add atomically.
+__global__ void k_delta_bwd(int seq, int heads, int K, int V, float scale, int chunk, int chunks,
+    const float* q, const float* k, const float* v, const float* g, const float* beta, const float* cps, const float* dO,
+    float* dq, float* dk, float* dv, float* dg, float* dBeta, float* scratch) {
+    extern __shared__ float sh[];
+    float* S = sh;                 // K × 32: the running state, then reused
+    float* dS = sh + K * 32;       // K × 32
+    float* kq = sh + 2 * K * 32;   // 2K
+    int groups = V / 32;
+    int bh = blockIdx.x / groups;
+    int grp = blockIdx.x % groups;
+    int h = bh % heads, b = bh / heads;
+    int lane = threadIdx.x;
+    int d = grp * 32 + lane;
+    float* prev = scratch + (i64)blockIdx.x * ((i64)chunk * K * 32 + 2LL * chunk * 32);
+    float* deltas = prev + (i64)chunk * K * 32;
+    float* mems = deltas + (i64)chunk * 32;
+    for (int kk = 0; kk < K; kk++) dS[kk * 32 + lane] = 0.f;
+    for (int c = chunks - 1; c >= 0; c--) {
+        int t0 = c * chunk;
+        int t1 = min(seq, t0 + chunk);
+        const float* cp = cps + (((i64)b * chunks + c) * heads + h) * K * V;
+        for (int kk = 0; kk < K; kk++) S[kk * 32 + lane] = cp[kk * V + d];
+        for (int t = t0; t < t1; t++) {
+            int local = t - t0;
+            i64 row = (i64)b * seq + t;
+            __syncwarp();
+            for (int kk = lane; kk < K; kk += 32) kq[kk] = k[row * heads * K + (i64)h * K + kk];
+            __syncwarp();
+            float decay = expf(g[row * heads + h]);
+            float be = beta[row * heads + h];
+            double m = 0;
+            for (int kk = 0; kk < K; kk++) {
+                float s = S[kk * 32 + lane];
+                prev[((i64)local * K + kk) * 32 + lane] = s;
+                s *= decay;
+                S[kk * 32 + lane] = s;
+                m += s * kq[kk];
+            }
+            mems[local * 32 + lane] = (float)m;
+            float delta = (float)((v[row * heads * V + (i64)h * V + d] - m) * be);
+            deltas[local * 32 + lane] = delta;
+            for (int kk = 0; kk < K; kk++) S[kk * 32 + lane] += kq[kk] * delta;
+        }
+        for (int t = t1 - 1; t >= t0; t--) {
+            int local = t - t0;
+            i64 row = (i64)b * seq + t;
+            __syncwarp();
+            for (int kk = lane; kk < K; kk += 32) {
+                kq[kk] = k[row * heads * K + (i64)h * K + kk];
+                kq[K + kk] = q[row * heads * K + (i64)h * K + kk];
+            }
+            __syncwarp();
+            float decay = expf(g[row * heads + h]);
+            float be = beta[row * heads + h];
+            float delta = deltas[local * 32 + lane];
+            float dov = dO[row * heads * V + (i64)h * V + d];
+            const float* pv = prev + (i64)local * K * 32;
+            // dq = scale·S_t·dO (summed over columns); dS += scale·q ⊗ dO
+            for (int kk = 0; kk < K; kk++) {
+                float st = decay * pv[kk * 32 + lane] + kq[kk] * delta;
+                float part = warp_sum(st * dov);
+                if (lane == 0) atomicAdd(&dq[row * heads * K + (i64)h * K + kk], part * scale);
+                dS[kk * 32 + lane] += scale * kq[K + kk] * dov;
+            }
+            // dδ = dSᵀk
+            double dDelta = 0;
+            for (int kk = 0; kk < K; kk++) dDelta += (double)dS[kk * 32 + lane] * kq[kk];
+            dv[row * heads * V + (i64)h * V + d] += (float)(be * dDelta);
+            float bPart = warp_sum((float)(dDelta * (v[row * heads * V + (i64)h * V + d] - mems[local * 32 + lane])));
+            if (lane == 0) atomicAdd(&dBeta[row * heads + h], bPart);
+            float dm = (float)(-be * dDelta);
+            // dk = dS·δ + S'·dm;  dS' = dS + k ⊗ dm;  dg = Σ dS'⊙prev · decay;  dS ← decay·dS'
+            double accA = 0;
+            for (int kk = 0; kk < K; kk++) {
+                float sPrev = pv[kk * 32 + lane];
+                float ds = dS[kk * 32 + lane];
+                float part = warp_sum(ds * delta + decay * sPrev * dm);
+                if (lane == 0) atomicAdd(&dk[row * heads * K + (i64)h * K + kk], part);
+                float dsp = ds + kq[kk] * dm;
+                accA += (double)dsp * sPrev;
+                dS[kk * 32 + lane] = dsp * decay;
+            }
+            float aPart = warp_sum((float)accA);
+            if (lane == 0) atomicAdd(&dg[row * heads + h], aPart * decay);
+        }
+    }
+}
+
+AMQT_EXPORT i64 amqt_delta_bwd_scratch(int batch, int heads, int K, int V, int chunk) {
+    return (i64)batch * heads * (V / 32) * ((i64)chunk * K * 32 + 2LL * chunk * 32);
+}
+
+AMQT_EXPORT int amqt_delta_bwd(int batch, int seq, int heads, int K, int V, float scale, int chunk,
+    const float* q, const float* k, const float* v, const float* g, const float* beta, const float* cps, const float* dO,
+    float* dq, float* dk, float* dv, float* dg, float* dBeta, float* scratch) {
+    if (V % 32 != 0) return -2000;
+    int chunks = (seq + chunk - 1) / chunk;
+    size_t shared = (size_t)(2 * K * 32 + 2 * K) * sizeof(float);
+    if (shared > 48 * 1024) cudaFuncSetAttribute(k_delta_bwd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared);
+    k_delta_bwd<<<batch * heads * (V / 32), 32, shared>>>(seq, heads, K, V, scale, chunk, chunks,
+        q, k, v, g, beta, cps, dO, dq, dk, dv, dg, dBeta, scratch);
+    return Status();
+}
+
+// ── loss and optimiser ───────────────────────────────────────────────────
+
+__global__ void k_cross_entropy(int vocab, float* logits, const int* targets, const float* weight, float* loss) {
+    i64 r = blockIdx.x;
+    float* row = logits + r * vocab;
+    int target = targets[r];
+    if (target < 0) {
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) row[i] = 0.f;
+        if (threadIdx.x == 0) loss[r] = 0.f;
+        return;
+    }
+    float mx = -INFINITY;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) mx = fmaxf(mx, row[i]);
+    mx = block_max(mx);
+    double sum = 0;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) sum += exp((double)row[i] - mx);
+    sum = block_sum(sum);
+    double lse = mx + log(sum);
+    float tv = row[target];
+    __syncthreads();
+    float w = weight[r];
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) row[i] = (float)(exp((double)row[i] - lse) * w);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        loss[r] = (float)(lse - tv);
+        row[target] -= w;
+    }
+}
+
+AMQT_EXPORT int amqt_cross_entropy(i64 rows, int vocab, float* logits, const int* targets, const float* weight, float* loss) {
+    k_cross_entropy<<<(unsigned)rows, 1024>>>(vocab, logits, targets, weight, loss);
+    return Status();
+}
+
+__global__ void k_reduce(i64 n, const float* x, int squares, double* out) {
+    double acc = 0;
+    GRID_STRIDE(i, n) acc += squares ? (double)x[i] * x[i] : (double)x[i];
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) atomicAdd(out, acc);
+}
+
+static double* gReduce = nullptr;
+
+AMQT_EXPORT int amqt_reduce(i64 n, const float* x, int squares, double* result) {
+    if (!gReduce && cudaMalloc(&gReduce, sizeof(double)) != cudaSuccess) return -1;
+    cudaMemset(gReduce, 0, sizeof(double));
+    int blocks = Blocks(n, 256);
+    if (blocks > 1024) blocks = 1024;
+    k_reduce<<<blocks, 256>>>(n, x, squares, gReduce);
+    if (cudaMemcpy(result, gReduce, sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) return Status() ? Status() : -1;
+    return Status();
+}
+
+__global__ void k_adamw(i64 n, float* p, const float* g, float* m, float* v, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2) {
+    GRID_STRIDE(i, n) {
+        float gi = g[i];
+        float mi = b1 * m[i] + (1.f - b1) * gi;
+        float vi = b2 * v[i] + (1.f - b2) * gi * gi;
+        m[i] = mi; v[i] = vi;
+        float mh = mi / bc1, vh = vi / bc2;
+        p[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * p[i]);
+    }
+}
+
+AMQT_EXPORT int amqt_adamw(i64 n, float* p, const float* g, float* m, float* v, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2) {
+    k_adamw<<<Blocks(n), 256>>>(n, p, g, m, v, lr, b1, b2, eps, wd, bc1, bc2);
+    return Status();
+}

@@ -1,0 +1,576 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Hf;
+using Amql.Inference;
+using Amql.Train;
+using Amql.Vindex3;
+
+namespace Amql.Cli;
+
+// ── train: full-parameter training with autograd, CPU or CUDA ─────────────
+
+internal static partial class Program
+{
+    private static bool s_forcedCpu;
+    private static bool s_forcedGpu;
+    private static double? s_maxMinutes;
+
+    private static int Train(string[] args)
+    {
+        string? sub = Arg(args, 0);
+        return sub switch
+        {
+            "export" => TrainExport(args[1..]),
+            "status" => TrainStatus(args[1..]),
+            "check" => TrainCheck(args[1..]),
+            _ => TrainRun(args),
+        };
+    }
+
+    // ── device ───────────────────────────────────────────────────────────
+
+    private static IBackend TrainDevice(string[] args)
+    {
+        string device = OptionValue(args, "--device") ?? (s_forcedCpu ? "cpu" : s_forcedGpu ? "cuda" : "auto");
+        int? threads = IntOptionOrNull(args, "--threads");
+        if (device == "cpu")
+        {
+            return new CpuBackend(threads);
+        }
+        var gpu = CudaBackend.TryCreate(out string? why);
+        if (gpu is not null)
+        {
+            gpu.Tf32 = HasOption(args, "--tf32");
+            return gpu;
+        }
+        if (device == "cuda")
+        {
+            throw new CliException($"--device cuda: {why}");
+        }
+        Console.WriteLine($"device:    CUDA unavailable ({why}); training on the CPU");
+        return new CpuBackend(threads);
+    }
+
+    // ── data ─────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Training text as sequences: JSONL of <c>{"prompt", "completion"}</c> (only the
+    /// completion is learned) or <c>{"text"}</c> (all of it), or a plain-text file. Text
+    /// longer than a sequence is cut into windows that share one token, so every token
+    /// is predicted once; a prompt that does not fit loses its start, never the completion.
+    /// </summary>
+    private static List<TrainSequence> ReadTrainSequences(string path, HfTokenizer tokenizer, int seqLen, int? eos, out string summary)
+    {
+        var result = new List<TrainSequence>();
+        int cut = 0, examples = 0;
+        void Windows(int[] tokens, bool[] learn)
+        {
+            if (tokens.Length <= seqLen + 1)
+            {
+                result.Add(new TrainSequence(tokens, learn));
+                return;
+            }
+            for (int start = 0; start < tokens.Length - 1; start += seqLen)
+            {
+                int end = Math.Min(tokens.Length, start + seqLen + 1);
+                result.Add(new TrainSequence(tokens[start..end], learn[start..end]));
+            }
+        }
+        if (!path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            var tokens = tokenizer.EncodeToIds(File.ReadAllText(path)).ToArray();
+            Windows(tokens, Enumerable.Repeat(true, tokens.Length).ToArray());
+            summary = $"{tokens.Length:N0} tokens of text in {result.Count} windows";
+            return result;
+        }
+        int line = 0;
+        foreach (var raw in File.ReadLines(path))
+        {
+            line++;
+            if (raw.Trim().Length == 0)
+            {
+                continue;
+            }
+            JsonObject o;
+            try
+            {
+                o = JsonNode.Parse(raw)!.AsObject();
+            }
+            catch (JsonException e)
+            {
+                throw new CliException($"{path}:{line}: not JSON ({e.Message})");
+            }
+            examples++;
+            if (o["text"] is { } text)
+            {
+                var tokens = tokenizer.EncodeToIds((string)text!).ToList();
+                if (eos is { } e) tokens.Add(e);
+                Windows(tokens.ToArray(), Enumerable.Repeat(true, tokens.Count).ToArray());
+                continue;
+            }
+            if (o["prompt"] is null || o["completion"] is null)
+            {
+                throw new CliException($"{path}:{line}: each line needs \"text\", or \"prompt\" and \"completion\" (a prompt already rendered with its chat template)");
+            }
+            var prompt = tokenizer.EncodeToIds((string)o["prompt"]!).ToArray();
+            var completion = tokenizer.EncodeToIds((string)o["completion"]!).ToList();
+            if (eos is { } stop) completion.Add(stop);
+            if (completion.Count == 0)
+            {
+                throw new CliException($"{path}:{line}: empty completion");
+            }
+            if (completion.Count > seqLen)
+            {
+                throw new CliException($"{path}:{line}: the completion alone is {completion.Count} tokens, longer than --seq-len {seqLen}");
+            }
+            int keep = Math.Min(prompt.Length, seqLen + 1 - completion.Count);
+            if (keep < prompt.Length) cut++;
+            var all = prompt[(prompt.Length - keep)..].Concat(completion).ToArray();
+            var learn = all.Select((_, i) => i >= keep).ToArray();
+            result.Add(new TrainSequence(all, learn));
+        }
+        summary = $"{examples} examples, {result.Count} sequences, {result.Sum(s => s.TargetCount):N0} learned tokens" +
+                  (cut > 0 ? $" ({cut} prompts cut at the start to fit)" : "");
+        return result;
+    }
+
+    private static int? EosToken(string tokenizerDir)
+    {
+        string generation = Path.Combine(tokenizerDir, "generation_config.json");
+        if (!File.Exists(generation))
+        {
+            return null;
+        }
+        var root = JsonNode.Parse(File.ReadAllText(generation))!.AsObject();
+        return root["eos_token_id"] switch
+        {
+            JsonArray a when a.Count > 0 => (int)a[0]!,
+            JsonValue v => (int)v,
+            _ => null,
+        };
+    }
+
+    private static string HashOf(params string?[] files)
+    {
+        using var sha = SHA256.Create();
+        foreach (var f in files.Where(f => f is not null))
+        {
+            var bytes = File.ReadAllBytes(f!);
+            sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
+        }
+        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        return Convert.ToHexString(sha.Hash!)[..16].ToLowerInvariant();
+    }
+
+    // ── train ────────────────────────────────────────────────────────────
+
+    private static TrainOptions TrainOptionsFrom(string[] args, TrainOptions? saved)
+    {
+        var o = saved ?? new TrainOptions();
+        double D(string name, double v) => OptionValue(args, name) is { } s ? double.Parse(s, System.Globalization.CultureInfo.InvariantCulture) : v;
+        int I(string name, int v) => IntOptionOrNull(args, name) ?? v;
+        o.Steps = I("--steps", o.Steps);
+        o.LearningRate = D("--lr", o.LearningRate);
+        o.MinLearningRate = D("--min-lr", o.MinLearningRate);
+        o.WarmupSteps = I("--warmup", o.WarmupSteps);
+        if (OptionValue(args, "--schedule") is { } sched)
+        {
+            o.Schedule = Enum.TryParse<LrSchedule>(sched, ignoreCase: true, out var s) ? s
+                : throw new CliException($"--schedule {sched}: cosine, linear or constant");
+        }
+        o.WeightDecay = D("--weight-decay", o.WeightDecay);
+        o.Beta1 = D("--beta1", o.Beta1);
+        o.Beta2 = D("--beta2", o.Beta2);
+        o.ClipNorm = D("--clip", o.ClipNorm);
+        o.SaveEvery = I("--save-every", o.SaveEvery);
+        o.SaveMinutes = D("--save-minutes", o.SaveMinutes);
+        o.Keep = I("--keep", o.Keep);
+        o.EvalEvery = I("--eval-every", o.EvalEvery);
+        o.PauseGraceSeconds = D("--pause-grace", o.PauseGraceSeconds);
+        o.MaxMinutes = s_maxMinutes ?? 0;
+        if (HasOption(args, "--tf32")) o.Tf32 = true;
+        if (HasOption(args, "--no-recompute")) o.Recompute = false;
+        if (saved is null)
+        {
+            o.Batch = I("--batch", o.Batch);
+            o.Accumulate = I("--accumulate", o.Accumulate);
+            o.SeqLen = I("--seq-len", o.SeqLen);
+            o.Seed = I("--seed", o.Seed);
+            o.TrainPatterns = OptionValues(args, "--train-only");
+            o.FreezePatterns = OptionValues(args, "--freeze");
+        }
+        else
+        {
+            foreach (var fixedOption in new[] { "--batch", "--accumulate", "--seq-len", "--seed", "--train-only", "--freeze" })
+            {
+                if (HasOption(args, fixedOption))
+                {
+                    throw new CliException($"{fixedOption} cannot change on a resumed run: it would change which data each step sees. Start a new run instead.");
+                }
+            }
+        }
+        return o;
+    }
+
+    private static int TrainRun(string[] args)
+    {
+        string containerDir = Arg(args, 0) ?? throw new CliException("train requires a container directory (or: train export | status | check)");
+        string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
+        string? dataPath = OptionValue(args, "--data");
+        bool resume = HasOption(args, "--resume");
+        string? latest = Trainer.LatestCheckpoint(outDir);
+        if (latest is not null && !resume)
+        {
+            throw new CliException($"{outDir} already holds a run (at {Path.GetFileName(latest)}): add --resume to continue it, or choose another --out");
+        }
+        if (resume && latest is null)
+        {
+            throw new CliException($"--resume: {outDir} has no checkpoint");
+        }
+
+        TrainState state;
+        if (resume)
+        {
+            state = Trainer.ReadState(latest!);
+            state.Options = TrainOptionsFrom(args, state.Options);
+            state.StoppedBecause = null;
+            state.Finished = false;
+            dataPath ??= JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["data"]?.GetValue<string>();
+        }
+        else
+        {
+            state = new TrainState { Options = TrainOptionsFrom(args, null) };
+            if (state.Options.Steps <= 0 && OptionValue(args, "--epochs") is null)
+            {
+                throw new CliException("train requires --steps <n> or --epochs <n>");
+            }
+        }
+        if (dataPath is null)
+        {
+            throw new CliException("train requires '--data <file>': JSONL of {\"prompt\",\"completion\"} or {\"text\"}, or a .txt file");
+        }
+        var o = state.Options;
+        string tokenizerDir = ResolveTokenizerDir(containerDir, args);
+        var tokenizer = Tokenizer(tokenizerDir);
+        int? eos = HasOption(args, "--eos") || (resume && File.Exists(Path.Combine(outDir, "run.json")) &&
+                   JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eos"]?.GetValue<bool>() == true)
+            ? EosToken(tokenizerDir) ?? throw new CliException("--eos: generation_config.json names no eos_token_id")
+            : null;
+        var train = ReadTrainSequences(dataPath, tokenizer, o.SeqLen, eos, out string trainSummary);
+        string? evalPath = OptionValue(args, "--eval");
+        if (resume && evalPath is null)
+        {
+            evalPath = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"]?.GetValue<string>();
+        }
+        var eval = evalPath is null ? new List<TrainSequence>() : ReadTrainSequences(evalPath, tokenizer, o.SeqLen, eos, out _);
+        string dataHash = HashOf(dataPath) + "-" + o.SeqLen;
+        if (resume && state.DataHash != dataHash && !HasOption(args, "--force"))
+        {
+            throw new CliException($"the training data changed since the run started ({state.DataHash} → {dataHash}); --force continues anyway (the data order will differ)");
+        }
+        if (!resume && OptionValue(args, "--epochs") is { } epochs)
+        {
+            double e = double.Parse(epochs, System.Globalization.CultureInfo.InvariantCulture);
+            o.Steps = Math.Max(1, (int)Math.Ceiling(e * train.Count / (o.Batch * (double)o.Accumulate)));
+        }
+
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
+        state.Model ??= container.Index.Model;
+        state.Container ??= Path.GetFullPath(containerDir);
+        state.DataHash = dataHash;
+        if (state.Model != container.Index.Model)
+        {
+            throw new CliException($"this run trains '{state.Model}', but {containerDir} holds '{container.Index.Model}'");
+        }
+        var startPatch = OptionValue(args, "--patch") is { } pp ? WeightPatch.Load(pp) : null;
+        if (resume && startPatch is not null)
+        {
+            throw new CliException("--patch applies at the start of a run only (the checkpoint already holds the weights)");
+        }
+
+        Directory.CreateDirectory(outDir);
+        if (!resume)
+        {
+            File.WriteAllText(Path.Combine(outDir, "run.json"), new JsonObject
+            {
+                ["container"] = Path.GetFullPath(containerDir),
+                ["model"] = container.Index.Model,
+                ["data"] = Path.GetFullPath(dataPath),
+                ["eval"] = evalPath is null ? null : Path.GetFullPath(evalPath),
+                ["eos"] = eos is not null,
+                ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
+                ["started"] = DateTime.UtcNow.ToString("o"),
+            }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        }
+        File.Delete(Path.Combine(outDir, "PAUSE"));
+
+        var backend = TrainDevice(args);
+        var selection = TrainSelection.From(o.TrainPatterns, o.FreezePatterns);
+        Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
+        Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} sequences" : "")}");
+        Console.WriteLine($"device:    {backend.Describe()}");
+        var sw = Stopwatch.StartNew();
+        using var model = new TrainableModel(plan, store, backend, selection, Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length)), startPatch)
+        {
+            RecomputeLayers = o.Recompute,
+        };
+        Console.WriteLine($"weights:   {model.Parameters.TrainableElements:N0} of {model.Parameters.TotalElements:N0} trained " +
+                          $"({model.Parameters.Trainable.Count()} tensors), loaded in {sw.Elapsed.TotalSeconds:F1} s");
+        if (model.Parameters.TrainableElements == 0)
+        {
+            throw new CliException("no weight is selected for training (check --train-only / --freeze)");
+        }
+        if (resume)
+        {
+            Trainer.Restore(model, latest!, moments: true);
+            Console.WriteLine($"resumed:   step {state.Step} of {o.Steps} from {latest}");
+        }
+
+        var pause = new PauseControl();
+        int presses = 0;
+        ConsoleCancelEventHandler onCancel = (_, e) =>
+        {
+            if (Interlocked.Increment(ref presses) == 1)
+            {
+                e.Cancel = true;
+                pause.Request("Ctrl+C");
+                Console.WriteLine("\npausing at the next safe point (the end of this step) and saving a checkpoint; Ctrl+C again stops at once without saving");
+            }
+        };
+        Console.CancelKeyPress += onCancel;
+
+        string logPath = Path.Combine(outDir, "train.log.jsonl");
+        using var logWriter = new StreamWriter(logPath, append: true) { AutoFlush = true };
+        var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
+        void Log(string kind, object payload)
+        {
+            var node = JsonSerializer.SerializeToNode(payload, jsonOptions)!.AsObject();
+            node["kind"] = kind;
+            node["time"] = DateTime.UtcNow.ToString("o");
+            logWriter.WriteLine(node.ToJsonString());
+            switch (kind)
+            {
+                case "step":
+                {
+                    var r = (StepRecord)payload;
+                    double tokPerSec = r.Tokens / Math.Max(1e-9, r.Seconds);
+                    Console.WriteLine($"step {r.Step,6}/{o.Steps}  loss {r.Loss,8:F4}  lr {r.Lr:0.00e+0}  |g| {r.GradNorm,7:F3}  " +
+                                      $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : ""));
+                    break;
+                }
+                case "eval":
+                    Console.WriteLine($"eval      {node["loss"]}  (step {node["step"]})");
+                    break;
+                case "checkpoint":
+                    Console.WriteLine($"saved     {node["path"]}  ({(double)node["seconds"]!:F1} s)");
+                    break;
+                case "start":
+                    break;
+                default:
+                    Console.WriteLine($"{kind,-9} {node.ToJsonString()}");
+                    break;
+            }
+        }
+
+        try
+        {
+            var trainer = new Trainer(model, state, train, eval, outDir, Log);
+            var final = trainer.Run(pause);
+            if (!final.Finished)
+            {
+                Console.WriteLine();
+                Console.WriteLine($"paused at step {final.Step} of {o.Steps} ({final.StoppedBecause}). To continue:");
+                Console.WriteLine($"  amql-cli train {containerDir} --out {outDir} --resume");
+                return 0;
+            }
+            string ckpt = Trainer.LatestCheckpoint(outDir)!;
+            string patchPath = Path.Combine(outDir, "patch.safetensors");
+            int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
+            Console.WriteLine();
+            Console.WriteLine($"finished: {final.Step} steps, last loss {final.LastLoss:F4}" +
+                              (final.BestEval is { } best ? $", best eval {best:F4} at step {final.BestStep}" : ""));
+            Console.WriteLine($"patch:    {patchPath} ({n} tensors) — use with --patch, or bake it: amql-cli train export {outDir} --bake <new-container>");
+            if (OptionValue(args, "--bake") is { } bakeDir)
+            {
+                BakeTrained(containerDir, patchPath, bakeDir);
+            }
+            return 0;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onCancel;
+        }
+    }
+
+    /// <summary>A copy of the container with the patch baked into its weights.</summary>
+    private static void BakeTrained(string containerDir, string patchPath, string bakeDir)
+    {
+        if (Directory.Exists(bakeDir) && Directory.EnumerateFileSystemEntries(bakeDir).Any())
+        {
+            throw new CliException($"--bake {bakeDir}: the directory is not empty");
+        }
+        foreach (var file in Directory.EnumerateFiles(containerDir, "*", SearchOption.AllDirectories))
+        {
+            string target = Path.Combine(bakeDir, Path.GetRelativePath(containerDir, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+        int rc = BakePatch(new[] { bakeDir, patchPath });
+        if (rc != 0)
+        {
+            throw new CliException($"baking into {bakeDir} failed");
+        }
+        Console.WriteLine($"baked:    {bakeDir}");
+    }
+
+    // ── export / status ──────────────────────────────────────────────────
+
+    private static string CheckpointOf(string outDir, string[] args)
+    {
+        if (OptionValue(args, "--checkpoint") is { } named)
+        {
+            return named;
+        }
+        if (HasOption(args, "--best"))
+        {
+            string best = Path.Combine(outDir, "best");
+            return Directory.Exists(best) ? best : throw new CliException($"{outDir} has no best checkpoint (it is kept when --eval is given)");
+        }
+        return Trainer.LatestCheckpoint(outDir) ?? throw new CliException($"{outDir} has no checkpoint");
+    }
+
+    private static int TrainExport(string[] args)
+    {
+        string outDir = Arg(args, 0) ?? throw new CliException("train export requires the run directory");
+        string ckpt = CheckpointOf(outDir, args);
+        var run = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!;
+        string containerDir = OptionValue(args, "--container") ?? run["container"]!.GetValue<string>();
+        string patchPath = OptionValue(args, "--patch-out") ?? Path.Combine(outDir, $"patch-{Path.GetFileName(ckpt)}.safetensors");
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
+        Console.WriteLine($"patch:    {patchPath} ({n} tensors, from {ckpt})");
+        if (OptionValue(args, "--bake") is { } bakeDir)
+        {
+            BakeTrained(containerDir, patchPath, bakeDir);
+        }
+        return 0;
+    }
+
+    private static int TrainStatus(string[] args)
+    {
+        string outDir = Arg(args, 0) ?? throw new CliException("train status requires the run directory");
+        string ckpt = Trainer.LatestCheckpoint(outDir) ?? throw new CliException($"{outDir} has no checkpoint yet");
+        var s = Trainer.ReadState(ckpt);
+        Console.WriteLine($"run:        {outDir} ({s.Model})");
+        Console.WriteLine($"step:       {s.Step} of {s.Options.Steps}{(s.Finished ? " (finished)" : s.StoppedBecause is { } why ? $" (paused: {why})" : "")}");
+        Console.WriteLine($"checkpoint: {ckpt}");
+        Console.WriteLine($"data:       epoch {s.Epoch}, position {s.Cursor}; {s.TokensSeen:N0} tokens learned from");
+        Console.WriteLine($"time:       {TimeSpan.FromSeconds(s.Seconds):hh\\:mm\\:ss} training");
+        if (s.LastLoss is { } loss) Console.WriteLine($"last loss:  {loss:F4}");
+        if (s.BestEval is { } best) Console.WriteLine($"best eval:  {best:F4} at step {s.BestStep}");
+        var recent = s.History.TakeLast(5).ToList();
+        foreach (var r in recent)
+        {
+            Console.WriteLine($"  step {r.Step,6}  loss {r.Loss:F4}  lr {r.Lr:0.00e+0}  |g| {r.GradNorm:F3}");
+        }
+        return 0;
+    }
+
+    // ── check: the training model against the runtime, and its gradients against differences ──
+
+    private static int TrainCheck(string[] args)
+    {
+        string containerDir = Arg(args, 0) ?? throw new CliException("train check requires a container directory");
+        int tokens = IntOption(args, "--tokens", 24);
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var refusals = TrainableModel.Unsupported(plan);
+        if (refusals.Count > 0)
+        {
+            Console.WriteLine("not trainable yet: " + string.Join("; ", refusals));
+            return 1;
+        }
+        var rng = new Random(IntOption(args, "--seed", 1));
+        int vocab = plan.Output!.VocabSize;
+        var ids = Enumerable.Range(0, tokens).Select(_ => rng.Next(Math.Min(vocab, 50000))).ToArray();
+        if (Arg(args, 1) is { } text && !text.StartsWith("--", StringComparison.Ordinal))
+        {
+            ids = Tokenizer(ResolveTokenizerDir(containerDir, args)).EncodeToIds(text).ToArray();
+            tokens = ids.Length;
+        }
+
+        // The runtime's logits.
+        var rt = new GenericRuntime(plan, store);
+        var positions = Enumerable.Range(0, tokens).ToArray();
+        var hidden = rt.Embed(ids);
+        for (int l = 0; l < plan.Layers.Count; l++)
+        {
+            hidden = rt.RunLayerInternal(hidden, l, positions, positions, appendKv: true);
+        }
+        var expected = rt.FinalNormAndHead(hidden).Data;
+
+        var backend = TrainDevice(args);
+        Console.WriteLine($"device:  {backend.Describe()}");
+        using var model = new TrainableModel(plan, store, backend, new TrainSelection(), tokens);
+        var got = model.Logits(new TokenBatch { Ids = ids, Targets = new int[tokens], Batch = 1, Seq = tokens });
+        double maxDiff = 0, maxRef = 0;
+        int agree = 0;
+        for (int r = 0; r < tokens; r++)
+        {
+            int a = ArgMax(expected.AsSpan(r * vocab, vocab));
+            int b = ArgMax(got.AsSpan(r * vocab, vocab));
+            if (a == b) agree++;
+        }
+        for (int i = 0; i < got.Length; i++)
+        {
+            maxDiff = Math.Max(maxDiff, Math.Abs(expected[i] - got[i]));
+            maxRef = Math.Max(maxRef, Math.Abs(expected[i]));
+        }
+        Console.WriteLine($"forward: max |Δlogit| {maxDiff:G3} (logits up to {maxRef:F1}); top-1 agrees at {agree} of {tokens} positions");
+
+        // Gradients: a few weights of each kind against central differences of the loss.
+        var batch = new TokenBatch { Ids = ids[..^1], Targets = ids[1..], Batch = 1, Seq = tokens - 1 };
+        float w = 1f / batch.TargetCount;
+        model.Parameters.ZeroGrads();
+        double loss = model.Step(batch, w, backward: true);
+        Console.WriteLine($"loss:    {loss:F4}");
+        int failed = 0, probes = 0;
+        foreach (var p in model.Parameters.Trainable.Where((_, i) => i % Math.Max(1, model.Parameters.Trainable.Count() / 12) == 0).Take(14))
+        {
+            var values = p.Value.ToArray();
+            var grad = p.Grad!.ToArray();
+            int j = ArgMaxAbs(grad);
+            float keep = values[j];
+            double h = Math.Max(1e-3, Math.Abs(keep) * 1e-2);
+            values[j] = (float)(keep + h);
+            backend.Upload(p.Value, values);
+            double up = model.Step(batch, w, false);
+            values[j] = (float)(keep - h);
+            backend.Upload(p.Value, values);
+            double down = model.Step(batch, w, false);
+            values[j] = keep;
+            backend.Upload(p.Value, values);
+            double numeric = (up - down) / (2 * h);
+            bool ok = Math.Abs(numeric - grad[j]) <= 0.05 * Math.Max(Math.Abs(numeric), Math.Abs(grad[j])) + 1e-5;
+            probes++;
+            if (!ok) failed++;
+            Console.WriteLine($"  {(ok ? "ok " : "BAD")} {p.Key}[{j}]  analytic {grad[j]:G4}  numeric {numeric:G4}");
+        }
+        Console.WriteLine($"gradient: {probes - failed} of {probes} probes agree within 5%");
+        return failed == 0 ? 0 : 1;
+    }
+
+
+    private static int ArgMaxAbs(float[] v)
+    {
+        int best = 0;
+        for (int i = 1; i < v.Length; i++) if (Math.Abs(v[i]) > Math.Abs(v[best])) best = i;
+        return best;
+    }
+}

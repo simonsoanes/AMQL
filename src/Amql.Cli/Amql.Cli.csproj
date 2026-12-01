@@ -10,6 +10,7 @@
     <ProjectReference Include="..\Amql.Inference\Amql.Inference.csproj" />
     <ProjectReference Include="..\Amql.Merge\Amql.Merge.csproj" />
     <ProjectReference Include="..\Amql.Bench\Amql.Bench.csproj" />
+    <ProjectReference Include="..\Amql.Train\Amql.Train.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

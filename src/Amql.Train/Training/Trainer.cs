@@ -1,0 +1,524 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Amql.Inference;
+using Amql.Safetensors;
+using Amql.Vindex3;
+
+namespace Amql.Train;
+
+/// <summary>Asks a run to stop at its next safe point. Thread-safe; set from a Ctrl+C handler.</summary>
+public sealed class PauseControl
+{
+    private volatile string? _reason;
+
+    public bool Requested => _reason is not null;
+    public string? Reason => _reason;
+
+    public void Request(string reason) => _reason ??= reason;
+}
+
+/// <summary>
+/// Full-parameter training: micro-batches through the trainable model, gradients
+/// accumulated, clipped and applied with AdamW, the learning rate on a warm-up and
+/// a schedule, checkpoints written atomically.
+///
+/// <para><b>Safe points.</b> The state is consistent only between optimiser steps:
+/// the weights, both moments and the data cursor all describe the same step. A
+/// checkpoint is only ever taken there. A pause asked for mid-step either finishes
+/// the step (when that is quick) or drops the partial step's gradients and rewinds
+/// the cursor to the step's start, so a resumed run computes exactly what an
+/// uninterrupted one would have.</para>
+/// </summary>
+public sealed class Trainer
+{
+    public const string LatestFile = "latest.json";
+    public const string CheckpointDir = "checkpoints";
+    public const string WeightsFile = "weights.safetensors";
+    public const string OptimizerFile = "optimizer.safetensors";
+    public const string StateFile = "state.json";
+
+    internal static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+    };
+
+    private readonly TrainableModel _model;
+    private readonly IReadOnlyList<TrainSequence> _train;
+    private readonly IReadOnlyList<TrainSequence> _eval;
+    private readonly string _outDir;
+    private readonly Action<string, object> _log;
+    private readonly IBackend _b;
+    private DateTime _lastSave = DateTime.UtcNow;
+
+    public Trainer(TrainableModel model, TrainState state, IReadOnlyList<TrainSequence> train, IReadOnlyList<TrainSequence> eval,
+        string outDir, Action<string, object> log)
+    {
+        if (train.Count == 0)
+        {
+            throw new ArgumentException("no training sequences");
+        }
+        _model = model;
+        _b = model.Backend;
+        State = state;
+        _train = train;
+        _eval = eval;
+        _outDir = outDir;
+        _log = log;
+        Directory.CreateDirectory(outDir);
+        model.Parameters.AllocateMoments();
+    }
+
+    public TrainState State { get; }
+    private TrainOptions O => State.Options;
+
+    // ── schedule and data ────────────────────────────────────────────────
+
+    public double LearningRateAt(int step)
+    {
+        if (O.WarmupSteps > 0 && step <= O.WarmupSteps)
+        {
+            return O.LearningRate * step / O.WarmupSteps;
+        }
+        int decay = Math.Max(1, O.Steps - O.WarmupSteps);
+        double progress = Math.Clamp((step - O.WarmupSteps) / (double)decay, 0, 1);
+        return O.Schedule switch
+        {
+            LrSchedule.Constant => O.LearningRate,
+            LrSchedule.Linear => O.LearningRate + (O.MinLearningRate - O.LearningRate) * progress,
+            _ => O.MinLearningRate + (O.LearningRate - O.MinLearningRate) * 0.5 * (1 + Math.Cos(Math.PI * progress)),
+        };
+    }
+
+    /// <summary>The order of the sequences in an epoch: a function of the seed and the epoch alone,
+    /// so a resumed run sees the same order.</summary>
+    private int[] Order(int epoch)
+    {
+        var order = Enumerable.Range(0, _train.Count).ToArray();
+        new Random(unchecked(O.Seed * 7919 + epoch)).Shuffle(order);
+        return order;
+    }
+
+    private int[]? _orderCache;
+    private int _orderEpoch = -1;
+
+    /// <summary>The next <paramref name="count"/> sequence indices, advancing epoch and cursor.</summary>
+    private List<int> Take(int count, ref int epoch, ref int cursor)
+    {
+        var picked = new List<int>(count);
+        while (picked.Count < count)
+        {
+            if (_orderEpoch != epoch)
+            {
+                _orderCache = Order(epoch);
+                _orderEpoch = epoch;
+            }
+            if (cursor >= _orderCache!.Length)
+            {
+                epoch++;
+                cursor = 0;
+                continue;
+            }
+            picked.Add(_orderCache[cursor++]);
+        }
+        return picked;
+    }
+
+    public static TokenBatch BatchOf(IReadOnlyList<TrainSequence> sequences, IEnumerable<int> indices, int seqLen)
+    {
+        var seqs = indices.Select(i => sequences[i]).ToList();
+        int seq = Math.Min(seqLen, seqs.Max(s => s.Tokens.Length - 1));
+        seq = Math.Max(1, seq);
+        var ids = new int[seqs.Count * seq];
+        var targets = new int[seqs.Count * seq];
+        Array.Fill(targets, -1);
+        for (int b = 0; b < seqs.Count; b++)
+        {
+            var s = seqs[b];
+            int n = Math.Min(seq, s.Tokens.Length - 1);
+            for (int t = 0; t < n; t++)
+            {
+                ids[b * seq + t] = s.Tokens[t];
+                if (s.Learn[t + 1])
+                {
+                    targets[b * seq + t] = s.Tokens[t + 1];
+                }
+            }
+            // Padding after the end: causal, so it changes nothing before it, and learns nothing.
+            for (int t = n; t < seq; t++)
+            {
+                ids[b * seq + t] = s.Tokens[^1];
+            }
+        }
+        return new TokenBatch { Ids = ids, Targets = targets, Batch = seqs.Count, Seq = seq };
+    }
+
+    // ── the loop ─────────────────────────────────────────────────────────
+
+    public TrainState Run(PauseControl pause)
+    {
+        var session = Stopwatch.StartNew();
+        double startSeconds = State.Seconds;
+        var trainable = _model.Parameters.Trainable.ToList();
+        _log("start", new
+        {
+            device = _b.Describe(),
+            step = State.Step,
+            steps = O.Steps,
+            parameters = _model.Parameters.TotalElements,
+            trained = _model.Parameters.TrainableElements,
+            sequences = _train.Count,
+            evalSequences = _eval.Count,
+        });
+        if (State.Step == 0 && _eval.Count > 0)
+        {
+            double e0 = Evaluate();
+            State.BestEval = e0;
+            State.BestStep = 0;
+            _log("eval", new { step = 0, loss = e0 });
+        }
+
+        while (State.Step < O.Steps)
+        {
+            if (pause.Requested)
+            {
+                break;
+            }
+            var t0 = Stopwatch.GetTimestamp();
+            int step = State.Step + 1;
+            int epoch = State.Epoch;
+            int cursor = State.Cursor;
+            // The whole step's sequences first: the loss is the mean over all of their targets.
+            var micro = new List<List<int>>();
+            for (int m = 0; m < O.Accumulate; m++)
+            {
+                micro.Add(Take(O.Batch, ref epoch, ref cursor));
+            }
+            var batches = micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
+            int targets = batches.Sum(b => b.TargetCount);
+            if (targets == 0)
+            {
+                State.Epoch = epoch;
+                State.Cursor = cursor;
+                State.Step = step;
+                _log("skip", new { step, reason = "no learned tokens in this step's sequences" });
+                continue;
+            }
+            float weight = 1f / targets;
+            _model.Parameters.ZeroGrads();
+            double loss = 0;
+            bool dropped = false;
+            for (int m = 0; m < batches.Count; m++)
+            {
+                var mt = Stopwatch.GetTimestamp();
+                loss += _model.Step(batches[m], weight, backward: true);
+                if (pause.Requested && m + 1 < batches.Count)
+                {
+                    double perMicro = Stopwatch.GetElapsedTime(mt).TotalSeconds;
+                    double remaining = perMicro * (batches.Count - m - 1);
+                    if (remaining > O.PauseGraceSeconds)
+                    {
+                        dropped = true;
+                        _log("pause", new { step, note = $"dropped a partial step ({m + 1} of {batches.Count} micro-batches); {remaining:F0} s were left" });
+                        break;
+                    }
+                }
+            }
+            if (dropped)
+            {
+                _model.Parameters.ZeroGrads();
+                break;
+            }
+
+            // Clip, step.
+            double norm = Math.Sqrt(trainable.Sum(p => _b.SumSquares(p.Grad!)));
+            if (!double.IsFinite(norm) || !double.IsFinite(loss))
+            {
+                _log("skip", new { step, reason = $"non-finite loss or gradient (loss {loss}, |g| {norm}); the step is not applied" });
+                _model.Parameters.ZeroGrads();
+                State.Epoch = epoch;
+                State.Cursor = cursor;
+                State.Step = step;
+                continue;
+            }
+            if (O.ClipNorm > 0 && norm > O.ClipNorm)
+            {
+                float s = (float)(O.ClipNorm / norm);
+                foreach (var p in trainable)
+                {
+                    _b.Axpby(0f, p.Grad!, s, p.Grad!);
+                }
+            }
+            double lr = LearningRateAt(step);
+            float bias1 = (float)(1 - Math.Pow(O.Beta1, step));
+            float bias2 = (float)(1 - Math.Pow(O.Beta2, step));
+            foreach (var p in trainable)
+            {
+                _b.AdamW(p.Value, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
+                    (float)O.WeightDecay, bias1, bias2);
+            }
+            _b.Synchronize();
+
+            State.Step = step;
+            State.Epoch = epoch;
+            State.Cursor = cursor;
+            State.TokensSeen += targets;
+            State.LastLoss = loss;
+            double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
+            State.Seconds = startSeconds + session.Elapsed.TotalSeconds;
+            double? eval = null;
+            if (_eval.Count > 0 && O.EvalEvery > 0 && (step % O.EvalEvery == 0 || step == O.Steps))
+            {
+                eval = Evaluate();
+                if (State.BestEval is null || eval < State.BestEval)
+                {
+                    State.BestEval = eval;
+                    State.BestStep = step;
+                    SaveWeightsOnly(Path.Combine(_outDir, "best"));
+                }
+            }
+            var record = new StepRecord(step, loss, lr, norm, seconds, targets, eval);
+            State.History.Add(record);
+            if (State.History.Count > 10000)
+            {
+                State.History.RemoveRange(0, State.History.Count - 10000);
+            }
+            _log("step", record);
+
+            if (O.MaxMinutes > 0 && session.Elapsed.TotalMinutes >= O.MaxMinutes)
+            {
+                pause.Request($"the session's {O.MaxMinutes} minutes are up");
+            }
+            if (File.Exists(Path.Combine(_outDir, "PAUSE")))
+            {
+                pause.Request("PAUSE file");
+            }
+            bool due = (O.SaveEvery > 0 && step % O.SaveEvery == 0) ||
+                       (O.SaveMinutes > 0 && (DateTime.UtcNow - _lastSave).TotalMinutes >= O.SaveMinutes);
+            if (due && !pause.Requested && step < O.Steps)
+            {
+                Save();
+            }
+        }
+
+        State.Seconds = startSeconds + session.Elapsed.TotalSeconds;
+        State.Finished = State.Step >= O.Steps;
+        State.StoppedBecause = State.Finished ? "finished" : pause.Reason;
+        Save();
+        _log(State.Finished ? "finished" : "paused", new { step = State.Step, reason = State.StoppedBecause, checkpoint = LatestCheckpoint(_outDir) });
+        return State;
+    }
+
+    /// <summary>Mean loss over the evaluation sequences, no gradients.</summary>
+    public double Evaluate()
+    {
+        if (_eval.Count == 0)
+        {
+            return double.NaN;
+        }
+        double loss = 0;
+        int counted = 0;
+        for (int i = 0; i < _eval.Count; i += O.Batch)
+        {
+            var ix = Enumerable.Range(i, Math.Min(O.Batch, _eval.Count - i));
+            var batch = BatchOf(_eval, ix, O.SeqLen);
+            loss += _model.Step(batch, 1f, backward: false);
+            counted += batch.TargetCount;
+        }
+        return counted == 0 ? double.NaN : loss / counted;
+    }
+
+    // ── checkpoints ──────────────────────────────────────────────────────
+
+    public static string? LatestCheckpoint(string outDir)
+    {
+        string latest = Path.Combine(outDir, LatestFile);
+        if (!File.Exists(latest))
+        {
+            return null;
+        }
+        var node = JsonDocument.Parse(File.ReadAllText(latest)).RootElement;
+        string dir = Path.Combine(outDir, node.GetProperty("checkpoint").GetString()!);
+        return Directory.Exists(dir) ? dir : null;
+    }
+
+    /// <summary>Writes a full checkpoint (weights, moments, state) for the current step, atomically:
+    /// into a <c>.partial</c> directory, renamed when complete, then pointed at by latest.json.</summary>
+    public string Save()
+    {
+        string name = $"step-{State.Step:D7}";
+        string root = Path.Combine(_outDir, CheckpointDir);
+        Directory.CreateDirectory(root);
+        string final = Path.Combine(root, name);
+        string partial = final + ".partial";
+        if (Directory.Exists(partial))
+        {
+            Durable.DeleteDirectory(partial);
+        }
+        Directory.CreateDirectory(partial);
+        var sw = Stopwatch.StartNew();
+        var trainable = _model.Parameters.Trainable.ToList();
+        TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
+            trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Value.ToArray())).ToList(),
+            new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" });
+        TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
+            trainable.SelectMany(p => new[]
+            {
+                new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
+                new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
+            }).ToList(),
+            new Dictionary<string, string> { ["format"] = "amql-train-adamw-v1" });
+        File.WriteAllText(Path.Combine(partial, StateFile), JsonSerializer.Serialize(State, Json));
+        if (Directory.Exists(final))
+        {
+            Durable.DeleteDirectory(final);
+        }
+        Durable.MoveDirectory(partial, final);
+        string latestTmp = Path.Combine(_outDir, LatestFile + ".tmp");
+        File.WriteAllText(latestTmp, JsonSerializer.Serialize(new { checkpoint = Path.Combine(CheckpointDir, name), step = State.Step }, Json));
+        Durable.MoveFile(latestTmp, Path.Combine(_outDir, LatestFile));
+        _lastSave = DateTime.UtcNow;
+        Prune(root, name);
+        _log("checkpoint", new { step = State.Step, path = final, seconds = sw.Elapsed.TotalSeconds });
+        return final;
+    }
+
+    private void Prune(string root, string keep)
+    {
+        var all = Directory.GetDirectories(root, "step-*")
+            .Where(d => !d.EndsWith(".partial", StringComparison.Ordinal))
+            .OrderBy(d => d, StringComparer.Ordinal).ToList();
+        int excess = all.Count - Math.Max(1, O.Keep);
+        foreach (var dir in all.Take(Math.Max(0, excess)))
+        {
+            if (!dir.EndsWith(keep, StringComparison.Ordinal))
+            {
+                Durable.DeleteDirectory(dir);
+            }
+        }
+    }
+
+    private void SaveWeightsOnly(string dir)
+    {
+        string partial = dir + ".partial";
+        if (Directory.Exists(partial))
+        {
+            Durable.DeleteDirectory(partial);
+        }
+        Directory.CreateDirectory(partial);
+        TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
+            _model.Parameters.Trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Value.ToArray())).ToList(),
+            new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" });
+        File.WriteAllText(Path.Combine(partial, StateFile), JsonSerializer.Serialize(State, Json));
+        if (Directory.Exists(dir))
+        {
+            Durable.DeleteDirectory(dir);
+        }
+        Durable.MoveDirectory(partial, dir);
+    }
+
+    public static TrainState ReadState(string checkpointDir) =>
+        JsonSerializer.Deserialize<TrainState>(File.ReadAllText(Path.Combine(checkpointDir, StateFile)), Json)
+        ?? throw new InvalidDataException($"{checkpointDir}: unreadable state");
+
+    /// <summary>Loads a checkpoint's weights (and moments, when it has them) into the model.</summary>
+    public static void Restore(TrainableModel model, string checkpointDir, bool moments)
+    {
+        var b = model.Backend;
+        using (var weights = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile)))
+        {
+            foreach (var p in model.Parameters.Trainable)
+            {
+                if (!weights.Tensors.TryGetValue(p.Key, out var info))
+                {
+                    throw new InvalidDataException($"the checkpoint has no '{p.Key}': it was trained with other weights selected");
+                }
+                b.Upload(p.Value, weights.DecodeF32(info));
+            }
+        }
+        string opt = Path.Combine(checkpointDir, OptimizerFile);
+        if (!moments || !File.Exists(opt))
+        {
+            return;
+        }
+        model.Parameters.AllocateMoments();
+        using var file = SafetensorsFile.Open(opt);
+        foreach (var p in model.Parameters.Trainable)
+        {
+            b.Upload(p.M!, file.DecodeF32(file.Tensors["m:" + p.Key]));
+            b.Upload(p.V!, file.DecodeF32(file.Tensors["v:" + p.Key]));
+        }
+    }
+
+    /// <summary>
+    /// Writes a checkpoint's weights as an <c>amql-patch-v1</c> weight patch against the
+    /// container, reading one tensor at a time (no model, no device needed).
+    /// </summary>
+    public static int ExportPatch(string checkpointDir, OperandStore store, string path, string? modelId)
+    {
+        using var weights = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile));
+        var entries = new List<TensorFileWriter.Entry>();
+        foreach (var name in weights.TensorNames.OrderBy(n => n, StringComparer.Ordinal))
+        {
+            int slash = name.IndexOf('/');
+            var operand = new OperandRef(name[..slash], name[(slash + 1)..]);
+            var shape = store.ResolveWidened(operand).Shape;
+            string key = name;
+            entries.Add(new TensorFileWriter.Entry(key, shape, () =>
+            {
+                var trained = weights.DecodeF32(weights.Tensors[key]);
+                var baseValues = store.ResolveWidened(operand).Values;
+                if (baseValues.LongLength != trained.LongLength)
+                {
+                    throw new InvalidDataException($"'{key}': the checkpoint holds {trained.LongLength} values, the container {baseValues.LongLength}");
+                }
+                for (long i = 0; i < trained.LongLength; i++)
+                {
+                    trained[i] -= baseValues[i];
+                }
+                return trained;
+            }));
+        }
+        var meta = new Dictionary<string, string> { ["format"] = WeightPatch.PatchFormat };
+        if (modelId is not null)
+        {
+            meta["model"] = modelId;
+        }
+        TensorFileWriter.Write(path, entries, meta);
+        return entries.Count;
+    }
+
+    /// <summary>
+    /// Writes the trained weights as an <c>amql-patch-v1</c> weight patch (trained minus the
+    /// container's own values), the format <c>--patch</c> and <c>bake-patch</c> read.
+    /// </summary>
+    public static int ExportPatch(TrainableModel model, OperandStore store, WeightPatch? startPatch, string path, string? modelId)
+    {
+        var entries = new List<TensorFileWriter.Entry>();
+        foreach (var p in model.Parameters.Trainable)
+        {
+            var param = p;
+            entries.Add(new TensorFileWriter.Entry(param.Key, param.Shape, () =>
+            {
+                var trained = param.Value.ToArray();
+                var baseValues = store.ResolveWidened(param.Ref).Values;
+                // The delta is against the container as stored; a starting patch is part of what was trained.
+                for (long i = 0; i < trained.LongLength; i++)
+                {
+                    trained[i] -= baseValues[i];
+                }
+                return trained;
+            }));
+        }
+        var meta = new Dictionary<string, string> { ["format"] = WeightPatch.PatchFormat };
+        if (modelId is not null)
+        {
+            meta["model"] = modelId;
+        }
+        TensorFileWriter.Write(path, entries, meta);
+        return entries.Count;
+    }
+}
