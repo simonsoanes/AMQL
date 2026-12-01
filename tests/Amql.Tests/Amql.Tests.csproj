@@ -29,6 +29,7 @@
     <ProjectReference Include="..\..\src\Amql.Server\Amql.Server.csproj" />
     <ProjectReference Include="..\..\src\Amql.Train\Amql.Train.csproj" />
     <ProjectReference Include="..\..\src\Amql.Manager\Amql.Manager.csproj" />
+    <ProjectReference Include="..\..\src\Amql.Cluster\Amql.Cluster.csproj" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 

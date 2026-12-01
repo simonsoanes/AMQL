@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Amql.Cluster: moving bytes between machines, GPUs and disks without the CPU
+    copying them. No native build step and no third-party package: every system
+    interface (CUDA driver, libibverbs, NetworkDirect, cuFile, io_uring,
+    Windows IoRing) is
+    bound at run time from the library the OS or driver already ships, and each
+    one that is missing falls back to the next best path. See docs/cluster.md.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+</Project>
