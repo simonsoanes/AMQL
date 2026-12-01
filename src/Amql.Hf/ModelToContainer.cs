@@ -35,8 +35,27 @@ public static class ModelToContainer
         // A config the generic reader does not judge has its own adapter, which
         // reads its keys and describes its stack with the generic surfaces.
         bool adapted = ConfigAdapters.Reads(configPath);
-        var facts = adapted ? null : ModelConfig.ReadTextFacts(configPath);
-        using var inventory = HfInventory.Open(modelDir);
+        // A definition of what the checkpoint leaves unstated: given, or beside the config.
+        options ??= new ArchMapper.EncodeOptions();
+        string besideConfig = Path.Combine(modelDir, Bootstrap.ArchitectureDefinition.CheckpointFile);
+        var architecture = adapted ? null
+            : options.Architecture ?? (File.Exists(besideConfig) ? Bootstrap.ArchitectureDefinition.Load(besideConfig) : null);
+        if (architecture is { Unserved.Count: > 0 })
+        {
+            throw new ModelConfigException(
+                $"the architecture definition for '{architecture.ModelType}' records what this build has no operator for: " +
+                string.Join("; ", architecture.Unserved));
+        }
+        options = options with { Architecture = architecture };
+        var facts = adapted ? null : ModelConfig.ReadTextFacts(configPath, architecture);
+        if (architecture is not null && facts!.ModelType != architecture.ModelType && facts.WrapperModelType != architecture.ModelType)
+        {
+            throw new ModelConfigException(
+                $"the architecture definition is for model_type '{architecture.ModelType}', the checkpoint is '{facts.ModelType}'");
+        }
+        using var inventory = architecture?.Tensors is null
+            ? HfInventory.Open(modelDir)
+            : HfInventory.Open(modelDir, RenamesFor(modelDir, architecture));
         var classification = adapted ? null : ModelConfig.ReadClassificationFacts(configPath, inventory);
         var spec = adapted
             ? ConfigAdapters.Map(modelName, configPath, inventory, options ?? new ArchMapper.EncodeOptions())
@@ -83,6 +102,12 @@ public static class ModelToContainer
             File.WriteAllText(Path.Combine(containerOut, SourceConfigFile), sourceConfig.GetRawText());
             ancillaryCopied = ancillaryCopied.Append(SourceConfigFile).ToList();
         }
+        if (architecture is not null)
+        {
+            // The definition the container was built under stays with it.
+            File.WriteAllText(Path.Combine(containerOut, Bootstrap.ArchitectureDefinition.ContainerFile), architecture.ToJson());
+            ancillaryCopied = ancillaryCopied.Append(Bootstrap.ArchitectureDefinition.ContainerFile).ToList();
+        }
 
         // A classifier's top-level facts, mirrored beside the graph (which is
         // the authority) so they can be read without parsing it.
@@ -110,5 +135,11 @@ public static class ModelToContainer
         var encoding = result.Index.Representations.Values.FirstOrDefault()?.Encoding ?? "?";
         return new EncodeReport(modelName, containerOut, encoding, payload, tensors, tokenizerCopied,
             ancillaryCopied, result.Segments);
+    }
+
+    private static Dictionary<string, string> RenamesFor(string modelDir, Bootstrap.ArchitectureDefinition architecture)
+    {
+        using var plain = HfInventory.Open(modelDir);
+        return architecture.TensorRenames(plain.TensorNames.ToList());
     }
 }

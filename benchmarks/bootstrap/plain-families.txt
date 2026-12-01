@@ -1,0 +1,11 @@
+# Families that follow the plain defaults: the reader should find no convention in them.
+llama
+mistral
+qwen2
+qwen3
+phi3
+olmo2
+granite
+smollm3
+starcoder2
+stablelm

@@ -226,6 +226,39 @@ public static class CommandCatalog
     public static IReadOnlyList<CommandDef> All { get; } = new List<CommandDef>
     {
         // ── 1. Ingest & Verify ───────────────────────────────────────────────
+        new("bootstrap", CatIngest,
+            "Support an architecture this build has not seen: read the Python that defines it as text (never run), have a served model answer a closed questionnaire about it, and write the definition encode applies.", new[]
+        {
+            new ParamDef("modelDir", "checkpoint dir", ParamKind.Positional, EditorKind.Directory,
+                Help: "The checkpoint (config.json and safetensors). Leave empty with --model-type to read a source tree alone."),
+            new("source", "--source", ParamKind.Option, EditorKind.Directory, Flag: "--source",
+                Help: "The transformers source directory (the one holding models/). Default: the checkpoint's own remote code."),
+            new("endpoint", "--endpoint", ParamKind.Option, EditorKind.Text, Flag: "--endpoint", DefaultValue: "http://127.0.0.1:8080/v1",
+                Help: "An OpenAI-compatible endpoint serving the model that reads the source. It is offered no tools and its replies are held to a schema."),
+            new("model", "--model", ParamKind.Option, EditorKind.Text, Flag: "--model", Help: "Model id to ask for at the endpoint."),
+            new("modelType", "--model-type", ParamKind.Option, EditorKind.Text, Flag: "--model-type",
+                Help: "The architecture's model_type, when there is no checkpoint (or to pick families with --known)."),
+            new("out", "--out", ParamKind.Option, EditorKind.File, Flag: "--out",
+                Help: "Where to write the definition (default: amql-architecture.json beside the config, which encode picks up)."),
+            new("encode", "--encode container dir", ParamKind.Option, EditorKind.Directory, Flag: "--encode",
+                Help: "Encode the checkpoint under the definition straight away, then check the model reads plain English."),
+            new("noVerify", "--no-verify", ParamKind.Switch, EditorKind.Text, Flag: "--no-verify", Help: "With --encode: skip the plain-English check."),
+            new("known", "--known", ParamKind.Switch, EditorKind.Text, Flag: "--known",
+                Help: "Measure the reader instead: read every family this build has conventions for again from source and compare."),
+            new("plain", "--plain", ParamKind.Option, EditorKind.File, Flag: "--plain", DefaultValue: "benchmarks/bootstrap/plain-families.txt",
+                Help: "With --known: more families, one a line, that follow the plain defaults."),
+            new("effort", "--effort", ParamKind.Option, EditorKind.Text, Flag: "--effort", Help: "reasoning_effort sent with each question."),
+            new("maxSourceChars", "--max-source-chars", ParamKind.Option, EditorKind.Int, Flag: "--max-source-chars", DefaultValue: "120000",
+                Help: "Most source code sent; what is furthest from the language model class is left out first."),
+            new("maxTokens", "--max-tokens", ParamKind.Option, EditorKind.Int, Flag: "--max-tokens", DefaultValue: "2048", Help: "Reply budget for each question."),
+            new("retries", "--retries", ParamKind.Option, EditorKind.Int, Flag: "--retries", DefaultValue: "2",
+                Help: "Times a refused answer is asked again, with the reason."),
+            new("showPrompts", "--show-prompts", ParamKind.Option, EditorKind.Directory, Flag: "--show-prompts",
+                Help: "Write each question and its schema here, to read what the model is sent."),
+            new("answers", "--answers", ParamKind.Option, EditorKind.Directory, Flag: "--answers",
+                Help: "Take recorded answers from this folder instead of asking an endpoint; they are checked like any reply."),
+            new("dryRun", "--dry-run", ParamKind.Switch, EditorKind.Text, Flag: "--dry-run", Help: "Report, write nothing."),
+        }),
         new("encode", CatIngest, "Turn a Hugging Face checkpoint (a local folder, or downloaded from the Hub) into a VINDEX3 container.", new[]
         {
             new ParamDef("modelDir", "checkpoint", ParamKind.Positional, EditorKind.ModelSource,
@@ -241,6 +274,8 @@ public static class CommandCatalog
                 Help: "Download every file in the repository, including weights in formats the encoder does not read."),
             new("noVision", "--no-vision", ParamKind.Switch, EditorKind.Text, Flag: "--no-vision",
                 Help: "Leave a multimodal checkpoint's vision tower out: a smaller container, for text alone."),
+            new("architecture", "--architecture", ParamKind.Option, EditorKind.File, Flag: "--architecture",
+                Help: "An architecture definition from 'bootstrap' (amql-architecture.json beside the config is picked up without this)."),
         }),
         new("attach", CatIngest, "Add a drafter, a vision tower or Entail adapters to a container, beside what it holds.", new[]
         {

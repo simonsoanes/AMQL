@@ -40,7 +40,12 @@ public sealed record FamilyConventions
         {
             return None;
         }
-        string source = $"family-conventions.json[{modelType}]";
+        return Parse(entry, $"family-conventions.json[{modelType}]");
+    }
+
+    /// <summary>The conventions one entry states, each recorded as coming from <paramref name="source"/>.</summary>
+    public static FamilyConventions Parse(JsonElement entry, string source)
+    {
         var provenance = new Dictionary<string, string>(StringComparer.Ordinal);
         float offset = 0f;
         bool sqrtHidden = false, interleaved = false, zeroTail = false, ropeOnFull = true, valueNorm = false, routerNorm = false;

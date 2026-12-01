@@ -19,6 +19,10 @@ public static partial class ArchMapper
     {
         public bool IncludeVision { get; init; } = true;
         public bool IncludeMtp { get; init; } = true;
+
+        /// <summary>A definition of what the checkpoint leaves unstated (<c>amql-cli bootstrap</c>).
+        /// Null reads <c>amql-architecture.json</c> beside the config when there is one.</summary>
+        public Bootstrap.ArchitectureDefinition? Architecture { get; init; }
     }
 
     public static ContainerSpec MapToContainerSpec(string modelId, TextArchitectureFacts facts, HfInventory inventory, EncodeOptions options,
@@ -48,7 +52,9 @@ public static partial class ArchMapper
         // ── the stack's tensors and the role each plays ──────────────────
         // Bound first: which norms, biases, gates and fusions exist is read
         // from the tensors themselves, and every later judgement leans on it.
-        var conventions = FamilyConventions.For(facts.ModelType);
+        var conventions = options.Architecture is { Conventions.Count: > 0 } architecture
+            ? architecture.ToConventions()
+            : FamilyConventions.For(facts.ModelType);
         var (stackTensors, fused) = BindLayers(inventory, prefix, facts);
         LayerRoleMap roles;
         try

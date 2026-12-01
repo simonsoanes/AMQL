@@ -158,7 +158,11 @@ public sealed record TextArchitectureFacts(
 /// <summary>G1 reader: <c>config.json</c> → <see cref="TextArchitectureFacts"/>.</summary>
 public static class ModelConfig
 {
-    public static TextArchitectureFacts ReadTextFacts(string configPath)
+    /// <param name="architecture">A definition that fills in what the config leaves
+    /// unstated (<c>amql-cli bootstrap</c>): its key names are read under the standard
+    /// ones and its defaults stand where the config says nothing. The config kept for
+    /// export is still the checkpoint's own.</param>
+    public static TextArchitectureFacts ReadTextFacts(string configPath, Bootstrap.ArchitectureDefinition? architecture = null)
     {
         JsonDocument doc;
         try
@@ -176,10 +180,24 @@ public static class ModelConfig
 
         using (doc)
         {
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
+            var sourceRoot = doc.RootElement;
+            if (sourceRoot.ValueKind != JsonValueKind.Object)
             {
                 throw new ModelConfigException($"'{configPath}': config root is not an object");
+            }
+            var root = sourceRoot;
+            if (architecture is not null)
+            {
+                var node = System.Text.Json.Nodes.JsonNode.Parse(sourceRoot.GetRawText())!.AsObject();
+                if (node["text_config"] is System.Text.Json.Nodes.JsonObject textNode)
+                {
+                    node["text_config"] = architecture.ApplyToConfig(textNode);
+                }
+                else
+                {
+                    node = architecture.ApplyToConfig(node);
+                }
+                root = JsonDocument.Parse(node.ToJsonString()).RootElement.Clone();
             }
 
             // Unwrap a multimodal wrapper: the text stack always lives in
@@ -402,7 +420,7 @@ public static class ModelConfig
                     ? nrl.EnumerateArray().Select(e => e.GetInt32()).ToList()
                     : null,
                 NormEpsKey = normEpsKey,
-                SourceConfig = root.Clone(),
+                SourceConfig = sourceRoot.Clone(),
             };
         }
     }

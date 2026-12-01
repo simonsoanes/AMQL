@@ -233,6 +233,7 @@ internal static partial class Program
             result = args[0] switch
             {
                 "encode" => Encode(args[1..]),
+                "bootstrap" => Bootstrap(args[1..]),
                 "download" => Download(args[1..]),
                 "upload" => Upload(args[1..]),
                 "verify" => Verify(args[1..]),
@@ -393,7 +394,13 @@ internal static partial class Program
         Console.WriteLine($"encoding '{modelDir}' → '{outDir}'");
         CliProgress.Phase("encode");
         var report = ModelToContainer.Encode(modelDir, outDir, modelId,
-            new ArchMapper.EncodeOptions { IncludeVision = !HasOption(args, "--no-vision") });
+            new ArchMapper.EncodeOptions
+            {
+                IncludeVision = !HasOption(args, "--no-vision"),
+                Architecture = OptionValue(args, "--architecture") is { } definition
+                    ? Amql.Hf.Bootstrap.ArchitectureDefinition.Load(definition)
+                    : null,
+            });
         CliProgress.Complete($"{report.Tensors} tensors, {report.PayloadBytes} bytes");
 
         Console.WriteLine();
@@ -3135,13 +3142,24 @@ internal static partial class Program
               amql-cli --version | -V
 
             Commands:
-              amql-cli encode <model-dir | hf-url | owner/name> --out <container-dir> [--no-vision]   map + materialise
+              amql-cli encode <model-dir | hf-url | owner/name> --out <container-dir> [--no-vision] [--architecture <definition.json>]   map + materialise
                               [--dtype Q4_0|Q8_0|FP4|BF16|FP32]   single-encoding slim import
                               [--revision main] [--download-dir <dir>] [--all-files]
                               a Hugging Face URL or owner/name is downloaded first (HF_TOKEN for gated models)
               amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…] [--format nvfp4|mxfp4|none]
                               adds a drafter (Gemma 4's assistant), a checkpoint's vision tower, or Entail adapters
                               built for the model (a server runs them unless its config names others)
+              amql-cli bootstrap <model-dir> --source <transformers-src-dir> [--endpoint http://127.0.0.1:8080/v1]
+                              [--model <id>] [--out <definition.json>] [--encode <container-dir>] [--no-verify]
+                              [--max-source-chars 120000] [--max-tokens 2048] [--retries 2] [--effort <level>]
+                              [--api-key-env <NAME>] [--show-prompts <dir>] [--prompts-only] [--answers <dir>] [--dry-run]
+                              an architecture this build has not seen: reads the Python that defines it as text
+                              (never run), has the model on the endpoint answer a closed questionnaire about it,
+                              and writes amql-architecture.json beside the config, which encode then applies
+                              (--source defaults to the checkpoint's own remote code; --model-type <type> with
+                              --source reads a source tree with no checkpoint)
+              amql-cli bootstrap --known --source <transformers-src-dir> [--plain <families.txt>] [--model-type a,b]
+                              measures the reader: the families this build has conventions for, read again from source
               amql-cli download <hf-url | owner/name> [--out <dir>] [--revision main] [--all-files]
                               fetch a checkpoint from the Hugging Face Hub (resumable, SHA-256 checked)
               amql-cli upload <dir> <owner/name> [--public] [--revision main] [--message "text"] [--dry-run]
