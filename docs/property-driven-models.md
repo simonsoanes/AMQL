@@ -47,6 +47,12 @@ Import (`ArchMapper`) reads three kinds of evidence, in this order:
    fact that came from this table is never presented as read from the
    checkpoint.
 
+For a family the table has no entry for, [`amql-cli bootstrap`](bootstrap.md)
+reads these three from the Python that defines it (as text, never run): the
+conventions, the config keys and defaults, and the tensor roles of a
+checkpoint whose spellings are new. It writes an architecture definition
+beside the config, which import applies and the container keeps.
+
 The role map is persisted on the execution surface (`roles`). The planner
 binds operands by role, never by spelling. For containers written before
 roles existed, it judges the map from the segment with the same rules.

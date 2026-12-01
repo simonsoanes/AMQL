@@ -283,10 +283,15 @@ public class BootstrapTests
         var reply = JsonNode.Parse(NoFeatures)!.AsObject();
         reply["cross_attention"] = new JsonObject { ["answer"] = "yes", ["line"] = 0 };
         Assert.Throws<ArchAnswerException>(() => q.Answer("features", reply.ToJsonString()));     // yes needs a line
+        // A line that names nothing of the kind does not carry a yes either.
         reply["cross_attention"] = new JsonObject { ["answer"] = "yes", ["line"] = source.Digest[^1].Number };
+        var refused = Assert.Throws<ArchAnswerException>(() => q.Answer("features", reply.ToJsonString()));
+        Assert.Contains("does not show it", refused.Message);
+        reply["cross_attention"] = new JsonObject { ["answer"] = "no", ["line"] = 0 };
+        reply["shared_layer_weights"] = new JsonObject { ["answer"] = "yes", ["line"] = source.Digest.First(d => d.Text.Contains("range(config.n_layer)")).Number };
         q.Answer("features", reply.ToJsonString());
         var definition = q.Build();
-        Assert.Contains(definition.Unserved, u => u.StartsWith("cross attention"));
+        Assert.Contains(definition.Unserved, u => u.StartsWith("layer weights applied more than once"));
 
         string model = Disguise(Path.Combine(dir.Path, "ckpt"));
         var e = Assert.Throws<ModelConfigException>(() => ModelToContainer.Encode(model, Path.Combine(dir.Path, "c"), "zorb",

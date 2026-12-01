@@ -288,8 +288,18 @@ public sealed class ArchQuestionnaire
             "a relative position bias on the attention scores"),
         ("cross_attention", "The text decoder's layers attend to the states of an encoder (cross attention).", "cross attention"),
         ("bidirectional_attention", "The text decoder attends to later positions as well as earlier ones (no causal mask).", "attention without a causal mask"),
-        ("shared_layer_weights", "The same layer weights are applied more than once in one forward pass (a loop over the stack, shared or tied layers).",
+        ("shared_layer_weights", "The same layer weights are applied more than once in one forward pass (the whole stack run in a loop, or one layer object used at several depths; one pass over a list of separate layers, `for layer in self.layers`, is NOT this, and neither is an output head that shares the embedding table) (shared or tied layers).",
             "layer weights applied more than once"),
+    };
+
+    /// <summary>What a line cited for a feature has to mention: a yes on a line that names nothing of the kind is refused.</summary>
+    private static readonly Dictionary<string, Regex> FeatureShown = new(StringComparer.Ordinal)
+    {
+        ["learned_absolute_positions"] = new Regex(@"wpe|pos(ition)?s?_emb|embed_pos|position_ids|PositionalEmbedding", RegexOptions.IgnoreCase),
+        ["relative_position_bias"] = new Regex(@"alibi|relative|rel_pos|rel_bias|distance|bucket", RegexOptions.IgnoreCase),
+        ["cross_attention"] = new Regex(@"encoder_hidden|cross_?attn|cross_?attention|encoder_attn|encoder_out", RegexOptions.IgnoreCase),
+        ["bidirectional_attention"] = new Regex(@"bidirectional|non_causal|causal\s*=\s*False", RegexOptions.IgnoreCase),
+        ["shared_layer_weights"] = new Regex(@"^(?!.*(lm_head|embed)).*(range\(|while |shared_layer|recur|loop|repeat|iteration)", RegexOptions.IgnoreCase),
     };
 
     private static string FeaturesText
@@ -671,6 +681,10 @@ public sealed class ArchQuestionnaire
             {
                 throw new ArchAnswerException($"{f.Id}: 'yes' needs the number of the source line that shows it");
             }
+            if (!FeatureShown[f.Id].IsMatch(line.Text))
+            {
+                throw new ArchAnswerException($"{f.Id}: line {line.Number} (`{line.Text.Trim()}`) does not show it; cite the line that does, or answer no");
+            }
             unserved.Add($"{f.Unserved} ({line.File}:{line.SourceLine})");
             evidence["unserved." + f.Id] = new Evidence(line.File, line.SourceLine, line.Text.Trim());
         }
@@ -835,11 +849,11 @@ public sealed class ArchQuestionnaire
         if (_unplaced.Count > 0)
         {
             string names = $"{string.Join(", ", _unplaced.Take(12))}{(_unplaced.Count > 12 ? ", …" : "")}";
-            if (_computedAs is null)
+            if (_computedAs is null && !FamilyConventions.Known.Contains(ModelType))
             {
                 unserved.Add($"layer tensors with no role in this build: {names}");
             }
-            else if (!_notes.Any(n => n.StartsWith("layer tensors left", StringComparison.Ordinal)))
+            else if (_computedAs is not null && !_notes.Any(n => n.StartsWith("layer tensors left", StringComparison.Ordinal)))
             {
                 _notes.Add($"layer tensors left to '{_computedAs}''s own import: {names}");
             }

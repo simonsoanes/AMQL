@@ -266,7 +266,7 @@ public sealed class ArchSource
         {
             var (file, block) = queue.Dequeue();
             order.Add((file, block));
-            foreach (var name in file.Identifiers(block).Order(StringComparer.Ordinal))
+            foreach (var name in file.Identifiers(block, SkippedMethods).Order(StringComparer.Ordinal))
             {
                 if (seen.Add(name) && Find(name) is { } next)
                 {

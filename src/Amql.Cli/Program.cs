@@ -3160,6 +3160,8 @@ internal static partial class Program
                               --source reads a source tree with no checkpoint)
               amql-cli bootstrap --known --source <transformers-src-dir> [--plain <families.txt>] [--model-type a,b]
                               measures the reader: the families this build has conventions for, read again from source
+              amql-cli bootstrap --verify <container-dir>
+                              the plain-English check alone: does the encoded model predict ordinary text far better than chance
               amql-cli download <hf-url | owner/name> [--out <dir>] [--revision main] [--all-files]
                               fetch a checkpoint from the Hugging Face Hub (resumable, SHA-256 checked)
               amql-cli upload <dir> <owner/name> [--public] [--revision main] [--message "text"] [--dry-run]

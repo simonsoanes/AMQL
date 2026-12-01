@@ -30,13 +30,18 @@ internal static partial class Program
         string[] valued =
         {
             "--source", "--endpoint", "--model", "--out", "--model-type", "--max-source-chars", "--max-tokens", "--retries",
-            "--show-prompts", "--answers", "--encode", "--api-key-env", "--effort", "--plain",
+            "--show-prompts", "--answers", "--encode", "--api-key-env", "--effort", "--plain", "--verify",
         };
         string? modelDir = FirstPositional(args, valued);
         string? modelType = OptionValue(args, "--model-type");
         if (HasOption(args, "--known"))
         {
             return BootstrapKnown(args);
+        }
+        if (OptionValue(args, "--verify") is { } verifyDir)
+        {
+            // The plain-English check alone, on a container already encoded.
+            return BootstrapVerify(verifyDir) ? 0 : 1;
         }
         if (modelDir is null && modelType is null)
         {
@@ -105,7 +110,9 @@ internal static partial class Program
         }
         else if (modelDir is not null)
         {
-            Console.WriteLine($"encode it with: amql-cli encode \"{modelDir}\" --out <container-dir>   (the definition beside the config is picked up)");
+            Console.WriteLine(OptionValue(args, "--out") is { } elsewhere
+                ? $"encode it with: amql-cli encode \"{modelDir}\" --out <container-dir> --architecture \"{elsewhere}\""
+                : $"encode it with: amql-cli encode \"{modelDir}\" --out <container-dir>   (the definition beside the config is picked up)");
         }
         return 0;
     }
@@ -373,7 +380,7 @@ internal static partial class Program
                 : "verify:       DOES NOT read English: some part of the definition, or of what this build assumed, is wrong for this model.");
             return reads;
         }
-        catch (Exception e) when (e is ContainerException or UnsupportedOperatorException or ModelConfigException or InvalidOperationException or IOException)
+        catch (Exception e) when (e is not OutOfMemoryException and not AccessViolationException)
         {
             Console.WriteLine($"verify:       could not run the encoded model: {e.Message}");
             return false;
@@ -389,7 +396,7 @@ internal static partial class Program
     {
         string sourceRoot = OptionValue(args, "--source") ?? throw new CliException("bootstrap --known requires --source <transformers source directory>");
         string? only = OptionValue(args, "--model-type");
-        int families = 0, agreed = 0, facts = 0, factsRight = 0;
+        int families = 0, agreed = 0, facts = 0, factsRight = 0, skipped = 0;
         var rows = new List<string>();
         var plain = OptionValue(args, "--plain") is { } plainFile
             ? File.ReadAllLines(plainFile).Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith('#')).ToList()
@@ -409,6 +416,8 @@ internal static partial class Program
             catch (CliException e)
             {
                 rows.Add($"  {family,-22} skipped: {e.Message}");
+                Console.WriteLine(rows[^1]);
+                skipped++;
                 continue;
             }
             var got = definition.Conventions.Count > 0 ? definition.ToConventions() : FamilyConventions.None;
@@ -434,7 +443,7 @@ internal static partial class Program
             Console.WriteLine(rows[^1]);
         }
         Console.WriteLine();
-        Console.WriteLine($"known families: {agreed} of {families} read with every convention as the table has it; {factsRight} of {facts} facts.");
+        Console.WriteLine($"known families: {agreed} of {families} read with every convention as the table has it; {factsRight} of {facts} facts{(skipped > 0 ? $"; {skipped} not read" : "")}.");
         CliProgress.Result(new { families, agreed, facts, facts_right = factsRight });
         return agreed == families ? 0 : 1;
     }

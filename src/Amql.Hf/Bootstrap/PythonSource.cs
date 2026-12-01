@@ -329,9 +329,12 @@ public sealed class PythonSource
 
     public PyBlock? Class(string name) => Blocks.FirstOrDefault(b => b.Kind == "class" && b.Name == name);
 
+    private static readonly Regex Plumbing = new(@"^\s*(_[a-z_]+|base_model_[a-z_]+|main_input_name|supports_gradient_checkpointing|input_modalities|output_modalities)\s*(:[^=]+)?=", RegexOptions.Compiled);
+
     /// <summary>The code lines of a block, as (1-based line, text), methods named in <paramref name="skipMethods"/> left out.</summary>
     public IEnumerable<(int Line, string Text)> CodeOf(PyBlock block, IReadOnlySet<string>? skipMethods = null)
     {
+        bool plumbing = false;
         for (int line = block.StartLine; line <= block.EndLine; line++)
         {
             if (Code[line - 1].Length == 0)
@@ -342,15 +345,25 @@ public sealed class PythonSource
             {
                 continue;
             }
+            if (skipMethods is not null && _startsStatement[line - 1])
+            {
+                // Class attributes that tell the library how to load, split or tie a model
+                // (_tied_weights_keys, _no_split_modules, base_model_tp_plan) compute nothing.
+                plumbing = Plumbing.IsMatch(Code[line - 1]);
+            }
+            if (plumbing && skipMethods is not null)
+            {
+                continue;
+            }
             yield return (line, Code[line - 1]);
         }
     }
 
     /// <summary>Identifiers a block's code mentions.</summary>
-    public HashSet<string> Identifiers(PyBlock block)
+    public HashSet<string> Identifiers(PyBlock block, IReadOnlySet<string>? skipMethods = null)
     {
         var found = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (_, text) in CodeOf(block))
+        foreach (var (_, text) in CodeOf(block, skipMethods))
         {
             foreach (Match m in Regex.Matches(StripLiterals(text), @"[A-Za-z_]\w*"))
             {

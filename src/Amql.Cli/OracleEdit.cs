@@ -119,7 +119,20 @@ public readonly record struct OracleScore(int Taken, int Acts, int Kept, int Hel
     /// <summary>Decisions taken less held rows lost: what a round is judged by.</summary>
     public int Net => Taken - (Held - Kept);
 
-    public bool Beats(OracleScore other) => Net != other.Net ? Net > other.Net : MeanKl < other.MeanKl - 1e-12;
+    /// <summary>Held rows lost that count as none: one in a hundred.</summary>
+    public bool FewLost => Held - Kept <= Math.Max(2, Held / 100);
+
+    /// <summary>More decisions taken net of rows lost wins. While no round has taken a decision, the
+    /// one that has brought them nearest wins, so long as it has lost next to nothing: progress that
+    /// has not yet crossed over is still progress the next round builds on.</summary>
+    public bool Beats(OracleScore other)
+    {
+        if (Taken == 0 && other.Taken == 0 && FewLost && other.FewLost)
+        {
+            return MeanMargin > other.MeanMargin + 1e-9;
+        }
+        return Net != other.Net ? Net > other.Net : MeanKl < other.MeanKl - 1e-12;
+    }
 
     public string Text => string.Create(CultureInfo.InvariantCulture,
         $"{Taken}/{Acts} decisions the model makes alone (mean margin {MeanMargin:F2}); {Kept}/{Held} other rows keep their first choice, {FalseActs} now choose a program's token, KL {MeanKl:F4}");
@@ -309,7 +322,8 @@ public static class OracleEditor
                     counted++;
                 }
                 double stepRms = Math.Sqrt(stepSq / Math.Max(1, counted));
-                string generalText = general is { } g2 ? string.Create(CultureInfo.InvariantCulture,
+                // The move of ordinary rows costs the square of the live rows: reported while that is small.
+                string generalText = solution.Targets.Count > 256 ? "" : general is { } g2 ? string.Create(CultureInfo.InvariantCulture,
                     $", ordinary rows move {solution.GeneralMove(g2.Gram, g2.Rows) / Math.Max(1e-30, stepRms):P1} of a step") : ", no ordinary-text Gram";
                 log(string.Create(CultureInfo.InvariantCulture,
                     $"  layer {l,3}: decision rows get {got / Math.Max(1, counted):P0} of their step (RMS {stepRms:G3}){generalText}"));
@@ -319,7 +333,7 @@ public static class OracleEditor
         if (best is not { } b) return new OracleResult(total, before, before, 0, solves);
         if (b.Round != lastRound)
         {
-            log($"keeping round {b.Round}'s patch, not round {lastRound}'s (the last): net {b.Score.Net} against {lastScore.Net}");
+            log($"keeping round {b.Round}'s patch, not round {lastRound}'s (the last): {b.Score.Taken} taken and {b.Score.Held - b.Score.Kept} rows lost against {lastScore.Taken} and {lastScore.Held - lastScore.Kept}");
             model.SetPatch(b.Patch);
         }
         return new OracleResult(b.Patch, before, b.Score, b.Round, solves);
