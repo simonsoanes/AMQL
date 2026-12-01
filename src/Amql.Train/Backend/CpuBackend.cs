@@ -9,7 +9,7 @@ namespace Amql.Train;
 /// machine usable). It is the reference the CUDA backend is checked against and
 /// the path for machines without a GPU.
 /// </summary>
-public sealed class CpuBackend : IBackend
+public sealed partial class CpuBackend : IBackend
 {
     private long _allocated;
     private readonly ParallelOptions _parallel;

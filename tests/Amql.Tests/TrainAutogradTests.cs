@@ -7,7 +7,7 @@ namespace Amql.Tests;
 /// Every differentiable operation's backward against central differences of its
 /// forward (on the managed backend), and the CUDA backend against the managed one.
 /// </summary>
-public class TrainAutogradTests
+public partial class TrainAutogradTests
 {
     private static readonly CpuBackend Cpu = new(threads: 2);
 
@@ -188,6 +188,10 @@ public class TrainAutogradTests
             4 => (float)(0.2 + rng.NextDouble() * 0.6),
             _ => (float)(rng.NextDouble() * 2 - 1),
         });
+        foreach (var c in ExtraCases())
+        {
+            yield return c;
+        }
     }
 
     public static IEnumerable<object[]> Names() => Cases().Select(c => new object[] { c.Name });

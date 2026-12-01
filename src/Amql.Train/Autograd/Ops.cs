@@ -6,7 +6,7 @@ namespace Amql.Train;
 /// its backward needs and records the matching backward kernels. What it keeps is
 /// freed as soon as that backward has run.
 /// </summary>
-public static class Ops
+public static partial class Ops
 {
     private static bool Any(params Var?[] vars)
     {
