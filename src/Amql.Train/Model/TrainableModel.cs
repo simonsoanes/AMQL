@@ -25,7 +25,7 @@ public sealed class TokenBatch
 /// <see cref="GenericRuntime"/> computes, in the same order, from the same
 /// weights; <see cref="Unsupported"/> names the operators it cannot yet train.
 /// </summary>
-public sealed class TrainableModel : IDisposable
+public sealed partial class TrainableModel : IDisposable
 {
     private readonly ComponentOpPlan _plan;
     private readonly IBackend _b;
@@ -33,6 +33,7 @@ public sealed class TrainableModel : IDisposable
     private readonly Dictionary<string, IndexTensor> _maps = new();
     private readonly Dictionary<(int, int), IndexTensor> _positions = new();
     private readonly int _maxSeq;
+    private readonly OperandStore _store;
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
         int maxSeq, WeightPatch? startPatch = null)
@@ -45,6 +46,7 @@ public sealed class TrainableModel : IDisposable
         _plan = plan;
         _b = backend;
         _maxSeq = maxSeq;
+        _store = store;
         Parameters = new ParameterSet(store, backend, selection, startPatch);
         LoadAll();
     }
@@ -66,23 +68,24 @@ public sealed class TrainableModel : IDisposable
         var why = new List<string>();
         if (plan.Embedding is null) why.Add("no embedding");
         if (plan.Output is null) why.Add("no output head");
-        if (plan.FinalMixer is not null) why.Add("a multi-stream gated residual (hyper-connections)");
+        if (plan.FinalMixer is not null && HyperRefusal(plan) is { } hyper) why.Add(hyper);
         if (plan.FinalNorm is null && plan.FinalMixer is null) why.Add("no final norm");
-        if (plan.DepthLoop is not null) why.Add("a depth loop");
-        if (plan.BlockResidual is not null) why.Add("a block residual");
-        if (plan.Visits is not null) why.Add("a layer visit schedule");
         if (plan.Diffusion is not null) why.Add("masked diffusion");
+        if (plan.RunsByVisit)
+        {
+            // A depth loop, a block residual or a row-exact operator: the visit path
+            // (TrainableModel.Visits.cs), which takes what the runtime's row path takes.
+            if (plan.Diffusion is null && VisitRefusal(plan) is { } visit) why.Add(visit);
+            return why.Distinct().ToList();
+        }
         for (int l = 0; l < plan.Layers.Count; l++)
         {
             var layer = plan.Layers[l];
-            if (layer.MixerHyperConnection is not null) why.Add($"layer {l}: hyper-connections");
-            if (layer.Ngram is not null) why.Add($"layer {l}: n-gram embedding");
-            if (layer.IsRowOnly && layer.Attention is not { IsConditioned: true }) why.Add($"layer {l}: a row-exact operator");
-            if (layer.Ffn?.Routed is not null) why.Add($"layer {l}: routed experts (MoE)");
+            if (layer.MixerHyperConnection is not null && plan.FinalMixer is null) why.Add($"layer {l}: hyper-connections without the final read");
+            if (layer.Ngram is not null && layer.MixerHyperConnection is null) why.Add($"layer {l}: n-gram embedding outside a multi-stream stack");
+            if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed) is { } experts) why.Add($"layer {l}: {experts}");
             if (layer.Attention is { } a)
             {
-                if (a.Indexer is not null) why.Add($"layer {l}: block-sparse attention");
-                if (a.IsConditioned) why.Add($"layer {l}: conditioned attention (sinks, relative bias, key/value convs, separate inputs)");
                 if (a.Position is PositionUnresolved u) why.Add($"layer {l}: position policy '{u.Kind}'");
             }
             if (layer.Ffn?.Dense is { Activation: Activation.Relu, IsGated: true }) why.Add($"layer {l}: gated ReLU");
@@ -122,6 +125,7 @@ public sealed class TrainableModel : IDisposable
                 if (a.QNorm is { } qn) NormWeights(qn);
                 if (a.KNorm is { } kn) NormWeights(kn);
                 Wo(a.HeadGate, a.NumQHeads, hidden);
+                if (a.Indexer is { } ix) LoadIndexerWeights(ix, hidden);
             }
             if (layer.LinearAttention is { } la)
             {
@@ -151,7 +155,16 @@ public sealed class TrainableModel : IDisposable
                 Wo(d.UpBias, 1, d.IntermediateSize);
                 Wo(d.DownBias, 1, hidden);
             }
+            if (layer.Ffn?.Routed is { } routed)
+            {
+                LoadExpertWeights(routed);
+            }
         }
+        if (p.RunsByVisit)
+        {
+            LoadVisitWeights();
+        }
+        LoadHyperWeights();
         if (p.FinalNorm is { } fn) NormWeights(fn);
         var o = p.Output!;
         W(o.Projection, o.StoredRows, o.HiddenSize);
@@ -237,6 +250,10 @@ public sealed class TrainableModel : IDisposable
             throw new ArgumentException($"sequence of {batch.Seq} exceeds the model's training length {_maxSeq}");
         }
         var p = _plan;
+        if (Choices is { } choices)
+        {
+            choices.Next = 0;
+        }
         var ids = tape.Own(_b.Indices(batch.Ids));
         var e = p.Embedding!;
         var x = Ops.Rows(tape, W(e.Table, e.VocabSize, e.HiddenSize), ids);
@@ -248,6 +265,15 @@ public sealed class TrainableModel : IDisposable
         if (e.Scale is { } scale)
         {
             x = Ops.Scale(tape, x, (float)scale);
+        }
+        if (p.RunsByVisit)
+        {
+            x = Visits(tape, x, batch);
+            return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
+        }
+        if (p.FinalMixer is not null)
+        {
+            return HyperStack(tape, x, batch, batch.Ids);
         }
         for (int l = 0; l < p.Layers.Count; l++)
         {
@@ -273,9 +299,7 @@ public sealed class TrainableModel : IDisposable
         var lp = _plan.Layers[l];
         int hidden = _plan.HiddenSize;
         var h = lp.PreAttentionNorm is { } pre ? Norm(tape, x, pre, hidden) : x;
-        Var mix = lp.LinearAttention is { } la ? LinearAttention(tape, h, la, batch, seq)
-            : lp.Conv is { } conv ? ShortConv(tape, h, conv, batch, seq)
-            : SoftmaxAttention(tape, h, lp.Attention!, batch, seq);
+        Var mix = Mixer(tape, h, lp, batch, seq);
         if (lp.PostAttentionNorm is { } post)
         {
             mix = Norm(tape, mix, post, hidden);
@@ -288,7 +312,9 @@ public sealed class TrainableModel : IDisposable
         if (lp.Ffn is { IsPresent: true } ffn)
         {
             var hf = parallel ? h : lp.PreFfnNorm is { } pf ? Norm(tape, x, pf, hidden) : x;
-            var f = DenseFfn(tape, hf, ffn.Dense!);
+            var f = ffn.Dense is { } dense ? DenseFfn(tape, hf, dense)
+                : ffn.Routed!.Hybrid is { } hybrid ? HybridFfn(tape, hf, x, ffn.Routed, hybrid)
+                : RoutedFfn(tape, ffn.Routed, hf, null);
             if (lp.PostFfnNorm is { } pfn)
             {
                 f = Norm(tape, f, pfn, hidden);
@@ -306,6 +332,12 @@ public sealed class TrainableModel : IDisposable
         }
         return x;
     }
+
+    /// <summary>The token mixer the layer carries: linear attention, a short conv or softmax attention.</summary>
+    private Var Mixer(Tape tape, Var h, LayerPlan lp, int batch, int seq) =>
+        lp.LinearAttention is { } la ? LinearAttention(tape, h, la, batch, seq)
+            : lp.Conv is { } conv ? ShortConv(tape, h, conv, batch, seq)
+            : SoftmaxAttention(tape, h, lp.Attention!, batch, seq);
 
     private Var DenseFfn(Tape tape, Var x, DenseFfnOp d)
     {
@@ -362,7 +394,10 @@ public sealed class TrainableModel : IDisposable
         }
         var shape = new AttentionShape(batch, seq, a.NumQHeads, a.NumKvHeads, a.HeadDim, (float)a.ScoreScale,
             a.LogitSoftcapping ?? 0f, a.Causal, a.Window is { } w ? checked((int)w) : 0);
-        var o = Ops.Attention(tape, q, k, v, shape);
+        // Block-sparse attention: the keys the indexer keeps, as a bias of −∞ on the rest.
+        var o = a.Indexer is { } ix && SparseMask(tape, h, ix, a.NumQHeads, batch, seq) is { } kept
+            ? Ops.AttentionEx(tape, q, k, v, shape, kept, seq, null)
+            : Ops.Attention(tape, q, k, v, shape);
         if (gate is not null)
         {
             o = Ops.Mul(tape, o, Ops.Act(tape, ActKind.Sigmoid, gate));
@@ -530,6 +565,7 @@ public sealed class TrainableModel : IDisposable
         foreach (var r in _ropes.Values) r.Dispose();
         foreach (var m in _maps.Values) m.Dispose();
         foreach (var p in _positions.Values) p.Dispose();
+        foreach (var c in _constants.Values) c.Dispose();
         Parameters.Dispose();
     }
 }
