@@ -171,11 +171,11 @@ public sealed class PackedExpertStack
     /// <summary>How the stack is held: "plain", "NVFP4" or "MXFP8".</summary>
     public string Form => _plain is not null ? "plain" : _factor is not null ? "NVFP4" : "MXFP8";
 
-    /// <summary>Resolves a packed operand in whichever format it is stored.</summary>
     /// <summary>A stack held as f32 values, [experts·rows, cols].</summary>
     public static PackedExpertStack FromF32(int experts, int rows, int cols, float[] values) =>
         new(experts, rows, cols, RowMatrix.FromF32(values, checked(experts * rows), cols));
 
+    /// <summary>Resolves a packed operand in whichever format it is stored.</summary>
     public static PackedExpertStack Load(OperandStore store, PackedOperand operand, int experts, int rows, int cols)
     {
         var e = operand.Elements;
