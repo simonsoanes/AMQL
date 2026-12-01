@@ -118,11 +118,21 @@ amql-cli distil copy <dir> --cases benchmarks/copy/names.jsonl --effort none [--
 
 On Kaja-Ink, `benchmarks/copy/names.jsonl` (40 cases of paths and type names) separates the two bakes:
 
-| weights | replies with no slip | mean log p |
-|---|---|---|
-| Inkling 2 Mini as released | 40/40 | −0.000 |
-| + the identity loop | 40/40 | −0.002 |
-| + the suppression round on top | 25/40 | −0.062 |
+| weights | replies with no slip | slips | mean log p |
+|---|---|---|---|
+| Inkling 2 Mini as released | 40/40 | 0 | −0.000 |
+| + the identity loop | 40/40 | 0 | −0.002 |
+| + the suppression round on top | 23/40 | 18 | −0.062 |
+| + the suppression round, [protected](#protecting-what-a-keep-set-uses) with these cases (default) | 40/40 | 0 | −0.002 |
+| the same, `--ridge 0.1` | 39/40 | 1 | −0.003 |
+| the same, `--ridge 1` | 38/40 | 2 | −0.007 |
+| the same, `--energy 0.99` | 37/40 | 3 | −0.005 |
+
+Measured 2026-12-01 over the 711 reply tokens. Sixteen of the suppression round's eighteen slips are at a
+reply's first token, where a list of paths should open with `src` or `docs` and the patched model opens
+with "I"; the other two are `Re[cursion]` written as `Reja`. Protection has a price on the edit itself:
+at the default it keeps 9% of the edit and the model names itself in 8 of 10 held-out questions, at
+`--ridge 0.1` 17% and 10 of 10.
 
 `--contrast A` scores the same replies under the server's
 [contrastive context decoding](server.md#contrastive-context-decoding) instead of the model's own logits: a

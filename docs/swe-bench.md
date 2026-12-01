@@ -149,7 +149,7 @@ has spaces and the prior stays silent. Once the model has written the wrong name
 Two failures come from the model, not the server:
 
 - **calendar-recurrence:** Kaja-Ink kept asking for `src/Recur-Ink.cs` (the file is `RecurrenceRule.cs`). The
-  identity bake's suppression round pulled names it had in view towards its own (`distil copy`: 25 of 40 lists
+  identity bake's suppression round pulled names it had in view towards its own (`distil copy`: 23 of 40 lists
   copied without a slip). Redone with copy prompts held, it copies 40/40 and the name is right (run 8). The task
   still fails: the model reasons about the fix but never makes the edit.
 - **expression-parser and ledger-transfers:** its multi-file C# does not build.
