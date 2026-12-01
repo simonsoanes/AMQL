@@ -1035,3 +1035,396 @@ AMQT_EXPORT int amqt_adamw(i64 n, float* p, const float* g, float* m, float* v, 
     k_adamw<<<Blocks(n), 256>>>(n, p, g, m, v, lr, b1, b2, eps, wd, bc1, bc2);
     return Status();
 }
+
+// ══ extra operators (src/Amql.Train/Backend/IBackend.Extra.cs) ══════════════
+// Depth mixes and routers, the length clip, residual convolutions with
+// token-dependent taps, attention with a relative bias and sinks, and the
+// n-gram embedding's signed root and dilated convolution. Each backward adds.
+
+__global__ void k_row_softmax(int cols, const float* x, float* y) {
+    i64 r = blockIdx.x;
+    const float* xr = x + r * cols;
+    float* yr = y + r * cols;
+    float mx = -INFINITY;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) mx = fmaxf(mx, xr[j]);
+    mx = block_max(mx);
+    double sum = 0;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) { float e = expf(xr[j] - mx); yr[j] = e; sum += e; }
+    sum = block_sum(sum);
+    float inv = (float)(1.0 / sum);
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) yr[j] *= inv;
+}
+
+__global__ void k_row_softmax_bwd(int cols, const float* y, const float* dy, float* dx) {
+    i64 r = blockIdx.x;
+    double dot = 0;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) dot += (double)y[r * cols + j] * dy[r * cols + j];
+    dot = block_sum(dot);
+    for (int j = threadIdx.x; j < cols; j += blockDim.x)
+        dx[r * cols + j] += (float)(y[r * cols + j] * (dy[r * cols + j] - dot));
+}
+
+AMQT_EXPORT int amqt_row_softmax(i64 rows, int cols, const float* x, float* y) {
+    k_row_softmax<<<(unsigned)rows, RowThreads(cols)>>>(cols, x, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_row_softmax_bwd(i64 rows, int cols, const float* y, const float* dy, float* dx) {
+    k_row_softmax_bwd<<<(unsigned)rows, RowThreads(cols)>>>(cols, y, dy, dx);
+    return Status();
+}
+
+__global__ void k_clip_fwd(int width, float threshold, const float* x, float* y) {
+    i64 r = blockIdx.x;
+    double ss = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { double v = x[r * width + i]; ss += v * v; }
+    ss = block_sum(ss);
+    double f = threshold / (sqrt(ss) + 1e-6);
+    if (f > 1.0) f = 1.0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) y[r * width + i] = (float)(x[r * width + i] * f);
+}
+
+__global__ void k_clip_bwd(int width, float threshold, const float* x, const float* dy, float* dx) {
+    i64 r = blockIdx.x;
+    double ss = 0, xdy = 0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        double v = x[r * width + i];
+        ss += v * v;
+        xdy += v * dy[r * width + i];
+    }
+    ss = block_sum(ss);
+    xdy = block_sum(xdy);
+    double n = sqrt(ss);
+    double f = threshold / (n + 1e-6);
+    if (f >= 1.0) {
+        for (int i = threadIdx.x; i < width; i += blockDim.x) dx[r * width + i] += dy[r * width + i];
+        return;
+    }
+    double k = threshold / ((n + 1e-6) * (n + 1e-6)) * xdy / n;
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        dx[r * width + i] += (float)(f * dy[r * width + i] - k * x[r * width + i]);
+}
+
+AMQT_EXPORT int amqt_clip_fwd(i64 rows, int width, float threshold, const float* x, float* y) {
+    k_clip_fwd<<<(unsigned)rows, RowThreads(width)>>>(width, threshold, x, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_clip_bwd(i64 rows, int width, float threshold, const float* x, const float* dy, float* dx) {
+    k_clip_bwd<<<(unsigned)rows, RowThreads(width)>>>(width, threshold, x, dy, dx);
+    return Status();
+}
+
+__global__ void k_sumnorm_fwd(int cols, float eps, const float* x, float* y) {
+    i64 r = blockIdx.x;
+    double s = 0;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) s += x[r * cols + j];
+    s = block_sum(s) + eps;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) y[r * cols + j] = (float)(x[r * cols + j] / s);
+}
+
+__global__ void k_sumnorm_bwd(int cols, float eps, const float* x, const float* dy, float* dx) {
+    i64 r = blockIdx.x;
+    double s = 0, dot = 0;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) { s += x[r * cols + j]; dot += (double)dy[r * cols + j] * x[r * cols + j]; }
+    s = block_sum(s) + eps;
+    dot = block_sum(dot);
+    double back = dot / (s * s);
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) dx[r * cols + j] += (float)(dy[r * cols + j] / s - back);
+}
+
+AMQT_EXPORT int amqt_sumnorm_fwd(i64 rows, int cols, float eps, const float* x, float* y) {
+    k_sumnorm_fwd<<<(unsigned)rows, RowThreads(cols)>>>(cols, eps, x, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_sumnorm_bwd(i64 rows, int cols, float eps, const float* x, const float* dy, float* dx) {
+    k_sumnorm_bwd<<<(unsigned)rows, RowThreads(cols)>>>(cols, eps, x, dy, dx);
+    return Status();
+}
+
+// ── depthwise causal convolution with token-dependent taps ───────────────
+
+__global__ void k_dynconv_fwd(int batch, int seq, int ch, int kernel, int heads, const float* x, const float* taps, const float* dyn, float* y) {
+    int perHead = ch / heads;
+    GRID_STRIDE(idx, (i64)batch * seq * ch) {
+        int c = (int)(idx % ch);
+        i64 row = idx / ch;
+        int t = (int)(row % seq);
+        int h = c / perHead;
+        double sum = 0;
+        for (int lag = 0; lag < kernel && lag <= t; lag++)
+            sum += ((double)taps[lag * ch + c] + dyn[row * heads * kernel + h * kernel + lag]) * x[(row - lag) * ch + c];
+        y[idx] = (float)sum;
+    }
+}
+
+__global__ void k_dynconv_bwd_x(int batch, int seq, int ch, int kernel, int heads, const float* taps, const float* dyn, const float* dy, float* dx) {
+    int perHead = ch / heads;
+    GRID_STRIDE(idx, (i64)batch * seq * ch) {
+        int c = (int)(idx % ch);
+        i64 row = idx / ch;
+        int t = (int)(row % seq);
+        int h = c / perHead;
+        double sum = 0;
+        for (int lag = 0; lag < kernel && t + lag < seq; lag++) {
+            i64 at = row + lag;
+            sum += ((double)taps[lag * ch + c] + dyn[at * heads * kernel + h * kernel + lag]) * dy[at * ch + c];
+        }
+        dx[idx] += (float)sum;
+    }
+}
+
+__global__ void k_dynconv_bwd_taps(i64 rows, int seq, int ch, int kernel, const float* x, const float* dy, float* dTaps) {
+    GRID_STRIDE(task, (i64)kernel * ch) {
+        int lag = (int)(task / ch), c = (int)(task % ch);
+        double sum = 0;
+        for (i64 row = 0; row < rows; row++)
+            if (row % seq >= lag) sum += (double)dy[row * ch + c] * x[(row - lag) * ch + c];
+        dTaps[task] += (float)sum;
+    }
+}
+
+__global__ void k_dynconv_bwd_dyn(int batch, int seq, int ch, int kernel, int heads, const float* x, const float* dy, float* dDyn) {
+    int perHead = ch / heads;
+    GRID_STRIDE(idx, (i64)batch * seq * heads * kernel) {
+        int lag = (int)(idx % kernel);
+        int h = (int)(idx / kernel % heads);
+        i64 row = idx / kernel / heads;
+        int t = (int)(row % seq);
+        if (lag > t) continue;
+        double sum = 0;
+        for (int c = h * perHead; c < (h + 1) * perHead; c++) sum += (double)dy[row * ch + c] * x[(row - lag) * ch + c];
+        dDyn[idx] += (float)sum;
+    }
+}
+
+AMQT_EXPORT int amqt_dynconv_fwd(int batch, int seq, int ch, int kernel, int heads, const float* x, const float* taps, const float* dyn, float* y) {
+    k_dynconv_fwd<<<Blocks((i64)batch * seq * ch), 256>>>(batch, seq, ch, kernel, heads, x, taps, dyn, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_dynconv_bwd(int batch, int seq, int ch, int kernel, int heads, const float* x, const float* taps, const float* dyn,
+    const float* dy, float* dx, float* dTaps, float* dDyn) {
+    i64 rows = (i64)batch * seq;
+    k_dynconv_bwd_x<<<Blocks(rows * ch), 256>>>(batch, seq, ch, kernel, heads, taps, dyn, dy, dx);
+    k_dynconv_bwd_taps<<<Blocks((i64)kernel * ch, 64), 64>>>(rows, seq, ch, kernel, x, dy, dTaps);
+    k_dynconv_bwd_dyn<<<Blocks(rows * heads * kernel), 256>>>(batch, seq, ch, kernel, heads, x, dy, dDyn);
+    return Status();
+}
+
+// ── dilated depthwise causal convolution ─────────────────────────────────
+
+__global__ void k_dilconv_fwd(int batch, int seq, int ch, int kernel, int dilation, const float* x, const float* w, float* y) {
+    GRID_STRIDE(idx, (i64)batch * seq * ch) {
+        int c = (int)(idx % ch);
+        i64 row = idx / ch;
+        int t = (int)(row % seq);
+        double sum = 0;
+        for (int j = 0; j < kernel; j++) {
+            int back = (kernel - 1 - j) * dilation;
+            if (t >= back) sum += (double)w[c * kernel + j] * x[(row - back) * ch + c];
+        }
+        y[idx] = (float)sum;
+    }
+}
+
+__global__ void k_dilconv_bwd_x(int batch, int seq, int ch, int kernel, int dilation, const float* w, const float* dy, float* dx) {
+    GRID_STRIDE(idx, (i64)batch * seq * ch) {
+        int c = (int)(idx % ch);
+        i64 row = idx / ch;
+        int t = (int)(row % seq);
+        double sum = 0;
+        for (int j = 0; j < kernel; j++) {
+            int ahead = (kernel - 1 - j) * dilation;
+            if (t + ahead < seq) sum += (double)w[c * kernel + j] * dy[(row + ahead) * ch + c];
+        }
+        dx[idx] += (float)sum;
+    }
+}
+
+__global__ void k_dilconv_bwd_w(i64 rows, int seq, int ch, int kernel, int dilation, const float* x, const float* dy, float* dw) {
+    GRID_STRIDE(task, (i64)ch * kernel) {
+        int c = (int)(task / kernel), j = (int)(task % kernel);
+        int back = (kernel - 1 - j) * dilation;
+        double sum = 0;
+        for (i64 row = 0; row < rows; row++)
+            if (row % seq >= back) sum += (double)dy[row * ch + c] * x[(row - back) * ch + c];
+        dw[task] += (float)sum;
+    }
+}
+
+AMQT_EXPORT int amqt_dilconv_fwd(int batch, int seq, int ch, int kernel, int dilation, const float* x, const float* w, float* y) {
+    k_dilconv_fwd<<<Blocks((i64)batch * seq * ch), 256>>>(batch, seq, ch, kernel, dilation, x, w, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_dilconv_bwd(int batch, int seq, int ch, int kernel, int dilation, const float* x, const float* w,
+    const float* dy, float* dx, float* dw) {
+    i64 rows = (i64)batch * seq;
+    k_dilconv_bwd_x<<<Blocks(rows * ch), 256>>>(batch, seq, ch, kernel, dilation, w, dy, dx);
+    k_dilconv_bwd_w<<<Blocks((i64)ch * kernel, 64), 64>>>(rows, seq, ch, kernel, dilation, x, dy, dw);
+    return Status();
+}
+
+// ── signed root ──────────────────────────────────────────────────────────
+
+__global__ void k_sroot_fwd(i64 n, float floor, const float* x, float* y) {
+    GRID_STRIDE(i, n) {
+        float v = x[i];
+        float s = v > 0.f ? 1.f : (v < 0.f ? -1.f : 0.f);
+        y[i] = s * sqrtf(fmaxf(fabsf(v), floor));
+    }
+}
+
+__global__ void k_sroot_bwd(i64 n, float floor, const float* x, const float* dy, float* dx) {
+    GRID_STRIDE(i, n) {
+        float a = fabsf(x[i]);
+        if (a > floor) dx[i] += dy[i] * 0.5f / sqrtf(a);
+    }
+}
+
+AMQT_EXPORT int amqt_sroot_fwd(i64 n, float floor, const float* x, float* y) {
+    k_sroot_fwd<<<Blocks(n), 256>>>(n, floor, x, y);
+    return Status();
+}
+
+AMQT_EXPORT int amqt_sroot_bwd(i64 n, float floor, const float* x, const float* dy, float* dx) {
+    k_sroot_bwd<<<Blocks(n), 256>>>(n, floor, x, dy, dx);
+    return Status();
+}
+
+// ── softmax attention with a relative score bias and sink logits ─────────
+
+// One row of one sequence's scores (row = h·seq + i): the cap, the bias
+// profile[i, h, i − j], the mask, the softmax with the sink in its denominator.
+__global__ void k_attnx_softmax(int seq, int heads, float* p, float* capped, float cap, int causal, int window,
+    const float* profile, int extent, const float* sinks) {
+    i64 row = blockIdx.x;
+    int i = (int)(row % seq);
+    int h = (int)(row / seq);
+    float* pr = p + row * seq;
+    float sink = sinks ? sinks[(i64)i * heads + h] : -INFINITY;
+    float mx = sink;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) {
+        bool masked = (causal && j > i) || (window > 0 && i - j >= window);
+        float s = pr[j];
+        if (cap > 0.f) { s = cap * tanhf(s / cap); if (capped) capped[row * seq + j] = s; }
+        int dist = i - j;
+        if (profile && dist >= 0 && dist < extent) s += profile[((i64)i * heads + h) * extent + dist];
+        s = masked ? -INFINITY : s;
+        pr[j] = s;
+        mx = fmaxf(mx, s);
+    }
+    mx = block_max(mx);
+    double sum = 0;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) {
+        float e = pr[j] == -INFINITY ? 0.f : expf(pr[j] - mx);
+        pr[j] = e;
+        sum += e;
+    }
+    sum = block_sum(sum);
+    if (sinks) sum += exp((double)sink - mx);
+    float inv = sum > 0 ? (float)(1.0 / sum) : 0.f;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) pr[j] *= inv;
+}
+
+// dS = P ⊙ (dP − Σ P·dP): into the bias profile as it is, then through the cap
+// and the scale in place over dP; the sink's logit takes −(1 − Σ P)·Σ P·dP.
+__global__ void k_attnx_softmax_bwd(int seq, int heads, const float* p, float* dp, const float* capped, float cap, float scale,
+    float* dProfile, int extent, float* dSinks) {
+    i64 row = blockIdx.x;
+    int i = (int)(row % seq);
+    int h = (int)(row / seq);
+    const float* pr = p + row * seq;
+    float* dr = dp + row * seq;
+    double dot = 0, mass = 0;
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) { dot += (double)pr[j] * dr[j]; mass += pr[j]; }
+    dot = block_sum(dot);
+    mass = block_sum(mass);
+    if (dSinks && threadIdx.x == 0) dSinks[(i64)i * heads + h] += (float)(-(1.0 - mass) * dot);
+    for (int j = threadIdx.x; j < seq; j += blockDim.x) {
+        float g = (float)(pr[j] * (dr[j] - dot));
+        int dist = i - j;
+        if (dProfile && dist >= 0 && dist < extent) dProfile[((i64)i * heads + h) * extent + dist] += g;
+        if (capped) { float t = capped[row * seq + j] / cap; g *= 1.f - t * t; }
+        dr[j] = g * scale;
+    }
+}
+
+// As amqt_attn_fwd; profile [B·T, Hq·extent] and sinks [B·T, Hq] may be null.
+AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped,
+    const float* profile, int extent, const float* sinks) {
+    int group = qHeads / kvHeads;
+    int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
+    i64 tt = (i64)seq * seq;
+    for (int b = 0; b < batch; b++) {
+        const float* qb = q + (i64)b * seq * qDim;
+        const float* kb = k + (i64)b * seq * kvDim;
+        const float* vb = v + (i64)b * seq * kvDim;
+        float* pb = probs + (i64)b * qHeads * tt;
+        for (int j = 0; j < group; j++) {
+            int s = GemmBatched(0, 1, seq, seq, headDim, scale,
+                qb + j * headDim, qDim, (i64)group * headDim,
+                kb, kvDim, headDim,
+                0.f, pb + (i64)j * tt, seq, (i64)group * tt, kvHeads);
+            if (s) return s;
+        }
+        int threads = seq >= 1024 ? 1024 : (seq >= 256 ? 256 : 64);
+        k_attnx_softmax<<<(unsigned)(qHeads * seq), threads>>>(seq, qHeads, pb, capped ? capped + (i64)b * qHeads * tt : nullptr,
+            cap, causal, window, profile ? profile + (i64)b * seq * qHeads * extent : nullptr, extent,
+            sinks ? sinks + (i64)b * seq * qHeads : nullptr);
+        for (int j = 0; j < group; j++) {
+            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+                pb + (i64)j * tt, seq, (i64)group * tt,
+                vb, kvDim, headDim,
+                0.f, o + (i64)b * seq * qDim + j * headDim, qDim, (i64)group * headDim, kvHeads);
+            if (s) return s;
+        }
+    }
+    return Status();
+}
+
+// scratch: [Hq·T, T] floats.
+AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
+    const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
+    float* dq, float* dk, float* dv, float* scratch, float* dProfile, int extent, float* dSinks) {
+    int group = qHeads / kvHeads;
+    int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
+    i64 tt = (i64)seq * seq;
+    int threads = seq >= 1024 ? 1024 : (seq >= 256 ? 256 : 64);
+    for (int b = 0; b < batch; b++) {
+        i64 qo = (i64)b * seq * qDim, ko = (i64)b * seq * kvDim;
+        const float* pb = probs + (i64)b * qHeads * tt;
+        for (int j = 0; j < group; j++) {
+            int s = GemmBatched(0, 1, seq, seq, headDim, 1.f,
+                dOut + qo + j * headDim, qDim, (i64)group * headDim,
+                v + ko, kvDim, headDim,
+                0.f, scratch + (i64)j * tt, seq, (i64)group * tt, kvHeads);
+            if (s) return s;
+            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+                pb + (i64)j * tt, seq, (i64)group * tt,
+                dOut + qo + j * headDim, qDim, (i64)group * headDim,
+                1.f, dv + ko, kvDim, headDim, kvHeads);
+            if (s) return s;
+        }
+        k_attnx_softmax_bwd<<<(unsigned)(qHeads * seq), threads>>>(seq, qHeads, pb, scratch,
+            capped ? capped + (i64)b * qHeads * tt : nullptr, cap, scale,
+            dProfile ? dProfile + (i64)b * seq * qHeads * extent : nullptr, extent,
+            dSinks ? dSinks + (i64)b * seq * qHeads : nullptr);
+        for (int j = 0; j < group; j++) {
+            int s = GemmBatched(0, 0, seq, headDim, seq, 1.f,
+                scratch + (i64)j * tt, seq, (i64)group * tt,
+                k + ko, kvDim, headDim,
+                1.f, dq + qo + j * headDim, qDim, (i64)group * headDim, kvHeads);
+            if (s) return s;
+            s = GemmBatched(1, 0, seq, headDim, seq, 1.f,
+                scratch + (i64)j * tt, seq, (i64)group * tt,
+                q + qo + j * headDim, qDim, (i64)group * headDim,
+                1.f, dk + ko, kvDim, headDim, kvHeads);
+            if (s) return s;
+        }
+    }
+    return Status();
+}

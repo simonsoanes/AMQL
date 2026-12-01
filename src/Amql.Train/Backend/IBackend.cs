@@ -134,7 +134,7 @@ public readonly record struct DeltaShape(int Batch, int Seq, int Heads, int KeyD
 /// <see cref="CudaBackend"/> (amql_cuda.dll). Every backward kernel ADDS into its
 /// gradient outputs, so a tensor read by several ops collects all of them.
 /// </summary>
-public interface IBackend : IDisposable
+public partial interface IBackend : IDisposable
 {
     DeviceKind Kind { get; }
     string Describe();

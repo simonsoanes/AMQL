@@ -172,6 +172,10 @@ public sealed class PackedExpertStack
     public string Form => _plain is not null ? "plain" : _factor is not null ? "NVFP4" : "MXFP8";
 
     /// <summary>Resolves a packed operand in whichever format it is stored.</summary>
+    /// <summary>A stack held as f32 values, [experts·rows, cols].</summary>
+    public static PackedExpertStack FromF32(int experts, int rows, int cols, float[] values) =>
+        new(experts, rows, cols, RowMatrix.FromF32(values, checked(experts * rows), cols));
+
     public static PackedExpertStack Load(OperandStore store, PackedOperand operand, int experts, int rows, int cols)
     {
         var e = operand.Elements;
@@ -350,6 +354,20 @@ public sealed class RowOperands
         {
             if (!_experts.TryGetValue(operand.Elements, out var stack))
             {
+                var e = operand.Elements;
+                if (_patch is not null && _patch.TryGet(e.ObjectId, e.TensorName, out _))
+                {
+                    // A patched stack is held widened, with its delta added (a trained one).
+                    var r = _store.Resolve(e);
+                    if (operand.Scale is not null || operand.Amax is not null || operand.Denominator is not null)
+                    {
+                        throw new UnsupportedOperatorException(
+                            $"'{e.ObjectId}/{e.TensorName}' is a scaled low-precision expert stack: a patch on it has no managed form");
+                    }
+                    stack = PackedExpertStack.FromF32(experts, rows, cols, Patched(e, r.Dtype, r.Payload)!);
+                    _experts[e] = stack;
+                    return stack;
+                }
                 stack = PackedExpertStack.Load(_store, operand, experts, rows, cols);
                 _experts[operand.Elements] = stack;
             }

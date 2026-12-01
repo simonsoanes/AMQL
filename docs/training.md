@@ -44,10 +44,37 @@ covers any family AMQL runs with these operators:
 | Gated short convolution (LFM) | exact |
 | Dense FFN, gated or not: SiLU, GELU (tanh), ReLU | exact |
 | Output head (tied or not), multiplier, final softcap, cross-entropy | a few hundred rows at a time, so `[rows, vocab]` logits never exist whole |
+| Depth loops and visit schedules: a block of layers run several passes with the same weights | each visit is a layer over the whole sequence; a shared weight's gradient collects over every visit |
+| Block residuals, depth mixes over the bank of block inputs, message gates from the previous pass | built from norms, row softmax and products; gradients reach the bank and the previous pass |
+| Conditioned attention: separate q/k/v inputs, query channel scale, length clips, position log-scaling, key/value residual convolutions (static or token-dependent taps), relative score bias, sink logits, output gate projection | the bias and sinks inside the attention kernel; the clips exact (a kink at the threshold) |
+| Routed experts: softmax or sigmoid scores, top-k, normalised over the chosen, route, expert and selection scales, router input norm and scale | the choice of experts is made on the host from the scores, as the runtime makes it, and is not differentiated; gradients reach the chosen experts and, through their weights, the router |
+| Expert FFNs: per-expert or packed (one tensor per projection), gated or softcapped GLU; shared and gated shared experts; experts beside a dense FFN | each expert over the rows that chose it |
+| Multi-stream gated residuals (hyper-connections), the final read in place of a final norm | exact |
+| Hashed n-gram embedding: sharded tables, keyed gates per stream, dilated convolution | the hashing on the host |
+| Block-sparse attention | the indexer's choice of key blocks made on the host as the runtime makes it, the other keys masked; the indexer's own weights take no gradient |
 
-`train check` names anything a model has that this does not yet cover; today that is routed experts
-(MoE), hyper-connections, depth loops and block residuals, n-gram embeddings, block-sparse attention
-and the conditioned-attention extras (sinks, relative bias, key/value convolutions).
+A plan with a depth loop, a block residual or a row-exact operator is trained as the runtime's
+row-exact path computes it (one visit after another, each visit with its own cache slot), and is
+refused where that path refuses it. Weights that only steer a choice (the experts' selection bias,
+the sparse indexer) are carried but get no gradient. The runtime reads a hashed n-gram table a row at
+a time and refuses a patch on it, so a run that trains those tables is served with `--bake`, or
+freezes them (`--freeze ngram_embedding`; they are also most of such a model's optimiser memory).
+
+`train check` names anything a model has that this does not yet cover; today that is masked diffusion,
+experts with a clamped GLU gate, packed experts stored in a scaled low-precision format (NVFP4, MXFP8
+stacks with their scales: training needs them widened first), gated ReLU, an unresolved position
+policy, a residual convolution with token-dependent taps on a sub-block's output, and anything the
+row-exact path itself refuses.
+
+Coverage is tested on the arch-zoo models (`TrainArchTests`): a looped model with block residuals,
+message gates and conditioned attention over sigmoid-routed packed experts; Mixtral, OLMoE, Qwen2-MoE
+and Qwen3-MoE routing; experts beside a dense FFN; hyper-connections with an n-gram embedding and
+block-sparse attention, in f32 and from NVFP4 storage. For each: the logits against the runtime's
+(within 3e-5), every trained weight's largest-gradient element and one more against central
+differences with and without recomputation (the choices replayed, so a probe does not straddle a
+change of expert), CUDA against CPU, and a trained patch served by the runtime. The CUDA comparison
+is skipped for the hyper-connection models, whose 16-wide delta-rule value heads the device kernel
+does not take (it needs multiples of 32); their other operators are compared on the device one by one.
 
 Every weight is trained unless narrowed: `--train-only <regex>` and `--freeze <regex>` match the
 weight's key (`objectId/tensorName`, as in a patch), and may be given several times. Freezing the
@@ -184,3 +211,9 @@ Full-parameter AdamW in f32 holds four copies of every trained weight (the weigh
 two moments): 16 bytes a parameter, 13.6 GB for Qwen 3.5 0.8B. Activations with recomputation are
 one layer's at a time plus each layer's input; attention probabilities are `batch × heads × seq²`
 floats for the layer being recomputed.
+
+A looped model keeps each visit's input (and its bank of block inputs) rather than each layer's, so
+a loop of 4 layers run 3 times holds 12 visit inputs. Attention with a relative bias or a sparse
+key mask adds a `batch × seq × heads × extent` (or `× seq`) profile beside the probabilities. Routed
+experts allocate per step only for the rows each chosen expert runs, but every expert's weights,
+gradient and moments are held, used or not.

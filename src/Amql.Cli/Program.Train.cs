@@ -517,15 +517,29 @@ internal static partial class Program
             tokens = ids.Length;
         }
 
-        // The runtime's logits.
-        var rt = new GenericRuntime(plan, store);
-        var positions = Enumerable.Range(0, tokens).ToArray();
-        var hidden = rt.Embed(ids);
-        for (int l = 0; l < plan.Layers.Count; l++)
+        // The runtime's logits (a plan run by visit steps a token at a time through its schedule).
+        float[] expected;
+        if (plan.RunsByVisit)
         {
-            hidden = rt.RunLayerInternal(hidden, l, positions, positions, appendKv: true);
+            using var session = new DecodeSession(plan, store) { AllowGpuEngine = false };
+            var rows = new List<float>(session.Prefill([ids[0]]).FirstRow().ToArray());
+            for (int t = 1; t < tokens; t++)
+            {
+                rows.AddRange(session.Step(ids[t]).FirstRow().ToArray());
+            }
+            expected = rows.ToArray();
         }
-        var expected = rt.FinalNormAndHead(hidden).Data;
+        else
+        {
+            var rt = new GenericRuntime(plan, store);
+            var positions = Enumerable.Range(0, tokens).ToArray();
+            var hidden = rt.Embed(ids);
+            for (int l = 0; l < plan.Layers.Count; l++)
+            {
+                hidden = rt.RunLayerInternal(hidden, l, positions, positions, appendKv: true);
+            }
+            expected = rt.FinalNormAndHead(hidden).Data;
+        }
 
         var backend = TrainDevice(args);
         Console.WriteLine($"device:  {backend.Describe()}");

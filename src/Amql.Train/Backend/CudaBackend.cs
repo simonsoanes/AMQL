@@ -71,7 +71,7 @@ internal static class TrainNative
 /// amql_train.cu, products through cuBLAS in f32 (TF32 only when asked).
 /// Freed blocks are kept by size and reused, as the same shapes recur every step.
 /// </summary>
-public sealed class CudaBackend : IBackend
+public sealed partial class CudaBackend : IBackend
 {
     private readonly Dictionary<long, Stack<IntPtr>> _free = new();
     private long _allocated;
