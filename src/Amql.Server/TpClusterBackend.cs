@@ -78,6 +78,7 @@ public sealed class TpClusterBackend : IClusterBackend
             DeviceGate = GateOver(options.DeviceGate),
             MakeRoom = (bytes, ct) => MakeRoomAsync(options.Host, bytes, ct),
             Log = Log,
+            PageRoot = PageRoot,
         });
         node.MembershipEnded += (m, reason) => MembershipEnded?.Invoke(Describe(m), reason);
         _node = node;
@@ -109,6 +110,11 @@ public sealed class TpClusterBackend : IClusterBackend
         }
     }
 
+    /// <summary>Where this host's memberships and coordinated clusters keep the pages of saved marks:
+    /// a folder under the server's KV folder (<c>--kv-dir</c>), a folder per membership in it; with
+    /// none, the system temp folder's (TpPages.DefaultRoot).</summary>
+    internal static string? PageRoot => KvPaging.DiskRoot is { } root ? Path.Combine(root, "_cluster-pages") : null;
+
     private static string Gb(long bytes) => (bytes / (double)(1L << 30)).ToString("F2", CultureInfo.InvariantCulture) + " GiB";
 
     public async Task<IDistributedModel> FormAsync(ClusterFormRequest request, CancellationToken cancel)
@@ -126,6 +132,7 @@ public sealed class TpClusterBackend : IClusterBackend
             Model = request.ModelId,
             Lineage = request.Lineage,
             Log = line => Log($"{request.ModelId}: {line.TrimEnd()}"),
+            PageRoot = PageRoot,
         };
         long planned = request.PlannedContext ?? ModelContext(request.ContainerPath, request.Context);
         TpCluster cluster;

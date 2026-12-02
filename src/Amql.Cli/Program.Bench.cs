@@ -93,6 +93,10 @@ internal static partial class Program
             BatchBench(session, prompt, steps, int.Parse(batchText));
             return 0;
         }
+        if (HasOption(args, "--page"))
+        {
+            return PageBench(session, prompt, steps, repeat);
+        }
 
         var prefillRates = new List<double>();
         var decodeRates = new List<double>();
@@ -113,6 +117,89 @@ internal static partial class Program
         }
         Console.WriteLine($"memory:    {ProcessMemoryLine()}");
         return 0;
+    }
+
+    /// <summary>
+    /// <c>--page</c>: a sequence's mark after the prompt saved (SaveMark: on one engine to a file in
+    /// the temp folder, on a cluster each node's part to its own disk) and restored, R times: the time
+    /// and bytes of each, and whether the restored sequence's prompt end and greedy steps equal the
+    /// sequence's own after a rewind, bit for bit (the state comes back exactly).
+    /// </summary>
+    private static int PageBench(DecodeSession session, int[] prompt, int steps, int repeat)
+    {
+        var engine = session.DeviceEngine() ?? throw new CliException($"--page needs the GPU engine ({session.GpuRefusal})");
+        if (prompt.Length < 2)
+        {
+            throw new CliException("--page needs a prompt of at least 2 tokens");
+        }
+        var seq = engine.NewSequence();
+        engine.Prefill(seq, prompt.AsSpan(0, prompt.Length - 1));
+        engine.Mark(seq);
+        int[] last = [prompt[^1]];
+        var logits = engine.Prefill(seq, last);
+        var tokens = new List<int>();
+        for (int s = 0; s < steps; s++)
+        {
+            tokens.Add(Sampler.ArgMax(logits));
+            logits = engine.Step(new[] { seq }, [tokens[^1]])[0];
+        }
+        ulong Run(GpuSequence s)
+        {
+            ulong sum = 0;
+            void Add(float[] row)
+            {
+                foreach (float v in row)
+                {
+                    sum = (sum ^ (uint)BitConverter.SingleToInt32Bits(v)) * 0x100000001B3UL;
+                }
+            }
+            Add(engine.Prefill(s, last));
+            foreach (int t in tokens)
+            {
+                Add(engine.Step(new[] { s }, [t])[0]);
+            }
+            return sum;
+        }
+        engine.Rewind(seq);
+        ulong expected = Run(seq);
+        string file = Path.Combine(Path.GetTempPath(), $"amql-page-bench-{Environment.ProcessId}.bin");
+        bool same = true;
+        try
+        {
+            for (int r = 0; r < repeat; r++)
+            {
+                var clock = Stopwatch.StartNew();
+                long bytes;
+                Stream saved = engine.IsDistributed ? new MemoryStream() : new FileStream(file, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1 << 20);
+                using (saved)
+                {
+                    engine.SaveMark(seq, saved);
+                    saved.Flush();
+                    double saveMs = clock.Elapsed.TotalMilliseconds;
+                    saved.Position = 0;
+                    bytes = engine.IsDistributed ? engine.PagedBytes(saved) : saved.Length;
+                    saved.Position = 0;
+                    clock.Restart();
+                    var restored = engine.RestoreMark(saved);
+                    double restoreMs = clock.Elapsed.TotalMilliseconds;
+                    ulong got = Run(restored);
+                    same &= got == expected;
+                    engine.Release(restored);
+                    saved.Position = 0;
+                    engine.DropSavedMark(saved);
+                    Console.WriteLine($"page {r + 1}:    mark at {seq.MarkedAt:N0} tokens: saved in {saveMs:F1} ms, restored in {restoreMs:F1} ms, " +
+                                      $"{bytes / 1e6:F1} MB ({bytes / 1e6 / Math.Max(1e-6, saveMs / 1000):F0} MB/s out, {bytes / 1e6 / Math.Max(1e-6, restoreMs / 1000):F0} MB/s in); " +
+                                      $"after the restore {(got == expected ? "the same logits, bit for bit" : "DIFFERENT logits")}");
+                }
+            }
+        }
+        finally
+        {
+            File.Delete(file);
+            engine.Release(seq);
+        }
+        Console.WriteLine($"page:      {(same ? "every restore continued bit for bit as the rewound sequence" : "a restore did NOT continue as the rewound sequence")}");
+        return same ? 0 : 1;
     }
 
     /// <summary>

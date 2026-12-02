@@ -188,12 +188,10 @@ behaves exactly as before.
 
 **What a distributed model does not do.** It is a chat model served by the batch scheduler like a local one
 (continuous batching, prompt prefixes kept and rewound, fork-and-vote, contrast, Entail adapters, tools,
-constraints, memory packs, `--kv-format`), with these exceptions, each also listed under `distributed.not_supported`
-in `GET /v1/models/{id}` (with `"speculation": false`, `"kv_disk": false`, `"images": false`):
+constraints, memory packs, `--kv-format`, prompt state paged to disk), with these exceptions, each also listed under
+`distributed.not_supported` in `GET /v1/models/{id}` (with `"speculation": false`, `"images": false`):
 
 - no speculative decoding: no drafter or MTP head is loaded across nodes, so suffix drafts do not run either;
-- no prompt state paged to disk (`--kv-disk`, `kv_dir`): a mark cannot be saved from the nodes; kept prompts stay
-  in GPU memory, as without `--kv-disk`;
 - no images: the vision tower does not run across nodes (the model loads, reading text);
 - not served a request at a time: with `--no-batch`, or an adapter that cannot run once per request, the load
   fails with the reason (a request held for its whole length would hold the device lock across link waits);
@@ -620,6 +618,19 @@ carries on bit for bit as the one saved, drafter included (`KvPagingTests`).
   prefills an 18k-token prompt in 1.5-2.9 s, against ~1.2 GB to read back.
 - **Privacy:** the files hold the conversation in a recoverable form. Keep the folder on a disk only the server's
   account can read; deleting a file on an SSD does not erase its blocks.
+- **A distributed model** ([clusters](#clusters)) pages too: `kv_disk` in `GET /v1/models/{id}` is true when it
+  has a disk tier. Each node writes its own part of the state (its heads' KV, its linear-attention heads' state and
+  conv history) to its own disk, and the model's folder holds the coordinator's record of where (the nodes, the
+  plan's fingerprint, each node's bytes). A node's parts go in a folder per membership under its own KV folder
+  (`<--kv-dir>/_cluster-pages`, or `amql-tp-pages` under the temp folder without `--kv-dir`; `tp-worker
+  --page-dir`), removed when the membership ends; a restarted node removes its stale folders at the next join for
+  the same coordinator and model, and any left over a day at start. The disk budget counts every node's bytes,
+  and so does the GPU budget (a kept sequence's memory on every node). A restore first asks every node whether it
+  holds its part whole under the same plan, and is refused (the prompt is prefilled) naming the node that does not,
+  before any node changes; a node failing during the restore itself fails the cluster as a failed step does. The
+  records name the cluster's formation, so those of an earlier formation are deleted at load (their pages went with
+  its memberships), and kept sequences are not paged at shutdown (the pages would go with the release).
+  See [Tensor parallelism](tensor-parallel.md#kv-paging-across-nodes).
 
 The log (stderr) names each page-out, restore, expiry and release.
 

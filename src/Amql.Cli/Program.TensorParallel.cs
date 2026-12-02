@@ -9,7 +9,7 @@ namespace Amql.Cli;
 
 // ── tensor parallelism on the command line (docs/tensor-parallel.md) ──────────
 //
-//   amql-cli tp-worker --listen ip:port --cluster-key K [--capacity GB] [--device N]
+//   amql-cli tp-worker --listen ip:port --cluster-key K [--capacity GB] [--device N] [--page-dir DIR]
 //   amql-cli generate|bench <container> … --tp host:port[,…] --tp-local d[,…]
 //            [--tp-key K] [--tp-capacity GB[,…]] [--tp-context N] [--tp-plan] [--tp-divide all|none|experts,…]
 //
@@ -274,6 +274,7 @@ internal static partial class Program
             CoordinatorTimeout = TimeSpan.FromSeconds(IntOption(args, "--timeout", 60)),
             Log = line => Console.WriteLine(line),
             Training = TrainWorkerHost(args),   // training memberships (Program.TrainParallel.cs)
+            PageRoot = OptionValue(args, "--page-dir"),   // saved marks' pages, a folder per membership (default: the temp folder's)
         };
         var node = TpNode.Start(listen, options);
         Console.WriteLine($"tp-worker: listening on {node.EndPoint}");
