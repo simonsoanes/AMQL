@@ -66,6 +66,28 @@ internal static unsafe class CudaDriver
     public static delegate* unmanaged<ulong, void*, nuint, nint, int> cuMemcpyHtoDAsync;
     public static delegate* unmanaged<void*, ulong, nuint, nint, int> cuMemcpyDtoHAsync;
     public static delegate* unmanaged<ulong, ulong, nuint, nint, int> cuMemcpyDtoDAsync;
+    public static delegate* unmanaged<Memcpy2D*, nint, int> cuMemcpy2DAsync;
+
+    public const uint CU_MEMORYTYPE_DEVICE = 2;
+
+    /// <summary>CUDA_MEMCPY2D (v2): a pitched copy of <see cref="Height"/> rows of <see cref="WidthInBytes"/>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Memcpy2D
+    {
+        public nuint SrcXInBytes, SrcY;
+        public uint SrcMemoryType;
+        public nint SrcHost;
+        public ulong SrcDevice;
+        public nint SrcArray;
+        public nuint SrcPitch;
+        public nuint DstXInBytes, DstY;
+        public uint DstMemoryType;
+        public nint DstHost;
+        public ulong DstDevice;
+        public nint DstArray;
+        public nuint DstPitch;
+        public nuint WidthInBytes, Height;
+    }
     public static delegate* unmanaged<ulong, nint, ulong, nint, nuint, nint, int> cuMemcpyPeerAsync;
     public static delegate* unmanaged<ulong, byte, nuint, int> cuMemsetD8;
     public static delegate* unmanaged<nint*, uint, int> cuStreamCreate;
@@ -154,6 +176,7 @@ internal static unsafe class CudaDriver
                 cuMemcpyHtoDAsync = (delegate* unmanaged<ulong, void*, nuint, nint, int>)Get(lib, "cuMemcpyHtoDAsync_v2");
                 cuMemcpyDtoHAsync = (delegate* unmanaged<void*, ulong, nuint, nint, int>)Get(lib, "cuMemcpyDtoHAsync_v2");
                 cuMemcpyDtoDAsync = (delegate* unmanaged<ulong, ulong, nuint, nint, int>)Get(lib, "cuMemcpyDtoDAsync_v2");
+                cuMemcpy2DAsync = (delegate* unmanaged<Memcpy2D*, nint, int>)Get(lib, "cuMemcpy2DAsync_v2");
                 cuMemcpyPeerAsync = (delegate* unmanaged<ulong, nint, ulong, nint, nuint, nint, int>)Get(lib, "cuMemcpyPeerAsync");
                 cuMemsetD8 = (delegate* unmanaged<ulong, byte, nuint, int>)Get(lib, "cuMemsetD8_v2");
                 cuStreamCreate = (delegate* unmanaged<nint*, uint, int>)Get(lib, "cuStreamCreate");

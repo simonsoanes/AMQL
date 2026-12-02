@@ -1360,6 +1360,96 @@ public class TensorParallelGpuTests : IDisposable
         Assert.True(worst <= tolerance * Math.Max(1, scale), $"{what}: logits differ by {worst:G3} (largest {scale:G3})");
     }
 
+    /// <summary>
+    /// Column slices read into device memory (the whole tensor read straight to the device, its columns placed by
+    /// pitched copies there) give the bytes the host gather gives (the stored rows read a block at a time and cut
+    /// on the host, what a host destination still takes), bit for bit, for every stored form the direct read
+    /// serves: BF16, and raw NVFP4 and MXFP4 elements and block scales; one column range and several.
+    /// </summary>
+    [Fact]
+    public void Column_Slices_Gathered_On_The_Device_Are_The_Host_Gathers_Bytes()
+    {
+        if (!GpuAvailable() || !Amql.Cluster.Gpu.GpuDevice.Available)
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        const string stack = "target.decoder_stack";
+        const int rows = 300, cols = 256;
+        var spec = SyntheticModel.BuildSpec(new Dims());
+        var rng = new Random(5);
+        byte[] Bytes(long n, byte mask = 0xff)
+        {
+            var b = new byte[n];
+            rng.NextBytes(b);
+            for (int i = 0; i < b.Length; i++)
+            {
+                b[i] &= mask;
+            }
+            return b;
+        }
+        var tensors = spec.Representations.Single(r => r.ObjectId == stack).Tensors;
+        tensors.Add(new NamedTensorData { Name = "g.bf16", Dtype = Amql.Safetensors.Dtype.BF16, Shape = [rows, cols], Data = Bytes(rows * cols * 2, 0xBF) });
+        tensors.Add(new NamedTensorData { Name = "g.nvfp4", Dtype = Amql.Safetensors.Dtype.FP4, Shape = [rows, cols], Data = Bytes(rows * cols / 2) });
+        tensors.Add(new NamedTensorData { Name = "g.nvfp4_scale", Dtype = Amql.Safetensors.Dtype.F8_E4M3, Shape = [rows, cols / 16], Data = Bytes(rows * cols / 16, 0x77) });
+        tensors.Add(new NamedTensorData { Name = "g.mxfp4", Dtype = Amql.Safetensors.Dtype.FP4, Shape = [rows, cols], Data = Bytes(rows * cols / 2) });
+        tensors.Add(new NamedTensorData
+        {
+            Name = "g.mxfp4_scale", Dtype = Amql.Safetensors.Dtype.U8, Shape = [rows, cols / 32],
+            Data = Bytes(rows * cols / 32, 0x07).Select(b => (byte)(b + 120)).ToArray(),
+        });
+        string root = Path.Combine(dir.Path, "synthetic");
+        ContainerEncoder.Encode(root, spec);
+        using var container = Vindex3Container.Open(root);
+        using var store = container.CreateOperandStore();
+        var device = Amql.Cluster.Gpu.GpuDevice.Get(0);
+        int compared = 0;
+        foreach (var slice in new[] { new TensorSlice(true, 64, 96), new TensorSlice(true, [new(0, 32), new(96, 64), new(224, 32)]) })
+        {
+            foreach (string name in new[] { "g.bf16", "g.nvfp4", "g.mxfp4" })
+            {
+                var op = new OperandRef(stack, name);
+                Assert.True(store.ReadsDirect(stack, name), "the test container's segment should read directly");
+                var loader = new WeightLoader(store).WithSlices(new Dictionary<OperandRef, TensorSlice> { [op] = slice });
+                // Reads into a host buffer (the host gather) and into device memory (the device gather), then compared.
+                byte[] Host(long bytes, Func<Amql.Cluster.Memory.NativeBuffer, Task> read)
+                {
+                    using var host = Amql.Cluster.Memory.NativeBuffer.AllocateHost(bytes);
+                    read(host).GetAwaiter().GetResult();
+                    return host.AsSpan(0, (int)bytes).ToArray();
+                }
+                byte[] Device(long bytes, Func<Amql.Cluster.Memory.NativeBuffer, Task> read)
+                {
+                    using var on = Amql.Cluster.Memory.NativeBuffer.AllocateDevice(device, bytes);
+                    read(on).GetAwaiter().GetResult();
+                    var back = new byte[bytes];
+                    on.Read(0, back);
+                    return back;
+                }
+                if (name == "g.bf16")
+                {
+                    long bytes = (long)rows * slice.Count * 2;
+                    Assert.Equal(bytes, loader.DeviceBf16Bytes(op, rows, slice.Count));
+                    Assert.Equal(Host(bytes, b => loader.ReadStoredToAsync(op, b, 0)), Device(bytes, b => loader.ReadStoredToAsync(op, b, 0)));
+                    compared++;
+                    continue;
+                }
+                var layout = loader.DeviceRawFp4(op)!.Value;
+                Assert.Equal(slice.Count, layout.Cols);
+                using var hostScales = Amql.Cluster.Memory.NativeBuffer.AllocateHost(layout.ScaleBytes);
+                using var deviceScales = Amql.Cluster.Memory.NativeBuffer.AllocateDevice(device, layout.ScaleBytes);
+                var hostElements = Host(layout.ElementBytes, b => loader.ReadRawFp4ToAsync(op, b, 0, hostScales, 0));
+                var deviceElements = Device(layout.ElementBytes, b => loader.ReadRawFp4ToAsync(op, b, 0, deviceScales, 0));
+                Assert.Equal(hostElements, deviceElements);
+                var scalesBack = new byte[layout.ScaleBytes];
+                deviceScales.Read(0, scalesBack);
+                Assert.Equal(hostScales.AsSpan(0, (int)layout.ScaleBytes).ToArray(), scalesBack);
+                compared++;
+            }
+        }
+        Assert.Equal(6, compared);
+    }
+
     /// <summary>The shapes: (family, capacities of the coordinator then each worker, 4-bit).</summary>
     public static TheoryData<string, double[], string?> Shapes() => new()
     {

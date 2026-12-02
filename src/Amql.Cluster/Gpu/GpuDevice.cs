@@ -161,6 +161,21 @@ public sealed unsafe class GpuStream : IDisposable
         Check(cuMemcpyDtoDAsync(dst, src, (nuint)bytes, Handle), "cuMemcpyDtoDAsync");
     }
 
+    /// <summary>A pitched device-to-device copy: <paramref name="rows"/> rows of <paramref name="width"/> bytes,
+    /// read every <paramref name="srcPitch"/> bytes from <paramref name="src"/> and written every
+    /// <paramref name="dstPitch"/> bytes from <paramref name="dst"/> (a band of columns, gathered or placed).</summary>
+    public void CopyDeviceToDevice2D(ulong dst, long dstPitch, ulong src, long srcPitch, long width, long rows)
+    {
+        Device.Bind();
+        var copy = new Memcpy2D
+        {
+            SrcMemoryType = CU_MEMORYTYPE_DEVICE, SrcDevice = src, SrcPitch = (nuint)srcPitch,
+            DstMemoryType = CU_MEMORYTYPE_DEVICE, DstDevice = dst, DstPitch = (nuint)dstPitch,
+            WidthInBytes = (nuint)width, Height = (nuint)rows,
+        };
+        Check(cuMemcpy2DAsync(&copy, Handle), "cuMemcpy2DAsync");
+    }
+
     /// <summary>Records a marker after everything queued so far.</summary>
     public GpuEvent Record()
     {

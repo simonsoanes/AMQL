@@ -137,8 +137,8 @@ test configuration when there is only one card. One GPU per process needs no mul
 the native engine, and a fault in one device's process does not take the others' state with it.
 
 Every node loads its shard from its own copy of the container, reading only the byte ranges it holds
-(row slices are contiguous file ranges and go disk → GPU directly; column slices are gathered a block
-of rows at a time). The handshake compares the containers' identity (hashes of `index.json` and the
+(row slices are contiguous file ranges and go disk → GPU directly; a column slice's tensor is read whole
+to the device and its columns copied into place there). The handshake compares the containers' identity (hashes of `index.json` and the
 system graph) and the shard plan. Sending weights to a node that lacks the container is not done.
 
 All communication is `Amql.Cluster`: control as small messages (`SendAsync`/`ReceiveAsync`),
@@ -227,8 +227,10 @@ reads through a sliced `WeightLoader`, so the engine's upload code is unchanged:
 
 - row slices (Q/K/V, gate, up, their biases) of stored BF16 and raw NVFP4/MXFP4 are one contiguous
   range of the file each (elements and block scales), read straight into the device allocation;
-- column slices (O, down) are gathered a block of rows at a time on the host (64 MiB blocks) and
-  written to the device; a 4-bit column cut must fall on a block boundary (head widths and 32-row
+- column slices (O, down) of a tensor whose segment reads directly are read whole straight into a
+  device buffer and their columns copied into the allocation there (pitched copies; see
+  [Loose ends](#column-slices-gathered-on-the-device)); otherwise, and into host memory, they are
+  gathered a block of rows at a time on the host (64 MiB blocks) and written; a 4-bit column cut must fall on a block boundary (head widths and 32-row
   FFN units make it so) and is refused by name otherwise;
 - f32, FP8 or patched tensors take the managed path: rows read through the map, a patch's delta cut
   the same way (patches are sliced; the coordinator now sends the patch file to every node at the join, see [Weight patches](#weight-patches); before, `--tp` with `--patch` was refused because the nodes
@@ -785,7 +787,8 @@ layer's exchange, so the uneven clusters, whose small nodes held whole layers of
 before, now run 2,562 exchanges for 60 tokens instead of 1,525 (0.8B) and are slower (74 → 51 tok/s
 on the 0.8B, 46 → 33 on the 4B). The division is for a model whose linear-attention layers do not
 fit, or should not sit whole, on one card. Forming the 3-node 4B took 11.9 s against 4.0 s before
-(the output projections' column slices are gathered on the host; not investigated further).
+(the column slices' host gathers; since measured and fixed: 4.3-4.9 s, see
+[Loose ends](#column-slices-gathered-on-the-device)).
 
 **The local path** (`scripts/tp-local-path-check.sh`, base build then this build): the same four
 checksums (`61903d9638b2ebf0`, `0ba346f870114499` decode; `ce620150700a31e1`, `70918af478f94c89`
@@ -1251,6 +1254,40 @@ Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloadin
 `container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
 error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
 (`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
+
+### Loose ends (2026-12-02)
+
+Measured on the one RTX 5090, every node a process (`--tp-local`), 2026-12-02; *before* is c6a029c built
+from its own tree.
+
+#### Column slices gathered on the device
+
+**Cause.** With `AMQL_LOAD_TIMING=1` and a count added around the gathers, the 3-node qwen3.5-4b
+(`generate --tp-local 0,0`, three runs each): every node's column slices (64 tensors: the attention and
+linear-attention output projections and the FFN downs) read 2.18 GB of stored rows a block at a time on the
+building thread, one read in flight, and cut them on the host: 3.0 s of node 0's 4.0-4.3 s load and 3.8-4.8 s
+of each worker's 6.4-6.8 s; the 2.8 GB of row slices read straight to the device were already done by then
+(0.00 s waiting). The coordinator loads its own shard after the workers' joins, so the cluster formed in
+11.5-11.8 s (before: 11.5, 11.5, 11.8 s). It is not the division by head: `--tp-divide none` (1.68 GB of
+column gathers) formed in 10.2-10.7 s. Reading the rows through the page cache instead (so three processes
+on one machine read the drive once) was slower: page faults held each worker to ~0.25 GB/s (formed in
+14.1-15.2 s).
+
+**Fix.** A column slice whose segment reads directly and whose destination is device memory
+(`WeightLoader.DeviceColumns`): the whole stored tensor is read straight into a device buffer of its own (the
+storage engine's direct read, left in flight with the engine's other reads), then each range's columns are
+copied into the allocation by a pitched device-to-device copy (`cuMemcpy2DAsync`, new in `GpuStream`), and the
+buffer is freed. The bytes are moved, not computed, so the device holds what the host gather wrote; the
+buffers in flight are held to 512 MiB together. BF16 and raw NVFP4/MXFP4 (elements and scales) take it;
+f32, FP8 and patched tensors keep the managed path, and a host destination the host gather (with
+`AMQL_TP_HOST_GATHER=1` every column slice does, to compare). No CPU work is added: the copies are on the device.
+
+**After.** Shard loads 2.2-2.4 s on the workers and 1.2-1.9 s on node 0; formed in **4.3, 4.3, 4.9 s**
+(before 11.5-11.8). Each node still reads its column-sliced tensors whole (2.18 GB here), now at the direct
+read's rate. Test: `TensorParallelGpuTests.Column_Slices_Gathered_On_The_Device_Are_The_Host_Gathers_Bytes`
+(BF16, NVFP4 and MXFP4 elements and scales, one column range and three: the device's bytes equal the host
+gather's, byte for byte).
+
 
 ## Not in the first version
 

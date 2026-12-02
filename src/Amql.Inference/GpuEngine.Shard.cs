@@ -73,7 +73,7 @@ public sealed partial class GpuEngine
         if (Timing || Environment.GetEnvironmentVariable("AMQL_LOAD_TIMING") is "1")
         {
             Console.Error.WriteLine($"gpu-load: node {role.Node}'s shard on the device in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F2} s" +
-                $" ({engine.DirectBytes / 1e9:F2} GB read straight to the device)");
+                $" ({engine.DirectBytes / 1e9:F2} GB read straight to the device, {engine.DirectWaitSeconds:F2} s waiting on reads; {GatherStats.Describe()})");
         }
         return engine;
     }
