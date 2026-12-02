@@ -3226,9 +3226,10 @@ internal static partial class Program
                               [--seed 42] [--show-steps] [--no-early-stop] [--weights f32|bf16|mxfp4|disk]
               amql-cli bench <container-dir>
                               [--prompt-tokens 32] [--steps 64] [--repeat 3]
-                              [--weights f32|bf16|mxfp4|disk] [--profile] [--batch N]
+                              [--weights f32|bf16|mxfp4|disk] [--profile] [--batch N] [--page]
                             single-request prefill and decode tokens/s after a warm-up,
-                            with a checksum of the logits' bit patterns
+                            with a checksum of the logits' bit patterns; --page times saving
+                            and restoring the prompt's mark (KV paging) and checks the restore
                             generate and bench across several GPUs (tensor parallelism):
                               [--tp host:port[,…]] [--tp-local <device>[,…]] [--tp-key K]
                               [--tp-capacity GB[,GB…]] [--tp-context N] [--tp-plan]
@@ -3237,9 +3238,10 @@ internal static partial class Program
                             this process first, then each node (- for its default); the key
                             is also AMQL_CLUSTER_KEY; --tp-plan prints the shard plan and exits
               amql-cli tp-worker --listen ip:port [--cluster-key K] [--capacity GB] [--device N]
-                              [--containers <dir>[;…]] [--timeout 60]
+                              [--containers <dir>[;…]] [--timeout 60] [--page-dir DIR]
                             a node that only waits to be joined (the key, or AMQL_CLUSTER_KEY,
-                            is required; containers are found by path or by folder name)
+                            is required; containers are found by path or by folder name);
+                            --page-dir is where saved marks' pages go (default: under temp)
               amql-cli inspect-token <container-dir> <token>
                               [--tokens ctx,ids] [--neighbors 5] [--logits K]
                               [--tokenizer <checkpoint-dir>] [--component target]

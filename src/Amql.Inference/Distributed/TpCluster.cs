@@ -78,6 +78,11 @@ public sealed class TpClusterOptions
     /// <summary>The divisions the planner may make (every one by default; <see cref="ShardDivisions.None"/>
     /// places routed experts whole, as the first version did).</summary>
     public ShardDivisions Divisions { get; init; } = ShardDivisions.All;
+
+    /// <summary>Where the coordinator keeps its own part of its sequences' saved marks (each node keeps
+    /// its own, <see cref="TpNodeOptions.PageRoot"/>): a folder for the cluster under it, removed at
+    /// release. Null is a folder under the system's temp folder.</summary>
+    public string? PageRoot { get; init; }
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -95,8 +100,8 @@ public sealed record TpNodeStatus(int Node, string Address, string Name, long Ca
 /// A distributed engine goes wherever a <see cref="GpuEngine"/> does: hand it to a
 /// <see cref="DecodeSession"/> with <see cref="OpenSession"/>
 /// (<see cref="DecodeSession.UseDeviceEngine"/>), or use it directly (NewSequence, Prefill,
-/// StepInPlace, batches). What it cannot do it refuses by name: paging marks out, reading KV
-/// rows, calibration, taps, vision, plans that
+/// StepInPlace, batches, SaveMark/RestoreMark with each node's part on its own disk). What it
+/// cannot do it refuses by name: reading KV rows, calibration, taps, vision, plans that
 /// run by visit.
 /// </remarks>
 public sealed partial class TpCluster : IAsyncDisposable, IDisposable
@@ -161,6 +166,12 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
 
     /// <summary>The patch the model runs under, or null.</summary>
     public WeightPatch? Patch { get; private init; }
+
+    // The coordinator's folder for its part of saved marks.
+    private TpPages? Pages { get; init; }
+
+    /// <summary>The coordinator's folder for its part of saved marks (removed at release).</summary>
+    public string? PageFolder => Pages?.Folder;
 
     /// <summary>Each node's link to the coordinator: null for the coordinator, else the link's
     /// failure (null while it stands).</summary>
@@ -353,9 +364,23 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 }
                 engine.ExactPrefillByDefault = true;
             }
+            TpPages pages;
+            try
+            {
+                // The coordinator's part of saved marks, in a folder of its own (as each node's).
+                TpPages.Sweep(options.PageRoot, TimeSpan.FromDays(1), options.Log);
+                TpPages.CleanStale(options.PageRoot, options.Lineage, options.Model ?? name, options.Log);
+                pages = TpPages.Open(options.PageRoot, options.Lineage, options.Model ?? name, id, 0);
+                engine.TpPageDir = pages.Folder;
+            }
+            catch
+            {
+                engine.Dispose();
+                throw;
+            }
             var nodes = new List<TpNodeStatus> { new(0, "local", Environment.MachineName, plan.Capacities[0], plan.Bytes[0], "") };
             nodes.AddRange(connected.Select(p => new TpNodeStatus(p.Node, p.Address, p.Link.Peer.Node, plan.Capacities[p.Node], plan.Bytes[p.Node], p.Link.Description)));
-            formed = new TpCluster(id, container, store, full, plan, links, engine, nodes) { Patch = patch };
+            formed = new TpCluster(id, container, store, full, plan, links, engine, nodes) { Patch = patch, Pages = pages };
             if (links.Faulted is { } early)
             {
                 formed.OnFault(early);   // a link that dropped while the engine was built
@@ -611,7 +636,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
         finally
         {
-            _links.Dispose();   // the workers see their links close and free their shards
+            _links.Dispose();   // the workers see their links close and free their shards (and pages)
+            Pages?.Dispose();
             Store.Dispose();
             Container.Dispose();
         }

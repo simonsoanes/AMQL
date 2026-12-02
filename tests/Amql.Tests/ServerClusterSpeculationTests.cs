@@ -138,6 +138,10 @@ public sealed class ServerClusterSpeculationTests : IClassFixture<ServerClusterT
         var x = (await a.Send(HttpMethod.Get, "/v1/models/x")).Body;
         Assert.True(x["speculation"]!.GetValue<bool>(), x.ToJsonString());
         Assert.DoesNotContain("speculative", x["distributed"]!["not_supported"]!.ToJsonString());
+        // The plan route shows the drafter among the coordinator's fixed pieces.
+        var planned = (await a.Send(HttpMethod.Get, "/v1/models/x/cluster")).Body;
+        Assert.Contains(", the drafter ", planned["plan_text"]!.GetValue<string>());
+        Assert.True(planned["plan"]!.ToJsonString().Contains("DrafterBytes"), planned["plan"]!.ToJsonString());
 
         // One at a time: each reply runs alone and speculates.
         foreach (var p in Prompts)

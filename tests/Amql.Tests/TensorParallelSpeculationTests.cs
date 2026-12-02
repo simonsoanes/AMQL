@@ -191,6 +191,197 @@ public class TensorParallelSpeculationTests : IDisposable
 
     // ── on the device ────────────────────────────────────────────────────────
 
+    /// <summary>A cluster of the container over two nodes (the second in process), paging to
+    /// <paramref name="pages"/>; <paramref name="drafter"/> false forms it as <c>AMQL_MTP=0</c> would.</summary>
+    private static async Task<(TpCluster Cluster, TpNode Node)> FormPaged(string containerDir, string pages, bool drafter)
+    {
+        var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions { Key = "sesame", Link = Tcp, PageRoot = pages });
+        string? before = Environment.GetEnvironmentVariable("AMQL_MTP");
+        if (!drafter)
+        {
+            Environment.SetEnvironmentVariable("AMQL_MTP", "0");
+        }
+        try
+        {
+            var cluster = await TpCluster.FormAsync(containerDir,
+                new TpClusterOptions { CoordinatorCapacityBytes = 1L << 30, Link = Tcp, KvFormat = "f32", PageRoot = pages, VocabularyUnitRows = Unit },
+                [new TpPeer { EndPoint = node.EndPoint, CapacityBytes = 1L << 30 }], "sesame", 2048);
+            return (cluster, node);
+        }
+        catch
+        {
+            await node.DisposeAsync();
+            throw;
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AMQL_MTP", before);
+        }
+    }
+
+    /// <summary>Drafts, verifies and accepts <paramref name="cycles"/> times from <paramref name="token"/>:
+    /// the drafts of each cycle, every verify row's logits, and the next token.</summary>
+    private static (List<int[]> Drafts, List<float[]> Logits, int Next) Speculate(GpuEngine e, GpuSequence seq, int token, int cycles, int k)
+    {
+        var drafts = new List<int[]>();
+        var logits = new List<float[]>();
+        for (int c = 0; c < cycles; c++)
+        {
+            var proposal = e.Draft(seq, token, k);
+            drafts.Add(proposal);
+            var rows = new[] { token }.Concat(proposal).ToArray();
+            e.Verify(seq, rows);
+            int keep = 0;
+            while (true)
+            {
+                var row = e.HostLogits(keep).ToArray();
+                logits.Add(row);
+                int choice = Sampler.ArgMax(row);
+                keep++;
+                if (keep == rows.Length || choice != rows[keep])
+                {
+                    token = choice;
+                    break;
+                }
+            }
+            e.Accept(seq, keep);
+        }
+        return (drafts, logits, token);
+    }
+
+    /// <summary>KV paging with the drafter on the coordinator: its page carries the drafter's state as
+    /// one engine's save does (an MTP layer's cache and pending state; a drafter that reads the caches
+    /// reads layers whole on the coordinator, saved with its page), so a restored mark speculates on
+    /// exactly as the unpaged sequence does; the sequence's device bytes, counted over every node, are
+    /// one engine's, drafter included; and a page from a formation without the drafter (or with it)
+    /// is refused by name on the other.</summary>
+    [Theory]
+    [InlineData("mtp")]
+    [InlineData("drafter")]
+    public async Task A_Paged_Mark_Carries_The_Drafter_And_Speculates_On_As_Unpaged(string kind)
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = WithDrafter(dir, kind);
+        string pages = Path.Combine(dir.Path, "pages");
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var (cluster, node) = await FormPaged(containerDir, pages, drafter: true);
+        try
+        {
+            var tp = cluster.Engine;
+            Assert.True(tp.HasDrafter);
+            using var session = new DecodeSession(plan, store);
+            var local = session.DeviceEngine()!;
+            tp.ExactPrefill = local.ExactPrefill = true;
+            bool windowed = plan.Layers.Any(l => l.Attention?.Window is not null);
+            var (ids, _) = ArchZooTests.Golden(FamilyOf(kind));
+            var prompt = Enumerable.Range(0, 60).Select(i => ids[(i * 7 + 3) % ids.Length] % plan.Output!.VocabSize).ToArray();
+            const int mark = 40;
+
+            var a = tp.NewSequence();
+            var b = local.NewSequence();
+            tp.Prefill(a, prompt.AsSpan(0, mark));
+            local.Prefill(b, prompt.AsSpan(0, mark));
+            tp.Mark(a);
+            local.Mark(b);
+            // The sequence's bytes on every node are one engine's, the drafter's state on the coordinator included.
+            Assert.Equal(local.DeviceBytes(b), tp.DeviceBytes(a));
+            var record = new MemoryStream();
+            tp.SaveMark(a, record);
+            var saved = new MemoryStream();
+            local.SaveMark(b, saved);
+            long paged = tp.PagedBytes(new MemoryStream(record.ToArray()));
+            _out.WriteLine($"{kind}: pages {paged:N0} bytes, one engine's mark {saved.Length:N0}");
+            Assert.True(paged >= saved.Length, $"the pages ({paged}) hold less than one engine's mark ({saved.Length}): the drafter's state is missing");
+
+            // The saved sequence speculates on past the mark, then both go back.
+            var first = tp.Prefill(a, prompt.AsSpan(mark));
+            Speculate(tp, a, Sampler.ArgMax(first), 5, 3);
+            record.Position = 0;
+            var r = tp.RestoreMark(record);
+            Assert.Equal(mark, r.Position);
+            tp.Rewind(a);
+            local.Rewind(b);
+            saved.Position = 0;
+            var c = local.RestoreMark(saved);
+
+            var fromPages = tp.Prefill(r, prompt.AsSpan(mark));
+            var unpaged = tp.Prefill(a, prompt.AsSpan(mark));
+            var oneRestored = local.Prefill(c, prompt.AsSpan(mark));
+            if (!windowed)
+            {
+                Assert.True(fromPages.AsSpan().SequenceEqual(unpaged), $"{kind}: the prompt after the restore is not bit for bit");
+            }
+            Worst(fromPages, unpaged, $"{kind}: the prompt after the restore");
+            Worst(fromPages, oneRestored, $"{kind}: the prompt after the restore, against one engine");
+            int token = Sampler.ArgMax(unpaged);
+            var p = Speculate(tp, r, token, 8, 3);
+            var u = Speculate(tp, a, token, 8, 3);
+            var o = Speculate(local, c, token, 8, 3);
+            Assert.Equal(u.Drafts.Count, p.Drafts.Count);
+            for (int i = 0; i < u.Drafts.Count; i++)
+            {
+                Assert.Equal(u.Drafts[i], p.Drafts[i]);
+                Assert.Equal(o.Drafts[i], p.Drafts[i]);
+            }
+            Assert.Equal(u.Logits.Count, p.Logits.Count);
+            for (int i = 0; i < u.Logits.Count; i++)
+            {
+                if (!windowed)
+                {
+                    Assert.True(p.Logits[i].AsSpan().SequenceEqual(u.Logits[i]), $"{kind}: verify row {i} after the restore is not bit for bit");
+                }
+                Worst(p.Logits[i], u.Logits[i], $"{kind}: verify row {i} after the restore");
+                Worst(p.Logits[i], o.Logits[i], $"{kind}: verify row {i} after the restore, against one engine");
+            }
+            Assert.Equal(u.Next, p.Next);
+            Assert.True(p.Drafts.Sum(d => d.Length) > 0);
+            tp.Release(r);
+            tp.Release(a);
+
+            // A page saved without the drafter, restored with it, and the reverse: another formation and
+            // another plan (the drafter is in the fingerprint), refused by name before anything changes.
+            var (plainCluster, plainNode) = await FormPaged(containerDir, Path.Combine(dir.Path, "pages-plain"), drafter: false);
+            try
+            {
+                Assert.False(plainCluster.Engine.HasDrafter);
+                Assert.NotEqual(plainCluster.Plan.Fingerprint, cluster.Plan.Fingerprint);
+                var s = plainCluster.Engine.NewSequence();
+                plainCluster.Engine.Prefill(s, prompt.AsSpan(0, mark));
+                plainCluster.Engine.Mark(s);
+                var plainRecord = new MemoryStream();
+                plainCluster.Engine.SaveMark(s, plainRecord);
+                plainRecord.Position = 0;
+                var refused = Assert.Throws<InvalidDataException>(() => tp.RestoreMark(plainRecord));
+                Assert.Contains("another formation", refused.Message);
+                var withDrafter = tp.NewSequence();
+                tp.Prefill(withDrafter, prompt.AsSpan(0, mark));
+                tp.Mark(withDrafter);
+                var drafterRecord = new MemoryStream();
+                tp.SaveMark(withDrafter, drafterRecord);
+                drafterRecord.Position = 0;
+                refused = Assert.Throws<InvalidDataException>(() => plainCluster.Engine.RestoreMark(drafterRecord));
+                Assert.Contains("another formation", refused.Message);
+                _out.WriteLine($"{kind}: refused: {refused.Message}");
+            }
+            finally
+            {
+                plainCluster.Dispose();
+                await plainNode.DisposeAsync();
+            }
+        }
+        finally
+        {
+            cluster.Dispose();
+            await node.DisposeAsync();
+        }
+    }
+
     private static double Worst(ReadOnlySpan<float> a, ReadOnlySpan<float> b, string what)
     {
         Assert.Equal(a.Length, b.Length);
