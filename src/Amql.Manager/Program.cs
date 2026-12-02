@@ -156,7 +156,10 @@ namespace Amql.Manager
 
             // ── status ──────────────────────────────────────────────────────
             var manage = app.MapGroup("/v1/manage");
-            manage.MapGet("/status", () => Results.Json(new
+            manage.MapGet("/status", async (CancellationToken cancel) =>
+            {
+                await pool.RefreshClusterAsync(cancel);
+                return Results.Json(new
             {
                 version = Updater.RunningVersion(),
                 started,
@@ -168,12 +171,20 @@ namespace Amql.Manager
                 jobs_running = jobs.All.Count(j => j.State == JobState.Running),
                 jobs_queued = jobs.All.Count(j => j.State == JobState.Queued),
                 update = updater.Status,
-            }, Json));
+            }, Json);
+            });
 
             // ── models ──────────────────────────────────────────────────────
-            manage.MapGet("/models", () => Results.Json(new { data = pool.All.Select(m => Describe(m)) }, Json));
-            manage.MapGet("/models/{id}", (string id) =>
-                pool.Get(id) is { } m ? Results.Json(Describe(m), Json) : NotFound($"no model '{id}' is configured"));
+            manage.MapGet("/models", async (CancellationToken cancel) =>
+            {
+                await pool.RefreshClusterAsync(cancel);
+                return Results.Json(new { data = pool.All.Select(m => Describe(m)) }, Json);
+            });
+            manage.MapGet("/models/{id}", async (string id, CancellationToken cancel) =>
+            {
+                await pool.RefreshClusterAsync(cancel);
+                return pool.Get(id) is { } m ? Results.Json(Describe(m), Json) : NotFound($"no model '{id}' is configured");
+            });
             manage.MapPost("/models/{id}/start", async (string id, bool? wait, CancellationToken cancel) =>
             {
                 if (pool.Get(id) is not { } m)
@@ -396,6 +407,9 @@ namespace Amql.Manager
             start_on_demand = m.Entry.StartOnDemand,
             idle_minutes = m.Entry.IdleMinutes,
             error = m.Error,
+            distribution = m.Entry.Cluster,
+            cluster_node = m.NodeOnly || m.Entry.ClusterNode,
+            cluster = m.ClusterStatus,
         };
 
         private static object Describe(CliJob j) => new
