@@ -45,20 +45,33 @@ public sealed class StudioClusterTests : IDisposable
           {"id": "big", "object": "model", "state": "waiting", "in_flight": 0,
            "cluster": {"state": "waiting", "attempts": 4, "next_attempt_in_s": 11.2,
                        "last_error": "10.0.0.3:7100 refused the join: this node runs AMQL 1.2 and the coordinator 1.3",
-                       "since": "2026-12-02T10:00:00Z", "capacity": 8589934592, "context": 32768, "key": "default",
+                       "since": "2026-12-02T10:00:00Z", "capacity": 8589934592, "context": 32768, "key": "default", "refused": true, "formed": false,
                        "nodes": [{"address": "10.0.0.2:7100", "state": "ready", "capacity": 12884901888, "bytes": 0},
                                  {"address": "10.0.0.3:7100", "state": "refused", "error": "another build"}]}},
           {"id": "small", "object": "model", "state": "loaded", "in_flight": 1}
         ]}
         """;
 
-    // What servers give today: the distribution's nodes, "formed", and node_states while formed.
-    private const string ReadyModelsToday = """
+    // A ready model as the server reports it: nodes[] with state and bytes, node_states (deprecated) beside it.
+    private const string ReadyModels = """
+        {"object": "list", "data": [
+          {"id": "big", "object": "model", "state": "loaded", "in_flight": 2,
+           "cluster": {"nodes": [{"address": "10.0.0.2:7100", "capacity": 10737418240, "node": 1, "state": "ready", "error": null, "bytes": 5368709120}],
+                       "capacity": null, "context": null, "key": "default", "state": "ready", "attempts": 1, "next_attempt_in_s": null,
+                       "last_error": null, "since": "2026-12-02T10:00:00.0000000+00:00", "refused": false, "formed": true,
+                       "node_states": [{"address": "coordinator", "state": "ready", "bytes_held": 4294967296, "capacity": 8589934592},
+                                       {"address": "10.0.0.2:7100", "state": "ready", "bytes_held": 5368709120, "capacity": 10737418240}]}}
+        ]}
+        """;
+
+    // An older server, from before the cluster report: the distribution's nodes, "formed", and node_states while formed.
+    private const string ReadyModelsOlder = """
         {"object": "list", "data": [
           {"id": "big", "object": "model", "state": "loaded", "in_flight": 2,
            "cluster": {"nodes": [{"address": "10.0.0.2:7100", "capacity": null}],
                        "capacity": null, "context": null, "key": "default", "formed": true,
-                       "node_states": [{"address": "10.0.0.2:7100", "state": "ready", "bytes_held": 5368709120, "capacity": 10737418240}]}}
+                       "node_states": [{"address": "coordinator", "state": "ready", "bytes_held": 4294967296, "capacity": 8589934592},
+                                       {"address": "10.0.0.2:7100", "state": "ready", "bytes_held": 5368709120, "capacity": 10737418240}]}}
         ]}
         """;
 
@@ -69,33 +82,43 @@ public sealed class StudioClusterTests : IDisposable
         """;
 
     private const string ProbeAnswer = """
-        {"nodes": [
+        {"build": "1.3+abc", "nodes": [
           {"address": "10.0.0.2:7100", "reachable": true, "key_ok": true, "version": "1.3+abc", "same_build": true,
-           "device": "RTX 5090", "free_bytes": 22548578304, "has_container": true},
-          {"address": "10.0.0.3:7100", "reachable": false, "error": "connection refused"},
-          {"address": "10.0.0.4:7100", "reachable": true, "key_ok": false, "version": "1.3+abc", "same_build": true},
-          {"address": "10.0.0.5:7100", "reachable": true, "key_ok": true, "version": "1.2+def", "same_build": false},
+           "device": "RTX 5090", "free_bytes": 22548578304, "capacity": 21474836480, "has_container": null, "state": "ready", "error": null},
+          {"address": "10.0.0.3:7100", "reachable": false, "key_ok": null, "version": null, "same_build": null, "device": null,
+           "free_bytes": null, "capacity": null, "has_container": null, "state": "unreachable", "error": "connection refused"},
+          {"address": "10.0.0.4:7100", "reachable": true, "key_ok": false, "version": null, "same_build": null, "device": null,
+           "free_bytes": null, "capacity": null, "has_container": null, "state": "refused", "error": "the node does not hold this key"},
+          {"address": "10.0.0.5:7100", "reachable": true, "key_ok": true, "version": "1.2+def", "same_build": false, "device": null,
+           "free_bytes": null, "capacity": null, "has_container": null, "state": "refused", "error": "the node runs 1.2+def, this host 1.3+abc"},
           {"address": "10.0.0.6:7100", "reachable": true, "key_ok": true, "version": "1.3+abc", "same_build": true,
-           "device": "RTX 4090", "free_bytes": 1073741824, "has_container": false}
+           "device": "RTX 4090", "free_bytes": 1073741824, "capacity": 805306368, "has_container": false, "state": "refused", "error": null}
         ]}
         """;
 
-    // A plan as the shard planner writes it (PascalCase), the probe beside it.
+    // A plan as the server gives it (docs/server.md, "Plan"): the shard plan as the planner writes it (PascalCase),
+    // the coordinator first in nodes[], the probe beside it.
     private const string PlanAnswer = """
         {"model": "big",
+         "distribution": {"nodes": [{"address": "10.0.0.2:7100", "capacity": null}, {"address": "10.0.0.6:7100", "capacity": null}],
+                          "capacity": null, "context": 32768, "key": "default"},
          "plan": {"Capacities": [12884901888, 12884901888, 3221225472], "Bytes": [6442450944, 5368709120, 3221225472],
                   "FixedBytes": 1073741824, "PlannedContext": 32768, "PlannedSequences": 1, "KvFormat": "fp16", "FfnUnitRows": 32,
-                  "Operators": [{"Layer": 0, "Ffn": false, "What": "softmax attention", "Divisible": true, "Units": 8},
-                                {"Layer": 0, "Ffn": true, "What": "dense FFN", "Divisible": true, "Units": 384},
-                                {"Layer": 1, "Ffn": false, "What": "linear attention", "Divisible": false, "Units": 1},
-                                {"Layer": 1, "Ffn": true, "What": "dense FFN", "Divisible": true, "Units": 384}],
-                  "Fingerprint": "f00d"},
+                  "Operators": [{"Layer": 0, "Ffn": false, "What": "softmax attention", "Divisible": true, "Units": 8, "Label": "0.mixer"},
+                                {"Layer": 0, "Ffn": true, "What": "dense FFN", "Divisible": true, "Units": 384, "Label": "0.ffn"},
+                                {"Layer": 1, "Ffn": false, "What": "linear attention", "Divisible": false, "Units": 1, "Label": "1.mixer"},
+                                {"Layer": 1, "Ffn": true, "What": "dense FFN", "Divisible": true, "Units": 384, "Label": "1.ffn"}],
+                  "Mixers": [], "Ffns": [], "Fingerprint": "f00d", "Defaults": []},
          "plan_text": "shard plan f00d: 3 nodes",
-         "nodes": [{"address": "10.0.0.2:7100", "bytes": 5368709120, "capacity": 12884901888},
-                   {"address": "10.0.0.6:7100", "bytes": 3221225472, "capacity": 3221225472}],
-         "probe": {"nodes": [
-           {"address": "10.0.0.2:7100", "reachable": true, "key_ok": true, "same_build": true, "free_bytes": 22548578304, "has_container": true},
-           {"address": "10.0.0.6:7100", "reachable": true, "key_ok": true, "same_build": true, "free_bytes": 1073741824, "has_container": true}]}}
+         "nodes": [{"address": "coordinator", "node": 0, "bytes": 6442450944, "capacity": 12884901888, "error": null},
+                   {"address": "10.0.0.2:7100", "node": 1, "bytes": 5368709120, "capacity": 12884901888, "error": null},
+                   {"address": "10.0.0.6:7100", "node": 2, "bytes": 3221225472, "capacity": 3221225472, "error": null}],
+         "probe": {"build": "1.3+abc", "nodes": [
+           {"address": "10.0.0.2:7100", "reachable": true, "key_ok": true, "version": "1.3+abc", "same_build": true, "device": "RTX 5090",
+            "free_bytes": 22548578304, "capacity": 21474836480, "has_container": true, "state": "ready", "error": null},
+           {"address": "10.0.0.6:7100", "reachable": true, "key_ok": true, "version": "1.3+abc", "same_build": true, "device": "RTX 4090",
+            "free_bytes": 1073741824, "capacity": 805306368, "has_container": true, "state": "ready", "error": null}]},
+         "error": null}
         """;
 
     // ── the client ──────────────────────────────────────────────────────────
@@ -118,17 +141,36 @@ public sealed class StudioClusterTests : IDisposable
         Assert.Equal("refused", c.Nodes[1].State);
         Assert.Equal("another build", c.Nodes[1].Error);
         Assert.Equal(12884901888, c.Nodes[0].Capacity);
+        Assert.True(c.Refused);
         Assert.Null(r.Value!.Single(m => m.Id == "small").Cluster);
 
         string text = ClusterModel.StateText(big, DateTimeOffset.Now);
         Assert.StartsWith("waiting: 10.0.0.3:7100 refused the join", text);
+        Assert.Contains("refused: a node must be fixed", text);
         Assert.Contains("next attempt in 12 s, attempt 4", text);
     }
 
     [Fact]
-    public async Task A_ready_model_in_todays_shape_merges_node_states()
+    public async Task A_ready_model_reads_its_nodes_and_leaves_the_coordinator_out()
     {
-        _server.On("GET", "/v1/models", 200, ReadyModelsToday);
+        _server.On("GET", "/v1/models", 200, ReadyModels);
+        var r = await Client().GetModelInfosAsync();
+        var c = r.Value!.Single().Cluster!;
+        Assert.True(c.StateReported);
+        Assert.Equal("ready", c.State);
+        Assert.True(c.Formed);
+        Assert.False(c.Refused);
+        var node = Assert.Single(c.Nodes);
+        Assert.Equal("ready", node.State);
+        Assert.Equal(5368709120, node.Bytes);
+        Assert.Equal(10737418240, node.Capacity);
+        Assert.Equal("ready across 2 servers · 5.0 GB on the other servers · 2 in flight", ClusterModel.StateText(r.Value!.Single(), DateTimeOffset.Now));
+    }
+
+    [Fact]
+    public async Task An_older_servers_ready_model_merges_node_states_without_the_coordinator()
+    {
+        _server.On("GET", "/v1/models", 200, ReadyModelsOlder);
         var r = await Client().GetModelInfosAsync();
         var c = r.Value!.Single().Cluster!;
         Assert.False(c.StateReported);
@@ -149,13 +191,17 @@ public sealed class StudioClusterTests : IDisposable
         Assert.True(r.Ok);
         var body = JsonNode.Parse(_server.Requests.Single().Body!)!;
         Assert.Equal("10.0.0.2:7100", body["nodes"]![0]!.GetValue<string>());
+        Assert.Equal("1.3+abc", r.Value!.Build);
 
-        var p = r.Value!.ToDictionary(x => x.Address);
+        var p = r.Value.Nodes.ToDictionary(x => x.Address);
         Assert.Null(ClusterModel.Problem(p["10.0.0.2:7100"], null));
         Assert.Equal("RTX 5090", p["10.0.0.2:7100"].Device);
+        Assert.Equal(21474836480, p["10.0.0.2:7100"].Capacity);
+        Assert.Equal("ready", p["10.0.0.2:7100"].State);
         Assert.Equal("unreachable: connection refused", ClusterModel.Problem(p["10.0.0.3:7100"], null));
-        Assert.StartsWith("wrong key", ClusterModel.Problem(p["10.0.0.4:7100"], null));
+        Assert.Equal("wrong key: it does not hold this server's cluster key (the node does not hold this key)", ClusterModel.Problem(p["10.0.0.4:7100"], null));
         Assert.StartsWith("another build: it runs 1.2+def", ClusterModel.Problem(p["10.0.0.5:7100"], null));
+        Assert.EndsWith("(the node runs 1.2+def, this host 1.3+abc)", ClusterModel.Problem(p["10.0.0.5:7100"], null));
         Assert.StartsWith("container missing", ClusterModel.Problem(p["10.0.0.6:7100"], null));
         Assert.StartsWith("not enough room: its share needs 3.0 GB and it has 1.0 GB free",
             ClusterModel.Problem(p["10.0.0.6:7100"] with { HasContainer = true }, 3221225472));
@@ -302,6 +348,71 @@ public sealed class StudioClusterTests : IDisposable
         Assert.False(body.ContainsKey("load"));
         Assert.Equal(32768, body["context"]!.GetValue<int>());
         Assert.Equal(2, body["nodes"]!.AsArray().Count);
+        Assert.DoesNotContain(_server.Requests, q => q.Method == "PUT");
+    }
+
+    [Fact]
+    public async Task A_preview_of_a_model_the_server_does_not_list_plans_its_container_and_adds_nothing()
+    {
+        _server.On("GET", "/v1/models", 200, """{"data": [{"id": "other", "state": "loaded"}]}""");
+        _server.On("POST", "/v1/cluster/plan", 200, PlanAnswer);
+        var model = Model();
+        var run = new ClusterRun("big", new JsonObject { ["id"] = "big", ["path"] = "D:/models/big" });
+        run.Tick("10.0.0.2:7100", true);
+        var preview = await model.PreviewAsync(run);
+        Assert.Null(preview.Error);
+        Assert.Equal("6.0 GB of 12.0 GB", preview.Nodes[0].Share);
+        var body = JsonNode.Parse(_server.Requests.Single(q => q.Path == "/v1/cluster/plan").Body!)!.AsObject();
+        Assert.Equal("D:/models/big", body["container"]!.GetValue<string>());
+        Assert.Equal("10.0.0.2:7100", body["nodes"]![0]!.GetValue<string>());
+        Assert.DoesNotContain(_server.Requests, q => q.Method == "PUT" || q.Path.StartsWith("/v1/models/big", StringComparison.Ordinal));
+
+        // An older server without that route: the probe alone, said so, and still nothing added.
+        var older = new StubServer();
+        older.On("GET", "/v1/models", 200, """{"data": []}""");
+        var model2 = new ClusterModel(_settings, () => new ServerClient("http://127.0.0.1:8000", "", new HttpClient(older)), _dir, () => { });
+        var partial = await model2.PreviewAsync(run);
+        Assert.Equal(ClusterModel.NoContainerPlan, partial.Note);
+        Assert.Null(model2.PlanUnsupported);
+        Assert.DoesNotContain(older.Requests, q => q.Method == "PUT");
+    }
+
+    [Fact]
+    public void A_plan_with_experts_a_divided_head_a_drafter_and_staging_says_what_is_where()
+    {
+        var plan = ClusterJson.Plan(JsonNode.Parse("""
+            {"model": "moe",
+             "plan": {"Capacities": [8589934592, 8589934592], "Bytes": [6442450944, 5368709120], "FixedBytes": 2147483648,
+                      "Operators": [{"Layer": 0, "Ffn": false, "What": "softmax attention", "Divisible": true, "Units": 8},
+                                    {"Layer": 0, "Ffn": true, "Experts": true, "What": "routed experts", "Divisible": true, "Units": 128}],
+                      "HeadOperator": {"Layer": -1, "Ffn": false, "What": "LM head", "Divisible": true, "Units": 64},
+                      "Head": [[1, 0, 32], [1, 32, 32]], "HeadRows": 262144, "EmbeddingOnDevice": true,
+                      "DrafterBytes": 536870912, "StagingBytes": 268435456, "Fingerprint": "beef"},
+             "plan_text": "shard plan beef: 2 nodes",
+             "nodes": [{"address": "coordinator", "node": 0, "bytes": 6442450944, "capacity": 8589934592, "error": null},
+                       {"address": "10.0.0.2:7100", "node": 1, "bytes": 5368709120, "capacity": 8589934592, "error": null}],
+             "probe": {"build": "x", "nodes": []}, "error": null}
+            """));
+        Assert.Equal(6442450944, plan.Coordinator!.Bytes);
+        Assert.Equal(5368709120, Assert.Single(plan.Nodes).Bytes);
+        Assert.Equal("Divided between the nodes: experts in 1 layer (routed experts), 1 mixer (softmax attention), 1 head (LM head). " +
+                     "On this server alone: the embedding, norms, routers, the drafter (512 MB) and staging buffers (256 MB) (2.0 GB).",
+            ClusterModel.Divisions(plan));
+
+        // A plan that cannot be made: no plan, the reason, and the node that caused it.
+        var refused = ClusterJson.Plan(JsonNode.Parse("""
+            {"model": "big", "plan": null, "plan_text": null,
+             "nodes": [{"address": "coordinator", "node": 0, "bytes": null, "capacity": 1073741824, "error": null},
+                       {"address": "10.0.0.2:7100", "node": 1, "bytes": null, "capacity": null, "error": "the node does not hold this key"}],
+             "probe": {"build": "x", "nodes": [{"address": "10.0.0.2:7100", "reachable": true, "key_ok": false, "state": "refused",
+                                                 "error": "the node does not hold this key"}]},
+             "error": "10.0.0.2:7100 refused: the node does not hold this key"}
+            """));
+        Assert.Null(refused.PlanText);
+        Assert.Equal("10.0.0.2:7100 refused: the node does not hold this key", refused.Error);
+        Assert.Equal("the node does not hold this key", Assert.Single(refused.Nodes).Error);
+        Assert.False(refused.Nodes[0].Probe!.KeyOk);
+        Assert.Equal("", ClusterModel.Divisions(refused));
     }
 
     [Fact]
@@ -373,11 +484,33 @@ public sealed class StudioClusterTests : IDisposable
     }
 
     [Fact]
+    public async Task Apply_whose_nodes_are_not_there_yet_is_set_and_waits()
+    {
+        _server.On("GET", "/v1/models", 200, WaitingModels);
+        _server.On("PUT", "/v1/models/big/cluster", 503,
+            """{"error": {"message": "the model 'big' is waiting for its cluster: 10.0.0.3:7100 cannot be reached", "type": "server_error", "param": null, "code": "model_waiting_for_cluster"}}""");
+        var model = Model();
+        var run = new ClusterRun("big", null);
+        run.Tick("10.0.0.2:7100", true);
+        run.Tick("10.0.0.3:7100", true);
+        var outcome = await model.ApplyAsync(run);
+        Assert.True(outcome.Ok, outcome.Message);
+        Assert.StartsWith("big is set to run across 3 servers: waiting: 10.0.0.3:7100 refused the join", outcome.Message);
+    }
+
+    [Fact]
     public async Task Retry_uses_the_retry_route_and_falls_back_to_a_load_without_it()
     {
-        _server.On("POST", "/v1/models/big/cluster/retry", 202, """{"retrying": true}""");
+        _server.On("POST", "/v1/models/big/cluster/retry", 202,
+            """
+            {"nodes": [{"address": "10.0.0.2:7100", "node": 1, "capacity": null, "state": "unreachable", "error": "cannot connect", "bytes": null}],
+             "capacity": null, "context": null, "key": "default", "state": "forming", "attempts": 5, "next_attempt_in_s": null,
+             "last_error": "10.0.0.2:7100 cannot be reached", "since": "2026-12-02T10:00:00.0000000+00:00", "refused": false, "formed": false}
+            """);
         var model = Model();
-        Assert.True((await model.RetryAsync("big")).Ok);
+        var retried = await model.RetryAsync("big");
+        Assert.True(retried.Ok);
+        Assert.Equal("big: trying again now (forming).", retried.Message);
         Assert.Contains(_server.Requests, q => q.Path == "/v1/models/big/cluster/retry");
 
         var older = new StubServer();
@@ -424,6 +557,15 @@ public sealed class StudioClusterTests : IDisposable
         Assert.Equal(new[] { "--cluster-listen", "0.0.0.0:7200", "--cluster-capacity", "12.5" }, args);
         Assert.DoesNotContain(args, a => a.Contains("s3cret", StringComparison.Ordinal));
         Assert.Equal("s3cret-key", ClusterModel.ServerEnvironment(_settings, _dir)["AMQL_CLUSTER_KEY"]);
+
+        // The app's own start: a node-only server (no models) with the key in its environment, not its arguments.
+        var profile = new ServerProfile { Port = 8123, Cluster = _settings };
+        var (info, commandLine) = ServerLaunch.StartInfo("amql-server.exe", [], null, null, profile, _dir);
+        Assert.Equal("s3cret-key", info.Environment["AMQL_CLUSTER_KEY"]);
+        Assert.DoesNotContain(info.ArgumentList, a => a.Contains("s3cret", StringComparison.Ordinal));
+        Assert.DoesNotContain("s3cret", commandLine, StringComparison.Ordinal);
+        Assert.DoesNotContain("--config", info.ArgumentList);
+        Assert.Equal(new[] { "--urls", "http://127.0.0.1:8123", "--cluster-listen", "0.0.0.0:7200", "--cluster-capacity", "12.5" }, info.ArgumentList);
     }
 
     [Fact]

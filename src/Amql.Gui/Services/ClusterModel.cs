@@ -63,6 +63,9 @@ public sealed class ClusterModel
 
     public bool Probing { get; private set; }
 
+    /// <summary>This server's AMQL build, as its last probe reported it (every node must run the same).</summary>
+    public string? Build { get; private set; }
+
     /// <summary>The last probe's error, as the server worded it (not a node's: those are in <see cref="Probes"/>).</summary>
     public string? ProbeError { get; private set; }
 
@@ -230,8 +233,9 @@ public sealed class ClusterModel
             else
             {
                 ProbeError = null;
+                Build = r.Value!.Build ?? Build;
                 var next = new Dictionary<string, NodeProbe>(_probes, StringComparer.OrdinalIgnoreCase);
-                foreach (var p in r.Value!)
+                foreach (var p in r.Value.Nodes)
                 {
                     next[p.Address] = p;
                 }
@@ -279,11 +283,12 @@ public sealed class ClusterModel
         }
         if (p.SameBuild == false)
         {
-            return $"another build: it runs {p.Version ?? "another AMQL"}; every node of a cluster must run the same build";
+            return $"another build: it runs {p.Version ?? "another AMQL"}; every node of a cluster must run the same build" +
+                   (p.Error is { Length: > 0 } e ? $" ({e})" : "");
         }
         if (p.HasContainer == false)
         {
-            return "container missing: it does not have this model's container";
+            return "container missing: it does not have this model's container" + (p.Error is { Length: > 0 } e ? $" ({e})" : "");
         }
         if (bytes is { } need && p.FreeBytes is { } free && need > free)
         {
@@ -349,7 +354,11 @@ public sealed class ClusterModel
             : new ActionOutcome(false, $"Key saved for the next start; the running server refused it: {r.Error}");
     }
 
-    /// <summary>Forgets the saved key and clears the running server's default key.</summary>
+    /// <summary>The name of the key the app sets and clears: the server's default key, the one a distribution that
+    /// names none uses (named keys set some other way are left alone).</summary>
+    public const string DefaultKeyName = "default";
+
+    /// <summary>Forgets the saved key and clears the running server's default key (<c>DELETE /v1/cluster/key?name=default</c>).</summary>
     public async Task<ActionOutcome> ClearKeyAsync(CancellationToken cancel = default)
     {
         SecretStore.Forget(Settings.ProtectedKey, _secretFolder);
@@ -360,11 +369,15 @@ public sealed class ClusterModel
         {
             return new ActionOutcome(true, "Key removed.");
         }
-        var r = await client.ClearClusterKeyAsync(cancel: cancel);
+        var r = await client.ClearClusterKeyAsync(DefaultKeyName, cancel);
         await RefreshAsync(cancel);
-        return r.Ok || r.Code == "key_not_found"
-            ? new ActionOutcome(true, "Key removed, here and from the running server: it accepts no joins now.")
-            : new ActionOutcome(false, $"Key removed from the settings; the running server kept its key: {r.Error}");
+        if (!r.Ok && r.Code != "key_not_found")
+        {
+            return new ActionOutcome(false, $"Key removed from the settings; the running server kept its key: {r.Error}");
+        }
+        return new ActionOutcome(true, Info?.Keys.Count > 0
+            ? $"Key removed, here and from the running server; it still holds other keys: {string.Join(", ", Info.Keys)}."
+            : "Key removed, here and from the running server: it accepts no joins now.");
     }
 
     // ── a model across servers ──────────────────────────────────────────────
@@ -479,7 +492,9 @@ public sealed class ClusterModel
         return put.Ok ? null : put.Error;
     }
 
-    /// <summary>The plan the run would get, with each node's problem; changes nothing on the server but listing the model.</summary>
+    /// <summary>The plan the run would get, with each node's problem; changes nothing on the server. A model the server
+    /// lists is planned by its id (<c>POST /v1/models/{id}/cluster/plan</c>); one it does not list yet, by its container
+    /// (<c>POST /v1/cluster/plan</c>), so a preview never adds a model.</summary>
     public async Task<RunPreview> PreviewAsync(ClusterRun run, CancellationToken cancel = default)
     {
         if (Validate(run) is { } invalid)
@@ -492,26 +507,47 @@ public sealed class ClusterModel
         }
         if (PlanUnsupported is not null)
         {
-            return await ProbeOnlyPreviewAsync(client, run, cancel);
+            return await ProbeOnlyPreviewAsync(client, run, NoPlan + ": Apply works without one.", cancel);
         }
-        if (await EnsureListedAsync(client, run, cancel) is { } listError)
+        var models = await client.GetModelInfosAsync(cancel);
+        if (!models.Ok)
         {
-            return RunPreview.Failed(listError);
+            return RunPreview.Failed(models.Error!);
         }
-        var r = await client.PlanAsync(run.Model, Distribution(run, load: false), cancel);
-        if (r.RouteMissing)
+        Models = models.Value!;
+        bool listed = Models.Any(m => string.Equals(m.Id, run.Model, StringComparison.Ordinal));
+        ApiResult<ClusterPlanPreview> r;
+        if (listed)
         {
-            PlanUnsupported = NoPlan;
-            return await ProbeOnlyPreviewAsync(client, run, cancel);
+            r = await client.PlanAsync(run.Model, Distribution(run, load: false), cancel);
+            if (r.RouteMissing)
+            {
+                PlanUnsupported = NoPlan;
+                return await ProbeOnlyPreviewAsync(client, run, NoPlan + ": Apply works without one.", cancel);
+            }
+        }
+        else if (ServerClient.Str(run.Entry, "path") is { Length: > 0 } container)
+        {
+            r = await client.PlanContainerAsync(container, Distribution(run, load: false), cancel);
+            if (r.RouteMissing)
+            {
+                // An older server plans only the models it lists: no preview until Apply has added this one.
+                return await ProbeOnlyPreviewAsync(client, run, NoContainerPlan, cancel);
+            }
+        }
+        else
+        {
+            return RunPreview.Failed($"The server does not list '{run.Model}', and AMQL Studio has no container for it.");
         }
         if (!r.Ok)
         {
             return RunPreview.Failed(r.Error!);
         }
         var plan = r.Value!;
+        var self = plan.Coordinator;
         var lines = new List<PreviewNode>
         {
-            new("This server", "", plan.Bytes.Count > 0 ? Share(plan.Bytes[0], plan.Capacities.Count > 0 ? plan.Capacities[0] : null) : "", null),
+            new("This server", "", self?.Bytes is { } own ? Share(own, self.Capacity) : "", self?.Error),
         };
         foreach (string address in run.Nodes)
         {
@@ -528,8 +564,10 @@ public sealed class ClusterModel
         return new RunPreview(lines, Divisions(plan), plan.PlanText, plan.Error, null);
     }
 
-    /// <summary>On a server without the plan route: the probe alone (when it has that), and Apply without a preview.</summary>
-    private async Task<RunPreview> ProbeOnlyPreviewAsync(ServerClient client, ClusterRun run, CancellationToken cancel)
+    public const string NoContainerPlan = "this server's version previews only the models it lists: Apply adds this one and works without a preview";
+
+    /// <summary>On a server without the plan route (for this model): the probe alone (when it has that), and Apply without a preview.</summary>
+    private async Task<RunPreview> ProbeOnlyPreviewAsync(ServerClient client, ClusterRun run, string note, CancellationToken cancel)
     {
         if (ProbeUnsupported is null)
         {
@@ -537,14 +575,15 @@ public sealed class ClusterModel
         }
         var lines = new List<PreviewNode> { new("This server", "", "", null) };
         lines.AddRange(run.Nodes.Select(a => new PreviewNode(LabelOf(a), a, "", Problem(_probes.GetValueOrDefault(a), null))));
-        return new RunPreview(lines, "", null, null, NoPlan + ": Apply works without one.");
+        return new RunPreview(lines, "", null, null, note);
     }
 
-    /// <summary>"Divides: …; whole: …" from the plan's operators.</summary>
+    /// <summary>"Divided between the nodes: …. Held whole by one node: …. On this server alone: …" from the plan.</summary>
     public static string Divisions(ClusterPlanPreview plan)
     {
         static string Groups(IEnumerable<PlanOperatorGroup> groups) => string.Join(", ", groups.Select(g =>
-            $"{g.Count} {g.Kind}{(g.Count == 1 ? "" : "s")}" + (g.What.Count > 0 ? $" ({string.Join("; ", g.What)})" : "")));
+            (g.Kind == "experts" ? $"experts in {g.Count} layer{(g.Count == 1 ? "" : "s")}" : $"{g.Count} {g.Kind}{(g.Count == 1 ? "" : "s")}") +
+            (g.What.Count > 0 ? $" ({string.Join("; ", g.What)})" : "")));
         var parts = new List<string>();
         if (plan.Divided.Count > 0)
         {
@@ -556,7 +595,9 @@ public sealed class ClusterModel
         }
         if (plan.FixedBytes is { } fixedBytes)
         {
-            parts.Add($"On this server alone: the embedding, head and norms ({Size(fixedBytes)})");
+            var pieces = plan.Fixed is { Count: > 0 } f ? f : ["the embedding", "head", "norms"];
+            string list = pieces.Count == 1 ? pieces[0] : string.Join(", ", pieces.Take(pieces.Count - 1)) + " and " + pieces[^1];
+            parts.Add($"On this server alone: {list} ({Size(fixedBytes)})");
         }
         return string.Join(". ", parts) + (parts.Count > 0 ? "." : "");
     }
@@ -578,6 +619,14 @@ public sealed class ClusterModel
         }
         var r = await client.SetDistributionAsync(run.Model, Distribution(run, load: true), cancel);
         await RefreshAsync(cancel);
+        if (r.Code == "model_waiting_for_cluster")
+        {
+            // The distribution is set and the model wanted; it could not form yet and the server keeps trying.
+            var now = Models.FirstOrDefault(m => string.Equals(m.Id, run.Model, StringComparison.Ordinal));
+            return new ActionOutcome(true, now?.Cluster is not null
+                ? $"{run.Model} is set to run across {run.Nodes.Count + 1} servers: {StateText(now, DateTimeOffset.Now)}"
+                : $"{run.Model} is set to run across {run.Nodes.Count + 1} servers and waits for them: {r.Error}");
+        }
         if (!r.Ok)
         {
             return new ActionOutcome(false, r.Error!);
@@ -602,7 +651,10 @@ public sealed class ClusterModel
             if (!r.RouteMissing)
             {
                 await RefreshAsync(cancel);
-                return r.Ok ? new ActionOutcome(true, $"{model}: trying again now.") : new ActionOutcome(false, r.Error!);
+                // 202: the attempt runs in the background; the answer is where the cluster is now (forming, or ready).
+                return r.Ok
+                    ? new ActionOutcome(true, r.Value!.State == "ready" ? $"{model} is ready." : $"{model}: trying again now ({r.Value.State}).")
+                    : new ActionOutcome(false, r.Error!);
             }
             RetryUnsupported = NoRetry;
         }
@@ -651,6 +703,7 @@ public sealed class ClusterModel
             "ready" => $"ready across {nodes} servers" + (held > 0 ? $" · {Size(held)} on the other servers" : "") + (m.InFlight > 0 ? $" · {m.InFlight} in flight" : ""),
             "forming" => $"forming across {nodes} servers…",
             "waiting" => "waiting" + (c.LastError is { } e ? ": " + e : "") +
+                         (c.Refused ? " · refused: a node must be fixed (retried every 30 s)" : "") +
                          (c.NextAttemptInSeconds is { } s ? $" · next attempt in {Math.Max(0, Math.Ceiling(s)):0} s{attempt}" : attempt),
             "failed" => "failed" + (c.LastError is { } e ? ": " + e : ""),
             "unloaded" => $"not loaded · set to run across {nodes} servers",

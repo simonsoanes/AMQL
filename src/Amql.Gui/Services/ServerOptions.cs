@@ -116,7 +116,7 @@ public static class ServerOptions
     {
         var models = profile.Models.Where(m => m.Enabled).Select(m => $"{m.EffectiveId}={m.Path}");
         string text = "amql-server --config <" + string.Join(", ", models) + "> " +
-                      string.Join(' ', ServerController.Arguments(profile).Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
+                      string.Join(' ', ServerLaunch.Arguments(profile).Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
         if (ServerController.Instance.LastCommandLine is { Length: > 0 } last)
         {
             text += Environment.NewLine + Environment.NewLine + "Last started as:" + Environment.NewLine + last;
