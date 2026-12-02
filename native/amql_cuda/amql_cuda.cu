@@ -140,7 +140,13 @@ static int ctx_ensure()
     // can access system memory directly through the NVLink-C2C coherent
     // fabric.  The hot paths skip the scratch-buffer staging when set.
     int integrated = 0;
+#if defined(AMQL_HIP)
+    // An AMD APU is integrated but cannot, in general, read pageable host
+    // memory (Windows has no HMM): only a device that can is unified here.
+    hipDeviceGetAttribute(&integrated, hipDeviceAttributePageableMemoryAccess, 0);
+#else
     cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);
+#endif
     gUnifiedMemory = (integrated != 0);
 
     if (cudaMalloc(&gCtx.scratchPack, 1u << 20) != cudaSuccess)

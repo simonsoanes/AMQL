@@ -33,15 +33,13 @@ rem ── HIP SDK ────────────────────�
 if defined HIP_PATH if not exist "%HIP_PATH%" set HIP_PATH=
 if not defined HIP_PATH (
     for /d %%d in ("C:\Program Files\AMD\ROCm\*") do (
-        if exist "%%~fd\bin\hipcc.exe" set "HIP_PATH=%%~fd\"
-        if exist "%%~fd\bin\hipcc.bat" set "HIP_PATH=%%~fd\"
+        if exist "%%~fd\bin\clang.exe" set "HIP_PATH=%%~fd\"
     )
 )
 if not defined HIP_PATH goto no_sdk
 if not "%HIP_PATH:~-1%"=="\" set "HIP_PATH=%HIP_PATH%\"
-set "HIPCC=%HIP_PATH%bin\hipcc.exe"
-if not exist "%HIPCC%" set "HIPCC=%HIP_PATH%bin\hipcc.bat"
-if not exist "%HIPCC%" goto no_hipcc
+if not exist "%HIP_PATH%bin\clang.exe" goto no_hipcc
+if not exist "%HIP_PATH%bin\lld-link.exe" goto no_hipcc
 set MISSING=
 for %%f in (hip\hip_runtime.h hipblas\hipblas.h hipsolver\hipsolver.h) do (
     if not exist "%HIP_PATH%include\%%f" set "MISSING=%%f"
@@ -72,12 +70,19 @@ if not defined UniversalCRTSdkDir goto no_winsdk
 if not exist "%UniversalCRTSdkDir%Include\%UCRTVersion%\ucrt\stdio.h" goto no_winsdk
 
 rem ── Architecture ─────────────────────────────────────────────────────
+rem Every distinct GPU in the machine (an APU's integrated GPU and a discrete
+rem one, say), so the library runs on whichever device is chosen.
 if not defined HIP_ARCH (
     if exist "%HIP_PATH%bin\amdgpu-arch.exe" (
         for /f "usebackq delims=" %%a in (`"%HIP_PATH%bin\amdgpu-arch.exe" 2^>nul`) do (
-            if not defined HIP_ARCH set "HIP_ARCH=%%a"
+            if not defined FOUND (
+                set "FOUND=;%%a;"
+            ) else (
+                echo !FOUND! | findstr /c:";%%a;" >nul || set "FOUND=!FOUND!%%a;"
+            )
         )
     )
+    if defined FOUND set "HIP_ARCH=!FOUND:~1,-1!"
 )
 if not defined HIP_ARCH (
     if exist "%HIP_PATH%bin\hipInfo.exe" (
@@ -90,16 +95,25 @@ if not defined HIP_ARCH goto no_arch
 set OFFLOAD=
 for %%a in (%HIP_ARCH:;= %) do set OFFLOAD=!OFFLOAD! --offload-arch=%%a
 
+rem MSVC 14.5x's STL asks for a newer clang than the HIP SDK ships, and its
+rem constexpr <cmath> classifiers (isgreater and the like) would become
+rem host+device and clash with the SDK's device declarations of the same.
+rem AMQL's kernels never call a constexpr standard function on the device.
+set HIP_HOST_FLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -D_CRT_SECURE_NO_WARNINGS -Xclang -fno-cuda-host-device-constexpr
 rem ── Build ────────────────────────────────────────────────────────────
 if not exist "bin" mkdir bin
 echo [amql-hip] HIP SDK: %HIP_PATH%
 echo [amql-hip] compiling for %HIP_ARCH% (amql_engine.cu takes several minutes) ...
 
-"%HIPCC%" %OFFLOAD% -O3 -std=c++17 -DAMQL_HIP=1 -x hip ^
+rem The SDK's clang directly, with the flags hipcc would pass: hipcc.exe drops
+rem the quotes from paths with spaces (C:\Program Files\...).
+"%HIP_PATH%bin\clang.exe" --driver-mode=g++ %OFFLOAD% -fuse-ld=lld ^
+    "--ld-path=%HIP_PATH%bin\lld-link.exe" --hip-link ^
+    -O3 -std=c++17 -DAMQL_HIP=1 -x hip %HIP_HOST_FLAGS% ^
     -Wno-unused-result -Wno-ignored-attributes -Wno-unused-value ^
     -shared -o bin\amql_cuda.dll ^
     amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu ^
-    -L"%HIP_PATH%lib" -lhipblas -lhipsolver -lamdhip64
+    "-L%HIP_PATH%lib" -lhipblas -lhipsolver -lamdhip64
 if errorlevel 1 (
     echo [amql-hip] hipcc build FAILED for %HIP_ARCH%.
     exit /b 1
@@ -134,7 +148,7 @@ rem ── Missing prerequisites ───────────────�
 echo [amql-hip] HIP SDK not found: install the AMD HIP SDK for Windows, or set HIP_PATH.
 goto skip
 :no_hipcc
-echo [amql-hip] hipcc not found under %HIP_PATH%bin: the HIP SDK install is incomplete.
+echo [amql-hip] clang/lld-link not found under %HIP_PATH%bin: the HIP SDK install is incomplete.
 goto skip
 :no_lib
 echo [amql-hip] %MISSING% not found in the HIP SDK at %HIP_PATH%: hipBLAS and hipSOLVER are needed.

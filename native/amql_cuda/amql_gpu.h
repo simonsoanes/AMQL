@@ -70,9 +70,12 @@ __device__ __forceinline__ void amql_cp_async16(void* sharedDst, const void* glo
 
 #define AMQL_GPU_BACKEND "hip"
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-pragma"
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
 #error "amql kernels assume 32-lane warps: build for a wave32 GPU (RDNA, gfx10xx and later), not wave64"
 #endif
+#pragma clang diagnostic pop
 
 // Runtime.
 #define cudaError_t hipError_t
@@ -172,15 +175,58 @@ static inline hipError_t cudaFuncSetAttribute(F* kernel, hipFuncAttribute attr, 
 #define cusolverDnDestroy hipsolverDnDestroy
 #define cusolverDnSetStream hipsolverDnSetStream
 #define cusolverDnSpotrf_bufferSize hipsolverDnSpotrf_bufferSize
-#define cusolverDnSpotrf hipsolverDnSpotrf
-#define cusolverDnSpotrs hipsolverDnSpotrs
 #define cusolverDnDpotrf_bufferSize hipsolverDnDpotrf_bufferSize
-#define cusolverDnDpotrf hipsolverDnDpotrf
-#define cusolverDnDpotrs hipsolverDnDpotrs
 
-// BF16.
+// rocSOLVER builds without kernels for some GPUs (HIP SDK 7.2 for Windows:
+// none for gfx1032 or gfx1035), and then its calls launch nothing yet report
+// success. A solve also checks that its kernels launched, so the callers see
+// a failure and fall back instead of reading their inputs back as results.
+static inline hipsolverStatus_t amql_solver_launched(hipsolverStatus_t status)
+{
+    if (status != HIPSOLVER_STATUS_SUCCESS) return status;
+    return hipGetLastError() == hipSuccess ? status : HIPSOLVER_STATUS_EXECUTION_FAILED;
+}
+#define cusolverDnSpotrf(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnSpotrf(__VA_ARGS__)))
+#define cusolverDnSpotrs(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnSpotrs(__VA_ARGS__)))
+#define cusolverDnDpotrf(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnDpotrf(__VA_ARGS__)))
+#define cusolverDnDpotrs(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnDpotrs(__VA_ARGS__)))
+
+// The batched Ex GEMM: hipBLAS takes the pointer arrays as const void*[] and
+// void*[], where cuBLAS (and the callers) have const void* const*.
+static inline hipblasStatus_t amql_hipblasGemmBatchedEx(hipblasHandle_t handle,
+    hipblasOperation_t transA, hipblasOperation_t transB, int m, int n, int k,
+    const void* alpha, const void* const* A, hipDataType aType, int lda,
+    const void* const* B, hipDataType bType, int ldb,
+    const void* beta, void* const* C, hipDataType cType, int ldc,
+    int batchCount, hipblasComputeType_t computeType, hipblasGemmAlgo_t algo)
+{
+    return hipblasGemmBatchedEx(handle, transA, transB, m, n, k, alpha,
+        const_cast<const void**>(A), aType, lda, const_cast<const void**>(B), bType, ldb,
+        beta, const_cast<void**>(C), cType, ldc, batchCount, computeType, algo);
+}
+#undef cublasGemmBatchedEx
+#define cublasGemmBatchedEx amql_hipblasGemmBatchedEx
+
+// BF16. HIP's __float2bfloat16 rounds to nearest even, as CUDA's _rn forms do.
 #define __nv_bfloat16 __hip_bfloat16
 #define __nv_bfloat162 __hip_bfloat162
+__host__ __device__ __forceinline__ __hip_bfloat16 amql_float2bfloat16_rn(float f) { return __float2bfloat16(f); }
+__host__ __device__ __forceinline__ __hip_bfloat162 amql_floats2bfloat162_rn(float lo, float hi)
+{
+    return __float22bfloat162_rn(make_float2(lo, hi));
+}
+#define __float2bfloat16_rn amql_float2bfloat16_rn
+#define __floats2bfloat162_rn amql_floats2bfloat162_rn
+
+// __ldcg: a load that sees other blocks' writes (CUDA caches it in L2 only).
+// Here a relaxed device-scope atomic load, which bypasses the non-coherent
+// per-CU caches the same way.
+template <typename T>
+__device__ __forceinline__ T amql_ldcg(const T* p)
+{
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+#define __ldcg amql_ldcg
 
 // Warp primitives. HIP's take no mask; the lanes taking part are all of them
 // in every use here.
@@ -230,11 +276,22 @@ __host__ __device__ __forceinline__ float amql_e2m1_to_float(unsigned int code)
     return (code & 8u) ? -v : v;
 }
 
+// The raw types' members are _Float16 on HIP, not CUDA's unsigned short:
+// they are filled bit for bit from the __half results (exact for every E4M3
+// and E2M1 value).
 __host__ __device__ __forceinline__ __half_raw amql_float_to_half_raw(float f)
 {
-    __half h = __float2half_rn(f);   // exact for every E4M3 / E2M1 value
+    __half h = __float2half_rn(f);
     __half_raw r;
-    r.x = __half_as_ushort(h);
+    __builtin_memcpy(&r, &h, sizeof(r));
+    return r;
+}
+
+__host__ __device__ __forceinline__ __half2_raw amql_floats_to_half2_raw(float lo, float hi)
+{
+    __half2 h = __floats2half2_rn(lo, hi);
+    __half2_raw r;
+    __builtin_memcpy(&r, &h, sizeof(r));
     return r;
 }
 
@@ -245,18 +302,13 @@ __device__ __forceinline__ __half_raw __nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t
 
 __device__ __forceinline__ __half2_raw __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t pair, __nv_fp8_interpretation_t)
 {
-    __half2_raw r;
-    r.x = amql_float_to_half_raw(amql_e4m3_to_float((unsigned char)(pair & 0xFFu))).x;
-    r.y = amql_float_to_half_raw(amql_e4m3_to_float((unsigned char)(pair >> 8))).x;
-    return r;
+    return amql_floats_to_half2_raw(amql_e4m3_to_float((unsigned char)(pair & 0xFFu)),
+                                    amql_e4m3_to_float((unsigned char)(pair >> 8)));
 }
 
 __device__ __forceinline__ __half2_raw __nv_cvt_fp4x2_to_halfraw2(__nv_fp4x2_storage_t pair, __nv_fp4_interpretation_t)
 {
-    __half2_raw r;
-    r.x = amql_float_to_half_raw(amql_e2m1_to_float(pair & 15u)).x;
-    r.y = amql_float_to_half_raw(amql_e2m1_to_float(pair >> 4)).x;
-    return r;
+    return amql_floats_to_half2_raw(amql_e2m1_to_float(pair & 15u), amql_e2m1_to_float(pair >> 4));
 }
 
 // f32 → E4M3, round to nearest even; satfinite clamps to ±448, NaN → NaN.

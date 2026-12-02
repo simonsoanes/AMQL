@@ -35,6 +35,38 @@ before, and the managed side runs on the CPU, or on CUDA where that is built. Se
 `AMQL_HIP_REQUIRED=1` to make a missing prerequisite fail the build, as CI would want. To build
 without an AMD GPU in the machine, set `HIP_ARCH`.
 
+The script calls the SDK's `clang.exe` directly, because `hipcc.exe` drops the quotes from paths
+under `C:\Program Files`. It also works around two mismatches between MSVC 14.5x and the clang 21
+in HIP SDK 7.2:
+- the STL's demand for a newer clang (`_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`)
+- `<cmath>`'s `constexpr` classifiers, which collide with the SDK's device declarations
+  (`-fno-cuda-host-device-constexpr`)
+
+### Choosing the GPU
+
+The engine uses device 0, as it does under CUDA. On a laptop with an APU and a discrete Radeon,
+HIP usually lists the integrated GPU first. `hipInfo` shows the order. To run on the discrete
+GPU, hide the other one before starting AMQL:
+
+```
+set HIP_VISIBLE_DEVICES=1
+```
+
+### Checking a build
+
+`gpu_smoke.cpp` loads the built library and compares several exports against CPU references:
+- the f32 GEMM
+- NVFP4 products for one row and for a prompt's rows
+- RMSNorm
+- the f64 Cholesky solve
+
+To build and run it:
+
+```
+clang++ -O2 -std=c++17 gpu_smoke.cpp -o bin\gpu_smoke.exe
+cd bin && gpu_smoke
+```
+
 ### Linux
 
 ```
@@ -72,6 +104,18 @@ Under HIP it maps:
 | `cp.async` | a plain 16-byte copy (every wait is then satisfied) |
 | `mma.sync.m16n8k16` (tiled attention, `amql_depth.cu`) | the same fragment layout, computed with shuffles and FMAs |
 | cuBLASLt NVFP4 GEMM | unavailable: `nvfp4_tensor_core_gemm` returns "fall back" and NVFP4 products take the FP16 tile path |
+
+Two differences in behaviour:
+
+- **Unified memory.** The CUDA build treats an integrated GPU as one that reads host memory
+  directly, as on Grace-Hopper and GB10, and skips its copies. An AMD APU on Windows cannot do
+  that, so the HIP build counts a device as unified only when it reports pageable memory access
+  (`hipDeviceAttributePageableMemoryAccess`).
+- **Solver kernels.** rocSOLVER in HIP SDK 7.2 for Windows has no kernels for some GPUs, among
+  them gfx1032 (RX 6600–6800S) and gfx1035 (Radeon 680M). Its calls then launch nothing but still
+  report success. The HIP build checks that each `potrf`/`potrs` call launched, so the Cholesky
+  and GPTQ exports return an error and their callers fall back, rather than reading their inputs
+  back as answers.
 
 Kernels whose dynamic shared memory is larger than the GPU's LDS (64 KiB per workgroup on RDNA)
 fail to launch. They return an error the way they do on an NVIDIA GPU with less shared memory,
