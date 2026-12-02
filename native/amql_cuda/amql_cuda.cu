@@ -14,12 +14,7 @@
 // 0 on success and a negative CUDA status otherwise, so the managed side
 // falls back to the CPU path on any failure.
 
-#include <cuda_runtime.h>
-#include <cublas_v2.h>
-#include <cublasLt.h>
-#include <cusolverDn.h>
-#include <cuda_fp8.h>
-#include <cuda_fp4.h>
+#include "amql_gpu.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -145,7 +140,13 @@ static int ctx_ensure()
     // can access system memory directly through the NVLink-C2C coherent
     // fabric.  The hot paths skip the scratch-buffer staging when set.
     int integrated = 0;
+#if defined(AMQL_HIP)
+    // An AMD APU is integrated but cannot, in general, read pageable host
+    // memory (Windows has no HMM): only a device that can is unified here.
+    hipDeviceGetAttribute(&integrated, hipDeviceAttributePageableMemoryAccess, 0);
+#else
     cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);
+#endif
     gUnifiedMemory = (integrated != 0);
 
     if (cudaMalloc(&gCtx.scratchPack, 1u << 20) != cudaSuccess)
@@ -195,6 +196,12 @@ AMQL_EXPORT int amql_cuda_available(void)
         return 0;
     }
     return 1;
+}
+
+/// The platform this library was built for: "cuda" (nvcc) or "hip" (hipcc, AMD).
+AMQL_EXPORT const char* amql_gpu_backend(void)
+{
+    return AMQL_GPU_BACKEND;
 }
 
 AMQL_EXPORT int amql_cuda_init(void)
@@ -1795,6 +1802,11 @@ __global__ void quantise_nvfp4_rows(
 #include <map>
 #include <tuple>
 
+#if defined(AMQL_HIP)
+// No cuBLASLt FP4 GEMM on HIP: no plan is ever made, so every NVFP4 product
+// takes the FP16 tile path.
+struct Fp4Plan { bool ok = false; };
+#else
 struct Fp4Plan
 {
     cublasLtMatmulDesc_t desc = nullptr;
@@ -1804,6 +1816,7 @@ struct Fp4Plan
 };
 
 static cublasLtHandle_t gLt = nullptr;
+#endif
 static std::map<std::tuple<int, int, int>, Fp4Plan> gFp4Plans;
 static void* gLtWorkspace = nullptr;
 static const size_t kLtWorkspaceBytes = 32u << 20;
@@ -1831,6 +1844,7 @@ AMQL_EXPORT void amql_cuda_set_fp4_prefill(int enabled)
 
 // D[n,m] (column-major, = C[m,n] row-major) = W[n,k] x X[m,k]^T: the weight
 // is A (k x n column-major, transposed), the activations B (k x m, as is).
+#if !defined(AMQL_HIP)
 static Fp4Plan* fp4_plan(int m, int n, int k, void* aScales, void* bScales)
 {
     auto key = std::make_tuple(m, n, k);
@@ -1879,12 +1893,17 @@ static Fp4Plan* fp4_plan(int m, int n, int k, void* aScales, void* bScales)
     }
     return plan.ok ? &plan : nullptr;
 }
+#endif
 
 // The tensor-core prefill: quantise, multiply. Returns 0, or nonzero to
 // fall back (nothing has been written to C that matters).
 static int nvfp4_tensor_core_gemm(const unsigned char* packed, const unsigned char* scales,
     const float* aDev, float* cDev, int m, int k, int n, float global, cudaStream_t stream)
 {
+#if defined(AMQL_HIP)
+    (void)packed; (void)scales; (void)aDev; (void)cDev; (void)m; (void)k; (void)n; (void)global; (void)stream;
+    return -1;
+#else
     if (!fp4_prefill_enabled())
     {
         return -1;
@@ -1931,6 +1950,7 @@ static int nvfp4_tensor_core_gemm(const unsigned char* packed, const unsigned ch
         alphaBeta + 1, cDev, plan->d, cDev, plan->d,
         &plan->algo, gLtWorkspace, kLtWorkspaceBytes, stream);
     return status == CUBLAS_STATUS_SUCCESS ? 0 : -6;
+#endif
 }
 
 AMQL_EXPORT int amql_cuda_nvfp4_upload(

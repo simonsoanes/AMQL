@@ -8,8 +8,7 @@
 // CUDA status otherwise, and run on the legacy default stream so a call's
 // results are ordered before the next call's reads.
 
-#include <cuda_runtime.h>
-#include <cublas_v2.h>
+#include "amql_gpu.h"
 #include <cstdint>
 #include <cmath>
 
