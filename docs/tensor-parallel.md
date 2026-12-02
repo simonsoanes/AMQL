@@ -495,8 +495,13 @@ step, the tests and their tolerances, and what is not verified are in
   coordinator's clip scale, learning rate and bias corrections; a non-finite step is dropped on
   every node;
 - checkpoints are the single-node files (every weight and moment whole, assembled by the
-  coordinator) plus `shard-plan.json`; a resume needs the same plan;
-- the export is one ordinary patch.
+  coordinator) plus `shard-plan.json`; a resume is planned on the checkpoint's capacities (unless
+  `--tp-capacity` is given) and needs the same number of nodes, each able to hold its share;
+- the export is one ordinary patch;
+- a training join gets the same checks as an inference join (the build, the container's identity,
+  its system graph, the arithmetic settings); it carries no weight patch, and `train --patch` with
+  `--tp` is refused by name; requests and answers carry a sequence number and the answer the kind
+  of its request, and any failure between them fails the run.
 
 Deviations from the design above: **every layer norm stays on the coordinator, including a routed
 FFN's on a worker** (inference sends such a worker the residual; training sends it the normed
