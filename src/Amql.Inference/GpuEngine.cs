@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Amql.Inference.Parallel;
 using Amql.Safetensors;
 using Amql.Vindex3;
 
@@ -88,6 +89,10 @@ public sealed partial class GpuEngine : IDisposable
             _rowInvariant = value;
             Check(Native.amqe_set_row_invariant(_engine, value ? 1 : 0), "row invariant");
             _graphReady = false;
+            if (_shard is not null)
+            {
+                Mirror(TpCallKind.RowInvariant, null, value ? 1 : 0);
+            }
         }
     }
 
@@ -146,9 +151,16 @@ public sealed partial class GpuEngine : IDisposable
     private static readonly bool Timing = Environment.GetEnvironmentVariable("AMQL_GPU_ENGINE_TIMING") is "1";
     private long _launchTicks, _syncTicks, _copyTicks, _timedSteps;
 
-    private GpuEngine(ComponentOpPlan plan, WeightLoader weights)
+    private GpuEngine(ComponentOpPlan plan, WeightLoader weights) : this(plan, weights, null)
+    {
+    }
+
+    /// <param name="shard">A node of a distributed model (GpuEngine.Shard.cs): <paramref name="plan"/>
+    /// is then its sliced plan and <paramref name="weights"/> serves the slices; null for a local engine.</param>
+    private GpuEngine(ComponentOpPlan plan, WeightLoader weights, ShardRole? shard)
     {
         _plan = plan;
+        _shard = shard;
         _hidden = plan.HiddenSize;
         Check(Native.amqe_create(out _engine), "create");
         WeightsVersion = weights.Version;
@@ -167,13 +179,23 @@ public sealed partial class GpuEngine : IDisposable
                 _main = NewSequence();
                 return;
             }
-            var embedOp = plan.Embedding!;
-            _vocab = plan.Output!.VocabSize;
-            _embed = Matrix(weights, embedOp.Table, embedOp.VocabSize, embedOp.HiddenSize);
-            _hasEmbedScale = embedOp.Scale is not null;
-            _embedScale = (float)(embedOp.Scale ?? 1.0);
-            _head = Matrix(weights, plan.Output.Projection, plan.Output.VocabSize, plan.Output.HiddenSize, project: QuantiseHead);
-            (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind) = Norm(weights, plan.RequireFinalNorm("the GPU engine"));
+            bool worker = shard is { IsCoordinator: false };
+            if (worker)
+            {
+                // A worker holds no embedding, head or final norm: the coordinator does.
+                _vocab = shard!.Full.Output!.VocabSize;
+                _embed = _head = null!;
+            }
+            else
+            {
+                var embedOp = plan.Embedding!;
+                _vocab = plan.Output!.VocabSize;
+                _embed = Matrix(weights, embedOp.Table, embedOp.VocabSize, embedOp.HiddenSize);
+                _hasEmbedScale = embedOp.Scale is not null;
+                _embedScale = (float)(embedOp.Scale ?? 1.0);
+                _head = Matrix(weights, plan.Output.Projection, plan.Output.VocabSize, plan.Output.HiddenSize, project: QuantiseHead);
+                (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind) = Norm(weights, plan.RequireFinalNorm("the GPU engine"));
+            }
 
             _layers = new LayerDevice[plan.Layers.Count];
             _projWidth = _hidden;
@@ -181,10 +203,14 @@ public sealed partial class GpuEngine : IDisposable
             {
                 _layers[i] = UploadLayer(weights, plan.Layers[i]);
             }
-            _mtp = Environment.GetEnvironmentVariable("AMQL_MTP") is "0" ? null : MtpDevice.TryUpload(this, weights, plan);
-            if (Environment.GetEnvironmentVariable("AMQL_MTP") is not "0")
+            // A distributed model has no drafter: it would need a pass of its own over every node.
+            if (shard is null)
             {
-                _drafter = DrafterDevice.TryUpload(this, weights, plan.Drafter);
+                _mtp = Environment.GetEnvironmentVariable("AMQL_MTP") is "0" ? null : MtpDevice.TryUpload(this, weights, plan);
+                if (Environment.GetEnvironmentVariable("AMQL_MTP") is not "0")
+                {
+                    _drafter = DrafterDevice.TryUpload(this, weights, plan.Drafter);
+                }
             }
             FinishDeferredReads();
             if (_mtp?.Layer is { } mtpLayer)
@@ -199,7 +225,8 @@ public sealed partial class GpuEngine : IDisposable
             {
                 SetAttentionSegments(0, 0, scratch << 20);
             }
-            _chunkRows = _moePairs > 0 ? MoeChunkRows : ChunkRows;
+            // Every node of a distributed model chunks a prompt alike: from the whole model.
+            _chunkRows = (shard is null ? _moePairs > 0 : AnyRouted(shard.Full)) ? MoeChunkRows : ChunkRows;
             long rows = _chunkRows;
             _tokens = Alloc(rows * 4);
             _x = Alloc(rows * _hidden * 4);
@@ -226,11 +253,17 @@ public sealed partial class GpuEngine : IDisposable
                 _moeSlots = Alloc(rows * _moePairs * _hidden * 4);
                 _moeIn = Alloc(rows * _hidden * 4);
             }
-            _logits = Alloc((long)MaxBatch * _vocab * 4);
+            long logitRows = worker ? 0 : _vocab;   // a worker has no head
+            _logits = Alloc((long)MaxBatch * logitRows * 4);
             _batchTable = Alloc((long)_layers.Length * TableKinds * MaxBatch * 8);
             Check(Native.amqe_host_alloc(out _hostToken, MaxBatch * 4), "host alloc");
-            Check(Native.amqe_host_alloc(out _hostLogits, (nuint)((long)MaxBatch * _vocab * 4)), "host alloc");
-            Check(Native.amqe_host_alloc(out _hostPrefillLogits, (nuint)((long)_vocab * 4)), "host alloc");
+            Check(Native.amqe_host_alloc(out _hostLogits, (nuint)Math.Max(16, (long)MaxBatch * logitRows * 4)), "host alloc");
+            Check(Native.amqe_host_alloc(out _hostPrefillLogits, (nuint)Math.Max(16, logitRows * 4)), "host alloc");
+            if (shard is not null)
+            {
+                _tpScratch = Alloc(rows * _hidden * 4);
+                ShardSettle(shard);
+            }
             if (HasDrafter)
             {
                 _hfin = Alloc(rows * _hidden * 4);
@@ -731,6 +764,10 @@ public sealed partial class GpuEngine : IDisposable
         }
         EnsureKv(seq, 1024);
         Reset(seq);
+        if (_shard is not null)
+        {
+            MirrorNew(seq);
+        }
         return seq;
     }
 
@@ -766,6 +803,10 @@ public sealed partial class GpuEngine : IDisposable
             }
         }
         seq.Released = true;
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.Release, seq);
+        }
     }
 
     /// <summary>Starts a sequence again: position 0, zero recurrent state.</summary>
@@ -805,6 +846,10 @@ public sealed partial class GpuEngine : IDisposable
         seq.MarkedAt = -1;
         seq.MtpValid = _mtp is not null;
         seq.VerifyRows = 0;
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.Reset, seq);
+        }
     }
 
     /// <summary>Saves the sequence's recurrent state at its present position,
@@ -855,6 +900,10 @@ public sealed partial class GpuEngine : IDisposable
         Check(Native.amqe_sync(_engine), "mark");
         seq.MarkedAt = seq.Position;
         seq.MarkWinRows = 0;   // the windowed rows before it are in the cache until it slides
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.Mark, seq);
+        }
     }
 
     /// <summary>Takes the sequence back to its <see cref="Mark"/>: the recurrent
@@ -910,6 +959,10 @@ public sealed partial class GpuEngine : IDisposable
         UploadWinPos(seq, seq.MarkedAt);
         Check(Native.amqe_sync(_engine), "rewind");
         seq.Position = seq.MarkedAt;
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.Rewind, seq);
+        }
     }
 
     // ── KV cache format ──────────────────────────────────────────────────
@@ -949,16 +1002,22 @@ public sealed partial class GpuEngine : IDisposable
     private void ChooseKvFormat()
     {
         var heads = _layers.Select(l => l.Plan.Attention).Append(_mtp?.Layer?.Plan.Attention).OfType<AttentionOp>().ToList();
-        if (RequestedKvFormat is "nvfp4" or "fp16")
+        // A distributed model's nodes store the format the coordinator planned for, whatever each process asks.
+        string requested = _shard?.Plan.KvFormat ?? RequestedKvFormat;
+        if (_shard is not null)
+        {
+            heads = _shard.Full.Layers.Select(l => l.Attention).OfType<AttentionOp>().ToList();   // every node refuses alike
+        }
+        if (requested is "nvfp4" or "fp16")
         {
             if (heads.FirstOrDefault(a => a.HeadDim % 16 != 0) is { } odd)
             {
-                KvFormatRefusal = $"{RequestedKvFormat.ToUpperInvariant()} KV needs heads a multiple of 16 wide, not {odd.HeadDim}";
+                KvFormatRefusal = $"{requested.ToUpperInvariant()} KV needs heads a multiple of 16 wide, not {odd.HeadDim}";
             }
             else
             {
                 _kvFp4 = true;
-                _kvAllF16 = RequestedKvFormat == "fp16";
+                _kvAllF16 = requested == "fp16";
             }
         }
         int fmt = _kvFp4 ? 1 : 0;
@@ -997,6 +1056,10 @@ public sealed partial class GpuEngine : IDisposable
         if (seq.Position != 0)
         {
             throw new InvalidOperationException("exact rows are set before the sequence holds any");
+        }
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.ExactRows, seq, rows, f16 ? 1 : 0);   // every node lays its caches out alike
         }
         if (_kvAllF16)
         {
@@ -1152,6 +1215,7 @@ public sealed partial class GpuEngine : IDisposable
     /// (f32 values, or NVFP4 rows of <see cref="KvRowBytes"/> bytes).</summary>
     public byte[] DownloadKvRows(GpuSequence seq, int layer, bool values, int rows)
     {
+        RefuseDistributed("reading cache rows");
         if (_visits is not null)
         {
             throw NotOnVisits("reading cache rows");
@@ -1174,6 +1238,7 @@ public sealed partial class GpuEngine : IDisposable
     /// keys (or values) as f32, [rows × kvDim]. F32 caches only.</summary>
     public float[] DownloadKv(GpuSequence seq, int layer, bool values, int rows)
     {
+        RefuseDistributed("reading cache rows");
         if (_visits is not null)
         {
             throw NotOnVisits("reading cache rows");
@@ -1280,6 +1345,7 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>Bytes <see cref="SaveMark"/> writes for the sequence.</summary>
     public long MarkBytes(GpuSequence seq)
     {
+        RefuseDistributed("paging a mark out (SaveMark)");
         if (_visits is not null)
         {
             throw NotOnVisits("a mark");
@@ -1313,6 +1379,7 @@ public sealed partial class GpuEngine : IDisposable
     /// its rows are the same bytes, its steps the same to f32 rounding.)</summary>
     public void SaveMark(GpuSequence seq, Stream to)
     {
+        RefuseDistributed("paging a mark out (SaveMark)");
         if (_visits is not null)
         {
             throw NotOnVisits("a saved mark");
@@ -1394,6 +1461,7 @@ public sealed partial class GpuEngine : IDisposable
     /// rewinds) exactly as the sequence that was saved.</summary>
     public GpuSequence RestoreMark(Stream from)
     {
+        RefuseDistributed("paging a mark back in (RestoreMark)");
         if (_visits is not null)
         {
             throw NotOnVisits("a restored mark");
@@ -1496,6 +1564,10 @@ public sealed partial class GpuEngine : IDisposable
         {
             _exactPrefill = value;
             Check(Native.amqe_set_prefill_f32(_engine, value ? 1 : 0), "prefill precision");
+            if (_shard is not null)
+            {
+                Mirror(TpCallKind.ExactPrefill, null, value ? 1 : 0);
+            }
         }
     }
 
@@ -1522,6 +1594,10 @@ public sealed partial class GpuEngine : IDisposable
         if (tokens.Length == 0)
         {
             throw new ArgumentException("prefill requires at least one token", nameof(tokens));
+        }
+        if (_shard is not null)
+        {
+            return ShardPrefill(seq, tokens);
         }
         ChooseRope(seq, tokens.Length);
         using var keeping = KeepingPrefill();   // KeepHidden: the last row to its own buffer
@@ -1604,6 +1680,11 @@ public sealed partial class GpuEngine : IDisposable
         {
             throw NotOnVisits("a verify");
         }
+        if (_shard is not null)
+        {
+            ShardVerify(seq, tokens);
+            return;
+        }
         Live(seq);
         int n = tokens.Length;
         if (n < 1 || n > MaxDrafts + 1)
@@ -1677,6 +1758,10 @@ public sealed partial class GpuEngine : IDisposable
             CatchUp(seq, seq.VerifyFrom, rows);
         }
         seq.VerifyRows = 0;
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.Accept, seq, rows);
+        }
     }
 
     /// <summary>
@@ -1862,6 +1947,11 @@ public sealed partial class GpuEngine : IDisposable
             DepthStep(seqs[0], tokens[0]);
             return;
         }
+        if (_shard is not null)
+        {
+            ShardStep(seqs, tokens);
+            return;
+        }
         int b = seqs.Count;
         if (b < 1 || b > MaxBatch || tokens.Length != b)
         {
@@ -1984,6 +2074,10 @@ public sealed partial class GpuEngine : IDisposable
         }
         Live(seq);
         ChooseRope(seq, positions);
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.Plan, seq, (int)Math.Min(positions, int.MaxValue));
+        }
     }
 
     /// <summary>Positions in each window <see cref="ReadAttention"/> reports.</summary>
@@ -1998,6 +2092,7 @@ public sealed partial class GpuEngine : IDisposable
     /// </summary>
     public (float[] Mass, float[] Logits) ReadAttention(GpuSequence seq, ReadOnlySpan<int> tokens)
     {
+        RefuseDistributed("reading attention");
         if (_visits is not null)
         {
             throw NotOnVisits("reading attention");
@@ -2065,6 +2160,10 @@ public sealed partial class GpuEngine : IDisposable
         if (EnsureKv(seq, positions))
         {
             _graphReady = false;
+        }
+        if (_shard is not null)
+        {
+            Mirror(TpCallKind.Reserve, seq, positions);
         }
     }
 
@@ -2217,6 +2316,11 @@ public sealed partial class GpuEngine : IDisposable
         TapResidual(-1, _x, rows);
         for (int i = 0; i < _layers.Length; i++)
         {
+            if (_shard is not null)
+            {
+                ShardLayer(_layers[i], i, seqs, rows, snap);   // a distributed model (GpuEngine.Shard.cs)
+                continue;
+            }
             Layer(_layers[i], i, seqs, rows, null, snap);
             TapResidual(i, _x, rows);
             if (_gramLayer == i)
@@ -2372,6 +2476,7 @@ public sealed partial class GpuEngine : IDisposable
     /// </summary>
     public void BeginGrams(int layer)
     {
+        RefuseDistributed("calibration (Grams)");
         EndGrams(out _);
         ReleaseGrams();
         _gramLayer = layer;
@@ -2940,7 +3045,9 @@ public sealed partial class GpuEngine : IDisposable
 
     /// <summary>A layer's routed experts over the residual in <c>_x</c>, alone or
     /// beside its dense FFN (<see cref="HybridFfn"/>), joined back to it.</summary>
-    private void RoutedFfn(LayerDevice l, MoeDevice moe, int rows, float residualScale, bool gram)
+    /// <param name="partial">A distributed model's worker: the joined branch (normed) is left
+    /// in <c>_branch</c> for the coordinator, not added to the residual.</param>
+    private void RoutedFfn(LayerDevice l, MoeDevice moe, int rows, float residualScale, bool gram, bool partial = false)
     {
         int hidden = _hidden;
         var op = moe.Op;
@@ -3044,7 +3151,7 @@ public sealed partial class GpuEngine : IDisposable
         // The mixture, the norms around it and the residual, in one pass where every
         // norm is a plain RMS norm.
         static bool Fits((IntPtr W, IntPtr B, float Off, float Eps, int Kind)? norm) => norm is not { } n || Plain(n);
-        bool fused = Fits(moe.DenseOut) && Fits(moe.RoutedOut) && Fits(l.PostFfn);
+        bool fused = !partial && Fits(moe.DenseOut) && Fits(moe.RoutedOut) && Fits(l.PostFfn);
         var denseOut = fused ? moe.DenseOut ?? default : default;
         var routedOut = fused ? moe.RoutedOut ?? default : default;
         var outNorm = fused ? l.PostFfn ?? default : default;
@@ -3073,6 +3180,10 @@ public sealed partial class GpuEngine : IDisposable
         if (l.PostFfn is { } post)
         {
             ApplyNorm(post, _branch, _branch, rows);
+        }
+        if (partial)
+        {
+            return;
         }
         JoinResidual(l, _branch, residualScale, rows);
     }
@@ -3962,6 +4073,9 @@ public sealed class GpuSequence
 
     internal IntPtr Pos;
     internal readonly IntPtr[] K, V, State, Conv;
+
+    // On a distributed model: the id its workers know it by (-1 until it has one).
+    internal int TpId = -1;
 
     // The visit path's slots, when the engine runs a plan by visit.
     internal GpuEngine.DepthSequence? Depth;

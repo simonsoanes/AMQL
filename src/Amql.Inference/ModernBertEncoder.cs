@@ -311,7 +311,7 @@ public sealed class ModernBertEncoder
     private void ApplyRope(Tensor2D qkv, int[] pos, float[] invFreq)
     {
         int h = HiddenSize, d = HeadDim, half = d / 2;
-        Parallel.For(0, qkv.Rows, i =>
+        System.Threading.Tasks.Parallel.For(0, qkv.Rows, i =>
         {
             Span<float> cos = stackalloc float[half];
             Span<float> sin = stackalloc float[half];
@@ -345,7 +345,7 @@ public sealed class ModernBertEncoder
         int h = HiddenSize, d = HeadDim;
         float scale = 1f / MathF.Sqrt(d);
         var output = new float[t * h];
-        Parallel.For(0, NumHeads * t, work =>
+        System.Threading.Tasks.Parallel.For(0, NumHeads * t, work =>
         {
             int head = work / t, i = work % t;
             var q = qkv.Row(i).Slice(head * d, d);
@@ -394,7 +394,7 @@ public sealed class ModernBertEncoder
     private static Tensor2D GeGlu(Tensor2D wi, int inter)
     {
         var result = new float[wi.Rows * inter];
-        Parallel.For(0, wi.Rows, i =>
+        System.Threading.Tasks.Parallel.For(0, wi.Rows, i =>
         {
             var row = wi.Row(i);
             var dst = result.AsSpan(i * inter, inter);
@@ -459,7 +459,7 @@ public static class EncoderGemm
         int pairsPerWorker = (pairs + workers - 1) / workers;
         // Keep a block of weight rows hot in L2 while every activation row passes over it.
         int blockPairs = Math.Max(1, (128 * 1024) / (2 * k * sizeof(float)));
-        Parallel.For(0, workers, worker =>
+        System.Threading.Tasks.Parallel.For(0, workers, worker =>
         {
             int p0 = worker * pairsPerWorker, p1 = Math.Min(pairs, p0 + pairsPerWorker);
             for (int pb = p0; pb < p1; pb += blockPairs)

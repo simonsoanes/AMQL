@@ -400,6 +400,27 @@ public sealed class OperandStore : IDisposable
         return read;
     }
 
+    /// <summary>Bytes <c>[offset, offset + count)</c> of a tensor's stored payload, read
+    /// straight into native memory (host or GPU): a row range of a tensor stored row by
+    /// row is one such range, so a node holding some rows reads only those.</summary>
+    public Task ReadStoredRangeToAsync(string objectId, string tensorName, long offset, long count, NativeBuffer destination, long destinationOffset)
+    {
+        var (_, segment, _) = Locate(objectId, tensorName);
+        var read = segment.ReadToAsync(tensorName, offset, destination, destinationOffset, count);
+        _touched.Add(objectId);
+        Loads++;
+        return read;
+    }
+
+    /// <summary>Bytes <c>[offset, offset + count)</c> of a tensor's stored payload as an array.</summary>
+    public byte[] ReadStoredRange(string objectId, string tensorName, long offset, int count, SegmentRead read = SegmentRead.Once)
+    {
+        var (_, segment, _) = Locate(objectId, tensorName);
+        _touched.Add(objectId);
+        Loads++;
+        return segment.ReadBytes(tensorName, offset, count, read);
+    }
+
     /// <summary>Whether large reads of the operand's segment go through the
     /// storage engine (<see cref="SegmentIo"/>), so a GPU destination can be
     /// filled from the drive without a managed copy.</summary>

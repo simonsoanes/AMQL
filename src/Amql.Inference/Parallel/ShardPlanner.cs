@@ -1,0 +1,337 @@
+using Amql.Vindex3;
+
+namespace Amql.Inference.Parallel;
+
+/// <summary>
+/// Divides a planned model over nodes in proportion to their capacities
+/// (docs/tensor-parallel.md, "Capacity"):
+/// <list type="number">
+/// <item>counts the bytes of every placeable piece: the coordinator's fixed pieces
+/// (embedding, head, norms), whole operators, and each divisible operator per unit (a
+/// KV-head group with its share of the KV cache at the planned context; 32 FFN rows);</item>
+/// <item>gives each node a target of <c>capacity / Σ capacity</c> of the total, and fails
+/// with the numbers when the total exceeds the capacities;</item>
+/// <item>places the fixed pieces on node 0, whole operators largest first on the node
+/// furthest below its target, then each divisible operator, layer by layer, by largest
+/// remainder over what each node still lacks of its target (a node may get none of one).</item>
+/// </list>
+/// Pure: no device, no files; deterministic in the plan, the capacities and the options.
+/// </summary>
+public static class ShardPlanner
+{
+    public static ShardPlan Build(ComponentOpPlan plan, IReadOnlyList<long> capacities, ShardOptions? options = null)
+    {
+        options ??= new ShardOptions();
+        if (capacities.Count < 1)
+        {
+            throw new ArgumentException("a shard plan needs at least one node", nameof(capacities));
+        }
+        if (capacities.Any(c => c < 0))
+        {
+            throw new ArgumentException("a capacity cannot be negative", nameof(capacities));
+        }
+        if (options.FfnUnitRows < 1 || options.FfnUnitRows % 32 != 0)
+        {
+            throw new ArgumentException("FFN units are a positive multiple of 32 rows", nameof(options));
+        }
+        if (plan.RunsByVisit)
+        {
+            throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit (a depth loop, a block residual or a row-exact layer op)");
+        }
+        int nodes = capacities.Count;
+        var caps = capacities.ToArray();
+        var ops = Operators(plan, options);
+        long fixedBytes = FixedBytes(plan, options);
+        long total = fixedBytes + ops.Sum(o => o.Bytes);
+        long capacity = caps.Sum();
+        if (total > capacity)
+        {
+            throw new ShardPlanException(
+                $"the model needs {ShardPlan.Gb(total)} ({ShardPlan.Gb(fixedBytes)} fixed on the coordinator, " +
+                $"{ShardPlan.Gb(ops.Where(o => !o.Divisible).Sum(o => o.Bytes))} in whole operators, " +
+                $"{ShardPlan.Gb(ops.Where(o => o.Divisible).Sum(o => o.Bytes))} divisible, KV for {options.PlannedSequences} x {options.PlannedContext} positions included) " +
+                $"but the nodes offer {ShardPlan.Gb(capacity)} ({string.Join(" + ", caps.Select(ShardPlan.Gb))})");
+        }
+        if (fixedBytes > caps[0])
+        {
+            throw new ShardPlanException(
+                $"the coordinator's fixed pieces (embedding, head, norms) need {ShardPlan.Gb(fixedBytes)} but it offers {ShardPlan.Gb(caps[0])}");
+        }
+        var target = new double[nodes];
+        for (int n = 0; n < nodes; n++)
+        {
+            target[n] = capacity == 0 ? 0 : (double)total * caps[n] / capacity;
+        }
+        var load = new long[nodes];
+        load[0] = fixedBytes;
+        int layers = plan.Layers.Count;
+        var mixers = new OperatorShard[layers][];
+        var ffns = new OperatorShard[layers][];
+        for (int l = 0; l < layers; l++)
+        {
+            mixers[l] = Enumerable.Repeat(OperatorShard.None, nodes).ToArray();
+            ffns[l] = Enumerable.Repeat(OperatorShard.None, nodes).ToArray();
+        }
+
+        // Whole operators, largest first (ties: in layer order), each on the node furthest
+        // below its target among those it fits on.
+        foreach (var op in ops.Where(o => !o.Divisible).OrderByDescending(o => o.Bytes).ThenBy(o => o.Layer).ThenBy(o => o.Ffn))
+        {
+            int best = -1;
+            for (int n = 0; n < nodes; n++)
+            {
+                if (load[n] + op.Bytes > caps[n])
+                {
+                    continue;
+                }
+                if (best < 0 || target[n] - load[n] > target[best] - load[best])
+                {
+                    best = n;
+                }
+            }
+            if (best < 0)
+            {
+                throw new ShardPlanException(
+                    $"layer {op.Layer}'s {op.What} ({ShardPlan.Gb(op.Bytes)}, whole) fits on no node: room left is " +
+                    string.Join(", ", Enumerable.Range(0, nodes).Select(n => $"node {n} {ShardPlan.Gb(caps[n] - load[n])}")));
+            }
+            load[best] += op.Bytes;
+            (op.Ffn ? ffns : mixers)[op.Layer][best] = OperatorShard.Whole;
+        }
+
+        // Divisible operators in layer order: each split by largest remainder over what each
+        // node still lacks of its target, in contiguous ranges in node order.
+        foreach (var op in ops.Where(o => o.Divisible))
+        {
+            var room = new double[nodes];
+            double sum = 0;
+            for (int n = 0; n < nodes; n++)
+            {
+                room[n] = Math.Max(0, target[n] - load[n]);
+                sum += room[n];
+            }
+            if (sum <= 0)
+            {
+                // Every node is at its target (rounding): split by what each can still take.
+                for (int n = 0; n < nodes; n++)
+                {
+                    room[n] = Math.Max(0, caps[n] - load[n]);
+                    sum += room[n];
+                }
+                if (sum <= 0)
+                {
+                    throw new ShardPlanException($"no room left for layer {op.Layer}'s {op.What} ({ShardPlan.Gb(op.Bytes)})");
+                }
+            }
+            var units = new int[nodes];
+            var frac = new double[nodes];
+            int given = 0;
+            for (int n = 0; n < nodes; n++)
+            {
+                double quota = op.Units * room[n] / sum;
+                units[n] = (int)Math.Floor(quota);
+                frac[n] = quota - units[n];
+                given += units[n];
+            }
+            // Largest remainder; ties go to the node furthest below target, then the lower index.
+            var order = Enumerable.Range(0, nodes)
+                .OrderByDescending(n => frac[n]).ThenByDescending(n => room[n]).ThenBy(n => n).ToArray();
+            for (int k = 0; given < op.Units; k = (k + 1) % nodes)
+            {
+                if (room[order[k]] <= 0 && order.Any(n => room[n] > 0))
+                {
+                    continue;
+                }
+                units[order[k]]++;
+                given++;
+            }
+            int start = 0;
+            for (int n = 0; n < nodes; n++)
+            {
+                (op.Ffn ? ffns : mixers)[op.Layer][n] = OperatorShard.Units(start, units[n]);
+                load[n] += UnitsBytes(op, start, units[n]);
+                start += units[n];
+            }
+        }
+        for (int n = 0; n < nodes; n++)
+        {
+            if (load[n] > caps[n])
+            {
+                throw new ShardPlanException(
+                    $"node {n} would hold {ShardPlan.Gb(load[n])} but offers {ShardPlan.Gb(caps[n])}: the units do not divide finely enough " +
+                    $"(give it more room, or the others more)");
+            }
+        }
+        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options);
+    }
+
+    /// <summary>Bytes of <paramref name="count"/> units of an operator from <paramref name="start"/>
+    /// (the last FFN unit may hold fewer rows than the others).</summary>
+    internal static long UnitsBytes(ShardOperator op, int start, int count)
+    {
+        if (count == 0)
+        {
+            return 0;
+        }
+        if (start + count < op.Units)
+        {
+            return op.UnitBytes * count;
+        }
+        // Up to the end: what is left after the units before.
+        return op.Bytes - op.UnitBytes * start;
+    }
+
+    /// <summary>Why an attention cannot be divided by KV-head groups, or null when it can.</summary>
+    public static string? WholeAttentionReason(AttentionOp attn)
+    {
+        if (attn.QNorm is { } qn && qn.Width != attn.HeadDim)
+        {
+            return "a q norm over every head";
+        }
+        if (attn.KNorm is { } kn && kn.Width != attn.HeadDim)
+        {
+            return "a k norm over every head";
+        }
+        if (attn.QkNormScope != QkNormScope.PerHead && (attn.ParameterFreeQkNorm.Any || attn.QNorm is not null || attn.KNorm is not null))
+        {
+            return "a QK norm over the whole projection";
+        }
+        if (attn.Indexer is not null)
+        {
+            return "a sparse indexer";
+        }
+        if (attn.RelativeBias is not null)
+        {
+            return "a relative bias";
+        }
+        if (attn.Sink is not null)
+        {
+            return "attention sinks";
+        }
+        if (attn.IsConditioned || attn.HeadGate is not null || attn.VFromK)
+        {
+            return "a conditioned attention";
+        }
+        if (attn.NumKvHeads < 1 || attn.NumQHeads % attn.NumKvHeads != 0)
+        {
+            return "query heads that do not group over the KV heads";
+        }
+        return null;
+    }
+
+    private static long Bytes(ShardOptions o, OperandRef? operand, long rows, long cols) =>
+        operand is null ? 0 : o.BytesOf?.Invoke(operand) ?? rows * cols * 2;
+
+    private static long NormBytes(NormOp? n) => n is null ? 0 : n.Width * 4L * (n.Bias is null ? 1 : 2);
+
+    private static long KvPerHeadPosition(string format, int headDim) => format switch
+    {
+        "f32" => 2L * headDim * 4,
+        "nvfp4" => 2L * (headDim / 2 + headDim / 16 + 4),
+        _ => 2L * headDim * 2,
+    };
+
+    private static long KvPositions(AttentionOp a, ShardOptions o) =>
+        a.Window is { } w ? Math.Min(o.PlannedContext, 2 * (w + 64) + GpuEngine.ChunkRows) : o.PlannedContext;
+
+    private static long FixedBytes(ComponentOpPlan plan, ShardOptions o)
+    {
+        long bytes = 0;
+        if (plan.Embedding is { } e)
+        {
+            bytes += Bytes(o, e.Table, e.VocabSize, e.HiddenSize);
+        }
+        if (plan.Output is { ReusesEmbedding: false } head)
+        {
+            bytes += Bytes(o, head.Projection, head.StoredRows, head.HiddenSize);
+        }
+        bytes += NormBytes(plan.FinalNorm);
+        foreach (var l in plan.Layers)
+        {
+            bytes += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);
+        }
+        return bytes;
+    }
+
+    private static List<ShardOperator> Operators(ComponentOpPlan plan, ShardOptions o)
+    {
+        var ops = new List<ShardOperator>();
+        int hidden = plan.HiddenSize;
+        long seqs = Math.Max(1, o.PlannedSequences);
+        for (int l = 0; l < plan.Layers.Count; l++)
+        {
+            var lp = plan.Layers[l];
+            if (lp.Attention is { } a)
+            {
+                long weights = Bytes(o, a.QProj, a.QProjWidth, hidden) + Bytes(o, a.KProj, a.KvDim, hidden) + Bytes(o, a.VProj, a.KvDim, hidden)
+                    + Bytes(o, a.OProj, hidden, a.QDim)
+                    + (a.QBias is null ? 0 : a.QProjWidth * 4L) + (a.KBias is null ? 0 : a.KvDim * 4L) + (a.VBias is null ? 0 : a.KvDim * 4L)
+                    + (a.OBias is null ? 0 : hidden * 4L) + NormBytes(a.QNorm) + NormBytes(a.KNorm);
+                long kvPerHead = KvPerHeadPosition(o.KvFormat, a.HeadDim) * KvPositions(a, o) * seqs;
+                long total = weights + kvPerHead * a.NumKvHeads;
+                if (WholeAttentionReason(a) is { } why)
+                {
+                    ops.Add(new ShardOperator(l, false, $"softmax attention ({why})", false, 1, 0, total, total));
+                }
+                else
+                {
+                    int units = a.NumKvHeads;
+                    ops.Add(new ShardOperator(l, false, $"softmax attention, {units} KV heads of {a.NumQHeads / units} queries", true, units, 0,
+                        total, total / units));
+                }
+            }
+            else if (lp.LinearAttention is { } lin)
+            {
+                long weights = Bytes(o, lin.InProjQkv, lin.ConvDim, hidden) + Bytes(o, lin.InProjZ, lin.ValueDim, hidden)
+                    + Bytes(o, lin.InProjA, lin.NumVHeads, hidden) + Bytes(o, lin.InProjB, lin.NumVHeads, hidden)
+                    + lin.ConvDim * (long)lin.ConvKernel * 4 + lin.NumVHeads * 8L + lin.HeadVDim * 4L
+                    + Bytes(o, lin.OutProj, hidden, lin.ValueDim);
+                long state = ((long)lin.NumVHeads * lin.HeadKDim * lin.HeadVDim + (long)lin.ConvDim * (lin.ConvKernel - 1)) * 4 * seqs;
+                ops.Add(new ShardOperator(l, false, "linear attention", false, 1, 0, weights + state, weights + state));
+            }
+            else if (lp.Conv is { } conv)
+            {
+                long weights = Bytes(o, conv.InProj, 3L * hidden, hidden) + Bytes(o, conv.OutProj, hidden, hidden) + conv.ConvDim * (long)conv.KernelSize * 4;
+                ops.Add(new ShardOperator(l, false, "short convolution", false, 1, 0, weights, weights));
+            }
+            if (lp.Ffn?.Routed is { } r)
+            {
+                long experts = 0;
+                if (r.Packed is { } packed)
+                {
+                    experts = Bytes(o, packed.GateUp.Elements, 2L * r.NumExperts * r.ExpertIntermediateSize, hidden)
+                        + Bytes(o, packed.Down.Elements, (long)r.NumExperts * hidden, r.ExpertIntermediateSize);
+                }
+                else
+                {
+                    string stack = r.Router.ObjectId;
+                    for (int e = 0; e < r.NumExperts; e++)
+                    {
+                        experts += Bytes(o, new OperandRef(stack, $"{r.ExpertGatePrefix}{e}.{r.ExpertGateStem}"), r.ExpertIntermediateSize, hidden)
+                            + Bytes(o, new OperandRef(stack, $"{r.ExpertUpPrefix}{e}.{r.ExpertUpStem}"), r.ExpertIntermediateSize, hidden)
+                            + Bytes(o, new OperandRef(stack, $"{r.ExpertDownPrefix}{e}.{r.ExpertDownStem}"), hidden, r.ExpertIntermediateSize);
+                    }
+                }
+                long dense = r.Hybrid is { } h ? DenseBytes(o, h.Dense) + NormBytes(h.DenseOut) + NormBytes(h.RoutedIn) + NormBytes(h.RoutedOut) : 0;
+                long shared = r.SharedExpert is { } s ? DenseBytes(o, s) : 0;
+                long total = Bytes(o, r.Router, r.NumExperts, hidden) + experts + dense + shared;
+                ops.Add(new ShardOperator(l, true, $"routed experts ({r.NumExperts}, top {r.TopK}{(r.Hybrid is null ? "" : ", beside a dense FFN")})",
+                    false, 1, 0, total, total));
+            }
+            else if (lp.Ffn?.Dense is { } d)
+            {
+                long total = DenseBytes(o, d);
+                int unit = o.FfnUnitRows;
+                int units = (d.IntermediateSize + unit - 1) / unit;
+                long perUnit = (long)Math.Round((double)total * unit / d.IntermediateSize);
+                ops.Add(new ShardOperator(l, true, $"dense FFN, {d.IntermediateSize} rows", true, units, unit, total, Math.Min(perUnit, total)));
+            }
+        }
+        return ops;
+    }
+
+    private static long DenseBytes(ShardOptions o, DenseFfnOp d) =>
+        Bytes(o, d.Up, d.IntermediateSize, d.HiddenSize) + Bytes(o, d.Gate, d.IntermediateSize, d.HiddenSize)
+        + Bytes(o, d.Down, d.HiddenSize, d.IntermediateSize)
+        + (d.UpBias is null ? 0 : d.IntermediateSize * 4L) + (d.GateBias is null ? 0 : d.IntermediateSize * 4L) + (d.DownBias is null ? 0 : d.HiddenSize * 4L);
+}

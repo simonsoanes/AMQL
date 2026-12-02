@@ -55,8 +55,8 @@ public sealed partial class GenericRuntime
             }
             if (spread)
             {
-                Parallel.For(0, width, RowMatrix.Budget, () => new float[d], (j, _, buffer) => { Up(j, buffer); return buffer; }, _ => { });
-                Parallel.For(0, d, RowMatrix.Budget, () => new float[width], (i, _, buffer) => { Down(i, buffer); return buffer; }, _ => { });
+                System.Threading.Tasks.Parallel.For(0, width, RowMatrix.Budget, () => new float[d], (j, _, buffer) => { Up(j, buffer); return buffer; }, _ => { });
+                System.Threading.Tasks.Parallel.For(0, d, RowMatrix.Budget, () => new float[width], (i, _, buffer) => { Down(i, buffer); return buffer; }, _ => { });
             }
             else
             {

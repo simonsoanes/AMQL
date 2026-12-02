@@ -1,0 +1,764 @@
+using System.Runtime.InteropServices;
+using Amql.Inference.Parallel;
+
+namespace Amql.Inference;
+
+// ── tensor parallelism (docs/tensor-parallel.md) ────────────────────────────────
+//
+// A distributed engine is an ordinary engine built over its node's sliced plan
+// (fewer heads, narrower FFNs, nothing where it holds nothing; ShardSlicer) with a
+// ShardRole. The local path is untouched: an engine without a role never reaches
+// anything in this file but the null checks that route here.
+//
+// The coordinator (node 0) holds the embedding, every norm, the residual, the
+// final norm and the head. Per layer it norms the residual, sends the operator's
+// input to the workers that hold part of it, runs its own part meanwhile, adds
+// the partial outputs and joins the residual, for the mixer and then the FFN.
+// Workers mirror every sequence operation (TpCall), so their KV, positions and
+// recurrent states follow the coordinator's without being sent; in a pass they
+// wait for each held operator's input and return its partial. Steps run
+// uncaptured: a graph cannot span an exchange.
+
+public sealed partial class GpuEngine
+{
+    private readonly ShardRole? _shard;
+
+    // The coordinator's holders of each layer's mixer and FFN (workers only).
+    private int[][] _mixerHolders = [], _ffnHolders = [];
+
+    // A received partial, before it is added.
+    private IntPtr _tpScratch;
+
+    // While a fork builds its copy: no mirroring of what it does inside.
+    private bool _tpQuiet;
+
+    // A worker's sequences, by the coordinator's ids.
+    private readonly Dictionary<int, GpuSequence> _tpSequences = new();
+
+    /// <summary>Whether this engine runs its model across several nodes.</summary>
+    public bool IsDistributed => _shard is not null;
+
+    /// <summary>The shard plan of a distributed engine, or null.</summary>
+    public ShardPlan? Distribution => _shard?.Plan;
+
+    /// <summary>Builds a node's engine over its sliced plan (<see cref="ShardSlicer"/>);
+    /// <paramref name="weights"/> serves the slices (<see cref="WeightLoader.WithSlices"/>).</summary>
+    internal static GpuEngine CreateShard(ShardRole role, ComponentOpPlan sliced, WeightLoader weights)
+    {
+        if (role.Full.RunsByVisit)
+        {
+            throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit");
+        }
+        if (Unsupported(role.Full) is { } why)
+        {
+            throw new UnsupportedOperatorException($"tensor parallelism: the device engine cannot run this model ({why})");
+        }
+        if (role.IsCoordinator != (role.Coordinator is not null) || role.IsCoordinator == (role.Worker is not null))
+        {
+            throw new ArgumentException("a coordinator has coordinator links, a worker worker links", nameof(role));
+        }
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var engine = new GpuEngine(sliced, weights, role);
+        if (Timing || Environment.GetEnvironmentVariable("AMQL_LOAD_TIMING") is "1")
+        {
+            Console.Error.WriteLine($"gpu-load: node {role.Node}'s shard on the device in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F2} s" +
+                $" ({engine.DirectBytes / 1e9:F2} GB read straight to the device)");
+        }
+        return engine;
+    }
+
+    /// <summary>Settles what must be the same on every node, from the full plan, after
+    /// the node's layers are uploaded.</summary>
+    private void ShardSettle(ShardRole role)
+    {
+        var full = role.Full;
+        _window = 0;
+        RopeExtendsBeyond = null;
+        foreach (var attn in full.Layers.Select(l => l.Attention).OfType<AttentionOp>())
+        {
+            if (attn.Window is { } w)
+            {
+                _window = Math.Max(_window, (int)w);
+            }
+            if (ExtensionOf(attn) is { } beyond && RopeFor(attn, extended: true) is not null)
+            {
+                RopeExtendsBeyond = Math.Min(RopeExtendsBeyond ?? long.MaxValue, beyond);
+            }
+        }
+        if (role.IsCoordinator)
+        {
+            var plan = role.Plan;
+            _mixerHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: false).ToArray()).ToArray();
+            _ffnHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: true).ToArray()).ToArray();
+        }
+    }
+
+    private static bool AnyRouted(ComponentOpPlan plan) => plan.Layers.Any(l => l.Ffn?.Routed is not null);
+
+    /// <summary>The rows a prompt chunk of this model takes (every node of a cluster alike).</summary>
+    internal static int ChunkRowsFor(ComponentOpPlan full) => AnyRouted(full) ? MoeChunkRows : ChunkRows;
+
+    private Exception NotDistributed(string what) =>
+        new UnsupportedOperatorException($"tensor parallelism: {what} is not available on a distributed model");
+
+    private void RefuseDistributed(string what)
+    {
+        if (_shard is not null)
+        {
+            throw NotDistributed(what);
+        }
+    }
+
+    // ── the coordinator mirrors sequence operations ────────────────────────────
+
+    /// <summary>Sends a sequence operation to the workers (coordinator only; nothing
+    /// otherwise). Called after the operation succeeded here.</summary>
+    private void Mirror(TpCallKind kind, GpuSequence? seq, int a = 0, int b = 0)
+    {
+        if (_shard?.Coordinator is not { } tp || _tpQuiet || (seq is not null && seq.TpId < 0))
+        {
+            return;
+        }
+        tp.Call(new TpCall(kind, seq is null ? [] : [seq.TpId], a, b));
+    }
+
+    private void MirrorNew(GpuSequence seq)
+    {
+        if (_shard?.Coordinator is not { } tp)
+        {
+            return;
+        }
+        seq.TpId = tp.NextSequenceId();
+        if (!_tpQuiet)
+        {
+            tp.Call(new TpCall(TpCallKind.New, [seq.TpId]));
+        }
+    }
+
+    private GpuSequence ShardFork(GpuSequence source)
+    {
+        var tp = _shard!.Coordinator!;
+        _tpQuiet = true;
+        GpuSequence seq;
+        try
+        {
+            seq = Fork(source);
+        }
+        finally
+        {
+            _tpQuiet = false;
+        }
+        try
+        {
+            tp.Call(new TpCall(TpCallKind.Fork, [source.TpId, seq.TpId]));
+        }
+        catch
+        {
+            _tpQuiet = true;
+            try
+            {
+                Release(seq);
+            }
+            finally
+            {
+                _tpQuiet = false;
+            }
+            throw;
+        }
+        return seq;
+    }
+
+    // ── a coordinator's prefill, step and verify, uncaptured ────────────────────
+    //
+    // Once the workers have the operation they wait for its layers' inputs, so a
+    // failure here after the call leaves them mid-pass: the links are then marked
+    // failed and the engine refuses everything after.
+
+    private float[] ShardPrefill(GpuSequence seq, ReadOnlySpan<int> tokens)
+    {
+        if (seq.Images is not null)
+        {
+            throw NotDistributed("a prompt with images");
+        }
+        foreach (int t in tokens)
+        {
+            if (t < 0)
+            {
+                throw new ArgumentException("a distributed model reads no images: every id is a token", nameof(tokens));
+            }
+        }
+        var tp = _shard!.Coordinator!;
+        tp.Call(new TpCall(TpCallKind.Prefill, [seq.TpId], tokens.Length));
+        try
+        {
+            ChooseRope(seq, tokens.Length);
+            using var keeping = KeepingPrefill();
+            EnsureKv(seq, seq.Position + tokens.Length);
+            var ids = tokens.ToArray();
+            var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
+            try
+            {
+                for (int start = 0, rows; start < ids.Length; start += rows)
+                {
+                    rows = Math.Min(_chunkRows, ids.Length - start);
+                    Slide(seq, rows);
+                    Check(Native.amqe_upload(_engine, _tokens, handle.AddrOfPinnedObject() + start * 4, (nuint)(rows * 4)), "tokens");
+                    Forward(new[] { seq }, rows, head: start + rows == ids.Length);
+                    seq.Position += rows;
+                }
+            }
+            finally
+            {
+                handle.Free();
+            }
+            Check(Native.amqe_sync(_engine), "prefill");
+            seq.VerifyRows = 0;
+            return ReadLogits(0, fromDevice: true);
+        }
+        catch (Exception e)
+        {
+            tp.Fault(e);
+            throw;
+        }
+        finally
+        {
+            tp.EndPass();
+        }
+    }
+
+    private void ShardStep(IReadOnlyList<GpuSequence> seqs, ReadOnlySpan<int> tokens)
+    {
+        int b = seqs.Count;
+        if (b < 1 || b > MaxBatch || tokens.Length != b)
+        {
+            throw new ArgumentException($"a step takes 1 to {MaxBatch} sequences, one token each");
+        }
+        if (seqs.Distinct().Count() != b)
+        {
+            throw new ArgumentException("a sequence can only step once per pass");
+        }
+        var batch = seqs.ToArray();
+        foreach (var seq in batch)
+        {
+            Live(seq);
+            EnsureKv(seq, seq.Position + 1);
+            Slide(seq, 1);
+        }
+        for (int i = 0; i < b; i++)
+        {
+            Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
+        }
+        var tp = _shard!.Coordinator!;
+        tp.Call(new TpCall(TpCallKind.Step, batch.Select(s => s.TpId).ToArray()));
+        try
+        {
+            if (b > 1)
+            {
+                UploadBatchTable(batch);
+            }
+            Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(b * 4), 1), "token");
+            Forward(batch, b, head: true);
+            Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)b * _vocab * 4), 2), "logits");
+            Check(Native.amqe_sync(_engine), "step");
+        }
+        catch (Exception e)
+        {
+            tp.Fault(e);
+            throw;
+        }
+        finally
+        {
+            tp.EndPass();
+        }
+        foreach (var seq in batch)
+        {
+            seq.Position++;
+            seq.MtpValid = false;
+            seq.VerifyRows = 0;
+        }
+        _lastRows = b;
+        Kept(b);
+    }
+
+    private void ShardVerify(GpuSequence seq, ReadOnlySpan<int> tokens)
+    {
+        Live(seq);
+        int n = tokens.Length;
+        if (n < 1 || n > MaxDrafts + 1)
+        {
+            throw new ArgumentException($"a verify takes 1 to {MaxDrafts + 1} rows");
+        }
+        EnsureKv(seq, seq.Position + n + MaxDrafts);
+        EnsureSnapshots(seq, n - 1);
+        Slide(seq, n);
+        for (int i = 0; i < n; i++)
+        {
+            Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
+        }
+        var tp = _shard!.Coordinator!;
+        tp.Call(new TpCall(TpCallKind.Verify, [seq.TpId], n));
+        try
+        {
+            Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(n * 4), 1), "tokens");
+            Forward(new[] { seq }, n, head: true, allRows: true, snap: n > 1);
+            Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)n * _vocab * 4), 2), "logits");
+            Check(Native.amqe_sync(_engine), "verify");
+        }
+        catch (Exception e)
+        {
+            tp.Fault(e);
+            throw;
+        }
+        finally
+        {
+            tp.EndPass();
+        }
+        seq.VerifyFrom = seq.Position;
+        seq.VerifyRows = n;
+        seq.Position += n;
+        _lastRows = n;
+        Kept(n);
+    }
+
+    // ── a coordinator's layer ───────────────────────────────────────────────────
+
+    /// <summary>One layer over the rows in <c>_x</c> on the coordinator: the norms and the
+    /// residual here, each operator summed over the nodes that hold it.</summary>
+    private void ShardLayer(LayerDevice l, int i, GpuSequence[] seqs, int rows, bool snap)
+    {
+        if (ResidualTap is not null || MixerInputTap is not null || QueryProbe is not null || _gramLayer >= 0)
+        {
+            throw NotDistributed("a residual tap, mixer tap, query probe or calibration");
+        }
+        int hidden = _hidden;
+        float residualScale = (float)_plan.ResidualScale;
+        var shard = _shard!;
+        var full = shard.Full.Layers[i];
+        bool parallel = full.ParallelResidual;
+
+        IntPtr hIn = _x;
+        if (l.PreAttn is { } pre)
+        {
+            ApplyNorm(pre, _x, _hn, rows);
+            hIn = _hn;
+        }
+        if (full.Attention is not null || full.LinearAttention is not null)
+        {
+            bool own = shard.Plan.Mixer(i, 0).Holds;
+            Exchange(i, false, _mixerHolders[i], hIn, rows, _branch, own ? () => MixerPartial(l, i, seqs, rows, hIn, _branch, snap) : null);
+            if (l.PostAttn is { } joined && !parallel && Plain(joined))
+            {
+                Check(Native.amqe_norm_join(_engine, _x, _branch, rows, hidden, joined.W, joined.Off, joined.Eps, residualScale, 1f), "norm and residual");
+            }
+            else if (l.PostAttn is { } post)
+            {
+                ApplyNorm(post, _branch, _branch, rows);
+            }
+            if (!parallel && !(l.PostAttn is { } done && Plain(done)))
+            {
+                Check(Native.amqe_add_scaled(_engine, _x, _branch, residualScale, (long)rows * hidden), "residual");
+            }
+        }
+
+        if (full.Ffn?.Routed is not null)
+        {
+            if (shard.Plan.Ffn(i, 0).Kind == ShardKind.Whole)
+            {
+                RoutedFfn(l, l.Moe!, rows, residualScale, gram: false);
+                return;
+            }
+            // Whole on a worker: it reads the residual and returns the joined branch, normed.
+            Exchange(i, true, _ffnHolders[i], _x, rows, _branch, null);
+            JoinResidual(l, _branch, residualScale, rows);
+            return;
+        }
+        if (full.Ffn?.Dense is null)
+        {
+            if (parallel)
+            {
+                JoinResidual(l, _branch, residualScale, rows);
+            }
+            else if (l.OutScale != 1f)
+            {
+                Check(Native.amqe_add_scaled_mul(_engine, _x, _x, 0f, l.OutScale, (long)rows * hidden), "layer scale");
+            }
+            return;
+        }
+        IntPtr fIn = parallel ? hIn : _x;
+        if (!parallel && l.PreFfn is { } preFfn)
+        {
+            ApplyNorm(preFfn, _x, _hn, rows);
+            fIn = _hn;
+        }
+        bool ownFfn = shard.Plan.Ffn(i, 0).Holds;
+        Exchange(i, true, _ffnHolders[i], fIn, rows, _branch2, ownFfn ? () => FfnPartial(l, rows, fIn, _branch2) : null);
+        if (!parallel && l.PostFfn is { } ffnJoined && Plain(ffnJoined))
+        {
+            Check(Native.amqe_norm_join(_engine, _x, _branch2, rows, hidden, ffnJoined.W, ffnJoined.Off, ffnJoined.Eps, residualScale, l.OutScale), "norm and residual");
+            return;
+        }
+        if (l.PostFfn is { } postFfn)
+        {
+            ApplyNorm(postFfn, _branch2, _branch2, rows);
+        }
+        if (parallel)
+        {
+            Check(Native.amqe_add_scaled(_engine, _branch, _branch2, 1f, (long)rows * hidden), "residual");
+            JoinResidual(l, _branch, residualScale, rows);
+        }
+        else
+        {
+            JoinResidual(l, _branch2, residualScale, rows);
+        }
+    }
+
+    /// <summary>An operator over the nodes: the input to every holder, the coordinator's own
+    /// part (if any) meanwhile, then the partials added into <paramref name="output"/>.</summary>
+    private void Exchange(int layer, bool ffn, int[] holders, IntPtr input, int rows, IntPtr output, Action? own)
+    {
+        var tp = _shard!.Coordinator!;
+        long bytes = (long)rows * _hidden * 4;
+        long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0, t1 = t0, t2 = t0, t3 = t0;
+        if (holders.Length > 0)
+        {
+            Check(Native.amqe_copy_async(_engine, tp.SendData, input, (nuint)bytes, 2), "tp input");
+            Check(Native.amqe_sync(_engine), "tp input");
+            t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            tp.Send(layer, ffn, rows, holders);
+            t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        }
+        bool first = true;
+        if (own is not null)
+        {
+            own();
+            first = false;
+        }
+        else if (holders.Length == 0)
+        {
+            throw new InvalidOperationException($"layer {layer}'s {(ffn ? "FFN" : "mixer")} is held by no node");
+        }
+        t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        foreach (int node in holders)
+        {
+            IntPtr partial = tp.Receive(node, layer, ffn, rows);
+            if (TpTiming)
+            {
+                TpTime(rows, t1 - t0, t2 - t1, t3 - t2, System.Diagnostics.Stopwatch.GetTimestamp() - t3, "coordinator: stage, send, own launch, wait");
+                t3 = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            if (first)
+            {
+                Check(Native.amqe_copy_async(_engine, output, partial, (nuint)bytes, 1), "tp partial");
+                first = false;
+            }
+            else
+            {
+                Check(Native.amqe_copy_async(_engine, _tpScratch, partial, (nuint)bytes, 1), "tp partial");
+                Check(Native.amqe_add_scaled(_engine, output, _tpScratch, 1f, (long)rows * _hidden), "tp sum");
+            }
+        }
+    }
+
+    // ── partials: an operator's share, no norm, no residual ─────────────────────
+
+    /// <summary>The node's part of a layer's mixer over <paramref name="hIn"/> (already
+    /// normed), written to <paramref name="output"/>: its heads' attention through its
+    /// columns of O, or a whole linear attention. The same kernels, with the same
+    /// arguments, as <see cref="Layer"/> but for the norm and the residual.</summary>
+    private void MixerPartial(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr hIn, IntPtr output, bool snap)
+    {
+        int hidden = _hidden;
+        bool batch = seqs.Length > 1;
+        var lp = l.Plan;
+        if (lp.Attention is { } attn)
+        {
+            int qkvWidth = l.Qkv!.Rows;
+            Linear(l.Qkv!, hIn, hidden, rows, _proj, qkvWidth, l.QkvBias, what: "qkv");
+            if (l.QNormRow)
+            {
+                // Over every head: only a node holding the attention whole runs it.
+                Check(Native.amqe_norm(_engine, _proj, qkvWidth, _proj, qkvWidth, rows, attn.QDim,
+                    l.QNormW, l.QNormOff, IntPtr.Zero, l.QNormEps, 0), "q norm");
+            }
+            if (l.KNormRow)
+            {
+                IntPtr k = _proj + attn.QProjWidth * 4;
+                Check(Native.amqe_norm(_engine, k, qkvWidth, k, qkvWidth, rows, attn.KvDim,
+                    l.KNormW, l.KNormOff, IntPtr.Zero, l.KNormEps, 0), "k norm");
+            }
+            IntPtr qNormW = l.QNormRow ? IntPtr.Zero : l.QNormW, kNormW = l.KNormRow ? IntPtr.Zero : l.KNormW;
+            float softcap = attn.LogitSoftcapping ?? 0f;
+            int window = attn.Window is { } w ? (int)w : 0;
+            long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
+            if (batch)
+            {
+                Check(Native.amqe_attn_prep_batch(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
+                    attn.OutputGate ? 1 : 0, _q, _gate, Table(i, 0), Table(i, 1), Table(i, 2),
+                    qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
+                    Table(i, 5), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, l.InvFreq != IntPtr.Zero ? 1 : 0, l.VNormEps), "attn prep");
+                Check(Native.amqe_attention_batch(_engine, _q, Table(i, 0), Table(i, 1), attn.OutputGate ? _gate : IntPtr.Zero, _ctx,
+                    Table(i, 2), rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap, window,
+                    _attnPart, seqs.Max(s => Splits(s, i))), "attention");
+            }
+            else
+            {
+                var seq = seqs[0];
+                Check(Native.amqe_attn_prep(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads,
+                    attn.HeadDim, attn.OutputGate ? 1 : 0, _q, _gate, seq.K[i], seq.V[i], PosOf(seq, i),
+                    qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
+                    InvFreq(l, seq), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, l.InvFreq != IntPtr.Zero ? 1 : 0, l.VNormEps), "attn prep");
+                IntPtr gate = attn.OutputGate ? _gate : IntPtr.Zero;
+                int rc = rows > 8 && RowsAttention
+                    ? Native.amqe_attention_rows(_engine, _q, seq.K[i], seq.V[i], gate, _ctx, RowOf(seq, i),
+                        rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap, window, LayerExact(seq, i))
+                    : -200;
+                if (rc == -200)
+                {
+                    rc = Native.amqe_attention(_engine, _q, seq.K[i], seq.V[i], gate, _ctx, PosOf(seq, i),
+                        rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale,
+                        softcap, window, _attnPart, Splits(seq, i));
+                }
+                Check(rc, "attention");
+            }
+            Linear(l.O!, _ctx, attn.QDim, rows, output, hidden, l.OBias, what: "o");
+            return;
+        }
+        var lin = lp.LinearAttention ?? throw new InvalidOperationException($"layer {i}: no mixer on this node");
+        int inWidth = l.In!.Rows;
+        Linear(l.In!, hIn, hidden, rows, _proj, inWidth, IntPtr.Zero);
+        if (batch)
+        {
+            Check(Native.amqe_gdn_batch(_engine, _proj, inWidth, rows, lin.KeyDim, lin.ValueDim,
+                lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, Table(i, 4),
+                l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, Table(i, 3), _conv, _qk, _gb, _gdn), "gated deltanet");
+        }
+        else
+        {
+            var seq = seqs[0];
+            Check(Native.amqe_gdn(_engine, _proj, inWidth, rows, lin.KeyDim, lin.ValueDim,
+                lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, seq.Conv[i],
+                l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, seq.State[i], _conv, _qk, _gb, _gdn,
+                snap ? seq.SnapState![i] : IntPtr.Zero, snap ? seq.SnapConv![i] : IntPtr.Zero), "gated deltanet");
+        }
+        Linear(l.Out!, _gdn, lin.ValueDim, rows, output, hidden, IntPtr.Zero);
+    }
+
+    /// <summary>The node's rows of a dense FFN over <paramref name="fIn"/> (already normed)
+    /// through its columns of down, written to <paramref name="output"/>.</summary>
+    private void FfnPartial(LayerDevice l, int rows, IntPtr fIn, IntPtr output)
+    {
+        var dense = l.Plan.Ffn!.Dense!;
+        int inter = dense.IntermediateSize;
+        Linear(l.Up!, fIn, _hidden, rows, _ffn, inter, l.UpBias, act: l.Act, glu: dense.IsGated, n: inter, what: "ffn up");
+        Linear(l.Down!, _ffn, inter, rows, output, _hidden, l.DownBias, what: "ffn down");
+    }
+
+    // ── a worker ────────────────────────────────────────────────────────────────
+
+    /// <summary>Runs one operation the coordinator mirrored (worker only).</summary>
+    internal void ShardExecute(TpCall call)
+    {
+        GpuSequence Seq(int k) => _tpSequences.TryGetValue(call.Seqs[k], out var s)
+            ? s : throw new InvalidOperationException($"no sequence {call.Seqs[k]} on node {_shard!.Node}");
+        switch (call.Kind)
+        {
+            case TpCallKind.Ping:
+                break;
+            case TpCallKind.New:
+                _tpSequences.Add(call.Seqs[0], NewSequence());
+                break;
+            case TpCallKind.Release:
+                Release(Seq(0));
+                _tpSequences.Remove(call.Seqs[0]);
+                break;
+            case TpCallKind.Reset:
+                Reset(Seq(0));
+                break;
+            case TpCallKind.Mark:
+                Mark(Seq(0));
+                break;
+            case TpCallKind.Rewind:
+                Rewind(Seq(0));
+                break;
+            case TpCallKind.Reserve:
+                Reserve(Seq(0), call.A);
+                break;
+            case TpCallKind.Plan:
+                Plan(Seq(0), call.A);
+                break;
+            case TpCallKind.ExactRows:
+                SetExactRows(Seq(0), call.A, call.B != 0);
+                break;
+            case TpCallKind.Accept:
+                Accept(Seq(0), call.A);
+                break;
+            case TpCallKind.Fork:
+                _tpSequences.Add(call.Seqs[1], Fork(Seq(0)));
+                break;
+            case TpCallKind.ExactPrefill:
+                ExactPrefill = call.A != 0;
+                break;
+            case TpCallKind.RowInvariant:
+                RowInvariant = call.A != 0;
+                break;
+            case TpCallKind.Prefill:
+                WorkerPrefill(Seq(0), call.A);
+                break;
+            case TpCallKind.Step:
+                WorkerStep(Enumerable.Range(0, call.Seqs.Length).Select(Seq).ToArray());
+                break;
+            case TpCallKind.Verify:
+                WorkerVerify(Seq(0), call.A);
+                break;
+            default:
+                throw new InvalidOperationException($"unknown tensor-parallel operation {call.Kind}");
+        }
+    }
+
+    /// <summary>The worker's sequences (for status).</summary>
+    internal int ShardSequences => _tpSequences.Count;
+
+    private void WorkerPrefill(GpuSequence seq, int tokens)
+    {
+        Live(seq);
+        ChooseRope(seq, tokens);
+        EnsureKv(seq, seq.Position + tokens);
+        for (int start = 0, rows; start < tokens; start += rows)
+        {
+            rows = Math.Min(_chunkRows, tokens - start);
+            Slide(seq, rows);
+            WorkerForward(new[] { seq }, rows, snap: false);
+            seq.Position += rows;
+        }
+        Check(Native.amqe_sync(_engine), "prefill");
+        seq.VerifyRows = 0;
+    }
+
+    private void WorkerStep(GpuSequence[] batch)
+    {
+        foreach (var seq in batch)
+        {
+            Live(seq);
+            EnsureKv(seq, seq.Position + 1);
+            Slide(seq, 1);
+        }
+        if (batch.Length > 1)
+        {
+            UploadBatchTable(batch);
+        }
+        WorkerForward(batch, batch.Length, snap: false);
+        Check(Native.amqe_sync(_engine), "step");
+        foreach (var seq in batch)
+        {
+            seq.Position++;
+            seq.MtpValid = false;
+            seq.VerifyRows = 0;
+        }
+    }
+
+    private void WorkerVerify(GpuSequence seq, int n)
+    {
+        Live(seq);
+        EnsureKv(seq, seq.Position + n + MaxDrafts);
+        EnsureSnapshots(seq, n - 1);
+        Slide(seq, n);
+        WorkerForward(new[] { seq }, n, snap: n > 1);
+        Check(Native.amqe_sync(_engine), "verify");
+        seq.VerifyFrom = seq.Position;
+        seq.VerifyRows = n;
+        seq.Position += n;
+    }
+
+    /// <summary>A pass on a worker: each operator it holds, in the coordinator's order, as
+    /// its input arrives; then the positions advance as the coordinator's do.</summary>
+    private void WorkerForward(GpuSequence[] seqs, int rows, bool snap)
+    {
+        var shard = _shard!;
+        var tp = shard.Worker!;
+        bool batch = seqs.Length > 1;
+        long bytes = (long)rows * _hidden * 4;
+        Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            var l = _layers[i];
+            if (shard.Plan.Mixer(i, shard.Node).Holds)
+            {
+                long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                IntPtr input = tp.ReceiveData(i, false, rows);
+                long t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                Check(Native.amqe_copy_async(_engine, _hn, input, (nuint)bytes, 1), "tp input");
+                MixerPartial(l, i, seqs, rows, _hn, _branch, snap);
+                Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
+                Check(Native.amqe_sync(_engine), "tp partial");
+                long t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                tp.Reply(i, false, rows);
+                if (TpTiming)
+                {
+                    TpTime(rows, t1 - t0, t2 - t1, System.Diagnostics.Stopwatch.GetTimestamp() - t2, 0, "worker mixer: wait, compute, reply");
+                }
+            }
+            var ffn = shard.Plan.Ffn(i, shard.Node);
+            if (!ffn.Holds)
+            {
+                continue;
+            }
+            IntPtr fIn = tp.ReceiveData(i, true, rows);
+            if (l.Moe is { } moe)
+            {
+                // The routed experts whole: the residual in, the branch out (normed, unjoined).
+                Check(Native.amqe_copy_async(_engine, _x, fIn, (nuint)bytes, 1), "tp input");
+                RoutedFfn(l, moe, rows, (float)_plan.ResidualScale, gram: false, partial: true);
+                Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
+            }
+            else
+            {
+                Check(Native.amqe_copy_async(_engine, _hn, fIn, (nuint)bytes, 1), "tp input");
+                FfnPartial(l, rows, _hn, _branch2);
+                Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch2, (nuint)bytes, 2), "tp partial");
+            }
+            Check(Native.amqe_sync(_engine), "tp partial");
+            tp.Reply(i, true, rows);
+        }
+        foreach (var seq in seqs)
+        {
+            Check(Native.amqe_advance(_engine, seq.Pos, batch ? 1 : rows), "advance");
+            if (seq.WinPos != IntPtr.Zero)
+            {
+                Check(Native.amqe_advance(_engine, seq.WinPos, batch ? 1 : rows), "advance");
+            }
+        }
+    }
+
+    // AMQL_TP_TIMING=1: where an exchange's time goes, by row count, every 500 exchanges (stderr).
+    private static readonly bool TpTiming = Environment.GetEnvironmentVariable("AMQL_TP_TIMING") is "1";
+    private readonly Dictionary<int, (long N, long A, long B, long C, long D)> _tpTimes = new();
+
+    private void TpTime(int rows, long a, long b, long c, long d, string what)
+    {
+        var t = _tpTimes.GetValueOrDefault(rows);
+        t = (t.N + 1, t.A + a, t.B + b, t.C + c, t.D + d);
+        _tpTimes[rows] = t;
+        if (t.N % (rows > 8 ? 50 : 500) == 0)
+        {
+            double us(long x) => x * 1e6 / System.Diagnostics.Stopwatch.Frequency / t.N;
+            Console.Error.WriteLine($"tp-timing node {_shard!.Node} ({what}), {rows} rows, {t.N} exchanges: " +
+                $"{us(t.A):F0} / {us(t.B):F0} / {us(t.C):F0} / {us(t.D):F0} us");
+        }
+    }
+
+    /// <summary>Host memory for tensor-parallel staging (pinned by the CUDA runtime, so the
+    /// engine's copies run at full speed and a link reads it as host memory).</summary>
+    internal static IntPtr HostAlloc(long bytes)
+    {
+        Check(Native.amqe_host_alloc(out var ptr, (nuint)Math.Max(16, bytes)), "host alloc");
+        return ptr;
+    }
+
+    internal static void HostFree(IntPtr ptr)
+    {
+        if (ptr != IntPtr.Zero)
+        {
+            Native.amqe_host_free(ptr);
+        }
+    }
+}

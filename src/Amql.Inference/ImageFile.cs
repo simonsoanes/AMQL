@@ -668,7 +668,7 @@ public static class ImageFile
             var planes = _components.Select(c => Upsampled(c, hMax, vMax)).ToArray();
             var pixels = new byte[checked(3 * _width * _height)];
             bool four = planes.Length == 4, ycc = planes.Length == 3 ? _adobe != 0 && !(_components[0].Id == 'R' && _components[1].Id == 'G') : four && _adobe == 2;
-            Parallel.For(0, _height, y =>
+            System.Threading.Tasks.Parallel.For(0, _height, y =>
             {
                 for (int i = y * _width, end = i + _width; i < end; i++)
                 {
@@ -716,7 +716,7 @@ public static class ImageFile
             var q = _quantum[c.Table] ?? throw new InvalidDataException();
             int stride = 8 * c.BlocksWide;
             var samples = new byte[checked(stride * 8 * c.BlocksHigh)];
-            Parallel.For(0, c.BlocksHigh, by =>
+            System.Threading.Tasks.Parallel.For(0, c.BlocksHigh, by =>
             {
                 Span<int> work = stackalloc int[64];
                 for (int bx = 0; bx < c.BlocksWide; bx++)
@@ -786,7 +786,7 @@ public static class ImageFile
             var plane = new byte[checked(_width * _height)];
             bool across = hMax == 2 * c.H && c.Wide > 2, down = vMax == 2 * c.V;
             bool smoothAcross = across && (vMax == c.V || down), smoothDown = down && (hMax == c.H || across);
-            Parallel.For(0, _height, y =>
+            System.Threading.Tasks.Parallel.For(0, _height, y =>
             {
                 int sy = y * c.V / vMax;
                 var row = plane.AsSpan(y * _width, _width);

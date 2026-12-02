@@ -175,7 +175,7 @@ public sealed class VisionPlan
         var sized = ImageResize.Bicubic(image, w, h);
         int across = w / PatchSize, down = h / PatchSize, values = 3 * PatchSize * PatchSize;
         var patches = new float[(long)across * down * values];
-        Parallel.For(0, down, py =>
+        System.Threading.Tasks.Parallel.For(0, down, py =>
         {
             for (int px = 0; px < across; px++)
             {
@@ -215,7 +215,7 @@ public static class ImageResize
         {
             var (starts, weights, size) = Coefficients(image.Width, width);
             wide = new byte[checked(3 * width * image.Height)];
-            Parallel.For(0, image.Height, y =>
+            System.Threading.Tasks.Parallel.For(0, image.Height, y =>
             {
                 for (int x = 0; x < width; x++)
                 {
@@ -238,7 +238,7 @@ public static class ImageResize
         }
         var (rows, vertical, count) = Coefficients(image.Height, height);
         var pixels = new byte[checked(3 * width * height)];
-        Parallel.For(0, height, y =>
+        System.Threading.Tasks.Parallel.For(0, height, y =>
         {
             for (int i = 0; i < 3 * width; i++)
             {

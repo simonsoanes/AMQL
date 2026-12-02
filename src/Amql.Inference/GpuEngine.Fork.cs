@@ -22,6 +22,10 @@ public sealed partial class GpuEngine
         {
             throw NotOnVisits("a fork");
         }
+        if (_shard?.Coordinator is not null && !_tpQuiet)
+        {
+            return ShardFork(source);   // forked here, then on every worker
+        }
         Live(source);
         if (source.VerifyRows != 0)
         {
