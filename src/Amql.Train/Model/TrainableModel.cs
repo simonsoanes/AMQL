@@ -102,63 +102,12 @@ public sealed partial class TrainableModel : IDisposable
     private void LoadAll()
     {
         var p = _plan;
-        int hidden = p.HiddenSize;
         var e = p.Embedding!;
         W(e.Table, e.VocabSize, e.HiddenSize);
         if (e.NormWeight is { } nw) W(nw, 1, e.HiddenSize);
         foreach (var layer in p.Layers)
         {
-            foreach (var n in new[] { layer.PreAttentionNorm, layer.PostAttentionNorm, layer.PreFfnNorm, layer.PostFfnNorm })
-            {
-                if (n is not null) NormWeights(n);
-            }
-            if (layer.Attention is { } a)
-            {
-                W(a.QProj, a.QProjWidth, hidden);
-                W(a.KProj, a.KvDim, hidden);
-                W(a.VProj, a.KvDim, hidden);
-                W(a.OProj, hidden, a.QDim);
-                Wo(a.QBias, 1, a.QProjWidth);
-                Wo(a.KBias, 1, a.KvDim);
-                Wo(a.VBias, 1, a.KvDim);
-                Wo(a.OBias, 1, hidden);
-                if (a.QNorm is { } qn) NormWeights(qn);
-                if (a.KNorm is { } kn) NormWeights(kn);
-                Wo(a.HeadGate, a.NumQHeads, hidden);
-                if (a.Indexer is { } ix) LoadIndexerWeights(ix, hidden);
-            }
-            if (layer.LinearAttention is { } la)
-            {
-                W(la.InProjQkv, la.ConvDim, la.HiddenSize);
-                W(la.InProjZ, la.ValueDim, la.HiddenSize);
-                W(la.InProjB, la.NumVHeads, la.HiddenSize);
-                W(la.InProjA, la.NumVHeads, la.HiddenSize);
-                W(la.Conv1d, la.ConvDim, la.ConvKernel);
-                W(la.ALog, 1, la.NumVHeads);
-                W(la.DtBias, 1, la.NumVHeads);
-                W(la.NormWeight, 1, la.HeadVDim);
-                W(la.OutProj, la.HiddenSize, la.ValueDim);
-            }
-            if (layer.Conv is { } c)
-            {
-                W(c.InProj, 3 * c.ConvDim, c.HiddenSize);
-                W(c.ConvWeight, c.ConvDim, c.KernelSize);
-                Wo(c.ConvBias, 1, c.ConvDim);
-                W(c.OutProj, c.HiddenSize, c.ConvDim);
-            }
-            if (layer.Ffn?.Dense is { } d)
-            {
-                Wo(d.Gate, d.IntermediateSize, hidden);
-                W(d.Up, d.IntermediateSize, hidden);
-                W(d.Down, hidden, d.IntermediateSize);
-                Wo(d.GateBias, 1, d.IntermediateSize);
-                Wo(d.UpBias, 1, d.IntermediateSize);
-                Wo(d.DownBias, 1, hidden);
-            }
-            if (layer.Ffn?.Routed is { } routed)
-            {
-                LoadExpertWeights(routed);
-            }
+            LoadLayer(layer);
         }
         if (p.RunsByVisit)
         {
@@ -168,6 +117,63 @@ public sealed partial class TrainableModel : IDisposable
         if (p.FinalNorm is { } fn) NormWeights(fn);
         var o = p.Output!;
         W(o.Projection, o.StoredRows, o.HiddenSize);
+    }
+
+    /// <summary>Touches the weights of one layer: its norms and its operators.</summary>
+    private void LoadLayer(LayerPlan layer)
+    {
+        int hidden = _plan.HiddenSize;
+        foreach (var n in new[] { layer.PreAttentionNorm, layer.PostAttentionNorm, layer.PreFfnNorm, layer.PostFfnNorm })
+        {
+            if (n is not null) NormWeights(n);
+        }
+        if (layer.Attention is { } a)
+        {
+            W(a.QProj, a.QProjWidth, hidden);
+            W(a.KProj, a.KvDim, hidden);
+            W(a.VProj, a.KvDim, hidden);
+            W(a.OProj, hidden, a.QDim);
+            Wo(a.QBias, 1, a.QProjWidth);
+            Wo(a.KBias, 1, a.KvDim);
+            Wo(a.VBias, 1, a.KvDim);
+            Wo(a.OBias, 1, hidden);
+            if (a.QNorm is { } qn) NormWeights(qn);
+            if (a.KNorm is { } kn) NormWeights(kn);
+            Wo(a.HeadGate, a.NumQHeads, hidden);
+            if (a.Indexer is { } ix) LoadIndexerWeights(ix, hidden);
+        }
+        if (layer.LinearAttention is { } la)
+        {
+            W(la.InProjQkv, la.ConvDim, la.HiddenSize);
+            W(la.InProjZ, la.ValueDim, la.HiddenSize);
+            W(la.InProjB, la.NumVHeads, la.HiddenSize);
+            W(la.InProjA, la.NumVHeads, la.HiddenSize);
+            W(la.Conv1d, la.ConvDim, la.ConvKernel);
+            W(la.ALog, 1, la.NumVHeads);
+            W(la.DtBias, 1, la.NumVHeads);
+            W(la.NormWeight, 1, la.HeadVDim);
+            W(la.OutProj, la.HiddenSize, la.ValueDim);
+        }
+        if (layer.Conv is { } c)
+        {
+            W(c.InProj, 3 * c.ConvDim, c.HiddenSize);
+            W(c.ConvWeight, c.ConvDim, c.KernelSize);
+            Wo(c.ConvBias, 1, c.ConvDim);
+            W(c.OutProj, c.HiddenSize, c.ConvDim);
+        }
+        if (layer.Ffn?.Dense is { } d)
+        {
+            Wo(d.Gate, d.IntermediateSize, hidden);
+            W(d.Up, d.IntermediateSize, hidden);
+            W(d.Down, hidden, d.IntermediateSize);
+            Wo(d.GateBias, 1, d.IntermediateSize);
+            Wo(d.UpBias, 1, d.IntermediateSize);
+            Wo(d.DownBias, 1, hidden);
+        }
+        if (layer.Ffn?.Routed is { } routed)
+        {
+            LoadExpertWeights(routed);
+        }
     }
 
     private (Var W, Var? Bias) NormWeights(NormOp n) => (W(n.Weight, 1, n.Width), Wo(n.Bias, 1, n.Width));
