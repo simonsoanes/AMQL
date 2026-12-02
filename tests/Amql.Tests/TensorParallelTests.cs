@@ -459,6 +459,70 @@ public class TensorParallelTests
         }
     }
 
+    // The element-wise loop ApplySlicedPatch had before it worked by row spans: the reference.
+    private static void AddSlicedDeltaElementwise(float[] values, float[] delta, int fullRows, int fullCols, TensorSlice slice)
+    {
+        int rows = slice.Columns ? fullRows : slice.Count, cols = slice.Columns ? slice.Count : fullCols;
+        for (int r = 0; r < rows; r++)
+        {
+            long from = slice.Columns ? (long)r * fullCols + slice.Start : (long)(slice.Start + r) * fullCols;
+            long to = (long)r * cols;
+            for (int c = 0; c < cols; c++)
+            {
+                values[to + c] += delta[from + c];
+            }
+        }
+    }
+
+    [Fact]
+    public void A_Sliced_Patch_By_Rows_Is_Bit_Identical_To_The_Element_Loop()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var attn = full.Layers[0].Attention!;
+        var ffn = full.Layers[0].Ffn!.Dense!;
+        var operands = new[] { attn.QProj, attn.OProj, ffn.Up, ffn.Down };
+        var entries = new List<WeightPatchEntry>();
+        foreach (var operand in operands)
+        {
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            // Magnitudes that make every add round.
+            var delta = Enumerable.Range(0, (int)(shape[0] * shape[1])).Select(i => (float)(Math.Sin(i * 0.37) * Math.Pow(10, i % 7 - 3))).ToArray();
+            entries.Add(new WeightPatchEntry(operand.ObjectId, operand.TensorName, shape, delta));
+        }
+        var patch = WeightPatch.FromEntries(entries);
+        var unpatched = new WeightLoader(store);
+        int checkedRows = 0, checkedColumns = 0;
+        foreach (var operand in operands)
+        {
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            int rows = (int)shape[0], cols = (int)shape[1];
+            var whole = unpatched.ReadAsDevice(operand, rows, cols).Values;
+            var delta = entries.Single(e => e.TensorName == operand.TensorName && e.ObjectId == operand.ObjectId).Delta;
+            // At offset 0 and past it, whole and partial vector widths, a single row or column.
+            var slices = new[]
+            {
+                new TensorSlice(false, 0, rows / 2), new TensorSlice(false, 3, rows - 5), new TensorSlice(false, rows - 1, 1),
+                new TensorSlice(true, 0, cols / 2), new TensorSlice(true, 7, cols - 20), new TensorSlice(true, cols - 1, 1),
+            };
+            foreach (var slice in slices)
+            {
+                var loader = new WeightLoader(store, patch).WithSlices(new Dictionary<OperandRef, TensorSlice> { [operand] = slice });
+                int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
+                var expected = Cut(whole, rows, cols, slice);
+                AddSlicedDeltaElementwise(expected, delta, rows, cols, slice);
+                var actual = loader.ReadAsDevice(operand, sr, sc).Values;
+                Assert.Equal(expected.Select(BitConverter.SingleToInt32Bits), actual.Select(BitConverter.SingleToInt32Bits));
+                if (slice.Columns) { checkedColumns++; } else { checkedRows++; }
+            }
+        }
+        Assert.Equal(12, checkedRows);
+        Assert.Equal(12, checkedColumns);
+    }
+
     // ── the handshake ────────────────────────────────────────────────────────
 
     private static TpNode Node(string? key, Func<string, string, string?>? resolve = null) =>
