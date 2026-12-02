@@ -284,7 +284,7 @@ public static class ServerApp
             if (m.Distributed)
             {
                 // What a model across a cluster does not do (docs/server.md, "What a distributed model does not do").
-                o["speculation"] = false;
+                o["speculation"] = g.Batch?.Speculates ?? false;   // the drafter runs on the coordinator
                 o["kv_disk"] = false;
                 o["distributed"] = new JsonObject
                 {
