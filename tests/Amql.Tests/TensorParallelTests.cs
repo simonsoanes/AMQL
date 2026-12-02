@@ -1281,6 +1281,14 @@ public class TensorParallelTests
     }
 
     [Fact]
+    public void The_Protocol_Is_The_Second_Rounds()
+    {
+        // AMQLTP03: side data, the experts slot and the head's logits on the wire; a node of the
+        // first round's protocol refuses the hello.
+        Assert.Equal("AMQLTP03", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
+    }
+
+    [Fact]
     public void A_Container_Is_Known_By_Its_Index_And_Graph()
     {
         using var dir = new TempDir();

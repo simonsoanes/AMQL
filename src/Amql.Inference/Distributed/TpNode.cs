@@ -677,7 +677,7 @@ public static class TpIdentity
 
 internal static class TpHandshake
 {
-    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP02");
+    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP03");
 }
 
 internal sealed class TpQuery
