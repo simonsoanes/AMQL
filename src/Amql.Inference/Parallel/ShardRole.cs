@@ -1,0 +1,82 @@
+namespace Amql.Inference.Parallel;
+
+/// <summary>The sequence operations a coordinator mirrors to its workers. Each worker
+/// runs the same operation on its own engine, so per-sequence state (positions, KV
+/// capacity, window slides, marks, snapshots) stays in step without being sent.</summary>
+internal enum TpCallKind
+{
+    Ping = 1,
+    New,
+    Release,
+    Reset,
+    Mark,
+    Rewind,
+    Reserve,
+    Plan,
+    ExactRows,
+    Accept,
+    Fork,
+    ExactPrefill,
+    RowInvariant,
+
+    // These run the layers: the worker then waits for its operators' inputs.
+    Prefill,
+    Step,
+    Verify,
+}
+
+/// <summary>One mirrored operation: the sequences it is on (by id) and up to two arguments.</summary>
+internal readonly record struct TpCall(TpCallKind Kind, int[] Seqs, int A = 0, int B = 0)
+{
+    public bool RunsLayers => Kind is TpCallKind.Prefill or TpCallKind.Step or TpCallKind.Verify;
+}
+
+/// <summary>The coordinator's side of the links, as the engine uses it.</summary>
+internal interface ITpCoordinatorLinks
+{
+    /// <summary>A fresh id for a new sequence.</summary>
+    int NextSequenceId();
+
+    /// <summary>Sends the operation to every worker. One that runs no layers waits for
+    /// every worker to have done it; one that runs layers does not (the layers' replies
+    /// say whether it went well), except for a worker that holds nothing.</summary>
+    void Call(in TpCall call);
+
+    /// <summary>Host memory (rows × hidden f32) the engine puts an operator's input in before <see cref="Send"/>.</summary>
+    IntPtr SendData { get; }
+
+    /// <summary>Sends the input in <see cref="SendData"/> to the given workers.</summary>
+    void Send(int layer, bool ffn, int rows, int[] holders);
+
+    /// <summary>Waits for one worker's partial output for the operator; host memory, valid until the next send.</summary>
+    IntPtr Receive(int node, int layer, bool ffn, int rows);
+
+    /// <summary>A pass failed part way: the workers are left mid-pass, so nothing more can run.</summary>
+    void Fault(Exception cause);
+
+    /// <summary>The pass a <see cref="Call"/> that runs layers began is over (on the thread that began it).</summary>
+    void EndPass();
+}
+
+/// <summary>A worker's side of its link to the coordinator, as the engine uses it.</summary>
+internal interface ITpWorkerLinks
+{
+    /// <summary>Waits for the operator's input; host memory (rows × hidden f32).</summary>
+    IntPtr ReceiveData(int layer, bool ffn, int rows);
+
+    /// <summary>Host memory the engine puts its partial output in before <see cref="Reply"/>.</summary>
+    IntPtr ReplyData { get; }
+
+    void Reply(int layer, bool ffn, int rows);
+}
+
+/// <summary>What a distributed engine is: which node of which shard plan, over which full plan.</summary>
+internal sealed class ShardRole
+{
+    public required int Node { get; init; }
+    public required ShardPlan Plan { get; init; }
+    public required ComponentOpPlan Full { get; init; }
+    public ITpCoordinatorLinks? Coordinator { get; init; }
+    public ITpWorkerLinks? Worker { get; init; }
+    public bool IsCoordinator => Node == 0;
+}

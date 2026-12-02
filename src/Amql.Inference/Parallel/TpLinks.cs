@@ -1,0 +1,430 @@
+using System.Diagnostics;
+using Amql.Cluster.Memory;
+using Amql.Cluster.Transport;
+
+namespace Amql.Inference.Parallel;
+
+/// <summary>One worker as the coordinator holds it: the link, the buffers registered on it.</summary>
+internal sealed class TpPeerLink
+{
+    public required int Node { get; init; }
+    public required Link Link { get; init; }
+    public required TpControl Control { get; init; }
+    public required string Address { get; init; }
+    public bool HoldsAny { get; set; }
+    public long Capacity { get; set; }
+    public NativeBuffer? Inbox { get; set; }
+    public LocalRegion? InboxRegion { get; set; }
+    public LocalRegion? SendRegion { get; set; }
+    public RemoteRegion Remote { get; set; }
+    public Task? Pending { get; set; }
+}
+
+/// <summary>
+/// The coordinator's runtime side (<see cref="ITpCoordinatorLinks"/>): operations to every
+/// worker, operator inputs to their holders, partials back. One thread drives it (the
+/// engine's); a timer sends a ping when it has been idle, so a worker can tell a silent
+/// coordinator from a gone one. Any failure marks the links failed for good: a worker
+/// left mid-pass cannot be brought back in step.
+/// </summary>
+internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
+{
+    private readonly TpPeerLink[] _peers;   // the workers, nodes 1..
+    private readonly NativeBuffer _send;
+    private readonly int _hidden;
+    private readonly TimeSpan _replyTimeout;
+    private readonly object _gate = new();
+    private readonly Timer? _heartbeat;
+    private readonly TimeSpan _heartbeatEvery;
+    private bool _inPass;
+    private volatile Exception? _fault;
+    private long _lastUse = Stopwatch.GetTimestamp();
+    private int _nextId;
+    private bool _disposed;
+
+    // Exchange timing: from the input leaving to the last partial back.
+    private long _exchanges, _exchangeTicks, _sendStarted;
+    private int _awaiting;
+
+    public TpCoordinatorLinks(IReadOnlyList<TpPeerLink> peers, NativeBuffer send, int hidden, TimeSpan replyTimeout, TimeSpan heartbeat)
+    {
+        _peers = peers.ToArray();
+        _send = send;
+        _hidden = hidden;
+        _replyTimeout = replyTimeout;
+        _heartbeatEvery = heartbeat;
+        if (heartbeat > TimeSpan.Zero && _peers.Length > 0)
+        {
+            _heartbeat = new Timer(_ => Heartbeat(), null, heartbeat, heartbeat);
+        }
+    }
+
+    public IReadOnlyList<TpPeerLink> Peers => _peers;
+
+    public Exception? Faulted => _fault;
+
+    public IntPtr SendData => _send.Pointer + TpWire.DataAt;
+
+    public int NextSequenceId() => Interlocked.Increment(ref _nextId);
+
+    /// <summary>Operator exchanges so far, and their mean time from the input leaving to
+    /// the last partial back, in microseconds.</summary>
+    public (long Count, double MeanMicroseconds) ExchangeStats =>
+        (_exchanges, _exchanges == 0 ? 0 : _exchangeTicks * 1e6 / Stopwatch.Frequency / _exchanges);
+
+    public void ResetStats() => _exchanges = _exchangeTicks = 0;
+
+    private void ThrowIfFaulted()
+    {
+        if (_fault is { } f)
+        {
+            throw new TpException($"the cluster has failed: {f.Message}", f);
+        }
+        ObjectDisposedException.ThrowIf(_disposed, this);
+    }
+
+    public void Fault(Exception cause)
+    {
+        _fault ??= cause;
+    }
+
+    private TpPeerLink Peer(int node) => _peers[node - 1];
+
+    public void Call(in TpCall call)
+    {
+        ThrowIfFaulted();
+        Monitor.Enter(_gate);
+        bool keep = false;
+        try
+        {
+            int length = TpWire.EncodeCall(_send.AsSpan(0, TpWire.CallArea), call, ack: false);
+            var writes = new Task[_peers.Length];
+            for (int i = 0; i < _peers.Length; i++)
+            {
+                var p = _peers[i];
+                writes[i] = p.Link.WriteAsync(p.SendRegion!, 0, p.Remote, 0, length, TpWire.NoteCall);
+            }
+            Task.WaitAll(writes);
+            foreach (var p in _peers)
+            {
+                // Every operation is acknowledged but a pass, whose replies say how it went;
+                // a worker that holds nothing in a pass acknowledges it too.
+                if (!call.RunsLayers || !p.HoldsAny)
+                {
+                    WaitAck(p);
+                }
+            }
+            _lastUse = Stopwatch.GetTimestamp();
+            if (call.RunsLayers)
+            {
+                _inPass = true;
+                keep = true;
+            }
+        }
+        catch (Exception e)
+        {
+            Fault(e);
+            throw e as TpException ?? new TpException($"a {call.Kind} on the workers failed: {e.Message}", e);
+        }
+        finally
+        {
+            if (!keep)
+            {
+                Monitor.Exit(_gate);
+            }
+        }
+    }
+
+    public void EndPass()
+    {
+        if (_inPass)
+        {
+            _inPass = false;
+            _lastUse = Stopwatch.GetTimestamp();
+            Monitor.Exit(_gate);
+        }
+    }
+
+    public void Send(int layer, bool ffn, int rows, int[] holders)
+    {
+        ThrowIfFaulted();
+        TpWire.EncodeHeader(_send.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows);
+        long length = TpWire.HeaderBytes + (long)rows * _hidden * 4;
+        _sendStarted = Stopwatch.GetTimestamp();
+        _awaiting = holders.Length;
+        try
+        {
+            foreach (int node in holders)
+            {
+                var p = Peer(node);
+                p.Pending = p.Link.WriteAsync(p.SendRegion!, TpWire.CallArea, p.Remote, TpWire.CallArea, length, TpWire.NoteData);
+            }
+        }
+        catch (Exception e)
+        {
+            Fault(e);
+            throw new TpException($"sending layer {layer}'s input failed: {e.Message}", e);
+        }
+    }
+
+    public IntPtr Receive(int node, int layer, bool ffn, int rows)
+    {
+        var p = Peer(node);
+        try
+        {
+            p.Pending?.GetAwaiter().GetResult();
+            p.Pending = null;
+            uint note = Wait(p);
+            if (note == TpWire.NoteAck)
+            {
+                throw new TpException($"node {node} ({p.Address}): {TpWire.DecodeAck(p.Inbox!.AsSpan(0, TpWire.CallArea)) ?? "an acknowledgement where a partial was due"}");
+            }
+            if (note != TpWire.NoteReply)
+            {
+                throw new TpException($"node {node} sent notification {note} where a partial was due");
+            }
+            TpWire.CheckHeader(p.Inbox!.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows, $"the coordinator (from node {node})");
+        }
+        catch (Exception e)
+        {
+            Fault(e);
+            throw e as TpException ?? new TpException($"node {node} ({p.Address}): {e.Message}", e);
+        }
+        if (--_awaiting == 0)
+        {
+            _exchanges++;
+            _exchangeTicks += Stopwatch.GetTimestamp() - _sendStarted;
+        }
+        return p.Inbox!.Pointer + TpWire.DataAt;
+    }
+
+    private uint Wait(TpPeerLink p)
+    {
+        var note = p.Link.WaitNotificationAsync();
+        if (note.IsCompleted)
+        {
+            return note.Result;
+        }
+        var task = note.AsTask();
+        if (!task.Wait(_replyTimeout))
+        {
+            throw new TimeoutException($"node {p.Node} ({p.Address}) did not answer in {_replyTimeout.TotalSeconds:F0} s");
+        }
+        return task.Result;
+    }
+
+    private void WaitAck(TpPeerLink p)
+    {
+        uint note = Wait(p);
+        if (note != TpWire.NoteAck)
+        {
+            throw new TpException($"node {p.Node} sent notification {note} where an acknowledgement was due");
+        }
+        if (TpWire.DecodeAck(p.Inbox!.AsSpan(0, TpWire.CallArea)) is { } error)
+        {
+            throw new TpException($"node {p.Node} ({p.Address}): {error}");
+        }
+    }
+
+    private void Heartbeat()
+    {
+        if (_fault is not null || _disposed || Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastUse)) < _heartbeatEvery)
+        {
+            return;
+        }
+        if (!Monitor.TryEnter(_gate))
+        {
+            return;
+        }
+        try
+        {
+            if (!_inPass && _fault is null && !_disposed)
+            {
+                Call(new TpCall(TpCallKind.Ping, []));
+            }
+        }
+        catch
+        {
+            // Call has marked the links failed; the next operation reports it.
+        }
+        finally
+        {
+            Monitor.Exit(_gate);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        _heartbeat?.Dispose();
+        lock (_gate)
+        {
+            foreach (var p in _peers)
+            {
+                try
+                {
+                    p.Control.Dispose();
+                    p.Link.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    // The link is going anyway.
+                }
+                p.Inbox?.Dispose();
+            }
+            _send.Dispose();
+        }
+    }
+}
+
+/// <summary>A worker's runtime side (<see cref="ITpWorkerLinks"/>) and its loop: take each
+/// mirrored operation, run it on the node's engine, acknowledge it.</summary>
+internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
+{
+    private readonly Link _link;
+    private readonly NativeBuffer _inbox, _outbox;
+    private readonly LocalRegion _inboxRegion, _outboxRegion;
+    private readonly TimeSpan _timeout;
+    private readonly CancellationToken _stop;
+    private RemoteRegion _remote;
+
+    public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop)
+    {
+        _link = link;
+        _timeout = timeout;
+        _stop = stop;
+        long bytes = TpWire.BufferBytes(rows, hidden);
+        _inbox = TpWire.Allocate(bytes);
+        _outbox = TpWire.Allocate(bytes);
+        _inboxRegion = link.Register(_inbox);
+        _outboxRegion = link.Register(_outbox);
+        Rows = rows;
+        Hidden = hidden;
+    }
+
+    public int Rows { get; }
+    public int Hidden { get; }
+
+    /// <summary>Learns the coordinator's inbox for this node (both sides exchange once, in step).</summary>
+    public async Task ExchangeAsync(CancellationToken ct) => _remote = await _link.ExchangeAsync(_inboxRegion, ct).ConfigureAwait(false);
+
+    public IntPtr ReplyData => _outbox.Pointer + TpWire.DataAt;
+
+    private uint Wait()
+    {
+        var note = _link.WaitNotificationAsync(_stop);
+        if (note.IsCompleted)
+        {
+            return note.Result;
+        }
+        var task = note.AsTask();
+        try
+        {
+            if (!task.Wait(_timeout))
+            {
+                throw new TimeoutException($"the coordinator was silent for {_timeout.TotalSeconds:F0} s");
+            }
+        }
+        catch (AggregateException e) when (e.InnerException is { } inner)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(inner);
+        }
+        return task.Result;
+    }
+
+    public IntPtr ReceiveData(int layer, bool ffn, int rows)
+    {
+        uint note = Wait();
+        if (note != TpWire.NoteData)
+        {
+            throw new InvalidDataException($"notification {note} where layer {layer}'s input was due");
+        }
+        TpWire.CheckHeader(_inbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows, "a worker");
+        return _inbox.Pointer + TpWire.DataAt;
+    }
+
+    public void Reply(int layer, bool ffn, int rows)
+    {
+        TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows);
+        _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + (long)rows * Hidden * 4, TpWire.NoteReply)
+            .GetAwaiter().GetResult();
+    }
+
+    public void Ack(string? error)
+    {
+        int length = TpWire.EncodeAck(_outbox.AsSpan(0, TpWire.CallArea), error);
+        _link.WriteAsync(_outboxRegion, 0, _remote, 0, length, TpWire.NoteAck).GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Runs operations until the link drops, the coordinator is silent past the timeout or
+    /// <paramref name="stop"/> is set. After a failure every later operation is answered
+    /// with it: the coordinator then knows the cluster is broken.
+    /// </summary>
+    public void Run(GpuEngine engine, bool holdsAny, Action<TpCall>? seen = null)
+    {
+        string? broken = null;
+        while (!_stop.IsCancellationRequested)
+        {
+            uint note;
+            try
+            {
+                note = Wait();
+            }
+            catch (Exception)
+            {
+                return;   // gone, silent or stopped: the membership ends
+            }
+            if (note == TpWire.NoteData && broken is not null)
+            {
+                Ack(broken);
+                continue;
+            }
+            if (note != TpWire.NoteCall)
+            {
+                broken ??= $"notification {note} where an operation was due";
+                Ack(broken);
+                continue;
+            }
+            var call = TpWire.DecodeCall(_inbox.AsSpan(0, TpWire.CallArea), out _);
+            if (broken is not null)
+            {
+                Ack(broken);
+                continue;
+            }
+            try
+            {
+                engine.ShardExecute(call);
+                seen?.Invoke(call);
+                if (!call.RunsLayers || !holdsAny)
+                {
+                    Ack(null);
+                }
+            }
+            catch (Exception e)
+            {
+                broken = $"{call.Kind} failed: {e.Message}";
+                try
+                {
+                    Ack(broken);
+                }
+                catch
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        _link.Unregister(_inboxRegion);
+        _link.Unregister(_outboxRegion);
+        _inbox.Dispose();
+        _outbox.Dispose();
+    }
+}

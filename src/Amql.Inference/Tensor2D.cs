@@ -254,7 +254,7 @@ public static class TensorOps
     /// <summary>The dot-product parallelism floor: below this many
     /// multiply-accumulates the matmul runs single-threaded (thread
     /// setup would dominate). <see cref="MatMul"/> keeps the old 4M floor:
-    /// it still runs on <see cref="Parallel.For(int,int,Action{int})"/>.</summary>
+    /// it still runs on <see cref="System.Threading.Tasks.Parallel.For(int,int,Action{int})"/>.</summary>
     private const long ParallelFloorMacs = 4L << 20; // 4M MACs
 
     /// <summary>The floor for <see cref="MatMulTransposedB"/>, which runs on
@@ -308,7 +308,7 @@ public static class TensorOps
         }
         var result = new float[m * n];
         int perWorker = (m + workers - 1) / workers;
-        Parallel.For(0, workers, w =>
+        System.Threading.Tasks.Parallel.For(0, workers, w =>
         {
             int i0 = w * perWorker;
             int i1 = Math.Min(m, i0 + perWorker);

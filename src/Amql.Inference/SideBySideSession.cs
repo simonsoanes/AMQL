@@ -158,7 +158,7 @@ public sealed class SideBySideSession
             return EntailVerdict.Merge(adapters.Select(step).ToList());
         }
         var verdicts = new EntailVerdict[adapters.Count];
-        Parallel.For(0, adapters.Count, i => verdicts[i] = step(adapters[i]));
+        System.Threading.Tasks.Parallel.For(0, adapters.Count, i => verdicts[i] = step(adapters[i]));
         return EntailVerdict.Merge(verdicts);
     }
 

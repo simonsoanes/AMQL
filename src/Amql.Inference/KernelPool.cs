@@ -3,7 +3,7 @@ namespace Amql.Inference;
 /// <summary>
 /// A persistent set of compute threads for the hot kernels. A single-token
 /// decode issues a few hundred small parallel loops per token (every
-/// projection of every layer), and <see cref="Parallel.For(int,int,Action{int})"/>
+/// projection of every layer), and <see cref="System.Threading.Tasks.Parallel.For(int,int,Action{int})"/>
 /// pays thread-pool dispatch and wake-up on each one — at decode sizes that
 /// overhead is a large share of the token. These workers spin briefly
 /// between loops, so the next loop of the same token starts in
@@ -13,7 +13,7 @@ namespace Amql.Inference;
 /// whichever thread runs which index, so results are identical to the
 /// sequential order. One loop runs at a time; a caller that finds the pool
 /// busy (another session on another thread) or that is itself running
-/// inside a pool loop falls back to <see cref="Parallel.For(int,int,Action{int})"/>.
+/// inside a pool loop falls back to <see cref="System.Threading.Tasks.Parallel.For(int,int,Action{int})"/>.
 /// </para>
 /// </summary>
 public static class KernelPool
@@ -109,7 +109,7 @@ public static class KernelPool
         }
         if (_insideLoop || Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
         {
-            Parallel.For(0, count, body);
+            System.Threading.Tasks.Parallel.For(0, count, body);
             return;
         }
 

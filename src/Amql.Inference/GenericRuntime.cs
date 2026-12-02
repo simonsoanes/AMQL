@@ -986,7 +986,7 @@ public sealed partial class GenericRuntime
         var w = _weights.Vector(op.ConvWeight, d * kernel);
         float[]? bias = op.ConvBias is { } biasRef ? _weights.Vector(biasRef, d) : null;
         var y = new float[seqLen * d];
-        Parallel.For(0, seqLen, r =>
+        System.Threading.Tasks.Parallel.For(0, seqLen, r =>
         {
             int row = r * 3 * d;
             for (int c = 0; c < d; c++)

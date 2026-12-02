@@ -18,6 +18,7 @@ public sealed partial class GpuEngine
     /// read, so between images the GPU holds nothing of it.</summary>
     public void UseVision(VisionPlan plan, OperandStore store)
     {
+        RefuseDistributed("vision (an image's rows attend within the image on every node)");
         _visionPlan = plan;
         _vision = new Lazy<VisionHost>(() => new VisionHost(plan, store));
     }

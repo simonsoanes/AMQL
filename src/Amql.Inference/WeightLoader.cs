@@ -46,7 +46,7 @@ namespace Amql.Inference;
 /// f32-resident in every mode but disk (precision-sensitive, small by
 /// comparison); disk keeps only the 1-D tensors.
 /// </summary>
-public sealed class WeightLoader
+public sealed partial class WeightLoader
 {
     private readonly OperandStore _store;
     private readonly WeightPatch? _patch;
@@ -1115,6 +1115,10 @@ public sealed class WeightLoader
             LoadTrace?.Invoke(operand.ObjectId, operand.TensorName, new long[] { width }, true);
             return cached;
         }
+        if (_slices is not null && SliceOf(operand) is { } slice)
+        {
+            return _vectors[key] = SlicedVector(operand, width, slice);
+        }
 
         ChargeWidened(operand, width);
 
@@ -1234,6 +1238,10 @@ public sealed class WeightLoader
     /// holds.</summary>
     internal (ushort[]? Bf16, float[]? F32) DeviceSource(OperandRef operand, int rows, int cols)
     {
+        if (_slices is not null && SliceOf(operand) is { } slice)
+        {
+            return SlicedDeviceSource(operand, rows, cols, slice);
+        }
         var key = (operand.ObjectId, operand.TensorName);
         if (_matrices.TryGetValue(key, out var cached) && cached.Bf16Bits is null)
         {
@@ -1272,6 +1280,10 @@ public sealed class WeightLoader
     /// </summary>
     internal long DeviceBf16Bytes(OperandRef operand, int rows, int cols)
     {
+        if (_slices is not null && SliceOf(operand) is { } slice)
+        {
+            return SlicedBf16Bytes(operand, rows, cols, slice);
+        }
         var key = (operand.ObjectId, operand.TensorName);
         if (_matrices.TryGetValue(key, out var cached) && cached.Bf16Bits is null)
         {
@@ -1295,7 +1307,9 @@ public sealed class WeightLoader
     /// <summary>The operand's stored bytes into native memory (host or device)
     /// at <paramref name="offset"/>, in flight when it returns; see <see cref="DeviceBf16Bytes"/>.</summary>
     internal Task ReadStoredToAsync(OperandRef operand, Amql.Cluster.Memory.NativeBuffer destination, long offset) =>
-        _store.ReadStoredToAsync(operand.ObjectId, operand.TensorName, destination, offset, out _);
+        _slices is not null && SliceOf(operand) is { } slice
+            ? SlicedStoredToAsync(operand, slice, destination, offset)
+            : _store.ReadStoredToAsync(operand.ObjectId, operand.TensorName, destination, offset, out _);
 
     /// <summary>The form of an operand <see cref="StoredRawFp4"/> would return,
     /// without its bytes, when its segment reads through the storage engine
@@ -1311,13 +1325,16 @@ public sealed class WeightLoader
         {
             return null;
         }
-        return _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once);
+        var layout = _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once);
+        return _slices is not null && layout is { } full && SliceOf(operand) is { } slice ? SlicedLayout(operand, full, slice) : layout;
     }
 
     /// <summary>A raw FP4 operand's elements and block scales into native memory.</summary>
     internal Task ReadRawFp4ToAsync(OperandRef operand, Amql.Cluster.Memory.NativeBuffer elements, long elementsOffset,
         Amql.Cluster.Memory.NativeBuffer scales, long scalesOffset) =>
-        _store.ReadRawFp4ToAsync(operand.ObjectId, operand.TensorName, elements, elementsOffset, scales, scalesOffset);
+        _slices is not null && SliceOf(operand) is { } slice
+            ? SlicedRawFp4ToAsync(operand, slice, elements, elementsOffset, scales, scalesOffset)
+            : _store.ReadRawFp4ToAsync(operand.ObjectId, operand.TensorName, elements, elementsOffset, scales, scalesOffset);
 
     /// <summary>The operand as stored when it is FP4 (an NVFP4 or MXFP4
     /// container, or a quantised checkpoint), and nothing patches it; else null.</summary>
@@ -1339,6 +1356,15 @@ public sealed class WeightLoader
         {
             return null;
         }
+        if (_slices is not null && SliceOf(operand) is not null)
+        {
+            if (_store.DtypeOf(operand.ObjectId, operand.TensorName) == Dtype.FP4)
+            {
+                throw new UnsupportedOperatorException(
+                    $"tensor parallelism: '{operand.ObjectId}/{operand.TensorName}' is FP4 in a block layout that cannot be sliced");
+            }
+            return null;
+        }
         return _store.ResolveScaled(operand, SegmentRead.Once) is { Element: Dtype.FP4 } m ? m : null;
     }
 
@@ -1351,6 +1377,10 @@ public sealed class WeightLoader
         {
             return null;
         }
+        if (_slices is not null && SliceOf(operand) is { } slice)
+        {
+            return _store.ContainsTensor(operand.ObjectId, operand.TensorName) ? SlicedRawFp4(operand, slice) : null;
+        }
         return _store.ContainsTensor(operand.ObjectId, operand.TensorName) ? _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once) : null;
     }
 
@@ -1358,6 +1388,11 @@ public sealed class WeightLoader
     /// patch covers it), never through a BF16-resident copy.</summary>
     internal float[] StoredValues(OperandRef operand, int rows, int cols)
     {
+        if (_slices is not null && SliceOf(operand) is not null)
+        {
+            throw new UnsupportedOperatorException(
+                "tensor parallelism: quantising weights at load (AMQL_GPU_FORMAT) — a slice's block scales would differ from the whole tensor's");
+        }
         var resolution = _store.ResolveWidened(operand, SegmentRead.Once);
         if (ElementCount(resolution.Shape) != (long)rows * cols)
         {

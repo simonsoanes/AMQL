@@ -262,7 +262,15 @@ public sealed class DecodeSession : IDisposable
         if (_gpu is not null && _gpu.WeightsVersion != _runtime.Weights.Version)
         {
             // A delta was added since the upload: the device copy is stale.
-            _gpu.Dispose();
+            if (_ownsGpu)
+            {
+                _gpu.Dispose();
+            }
+            else
+            {
+                _gpuRefused = true;   // an engine given to the session is not rebuilt here
+                GpuRefusal = "the weights changed under a device engine this session does not own";
+            }
             _gpu = null;
         }
         if (_gpu is not null || _gpuRefused)
@@ -313,10 +321,34 @@ public sealed class DecodeSession : IDisposable
         return null;
     }
 
+    private bool _ownsGpu = true;
+
+    /// <summary>
+    /// Runs this session on an engine built elsewhere: a distributed model's
+    /// (<see cref="Parallel.TpCluster.Engine"/>), say, which is a <see cref="GpuEngine"/> like
+    /// any other. With <paramref name="owns"/> false the session leaves it to its owner when
+    /// disposed. Call before the first prefill.
+    /// </summary>
+    public void UseDeviceEngine(GpuEngine engine, bool owns)
+    {
+        if (_gpu is not null && !ReferenceEquals(_gpu, engine) && _ownsGpu)
+        {
+            _gpu.Dispose();
+        }
+        _gpu = engine;
+        _ownsGpu = owns;
+        _gpuRefused = false;
+        GpuRefusal = null;
+        _onGpu = false;
+    }
+
     /// <summary>Releases the device engine's memory.</summary>
     public void Dispose()
     {
-        _gpu?.Dispose();
+        if (_ownsGpu)
+        {
+            _gpu?.Dispose();
+        }
         _gpu = null;
         _onGpu = false;
     }

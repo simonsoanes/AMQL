@@ -1,0 +1,272 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Amql.Vindex3;
+
+namespace Amql.Inference.Parallel;
+
+/// <summary>What one node holds of one operator.</summary>
+public enum ShardKind
+{
+    /// <summary>Nothing: the node is not called for this operator.</summary>
+    None,
+
+    /// <summary>Units <c>[Start, Start + Count)</c> of a divisible operator: KV-head
+    /// groups of a softmax attention, 32-row blocks of a dense FFN.</summary>
+    Range,
+
+    /// <summary>The whole operator.</summary>
+    Whole,
+}
+
+/// <summary>One node's share of one operator (see <see cref="ShardKind"/>).</summary>
+public readonly record struct OperatorShard(ShardKind Kind, int Start, int Count)
+{
+    public static readonly OperatorShard None = new(ShardKind.None, 0, 0);
+    public static readonly OperatorShard Whole = new(ShardKind.Whole, 0, 0);
+    public static OperatorShard Units(int start, int count) => count == 0 ? None : new(ShardKind.Range, start, count);
+
+    public bool Holds => Kind != ShardKind.None;
+
+    public override string ToString() => Kind switch
+    {
+        ShardKind.None => "-",
+        ShardKind.Whole => "all",
+        _ => $"{Start}+{Count}",
+    };
+}
+
+/// <summary>How an operator of the plan divides: by what unit, how many, how big.</summary>
+public sealed record ShardOperator(int Layer, bool Ffn, string What, bool Divisible, int Units, int UnitRows, long Bytes, long UnitBytes)
+{
+    /// <summary>The operator's own label, as <c>--tp-plan</c> prints it.</summary>
+    public string Label => $"{Layer}.{(Ffn ? "ffn" : "mixer")}";
+}
+
+/// <summary>Planning settings: the context each node's KV share is sized for, the KV
+/// format, the FFN unit, and how bytes are counted.</summary>
+public sealed class ShardOptions
+{
+    /// <summary>Positions a sequence's KV cache is planned for (a node's attention share
+    /// includes its heads' cache at this length).</summary>
+    public long PlannedContext { get; init; } = 8192;
+
+    /// <summary>Sequences planned for at <see cref="PlannedContext"/> each.</summary>
+    public int PlannedSequences { get; init; } = 1;
+
+    /// <summary>The KV format the nodes will store: <c>fp16</c>, <c>f32</c> or <c>nvfp4</c>.</summary>
+    public string KvFormat { get; init; } = "fp16";
+
+    /// <summary>FFN rows per unit (a multiple of 32 keeps 4-bit block scales whole).</summary>
+    public int FfnUnitRows { get; init; } = 32;
+
+    /// <summary>Stored bytes of a tensor (the container's, block scales included); null
+    /// counts two bytes an element from the plan's shapes.</summary>
+    [JsonIgnore]
+    public Func<OperandRef, long>? BytesOf { get; init; }
+}
+
+/// <summary>
+/// Which node holds which part of every layer's mixer and FFN (see
+/// docs/tensor-parallel.md, "Capacity"). Node 0 is the coordinator: it also holds the
+/// embedding, every norm, the residual, the final norm and the head. Built by
+/// <see cref="ShardPlanner.Build"/>, deterministic from the plan and the capacities,
+/// so every node can rebuild it and compare <see cref="Fingerprint"/>.
+/// </summary>
+public sealed class ShardPlan
+{
+    internal ShardPlan(long[] capacities, long[] bytes, long fixedBytes, ShardOperator[] operators, OperatorShard[][] mixers,
+        OperatorShard[][] ffns, ShardOptions options)
+    {
+        Capacities = capacities;
+        Bytes = bytes;
+        FixedBytes = fixedBytes;
+        Operators = operators;
+        Mixers = mixers;
+        Ffns = ffns;
+        PlannedContext = options.PlannedContext;
+        PlannedSequences = options.PlannedSequences;
+        KvFormat = options.KvFormat;
+        FfnUnitRows = options.FfnUnitRows;
+        Fingerprint = ComputeFingerprint();
+    }
+
+    /// <summary>Nodes, the coordinator first.</summary>
+    public int Nodes => Capacities.Count;
+
+    public int Layers => Mixers.Length;
+
+    /// <summary>Bytes each node offered.</summary>
+    public IReadOnlyList<long> Capacities { get; }
+
+    /// <summary>Bytes each node was given (weights and planned KV cache).</summary>
+    public IReadOnlyList<long> Bytes { get; }
+
+    /// <summary>Bytes of the coordinator's fixed pieces (embedding, head, norms).</summary>
+    public long FixedBytes { get; }
+
+    /// <summary>Every placeable operator, by layer (mixer, then FFN).</summary>
+    public IReadOnlyList<ShardOperator> Operators { get; }
+
+    // [layer][node]
+    private OperatorShard[][] Mixers { get; }
+    private OperatorShard[][] Ffns { get; }
+
+    public long PlannedContext { get; }
+    public int PlannedSequences { get; }
+    public string KvFormat { get; }
+    public int FfnUnitRows { get; }
+
+    /// <summary>A stable hash of the assignment (and what it was planned for): two
+    /// nodes that agree on it hold complementary shards.</summary>
+    public string Fingerprint { get; }
+
+    public OperatorShard Mixer(int layer, int node) => Mixers[layer][node];
+
+    public OperatorShard Ffn(int layer, int node) => Ffns[layer][node];
+
+    /// <summary>The nodes other than the coordinator that hold part of an operator.</summary>
+    public IEnumerable<int> Holders(int layer, bool ffn)
+    {
+        var row = ffn ? Ffns[layer] : Mixers[layer];
+        for (int n = 1; n < row.Length; n++)
+        {
+            if (row[n].Holds)
+            {
+                yield return n;
+            }
+        }
+    }
+
+    /// <summary>Whether the node holds part of any operator.</summary>
+    public bool HoldsAny(int node)
+    {
+        for (int l = 0; l < Layers; l++)
+        {
+            if (Mixers[l][node].Holds || Ffns[l][node].Holds)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private string Canonical()
+    {
+        var sb = new StringBuilder();
+        sb.Append(CultureInfo.InvariantCulture, $"tp1;n{Nodes};ctx{PlannedContext}x{PlannedSequences};kv{KvFormat};u{FfnUnitRows};");
+        for (int l = 0; l < Layers; l++)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"L{l}:");
+            for (int n = 0; n < Nodes; n++)
+            {
+                sb.Append(Mixers[l][n].ToString()).Append(',');
+            }
+            sb.Append('|');
+            for (int n = 0; n < Nodes; n++)
+            {
+                sb.Append(Ffns[l][n].ToString()).Append(',');
+            }
+            sb.Append(';');
+        }
+        return sb.ToString();
+    }
+
+    private string ComputeFingerprint() =>
+        Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(Canonical()))).ToLowerInvariant()[..32];
+
+    /// <summary>The plan for people: what each node offered and was given, and for every
+    /// layer what each node holds of its mixer and its FFN.</summary>
+    public string Describe()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(CultureInfo.InvariantCulture, $"shard plan {Fingerprint}: {Nodes} nodes, planned for {PlannedSequences} x {PlannedContext} positions ({KvFormat} KV)");
+        for (int n = 0; n < Nodes; n++)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture,
+                $"  node {n}{(n == 0 ? " (coordinator)" : "")}: {Gb(Bytes[n])} of {Gb(Capacities[n])} ({100.0 * Bytes[n] / Math.Max(1, Capacities[n]):F0}%)");
+        }
+        sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms)");
+        sb.Append("  layer  op     units");
+        for (int n = 0; n < Nodes; n++)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"  {"node " + n,-12}");
+        }
+        sb.AppendLine();
+        foreach (var op in Operators)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"  {op.Layer,5}  {(op.Ffn ? "ffn" : "mixer"),-5}  {(op.Divisible ? op.Units.ToString(CultureInfo.InvariantCulture) : "whole"),5}");
+            for (int n = 0; n < Nodes; n++)
+            {
+                var s = op.Ffn ? Ffns[op.Layer][n] : Mixers[op.Layer][n];
+                string cell = s.Kind switch
+                {
+                    ShardKind.None => "-",
+                    ShardKind.Whole => "whole",
+                    _ => $"[{s.Start}, {s.Start + s.Count})",
+                };
+                sb.Append(CultureInfo.InvariantCulture, $"  {cell,-12}");
+            }
+            sb.Append("  ").Append(op.What).AppendLine();
+        }
+        return sb.ToString();
+    }
+
+    internal static string Gb(long bytes) => (bytes / 1e9).ToString("F2", CultureInfo.InvariantCulture) + " GB";
+
+    // ── JSON ─────────────────────────────────────────────────────────────────
+
+    private sealed class Dto
+    {
+        public long[] Capacities { get; set; } = [];
+        public long[] Bytes { get; set; } = [];
+        public long FixedBytes { get; set; }
+        public long PlannedContext { get; set; }
+        public int PlannedSequences { get; set; }
+        public string KvFormat { get; set; } = "";
+        public int FfnUnitRows { get; set; }
+        public List<ShardOperator> Operators { get; set; } = [];
+        public List<List<int[]>> Mixers { get; set; } = [];
+        public List<List<int[]>> Ffns { get; set; } = [];
+        public string Fingerprint { get; set; } = "";
+    }
+
+    private static int[] Encode(OperatorShard s) => [(int)s.Kind, s.Start, s.Count];
+
+    private static OperatorShard Decode(int[] v) => new((ShardKind)v[0], v[1], v[2]);
+
+    public string ToJson() => JsonSerializer.Serialize(new Dto
+    {
+        Capacities = [.. Capacities],
+        Bytes = [.. Bytes],
+        FixedBytes = FixedBytes,
+        PlannedContext = PlannedContext,
+        PlannedSequences = PlannedSequences,
+        KvFormat = KvFormat,
+        FfnUnitRows = FfnUnitRows,
+        Operators = [.. Operators],
+        Mixers = Mixers.Select(r => r.Select(Encode).ToList()).ToList(),
+        Ffns = Ffns.Select(r => r.Select(Encode).ToList()).ToList(),
+        Fingerprint = Fingerprint,
+    });
+
+    /// <summary>A plan read back; refuses one whose fingerprint does not match its assignment.</summary>
+    public static ShardPlan FromJson(string json)
+    {
+        var dto = JsonSerializer.Deserialize<Dto>(json) ?? throw new InvalidDataException("an empty shard plan");
+        var plan = new ShardPlan(dto.Capacities, dto.Bytes, dto.FixedBytes, [.. dto.Operators],
+            dto.Mixers.Select(r => r.Select(Decode).ToArray()).ToArray(),
+            dto.Ffns.Select(r => r.Select(Decode).ToArray()).ToArray(),
+            new ShardOptions { PlannedContext = dto.PlannedContext, PlannedSequences = dto.PlannedSequences, KvFormat = dto.KvFormat, FfnUnitRows = dto.FfnUnitRows });
+        if (plan.Fingerprint != dto.Fingerprint)
+        {
+            throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");
+        }
+        return plan;
+    }
+}
+
+/// <summary>A model that does not fit the capacities given, with the numbers.</summary>
+public sealed class ShardPlanException(string message) : InvalidOperationException(message);
