@@ -16,6 +16,7 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Nodes and transport | done: node service and command line (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`) and the `amql-server` routes (`TpClusterBackend`) |
 | Inference | done; decode steps captured between exchanges |
 | Training | done on the command line (`TrainCluster`, `ShardWorker`, `TrainableModel.Shard.cs`, `train --tp`); see [Training, built](#training-built-2026-12-02) |
+| Second round: KV paging across nodes | done (each node pages its own part; amql-server's KV on disk works for a distributed model); see [KV paging across nodes](#kv-paging-across-nodes) |
 | Second round: side data, experts by expert | done for inference; indexed attention not (the device engine has none); see [Built: side data, experts by expert](#built-side-data-experts-by-expert-2026-12-02) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
@@ -147,8 +148,8 @@ layer; a prefill chunk two exchanges of `rows × hidden`.
 Workers hold per-sequence state (their heads' KV cache, positions, any whole operator's recurrent
 state), so the coordinator mirrors sequence operations to them: new, release, reset, reserve, mark,
 rewind, window slide, advance. Operations with no mirror are refused under tensor parallelism in the
-first version, by name: saving and restoring marks (KV paging), KV downloads, the drafter and MTP
-head, calibration (Grams), residual taps.
+first version, by name: saving and restoring marks (KV paging; since built, see [KV paging across
+nodes](#kv-paging-across-nodes)), KV downloads, the drafter and MTP head, calibration (Grams), residual taps.
 
 The whole-step CUDA graph cannot span an exchange, so a *distributed* model's steps run uncaptured
 in the first version; the segments between exchanges are now captured (see [Captured segments](#captured-segments)).
@@ -256,7 +257,7 @@ a pass marks the cluster failed (a worker left mid-pass cannot be put back in st
 - **Uneven bytes per unit:** a whole attention (q/k norm over every head, sinks, a relative bias, an
   indexer, any conditioning) is planned as one unit of its weights plus its whole KV cache.
 - **Not in this version:** capturing graphs between exchanges (done since, see below); mirroring `SaveMark`/`RestoreMark`
-  (refused); a coordinator-side `--patch` (done since). The node's container is found by its
+  (refused; done since, each node paging its own part); a coordinator-side `--patch` (done since). The node's container is found by its
   path, then by folder name under `--containers` (`TpNodeOptions.ContainerRoots`).
 
 ### Measured
@@ -634,6 +635,108 @@ node's byte count. Restoring asks every node for that id and fails by name on th
 it (or whose plan differs) before any node has changed state. Dropping a mark drops it everywhere;
 a membership's end removes its files. The server's KV-on-disk feature then reports available for a
 distributed model.
+
+**KV paging across nodes, built (2026-12-02).** `GpuEngine.Paging.cs`, `Distributed/TpPages.cs`.
+
+- **Save.** `SaveMark` on a coordinator picks a page id (a counter of the engine), writes its own part
+  and has every worker write its own (`TpCallKind.SavePage`), each with the single engine's own save
+  (`SaveMarkCore`, unchanged) over its shard, behind a short header: magic, the plan's fingerprint,
+  the node's `MarkGeometry`, the node, the id, the payload's length. The stream gets the record:
+  the engine's formation (a random id per engine), the fingerprint, the id, the mark's position and
+  each node's bytes (~90 bytes). A worker that cannot write declines; the page is then dropped
+  everywhere and `SaveMark` throws `IOException` naming the node, and the cluster runs on.
+- **Asked operations.** The new kinds are sent with `ITpCoordinatorLinks.Ask`, which gathers each
+  worker's acknowledgement with its status: 2 an answer (its bytes), 3 declined
+  (`TpDeclinedException` on the worker: it changed nothing and stays in step). Status 1 (a failure)
+  fails the links as before. The magic, buffer sizes and planner are unchanged.
+- **Restore.** The record must be this formation's and plan's (else `InvalidDataException`). Then
+  the coordinator checks its own page and asks every worker (`PreparePage`: the file exists, its
+  header names this plan, node, id and geometry, and its length is the header's) and compares each
+  node's bytes with the record's; any refusal throws `InvalidDataException` naming the node ("node 2
+  (127.0.0.1:51469): holds no page 1 (missing from …)", "… page 2 is truncated: 86,956 of its 87,056
+  bytes", "… page 3 was saved under plan 0292…; this node runs 9292…") before any node has changed.
+  Then the coordinator restores its part (quietly: no mirrored calls) and every worker restores its
+  own under the new sequence's id (`RestorePage`). A worker failing at that point leaves the nodes
+  out of step: like any failure mid-pass it fails the cluster (its acknowledgement is a failure).
+  A coordinator failing on its own part first has changed no worker and only throws.
+- **Drop and end.** `DropSavedMark(record)` deletes the page on every node (no-op on a single
+  engine; quiet on an ended cluster). Each membership (and the coordinator's cluster) has a folder
+  `{lineage}~{model}~{cluster}~n{node}` under its page root (`TpNodeOptions.PageRoot`,
+  `TpClusterOptions.PageRoot`, `tp-worker --page-dir`, amql-server `<--kv-dir>/_cluster-pages`,
+  else `amql-tp-pages` in the temp folder) holding a `.live` file opened exclusively for its life;
+  the folder is removed when the membership ends (released, left, link gone, coordinator silent).
+  A join removes folders of the same lineage and model that nobody holds; a node's start (and a
+  cluster's formation) removes any unheld folder unchanged for a day. A held folder is never removed.
+- **Bytes.** `PagedBytes(record)` is the nodes' bytes; amql-server's page store counts them in its
+  disk budget beside the record (`KvPageStore.Put(…, elsewhere)`). `DeviceBytes` on a coordinator
+  counts every node's per-sequence memory (each worker's from its sliced plan, worked out on the
+  coordinator), so the GPU budget does too; at f32 and FP16 KV it equals the single engine's.
+- **amql-server.** The disk tier is no longer turned off for a distributed model and `kv_disk`
+  reports whether it has one. The store tells the batch thread of records it lets go of (budget,
+  expiry, replaced, failed write), whose pages are then dropped; a restored or refused record's
+  pages are dropped; a cancelled request's taken record too. A distributed model's `MarkGeometry`
+  names the formation, so records of an earlier formation are deleted as stale at load, and its
+  kept sequences are not paged out at shutdown (the pages would go with the release).
+
+**Deviations.** The coordinator's own part is a page in its own folder, like a worker's, not in
+the record (one format, one prepare). Each node's file is the single engine's save behind a
+header; a node that holds nothing of the model still writes its 16-byte mark header. The drop of a
+record the store lets go of runs on the batch thread (queued), not at once. KV downloads, the
+drafter and the rest stay refused.
+
+**Checks** (RTX 5090, in-process nodes over loopback, exact prefill; `TensorParallelPagingTests`,
+`TpPagesTests`, all 15 pass): prefill 600 tokens, mark, 100 more, three steps, save, two more
+steps, restore; the restored sequence's 100-token prefill, four steps and a rewind are bit for bit
+those of the same cluster's sequence rewound to the mark (gemma4-moe's windowed layers to 1e-3, as
+on one engine), and within 2e-3 of the single engine (largest relative difference 6e-6): qwen3 over
+2 and 3 nodes (two KV heads over three: one holds none of a layer) at f32, FP16 and NVFP4;
+qwen3_5-gdn (linear attention divided) over 2, and 0.6:1:1 (the coordinator holds no head of a
+layer) at f32 and NVFP4; gemma4-moe (experts divided) over 2 and 3 at f32 and FP16. Pages on disk
+are the single engine's save plus ~200-350 bytes a node (qwen3 f32: 614,842 bytes on 2 nodes
+against 614,416). Refusals (missing, truncated, another plan's on a worker; missing and truncated
+on the coordinator) name the node, leave the cluster running and the sequence continuing bit for
+bit, and a later save and restore works. Three sequences with their own marks save, step on as a
+batch, restore and step as a batch bit for bit. Dropped pages and, at release, every membership's
+folder are gone. `ServerClusterTests` (in-process servers, GPU budget 0, `--kv-dir`): a two-turn
+conversation through a distributed model is paged out after the first turn (the record in the
+model's folder, a page in each node's folder), restored for the second (1,125 tokens restored, 73
+prefilled), and both replies equal a local server's without eviction; removing the distribution
+removes the pages.
+
+**qwen3.5-4b over 2 nodes** (`bench --page --prompt-tokens N --steps 16 --repeat 3 [--tp-local 0]`:
+two processes on the one RTX 5090, loopback TCP, pages in the temp folder on the system SSD; the
+mark after N−1 tokens, saved, restored, then the last prompt token and 16 greedy steps compared
+with the sequence rewound; times include each node's device download and file write, and the
+asked round trips):
+
+| | KV | Mark at | Bytes | Save, ms (3 runs) | Restore, ms (3 runs) | After the restore |
+|---|---|---|---|---|---|---|
+| one engine | FP16 | 4,095 | 203.7 MB | 77 / 88 / 100 | 59 / 44 / 47 | bit for bit |
+| 2 nodes | FP16 | 4,095 | 186.9 MB | 81 / 75 / 89 | 62 / 60 / 65 | bit for bit |
+| 2 nodes | FP16 | 2,047 | 119.8 MB | 63 / 55 / 58 | 48 / 48 / 48 | bit for bit |
+| one engine | f32 | 4,095 | 354.6 MB | 114 / 137 / 158 | 83 / 73 / 74 | bit for bit |
+| 2 nodes | f32 | 4,095 | 321.1 MB | 131 / 122 / 125 | 105 / 96 / 100 | bit for bit |
+
+The cluster's pages are smaller than the single engine's save because the single engine also saves
+its MTP drafter's cache (the distributed engine loads no drafter): one attention layer's KV, 16.8 MB
+at FP16 and 4,095 tokens. The two nodes write in parallel; on one GPU and one disk that gains
+nothing, and a restore costs ~15-30% more than one engine's (the prepare round trip, two processes
+taking turns on the device).
+
+**The local path** (`scripts/tp-local-path-check.sh`, the base dea36e2 built from its own tree,
+then this build, then the base again): the same four checksums (`61903d9638b2ebf0`,
+`0ba346f870114499` decode; `ce620150700a31e1`, `70918af478f94c89` profiled). Decode tok/s, 5 runs:
+0.8B 657-678 before, 655-673 after, 651-675 before again; 4B 170.9-171.7, 169.9-171.1, 169.7-171.3.
+Batches 1/2/4/8: 0.8B 686/1279/1889/1755, 689/1270/1891/1756, 683/1268/1889/1755; 4B
+173.4/321.4/575.1/693.4, 173.6/322.7/577.0/693.1, 173.0/323.0/578.7/694.5. Profiled step 2.78 /
+2.64 / 2.74 ms (0.8B), 6.71 / 6.64 / 6.67 ms (4B). The single engine's save and restore are the
+same code moved into `SaveMarkCore`/`RestoreMarkCore`; `KvPagingTests` (13) and `KvFormatTests`
+(13) pass, `TensorParallelGpuTests` (23), `TensorParallelTests` (46) and `ServerClusterTests` (4).
+
+**Found, not this work's:** gemma4-moe at FP16 KV over 2 or 3 nodes differs from the single engine
+before anything is paged: the 700-token prompt agrees (2e-3 relative) but the first decode steps
+after it are off by 0.12, 0.47 and 2.29 (largest logit ~4.6), with or without captured segments;
+at f32 KV it agrees to 6e-6. The paging test reports it for that shape instead of asserting it.
 
 ### Speculative decoding across nodes
 
