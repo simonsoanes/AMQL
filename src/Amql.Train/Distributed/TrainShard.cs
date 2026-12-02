@@ -74,6 +74,7 @@ public static class TrainShard
         PlannedSequences = 1,
         KvFormat = "f32",
         FfnUnitRows = 32,
+        Divisions = ShardDivisions.None,   // the first version's divisions only: training's plans are as reviewed
         BytesOf = operand =>
         {
             if (!store.ContainsTensor(operand.ObjectId, operand.TensorName))

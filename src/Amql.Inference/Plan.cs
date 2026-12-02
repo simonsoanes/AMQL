@@ -341,6 +341,15 @@ public sealed class RoutedFfnOp
 
     /// <summary>The expert gate arithmetic (the plain gated activation unless stated).</summary>
     public ExpertGatePolicy GatePolicy { get; init; } = ExpertGatePolicy.GatedDefault;
+
+    /// <summary>A tensor-parallel node's share of a layer's experts (ShardSlicer): its
+    /// <see cref="NumExperts"/> experts are <c>[FirstExpert, FirstExpert + NumExperts)</c> of the
+    /// stored stack. Zero for a whole stack.</summary>
+    public int FirstExpert { get; init; }
+
+    /// <summary>The stack alone: the router, its scales and the norms around the experts run on
+    /// another node (a tensor-parallel coordinator), which sends the selection.</summary>
+    public bool StackOnly { get; init; }
 }
 
 /// <summary>

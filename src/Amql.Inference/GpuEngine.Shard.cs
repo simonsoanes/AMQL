@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Amql.Inference.Distributed;
+using Amql.Vindex3;
 
 namespace Amql.Inference;
 
@@ -90,7 +91,146 @@ public sealed partial class GpuEngine
             var plan = role.Plan;
             _mixerHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: false).ToArray()).ToArray();
             _ffnHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: true).ToArray()).ToArray();
+            _expertHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ShardSlot.Experts).ToArray()).ToArray();
         }
+        if (_moePairs > 0)
+        {
+            _tpLocalIdx = Alloc((long)_chunkRows * _moePairs * 4);
+        }
+    }
+
+    // ── routed experts divided by expert (docs/tensor-parallel.md, "Routed experts, by expert") ──
+    //
+    // The coordinator holds the router, its scales and every norm of the layer; it routes as one
+    // engine does and sends the experts' input with the selection (each row's picks and their
+    // final weights) as side data. Each holder runs the expert kernels over its own experts under
+    // that selection, pairs of other experts skipped, and returns its part of the mixture; the
+    // coordinator adds the parts in node order and joins as the single engine's unfused path does.
+
+    // The coordinator's holders of each layer's experts (other than itself).
+    private int[][] _expertHolders = [];
+
+    // A holder's selection re-based to its own experts (amqe_moe_experts_range's scratch).
+    private IntPtr _tpLocalIdx;
+
+    /// <summary>A coordinator's routing of a layer whose experts are divided (from the full plan).</summary>
+    private sealed class TpRouteDevice
+    {
+        public required RoutedFfnOp Op { get; init; }
+        public required DeviceMatrix Router { get; init; }
+        public IntPtr RouterScale, ExpertScale;
+        public (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? DenseOut, RoutedIn, RoutedOut;
+    }
+
+    /// <summary>What a node uploads for a layer beyond its sliced plan: on the coordinator, the
+    /// routing of a layer whose experts are divided (it may hold none of them).</summary>
+    private void ShardUploadLayer(WeightLoader weights, ShardRole role, int i, LayerDevice ld)
+    {
+        if (!role.IsCoordinator || !role.Plan.ExpertsDivided(i) || role.Full.Layers[i].Ffn?.Routed is not { } op)
+        {
+            return;
+        }
+        ld.TpRoute = new TpRouteDevice
+        {
+            Op = op,
+            Router = Matrix(weights, op.Router, op.NumExperts, op.HiddenSize),
+            RouterScale = OptionalVector(weights, op.RouterScale, op.HiddenSize),
+            ExpertScale = OptionalVector(weights, op.ExpertScale, op.NumExperts),
+            DenseOut = op.Hybrid?.DenseOut is { } n1 ? Norm(weights, n1) : null,
+            RoutedIn = op.Hybrid?.RoutedIn is { } n2 ? Norm(weights, n2) : null,
+            RoutedOut = op.Hybrid?.RoutedOut is { } n3 ? Norm(weights, n3) : null,
+        };
+        _moePairs = Math.Max(_moePairs, op.TopK);   // the selection's buffers, whatever it holds
+    }
+
+    /// <summary>A coordinator's routed FFN whose experts are divided: the dense FFN beside them
+    /// (its own exchange), the routing, the experts' exchange with the selection, then the norms
+    /// and the residual as the single engine's unfused path (<see cref="RoutedFfn"/>) runs them.</summary>
+    private void ShardExperts(LayerDevice l, int i, int rows, float residualScale)
+    {
+        int hidden = _hidden;
+        var route = l.TpRoute ?? throw new InvalidOperationException($"layer {i}: no routing on the coordinator");
+        var op = route.Op;
+        var plan = _shard!.Plan;
+        IntPtr routerIn = _x, expertsIn = _moeIn;
+        (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? inNorm = null;
+        if (op.Hybrid is not null)
+        {
+            if (route.RoutedIn is { } routedIn && Plain(routedIn))
+            {
+                inNorm = routedIn;   // written as the router reads the residual, as on one engine
+            }
+            else if (route.RoutedIn is { } general)
+            {
+                ApplyNorm(general, _x, _moeIn, rows);
+            }
+            else
+            {
+                expertsIn = _x;
+            }
+        }
+        else if (l.PreFfn is { } preFfn)
+        {
+            ApplyNorm(preFfn, _x, _moeIn, rows);
+            routerIn = _moeIn;
+        }
+        else
+        {
+            expertsIn = _x;
+        }
+        if (op.Hybrid is not null)
+        {
+            // The dense FFN beside the experts, divided by rows like any dense FFN.
+            IntPtr fIn = _x;
+            if (l.PreFfn is { } preFfn)
+            {
+                ApplyNorm(preFfn, _x, _hn, rows);
+                fIn = _hn;
+            }
+            Exchange(i, true, _ffnHolders[i], fIn, rows, _branch2, plan.Ffn(i, 0).Holds ? () => FfnPartial(l, rows, fIn, _branch2) : null);
+        }
+        var nm = inNorm ?? default;
+        Check(Native.amqe_moe_route(_engine, route.Router.Ptr, route.Router.Type, op.NumExperts, hidden, op.TopK, routerIn, hidden, rows,
+            (float)(op.RouterInputNormEps ?? 0), route.RouterScale, route.ExpertScale,
+            op.RoutingPolicy == ExpertRoutingPolicy.NormalisedOverSelected ? 1 : 0, _routeIdx, _routeW,
+            inNorm is null ? IntPtr.Zero : nm.W, nm.Off, nm.Eps, _moeIn), "route");
+        long pairs = (long)rows * op.TopK * 4;
+        Exchange(i, true, _expertHolders[i], expertsIn, rows, _branch,
+            plan.Experts(i, 0).Holds ? () => ExpertsPartial(l, rows, expertsIn, _routeIdx, _routeW, _branch) : null,
+            ShardSlot.Experts, [(_routeIdx, pairs), (_routeW, pairs)]);
+        if (route.RoutedOut is { } routedNorm)
+        {
+            ApplyNorm(routedNorm, _branch, _branch, rows);
+        }
+        if (op.Hybrid is not null)
+        {
+            if (route.DenseOut is { } denseNorm)
+            {
+                ApplyNorm(denseNorm, _branch2, _branch2, rows);
+            }
+            Check(Native.amqe_add_scaled(_engine, _branch, _branch2, 1f, (long)rows * hidden), "experts and dense");
+        }
+        if (l.PostFfn is { } post)
+        {
+            ApplyNorm(post, _branch, _branch, rows);
+        }
+        JoinResidual(l, _branch, residualScale, rows);
+    }
+
+    /// <summary>The node's part of a layer's experts over <paramref name="x"/> under the selection
+    /// (<paramref name="idx"/>, <paramref name="wt"/>: every row's picks over all the layer's
+    /// experts): <c>Σ weight · expert(x)</c> over the pairs of its own experts, written to
+    /// <paramref name="output"/> (zero for a row that picked none of them).</summary>
+    private void ExpertsPartial(LayerDevice l, int rows, IntPtr x, IntPtr idx, IntPtr wt, IntPtr output)
+    {
+        var moe = l.Moe ?? throw new InvalidOperationException("no experts on this node");
+        var op = moe.Op;
+        Check(Native.amqe_moe_experts_range(_engine, moe.GateUp.Ptr, moe.GateUp.Type, moe.GateUp.Scales, moe.GateUp.RowScale,
+            moe.Down.Ptr, moe.Down.Type, moe.Down.Scales, moe.Down.RowScale,
+            op.NumExperts, op.FirstExpert, _hidden, op.ExpertIntermediateSize, op.TopK, moe.Act,
+            x, _hidden, rows, idx, wt, _tpLocalIdx, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out int mixed), "experts");
+        Check(Native.amqe_moe_finish(_engine, _moeSlots, wt, mixed != 0 ? 0 : op.TopK, _hidden, rows, IntPtr.Zero,
+            IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, output, 1f, 1f, 1), "experts join");
     }
 
     private static bool AnyRouted(ComponentOpPlan plan) => plan.Layers.Any(l => l.Ffn?.Routed is not null);
@@ -383,6 +523,11 @@ public sealed partial class GpuEngine
 
         if (full.Ffn?.Routed is not null)
         {
+            if (shard.Plan.ExpertsDivided(i))
+            {
+                ShardExperts(l, i, rows, residualScale);
+                return;
+            }
             if (shard.Plan.Ffn(i, 0).Kind == ShardKind.Whole)
             {
                 RoutedFfn(l, l.Moe!, rows, residualScale, gram: false);
@@ -435,21 +580,32 @@ public sealed partial class GpuEngine
 
     /// <summary>An operator over the nodes: the input to every holder, the coordinator's own
     /// part (if any) meanwhile, then the partials added into <paramref name="output"/>.</summary>
-    private void Exchange(int layer, bool ffn, int[] holders, IntPtr input, int rows, IntPtr output, Action? own)
+    /// <param name="slot">The operator's slot when it is not the mixer or FFN that <paramref name="ffn"/> says.</param>
+    /// <param name="side">Side data sent after the input rows (device memory, in order): the
+    /// selection the holders compute under.</param>
+    private void Exchange(int layer, bool ffn, int[] holders, IntPtr input, int rows, IntPtr output, Action? own,
+        ShardSlot? slot = null, (IntPtr Ptr, long Bytes)[]? side = null)
     {
         var tp = _shard!.Coordinator!;
         long bytes = (long)rows * _hidden * 4;
+        var op = slot ?? (ffn ? ShardSlot.Ffn : ShardSlot.Mixer);
+        long sideBytes = 0;
         if (holders.Length > 0)
         {
             // The input leaves once the device has it in the send buffer: the launches up to
             // here are a segment of a captured step (StepSegments), the sync and send host work.
             Check(Native.amqe_copy_async(_engine, tp.SendData, input, (nuint)bytes, 2), "tp input");
+            foreach (var (ptr, length) in side ?? [])
+            {
+                Check(Native.amqe_copy_async(_engine, tp.SendData + (nint)(bytes + sideBytes), ptr, (nuint)length, 2), "tp side data");
+                sideBytes += length;
+            }
             TpHost(() =>
             {
                 long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 Check(Native.amqe_sync(_engine), "tp input");
                 long t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                tp.Send(layer, ffn, rows, holders);
+                tp.Send(layer, op, rows, sideBytes, holders);
                 if (TpTiming)
                 {
                     _tpSent = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -465,7 +621,7 @@ public sealed partial class GpuEngine
         }
         else if (holders.Length == 0)
         {
-            throw new InvalidOperationException($"layer {layer}'s {(ffn ? "FFN" : "mixer")} is held by no node");
+            throw new InvalidOperationException($"layer {layer}'s {op} is held by no node");
         }
         foreach (int node in holders)
         {
@@ -473,7 +629,7 @@ public sealed partial class GpuEngine
             TpHost(() =>
             {
                 long t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                partial = tp.Receive(node, layer, ffn, rows);
+                partial = tp.Receive(node, layer, op, rows);
                 AfterLinkWait();
                 if (TpTiming)
                 {
@@ -743,6 +899,7 @@ public sealed partial class GpuEngine
             var ffn = shard.Plan.Ffn(i, shard.Node);
             if (!ffn.Holds)
             {
+                WorkerExperts(l, i, rows);
                 continue;
             }
             IntPtr fIn = IntPtr.Zero;
@@ -754,7 +911,7 @@ public sealed partial class GpuEngine
                 _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 _tpStage = _tpSent - t0;
             });
-            if (l.Moe is { } moe)
+            if (l.Moe is { } moe && !shard.Plan.ExpertsDivided(i))
             {
                 // The routed experts whole: the residual in, the branch out (normed, unjoined).
                 Check(Native.amqe_copy_async(_engine, _x, fIn, (nuint)bytes, 1), "tp input");
@@ -768,6 +925,7 @@ public sealed partial class GpuEngine
                 Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch2, (nuint)bytes, 2), "tp partial");
             }
             TpHost(() => WorkerReply(tp, layer, true, rows, "worker FFN: wait, compute, reply"));
+            WorkerExperts(l, i, rows);
         }
         foreach (var seq in seqs)
         {
@@ -779,12 +937,44 @@ public sealed partial class GpuEngine
         }
     }
 
+    /// <summary>A worker's experts of a layer whose experts are divided, if it holds any: the
+    /// experts' input and the coordinator's selection in, its part of the mixture out.</summary>
+    private void WorkerExperts(LayerDevice l, int i, int rows)
+    {
+        var shard = _shard!;
+        if (!shard.Plan.ExpertsDivided(i) || !shard.Plan.Experts(i, shard.Node).Holds)
+        {
+            return;
+        }
+        var tp = shard.Worker!;
+        var moe = l.Moe ?? throw new InvalidOperationException($"layer {i}: experts held but not uploaded");
+        long bytes = (long)rows * _hidden * 4, pairs = TpWire.SelectionBytes(rows, moe.Op.TopK) / 2;
+        IntPtr input = IntPtr.Zero;
+        TpHost(() =>
+        {
+            long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            input = tp.ReceiveData(i, ShardSlot.Experts, rows, 2 * pairs);
+            AfterLinkWait();
+            _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            _tpStage = _tpSent - t0;
+        });
+        Check(Native.amqe_copy_async(_engine, _moeIn, input, (nuint)bytes, 1), "tp input");
+        Check(Native.amqe_copy_async(_engine, _routeIdx, input + (nint)bytes, (nuint)pairs, 1), "tp selection");
+        Check(Native.amqe_copy_async(_engine, _routeW, input + (nint)(bytes + pairs), (nuint)pairs, 1), "tp selection");
+        ExpertsPartial(l, rows, _moeIn, _routeIdx, _routeW, _branch);
+        Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
+        TpHost(() => WorkerReply(tp, i, ShardSlot.Experts, rows, "worker experts: wait, compute, reply"));
+    }
+
     /// <summary>A worker's partial is in its reply buffer once the device is done: sync, send it.</summary>
-    private void WorkerReply(ITpWorkerLinks tp, int layer, bool ffn, int rows, string what)
+    private void WorkerReply(ITpWorkerLinks tp, int layer, bool ffn, int rows, string what) =>
+        WorkerReply(tp, layer, ffn ? ShardSlot.Ffn : ShardSlot.Mixer, rows, what);
+
+    private void WorkerReply(ITpWorkerLinks tp, int layer, ShardSlot op, int rows, string what)
     {
         Check(Native.amqe_sync(_engine), "tp partial");
         long t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        tp.Reply(layer, ffn, rows);
+        tp.Reply(layer, op, rows);
         if (TpTiming)
         {
             TpTime(rows, _tpStage, t2 - _tpSent, System.Diagnostics.Stopwatch.GetTimestamp() - t2, 0, what);

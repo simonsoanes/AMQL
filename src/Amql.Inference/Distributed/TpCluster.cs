@@ -65,6 +65,10 @@ public sealed class TpClusterOptions
 
     /// <summary>What the nodes call the model in their reports (amql-server: its id); null is the container's folder name.</summary>
     public string? Model { get; init; }
+
+    /// <summary>The divisions the planner may make (every one by default; <see cref="ShardDivisions.None"/>
+    /// places routed experts whole, as the first version did).</summary>
+    public ShardDivisions Divisions { get; init; } = ShardDivisions.All;
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -274,6 +278,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
+            long side = TpWire.SideBytes(plan, full, rows);
             string identity = TpIdentity.Of(containerPath);
             string fullPath = Path.GetFullPath(containerPath);
             string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
@@ -288,13 +293,14 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 Model = options.Model ?? name, Build = TpComputation.Build, Graph = TpComputation.GraphOf(container),
                 Settings = TpComputation.Settings, Context = TpContext.Of(context),
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
+                Divisions = (int)plan.Divisions, SideBytes = side,
             }, patchBytes, rows, hidden, ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
                 p.HoldsAny = plan.HoldsAny(p.Node);
             }
-            send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden));
+            send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden, side));
             foreach (var p in connected)
             {
                 p.SendRegion = p.Link.Register(send);
@@ -361,6 +367,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             PlannedSequences = Math.Max(1, options.PlannedSequences),
             KvFormat = options.KvFormat ?? GpuEngine.RequestedKvFormat,
             BytesOf = DeviceBytes(store, patch),
+            Divisions = options.Divisions,
         });
     }
 

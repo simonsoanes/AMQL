@@ -51,6 +51,13 @@ internal interface ITpCoordinatorLinks
     /// <summary>Waits for one worker's partial output for the operator; host memory, valid until the next send.</summary>
     IntPtr Receive(int node, int layer, bool ffn, int rows);
 
+    /// <summary>Sends the input in <see cref="SendData"/> and the <paramref name="sideBytes"/> of side
+    /// data right after its rows to the holders of the operator in slot <paramref name="op"/>.</summary>
+    void Send(int layer, ShardSlot op, int rows, long sideBytes, int[] holders);
+
+    /// <summary>Waits for one worker's partial output for the operator in slot <paramref name="op"/>.</summary>
+    IntPtr Receive(int node, int layer, ShardSlot op, int rows);
+
     /// <summary>A pass failed part way: the workers are left mid-pass, so nothing more can run.</summary>
     void Fault(Exception cause);
 
@@ -64,10 +71,16 @@ internal interface ITpWorkerLinks
     /// <summary>Waits for the operator's input; host memory (rows × hidden f32).</summary>
     IntPtr ReceiveData(int layer, bool ffn, int rows);
 
+    /// <summary>Waits for the input of the operator in slot <paramref name="op"/>, with
+    /// <paramref name="sideBytes"/> of side data right after its rows.</summary>
+    IntPtr ReceiveData(int layer, ShardSlot op, int rows, long sideBytes);
+
     /// <summary>Host memory the engine puts its partial output in before <see cref="Reply"/>.</summary>
     IntPtr ReplyData { get; }
 
     void Reply(int layer, bool ffn, int rows);
+
+    void Reply(int layer, ShardSlot op, int rows);
 }
 
 /// <summary>What a distributed engine is: which node of which shard plan, over which full plan.</summary>

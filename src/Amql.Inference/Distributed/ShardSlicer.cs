@@ -86,7 +86,9 @@ public static class ShardSlicer
             }
             else if (ffn.Kind == ShardKind.Range)
             {
-                var d = lp.Ffn?.Dense ?? throw new InvalidOperationException($"layer {l}: a range of an FFN that is not dense");
+                // A dense FFN, or (experts divided) the dense FFN beside the experts.
+                var d = lp.Ffn?.Dense ?? (plan.ExpertsDivided(l) ? lp.Ffn?.Routed?.Hybrid?.Dense : null)
+                    ?? throw new InvalidOperationException($"layer {l}: a range of an FFN that is not dense");
                 int r0 = ffn.Start * plan.FfnUnitRows;
                 int rn = Math.Min(d.IntermediateSize, (ffn.Start + ffn.Count) * plan.FfnUnitRows) - r0;
                 var rows = new TensorSlice(false, r0, rn);
@@ -105,7 +107,16 @@ public static class ShardSlicer
                     },
                 };
             }
-            bool routedHere = ffn.Kind == ShardKind.Whole && lp.Ffn?.Routed is not null;
+            if (plan.ExpertsDivided(l) && plan.Experts(l, node) is { Holds: true } held)
+            {
+                // The node's experts: a stack of fewer experts, read as whole per-expert tensors.
+                // The router, its scales and every norm stay on the coordinator.
+                var r = lp.Ffn!.Routed!;
+                int first = held.Kind == ShardKind.Whole ? 0 : held.Start;
+                int count = held.Kind == ShardKind.Whole ? r.NumExperts : held.Count;
+                layerFfn = new LayerFfn { Dense = layerFfn?.Dense, Routed = ExpertShare(r, first, count) };
+            }
+            bool routedHere = ffn.Kind == ShardKind.Whole && lp.Ffn?.Routed is not null && !plan.ExpertsDivided(l);
             layers.Add(new LayerPlan
             {
                 Attention = attention,
@@ -131,6 +142,31 @@ public static class ShardSlicer
         };
         return new ShardSlice { Node = node, Plan = sliced, Slices = slices };
     }
+
+    /// <summary>Experts <c>[first, first + count)</c> of a routed FFN as a stack of their own: no
+    /// router, scales, bias, dense FFN or norms (the coordinator's); a shared expert with the first.</summary>
+    private static RoutedFfnOp ExpertShare(RoutedFfnOp r, int first, int count) => new()
+    {
+        Router = r.Router,   // names the stack; not read (StackOnly)
+        NumExperts = count,
+        FirstExpert = first,
+        StackOnly = true,
+        TopK = r.TopK,
+        ExpertIntermediateSize = r.ExpertIntermediateSize,
+        HiddenSize = r.HiddenSize,
+        Activation = r.Activation,
+        RoutingPolicy = r.RoutingPolicy,
+        ExpertGatePrefix = r.ExpertGatePrefix,
+        ExpertUpPrefix = r.ExpertUpPrefix,
+        ExpertDownPrefix = r.ExpertDownPrefix,
+        ExpertGateStem = r.ExpertGateStem,
+        ExpertUpStem = r.ExpertUpStem,
+        ExpertDownStem = r.ExpertDownStem,
+        SharedExpert = first == 0 ? r.SharedExpert : null,
+        SharedExpertGate = first == 0 ? r.SharedExpertGate : null,
+        GatePolicy = r.GatePolicy,
+        Packed = first == 0 && count == r.NumExperts ? r.Packed : null,   // a packed stack is only ever whole
+    };
 
     /// <summary>The attention over fewer heads: the same operator, its counts cut.</summary>
     private static AttentionOp Heads(AttentionOp a, int qHeads, int kvHeads, OperandRef? oBias) => new()

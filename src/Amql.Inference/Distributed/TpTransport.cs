@@ -16,6 +16,7 @@ namespace Amql.Inference.Distributed;
 /// [0, CallArea)                      a mirrored operation, or an acknowledgement
 /// [CallArea, CallArea + 64)          the header of an operator's rows
 /// [CallArea + 64, + rows × hidden×4) the rows, f32
+/// [.., + side)                       side data of an operator's input (its selection), when any
 /// </code>
 /// The coordinator writes operations (notification 1) and operator inputs (2) to each
 /// worker's inbox; a worker writes acknowledgements (3) and partial outputs (4) to the
@@ -34,6 +35,9 @@ internal static class TpWire
     public const uint NoteCall = 1, NoteData = 2, NoteAck = 3, NoteReply = 4;
 
     public static long BufferBytes(int rows, int hidden) => DataAt + (long)rows * hidden * 4;
+
+    /// <summary>A buffer that also takes an exchange's side data after the rows.</summary>
+    public static long BufferBytes(int rows, int hidden, long side) => BufferBytes(rows, hidden) + side;
 
     /// <summary>Link settings for activations: a prompt chunk's rows (a few MB) cut into
     /// 256 KiB chunks so they spread over every TCP stripe, and socket buffers large enough
@@ -123,23 +127,57 @@ internal static class TpWire
         return status == 0 ? null : Encoding.UTF8.GetString(from.Slice(8, Math.Clamp(n, 0, CallArea - 8)));
     }
 
-    public static void EncodeHeader(Span<byte> to, int layer, bool ffn, int rows)
+    // An operator's code in a header: its slot (ShardSlot: 0 mixer, 1 FFN, 2 experts).
+    public static int OpCode(bool ffn) => ffn ? (int)ShardSlot.Ffn : (int)ShardSlot.Mixer;
+
+    private static string OpName(int op) => op switch { 0 => "mixer", 1 => "FFN", 2 => "experts", _ => $"operator {op}" };
+
+    public static void EncodeHeader(Span<byte> to, int layer, bool ffn, int rows) => EncodeHeader(to, layer, OpCode(ffn), rows, 0);
+
+    /// <summary>A header: the layer, the operator's slot, the rows and the bytes of side data
+    /// that follow the rows (the selection an operator's holders compute under).</summary>
+    public static void EncodeHeader(Span<byte> to, int layer, int op, int rows, long side)
     {
         BinaryPrimitives.WriteInt32LittleEndian(to, layer);
-        BinaryPrimitives.WriteInt32LittleEndian(to[4..], ffn ? 1 : 0);
+        BinaryPrimitives.WriteInt32LittleEndian(to[4..], op);
         BinaryPrimitives.WriteInt32LittleEndian(to[8..], rows);
+        BinaryPrimitives.WriteInt64LittleEndian(to[16..], side);
     }
 
-    public static void CheckHeader(ReadOnlySpan<byte> from, int layer, bool ffn, int rows, string who)
+    public static void CheckHeader(ReadOnlySpan<byte> from, int layer, bool ffn, int rows, string who) =>
+        CheckHeader(from, layer, OpCode(ffn), rows, 0, who);
+
+    public static void CheckHeader(ReadOnlySpan<byte> from, int layer, int op, int rows, long side, string who)
     {
         int l = BinaryPrimitives.ReadInt32LittleEndian(from), f = BinaryPrimitives.ReadInt32LittleEndian(from[4..]);
         int r = BinaryPrimitives.ReadInt32LittleEndian(from[8..]);
-        if (l != layer || (f != 0) != ffn || r != rows)
+        long s = BinaryPrimitives.ReadInt64LittleEndian(from[16..]);
+        if (l != layer || f != op || r != rows || s != side)
         {
             throw new InvalidDataException(
-                $"{who} expected layer {layer}'s {(ffn ? "FFN" : "mixer")} over {rows} rows, got layer {l}'s {(f != 0 ? "FFN" : "mixer")} over {r}");
+                $"{who} expected layer {layer}'s {OpName(op)} over {rows} rows ({side} bytes of side data), " +
+                $"got layer {l}'s {OpName(f)} over {r} ({s})");
         }
     }
+
+    /// <summary>The largest side data an exchange of this plan carries over <paramref name="rows"/>
+    /// rows: a routed layer's selection (expert indices, int32, then weights, f32, per row and
+    /// pick) where the experts are divided. Zero when none is.</summary>
+    public static long SideBytes(ShardPlan plan, ComponentOpPlan full, int rows)
+    {
+        long most = 0;
+        for (int l = 0; l < full.Layers.Count; l++)
+        {
+            if (plan.ExpertsDivided(l) && full.Layers[l].Ffn?.Routed is { } r)
+            {
+                most = Math.Max(most, SelectionBytes(rows, r.TopK));
+            }
+        }
+        return most;
+    }
+
+    /// <summary>A routed layer's selection over <paramref name="rows"/> rows.</summary>
+    public static long SelectionBytes(int rows, int topK) => 8L * rows * topK;
 
     // ── authentication ───────────────────────────────────────────────────────
 

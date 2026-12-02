@@ -190,11 +190,17 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
     }
 
-    public void Send(int layer, bool ffn, int rows, int[] holders)
+    public void Send(int layer, bool ffn, int rows, int[] holders) => Send(layer, ffn ? ShardSlot.Ffn : ShardSlot.Mixer, rows, 0, holders);
+
+    public void Send(int layer, ShardSlot op, int rows, long sideBytes, int[] holders)
     {
         ThrowIfFaulted();
-        TpWire.EncodeHeader(_send.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows);
-        long length = TpWire.HeaderBytes + (long)rows * _hidden * 4;
+        if (TpWire.DataAt + (long)rows * _hidden * 4 + sideBytes > _send.Length)
+        {
+            throw new InvalidOperationException($"layer {layer}'s input and {sideBytes} bytes of side data do not fit the send buffer");
+        }
+        TpWire.EncodeHeader(_send.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, (int)op, rows, sideBytes);
+        long length = TpWire.HeaderBytes + (long)rows * _hidden * 4 + sideBytes;
         _sendStarted = Stopwatch.GetTimestamp();
         _awaiting = holders.Length;
         try
@@ -213,7 +219,9 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
     }
 
-    public IntPtr Receive(int node, int layer, bool ffn, int rows)
+    public IntPtr Receive(int node, int layer, bool ffn, int rows) => Receive(node, layer, ffn ? ShardSlot.Ffn : ShardSlot.Mixer, rows);
+
+    public IntPtr Receive(int node, int layer, ShardSlot op, int rows)
     {
         var p = Peer(node);
         try
@@ -230,7 +238,7 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
             {
                 throw new TpException($"node {node} sent notification {note} where a partial was due");
             }
-            TpWire.CheckHeader(p.Inbox!.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows, $"the coordinator (from node {node})");
+            TpWire.CheckHeader(p.Inbox!.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, (int)op, rows, 0, $"the coordinator (from node {node})");
         }
         catch (Exception e)
         {
@@ -343,14 +351,16 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     private readonly TpDeviceGate? _device;
     private RemoteRegion _remote;
 
-    public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop, TpDeviceGate? device = null)
+    /// <param name="sideBytes">The most side data an exchange brings (<see cref="TpWire.SideBytes"/>):
+    /// the inbox takes it after the rows.</param>
+    public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop, TpDeviceGate? device = null, long sideBytes = 0)
     {
         _link = link;
         _timeout = timeout;
         _stop = stop;
         _device = device;
         long bytes = TpWire.BufferBytes(rows, hidden);
-        _inbox = TpWire.Allocate(bytes);
+        _inbox = TpWire.Allocate(bytes + sideBytes);
         _outbox = TpWire.Allocate(bytes);
         _inboxRegion = link.Register(_inbox);
         _outboxRegion = link.Register(_outbox);
@@ -388,7 +398,9 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
         return task.Result;
     }
 
-    public IntPtr ReceiveData(int layer, bool ffn, int rows)
+    public IntPtr ReceiveData(int layer, bool ffn, int rows) => ReceiveData(layer, ffn ? ShardSlot.Ffn : ShardSlot.Mixer, rows, 0);
+
+    public IntPtr ReceiveData(int layer, ShardSlot op, int rows, long sideBytes)
     {
         uint note;
         using (_device?.Yield() ?? default)
@@ -399,13 +411,15 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
         {
             throw new InvalidDataException($"notification {note} where layer {layer}'s input was due");
         }
-        TpWire.CheckHeader(_inbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows, "a worker");
+        TpWire.CheckHeader(_inbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, (int)op, rows, sideBytes, "a worker");
         return _inbox.Pointer + TpWire.DataAt;
     }
 
-    public void Reply(int layer, bool ffn, int rows)
+    public void Reply(int layer, bool ffn, int rows) => Reply(layer, ffn ? ShardSlot.Ffn : ShardSlot.Mixer, rows);
+
+    public void Reply(int layer, ShardSlot op, int rows)
     {
-        TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows);
+        TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, (int)op, rows, 0);
         _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + (long)rows * Hidden * 4, TpWire.NoteReply)
             .GetAwaiter().GetResult();
     }
