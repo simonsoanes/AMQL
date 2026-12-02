@@ -331,7 +331,11 @@ public class TensorParallelTests
         Assert.Equal(first.Bytes.Sum() + scales, ShardPlanner.Build(model, caps.Select(c => c * 2).ToArray()).Bytes.Sum());
         var routerBytes = model.Layers.Sum(lp => lp.Ffn!.Routed!.NumExperts * 1024L * 2 + 1024 * 4 + lp.Ffn.Routed.NumExperts * 4
             + (lp.Ffn.Routed.Hybrid is null ? 0 : 3 * 1024 * 4));
-        Assert.Equal(first.FixedBytes + routerBytes, a.FixedBytes);
+        // (Experts alone: with every division the head is divided too, and the embedding and head
+        // leave the fixed pieces.)
+        var expertsOnly = ShardPlanner.Build(model, caps, new ShardOptions { Divisions = ShardDivisions.Experts });
+        Assert.Equal(first.FixedBytes + routerBytes, expertsOnly.FixedBytes);
+        Assert.True(a.Head is not null && a.FixedBytes < expertsOnly.FixedBytes);
         // Each experts operator: units are experts; a shared expert goes with the first.
         foreach (var op in a.Operators.Where(o => o.Experts))
         {

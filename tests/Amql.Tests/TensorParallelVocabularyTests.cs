@@ -276,9 +276,17 @@ public class TensorParallelVocabularyTests : IDisposable
         var options = new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store), VocabularyUnitRows = Unit };
         long total = ShardPlanner.Build(plan, [long.MaxValue / 4], options).Bytes[0];
         var capacities = shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
+        // The coordinator's fixed pieces with the embedding off its device: the norms, and the
+        // routers beside divided experts (a plan where node 0's share is too small for the table).
+        long fixedOnly = ShardPlanner.Build(plan, [total, total * 1000], options).FixedBytes;
+        Assert.True(fixedOnly >= NormBytes(plan));
         if (none)
         {
-            capacities[0] = NormBytes(plan);   // the norms and nothing else
+            capacities[0] = fixedOnly;   // the fixed pieces and nothing else
+        }
+        else if (variant.Contains("small"))
+        {
+            capacities[0] += fixedOnly;  // a sliver beyond them
         }
         var nodes = new List<TpNode>();
         double worst = 0;
@@ -303,7 +311,7 @@ public class TensorParallelVocabularyTests : IDisposable
                     Assert.Equal(2, cluster.Plan.HeadHolders().Count());   // logits from two workers, in any order
                 }
                 Assert.False(head.EmbeddingOnDevice);
-                Assert.Equal(NormBytes(plan), cluster.Plan.Bytes[0]);
+                Assert.Equal(fixedOnly, cluster.Plan.Bytes[0]);
             }
             if (variant.Contains("small"))
             {
