@@ -639,6 +639,134 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
   done under the training review rules after the inference side is accepted.
 - The protocol's magic becomes `AMQLTP03`.
 
+### Built: the head and the embedding, by vocabulary (2026-12-02)
+
+**What exists.**
+
+| Piece | Where |
+|---|---|
+| `ShardDivisions` (`Experts`, `IndexedAttention`, `LinearAttention`, `Vocabulary`; all by default) and `ShardOptions.Divisions`, `VocabularyUnitRows` (1,024) | `Distributed/ShardPlan.cs` |
+| The head as a divisible operator: `ShardPlan.Head` (`ShardHead`: its shards, the scored rows, where the embedding is), `HeadShard`, `HeadRows`, `HeadHolders`; `HoldsAny` counts it; fingerprint, JSON and `Describe` carry it only when the head divides | `ShardPlan.cs`, `ShardPlanner.cs` |
+| Each holder's rows of the projection (a tied table's rows serve both uses) | `ShardSlicer.cs` |
+| The head exchange, the coordinator's and the workers' rows of the head, lookups on the host | `GpuEngine.Vocabulary.cs` |
+| A matrix's rows in the form the device holds it, read one at a time through the page-cached map | `WeightLoader.Rows.cs` |
+| Reply buffers sized for the logits (`TpWire.ReplyBufferBytes`), `ITpWorkerLinks.ReplyBytes` | `TpTransport.cs`, `TpLinks.cs`, `TpCluster.cs`, `TpNode.cs` |
+| Tests | `TensorParallelTests.cs` (planner), `TensorParallelVocabularyTests.cs` (GPU) |
+
+**The plan.** With `Vocabulary` allowed (inference; training passes no division and plans exactly as
+before, fingerprints included) the head is a divisible operator of `VocabularyUnitRows` rows of the
+*scored* vocabulary, the last unit shorter; a padded table's unused rows are in no unit, never read
+and never scored. It is placed **after the layers' operators**, by the same largest remainder over
+what each node still lacks of its target: its units are much finer than a layer's, so placed last it
+takes up what the layers' units left and the nodes end nearest their targets. The fixed pieces are
+the norms; an **untied** embedding joins them on the coordinator's device by this rule: with the
+embedding counted in the total, node 0's target is `total × capacity₀ / Σ capacity`, and the table
+is on its device when the norms and the table fit within that target; otherwise its rows are read
+on the host and it has no device bytes. A tied table is the head's rows and in no fixed piece.
+"The fixed pieces exceed node 0" can now only be a coordinator offering less than its norms.
+
+**The exchange.** The coordinator sends the rows that need logits (a step: one a sequence; a verify:
+its rows; a prefill: its last) to every other holder, computes its own rows meanwhile, and places
+each holder's logits (f32) at its offset in the logits buffer every reader uses, a row at a time;
+the multiplier and softcapping are then applied once, to the assembled rows, with the single
+engine's kernel (`amqe_logit_post`). It is host work between a captured step's segments like the
+other exchanges (the coordinator's sync and send, its wait; a worker's wait and reply), so steps
+stay captured. Every node keeps the receive buffer it had and the reply buffers grow when needed:
+**`DataAt + 4 × max(chunk rows × hidden, 8 × the vocabulary rows the node holds)`** bytes, 8 being
+the most rows a pass scores (a batch of `MaxBatch`, or a verify of the chosen token and
+`MaxDrafts` drafts); both sides size it from the plan at the join (a node holding all of a 248k
+vocabulary: 7.9 MB).
+
+**The embedding.** When the coordinator holds the table whole on its device (an untied table with
+room, or every row of a tied one) the lookup is `amqe_embed` as before. Otherwise the coordinator
+reads each token's row through the page-cached map (`SegmentRead.Repeated`) in the form the
+device would hold the table in (`WeightLoader.RowForm`: the stored BF16 bits; raw NVFP4/MXFP4
+elements and block scales with the tensor scale; f32 for anything widened, a patch's delta
+added), stages them in pinned memory and runs `amqe_embed` itself over the staged rows with the
+ids 0, 1, … — the same bytes into the same kernel, so the same bits by construction, and a test
+checks it for every form (below). So no format needs the exchange with the row's holder that the
+design allowed for, and none was built. A 4-bit table whose block layout the engine converts at
+load (not raw NVFP4/MXFP4) is refused by name. The other users of the table on the coordinator are
+the drafter and the MTP head (never loaded on a distributed engine; `Draft` returns nothing) and
+images (refused by name on a distributed model), so nothing else reads it.
+
+**Deviations from the design.**
+
+- **The rows sent are the residual, not the final-normed rows:** every holder runs the final norm
+  itself, exactly as the single engine runs the whole head (fused into the projection when it can
+  be), so a holder's logits are the single engine's dot products. Every node has the final norm's
+  weights (a few KB).
+- **The unit is an option** (`VocabularyUnitRows`, carried in the join): the test fixtures'
+  vocabularies are 128 rows, so the GPU tests divide them in units of 32.
+- **The device engine now scores a padded table** (it refused one before): the head is uploaded with
+  all its stored rows and projected over the scored ones (`n: vocab`), which for every unpadded
+  model is the same call with the same arguments as before. This was needed to test a padded table
+  against the single engine.
+
+**Tests.** `TensorParallelVocabularyTests` (GPU): rows looked up on the host give the device
+kernel's bits for stored BF16, BF16 under a patch (f32), F16 and F32 (widened), raw NVFP4 with a
+tensor scale of 0.375, a quantised container's NVFP4 and MXFP4, a checkpoint's MXFP8 (widened)
+and NVFP4 experts, each with and without an embedding scale; and clusters with a divided head
+(units of 32 rows over the fixtures' 128) against the single engine at exact prefill and f32 KV —
+2 and 3 nodes, uneven (3:1), a coordinator holding nothing but its norms (no head rows, every
+operator on the workers, embedding rows on the host), tied tables (gemma4-moe, gemma2: both with
+softcapping) on the device and on the host, a multiplier and softcapping added to an untied model,
+a padded table (100 of 128 rows scored), NVFP4 rows of the head; for each, prompts of 5 and 700
+tokens, 4 greedy steps, mark and rewind, a 4-row verify and accepting 2, a batch of 3 stepped 6
+times (captured segments replaying), and a `DecodeSession` over the cluster. The largest logit
+difference over every compared row was 3.4e-6 to 1.0e-5 for qwen3 and gemma2, 5.8e-5 for
+gemma4-moe (the attention and FFN splits sum in another order; the head's own rows are the
+single engine's dot products, but a holder's GEMV may split its rows' sums differently when it
+has few rows, so they are not claimed bit-equal). `TensorParallelTests` (CPU, 37), the first
+round's `TensorParallelGpuTests` (10, now with the head divided by default), `ServerClusterTests`
+(3), `GpuEngineTests` (42) and every `Train*` class (183) pass, each class run alone.
+
+**Real models** (RTX 5090, every node a process on the one GPU over loopback TCP,
+`scripts/tp-check.ps1`: 60 greedy tokens of the chat prompt against the single engine with the
+defaults, bench pp64 / tg128 best of 3; *before* is the design's base commit 001f28f, which keeps
+the head and the embedding on the coordinator). All three tables are tied. A coordinator capacity
+below the table (0.3 GB for the 0.8B's 0.51 GB table, 1.0 GB for the 4B's 1.27 GB and the 26B's
+1.48 GB) plans now, its embedding rows read on the host; before, it is refused (run for the 4B's
+2-node shape: "the coordinator's fixed pieces (embedding, head, norms) need 1.27 GB but it offers
+1.00 GB"; the others follow from the same rule and were not run).
+
+| Model | Nodes (`--tp-capacity`) | Greedy | Top logit | Head rows (units of 1,024) by node | Bytes by node | tg128 before | tg128 after |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 2 | 60/60 | 0.032 | 121 / 122 | 0.81 / 0.81 GB | 53.1 | 57.9 |
+| | 3 | 60/60 | 0.032 | 81 / 80 / 82 | 0.54 ×3 GB | 43.8 | 44.7 |
+| | 2 (`0.3,-`) | 60/60 | 0.032 | 3 / 240 | 0.01 / 1.61 GB | — | 41.6 |
+| | 3 (`0.3,-,-`) | 60/60 | 0.035 | 1 / 121 / 121 | 0.01 / 0.81 / 0.81 GB | — | 41.6 |
+| qwen3.5-4b | 2 | 60/60 | 0.023 | 121 / 122 | 4.37 / 4.37 GB | 34.7 | 34.7 |
+| | 3 | 60/60 | 0.038 | 79 / 81 / 83 | 2.91 ×3 GB | 29.4 | 31.4 |
+| | 2 (`1.0,-`) | 60/60 | 0.032 | 13 / 230 | 0.27 / 8.46 GB | refused | 30.1 |
+| | 3 (`1.0,-,-`) | 60/60 | 0.026 | 7 / 118 / 118 | 0.14 / 4.30 / 4.30 GB | — | 27.0 |
+| gemma-4-26b-a4b-nvfp4-gptq | 2 | 60/60 | 0.41 | 128 / 128 | 7.47 / 7.47 GB | 44.0 | 41.7 |
+| | 3 | 57/60 | 0.47 | 84 / 94 / 78 | 4.98 ×3 GB | 33.8 | 35.0 |
+| | 2 (`1.0,-`) | 60/60 | 0.46 | 70 / 186 | 0.47 / 14.47 GB | — | 32.8 |
+| | 3 (`1.0,-,-`) | 60/60 | 0.40 | 50 / 103 / 103 | 0.24 / 7.35 / 7.35 GB | — | 29.4 |
+
+(The before runs agree with the first round's table: gemma's 3 nodes gave 57/60 there too, with
+the head on the coordinator; the top-logit differences are the defaults' BF16 prompt GEMMs and FP16
+KV, as before.) On the default shapes the head's division costs nothing measurable on one GPU: the
+step's time is the layers' round trips, and tg128 moves by run-to-run noise in both directions.
+
+**What the head exchange costs** (`AMQL_TP_TIMING=1`, 3 nodes with the small coordinator, so both
+workers hold nearly all of the head): the coordinator waits 690 µs (26B), 830 µs (0.8B) and 1,060 µs
+(4B) for the head's logits against ~250 µs for a layer's partial. That wait is the workers' head
+GEMVs (each ~120k rows; on the 4B 0.6 GB of BF16 read a step, run in the workers' processes taking
+turns on the one GPU) and the replies (0.5 MB of f32 each, ~1 MB a step); on one engine the same
+GEMV runs inside the step graph, so on a shared GPU the head costs one round trip more per step,
+and on GPUs of their own its rows would be read in parallel.
+
+**The local path** (`scripts/tp-local-path-check.sh`: the base commit 001f28f, this build, the base
+again): the same four checksums every time (`61903d9638b2ebf0`, `0ba346f870114499` decode;
+`ce620150700a31e1`, `70918af478f94c89` profiled). Decode tok/s, best of 5: 0.8B 671.8 / 673.3 /
+674.2, 4B 171.4 / 171.4 / 171.4; batches of 1/2/4/8: 0.8B 690/1279/1883/1751, 689/1276/1886/1753,
+694/1275/1889/1757; 4B 173.8/322.4/578.2/690.8, 173.8/323.1/579.4/693.2, 173.7/322.7/578.8/693.3.
+The local path's changes are a null check before the lookup and before the head, and the head
+uploaded with its stored rows and projected with `n: vocab` (the same arguments for an unpadded
+model).
+
 ## Not in the first version
 
 Finding nodes automatically (addresses are given to the API; the key decides who may be joined);
