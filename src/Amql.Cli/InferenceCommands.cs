@@ -107,6 +107,14 @@ public static class InferenceRunner
         }
 
         var session = new DecodeSession(plan, store, patch, options?.WeightWorkingSet);
+        if (Program.DistributedEngine is { } distributed)
+        {
+            if (patch is not null)
+            {
+                throw new CliException("--patch with --tp: a weight patch on a distributed model is not supported yet");
+            }
+            session.UseDeviceEngine(distributed, owns: false);   // the cluster owns it
+        }
         var rng = new Random(config.Seed);
         bool tracing = options is { Trace: true } or { TraceTensors: true };
 

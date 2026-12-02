@@ -249,8 +249,10 @@ internal static partial class Program
                 "decode" => Decode(args[1..]),
                 "route" => Route(args[1..]),
                 "path" => PathCmd(args[1..]),
+                "generate" or "bench" when TensorParallelRequested(args) => WithTensorParallel(args),
                 "generate" => Generate(args[1..]),
                 "bench" => Bench(args[1..]),
+                "tp-worker" => TpWorker(args[1..]),
                 "inspect-token" => InspectToken(args[1..]),
                 "change-tensor" => ChangeTensor(args[1..]),
                 "edit-tensor" => EditTensor(args[1..]),
@@ -360,7 +362,7 @@ internal static partial class Program
         double minutes = asked
             ?? (double.TryParse(Environment.GetEnvironmentVariable("AMQL_MAX_MINUTES"), System.Globalization.NumberStyles.Float,
                 System.Globalization.CultureInfo.InvariantCulture, out double env) ? env
-            : Builders.Contains(command) || command is "serve" ? 0 : DefaultMaxMinutes);
+            : Builders.Contains(command) || command is "serve" or "tp-worker" ? 0 : DefaultMaxMinutes);
         if (minutes <= 0)
         {
             return;
@@ -3224,9 +3226,20 @@ internal static partial class Program
                               [--seed 42] [--show-steps] [--no-early-stop] [--weights f32|bf16|mxfp4|disk]
               amql-cli bench <container-dir>
                               [--prompt-tokens 32] [--steps 64] [--repeat 3]
-                              [--weights f32|bf16|mxfp4|disk] [--profile]
+                              [--weights f32|bf16|mxfp4|disk] [--profile] [--batch N]
                             single-request prefill and decode tokens/s after a warm-up,
                             with a checksum of the logits' bit patterns
+                            generate and bench across several GPUs (tensor parallelism):
+                              [--tp host:port[,…]] [--tp-local <device>[,…]] [--tp-key K]
+                              [--tp-capacity GB[,GB…]] [--tp-context N] [--tp-plan]
+                            --tp joins running tp-workers, --tp-local starts them on this
+                            machine's devices (and stops them at exit); --tp-capacity gives
+                            this process first, then each node (- for its default); the key
+                            is also AMQL_CLUSTER_KEY; --tp-plan prints the shard plan and exits
+              amql-cli tp-worker --listen ip:port [--cluster-key K] [--capacity GB] [--device N]
+                              [--containers <dir>[;…]] [--timeout 60]
+                            a node that only waits to be joined (the key, or AMQL_CLUSTER_KEY,
+                            is required; containers are found by path or by folder name)
               amql-cli inspect-token <container-dir> <token>
                               [--tokens ctx,ids] [--neighbors 5] [--logits K]
                               [--tokenizer <checkpoint-dir>] [--component target]

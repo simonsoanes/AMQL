@@ -1,0 +1,764 @@
+using System.Net;
+using Amql.Cluster.Transport;
+using Amql.Hf;
+using Amql.Inference;
+using Amql.Inference.Parallel;
+using Amql.Merge;
+using Amql.Vindex3;
+using Xunit;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// Tensor parallelism (docs/tensor-parallel.md). The planner is pure and is held to its
+/// rules here: every unit of every divisible operator on exactly one node, whole
+/// operators whole, bytes in proportion to capacity, refusals with the numbers. Slicing
+/// is checked against slices of full reads on small containers, BF16 and 4-bit, without
+/// a GPU. The handshake is checked over loopback. The end-to-end tests (GPU) form clusters
+/// of in-process nodes over loopback TCP and hold their logits to the single engine's.
+/// </summary>
+public class TensorParallelTests
+{
+    private static string Zoo => Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo");
+
+    private static readonly LinkOptions Tcp = new() { Transport = TransportPreference.TcpOnly, Stripes = 2 };
+
+    // ── the planner ──────────────────────────────────────────────────────────
+
+    private static OperandRef R(string name) => new("target.decoder_stack", name);
+
+    /// <summary>A plan of the given shape: softmax attention layers (every
+    /// <paramref name="linearEvery"/>th one linear attention instead, when set), dense FFNs
+    /// (routed experts every <paramref name="routedEvery"/>th layer, when set).</summary>
+    internal static ComponentOpPlan Synthetic(int layers = 8, int hidden = 1024, int heads = 16, int kv = 4, int headDim = 64, int inter = 4096,
+        int linearEvery = 0, int routedEvery = 0, bool wholeAttention = false)
+    {
+        NormOp N(string name, int width) => new() { Weight = R(name), Kind = NormType.RmsNorm, Eps = 1e-6, Width = width };
+        var list = new List<LayerPlan>();
+        for (int l = 0; l < layers; l++)
+        {
+            AttentionOp? attention = null;
+            LinearAttentionOp? linear = null;
+            if (linearEvery > 0 && l % linearEvery != linearEvery - 1)
+            {
+                linear = new LinearAttentionOp
+                {
+                    InProjQkv = R($"{l}.qkv"), InProjZ = R($"{l}.z"), InProjA = R($"{l}.a"), InProjB = R($"{l}.b"), Conv1d = R($"{l}.conv"),
+                    ALog = R($"{l}.alog"), DtBias = R($"{l}.dt"), NormWeight = R($"{l}.gnorm"), OutProj = R($"{l}.out"),
+                    NumKHeads = 4, HeadKDim = 64, NumVHeads = 8, HeadVDim = 64, ConvKernel = 4, HiddenSize = hidden, NormEps = 1e-6,
+                };
+            }
+            else
+            {
+                attention = new AttentionOp
+                {
+                    NumQHeads = heads, NumKvHeads = kv, HeadDim = headDim, Position = new PositionNone(),
+                    QProj = R($"{l}.q"), KProj = R($"{l}.k"), VProj = R($"{l}.v"), OProj = R($"{l}.o"),
+                    QNorm = wholeAttention ? N($"{l}.qn", heads * headDim) : N($"{l}.qn", headDim),
+                };
+            }
+            var ffn = routedEvery > 0 && l % routedEvery == 0
+                ? new LayerFfn
+                {
+                    Routed = new RoutedFfnOp
+                    {
+                        Router = R($"{l}.router"), NumExperts = 8, TopK = 2, ExpertIntermediateSize = 512, HiddenSize = hidden,
+                        Activation = Activation.Silu, RoutingPolicy = ExpertRoutingPolicy.SoftmaxThenSelect,
+                        ExpertGatePrefix = $"{l}.experts.", ExpertUpPrefix = $"{l}.experts.", ExpertDownPrefix = $"{l}.experts.",
+                    },
+                }
+                : new LayerFfn
+                {
+                    Dense = new DenseFfnOp
+                    {
+                        Up = R($"{l}.up"), Gate = R($"{l}.gate"), Down = R($"{l}.down"), Activation = Activation.Silu,
+                        IntermediateSize = inter, HiddenSize = hidden,
+                    },
+                };
+            list.Add(new LayerPlan
+            {
+                Attention = attention, LinearAttention = linear, Ffn = ffn,
+                PreAttentionNorm = N($"{l}.ln1", hidden), PreFfnNorm = N($"{l}.ln2", hidden),
+            });
+        }
+        return new ComponentOpPlan
+        {
+            ComponentId = "target",
+            Embedding = new EmbeddingOp { Table = R("embed"), VocabSize = 32000, HiddenSize = hidden },
+            Layers = list,
+            FinalNorm = N("norm", hidden),
+            Output = new OutputOp { Projection = R("head"), VocabSize = 32000, HiddenSize = hidden },
+        };
+    }
+
+    /// <summary>Every unit of every divisible operator on exactly one node, in contiguous
+    /// ranges in node order; every whole operator on exactly one node; bytes within capacity.</summary>
+    private static void AssertCovers(ComponentOpPlan model, ShardPlan plan)
+    {
+        Assert.Equal(model.Layers.Count, plan.Layers);
+        foreach (var op in plan.Operators)
+        {
+            var shards = Enumerable.Range(0, plan.Nodes).Select(n => op.Ffn ? plan.Ffn(op.Layer, n) : plan.Mixer(op.Layer, n)).ToList();
+            if (op.Divisible)
+            {
+                Assert.DoesNotContain(shards, s => s.Kind == ShardKind.Whole);
+                int next = 0;
+                foreach (var s in shards.Where(s => s.Holds))
+                {
+                    Assert.Equal(next, s.Start);
+                    Assert.True(s.Count > 0);
+                    next += s.Count;
+                }
+                Assert.Equal(op.Units, next);
+            }
+            else
+            {
+                Assert.Equal(1, shards.Count(s => s.Kind == ShardKind.Whole));
+                Assert.Equal(plan.Nodes - 1, shards.Count(s => s.Kind == ShardKind.None));
+            }
+        }
+        // Layers with no operator of a kind have none anywhere.
+        for (int l = 0; l < plan.Layers; l++)
+        {
+            for (int n = 0; n < plan.Nodes; n++)
+            {
+                if (!plan.Operators.Any(o => o.Layer == l && !o.Ffn))
+                {
+                    Assert.False(plan.Mixer(l, n).Holds);
+                }
+            }
+        }
+        for (int n = 0; n < plan.Nodes; n++)
+        {
+            Assert.True(plan.Bytes[n] <= plan.Capacities[n], $"node {n} holds {plan.Bytes[n]} of {plan.Capacities[n]}");
+        }
+        Assert.Equal(plan.FixedBytes + plan.Operators.Sum(o => o.Bytes), plan.Bytes.Sum());
+    }
+
+    public static TheoryData<int[]> CapacityShapes() => new()
+    {
+        { new[] { 1 } },
+        { new[] { 1, 1 } },
+        { new[] { 3, 1 } },
+        { new[] { 1, 1, 1 } },
+        { new[] { 4, 2, 1 } },
+        { new[] { 7, 2, 3, 5 } },
+        { new[] { 1, 1, 1, 1 } },
+    };
+
+    [Theory]
+    [MemberData(nameof(CapacityShapes))]
+    public void Planner_Places_Every_Unit_Once_In_Proportion(int[] shape)
+    {
+        var model = Synthetic();
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        // Room for the whole model and a fifth more, divided as the shape says.
+        var capacities = shape.Select(s => (long)(total * 1.2 * s / shape.Sum())).ToArray();
+        var plan = ShardPlanner.Build(model, capacities);
+        AssertCovers(model, plan);
+        // Only divisible operators: each node ends near its share of the total (within a
+        // couple of units of the largest operator).
+        long unit = plan.Operators.Max(o => o.UnitBytes);
+        for (int n = 0; n < shape.Length; n++)
+        {
+            double target = (double)total * capacities[n] / capacities.Sum();
+            Assert.True(Math.Abs(plan.Bytes[n] - target) <= 2.0 * unit * plan.Layers / shape.Length + total * 0.02,
+                $"node {n}: {plan.Bytes[n]} bytes against a target of {target:F0}");
+        }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void Whole_Operators_Stay_Whole_And_Spread(int nodes)
+    {
+        var model = Synthetic(layers: 12, linearEvery: 4, routedEvery: 3);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var plan = ShardPlanner.Build(model, Enumerable.Repeat(total * 2 / nodes, nodes).ToArray());
+        AssertCovers(model, plan);
+        Assert.Contains(plan.Operators, o => !o.Divisible && !o.Ffn);   // linear attention
+        Assert.Contains(plan.Operators, o => !o.Divisible && o.Ffn);    // routed experts
+        // With room to spare and the coordinator's fixed pieces, whole operators go to workers too.
+        Assert.Contains(Enumerable.Range(1, nodes - 1), n => plan.Operators.Any(o => !o.Divisible &&
+            (o.Ffn ? plan.Ffn(o.Layer, n) : plan.Mixer(o.Layer, n)).Kind == ShardKind.Whole));
+    }
+
+    [Fact]
+    public void An_Attention_Normed_Over_Every_Head_Is_Whole()
+    {
+        var model = Synthetic(layers: 2, wholeAttention: true);
+        var plan = ShardPlanner.Build(model, [long.MaxValue / 8, long.MaxValue / 8]);
+        AssertCovers(model, plan);
+        Assert.All(plan.Operators.Where(o => !o.Ffn), o => Assert.False(o.Divisible));
+        Assert.Contains("over every head", plan.Operators.First(o => !o.Ffn).What);
+    }
+
+    [Fact]
+    public void A_Small_Node_Holds_None_Of_Some_Operators()
+    {
+        var model = Synthetic(layers: 8, kv: 2);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var plan = ShardPlanner.Build(model, [total, total, total / 50]);
+        AssertCovers(model, plan);
+        Assert.Contains(plan.Operators, o => !(o.Ffn ? plan.Ffn(o.Layer, 2) : plan.Mixer(o.Layer, 2)).Holds);
+        Assert.True(plan.Bytes[2] <= total / 50);
+        Assert.True(plan.HoldsAny(2) || plan.Bytes[2] == 0);
+    }
+
+    [Fact]
+    public void A_Node_With_No_Room_Gets_Nothing()
+    {
+        var model = Synthetic(layers: 4);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var plan = ShardPlanner.Build(model, [total * 2, 0]);
+        AssertCovers(model, plan);
+        Assert.False(plan.HoldsAny(1));
+        Assert.Empty(plan.Holders(0, ffn: false));
+    }
+
+    [Fact]
+    public void A_Model_Too_Big_Fails_With_The_Numbers()
+    {
+        var model = Synthetic();
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var e = Assert.Throws<ShardPlanException>(() => ShardPlanner.Build(model, [total / 3, total / 3]));
+        Assert.Contains("GB", e.Message);
+        Assert.Contains("offer", e.Message);
+        // The coordinator's fixed pieces must fit on the coordinator.
+        var fixedTooBig = Assert.Throws<ShardPlanException>(() => ShardPlanner.Build(model, [1000, total * 2]));
+        Assert.Contains("coordinator", fixedTooBig.Message);
+    }
+
+    [Fact]
+    public void A_Plan_Is_Deterministic_And_Round_Trips()
+    {
+        var model = Synthetic(layers: 6, linearEvery: 3, routedEvery: 2);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        long[] caps = [total / 2, total / 3, total / 4];
+        var a = ShardPlanner.Build(model, caps);
+        var b = ShardPlanner.Build(model, caps);
+        Assert.Equal(a.Fingerprint, b.Fingerprint);
+        Assert.Equal(a.Describe(), b.Describe());
+        var back = ShardPlan.FromJson(a.ToJson());
+        Assert.Equal(a.Fingerprint, back.Fingerprint);
+        Assert.Equal(a.Describe(), back.Describe());
+        // Another context, another plan (each node's KV share changes).
+        var longer = ShardPlanner.Build(model, caps, new ShardOptions { PlannedContext = 16384 });
+        Assert.NotEqual(a.Fingerprint, longer.Fingerprint);
+        // A tampered assignment is refused.
+        string json = a.ToJson().Replace("[1,", "[2,");
+        if (json != a.ToJson())
+        {
+            Assert.ThrowsAny<Exception>(() => ShardPlan.FromJson(json));
+        }
+        Assert.Contains("node 2", a.Describe());
+    }
+
+    [Fact]
+    public void FFN_Units_Are_32_Rows_With_A_Short_Last_One()
+    {
+        var model = Synthetic(layers: 2, inter: 100);
+        var plan = ShardPlanner.Build(model, [long.MaxValue / 8, long.MaxValue / 8]);
+        var ffn = plan.Operators.First(o => o.Ffn);
+        Assert.Equal(4, ffn.Units);   // 32 + 32 + 32 + 4
+        Assert.Throws<ArgumentException>(() => ShardPlanner.Build(model, [1L << 40], new ShardOptions { FfnUnitRows = 48 }));
+    }
+
+    // ── slicing ──────────────────────────────────────────────────────────────
+
+    private static string Encode(TempDir dir, string family, string name = "c")
+    {
+        string containerDir = Path.Combine(dir.Path, name);
+        ModelToContainer.Encode(Path.Combine(Zoo, family), containerDir, family,
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        return containerDir;
+    }
+
+    /// <summary>A plan that splits every divisible operator over the nodes (equal capacities).</summary>
+    private static ShardPlan Split(ComponentOpPlan plan, OperandStore store, int nodes)
+    {
+        var options = new ShardOptions { BytesOf = TpCluster.StoredBytes(store), PlannedContext = 256 };
+        long total = ShardPlanner.Build(plan, [long.MaxValue / 4], options).Bytes[0];
+        return ShardPlanner.Build(plan, Enumerable.Repeat(total, nodes).ToArray(), options);
+    }
+
+    private static float[] Cut(float[] full, int rows, int cols, TensorSlice s)
+    {
+        if (!s.Columns)
+        {
+            return full.AsSpan(s.Start * cols, s.Count * cols).ToArray();
+        }
+        var cut = new float[rows * s.Count];
+        for (int r = 0; r < rows; r++)
+        {
+            Array.Copy(full, r * cols + s.Start, cut, r * s.Count, s.Count);
+        }
+        return cut;
+    }
+
+    private static byte[] CutBytes(byte[] full, int rows, int rowBytes, int from, int count, bool columns)
+    {
+        if (!columns)
+        {
+            return full.AsSpan(from * rowBytes, count * rowBytes).ToArray();
+        }
+        var cut = new byte[rows * count];
+        for (int r = 0; r < rows; r++)
+        {
+            Array.Copy(full, r * rowBytes + from, cut, r * count, count);
+        }
+        return cut;
+    }
+
+    [Theory]
+    [InlineData("qwen3", 2)]
+    [InlineData("qwen3", 3)]
+    [InlineData("qwen3_5-gdn", 2)]   // the output gate: [q | gate] rows per head
+    [InlineData("llama-bias", 2)]    // biases sliced with their rows, O's added once
+    public void A_Shard_Reads_Exactly_Its_Slices(string family, int nodes)
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, family);
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var plan = Split(full, store, nodes);
+        var weights = new WeightLoader(store);
+        int sliced = 0;
+        for (int node = 0; node < nodes; node++)
+        {
+            var shard = ShardSlicer.Slice(full, plan, node);
+            var loader = weights.WithSlices(shard.Slices);
+            foreach (var (operand, slice) in shard.Slices)
+            {
+                var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+                var all = store.ResolveWidened(operand).Values;
+                if (shape.Length == 1)
+                {
+                    Assert.Equal(all.AsSpan(slice.Start, slice.Count).ToArray(), loader.Vector(operand, slice.Count));
+                    continue;
+                }
+                int rows = (int)shape[0], cols = (int)shape[1];
+                int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
+                var reads = loader.ReadAsDevice(operand, sr, sc);
+                Assert.Equal(Cut(all, rows, cols, slice), reads.Values);
+                if (reads.StoredBf16 is { } bits)
+                {
+                    var widened = new float[bits.Length / 2];
+                    for (int i = 0; i < widened.Length; i++)
+                    {
+                        widened[i] = BitConverter.Int32BitsToSingle(BitConverter.ToUInt16(bits, 2 * i) << 16);
+                    }
+                    Assert.Equal(reads.Values, widened);
+                }
+                sliced++;
+            }
+            // The sliced plan: fewer heads and narrower FFNs, as the shard says.
+            for (int l = 0; l < full.Layers.Count; l++)
+            {
+                if (plan.Mixer(l, node) is { Kind: ShardKind.Range } m && full.Layers[l].Attention is { } a)
+                {
+                    Assert.Equal(m.Count, shard.Plan.Layers[l].Attention!.NumKvHeads);
+                    Assert.Equal(m.Count * a.NumQHeads / a.NumKvHeads, shard.Plan.Layers[l].Attention!.NumQHeads);
+                    Assert.Equal(m.Start == 0 ? a.OBias : null, shard.Plan.Layers[l].Attention!.OBias);
+                }
+                if (plan.Ffn(l, node) is { Kind: ShardKind.None })
+                {
+                    Assert.Null(shard.Plan.Layers[l].Ffn);
+                }
+            }
+            Assert.Equal(node == 0, shard.Plan.Embedding is not null);
+        }
+        Assert.True(sliced > 0);
+    }
+
+    [Theory]
+    [InlineData(Fp4Format.Nvfp4)]
+    [InlineData(Fp4Format.Mxfp4)]
+    public void A_4_Bit_Shard_Reads_Its_Elements_And_Block_Scales(Fp4Format format)
+    {
+        using var dir = new TempDir();
+        string source = Encode(dir, "qwen3");
+        string quantised = Path.Combine(dir.Path, "q");
+        QuantiseContainer.Transform(source, quantised, new QuantiseOptions(format) { Rounding = Fp4Rounding.Nearest });
+        using var container = Vindex3Container.Open(quantised);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var plan = Split(full, store, 2);
+        var weights = new WeightLoader(store);
+        int block = format == Fp4Format.Nvfp4 ? 16 : 32;
+        int checkedFp4 = 0;
+        for (int node = 0; node < 2; node++)
+        {
+            var shard = ShardSlicer.Slice(full, plan, node);
+            var loader = weights.WithSlices(shard.Slices);
+            foreach (var (operand, slice) in shard.Slices)
+            {
+                if (store.ResolveRawFp4(operand.ObjectId, operand.TensorName) is not { } raw)
+                {
+                    continue;
+                }
+                int rows = raw.Rows, cols = raw.Cols;
+                int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
+                if (slice.Columns && (slice.Start % block != 0 || slice.Count % block != 0))
+                {
+                    Assert.Throws<UnsupportedOperatorException>(() => loader.ReadAsDevice(operand, sr, sc));
+                    continue;
+                }
+                var reads = loader.ReadAsDevice(operand, sr, sc);
+                Assert.Equal(slice.Columns
+                        ? CutBytes(raw.Elements, rows, cols / 2, slice.Start / 2, slice.Count / 2, true)
+                        : CutBytes(raw.Elements, rows, cols / 2, slice.Start, slice.Count, false),
+                    reads.Fp4Elements);
+                Assert.Equal(slice.Columns
+                        ? CutBytes(raw.Scales, rows, cols / block, slice.Start / block, slice.Count / block, true)
+                        : CutBytes(raw.Scales, rows, cols / block, slice.Start, slice.Count, false),
+                    reads.Fp4Scales);
+                // The decoded values are the full tensor's decoded values, cut.
+                Assert.Equal(Cut(store.ResolveWidened(operand).Values, rows, cols, slice), reads.Values);
+                checkedFp4++;
+            }
+        }
+        Assert.True(checkedFp4 > 0);
+    }
+
+    [Fact]
+    public void A_Patch_Is_Sliced_With_Its_Tensor()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var attn = full.Layers[0].Attention!;
+        var ffn = full.Layers[0].Ffn!.Dense!;
+        var entries = new List<WeightPatchEntry>();
+        foreach (var operand in new[] { attn.QProj, attn.OProj, ffn.Down })
+        {
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            var delta = Enumerable.Range(0, (int)(shape[0] * shape[1])).Select(i => (float)Math.Sin(i)).ToArray();
+            entries.Add(new WeightPatchEntry(operand.ObjectId, operand.TensorName, shape, delta));
+        }
+        var patch = WeightPatch.FromEntries(entries);
+        var plan = Split(full, store, 2);
+        var patched = new WeightLoader(store, patch);
+        var shard = ShardSlicer.Slice(full, plan, 1);
+        var loader = patched.WithSlices(shard.Slices);
+        foreach (var operand in new[] { attn.QProj, attn.OProj, ffn.Down })
+        {
+            if (!shard.Slices.TryGetValue(operand, out var slice))
+            {
+                continue;
+            }
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            int rows = (int)shape[0], cols = (int)shape[1];
+            var expected = new WeightLoader(store, patch).ReadAsDevice(operand, rows, cols).Values;
+            int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
+            Assert.Equal(Cut(expected, rows, cols, slice), loader.ReadAsDevice(operand, sr, sc).Values);
+        }
+    }
+
+    // ── the handshake ────────────────────────────────────────────────────────
+
+    private static TpNode Node(string? key, Func<string, string, string?>? resolve = null) =>
+        TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Key = key, DefaultCapacityBytes = 1L << 30, Link = Tcp, ResolveContainer = resolve,
+        });
+
+    private static TpPeer Peer(TpNode node) => new() { EndPoint = node.EndPoint };
+
+    private static TpClusterOptions PlanOptions => new() { CoordinatorCapacityBytes = 1L << 30, Link = Tcp, KvFormat = "f32" };
+
+    [Fact]
+    public async Task Nodes_That_Share_The_Key_Agree_A_Plan()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        await using var a = Node("sesame");
+        await using var b = Node("sesame");
+        var plan = await TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(a), Peer(b)], "sesame", 512);
+        Assert.Equal(3, plan.Nodes);
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var local = ShardPlanner.Build(Planner.Plan(container, "target", store), [1L << 30, 1L << 30, 1L << 30],
+            new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.StoredBytes(store) });
+        Assert.Equal(local.Fingerprint, plan.Fingerprint);
+    }
+
+    [Fact]
+    public async Task A_Wrong_Key_Is_Refused_Both_Ways()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        await using var node = Node("sesame");
+        var e = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "open-barley", 512));
+        Assert.Contains("prove", e.Message);
+        Assert.Empty(node.Memberships);
+    }
+
+    [Fact]
+    public async Task A_Node_Without_A_Key_Refuses_Every_Join()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        await using var node = Node(null);
+        var e = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "sesame", 512));
+        Assert.Contains("no cluster key", e.Message);
+        // A key set later lets it join.
+        node.Key = "sesame";
+        var plan = await TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Equal(2, plan.Nodes);
+    }
+
+    [Fact]
+    public async Task A_Node_With_Another_Container_Refuses()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        string other = Encode(dir, "llama", "other");
+        await using var node = Node("sesame", (_, _) => other);
+        var e = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "sesame", 512));
+        Assert.Contains("not the coordinator's", e.Message);
+        await using var missing = Node("sesame", (_, _) => Path.Combine(dir.Path, "nowhere"));
+        var gone = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(missing)], "sesame", 512));
+        Assert.Contains("no container", gone.Message);
+    }
+
+    [Fact]
+    public void A_Container_Is_Known_By_Its_Index_And_Graph()
+    {
+        using var dir = new TempDir();
+        string a = Encode(dir, "qwen3", "a");
+        string b = Encode(dir, "qwen3", "b");
+        string c = Encode(dir, "llama", "c");
+        Assert.Equal(TpIdentity.Of(a), TpIdentity.Of(b));
+        Assert.NotEqual(TpIdentity.Of(a), TpIdentity.Of(c));
+    }
+}
+
+/// <summary>
+/// Clusters of in-process nodes over loopback TCP, on the one GPU, against the single
+/// engine: prompts (one chunk and several), greedy steps, a batch, marks and rewinds, a
+/// verify and its accept. Skips without a CUDA device.
+/// </summary>
+[Collection("gpu")]
+public class TensorParallelGpuTests : IDisposable
+{
+    private static string Zoo => Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo");
+    private static readonly LinkOptions Tcp = new() { Transport = TransportPreference.TcpOnly, Stripes = 2 };
+
+    private readonly string _kvFormat = GpuEngine.RequestedKvFormat;
+    public TensorParallelGpuTests() => GpuEngine.RequestedKvFormat = "f32";
+    public void Dispose() => GpuEngine.RequestedKvFormat = _kvFormat;
+
+    private static bool GpuAvailable()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled && Environment.GetEnvironmentVariable("AMQL_TEST_REQUIRE_GPU") is "1")
+        {
+            Assert.Fail("AMQL_TEST_REQUIRE_GPU=1 but no CUDA device is enabled");
+        }
+        return CudaShim.Enabled;
+    }
+
+    private static void AssertClose(ReadOnlySpan<float> a, ReadOnlySpan<float> b, string what, double tolerance = 2e-3)
+    {
+        Assert.Equal(a.Length, b.Length);
+        double worst = 0, scale = 1e-6;
+        for (int i = 0; i < a.Length; i++)
+        {
+            worst = Math.Max(worst, Math.Abs(a[i] - b[i]));
+            scale = Math.Max(scale, Math.Abs(b[i]));
+        }
+        Assert.True(worst <= tolerance * Math.Max(1, scale), $"{what}: logits differ by {worst:G3} (largest {scale:G3})");
+    }
+
+    /// <summary>The shapes: (family, capacities of the coordinator then each worker, 4-bit).</summary>
+    public static TheoryData<string, double[], string?> Shapes() => new()
+    {
+        { "qwen3", new[] { 1.0, 1.0 }, null },             // every operator split in two
+        { "qwen3", new[] { 1.0, 1.0, 1.0 }, null },        // two KV heads over three nodes: one holds none
+        { "qwen3", new[] { 3.0, 1.0 }, null },             // uneven
+        { "qwen3_5-gdn", new[] { 1.0, 1.0 }, null },       // linear attention whole on a node, output gate split per head
+        { "qwen3_5-gdn", new[] { 0.6, 1.0, 1.0 }, null },  // whole operators on the workers
+        { "llama-bias", new[] { 1.0, 1.0 }, null },        // biases added once
+        { "gemma4-moe", new[] { 1.0, 1.0, 1.0 }, null },   // routed experts beside a dense FFN, whole
+        { "qwen3", new[] { 1.0, 1.0 }, "nvfp4" },          // 4-bit slices with their block scales
+    };
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public async Task A_Cluster_Gives_The_Single_Engines_Logits(string family, double[] shape, string? fp4)
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, family), containerDir, family,
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        if (fp4 is not null)
+        {
+            string q = Path.Combine(dir.Path, "q");
+            QuantiseContainer.Transform(containerDir, q, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest });
+            containerDir = q;
+        }
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        Assert.Null(GpuEngine.Unsupported(plan));
+
+        long total = ShardPlanner.Build(plan, [long.MaxValue / 4],
+            new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.StoredBytes(store) }).Bytes[0];
+        var capacities = shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
+        var nodes = new List<TpNode>();
+        try
+        {
+            for (int i = 1; i < shape.Length; i++)
+            {
+                nodes.Add(TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions { Key = "sesame", Link = Tcp }));
+            }
+            var peers = nodes.Select((n, i) => new TpPeer { EndPoint = n.EndPoint, CapacityBytes = capacities[i + 1] }).ToList();
+            using var cluster = await TpCluster.FormAsync(containerDir,
+                new TpClusterOptions { CoordinatorCapacityBytes = capacities[0], Link = Tcp, KvFormat = "f32" }, peers, "sesame", 2048);
+            Assert.Equal(shape.Length - 1, nodes.Sum(n => n.Memberships.Count));
+            var tp = cluster.Engine;
+            Assert.True(tp.IsDistributed);
+            using var session = new DecodeSession(plan, store);
+            var local = session.DeviceEngine()!;
+            Assert.False(local.IsDistributed);
+            tp.ExactPrefill = local.ExactPrefill = true;
+
+            var (ids, _) = ArchZooTests.Golden(family);
+            foreach (int length in new[] { 5, 700 })
+            {
+                var prompt = Enumerable.Range(0, length).Select(i => ids[i % ids.Length]).ToArray();
+                var a = tp.NewSequence();
+                var b = local.NewSequence();
+                var la = tp.Prefill(a, prompt);
+                var lb = local.Prefill(b, prompt);
+                AssertClose(la, lb, $"{family} {string.Join(":", shape)}: {length}-token prompt");
+                if (length == 5)
+                {
+                    tp.Mark(a);
+                    local.Mark(b);
+                }
+                int token = Sampler.ArgMax(lb);
+                for (int step = 0; step < 4; step++)
+                {
+                    la = tp.Step(new[] { a }, [token])[0];
+                    lb = local.Step(new[] { b }, [token])[0];
+                    AssertClose(la, lb, $"{family}: step {step} after {length}");
+                    Assert.Equal(Sampler.ArgMax(lb), Sampler.ArgMax(la));
+                    token = Sampler.ArgMax(lb);
+                }
+                if (length == 5)
+                {
+                    // Back to the mark: the same step again gives the same logits.
+                    tp.Rewind(a);
+                    local.Rewind(b);
+                    var rb = local.Prefill(b, [ids[1]]);
+                    var ra = tp.Prefill(a, [ids[1]]);
+                    AssertClose(ra, rb, $"{family}: after a rewind");
+                    int again = Sampler.ArgMax(rb);
+                    // A verify of three rows, then keeping two.
+                    tp.Verify(a, [again, ids[2], ids[3]]);
+                    local.Verify(b, [again, ids[2], ids[3]]);
+                    for (int r = 0; r < 3; r++)
+                    {
+                        AssertClose(tp.HostLogits(r), local.HostLogits(r), $"{family}: verify row {r}");
+                    }
+                    tp.Accept(a, 2);
+                    local.Accept(b, 2);
+                    var after = tp.Step(new[] { a }, [ids[4]])[0];
+                    AssertClose(after, local.Step(new[] { b }, [ids[4]])[0], $"{family}: a step after accepting two rows");
+                }
+                tp.Release(a);
+                local.Release(b);
+            }
+
+            // A batch of three sequences, each its own prompt.
+            var tps = Enumerable.Range(0, 3).Select(_ => tp.NewSequence()).ToList();
+            var locals = Enumerable.Range(0, 3).Select(_ => local.NewSequence()).ToList();
+            var tokens = new int[3];
+            for (int s = 0; s < 3; s++)
+            {
+                var own = ids.Skip(s).Take(9).ToArray();
+                tp.Prefill(tps[s], own);
+                tokens[s] = Sampler.ArgMax(local.Prefill(locals[s], own));
+            }
+            for (int step = 0; step < 4; step++)
+            {
+                var ta = tp.Step(tps, tokens);
+                var tb = local.Step(locals, tokens);
+                for (int s = 0; s < 3; s++)
+                {
+                    AssertClose(ta[s], tb[s], $"{family}: batch row {s}, step {step}");
+                    tokens[s] = Sampler.ArgMax(tb[s]);
+                }
+            }
+            tps.ForEach(tp.Release);
+            locals.ForEach(local.Release);
+
+            // The workers did take part: every one holds something here, and operators were exchanged.
+            Assert.All(Enumerable.Range(1, shape.Length - 1), n => Assert.True(cluster.Plan.HoldsAny(n), $"node {n} holds nothing"));
+            Assert.True(cluster.ExchangeStats.Count > 0);
+
+            // What a distributed engine cannot do, it refuses by name.
+            var probe = tp.NewSequence();
+            Assert.Throws<UnsupportedOperatorException>(() => tp.SaveMark(probe, Stream.Null));
+            Assert.Throws<UnsupportedOperatorException>(() => tp.DownloadKv(probe, 0, false, 1));
+            Assert.Throws<UnsupportedOperatorException>(() => tp.BeginGrams(0));
+            Assert.False(tp.HasDrafter);
+            tp.Release(probe);
+
+            // A session over the cluster runs as on any engine.
+            using var over = cluster.OpenSession();
+            over.ExactGpuPrefill = true;
+            var sa = over.Prefill(ids.Take(7).ToArray()).FirstRow().ToArray();
+            session.ExactGpuPrefill = true;
+            session.Reset();
+            var sb = session.Prefill(ids.Take(7).ToArray()).FirstRow().ToArray();
+            AssertClose(sa, sb, $"{family}: through a DecodeSession");
+            Assert.Equal("gpu", over.Backend);
+        }
+        finally
+        {
+            foreach (var n in nodes)
+            {
+                await n.DisposeAsync();
+            }
+        }
+        // Released: the nodes hold nothing.
+        Assert.All(nodes, n => Assert.Empty(n.Memberships));
+    }
+
+    [Fact]
+    public async Task A_Node_Leaving_Ends_The_Cluster()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions { Key = "sesame", Link = Tcp });
+        using var cluster = await TpCluster.FormAsync(containerDir,
+            new TpClusterOptions { CoordinatorCapacityBytes = 1L << 28, Link = Tcp, KvFormat = "f32" },
+            [new TpPeer { EndPoint = node.EndPoint, CapacityBytes = 1L << 28 }], "sesame", 512);
+        var m = Assert.Single(node.Memberships);
+        Assert.True(node.Leave(m.Id));
+        for (int i = 0; i < 100 && node.Memberships.Count > 0; i++)
+        {
+            await Task.Delay(50);
+        }
+        Assert.Empty(node.Memberships);
+        var seq = Record.Exception(() => cluster.Engine.Prefill(cluster.Engine.NewSequence(), [1, 2, 3]));
+        Assert.NotNull(seq);
+    }
+}

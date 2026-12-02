@@ -47,6 +47,10 @@ internal static partial class Program
         var plan = Planner.Plan(container, "target", store);
         var load = Stopwatch.StartNew();
         using var session = new DecodeSession(plan, store, null, workingSet);
+        if (DistributedEngine is { } distributed)
+        {
+            session.UseDeviceEngine(distributed, owns: false);   // --tp: the cluster owns it
+        }
 
         // A deterministic pseudo-prompt inside the vocabulary.
         int vocab = plan.Embedding?.VocabSize ?? 1000;

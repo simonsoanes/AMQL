@@ -1,6 +1,17 @@
 # Tensor parallelism
 
-**Status: design (2026-12-01). Nothing below is implemented until the sections are marked done.**
+**Status (2026-12-02):** inference is built — the split, capacity planning, the node service
+and command line, and the distributed engine (see [Built](#built-2026-12-02) at the end for what
+exists, what deviates from this design and what was measured). The server routes are separate
+work; training is not started.
+
+| Section | Status |
+|---|---|
+| The split | done (`ShardPlanner`, `ShardSlicer`, `WeightLoader.WithSlices`) |
+| Capacity | done (`ShardPlanner.Build`, `ShardPlan`, `--tp-plan`) |
+| Nodes and transport | node service and command line done (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`); the `amql-server` routes are separate work |
+| Inference | done, uncaptured steps (as planned for the first version) |
+| Training | not started |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the

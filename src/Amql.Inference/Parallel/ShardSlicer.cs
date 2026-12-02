@@ -9,6 +9,9 @@ public readonly record struct TensorSlice(bool Columns, int Start, int Count)
     public override string ToString() => $"{(Columns ? "columns" : "rows")} [{Start}, {Start + Count})";
 }
 
+/// <summary>An operand as the device engine's reads give it (see <see cref="WeightLoader.ReadAsDevice"/>).</summary>
+public sealed record DeviceReads(float[] Values, byte[]? StoredBf16, byte[]? Fp4Elements, byte[]? Fp4Scales);
+
 /// <summary>One node's shard: an ordinary plan with fewer heads and narrower FFNs (and
 /// nothing where the node holds nothing), and the slices of the stored tensors its
 /// operands stand for. <see cref="WeightLoader.WithSlices"/> serves them.</summary>

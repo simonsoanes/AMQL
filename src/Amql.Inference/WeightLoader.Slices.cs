@@ -42,6 +42,40 @@ public sealed partial class WeightLoader
     public TensorSlice? SliceOf(OperandRef operand) =>
         _slices is not null && _slices.TryGetValue((operand.ObjectId, operand.TensorName), out var s) ? s : null;
 
+    /// <summary>
+    /// What the device engine's reads of an operand give through this loader, landed in host
+    /// memory instead (to check a shard's slices without a GPU): the values its managed path
+    /// uploads (BF16 widened), the bytes a stored-BF16 matrix is read straight to the device as,
+    /// and a raw 4-bit matrix's elements and block scales (the direct read when its segment
+    /// reads directly, the managed one otherwise). Null where that path does not apply.
+    /// </summary>
+    public DeviceReads ReadAsDevice(OperandRef operand, int rows, int cols)
+    {
+        var (bf16, f32) = DeviceSource(operand, rows, cols);
+        float[] values = f32 ?? bf16!.Select(b => BitConverter.Int32BitsToSingle(b << 16)).ToArray();
+        byte[]? direct = null;
+        if (DeviceBf16Bytes(operand, rows, cols) is var bytes and >= 0)
+        {
+            using var buffer = NativeBuffer.AllocateHost(bytes);
+            ReadStoredToAsync(operand, buffer, 0).GetAwaiter().GetResult();
+            direct = buffer.AsSpan(0, (int)bytes).ToArray();
+        }
+        byte[]? elements = null, scales = null;
+        if (DeviceRawFp4(operand) is { } raw)
+        {
+            using var e = NativeBuffer.AllocateHost(raw.ElementBytes);
+            using var s = NativeBuffer.AllocateHost(raw.ScaleBytes);
+            ReadRawFp4ToAsync(operand, e, 0, s, 0).GetAwaiter().GetResult();
+            elements = e.AsSpan(0, (int)raw.ElementBytes).ToArray();
+            scales = s.AsSpan(0, (int)raw.ScaleBytes).ToArray();
+        }
+        else if (StoredRawFp4(operand) is { } stored)
+        {
+            (elements, scales) = (stored.Elements, stored.Scales);
+        }
+        return new DeviceReads(values, direct, elements, scales);
+    }
+
     private (int Rows, int Cols) FullShape(OperandRef operand)
     {
         var shape = _store.ShapeOf(operand.ObjectId, operand.TensorName);
