@@ -44,6 +44,13 @@ public sealed class ModelInstance
     internal readonly SemaphoreSlim Gate = new(1, 1);
 
     public string? BaseUrl => State is ModelState.Ready or ModelState.Starting && Port > 0 ? $"http://127.0.0.1:{Port}" : null;
+
+    /// <summary>The server the manager runs only to take the host's cluster port (no model of its own).</summary>
+    public bool NodeOnly { get; internal init; }
+
+    /// <summary>Its server's models with their state and cluster (<c>GET /v1/models</c> of the server), and,
+    /// for the node, its memberships; as last read (<see cref="ModelPool.RefreshClusterAsync"/>).</summary>
+    public System.Text.Json.Nodes.JsonObject? ClusterStatus { get; internal set; }
 }
 
 /// <summary>
@@ -65,7 +72,66 @@ public sealed class ModelPool : IAsyncDisposable
     {
         _config = config;
         _models = new(config.Models.Select(m => KeyValuePair.Create(m.Id, new ModelInstance { Entry = m })), StringComparer.Ordinal);
+        if (config.Cluster?.Listen is not null && !config.Models.Any(m => m.ClusterNode) && !_models.ContainsKey(ServerLaunch.NodeId))
+        {
+            // No model's server takes the host's cluster port: a server of its own does, started with the manager.
+            _models[ServerLaunch.NodeId] = new ModelInstance
+            {
+                Entry = new ModelEntry { Id = ServerLaunch.NodeId, Autostart = true, StartOnDemand = false },
+                NodeOnly = true,
+            };
+        }
         _statePath = Path.Combine(config.DataDirectory, "running-models.json");
+    }
+
+    /// <summary>Reads each running server's models (state and cluster) and, from the node, its memberships;
+    /// a server that does not answer in two seconds keeps what was last read.</summary>
+    public async Task RefreshClusterAsync(CancellationToken cancel)
+    {
+        var running = _models.Values.Where(m => m.State == ModelState.Ready && m.Port > 0 &&
+                                               (m.NodeOnly || m.Entry.ClusterNode || m.Entry.Cluster is not null || _config.Cluster is not null)).ToList();
+        await Task.WhenAll(running.Select(async m =>
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                var status = new System.Text.Json.Nodes.JsonObject();
+                string models = await _probe.GetStringAsync($"http://127.0.0.1:{m.Port}/v1/models", timeout.Token).ConfigureAwait(false);
+                var list = new System.Text.Json.Nodes.JsonArray();
+                foreach (var model in System.Text.Json.Nodes.JsonNode.Parse(models)?["data"]?.AsArray() ?? [])
+                {
+                    var o = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["id"] = model?["id"]?.DeepClone(),
+                        ["state"] = model?["state"]?.DeepClone(),
+                        ["error"] = model?["error"]?.DeepClone(),
+                    };
+                    if (model?["cluster"] is { } cluster)
+                    {
+                        o["cluster"] = cluster.DeepClone();
+                    }
+                    list.Add(o);
+                }
+                status["models"] = list;
+                if (m.NodeOnly || m.Entry.ClusterNode)
+                {
+                    using var response = await _probe.GetAsync($"http://127.0.0.1:{m.Port}/v1/cluster", timeout.Token).ConfigureAwait(false);
+                    if (response.IsSuccessStatusCode)
+                    {
+                        var cluster = System.Text.Json.Nodes.JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
+                        status["listening"] = cluster?["listening"]?.DeepClone();
+                        status["memberships"] = cluster?["memberships"]?.DeepClone();
+                    }
+                }
+                status["read_at"] = DateTimeOffset.UtcNow.ToString("O");
+                m.ClusterStatus = status;
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException)
+            {
+                // Kept as last read.
+            }
+        })).ConfigureAwait(false);
     }
 
     public IReadOnlyCollection<ModelInstance> All => _models.Values.OrderBy(m => m.Entry.Id, StringComparer.Ordinal).ToList();
@@ -148,20 +214,14 @@ public sealed class ModelPool : IAsyncDisposable
         m.Error = null;
         m.Served = Array.Empty<string>();
         m.Port = m.Entry.Port > 0 ? m.Entry.Port : FreePort();
-        string path = _config.Resolve(m.Entry.Path);
-        var args = new List<string>();
-        args.AddRange(path.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".jsonc", StringComparison.OrdinalIgnoreCase)
-            ? new[] { "--config", path }
-            : new[] { "--model", $"{m.Entry.ServedName ?? m.Entry.Id}={path}" });
-        args.AddRange(new[] { "--urls", $"http://127.0.0.1:{m.Port}" });
-        args.AddRange(_config.ServerArgs);
-        args.AddRange(m.Entry.Args);
         string log = Path.Combine(_config.DataDirectory, "models", $"{Safe(m.Entry.Id)}.log");
         try
         {
+            var launch = ServerLaunch.For(_config, m.Entry, m.Port, m.NodeOnly);
+            launch.WriteFiles();
             m.Process?.Dispose();
-            m.Process = ChildProcess.Start(Tools.Find(_config.BinDirectory, "amql-server"), args,
-                lowPriority: _config.Jobs.LowPriority, logPath: log);
+            m.Process = ChildProcess.Start(Tools.Find(_config.BinDirectory, "amql-server"), launch.Arguments,
+                environment: launch.Environment, lowPriority: _config.Jobs.LowPriority, logPath: log);
         }
         catch (Exception e)
         {

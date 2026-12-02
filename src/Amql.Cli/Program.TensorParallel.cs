@@ -11,7 +11,7 @@ namespace Amql.Cli;
 //
 //   amql-cli tp-worker --listen ip:port --cluster-key K [--capacity GB] [--device N]
 //   amql-cli generate|bench <container> … --tp host:port[,…] --tp-local d[,…]
-//            [--tp-key K] [--tp-capacity GB[,…]] [--tp-context N] [--tp-plan]
+//            [--tp-key K] [--tp-capacity GB[,…]] [--tp-context N] [--tp-plan] [--tp-divide all|none|experts,…]
 //
 // The cluster lives for the command: formed before it runs, released after.
 
@@ -23,7 +23,31 @@ internal static partial class Program
     /// <summary>The patch file the distributed engine's nodes run under (null: none).</summary>
     internal static string? DistributedPatch { get; private set; }
 
-    private static readonly string[] TpValueOptions = ["--tp", "--tp-local", "--tp-key", "--tp-capacity", "--tp-context"];
+    private static readonly string[] TpValueOptions = ["--tp", "--tp-local", "--tp-key", "--tp-capacity", "--tp-context", "--tp-divide"];
+
+    /// <summary><c>--tp-divide all|none|experts,indexed-attention,linear-attention,vocabulary</c>:
+    /// which divisions the planner may make (default all; none is the first version's plan).</summary>
+    private static ShardDivisions TpDivisions(string? text)
+    {
+        if (text is null or "all")
+        {
+            return ShardDivisions.All;
+        }
+        var divisions = ShardDivisions.None;
+        foreach (var part in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            divisions |= part switch
+            {
+                "none" => ShardDivisions.None,
+                "experts" => ShardDivisions.Experts,
+                "indexed-attention" => ShardDivisions.IndexedAttention,
+                "linear-attention" => ShardDivisions.LinearAttention,
+                "vocabulary" => ShardDivisions.Vocabulary,
+                _ => throw new CliException($"--tp-divide takes all, none or experts, indexed-attention, linear-attention, vocabulary; not '{part}'"),
+            };
+        }
+        return divisions;
+    }
 
     private static bool TensorParallelRequested(string[] args) =>
         args.Skip(1).Any(a => a is "--tp" or "--tp-local" or "--tp-plan");
@@ -103,6 +127,7 @@ internal static partial class Program
                 // A patch goes to every node at the join; the command's own session reads it too.
                 PatchPath = OptionValue(rest, "--patch"),
                 CoordinatorCapacityBytes = capacities.Count > 0 ? capacities[0] : null,
+                Divisions = TpDivisions(OptionValue(rest, "--tp-divide")),
                 Log = CliProgress.Verbose ? line => Console.Error.WriteLine(line.TrimEnd()) : null,   // the plan, with --verbose
             };
             if (HasOption(rest, "--tp-plan"))

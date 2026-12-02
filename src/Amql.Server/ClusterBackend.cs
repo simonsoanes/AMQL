@@ -139,7 +139,27 @@ public interface IClusterHost
 /// <param name="Key">The key every node must prove.</param>
 /// <param name="DeviceGate">As <see cref="ClusterNodeOptions.DeviceGate"/>, for the coordinator's own shard.</param>
 public sealed record ClusterFormRequest(string ModelId, string ContainerPath, ContextExtension? Context, int? PlannedContext,
-    IReadOnlyList<ClusterPeer> Peers, long? CoordinatorCapacity, ClusterKey Key, SemaphoreSlim DeviceGate);
+    IReadOnlyList<ClusterPeer> Peers, long? CoordinatorCapacity, ClusterKey Key, SemaphoreSlim DeviceGate)
+{
+    /// <summary>This server's name for itself that stays the same across its restarts (<see cref="ModelRegistry.Lineage"/>):
+    /// a node still holding this model's shard from the server's previous life frees it at the next join.</summary>
+    public string? Lineage { get; init; }
+}
+
+/// <summary>What a probe of one node found, without joining it (<c>POST /v1/cluster/probe</c>, and each
+/// attempt to form a waiting model's cluster).</summary>
+public sealed record ClusterProbe(string Address, bool Reachable, bool? KeyOk, string? Version, bool? SameBuild, string? Device,
+    long? FreeBytes, long? CapacityBytes, bool? HasContainer, string? Error)
+{
+    /// <summary>A refusal that waiting will not heal: another key, another build, another or no container.</summary>
+    public bool Refused => KeyOk == false || SameBuild == false || HasContainer == false;
+
+    /// <summary>The node's state as a waiting model reports it.</summary>
+    public string State => !Reachable && KeyOk is null ? "unreachable" : Refused || Error is not null ? "refused" : "ready";
+}
+
+/// <summary>The shard plan a distribution would get, made by asking its nodes what they offer (no join).</summary>
+public sealed record ClusterPlanPreview(JsonNode Plan, string Text, IReadOnlyList<long> Bytes, IReadOnlyList<long> Capacities);
 
 /// <summary>One node of a formed cluster as the coordinator sees it.</summary>
 /// <param name="State">"ready", "loading", "lost" … (the backend's words).</param>
@@ -213,10 +233,28 @@ public interface IClusterBackend : IAsyncDisposable
     /// <summary>Raised when a membership ends: released by its coordinator, left from here, its link
     /// dropped or its coordinator gone (after the timeout). Arguments: the membership and the reason.</summary>
     event Action<ClusterMembership, string>? MembershipEnded;
+
+    /// <summary>Asks each node what it is (reachable, key, build, device, free memory, whether it holds
+    /// <paramref name="containerPath"/>) without joining it. Null when this backend cannot probe; the
+    /// server then forms without probing first.</summary>
+    Task<IReadOnlyList<ClusterProbe>?> ProbeAsync(IReadOnlyList<string> addresses, ClusterKey key, string? containerPath, CancellationToken cancel) =>
+        Task.FromResult<IReadOnlyList<ClusterProbe>?>(null);
+
+    /// <summary>The shard plan <paramref name="request"/> would form, from what its nodes offer now; nothing
+    /// is joined or loaded. Throws <see cref="ClusterException"/> when a node cannot be asked.</summary>
+    Task<ClusterPlanPreview> PlanAsync(ClusterFormRequest request, CancellationToken cancel) =>
+        throw new NotSupportedException("this cluster backend makes no plans without forming");
 }
 
 /// <summary>A cluster could not be formed or used; the message carries the numbers.</summary>
-public sealed class ClusterException(string message) : Exception(message);
+/// <param name="Lasting">Waiting will not heal it (another build, a container that differs, a key a node does
+/// not hold, a setting of this host): the server retries at its slowest rate and reports it as a refusal.</param>
+/// <param name="Node">The node it concerns (its address as the distribution gives it), when one does.</param>
+public sealed class ClusterException(string message, bool lasting = false, string? node = null) : Exception(message)
+{
+    public bool Lasting { get; } = lasting;
+    public string? Node { get; } = node;
+}
 
 /// <summary>The backend of a build with no cluster engine: every cluster route answers 501, and the
 /// server behaves exactly as it did before clusters existed.</summary>

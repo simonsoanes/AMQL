@@ -42,6 +42,9 @@ public sealed class ManagerConfig
 
     public UpdateSettings Update { get; set; } = new();
 
+    /// <summary>This host's cluster settings, passed to the servers the manager runs; null: none.</summary>
+    public HostClusterSettings? Cluster { get; set; }
+
     [JsonIgnore]
     public string? SourcePath { get; private set; }
 
@@ -104,7 +107,40 @@ public sealed class ManagerConfig
         {
             throw new ManagerException("update.interval_hours must be positive");
         }
+        Cluster?.Validate();
+        var nodes = Models.Where(m => m.ClusterNode).Select(m => m.Id).ToList();
+        if (nodes.Count > 1)
+        {
+            throw new ManagerException($"only one model's server can take the host's cluster port ('cluster_node' is set on {string.Join(", ", nodes)})");
+        }
+        if (nodes.Count == 1 && Cluster?.Listen is null)
+        {
+            throw new ManagerException($"model '{nodes[0]}' is the cluster node, but 'cluster.listen' gives no address");
+        }
+        foreach (var m in Models.Where(m => m.Cluster is not null))
+        {
+            if (IsServerConfig(m.Path))
+            {
+                throw new ManagerException($"model '{m.Id}': its path is an amql-server --config file; give its \"cluster\" there");
+            }
+            if (m.Cluster!["nodes"] is not System.Text.Json.Nodes.JsonArray { Count: > 0 })
+            {
+                throw new ManagerException($"model '{m.Id}': \"cluster\" needs \"nodes\" (\"host:port\" or {{\"address\", \"capacity\"}})");
+            }
+            if (m.Cluster.ContainsKey("key"))
+            {
+                throw new ManagerException($"model '{m.Id}': a distribution's key is not written in manager.json; use \"key_name\" or the host's " +
+                                           "cluster key (cluster.key_file or cluster.key_env)");
+            }
+            if (m.Cluster.ContainsKey("load"))
+            {
+                throw new ManagerException($"model '{m.Id}': \"load\" is not a setting here (the model loads when its server starts)");
+            }
+        }
     }
+
+    internal static bool IsServerConfig(string path) =>
+        path.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".jsonc", StringComparison.OrdinalIgnoreCase);
 
     internal static bool LoopbackOnly(string urls) =>
         urls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).All(u =>
@@ -159,6 +195,110 @@ public sealed class ModelEntry
 
     /// <summary>A fixed port; 0 takes the next free one from <c>first_model_port</c>.</summary>
     public int Port { get; set; }
+
+    /// <summary>The model's distribution, as amql-server takes it (<c>nodes</c>, <c>capacity</c>, <c>context</c>,
+    /// <c>key_name</c>; never <c>key</c>); null loads it on this host alone.</summary>
+    public System.Text.Json.Nodes.JsonObject? Cluster { get; set; }
+
+    /// <summary>This model's server takes the host's cluster port (<c>cluster.listen</c>), so other hosts'
+    /// coordinators join it and it makes room for them by unloading its idle models. At most one.</summary>
+    public bool ClusterNode { get; set; }
+}
+
+/// <summary>This host's cluster settings (manager.json's <c>cluster</c>).</summary>
+public sealed class HostClusterSettings
+{
+    /// <summary>The cluster endpoint other hosts' coordinators join (<c>--cluster-listen</c>), e.g. <c>0.0.0.0:7100</c>;
+    /// null: this host is joined to no one's cluster (its models may still be distributed).</summary>
+    public string? Listen { get; set; }
+
+    /// <summary>A file holding the cluster key (readable only by the service account); its first line is the key.</summary>
+    public string? KeyFile { get; set; }
+
+    /// <summary>An environment variable of the manager holding the cluster key.</summary>
+    public string? KeyEnv { get; set; }
+
+    /// <summary>What this host gives a cluster that names no capacity: GiB as a number, or text ("12GiB").</summary>
+    public System.Text.Json.JsonElement? Capacity { get; set; }
+
+    /// <summary>This host's name as a coordinator, stable across restarts (default: the machine's name); each
+    /// server gets <c>--cluster-name &lt;name&gt;/&lt;model id&gt;</c>.</summary>
+    public string? Name { get; set; }
+
+    internal void Validate()
+    {
+        if (KeyFile is not null && KeyEnv is not null)
+        {
+            throw new ManagerException("cluster: give 'key_file' or 'key_env', not both");
+        }
+        if (Listen is not null && (!System.Net.IPEndPoint.TryParse(Listen, out var ip) || ip.Port == 0))
+        {
+            throw new ManagerException($"cluster.listen: '{Listen}' is not ip:port (e.g. 0.0.0.0:7100)");
+        }
+        _ = CapacityGib;
+    }
+
+    /// <summary>The capacity in GiB, as <c>--cluster-capacity</c> takes it; null when none is given.</summary>
+    [JsonIgnore]
+    public double? CapacityGib
+    {
+        get
+        {
+            if (Capacity is not { } c || c.ValueKind == System.Text.Json.JsonValueKind.Null)
+            {
+                return null;
+            }
+            if (c.ValueKind == System.Text.Json.JsonValueKind.Number && c.TryGetDouble(out double gib) && gib > 0)
+            {
+                return gib;
+            }
+            if (c.ValueKind == System.Text.Json.JsonValueKind.String && ParseBytes(c.GetString()!) is { } bytes)
+            {
+                return bytes / (double)(1L << 30);
+            }
+            throw new ManagerException("cluster.capacity: GiB as a number, or text such as \"12GiB\" or \"512MB\"");
+        }
+    }
+
+    private static long? ParseBytes(string text)
+    {
+        string t = text.Trim().ToUpperInvariant().Replace(" ", "");
+        (string suffix, long unit)[] units = [("GIB", 1L << 30), ("GB", 1L << 30), ("MIB", 1L << 20), ("MB", 1L << 20)];
+        foreach (var (suffix, unit) in units)
+        {
+            if (t.EndsWith(suffix, StringComparison.Ordinal))
+            {
+                return double.TryParse(t[..^suffix.Length], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
+                    out double n) && n > 0 ? (long)(n * unit) : null;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The cluster key, read now from its file or the manager's environment; null when none is configured.
+    /// Never logged: it reaches a server through that server's environment (AMQL_CLUSTER_KEY), not its command line.</summary>
+    public string? ReadKey(Func<string, string> resolve)
+    {
+        if (KeyFile is { } file)
+        {
+            string path = resolve(file);
+            try
+            {
+                string? line = File.ReadLines(path).FirstOrDefault()?.Trim();
+                return string.IsNullOrEmpty(line) ? throw new ManagerException($"cluster.key_file: {path} is empty") : line;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                throw new ManagerException($"cluster.key_file: {path} cannot be read ({e.GetType().Name})");
+            }
+        }
+        if (KeyEnv is { } name)
+        {
+            return Environment.GetEnvironmentVariable(name) is { Length: > 0 } key ? key
+                : throw new ManagerException($"cluster.key_env: the environment variable {name} is not set");
+        }
+        return null;
+    }
 }
 
 public sealed class JobSettings

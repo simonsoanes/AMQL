@@ -16,6 +16,7 @@ namespace Amql.Inference.Distributed;
 /// [0, CallArea)                      a mirrored operation, or an acknowledgement
 /// [CallArea, CallArea + 64)          the header of an operator's rows
 /// [CallArea + 64, + rows × hidden×4) the rows, f32
+/// [.., + side)                       side data of an operator's input (its selection), when any
 /// </code>
 /// The coordinator writes operations (notification 1) and operator inputs (2) to each
 /// worker's inbox; a worker writes acknowledgements (3) and partial outputs (4) to the
@@ -35,6 +36,9 @@ internal static class TpWire
 
     public static long BufferBytes(int rows, int hidden) => DataAt + (long)rows * hidden * 4;
 
+    /// <summary>A buffer that also takes an exchange's side data after the rows.</summary>
+    public static long BufferBytes(int rows, int hidden, long side) => BufferBytes(rows, hidden) + side;
+
     /// <summary>The "layer" a divided head's exchange is labelled with (it follows every layer).</summary>
     public const int HeadLayer = -1;
 
@@ -43,14 +47,21 @@ internal static class TpWire
     public const int MaxHeadRows = 8;
 
     /// <summary>
-    /// A buffer that takes a node's replies (the worker's outbox, the coordinator's inbox for it):
-    /// a prompt chunk's partials (<paramref name="rows"/> × <paramref name="hidden"/> f32), or its
-    /// logits for the most rows a pass scores over the <paramref name="headRows"/> vocabulary rows
-    /// it holds (8 × rows × 4 bytes: 7.9 MB for a whole 248k vocabulary), whichever is larger.
-    /// Both sides size it from the plan at the join.
+    /// The one size of a buffer that takes a node's replies (the worker's outbox, and the
+    /// coordinator's inbox for that node), from the plan at the join, whichever reply is largest:
+    /// a prompt chunk's partial (<paramref name="rows"/> × hidden f32) with, where a layer's dense
+    /// FFN and experts are folded into one exchange, the second partial after it
+    /// (<see cref="ReplyExtraBytes"/>); or the node's logits of a divided head for the most rows a
+    /// pass scores (8 × the vocabulary rows it holds × 4 bytes: 7.9 MB for a whole 248k vocabulary).
     /// </summary>
-    public static long ReplyBufferBytes(int rows, int hidden, int headRows) =>
-        DataAt + Math.Max((long)rows * hidden, (long)MaxHeadRows * headRows) * 4;
+    public static long ReplyBufferBytes(ShardPlan plan, ComponentOpPlan full, int rows, int node) =>
+        DataAt + Math.Max((long)rows * full.HiddenSize * 4 + ReplyExtraBytes(plan, full, rows),
+            (long)MaxHeadRows * plan.HeadRows(node).Count * 4);
+
+    /// <summary>What a node's reply buffer holds beyond one partial (<see cref="ReplyBufferBytes"/>
+    /// less <see cref="BufferBytes(int, int)"/>): the size the links' constructors add.</summary>
+    public static long ReplyBeyondBytes(ShardPlan plan, ComponentOpPlan full, int rows, int node) =>
+        ReplyBufferBytes(plan, full, rows, node) - BufferBytes(rows, full.HiddenSize);
 
     /// <summary>Link settings for activations: a prompt chunk's rows (a few MB) cut into
     /// 256 KiB chunks so they spread over every TCP stripe, and socket buffers large enough
@@ -140,23 +151,64 @@ internal static class TpWire
         return status == 0 ? null : Encoding.UTF8.GetString(from.Slice(8, Math.Clamp(n, 0, CallArea - 8)));
     }
 
-    public static void EncodeHeader(Span<byte> to, int layer, bool ffn, int rows)
+    // An operator's code in a header: its slot (ShardSlot: 0 mixer, 1 FFN, 2 experts).
+    public static int OpCode(bool ffn) => ffn ? (int)ShardSlot.Ffn : (int)ShardSlot.Mixer;
+
+    private static string OpName(int op) => op switch { 0 => "mixer", 1 => "FFN", 2 => "experts", _ => $"operator {op}" };
+
+    public static void EncodeHeader(Span<byte> to, int layer, bool ffn, int rows) => EncodeHeader(to, layer, OpCode(ffn), rows, 0);
+
+    /// <summary>A header: the layer, the operator's slot, the rows and the bytes of side data
+    /// that follow the rows (the selection an operator's holders compute under).</summary>
+    public static void EncodeHeader(Span<byte> to, int layer, int op, int rows, long side)
     {
         BinaryPrimitives.WriteInt32LittleEndian(to, layer);
-        BinaryPrimitives.WriteInt32LittleEndian(to[4..], ffn ? 1 : 0);
+        BinaryPrimitives.WriteInt32LittleEndian(to[4..], op);
         BinaryPrimitives.WriteInt32LittleEndian(to[8..], rows);
+        BinaryPrimitives.WriteInt64LittleEndian(to[16..], side);
     }
 
-    public static void CheckHeader(ReadOnlySpan<byte> from, int layer, bool ffn, int rows, string who)
+    public static void CheckHeader(ReadOnlySpan<byte> from, int layer, bool ffn, int rows, string who) =>
+        CheckHeader(from, layer, OpCode(ffn), rows, 0, who);
+
+    public static void CheckHeader(ReadOnlySpan<byte> from, int layer, int op, int rows, long side, string who)
     {
         int l = BinaryPrimitives.ReadInt32LittleEndian(from), f = BinaryPrimitives.ReadInt32LittleEndian(from[4..]);
         int r = BinaryPrimitives.ReadInt32LittleEndian(from[8..]);
-        if (l != layer || (f != 0) != ffn || r != rows)
+        long s = BinaryPrimitives.ReadInt64LittleEndian(from[16..]);
+        if (l != layer || f != op || r != rows || s != side)
         {
             throw new InvalidDataException(
-                $"{who} expected layer {layer}'s {(ffn ? "FFN" : "mixer")} over {rows} rows, got layer {l}'s {(f != 0 ? "FFN" : "mixer")} over {r}");
+                $"{who} expected layer {layer}'s {OpName(op)} over {rows} rows ({side} bytes of side data), " +
+                $"got layer {l}'s {OpName(f)} over {r} ({s})");
         }
     }
+
+    /// <summary>The largest side data an exchange of this plan carries over <paramref name="rows"/>
+    /// rows: a routed layer's selection (expert indices, int32, then weights, f32, per row and
+    /// pick) where the experts are divided. Zero when none is.</summary>
+    public static long SideBytes(ShardPlan plan, ComponentOpPlan full, int rows)
+    {
+        long most = 0;
+        for (int l = 0; l < full.Layers.Count; l++)
+        {
+            if (plan.ExpertsDivided(l) && full.Layers[l].Ffn?.Routed is { } r)
+            {
+                // Folded with the dense FFN's exchange: the experts' input rows come first.
+                long input = plan.ExpertsFolded(l) ? (long)rows * full.HiddenSize * 4 : 0;
+                most = Math.Max(most, input + SelectionBytes(rows, r.TopK));
+            }
+        }
+        return most;
+    }
+
+    /// <summary>The most a reply carries beyond one partial: a second partial where a layer's dense
+    /// FFN and experts are folded into one exchange (<see cref="ShardPlan.ExpertsFolded"/>).</summary>
+    public static long ReplyExtraBytes(ShardPlan plan, ComponentOpPlan full, int rows) =>
+        Enumerable.Range(0, full.Layers.Count).Any(plan.ExpertsFolded) ? (long)rows * full.HiddenSize * 4 : 0;
+
+    /// <summary>A routed layer's selection over <paramref name="rows"/> rows.</summary>
+    public static long SelectionBytes(int rows, int topK) => 8L * rows * topK;
 
     // ── authentication ───────────────────────────────────────────────────────
 

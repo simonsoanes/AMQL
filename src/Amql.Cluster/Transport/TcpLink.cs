@@ -28,6 +28,7 @@ internal sealed class TcpLink : Link
 
     public TcpLink(PeerInfo peer, Socket control, Socket[] data, LinkOptions options) : base(peer)
     {
+        Remote = control.RemoteEndPoint;
         _chunk = options.ChunkBytes;
         _control = new ControlChannel(control, "amql-link-control", OnControlMessage, Fail);
         _stripes = new Stripe[data.Length];

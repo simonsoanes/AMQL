@@ -42,7 +42,29 @@ public readonly record struct OperatorShard(ShardKind Kind, int Start, int Count
 public sealed record ShardOperator(int Layer, bool Ffn, string What, bool Divisible, int Units, int UnitRows, long Bytes, long UnitBytes)
 {
     /// <summary>The operator's own label, as <c>--tp-plan</c> prints it.</summary>
-    public string Label => $"{Layer}.{(Ffn ? "ffn" : "mixer")}";
+    public string Label => $"{Layer}.{(Experts ? "experts" : Ffn ? "ffn" : "mixer")}";
+
+    /// <summary>A layer's routed experts divided by expert (<see cref="ShardDivisions.Experts"/>):
+    /// the third operator slot beside the mixer and the FFN (<see cref="Ffn"/> is then true too).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Experts { get; init; }
+
+    /// <summary>Bytes that go with the first unit, beyond its share of <see cref="Bytes"/>
+    /// (a shared expert and its gate, placed with the experts' first unit).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long FirstBytes { get; init; }
+
+    /// <summary>Which slot of its layer the operator fills.</summary>
+    [JsonIgnore]
+    public ShardSlot Slot =>Experts ? ShardSlot.Experts : Ffn ? ShardSlot.Ffn : ShardSlot.Mixer;
+}
+
+/// <summary>A layer's operator slots: its mixer, its (dense) FFN, its routed experts.</summary>
+public enum ShardSlot
+{
+    Mixer,
+    Ffn,
+    Experts,
 }
 
 /// <summary>The divisions of the second round (docs/tensor-parallel.md) a plan may make: an
@@ -50,10 +72,15 @@ public sealed record ShardOperator(int Layer, bool Ffn, string What, bool Divisi
 [Flags]
 public enum ShardDivisions
 {
+    /// <summary>None of them (training's plans; the first round's).</summary>
+    None = 0,
+
     Experts = 1,
     IndexedAttention = 2,
     LinearAttention = 4,
     Vocabulary = 8,
+
+    All = Experts | IndexedAttention | LinearAttention | Vocabulary,
 }
 
 /// <summary>
@@ -120,7 +147,7 @@ public sealed class ShardOptions
 public sealed class ShardPlan
 {
     internal ShardPlan(long[] capacities, long[] bytes, long fixedBytes, ShardOperator[] operators, OperatorShard[][] mixers,
-        OperatorShard[][] ffns, ShardOptions options, ShardHead? head = null)
+        OperatorShard[][] ffns, ShardOptions options, OperatorShard[][]? experts = null, ShardHead? head = null)
     {
         Capacities = capacities;
         Bytes = bytes;
@@ -128,10 +155,17 @@ public sealed class ShardPlan
         Operators = operators;
         Mixers = mixers;
         Ffns = ffns;
+        ExpertShards = experts ?? mixers.Select(r => Enumerable.Repeat(OperatorShard.None, r.Length).ToArray()).ToArray();
+        _expertsDivided = new bool[mixers.Length];
+        foreach (var op in operators.Where(o => o.Experts))
+        {
+            _expertsDivided[op.Layer] = true;
+        }
         PlannedContext = options.PlannedContext;
         PlannedSequences = options.PlannedSequences;
         KvFormat = options.KvFormat;
         FfnUnitRows = options.FfnUnitRows;
+        Divisions = options.Divisions;
         Head = head;
         Fingerprint = ComputeFingerprint();
     }
@@ -197,11 +231,16 @@ public sealed class ShardPlan
     // [layer][node]
     private OperatorShard[][] Mixers { get; }
     private OperatorShard[][] Ffns { get; }
+    private OperatorShard[][] ExpertShards { get; }
+    private readonly bool[] _expertsDivided;
 
     public long PlannedContext { get; }
     public int PlannedSequences { get; }
     public string KvFormat { get; }
     public int FfnUnitRows { get; }
+
+    /// <summary>The divisions the plan was made with.</summary>
+    public ShardDivisions Divisions { get; }
 
     /// <summary>A stable hash of the assignment (and what it was planned for): two
     /// nodes that agree on it hold complementary shards.</summary>
@@ -215,13 +254,60 @@ public sealed class ShardPlan
 
     public OperatorShard Ffn(int layer, int node) => Ffns[layer][node];
 
-    /// <summary>The nodes other than the coordinator that hold part of an operator.</summary>
-    public IEnumerable<int> Holders(int layer, bool ffn)
+    /// <summary>The node's share of the layer's routed experts when they are divided by
+    /// expert (<see cref="ExpertsDivided"/>): units are experts. None otherwise (the experts
+    /// are then part of the FFN slot, whole).</summary>
+    public OperatorShard Experts(int layer, int node) => ExpertShards[layer][node];
+
+    /// <summary>Whether the layer's routed experts are their own operator, divided by expert:
+    /// the coordinator routes, holders compute their experts, a dense FFN beside them is the
+    /// FFN slot (by rows).</summary>
+    public bool ExpertsDivided(int layer) => _expertsDivided[layer];
+
+    /// <summary>Whether the layer's dense FFN (beside divided experts) and its experts go to their
+    /// workers in one exchange: every worker holds part of both or of neither. The message then
+    /// carries both inputs (the experts' input and selection as side data) and each holder returns
+    /// both partials, one after the other; they are summed apart, as two exchanges would.</summary>
+    public bool ExpertsFolded(int layer)
     {
-        var row = ffn ? Ffns[layer] : Mixers[layer];
-        for (int n = 1; n < row.Length; n++)
+        _folded ??= Enumerable.Range(0, Layers).Select(Folds).ToArray();
+        return _folded[layer];
+    }
+
+    private bool[]? _folded;
+
+    private bool Folds(int layer)
+    {
+        if (!_expertsDivided[layer] || !Operators.Any(o => o.Layer == layer && o.Slot == ShardSlot.Ffn))
         {
-            if (row[n].Holds)
+            return false;
+        }
+        for (int n = 1; n < Nodes; n++)
+        {
+            if (Ffns[layer][n].Holds != ExpertShards[layer][n].Holds)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public OperatorShard Shard(int layer, ShardSlot slot, int node) => slot switch
+    {
+        ShardSlot.Mixer => Mixers[layer][node],
+        ShardSlot.Ffn => Ffns[layer][node],
+        _ => ExpertShards[layer][node],
+    };
+
+    /// <summary>The nodes other than the coordinator that hold part of an operator.</summary>
+    public IEnumerable<int> Holders(int layer, bool ffn) => Holders(layer, ffn ? ShardSlot.Ffn : ShardSlot.Mixer);
+
+    /// <summary>The nodes other than the coordinator that hold part of the operator in a slot.</summary>
+    public IEnumerable<int> Holders(int layer, ShardSlot slot)
+    {
+        for (int n = 1; n < Nodes; n++)
+        {
+            if (Shard(layer, slot, n).Holds)
             {
                 yield return n;
             }
@@ -233,7 +319,7 @@ public sealed class ShardPlan
     {
         for (int l = 0; l < Layers; l++)
         {
-            if (Mixers[l][node].Holds || Ffns[l][node].Holds)
+            if (Mixers[l][node].Holds || Ffns[l][node].Holds || ExpertShards[l][node].Holds)
             {
                 return true;
             }
@@ -256,6 +342,15 @@ public sealed class ShardPlan
             for (int n = 0; n < Nodes; n++)
             {
                 sb.Append(Ffns[l][n].ToString()).Append(',');
+            }
+            if (_expertsDivided[l])
+            {
+                // Only where experts are their own operator: a plan without (training's) reads as before.
+                sb.Append("|E");
+                for (int n = 0; n < Nodes; n++)
+                {
+                    sb.Append(ExpertShards[l][n].ToString()).Append(',');
+                }
             }
             sb.Append(';');
         }
@@ -290,18 +385,22 @@ public sealed class ShardPlan
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"  default: {line}");
         }
+        // The fixed pieces: the embedding and head unless the head is divided (then the embedding only
+        // when it is on the device), every norm, and routers beside divided experts.
+        string routers = Operators.Any(o => o.Experts) ? ", routers" : "";
         if (Head is { } divided)
         {
-            string pieces = divided.EmbeddingOnDevice ? "norms, embedding" : "norms";
+            string pieces = divided.EmbeddingOnDevice ? "embedding, norms" : "norms";
             string lookups = divided.EmbeddingOnDevice ? "embedding lookups on the device" : "embedding rows read on the host (no device bytes)";
-            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} ({pieces}); {lookups}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} ({pieces}{routers}); {lookups}");
         }
         else
         {
             string whole = HeadWhole is null ? "" : "; the head is whole: " + HeadWhole;
-            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms){whole}");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms{routers}){whole}");
         }
-        sb.Append("  layer  op     units");
+        int kindWidth = Operators.Any(o => o.Experts) ? 7 : 5;
+        sb.Append("  layer  ").Append("op".PadRight(kindWidth)).Append("  units");
         for (int n = 0; n < Nodes; n++)
         {
             sb.Append(CultureInfo.InvariantCulture, $"  {"node " + n,-12}");
@@ -309,10 +408,11 @@ public sealed class ShardPlan
         sb.AppendLine();
         foreach (var op in Operators)
         {
-            sb.Append(CultureInfo.InvariantCulture, $"  {op.Layer,5}  {(op.Ffn ? "ffn" : "mixer"),-5}  {(op.Divisible ? op.Units.ToString(CultureInfo.InvariantCulture) : "whole"),5}");
+            string kind = (op.Experts ? "experts" : op.Ffn ? "ffn" : "mixer").PadRight(kindWidth);
+            sb.Append(CultureInfo.InvariantCulture, $"  {op.Layer,5}  {kind}  {(op.Divisible ? op.Units.ToString(CultureInfo.InvariantCulture) : "whole"),5}");
             for (int n = 0; n < Nodes; n++)
             {
-                var s = op.Ffn ? Ffns[op.Layer][n] : Mixers[op.Layer][n];
+                var s = Shard(op.Layer, op.Slot, n);
                 string cell = s.Kind switch
                 {
                     ShardKind.None => "-",
@@ -353,6 +453,14 @@ public sealed class ShardPlan
         public List<ShardOperator> Operators { get; set; } = [];
         public List<List<int[]>> Mixers { get; set; } = [];
         public List<List<int[]>> Ffns { get; set; } = [];
+
+        // Absent from a plan with no experts divided (as every plan before them was).
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<List<int[]>>? Experts { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public int Divisions { get; set; }
+
         public string Fingerprint { get; set; } = "";
         public List<string> Defaults { get; set; } = [];
 
@@ -389,6 +497,8 @@ public sealed class ShardPlan
         Operators = [.. Operators],
         Mixers = Mixers.Select(r => r.Select(Encode).ToList()).ToList(),
         Ffns = Ffns.Select(r => r.Select(Encode).ToList()).ToList(),
+        Experts = _expertsDivided.Any(d => d) ? ExpertShards.Select(r => r.Select(Encode).ToList()).ToList() : null,
+        Divisions = (int)Divisions,
         Fingerprint = Fingerprint,
         Defaults = [.. Defaults],
         HeadOperator = Head?.Operator,
@@ -408,8 +518,12 @@ public sealed class ShardPlan
         var plan = new ShardPlan(dto.Capacities, dto.Bytes, dto.FixedBytes, [.. dto.Operators],
             dto.Mixers.Select(r => r.Select(Decode).ToArray()).ToArray(),
             dto.Ffns.Select(r => r.Select(Decode).ToArray()).ToArray(),
-            new ShardOptions { PlannedContext = dto.PlannedContext, PlannedSequences = dto.PlannedSequences, KvFormat = dto.KvFormat, FfnUnitRows = dto.FfnUnitRows },
-            head) { HeadWhole = dto.HeadWhole };
+            new ShardOptions
+            {
+                PlannedContext = dto.PlannedContext, PlannedSequences = dto.PlannedSequences, KvFormat = dto.KvFormat, FfnUnitRows = dto.FfnUnitRows,
+                Divisions = (ShardDivisions)dto.Divisions,
+            },
+            dto.Experts?.Select(r => r.Select(Decode).ToArray()).ToArray(), head) { HeadWhole = dto.HeadWhole };
         if (plan.Fingerprint != dto.Fingerprint)
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");

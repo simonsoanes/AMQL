@@ -211,6 +211,10 @@ public sealed partial class GpuEngine : IDisposable
             for (int i = 0; i < plan.Layers.Count; i++)
             {
                 _layers[i] = UploadLayer(weights, plan.Layers[i]);
+                if (shard is not null)
+                {
+                    ShardUploadLayer(weights, shard, i, _layers[i]);
+                }
             }
             // A distributed model has no drafter: it would need a pass of its own over every node.
             if (shard is null)
@@ -428,7 +432,7 @@ public sealed partial class GpuEngine : IDisposable
         OperandRef Expert(string prefix, int e, string stem) => new(stack, $"{prefix}{e}.{stem}");
         var gateUp = new List<(OperandRef, int)>(2 * op.NumExperts);
         var down = new List<(OperandRef, int)>(op.NumExperts);
-        for (int e = 0; e < op.NumExperts; e++)
+        for (int e = op.FirstExpert; e < op.FirstExpert + op.NumExperts; e++)
         {
             gateUp.Add((Expert(op.ExpertGatePrefix, e, op.ExpertGateStem), op.ExpertIntermediateSize));
             gateUp.Add((Expert(op.ExpertUpPrefix, e, op.ExpertUpStem), op.ExpertIntermediateSize));
@@ -437,7 +441,9 @@ public sealed partial class GpuEngine : IDisposable
         return new MoeDevice
         {
             Op = op,
-            Router = Matrix(weights, op.Router, op.NumExperts, op.HiddenSize),
+            // A tensor-parallel holder's share has no router: the coordinator routes (GpuEngine.Shard.cs).
+            Router = op.StackOnly ? new DeviceMatrix { Ptr = IntPtr.Zero, Type = 0, Rows = 0, Cols = op.HiddenSize }
+                : Matrix(weights, op.Router, op.NumExperts, op.HiddenSize),
             RouterScale = OptionalVector(weights, op.RouterScale, op.HiddenSize),
             ExpertScale = OptionalVector(weights, op.ExpertScale, op.NumExperts),
             GateUp = Stack(weights, op.HiddenSize, gateUp),
@@ -3406,6 +3412,9 @@ public sealed partial class GpuEngine : IDisposable
         public float VNormEps;
         public float OutScale = 1f;
         public MoeDevice? Moe;
+
+        /// <summary>A tensor-parallel coordinator's routing of a layer whose experts are divided.</summary>
+        public TpRouteDevice? TpRoute;
     }
 
     /// <summary>A layer's routed experts: gate and up rows of every expert end to
@@ -4010,6 +4019,14 @@ public sealed partial class GpuEngine : IDisposable
             IntPtr down, int dType, IntPtr dScales, IntPtr dRowScale,
             int experts, int hidden, int inter, int topK, int act,
             IntPtr x, int ldx, int rows, IntPtr idx, IntPtr wt,
+            IntPtr order, IntPtr groups, IntPtr glu, IntPtr slots, out int mixed);
+
+        [DllImport(Lib)]
+        public static extern int amqe_moe_experts_range(IntPtr e,
+            IntPtr gateUp, int guType, IntPtr guScales, IntPtr guRowScale,
+            IntPtr down, int dType, IntPtr dScales, IntPtr dRowScale,
+            int experts, int first, int hidden, int inter, int topK, int act,
+            IntPtr x, int ldx, int rows, IntPtr idx, IntPtr wt, IntPtr local,
             IntPtr order, IntPtr groups, IntPtr glu, IntPtr slots, out int mixed);
 
         [DllImport(Lib)] public static extern void amqe_set_pdl(int on);

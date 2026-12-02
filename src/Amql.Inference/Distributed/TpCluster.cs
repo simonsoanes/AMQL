@@ -68,6 +68,16 @@ public sealed class TpClusterOptions
 
     /// <summary>Vocabulary rows per unit of the divided head (<see cref="ShardOptions.VocabularyUnitRows"/>).</summary>
     public int VocabularyUnitRows { get; init; } = ShardPlan.VocabularyUnitRows;
+
+    /// <summary>The coordinator's name for itself that stays the same across its restarts (amql-server:
+    /// <c>--cluster-name</c>, else its machine name and HTTP addresses). A node holding a membership for
+    /// the same model from the same lineage, key and address replaces it at the next join instead of
+    /// waiting out the silence. Null: none (a stale membership waits for its timeout).</summary>
+    public string? Lineage { get; init; }
+
+    /// <summary>The divisions the planner may make (every one by default; <see cref="ShardDivisions.None"/>
+    /// places routed experts whole, as the first version did).</summary>
+    public ShardDivisions Divisions { get; init; } = ShardDivisions.All;
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -130,7 +140,22 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
     {
         if (!_disposed)
         {
-            Ended?.Invoke(cause.Message);
+            // Raised on a pool thread: a handler's failure must not end the process.
+            try
+            {
+                Ended?.Invoke(cause.Message);
+            }
+            catch (Exception e)
+            {
+                try
+                {
+                    Console.Error.WriteLine($"tp: a handler of the cluster's end failed: {e.Message}");
+                }
+                catch
+                {
+                    // Nowhere to say it.
+                }
+            }
         }
     }
 
@@ -277,6 +302,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
+            long side = TpWire.SideBytes(plan, full, rows);
             string identity = TpIdentity.Of(containerPath);
             string fullPath = Path.GetFullPath(containerPath);
             string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
@@ -289,15 +315,16 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 PlannedContext = plan.PlannedContext, PlannedSequences = plan.PlannedSequences, KvFormat = plan.KvFormat,
                 FfnUnitRows = plan.FfnUnitRows, VocabularyUnitRows = options.VocabularyUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
                 Model = options.Model ?? name, Build = TpComputation.Build, Graph = TpComputation.GraphOf(container),
-                Settings = TpComputation.Settings, Context = TpContext.Of(context),
+                Settings = TpComputation.Settings, Context = TpContext.Of(context), Lineage = options.Lineage,
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
-            }, patchBytes, TpWire.ReplyBufferBytes(rows, hidden, plan.HeadRows(p.Node).Count), ct)).ToArray();
+                Divisions = (int)plan.Divisions, SideBytes = side, HeadDivided = plan.Head is not null,
+            }, patchBytes, rows, hidden, TpWire.ReplyBeyondBytes(plan, full, rows, p.Node), ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
                 p.HoldsAny = plan.HoldsAny(p.Node);
             }
-            send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden));
+            send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden, side));
             foreach (var p in connected)
             {
                 p.SendRegion = p.Link.Register(send);
@@ -387,6 +414,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 return bytesOf(operand);
             },
             SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
+            Divisions = options.Divisions,
         });
         exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
         if (exactPrefill)
@@ -514,7 +542,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
     }
 
-    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, long inboxBytes, CancellationToken ct)
+    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, int rows, int hidden, long replyExtra, CancellationToken ct)
     {
         await p.Control.SendAsync(TpMessage.Join, JsonSerializer.SerializeToUtf8Bytes(join), ct).ConfigureAwait(false);
         if (patch is not null)
@@ -534,8 +562,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         // The receive buffers are allocated once, here, and never replaced for the cluster's life
         // (nor is the send buffer): a captured step's segments hold their addresses, and
         // GpuEngine.StepSegments records them at capture and captures again if one differs.
-        // Sized for the node's replies, a divided head's logits included (TpWire.ReplyBufferBytes).
-        p.Inbox = TpWire.Allocate(inboxBytes);
+        // TpWire.ReplyBufferBytes: one partial, a folded second partial, or the node's head logits.
+        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden) + replyExtra);
         p.InboxRegion = p.Link.Register(p.Inbox);
         p.Remote = await p.Link.ExchangeAsync(p.InboxRegion, ct).ConfigureAwait(false);
     }

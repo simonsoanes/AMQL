@@ -59,6 +59,7 @@ internal sealed class RdmaLink : Link, IRdmaEvents
 
     public RdmaLink(PeerInfo peer, Socket control, IRdmaEndpoint qp, LinkOptions options) : base(peer)
     {
+        Remote = control.RemoteEndPoint;
         _qp = qp;
         _chunk = Math.Max(options.ChunkBytes, 1 << 20);
         _maxMessage = Math.Max(qp.MaxMessage, 1 << 20);

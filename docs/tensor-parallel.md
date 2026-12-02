@@ -16,6 +16,7 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Nodes and transport | done: node service and command line (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`) and the `amql-server` routes (`TpClusterBackend`) |
 | Inference | done; decode steps captured between exchanges |
 | Training | done on the command line (`TrainCluster`, `ShardWorker`, `TrainableModel.Shard.cs`, `train --tp`); see [Training, built](#training-built-2026-12-02) |
+| Second round: side data, experts by expert | done for inference; indexed attention not (the device engine has none); see [Built: side data, experts by expert](#built-side-data-experts-by-expert-2026-12-02) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -873,6 +874,207 @@ differs when linear attention is divided, so a node of the previous build refuse
 fingerprint or build. `ShardDivisions` is not carried in the join: both sides use the default, and
 a difference shows as a different fingerprint. Dividing linear attention in training is not done
 (as the rules say).
+### Built (2026-12-02, everything above but the GUI)
+
+- **Coordinator** (`ModelRegistry`): the state `waiting`; a distributed model is *wanted* from its first load until
+  unload, delete or the distribution's removal; background retry 1 s doubling to 30 s, ±20% jitter, a refusal that
+  cannot heal at 30 s at once (`ClusterException.Lasting`: another build, container or key, no key here, a model that
+  cannot batch); each attempt probes the nodes first and forms only when all are reachable and accept; reasons and
+  reachability logged on change. A request for a waiting model: 503 `model_waiting_for_cluster` with `Retry-After`.
+  An ended cluster frees what it can and goes back to waiting. `POST …/cluster/retry`; `POST …/load` on a waiting
+  model tries now. A distributed model never stops the start; the node endpoint now opens before the models load.
+- **Member** (`TpNode`): a join replaces a membership with the same lineage (`TpJoin.Lineage`, the server's
+  `--cluster-name`, default machine name and `--urls`), model id, proved key name and link address (the node's own
+  socket's view, `Link.Remote`, new in Amql.Cluster); the old shard is freed (its run loop is stopped) before the new
+  one loads, or the join is refused after 30 s. The key is proved before this runs, and the address cannot be
+  claimed, so a coordinator elsewhere holding the key cannot evict another's membership. It does not wait to see the
+  old link silent: a live coordinator with the same lineage on the same host is a misconfiguration (two servers
+  given one `--cluster-name`), and the two would take the membership from each other.
+- **Probe** (`TpProbe`, `TpQuery.Probe`): hello, key both ways, a query marked as a probe, answered with an offer
+  carrying build, device, free and total memory and whether the container resolves; nothing joined. A node no longer
+  logs a coordinator that asks and goes (a probe, a plan) as a failure.
+- **Containment:** every free in a member's thread is separate and contained; a cluster's `Ended` handlers, the links'
+  fault callback and watch timer, and the retry can no longer throw out of a pool thread.
+- **State file** (`ServerStateFile`, `--state`), the **routes** (`POST /v1/cluster/probe`, `POST …/cluster/plan`,
+  `cluster` in `GET /v1/models/{id}`), the **manager** (`cluster` in manager.json, `cluster`/`cluster_node` on a
+  model, `ServerLaunch`: state file per server, key in the environment, a node-only server when no model takes the
+  port, cluster state in `/v1/manage/models`) and the **installers** as in [server.md](server.md#clusters) and
+  [manager.md](manager.md#clusters).
+
+- A request that reaches a cluster in the moment between a node's death and the coordinator noticing it (the links
+  are watched every second) gets 503 `cluster_failed` with `Retry-After: 1`, not a 500; the cluster then ends and
+  the model waits as above.
+
+Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloading`) for a model that is not wanted;
+`cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
+`bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
+`container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
+error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
+(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
+
+### Built: side data, experts by expert (2026-12-02)
+
+| Piece | Where |
+|---|---|
+| `ShardDivisions` (`Experts`, `IndexedAttention`, `LinearAttention`, `Vocabulary`) in `ShardOptions` and `TpClusterOptions` (all by default); `amql-cli … --tp-divide all\|none\|experts,…` | `ShardPlan.cs`, `TpCluster.cs`, `Program.TensorParallel.cs` |
+| The experts slot: `ShardPlan.Experts(layer, node)`, `ExpertsDivided`, `Shard(layer, slot, node)`, `Holders(layer, ShardSlot)`; `ShardOperator.Experts`, `FirstBytes` | `ShardPlan.cs`, `ShardPlanner.cs` |
+| A node's experts: a `RoutedFfnOp` of fewer experts (`FirstExpert`, `StackOnly`) | `ShardSlicer.cs`, `Plan.cs`, `GpuEngine.UploadExperts` |
+| Side data on the wire: the header carries the operator's slot and the side bytes after the rows; buffers sized at the join (`TpWire.SideBytes`, checked by the node) | `TpTransport.cs`, `TpLinks.cs`, `TpNode.cs`, `TpCluster.cs` |
+| The coordinator's routing and join (`ShardExperts`), a holder's part (`ExpertsPartial`, `WorkerExperts`) | `GpuEngine.Shard.cs` |
+| `amqe_moe_experts_range`: the expert kernels over a node's share under a given selection | `native/amql_cuda/amql_moe.cu` |
+
+**The plan.** With `Experts` allowed, a routed layer has up to three operators: its mixer, the
+dense FFN beside the experts (an ordinary dense FFN in the FFN slot, by 32 rows), and the experts
+(units are experts; a shared expert and its gate go with the first unit, `FirstBytes`). The
+router, its scale, the experts' scale, the selection bias and the norms around the experts are the
+coordinator's fixed pieces. The fingerprint, JSON and `Describe` show the experts slot only where
+experts are divided, so a plan without (training's, or `--tp-divide none`) reads exactly as the first
+version's: same canonical text, fingerprint, JSON and layout. Training passes `ShardDivisions.None`
+(`TrainShard.PlanOptions`), so its plans keep routed FFNs whole.
+
+**The pass.** The coordinator norms, routes with `amqe_moe_route` exactly as one engine does (the
+input norm of experts beside a dense FFN fused into the routing, as there), and sends each holder
+the experts' input with the selection as side data: per row, `TopK` int32 expert indices then
+`TopK` f32 final weights. A holder runs `amqe_moe_experts_range` over its stack: a small kernel
+re-bases the indices to its experts and marks the others -1; the grouping kernel leaves those pairs
+out, the decode kernels (gemv, mix) skip them through a template variant, and their slots are zeroed
+where the mixture is not taken in the kernel; then `amqe_moe_finish` (no norms, replace) gives
+`Σ weight · expert(x)` over its pairs. The coordinator adds the parts in node order, then the
+routed-out norm, the dense branch (its own exchange before the routing) with its norm, the post
+norm and the residual: the single engine's unfused path. A worker never receives the residual
+where experts are divided.
+
+**Deviations and limits.**
+
+- **No norm on a worker** (as the design says): the first version's "routed experts whole on a
+  worker get the residual" path remains only for `ShardDivisions.None`.
+- **Packed expert stacks** (one 3-D tensor a projection) are not sliced: such layers are row-only,
+  so their plans run by visit, which `ShardPlanner.Build` refuses before anything is planned; the
+  planner would place such a stack whole in the experts slot with the reason ("a packed stack the
+  slices cannot serve"). A stack stored one tensor per expert can always be cut, so no stored format
+  makes a per-expert stack whole.
+- **Shared experts** are planned (with the first unit) but the device engine refuses models with a
+  shared expert altogether (`GpuEngine.Unsupported`), so that part is not exercised on a device.
+- **The dense FFN beside the experts and the experts share one exchange** where every worker holds
+  part of both or of neither (`ShardPlan.ExpertsFolded`, the usual case): the coordinator routes
+  first, then sends the dense input with the experts' input and the selection as side data, and
+  each holder replies with its dense partial followed by its experts' partial. The two are summed
+  apart, each in node order (the routed-out and dense-out norms come after the sums and are not
+  linear, so one plain sum before them would not be exact): the sums are exactly the two exchanges'.
+  Otherwise (a worker holding one and not the other) the layer takes two exchanges, as first built.
+- **The join carries the divisions** (`TpJoin.Divisions`), and the node plans with them.
+- **Skipping a holder none of whose experts were picked is not done**: the captured segments assume
+  the same holders every step, and nothing was measured to show it would pay.
+- **Bytes**: the first version's count of a whole routed FFN left out the router's and the experts'
+  scale vectors and a shared expert's gate; the fixed pieces now count them (a few KB a layer).
+- `amqe_moe_experts` itself is unchanged in what it launches; its body moved into a function that
+  both entries call, the new one with skipping on. The kernels it shares with the new entry gained
+  a skip check only in instantiations the local path does not use, and one `if (idx < 0)` in the
+  grouping kernel.
+
+**Indexed attention by head: not built.** The single engine has no indexed attention:
+`GpuEngine.Unsupported` refuses any layer with a sparse indexer ("block-sparse attention"), and the
+only implementation is the managed one (`GenericRuntime.SparseAttention.cs`, where selection,
+`SelectSparseKeys`, is already separate from the attention over the kept keys). Dividing it by head
+therefore first needs it on the device: a kernel for the indexer (its q/k projection, norms and
+rotary, pooled block keys kept per sequence beside the KV cache, the per-query block scores and
+top-k), an attention kernel that reads a per-query list of blocks (plus the tail) instead of the
+whole past, and the planner/slicer/side-data work above (the selection as side data, holders with
+their heads' KV only). That is a native addition comparable to the attention kernels themselves,
+so per the instructions for this round it stopped there: indexed attention stays whole (and is not
+run on the device at all).
+
+**Checks** (RTX 5090, 2026-12-02).
+
+- `TensorParallelGpuTests` (in-process nodes over loopback, exact prefill, f32 KV; prompts of 5 and
+  700 tokens, 4 greedy steps, mark and rewind, a 3-row verify and accepting 2, a batch of 3, a
+  `DecodeSession`): all 19 pass. Experts divided: gemma4-moe (experts beside a dense FFN) over 2,
+  3, uneven (3:1), a coordinator holding few (0.4:1:1), a small node holding none of some layer's
+  experts (1:1:0.15), and NVFP4 experts; qwen3_moe (experts alone, normalised over the picks) over
+  2 and 3; mixtral over 3; gemma4-moe whole (`ShardDivisions.None`) over 3 as before. Largest
+  difference from the single engine, relative to the largest logit: 1.0e-6 to 1.9e-5 for the expert
+  shapes (1.9e-5 the worst, the small node), against the 2e-3 the tests allow.
+- `TensorParallelTests` (CPU): an expert stack larger than any node's capacity is refused whole
+  ("fits on no node") and now plans, every expert of every layer on exactly one node; units and
+  bytes add up (`UnitsBytes` over the holders gives each experts operator's bytes, a shared expert
+  with the first unit); fingerprint, `Describe` and JSON deterministic and round-tripping; sliced
+  plans hold their experts and no router or layer norm; training's options (`None`) give whole
+  routed FFNs, no experts slot in the JSON and the first version's text. All 37 pass.
+- `TrainTensorParallel*` (58) and `ServerClusterTests` (3) pass unchanged.
+
+gemma-4-26b-a4b-nvfp4-gptq over local workers on the one GPU (`scripts/tp-check.ps1`, `--tp-local`,
+chat prompt, 60 greedy tokens against the single engine; bench `--prompt-tokens 64 --steps 128
+--repeat 3`; `--tp-divide none` is the first version's plan):
+
+| Nodes | Plan | Bytes per node | Greedy, defaults | Top logit, defaults | Exact prefill, f32 KV | bench pp64 / tg128, tok/s | Exchanges (60-token generate), µs each |
+|---|---|---|---|---|---|---|---|
+| 2 | experts whole | 7.48 / 7.46 GB | 60/60 | 0.433 | | 423 / 40.3 | 2,745, 660 |
+| 2 | experts divided | 7.47 / 7.47 GB | 60/60 | 0.461 | 60/60, 0 | 231 / 22.8 | 5,490, 522 |
+| 3 | experts whole | 4.97 / 4.99 / 4.98 GB | 57/60 | 0.428 | | 388 / 33.6 | 3,050, 889 |
+| 3 | experts divided | 4.98 / 4.98 / 4.98 GB | 57/60 | 0.477 | 60/60, 1e-4 | 221 / 17.8 | 5,490, 770 |
+
+With room to spare the whole placement already balanced this model's bytes, so dividing changes
+little there; what it changes is that no single piece is a layer's whole stack any more (it now
+plans where a stack exceeds a node, the CPU test above). It costs speed on one GPU: every layer now
+exchanges both its dense FFN and its experts with every holder (twice the exchanges of the whole
+plan, where a layer's FFN was on one node), and a step here is bound by exchanges between processes
+taking turns on one device. Sending the dense FFN's input and the experts' input in one exchange
+(both are known before the experts run; the routing could run before the dense exchange) would bring
+the count back to the first version's; that is now done (below). Greedy text
+at the defaults diverges at the same place with experts whole or divided (3 nodes: 57/60 both); at
+exact prefill and f32 KV it is 60/60 on 2 and 3 nodes.
+
+**One exchange for the dense FFN and the experts** (after merging main 04cb140; the same model,
+shapes and bench, `AMQL_GPU_PREFILL=bf16` as above since a 4-bit cluster now defaults to exact
+prefill; both plans measured on this build, the divided one folding all 30 layers):
+
+| Nodes | Plan | Greedy, BF16 prefill | Exact prefill, f32 KV | bench pp64 / tg128, tok/s | Exchanges (60-token generate) |
+|---|---|---|---|---|---|
+| 2 | experts whole | 60/60 (0.433) | | 426 / 43.2 | 2,745 |
+| 2 | divided, two exchanges (before) | 60/60 (0.461) | 60/60, 0 | 231 / 22.8 | 5,490 |
+| 2 | divided, folded | 60/60 (0.461) | 60/60, 0 | 348 / 32.6 | 3,660 |
+| 3 | experts whole | 57/60 (0.428) | | 332 / 34.7 | 3,050 |
+| 3 | divided, two exchanges (before) | 57/60 (0.477) | 60/60, 1e-4 | 221 / 17.8 | 5,490 |
+| 3 | divided, folded | 57/60 (0.477) | 60/60, 1e-4 | 175 / 25.0; again 161 / 24.2 | 3,660 |
+
+Decode gains 40-43% from folding; the divided plan still makes a third more exchanges than the
+whole one (every layer's FFN exchanges with every worker, where whole a layer's FFN is on one node
+and a third of the layers need no exchange at all), and stays 25-30% slower on one GPU. The 3-node
+prompt figure fell (221 to 161-175 in three runs), which was not investigated: a prompt's experts on
+each holder run the tensor-core path, which synchronises the host to size its GEMMs, once a layer.
+
+Tests after the merge and the folding, each class alone: `TensorParallelTests` 46/46,
+`TensorParallelGpuTests` 23/23 (gemma4-moe folds every layer over 2, 3 and 3:1 nodes, 5 of 6 at
+0.4:1:1 and 2 of 6 at 1:1:0.15, so both the folded and the two-exchange paths run, each with several
+worker holders; qwen3_moe and mixtral exchange experts alone with two workers; largest absolute logit
+difference 1.1e-4 against the 2e-3 tolerance), `TrainTensorParallelTests` 26, `…FaultTests` 6,
+`…StateTests` 8, `…StepTests` 12, `TrainLocalIdentityTests` 1, `ServerClusterTests` 3: all pass. The
+local path for gemma-4-26b-a4b-nvfp4-gptq (the base 001f28f against this build, alternately twice, a
+quiet machine): checksums `88d5ae41f91b3872` / `8f08516872ed4837` everywhere; decode 270.1-273.0 and
+271.4-272.8 tok/s before, 271.6-273.6 and 270.9-273.1 after; batches 1/2/4/8 275-278 / 455-457 /
+590-591 / 695-696 both.
+
+The local path (`scripts/tp-local-path-check.sh`, the base 001f28f built from its own tree with its
+own native library, then this build, then the base again; checksums of prefill and last-step logits):
+
+| Model | | before | after | before, again |
+|---|---|---|---|---|
+| qwen3.5-0.8b | checksum (bench / profile) | `61903d9638b2ebf0` / `ce620150700a31e1` | the same | the same |
+| | decode tok/s, 5 runs | 597-659 | 650-667 | 603-628 |
+| | batch 1/2/4/8 | 687 / 1273 / 1890 / 1720 | 666 / 1234 / 1831 / 1715 | 654 / 1215 / 1793 / 1671 |
+| qwen3.5-4b | checksum | `0ba346f870114499` / `70918af478f94c89` | the same | |
+| | decode tok/s, 5 runs | 170.3-170.8 | 127.6-163.3 | |
+| | batch 1/2/4/8 | 173 / 318 / 568 / 681 | 159 / 297 / 534 / 636 | |
+| gemma-4-26b-a4b-nvfp4-gptq (routed experts: the kernels this round touched) | checksum | `88d5ae41f91b3872` / `8f08516872ed4837` | the same | the same |
+| | decode tok/s, 5 runs | 270.5-272.9 | 233.5-236.1 | 258.0-260.8 |
+| | batch 1/2/4/8 | 277 / 455 / 593 / 694 | 277 / 446 / 585 / 689 | 272 / 449 / 578 / 675 |
+| | profiled step | 6.23 ms | 6.35 ms | 8.31 ms |
+
+Every checksum is the same. The speeds moved by up to 15% between runs of the *same* build (the
+base's own two runs differ by 5% and its profiled step by a third), so the machine was not quiet
+(other work shared the GPU and CPU); the gemma decode was then measured interleaved, base and this
+build alternately, best of 5 each: base 242.0, this 271.6, base 272.2, this 269.6 tok/s. Nothing
+here shows a change in the local path's speed beyond that noise, and its arithmetic is bit-identical.
 
 ### Built: the head and the embedding, by vocabulary (2026-12-02)
 

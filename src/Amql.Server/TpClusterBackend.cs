@@ -61,7 +61,7 @@ public sealed class TpClusterBackend : IClusterBackend
     internal static TpDeviceGate GateOver(SemaphoreSlim semaphore) =>
         ReferenceEquals(semaphore, ModelHost.DeviceGate) ? ModelHost.DeviceTurns : Gates.GetValue(semaphore, s => new TpDeviceGate(s));
 
-    private static void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
+    internal static void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
 
     public Task StartNodeAsync(ClusterNodeOptions options, CancellationToken cancel)
     {
@@ -124,6 +124,7 @@ public sealed class TpClusterBackend : IClusterBackend
             Context = request.Context,
             DeviceGate = GateOver(request.DeviceGate),
             Model = request.ModelId,
+            Lineage = request.Lineage,
             Log = line => Log($"{request.ModelId}: {line.TrimEnd()}"),
         };
         long planned = request.PlannedContext ?? ModelContext(request.ContainerPath, request.Context);
@@ -134,11 +135,83 @@ public sealed class TpClusterBackend : IClusterBackend
         }
         catch (Exception e) when (e is TpException or ShardPlanException or UnsupportedOperatorException or ContainerException or IOException)
         {
-            throw new ClusterException(e.Message);
+            throw Classify(e, request.Peers);
         }
         Log($"{request.ModelId}: formed over {cluster.Plan.Nodes} nodes (plan {cluster.Plan.Fingerprint}, {planned:N0} tokens planned): " +
             string.Join(", ", cluster.Nodes.Select(n => $"node {n.Node} {n.Address} {Gb(n.Bytes)}")));
         return new TpDistributedModel(cluster, request);
+    }
+
+    // What a refusal says when waiting will not heal it (TpNode's and TpCluster's own words).
+    private static readonly string[] LastingMarks =
+    [
+        "must run the same build", "is not the coordinator's", "no container", "did not prove the cluster key", "no cluster key",
+        "runs the model differently", "plans ", "other buffer shapes", "not a tensor-parallel hello", "cannot run this model",
+    ];
+
+    /// <summary>A failure to form, as the server's exception: the node it names (TpCluster says "node N (address)")
+    /// and whether waiting can heal it.</summary>
+    internal static ClusterException Classify(Exception e, IReadOnlyList<ClusterPeer> peers)
+    {
+        string? node = null;
+        var match = System.Text.RegularExpressions.Regex.Match(e.Message, @"^node (\d+) \(");
+        if (match.Success && int.TryParse(match.Groups[1].Value, out int n) && n >= 1 && n <= peers.Count)
+        {
+            node = peers[n - 1].Address;
+        }
+        bool lasting = e is UnsupportedOperatorException or ContainerException || LastingMarks.Any(m => e.Message.Contains(m, StringComparison.Ordinal));
+        return new ClusterException(e.Message, lasting, node);
+    }
+
+    public async Task<IReadOnlyList<ClusterProbe>?> ProbeAsync(IReadOnlyList<string> addresses, ClusterKey key, string? containerPath,
+        CancellationToken cancel)
+    {
+        string secret = Encoding.UTF8.GetString(key.Secret);
+        var probes = addresses.Select(async address =>
+        {
+            EndPoint endpoint;
+            try
+            {
+                endpoint = await ResolveAsync(address, cancel);
+            }
+            catch (Exception e) when (e is ClusterException or System.Net.Sockets.SocketException or ArgumentException)
+            {
+                return new ClusterProbe(address, false, null, null, null, null, null, null, null, $"cannot resolve: {e.Message}");
+            }
+            var r = await TpProbe.ProbeAsync(address, endpoint, secret, containerPath, ProbeTimeout, ct: cancel);
+            return new ClusterProbe(address, r.Reachable, r.KeyOk, r.Version, r.SameBuild, r.Device, r.FreeBytes, r.CapacityBytes,
+                r.HasContainer, r.Error);
+        });
+        return await Task.WhenAll(probes);
+    }
+
+    /// <summary>How long a probe waits for a node.</summary>
+    public static TimeSpan ProbeTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    public async Task<ClusterPlanPreview> PlanAsync(ClusterFormRequest request, CancellationToken cancel)
+    {
+        var peers = new List<TpPeer>();
+        foreach (var p in request.Peers)
+        {
+            peers.Add(new TpPeer { EndPoint = await ResolveAsync(p.Address, cancel), CapacityBytes = p.Capacity });
+        }
+        var options = new TpClusterOptions
+        {
+            CoordinatorCapacityBytes = request.CoordinatorCapacity ?? _nodeOptions?.DefaultCapacity,
+            Context = request.Context,
+            Model = request.ModelId,
+            ConnectTimeout = ProbeTimeout,
+        };
+        long planned = request.PlannedContext ?? ModelContext(request.ContainerPath, request.Context);
+        try
+        {
+            var plan = await TpCluster.PlanAsync(request.ContainerPath, options, peers, Encoding.UTF8.GetString(request.Key.Secret), planned, cancel);
+            return new ClusterPlanPreview(JsonNode.Parse(plan.ToJson())!, plan.Describe(), plan.Bytes.ToList(), plan.Capacities.ToList());
+        }
+        catch (Exception e) when (e is TpException or ShardPlanException or UnsupportedOperatorException or ContainerException or IOException)
+        {
+            throw Classify(e, request.Peers);
+        }
     }
 
     /// <summary>The context the model runs at (its trained one, or its extension's).</summary>
@@ -209,7 +282,17 @@ internal sealed class TpDistributedModel : IDistributedModel
         cluster.Ended += reason => Ended?.Invoke(reason);
         if (cluster.Fault is { } early)
         {
-            ThreadPool.QueueUserWorkItem(_ => Ended?.Invoke(early.Message));
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    Ended?.Invoke(early.Message);
+                }
+                catch (Exception e)
+                {
+                    TpClusterBackend.Log($"{request.ModelId}: a handler of its cluster's end failed: {e.Message}");
+                }
+            });
         }
     }
 

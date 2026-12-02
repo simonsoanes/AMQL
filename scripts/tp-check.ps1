@@ -13,7 +13,9 @@ param(
     [string]$Out = ".",
     [string]$Exe = ".\bin\win-x64\Release\amql-cli.exe",
     [int]$Pause = 20,
-    [switch]$NoBench
+    [switch]$NoBench,
+    [string[]]$Extra = @(),     # more for every cluster run, e.g. --tp-divide none
+    [switch]$NoLocal
 )
 if (Get-Process -Name "*icarus*" -ErrorAction SilentlyContinue) { Write-Error "Icarus is running: no GPU runs"; exit 2 }
 [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
@@ -29,14 +31,16 @@ function Steps([string]$file) {
 foreach ($c in $Containers) {
     $name = Split-Path $c -Leaf
     $ref = Join-Path $Out "$name-local.txt"
-    & $Exe generate $c --chat --prompt $Prompt --steps $Steps --logits 3 *> $ref
-    Start-Sleep $Pause
+    if (-not $NoLocal -or -not (Test-Path $ref)) {
+        & $Exe generate $c --chat --prompt $Prompt --steps $Steps --logits 3 *> $ref
+        Start-Sleep $Pause
+    }
     $local = @(Steps $ref)
     $i = 0
     foreach ($shape in $Shapes) {
         $i++
         $devices, $caps = $shape -split '\|'
-        $tpArgs = @("--tp-local", $devices)
+        $tpArgs = @("--tp-local", $devices) + $Extra
         if ($caps) { $tpArgs += @("--tp-capacity", $caps) }
         $file = Join-Path $Out "$name-tp$i.txt"
         & $Exe generate $c --chat --prompt $Prompt --steps $Steps --logits 3 @tpArgs *> $file

@@ -50,7 +50,53 @@ A model's settings:
 | `args` | arguments added to its server's command line | none |
 | `port` | a fixed port | the next free one from `first_model_port` |
 
+| `cluster` | the model's distribution, as amql-server takes it (`nodes`, `capacity`, `context`, `key_name`; never `key`) | none: on this host alone |
+| `cluster_node` | this model's server takes the host's cluster port (`cluster.listen`); at most one | |
+
 When the manager restarts, after an update for instance, the models of `manager.json` that were running start again.
+
+Every server the manager runs gets a state file of its own (`<data>/models/<id>.state.json`, `--state`): what is
+changed in it at run time (a model added, a distribution set, which models are wanted loaded) comes back when the
+server is restarted, by the manager, a crash, or an update.
+
+## Clusters
+
+A host's cluster settings and a model's distribution ([server.md, Clusters](server.md#clusters)):
+
+```jsonc
+{
+  "cluster": {
+    "listen": "0.0.0.0:7100",          // this host's cluster port: other hosts' coordinators join it
+    "key_file": "C:\\ProgramData\\AMQL\\cluster.key",   // or "key_env": "AMQL_CLUSTER_KEY"; never the key itself
+    "capacity": "12GiB",               // what this host gives a cluster that names none (GiB as a number, or text)
+    "name": "spark"                    // this host as a coordinator (default: the machine's name)
+  },
+  "models": [
+    { "id": "big", "path": "containers/qwen3.5-27b", "autostart": true,
+      "cluster": { "nodes": ["10.0.0.2:7100", { "address": "10.0.0.3:7100", "capacity": "20GiB" }], "context": 32768 } },
+    { "id": "small", "path": "containers/qwen3.5-4b", "cluster_node": true }
+  ]
+}
+```
+
+What each server gets:
+
+- **The key** from `key_file` (its first line) or the manager's environment variable `key_env`, read at each start
+  and passed in the server's environment (`AMQL_CLUSTER_KEY`), never on its command line, in a log or in an answer.
+- **The port** (`--cluster-listen`) goes to the server of the model marked `cluster_node`, which then makes room for
+  other hosts' shards by unloading its own idle models. With none marked, the manager runs a server of its own
+  (`cluster-node`, no model, started with the manager) to take it.
+- **`capacity`** as `--cluster-capacity`, and **`--cluster-name <name>/<model id>`**, which stays the same when the
+  server's port changes, so a node still holding a shard from this server's previous life frees it at once.
+- **A distribution** goes into a server config the manager writes (`<data>/models/<id>.server.json`); a model whose
+  `path` is already an amql-server `--config` file gives its distributions there.
+
+A model's server starts (and the manager reports it `ready`) whether or not its nodes are there: a distributed
+model waits for them and forms by itself ([server.md](server.md#clusters)). `GET /v1/manage/models[/{id}]` and
+`/status` report, for each running server with cluster settings, `cluster`: its models (`id`, `state`, `error`, and
+`cluster` as `GET /v1/models/{id}` gives it: state, attempts, next attempt, last error, nodes) and, for the node,
+`listening` and `memberships`, read from the server when asked (two seconds at most; else the last reading, with
+`read_at`). Each model also reports `distribution` and `cluster_node`.
 
 ## Keys
 
@@ -75,7 +121,7 @@ The request goes to the server of that model, which is started first if it is st
 | Request | Does |
 |---|---|
 | `GET /status` | version, uptime, platform, the models, jobs running and queued, the update state |
-| `GET /models`, `GET /models/{id}` | each model: state (`stopped`, `starting`, `ready`, `stopping`, `failed`), served names, port, process, last use, error |
+| `GET /models`, `GET /models/{id}` | each model: state (`stopped`, `starting`, `ready`, `stopping`, `failed`), served names, port, process, last use, error; `distribution`, `cluster_node` and `cluster` (see [Clusters](#clusters)) |
 | `POST /models/{id}/start[?wait=false]` | start; waits until ready (200) or failed (502) unless `wait=false` (202) |
 | `POST /models/{id}/stop`, `/restart` | |
 | `GET /models/{id}/log?from=N&max=M` | its server's output, numbered lines from `N`; `next` is where the next read starts |
@@ -134,6 +180,22 @@ scripts/service/install-windows.ps1 -Source dist/amql-1.1.0-win-x64.zip [-Urls h
 # Linux (systemd)
 sudo scripts/service/install-linux.sh dist/amql-1.1.0-linux-arm64.tar.gz        # ROOT=/opt/amql URLS=... API_KEY=...
 ```
+
+For a cluster node, both take the listen address and the key:
+
+```powershell
+scripts/service/install-windows.ps1 -Source dist/amql-1.1.0-win-x64.zip -ClusterListen 0.0.0.0:7100 [-ClusterKeyFile key.txt] [-ClusterCapacity 12GiB] [-AddFirewallRule]
+```
+
+```bash
+sudo CLUSTER_LISTEN=0.0.0.0:7100 [CLUSTER_KEY_FILE=key.txt] [CLUSTER_CAPACITY=12GiB] [ADD_FIREWALL_RULE=1] scripts/service/install-linux.sh dist/amql-1.1.0-linux-arm64.tar.gz
+```
+
+The key comes from a file, or is asked for without echo (`-ClusterKey` also takes a SecureString); it is written
+to `<root>/cluster.key`, readable only by Administrators and SYSTEM (Windows) or mode 600 owned by the service user
+(Linux), and `manager.json` names that file (`cluster.key_file`), never the key. It is never printed. The scripts
+print the firewall rule the cluster port needs (inbound TCP on its port; every link's connections go to that one
+port) and add it only with `-AddFirewallRule` / `ADD_FIREWALL_RULE=1` (Windows Firewall; ufw or firewalld).
 
 Both install into a root folder:
 

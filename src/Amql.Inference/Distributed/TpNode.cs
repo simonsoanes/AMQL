@@ -86,6 +86,13 @@ public sealed class TpMembership
     /// <summary>The bytes the coordinator planned this node for.</summary>
     public long Capacity => Plan.Capacities[Node];
 
+    /// <summary>The coordinator's stable name for itself across its restarts (<see cref="TpClusterOptions.Lineage"/>);
+    /// empty when it gave none.</summary>
+    public string Lineage { get; init; } = "";
+
+    /// <summary>The coordinator's address as this node's link sees it (no port), not as it names itself.</summary>
+    public string CoordinatorHost { get; init; } = "";
+
     /// <summary><c>loading</c>, <c>running</c>, <c>failed: …</c> or <c>released</c>.</summary>
     public string State { get; internal set; } = "loading";
 
@@ -174,6 +181,8 @@ public sealed partial class TpNode : IAsyncDisposable
         Vindex3Container? container = null;
         OperandStore? store = null;
         string peer = link.Peer.Node;
+        string peerHost = HostOf(link);
+        bool asked = false;   // a query answered: a coordinator that then goes away (a probe, a plan) is not a failure
         try
         {
             control = new TpControl(link);
@@ -187,10 +196,26 @@ public sealed partial class TpNode : IAsyncDisposable
             // The coordinator asks what the node offers for its container, then joins.
             while (true)
             {
-                var (kind, body) = control.ReceiveAsync(ct).GetAwaiter().GetResult();
+                byte kind;
+                byte[] body;
+                try
+                {
+                    (kind, body) = control.ReceiveAsync(ct).GetAwaiter().GetResult();
+                }
+                catch (Exception) when (asked && !ct.IsCancellationRequested)
+                {
+                    return;   // asked and gone: a probe or a plan
+                }
                 if (kind == TpMessage.Query)
                 {
                     var query = JsonSerializer.Deserialize<TpQuery>(body)!;
+                    asked = true;
+                    if (query.Probe)
+                    {
+                        // A probe: what this node is, answered whatever it is; nothing is joined.
+                        control.SendAsync(TpMessage.Offer, JsonSerializer.SerializeToUtf8Bytes(ProbeOffer(query)), ct).GetAwaiter().GetResult();
+                        continue;
+                    }
                     if ((BuildDiffers(query.Build) ?? Resolve(query.ContainerPath, query.ContainerName, query.Identity, out _)) is { } why)
                     {
                         control.SendTextAsync(TpMessage.Refuse, why, ct).GetAwaiter().GetResult();
@@ -240,10 +265,20 @@ public sealed partial class TpNode : IAsyncDisposable
                     {
                         throw new TpException($"this node plans {plan.Fingerprint} where the coordinator planned {join.Fingerprint} (a different container or AMQL version)");
                     }
-                    if (GpuEngine.ChunkRowsFor(full) != join.ChunkRows || full.HiddenSize != join.Hidden)
+                    if (GpuEngine.ChunkRowsFor(full) != join.ChunkRows || full.HiddenSize != join.Hidden ||
+                        TpWire.SideBytes(plan, full, join.ChunkRows) != join.SideBytes)
                     {
                         throw new TpException("this node runs the model with other buffer shapes (a different AMQL version)");
                     }
+                    if ((plan.Head is not null) != join.HeadDivided)
+                    {
+                        throw new TpException(join.HeadDivided
+                            ? "the coordinator divides the head by vocabulary and this node's plan does not"
+                            : "this node's plan divides the head by vocabulary and the coordinator's does not");
+                    }
+                    // A membership this coordinator holds here from its previous life (same lineage,
+                    // model, key and address; its link dead or silent) is freed first.
+                    ReplaceStale(join, keyName, peerHost, ct);
                     if (_options.MakeRoom is { } makeRoom &&
                         makeRoom(plan.Bytes[join.Node] + _options.ShardMarginBytes, ct).GetAwaiter().GetResult() is { } noRoom)
                     {
@@ -253,6 +288,7 @@ public sealed partial class TpNode : IAsyncDisposable
                     {
                         Id = join.Cluster, Node = join.Node, Container = path, Coordinator = peer, Plan = plan, Joined = DateTime.UtcNow,
                         Model = join.Model, Identity = join.Identity, KeyName = keyName,
+                        Lineage = join.Lineage ?? "", CoordinatorHost = peerHost,
                     };
                     if (!_memberships.TryAdd(join.Cluster, membership))
                     {
@@ -262,7 +298,7 @@ public sealed partial class TpNode : IAsyncDisposable
                         (patch is null ? "" : $", patched ({patch.Entries.Count} tensors)"));
                     var slice = ShardSlicer.Slice(full, plan, join.Node);
                     links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate,
-                        plan.HeadRows(join.Node).Count);
+                        join.SideBytes, TpWire.ReplyBeyondBytes(plan, full, join.ChunkRows, join.Node));
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                 }
@@ -295,11 +331,13 @@ public sealed partial class TpNode : IAsyncDisposable
         }
         finally
         {
-            engine?.Dispose();
-            links?.Dispose();
-            control?.Dispose();
-            store?.Dispose();
-            container?.Dispose();
+            // Every part is freed even when one fails, and nothing escapes this thread: an exception
+            // here would end the process, and the host serves other models and memberships.
+            Free(() => engine?.Dispose(), "its shard's engine");
+            Free(() => links?.Dispose(), "its link buffers");
+            Free(() => control?.Dispose(), "its control channel");
+            Free(() => store?.Dispose(), "its operand store");
+            Free(() => container?.Dispose(), "its container");
             try
             {
                 link.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
@@ -322,6 +360,105 @@ public sealed partial class TpNode : IAsyncDisposable
                 }
             }
         }
+    }
+
+    private void Free(Action free, string what)
+    {
+        try
+        {
+            free();
+        }
+        catch (Exception e)
+        {
+            try
+            {
+                Log($"tp: freeing {what} failed: {e.Message}");
+            }
+            catch
+            {
+                // Nowhere to say it.
+            }
+        }
+    }
+
+    /// <summary>The address the link came from, without its port (what a stale membership is matched on).</summary>
+    private static string HostOf(Link link)
+    {
+        try
+        {
+            return link.Remote switch
+            {
+                IPEndPoint ip => (ip.Address.IsIPv4MappedToIPv6 ? ip.Address.MapToIPv4() : ip.Address).ToString(),
+                { } other => other.ToString() ?? "",
+                null => "",
+            };
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>How long a join waits for a stale membership's shard to be freed.</summary>
+    internal static TimeSpan StaleFreeTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Frees every membership this join's coordinator holds here from its previous life, before the
+    /// new shard loads: a restarted coordinator does not wait out <see cref="TpNodeOptions.CoordinatorTimeout"/>.
+    /// "The same coordinator and model" is all of: the lineage it names (non-empty), the model's name, the
+    /// key it proved (by this node's name for it) and the address its link comes from (as this node's
+    /// socket sees it, not as the coordinator names itself). The key is proved before anything here runs,
+    /// so a host without the key replaces nothing, and a coordinator elsewhere with the key cannot evict
+    /// another's membership by naming its lineage: its address differs.
+    /// </summary>
+    private void ReplaceStale(TpJoin join, string keyName, string peerHost, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(join.Lineage) || peerHost.Length == 0)
+        {
+            return;
+        }
+        var stale = _memberships.Values.Where(m => m.Id != join.Cluster && m.Lineage == join.Lineage && m.Model == join.Model &&
+                                                   m.KeyName == keyName && m.CoordinatorHost == peerHost).ToList();
+        foreach (var m in stale)
+        {
+            Log($"tp: replacing membership {m.Id} ({m.Model}, {ShardPlan.Gb(m.Bytes)}): its coordinator {peerHost} joins again " +
+                $"as cluster {join.Cluster}, so the old one is from its previous life");
+            m.Stop.Cancel();
+        }
+        var deadline = DateTime.UtcNow + StaleFreeTimeout;
+        while (stale.Any(m => _memberships.ContainsKey(m.Id)))
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TpException("this node still holds the shard of this coordinator's previous membership and could not free it in " +
+                                      $"{StaleFreeTimeout.TotalSeconds:F0} s");
+            }
+            ct.ThrowIfCancellationRequested();
+            Thread.Sleep(20);
+        }
+    }
+
+    /// <summary>What a probe is told: this node's build, device, free memory and whether it holds the container.</summary>
+    private TpOffer ProbeOffer(TpQuery query)
+    {
+        var offer = new TpOffer { CapacityBytes = Capacity(), Node = Environment.MachineName, Build = _options.Build };
+        try
+        {
+            var (free, total) = GpuEngine.DeviceMemory();
+            offer.FreeBytes = free;
+            offer.TotalBytes = total;
+            offer.Device = $"CUDA device, {ShardPlan.Gb(total)}";
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or InvalidOperationException)
+        {
+            offer.Device = "no CUDA device";
+        }
+        if (query.Identity.Length > 0)
+        {
+            offer.ContainerError = Resolve(query.ContainerPath, query.ContainerName, query.Identity, out _);
+            offer.HasContainer = offer.ContainerError is null;
+        }
+        return offer;
     }
 
     private string? BuildDiffers(string build) => build == _options.Build
@@ -549,12 +686,24 @@ internal sealed class TpQuery
     public string ContainerName { get; set; } = "";
     public string Identity { get; set; } = "";
     public string Build { get; set; } = "";
+
+    /// <summary>A probe: the node answers what it is (an offer, with the fields below) whatever its build
+    /// or containers, and nothing is joined.</summary>
+    public bool Probe { get; set; }
 }
 
 internal sealed class TpOffer
 {
     public long CapacityBytes { get; set; }
     public string Node { get; set; } = "";
+
+    // Filled for a probe (TpQuery.Probe).
+    public string? Build { get; set; }
+    public string? Device { get; set; }
+    public long? FreeBytes { get; set; }
+    public long? TotalBytes { get; set; }
+    public bool? HasContainer { get; set; }
+    public string? ContainerError { get; set; }
 }
 
 internal sealed class TpJoin
@@ -598,9 +747,21 @@ internal sealed class TpJoin
     public string Settings { get; set; } = "";
     public TpContext? Context { get; set; }
 
+    /// <summary>The coordinator's name for itself that survives its restarts (TpClusterOptions.Lineage);
+    /// a join with the same lineage, model, key and address replaces a stale membership.</summary>
+    public string? Lineage { get; set; }
+
     // A weight patch, sent right after the join (TpMessage.PatchChunk): its SHA-256 and length.
     public string? PatchHash { get; set; }
     public long PatchBytes { get; set; }
+
+    // The divisions the coordinator planned with (ShardDivisions), and the most side data an
+    // exchange brings (TpWire.SideBytes).
+    public int Divisions { get; set; }
+    public long SideBytes { get; set; }
+
+    // Whether the coordinator's plan divides the head by vocabulary (VocabularyUnitRows rows a unit).
+    public bool HeadDivided { get; set; }
 
     public ShardOptions Options(OperandStore store, WeightPatch? patch) => new()
     {
@@ -608,6 +769,7 @@ internal sealed class TpJoin
         PlannedSequences = PlannedSequences,
         KvFormat = KvFormat,
         FfnUnitRows = FfnUnitRows,
+        Divisions = (ShardDivisions)Divisions,
         VocabularyUnitRows = VocabularyUnitRows,
         BytesOf = TpCluster.DeviceBytes(store, patch),
         SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
