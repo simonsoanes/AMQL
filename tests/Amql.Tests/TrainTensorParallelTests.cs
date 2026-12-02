@@ -83,7 +83,7 @@ public class TrainTensorParallelTests
         /// <summary>Starts a node per worker (each training on the backend its factory makes)
         /// and forms the run; node 0 trains on <paramref name="coordinator"/>.</summary>
         public async Task<TrainCluster> Form(double[] shape, IBackend coordinator, Func<int, IBackend> worker, TrainSelection selection,
-            int maxSeq = 16, int maxRows = 64, string key = "sesame")
+            int maxSeq = 16, int maxRows = 64, string key = "sesame", Func<int, ShardWorkerHooks?>? hooks = null)
         {
             var capacities = Capacities(shape, selection);
             for (int i = 1; i < shape.Length; i++)
@@ -91,7 +91,7 @@ public class TrainTensorParallelTests
                 int node = i;
                 _nodes.Add(TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
                 {
-                    Key = "sesame", Link = Tcp, Training = new TrainShardHost(() => worker(node)),
+                    Key = "sesame", Link = Tcp, Training = new TrainShardHost(() => worker(node)) { Hooks = hooks?.Invoke(node) },
                 }));
             }
             var peers = _nodes.Select((n, i) => new TpPeer { EndPoint = n.EndPoint, CapacityBytes = capacities[i + 1] }).ToList();

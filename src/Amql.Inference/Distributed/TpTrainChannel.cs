@@ -5,9 +5,10 @@ using Amql.Cluster.Transport;
 
 namespace Amql.Inference.Distributed;
 
-/// <summary>One message of a training membership: its kind, a small header (the caller's
-/// encoding, JSON in practice) and an f32 payload.</summary>
-public sealed record TpTrainMessage(byte Kind, byte[] Header, float[] Payload);
+/// <summary>One message of a training membership: its kind, the kind of the request it
+/// answers (<see cref="Echo"/>, 0 on a request), its sequence number (a reply carries its
+/// request's), a small header (the caller's encoding, JSON in practice) and an f32 payload.</summary>
+public sealed record TpTrainMessage(byte Kind, byte Echo, long Sequence, byte[] Header, float[] Payload);
 
 /// <summary>
 /// The wire of a training membership (docs/tensor-parallel-training-review.md): two-sided
@@ -17,16 +18,20 @@ public sealed record TpTrainMessage(byte Kind, byte[] Header, float[] Payload);
 /// by name, never cut. Layout of a message:
 /// <code>
 /// [0]        kind
+/// [1]        echo: the kind of the request a reply answers (0 on a request)
 /// [4, 8)     header bytes (int32)
 /// [8, 16)    payload floats (int64)
-/// [16, …)    header, then the payload (f32) from the next multiple of 4
+/// [16, 24)   sequence number (int64): a reply carries its request's
+/// [24, …)    header, then the payload (f32) from the next multiple of 4
 /// </code>
+/// The channel only frames and carries the echo and the sequence; the caller checks them
+/// (TrainCluster.Answer refuses a reply that answers another request).
 /// The receive is posted before the peer may send (<see cref="PostReceive"/>), so a reply
 /// can land while the receiver is still computing.
 /// </summary>
 public sealed class TpTrainChannel : IDisposable
 {
-    private const int HeaderAt = 16;
+    private const int HeaderAt = 24;
 
     private readonly Link _link;
     private readonly NativeBuffer _send, _receive;
@@ -61,7 +66,7 @@ public sealed class TpTrainChannel : IDisposable
     public static long MessageBytes(int headerBytes, long floats) => HeaderAt + ((headerBytes + 3L) & ~3L) + floats * 4;
 
     /// <summary>Sends one message; blocks until the peer's posted receive has it.</summary>
-    public void Send(byte kind, ReadOnlySpan<byte> header, ReadOnlySpan<float> payload)
+    public void Send(byte kind, byte echo, long sequence, ReadOnlySpan<byte> header, ReadOnlySpan<float> payload)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         long total = MessageBytes(header.Length, payload.Length);
@@ -72,8 +77,10 @@ public sealed class TpTrainChannel : IDisposable
         var head = _send.AsSpan(0, HeaderAt);
         head.Clear();
         head[0] = kind;
+        head[1] = echo;
         BinaryPrimitives.WriteInt32LittleEndian(head[4..], header.Length);
         BinaryPrimitives.WriteInt64LittleEndian(head[8..], payload.Length);
+        BinaryPrimitives.WriteInt64LittleEndian(head[16..], sequence);
         _send.Write(HeaderAt, header);
         long at = HeaderAt + ((header.Length + 3L) & ~3L);
         if (payload.Length > 0)
@@ -114,7 +121,8 @@ public sealed class TpTrainChannel : IDisposable
             throw new InvalidDataException($"a training message of {n} bytes");
         }
         var head = _receive.AsSpan(0, HeaderAt);
-        byte kind = head[0];
+        byte kind = head[0], echo = head[1];
+        long sequence = BinaryPrimitives.ReadInt64LittleEndian(head[16..]);
         int headerBytes = BinaryPrimitives.ReadInt32LittleEndian(head[4..]);
         long floats = BinaryPrimitives.ReadInt64LittleEndian(head[8..]);
         if (headerBytes < 0 || floats < 0 || MessageBytes(headerBytes, floats) != n)
@@ -127,7 +135,7 @@ public sealed class TpTrainChannel : IDisposable
         {
             _receive.Read(HeaderAt + ((headerBytes + 3L) & ~3L), MemoryMarshal.AsBytes(payload.AsSpan()));
         }
-        return new TpTrainMessage(kind, header, payload);
+        return new TpTrainMessage(kind, echo, sequence, header, payload);
     }
 
     public void Dispose()

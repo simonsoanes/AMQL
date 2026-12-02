@@ -54,6 +54,13 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
 
         /// <summary>A request is out and its answer not yet read.</summary>
         public bool Outstanding { get; set; }
+
+        /// <summary>The outstanding request's kind and sequence number (the answer must echo both).</summary>
+        public ShardOp PendingOp { get; set; }
+        public long PendingSequence { get; set; }
+
+        /// <summary>The last sequence number sent to this worker.</summary>
+        public long Sequence { get; set; }
     }
 
     private readonly Vindex3Container _container;
@@ -313,13 +320,49 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
         return failure;
     }
 
-    private void Post(Peer peer, ShardOp op, byte[] header, ReadOnlySpan<float> payload)
+    /// <summary>Marks the cluster failed with <paramref name="cause"/> (the first cause is
+    /// kept): every later call refuses. An exception between sending a request and reading
+    /// its answer, or in the middle of a step, a checkpoint or an exchange, leaves the workers
+    /// in a state the coordinator no longer knows, so nothing may use them afterwards.</summary>
+    internal void Fail(Exception cause) => _fault ??= cause;
+
+    /// <summary>Runs <paramref name="body"/> on a cluster that has not failed; any exception
+    /// out of it fails the cluster (<see cref="Fail"/>).</summary>
+    private T Guard<T>(Func<T> body)
     {
         ThrowIfFaulted();
         try
         {
-            peer.Channel.Send((byte)op, header, payload);
-            peer.Outstanding = true;
+            return body();
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+            throw;
+        }
+    }
+
+    private void Guard(Action body) => Guard(() =>
+    {
+        body();
+        return 0;
+    });
+
+    private void Post(Peer peer, ShardOp op, byte[] header, ReadOnlySpan<float> payload)
+    {
+        ThrowIfFaulted();
+        if (peer.Outstanding)
+        {
+            // Replies are matched to requests by order: a second request before the first's
+            // answer is read would misalign every later reply.
+            throw Failed(peer, new TpException(
+                $"a {op} to node {peer.Node} while its answer to {peer.PendingOp} #{peer.PendingSequence} is unread"));
+        }
+        try
+        {
+            long sequence = ++peer.Sequence;
+            peer.Channel.Send((byte)op, 0, sequence, header, payload);
+            (peer.Outstanding, peer.PendingOp, peer.PendingSequence) = (true, op, sequence);
             peer.Channel.PostReceive();
         }
         catch (Exception e)
@@ -328,8 +371,18 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
         }
     }
 
+    /// <summary>The answer to the request outstanding at <paramref name="peer"/>, which must
+    /// be <paramref name="op"/>; refused (and the cluster failed) unless the reply echoes that
+    /// request's kind and sequence number.</summary>
     private TpTrainMessage Answer(Peer peer, ShardOp op)
     {
+        ThrowIfFaulted();
+        if (!peer.Outstanding || peer.PendingOp != op)
+        {
+            throw Failed(peer, new TpException(peer.Outstanding
+                ? $"the answer to {op} read from node {peer.Node}, whose outstanding request is {peer.PendingOp}"
+                : $"the answer to {op} read from node {peer.Node}, which has no request outstanding"));
+        }
         TpTrainMessage reply;
         try
         {
@@ -339,6 +392,11 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
         catch (Exception e)
         {
             throw Failed(peer, e);
+        }
+        if (reply.Echo != (byte)op || reply.Sequence != peer.PendingSequence)
+        {
+            throw Failed(peer, new TpException(
+                $"node {peer.Node} answered request #{reply.Sequence} ({(ShardOp)reply.Echo}) where #{peer.PendingSequence} ({op}) was due"));
         }
         if (reply.Kind == (byte)ShardOp.Error)
         {
@@ -373,11 +431,13 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
 
     // ── the exchange (TrainableModel.Shard.cs) ──────────────────────────
 
-    IDisposable IShardExchange.BeginPass()
+    IDisposable IShardExchange.BeginPass() => Guard<IDisposable>(() =>
     {
         RequestAll(ShardOp.BeginPass, []);
         return new PassEnd(this);
-    }
+    });
+
+    void IShardExchange.Fail(Exception cause) => Fail(cause);
 
     private sealed class PassEnd(TrainCluster cluster) : IDisposable
     {
@@ -398,7 +458,10 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
         }
     }
 
-    IPendingExchange? IShardExchange.Begin(Tape tape, int layer, bool ffn, Var[] inputs, int batch, int seq)
+    IPendingExchange? IShardExchange.Begin(Tape tape, int layer, bool ffn, Var[] inputs, int batch, int seq) =>
+        Guard(() => BeginExchange(tape, layer, ffn, inputs, batch, seq));
+
+    private Pending? BeginExchange(Tape tape, int layer, bool ffn, Var[] inputs, int batch, int seq)
     {
         var holders = Plan.Holders(layer, ffn).Select(PeerOf).ToArray();
         if (holders.Length == 0)
@@ -430,7 +493,9 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     /// <summary>One operator's exchange between sending its input and reading the partials.</summary>
     private sealed class Pending(TrainCluster cluster, Peer[] holders, int layer, bool ffn, Var[] inputs, bool[] wants, int rows) : IPendingExchange
     {
-        public Var End(Tape tape)
+        public Var End(Tape tape) => cluster.Guard(() => EndCore(tape));
+
+        private Var EndCore(Tape tape)
         {
             var b = tape.Backend;
             int hidden = cluster._hidden;
@@ -466,7 +531,7 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
             b.Upload(value, sum);
             var y = tape.Output(value, needs.Any(x => x));
             var recorded = holders.Where((_, k) => needs[k]).ToArray();
-            tape.Record(y, () => Backward(tape, y, recorded));
+            tape.Record(y, () => cluster.Guard(() => Backward(tape, y, recorded)));
             return y;
         }
 
@@ -526,11 +591,11 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     // ── a step (Trainer.Run) ─────────────────────────────────────────────
 
     /// <summary>Zeroes every worker's gradients (the coordinator zeroes its own).</summary>
-    public void ZeroGrads() => RequestAll(ShardOp.ZeroGrads, []);
+    public void ZeroGrads() => Guard(() => RequestAll(ShardOp.ZeroGrads, []));
 
     /// <summary>Records, replays or stops recording the discrete choices on every node
     /// (the coordinator's model too), for finite-difference checks.</summary>
-    public void Choices(string mode)
+    public void Choices(string mode) => Guard(() =>
     {
         Model.Choices = mode switch
         {
@@ -546,7 +611,7 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
             log.Replay = true;
             return log;
         }
-    }
+    });
 
     /// <summary>
     /// Every replicated weight's gradient summed over its holders (node order, f32) into its
@@ -555,7 +620,7 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     /// makes a second call, or more micro-batches added before one, still count every
     /// contribution exactly once.
     /// </summary>
-    public void ReduceReplicated()
+    public void ReduceReplicated() => Guard(() =>
     {
         foreach (var key in Replicated.Keys.OrderBy(k => k, StringComparer.Ordinal))
         {
@@ -586,7 +651,7 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
                 Write(node, key, "grad", new float[sum!.Length]);
             }
         }
-    }
+    });
 
     // ── one weight on one node ───────────────────────────────────────────
 
@@ -598,7 +663,9 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     public IEnumerable<string> Keys => _holders.Keys.OrderBy(k => k, StringComparer.Ordinal);
 
     /// <summary>A weight's <paramref name="what"/> (value, grad, m, v) as node <paramref name="node"/> holds it.</summary>
-    public float[] Read(int node, string key, string what)
+    public float[] Read(int node, string key, string what) => Guard(() => ReadCore(node, key, what));
+
+    private float[] ReadCore(int node, string key, string what)
     {
         if (node == 0)
         {
@@ -623,7 +690,9 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     }
 
     /// <summary>Replaces a weight's <paramref name="what"/> on node <paramref name="node"/>.</summary>
-    public void Write(int node, string key, string what, float[] values)
+    public void Write(int node, string key, string what, float[] values) => Guard(() => WriteCore(node, key, what, values));
+
+    private void WriteCore(int node, string key, string what, float[] values)
     {
         if (node == 0)
         {
@@ -674,7 +743,9 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     }
 
     /// <summary>The weight's <paramref name="what"/> assembled whole (see <see cref="WholeShape"/>).</summary>
-    public float[] Assemble(string key, string what)
+    public float[] Assemble(string key, string what) => Guard(() => AssembleCore(key, what));
+
+    private float[] AssembleCore(string key, string what)
     {
         var list = Holders(key);
         var (rows, cols) = WholeShape(key);

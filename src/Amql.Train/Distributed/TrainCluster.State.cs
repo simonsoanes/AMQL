@@ -37,7 +37,7 @@ public sealed partial class TrainCluster
         }).ToList();
 
     /// <summary>Gives every node its part of each trained weight (and both moments) from a checkpoint.</summary>
-    internal void Restore(Func<string, float[]> weights, Func<string, float[]>? moments)
+    internal void Restore(Func<string, float[]> weights, Func<string, float[]>? moments) => Guard(() =>
     {
         foreach (var key in Keys.Where(k => _holders[k][0].Param.Trainable))
         {
@@ -55,14 +55,14 @@ public sealed partial class TrainCluster
                 }
             }
         }
-    }
+    });
 
     /// <summary>
     /// The trained weights as one ordinary patch (amql-patch-v1): for each trained weight, the
     /// whole of it assembled from the nodes, minus the container's stored values (as
     /// <see cref="Trainer.ExportPatch(TrainableModel, OperandStore, WeightPatch?, string, string?)"/>).
     /// </summary>
-    public int ExportPatch(string path, string? modelId)
+    public int ExportPatch(string path, string? modelId) => Guard(() =>
     {
         var entries = new List<TensorFileWriter.Entry>();
         foreach (var key in Keys.Where(k => _holders[k][0].Param.Trainable))
@@ -92,5 +92,5 @@ public sealed partial class TrainCluster
         }
         TensorFileWriter.Write(path, entries, meta);
         return entries.Count;
-    }
+    });
 }

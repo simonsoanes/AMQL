@@ -19,12 +19,34 @@ public sealed class TrainShardHost : ITpTrainingHost
         _backend = backend;
     }
 
+    /// <summary>For tests only: faults injected into this host's members (null in use).</summary>
+    internal ShardWorkerHooks? Hooks { get; init; }
+
     public ITpTrainingMember Join(TpTrainingJoin join)
     {
         var settings = System.Text.Json.JsonSerializer.Deserialize<TrainShardSettings>(join.Settings)
             ?? throw new InvalidDataException("no training settings in the join");
-        return ShardWorker.Load(join, settings, _backend());
+        var worker = ShardWorker.Load(join, settings, _backend());
+        worker.Hooks = Hooks;
+        return worker;
     }
+}
+
+/// <summary>
+/// Faults a test injects into a worker (TrainShardHost.Hooks; never set outside tests):
+/// dying before it answers a request, changing its state after handling one, or answering
+/// as if to another request.
+/// </summary>
+internal sealed class ShardWorkerHooks
+{
+    /// <summary>True: the worker stops at once, without answering (as if its process died).</summary>
+    public Func<ShardOp, bool>? DieBefore { get; init; }
+
+    /// <summary>Runs after a request is handled, before the answer is sent.</summary>
+    public Action<ShardOp, TrainableModel>? After { get; init; }
+
+    /// <summary>Rewrites the kind and sequence number an answer says it answers.</summary>
+    public Func<byte, long, (byte Echo, long Sequence)>? Readdress { get; init; }
 }
 
 /// <summary>
@@ -62,6 +84,8 @@ internal sealed class ShardWorker : ITpTrainingMember
     public ShardPlan Plan { get; }
 
     internal TrainableModel Model => _model;
+
+    internal ShardWorkerHooks? Hooks { get; set; }
 
     public static ShardWorker Load(TpTrainingJoin join, TrainShardSettings settings, IBackend backend)
     {
@@ -115,9 +139,14 @@ internal sealed class ShardWorker : ITpTrainingMember
                 return;   // the link dropped, the coordinator went silent, or the node is stopping
             }
             var op = (ShardOp)request.Kind;
+            if (Hooks?.DieBefore?.Invoke(op) == true)
+            {
+                _log?.Invoke($"tp: training node {_node}: dies before answering {op} (a test's injected fault)");
+                return;
+            }
             if (broken is not null)
             {
-                channel.Send((byte)ShardOp.Error, ShardJson.Encode(new ErrorHeader { Message = broken }), default);
+                channel.Send((byte)ShardOp.Error, request.Kind, request.Sequence, ShardJson.Encode(new ErrorHeader { Message = broken }), default);
                 continue;
             }
             byte[] header = [];
@@ -130,10 +159,12 @@ internal sealed class ShardWorker : ITpTrainingMember
             {
                 broken = $"node {_node}: {op} failed: {e.GetType().Name}: {e.Message}";
                 _log?.Invoke("tp: " + broken);
-                channel.Send((byte)ShardOp.Error, ShardJson.Encode(new ErrorHeader { Message = broken }), default);
+                channel.Send((byte)ShardOp.Error, request.Kind, request.Sequence, ShardJson.Encode(new ErrorHeader { Message = broken }), default);
                 continue;
             }
-            channel.Send((byte)ShardOp.Ok, header, payload);
+            Hooks?.After?.Invoke(op, _model);
+            var (echo, sequence) = Hooks?.Readdress?.Invoke(request.Kind, request.Sequence) ?? (request.Kind, request.Sequence);
+            channel.Send((byte)ShardOp.Ok, echo, sequence, header, payload);
             if (op == ShardOp.Release)
             {
                 return;

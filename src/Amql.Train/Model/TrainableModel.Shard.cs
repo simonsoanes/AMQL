@@ -10,6 +10,9 @@ internal interface IShardExchange
     /// <summary>A forward pass begins on every worker; disposing it ends the pass there.</summary>
     IDisposable BeginPass();
 
+    /// <summary>Marks the run failed: something between a request and its answer threw.</summary>
+    void Fail(Exception cause);
+
     /// <summary>Sends <paramref name="inputs"/> to every worker holding part of the operator
     /// (null when none does); the coordinator computes its own part before <see cref="IPendingExchange.End"/>.</summary>
     IPendingExchange? Begin(Tape tape, int layer, bool ffn, Var[] inputs, int batch, int seq);
@@ -167,7 +170,17 @@ public sealed partial class TrainableModel
         var shard = _shard!;
         bool here = (ffn ? shard.Plan.Ffn(l, 0) : shard.Plan.Mixer(l, 0)).Holds;
         var pending = shard.Exchange!.Begin(tape, l, ffn, inputs, batch, seq);
-        Var? mine = here ? own() : null;
+        Var? mine;
+        try
+        {
+            mine = here ? own() : null;
+        }
+        catch (Exception e)
+        {
+            // The workers' answers to this exchange are unread: the run cannot go on.
+            shard.Exchange.Fail(e);
+            throw;
+        }
         Var? theirs = pending?.End(tape);
         if (mine is null && theirs is null)
         {
