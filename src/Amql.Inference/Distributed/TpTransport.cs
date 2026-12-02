@@ -257,6 +257,22 @@ internal sealed class TpControl : IDisposable
 
     public Task SendTextAsync(byte kind, string text, CancellationToken ct) => SendAsync(kind, Encoding.UTF8.GetBytes(text), ct);
 
+    /// <summary>Says the coordinator is done with a node it only asked (a plan, a probe) before the link closes, so
+    /// the node ends the conversation as asked rather than finding its link dropped. Best effort: a node already
+    /// gone is no error here.</summary>
+    public async Task DoneAsync()
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await SendAsync(TpMessage.Done, ReadOnlyMemory<byte>.Empty, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Gone already.
+        }
+    }
+
     /// <summary>A refusal with its code (<see cref="TpMessage.Refusal"/>).</summary>
     public Task RefuseAsync(TpRefusal code, string text, CancellationToken ct) =>
         SendAsync(TpMessage.Refusal, TpMessage.EncodeRefusal(code, text), ct);
@@ -288,6 +304,9 @@ internal static class TpMessage
     /// protocol (so a peer of an older build can read it); every other refusal is <see cref="Refusal"/>:
     /// a <see cref="TpRefusal"/> code (int32) and the text.</summary>
     public const byte Hello = 1, Proof = 2, Refuse = 3, Accept = 4, Query = 5, Offer = 6, Join = 7, Joined = 8, Ready = 9, Refusal = 10;
+
+    /// <summary>The coordinator asked and needs nothing more (a plan, a probe): the node ends the conversation.</summary>
+    public const byte Done = 11;
 
     /// <summary>A piece of the weight patch that follows a join (TpJoin.PatchBytes in all).</summary>
     public const byte PatchChunk = 40;

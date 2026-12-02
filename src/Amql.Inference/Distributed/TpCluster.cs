@@ -263,6 +263,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             foreach (var c in connected)
             {
+                await c.Control.DoneAsync().ConfigureAwait(false);   // only asked: the node ends as asked, not on a dropped link
                 c.Control.Dispose();
                 await c.Link.DisposeAsync().ConfigureAwait(false);
             }

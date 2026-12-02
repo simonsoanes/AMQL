@@ -1305,6 +1305,19 @@ a native change. Exactness was checked for that reorder: the GPU tests now print
 row they compare (`cluster logits checksum`), equal before and after on all 19 cluster shapes, and 60 greedy
 tokens of the 26B gave the same printed logits.
 
+#### A plan ends politely
+
+`[worker 1] tp: … peer closed the connection` during `--tp-plan` was noise from a build before c9bd6d5: a node
+then logged every conversation that ended on a dropped link, and a plan only asks (hello, key, query, offer) and
+closes. Since c9bd6d5 a node that answered a query and then loses the link returns without a word; the message did not
+appear in 14 plan runs (`generate --tp-plan`: qwen3.5-0.8b over `--tp-local 0,0` five times on c6a029c and three
+on this work's build, qwen3.5-4b over `0` and gemma-4-26b-a4b-nvfp4-gptq over `0,0` three times each on c6a029c). Nothing was closed
+uncleanly: the node's thread frees its control channel and link either way. The close is now explicit as well: a
+coordinator that only asked (a plan, `TpCluster.PlanAsync`; a probe, `TpProbe`) sends `TpMessage.Done` before it
+closes the link (best effort, two seconds), and the node ends the conversation on it rather than on the dropped
+link. Test: `TensorParallelTests.A_Plan_Or_A_Probe_Ends_Politely_And_The_Node_Says_Nothing` (three plans and
+three probes, nothing in the node's log, no membership).
+
 #### The coordinator's staging buffers, counted
 
 `ShardSettle` allocates, on the coordinator's device, a buffer of a prompt chunk's rows × hidden × 4 bytes for

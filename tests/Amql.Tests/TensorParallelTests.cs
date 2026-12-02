@@ -1138,6 +1138,28 @@ public class TensorParallelTests
     }
 
     [Fact]
+    public async Task A_Plan_Or_A_Probe_Ends_Politely_And_The_Node_Says_Nothing()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Key = "sesame", DefaultCapacityBytes = 1L << 30, Link = Tcp, Log = log.Enqueue,
+        });
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal(2, (await TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "sesame", 512)).Nodes);
+            var probe = await TpProbe.ProbeAsync("node", node.EndPoint, "sesame", containerDir, TimeSpan.FromSeconds(10), Tcp);
+            Assert.True(probe.KeyOk == true && probe.HasContainer == true, probe.Error);
+        }
+        await Task.Delay(500);
+        // A coordinator that only asks says it is done before it closes (TpMessage.Done): nothing to report.
+        Assert.Empty(log);
+        Assert.Empty(node.Memberships);
+    }
+
+    [Fact]
     public async Task A_Plan_Of_4_Bit_Weights_Says_It_Defaults_To_Exact_Prefill()
     {
         if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is { Length: > 0 })

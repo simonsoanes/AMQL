@@ -115,6 +115,7 @@ public static class TpProbe
                 return new TpProbeResult { Address = address, Reachable = true, KeyOk = true, Error = $"refused: {TpMessage.Unexpected(kind, body).Text}" };
             }
             var offer = JsonSerializer.Deserialize<TpOffer>(body)!;
+            await control.DoneAsync().ConfigureAwait(false);   // nothing more: the node ends as asked
             bool same = offer.Build == TpComputation.Build;
             string? error = !same
                 ? $"this node runs AMQL {offer.Build ?? "of an unknown build"} and this host {TpComputation.Build}: every node of a cluster must run the same build"

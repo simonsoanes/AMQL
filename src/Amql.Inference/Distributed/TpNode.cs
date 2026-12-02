@@ -229,7 +229,8 @@ public sealed partial class TpNode : IAsyncDisposable
                 }
                 if (kind != TpMessage.Join)
                 {
-                    return;   // the coordinator went away after asking (a plan printed, say)
+                    // Done: the coordinator only asked (a plan printed, a probe) and says so before it closes the link.
+                    return;
                 }
                 var join = JsonSerializer.Deserialize<TpJoin>(body)!;
                 if (join.Kind == TpJoin.TrainingKind)
