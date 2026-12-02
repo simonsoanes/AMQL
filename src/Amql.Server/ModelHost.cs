@@ -113,10 +113,13 @@ public sealed class ModelHost : IDisposable
     /// (its <c>kv_dir</c> in <c>--config</c>); see <see cref="KvPaging.For"/>.</param>
     /// <param name="context">A context length other than the model's own; null is
     /// <see cref="ContextExtension.Requested"/> (<c>--max-context</c>), or none.</param>
+    /// <param name="sessions">Opens the session a planned component runs on; null opens the local one
+    /// (<c>new DecodeSession(plan, store)</c>). A distributed model passes its cluster's
+    /// (<see cref="IDistributedModel.CreateSession"/>).</param>
     public static ModelHost Load(string id, string path, IReadOnlyList<string>? adapters = null, ModelDefaults? defaults = null, string? kvDir = null,
-        ContextExtension? context = null)
+        ContextExtension? context = null, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions = null)
     {
-        var host = LoadEngines(id, path, adapters, context);
+        var host = LoadEngines(id, path, adapters, context, sessions);
         void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {id}: {line}");
         var library = host.Generator is { } g
             ? new NGramLibrary(path, TokenizerFingerprint(g.Tokenizer), Log)
@@ -148,8 +151,19 @@ public sealed class ModelHost : IDisposable
             (adapters ?? Array.Empty<string>()).Select(d => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(d).TrimEnd('/', '\\'))).ToList())
         {
             NGram = library,
+            AdapterDirs = adapters?.ToList() ?? new List<string>(),
+            KvDir = kvDir,
+            Context = context,
         };
     }
+
+    /// <summary>The adapter directories it was loaded with, the kv folder and the context it was given:
+    /// what loading it again needs.</summary>
+    public IReadOnlyList<string> AdapterDirs { get; private init; } = Array.Empty<string>();
+
+    public string? KvDir { get; private init; }
+
+    public ContextExtension? Context { get; private init; }
 
     private ModelHost(ModelHost loaded, ModelDefaults defaults, IReadOnlyList<string> adapterNames)
         : this(loaded.Id, loaded.Path, loaded._container, loaded._store, loaded.Decisions, loaded.Generator, loaded.Embedder,
@@ -159,8 +173,10 @@ public sealed class ModelHost : IDisposable
         AdapterNames = loaded.Generator is null ? Array.Empty<string>() : adapterNames;
     }
 
-    private static ModelHost LoadEngines(string id, string path, IReadOnlyList<string>? adapters, ContextExtension? context)
+    private static ModelHost LoadEngines(string id, string path, IReadOnlyList<string>? adapters, ContextExtension? context,
+        Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions)
     {
+        DecodeSession Session(ComponentOpPlan plan, OperandStore store) => sessions?.Invoke(plan, store) ?? new DecodeSession(plan, store);
         var container = Vindex3Container.Open(path, context);
         var notes = new List<string>(container.ContextNotes);
         try
@@ -224,7 +240,7 @@ public sealed class ModelHost : IDisposable
 
             if (surface?.Embedding is { } embedding)
             {
-                var embedder = new Embedder(new DecodeSession(plan, store), tokenizer, EmbeddingPooling.From(embedding),
+                var embedder = new Embedder(Session(plan, store), tokenizer, EmbeddingPooling.From(embedding),
                     (int)(surface.ContextLength ?? int.MaxValue));
                 return new ModelHost(id, path, container, store, null, null, embedder, null, notes);
             }
@@ -268,7 +284,7 @@ public sealed class ModelHost : IDisposable
             var prior = tokenizer.AddedTokenId("<|im_start|>") is { } start && tokenizer.AddedTokenId("<|im_end|>") is { } end
                 ? ChatPrior.ForChatMl(t => tokenizer.EncodeToIds(t), ids => tokenizer.DecodeText(ids, skipSpecialTokens: false), start, end)
                 : null;
-            var session = new DecodeSession(plan, store);
+            var session = Session(plan, store);
             var generator = new TextGenerator(session, loaded, prior, tokenizer, template,
                 StopTokens.Resolve(path, tokenizer, template), (int)(surface?.ContextLength ?? int.MaxValue));
             if (VisionPlan.Build(container, store, out string? noVision) is { } vision)
@@ -303,10 +319,21 @@ public sealed class ModelHost : IDisposable
         Embedder?.Warm();
     }
 
+    /// <summary>Whether <see cref="Dispose"/> has run: the engines are gone.</summary>
+    public bool Disposed { get; private set; }
+
+    /// <summary>Frees everything the model holds: its batch thread is stopped first, then its sessions
+    /// (and their device engines), its adapters, its operand store and its container. Safe to call twice.</summary>
     public void Dispose()
     {
+        if (Disposed)
+        {
+            return;
+        }
+        Disposed = true;
         NGram?.Dispose();
         Generator?.Dispose();
+        Embedder?.Dispose();
         foreach (var adapter in Generator?.Adapters ?? Array.Empty<IEntailAdapter>())
         {
             adapter.Dispose();
@@ -564,6 +591,7 @@ public sealed record GenerationResult(string Text, string FinishReason, int Prom
 public sealed class TextGenerator : IDisposable
 {
     private readonly SideBySideSession _session;
+    private readonly DecodeSession _partner;
     private readonly IReadOnlySet<int> _stopTokens;
     private readonly BatchScheduler? _batch;
 
@@ -937,6 +965,7 @@ public sealed class TextGenerator : IDisposable
         HfTokenizer tokenizer, ChatTemplate template, IReadOnlySet<int> stopTokens, int contextLength)
     {
         _session = new SideBySideSession(partner, adapters) { PriorPrompt = priorPrompt };
+        _partner = partner;
         MemoryKey = ServerMemory.KeyOf(partner);
         Adapters = adapters;
         Tokenizer = tokenizer;
@@ -1079,7 +1108,26 @@ public sealed class TextGenerator : IDisposable
         return p with { Contrast = fitted };
     }
 
-    public void Dispose() => _batch?.Dispose();
+    /// <summary>Stops the batch thread, then frees the model's session and with it its device engine
+    /// (weights, KV cache, graphs), so an unloaded model gives its device memory back. A batch thread
+    /// that does not stop in time keeps the engine: freeing it under a running step would crash.</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        _batch?.Dispose();
+        if (_batch is { Stopped: false })
+        {
+            Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} the batch thread did not stop: its engine is left allocated");
+            return;
+        }
+        _partner.Dispose();
+    }
+
+    private bool _disposed;
 }
 
 /// <summary>
@@ -2856,6 +2904,9 @@ internal sealed partial class BatchScheduler : IDisposable
         return p;
     }
 
+    /// <summary>Whether the batch thread has stopped (after <see cref="Dispose"/>): only then may the engine be freed.</summary>
+    public bool Stopped => !_thread.IsAlive;
+
     public void Dispose()
     {
         _waiting.CompleteAdding();
@@ -2894,9 +2945,12 @@ public sealed record EmbeddingPooling(string Kind, bool L2Normalise)
 /// <summary>Embeds text with an embedding container: forward, take every
 /// position's post-final-norm hidden state, pool by the recorded rule,
 /// optionally L2-normalise.</summary>
-public sealed class Embedder
+public sealed class Embedder : IDisposable
 {
     private readonly DecodeSession _session;
+
+    /// <summary>Frees the session's device engine.</summary>
+    public void Dispose() => _session.Dispose();
 
     public HfTokenizer Tokenizer { get; }
     public EmbeddingPooling Pooling { get; }

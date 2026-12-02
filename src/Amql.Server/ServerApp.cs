@@ -104,7 +104,20 @@ public static class ServerApp
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    /// <summary>The server over models already loaded by the caller (which keeps them: an unload through
+    /// the API frees one, and disposing it again is harmless). Models added at run time load through
+    /// <see cref="LocalModelLoader"/>; there is no cluster engine.</summary>
     public static WebApplication Build(IReadOnlyList<ModelHost> models, ServerSettings settings, string[]? args = null)
+    {
+        var registry = new ModelRegistry(new LocalModelLoader());
+        foreach (var m in models)
+        {
+            registry.Add(ModelRegistry.SpecOf(m), m);
+        }
+        return Build(registry, settings, args);
+    }
+
+    public static WebApplication Build(ModelRegistry models, ServerSettings settings, string[]? args = null)
     {
         var builder = WebApplication.CreateSlimBuilder(args ?? Array.Empty<string>());
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
@@ -166,20 +179,21 @@ public static class ServerApp
         app.MapGet("/health", () => Results.Json(new JsonObject
         {
             ["status"] = "ok",
-            ["models"] = new JsonArray(models.Select(m => (JsonNode?)m.Id).ToArray()),
+            ["models"] = new JsonArray(models.Models.Select(m => (JsonNode?)m.Id).ToArray()),
         }, Json));
 
         // What the server is doing, for a monitor: in-flight and recent requests, per-model totals.
-        app.MapGet("/amql/status", () => Results.Json(ServerStats.Snapshot(models), Json));
+        app.MapGet("/amql/status", () => Results.Json(ServerStats.Snapshot(models.Models), Json));
 
         app.MapGet("/v1/models", () => Results.Json(new JsonObject
         {
             ["object"] = "list",
-            ["data"] = new JsonArray(models.Select(m => (JsonNode?)ModelJson(m, settings)).ToArray()),
+            ["data"] = new JsonArray(models.Models.Select(m => (JsonNode?)ModelJson(m, settings)).ToArray()),
         }, Json));
-        app.MapGet("/v1/models/{id}", (string id) => models.FirstOrDefault(m => m.Id == id) is { } model
+        app.MapGet("/v1/models/{id}", (string id) => models.Find(id) is { } model
             ? Results.Json(ModelJson(model, settings), Json)
-            : throw new ApiException(404, $"The model '{id}' does not exist", code: "model_not_found", param: "model"));
+            : throw ModelRegistry.NotFound(id));
+        ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
 
         // Cast to Delegate: a lambda over HttpContext alone otherwise binds as a
         // RequestDelegate, which discards the returned IResult (an empty 200).
@@ -196,17 +210,51 @@ public static class ServerApp
 
     /// <summary>A model as <c>/v1/models</c> lists it: OpenAI's fields, then
     /// what it serves and, for a chat model, its context, whether it takes
-    /// tools and thinks, its adapters, and the defaults it applies.</summary>
-    private static JsonObject ModelJson(ModelHost m, ServerSettings settings)
+    /// tools and thinks, its adapters, and the defaults it applies.
+    /// <para>Then where it is in its life: <c>state</c> (unloaded, loading, loaded, unloading, failed),
+    /// <c>error</c> when failed, <c>in_flight</c>, and <c>cluster</c> when it has a distribution (never
+    /// its key). An unloaded model reports what it served when last loaded.</para></summary>
+    private static JsonObject ModelJson(ServedModel served, ServerSettings settings)
     {
+        ModelState state;
+        ModelHost? host;
+        Capability? capabilities;
+        string? error;
+        int inFlight;
+        IDistributedModel? cluster;
+        ConfiguredModel spec;
+        lock (served.Sync)
+        {
+            (state, host, capabilities, error, inFlight, cluster, spec) =
+                (served.State, served.Host, served.Capabilities, served.Error, served.InFlight, served.Cluster, served.Spec);
+        }
+        if (state != ModelState.Loaded)
+        {
+            host = null;   // unloading: its engines are about to go
+        }
         var o = new JsonObject
         {
-            ["id"] = m.Id,
+            ["id"] = served.Id,
             ["object"] = "model",
-            ["created"] = m.Created,
+            ["created"] = host?.Created ?? (Directory.Exists(spec.Path) ? new DateTimeOffset(Directory.GetCreationTimeUtc(spec.Path)).ToUnixTimeSeconds() : 0),
             ["owned_by"] = "amql",
-            ["capabilities"] = new JsonArray(CapabilityNames(m.Capabilities).Select(c => (JsonNode?)c).ToArray()),
+            ["capabilities"] = new JsonArray(CapabilityNames(capabilities ?? Capability.None).Select(c => (JsonNode?)c).ToArray()),
+            ["state"] = StateName(state),
+            ["in_flight"] = inFlight,
         };
+        if (error is not null)
+        {
+            o["error"] = error;
+        }
+        if (spec.Distribution is { } distribution)
+        {
+            o["cluster"] = ClusterSummary(distribution, cluster);
+        }
+        if (host is null)
+        {
+            return o;
+        }
+        var m = host;
         if (m.Generator is { } g)
         {
             o["context_length"] = g.ContextLength == int.MaxValue ? null : g.ContextLength;
@@ -230,6 +278,33 @@ public static class ServerApp
                 ["thinking_budget"] = m.Defaults.ThinkingBudget ?? settings.ThinkingBudget,
                 ["vote"] = settings.Vote?.Answers ?? 0,
             };
+        }
+        return o;
+    }
+
+    public static string StateName(ModelState state) => state switch
+    {
+        ModelState.Unloaded => "unloaded",
+        ModelState.Loading => "loading",
+        ModelState.Loaded => "loaded",
+        ModelState.Unloading => "unloading",
+        _ => "failed",
+    };
+
+    /// <summary>A model's distribution and, while formed, its nodes: never the key.</summary>
+    internal static JsonObject ClusterSummary(ClusterSpec distribution, IDistributedModel? cluster)
+    {
+        var o = distribution.ToJson();
+        o["formed"] = cluster is not null;
+        if (cluster is not null)
+        {
+            o["node_states"] = new JsonArray(cluster.Nodes.Select(n => (JsonNode?)new JsonObject
+            {
+                ["address"] = n.Address,
+                ["state"] = n.State,
+                ["bytes_held"] = n.BytesHeld,
+                ["capacity"] = n.Capacity,
+            }).ToArray());
         }
         return o;
     }
@@ -266,24 +341,33 @@ public static class ServerApp
     /// <summary>The model a request names, which must serve the endpoint. An
     /// omitted model is allowed only when exactly one loaded model serves it.
     /// For decisions the TypeSafe <c>model</c> field names the hosted Jev, not
-    /// a local id, so an unknown name falls back to the sole decisions model.</summary>
-    private static ModelHost Route(IReadOnlyList<ModelHost> models, JsonElement body, Capability need, bool lenientName = false)
+    /// a local id, so an unknown name falls back to the sole decisions model.
+    /// A model that is not loaded is loaded first (the request waits for it);
+    /// one never loaded yet is only chosen by name, as what it serves is not
+    /// known before. The request holds the model until its response ends, so
+    /// an unload waits for it and its engines are never freed under it.</summary>
+    private static async Task<ModelHost> Route(HttpContext ctx, ModelRegistry models, JsonElement body, Capability need, bool lenientName = false)
     {
-        var capable = models.Where(m => m.Capabilities.HasFlag(need)).ToList();
+        var listed = models.Models;
+        var capable = listed.Where(m => m.Capabilities is { } c && c.HasFlag(need)).ToList();
         string? name = body.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
-        var chosen = Choose(models, capable, name, need, lenientName);
+        var chosen = Choose(listed, capable, name, need, lenientName);
         if (ServerStats.Current is { } trace)
         {
             trace.Model = chosen.Id;
         }
-        return chosen;
+        var lease = await models.AcquireAsync(chosen, ctx.RequestAborted);
+        ctx.Response.RegisterForDispose(lease);
+        return lease.Host.Capabilities.HasFlag(need)
+            ? lease.Host
+            : throw new ApiException(400, $"model '{chosen.Id}' does not serve {CapabilityNames(need).First()}", code: "model_not_supported", param: "model");
     }
 
-    private static ModelHost Choose(IReadOnlyList<ModelHost> models, List<ModelHost> capable, string? name, Capability need, bool lenientName)
+    private static ServedModel Choose(IReadOnlyList<ServedModel> models, List<ServedModel> capable, string? name, Capability need, bool lenientName)
     {
         if (name is not null && models.FirstOrDefault(x => x.Id == name) is { } named)
         {
-            return named.Capabilities.HasFlag(need)
+            return named.Capabilities is not { } c || c.HasFlag(need)
                 ? named
                 : throw new ApiException(400, $"model '{name}' does not serve {CapabilityNames(need).First()}", code: "model_not_supported", param: "model");
         }
@@ -353,7 +437,7 @@ public static class ServerApp
 
     // ── decisions ────────────────────────────────────────────────────────
 
-    private static async Task<IResult> Decisions(HttpContext ctx, IReadOnlyList<ModelHost> models, bool envelope)
+    private static async Task<IResult> Decisions(HttpContext ctx, ModelRegistry models, bool envelope)
     {
         JsonDocument doc;
         try
@@ -366,7 +450,7 @@ public static class ServerApp
         }
         using (doc)
         {
-            var model = Route(models, doc.RootElement, Capability.Decisions, lenientName: true);
+            var model = await Route(ctx, models, doc.RootElement, Capability.Decisions, lenientName: true);
             try
             {
                 var response = await Locked(model, ctx.RequestAborted, () => model.Decisions!.Decide(doc.RootElement));
@@ -383,11 +467,11 @@ public static class ServerApp
 
     // ── embeddings ───────────────────────────────────────────────────────
 
-    private static async Task<IResult> Embeddings(HttpContext ctx, IReadOnlyList<ModelHost> models)
+    private static async Task<IResult> Embeddings(HttpContext ctx, ModelRegistry models)
     {
         using var doc = await ReadBody(ctx);
         var body = doc.RootElement;
-        var model = Route(models, body, Capability.Embeddings);
+        var model = await Route(ctx, models, body, Capability.Embeddings);
         var embedder = model.Embedder!;
 
         if (!body.TryGetProperty("input", out var input))
@@ -479,11 +563,11 @@ public static class ServerApp
 
     // ── classify ─────────────────────────────────────────────────────────
 
-    private static async Task<IResult> Classify(HttpContext ctx, IReadOnlyList<ModelHost> models)
+    private static async Task<IResult> Classify(HttpContext ctx, ModelRegistry models)
     {
         using var doc = await ReadBody(ctx);
         var body = doc.RootElement;
-        var model = Route(models, body, Capability.Classification);
+        var model = await Route(ctx, models, body, Capability.Classification);
 
         if (!body.TryGetProperty("input", out var input))
         {
@@ -554,11 +638,11 @@ public static class ServerApp
 
     // ── chat completions ─────────────────────────────────────────────────
 
-    private static async Task ChatCompletions(HttpContext ctx, IReadOnlyList<ModelHost> models, ServerSettings settings)
+    private static async Task ChatCompletions(HttpContext ctx, ModelRegistry models, ServerSettings settings)
     {
         using var doc = await ReadBody(ctx);
         var body = doc.RootElement;
-        var model = Route(models, body, Capability.Chat);
+        var model = await Route(ctx, models, body, Capability.Chat);
         RefuseUnsupported(body, "functions", "audio", "prediction");
         if (body.TryGetProperty("n", out var n) && n.ValueKind == JsonValueKind.Number && n.GetInt32() != 1)
         {
@@ -749,11 +833,11 @@ public static class ServerApp
 
     // ── responses ────────────────────────────────────────────────────────
 
-    private static async Task Responses(HttpContext ctx, IReadOnlyList<ModelHost> models, ServerSettings settings, ResponseStore store)
+    private static async Task Responses(HttpContext ctx, ModelRegistry models, ServerSettings settings, ResponseStore store)
     {
         using var doc = await ReadBody(ctx);
         var body = doc.RootElement;
-        var model = Route(models, body, Capability.Chat);
+        var model = await Route(ctx, models, body, Capability.Chat);
         RefuseUnsupported(body, "conversation", "prompt");
         var format = OutputFormat(body.TryGetProperty("text", out var textOpt) && textOpt.ValueKind == JsonValueKind.Object &&
             textOpt.TryGetProperty("format", out var fmt) ? fmt : default, chat: false);

@@ -71,7 +71,7 @@ public static class ServerStats
     }
 
     /// <summary>The status document: process, per-model totals, in-flight and recent requests.</summary>
-    public static JsonObject Snapshot(IReadOnlyList<ModelHost> models)
+    public static JsonObject Snapshot(IReadOnlyList<ServedModel> models)
     {
         var process = Process.GetCurrentProcess();
         var gc = GC.GetGCMemoryInfo();
@@ -88,17 +88,29 @@ public static class ServerStats
         var lastMinute = recent.Where(t => (now - t.FinishedUtc!.Value).TotalSeconds <= 60).ToArray();
 
         var modelArray = new JsonArray();
-        foreach (var m in models)
+        foreach (var served in models)
         {
-            var c = Models.GetOrAdd(m.Id, _ => new ModelCounters());
+            ModelHost? m;
+            ModelState state;
+            Capability capabilities;
+            IReadOnlyList<string> notes;
+            string? error;
+            string path;
+            lock (served.Sync)
+            {
+                (m, state, capabilities, notes, error, path) =
+                    (served.Host, served.State, served.Capabilities ?? Capability.None, served.Notes, served.Error, served.Host?.Path ?? served.Spec.Path);
+            }
+            var c = Models.GetOrAdd(served.Id, _ => new ModelCounters());
             JsonObject o;
             lock (c)
             {
                 o = new JsonObject
                 {
-                    ["id"] = m.Id,
-                    ["path"] = m.Path,
-                    ["capabilities"] = new JsonArray(ServerApp.CapabilityNames(m.Capabilities).Select(x => (JsonNode?)x).ToArray()),
+                    ["id"] = served.Id,
+                    ["path"] = path,
+                    ["state"] = ServerApp.StateName(state),
+                    ["capabilities"] = new JsonArray(ServerApp.CapabilityNames(capabilities).Select(x => (JsonNode?)x).ToArray()),
                     ["requests"] = c.Requests,
                     ["errors"] = c.Errors,
                     ["prompt_tokens"] = c.PromptTokens,
@@ -107,10 +119,14 @@ public static class ServerStats
                     ["last_used"] = c.LastUsedUtc?.ToString("O"),
                 };
             }
-            o["active"] = active.Count(t => t.Model == m.Id);
-            o["context_length"] = m.Generator is { } g && g.ContextLength != int.MaxValue ? g.ContextLength : null;
-            o["adapters"] = new JsonArray(m.AdapterNames.Select(a => (JsonNode?)a).ToArray());
-            o["notes"] = new JsonArray(m.Notes.Select(n => (JsonNode?)n).ToArray());
+            o["active"] = active.Count(t => t.Model == served.Id);
+            if (error is not null)
+            {
+                o["error"] = error;
+            }
+            o["context_length"] = m?.Generator is { } g && g.ContextLength != int.MaxValue ? g.ContextLength : null;
+            o["adapters"] = new JsonArray((m?.AdapterNames ?? []).Select(a => (JsonNode?)a).ToArray());
+            o["notes"] = new JsonArray(notes.Select(n => (JsonNode?)n).ToArray());
             modelArray.Add(o);
         }
 

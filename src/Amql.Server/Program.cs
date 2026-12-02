@@ -7,7 +7,10 @@ using Amql.Server;
 using System.Globalization;
 using System.Text.Json;
 
-var containers = new List<(string Id, string Path, List<string>? Adapters, ModelDefaults Defaults, string? Format, string? KvDir, Amql.Vindex3.ContextExtension? Context)>();
+var containers = new List<ConfiguredModel>();
+string? clusterListen = null;
+long? clusterCapacity = null;
+string? clusterKey = Environment.GetEnvironmentVariable("AMQL_CLUSTER_KEY");
 string? maxContext = null, ropeExtend = null;
 int thinkingBudget = 0;
 int voteAnswers = 0;
@@ -64,13 +67,23 @@ for (int i = 0; i < args.Length; i++)
             int eq = spec.IndexOf('=');
             string path = eq > 0 ? spec[(eq + 1)..] : spec;
             string id = eq > 0 ? spec[..eq] : Path.GetFileName(Path.GetFullPath(path).TrimEnd('/', '\\'));
-            containers.Add((id, path, null, new ModelDefaults(), null, null, null));
+            containers.Add(new ConfiguredModel(id, path, null, new ModelDefaults()));
             break;
         }
+        case "--cluster-listen": clusterListen = Next(); break;
+        case "--cluster-key": clusterKey = Next(); break;
+        case "--cluster-capacity":
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capacityGb) || capacityGb <= 0)
+            {
+                Console.Error.WriteLine("--cluster-capacity needs a size in GiB, e.g. --cluster-capacity 12");
+                return 2;
+            }
+            clusterCapacity = (long)(capacityGb * (1L << 30));
+            break;
         case "--config":
             try
             {
-                containers.AddRange(ServerConfig.Read(Next()).Select(m => (m.Id, m.Path, m.Adapters?.ToList(), m.Defaults, m.Format, m.KvDir, m.Context)));
+                containers.AddRange(ServerConfig.Read(Next()));
             }
             catch (Exception e) when (e is JsonException or InvalidDataException or IOException)
             {
@@ -300,6 +313,16 @@ for (int i = 0; i < args.Length; i++)
                   all                         GET  /v1/models, /v1/models/{id}, /health
                 The API key may also come from AMQL_API_KEY; without one, requests are not authenticated.
 
+                Models can be added, removed, loaded and unloaded while the server runs (with no API key, only
+                from this machine): PUT /v1/models/{id} {"path": …, settings as in --config, "load": true},
+                DELETE /v1/models/{id}, POST /v1/models/{id}/load, POST /v1/models/{id}/unload. A request for
+                an unloaded model loads it. See docs/server.md.
+                  --cluster-listen IP:PORT  open this host's cluster node endpoint (off by default: no cluster port)
+                  --cluster-key KEY         the key a coordinator must prove to join this host (also AMQL_CLUSTER_KEY,
+                                            or PUT /v1/cluster/key from this machine); with none, joins are refused
+                  --cluster-capacity GB     what this node gives a cluster that does not say (default: free device
+                                            memory at the join, less a reserve)
+
                 Chat runs the model's own chat template and serves tools (OpenAI function calling) in the
                 form it writes calls, learned from it. It returns thinking as reasoning_content (chat) or reasoning items (responses), and keeps responses for
                 previous_response_id.
@@ -445,9 +468,10 @@ catch (ArgumentException e)
     Console.Error.WriteLine(e.Message);
     return 2;
 }
-if (containers.Count == 0)
+if (containers.Count == 0 && clusterListen is null)
 {
-    Console.Error.WriteLine("amql-server needs at least one --model <container-dir> or --config <models.json> (see --help)");
+    Console.Error.WriteLine("amql-server needs at least one --model <container-dir> or --config <models.json> (see --help); " +
+                            "with --cluster-listen it may start with none and be given models (PUT /v1/models/{id}) or joined to clusters");
     return 2;
 }
 if (containers.GroupBy(c => c.Id).FirstOrDefault(g => g.Count() > 1) is { } dup)
@@ -456,34 +480,56 @@ if (containers.GroupBy(c => c.Id).FirstOrDefault(g => g.Count() > 1) is { } dup)
     return 2;
 }
 
-var models = new List<ModelHost>();
-foreach (var (id, given, own, defaults, format, kvDir, context) in containers)
+// The models are a registry the API can change at run time; those given at start are listed and loaded
+// now, in order, as they always were. The cluster backend is picked in ClusterBackends.Create.
+var keys = new ClusterKeyRing();
+if (!string.IsNullOrEmpty(clusterKey))
 {
-    string path = (format ?? gpuFormat) switch
+    keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, clusterKey));
+}
+var backend = ClusterBackends.Create();
+if ((clusterListen is not null || containers.Any(c => c.Distribution is not null)) && !backend.Available)
+{
+    Console.Error.WriteLine($"{(clusterListen is not null ? "--cluster-listen" : "a model's \"cluster\" in --config")}: {NoClusterBackend.Why} (cluster_not_available)");
+    return 2;
+}
+var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, warm), backend, keys);
+var models = new List<ModelHost>();
+foreach (var spec in containers)
+{
+    var served = registry.Add(spec);
+    try
     {
-        "nvfp4" => Amql.Merge.Fp4Cache.Resolve(given, Amql.Merge.Fp4Format.Nvfp4, line => Console.WriteLine($"  {id}: {line}")),
-        "mxfp4" => Amql.Merge.Fp4Cache.Resolve(given, Amql.Merge.Fp4Format.Mxfp4, line => Console.WriteLine($"  {id}: {line}")),
-        _ => given,
-    };
-    Console.WriteLine($"loading {id} from {path} …");
-    // A model given no adapters runs the ones its container carries; "adapters": [] runs none.
-    var adapters = (own ?? Amql.Entail.ShippedAdapters.List(path).ToList()).Concat(adapterSpecs.Where(a => a.Id is null || a.Id == id).SelectMany(a => a.Dirs)).ToList();
-    var host = ModelHost.Load(id, path, adapters, defaults, kvDir, context);
-    if (warm)
-    {
-        host.Warm();
+        await registry.LoadAsync(served, CancellationToken.None);
     }
-    Console.WriteLine($"  {id}: {(host.Capabilities == Capability.None ? "no endpoint" : string.Join(", ", ServerApp.CapabilityNames(host.Capabilities)))}");
+    catch (ApiException)
+    {
+        Console.Error.WriteLine($"{spec.Id}: {served.Error}");
+        return 1;
+    }
+    var host = served.Host!;
+    Console.WriteLine($"  {spec.Id}: {(host.Capabilities == Capability.None ? "no endpoint" : string.Join(", ", ServerApp.CapabilityNames(host.Capabilities)))}");
     foreach (var note in host.Notes)
     {
         Console.WriteLine($"    note: {note}");
     }
     models.Add(host);
 }
-if (models.All(m => m.Capabilities == Capability.None))
+if (models.Count > 0 && models.All(m => m.Capabilities == Capability.None))
 {
     Console.Error.WriteLine("none of the containers can serve an endpoint");
     return 2;
+}
+if (clusterListen is not null)
+{
+    if (!System.Net.IPEndPoint.TryParse(clusterListen, out var listen) || listen.Port == 0)
+    {
+        Console.Error.WriteLine("--cluster-listen needs ip:port, e.g. --cluster-listen 0.0.0.0:7100");
+        return 2;
+    }
+    await backend.StartNodeAsync(new ClusterNodeOptions(listen, keys, clusterCapacity, registry, ModelHost.DeviceGate), CancellationToken.None);
+    Console.WriteLine($"cluster:   node endpoint on {backend.Listening ?? clusterListen}" +
+                      (keys.Keys.Count == 0 ? " (no key set: joins are refused until one is, PUT /v1/cluster/key)" : ""));
 }
 
 // CUDA status — same diagnostic the CLI prints, so the operator knows
@@ -525,7 +571,7 @@ foreach (var pack in ngramPacks.Values)
                       $"chosen for {(pack.Keywords.Count > 0 ? string.Join(", ", pack.Keywords) : "requests that name it")}");
 }
 memory.Log(models);
-var app = ServerApp.Build(models, new ServerSettings(apiKey, maxTokens ?? (think ? 4096 : 1024), think, temperature, topP, topK)
+var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (think ? 4096 : 1024), think, temperature, topP, topK)
 {
     NGramPacks = ngramPacks,
     Memory = memory,
@@ -540,8 +586,6 @@ if (vote is not null)
 app.Urls.Add(urls);
 Console.WriteLine($"listening on {urls}{(apiKey is null ? " (no API key — requests are not authenticated)" : "")}");
 await app.RunAsync();
-foreach (var m in models)
-{
-    m.Dispose();
-}
+await registry.DisposeAsync();
+await backend.DisposeAsync();
 return 0;
