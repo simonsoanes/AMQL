@@ -1111,6 +1111,24 @@ runs here, and 673.3 in the run above; the profiled tg64 662.5 against 659.3 / 6
 changes are a null check before the lookup and before the head, and the head uploaded with its
 stored rows and projected with `n: vocab` (the same arguments for an unpadded model).
 
+**After the routed experts' merge (main dea36e2, the rebuilt native library b3cd9722…; the base build
+keeps its own library).** The local path, base / merged / base, then the 0.8B alone merged / base /
+merged: the same four checksums every time; 0.8B decode best of 5: 668.3 / 673.4 / 676.3, then
+674.8 / 671.7 / 673.9 — the 652.7 above was a slow run, not a change; 4B 171.2 / 170.9 / 171.7;
+batches of 1/2/4/8: 0.8B 681/1259/1877/1751, 687/1279/1887/1756, 690/1271/1886/1754; 4B
+173.0/321.8/576.0/693.0, 173.3/322.9/577.8/694.2, 173.5/323.0/577.3/694.2. Tests, each class alone:
+`TensorParallelTests` 53, `TensorParallelVocabularyTests` 14, `TensorParallelGpuTests` 23,
+`ServerClusterTests` 3, `ClusterOperationsTests` 4, `ClusterProcessTests` 3, `GpuEngineTests` 42,
+`Train*` 183, `ServerModelRegistryTests` 17, all passing.
+
+gemma-4-26b-a4b-nvfp4-gptq with everything divided (attention by KV head, the dense FFN beside the
+experts by rows, the experts by expert, the head by vocabulary; exact prefill by default, the
+coordinator at 1.0 GB, its embedding rows read on the host), against the single engine at
+`AMQL_GPU_PREFILL=f32`, 60 greedy tokens: 2 nodes 60/60, top logit within 0.0031 (bytes 0.47 /
+14.47 GB, head units 10 / 246); 3 nodes 60/60, within 0.020 (0.24 / 7.35 / 7.35 GB, head units 5 /
+126 / 125). Bench pp64 / tg128: 287 / 29.4 tok/s on 2 nodes, 282 / 24.6 on 3 (one RTX 5090, every
+node a process; exact prefill costs the prompt rate against the defaults' BF16 GEMMs).
+
 ## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
 
 A cluster must survive being started in any order and a node being restarted, without anybody
