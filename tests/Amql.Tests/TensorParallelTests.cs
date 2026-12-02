@@ -886,20 +886,91 @@ public class TensorParallelGpuTests : IDisposable
     }
 
     /// <summary>A coordinator's links with no worker behind them: every partial is read from
-    /// <see cref="Partial"/>, which the test may move.</summary>
+    /// <see cref="Partial"/> (or a node's own buffer in <see cref="ByNode"/>), which the test may
+    /// move; partials of several workers come in node order or, with <see cref="Reverse"/>, the other way.</summary>
     private sealed class MovableInboxLinks(int bytes) : ITpCoordinatorLinks
     {
         private int _id;
         public IntPtr Outbox { get; } = GpuEngine.HostAlloc(bytes);
         public IntPtr Partial { get; set; }
+        public IntPtr[]? ByNode { get; set; }
+        public bool Reverse { get; set; }
         public int NextSequenceId() => ++_id;
         public void Call(in TpCall call) { }
         public IntPtr SendData => Outbox;
         public void Send(int layer, bool ffn, int rows, int[] holders) { }
-        public IntPtr Receive(int node, int layer, bool ffn, int rows) => Partial;
-        public IntPtr PartialData(int node) => Partial;
+        public IntPtr Receive(int node, int layer, bool ffn, int rows) => PartialData(node);
+        public IntPtr PartialData(int node) => ByNode?[node] ?? Partial;
+        public int ReceiveAny(int[] nodes, bool[] received, int layer, bool ffn, int rows)
+        {
+            int k = Reverse ? Array.LastIndexOf(received, false, nodes.Length - 1) : Array.IndexOf(received, false, 0, nodes.Length);
+            received[k] = true;
+            return k;
+        }
         public void Fault(Exception cause) { }
         public void EndPass() { }
+    }
+
+    [Fact]
+    public void Partials_Of_Several_Workers_Sum_Alike_In_Any_Order_Of_Arrival()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var options = new ShardOptions { PlannedContext = 256, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) };
+        long total = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
+        var plan = ShardPlanner.Build(full, [total, total, total], options);
+        Assert.Contains(Enumerable.Range(0, plan.Layers), l => plan.Holders(l, ffn: true).Count() == 2);
+        int count = GpuEngine.ChunkRowsFor(full) * full.HiddenSize;
+        var links = new MovableInboxLinks(count * 4);
+        // Each worker's partial its own values, of magnitudes whose sums round differently by order.
+        var buffers = new IntPtr[3];
+        try
+        {
+            for (int n = 1; n < 3; n++)
+            {
+                buffers[n] = GpuEngine.HostAlloc(count * 4);
+                int node = n;
+                Marshal.Copy(Enumerable.Range(0, count).Select(i => (float)(Math.Sin(i * 0.7 + node) * Math.Pow(10, (i + node) % 5 - 3))).ToArray(),
+                    0, buffers[n], count);
+            }
+            links.ByNode = buffers;
+            var slice = ShardSlicer.Slice(full, plan, 0);
+            using var engine = GpuEngine.CreateShard(new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links },
+                slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+            var (ids, _) = ArchZooTests.Golden("qwen3");
+            var prompt = ids.Take(9).ToArray();
+            float[] Run(bool reverse, out float[] step)
+            {
+                links.Reverse = reverse;
+                var seq = engine.NewSequence();
+                var logits = engine.Prefill(seq, prompt);
+                step = engine.Step(new[] { seq }, [Sampler.ArgMax(logits)])[0];
+                step = engine.Step(new[] { seq }, [Sampler.ArgMax(step)])[0];   // a replay of the captured step
+                engine.Release(seq);
+                return logits;
+            }
+            var inOrder = Run(false, out var stepInOrder);
+            var reversed = Run(true, out var stepReversed);
+            Assert.Equal(inOrder.Select(BitConverter.SingleToInt32Bits), reversed.Select(BitConverter.SingleToInt32Bits));
+            Assert.Equal(stepInOrder.Select(BitConverter.SingleToInt32Bits), stepReversed.Select(BitConverter.SingleToInt32Bits));
+        }
+        finally
+        {
+            foreach (var b in buffers)
+            {
+                GpuEngine.HostFree(b);
+            }
+            GpuEngine.HostFree(links.Outbox);
+        }
     }
 
     [Fact]

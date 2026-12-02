@@ -51,6 +51,12 @@ internal interface ITpCoordinatorLinks
     /// <summary>Waits for one worker's partial output for the operator; host memory, valid until the next send.</summary>
     IntPtr Receive(int node, int layer, bool ffn, int rows);
 
+    /// <summary>Waits for whichever of <paramref name="nodes"/> not yet <paramref name="received"/>
+    /// sends its partial first; marks it received and returns its index in <paramref name="nodes"/>
+    /// (its data at <see cref="PartialData"/>, valid until the next send). <paramref name="received"/>
+    /// is indexed as <paramref name="nodes"/> and may be longer.</summary>
+    int ReceiveAny(int[] nodes, bool[] received, int layer, bool ffn, int rows);
+
     /// <summary>Where <see cref="Receive"/> puts the worker's partial: fixed for the cluster's life
     /// (a captured step holds it; <see cref="GpuEngine"/> checks it before a replay).</summary>
     IntPtr PartialData(int node);

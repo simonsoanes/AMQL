@@ -29,6 +29,11 @@ public sealed partial class GpuEngine
     // A received partial, before it is added.
     private IntPtr _tpScratch;
 
+    // The coordinator's staged partials of an operator with several worker holders (the first is
+    // _tpScratch), and which have come in the exchange under way.
+    private IntPtr[] _tpStaged = [];
+    private bool[] _tpReceived = [];
+
     // While a fork builds its copy: no mirroring of what it does inside.
     private bool _tpQuiet;
 
@@ -90,6 +95,15 @@ public sealed partial class GpuEngine
             var plan = role.Plan;
             _mixerHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: false).ToArray()).ToArray();
             _ffnHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: true).ToArray()).ToArray();
+            // A device buffer per worker partial an operator may have staged at once (the first is the scratch).
+            int most = _mixerHolders.Concat(_ffnHolders).Select(h => h.Length).DefaultIfEmpty(0).Max();
+            _tpStaged = new IntPtr[Math.Max(1, most)];
+            _tpStaged[0] = _tpScratch;
+            for (int k = 1; k < _tpStaged.Length; k++)
+            {
+                _tpStaged[k] = Alloc((long)_chunkRows * _hidden * 4);
+            }
+            _tpReceived = new bool[most];
         }
     }
 
@@ -466,6 +480,37 @@ public sealed partial class GpuEngine
         else if (holders.Length == 0)
         {
             throw new InvalidOperationException($"layer {layer}'s {(ffn ? "FFN" : "mixer")} is held by no node");
+        }
+        if (holders.Length > 1)
+        {
+            // Several workers: each partial goes to the device as it comes, whichever is first, into a
+            // buffer of its own (holders[0]'s straight into the output when this node holds none);
+            // the sum is then taken in node order, so the result does not depend on the order they came.
+            // The copies are launched by the host action, outside any captured segment: a captured
+            // step's segments hold the same launches (the adds) whatever the order.
+            int stagedFrom = first ? 1 : 0;
+            TpHost(() =>
+            {
+                long t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                Array.Clear(_tpReceived);
+                for (int n = 0; n < holders.Length; n++)
+                {
+                    int k = tp.ReceiveAny(holders, _tpReceived, layer, ffn, rows);
+                    AfterLinkWait();
+                    IntPtr to = k < stagedFrom ? output : _tpStaged[k - stagedFrom];
+                    Check(Native.amqe_copy_async(_engine, to, tp.PartialData(holders[k]), (nuint)bytes, 1), "tp partial");                }
+                if (TpTiming)
+                {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    TpTime(rows, _tpStage, _tpSend, t3 - _tpSent, now - t3, "coordinator: stage, send, own launch, wait (any order)");
+                    _tpSent = now;
+                }
+            });
+            for (int k = stagedFrom; k < holders.Length; k++)
+            {
+                Check(Native.amqe_add_scaled(_engine, output, _tpStaged[k - stagedFrom], 1f, (long)rows * _hidden), "tp sum");
+            }
+            return;
         }
         foreach (int node in holders)
         {
