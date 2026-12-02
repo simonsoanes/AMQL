@@ -244,22 +244,145 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
             _exchanges++;
             _exchangeTicks += Stopwatch.GetTimestamp() - _sendStarted;
         }
-        return p.Inbox!.Pointer + TpWire.DataAt;
+        return PartialData(node);
+    }
+
+    public IntPtr PartialData(int node) => Peer(node).Inbox!.Pointer + TpWire.DataAt;
+
+    public int ReceiveAny(int[] nodes, bool[] received, int layer, bool ffn, int rows)
+    {
+        int at = -1;
+        try
+        {
+            using (_device?.Yield() ?? default)
+            {
+                for (int k = 0; k < nodes.Length; k++)
+                {
+                    if (!received[k])
+                    {
+                        var p = Peer(nodes[k]);
+                        p.Pending?.GetAwaiter().GetResult();
+                        p.Pending = null;
+                        Note(p);
+                    }
+                }
+                at = WaitAny(nodes, received);
+            }
+            var peer = Peer(nodes[at]);
+            uint note = Consume(peer);
+            CheckPartial(peer, note, layer, ffn, rows);
+        }
+        catch (Exception e)
+        {
+            var failed = e as TpException ?? new TpException(at < 0
+                ? $"waiting for layer {layer}'s partials: {e.Message}"
+                : $"node {nodes[at]} ({Peer(nodes[at]).Address}): {e.Message}", e);
+            Fault(failed);
+            throw failed;
+        }
+        received[at] = true;
+        if (--_awaiting == 0)
+        {
+            _exchanges++;
+            _exchangeTicks += Stopwatch.GetTimestamp() - _sendStarted;
+        }
+        return at;
+    }
+
+    private void CheckPartial(TpPeerLink p, uint note, int layer, bool ffn, int rows)
+    {
+        if (note == TpWire.NoteAck)
+        {
+            throw new TpException($"node {p.Node} ({p.Address}): {TpWire.DecodeAck(p.Inbox!.AsSpan(0, TpWire.CallArea)) ?? "an acknowledgement where a partial was due"}");
+        }
+        if (note != TpWire.NoteReply)
+        {
+            throw new TpException($"node {p.Node} sent notification {note} where a partial was due");
+        }
+        TpWire.CheckHeader(p.Inbox!.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows, $"the coordinator (from node {p.Node})");
+    }
+
+    // Each worker's next notification, asked for once and kept until it is taken: a wait on
+    // several workers at once asks each, and takes only the one that came.
+    private ValueTask<uint>[]? _notes;
+    private bool[]? _noteOpen;
+
+    private ValueTask<uint> Note(TpPeerLink p)
+    {
+        _notes ??= new ValueTask<uint>[_peers.Length];
+        _noteOpen ??= new bool[_peers.Length];
+        int i = p.Node - 1;
+        if (!_noteOpen[i])
+        {
+            _notes[i] = p.Link.WaitNotificationAsync();
+            _noteOpen[i] = true;
+        }
+        return _notes[i];
+    }
+
+    private uint Consume(TpPeerLink p)
+    {
+        int i = p.Node - 1;
+        _noteOpen![i] = false;
+        return _notes![i].GetAwaiter().GetResult();
+    }
+
+    /// <summary>The index of the first of the nodes not yet received whose notification has
+    /// come: polled for <see cref="TpWire.SpinTicks"/>, then waited for.</summary>
+    private int WaitAny(int[] nodes, bool[] received)
+    {
+        long until = Stopwatch.GetTimestamp() + TpWire.SpinTicks;
+        var spin = new SpinWait();
+        while (true)
+        {
+            for (int k = 0; k < nodes.Length; k++)
+            {
+                if (!received[k] && _notes![nodes[k] - 1].IsCompleted)
+                {
+                    return k;
+                }
+            }
+            if (Stopwatch.GetTimestamp() >= until)
+            {
+                break;
+            }
+            spin.SpinOnce(-1);
+        }
+        var tasks = new List<Task>();
+        var index = new List<int>();
+        for (int k = 0; k < nodes.Length; k++)
+        {
+            if (!received[k])
+            {
+                int i = nodes[k] - 1;
+                var task = _notes![i].AsTask();
+                _notes[i] = new ValueTask<uint>(task);   // the source is read once: the task stands for it now
+                tasks.Add(task);
+                index.Add(k);
+            }
+        }
+        int done = Task.WaitAny(tasks.ToArray(), _replyTimeout);
+        if (done < 0)
+        {
+            throw new TimeoutException($"nodes {string.Join(", ", index.Select(k => nodes[k]))} did not answer in {_replyTimeout.TotalSeconds:F0} s");
+        }
+        return index[done];
     }
 
     private uint Wait(TpPeerLink p)
     {
-        var note = p.Link.WaitNotificationAsync();
+        var note = Note(p);
         if (TpWire.SpinFor(ref note))
         {
-            return note.Result;
+            return Consume(p);
         }
         var task = note.AsTask();
+        _notes![p.Node - 1] = new ValueTask<uint>(task);
         if (!task.Wait(_replyTimeout))
         {
             throw new TimeoutException($"node {p.Node} ({p.Address}) did not answer in {_replyTimeout.TotalSeconds:F0} s");
         }
-        return task.Result;
+        return Consume(p);
     }
 
     private void WaitAck(TpPeerLink p)
@@ -350,6 +473,8 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
         _stop = stop;
         _device = device;
         long bytes = TpWire.BufferBytes(rows, hidden);
+        // Allocated once for the membership and never moved: a captured step's segments hold the
+        // inbox's and outbox's addresses (GpuEngine.StepSegments checks them before a replay).
         _inbox = TpWire.Allocate(bytes);
         _outbox = TpWire.Allocate(bytes);
         _inboxRegion = link.Register(_inbox);
@@ -365,6 +490,8 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     public async Task ExchangeAsync(CancellationToken ct) => _remote = await _link.ExchangeAsync(_inboxRegion, ct).ConfigureAwait(false);
 
     public IntPtr ReplyData => _outbox.Pointer + TpWire.DataAt;
+
+    public IntPtr InputData => _inbox.Pointer + TpWire.DataAt;
 
     private uint Wait()
     {
@@ -400,7 +527,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
             throw new InvalidDataException($"notification {note} where layer {layer}'s input was due");
         }
         TpWire.CheckHeader(_inbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows, "a worker");
-        return _inbox.Pointer + TpWire.DataAt;
+        return InputData;
     }
 
     public void Reply(int layer, bool ffn, int rows)

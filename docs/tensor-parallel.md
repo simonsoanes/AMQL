@@ -300,6 +300,33 @@ in two sentences why the sky is blue.", 60 greedy tokens on the single engine an
 | gemma-4-26b-a4b-nvfp4-gptq (routed experts whole, NVFP4 slices) | 2 | 60/60 | 0.43 | 30/30, 0 | 474 / 41.0 | 423 |
 | | 3 | 57/60 | 0.43 | 60/60, 1e-4 | 352 / 33.1 | 505 |
 
+**Which setting the 4-bit model needs** (2026-12-02, the same method: `tp-check.ps1 -NoBench`, the
+single engine and the cluster under the same environment, gemma-4-26b-a4b-nvfp4-gptq; "defaults"
+here is before the default below existed):
+
+| Setting | 2 nodes (`0`) | 3 nodes (`0,0`) |
+|---|---|---|
+| defaults (BF16-rounded prompt GEMMs, FP16 KV) | 60/60, top logit 0.433 | 57/60, 0.428 |
+| exact prefill alone (`AMQL_GPU_PREFILL=f32`, FP16 KV) | 60/60, 0.0012 | **60/60, 0.005** |
+| f32 KV alone (`AMQL_KV_FORMAT=f32`) | 60/60, 0.153 | 57/60, 0.363 |
+| both | 60/60, 0.0001 | 60/60, 0.0001 |
+
+The divergence comes from the prompt's rounding, not the cache's, so exact prefill alone is the
+smallest setting that gives 60/60, and FP16 KV (half f32's cache) is kept. **A distributed model
+with 4-bit weights now defaults to exact prefill** on every node (the coordinator sets it and the
+setting is mirrored, as any change of it is), unless `AMQL_GPU_PREFILL` is set; the plan says so
+(`ShardPlan.Defaults`: a `default:` line in `Describe`, `--tp-plan` and the server's cluster GET,
+`defaults` in its JSON; `tp: default: …` on the command line), and a session over the cluster's
+engine starts with it. Exact prefill costs prompt speed (FP32 SGEMM instead of BF16 tensor cores);
+it was not benchmarked here.
+
+With the default and no environment set, the clusters give the exact-prefill single engine's text:
+60/60 on 2 and on 3 nodes (top logit 0.0012 and 0.005, as above). Note what that is compared with:
+a single engine at *its* default (BF16 prompt GEMMs) gives other text from token 57 on, so against
+it both clusters now read 57/60 (top logit 0.338), where the 2-node cluster read 60/60 before. The
+default makes a cluster agree with one engine at exact prefill, whatever the split, not with one
+engine at BF16.
+
 Batches work as on one engine; the 4B over two nodes: 31.9 / 61.2 / 109.5 / 174.3 tok/s for 1 / 2 /
 4 / 8 sequences (one engine: 172 / 323 / 579 / 690).
 
@@ -626,6 +653,18 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
 - **Quantised models:** which of exact prefill and f32 KV removes the 3-node divergence is
   measured; a distributed model with 4-bit weights then defaults to that setting unless the user
   set one, and the plan says so.
+
+**The smaller points, built (2026-12-02).** Sliced patches add by row spans (a test keeps the old
+element loop and compares bit patterns). Partials of an operator with two or more worker holders
+are staged as they come (`ReceiveAny`) and added in node order; the copies are launched by the host
+action, so captured segments hold the same launches whatever the order (a GPU test: arrival in node
+order and in reverse give bit-identical logits). Measured on three processes on the one RTX 5090
+(`--tp-local 0,0`, bench pp64/tg128, two rounds interleaved), it gains nothing beyond noise: 0.8B
+tg128 43.5 / 42.7 tok/s before, 44.5 / 41.2 after, an exchange 421 / 420 µs before, 395 / 428
+after; 4B 25.6 / 27.6 before, 24.9 / 27.6 after, 561 / 510 µs before, 575 / 496 after. On one GPU
+the workers' partials come close together, so there is little to overlap. Captured segments record
+the link buffers' addresses and are captured again if one differs (a GPU test moves an inbox). The
+4-bit default is in [Measured](#measured).
 
 ### Rules for this round
 

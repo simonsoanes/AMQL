@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using Amql.Cluster.Transport;
 using Amql.Hf;
 using Amql.Inference;
@@ -459,6 +460,70 @@ public class TensorParallelTests
         }
     }
 
+    // The element-wise loop ApplySlicedPatch had before it worked by row spans: the reference.
+    private static void AddSlicedDeltaElementwise(float[] values, float[] delta, int fullRows, int fullCols, TensorSlice slice)
+    {
+        int rows = slice.Columns ? fullRows : slice.Count, cols = slice.Columns ? slice.Count : fullCols;
+        for (int r = 0; r < rows; r++)
+        {
+            long from = slice.Columns ? (long)r * fullCols + slice.Start : (long)(slice.Start + r) * fullCols;
+            long to = (long)r * cols;
+            for (int c = 0; c < cols; c++)
+            {
+                values[to + c] += delta[from + c];
+            }
+        }
+    }
+
+    [Fact]
+    public void A_Sliced_Patch_By_Rows_Is_Bit_Identical_To_The_Element_Loop()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var attn = full.Layers[0].Attention!;
+        var ffn = full.Layers[0].Ffn!.Dense!;
+        var operands = new[] { attn.QProj, attn.OProj, ffn.Up, ffn.Down };
+        var entries = new List<WeightPatchEntry>();
+        foreach (var operand in operands)
+        {
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            // Magnitudes that make every add round.
+            var delta = Enumerable.Range(0, (int)(shape[0] * shape[1])).Select(i => (float)(Math.Sin(i * 0.37) * Math.Pow(10, i % 7 - 3))).ToArray();
+            entries.Add(new WeightPatchEntry(operand.ObjectId, operand.TensorName, shape, delta));
+        }
+        var patch = WeightPatch.FromEntries(entries);
+        var unpatched = new WeightLoader(store);
+        int checkedRows = 0, checkedColumns = 0;
+        foreach (var operand in operands)
+        {
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            int rows = (int)shape[0], cols = (int)shape[1];
+            var whole = unpatched.ReadAsDevice(operand, rows, cols).Values;
+            var delta = entries.Single(e => e.TensorName == operand.TensorName && e.ObjectId == operand.ObjectId).Delta;
+            // At offset 0 and past it, whole and partial vector widths, a single row or column.
+            var slices = new[]
+            {
+                new TensorSlice(false, 0, rows / 2), new TensorSlice(false, 3, rows - 5), new TensorSlice(false, rows - 1, 1),
+                new TensorSlice(true, 0, cols / 2), new TensorSlice(true, 7, cols - 20), new TensorSlice(true, cols - 1, 1),
+            };
+            foreach (var slice in slices)
+            {
+                var loader = new WeightLoader(store, patch).WithSlices(new Dictionary<OperandRef, TensorSlice> { [operand] = slice });
+                int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
+                var expected = Cut(whole, rows, cols, slice);
+                AddSlicedDeltaElementwise(expected, delta, rows, cols, slice);
+                var actual = loader.ReadAsDevice(operand, sr, sc).Values;
+                Assert.Equal(expected.Select(BitConverter.SingleToInt32Bits), actual.Select(BitConverter.SingleToInt32Bits));
+                if (slice.Columns) { checkedColumns++; } else { checkedRows++; }
+            }
+        }
+        Assert.Equal(12, checkedRows);
+        Assert.Equal(12, checkedColumns);
+    }
+
     // ── the handshake ────────────────────────────────────────────────────────
 
     private static TpNode Node(string? key, Func<string, string, string?>? resolve = null) =>
@@ -485,6 +550,30 @@ public class TensorParallelTests
         var local = ShardPlanner.Build(Planner.Plan(container, "target", store), [1L << 30, 1L << 30, 1L << 30],
             new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) });
         Assert.Equal(local.Fingerprint, plan.Fingerprint);
+    }
+
+    [Fact]
+    public async Task A_Plan_Of_4_Bit_Weights_Says_It_Defaults_To_Exact_Prefill()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is { Length: > 0 })
+        {
+            return;   // set by whoever runs the tests: no default then
+        }
+        using var dir = new TempDir();
+        string source = Encode(dir, "qwen3");
+        string quantised = Path.Combine(dir.Path, "q");
+        QuantiseContainer.Transform(source, quantised, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest });
+        await using var node = Node("sesame");
+        var plain = await TpCluster.PlanAsync(source, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Empty(plain.Defaults);
+        Assert.DoesNotContain("default:", plain.Describe());
+        var plan = await TpCluster.PlanAsync(quantised, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Equal([TpCluster.QuantisedExactPrefill], plan.Defaults);
+        Assert.Contains("default: exact prefill", plan.Describe());
+        // The JSON (the server's cluster GET) carries it, and it does not change the fingerprint.
+        var back = ShardPlan.FromJson(plan.ToJson());
+        Assert.Equal(plan.Defaults, back.Defaults);
+        Assert.Equal(plan.Fingerprint, back.Fingerprint);
     }
 
     [Fact]
@@ -711,6 +800,14 @@ public class TensorParallelGpuTests : IDisposable
             Assert.Equal(shape.Length - 1, nodes.Sum(n => n.Memberships.Count));
             var tp = cluster.Engine;
             Assert.True(tp.IsDistributed);
+            if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 })
+            {
+                // 4-bit weights: exact prefill by default, on every node (mirrored), and a session over it starts so.
+                Assert.Equal(fp4 is not null, tp.ExactPrefill);
+                Assert.Equal(fp4 is not null, cluster.Plan.Defaults.Count > 0);
+                using var defaulted = cluster.OpenSession();
+                Assert.Equal(fp4 is not null, defaulted.ExactGpuPrefill);
+            }
             using var session = new DecodeSession(plan, store);
             var local = session.DeviceEngine()!;
             Assert.False(local.IsDistributed);
@@ -818,6 +915,157 @@ public class TensorParallelGpuTests : IDisposable
         }
         // Released: the nodes hold nothing.
         Assert.All(nodes, n => Assert.Empty(n.Memberships));
+    }
+
+    /// <summary>A coordinator's links with no worker behind them: every partial is read from
+    /// <see cref="Partial"/> (or a node's own buffer in <see cref="ByNode"/>), which the test may
+    /// move; partials of several workers come in node order or, with <see cref="Reverse"/>, the other way.</summary>
+    private sealed class MovableInboxLinks(int bytes) : ITpCoordinatorLinks
+    {
+        private int _id;
+        public IntPtr Outbox { get; } = GpuEngine.HostAlloc(bytes);
+        public IntPtr Partial { get; set; }
+        public IntPtr[]? ByNode { get; set; }
+        public bool Reverse { get; set; }
+        public int NextSequenceId() => ++_id;
+        public void Call(in TpCall call) { }
+        public IntPtr SendData => Outbox;
+        public void Send(int layer, bool ffn, int rows, int[] holders) { }
+        public IntPtr Receive(int node, int layer, bool ffn, int rows) => PartialData(node);
+        public IntPtr PartialData(int node) => ByNode?[node] ?? Partial;
+        public int ReceiveAny(int[] nodes, bool[] received, int layer, bool ffn, int rows)
+        {
+            int k = Reverse ? Array.LastIndexOf(received, false, nodes.Length - 1) : Array.IndexOf(received, false, 0, nodes.Length);
+            received[k] = true;
+            return k;
+        }
+        public void Fault(Exception cause) { }
+        public void EndPass() { }
+    }
+
+    [Fact]
+    public void Partials_Of_Several_Workers_Sum_Alike_In_Any_Order_Of_Arrival()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var options = new ShardOptions { PlannedContext = 256, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) };
+        long total = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
+        var plan = ShardPlanner.Build(full, [total, total, total], options);
+        Assert.Contains(Enumerable.Range(0, plan.Layers), l => plan.Holders(l, ffn: true).Count() == 2);
+        int count = GpuEngine.ChunkRowsFor(full) * full.HiddenSize;
+        var links = new MovableInboxLinks(count * 4);
+        // Each worker's partial its own values, of magnitudes whose sums round differently by order.
+        var buffers = new IntPtr[3];
+        try
+        {
+            for (int n = 1; n < 3; n++)
+            {
+                buffers[n] = GpuEngine.HostAlloc(count * 4);
+                int node = n;
+                Marshal.Copy(Enumerable.Range(0, count).Select(i => (float)(Math.Sin(i * 0.7 + node) * Math.Pow(10, (i + node) % 5 - 3))).ToArray(),
+                    0, buffers[n], count);
+            }
+            links.ByNode = buffers;
+            var slice = ShardSlicer.Slice(full, plan, 0);
+            using var engine = GpuEngine.CreateShard(new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links },
+                slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+            var (ids, _) = ArchZooTests.Golden("qwen3");
+            var prompt = ids.Take(9).ToArray();
+            float[] Run(bool reverse, out float[] step)
+            {
+                links.Reverse = reverse;
+                var seq = engine.NewSequence();
+                var logits = engine.Prefill(seq, prompt);
+                step = engine.Step(new[] { seq }, [Sampler.ArgMax(logits)])[0];
+                step = engine.Step(new[] { seq }, [Sampler.ArgMax(step)])[0];   // a replay of the captured step
+                engine.Release(seq);
+                return logits;
+            }
+            var inOrder = Run(false, out var stepInOrder);
+            var reversed = Run(true, out var stepReversed);
+            Assert.Equal(inOrder.Select(BitConverter.SingleToInt32Bits), reversed.Select(BitConverter.SingleToInt32Bits));
+            Assert.Equal(stepInOrder.Select(BitConverter.SingleToInt32Bits), stepReversed.Select(BitConverter.SingleToInt32Bits));
+        }
+        finally
+        {
+            foreach (var b in buffers)
+            {
+                GpuEngine.HostFree(b);
+            }
+            GpuEngine.HostFree(links.Outbox);
+        }
+    }
+
+    [Fact]
+    public void Captured_Segments_Are_Captured_Again_When_A_Receive_Buffer_Moves()
+    {
+        if (!GpuAvailable() || Environment.GetEnvironmentVariable("AMQL_TP_GRAPHS") is "0")
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var options = new ShardOptions { PlannedContext = 256, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) };
+        long total = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
+        var plan = ShardPlanner.Build(full, [total, total], options);
+        Assert.True(plan.HoldsAny(1));
+        int count = GpuEngine.ChunkRowsFor(full) * full.HiddenSize;
+        var links = new MovableInboxLinks(count * 4);
+        IntPtr a = GpuEngine.HostAlloc(count * 4), b = GpuEngine.HostAlloc(count * 4);
+        void Fill(IntPtr at, float value) => Marshal.Copy(Enumerable.Repeat(value, count).ToArray(), 0, at, count);
+        try
+        {
+            Fill(a, 0f);
+            Fill(b, 0f);
+            links.Partial = a;
+            var slice = ShardSlicer.Slice(full, plan, 0);
+            using var engine = GpuEngine.CreateShard(new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links },
+                slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+            var (ids, _) = ArchZooTests.Golden("qwen3");
+            var seq = engine.NewSequence();
+            engine.Reserve(seq, 64);   // no cache growth (which captures again on its own) in what follows
+            int token = Sampler.ArgMax(engine.Prefill(seq, ids.Take(5).ToArray()));
+            token = Sampler.ArgMax(engine.Step(new[] { seq }, [token])[0]);
+            Assert.Equal(1, engine.TpCaptures);
+            token = Sampler.ArgMax(engine.Step(new[] { seq }, [token])[0]);
+            Assert.Equal(1, engine.TpCaptures);   // replayed
+
+            // The partial moves; the old buffer would poison a replay that still read it.
+            Fill(a, float.NaN);
+            links.Partial = b;
+            var moved = engine.Step(new[] { seq }, [token])[0];
+            Assert.All(moved, v => Assert.True(float.IsFinite(v)));
+            Assert.Equal(2, engine.TpCaptures);
+
+            // And the replays do read the partial: poisoned where it now is, the logits are too.
+            engine.Step(new[] { seq }, [Sampler.ArgMax(moved)]);
+            Assert.Equal(2, engine.TpCaptures);
+            Fill(b, float.NaN);
+            var poisoned = engine.Step(new[] { seq }, [Sampler.ArgMax(moved)])[0];
+            Assert.Equal(2, engine.TpCaptures);
+            Assert.Contains(poisoned, float.IsNaN);
+            engine.Release(seq);
+        }
+        finally
+        {
+            GpuEngine.HostFree(a);
+            GpuEngine.HostFree(b);
+            GpuEngine.HostFree(links.Outbox);
+        }
     }
 
     [Fact]

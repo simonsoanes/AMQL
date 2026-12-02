@@ -181,24 +181,44 @@ public sealed partial class WeightLoader
         return (null, values);
     }
 
-    // A patch's (and an added delta's) values over the slice.
+    // A patch's (and an added delta's) values over the slice, by rows: a row slice is one
+    // contiguous run of the delta, a column slice one run per row. Each element is the same
+    // single f32 add as an element-wise loop (vector adds do not reorder or fuse), so the
+    // result is bit-identical to it.
     private void ApplySlicedPatch(OperandRef operand, float[] values, int fullRows, int fullCols, TensorSlice slice)
     {
+        static void AddInto(Span<float> to, ReadOnlySpan<float> from)
+        {
+            int i = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated)
+            {
+                int width = System.Numerics.Vector<float>.Count;
+                for (; i <= to.Length - width; i += width)
+                {
+                    (new System.Numerics.Vector<float>(to[i..]) + new System.Numerics.Vector<float>(from[i..])).CopyTo(to[i..]);
+                }
+            }
+            for (; i < to.Length; i++)
+            {
+                to[i] += from[i];
+            }
+        }
         void Add(float[] delta)
         {
             if (delta.LongLength != (long)fullRows * fullCols)
             {
                 throw new ContainerException($"a delta for '{operand.ObjectId}/{operand.TensorName}' holds {delta.Length} values, not {fullRows} x {fullCols}");
             }
-            int rows = slice.Columns ? fullRows : slice.Count, cols = slice.Columns ? slice.Count : fullCols;
-            for (int r = 0; r < rows; r++)
+            if (!slice.Columns)
             {
-                long from = slice.Columns ? (long)r * fullCols + slice.Start : (long)(slice.Start + r) * fullCols;
-                long to = (long)r * cols;
-                for (int c = 0; c < cols; c++)
-                {
-                    values[to + c] += delta[from + c];
-                }
+                int count = checked(slice.Count * fullCols);
+                AddInto(values.AsSpan(0, count), delta.AsSpan(checked(slice.Start * fullCols), count));
+                return;
+            }
+            int cols = slice.Count;
+            for (int r = 0; r < fullRows; r++)
+            {
+                AddInto(values.AsSpan(checked(r * cols), cols), delta.AsSpan(checked(r * fullCols + slice.Start), cols));
             }
         }
         if (_added.TryGetValue((operand.ObjectId, operand.TensorName), out var added))
