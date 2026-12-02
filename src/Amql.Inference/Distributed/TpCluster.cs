@@ -96,7 +96,7 @@ public sealed record TpNodeStatus(int Node, string Address, string Name, long Ca
 /// <see cref="DecodeSession"/> with <see cref="OpenSession"/>
 /// (<see cref="DecodeSession.UseDeviceEngine"/>), or use it directly (NewSequence, Prefill,
 /// StepInPlace, batches). What it cannot do it refuses by name: paging marks out, reading KV
-/// rows, drafting (no drafter or MTP head is loaded), calibration, taps, vision, plans that
+/// rows, calibration, taps, vision, plans that
 /// run by visit.
 /// </remarks>
 public sealed partial class TpCluster : IAsyncDisposable, IDisposable

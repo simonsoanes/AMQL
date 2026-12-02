@@ -188,10 +188,15 @@ behaves exactly as before.
 
 **What a distributed model does not do.** It is a chat model served by the batch scheduler like a local one
 (continuous batching, prompt prefixes kept and rewound, fork-and-vote, contrast, Entail adapters, tools,
-constraints, memory packs, `--kv-format`), with these exceptions, each also listed under `distributed.not_supported`
-in `GET /v1/models/{id}` (with `"speculation": false`, `"kv_disk": false`, `"images": false`):
+constraints, memory packs, `--kv-format`, and speculative decoding when the model has a drafter), with these
+exceptions, each also listed under `distributed.not_supported` in `GET /v1/models/{id}` (with `"kv_disk": false`,
+`"images": false`):
 
-- no speculative decoding: no drafter or MTP head is loaded across nodes, so suffix drafts do not run either;
+- speculative decoding is served as on a local model: a reply running alone drafts and verifies, batched replies
+  step. The drafter (an MTP layer, or one [attached](gemma-4.md#the-drafter)) runs whole on the coordinator, which
+  plans room for it; `GET /v1/models/{id}` reports `"speculation": true` when it runs (`false` without a drafter or
+  with `AMQL_MTP_DRAFTS=0`), and the load notes say so. See
+  [Tensor parallelism](tensor-parallel.md#built-speculative-decoding-2026-12-02) for what it costs on a cluster;
 - no prompt state paged to disk (`--kv-disk`, `kv_dir`): a mark cannot be saved from the nodes; kept prompts stay
   in GPU memory, as without `--kv-disk`;
 - no images: the vision tower does not run across nodes (the model loads, reading text);
@@ -530,6 +535,7 @@ takes its place at once. Up to 64 requests per model are accepted; past 8 they w
   the same token for token, greedy or sampled with a seed; on Qwen 3.5 4B they come 1.4–1.65x faster.
   `AMQL_MTP_DRAFTS=0` turns it off, `AMQL_SUFFIX_DRAFT=0` the context's drafts, and `AMQL_SERVER_TIMING=1` logs
   drafts kept and where a step's time goes. See [GPU inference performance](gpu-performance.md#speculative-decoding).
+  A [distributed model](#clusters) speculates the same way, its drafter on the coordinator.
 - **4-bit weights.** Point a model's `path` at a container compiled with `amql-cli quantise --format nvfp4` (or
   `mxfp4`) and the GPU engine runs its projections at 4 bits. On Qwen 3.5 4B decode is ~1.6x faster, and perplexity
   rises ~4% (NVFP4). Entail adapters are unaffected: they run their own programs over the tokens.
