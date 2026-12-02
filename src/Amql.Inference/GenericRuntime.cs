@@ -1236,7 +1236,7 @@ public sealed partial class GenericRuntime
     internal bool HasObservers =>
         OpTrace is not null || AttentionTrace is not null || FfnInputCapture is not null || FfnAdapter is not null ||
         AttentionContextCapture is not null || LayerNormTrace is not null || LogitLensTrace is not null ||
-        ExpertRoutingTrace is not null || _patches.Count > 0;
+        ExpertRoutingTrace is not null || SparseSelectionTrace is not null || _patches.Count > 0;
 
     public void ClearPatches() => _patches.Clear();
 

@@ -278,6 +278,7 @@ public sealed partial class GpuEngine : IDisposable
             long logitRows = worker ? plan.Output?.VocabSize ?? 0 : _vocab;   // a worker: its rows of a divided head, if any
             _logits = Alloc((long)MaxBatch * logitRows * 4);
             _batchTable = Alloc((long)_layers.Length * TableKinds * MaxBatch * 8);
+            AllocIndexScratch(rows);   // a layer with a block-sparse indexer only (GpuEngine.Indexed.cs)
             Check(Native.amqe_host_alloc(out _hostToken, MaxBatch * 4), "host alloc");
             Check(Native.amqe_host_alloc(out _hostLogits, (nuint)Math.Max(16, (long)MaxBatch * logitRows * 4)), "host alloc");
             Check(Native.amqe_host_alloc(out _hostPrefillLogits, (nuint)Math.Max(16, logitRows * 4)), "host alloc");
@@ -373,6 +374,10 @@ public sealed partial class GpuEngine : IDisposable
                     _maxHeads = Math.Max(_maxHeads, attn.NumQHeads);
                     _maxHeadDim = Math.Max(_maxHeadDim, attn.HeadDim);
                     ctxWidth = Math.Max(ctxWidth, attn.QDim);
+                    if (attn.Indexer is { } indexer)
+                    {
+                        ld.Index = UploadIndexer(weights, indexer);
+                    }
                 }
                 else if (lp.LinearAttention is { } lin)
                 {
@@ -562,9 +567,13 @@ public sealed partial class GpuEngine : IDisposable
         // The visit path's ops (above) run only there.
         foreach (var layer in plan.Layers)
         {
-            if (layer.Ngram is not null || layer.Attention?.Indexer is not null)
+            if (layer.Ngram is not null)
             {
-                return "block-sparse attention / n-gram embedding";
+                return "n-gram embedding";
+            }
+            if (layer.Attention is { Indexer: { } indexer } indexed && IndexRefusal(indexed, indexer) is { } why)
+            {
+                return why;
             }
             if (layer.LinearAttention is { SigmoidGate: true })
             {
@@ -704,28 +713,33 @@ public sealed partial class GpuEngine : IDisposable
     /// so it is refused.</summary>
     /// <param name="extended">The frequencies of a sequence past the length a
     /// context extension is for; without one, the same.</param>
-    private static (double[] InvFreq, double Scale)? RopeFor(AttentionOp attn, bool extended = false)
+    private static (double[] InvFreq, double Scale)? RopeFor(AttentionOp attn, bool extended = false) =>
+        RopeFor(attn.Position, attn.HeadDim, attn.RopeInterleaved, extended);
+
+    /// <summary><see cref="RopeFor(AttentionOp, bool)"/> for any head of <paramref name="headDim"/>
+    /// under <paramref name="position"/> (a block-sparse indexer's, too).</summary>
+    private static (double[] InvFreq, double Scale)? RopeFor(PositionPolicy position, int headDim, bool interleaved, bool extended = false)
     {
-        if (attn.Position is PositionNone)
+        if (position is PositionNone)
         {
             return null;
         }
-        if (attn.Position is PositionZeroTailRope zeroTail && !attn.RopeInterleaved)
+        if (position is PositionZeroTailRope zeroTail && !interleaved)
         {
             // Pairs (i, i + d/2) over the whole head; the tail's frequency is zero,
             // which rotates it by nothing.
-            var tail = new double[attn.HeadDim / 2];
-            for (int i = 0; i < zeroTail.RotatedPairs(attn.HeadDim); i++)
+            var tail = new double[headDim / 2];
+            for (int i = 0; i < zeroTail.RotatedPairs(headDim); i++)
             {
-                tail[i] = 1.0 / Math.Pow(zeroTail.Theta, 2.0 * i / attn.HeadDim);
+                tail[i] = 1.0 / Math.Pow(zeroTail.Theta, 2.0 * i / headDim);
             }
             return (tail, 1.0);
         }
-        (double theta, int width, RopeScaling? scaling) = attn.Position switch
+        (double theta, int width, RopeScaling? scaling) = position switch
         {
-            PositionRope r => (r.Theta, attn.HeadDim, r.Scaling),
-            PositionPartialRope p => (p.Theta, p.RotaryWidth(attn.HeadDim), p.Scaling),
-            _ => throw new UnsupportedOperatorException($"position policy {attn.Position.GetType().Name}"),
+            PositionRope r => (r.Theta, headDim, r.Scaling),
+            PositionPartialRope p => (p.Theta, p.RotaryWidth(headDim), p.Scaling),
+            _ => throw new UnsupportedOperatorException($"position policy {position.GetType().Name}"),
         };
         var shortSeq = RopeScaling.Frequencies(theta, width, scaling, 1);
         var longSeq = RopeScaling.Frequencies(theta, width, scaling, 1L << 22);
@@ -816,6 +830,7 @@ public sealed partial class GpuEngine : IDisposable
         foreach (var ptr in seq.K.Concat(seq.V).Concat(seq.State).Concat(seq.Conv).Concat(seq.MarkState ?? []).Concat(seq.MarkConv ?? [])
                      .Concat(seq.SnapState ?? []).Concat(seq.SnapConv ?? [])
                      .Concat(seq.MarkWinK ?? []).Concat(seq.MarkWinV ?? [])
+                     .Concat(seq.IxKeys ?? []).Concat(seq.IxBlocks ?? [])
                      .Concat([seq.Pos, seq.WinPos, seq.MtpK, seq.MtpV, seq.MtpPos, seq.MtpPending, seq.MarkMtpPending]))
         {
             if (ptr != IntPtr.Zero)
@@ -1301,6 +1316,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 sb.Append(";win").Append(_window);
             }
+            sb.Append(IndexGeometry());   // "" without a block-sparse indexer
             // Keys are stored rotated, so state is only good under the rotation that made it
             // (a context extension changes it without changing the container).
             var rope = new System.Text.StringBuilder();
@@ -1364,7 +1380,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             bytes += _hidden * 4L;   // the hidden state a drafter that reads the caches drafts from
         }
-        return bytes;
+        return bytes + IndexDeviceBytes(seq);
     }
 
     // A saved mark's header: its position, whether the drafter kept up, the exact rows.
@@ -1396,6 +1412,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 bytes += 2 * (Windowed(i) ? WinBytes(i, MarkWindow(seq)) : KvBytes(i, at, seq));
             }
+            bytes += IndexMarkBytes(i, at);
             if (seq.State[i] != IntPtr.Zero)
             {
                 bytes += _layers[i].StateBytes + _layers[i].ConvHistoryBytes;
@@ -1476,6 +1493,7 @@ public sealed partial class GpuEngine : IDisposable
                     Out(seq.K[i], KvBytes(i, at, seq));
                     Out(seq.V[i], KvBytes(i, at, seq));
                 }
+                IndexMarkRows(seq, i, at, Out);   // a block-sparse indexer's rows; nothing without one
                 if (seq.State[i] != IntPtr.Zero)
                 {
                     Out(seq.MarkState[i], _layers[i].StateBytes);
@@ -1570,6 +1588,7 @@ public sealed partial class GpuEngine : IDisposable
                         In(seq.K[i], KvBytes(i, at, seq));
                         In(seq.V[i], KvBytes(i, at, seq));
                     }
+                    IndexMarkRows(seq, i, at, In);
                     if (seq.State[i] != IntPtr.Zero)
                     {
                         seq.MarkState[i] = Alloc(_layers[i].StateBytes);
@@ -1695,7 +1714,7 @@ public sealed partial class GpuEngine : IDisposable
                 handle.Free();
             }
             bool drafting = _mtp is not null ? seq.MtpValid : _drafter is not null && start + rows == ids.Length;
-            _probeFrom = QueryProbe is null ? -1 : seq.Position;
+            _probeFrom = QueryProbe is null && BlockListProbe is null ? -1 : seq.Position;
             try
             {
                 if (_massOut != IntPtr.Zero)
@@ -2301,6 +2320,7 @@ public sealed partial class GpuEngine : IDisposable
             seq.MtpK = k;
             seq.MtpV = v;
         }
+        GrowIndex(seq, capacity);   // a block-sparse indexer's rows (GpuEngine.Indexed.cs); nothing without one
         seq.KvCapacity = capacity;
         // The decode attention's partial softmaxes: one slice per
         // amqe_attention_split_keys keys of capacity, for up to 8 query rows,
@@ -2349,6 +2369,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             handle.Free();
         }
+        UploadIndexTable(batch);   // nothing without a block-sparse indexer
     }
 
     private IntPtr Table(int layer, int kind) => _batchTable + (layer * TableKinds + kind) * MaxBatch * 8;
@@ -2924,7 +2945,17 @@ public sealed partial class GpuEngine : IDisposable
             float softcap = attn.LogitSoftcapping ?? 0f;
             int window = attn.Window is { } w ? (int)w : 0;
             long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
-            if (batch)
+            bool indexed = l.Index is not null;
+            if (indexed)
+            {
+                // Block-sparse: the indexer picks each row's blocks (GpuEngine.Indexed.cs).
+                if (kv is not null)
+                {
+                    throw new InvalidOperationException("block-sparse attention reads the sequence's own caches");
+                }
+                IndexedAttention(l, i, seqs, rows, hIn, inNorm, qkvWidth);
+            }
+            else if (batch)
             {
                 // Every sequence in one launch each: row r reads its own cache and position.
                 Check(Native.amqe_attn_prep_batch(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
@@ -2936,7 +2967,7 @@ public sealed partial class GpuEngine : IDisposable
                     Table(i, 2), rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap, window,
                     _attnPart, seqs.Max(s => Splits(s, i))), "attention");
             }
-            for (int s = 0; s < (batch ? 0 : seqs.Length); s++)
+            for (int s = 0; s < (batch || indexed ? 0 : seqs.Length); s++)
             {
                 var seq = seqs[s];
                 int n = batch ? 1 : rows;
@@ -3476,6 +3507,9 @@ public sealed partial class GpuEngine : IDisposable
 
         /// <summary>A tensor-parallel coordinator's routing of a layer whose experts are divided.</summary>
         public TpRouteDevice? TpRoute;
+
+        /// <summary>The attention's block-sparse indexer (GpuEngine.Indexed.cs), or null.</summary>
+        public IndexDevice? Index;
     }
 
     /// <summary>A layer's routed experts: gate and up rows of every expert end to
@@ -4171,6 +4205,11 @@ public sealed class GpuSequence
 
     internal IntPtr Pos;
     internal readonly IntPtr[] K, V, State, Conv;
+
+    // A block-sparse indexer's rows, by layer (null without one): its raw keys by position and
+    // its block keys by block, for IxCapacity positions (GpuEngine.Indexed.cs).
+    internal IntPtr[]? IxKeys, IxBlocks;
+    internal int IxCapacity;
 
     // On a distributed model: the id its workers know it by (-1 until it has one).
     internal int TpId = -1;

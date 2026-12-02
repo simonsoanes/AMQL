@@ -1,0 +1,454 @@
+using System.Runtime.InteropServices;
+using Amql.Vindex3;
+
+namespace Amql.Inference;
+
+// Block-sparse (indexed) softmax attention on the device (native/amql_cuda/amql_sparse.cu).
+//
+// A layer whose attention has a SparseIndexerOp runs, after the usual q/k/v projection and
+// prep (which append its KV rows as for any attention):
+//   1. the indexer's projection of the same normed input ([rows, (heads + 1)·d]);
+//   2. amqe_index_prep: its queries (per-head norm, the attention's rotary) to a scratch, its
+//      raw key appended to the sequence's index keys at the row's position, and the key of every
+//      block the rows complete (the mean of the block's raw keys, normed, rotated at the block's
+//      first position) to the sequence's block keys;
+//   3. amqe_index_select: each row's block list ([rows x topK], ascending) from the block scores;
+//   4. amqe_block_attention: the attention over each row's listed blocks and its tail.
+// Selection and attention are separate launches with the block list between them. A layer
+// without an indexer launches none of this; the engine allocates none of it for a model
+// without one.
+//
+// The per-sequence state (raw keys by position, block keys by block) is append-only like the
+// KV cache: rows and complete blocks before a mark never change, a block is written again when
+// a later pass completes it, and a block is only read once the row completing it has run. So
+// mark, rewind, verify/accept and reset need no copies; growth, fork and paging carry it.
+public sealed partial class GpuEngine
+{
+    /// <summary>A layer's indexer on the device.</summary>
+    private sealed class IndexDevice
+    {
+        public required SparseIndexerOp Op { get; init; }
+        public required DeviceMatrix Qk { get; init; }   // [(heads + 1)·d, hidden]
+        public required IntPtr QNormW, KNormW;
+        public IntPtr InvFreq, InvFreqLong;
+        public int RopePairs;
+        public double RopeScale = 1.0;
+        public int Width => (Op.Heads + 1) * Op.HeadDim;
+        public int TopK => Op.BlockTopK;
+        public int Ratio => Op.CompressRatio;
+    }
+
+    // Scratch, allocated only when a layer has an indexer: the indexer's projection and queries,
+    // the block lists, the block scores (grown with the caches), the attention's partial softmaxes,
+    // and a batch's pointers (index keys, block keys, rotary) by layer.
+    private IntPtr _ixProj, _ixQ, _ixSel, _ixScores, _ixPart, _ixTable;
+    private long _ixLd;              // scores per row the scratch holds
+    private int _ixScoreRows;        // rows one selection launch takes
+    private int _ixAttnRows;         // rows one attention launch takes
+    private int _ixRatioMin;
+    private const int IxTableKinds = 3;
+    private const long IxScoreBudget = 16L << 20;   // floats of block scores a prompt's selection holds at once
+    private const long IxPartBudget = 16L << 20;    // floats of partial softmaxes a prompt's attention holds at once
+
+    private bool HasIndex => _ixProj != IntPtr.Zero;
+
+    /// <summary>Why the engine cannot run this layer's indexed attention, or null.</summary>
+    private static string? IndexRefusal(AttentionOp attn, SparseIndexerOp ix)
+    {
+        if (attn.Window is not null)
+        {
+            return "block-sparse attention with a sliding window";
+        }
+        if (ix.Position is PositionRope { Mrope: not null } or PositionPartialRope { Mrope: not null })
+        {
+            return "block-sparse attention over multimodal positions";
+        }
+        if (ix.Heads < 1 || ix.HeadDim < 1 || ix.CompressRatio < 1 || ix.BlockTopK < 1)
+        {
+            return "block-sparse attention geometry";
+        }
+        if ((long)ix.Heads * ix.HeadDim * 4 > 96 * 1024)
+        {
+            return "a block-sparse indexer wider than the scoring kernel's shared memory";
+        }
+        try
+        {
+            RopeFor(ix.Position, ix.HeadDim, ix.RopeInterleaved);
+        }
+        catch (UnsupportedOperatorException ex)
+        {
+            return $"block-sparse indexer: {ex.Message}";
+        }
+        return null;
+    }
+
+    private IndexDevice UploadIndexer(WeightLoader weights, SparseIndexerOp ix)
+    {
+        var device = new IndexDevice
+        {
+            Op = ix,
+            Qk = Matrix(weights, ix.QkProj, (ix.Heads + 1) * ix.HeadDim, _hidden, project: true),
+            QNormW = Vector(weights, ix.QNorm, ix.HeadDim),
+            KNormW = Vector(weights, ix.KNorm, ix.HeadDim),
+        };
+        if (RopeFor(ix.Position, ix.HeadDim, ix.RopeInterleaved) is { } r)
+        {
+            device.InvFreq = UploadFloats(r.InvFreq.Select(f => (float)f).ToArray());
+            device.RopePairs = r.InvFreq.Length;
+            device.RopeScale = r.Scale;
+            device.InvFreqLong = device.InvFreq;
+            var beyond = ix.Position switch
+            {
+                PositionRope p => p.Scaling?.EngageBeyond,
+                PositionPartialRope p => p.Scaling?.EngageBeyond,
+                _ => null,
+            };
+            if (beyond is not null && RopeFor(ix.Position, ix.HeadDim, ix.RopeInterleaved, extended: true) is { } longer)
+            {
+                device.InvFreqLong = UploadFloats(longer.InvFreq.Select(f => (float)f).ToArray());
+            }
+        }
+        return device;
+    }
+
+    private static IntPtr IndexFreq(IndexDevice ix, GpuSequence seq) => seq.Extended ? ix.InvFreqLong : ix.InvFreq;
+
+    /// <summary>The indexer's scratch for prompts of <paramref name="rows"/> rows (none without an indexer).</summary>
+    private void AllocIndexScratch(long rows)
+    {
+        // Layers that attend under a block list (their attention's indexer says how), and
+        // layers that select one (they hold the indexer itself).
+        var attending = _layers.Where(l => l.Plan.Attention?.Indexer is not null).ToList();
+        var selecting = _layers.Where(l => l.Index is not null).ToList();
+        if (attending.Count == 0 && selecting.Count == 0)
+        {
+            return;
+        }
+        int topK = attending.Select(l => l.Plan.Attention!.Indexer!.BlockTopK).Concat(selecting.Select(l => l.Index!.TopK)).Max();
+        _ixSel = Alloc(rows * topK * 4);
+        if (attending.Count > 0)
+        {
+            long perRow = attending.Max(l => IndexNative.amqe_block_attention_part(1, l.Plan.Attention!.NumQHeads, l.Plan.Attention.HeadDim,
+                l.Plan.Attention.Indexer!.BlockTopK, l.Plan.Attention.Indexer.CompressRatio));
+            _ixAttnRows = (int)Math.Clamp(IxPartBudget / Math.Max(1, perRow), MaxBatch, rows);
+            _ixPart = Alloc(_ixAttnRows * perRow * 4);
+        }
+        if (selecting.Count == 0)
+        {
+            return;
+        }
+        int width = selecting.Max(l => l.Index!.Width);
+        int queries = selecting.Max(l => l.Index!.Op.Heads * l.Index!.Op.HeadDim);
+        _ixRatioMin = selecting.Min(l => l.Index!.Ratio);
+        _ixProj = Alloc(rows * width * 4);
+        _ixQ = Alloc(rows * queries * 4);
+        _ixTable = Alloc((long)_layers.Length * IxTableKinds * MaxBatch * 8);
+        EnsureIndexScores(1024);
+    }
+
+    /// <summary>Block scores for sequences up to <paramref name="capacity"/> positions. A
+    /// captured graph holds the scratch's address, so growing it makes the graph stale.</summary>
+    private void EnsureIndexScores(int capacity)
+    {
+        long ld = capacity / _ixRatioMin + 1;
+        if (ld <= _ixLd)
+        {
+            return;
+        }
+        int rows = (int)Math.Clamp(IxScoreBudget / ld, MaxBatch, _chunkRows);
+        Check(Native.amqe_sync(_engine), "index scores");
+        var scores = Alloc(rows * ld * 4);   // the new one first: with no room for it the old one still stands
+        if (_ixScores != IntPtr.Zero)
+        {
+            Free(_ixScores);
+        }
+        _ixScores = scores;
+        _ixLd = ld;
+        _ixScoreRows = rows;
+        _graphReady = false;
+    }
+
+    // Bytes of a layer's index keys (one row per position) and block keys (one row per block).
+    private static long IndexKeyBytes(IndexDevice ix, long positions) => positions * ix.Op.HeadDim * 4L;
+    private static long IndexBlockBytes(IndexDevice ix, long positions) => (positions / ix.Ratio) * ix.Op.HeadDim * 4L;
+
+    /// <summary>Grows the sequence's index keys and block keys with its KV caches, keeping its rows.</summary>
+    private void GrowIndex(GpuSequence seq, int capacity)
+    {
+        if (!HasIndex || capacity <= seq.IxCapacity)
+        {
+            return;
+        }
+        seq.IxKeys ??= new IntPtr[_layers.Length];
+        seq.IxBlocks ??= new IntPtr[_layers.Length];
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (_layers[i].Index is not { } ix)
+            {
+                continue;
+            }
+            var keys = Alloc(IndexKeyBytes(ix, capacity));
+            var blocks = Alloc(IndexBlockBytes(ix, capacity) + ix.Op.HeadDim * 4L);
+            if (seq.IxKeys[i] != IntPtr.Zero)
+            {
+                long used = IndexKeyBytes(ix, seq.Position), usedBlocks = IndexBlockBytes(ix, seq.Position);
+                if (used > 0)
+                {
+                    Check(Native.amqe_copy_async(_engine, keys, seq.IxKeys[i], (nuint)used, 3), "index grow");
+                }
+                if (usedBlocks > 0)
+                {
+                    Check(Native.amqe_copy_async(_engine, blocks, seq.IxBlocks[i], (nuint)usedBlocks, 3), "index grow");
+                }
+                Check(Native.amqe_sync(_engine), "index grow");
+                Free(seq.IxKeys[i]);
+                Free(seq.IxBlocks[i]);
+            }
+            seq.IxKeys[i] = keys;
+            seq.IxBlocks[i] = blocks;
+        }
+        seq.IxCapacity = capacity;
+        EnsureIndexScores(capacity);
+    }
+
+    /// <summary>The fork's index rows: the source's up to <paramref name="at"/>.</summary>
+    private void ForkIndex(GpuSequence source, GpuSequence seq, int at)
+    {
+        if (!HasIndex)
+        {
+            return;
+        }
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (_layers[i].Index is not { } ix)
+            {
+                continue;
+            }
+            long keys = IndexKeyBytes(ix, at), blocks = IndexBlockBytes(ix, at);
+            if (keys > 0)
+            {
+                Check(Native.amqe_copy_async(_engine, seq.IxKeys![i], source.IxKeys![i], (nuint)keys, 3), "fork");
+            }
+            if (blocks > 0)
+            {
+                Check(Native.amqe_copy_async(_engine, seq.IxBlocks![i], source.IxBlocks![i], (nuint)blocks, 3), "fork");
+            }
+        }
+    }
+
+    /// <summary>Bytes a saved mark at <paramref name="at"/> holds for layer i's indexer (0 without one).</summary>
+    private long IndexMarkBytes(int i, long at) =>
+        _layers[i].Index is { } ix ? IndexKeyBytes(ix, at) + IndexBlockBytes(ix, at) : 0;
+
+    /// <summary>Layer i's index rows before the mark, through <paramref name="io"/> (a save
+    /// writes them, a restore reads them back), after the layer's KV rows.</summary>
+    private void IndexMarkRows(GpuSequence seq, int i, long at, Action<IntPtr, long> io)
+    {
+        if (_layers[i].Index is not { } ix)
+        {
+            return;
+        }
+        io(seq.IxKeys![i], IndexKeyBytes(ix, at));
+        io(seq.IxBlocks![i], IndexBlockBytes(ix, at));
+    }
+
+    /// <summary>What a saved mark's index rows depend on, for <see cref="MarkGeometry"/> ("" without an indexer).</summary>
+    private string IndexGeometry()
+    {
+        if (!HasIndex)
+        {
+            return "";
+        }
+        var sb = new System.Text.StringBuilder(";ix");
+        foreach (var layer in _layers)
+        {
+            sb.Append(layer.Index is { } ix ? $"{ix.Op.HeadDim}/{ix.Ratio}" : "-").Append(',');
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Device bytes a sequence's index rows take at its capacity.</summary>
+    private long IndexDeviceBytes(GpuSequence seq)
+    {
+        long bytes = 0;
+        for (int i = 0; HasIndex && i < _layers.Length; i++)
+        {
+            if (_layers[i].Index is { } ix && seq.IxKeys?[i] is { } k && k != IntPtr.Zero)
+            {
+                bytes += IndexKeyBytes(ix, seq.IxCapacity) + IndexBlockBytes(ix, seq.IxCapacity) + ix.Op.HeadDim * 4L;
+            }
+        }
+        return bytes;
+    }
+
+    /// <summary>A batch's index pointers, where amqe_index_prep_batch and amqe_index_select read them.</summary>
+    private void UploadIndexTable(GpuSequence[] batch)
+    {
+        if (!HasIndex)
+        {
+            return;
+        }
+        var table = new long[_layers.Length * IxTableKinds * MaxBatch];
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (_layers[i].Index is not { } ix)
+            {
+                continue;
+            }
+            for (int r = 0; r < batch.Length; r++)
+            {
+                int at = i * IxTableKinds * MaxBatch + r;
+                table[at] = batch[r].IxKeys![i];
+                table[at + MaxBatch] = batch[r].IxBlocks![i];
+                table[at + 2 * MaxBatch] = IndexFreq(ix, batch[r]);
+            }
+        }
+        var handle = GCHandle.Alloc(table, GCHandleType.Pinned);
+        try
+        {
+            Check(Native.amqe_upload(_engine, _ixTable, handle.AddrOfPinnedObject(), (nuint)(table.Length * 8)), "index table");
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    private IntPtr IxTable(int layer, int kind) => _ixTable + (layer * IxTableKinds + kind) * MaxBatch * 8;
+
+    /// <summary>
+    /// Layer i's attention with its indexer over the rows (one sequence's, or one row each of a
+    /// batch): the KV prep as for any attention, the indexer's prep, the selection of each row's
+    /// blocks into <c>_ixSel</c>, and the attention over them into <c>_ctx</c>.
+    /// <paramref name="hIn"/> is the attention's input, normed by <paramref name="inNorm"/> when given.
+    /// </summary>
+    private void IndexedAttention(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr hIn,
+        (IntPtr, IntPtr, float, float, int)? inNorm, int qkvWidth)
+    {
+        var attn = l.Plan.Attention!;
+        bool batch = seqs.Length > 1;
+        IntPtr qNormW = l.QNormRow ? IntPtr.Zero : l.QNormW, kNormW = l.KNormRow ? IntPtr.Zero : l.KNormW;
+        int rope = l.InvFreq != IntPtr.Zero ? 1 : 0;
+        if (batch)
+        {
+            Check(Native.amqe_attn_prep_batch(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
+                attn.OutputGate ? 1 : 0, _q, _gate, Table(i, 0), Table(i, 1), Table(i, 2),
+                qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
+                Table(i, 5), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, rope, l.VNormEps), "attn prep");
+        }
+        else
+        {
+            var seq = seqs[0];
+            Check(Native.amqe_attn_prep(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads,
+                attn.HeadDim, attn.OutputGate ? 1 : 0, _q, _gate, seq.K[i], seq.V[i], seq.Pos,
+                qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
+                InvFreq(l, seq), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, rope, l.VNormEps), "attn prep");
+        }
+        IndexSelect(l, i, seqs, rows, hIn, inNorm);
+        BlockAttention(l, i, seqs, rows, _ixSel, _ctx);
+    }
+
+    /// <summary>The indexer over the rows: its prep (queries, keys, the blocks they complete)
+    /// and each row's block list into <c>_ixSel</c> ([rows x topK]).</summary>
+    private void IndexSelect(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr hIn,
+        (IntPtr, IntPtr, float, float, int)? inNorm)
+    {
+        var ix = l.Index!;
+        var op = ix.Op;
+        bool batch = seqs.Length > 1;
+        int hd = op.HeadDim, rope = ix.InvFreq != IntPtr.Zero ? 1 : 0;
+        float eps = (float)op.Eps, scale = (float)(1.0 / Math.Sqrt(hd));
+        Linear(ix.Qk, hIn, _hidden, rows, _ixProj, ix.Width, IntPtr.Zero, norm: inNorm, what: "indexer");
+        if (batch)
+        {
+            Check(IndexNative.amqe_index_prep_batch(_engine, _ixProj, ix.Width, rows, op.Heads, hd, _ixQ,
+                IxTable(i, 0), IxTable(i, 1), Table(i, 2), ix.Ratio, ix.QNormW, ix.KNormW, op.NormWeightOffset, eps,
+                IxTable(i, 2), ix.RopePairs, ix.RopeScale, op.RopeInterleaved ? 1 : 0, rope), "index prep");
+            Check(IndexNative.amqe_index_select(_engine, _ixQ, op.Heads, hd, IntPtr.Zero, IxTable(i, 1), IntPtr.Zero, Table(i, 2),
+                0, rows, ix.Ratio, ix.TopK, scale, _ixScores, _ixLd, _ixSel), "index select");
+            return;
+        }
+        var seq = seqs[0];
+        Check(IndexNative.amqe_index_prep(_engine, _ixProj, ix.Width, rows, op.Heads, hd, _ixQ,
+            seq.IxKeys![i], seq.IxBlocks![i], seq.Pos, ix.Ratio, ix.QNormW, ix.KNormW, op.NormWeightOffset, eps,
+            IndexFreq(ix, seq), ix.RopePairs, ix.RopeScale, op.RopeInterleaved ? 1 : 0, rope), "index prep");
+        for (int r0 = 0; r0 < rows; r0 += _ixScoreRows)
+        {
+            int n = Math.Min(_ixScoreRows, rows - r0);
+            Check(IndexNative.amqe_index_select(_engine, _ixQ + (nint)((long)r0 * op.Heads * hd * 4), op.Heads, hd,
+                seq.IxBlocks[i], IntPtr.Zero, seq.Pos, IntPtr.Zero, r0, n, ix.Ratio, ix.TopK, scale,
+                _ixScores, _ixLd, _ixSel + (nint)((long)r0 * ix.TopK * 4)), "index select");
+        }
+        if (_probeFrom >= 0 && BlockListProbe is { } probe)
+        {
+            // Prompt chunks only: never inside a captured graph.
+            var lists = new int[rows * ix.TopK];
+            Download(lists, _ixSel);
+            probe(i, _probeFrom, lists);
+        }
+    }
+
+    /// <summary>Research and test hook: when set, every block-sparse layer hands out its block
+    /// lists as a prompt chunk runs (layer, position of the chunk's first row, [rows x topK]
+    /// block indices, ascending, -1 past a row's count). Not called for decode steps or verifies.</summary>
+    public Action<int, int, int[]>? BlockListProbe { get; set; }
+
+    /// <summary>The layer's attention (of the heads this engine holds) over each row's block
+    /// list in <paramref name="sel"/>, from <c>_q</c> (and <c>_gate</c>) into <paramref name="ctx"/>.</summary>
+    private void BlockAttention(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr sel, IntPtr ctx)
+    {
+        var attn = l.Plan.Attention!;
+        var ix = attn.Indexer!;   // its geometry: a node attending under another's selection holds no indexer
+        int topK = ix.BlockTopK, ratio = ix.CompressRatio;
+        float softcap = attn.LogitSoftcapping ?? 0f;
+        long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
+        if (seqs.Length > 1)
+        {
+            Check(IndexNative.amqe_block_attention(_engine, _q, IntPtr.Zero, IntPtr.Zero, Table(i, 0), Table(i, 1),
+                attn.OutputGate ? _gate : IntPtr.Zero, ctx, IntPtr.Zero, Table(i, 2), 0, rows,
+                attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap, sel, topK, ratio, _ixPart), "block attention");
+            return;
+        }
+        var seq = seqs[0];
+        for (int r0 = 0; r0 < rows; r0 += _ixAttnRows)
+        {
+            int n = Math.Min(_ixAttnRows, rows - r0);
+            nint at = (nint)(r0 * qRow);
+            Check(IndexNative.amqe_block_attention(_engine, _q + at, seq.K[i], seq.V[i], IntPtr.Zero, IntPtr.Zero,
+                attn.OutputGate ? _gate + at : IntPtr.Zero, ctx + at, seq.Pos, IntPtr.Zero, r0, n,
+                attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap,
+                sel + (nint)((long)r0 * topK * 4), topK, ratio, _ixPart), "block attention");
+        }
+    }
+
+    private static class IndexNative
+    {
+        private const string Lib = "amql_cuda";
+
+        [DllImport(Lib)]
+        public static extern int amqe_index_prep(IntPtr e, IntPtr proj, int ldp, int rows, int heads, int d,
+            IntPtr q, IntPtr keys, IntPtr blocks, IntPtr pos, int ratio,
+            IntPtr qNormW, IntPtr kNormW, float normOff, float normEps,
+            IntPtr invFreq, int pairs, double ropeScale, int interleaved, int rope);
+
+        [DllImport(Lib)]
+        public static extern int amqe_index_prep_batch(IntPtr e, IntPtr proj, int ldp, int batch, int heads, int d,
+            IntPtr q, IntPtr keyTab, IntPtr blockTab, IntPtr poss, int ratio,
+            IntPtr qNormW, IntPtr kNormW, float normOff, float normEps,
+            IntPtr freqTab, int pairs, double ropeScale, int interleaved, int rope);
+
+        [DllImport(Lib)]
+        public static extern int amqe_index_select(IntPtr e, IntPtr q, int heads, int d,
+            IntPtr blocks, IntPtr blockTab, IntPtr pos, IntPtr poss, int row0, int rows,
+            int ratio, int topK, float scale, IntPtr scores, long ldScores, IntPtr sel);
+
+        [DllImport(Lib)]
+        public static extern long amqe_block_attention_part(int rows, int hq, int d, int topK, int ratio);
+
+        [DllImport(Lib)]
+        public static extern int amqe_block_attention(IntPtr e, IntPtr q, IntPtr kCache, IntPtr vCache,
+            IntPtr kCaches, IntPtr vCaches, IntPtr gate, IntPtr output,
+            IntPtr pos, IntPtr poss, int row0, int rows, int hq, int hkv, int d,
+            float scale, float softcap, IntPtr sel, int topK, int ratio, IntPtr part);
+    }
+}

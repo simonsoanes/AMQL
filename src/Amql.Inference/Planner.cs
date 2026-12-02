@@ -125,10 +125,13 @@ public static partial class Planner
         {
             throw new ContainerException($"component '{componentId}': the n-gram embedding names layers outside the stack");
         }
-        if ((surface.SparseAttention is not null || surface.NgramEmbedding is not null) && surface.HyperConnections is null)
+        // Block-sparse attention is a softmax attention's own operator (its indexer reads the
+        // attention's input and selects its keys), so it stands under any residual; the n-gram
+        // embedding writes into the residual streams and is judged only inside them.
+        if (surface.NgramEmbedding is not null && surface.HyperConnections is null)
         {
             throw new UnsupportedOperatorException(
-                $"component '{componentId}': block-sparse attention and the n-gram embedding are judged only inside a multi-stream gated residual");
+                $"component '{componentId}': the n-gram embedding is judged only inside a multi-stream gated residual");
         }
 
         // Under a gated residual, its final mixer stands where the final norm does.

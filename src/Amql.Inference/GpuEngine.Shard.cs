@@ -825,7 +825,12 @@ public sealed partial class GpuEngine
             float softcap = attn.LogitSoftcapping ?? 0f;
             int window = attn.Window is { } w ? (int)w : 0;
             long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
-            if (batch)
+            if (l.Index is not null)
+            {
+                // Block-sparse attention whole on this node: its indexer here too (GpuEngine.Indexed.cs).
+                IndexedAttention(l, i, seqs, rows, hIn, null, qkvWidth);
+            }
+            else if (batch)
             {
                 Check(Native.amqe_attn_prep_batch(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
                     attn.OutputGate ? 1 : 0, _q, _gate, Table(i, 0), Table(i, 1), Table(i, 2),
