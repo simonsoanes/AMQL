@@ -36,6 +36,9 @@ public sealed class TpNodeOptions
 
     /// <summary>Where the node says what it does (joins, leaves, refusals); null is quiet.</summary>
     public Action<string>? Log { get; init; }
+
+    /// <summary>Takes training memberships (TpNode.Training.cs); null refuses them by name.</summary>
+    public ITpTrainingHost? Training { get; init; }
 }
 
 /// <summary>One cluster a node is a member of: what it holds and for whom.</summary>
@@ -63,7 +66,7 @@ public sealed class TpMembership
 /// drops or the coordinator is silent past the timeout. It holds any number of memberships
 /// at once, one per cluster.
 /// </summary>
-public sealed class TpNode : IAsyncDisposable
+public sealed partial class TpNode : IAsyncDisposable
 {
     private readonly LinkListener _listener;
     private readonly TpNodeOptions _options;
@@ -165,6 +168,12 @@ public sealed class TpNode : IAsyncDisposable
                     return;   // the coordinator went away after asking (a plan printed, say)
                 }
                 var join = JsonSerializer.Deserialize<TpJoin>(body)!;
+                if (join.Kind == TpJoin.TrainingKind)
+                {
+                    // A training membership is served whole by TpNode.Training.cs.
+                    ServeTraining(link, control, join, peer, ct);
+                    return;
+                }
                 try
                 {
                     if (Resolve(join.ContainerPath, join.ContainerName, join.Identity, out string path) is { } refusal)
@@ -418,6 +427,22 @@ internal sealed class TpJoin
     public string Fingerprint { get; set; } = "";
     public int ChunkRows { get; set; }
     public int Hidden { get; set; }
+
+    // ── a training membership (TpNode.Training.cs); empty for inference ──
+    public const string TrainingKind = "train";
+
+    public string Kind { get; set; } = "";
+
+    /// <summary>The training host's own settings (opaque to the node service).</summary>
+    public string? Training { get; set; }
+
+    /// <summary>Bytes of the largest training message either side sends.</summary>
+    public long MessageBytes { get; set; }
+
+    /// <summary>How long a training member waits for the coordinator's next request (at
+    /// least the node's own coordinator timeout): a step can keep the coordinator busy for
+    /// minutes between two requests to one worker.</summary>
+    public int IdleSeconds { get; set; }
 
     public ShardOptions Options(OperandStore store) => new()
     {
