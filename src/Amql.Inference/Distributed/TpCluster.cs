@@ -477,6 +477,9 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             throw new TpException($"node {p.Node} ({p.Address}) could not join: {System.Text.Encoding.UTF8.GetString(body)}");
         }
+        // The receive buffers are allocated once, here, and never replaced for the cluster's life
+        // (nor is the send buffer): a captured step's segments hold their addresses, and
+        // GpuEngine.StepSegments records them at capture and captures again if one differs.
         p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden));
         p.InboxRegion = p.Link.Register(p.Inbox);
         p.Remote = await p.Link.ExchangeAsync(p.InboxRegion, ct).ConfigureAwait(false);

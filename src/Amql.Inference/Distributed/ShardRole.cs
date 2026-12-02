@@ -51,6 +51,10 @@ internal interface ITpCoordinatorLinks
     /// <summary>Waits for one worker's partial output for the operator; host memory, valid until the next send.</summary>
     IntPtr Receive(int node, int layer, bool ffn, int rows);
 
+    /// <summary>Where <see cref="Receive"/> puts the worker's partial: fixed for the cluster's life
+    /// (a captured step holds it; <see cref="GpuEngine"/> checks it before a replay).</summary>
+    IntPtr PartialData(int node);
+
     /// <summary>A pass failed part way: the workers are left mid-pass, so nothing more can run.</summary>
     void Fault(Exception cause);
 
@@ -63,6 +67,10 @@ internal interface ITpWorkerLinks
 {
     /// <summary>Waits for the operator's input; host memory (rows × hidden f32).</summary>
     IntPtr ReceiveData(int layer, bool ffn, int rows);
+
+    /// <summary>Where <see cref="ReceiveData"/> puts the input: fixed for the membership's life
+    /// (a captured step holds it; <see cref="GpuEngine"/> checks it before a replay).</summary>
+    IntPtr InputData { get; }
 
     /// <summary>Host memory the engine puts its partial output in before <see cref="Reply"/>.</summary>
     IntPtr ReplyData { get; }

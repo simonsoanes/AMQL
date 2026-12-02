@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using Amql.Cluster.Transport;
 using Amql.Hf;
 using Amql.Inference;
@@ -882,6 +883,86 @@ public class TensorParallelGpuTests : IDisposable
         }
         // Released: the nodes hold nothing.
         Assert.All(nodes, n => Assert.Empty(n.Memberships));
+    }
+
+    /// <summary>A coordinator's links with no worker behind them: every partial is read from
+    /// <see cref="Partial"/>, which the test may move.</summary>
+    private sealed class MovableInboxLinks(int bytes) : ITpCoordinatorLinks
+    {
+        private int _id;
+        public IntPtr Outbox { get; } = GpuEngine.HostAlloc(bytes);
+        public IntPtr Partial { get; set; }
+        public int NextSequenceId() => ++_id;
+        public void Call(in TpCall call) { }
+        public IntPtr SendData => Outbox;
+        public void Send(int layer, bool ffn, int rows, int[] holders) { }
+        public IntPtr Receive(int node, int layer, bool ffn, int rows) => Partial;
+        public IntPtr PartialData(int node) => Partial;
+        public void Fault(Exception cause) { }
+        public void EndPass() { }
+    }
+
+    [Fact]
+    public void Captured_Segments_Are_Captured_Again_When_A_Receive_Buffer_Moves()
+    {
+        if (!GpuAvailable() || Environment.GetEnvironmentVariable("AMQL_TP_GRAPHS") is "0")
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var options = new ShardOptions { PlannedContext = 256, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) };
+        long total = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
+        var plan = ShardPlanner.Build(full, [total, total], options);
+        Assert.True(plan.HoldsAny(1));
+        int count = GpuEngine.ChunkRowsFor(full) * full.HiddenSize;
+        var links = new MovableInboxLinks(count * 4);
+        IntPtr a = GpuEngine.HostAlloc(count * 4), b = GpuEngine.HostAlloc(count * 4);
+        void Fill(IntPtr at, float value) => Marshal.Copy(Enumerable.Repeat(value, count).ToArray(), 0, at, count);
+        try
+        {
+            Fill(a, 0f);
+            Fill(b, 0f);
+            links.Partial = a;
+            var slice = ShardSlicer.Slice(full, plan, 0);
+            using var engine = GpuEngine.CreateShard(new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links },
+                slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+            var (ids, _) = ArchZooTests.Golden("qwen3");
+            var seq = engine.NewSequence();
+            engine.Reserve(seq, 64);   // no cache growth (which captures again on its own) in what follows
+            int token = Sampler.ArgMax(engine.Prefill(seq, ids.Take(5).ToArray()));
+            token = Sampler.ArgMax(engine.Step(new[] { seq }, [token])[0]);
+            Assert.Equal(1, engine.TpCaptures);
+            token = Sampler.ArgMax(engine.Step(new[] { seq }, [token])[0]);
+            Assert.Equal(1, engine.TpCaptures);   // replayed
+
+            // The partial moves; the old buffer would poison a replay that still read it.
+            Fill(a, float.NaN);
+            links.Partial = b;
+            var moved = engine.Step(new[] { seq }, [token])[0];
+            Assert.All(moved, v => Assert.True(float.IsFinite(v)));
+            Assert.Equal(2, engine.TpCaptures);
+
+            // And the replays do read the partial: poisoned where it now is, the logits are too.
+            engine.Step(new[] { seq }, [Sampler.ArgMax(moved)]);
+            Assert.Equal(2, engine.TpCaptures);
+            Fill(b, float.NaN);
+            var poisoned = engine.Step(new[] { seq }, [Sampler.ArgMax(moved)])[0];
+            Assert.Equal(2, engine.TpCaptures);
+            Assert.Contains(poisoned, float.IsNaN);
+            engine.Release(seq);
+        }
+        finally
+        {
+            GpuEngine.HostFree(a);
+            GpuEngine.HostFree(b);
+            GpuEngine.HostFree(links.Outbox);
+        }
     }
 
     [Fact]

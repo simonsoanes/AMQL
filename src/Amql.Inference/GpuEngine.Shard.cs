@@ -807,6 +807,28 @@ public sealed partial class GpuEngine
     // The recorded step: a pass (a captured segment) or a host action, in order.
     private readonly List<(IntPtr Pass, Action? Host)> _tpSchedule = new();
     private bool _tpRecording, _tpCaptureOpen;
+    private IntPtr[] _tpBuffers = [];   // the link buffers the recorded step's segments hold
+
+    /// <summary>How many times a decode step's segments have been captured (for tests).</summary>
+    internal int TpCaptures { get; private set; }
+
+    /// <summary>The link buffers a step's segments may hold: the coordinator's send buffer and
+    /// each worker's partial, or a worker's input and reply.</summary>
+    private IntPtr[] TpBuffers()
+    {
+        var shard = _shard!;
+        if (shard.Coordinator is { } tp)
+        {
+            var at = new IntPtr[shard.Plan.Nodes];
+            at[0] = tp.SendData;
+            for (int n = 1; n < at.Length; n++)
+            {
+                at[n] = tp.PartialData(n);
+            }
+            return at;
+        }
+        return [shard.Worker!.InputData, shard.Worker.ReplyData];
+    }
     private long _tpStage, _tpSend, _tpSent;   // AMQL_TP_TIMING, across a host action and the next
 
     /// <summary>Runs a decode step's launches (<paramref name="launch"/>, with <see cref="TpHost"/> at
@@ -822,7 +844,11 @@ public sealed partial class GpuEngine
             launch();
             return;
         }
-        if (_graphReady && _tpSchedule.Count > 0 && _graphFor is not null && _graphFor.SequenceEqual(batch))
+        // The segments hold the link buffers' addresses (the input sent, the partials or input
+        // received, the reply): they are allocated once at the join, so this only guards that.
+        var buffers = TpBuffers();
+        if (_graphReady && _tpSchedule.Count > 0 && _graphFor is not null && _graphFor.SequenceEqual(batch)
+            && buffers.AsSpan().SequenceEqual(_tpBuffers))
         {
             foreach (var (pass, host) in _tpSchedule)
             {
@@ -843,6 +869,8 @@ public sealed partial class GpuEngine
             UploadBatchTable(batch);   // the segments read the batch's pointers from it, as the step graph does
         }
         _tpRecording = true;
+        _tpBuffers = buffers;
+        TpCaptures++;
         try
         {
             Check(Native.amqe_pass_begin(_engine), "capture");

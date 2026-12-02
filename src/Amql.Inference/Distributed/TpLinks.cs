@@ -244,8 +244,10 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
             _exchanges++;
             _exchangeTicks += Stopwatch.GetTimestamp() - _sendStarted;
         }
-        return p.Inbox!.Pointer + TpWire.DataAt;
+        return PartialData(node);
     }
+
+    public IntPtr PartialData(int node) => Peer(node).Inbox!.Pointer + TpWire.DataAt;
 
     private uint Wait(TpPeerLink p)
     {
@@ -350,6 +352,8 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
         _stop = stop;
         _device = device;
         long bytes = TpWire.BufferBytes(rows, hidden);
+        // Allocated once for the membership and never moved: a captured step's segments hold the
+        // inbox's and outbox's addresses (GpuEngine.StepSegments checks them before a replay).
         _inbox = TpWire.Allocate(bytes);
         _outbox = TpWire.Allocate(bytes);
         _inboxRegion = link.Register(_inbox);
@@ -365,6 +369,8 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     public async Task ExchangeAsync(CancellationToken ct) => _remote = await _link.ExchangeAsync(_inboxRegion, ct).ConfigureAwait(false);
 
     public IntPtr ReplyData => _outbox.Pointer + TpWire.DataAt;
+
+    public IntPtr InputData => _inbox.Pointer + TpWire.DataAt;
 
     private uint Wait()
     {
@@ -400,7 +406,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
             throw new InvalidDataException($"notification {note} where layer {layer}'s input was due");
         }
         TpWire.CheckHeader(_inbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows, "a worker");
-        return _inbox.Pointer + TpWire.DataAt;
+        return InputData;
     }
 
     public void Reply(int layer, bool ffn, int rows)
