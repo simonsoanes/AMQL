@@ -1179,8 +1179,9 @@ node a process; exact prefill costs the prompt rate against the defaults' BF16 G
 **Deviations.** The coordinator's own part is a page in its own folder, like a worker's, not in
 the record (one format, one prepare). Each node's file is the single engine's save behind a
 header; a node that holds nothing of the model still writes its 16-byte mark header. The drop of a
-record the store lets go of runs on the batch thread (queued), not at once. KV downloads, the
-drafter and the rest stay refused.
+record the store lets go of runs on the batch thread (queued), not at once. KV downloads and the
+rest stay refused (the drafter has since loaded on the coordinator, whose page then carries its
+state: see [Built: speculative decoding](#built-speculative-decoding-2026-12-02)).
 
 **Checks** (RTX 5090, in-process nodes over loopback, exact prefill; `TensorParallelPagingTests`,
 `TpPagesTests`, all 15 pass): prefill 600 tokens, mark, 100 more, three steps, save, two more
@@ -1216,8 +1217,8 @@ asked round trips):
 | 2 nodes | f32 | 4,095 | 321.1 MB | 131 / 122 / 125 | 105 / 96 / 100 | bit for bit |
 
 The cluster's pages are smaller than the single engine's save because the single engine also saves
-its MTP drafter's cache (the distributed engine loads no drafter): one attention layer's KV, 16.8 MB
-at FP16 and 4,095 tokens. The two nodes write in parallel; on one GPU and one disk that gains
+its MTP drafter's cache (the distributed engine loaded no drafter then; since, the coordinator's page
+carries it too): one attention layer's KV, 16.8 MB at FP16 and 4,095 tokens. The two nodes write in parallel; on one GPU and one disk that gains
 nothing, and a restore costs ~15-30% more than one engine's (the prepare round trip, two processes
 taking turns on the device).
 
@@ -1418,6 +1419,57 @@ verify and the accept's mirrored call. The pace the server uses (`auto`, at most
 45% chance) is tuned for one engine, where a row costs more than on a cluster; on a cluster a
 fixed 2 or 3 drafts does better (0.8B 79 against 65, 26B 54 against 44): a cluster's pace is not
 tuned here.
+
+**With KV paging across nodes** (after merging main ae44068). The coordinator's page is the single
+engine's own save over its engine, so with the drafter loaded it carries the drafter's state as one
+engine's save does: an MTP layer's cache, its pending hidden state and whether it had kept up; a
+drafter that reads the caches keeps nothing of its own but reads layers the coordinator holds whole,
+which are in the coordinator's page. A page is good only on the formation that saved it, and a
+formation with the drafter has another plan (the drafter is in the fingerprint) and another mark
+geometry (`mtp…` against `mtp-`), so a page saved without the drafter is refused on a formation with
+it and the reverse, by name ("the mark was saved on another formation of the cluster"), before
+anything changes. `TensorParallelSpeculationTests.A_Paged_Mark_Carries_The_Drafter_And_Speculates_On_As_Unpaged`
+(MTP layer and Gemma's drafter, 2 nodes): saved after a 40-token prompt, the sequence speculates on,
+the mark is restored and the unpaged sequence rewound, and both take the rest of the prompt and 8
+speculative cycles: the drafts equal (and one engine's restored mark's), the logits bit for bit for the
+MTP model (Gemma's fixture has windows of 4, whose restored caches start at another row: within
+2e-3, as `TensorParallelPagingTests` holds windows), one engine's within 2e-3. The pages hold 174,775
+and 61,912 bytes against one engine's marks of 174,352 and 61,456 (the drafter's state is there; the
+rest is each page's header).
+
+**Device bytes.** A sequence's `DeviceBytes` on a cluster counts every node (the paging work); the
+coordinator's part, counted as on one engine, now includes the drafter's per-sequence memory: an
+MTP layer's cache and its two hidden states (already counted for an engine with one), and the one
+hidden state of a drafter that reads the caches (now counted on every engine, distributed or not; it
+was missing). The test above checks a cluster sequence's bytes equal one engine's, drafter included;
+the server's KV budget reads `DeviceBytes`.
+
+**The draft pace on a cluster is left as it is.** A fixed 2 or 3 drafts beat `auto` on the cluster
+here, but measured per row the costs are alike on both: a verify row beyond the first costs ~0.07-0.08
+of a step on one engine (4B: a verify of 5.70 ms with no drafts, 7.02 ms with three, of a 5.7 ms step) and on two nodes (38.4
+→ 46.3 ms of a 36 ms step), while a draft costs ~0.07 of a step on one engine and ~0.013 on the
+cluster. What differs is the cost of drafting, and the pace's cut (verify a draft only at ≥45% chance)
+is not derived from either cost; a rule that derived it would change one engine's speculation too,
+which was tuned on real replies and is held unchanged by this work. Left for a measured change of its own.
+
+**The plan prints it.** `--tp-plan` (with any `--tp-divide`) and the server's `GET …/cluster`
+(`plan_text`, and `DrafterBytes`/`CoordinatorMixers` in `plan`) show the drafter among the fixed pieces
+and the layers held whole for it, e.g. the 26B: "fixed on node 0: 0.27 GB (norms, routers, the drafter
+0.25 GB)" and layers 28 and 29 "whole on the coordinator: the drafter reads its cache"; with
+`--tp-divide none`, "fixed on node 0: 0.67 GB (embedding, head, norms, the drafter 0.25 GB)" and the
+same two layers (`ServerClusterSpeculationTests` checks the route).
+
+**After the merge** (main ae44068 into this work, 2a37e40), each class alone: `TensorParallelTests` 53,
+`TensorParallelGpuTests` 23, `TensorParallelVocabularyTests` 14, `TensorParallelSpeculationTests` 10,
+`TensorParallelPagingTests` 16, `TpPagesTests` 1, `TensorParallelKvFormatTests` 23,
+`SpeculativeDecodingTests` 6, `MtpTests` 3, `ServerClusterTests` 4, `ServerClusterSpeculationTests` 1,
+`ClusterOperationsTests` 4, `ClusterProcessTests` 3, `KvPagingTests` 13, `KvFormatTests` 13,
+`GpuEngineTests` 42, `ServerModelRegistryTests` 17, all passing. The local path, ae44068 / the merged
+build / ae44068 again: the same four checksums; decode best of 5, 0.8B 675.4 / 669.5 / 665.7, 4B
+171.3 / 170.9 / 170.9; batches of 1/2/4/8, 0.8B 690/1276/1888/1748, 682/1274/1886/1755,
+684/1271/1882/1758; 4B 173.4/322.7/577.0/693.4, 173.0/321.9/576.5/692.4, 172.7/321.0/576.7/694.3;
+profiled step 0.8B 2.75 / 2.79 / 2.66 ms, 4B 6.65 / 6.65 / 6.63 ms; the 4B speculating on one engine
+(3 drafts) 309.9 / 310.7 / 310.8 tok/s, 55% of drafts kept each time.
 
 **The local path** (`scripts/tp-local-path-check.sh`, the base c6a029c built from its own tree, this
 build, the base again): the same four checksums every time (`61903d9638b2ebf0`, `0ba346f870114499`
