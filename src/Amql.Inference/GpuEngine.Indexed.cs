@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Amql.Inference.Distributed;
 using Amql.Vindex3;
 
 namespace Amql.Inference;
@@ -325,6 +326,15 @@ public sealed partial class GpuEngine
     private void IndexedAttention(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr hIn,
         (IntPtr, IntPtr, float, float, int)? inNorm, int qkvWidth)
     {
+        IndexedPrep(l, i, seqs, rows, qkvWidth);
+        IndexSelect(l, i, seqs, rows, hIn, inNorm);
+        BlockAttention(l, i, seqs, rows, _ixSel, _ctx);
+    }
+
+    /// <summary>The attention's q/k/v prep from <c>_proj</c> (norms, rotary, the KV rows appended),
+    /// as for any attention, before the attention over the block lists.</summary>
+    private void IndexedPrep(LayerDevice l, int i, GpuSequence[] seqs, int rows, int qkvWidth)
+    {
         var attn = l.Plan.Attention!;
         bool batch = seqs.Length > 1;
         IntPtr qNormW = l.QNormRow ? IntPtr.Zero : l.QNormW, kNormW = l.KNormRow ? IntPtr.Zero : l.KNormW;
@@ -344,9 +354,49 @@ public sealed partial class GpuEngine
                 qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
                 InvFreq(l, seq), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, rope, l.VNormEps), "attn prep");
         }
-        IndexSelect(l, i, seqs, rows, hIn, inNorm);
-        BlockAttention(l, i, seqs, rows, _ixSel, _ctx);
     }
+
+    // ── divided by head across nodes (docs/tensor-parallel.md, "Indexed attention, by head") ──
+    //
+    // The coordinator holds the indexer whole (uploaded by ShardUploadLayer whatever heads it
+    // holds), keeps its rows per sequence, selects every row's blocks before the exchange and
+    // sends the block lists as the mixer exchange's side data; each holder appends its heads' KV
+    // and attends over the lists it is given. No holder runs an indexer or keeps its rows.
+
+    /// <summary>Whether layer <paramref name="i"/>'s attention is divided by head under a
+    /// selection made on the coordinator (a distributed engine only).</summary>
+    private bool SelectedOnCoordinator(int i) => _shard is { } s && s.Plan.SelectsOnCoordinator(i, s.Full);
+
+    /// <summary>The layer's index in the plan, or -1 (a drafter's layer).</summary>
+    private int LayerIndexOf(LayerPlan lp)
+    {
+        for (int i = 0; i < _plan.Layers.Count; i++)
+        {
+            if (ReferenceEquals(_plan.Layers[i], lp))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>Whether this engine uploads the indexer of a layer as it uploads the layer: not
+    /// where the attention is divided under the coordinator's selection (the coordinator uploads
+    /// it apart, <see cref="ShardUploadIndexer"/>; holders have none).</summary>
+    private bool UploadsIndexerWith(LayerPlan lp) => _shard is null || LayerIndexOf(lp) is var i && (i < 0 || !SelectedOnCoordinator(i));
+
+    /// <summary>A coordinator's indexer of a layer divided under its selection, from the full plan
+    /// (it holds the indexer whatever heads of the layer it holds).</summary>
+    private void ShardUploadIndexer(WeightLoader weights, ShardRole role, int i, LayerDevice ld)
+    {
+        if (role.IsCoordinator && SelectedOnCoordinator(i))
+        {
+            ld.Index = UploadIndexer(weights, role.Full.Layers[i].Attention!.Indexer!);
+        }
+    }
+
+    /// <summary>The block lists' bytes in a divided layer's exchange over <paramref name="rows"/> rows.</summary>
+    private long BlockListBytes(int i, int rows) => TpWire.BlockListBytes(rows, _shard!.Full.Layers[i].Attention!.Indexer!.BlockTopK);
 
     /// <summary>The indexer over the rows: its prep (queries, keys, the blocks they complete)
     /// and each row's block list into <c>_ixSel</c> ([rows x topK]).</summary>

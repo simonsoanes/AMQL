@@ -374,7 +374,7 @@ public sealed partial class GpuEngine : IDisposable
                     _maxHeads = Math.Max(_maxHeads, attn.NumQHeads);
                     _maxHeadDim = Math.Max(_maxHeadDim, attn.HeadDim);
                     ctxWidth = Math.Max(ctxWidth, attn.QDim);
-                    if (attn.Indexer is { } indexer)
+                    if (attn.Indexer is { } indexer && UploadsIndexerWith(lp))
                     {
                         ld.Index = UploadIndexer(weights, indexer);
                     }
