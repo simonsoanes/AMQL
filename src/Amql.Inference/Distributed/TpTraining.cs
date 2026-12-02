@@ -86,6 +86,9 @@ public sealed class TpTrainingLink : IAsyncDisposable
             Identity = TpIdentity.Of(containerPath), Component = component, Capacities = [.. capacities],
             Fingerprint = fingerprint, Kind = TpJoin.TrainingKind, Training = settings, MessageBytes = messageBytes,
             IdleSeconds = (int)Math.Min(int.MaxValue, Math.Ceiling(workerIdle.TotalSeconds)),
+            // The computation checks every join makes (TpComputation); training has no patch or context extension.
+            Model = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(containerPath))),
+            Build = TpComputation.Build, Graph = GraphOf(containerPath), Settings = TpComputation.Settings,
         };
         await _peer.Control.SendAsync(TpMessage.Join, JsonSerializer.SerializeToUtf8Bytes(join), ct).ConfigureAwait(false);
         var (kind, body) = await _peer.Control.ReceiveAsync(ct).ConfigureAwait(false);
@@ -94,6 +97,12 @@ public sealed class TpTrainingLink : IAsyncDisposable
             throw new TpException($"node {Node} ({Address}) could not join: {Encoding.UTF8.GetString(body)}");
         }
         return new TpTrainChannel(_peer.Link, messageBytes, replyTimeout);
+    }
+
+    private static string GraphOf(string containerPath)
+    {
+        using var container = Vindex3Container.Open(containerPath);
+        return TpComputation.GraphOf(container);
     }
 
     public async ValueTask DisposeAsync()

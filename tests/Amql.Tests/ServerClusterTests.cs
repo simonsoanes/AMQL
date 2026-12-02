@@ -1,0 +1,323 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Inference;
+using Amql.Inference.Distributed;
+using Amql.Hf;
+using Amql.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// amql-server with the real cluster backend (<see cref="TpClusterBackend"/>): in-process servers on the
+/// one GPU, each with its node endpoint on loopback, serving models spread over each other. Chat replies
+/// through a cluster equal a local server's; two servers that each coordinate a model the other holds a
+/// shard of generate at once without deadlocking on the device lock; keys, leaving, re-forming, removing
+/// a distribution. Skips without a CUDA device.
+/// </summary>
+[Collection("gpu")]
+public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatModel>, IDisposable
+{
+    /// <summary>
+    /// A chat model the GPU engine runs (qwen-lm-tiny's heads are too narrow for it): the arch-zoo
+    /// qwen3 geometry (softmax attention, four layers) with qwen-lm-tiny's tokenizer and chat template,
+    /// its embedding and head widened to that vocabulary with seeded values.
+    /// </summary>
+    public sealed class ChatModel : IDisposable
+    {
+        private readonly TempDir _dir = new();
+
+        public string Lm => Path.Combine(_dir.Path, "lm");
+
+        public ChatModel()
+        {
+            string fixtures = ServerTests.Hosts.Fixtures;
+            string source = Path.Combine(fixtures, "arch-zoo", "qwen3"), chat = Path.Combine(fixtures, "qwen-lm-tiny");
+            string hf = Path.Combine(_dir.Path, "hf");
+            Directory.CreateDirectory(hf);
+            foreach (string file in new[] { "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json" })
+            {
+                File.Copy(Path.Combine(chat, file), Path.Combine(hf, file));
+            }
+            var config = JsonNode.Parse(File.ReadAllText(Path.Combine(source, "config.json")))!.AsObject();
+            int vocab = JsonNode.Parse(File.ReadAllText(Path.Combine(chat, "config.json")))!["vocab_size"]!.GetValue<int>();
+            int oldVocab = config["vocab_size"]!.GetValue<int>();
+            config["vocab_size"] = vocab;
+            config["eos_token_id"] = 349;
+            config["bos_token_id"] = null;
+            config["max_position_embeddings"] = 4096;
+            File.WriteAllText(Path.Combine(hf, "config.json"), config.ToJsonString());
+
+            var random = new Random(7);
+            var tensors = new List<Amql.Safetensors.TensorPayload>();
+            using (var weights = Amql.Safetensors.SafetensorsFile.Open(Path.Combine(source, "model.safetensors")))
+            {
+                foreach (string name in weights.TensorNames)
+                {
+                    var info = weights.GetTensor(name);
+                    var bytes = weights.ReadBytes(info);
+                    var shape = info.Shape.ToArray();
+                    if (shape.Length == 2 && shape[0] == oldVocab && info.Dtype == Amql.Safetensors.Dtype.F32)
+                    {
+                        // The embedding and the head: the trained rows, then seeded ones for the rest of the vocabulary.
+                        var grown = new float[vocab * shape[1]];
+                        Buffer.BlockCopy(bytes, 0, grown, 0, bytes.Length);
+                        for (long i = bytes.Length / 4; i < grown.Length; i++)
+                        {
+                            grown[i] = (float)(random.NextDouble() - 0.5) * 0.2f;
+                        }
+                        bytes = new byte[grown.Length * 4];
+                        Buffer.BlockCopy(grown, 0, bytes, 0, bytes.Length);
+                        shape[0] = vocab;
+                    }
+                    tensors.Add(new Amql.Safetensors.TensorPayload { Name = name, Dtype = info.Dtype, Shape = shape, Data = bytes });
+                }
+            }
+            Amql.Safetensors.SafetensorsWriter.Write(Path.Combine(hf, "model.safetensors"), tensors);
+            ModelToContainer.Encode(hf, Lm, "chat-tiny-gpu");
+        }
+
+        public void Dispose() => _dir.Dispose();
+    }
+
+    private readonly ChatModel _c;
+    private readonly string _kvFormat = GpuEngine.RequestedKvFormat;
+
+    public ServerClusterTests(ChatModel c)
+    {
+        _c = c;
+        GpuEngine.RequestedKvFormat = "f32";
+    }
+
+    public void Dispose() => GpuEngine.RequestedKvFormat = _kvFormat;
+
+    private static bool GpuAvailable()
+    {
+        CudaShim.Reset();
+        return CudaShim.Enabled && TpClusterBackend.EngineAvailable(out _);
+    }
+
+    private sealed class Server : IAsyncDisposable
+    {
+        public required WebApplication App;
+        public required HttpClient Client;
+        public required ModelRegistry Registry;
+        public required ClusterKeyRing Keys;
+        public required IClusterBackend Backend;
+
+        public string Node => Backend.Listening!;
+
+        public async ValueTask DisposeAsync()
+        {
+            Client.Dispose();
+            await App.StopAsync();
+            await App.DisposeAsync();
+            await Registry.DisposeAsync();
+            await Backend.DisposeAsync();
+        }
+
+        public async Task<(HttpStatusCode Status, JsonObject Body)> Send(HttpMethod method, string path, string? body = null)
+        {
+            using var request = new HttpRequestMessage(method, path);
+            if (body is not null)
+            {
+                request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            }
+            using var response = await Client.SendAsync(request);
+            string text = await response.Content.ReadAsStringAsync();
+            return (response.StatusCode, text.Length == 0 ? new JsonObject() : JsonNode.Parse(text)!.AsObject());
+        }
+
+        public async Task<string> Chat(string model, string prompt, int tokens = 16)
+        {
+            var (status, body) = await Send(HttpMethod.Post, "/v1/chat/completions", JsonSerializer.Serialize(new
+            {
+                model, max_tokens = tokens, temperature = 0,
+                messages = new[] { new { role = "user", content = prompt } },
+            }));
+            Assert.True(status == HttpStatusCode.OK, $"{model}: {status} {body.ToJsonString()}");
+            return body["choices"]![0]!["message"]!["content"]!.GetValue<string>();
+        }
+    }
+
+    private static async Task<Server> Start(string? key, bool listen = true)
+    {
+        var keys = new ClusterKeyRing();
+        if (key is not null)
+        {
+            keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, key));
+        }
+        var backend = new TpClusterBackend();
+        var registry = new ModelRegistry(new LocalModelLoader(warm: false), backend, keys);
+        if (listen)
+        {
+            await backend.StartNodeAsync(new ClusterNodeOptions(new IPEndPoint(IPAddress.Loopback, 0), keys, null, registry, ModelHost.DeviceGate),
+                CancellationToken.None);
+        }
+        var app = ServerApp.Build(registry, new ServerSettings(DefaultMaxTokens: 16));
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        string address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        return new Server
+        {
+            App = app, Client = new HttpClient { BaseAddress = new Uri(address), Timeout = TimeSpan.FromMinutes(5) }, Registry = registry,
+            Keys = keys, Backend = backend,
+        };
+    }
+
+    private string Put(string path, string extra = "") => $$"""{"path": {{JsonSerializer.Serialize(path)}}{{extra}}}""";
+
+    private static string Spread(string node, string extra = "") =>
+        $$"""{"nodes": [{{JsonSerializer.Serialize(node)}}], "capacity": "1GiB", "context": 2048{{extra}}}""";
+
+    private static readonly string[] Prompts = ["Hello there", "What is two plus two?", "Name a colour", "Tell me a story"];
+
+    [Fact]
+    public async Task Two_Servers_Each_Coordinating_A_Model_The_Other_Holds_A_Shard_Of_Generate_At_Once()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        // The replies a local server gives, greedy.
+        await using var reference = await Start(null, listen: false);
+        await reference.Send(HttpMethod.Put, "/v1/models/ref", Put(_c.Lm));
+        var expected = new Dictionary<string, string>();
+        foreach (var p in Prompts)
+        {
+            expected[p] = await reference.Chat("ref", p);
+        }
+
+        await using var a = await Start("shared-secret");
+        await using var b = await Start("shared-secret");
+        // A coordinates x across itself and B; B coordinates y across itself and A; A serves a local model too.
+        Assert.Equal(HttpStatusCode.Created, (await a.Send(HttpMethod.Put, "/v1/models/x", Put(_c.Lm, $$""", "cluster": {{Spread(b.Node)}}"""))).Status);
+        Assert.Equal(HttpStatusCode.Created, (await b.Send(HttpMethod.Put, "/v1/models/y", Put(_c.Lm, $$""", "cluster": {{Spread(a.Node)}}"""))).Status);
+        Assert.Equal(HttpStatusCode.Created, (await a.Send(HttpMethod.Put, "/v1/models/local", Put(_c.Lm))).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Post, "/v1/models/x/load")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await b.Send(HttpMethod.Post, "/v1/models/y/load")).Status);
+
+        // Every model at once, several requests each: with a device lock held across a link wait,
+        // A's step of x would wait on B's shard while B's step of y waited on A's.
+        var runs = new List<Task<(string Model, string Prompt, string Text)>>();
+        for (int round = 0; round < 3; round++)
+        {
+            foreach (var p in Prompts)
+            {
+                runs.Add(Task.Run(async () => ("x", p, await a.Chat("x", p))));
+                runs.Add(Task.Run(async () => ("y", p, await b.Chat("y", p))));
+                runs.Add(Task.Run(async () => ("local", p, await a.Chat("local", p))));
+            }
+        }
+        var all = Task.WhenAll(runs);
+        Assert.True(await Task.WhenAny(all, Task.Delay(TimeSpan.FromMinutes(3))) == all, "the servers did not finish: a deadlock on the device lock?");
+        foreach (var (model, prompt, text) in await all)
+        {
+            Assert.True(expected[prompt] == text, $"{model}, '{prompt}': '{text}' where a local server says '{expected[prompt]}'");
+        }
+
+        // Each reports its cluster, the plan and the other's membership.
+        var x = (await a.Send(HttpMethod.Get, "/v1/models/x")).Body;
+        Assert.Equal("loaded", x["state"]!.GetValue<string>());
+        Assert.False(x["speculation"]!.GetValue<bool>());
+        Assert.Contains("images", x["distributed"]!["not_supported"]!.ToJsonString());
+        Assert.False(x["images"]!.GetValue<bool>());
+        var cluster = (await a.Send(HttpMethod.Get, "/v1/models/x/cluster")).Body;
+        Assert.NotNull(cluster["plan"]);
+        Assert.Equal(2, cluster["distribution"]!["node_states"]!.AsArray().Count);
+        Assert.Contains("node 1", cluster["plan_text"]!.GetValue<string>());
+        Assert.All(cluster["distribution"]!["node_states"]!.AsArray(), n => Assert.Equal("ready", n!["state"]!.GetValue<string>()));
+        var memberships = (await b.Send(HttpMethod.Get, "/v1/cluster")).Body["memberships"]!.AsArray();
+        var member = Assert.Single(memberships)!;
+        Assert.Equal("x", member["model"]!.GetValue<string>());
+        Assert.Equal("default", member["key"]!.GetValue<string>());
+        Assert.True(member["bytes_held"]!.GetValue<long>() > 0);
+    }
+
+    [Fact]
+    public async Task Keys_Leaving_And_Removing_A_Distribution()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        await using var a = await Start("secret-a");
+        await using var b = await Start(null);
+
+        // B has no key: refused, and the model is failed with the reason.
+        await a.Send(HttpMethod.Put, "/v1/models/x", Put(_c.Lm, $$""", "cluster": {{Spread(b.Node)}}"""));
+        var (status, body) = await a.Send(HttpMethod.Post, "/v1/models/x/load");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, status);
+        Assert.Contains("no cluster key", body["error"]!["message"]!.GetValue<string>());
+
+        // Another key on B: refused too.
+        b.Keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, "secret-b"));
+        (status, body) = await a.Send(HttpMethod.Post, "/v1/models/x/load");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, status);
+        Assert.Contains("prove", body["error"]!["message"]!.GetValue<string>());
+
+        // A named key on B that A's distribution gives as its own: formed.
+        b.Keys.Set(new ClusterKey("lab", "lab-secret"));
+        await a.Send(HttpMethod.Put, "/v1/models/x/cluster", Spread(b.Node, """, "key": "lab-secret" """));
+        Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Post, "/v1/models/x/load")).Status);
+        string first = await a.Chat("x", Prompts[0]);
+        var member = Assert.Single(b.Backend.Memberships);
+        Assert.Equal("lab", member.KeyName);
+
+        // B leaves: A's model goes failed with the reason; the next request forms the cluster again.
+        Assert.Equal(HttpStatusCode.OK, (await b.Send(HttpMethod.Delete, $"/v1/cluster/memberships/{member.Id}")).Status);
+        var model = a.Registry.Find("x")!;
+        for (int i = 0; i < 300 && model.State != ModelState.Failed; i++)
+        {
+            await Task.Delay(50);
+        }
+        var x = (await a.Send(HttpMethod.Get, "/v1/models/x")).Body;
+        Assert.Equal("failed", x["state"]!.GetValue<string>());
+        Assert.Contains("cluster ended", x["error"]!.GetValue<string>());
+        Assert.Equal(first, await a.Chat("x", Prompts[0]));
+        Assert.Equal("loaded", (await a.Send(HttpMethod.Get, "/v1/models/x")).Body["state"]!.GetValue<string>());
+        Assert.Single(b.Backend.Memberships);
+
+        // The distribution removed: B's shard is freed and A serves the model alone.
+        Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Delete, "/v1/models/x/cluster")).Status);
+        for (int i = 0; i < 200 && b.Backend.Memberships.Count > 0; i++)
+        {
+            await Task.Delay(50);
+        }
+        Assert.Empty(b.Backend.Memberships);
+        Assert.Equal(first, await a.Chat("x", Prompts[0]));
+        Assert.Null((await a.Send(HttpMethod.Get, "/v1/models/x")).Body["distributed"]);
+    }
+
+    [Fact]
+    public async Task Room_For_A_Join_Is_Made_By_Unloading_Idle_Models_Or_The_Join_Is_Refused_With_The_Numbers()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        var host = new CountingHost(["old", "newer"]);
+        Assert.Null(await TpClusterBackend.MakeRoomAsync(host, 1L << 20, CancellationToken.None));
+        Assert.Equal(0, host.Asked);
+        long free = GpuEngine.DeviceMemory().Free;
+        var why = await TpClusterBackend.MakeRoomAsync(host, free + (64L << 30), CancellationToken.None);
+        Assert.NotNull(why);
+        Assert.Contains("GiB free", why);
+        Assert.Contains("after unloading old, newer", why);
+        Assert.Equal(3, host.Asked);
+    }
+
+    private sealed class CountingHost(string[] idle) : IClusterHost
+    {
+        public int Asked;
+
+        public Task<string?> UnloadIdleModelAsync(CancellationToken cancel) =>
+            Task.FromResult<string?>(Asked++ < idle.Length ? idle[Asked - 1] : null);
+    }
+}

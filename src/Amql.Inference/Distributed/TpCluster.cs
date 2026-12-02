@@ -48,6 +48,23 @@ public sealed class TpClusterOptions
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     public Action<string>? Log { get; init; }
+
+    /// <summary>The context extension every node runs the model with; null is
+    /// <see cref="ContextExtension.Requested"/> here (<c>--max-context</c>), or none. The nodes
+    /// are told it, whatever their own <c>--max-context</c> says.</summary>
+    public ContextExtension? Context { get; init; }
+
+    /// <summary>A weight patch (an <c>amql-patch-v1</c> file) to run the model under. The
+    /// coordinator sends it to every node at the join (it is small beside the model), checked
+    /// by its hash, and each node slices it with its shard.</summary>
+    public string? PatchPath { get; init; }
+
+    /// <summary>The host's device lock (amql-server's): given up around every wait on a link.
+    /// Null on the command line, where nothing else shares the device.</summary>
+    public TpDeviceGate? DeviceGate { get; init; }
+
+    /// <summary>What the nodes call the model in their reports (amql-server: its id); null is the container's folder name.</summary>
+    public string? Model { get; init; }
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -101,6 +118,27 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
     /// <summary>Whether a node has failed (every operation then throws).</summary>
     public Exception? Fault => _links.Faulted;
 
+    /// <summary>Raised once, on a pool thread, when the cluster ends without being released from
+    /// here: a pass failed on a node, or a node's link dropped (a member left, a node went). The
+    /// argument says why. Every operation on <see cref="Engine"/> throws from then on.</summary>
+    public event Action<string>? Ended;
+
+    private void OnFault(Exception cause)
+    {
+        if (!_disposed)
+        {
+            Ended?.Invoke(cause.Message);
+        }
+    }
+
+    /// <summary>The patch the model runs under, or null.</summary>
+    public WeightPatch? Patch { get; private init; }
+
+    /// <summary>Each node's link to the coordinator: null for the coordinator, else the link's
+    /// failure (null while it stands).</summary>
+    public IReadOnlyList<Exception?> LinkFaults =>
+        [null, .. _links.Peers.Select(p => p.Link.Fault is { } f ? f : null)];
+
     /// <summary>Operator exchanges so far and their mean round trip (input out, last partial in).</summary>
     public (long Count, double MeanMicroseconds) ExchangeStats => _links.ExchangeStats;
 
@@ -114,7 +152,45 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         return session;
     }
 
-    /// <summary>Stored bytes of a tensor and its block scales, as the planner counts them.</summary>
+    /// <summary>
+    /// The bytes a tensor takes on the device, as the planner counts them: raw 4-bit tensors
+    /// as stored (elements and block scales); BF16 as stored, unless a patch widens it; every
+    /// other form (f32, F16, FP8, a patched tensor) as f32, which is how the engine uploads it
+    /// (an FP8 matrix of N elements takes 4N bytes there, not N).
+    /// </summary>
+    public static Func<OperandRef, long> DeviceBytes(OperandStore store, WeightPatch? patch = null) => operand =>
+    {
+        try
+        {
+            if (!store.ContainsTensor(operand.ObjectId, operand.TensorName))
+            {
+                return 0;
+            }
+            var dtype = store.DtypeOf(operand.ObjectId, operand.TensorName);
+            bool patched = patch is not null && patch.TryGet(operand.ObjectId, operand.TensorName, out _);
+            if (dtype == Amql.Safetensors.Dtype.FP4 && store.ContainsTensor(operand.ObjectId, operand.TensorName + "_scale") && !patched)
+            {
+                return StoredBytes(store)(operand);
+            }
+            long elements = 1;
+            foreach (long d in store.ShapeOf(operand.ObjectId, operand.TensorName))
+            {
+                elements *= d;
+            }
+            return dtype == Amql.Safetensors.Dtype.BF16 && !patched && ResidentBf16 ? elements * 2 : elements * 4;
+        }
+        catch (ContainerException)
+        {
+            return 0;
+        }
+    };
+
+    // As WeightLoader decides: AMQL_RESIDENT_BF16=0 widens every BF16 matrix to f32.
+    private static readonly bool ResidentBf16 =
+        Environment.GetEnvironmentVariable("AMQL_RESIDENT_BF16")?.Trim() is not ("0" or "false" or "off");
+
+    /// <summary>Stored bytes of a tensor and its block scales (what the file holds; the planner
+    /// counts <see cref="DeviceBytes"/>).</summary>
     public static Func<OperandRef, long> StoredBytes(OperandStore store) => operand =>
     {
         try
@@ -137,25 +213,30 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
     };
 
+    /// <summary>The extension a cluster formed with <paramref name="options"/> runs at: its own, else
+    /// this process's <c>--max-context</c>, else none.</summary>
+    private static ContextExtension? EffectiveContext(TpClusterOptions options) => options.Context ?? ContextExtension.Requested;
+
     /// <summary>Connects to the nodes, checks the key and the container, and returns the
     /// shard plan they would form, without loading anything (<c>--tp-plan</c>).</summary>
     public static async Task<ShardPlan> PlanAsync(string containerPath, TpClusterOptions options, IReadOnlyList<TpPeer> peers, string key,
         long plannedContext, CancellationToken ct = default)
     {
-        using var container = Vindex3Container.Open(containerPath);
+        using var container = Vindex3Container.Open(containerPath, EffectiveContext(options) ?? ContextExtension.AsTrained);
         using var store = container.CreateOperandStore();
+        var patch = options.PatchPath is { } p ? WeightPatch.Load(p) : null;
         var full = Planner.Plan(container, options.Component, store);
         var connected = await ConnectAllAsync(containerPath, options, peers, key, ct).ConfigureAwait(false);
         try
         {
-            return BuildPlan(full, store, options, connected, plannedContext);
+            return BuildPlan(full, store, patch, options, connected, plannedContext);
         }
         finally
         {
-            foreach (var p in connected)
+            foreach (var c in connected)
             {
-                p.Control.Dispose();
-                await p.Link.DisposeAsync().ConfigureAwait(false);
+                c.Control.Dispose();
+                await c.Link.DisposeAsync().ConfigureAwait(false);
             }
         }
     }
@@ -172,7 +253,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             throw new TpException("a cluster needs a shared key (--tp-key or AMQL_CLUSTER_KEY)");
         }
-        var container = Vindex3Container.Open(containerPath);
+        var context = EffectiveContext(options);
+        var container = Vindex3Container.Open(containerPath, context ?? ContextExtension.AsTrained);
         OperandStore? store = null;
         var connected = new List<TpPeerLink>();
         TpCoordinatorLinks? links = null;
@@ -180,27 +262,33 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         try
         {
             store = container.CreateOperandStore();
+            byte[]? patchBytes = options.PatchPath is { } patchPath ? await File.ReadAllBytesAsync(patchPath, ct).ConfigureAwait(false) : null;
+            var patch = options.PatchPath is { } path ? WeightPatch.Load(path) : null;
             var full = Planner.Plan(container, options.Component, store);
             if (GpuEngine.Unsupported(full) is { } why)
             {
                 throw new UnsupportedOperatorException($"tensor parallelism: the device engine cannot run this model ({why})");
             }
             connected = await ConnectAllAsync(containerPath, options, peers, key, ct).ConfigureAwait(false);
-            var plan = BuildPlan(full, store, options, connected, plannedContext);
+            var plan = BuildPlan(full, store, patch, options, connected, plannedContext);
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
             string identity = TpIdentity.Of(containerPath);
+            string fullPath = Path.GetFullPath(containerPath);
+            string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
 
             // Every node loads its shard, all at once.
             var joins = connected.Select(p => JoinAsync(p, new TpJoin
             {
-                Cluster = id, Node = p.Node, ContainerPath = Path.GetFullPath(containerPath),
-                ContainerName = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(containerPath))),
+                Cluster = id, Node = p.Node, ContainerPath = fullPath, ContainerName = name,
                 Identity = identity, Component = options.Component, Capacities = [.. plan.Capacities],
                 PlannedContext = plan.PlannedContext, PlannedSequences = plan.PlannedSequences, KvFormat = plan.KvFormat,
                 FfnUnitRows = plan.FfnUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
-            }, rows, hidden, ct)).ToArray();
+                Model = options.Model ?? name, Build = TpComputation.Build, Graph = TpComputation.GraphOf(container),
+                Settings = TpComputation.Settings, Context = TpContext.Of(context),
+                PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
+            }, patchBytes, rows, hidden, ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
@@ -211,15 +299,22 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             {
                 p.SendRegion = p.Link.Register(send);
             }
-            links = new TpCoordinatorLinks(connected, send, hidden, options.ReplyTimeout, options.Heartbeat);
+            TpCluster? formed = null;
+            links = new TpCoordinatorLinks(connected, send, hidden, options.ReplyTimeout, options.Heartbeat, options.DeviceGate,
+                cause => formed?.OnFault(cause));
             send = null;
 
             var slice = ShardSlicer.Slice(full, plan, 0);
             var role = new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links };
-            var engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+            var engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
             var nodes = new List<TpNodeStatus> { new(0, "local", Environment.MachineName, plan.Capacities[0], plan.Bytes[0], "") };
             nodes.AddRange(connected.Select(p => new TpNodeStatus(p.Node, p.Address, p.Link.Peer.Node, plan.Capacities[p.Node], plan.Bytes[p.Node], p.Link.Description)));
-            return new TpCluster(id, container, store, full, plan, links, engine, nodes);
+            formed = new TpCluster(id, container, store, full, plan, links, engine, nodes) { Patch = patch };
+            if (links.Faulted is { } early)
+            {
+                formed.OnFault(early);   // a link that dropped while the engine was built
+            }
+            return formed;
         }
         catch
         {
@@ -250,7 +345,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
     }
 
-    private static ShardPlan BuildPlan(ComponentOpPlan full, OperandStore store, TpClusterOptions options, IReadOnlyList<TpPeerLink> connected, long plannedContext)
+    private static ShardPlan BuildPlan(ComponentOpPlan full, OperandStore store, WeightPatch? patch, TpClusterOptions options,
+        IReadOnlyList<TpPeerLink> connected, long plannedContext)
     {
         long coordinator = options.CoordinatorCapacityBytes ?? Math.Max(0, GpuEngine.DeviceMemory().Free - options.ReserveBytes);
         var capacities = new long[connected.Count + 1];
@@ -264,7 +360,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             PlannedContext = plannedContext,
             PlannedSequences = Math.Max(1, options.PlannedSequences),
             KvFormat = options.KvFormat ?? GpuEngine.RequestedKvFormat,
-            BytesOf = StoredBytes(store),
+            BytesOf = DeviceBytes(store, patch),
         });
     }
 
@@ -280,6 +376,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             ContainerPath = Path.GetFullPath(containerPath),
             ContainerName = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(containerPath))),
             Identity = TpIdentity.Of(containerPath),
+            Build = TpComputation.Build,
         };
         var tasks = peers.Select((peer, i) => ConnectAsync(peer, i + 1, options, key, query, ct)).ToArray();
         try
@@ -320,14 +417,21 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             {
                 throw new TpException($"node {node} ({peer}) refused: {System.Text.Encoding.UTF8.GetString(body)}");
             }
-            if (kind != TpMessage.Proof || body.Length != TpWire.NonceBytes + 32)
+            // The node's nonce, then its proof under each key it holds: one must be ours.
+            if (kind != TpMessage.Proof || body.Length < TpWire.NonceBytes + 32 || (body.Length - TpWire.NonceBytes) % 32 != 0)
             {
                 throw new TpException($"node {node} ({peer}) answered the hello with message {kind}");
             }
             var theirs = body.AsSpan(0, TpWire.NonceBytes).ToArray();
-            if (!CryptographicOperations.FixedTimeEquals(body.AsSpan(TpWire.NonceBytes), TpWire.Proof(key, "node", mine, theirs)))
+            var expected = TpWire.Proof(key, "node", mine, theirs);
+            bool proved = false;
+            for (int at = TpWire.NonceBytes; at < body.Length; at += 32)
             {
-                throw new TpException($"node {node} ({peer}) did not prove the cluster key");
+                proved |= CryptographicOperations.FixedTimeEquals(body.AsSpan(at, 32), expected);
+            }
+            if (!proved)
+            {
+                throw new TpException($"node {node} ({peer}) did not prove the cluster key (it holds another key)");
             }
             await control.SendAsync(TpMessage.Proof, TpWire.Proof(key, "coordinator", theirs, mine), timeout.Token).ConfigureAwait(false);
             (kind, body) = await control.ReceiveAsync(timeout.Token).ConfigureAwait(false);
@@ -356,9 +460,18 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
     }
 
-    private static async Task JoinAsync(TpPeerLink p, TpJoin join, int rows, int hidden, CancellationToken ct)
+    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, int rows, int hidden, CancellationToken ct)
     {
         await p.Control.SendAsync(TpMessage.Join, JsonSerializer.SerializeToUtf8Bytes(join), ct).ConfigureAwait(false);
+        if (patch is not null)
+        {
+            // The patch follows the join in pieces of a setting-up message each.
+            for (int at = 0; at < patch.Length; at += TpWire.PatchChunkBytes)
+            {
+                await p.Control.SendAsync(TpMessage.PatchChunk, patch.AsMemory(at, Math.Min(TpWire.PatchChunkBytes, patch.Length - at)), ct)
+                    .ConfigureAwait(false);
+            }
+        }
         var (kind, body) = await p.Control.ReceiveAsync(ct).ConfigureAwait(false);
         if (kind != TpMessage.Joined)
         {

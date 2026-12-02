@@ -119,6 +119,19 @@ public sealed partial class GpuEngine
         {
             return;
         }
+        if (kind == TpCallKind.Release)
+        {
+            // Freeing must not fail: when the cluster has ended, the workers' sequences went with it.
+            try
+            {
+                tp.Call(new TpCall(kind, seq is null ? [] : [seq.TpId], a, b));
+            }
+            catch (Exception e) when (e is TpException or ObjectDisposedException)
+            {
+                // The links are marked failed; the next pass reports it.
+            }
+            return;
+        }
         tp.Call(new TpCall(kind, seq is null ? [] : [seq.TpId], a, b));
     }
 
@@ -193,7 +206,10 @@ public sealed partial class GpuEngine
         {
             ChooseRope(seq, tokens.Length);
             using var keeping = KeepingPrefill();
-            EnsureKv(seq, seq.Position + tokens.Length);
+            if (EnsureKv(seq, seq.Position + tokens.Length))
+            {
+                _graphReady = false;
+            }
             var ids = tokens.ToArray();
             var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
             try
@@ -241,7 +257,10 @@ public sealed partial class GpuEngine
         foreach (var seq in batch)
         {
             Live(seq);
-            EnsureKv(seq, seq.Position + 1);
+            if (EnsureKv(seq, seq.Position + 1))
+            {
+                _graphReady = false;   // the segments hold the caches' addresses
+            }
             Slide(seq, 1);
         }
         for (int i = 0; i < b; i++)
@@ -252,13 +271,12 @@ public sealed partial class GpuEngine
         tp.Call(new TpCall(TpCallKind.Step, batch.Select(s => s.TpId).ToArray()));
         try
         {
-            if (b > 1)
+            StepSegments(batch, () =>
             {
-                UploadBatchTable(batch);
-            }
-            Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(b * 4), 1), "token");
-            Forward(batch, b, head: true);
-            Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)b * _vocab * 4), 2), "logits");
+                Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(b * 4), 1), "token");
+                Forward(batch, b, head: true);
+                Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)b * _vocab * 4), 2), "logits");
+            });
             Check(Native.amqe_sync(_engine), "step");
         }
         catch (Exception e)
@@ -288,7 +306,10 @@ public sealed partial class GpuEngine
         {
             throw new ArgumentException($"a verify takes 1 to {MaxDrafts + 1} rows");
         }
-        EnsureKv(seq, seq.Position + n + MaxDrafts);
+        if (EnsureKv(seq, seq.Position + n + MaxDrafts))
+        {
+            _graphReady = false;
+        }
         EnsureSnapshots(seq, n - 1);
         Slide(seq, n);
         for (int i = 0; i < n; i++)
@@ -418,14 +439,23 @@ public sealed partial class GpuEngine
     {
         var tp = _shard!.Coordinator!;
         long bytes = (long)rows * _hidden * 4;
-        long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0, t1 = t0, t2 = t0, t3 = t0;
         if (holders.Length > 0)
         {
+            // The input leaves once the device has it in the send buffer: the launches up to
+            // here are a segment of a captured step (StepSegments), the sync and send host work.
             Check(Native.amqe_copy_async(_engine, tp.SendData, input, (nuint)bytes, 2), "tp input");
-            Check(Native.amqe_sync(_engine), "tp input");
-            t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            tp.Send(layer, ffn, rows, holders);
-            t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            TpHost(() =>
+            {
+                long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                Check(Native.amqe_sync(_engine), "tp input");
+                long t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                tp.Send(layer, ffn, rows, holders);
+                if (TpTiming)
+                {
+                    _tpSent = System.Diagnostics.Stopwatch.GetTimestamp();
+                    (_tpStage, _tpSend) = (t1 - t0, _tpSent - t1);
+                }
+            });
         }
         bool first = true;
         if (own is not null)
@@ -437,15 +467,21 @@ public sealed partial class GpuEngine
         {
             throw new InvalidOperationException($"layer {layer}'s {(ffn ? "FFN" : "mixer")} is held by no node");
         }
-        t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         foreach (int node in holders)
         {
-            IntPtr partial = tp.Receive(node, layer, ffn, rows);
-            if (TpTiming)
+            IntPtr partial = IntPtr.Zero;
+            TpHost(() =>
             {
-                TpTime(rows, t1 - t0, t2 - t1, t3 - t2, System.Diagnostics.Stopwatch.GetTimestamp() - t3, "coordinator: stage, send, own launch, wait");
-                t3 = System.Diagnostics.Stopwatch.GetTimestamp();
-            }
+                long t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                partial = tp.Receive(node, layer, ffn, rows);
+                AfterLinkWait();
+                if (TpTiming)
+                {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    TpTime(rows, _tpStage, _tpSend, t3 - _tpSent, now - t3, "coordinator: stage, send, own launch, wait");
+                    _tpSent = now;
+                }
+            });
             if (first)
             {
                 Check(Native.amqe_copy_async(_engine, output, partial, (nuint)bytes, 1), "tp partial");
@@ -622,7 +658,10 @@ public sealed partial class GpuEngine
     {
         Live(seq);
         ChooseRope(seq, tokens);
-        EnsureKv(seq, seq.Position + tokens);
+        if (EnsureKv(seq, seq.Position + tokens))
+        {
+            _graphReady = false;
+        }
         for (int start = 0, rows; start < tokens; start += rows)
         {
             rows = Math.Min(_chunkRows, tokens - start);
@@ -639,14 +678,13 @@ public sealed partial class GpuEngine
         foreach (var seq in batch)
         {
             Live(seq);
-            EnsureKv(seq, seq.Position + 1);
+            if (EnsureKv(seq, seq.Position + 1))
+            {
+                _graphReady = false;
+            }
             Slide(seq, 1);
         }
-        if (batch.Length > 1)
-        {
-            UploadBatchTable(batch);
-        }
-        WorkerForward(batch, batch.Length, snap: false);
+        StepSegments(batch, () => WorkerForward(batch, batch.Length, snap: false));
         Check(Native.amqe_sync(_engine), "step");
         foreach (var seq in batch)
         {
@@ -659,7 +697,10 @@ public sealed partial class GpuEngine
     private void WorkerVerify(GpuSequence seq, int n)
     {
         Live(seq);
-        EnsureKv(seq, seq.Position + n + MaxDrafts);
+        if (EnsureKv(seq, seq.Position + n + MaxDrafts))
+        {
+            _graphReady = false;
+        }
         EnsureSnapshots(seq, n - 1);
         Slide(seq, n);
         WorkerForward(new[] { seq }, n, snap: n > 1);
@@ -681,28 +722,38 @@ public sealed partial class GpuEngine
         for (int i = 0; i < _layers.Length; i++)
         {
             var l = _layers[i];
+            int layer = i;
             if (shard.Plan.Mixer(i, shard.Node).Holds)
             {
-                long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                IntPtr input = tp.ReceiveData(i, false, rows);
-                long t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                // The input's wait is host work; the copy in, the partial and the copy out a segment.
+                IntPtr input = IntPtr.Zero;
+                TpHost(() =>
+                {
+                    long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                    input = tp.ReceiveData(layer, false, rows);
+                    AfterLinkWait();
+                    _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                    _tpStage = _tpSent - t0;
+                });
                 Check(Native.amqe_copy_async(_engine, _hn, input, (nuint)bytes, 1), "tp input");
                 MixerPartial(l, i, seqs, rows, _hn, _branch, snap);
                 Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
-                Check(Native.amqe_sync(_engine), "tp partial");
-                long t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                tp.Reply(i, false, rows);
-                if (TpTiming)
-                {
-                    TpTime(rows, t1 - t0, t2 - t1, System.Diagnostics.Stopwatch.GetTimestamp() - t2, 0, "worker mixer: wait, compute, reply");
-                }
+                TpHost(() => WorkerReply(tp, layer, false, rows, "worker mixer: wait, compute, reply"));
             }
             var ffn = shard.Plan.Ffn(i, shard.Node);
             if (!ffn.Holds)
             {
                 continue;
             }
-            IntPtr fIn = tp.ReceiveData(i, true, rows);
+            IntPtr fIn = IntPtr.Zero;
+            TpHost(() =>
+            {
+                long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                fIn = tp.ReceiveData(layer, true, rows);
+                AfterLinkWait();
+                _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                _tpStage = _tpSent - t0;
+            });
             if (l.Moe is { } moe)
             {
                 // The routed experts whole: the residual in, the branch out (normed, unjoined).
@@ -716,8 +767,7 @@ public sealed partial class GpuEngine
                 FfnPartial(l, rows, _hn, _branch2);
                 Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch2, (nuint)bytes, 2), "tp partial");
             }
-            Check(Native.amqe_sync(_engine), "tp partial");
-            tp.Reply(i, true, rows);
+            TpHost(() => WorkerReply(tp, layer, true, rows, "worker FFN: wait, compute, reply"));
         }
         foreach (var seq in seqs)
         {
@@ -728,6 +778,143 @@ public sealed partial class GpuEngine
             }
         }
     }
+
+    /// <summary>A worker's partial is in its reply buffer once the device is done: sync, send it.</summary>
+    private void WorkerReply(ITpWorkerLinks tp, int layer, bool ffn, int rows, string what)
+    {
+        Check(Native.amqe_sync(_engine), "tp partial");
+        long t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        tp.Reply(layer, ffn, rows);
+        if (TpTiming)
+        {
+            TpTime(rows, _tpStage, t2 - _tpSent, System.Diagnostics.Stopwatch.GetTimestamp() - t2, 0, what);
+        }
+    }
+
+    // ── a decode step's segments, captured ──────────────────────────────────────
+    //
+    // A step cannot be one graph: it waits on the links between operators. So a step is cut
+    // at its host work (a sync and send, a wait for a partial or an input, a reply): the
+    // launches between two such points are a segment, captured as a graph the first time a
+    // batch steps (StepSegments records the step as passes and host actions) and replayed
+    // after, the host actions run between them. What makes the local step's graph stale
+    // (_graphReady false: a cache grown, a rope chosen, row-invariance changed, another batch)
+    // makes these stale too, and the next step records them again. AMQL_TP_GRAPHS=0 runs every
+    // step's launches directly, as before.
+
+    private static readonly bool TpGraphs = Environment.GetEnvironmentVariable("AMQL_TP_GRAPHS") is not "0";
+
+    // The recorded step: a pass (a captured segment) or a host action, in order.
+    private readonly List<(IntPtr Pass, Action? Host)> _tpSchedule = new();
+    private bool _tpRecording, _tpCaptureOpen;
+    private long _tpStage, _tpSend, _tpSent;   // AMQL_TP_TIMING, across a host action and the next
+
+    /// <summary>Runs a decode step's launches (<paramref name="launch"/>, with <see cref="TpHost"/> at
+    /// each host point): replayed from the segments captured for this batch, or recorded now.</summary>
+    private void StepSegments(GpuSequence[] batch, Action launch)
+    {
+        if (!TpGraphs)
+        {
+            if (batch.Length > 1)
+            {
+                UploadBatchTable(batch);
+            }
+            launch();
+            return;
+        }
+        if (_graphReady && _tpSchedule.Count > 0 && _graphFor is not null && _graphFor.SequenceEqual(batch))
+        {
+            foreach (var (pass, host) in _tpSchedule)
+            {
+                if (host is not null)
+                {
+                    host();
+                }
+                else
+                {
+                    Check(Native.amqe_pass_run(_engine, pass), "tp segment");
+                }
+            }
+            return;
+        }
+        FreeTpSchedule();
+        if (batch.Length > 1)
+        {
+            UploadBatchTable(batch);   // the segments read the batch's pointers from it, as the step graph does
+        }
+        _tpRecording = true;
+        try
+        {
+            Check(Native.amqe_pass_begin(_engine), "capture");
+            _tpCaptureOpen = true;
+            launch();
+            EndSegment();
+        }
+        catch
+        {
+            if (_tpCaptureOpen && Native.amqe_pass_end(_engine, out var broken) == 0)
+            {
+                Native.amqe_pass_free(broken);
+            }
+            _tpCaptureOpen = false;
+            FreeTpSchedule();
+            throw;
+        }
+        finally
+        {
+            _tpRecording = false;
+        }
+        _graphReady = true;
+        _graphFor = batch;
+    }
+
+    /// <summary>The launches since the last host point as a captured segment, run now.</summary>
+    private void EndSegment()
+    {
+        _tpCaptureOpen = false;
+        Check(Native.amqe_pass_end(_engine, out var pass), "capture");
+        _tpSchedule.Add((pass, null));
+        Check(Native.amqe_pass_run(_engine, pass), "tp segment");
+    }
+
+    /// <summary>Host work between a step's launches (a sync, a send, a wait, a reply): while a step is
+    /// recorded, the segment before it ends and is run, the action is kept for the replays and run,
+    /// and the next segment begins; otherwise it just runs.</summary>
+    private void TpHost(Action host)
+    {
+        if (!_tpRecording)
+        {
+            host();
+            return;
+        }
+        EndSegment();
+        _tpSchedule.Add((IntPtr.Zero, host));
+        host();
+        Check(Native.amqe_pass_begin(_engine), "capture");
+        _tpCaptureOpen = true;
+    }
+
+    private void FreeTpSchedule()
+    {
+        if (_tpSchedule.Count == 0)
+        {
+            return;
+        }
+        Native.amqe_sync(_engine);
+        foreach (var (pass, _) in _tpSchedule)
+        {
+            if (pass != IntPtr.Zero)
+            {
+                Native.amqe_pass_free(pass);
+            }
+        }
+        _tpSchedule.Clear();
+    }
+
+    /// <summary>After a wait on a link: the host's device lock may have been let go meanwhile
+    /// (<see cref="TpDeviceGate"/>) and another engine may have launched with its own
+    /// process-wide launch setting, so this engine's is put back.</summary>
+    private void AfterLinkWait() => Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
 
     // AMQL_TP_TIMING=1: where an exchange's time goes, by row count, every 500 exchanges (stderr).
     private static readonly bool TpTiming = Environment.GetEnvironmentVariable("AMQL_TP_TIMING") is "1";

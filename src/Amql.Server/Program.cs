@@ -490,7 +490,7 @@ if (!string.IsNullOrEmpty(clusterKey))
 var backend = ClusterBackends.Create();
 if ((clusterListen is not null || containers.Any(c => c.Distribution is not null)) && !backend.Available)
 {
-    Console.Error.WriteLine($"{(clusterListen is not null ? "--cluster-listen" : "a model's \"cluster\" in --config")}: {NoClusterBackend.Why} (cluster_not_available)");
+    Console.Error.WriteLine($"{(clusterListen is not null ? "--cluster-listen" : "a model's \"cluster\" in --config")}: {NoClusterBackend.ReasonOf(backend)} (cluster_not_available)");
     return 2;
 }
 var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, warm), backend, keys);
