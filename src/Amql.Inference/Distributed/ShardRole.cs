@@ -58,6 +58,19 @@ internal interface ITpCoordinatorLinks
     /// <summary>Waits for one worker's partial output for the operator in slot <paramref name="op"/>.</summary>
     IntPtr Receive(int node, int layer, ShardSlot op, int rows);
 
+    /// <summary>Waits for whichever of <paramref name="nodes"/> not yet <paramref name="received"/>
+    /// sends its partial first; marks it received and returns its index in <paramref name="nodes"/>
+    /// (its data at <see cref="PartialData"/>, valid until the next send). <paramref name="received"/>
+    /// is indexed as <paramref name="nodes"/> and may be longer.</summary>
+    int ReceiveAny(int[] nodes, bool[] received, int layer, bool ffn, int rows);
+
+    /// <summary><see cref="ReceiveAny(int[], bool[], int, bool, int)"/> for the operator in slot <paramref name="op"/>.</summary>
+    int ReceiveAny(int[] nodes, bool[] received, int layer, ShardSlot op, int rows);
+
+    /// <summary>Where <see cref="Receive"/> puts the worker's partial: fixed for the cluster's life
+    /// (a captured step holds it; <see cref="GpuEngine"/> checks it before a replay).</summary>
+    IntPtr PartialData(int node);
+
     /// <summary>A pass failed part way: the workers are left mid-pass, so nothing more can run.</summary>
     void Fault(Exception cause);
 
@@ -74,6 +87,10 @@ internal interface ITpWorkerLinks
     /// <summary>Waits for the input of the operator in slot <paramref name="op"/>, with
     /// <paramref name="sideBytes"/> of side data right after its rows.</summary>
     IntPtr ReceiveData(int layer, ShardSlot op, int rows, long sideBytes);
+
+    /// <summary>Where <see cref="ReceiveData"/> puts the input: fixed for the membership's life
+    /// (a captured step holds it; <see cref="GpuEngine"/> checks it before a replay).</summary>
+    IntPtr InputData { get; }
 
     /// <summary>Host memory the engine puts its partial output in before <see cref="Reply"/>.</summary>
     IntPtr ReplyData { get; }

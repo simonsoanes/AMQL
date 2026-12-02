@@ -2,11 +2,115 @@ using Amql.Vindex3;
 
 namespace Amql.Inference.Distributed;
 
-/// <summary>A slice of a stored 2-D tensor (or a 1-D bias): rows <c>[Start, Start + Count)</c>,
-/// or with <see cref="Columns"/> those columns of every row.</summary>
-public readonly record struct TensorSlice(bool Columns, int Start, int Count)
+/// <summary>One range of a <see cref="TensorSlice"/>: indices <c>[Start, Start + Count)</c> of its axis.</summary>
+public readonly record struct SliceRange(int Start, int Count)
 {
-    public override string ToString() => $"{(Columns ? "columns" : "rows")} [{Start}, {Start + Count})";
+    public int End => Start + Count;
+}
+
+/// <summary>A slice of a stored 2-D tensor (or a 1-D vector): rows, or with <see cref="Columns"/>
+/// columns of every row, taken as one or more ranges along that axis in order, laid side by side
+/// (a shard of linear attention holds three row ranges of its q|k|v projection). One range is
+/// <c>[Start, Start + Count)</c>; ranges are kept in the order given, adjacent ones merged.</summary>
+public readonly struct TensorSlice : IEquatable<TensorSlice>
+{
+    private readonly SliceRange[]? _ranges;
+
+    /// <summary>One range: rows (or columns) <c>[start, start + count)</c>.</summary>
+    public TensorSlice(bool columns, int start, int count)
+    {
+        Columns = columns;
+        _ranges = [new SliceRange(start, count)];
+    }
+
+    /// <summary>Several ranges along one axis, in order (empty ones dropped, adjacent ones joined).</summary>
+    public TensorSlice(bool columns, IEnumerable<SliceRange> ranges)
+    {
+        Columns = columns;
+        var list = new List<SliceRange>();
+        foreach (var r in ranges)
+        {
+            if (r.Count == 0)
+            {
+                continue;
+            }
+            if (list.Count > 0 && list[^1].End == r.Start)
+            {
+                list[^1] = new SliceRange(list[^1].Start, list[^1].Count + r.Count);
+            }
+            else
+            {
+                list.Add(r);
+            }
+        }
+        if (list.Count == 0)
+        {
+            throw new ArgumentException("a slice holds at least one index", nameof(ranges));
+        }
+        _ranges = [.. list];
+    }
+
+    /// <summary>Whether the ranges are of columns (of every row) rather than of rows.</summary>
+    public bool Columns { get; }
+
+    /// <summary>The ranges, in the order the slice lays them out.</summary>
+    public IReadOnlyList<SliceRange> Ranges => _ranges ?? [];
+
+    /// <summary>Whether the slice is one range (a single contiguous read of rows).</summary>
+    public bool IsSingle => Ranges.Count == 1;
+
+    /// <summary>Where the slice's one range starts; a slice of several ranges has no single start.</summary>
+    public int Start => IsSingle ? _ranges![0].Start
+        : throw new InvalidOperationException($"{this} is several ranges: it has no single start");
+
+    /// <summary>Indices the slice holds along its axis, over every range.</summary>
+    public int Count
+    {
+        get
+        {
+            int n = 0;
+            foreach (var r in Ranges)
+            {
+                n += r.Count;
+            }
+            return n;
+        }
+    }
+
+    /// <summary>The whole tensor's index of the slice's <paramref name="i"/>-th index along its axis.</summary>
+    public int At(int i)
+    {
+        foreach (var r in Ranges)
+        {
+            if (i < r.Count)
+            {
+                return r.Start + i;
+            }
+            i -= r.Count;
+        }
+        throw new ArgumentOutOfRangeException(nameof(i));
+    }
+
+    public bool Equals(TensorSlice other) => Columns == other.Columns && Ranges.SequenceEqual(other.Ranges);
+
+    public override bool Equals(object? obj) => obj is TensorSlice s && Equals(s);
+
+    public override int GetHashCode()
+    {
+        var h = new HashCode();
+        h.Add(Columns);
+        foreach (var r in Ranges)
+        {
+            h.Add(r);
+        }
+        return h.ToHashCode();
+    }
+
+    public static bool operator ==(TensorSlice a, TensorSlice b) => a.Equals(b);
+
+    public static bool operator !=(TensorSlice a, TensorSlice b) => !a.Equals(b);
+
+    public override string ToString() => $"{(Columns ? "columns" : "rows")} {string.Join(" + ", Ranges.Select(r => $"[{r.Start}, {r.End})"))}";
 }
 
 /// <summary>An operand as the device engine's reads give it (see <see cref="WeightLoader.ReadAsDevice"/>).</summary>
@@ -62,6 +166,14 @@ public static class ShardSlicer
             if (mixer.Kind == ShardKind.Whole)
             {
                 (attention, linear, conv) = (lp.Attention, lp.LinearAttention, lp.Conv);
+            }
+            else if (mixer.Kind == ShardKind.Range && lp.LinearAttention is { } lin)
+            {
+                foreach (var (operand, slice) in LinearSlices(lin, mixer.Start, mixer.Count))
+                {
+                    Add(operand, slice);
+                }
+                linear = LinearHeads(lin, mixer.Count);
             }
             else if (mixer.Kind == ShardKind.Range)
             {
@@ -166,6 +278,62 @@ public static class ShardSlicer
         SharedExpertGate = first == 0 ? r.SharedExpertGate : null,
         GatePolicy = r.GatePolicy,
         Packed = first == 0 && count == r.NumExperts ? r.Packed : null,   // a packed stack is only ever whole
+    };
+
+    /// <summary>
+    /// The slices of a linear attention's key heads <c>[k0, k0 + kn)</c> with their value heads
+    /// (value head h reads key head <c>h / (NumVHeads / NumKHeads)</c>, so key head g owns the
+    /// contiguous value heads <c>[g·r, (g+1)·r)</c>): their q, k and v rows of the in-projection
+    /// (three ranges of one tensor), their z rows, their a and b rows, their channels of the
+    /// depthwise conv (stored channel by channel, <c>ConvKernel</c> taps each), their entries of
+    /// the per-value-head A_log and dt bias, and their columns of the output projection. The
+    /// norm weight (per value-head dimension) is whole on every holder.
+    /// </summary>
+    public static List<(OperandRef Operand, TensorSlice Slice)> LinearSlices(LinearAttentionOp lin, int k0, int kn)
+    {
+        int r = lin.NumVHeads / lin.NumKHeads, kd = lin.HeadKDim, vd = lin.HeadVDim, kernel = lin.ConvKernel;
+        int v0 = k0 * r, vn = kn * r;
+        // The conv stream's channels are the in-projection's q|k|v rows.
+        SliceRange[] channels =
+        [
+            new(k0 * kd, kn * kd),
+            new(lin.KeyDim + k0 * kd, kn * kd),
+            new(2 * lin.KeyDim + v0 * vd, vn * vd),
+        ];
+        var heads = new TensorSlice(false, v0, vn);
+        return
+        [
+            (lin.InProjQkv, new TensorSlice(false, channels)),
+            (lin.InProjZ, new TensorSlice(false, v0 * vd, vn * vd)),
+            (lin.InProjA, heads),
+            (lin.InProjB, heads),
+            (lin.Conv1d, new TensorSlice(false, channels.Select(c => new SliceRange(c.Start * kernel, c.Count * kernel)))),
+            (lin.ALog, heads),
+            (lin.DtBias, heads),
+            (lin.OutProj, new TensorSlice(true, v0 * vd, vn * vd)),
+        ];
+    }
+
+    /// <summary>The linear attention over <paramref name="keyHeads"/> key heads (and their value heads).</summary>
+    private static LinearAttentionOp LinearHeads(LinearAttentionOp lin, int keyHeads) => new()
+    {
+        InProjQkv = lin.InProjQkv,
+        InProjZ = lin.InProjZ,
+        InProjA = lin.InProjA,
+        InProjB = lin.InProjB,
+        Conv1d = lin.Conv1d,
+        ALog = lin.ALog,
+        DtBias = lin.DtBias,
+        NormWeight = lin.NormWeight,
+        OutProj = lin.OutProj,
+        NumKHeads = keyHeads,
+        HeadKDim = lin.HeadKDim,
+        NumVHeads = keyHeads * (lin.NumVHeads / lin.NumKHeads),
+        HeadVDim = lin.HeadVDim,
+        ConvKernel = lin.ConvKernel,
+        HiddenSize = lin.HiddenSize,
+        NormEps = lin.NormEps,
+        SigmoidGate = lin.SigmoidGate,
     };
 
     /// <summary>The attention over fewer heads: the same operator, its counts cut.</summary>

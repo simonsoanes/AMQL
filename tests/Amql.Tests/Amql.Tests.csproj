@@ -71,6 +71,16 @@
     <Compile Include="..\..\src\Amql.Gui\Training\TrainingModel.cs" Link="Studio\TrainingModel.cs" />
   </ItemGroup>
 
+  <!-- Its cluster management likewise: the server client (without the app's controller,
+       which ServerClient.Running.cs adds), the page's logic, its settings and the key store. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.cs" Link="Studio\ServerClient.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Cluster.cs" Link="Studio\ServerClient.Cluster.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ClusterModel.cs" Link="Studio\ClusterModel.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ClusterSettings.cs" Link="Studio\ClusterSettings.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\SecretStore.cs" Link="Studio\SecretStore.cs" />
+  </ItemGroup>
+
   <!-- The locally built CUDA backend (native/amql_cuda, gitignored), so the
        "gpu" collection runs on the device where one is present instead of
        skipping. Absent on CPU-only machines; those tests then fall back. -->

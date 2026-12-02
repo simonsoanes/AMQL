@@ -224,6 +224,37 @@ public static class ShardPlanner
         return null;
     }
 
+    /// <summary>Why a linear attention cannot be divided by key heads, or null when it can: a
+    /// single key head, value heads that do not group over the key heads, or a cut of one of its
+    /// tensors that the stored format cannot take (<see cref="ShardOptions.SliceRefusal"/>; each
+    /// key head's cut is checked, and a run of whole key heads is then a run of cuts that each
+    /// fall on a boundary).</summary>
+    public static string? WholeLinearAttentionReason(LinearAttentionOp lin, ShardOptions? options = null)
+    {
+        if (lin.NumKHeads < 2)
+        {
+            return "one key head";
+        }
+        if (lin.NumVHeads % lin.NumKHeads != 0)
+        {
+            return "value heads that do not group over the key heads";
+        }
+        if (options?.SliceRefusal is { } refusal)
+        {
+            for (int g = 0; g < lin.NumKHeads; g++)
+            {
+                foreach (var (operand, slice) in ShardSlicer.LinearSlices(lin, g, 1))
+                {
+                    if (refusal(operand, slice) is { } why)
+                    {
+                        return why;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     private static long Bytes(ShardOptions o, OperandRef? operand, long rows, long cols) =>
         operand is null ? 0 : o.BytesOf?.Invoke(operand) ?? rows * cols * 2;
 
@@ -322,7 +353,24 @@ public static class ShardPlanner
                     + lin.ConvDim * (long)lin.ConvKernel * 4 + lin.NumVHeads * 8L + lin.HeadVDim * 4L
                     + Bytes(o, lin.OutProj, hidden, lin.ValueDim);
                 long state = ((long)lin.NumVHeads * lin.HeadKDim * lin.HeadVDim + (long)lin.ConvDim * (lin.ConvKernel - 1)) * 4 * seqs;
-                ops.Add(new ShardOperator(l, false, "linear attention", false, 1, 0, weights + state, weights + state));
+                long total = weights + state;
+                if (!o.Divisions.HasFlag(ShardDivisions.LinearAttention))
+                {
+                    ops.Add(new ShardOperator(l, false, "linear attention", false, 1, 0, total, total));
+                }
+                else if (WholeLinearAttentionReason(lin, o) is { } why)
+                {
+                    ops.Add(new ShardOperator(l, false, $"linear attention ({why})", false, 1, 0, total, total));
+                }
+                else
+                {
+                    // A unit is a key head with its value heads: its share of the weights, its
+                    // heads' recurrent state and its channels' conv history (the norm weight,
+                    // which every holder has whole, is a few hundred bytes counted once).
+                    int units = lin.NumKHeads;
+                    ops.Add(new ShardOperator(l, false, $"linear attention, {units} key heads of {lin.NumVHeads / units} value heads", true, units, 0,
+                        total, total / units));
+                }
             }
             else if (lp.Conv is { } conv)
             {

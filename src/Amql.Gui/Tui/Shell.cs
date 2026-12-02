@@ -397,7 +397,7 @@ internal sealed class Shell : Window
         else if (server.CanStart)
         {
             var profile = AppSettings.Current.Server;
-            if (!profile.Models.Any(m => m.Enabled))
+            if (!profile.Models.Any(m => m.Enabled) && !profile.Cluster.AcceptJoins)
             {
                 // Nothing chosen yet: the Server page is where models are picked.
                 Navigate("server");

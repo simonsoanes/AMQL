@@ -30,6 +30,11 @@ public sealed partial class GpuEngine
     // A received partial, before it is added.
     private IntPtr _tpScratch;
 
+    // The coordinator's staged partials of an operator with several worker holders (the first is
+    // _tpScratch), and which have come in the exchange under way.
+    private IntPtr[] _tpStaged = [];
+    private bool[] _tpReceived = [];
+
     // While a fork builds its copy: no mirroring of what it does inside.
     private bool _tpQuiet;
 
@@ -41,6 +46,11 @@ public sealed partial class GpuEngine
 
     /// <summary>The shard plan of a distributed engine, or null.</summary>
     public ShardPlan? Distribution => _shard?.Plan;
+
+    /// <summary>Exact prefill is this distributed engine's default (its cluster chose it, see
+    /// <see cref="ShardPlan.Defaults"/>): a session over it starts with it unless
+    /// <c>AMQL_GPU_PREFILL</c> says otherwise. False on every local engine.</summary>
+    internal bool ExactPrefillByDefault { get; set; }
 
     /// <summary>Builds a node's engine over its sliced plan (<see cref="ShardSlicer"/>);
     /// <paramref name="weights"/> serves the slices (<see cref="WeightLoader.WithSlices"/>).</summary>
@@ -92,6 +102,15 @@ public sealed partial class GpuEngine
             _mixerHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: false).ToArray()).ToArray();
             _ffnHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ffn: true).ToArray()).ToArray();
             _expertHolders = Enumerable.Range(0, plan.Layers).Select(l => plan.Holders(l, ShardSlot.Experts).ToArray()).ToArray();
+            // A device buffer per worker partial an operator may have staged at once (the first is the scratch).
+            int most = _mixerHolders.Concat(_ffnHolders).Concat(_expertHolders).Select(h => h.Length).DefaultIfEmpty(0).Max();
+            _tpStaged = new IntPtr[Math.Max(1, most)];
+            _tpStaged[0] = _tpScratch;
+            for (int k = 1; k < _tpStaged.Length; k++)
+            {
+                _tpStaged[k] = Alloc((long)_chunkRows * _hidden * 4);
+            }
+            _tpReceived = new bool[most];
         }
         if (_moePairs > 0)
         {
@@ -623,6 +642,37 @@ public sealed partial class GpuEngine
         {
             throw new InvalidOperationException($"layer {layer}'s {op} is held by no node");
         }
+        if (holders.Length > 1)
+        {
+            // Several workers: each partial goes to the device as it comes, whichever is first, into a
+            // buffer of its own (holders[0]'s straight into the output when this node holds none);
+            // the sum is then taken in node order, so the result does not depend on the order they came.
+            // The copies are launched by the host action, outside any captured segment: a captured
+            // step's segments hold the same launches (the adds) whatever the order.
+            int stagedFrom = first ? 1 : 0;
+            TpHost(() =>
+            {
+                long t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                Array.Clear(_tpReceived);
+                for (int n = 0; n < holders.Length; n++)
+                {
+                    int k = tp.ReceiveAny(holders, _tpReceived, layer, op, rows);
+                    AfterLinkWait();
+                    IntPtr to = k < stagedFrom ? output : _tpStaged[k - stagedFrom];
+                    Check(Native.amqe_copy_async(_engine, to, tp.PartialData(holders[k]), (nuint)bytes, 1), "tp partial");                }
+                if (TpTiming)
+                {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    TpTime(rows, _tpStage, _tpSend, t3 - _tpSent, now - t3, "coordinator: stage, send, own launch, wait (any order)");
+                    _tpSent = now;
+                }
+            });
+            for (int k = stagedFrom; k < holders.Length; k++)
+            {
+                Check(Native.amqe_add_scaled(_engine, output, _tpStaged[k - stagedFrom], 1f, (long)rows * _hidden), "tp sum");
+            }
+            return;
+        }
         foreach (int node in holders)
         {
             IntPtr partial = IntPtr.Zero;
@@ -997,6 +1047,30 @@ public sealed partial class GpuEngine
     // The recorded step: a pass (a captured segment) or a host action, in order.
     private readonly List<(IntPtr Pass, Action? Host)> _tpSchedule = new();
     private bool _tpRecording, _tpCaptureOpen;
+    private IntPtr[] _tpBuffers = [];   // the link buffers the recorded step's segments hold
+
+    /// <summary>How many times a decode step's segments have been captured (for tests).</summary>
+    internal int TpCaptures { get; private set; }
+
+    /// <summary>The link buffers a step's segments may hold: the coordinator's send buffer and
+    /// each worker's partial, or a worker's input and reply. An exchange's side data (an experts
+    /// exchange's selection) lies in the same send buffer and inbox, right after the rows, so these
+    /// addresses guard it too.</summary>
+    private IntPtr[] TpBuffers()
+    {
+        var shard = _shard!;
+        if (shard.Coordinator is { } tp)
+        {
+            var at = new IntPtr[shard.Plan.Nodes];
+            at[0] = tp.SendData;
+            for (int n = 1; n < at.Length; n++)
+            {
+                at[n] = tp.PartialData(n);
+            }
+            return at;
+        }
+        return [shard.Worker!.InputData, shard.Worker.ReplyData];
+    }
     private long _tpStage, _tpSend, _tpSent;   // AMQL_TP_TIMING, across a host action and the next
 
     /// <summary>Runs a decode step's launches (<paramref name="launch"/>, with <see cref="TpHost"/> at
@@ -1012,7 +1086,11 @@ public sealed partial class GpuEngine
             launch();
             return;
         }
-        if (_graphReady && _tpSchedule.Count > 0 && _graphFor is not null && _graphFor.SequenceEqual(batch))
+        // The segments hold the link buffers' addresses (the input sent, the partials or input
+        // received, the reply): they are allocated once at the join, so this only guards that.
+        var buffers = TpBuffers();
+        if (_graphReady && _tpSchedule.Count > 0 && _graphFor is not null && _graphFor.SequenceEqual(batch)
+            && buffers.AsSpan().SequenceEqual(_tpBuffers))
         {
             foreach (var (pass, host) in _tpSchedule)
             {
@@ -1033,6 +1111,8 @@ public sealed partial class GpuEngine
             UploadBatchTable(batch);   // the segments read the batch's pointers from it, as the step graph does
         }
         _tpRecording = true;
+        _tpBuffers = buffers;
+        TpCaptures++;
         try
         {
             Check(Native.amqe_pass_begin(_engine), "capture");

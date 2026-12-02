@@ -67,25 +67,17 @@ public enum ShardSlot
     Experts,
 }
 
-/// <summary>Which operators the planner may divide beyond softmax attention by KV-head
-/// group and dense FFNs by rows (docs/tensor-parallel.md, "Second round"). One that is not
-/// allowed is placed whole, as in the first version. Inference allows every division it
-/// can run; training allows none of these (its plans are as reviewed).</summary>
+/// <summary>The divisions of the second round (docs/tensor-parallel.md) a plan may make: an
+/// operator whose division is not allowed is placed whole, as in the first round.</summary>
 [Flags]
 public enum ShardDivisions
 {
+    /// <summary>None of them (training's plans; the first round's).</summary>
     None = 0,
 
-    /// <summary>Routed experts by expert; a dense FFN beside them by rows.</summary>
     Experts = 1,
-
-    /// <summary>Attention with a sparse indexer, by head (the indexer on the coordinator).</summary>
     IndexedAttention = 2,
-
-    /// <summary>Linear attention, by key head.</summary>
     LinearAttention = 4,
-
-    /// <summary>The head and the embedding, by vocabulary rows.</summary>
     Vocabulary = 8,
 
     All = Experts | IndexedAttention | LinearAttention | Vocabulary,
@@ -95,6 +87,17 @@ public enum ShardDivisions
 /// format, the FFN unit, and how bytes are counted.</summary>
 public sealed class ShardOptions
 {
+    /// <summary>Which second-round divisions the plan may make (every one, for inference;
+    /// training passes none, so its plans keep those operators whole).</summary>
+    public ShardDivisions Divisions { get; init; } =
+        ShardDivisions.Experts | ShardDivisions.IndexedAttention | ShardDivisions.LinearAttention | ShardDivisions.Vocabulary;
+
+    /// <summary>Why a stored tensor cannot be served as a slice, or null when it can
+    /// (<see cref="WeightLoader.SliceRefusal"/>); the planner asks before it divides an operator of
+    /// the second round and places it whole with the reason otherwise. Null: every cut is taken.</summary>
+    [JsonIgnore]
+    public Func<OperandRef, TensorSlice, string?>? SliceRefusal { get; init; }
+
     /// <summary>Positions a sequence's KV cache is planned for (a node's attention share
     /// includes its heads' cache at this length).</summary>
     public long PlannedContext { get; init; } = 8192;
@@ -107,10 +110,6 @@ public sealed class ShardOptions
 
     /// <summary>FFN rows per unit (a multiple of 32 keeps 4-bit block scales whole).</summary>
     public int FfnUnitRows { get; init; } = 32;
-
-    /// <summary>The divisions allowed beyond the first version's (every one for inference;
-    /// training passes <see cref="ShardDivisions.None"/>).</summary>
-    public ShardDivisions Divisions { get; init; } = ShardDivisions.All;
 
     /// <summary>Stored bytes of a tensor (the container's, block scales included); null
     /// counts two bytes an element from the plan's shapes.</summary>
@@ -184,6 +183,10 @@ public sealed class ShardPlan
     /// <summary>A stable hash of the assignment (and what it was planned for): two
     /// nodes that agree on it hold complementary shards.</summary>
     public string Fingerprint { get; }
+
+    /// <summary>Settings the coordinator chose for this cluster by default (not part of the
+    /// fingerprint), each as a line for people, e.g. a precision applied because the weights are 4-bit.</summary>
+    public IReadOnlyList<string> Defaults { get; internal set; } = [];
 
     public OperatorShard Mixer(int layer, int node) => Mixers[layer][node];
 
@@ -278,6 +281,10 @@ public sealed class ShardPlan
             sb.AppendLine(CultureInfo.InvariantCulture,
                 $"  node {n}{(n == 0 ? " (coordinator)" : "")}: {Gb(Bytes[n])} of {Gb(Capacities[n])} ({100.0 * Bytes[n] / Math.Max(1, Capacities[n]):F0}%)");
         }
+        foreach (string line in Defaults)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  default: {line}");
+        }
         sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms{(Operators.Any(o => o.Experts) ? ", routers" : "")})");
         int kindWidth = Operators.Any(o => o.Experts) ? 7 : 5;
         sb.Append("  layer  ").Append("op".PadRight(kindWidth)).Append("  units");
@@ -331,6 +338,7 @@ public sealed class ShardPlan
         public int Divisions { get; set; }
 
         public string Fingerprint { get; set; } = "";
+        public List<string> Defaults { get; set; } = [];
     }
 
     private static int[] Encode(OperatorShard s) => [(int)s.Kind, s.Start, s.Count];
@@ -352,6 +360,7 @@ public sealed class ShardPlan
         Experts = _expertsDivided.Any(d => d) ? ExpertShards.Select(r => r.Select(Encode).ToList()).ToList() : null,
         Divisions = (int)Divisions,
         Fingerprint = Fingerprint,
+        Defaults = [.. Defaults],
     });
 
     /// <summary>A plan read back; refuses one whose fingerprint does not match its assignment.</summary>
@@ -371,6 +380,7 @@ public sealed class ShardPlan
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");
         }
+        plan.Defaults = dto.Defaults ?? [];
         return plan;
     }
 }

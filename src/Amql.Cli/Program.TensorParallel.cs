@@ -140,6 +140,10 @@ internal static partial class Program
             using var cluster = TpCluster.FormAsync(container, options, peers, key, context).GetAwaiter().GetResult();
             Console.Error.WriteLine($"tp: {cluster.Plan.Nodes} nodes formed in {clock.Elapsed.TotalSeconds:F1} s (plan {cluster.Plan.Fingerprint}): " +
                 string.Join(", ", cluster.Nodes.Select(n => $"node {n.Node} {n.Address} {ShardPlanGb(n.Bytes)}{(n.Link.Length > 0 ? " " + n.Link : "")}")));
+            foreach (string line in cluster.Plan.Defaults)
+            {
+                Console.Error.WriteLine($"tp: default: {line}");
+            }
             DistributedEngine = cluster.Engine;
             DistributedPatch = options.PatchPath;
             try
