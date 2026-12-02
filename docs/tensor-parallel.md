@@ -273,7 +273,56 @@ Before was run twice (before and after the after-run), to show the noise:
 | | batch 1/2/4/8, tok/s | 172.3 / 322.8 / 578.6 / 690.0 | 172.9 / 323.4 / 581.7 / 693.1 | 173.0 / 323.7 / 580.6 / 692.9 |
 | | profiled step (`--profile`) | 6.68 ms | 6.63 ms | 6.63 ms, the same 17 calls |
 
-TP_MEASURED_PLACEHOLDER
+The final build (with the transport tuning) gave the same four checksums again (4B decode
+170.0-171.2 tok/s, profiled step 6.68 ms). Before and after interleaved on the 0.8B batch bench,
+two rounds: before 676-686 / 1250-1277 / 1884-1891 / 1737-1746 tok/s for batches of 1 / 2 / 4 / 8,
+after 682-688 / 1265-1275 / 1880-1882 / 1746-1755.
+
+Clusters on the one GPU (RTX 5090), workers started with `--tp-local` and reached over Windows
+loopback TCP (8 stripes), `scripts/tp-check.ps1`, 2026-12-02. *Greedy* is the chat prompt "Explain
+in two sentences why the sky is blue.", 60 greedy tokens on the single engine and on the cluster;
+*top logit* is the largest difference of the chosen token's logit over them. With the defaults
+(BF16-rounded prompt GEMMs, FP16 KV) a different split rounds differently; with
+`AMQL_GPU_PREFILL=f32 AMQL_KV_FORMAT=f32` the logits agree to the printed 1e-4.
+
+| Model | Nodes (`--tp-local`, `--tp-capacity`) | Greedy, defaults | Top logit, defaults | Exact prefill, f32 KV | bench pp64 / tg128, tok/s | Exchange, µs (decode) |
+|---|---|---|---|---|---|---|
+| qwen3.5-0.8b (single engine: 14,000 / 660) | 2 (`0`) | 60/60 | 0.026 | | 1,003 / 49.9 | 315 |
+| | 3 (`0,0`) | 60/60 | 0.020 | | 732 / 43.9 | 402 |
+| | 3 (`0,0`, `-,2,1`: workers 0.10 and 0.05 GB) | 60/60 | 0.031 | | 1,527 / 76.2 | 430 |
+| qwen3.5-4b (single engine: 6,200 / 170) | 2 | 60/60 | 0.020 | | 617 / 34.5 | 375 |
+| | 3 | 60/60 | 0.013 | | 425 / 28.8 | 482 |
+| | 3 uneven (`-,2,1`) | 60/60 | 0.061 | 60/60, 1e-4 | 728 / 46.6 | 482 |
+| gemma-4-26b-a4b-nvfp4-gptq (routed experts whole, NVFP4 slices) | 2 | 60/60 | 0.43 | 30/30, 0 | 474 / 41.0 | 423 |
+| | 3 | 57/60 | 0.43 | 60/60, 1e-4 | 352 / 33.1 | 505 |
+
+Batches work as on one engine; the 4B over two nodes: 31.9 / 61.2 / 109.5 / 174.3 tok/s for 1 / 2 /
+4 / 8 sequences (one engine: 172 / 323 / 579 / 690).
+
+**Where an exchange's time goes** (`AMQL_TP_TIMING=1`, the 0.8B over two nodes, a decode step's
+1-row exchange): the coordinator waits ~110 µs for its own queued kernels before the input can
+leave (the sync before the copy out), then ~260 µs for the partial, of which the worker spends
+~170 µs launching and running its uncaptured kernels and ~45 µs each way is the link. A 512-row
+prompt exchange (2 MB each way): ~2 ms on the wire each way, ~3.6 ms of compute.
+
+So a distributed decode step on one machine is bound by launches and round trips, not by the wire:
+the next steps are capturing each node's operators between exchanges as graphs (the design's known
+next optimisation; it would take most of the ~170 µs and ~110 µs above) and a lower-latency link
+(RDMA, or TCP writes posted on the caller's thread, see [cluster.md](cluster.md#not-done-yet)).
+A 4-to-26B model gains nothing from splitting over one GPU, which is what these runs are for: the
+same code spreads a model that does not fit one card over several.
+
+**Tests on the GPU** (`TensorParallelGpuTests`, in-process nodes over loopback): qwen3 over 2, 3
+(one node with no attention heads) and uneven nodes, qwen3_5-gdn (linear attention whole on a
+worker, the output gate cut per head), llama-bias (biases added once), gemma4-moe (routed experts
+beside a dense FFN, whole), qwen3 at NVFP4; for each, prompts of 5 and 700 tokens (two chunks), 4
+greedy steps, mark and rewind, a 3-row verify and accepting 2, a batch of 3, a `DecodeSession` over
+the cluster, refusals; all within 2e-3 of the single engine at exact prefill and f32 KV.
+
+The same GPU test set run together (`GpuEngineTests` after `KvPagingTests`/`KvFormatTests` in one
+process) fails 43 tests with a sticky illegal address in `ministral` on the design's base commit as
+well as here; each class passes alone. That is an existing isolation problem between those tests,
+not this work.
 
 ## Not in the first version
 
