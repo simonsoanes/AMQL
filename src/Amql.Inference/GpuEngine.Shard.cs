@@ -233,6 +233,10 @@ public sealed partial class GpuEngine
             (float)(op.RouterInputNormEps ?? 0), route.RouterScale, route.ExpertScale,
             op.RoutingPolicy == ExpertRoutingPolicy.NormalisedOverSelected ? 1 : 0, _routeIdx, _routeW,
             inNorm is null ? IntPtr.Zero : nm.W, nm.Off, nm.Eps, _moeIn), "route");
+        if (SelectionProbe is not null)
+        {
+            ProbeSelection(i, op, route.Router, route.RouterScale, route.ExpertScale, routerIn, rows);
+        }
         long pairs = (long)rows * op.TopK * 4;
         if (folded)
         {
@@ -1263,8 +1267,12 @@ public sealed partial class GpuEngine
     /// each host point): replayed from the segments captured for this batch, or recorded now.</summary>
     private void StepSegments(GpuSequence[] batch, Action launch)
     {
-        if (!TpGraphs)
+        if (!TpGraphs || SelectionProbe is not null)
         {
+            if (SelectionProbe is not null)
+            {
+                _graphReady = false;   // segments recorded before it was set are not replayed after
+            }
             if (batch.Length > 1)
             {
                 UploadBatchTable(batch);
