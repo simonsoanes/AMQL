@@ -1536,7 +1536,12 @@ public class TensorParallelGpuTests : IDisposable
     {
         GpuEngine.RequestedKvFormat = _kvFormat;
         _output.WriteLine($"largest logit difference against the single engine: {_worst:G3} ({_worstWhat})");
+        // The bits of every cluster row compared: equal before and after a change that must not move them.
+        _output.WriteLine($"cluster logits checksum: {_checksum:x16} over {_rows} rows");
     }
+
+    private ulong _checksum = 14695981039346656037UL;
+    private int _rows;
 
     private static bool GpuAvailable()
     {
@@ -1551,6 +1556,11 @@ public class TensorParallelGpuTests : IDisposable
     private void AssertClose(ReadOnlySpan<float> a, ReadOnlySpan<float> b, string what, double tolerance = 2e-3)
     {
         Assert.Equal(a.Length, b.Length);
+        _rows++;
+        foreach (float v in a)
+        {
+            _checksum = (_checksum ^ (uint)BitConverter.SingleToInt32Bits(v)) * 1099511628211UL;
+        }
         double worst = 0, scale = 1e-6;
         for (int i = 0; i < a.Length; i++)
         {

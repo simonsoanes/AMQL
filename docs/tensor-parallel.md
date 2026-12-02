@@ -931,8 +931,9 @@ prefill; both plans measured on this build, the divided one folding all 30 layer
 Decode gains 40-43% from folding; the divided plan still makes a third more exchanges than the
 whole one (every layer's FFN exchanges with every worker, where whole a layer's FFN is on one node
 and a third of the layers need no exchange at all), and stays 25-30% slower on one GPU. The 3-node
-prompt figure fell (221 to 161-175 in three runs), which was not investigated: a prompt's experts on
-each holder run the tensor-core path, which synchronises the host to size its GEMMs, once a layer.
+prompt figure fell (221 to 161-175 in three runs), which was not investigated then: a prompt's experts on
+each holder run the tensor-core path, which synchronises the host to size its GEMMs, once a layer. (Measured
+since: run-to-run noise, not the folding; see [Loose ends](#the-3-node-prompt-speed-with-experts-folded).)
 
 Tests after the merge and the folding, each class alone: `TensorParallelTests` 46/46,
 `TensorParallelGpuTests` 23/23 (gemma4-moe folds every layer over 2, 3 and 3:1 nodes, 5 of 6 at
@@ -1287,6 +1288,22 @@ f32, FP8 and patched tensors keep the managed path, and a host destination the h
 read's rate. Test: `TensorParallelGpuTests.Column_Slices_Gathered_On_The_Device_Are_The_Host_Gathers_Bytes`
 (BF16, NVFP4 and MXFP4 elements and scales, one column range and three: the device's bytes equal the host
 gather's, byte for byte).
+
+#### The 3-node prompt speed with experts folded
+
+Not reproduced as a regression. gemma-4-26b-a4b-nvfp4-gptq over `--tp-local 0,0`, `AMQL_GPU_PREFILL=bf16`
+(the setting of the 161-175 figure), bench pp64 / tg128 best of 3: c6a029c (folded) gave pp64 177.9, 229.9 and
+262.3 tok/s in the three runs of one bench, best 262; this build 225-228, best 228; then, interleaved, before
+(this build without the change below) 260.6 and 304.1, after 281.9 and 291.8, and with `AMQL_TP_TIMING=1` 303.0
+and 296.8. The runs of one bench differ by up to half, so 161-175 against 221 was the shared GPU's noise, not the
+folding. The host sync is real: with `AMQL_TP_TIMING=1` (which now times the experts' call on the host, "experts
+call on the host") a prompt's call holds the host 0.4-0.5 ms on the coordinator and 0.7-0.8 ms on a worker on
+average (first calls included), mostly waiting for the queued work to drain so the grouping's counts can size the
+GEMMs. Launching a worker's experts before its dense FFN, so that wait would not cover the FFN, changed nothing
+measurable (above: the "after" runs) and was not kept; removing the wait needs the GEMM table built on the device,
+a native change. Exactness was checked for that reorder: the GPU tests now print a checksum of every cluster logit
+row they compare (`cluster logits checksum`), equal before and after on all 19 cluster shapes, and 60 greedy
+tokens of the 26B gave the same printed logits.
 
 #### The coordinator's staging buffers, counted
 
