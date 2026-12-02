@@ -879,6 +879,7 @@ public sealed partial class GpuEngine
     {
         GpuSequence Seq(int k) => _tpSequences.TryGetValue(call.Seqs[k], out var s)
             ? s : throw new InvalidOperationException($"no sequence {call.Seqs[k]} on node {_shard!.Node}");
+        _tpAnswer = null;
         switch (call.Kind)
         {
             case TpCallKind.Ping:
@@ -928,6 +929,18 @@ public sealed partial class GpuEngine
                 break;
             case TpCallKind.Verify:
                 WorkerVerify(Seq(0), call.A);
+                break;
+            case TpCallKind.SavePage:
+                _tpAnswer = WorkerSavePage(Seq(0), call.A).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            case TpCallKind.PreparePage:
+                _tpAnswer = PreparePage(call.A).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            case TpCallKind.RestorePage:
+                _tpSequences.Add(call.Seqs[0], RestorePage(call.A));
+                break;
+            case TpCallKind.DropPage:
+                DropPage(call.A);
                 break;
             default:
                 throw new InvalidOperationException($"unknown tensor-parallel operation {call.Kind}");

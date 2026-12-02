@@ -145,7 +145,22 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
 
     private TpPeerLink Peer(int node) => _peers[node - 1];
 
-    public void Call(in TpCall call)
+    public void Call(in TpCall call) => CallCore(call, null);
+
+    public IReadOnlyList<TpAnswer> Ask(in TpCall call)
+    {
+        if (call.RunsLayers)
+        {
+            throw new ArgumentException("a pass is not asked", nameof(call));
+        }
+        var answers = new TpAnswer[_peers.Length];
+        CallCore(call, answers);
+        return answers;
+    }
+
+    public string Describe(int node) => node == 0 ? "node 0 (the coordinator)" : $"node {node} ({Peer(node).Address})";
+
+    private void CallCore(in TpCall call, TpAnswer[]? answers)
     {
         ThrowIfFaulted();
         if (!Monitor.TryEnter(_gate))
@@ -170,7 +185,11 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
             {
                 // Every operation is acknowledged but a pass, whose replies say how it went;
                 // a worker that holds nothing in a pass acknowledges it too.
-                if (!call.RunsLayers || !p.HoldsAny)
+                if (answers is not null)
+                {
+                    answers[p.Node - 1] = WaitAnswer(p);
+                }
+                else if (!call.RunsLayers || !p.HoldsAny)
                 {
                     WaitAck(p);
                 }
@@ -426,6 +445,24 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
     }
 
+    /// <summary>A worker's answer to an asked operation: done, its text or its decline; a failure throws.</summary>
+    private TpAnswer WaitAnswer(TpPeerLink p)
+    {
+        uint note = Wait(p);
+        if (note != TpWire.NoteAck)
+        {
+            throw new TpException($"node {p.Node} sent notification {note} where an answer was due");
+        }
+        var (status, text) = TpWire.DecodeAnswer(p.Inbox!.AsSpan(0, TpWire.CallArea));
+        return status switch
+        {
+            TpWire.AckDone => new TpAnswer(text, null),
+            TpWire.AckAnswer => new TpAnswer(text, null),
+            TpWire.AckDeclined => new TpAnswer(null, text ?? "declined"),
+            _ => throw new TpException($"node {p.Node} ({p.Address}): {text}"),
+        };
+    }
+
     private void Heartbeat()
     {
         if (_fault is not null || _disposed || Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastUse)) < _heartbeatEvery)
@@ -577,6 +614,13 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
         _link.WriteAsync(_outboxRegion, 0, _remote, 0, length, TpWire.NoteAck).GetAwaiter().GetResult();
     }
 
+    /// <summary>An asked operation's answer (<see cref="TpWire.AckAnswer"/>) or decline (<see cref="TpWire.AckDeclined"/>).</summary>
+    private void Answer(int status, string text)
+    {
+        int length = TpWire.EncodeAnswer(_outbox.AsSpan(0, TpWire.CallArea), status, text);
+        _link.WriteAsync(_outboxRegion, 0, _remote, 0, length, TpWire.NoteAck).GetAwaiter().GetResult();
+    }
+
     /// <summary>
     /// Runs operations until the link drops, the coordinator is silent past the timeout or
     /// <paramref name="stop"/> is set. After a failure every later operation is answered
@@ -627,9 +671,25 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
                     _device?.Exit();
                 }
                 seen?.Invoke(call);
-                if (!call.RunsLayers || !holdsAny)
+                if (engine.TakeAnswer() is { } answer)
+                {
+                    Answer(TpWire.AckAnswer, answer);
+                }
+                else if (!call.RunsLayers || !holdsAny)
                 {
                     Ack(null);
+                }
+            }
+            catch (TpDeclinedException declined)
+            {
+                // Nothing changed here: the member stays in step and the coordinator decides.
+                try
+                {
+                    Answer(TpWire.AckDeclined, declined.Message);
+                }
+                catch
+                {
+                    return;
                 }
             }
             catch (Exception e)
