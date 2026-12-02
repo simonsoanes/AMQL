@@ -18,7 +18,7 @@
     <InternalsVisibleTo Include="Amql.Tests" />
   </ItemGroup>
 
-  <!-- The locally built CUDA backend (native/amql_cuda, gitignored) beside the
+  <!-- The locally built NVIDIA backend (native/amql_cuda, gitignored) beside the
        binaries, so a rebuilt engine is the one that runs. Absent on CPU-only
        machines, where the managed path serves everything. -->
   <ItemGroup Condition="Exists('..\..\native\amql_cuda\bin\amql_cuda.dll') and ('$(RuntimeIdentifier)' == '' or $(RuntimeIdentifier.StartsWith('win')))">
@@ -28,6 +28,16 @@
   <!-- The Linux builds of the same libraries (build-cuda.sh: the DGX Spark, say). -->
   <ItemGroup Condition="Exists('..\..\native\amql_cuda\bin\libamql_cuda.so') and !$(RuntimeIdentifier.StartsWith('win'))">
     <None Include="..\..\native\amql_cuda\bin\libamql_cuda.so" Link="libamql_cuda.so"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+  <!-- The AMD libraries (build-hip.cmd / build-hip.sh), beside NVIDIA's: GpuRuntime
+       loads the one for the GPU it runs on. -->
+  <ItemGroup Condition="Exists('..\..\native\amql_cuda\bin\amql_hip.dll') and ('$(RuntimeIdentifier)' == '' or $(RuntimeIdentifier.StartsWith('win')))">
+    <None Include="..\..\native\amql_cuda\bin\amql_hip.dll" Link="amql_hip.dll"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\native\amql_cuda\bin\libamql_hip.so') and !$(RuntimeIdentifier.StartsWith('win'))">
+    <None Include="..\..\native\amql_cuda\bin\libamql_hip.so" Link="libamql_hip.so"
           CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
 

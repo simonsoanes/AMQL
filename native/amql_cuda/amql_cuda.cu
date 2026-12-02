@@ -15,6 +15,7 @@
 // falls back to the CPU path on any failure.
 
 #include "amql_gpu.h"
+#include <cstdio>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -139,13 +140,14 @@ static int ctx_ensure()
     // platforms host↔device cudaMemcpy is a page-table no-op and the GPU
     // can access system memory directly through the NVLink-C2C coherent
     // fabric.  The hot paths skip the scratch-buffer staging when set.
-    int integrated = 0;
+    int integrated = 0, device = 0;
+    cudaGetDevice(&device);
 #if defined(AMQL_HIP)
     // An AMD APU is integrated but cannot, in general, read pageable host
     // memory (Windows has no HMM): only a device that can is unified here.
-    hipDeviceGetAttribute(&integrated, hipDeviceAttributePageableMemoryAccess, 0);
+    hipDeviceGetAttribute(&integrated, hipDeviceAttributePageableMemoryAccess, device);
 #else
-    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);
+    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device);
 #endif
     gUnifiedMemory = (integrated != 0);
 
@@ -189,7 +191,7 @@ static int scratch_reserve(void** slot, size_t* slotBytes, size_t want)
 // ── C ABI ─────────────────────────────────────────────────────────────────
 
 AMQL_EXPORT int amql_cuda_available(void)
-{
+{ AMQL_BIND_DEVICE();
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
     {
@@ -200,17 +202,98 @@ AMQL_EXPORT int amql_cuda_available(void)
 
 /// The platform this library was built for: "cuda" (nvcc) or "hip" (hipcc, AMD).
 AMQL_EXPORT const char* amql_gpu_backend(void)
-{
+{ AMQL_BIND_DEVICE();
     return AMQL_GPU_BACKEND;
 }
 
+/// How many devices this platform's runtime sees (0 without a driver or device).
+AMQL_EXPORT int amql_gpu_device_count(void)
+{ AMQL_BIND_DEVICE();
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess)
+    {
+        cudaGetLastError();
+        return 0;
+    }
+    return count;
+}
+
+/// One device, as the runtime numbers it: its name, architecture (sm_XY or
+/// gfxNNNN), memory, whether it is integrated (shares the CPU's memory) and
+/// its PCI address. Strings are NUL-terminated and cut to their buffers.
+/// Returns 0, or nonzero for an ordinal out of range.
+AMQL_EXPORT int amql_gpu_device_info(int ordinal, char* name, int nameLength, char* arch, int archLength,
+    long long* totalBytes, int* integrated, char* pciBusId, int pciLength)
+{ AMQL_BIND_DEVICE();
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess)
+    {
+        cudaGetLastError();
+        return -1;
+    }
+    auto copy = [](char* dst, int length, const char* src)
+    {
+        if (dst == nullptr || length <= 0) return;
+        int i = 0;
+        for (; i < length - 1 && src[i] != 0; i++) dst[i] = src[i];
+        dst[i] = 0;
+    };
+    copy(name, nameLength, p.name);
+#if defined(AMQL_HIP)
+    char archName[64];
+    int a = 0;   // gcnArchName carries feature flags after a colon (gfx90a:sramecc+:xnack-)
+    for (; a < 63 && p.gcnArchName[a] != 0 && p.gcnArchName[a] != ':'; a++) archName[a] = p.gcnArchName[a];
+    archName[a] = 0;
+    copy(arch, archLength, archName);
+#else
+    char archName[16];
+    snprintf(archName, sizeof archName, "sm_%d%d", p.major, p.minor);
+    copy(arch, archLength, archName);
+#endif
+    if (totalBytes) *totalBytes = (long long)p.totalGlobalMem;
+    if (integrated) *integrated = p.integrated;
+    if (pciBusId && pciLength > 0)
+    {
+        if (cudaDeviceGetPCIBusId(pciBusId, pciLength, ordinal) != cudaSuccess)
+        {
+            cudaGetLastError();
+            pciBusId[0] = 0;
+        }
+    }
+    return 0;
+}
+
+/// The device this library runs on from now on, on every thread that calls
+/// in. Call it before anything else: once the context exists on one device
+/// it cannot move (returns -2), and an ordinal out of range returns -1.
+AMQL_EXPORT int amql_gpu_set_device(int ordinal)
+{ AMQL_BIND_DEVICE();
+    if (ordinal < 0 || ordinal >= amql_gpu_device_count())
+    {
+        return -1;
+    }
+    if (gCtxValid && gAmqlDevice != ordinal && !(gAmqlDevice < 0 && ordinal == 0))
+    {
+        return -2;
+    }
+    gAmqlDevice = ordinal;
+    amql_bind_device();
+    return 0;
+}
+
+/// The device chosen with amql_gpu_set_device, or -1 (the runtime's default, 0).
+AMQL_EXPORT int amql_gpu_get_device(void)
+{ AMQL_BIND_DEVICE();
+    return gAmqlDevice;
+}
+
 AMQL_EXPORT int amql_cuda_init(void)
-{
+{ AMQL_BIND_DEVICE();
     return ctx_ensure();
 }
 
 AMQL_EXPORT int amql_cuda_unified_memory(void)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return 0;
@@ -219,7 +302,7 @@ AMQL_EXPORT int amql_cuda_unified_memory(void)
 }
 
 AMQL_EXPORT void amql_cuda_shutdown(void)
-{
+{ AMQL_BIND_DEVICE();
     if (!gCtxValid)
     {
         return;
@@ -236,17 +319,17 @@ AMQL_EXPORT void amql_cuda_shutdown(void)
 }
 
 AMQL_EXPORT int amql_cuda_malloc(void** ptr, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     return cudaMalloc(ptr, bytes) == cudaSuccess ? 0 : -1;
 }
 
 AMQL_EXPORT int amql_cuda_free(void* ptr)
-{
+{ AMQL_BIND_DEVICE();
     return cudaFree(ptr) == cudaSuccess ? 0 : -1;
 }
 
 AMQL_EXPORT int amql_cuda_host_to_device(void* dst, const void* src, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     if (gUnifiedMemory)
     {
         return 0;   // GPU accesses host memory directly via NVLink-C2C
@@ -255,7 +338,7 @@ AMQL_EXPORT int amql_cuda_host_to_device(void* dst, const void* src, size_t byte
 }
 
 AMQL_EXPORT int amql_cuda_host_to_device_f32(void* dst, const float* src, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     if (gUnifiedMemory)
     {
         return 0;
@@ -264,7 +347,7 @@ AMQL_EXPORT int amql_cuda_host_to_device_f32(void* dst, const float* src, size_t
 }
 
 AMQL_EXPORT int amql_cuda_device_to_host(void* dst, const void* src, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     if (gUnifiedMemory)
     {
         return 0;
@@ -275,7 +358,7 @@ AMQL_EXPORT int amql_cuda_device_to_host(void* dst, const void* src, size_t byte
 AMQL_EXPORT int amql_cuda_dequant_to_f16(
     const unsigned char* packed, const unsigned char* scales,
     __half* out, int rows, int cols, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -344,7 +427,7 @@ AMQL_EXPORT int amql_cuda_gemm_transposed_b(
     const __half* w,      // [n,k] row-major device (pre-dequantised, resident)
     float* c,             // [m,n] row-major host out
     int m, int k, int n, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -436,7 +519,7 @@ AMQL_EXPORT int amql_cuda_gemm_transposed_b_async(
     const __half* w,      // [n,k] row-major device (pre-dequantised, resident)
     float* c,             // [m,n] row-major host out (filled after sync)
     int m, int k, int n, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -522,7 +605,7 @@ AMQL_EXPORT int amql_cuda_upload_activation_f16(
     const float* a,       // [m,k] row-major host
     __half** out,         // allocated device FP16 pointer
     int m, int k, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -583,7 +666,7 @@ AMQL_EXPORT int amql_cuda_gemm_device_a(
     const __half* w,      // [n,k] row-major device FP16
     float* c,             // [m,n] row-major host out (filled after sync)
     int m, int k, int n, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -631,7 +714,7 @@ AMQL_EXPORT int amql_cuda_gemm_device_a(
 // ── Stream synchronisation — the caller's batch fence ─────────────────────
 
 AMQL_EXPORT int amql_cuda_sync(int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -660,7 +743,7 @@ AMQL_EXPORT int amql_cuda_gemm_transposed_b_f32(
     const float* w,       // [n,k] row-major device (fp32, resident)
     float* c,             // [m,n] row-major host out
     int m, int k, int n, int blockRows, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -727,7 +810,7 @@ AMQL_EXPORT int amql_cuda_gemm_transposed_b_f32_u(
     const float* w,    // [n × k] host weight (the alignment map)
     float* c,          // [m × n] host output
     int m, int k, int n, int blockRows, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -810,7 +893,7 @@ AMQL_EXPORT int amql_cuda_gram_cross(
     double* gramOut,  // [d × d] host — BᵀB
     double* crossOut, // [d × d] host — BᵀA
     int n, int d, int blockRows, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -975,7 +1058,7 @@ __global__ void rms_norm_f32_kernel(
 AMQL_EXPORT int amql_cuda_rms_norm_f32(
     float* x, const float* w, float wOff, float eps,
     int rows, int cols, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (rows <= 0 || cols <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -990,7 +1073,7 @@ AMQL_EXPORT int amql_cuda_rms_norm_f32(
 AMQL_EXPORT int amql_cuda_rms_norm_f32_host(
     float* x, const float* w, float wOff, float eps,
     int rows, int cols, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (rows <= 0 || cols <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1025,7 +1108,7 @@ __global__ void silu_f32_kernel(float* __restrict__ x, long count)
 }
 
 AMQL_EXPORT int amql_cuda_silu_f32(float* x, int rows, int cols, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (rows <= 0 || cols <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1038,7 +1121,7 @@ AMQL_EXPORT int amql_cuda_silu_f32(float* x, int rows, int cols, int streamOrdin
 
 AMQL_EXPORT int amql_cuda_silu_f32_host(
     float* x, int rows, int cols, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (rows <= 0 || cols <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1102,7 +1185,7 @@ __global__ void rope_f32_kernel(
 AMQL_EXPORT int amql_cuda_rope_f32(
     float* x, const float* invFreq, const int* positions,
     int rows, int heads, int headDim, int pairCount, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (rows <= 0 || heads <= 0 || headDim <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1118,7 +1201,7 @@ AMQL_EXPORT int amql_cuda_rope_f32(
 AMQL_EXPORT int amql_cuda_rope_f32_host(
     float* x, const float* invFreq, const int* positions,
     int rows, int heads, int headDim, int pairCount, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (rows <= 0 || heads <= 0 || headDim <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1172,7 +1255,7 @@ __global__ void gather_rows_f32_kernel(
 AMQL_EXPORT int amql_cuda_gather_rows_f32_host(
     const float* table, int vocab, const int* ids, float* out,
     int rows, int hidden, int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (rows <= 0 || hidden <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1343,7 +1426,7 @@ AMQL_EXPORT int amql_cuda_attention_gqa_f32_host(
     const int* qPositions,
     const int* kvPositions,
     int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (seqQ <= 0 || seqKV <= 0 || numQHeads <= 0 || headDim <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1410,7 +1493,7 @@ AMQL_EXPORT int amql_cuda_kv_append_f32(
     float* cache, int maxSeq,
     int numKvHeads, int headDim, int writePos,
     int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (seqQ <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1428,7 +1511,7 @@ AMQL_EXPORT int amql_cuda_kv_append_f32(
 
 // Allocate a device KV cache buffer.  amql_cuda_free_kv_cache to free.
 AMQL_EXPORT int amql_cuda_alloc_kv_cache(float** ptr, int maxSeq, int numKvHeads, int headDim)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     size_t bytes = (size_t)maxSeq * numKvHeads * headDim * 4;
     cudaError_t e = cudaMalloc((void**)ptr, bytes);
@@ -1437,7 +1520,7 @@ AMQL_EXPORT int amql_cuda_alloc_kv_cache(float** ptr, int maxSeq, int numKvHeads
 
 // Free a device KV cache buffer allocated by amql_cuda_alloc_kv_cache.
 AMQL_EXPORT int amql_cuda_free_kv_cache(float* ptr)
-{
+{ AMQL_BIND_DEVICE();
     if (!ptr) return 0;
     cudaError_t e = cudaFree(ptr);
     return e == cudaSuccess ? 0 : -1;
@@ -1449,7 +1532,7 @@ AMQL_EXPORT int amql_cuda_kv_read_f32(
     const float* cache, int startRow, int numRows,
     float* host, int numKvHeads, int headDim,
     int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (numRows <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1473,7 +1556,7 @@ AMQL_EXPORT int amql_cuda_cholesky_solve_f64(
     double* A, int n,    // A[n*n] column-major, overwritten with Cholesky factor
     double* B, int nrhs, // B[n*nrhs] column-major, overwritten with solution
     int streamOrdinal)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0) return -1;
     if (n <= 0 || nrhs <= 0) return 0;
     cudaStream_t stream = streamOrdinal == 0 ? gCtx.stream : 0;
@@ -1838,7 +1921,7 @@ static bool fp4_prefill_enabled()
 
 /// Turns the FP4 tensor-core prefill on (1) or off (0, FP16 tiles instead).
 AMQL_EXPORT void amql_cuda_set_fp4_prefill(int enabled)
-{
+{ AMQL_BIND_DEVICE();
     gFp4PrefillState = enabled != 0 ? 1 : 0;
 }
 
@@ -1955,7 +2038,7 @@ static int nvfp4_tensor_core_gemm(const unsigned char* packed, const unsigned ch
 
 AMQL_EXPORT int amql_cuda_nvfp4_upload(
     const unsigned char* packed, const unsigned char* scales, int rows, int cols, void** out)
-{
+{ AMQL_BIND_DEVICE();
     *out = nullptr;
     if (ctx_ensure() != 0)
     {
@@ -1996,7 +2079,7 @@ AMQL_EXPORT int amql_cuda_nvfp4_upload(
 
 /// Device bytes an NVFP4 upload of a [rows, cols] weight takes.
 AMQL_EXPORT long long amql_cuda_nvfp4_bytes(int rows, int cols)
-{
+{ AMQL_BIND_DEVICE();
     return (long long)(nvfp4_scale_offset(rows, cols) + fp4_scale_bytes(rows, cols));
 }
 
@@ -2005,7 +2088,7 @@ AMQL_EXPORT int amql_cuda_nvfp4_gemm(
     const void* w,         // NVFP4 upload of an [n,k] weight
     float* c,              // [m,n] row-major host out
     int m, int k, int n, float global)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -2093,7 +2176,7 @@ AMQL_EXPORT int amql_cuda_nvfp4_gemm(
 
 /// Whether NVFP4 products of this shape run on the tensor cores: 1 yes, 0 FP16 tiles.
 AMQL_EXPORT int amql_cuda_nvfp4_tensor_cores(int m, int n, int k)
-{
+{ AMQL_BIND_DEVICE();
     auto found = gFp4Plans.find(std::make_tuple(m, n, k));
     return fp4_prefill_enabled() && found != gFp4Plans.end() && found->second.ok ? 1 : 0;
 }
@@ -2219,7 +2302,7 @@ __global__ void dequant_mxfp8_to_f16(
 
 AMQL_EXPORT int amql_cuda_mxfp8_upload(
     const unsigned char* elements, const unsigned char* scales, int rows, int cols, void** out)
-{
+{ AMQL_BIND_DEVICE();
     *out = nullptr;
     if (ctx_ensure() != 0)
     {
@@ -2251,7 +2334,7 @@ AMQL_EXPORT int amql_cuda_mxfp8_gemm(
     const void* w,         // MXFP8 upload of an [n,k] weight
     float* c,              // [m,n] row-major host out
     int m, int k, int n)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -2611,18 +2694,18 @@ static bool grouped_ffn_enabled()
 }
 
 AMQL_EXPORT void amql_cuda_set_grouped_ffn(int on)
-{
+{ AMQL_BIND_DEVICE();
     gGroupedFfn = on ? 1 : 0;
 }
 
 AMQL_EXPORT int amql_cuda_get_grouped_ffn()
-{
+{ AMQL_BIND_DEVICE();
     return grouped_ffn_enabled() ? 1 : 0;
 }
 
 /// Routed layers run as grouped launches since the library loaded.
 AMQL_EXPORT long long amql_cuda_grouped_ffn_calls()
-{
+{ AMQL_BIND_DEVICE();
     return gGroupedFfnCalls;
 }
 
@@ -2757,7 +2840,7 @@ AMQL_EXPORT int amql_cuda_ffn(
     int jobs, const int* rowStart, const int* rows, const float* rowWeights,
     const int* inter, const void* const* weights, const int* formats, const float* globals,
     float* out)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -2890,7 +2973,7 @@ AMQL_EXPORT int amql_cuda_multi(
     const float* a, int m, int k, int count,
     const void* const* weights, const int* formats, const float* globals, const int* ns,
     float* out)
-{
+{ AMQL_BIND_DEVICE();
     if (ctx_ensure() != 0)
     {
         return -1;
@@ -2992,7 +3075,7 @@ __global__ void fill_pattern(float* x, long count)
 /// Milliseconds per product into msCores / msTiles; -1 where a path is unavailable.
 AMQL_EXPORT int amql_cuda_nvfp4_bench(const void* w, int m, int k, int n, float global, int reps,
     float* msCores, float* msTiles)
-{
+{ AMQL_BIND_DEVICE();
     *msCores = *msTiles = -1.f;
     if (ctx_ensure() != 0)
     {

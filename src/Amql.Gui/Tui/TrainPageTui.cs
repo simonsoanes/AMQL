@@ -218,7 +218,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 { IsEnabled = Idle, Validate = Whole(1) },
 
             new HeaderField("Advanced", "Everything here starts at amql-cli's own default; a setting left at its default adds nothing to the command line."),
-            new ChoiceField<string>("Device", new[] { ("The GPU when there is one, else the CPU", "auto"), ("GPU (CUDA) only", "cuda"), ("CPU", "cpu") },
+            new ChoiceField<string>("Device", new[] { ("The GPU when there is one, else the CPU", "auto"), ("GPU only", "cuda"), ("CPU", "cpu") },
                 () => f.Device, v => f.Device = v) { IsEnabled = Idle },
             new TextValueField("Warm-up steps", () => Num(f.Warmup), v => f.Warmup = I(v), "--warmup: the learning rate climbs to its value over this many steps.")
                 { IsEnabled = Idle, Validate = Whole(0) },

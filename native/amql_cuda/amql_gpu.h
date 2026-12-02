@@ -28,6 +28,8 @@
 #if !defined(AMQL_HIP)
 
 // ── CUDA ───────────────────────────────────────────────────────────────────
+//
+// (Device selection, shared by both platforms, is at the end of this file.)
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -82,6 +84,10 @@ __device__ __forceinline__ void amql_cp_async16(void* sharedDst, const void* glo
 #define cudaSuccess hipSuccess
 #define cudaGetLastError hipGetLastError
 #define cudaGetDevice hipGetDevice
+#define cudaSetDevice hipSetDevice
+#define cudaDeviceProp hipDeviceProp_t
+#define cudaGetDeviceProperties hipGetDeviceProperties
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaDeviceGetAttribute hipDeviceGetAttribute
 #define cudaDeviceSynchronize hipDeviceSynchronize
@@ -352,3 +358,29 @@ __device__ __forceinline__ __nv_fp4x2_storage_t __nv_cvt_float2_to_fp4x2(float2 
 }
 
 #endif
+
+// ── device selection (both platforms) ──────────────────────────────────────
+//
+// The runtime's current device is per host thread, and the managed side
+// calls in from many threads. amql_gpu_set_device records the device the
+// process uses; every exported function then starts with AMQL_BIND_DEVICE,
+// which makes it current on the calling thread the first time that thread
+// calls in (a thread-local compare afterwards). Until a device is chosen
+// nothing is bound and the runtime's default, device 0, is used, as before.
+
+inline int gAmqlDevice = -1;                 // -1: none chosen (C++17: one per library)
+inline thread_local int tAmqlBoundDevice = -1;
+
+static inline void amql_bind_device()
+{
+    int want = gAmqlDevice;
+    if (want >= 0 && tAmqlBoundDevice != want)
+    {
+        if (cudaSetDevice(want) == cudaSuccess)
+        {
+            tAmqlBoundDevice = want;
+        }
+    }
+}
+
+#define AMQL_BIND_DEVICE() amql_bind_device()

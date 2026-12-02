@@ -45,8 +45,10 @@ foreach ($rid in $Runtimes) {
         Get-ChildItem $stage -Filter 'amql_*.dll' | Remove-Item
         foreach ($lib in 'native/amql_cuda/bin/libamql_cuda.so') {
             if (Test-Path $lib) { Copy-Item $lib $stage }
-            else { Write-Warning "$lib is not built: the $rid archive runs on the CPU only (native/amql_cuda/build-cuda.sh)" }
+            else { Write-Warning "$lib is not built: the $rid archive has no NVIDIA support (native/amql_cuda/build-cuda.sh)" }
         }
+        # AMD's library, when it was built on this machine (native/amql_cuda/build-hip.sh); optional.
+        if (Test-Path 'native/amql_cuda/bin/libamql_hip.so') { Copy-Item 'native/amql_cuda/bin/libamql_hip.so' $stage }
     }
     foreach ($exe in 'amql-manager', 'amql-server', 'amql-cli') {
         $name = if ($rid.StartsWith('win')) { "$exe.exe" } else { $exe }

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -19,12 +20,12 @@
 #include <windows.h>
 static void* open_lib(const char* path) { return (void*)LoadLibraryA(path); }
 static void* find(void* lib, const char* name) { return (void*)GetProcAddress((HMODULE)lib, name); }
-static const char* kDefault = "amql_cuda.dll";
+static const char* kDefaults[] = {"amql_cuda.dll", "amql_hip.dll"};
 #else
 #include <dlfcn.h>
 static void* open_lib(const char* path) { return dlopen(path, RTLD_NOW); }
 static void* find(void* lib, const char* name) { return dlsym(lib, name); }
-static const char* kDefault = "./libamql_cuda.so";
+static const char* kDefaults[] = {"./libamql_cuda.so", "./libamql_hip.so"};
 #endif
 
 static int gFailures = 0;
@@ -58,8 +59,23 @@ static float e2m1(unsigned code)
 
 int main(int argc, char** argv)
 {
-    const char* path = argc > 1 ? argv[1] : kDefault;
-    void* lib = open_lib(path);
+    // gpu_smoke [library] [device]: the library defaults to NVIDIA's, else AMD's,
+    // beside the program; device is an ordinal of that library's GPUs (default 0).
+    const char* path = argc > 1 ? argv[1] : nullptr;
+    void* lib = nullptr;
+    if (path)
+    {
+        lib = open_lib(path);
+    }
+    else
+    {
+        for (const char* candidate : kDefaults)
+        {
+            if ((lib = open_lib(candidate)) != nullptr) { path = candidate; break; }
+        }
+        if (!lib) path = kDefaults[0];
+    }
+    int device = argc > 2 ? std::atoi(argv[2]) : 0;
     if (!lib)
     {
         std::printf("cannot load %s\n", path);
@@ -78,14 +94,33 @@ int main(int argc, char** argv)
     FN(amql_cuda_rms_norm_f32_host, int (*)(float*, const float*, float, float, int, int, int));
     FN(amql_cuda_cholesky_solve_f64, int (*)(double*, int, double*, int, int));
     FN(amql_cuda_shutdown, void (*)());
+    FN(amql_gpu_device_count, int (*)());
+    FN(amql_gpu_device_info, int (*)(int, char*, int, char*, int, long long*, int*, char*, int));
+    FN(amql_gpu_set_device, int (*)(int));
+    FN(amql_gpu_get_device, int (*)());
 #undef FN
 
-    std::printf("backend: %s\n", amql_gpu_backend());
+    std::printf("backend: %s (%s)\n", amql_gpu_backend(), path);
+    int count = amql_gpu_device_count();
+    for (int i = 0; i < count; i++)
+    {
+        char name[256], arch[64], pci[64];
+        long long bytes = 0;
+        int integrated = 0;
+        if (amql_gpu_device_info(i, name, sizeof name, arch, sizeof arch, &bytes, &integrated, pci, sizeof pci) == 0)
+        {
+            std::printf("  %c %d: %s, %s, %.1f GiB%s, %s\n", i == device ? '*' : ' ', i, name, arch,
+                        bytes / 1073741824.0, integrated ? ", integrated" : "", pci);
+        }
+    }
+    check("select device", amql_gpu_set_device(device) == 0);
+    if (gFailures) return 1;
     check("device available", amql_cuda_available() == 1);
     int rc = amql_cuda_init();
     char buf[64];
     std::snprintf(buf, sizeof buf, "rc=%d", rc);
     check("context", rc == 0, buf);
+    check("device in use", amql_gpu_get_device() == device);
     if (gFailures) return 1;
 
     std::mt19937 rng(7);

@@ -15,7 +15,7 @@ __global__ void vision_positions_kernel(float* x, const __nv_bfloat16* xs, const
 }
 
 AMQE_EXPORT int amqe_vision_positions(Engine* e, float* x, const void* xs, const void* ys, const int* pos, int rows, int hidden)
-{
+{ AMQL_BIND_DEVICE();
     launch(vision_positions_kernel, rows, 256, 0, e->stream, x, static_cast<const __nv_bfloat16*>(xs),
         static_cast<const __nv_bfloat16*>(ys), pos, hidden);
     return ok(cudaGetLastError());
@@ -66,7 +66,7 @@ __global__ void vision_prep_kernel(VisionPrepArgs a)
 
 AMQE_EXPORT int amqe_vision_prep(Engine* e, const float* qkv, int ldqkv, int rows, int heads, int d,
     float* q, float* k, float* v, const int* pos, const float* qNormW, const float* kNormW, float eps, const float* invFreq)
-{
+{ AMQL_BIND_DEVICE();
     if (d % 4 != 0) return -100;
     VisionPrepArgs a{ qkv, ldqkv, heads, d, q, k, v, pos, qNormW, kNormW, eps, invFreq };
     launch(vision_prep_kernel, dim3(rows, 3 * heads), 64, d * sizeof(float), e->stream, a);
@@ -101,7 +101,7 @@ __global__ void vision_pool_kernel(const float* x, float* out, int hidden, int w
 
 AMQE_EXPORT int amqe_vision_pool(Engine* e, const float* x, float* out, int tokens, int hidden, int width, int side, float scale,
     const float* bias, const float* stdScale, float eps)
-{
+{ AMQL_BIND_DEVICE();
     size_t smem = (size_t)hidden * sizeof(float);
     if (smem > 44 * 1024) return -101;
     launch(vision_pool_kernel, tokens, 256, smem, e->stream, x, out, hidden, width, side, scale, bias, stdScale, eps);

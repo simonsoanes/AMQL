@@ -3,7 +3,8 @@
 #   amql-gui     AMQL Studio's text UI (the same app as the Windows window)
 #   amql-server  the inference server
 #   amql-cli     every command the Studio's Tools page runs
-#   libamql_cuda.so, when built (native/amql_cuda/build-cuda.sh)
+#   libamql_cuda.so (NVIDIA) and libamql_hip.so (AMD), when built
+#   (native/amql_cuda/build-cuda.sh, build-hip.sh): AMQL loads the one for the GPU it uses
 #
 # Self-contained: the folder carries its own .NET runtime, so the target needs
 # no .NET install. Run it on the Spark itself, or on any machine with the .NET 11
@@ -30,17 +31,18 @@ for project in Amql.Cli Amql.Server Amql.Gui; do
 done
 
 # The Windows builds of the native libraries come along with Amql.Inference; they are no use here.
-rm -f "$OUT/amql_cuda.dll"
+rm -f "$OUT/amql_cuda.dll" "$OUT/amql_hip.dll"
 
 staged=0
-for lib in native/amql_cuda/bin/libamql_cuda.so; do
+for lib in native/amql_cuda/bin/libamql_cuda.so native/amql_cuda/bin/libamql_hip.so; do
     if [ -f "$lib" ]; then
         cp "$lib" "$OUT/"
         staged=1
     fi
 done
 if [ "$staged" = 0 ]; then
-    echo "[publish] no CUDA library yet: on the target, run  bash native/amql_cuda/build-cuda.sh  and copy"
+    echo "[publish] no GPU library yet: on the target, run  bash native/amql_cuda/build-cuda.sh  (NVIDIA)"
+    echo "          or  bash native/amql_cuda/build-hip.sh  (AMD), and copy"
     echo "          native/amql_cuda/bin/libamql_*.so into $OUT (or set CLI_OUT=$OUT when building)."
 fi
 

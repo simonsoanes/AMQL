@@ -10,14 +10,14 @@ struct Pass
 };
 
 AMQE_EXPORT int amqe_pass_begin(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     return ok(cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal));
 }
 
 /// What was launched since amqe_pass_begin, as a pass that can be run again; *out is
 /// null when it could not be captured.
 AMQE_EXPORT int amqe_pass_end(Engine* e, Pass** out)
-{
+{ AMQL_BIND_DEVICE();
     *out = nullptr;
     Pass* p = new Pass();
     int r = ok(cudaStreamEndCapture(e->stream, &p->graph));
@@ -32,10 +32,10 @@ AMQE_EXPORT int amqe_pass_end(Engine* e, Pass** out)
     return 0;
 }
 
-AMQE_EXPORT int amqe_pass_run(Engine* e, Pass* p) { return ok(cudaGraphLaunch(p->exec, e->stream)); }
+AMQE_EXPORT int amqe_pass_run(Engine* e, Pass* p) { AMQL_BIND_DEVICE(); return ok(cudaGraphLaunch(p->exec, e->stream)); }
 
 AMQE_EXPORT int amqe_pass_free(Pass* p)
-{
+{ AMQL_BIND_DEVICE();
     if (!p) return 0;
     if (p->exec) cudaGraphExecDestroy(p->exec);
     if (p->graph) cudaGraphDestroy(p->graph);
@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(1024) draft_pick_kernel(const float* x, int n,
 }
 
 AMQE_EXPORT int amqe_draft_pick(Engine* e, const float* x, int n, int* out, int* out2, float* share)
-{
+{ AMQL_BIND_DEVICE();
     launch(draft_pick_kernel, 1, 1024, 0, e->stream, x, n, out, out2, share);
     return ok(cudaGetLastError());
 }

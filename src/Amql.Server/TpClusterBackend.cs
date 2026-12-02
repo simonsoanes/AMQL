@@ -30,7 +30,13 @@ public sealed class TpClusterBackend : IClusterBackend
         {
             if (!CudaShim.Enabled)
             {
-                why = "no CUDA device (a distributed model runs on the GPU engine)";
+                why = "no GPU (a distributed model runs on the GPU engine)";
+                return false;
+            }
+            if (GpuRuntime.Selected is { Vendor: not GpuVendor.Nvidia } device)
+            {
+                // Its links use the CUDA driver (IPC, GPUDirect); not yet tried on HIP.
+                why = $"distributed models run on NVIDIA GPUs for now (this server uses {device.Id}, {device.Name})";
                 return false;
             }
             GpuEngine.DeviceMemory();

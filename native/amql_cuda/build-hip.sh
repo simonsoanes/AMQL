@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # build-hip.sh — build the optional GPU backend for AMD GPUs with HIP (ROCm, Linux).
 # Requires: ROCm (hipcc, hipBLAS, hipSOLVER) and a host C++ toolchain.
-# Produces: native/amql_cuda/bin/libamql_cuda.so — the same library, ABI and
-# name as the CUDA build (build-cuda.sh), so the managed side loads either.
+# Produces: native/amql_cuda/bin/libamql_hip.so — the AMD library, with the same
+# exports as the NVIDIA one (libamql_cuda.so, build-cuda.sh); AMQL loads the one
+# for the GPU it runs on (docs/hip.md).
 #
 # The build is conditional on its prerequisites: when ROCm, hipBLAS, hipSOLVER
 # or an AMD GPU to target is missing, it says which and exits 0 without
@@ -40,7 +41,8 @@ for h in hip/hip_runtime.h hipblas/hipblas.h hipsolver/hipsolver.h; do
 done
 
 if [ -z "${HIP_ARCH:-}" ]; then
-    HIP_ARCH="$("$ROCM_PATH/bin/amdgpu-arch" 2>/dev/null | head -n1 || true)"
+    # Every AMD GPU in the machine (an APU and a Radeon each get their code).
+    HIP_ARCH="$("$ROCM_PATH/bin/amdgpu-arch" 2>/dev/null | sort -u | paste -sd';' - || true)"
     if [ -z "$HIP_ARCH" ]; then
         HIP_ARCH="$(rocminfo 2>/dev/null | grep -o -m1 'gfx[0-9a-f]*' || true)"
     fi
@@ -48,20 +50,23 @@ fi
 [ -n "$HIP_ARCH" ] || skip "no AMD GPU detected to build for: set HIP_ARCH, e.g. gfx1100."
 offload=()
 for a in ${HIP_ARCH//;/ }; do offload+=("--offload-arch=$a"); done
-echo "[amql-hip] target: $HIP_ARCH"
+# Files and architectures compile in parallel: up to 8 at once; AMQL_HIP_JOBS overrides.
+jobs="${AMQL_HIP_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+if [ -z "${AMQL_HIP_JOBS:-}" ] && [ "$jobs" -gt 8 ]; then jobs=8; fi
+echo "[amql-hip] target: $HIP_ARCH, $jobs jobs at once (set HIP_ARCH to one GPU to build faster)"
 
 mkdir -p bin
-"$HIPCC" "${offload[@]}" -O3 -std=c++17 -DAMQL_HIP=1 -x hip -fPIC \
+"$HIPCC" "${offload[@]}" -O3 -std=c++17 -DAMQL_HIP=1 -x hip -fPIC -parallel-jobs="$jobs" \
     -Wno-unused-result -Wno-ignored-attributes -Wno-unused-value \
-    -shared -o bin/libamql_cuda.so \
+    -shared -o bin/libamql_hip.so \
     amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu \
     -L"$ROCM_PATH/lib" -lhipblas -lhipsolver -lamdhip64 -Wl,-rpath,"$ROCM_PATH/lib"
 
-echo "[amql-hip] built bin/libamql_cuda.so (HIP, $HIP_ARCH)"
+echo "[amql-hip] built bin/libamql_hip.so (HIP, $HIP_ARCH)"
 
 for out in ${CLI_OUT:-}; do
     if [ -d "$out" ]; then
-        cp bin/libamql_cuda.so "$out/"
-        echo "[amql-hip] staged libamql_cuda.so into $out"
+        cp bin/libamql_hip.so "$out/"
+        echo "[amql-hip] staged libamql_hip.so into $out"
     fi
 done

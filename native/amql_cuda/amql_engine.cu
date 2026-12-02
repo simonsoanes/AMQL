@@ -24,10 +24,10 @@ int gPdlWanted = 1;
 
 /// Whether the kernels launched from now on take part in dependent launch (a
 /// captured graph keeps what it was captured with).
-AMQE_EXPORT void amqe_set_pdl(int on) { gPdlWanted = on ? 1 : 0; }
+AMQE_EXPORT void amqe_set_pdl(int on) { AMQL_BIND_DEVICE(); gPdlWanted = on ? 1 : 0; }
 
 AMQE_EXPORT int amqe_create(Engine** out)
-{
+{ AMQL_BIND_DEVICE();
     auto* e = new Engine();
     if (cudaStreamCreateWithFlags(&e->stream, cudaStreamNonBlocking) != cudaSuccess) { delete e; return -1; }
     if (cublasCreate(&e->blas) != CUBLAS_STATUS_SUCCESS) { cudaStreamDestroy(e->stream); delete e; return -2; }
@@ -39,7 +39,7 @@ AMQE_EXPORT int amqe_create(Engine** out)
 }
 
 AMQE_EXPORT void amqe_destroy(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (!e) return;
     cudaStreamSynchronize(e->stream);
     if (e->exec) cudaGraphExecDestroy(e->exec);
@@ -56,80 +56,80 @@ AMQE_EXPORT void amqe_destroy(Engine* e)
 }
 
 AMQE_EXPORT int amqe_alloc(void** ptr, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     *ptr = nullptr;
     return ok(cudaMalloc(ptr, bytes == 0 ? 16 : bytes));
 }
 
-AMQE_EXPORT int amqe_free(void* ptr) { return ptr ? ok(cudaFree(ptr)) : 0; }
+AMQE_EXPORT int amqe_free(void* ptr) { AMQL_BIND_DEVICE(); return ptr ? ok(cudaFree(ptr)) : 0; }
 
-AMQE_EXPORT int amqe_host_alloc(void** ptr, size_t bytes) { return ok(cudaMallocHost(ptr, bytes)); }
-AMQE_EXPORT int amqe_host_free(void* ptr) { return ptr ? ok(cudaFreeHost(ptr)) : 0; }
+AMQE_EXPORT int amqe_host_alloc(void** ptr, size_t bytes) { AMQL_BIND_DEVICE(); return ok(cudaMallocHost(ptr, bytes)); }
+AMQE_EXPORT int amqe_host_free(void* ptr) { AMQL_BIND_DEVICE(); return ptr ? ok(cudaFreeHost(ptr)) : 0; }
 
 AMQE_EXPORT int amqe_sm_count(void)
-{
+{ AMQL_BIND_DEVICE();
     int dev = 0, sms = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     return sms;
 }
 
-AMQE_EXPORT int amqe_mem_info(size_t* freeBytes, size_t* totalBytes) { return ok(cudaMemGetInfo(freeBytes, totalBytes)); }
+AMQE_EXPORT int amqe_mem_info(size_t* freeBytes, size_t* totalBytes) { AMQL_BIND_DEVICE(); return ok(cudaMemGetInfo(freeBytes, totalBytes)); }
 
 AMQE_EXPORT int amqe_upload(Engine* e, void* dst, const void* src, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     int r = ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, e->stream));
     return r ? r : ok(cudaStreamSynchronize(e->stream));
 }
 
 AMQE_EXPORT int amqe_download(Engine* e, void* dst, const void* src, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     int r = ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, e->stream));
     return r ? r : ok(cudaStreamSynchronize(e->stream));
 }
 
 /// Stream-ordered copies (captured into the graph when issued inside one).
 AMQE_EXPORT int amqe_copy_async(Engine* e, void* dst, const void* src, size_t bytes, int kind)
-{
+{ AMQL_BIND_DEVICE();
     return ok(cudaMemcpyAsync(dst, src, bytes, (cudaMemcpyKind)kind, e->stream));
 }
 
 AMQE_EXPORT int amqe_memset(Engine* e, void* dst, int value, size_t bytes)
-{
+{ AMQL_BIND_DEVICE();
     return ok(cudaMemsetAsync(dst, value, bytes, e->stream));
 }
 
-AMQE_EXPORT int amqe_sync(Engine* e) { return ok(cudaStreamSynchronize(e->stream)); }
+AMQE_EXPORT int amqe_sync(Engine* e) { AMQL_BIND_DEVICE(); return ok(cudaStreamSynchronize(e->stream)); }
 /// The engine's stream, for kernels in other sources (amql_depth.cu) that run beside the engine's calls.
-AMQE_EXPORT cudaStream_t amqe_stream(Engine* e) { return e->stream; }
+AMQE_EXPORT cudaStream_t amqe_stream(Engine* e) { AMQL_BIND_DEVICE(); return e->stream; }
 
-AMQE_EXPORT int amqe_last_error(void) { return (int)cudaGetLastError(); }
+AMQE_EXPORT int amqe_last_error(void) { AMQL_BIND_DEVICE(); return (int)cudaGetLastError(); }
 
 // ── graph capture ──────────────────────────────────────────────────────────
 
 AMQE_EXPORT int amqe_capture_begin(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (e->exec) { cudaGraphExecDestroy(e->exec); e->exec = nullptr; }
     if (e->graph) { cudaGraphDestroy(e->graph); e->graph = nullptr; }
     return ok(cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal));
 }
 
 AMQE_EXPORT int amqe_capture_end(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     int r = ok(cudaStreamEndCapture(e->stream, &e->graph));
     if (r) return r;
     return ok(cudaGraphInstantiate(&e->exec, e->graph, 0));
 }
 
 AMQE_EXPORT int amqe_capture_drop(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (e->exec) { cudaGraphExecDestroy(e->exec); e->exec = nullptr; }
     if (e->graph) { cudaGraphDestroy(e->graph); e->graph = nullptr; }
     return 0;
 }
 
 AMQE_EXPORT int amqe_graph_launch(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (!e->exec) return -1;
     int r = ok(cudaGraphLaunch(e->exec, e->stream));
     return r ? r : ok(cudaStreamSynchronize(e->stream));
@@ -137,7 +137,7 @@ AMQE_EXPORT int amqe_graph_launch(Engine* e)
 
 /// Launch only — the caller synchronises (amqe_sync) when it needs the result.
 AMQE_EXPORT int amqe_graph_launch_async(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (!e->exec) return -1;
     return ok(cudaGraphLaunch(e->exec, e->stream));
 }
@@ -194,7 +194,7 @@ __device__ __forceinline__ float kv_at(const float* cache, long long key, int co
 }
 
 AMQE_EXPORT long long amqe_kv_row_bytes(int hkv, int d, int fmt)
-{
+{ AMQL_BIND_DEVICE();
     int kvDim = hkv * d;
     return fmt ? kv4_row_bytes(kvDim, hkv) : (long long)kvDim * 4;
 }
@@ -733,7 +733,7 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
     const float* bias, const float* residual, int ldr, float resScale, int act, int glu, float* raw,
     const float* normW, float normOff, const float* normBias, float normEps, int normKind,
     const unsigned char* wScales, const float* rowScale)
-{
+{ AMQL_BIND_DEVICE();
     if (rows <= 0) return 0;
     if (wType >= 2 && (k % 32 != 0 || wScales == nullptr)) return -100;
     static int prefetch = -1;
@@ -898,7 +898,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
 /// Batched rows (prompts): 0 = BF16 tensor cores (default), 1 = FP32 SGEMM
 /// over widened weights, which keeps activations at f32.
 AMQE_EXPORT int amqe_set_prefill_f32(Engine* e, int f32)
-{
+{ AMQL_BIND_DEVICE();
     e->prefillF32 = f32 ? 1 : 0;
     return 0;
 }
@@ -906,7 +906,7 @@ AMQE_EXPORT int amqe_set_prefill_f32(Engine* e, int f32)
 /// 0: KV caches hold f32 rows; 1: NVFP4 rows (amqe_kv_row_bytes). Set before
 /// any cache is written; heads must be a multiple of 16 wide.
 AMQE_EXPORT int amqe_set_kv_format(Engine* e, int fmt)
-{
+{ AMQL_BIND_DEVICE();
     if (fmt < 0 || fmt > 1) return -100;
     e->kvFp4 = fmt;
     return 0;
@@ -932,7 +932,7 @@ __global__ void embed_kernel(const WT* table, const unsigned char* scales, const
 /// wType as amqe_linear's; scales and rowScale are a 4-bit table's, null otherwise.
 AMQE_EXPORT int amqe_embed(Engine* e, const void* table, int wType, const unsigned char* scales, const float* rowScale,
     const int* tokens, int rows, int hidden, float scale, int hasScale, float* out)
-{
+{ AMQL_BIND_DEVICE();
     switch (wType)
     {
         case 0: launch(embed_kernel<__nv_bfloat16>, rows, 256, 0, e->stream, static_cast<const __nv_bfloat16*>(table), scales, rowScale, tokens, hidden, scale, hasScale, out); break;
@@ -977,7 +977,7 @@ __global__ void norm_kernel(const float* x, long long ldx, float* out, long long
 
 AMQE_EXPORT int amqe_norm(Engine* e, const float* x, long long ldx, float* out, long long ldo, int rows, int cols,
     const float* w, float wOff, const float* bias, float eps, int kind)
-{
+{ AMQL_BIND_DEVICE();
     int threads = cols >= 1024 ? 1024 : (cols >= 512 ? 512 : 256);
     launch(norm_kernel, rows, threads, 0, e->stream, x, ldx, out, ldo, w, wOff, bias, eps, cols, kind);
     return ok(cudaGetLastError());
@@ -992,7 +992,7 @@ __global__ void add_scaled_kernel(float* y, const float* b, float scale, long lo
 }
 
 AMQE_EXPORT int amqe_add_scaled(Engine* e, float* y, const float* b, float scale, long long count)
-{
+{ AMQL_BIND_DEVICE();
     launch(add_scaled_kernel, (unsigned)((count + 255) / 256), 256, 0, e->stream, y, b, scale, count);
     return ok(cudaGetLastError());
 }
@@ -1197,7 +1197,7 @@ AMQE_EXPORT int amqe_attn_prep(Engine* e, const float* qkv, int ldqkv, int rows,
     const float* qNormW, float qNormOff, float qNormEps,
     const float* kNormW, float kNormOff, float kNormEps,
     const float* invFreq, int pairs, double ropeScale, int interleaved, int rope, float vNormEps)
-{
+{ AMQL_BIND_DEVICE();
     AttnPrepArgs a{ qkv, ldqkv, rows, hq, hkv, d, gated, q, gate, kCache, vCache, pos,
         qNormW, qNormOff, qNormEps, kNormW, kNormOff, kNormEps, invFreq, pairs, ropeScale, interleaved, rope,
         nullptr, nullptr, nullptr, nullptr, vNormEps };
@@ -1208,7 +1208,7 @@ AMQE_EXPORT int amqe_attn_prep(Engine* e, const float* qkv, int ldqkv, int rows,
 AMQE_EXPORT int amqe_attn_query(Engine* e, const float* proj, int hq, int d, float* q, const int* pos,
     const float* qNormW, float qNormOff, float qNormEps,
     const float* invFreq, int pairs, double ropeScale, int interleaved, int rope)
-{
+{ AMQL_BIND_DEVICE();
     AttnPrepArgs a{ proj, hq * d, 1, hq, 0, d, 0, q, nullptr, nullptr, nullptr, pos,
         qNormW, qNormOff, qNormEps, nullptr, 0.f, 0.f, invFreq, pairs, ropeScale, interleaved, rope,
         nullptr, nullptr, nullptr, nullptr, 0.f };
@@ -1223,7 +1223,7 @@ AMQE_EXPORT int amqe_attn_prep_batch(Engine* e, const float* qkv, int ldqkv, int
     const float* qNormW, float qNormOff, float qNormEps,
     const float* kNormW, float kNormOff, float kNormEps,
     const float* const* invFreqs, int pairs, double ropeScale, int interleaved, int rope, float vNormEps)
-{
+{ AMQL_BIND_DEVICE();
     AttnPrepArgs a{ qkv, ldqkv, batch, hq, hkv, d, gated, q, gate, nullptr, nullptr, nullptr,
         qNormW, qNormOff, qNormEps, kNormW, kNormOff, kNormEps, nullptr, pairs, ropeScale, interleaved, rope,
         kCaches, vCaches, poss, rope ? invFreqs : nullptr, vNormEps };
@@ -2115,7 +2115,7 @@ static int attention_rows_segmented(Engine* e, const float* q, const float* kCac
 AMQE_EXPORT int amqe_attention_rows(Engine* e, const float* q, const float* kCache, const float* vCache,
     const float* gate, float* out, int pos0, int rows, int hq, int hkv, int d,
     float scale, float softcap, int window, int exact)
-{
+{ AMQL_BIND_DEVICE();
     if (rows <= 0 || hkv <= 0 || hq % hkv != 0) return -100;
     int g = hq / hkv;
     int kvDim = hkv * d;
@@ -2189,13 +2189,13 @@ AMQE_EXPORT int amqe_attention_rows(Engine* e, const float* q, const float* kCac
 
 /// Until it is set to null: how far past its own position each row of amqe_attention_rows
 /// sees ([rows]; the keys of the rows ahead are in the cache, being the same chunk's).
-AMQE_EXPORT int amqe_set_reach(Engine* e, const int* reach) { e->reach = reach; return 0; }
+AMQE_EXPORT int amqe_set_reach(Engine* e, const int* reach) { AMQL_BIND_DEVICE(); e->reach = reach; return 0; }
 
 /// For tests: how many splits (decode) and keys (prompts) a segment takes, and
 /// the scratch bytes past which a prompt runs in segments. 0 is the default.
 /// Set before any sequence grows its cache: the scratch is sized by it.
 AMQE_EXPORT int amqe_set_attention_segments(int splits, int keys, long long budget)
-{
+{ AMQL_BIND_DEVICE();
     SEG_SPLITS = splits > 0 ? min(splits, SEG_SPLITS_MAX) : SEG_SPLITS_MAX;
     SEG_KEYS = keys > 0 ? min(keys, SEG_KEYS_MAX) : SEG_KEYS_DEFAULT;
     ROWS_BUDGET = budget > 0 ? (size_t)budget : (size_t)1 << 28;
@@ -2206,7 +2206,7 @@ AMQE_EXPORT int amqe_set_attention_segments(int splits, int keys, long long budg
 /// window of amqe_attention_split_keys keys takes to out[splits], summed over
 /// its heads. scratch: heads x (2 x splits + 2) floats. Null turns it off.
 AMQE_EXPORT int amqe_set_attention_mass(Engine* e, float* out, float* scratch, int splits)
-{
+{ AMQL_BIND_DEVICE();
     e->massOut = out;
     e->massScratch = scratch;
     e->massSplits = out ? splits : 0;
@@ -2216,16 +2216,16 @@ AMQE_EXPORT int amqe_set_attention_mass(Engine* e, float* out, float* scratch, i
 /// part: scratch of [8 x hq x amqe_attention_part_slots(nsplit) x (d + 2)] floats
 /// for the decode split; nsplit = ceil(cache capacity / SPLIT_KEYS), see
 /// amqe_attention_split_keys.
-AMQE_EXPORT int amqe_attention_split_keys(void) { return SPLIT_KEYS; }
+AMQE_EXPORT int amqe_attention_split_keys(void) { AMQL_BIND_DEVICE(); return SPLIT_KEYS; }
 AMQE_EXPORT int amqe_attention_part_slots(int nsplit)
-{
+{ AMQL_BIND_DEVICE();
     return nsplit <= SEG_SPLITS ? nsplit : SEG_SPLITS + (nsplit + SEG_SPLITS - 1) / SEG_SPLITS;
 }
 
 AMQE_EXPORT int amqe_attention(Engine* e, const float* q, const float* kCache, const float* vCache,
     const float* gate, float* out, const int* pos, int rows, int hq, int hkv, int d,
     float scale, float softcap, int window, float* part, int nsplit)
-{
+{ AMQL_BIND_DEVICE();
     if (d < 1 || (d > 256 && d != 512)) return -100;
     switch ((d + 31) / 32)
     {
@@ -2254,7 +2254,7 @@ static int launch_attention_batch(Engine* e, const float* q, const float* const*
 AMQE_EXPORT int amqe_attention_batch(Engine* e, const float* q, const float* const* kCaches, const float* const* vCaches,
     const float* gate, float* out, const int* const* poss, int batch, int hq, int hkv, int d,
     float scale, float softcap, int window, float* part, int nsplit)
-{
+{ AMQL_BIND_DEVICE();
     if (d < 1 || (d > 256 && d != 512) || batch < 1 || batch > 8) return -100;
     switch ((d + 31) / 32)
     {
@@ -3060,7 +3060,7 @@ AMQE_EXPORT int amqe_gdn(Engine* e, const float* proj, int ldp, int rows, int ke
     int nk, int nv, int kd, int vd, const float* convW, int kernel, float* history,
     const float* aLog, const float* dtBias, const float* normW, float normEps,
     float* state, float* conv, float* qk, float* gb, float* out, float* stateSnap, float* histSnap)
-{
+{ AMQL_BIND_DEVICE();
     if (vd % 32 != 0 || (kd != 64 && kd != 128) || kernel < 1 || kernel > 9) return -100;
     int convDim = 2 * keyDim + valueDim;
     int zOff = convDim, bOff = convDim + valueDim, aOff = convDim + valueDim + nv;
@@ -3264,7 +3264,7 @@ AMQE_EXPORT int amqe_gdn_batch(Engine* e, const float* proj, int ldp, int batch,
     int nk, int nv, int kd, int vd, const float* convW, int kernel, float* const* histories,
     const float* aLog, const float* dtBias, const float* normW, float normEps,
     float* const* states, float* conv, float* qk, float* gb, float* out)
-{
+{ AMQL_BIND_DEVICE();
     if (vd % 32 != 0 || (kd != 64 && kd != 128) || kernel < 1 || kernel > 9 || batch < 1) return -100;
     int convDim = 2 * keyDim + valueDim;
     int zOff = convDim, bOff = convDim + valueDim, aOff = convDim + valueDim + nv;
@@ -3303,7 +3303,7 @@ __global__ void logit_post_kernel(float* logits, long long count, float mult, in
 }
 
 AMQE_EXPORT int amqe_logit_post(Engine* e, float* logits, long long count, float mult, int hasMult, float cap)
-{
+{ AMQL_BIND_DEVICE();
     launch(logit_post_kernel, (unsigned)((count + 255) / 256), 256, 0, e->stream, logits, count, mult, hasMult, cap);
     return ok(cudaGetLastError());
 }
@@ -3311,7 +3311,7 @@ AMQE_EXPORT int amqe_logit_post(Engine* e, float* logits, long long count, float
 __global__ void advance_kernel(int* pos, int by) { pdl_enter(); *pos += by; }
 
 AMQE_EXPORT int amqe_advance(Engine* e, int* pos, int by)
-{
+{ AMQL_BIND_DEVICE();
     launch(advance_kernel, 1, 1, 0, e->stream, pos, by);
     return ok(cudaGetLastError());
 }
@@ -3320,7 +3320,7 @@ __global__ void set_int_kernel(int* p, int v) { pdl_enter(); *p = v; }
 
 /// *p = v, in stream order (a position a captured graph or a later kernel reads).
 AMQE_EXPORT int amqe_set_int(Engine* e, int* p, int v)
-{
+{ AMQL_BIND_DEVICE();
     launch(set_int_kernel, 1, 1, 0, e->stream, p, v);
     return ok(cudaGetLastError());
 }
@@ -3369,7 +3369,7 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const float* x, int n, int
 }
 
 AMQE_EXPORT int amqe_argmax(Engine* e, const float* x, int n, int* out, int* out2)
-{
+{ AMQL_BIND_DEVICE();
     launch(argmax_kernel, 1, 1024, 0, e->stream, x, n, out, out2);
     return ok(cudaGetLastError());
 }
@@ -3377,7 +3377,7 @@ AMQE_EXPORT int amqe_argmax(Engine* e, const float* x, int n, int* out, int* out
 /// 1: every decode GEMV sums each row in the order one-row decode does, so a
 /// row's values do not depend on how many rows run with it.
 AMQE_EXPORT int amqe_set_row_invariant(Engine* e, int on)
-{
+{ AMQL_BIND_DEVICE();
     e->rowInvariant = on ? 1 : 0;
     return 0;
 }
@@ -3398,7 +3398,7 @@ AMQE_EXPORT int amqe_set_row_invariant(Engine* e, int on)
 
 /// H += XᵀX over the rows of x (row-major [rows × k], stride ldx); H is k × k.
 AMQE_EXPORT int amqe_gram(Engine* e, const float* x, int ldx, int rows, int k, float* h)
-{
+{ AMQL_BIND_DEVICE();
     if (rows <= 0) return 0;
     const float one = 1.f;
     auto st = cublasSgemm(e->blas, CUBLAS_OP_N, CUBLAS_OP_T, k, k, rows, &one, x, ldx, x, ldx, &one, h, k);
@@ -3410,7 +3410,7 @@ AMQE_EXPORT int amqe_gram(Engine* e, const float* x, int ldx, int rows, int k, f
 /// meaningful). Returns 0, or a positive cuSOLVER info when a factorisation
 /// fails (the caller damps more and tries again).
 AMQE_EXPORT int amqe_gptq_prepare(Engine* e, float* h, int k, float* u)
-{
+{ AMQL_BIND_DEVICE();
     cusolverDnHandle_t s = nullptr;
     if (cusolverDnCreate(&s) != CUSOLVER_STATUS_SUCCESS) return -1;
     cusolverDnSetStream(s, e->stream);
@@ -3537,7 +3537,7 @@ __global__ void gptq_block_kernel(float* __restrict__ w, int n, int k, const flo
 /// rounding to nearest, each group at its best scale.
 AMQE_EXPORT int amqe_gptq(Engine* e, float* w, int n, int k, const float* u, int mx, float global,
     unsigned char* packed, unsigned char* scales, float* err)
-{
+{ AMQL_BIND_DEVICE();
     if (k % GPTQ_B != 0) return -1;
     const float one = 1.f, minus = -1.f;
     for (int c0 = 0; c0 < k; c0 += GPTQ_B)

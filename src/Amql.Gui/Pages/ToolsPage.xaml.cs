@@ -70,9 +70,31 @@ public partial class ToolsPage : UserControl
 
     private async Task InitGpuSliderAsync()
     {
+        var listing = await GpuList.GetAsync();
+        if (listing is not null)
+        {
+            // The GPUs join the Device list: picking one runs with --gpu-device <id>.
+            bool was = _loadingGlobals;
+            _loadingGlobals = true;
+            if (DeviceBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == "auto") is { } auto)
+            {
+                auto.Content = listing.AutomaticLabel;
+            }
+            int at = DeviceBox.Items.Cast<ComboBoxItem>().ToList().FindIndex(i => (string)i.Tag == "cpu");
+            foreach (var g in listing.Gpus)
+            {
+                DeviceBox.Items.Insert(at++, new ComboBoxItem { Content = "GPU: " + g.Label, Tag = g.Id });
+            }
+            SelectTag(DeviceBox, _project.Cli.Device);
+            _loadingGlobals = was;
+        }
         if (await SystemInfo.SampleGpuAsync() is { } gpu)
         {
             GpuSlider.Maximum = Math.Max(1, Math.Floor(gpu.TotalBytes / (double)(1L << 30)));
+        }
+        else if (listing?.Default is { } other)
+        {
+            GpuSlider.Maximum = Math.Max(1, Math.Floor(other.MemoryBytes / (double)(1L << 30)));
         }
     }
 
@@ -511,7 +533,13 @@ public partial class ToolsPage : UserControl
             return;
         }
         var c = _project.Cli;
-        c.Device = TagOf(DeviceBox) is { Length: > 0 } d ? d : "auto";
+        string device = TagOf(DeviceBox) is { Length: > 0 } d ? d : "auto";
+        // A GPU the list does not show (not listed yet, or on another computer) stays chosen until another is picked.
+        bool unlisted = device == "auto" && DeviceBox.Items.Cast<ComboBoxItem>().All(i => (string)i.Tag != c.Device);
+        if (!unlisted || ReferenceEquals(sender, DeviceBox))
+        {
+            c.Device = device;
+        }
         c.MaxRamGb = RamLimitCheck.IsChecked == true ? RamSlider.Value : null;
         c.GpuMemoryGb = GpuLimitCheck.IsChecked == true ? GpuSlider.Value : null;
         c.GpuFormat = TagOf(GpuFormatBox);

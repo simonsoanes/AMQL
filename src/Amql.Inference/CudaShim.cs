@@ -4,8 +4,10 @@ using Amql.Safetensors;
 namespace Amql.Inference;
 
 /// <summary>
-/// P/Invoke surface of <c>amql_cuda.dll</c> — the optional CUDA execution
-/// backend. Loaded lazily on first probe; every call is graceful: when the
+/// P/Invoke surface of the optional GPU execution backend: <c>amql_cuda</c>
+/// on an NVIDIA GPU, <c>amql_hip</c> on an AMD one (same exports;
+/// <see cref="GpuRuntime"/> chooses the GPU and loads its library). Loaded
+/// lazily on first probe; every call is graceful: when the
 /// native library is absent, the device is absent, or the process budget
 /// says no, <see cref="Enabled"/> is false and the managed kernels run
 /// unchanged.
@@ -118,16 +120,29 @@ public static class CudaShim
             return false;
         }
 
-        bool required = _forceMode == true;
+        // A GPU named with --gpu-device / AMQL_GPU_DEVICE is required like --gpu:
+        // asking for one GPU and silently getting the CPU would be a surprise.
+        bool required = _forceMode == true || GpuRuntime.Requested is not null;
         try
         {
+            // The GPU (NVIDIA's or AMD's) and its library: GpuRuntime chooses.
+            if (GpuRuntime.Choose() is not { } device)
+            {
+                if (required)
+                {
+                    throw new InvalidOperationException(
+                        $"--gpu was requested but no GPU can be used: {GpuRuntime.Failure}. " +
+                        "amql-cli gpus lists the GPUs AMQL finds.");
+                }
+                return false;
+            }
             if (amql_cuda_available() != 1)
             {
                 if (required)
                 {
                     throw new InvalidOperationException(
-                        "CUDA device not found — --gpu was requested but no compatible GPU is present. " +
-                        "Install the NVIDIA driver and ensure the device is visible to nvidia-smi.");
+                        $"{device.Describe()}: the device is not available — --gpu was requested. " +
+                        "Check the GPU driver.");
                 }
                 return false;
             }
@@ -136,9 +151,10 @@ public static class CudaShim
             {
                 if (required)
                 {
+                    string blas = device.Vendor == GpuVendor.Nvidia ? "cuBLAS" : "hipBLAS";
                     throw new InvalidOperationException(
-                        $"cuBLAS initialisation failed (code {initCode}) — --gpu was requested but the " +
-                        "CUDA runtime could not start. Check that the driver matches the CUDA toolkit version.");
+                        $"{blas} initialisation failed on {device.Id} (code {initCode}) — --gpu was requested but the " +
+                        "GPU runtime could not start. Check that the driver matches the runtime AMQL was built against.");
                 }
                 return false;
             }

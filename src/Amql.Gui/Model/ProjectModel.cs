@@ -91,7 +91,8 @@ public sealed class ProjectModel
 /// lives is not a setting: <see cref="Services.ToolLocator"/> finds it.</summary>
 public sealed class CliSettings
 {
-    /// <summary>"auto" (no flag), "cpu" (--cpu) or "gpu" (--gpu).</summary>
+    /// <summary>"auto" (no flag), "cpu" (--cpu), "gpu" (--gpu), or a GPU's id from
+    /// amql-cli gpus such as "amd:1" (--gpu-device, which also fails when that GPU cannot be used).</summary>
     public string Device { get; set; } = "auto";
 
     /// <summary>Value for the AMQL_WEIGHTS environment variable; empty means "do not set".</summary>
@@ -117,6 +118,7 @@ public sealed class CliSettings
     {
         if (Device == "cpu") yield return "--cpu";
         else if (Device == "gpu") yield return "--gpu";
+        else if (Device is { Length: > 0 } gpu && gpu != "auto") { yield return "--gpu-device"; yield return gpu; }
         if (MaxRamGb is { } ram) { yield return "--max-ram"; yield return Num(ram); }
         if (GpuMemoryGb is { } vram) { yield return "--gpu-memory"; yield return Num(vram); }
         if (GpuFormat is { Length: > 0 } f) { yield return "--gpu-format"; yield return f; }

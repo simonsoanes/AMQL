@@ -136,6 +136,10 @@ for (int i = 0; i < args.Length; i++)
         case "--cpu":
             Amql.Inference.CudaShim.ForceDisable();
             break;
+        case "--gpu-device":
+            // nvidia, amd, or an id from amql-cli gpus (amd:1); fails the start rather than fall back
+            Amql.Inference.GpuRuntime.Requested = Next();
+            break;
         case "--urls": urls = Next(); break;
         case "--api-key": apiKey = Next(); break;
         case "--max-tokens": maxTokens = int.Parse(Next()); break;
@@ -352,6 +356,9 @@ for (int i = 0; i < args.Length; i++)
                                 (the lean working set, as amql-cli --max-ram)
                   --gpu-memory  GiB of GPU memory the weights may take (0 keeps every weight on the host)
                   --cpu         run on the CPU even when a GPU is available
+                  --gpu-device  the GPU to run on: nvidia, amd, or an id from amql-cli gpus such as amd:1
+                                (also AMQL_GPU_DEVICE); the start fails if it cannot be used. By default an
+                                NVIDIA GPU, else an AMD one, else the CPU; a dedicated GPU before an integrated one
                   --think       think when a request does not say (enable_thinking / reasoning effort)
                   --thinking-budget N  close a reply's thinking after N tokens (at the end of a line) so that it
                                 commits to an answer, and before its token limit would leave no room for one
@@ -627,31 +634,36 @@ if (models.Count > 0 && models.All(m => m.Capabilities == Capability.None))
 }
 registry.SaveState();
 
-// CUDA status — same diagnostic the CLI prints, so the operator knows
-// whether GPU acceleration is engaged before the first request lands.
+// GPU status — same diagnostic the CLI prints, so the operator knows
+// whether GPU acceleration is engaged (and on which GPU) before the first request lands.
 {
     var ws = Amql.Inference.WeightWorkingSetExtensions.FromEnv();
     if (Amql.Inference.CudaShim.Enabled)
     {
+        if (Amql.Inference.GpuRuntime.Selected is { } gpu)
+        {
+            Console.WriteLine($"gpu:       {gpu.Describe()}");
+        }
         string memNote = Amql.Inference.CudaShim.IsUnifiedMemory
             ? " (unified memory — zero-copy, scratch-buffer staging skipped)"
             : "";
         if (ws == Amql.Inference.WeightWorkingSet.Mxfp4)
         {
-            Console.WriteLine($"cuda:      MXFP4 packs resident on device — GEMMs run on the GPU (FP16 tensor cores, FP32 accumulate){memNote}");
+            Console.WriteLine($"gpu:       MXFP4 packs resident on device — GEMMs run on the GPU (FP16 tensor cores, FP32 accumulate){memNote}");
         }
         else
         {
-            Console.WriteLine($"cuda:      GPU available — {ws} weights uploaded as FP16 for device GEMMs{memNote}");
+            Console.WriteLine($"gpu:       GPU available — {ws} weights uploaded as FP16 for device GEMMs{memNote}");
         }
         if (models.Count(m => m.Capabilities != Capability.None) > 1)
         {
-            Console.WriteLine("cuda:      models share the GPU: batching models interleave a step at a time, others a request at a time");
+            Console.WriteLine("gpu:       models share the GPU: batching models interleave a step at a time, others a request at a time");
         }
     }
     else
     {
-        Console.WriteLine("cuda:      GPU not available or disabled (AMQL_GPU) — all GEMMs run on the CPU");
+        string why = Amql.Inference.GpuRuntime.Failure is { } failure ? $" ({failure})" : " or disabled (AMQL_GPU, --cpu)";
+        Console.WriteLine($"gpu:       GPU not available{why} — all GEMMs run on the CPU");
     }
 }
 

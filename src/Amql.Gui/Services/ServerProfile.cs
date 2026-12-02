@@ -27,6 +27,10 @@ public sealed class ServerProfile
     /// <summary>"gpu" (auto) or "cpu".</summary>
     public string Device { get; set; } = "gpu";
 
+    /// <summary>--gpu-device: the GPU to run on, an id from amql-cli gpus ("nvidia:0", "amd:1");
+    /// empty lets the server choose (NVIDIA, then AMD; dedicated before integrated).</summary>
+    public string GpuDevice { get; set; } = string.Empty;
+
     /// <summary>--gpu-format for every model that does not choose: "", "nvfp4", "mxfp4", "fp16".</summary>
     public string GpuFormat { get; set; } = string.Empty;
 

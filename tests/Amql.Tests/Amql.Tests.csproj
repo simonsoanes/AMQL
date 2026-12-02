@@ -94,5 +94,9 @@
     <None Include="..\..\native\amql_cuda\bin\amql_cuda.dll" Link="amql_cuda.dll"
           CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\native\amql_cuda\bin\amql_hip.dll')">
+    <None Include="..\..\native\amql_cuda\bin\amql_hip.dll" Link="amql_hip.dll"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
 
 </Project>

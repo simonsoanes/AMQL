@@ -92,19 +92,21 @@ public sealed partial class CudaBackend : IBackend
             int rc = TrainNative.amqt_init();
             if (rc != 0)
             {
-                why = rc == -1 ? "no CUDA device" : $"CUDA initialisation failed ({rc})";
+                why = rc == -1 ? "no GPU" : $"GPU initialisation failed ({rc})";
                 return null;
             }
             why = null;
             return new CudaBackend();
         }
-        catch (DllNotFoundException)
+        catch (DllNotFoundException e)
         {
-            why = "amql_cuda is not built (native/amql_cuda/build-cuda.cmd)";
+            why = Amql.Inference.GpuRuntime.Failure ?? e.Message;
         }
         catch (EntryPointNotFoundException)
         {
-            why = "amql_cuda was built without the training kernels: rebuild it (native/amql_cuda/build-cuda.cmd)";
+            why = Amql.Inference.GpuRuntime.Selected is { Vendor: Amql.Inference.GpuVendor.Amd }
+                ? "amql_hip was built without the training kernels: rebuild it (native/amql_cuda/build-hip.cmd)"
+                : "amql_cuda was built without the training kernels: rebuild it (native/amql_cuda/build-cuda.cmd)";
         }
         return null;
     }
@@ -118,7 +120,8 @@ public sealed partial class CudaBackend : IBackend
     public string Describe()
     {
         TrainNative.amqt_mem_info(out long free, out long total);
-        return $"cuda ({total / (1L << 30)} GiB, {free / (1L << 30)} GiB free)";
+        string name = Amql.Inference.GpuRuntime.Selected is { } gpu ? $"{gpu.Id} {gpu.Name}" : "gpu";
+        return $"{name} ({total / (1L << 30)} GiB, {free / (1L << 30)} GiB free)";
     }
 
     private static bool s_profile;

@@ -103,7 +103,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 // ── storage ──────────────────────────────────────────────────────────────
 
-AMQT_EXPORT int amqt_init() {
+AMQT_EXPORT int amqt_init() { AMQL_BIND_DEVICE();
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return -1;
     if (!gBlas && cublasCreate(&gBlas) != CUBLAS_STATUS_SUCCESS) return -2;
@@ -111,34 +111,34 @@ AMQT_EXPORT int amqt_init() {
     return 0;
 }
 
-AMQT_EXPORT int amqt_set_tf32(int on) {
+AMQT_EXPORT int amqt_set_tf32(int on) { AMQL_BIND_DEVICE();
     gTf32 = on;
     if (gBlas) cublasSetMathMode(gBlas, on ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH);
     return 0;
 }
 
-AMQT_EXPORT int amqt_malloc(void** p, i64 bytes) {
+AMQT_EXPORT int amqt_malloc(void** p, i64 bytes) { AMQL_BIND_DEVICE();
     cudaError_t e = cudaMalloc(p, (size_t)(bytes > 0 ? bytes : 4));
     return e == cudaSuccess ? 0 : -(int)e;
 }
 
-AMQT_EXPORT int amqt_free(void* p) { return cudaFree(p) == cudaSuccess ? 0 : -1; }
+AMQT_EXPORT int amqt_free(void* p) { AMQL_BIND_DEVICE(); return cudaFree(p) == cudaSuccess ? 0 : -1; }
 
-AMQT_EXPORT int amqt_upload(void* dst, const void* src, i64 bytes) {
+AMQT_EXPORT int amqt_upload(void* dst, const void* src, i64 bytes) { AMQL_BIND_DEVICE();
     return cudaMemcpy(dst, src, (size_t)bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
 }
 
-AMQT_EXPORT int amqt_download(void* dst, const void* src, i64 bytes) {
+AMQT_EXPORT int amqt_download(void* dst, const void* src, i64 bytes) { AMQL_BIND_DEVICE();
     return cudaMemcpy(dst, src, (size_t)bytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }
 
-AMQT_EXPORT int amqt_copy(void* dst, const void* src, i64 bytes) {
+AMQT_EXPORT int amqt_copy(void* dst, const void* src, i64 bytes) { AMQL_BIND_DEVICE();
     return cudaMemcpy(dst, src, (size_t)bytes, cudaMemcpyDeviceToDevice) == cudaSuccess ? 0 : -1;
 }
 
-AMQT_EXPORT int amqt_sync() { return cudaDeviceSynchronize() == cudaSuccess ? 0 : Status(); }
+AMQT_EXPORT int amqt_sync() { AMQL_BIND_DEVICE(); return cudaDeviceSynchronize() == cudaSuccess ? 0 : Status(); }
 
-AMQT_EXPORT int amqt_mem_info(i64* freeBytes, i64* totalBytes) {
+AMQT_EXPORT int amqt_mem_info(i64* freeBytes, i64* totalBytes) { AMQL_BIND_DEVICE();
     size_t f = 0, t = 0;
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) return -1;
     *freeBytes = (i64)f; *totalBytes = (i64)t;
@@ -149,7 +149,7 @@ AMQT_EXPORT int amqt_mem_info(i64* freeBytes, i64* totalBytes) {
 
 __global__ void k_fill(float* p, i64 n, float v) { GRID_STRIDE(i, n) p[i] = v; }
 
-AMQT_EXPORT int amqt_fill(float* p, i64 n, float v) {
+AMQT_EXPORT int amqt_fill(float* p, i64 n, float v) { AMQL_BIND_DEVICE();
     k_fill<<<Blocks(n), 256>>>(p, n, v);
     return Status();
 }
@@ -158,7 +158,7 @@ __global__ void k_axpby(i64 n, float a, const float* x, float b, float* y) {
     GRID_STRIDE(i, n) y[i] = a * x[i] + (b == 0.f ? 0.f : b * y[i]);
 }
 
-AMQT_EXPORT int amqt_axpby(i64 n, float a, const float* x, float b, float* y) {
+AMQT_EXPORT int amqt_axpby(i64 n, float a, const float* x, float b, float* y) { AMQL_BIND_DEVICE();
     k_axpby<<<Blocks(n), 256>>>(n, a, x, b, y);
     return Status();
 }
@@ -167,7 +167,7 @@ __global__ void k_mul(i64 n, const float* x, const float* z, float* y, int acc) 
     GRID_STRIDE(i, n) y[i] = acc ? y[i] + x[i] * z[i] : x[i] * z[i];
 }
 
-AMQT_EXPORT int amqt_mul(i64 n, const float* x, const float* z, float* y, int acc) {
+AMQT_EXPORT int amqt_mul(i64 n, const float* x, const float* z, float* y, int acc) { AMQL_BIND_DEVICE();
     k_mul<<<Blocks(n), 256>>>(n, x, z, y, acc);
     return Status();
 }
@@ -175,8 +175,8 @@ AMQT_EXPORT int amqt_mul(i64 n, const float* x, const float* z, float* y, int ac
 __global__ void k_act(int kind, i64 n, const float* x, float* y) { GRID_STRIDE(i, n) y[i] = act_f(kind, x[i]); }
 __global__ void k_act_bwd(int kind, i64 n, const float* x, const float* dy, float* dx) { GRID_STRIDE(i, n) dx[i] += dy[i] * act_d(kind, x[i]); }
 
-AMQT_EXPORT int amqt_act(int kind, i64 n, const float* x, float* y) { k_act<<<Blocks(n), 256>>>(kind, n, x, y); return Status(); }
-AMQT_EXPORT int amqt_act_bwd(int kind, i64 n, const float* x, const float* dy, float* dx) { k_act_bwd<<<Blocks(n), 256>>>(kind, n, x, dy, dx); return Status(); }
+AMQT_EXPORT int amqt_act(int kind, i64 n, const float* x, float* y) { AMQL_BIND_DEVICE(); k_act<<<Blocks(n), 256>>>(kind, n, x, y); return Status(); }
+AMQT_EXPORT int amqt_act_bwd(int kind, i64 n, const float* x, const float* dy, float* dx) { AMQL_BIND_DEVICE(); k_act_bwd<<<Blocks(n), 256>>>(kind, n, x, dy, dx); return Status(); }
 
 __global__ void k_glu(int kind, i64 n, const float* g, const float* u, float* y) { GRID_STRIDE(i, n) y[i] = act_f(kind, g[i]) * u[i]; }
 __global__ void k_glu_bwd(int kind, i64 n, const float* g, const float* u, const float* dy, float* dg, float* du) {
@@ -186,8 +186,8 @@ __global__ void k_glu_bwd(int kind, i64 n, const float* g, const float* u, const
     }
 }
 
-AMQT_EXPORT int amqt_glu(int kind, i64 n, const float* g, const float* u, float* y) { k_glu<<<Blocks(n), 256>>>(kind, n, g, u, y); return Status(); }
-AMQT_EXPORT int amqt_glu_bwd(int kind, i64 n, const float* g, const float* u, const float* dy, float* dg, float* du) {
+AMQT_EXPORT int amqt_glu(int kind, i64 n, const float* g, const float* u, float* y) { AMQL_BIND_DEVICE(); k_glu<<<Blocks(n), 256>>>(kind, n, g, u, y); return Status(); }
+AMQT_EXPORT int amqt_glu_bwd(int kind, i64 n, const float* g, const float* u, const float* dy, float* dg, float* du) { AMQL_BIND_DEVICE();
     k_glu_bwd<<<Blocks(n), 256>>>(kind, n, g, u, dy, dg, du);
     return Status();
 }
@@ -197,8 +197,8 @@ __global__ void k_softcap_bwd(i64 n, float cap, const float* y, const float* dy,
     GRID_STRIDE(i, n) { float t = y[i] / cap; dx[i] += dy[i] * (1.f - t * t); }
 }
 
-AMQT_EXPORT int amqt_softcap(i64 n, float cap, const float* x, float* y) { k_softcap<<<Blocks(n), 256>>>(n, cap, x, y); return Status(); }
-AMQT_EXPORT int amqt_softcap_bwd(i64 n, float cap, const float* y, const float* dy, float* dx) { k_softcap_bwd<<<Blocks(n), 256>>>(n, cap, y, dy, dx); return Status(); }
+AMQT_EXPORT int amqt_softcap(i64 n, float cap, const float* x, float* y) { AMQL_BIND_DEVICE(); k_softcap<<<Blocks(n), 256>>>(n, cap, x, y); return Status(); }
+AMQT_EXPORT int amqt_softcap_bwd(i64 n, float cap, const float* y, const float* dy, float* dx) { AMQL_BIND_DEVICE(); k_softcap_bwd<<<Blocks(n), 256>>>(n, cap, y, dy, dx); return Status(); }
 
 // ── rows and columns ─────────────────────────────────────────────────────
 
@@ -206,7 +206,7 @@ __global__ void k_add_row_vector(i64 rows, int cols, float* y, const float* v) {
     GRID_STRIDE(i, rows * cols) y[i] += v[i % cols];
 }
 
-AMQT_EXPORT int amqt_add_row_vector(i64 rows, int cols, float* y, const float* v) {
+AMQT_EXPORT int amqt_add_row_vector(i64 rows, int cols, float* y, const float* v) { AMQL_BIND_DEVICE();
     k_add_row_vector<<<Blocks(rows * cols), 256>>>(rows, cols, y, v);
     return Status();
 }
@@ -227,7 +227,7 @@ __global__ void k_sum_rows(i64 rows, int cols, const float* dy, float* dv) {
     }
 }
 
-AMQT_EXPORT int amqt_sum_rows(i64 rows, int cols, const float* dy, float* dv) {
+AMQT_EXPORT int amqt_sum_rows(i64 rows, int cols, const float* dy, float* dv) { AMQL_BIND_DEVICE();
     k_sum_rows<<<(cols + 31) / 32, dim3(32, 8)>>>(rows, cols, dy, dv);
     return Status();
 }
@@ -246,12 +246,12 @@ __global__ void k_scatter_cols_add(i64 rows, int inCols, int outCols, const int*
     }
 }
 
-AMQT_EXPORT int amqt_gather_cols(i64 rows, int inCols, int outCols, const int* idx, const float* x, float* y) {
+AMQT_EXPORT int amqt_gather_cols(i64 rows, int inCols, int outCols, const int* idx, const float* x, float* y) { AMQL_BIND_DEVICE();
     k_gather_cols<<<Blocks(rows * outCols), 256>>>(rows, inCols, outCols, idx, x, y);
     return Status();
 }
 
-AMQT_EXPORT int amqt_scatter_cols_add(i64 rows, int inCols, int outCols, const int* idx, const float* dy, float* dx) {
+AMQT_EXPORT int amqt_scatter_cols_add(i64 rows, int inCols, int outCols, const int* idx, const float* dy, float* dx) { AMQL_BIND_DEVICE();
     k_scatter_cols_add<<<Blocks(rows * outCols), 256>>>(rows, inCols, outCols, idx, dy, dx);
     return Status();
 }
@@ -270,12 +270,12 @@ __global__ void k_embedding_bwd(i64 n, int width, const int* ids, const float* d
     }
 }
 
-AMQT_EXPORT int amqt_embedding(i64 n, int width, const float* table, const int* ids, float* y) {
+AMQT_EXPORT int amqt_embedding(i64 n, int width, const float* table, const int* ids, float* y) { AMQL_BIND_DEVICE();
     k_embedding<<<Blocks(n * width), 256>>>(n, width, table, ids, y);
     return Status();
 }
 
-AMQT_EXPORT int amqt_embedding_bwd(i64 n, int width, const int* ids, const float* dy, float* dt) {
+AMQT_EXPORT int amqt_embedding_bwd(i64 n, int width, const int* ids, const float* dy, float* dt) { AMQL_BIND_DEVICE();
     k_embedding_bwd<<<Blocks(n * width), 256>>>(n, width, ids, dy, dt);
     return Status();
 }
@@ -285,7 +285,7 @@ AMQT_EXPORT int amqt_embedding_bwd(i64 n, int width, const int* ids, const float
 // Row-major C (m×n) = α·op(A)·op(B) + β·C, through column-major cuBLAS as
 // Cᵀ = op(B)ᵀ·op(A)ᵀ.
 AMQT_EXPORT int amqt_gemm(int transA, int transB, int m, int n, int k, float alpha,
-    const float* a, int lda, const float* b, int ldb, float beta, float* c, int ldc) {
+    const float* a, int lda, const float* b, int ldb, float beta, float* c, int ldc) { AMQL_BIND_DEVICE();
     if (m == 0 || n == 0) return 0;
     cublasStatus_t s = cublasSgemm(gBlas,
         transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,
@@ -367,13 +367,13 @@ __global__ void k_norm_bwd_params(i64 rows, int width, const float* x, const flo
 static int RowThreads(int width) { return width >= 1024 ? 1024 : (width >= 256 ? 256 : (width >= 128 ? 128 : 64)); }
 
 AMQT_EXPORT int amqt_norm_fwd(int kind, i64 rows, int width, const float* x, const float* w, float offset, const float* bias,
-    float eps, float* y, float* stats) {
+    float eps, float* y, float* stats) { AMQL_BIND_DEVICE();
     k_norm_fwd<<<(unsigned)rows, RowThreads(width)>>>(kind, width, x, w, offset, bias, eps, y, stats);
     return Status();
 }
 
 AMQT_EXPORT int amqt_norm_bwd(int kind, i64 rows, int width, const float* x, const float* w, float offset, const float* stats,
-    const float* dy, float* dx, float* dw, float* db) {
+    const float* dy, float* dx, float* dw, float* db) { AMQL_BIND_DEVICE();
     k_norm_bwd<<<(unsigned)rows, RowThreads(width)>>>(kind, width, x, w, offset, stats, dy, dx);
     if (dw || db) k_norm_bwd_params<<<(width + 31) / 32, dim3(32, 8)>>>(rows, width, x, stats, dy, dw, db);
     return Status();
@@ -398,12 +398,12 @@ __global__ void k_l2_bwd(int width, const float* y, const float* stats, const fl
         dx[r * width + i] += (float)(inv * (dy[r * width + i] - y[r * width + i] * dot));
 }
 
-AMQT_EXPORT int amqt_l2_fwd(i64 rows, int width, const float* x, float eps, float* y, float* stats) {
+AMQT_EXPORT int amqt_l2_fwd(i64 rows, int width, const float* x, float eps, float* y, float* stats) { AMQL_BIND_DEVICE();
     k_l2_fwd<<<(unsigned)rows, RowThreads(width)>>>(width, x, eps, y, stats);
     return Status();
 }
 
-AMQT_EXPORT int amqt_l2_bwd(i64 rows, int width, const float* y, const float* stats, const float* dy, float* dx) {
+AMQT_EXPORT int amqt_l2_bwd(i64 rows, int width, const float* y, const float* stats, const float* dy, float* dx) { AMQL_BIND_DEVICE();
     k_l2_bwd<<<(unsigned)rows, RowThreads(width)>>>(width, y, stats, dy, dx);
     return Status();
 }
@@ -459,13 +459,13 @@ __global__ void k_grms_bwd_w(i64 rows, int width, const float* x, const float* z
     }
 }
 
-AMQT_EXPORT int amqt_grms_fwd(i64 rows, int width, const float* x, const float* z, const float* w, float eps, int sig, float* y, float* stats) {
+AMQT_EXPORT int amqt_grms_fwd(i64 rows, int width, const float* x, const float* z, const float* w, float eps, int sig, float* y, float* stats) { AMQL_BIND_DEVICE();
     k_grms_fwd<<<(unsigned)rows, RowThreads(width)>>>(width, x, z, w, eps, sig, y, stats);
     return Status();
 }
 
 AMQT_EXPORT int amqt_grms_bwd(i64 rows, int width, const float* x, const float* z, const float* w, int sig, const float* stats,
-    const float* dy, float* dx, float* dz, float* dw) {
+    const float* dy, float* dx, float* dz, float* dw) { AMQL_BIND_DEVICE();
     k_grms_bwd<<<(unsigned)rows, RowThreads(width)>>>(width, x, z, w, sig, stats, dy, dx, dz);
     k_grms_bwd_w<<<(width + 31) / 32, dim3(32, 8)>>>(rows, width, x, z, sig, stats, dy, dw);
     return Status();
@@ -488,7 +488,7 @@ __global__ void k_rope(i64 rows, int cols, int headDim, const float* x, const in
 }
 
 AMQT_EXPORT int amqt_rope(i64 rows, int cols, int headDim, const float* x, const int* pos, const int* partner,
-    const float* self, const float* other, float* y, int transpose) {
+    const float* self, const float* other, float* y, int transpose) { AMQL_BIND_DEVICE();
     k_rope<<<Blocks(rows * cols), 256>>>(rows, cols, headDim, x, pos, partner, self, other, y, transpose);
     return Status();
 }
@@ -538,7 +538,7 @@ __global__ void k_attn_softmax_bwd(int seq, const float* p, float* dp, const flo
 
 // q [B·T, Hq·D], k/v [B·T, Hkv·D], o [B·T, Hq·D], probs [B·Hq·T, T].
 AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
-    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped) {
+    int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;
@@ -571,7 +571,7 @@ AMQT_EXPORT int amqt_attn_fwd(int batch, int seq, int qHeads, int kvHeads, int h
 // scratch: [Hq·T, T] floats.
 AMQT_EXPORT int amqt_attn_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
-    float* dq, float* dk, float* dv, float* scratch) {
+    float* dq, float* dk, float* dv, float* scratch) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;
@@ -670,7 +670,7 @@ __global__ void k_conv_bwd_w(int batch, int seq, int ch, int kernel, const float
     }
 }
 
-AMQT_EXPORT int amqt_conv_fwd(int batch, int seq, int ch, int kernel, const float* x, const float* w, const float* bias, int silu, float* y, float* pre) {
+AMQT_EXPORT int amqt_conv_fwd(int batch, int seq, int ch, int kernel, const float* x, const float* w, const float* bias, int silu, float* y, float* pre) { AMQL_BIND_DEVICE();
     i64 n = (i64)batch * seq * ch;
     k_conv_fwd<<<Blocks(n), 256>>>(batch, seq, ch, kernel, x, w, bias, silu, y, pre);
     return Status();
@@ -678,7 +678,7 @@ AMQT_EXPORT int amqt_conv_fwd(int batch, int seq, int ch, int kernel, const floa
 
 // scratch: [B·T·C] floats.
 AMQT_EXPORT int amqt_conv_bwd(int batch, int seq, int ch, int kernel, const float* x, const float* w, int silu, const float* pre,
-    const float* dy, float* dx, float* dw, float* db, float* scratch) {
+    const float* dy, float* dx, float* dw, float* db, float* scratch) { AMQL_BIND_DEVICE();
     i64 n = (i64)batch * seq * ch;
     k_conv_dpre<<<Blocks(n), 256>>>(n, silu, pre, dy, scratch);
     k_conv_bwd_x<<<Blocks(n), 256>>>(batch, seq, ch, kernel, w, scratch, dx);
@@ -718,14 +718,14 @@ __global__ void k_gates_bwd(i64 rows, int heads, const float* a, const float* aL
     if (threadIdx.x == 0) { dLog[h] += (float)accLog; dDt[h] += (float)accDt; }
 }
 
-AMQT_EXPORT int amqt_gates_fwd(i64 rows, int heads, const float* a, const float* b, const float* aLog, const float* dt, float* g, float* beta) {
+AMQT_EXPORT int amqt_gates_fwd(i64 rows, int heads, const float* a, const float* b, const float* aLog, const float* dt, float* g, float* beta) { AMQL_BIND_DEVICE();
     i64 n = rows * heads;
     k_gates_fwd<<<Blocks(n), 256>>>(n, heads, a, b, aLog, dt, g, beta);
     return Status();
 }
 
 AMQT_EXPORT int amqt_gates_bwd(i64 rows, int heads, const float* a, const float* aLog, const float* dt, const float* g, const float* beta,
-    const float* dg, const float* dBeta, float* da, float* db, float* dLog, float* dDt) {
+    const float* dg, const float* dBeta, float* da, float* db, float* dLog, float* dDt) { AMQL_BIND_DEVICE();
     k_gates_bwd<<<heads, 256>>>(rows, heads, a, aLog, dt, g, beta, dg, dBeta, da, db, dLog, dDt);
     return Status();
 }
@@ -813,7 +813,7 @@ __global__ void k_delta_fwd(int seq, int heads, int K, int V, float scale, int c
 }
 
 AMQT_EXPORT int amqt_delta_fwd(int batch, int seq, int heads, int K, int V, float scale, int chunk,
-    const float* q, const float* k, const float* v, const float* g, const float* beta, float* o, float* cps) {
+    const float* q, const float* k, const float* v, const float* g, const float* beta, float* o, float* cps) { AMQL_BIND_DEVICE();
     if (V % 32 != 0) return -2000;
     int chunks = (seq + chunk - 1) / chunk;
     int J = DeltaWarps(K);
@@ -990,13 +990,13 @@ __global__ void k_delta_bwd(int seq, int heads, int K, int V, float scale, int c
     }
 }
 
-AMQT_EXPORT i64 amqt_delta_bwd_scratch(int batch, int heads, int K, int V, int chunk) {
+AMQT_EXPORT i64 amqt_delta_bwd_scratch(int batch, int heads, int K, int V, int chunk) { AMQL_BIND_DEVICE();
     return (i64)batch * heads * (V / 32) * ((i64)chunk * K * 32 + 2LL * chunk * 32);
 }
 
 AMQT_EXPORT int amqt_delta_bwd(int batch, int seq, int heads, int K, int V, float scale, int chunk,
     const float* q, const float* k, const float* v, const float* g, const float* beta, const float* cps, const float* dO,
-    float* dq, float* dk, float* dv, float* dg, float* dBeta, float* scratch) {
+    float* dq, float* dk, float* dv, float* dg, float* dBeta, float* scratch) { AMQL_BIND_DEVICE();
     if (V % 32 != 0) return -2000;
     int chunks = (seq + chunk - 1) / chunk;
     int J = DeltaWarps(K);
@@ -1036,7 +1036,7 @@ __global__ void k_cross_entropy(int vocab, float* logits, const int* targets, co
     }
 }
 
-AMQT_EXPORT int amqt_cross_entropy(i64 rows, int vocab, float* logits, const int* targets, const float* weight, float* loss) {
+AMQT_EXPORT int amqt_cross_entropy(i64 rows, int vocab, float* logits, const int* targets, const float* weight, float* loss) { AMQL_BIND_DEVICE();
     k_cross_entropy<<<(unsigned)rows, 1024>>>(vocab, logits, targets, weight, loss);
     return Status();
 }
@@ -1050,7 +1050,7 @@ __global__ void k_reduce(i64 n, const float* x, int squares, double* out) {
 
 static double* gReduce = nullptr;
 
-AMQT_EXPORT int amqt_reduce(i64 n, const float* x, int squares, double* result) {
+AMQT_EXPORT int amqt_reduce(i64 n, const float* x, int squares, double* result) { AMQL_BIND_DEVICE();
     if (!gReduce && cudaMalloc(&gReduce, sizeof(double)) != cudaSuccess) return -1;
     cudaMemset(gReduce, 0, sizeof(double));
     int blocks = Blocks(n, 256);
@@ -1071,7 +1071,7 @@ __global__ void k_adamw(i64 n, float* p, const float* g, float* m, float* v, flo
     }
 }
 
-AMQT_EXPORT int amqt_adamw(i64 n, float* p, const float* g, float* m, float* v, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2) {
+AMQT_EXPORT int amqt_adamw(i64 n, float* p, const float* g, float* m, float* v, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2) { AMQL_BIND_DEVICE();
     k_adamw<<<Blocks(n), 256>>>(n, p, g, m, v, lr, b1, b2, eps, wd, bc1, bc2);
     return Status();
 }
@@ -1104,12 +1104,12 @@ __global__ void k_row_softmax_bwd(int cols, const float* y, const float* dy, flo
         dx[r * cols + j] += (float)(y[r * cols + j] * (dy[r * cols + j] - dot));
 }
 
-AMQT_EXPORT int amqt_row_softmax(i64 rows, int cols, const float* x, float* y) {
+AMQT_EXPORT int amqt_row_softmax(i64 rows, int cols, const float* x, float* y) { AMQL_BIND_DEVICE();
     k_row_softmax<<<(unsigned)rows, RowThreads(cols)>>>(cols, x, y);
     return Status();
 }
 
-AMQT_EXPORT int amqt_row_softmax_bwd(i64 rows, int cols, const float* y, const float* dy, float* dx) {
+AMQT_EXPORT int amqt_row_softmax_bwd(i64 rows, int cols, const float* y, const float* dy, float* dx) { AMQL_BIND_DEVICE();
     k_row_softmax_bwd<<<(unsigned)rows, RowThreads(cols)>>>(cols, y, dy, dx);
     return Status();
 }
@@ -1145,12 +1145,12 @@ __global__ void k_clip_bwd(int width, float threshold, const float* x, const flo
         dx[r * width + i] += (float)(f * dy[r * width + i] - k * x[r * width + i]);
 }
 
-AMQT_EXPORT int amqt_clip_fwd(i64 rows, int width, float threshold, const float* x, float* y) {
+AMQT_EXPORT int amqt_clip_fwd(i64 rows, int width, float threshold, const float* x, float* y) { AMQL_BIND_DEVICE();
     k_clip_fwd<<<(unsigned)rows, RowThreads(width)>>>(width, threshold, x, y);
     return Status();
 }
 
-AMQT_EXPORT int amqt_clip_bwd(i64 rows, int width, float threshold, const float* x, const float* dy, float* dx) {
+AMQT_EXPORT int amqt_clip_bwd(i64 rows, int width, float threshold, const float* x, const float* dy, float* dx) { AMQL_BIND_DEVICE();
     k_clip_bwd<<<(unsigned)rows, RowThreads(width)>>>(width, threshold, x, dy, dx);
     return Status();
 }
@@ -1173,12 +1173,12 @@ __global__ void k_sumnorm_bwd(int cols, float eps, const float* x, const float* 
     for (int j = threadIdx.x; j < cols; j += blockDim.x) dx[r * cols + j] += (float)(dy[r * cols + j] / s - back);
 }
 
-AMQT_EXPORT int amqt_sumnorm_fwd(i64 rows, int cols, float eps, const float* x, float* y) {
+AMQT_EXPORT int amqt_sumnorm_fwd(i64 rows, int cols, float eps, const float* x, float* y) { AMQL_BIND_DEVICE();
     k_sumnorm_fwd<<<(unsigned)rows, RowThreads(cols)>>>(cols, eps, x, y);
     return Status();
 }
 
-AMQT_EXPORT int amqt_sumnorm_bwd(i64 rows, int cols, float eps, const float* x, const float* dy, float* dx) {
+AMQT_EXPORT int amqt_sumnorm_bwd(i64 rows, int cols, float eps, const float* x, const float* dy, float* dx) { AMQL_BIND_DEVICE();
     k_sumnorm_bwd<<<(unsigned)rows, RowThreads(cols)>>>(cols, eps, x, dy, dx);
     return Status();
 }
@@ -1239,13 +1239,13 @@ __global__ void k_dynconv_bwd_dyn(int batch, int seq, int ch, int kernel, int he
     }
 }
 
-AMQT_EXPORT int amqt_dynconv_fwd(int batch, int seq, int ch, int kernel, int heads, const float* x, const float* taps, const float* dyn, float* y) {
+AMQT_EXPORT int amqt_dynconv_fwd(int batch, int seq, int ch, int kernel, int heads, const float* x, const float* taps, const float* dyn, float* y) { AMQL_BIND_DEVICE();
     k_dynconv_fwd<<<Blocks((i64)batch * seq * ch), 256>>>(batch, seq, ch, kernel, heads, x, taps, dyn, y);
     return Status();
 }
 
 AMQT_EXPORT int amqt_dynconv_bwd(int batch, int seq, int ch, int kernel, int heads, const float* x, const float* taps, const float* dyn,
-    const float* dy, float* dx, float* dTaps, float* dDyn) {
+    const float* dy, float* dx, float* dTaps, float* dDyn) { AMQL_BIND_DEVICE();
     i64 rows = (i64)batch * seq;
     k_dynconv_bwd_x<<<Blocks(rows * ch), 256>>>(batch, seq, ch, kernel, heads, taps, dyn, dy, dx);
     k_dynconv_bwd_taps<<<Blocks((i64)kernel * ch, 64), 64>>>(rows, seq, ch, kernel, x, dy, dTaps);
@@ -1294,13 +1294,13 @@ __global__ void k_dilconv_bwd_w(i64 rows, int seq, int ch, int kernel, int dilat
     }
 }
 
-AMQT_EXPORT int amqt_dilconv_fwd(int batch, int seq, int ch, int kernel, int dilation, const float* x, const float* w, float* y) {
+AMQT_EXPORT int amqt_dilconv_fwd(int batch, int seq, int ch, int kernel, int dilation, const float* x, const float* w, float* y) { AMQL_BIND_DEVICE();
     k_dilconv_fwd<<<Blocks((i64)batch * seq * ch), 256>>>(batch, seq, ch, kernel, dilation, x, w, y);
     return Status();
 }
 
 AMQT_EXPORT int amqt_dilconv_bwd(int batch, int seq, int ch, int kernel, int dilation, const float* x, const float* w,
-    const float* dy, float* dx, float* dw) {
+    const float* dy, float* dx, float* dw) { AMQL_BIND_DEVICE();
     i64 rows = (i64)batch * seq;
     k_dilconv_bwd_x<<<Blocks(rows * ch), 256>>>(batch, seq, ch, kernel, dilation, w, dy, dx);
     k_dilconv_bwd_w<<<Blocks((i64)ch * kernel, 64), 64>>>(rows, seq, ch, kernel, dilation, x, dy, dw);
@@ -1324,12 +1324,12 @@ __global__ void k_sroot_bwd(i64 n, float floor, const float* x, const float* dy,
     }
 }
 
-AMQT_EXPORT int amqt_sroot_fwd(i64 n, float floor, const float* x, float* y) {
+AMQT_EXPORT int amqt_sroot_fwd(i64 n, float floor, const float* x, float* y) { AMQL_BIND_DEVICE();
     k_sroot_fwd<<<Blocks(n), 256>>>(n, floor, x, y);
     return Status();
 }
 
-AMQT_EXPORT int amqt_sroot_bwd(i64 n, float floor, const float* x, const float* dy, float* dx) {
+AMQT_EXPORT int amqt_sroot_bwd(i64 n, float floor, const float* x, const float* dy, float* dx) { AMQL_BIND_DEVICE();
     k_sroot_bwd<<<Blocks(n), 256>>>(n, floor, x, dy, dx);
     return Status();
 }
@@ -1395,7 +1395,7 @@ __global__ void k_attnx_softmax_bwd(int seq, int heads, const float* p, float* d
 // As amqt_attn_fwd; profile [B·T, Hq·extent] and sinks [B·T, Hq] may be null.
 AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     int causal, int window, const float* q, const float* k, const float* v, float* o, float* probs, float* capped,
-    const float* profile, int extent, const float* sinks) {
+    const float* profile, int extent, const float* sinks) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;
@@ -1429,7 +1429,7 @@ AMQT_EXPORT int amqt_attnx_fwd(int batch, int seq, int qHeads, int kvHeads, int 
 // scratch: [Hq·T, T] floats.
 AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
     const float* q, const float* k, const float* v, const float* probs, const float* capped, const float* dOut,
-    float* dq, float* dk, float* dv, float* scratch, float* dProfile, int extent, float* dSinks) {
+    float* dq, float* dk, float* dv, float* scratch, float* dProfile, int extent, float* dSinks) { AMQL_BIND_DEVICE();
     int group = qHeads / kvHeads;
     int qDim = qHeads * headDim, kvDim = kvHeads * headDim;
     i64 tt = (i64)seq * seq;

@@ -309,7 +309,7 @@ public sealed class ServerController : INotifyPropertyChanged
                 // Before a model loads, its 4-bit copy may be built ("  id: quantising …").
                 Detail = $"Preparing {t[..colon]}: {t[(colon + 2)..]}";
             }
-            else if (line.TrimStart().StartsWith("cuda:", StringComparison.Ordinal) && State == ServerState.Starting)
+            else if ((line.TrimStart().StartsWith("gpu:", StringComparison.Ordinal) || line.TrimStart().StartsWith("cuda:", StringComparison.Ordinal)) && State == ServerState.Starting)
             {
                 Detail = "Preparing the GPU…";
             }

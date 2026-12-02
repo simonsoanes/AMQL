@@ -256,7 +256,7 @@
                                 <TextBlock Text="Device" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <ComboBox x:Name="DeviceBox" SelectionChanged="OnSettingChanged" MinWidth="320" HorizontalAlignment="Left">
                                     <ComboBoxItem Content="The GPU when there is one, else the CPU" Tag="auto"/>
-                                    <ComboBoxItem Content="GPU (CUDA) only" Tag="cuda"/>
+                                    <ComboBoxItem Content="GPU only" Tag="cuda"/>
                                     <ComboBoxItem Content="CPU" Tag="cpu"/>
                                 </ComboBox>
                             </DockPanel>

@@ -104,6 +104,18 @@ internal static partial class Program
                 i++;
                 continue;
             }
+            if (a == "--gpu-device")
+            {
+                string? value = i + 1 < args.Length ? args[i + 1] : null;
+                if (value is null || value.StartsWith("--", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine("error: --gpu-device needs a GPU: nvidia, amd, or one from amql-cli gpus (e.g. amd:1)");
+                    return ExitUsage;
+                }
+                GpuRuntime.Requested = value;
+                i++;
+                continue;
+            }
             if (a is "--loop-iterations" or "--loop-exit")
             {
                 string? value = i + 1 < args.Length ? args[i + 1] : null;
@@ -253,6 +265,7 @@ internal static partial class Program
                 "generate" => Generate(args[1..]),
                 "bench" => Bench(args[1..]),
                 "tp-worker" => TpWorker(args[1..]),
+                "gpus" => Gpus(args[1..]),
                 "inspect-token" => InspectToken(args[1..]),
                 "change-tensor" => ChangeTensor(args[1..]),
                 "edit-tensor" => EditTensor(args[1..]),
@@ -3143,7 +3156,7 @@ internal static partial class Program
             then run and inspect inference against it
 
             USAGE:
-              amql-cli [--cpu | --gpu] [--max-minutes N] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--loop-iterations N] [--loop-exit T[:min]] [--progress] [--verbose] <command> [args]
+              amql-cli [--cpu | --gpu] [--gpu-device <id>] [--max-minutes N] [--max-ram GB] [--gpu-memory GB] [--gpu-format nvfp4|fp16] [--kv-format fp16|f32|nvfp4] [--max-context N [--rope-extend auto|none|yarn|ntk|linear]] [--fp4-prefill on|off] [--loop-iterations N] [--loop-exit T[:min]] [--progress] [--verbose] <command> [args]
                               --loop-iterations N: a looped model runs its loop N times for every token instead of its
                               trained count (fewer, or more: the extra passes get cache slots of their own)
                               --loop-exit T[:min]: a token leaves the loop after pass k >= min (2) when the pass moved the
@@ -3224,6 +3237,9 @@ internal static partial class Program
                               [--chat] [--think] [--gen 128] [--steps <gen>] [--block 32]
                               [--remasking low_confidence|random] [--temperature 0]
                               [--seed 42] [--show-steps] [--no-early-stop] [--weights f32|bf16|mxfp4|disk]
+              amql-cli gpus [--json]
+                            the GPUs AMQL can use (NVIDIA and AMD), the one it picks by default,
+                            and why a GPU library is unusable; --gpu-device <id> picks another
               amql-cli bench <container-dir>
                               [--prompt-tokens 32] [--steps 64] [--repeat 3]
                               [--weights f32|bf16|mxfp4|disk] [--profile] [--batch N] [--page]
@@ -3723,10 +3739,14 @@ internal static partial class Program
             tokenizer.json beside it (encode copies it in).
             --cpu forces the CPU path even when a GPU is present.
             --gpu requires the GPU and fails when the device or the
-            native DLL is unavailable.  Without either flag the device is
-            auto-detected: a CUDA-capable GPU with the native DLL present
-            enables itself automatically (set AMQL_WEIGHTS=mxfp4 to put
-            weights on the device).  AMQL_GPU=0 is equivalent to --cpu;
+            native library is unavailable.  Without either flag the device
+            is auto-detected: an NVIDIA GPU (amql_cuda) is preferred, then
+            an AMD GPU (amql_hip, needs the HIP SDK / ROCm), then the CPU;
+            a dedicated GPU is preferred to an integrated one (set
+            AMQL_WEIGHTS=mxfp4 to put weights on the device).
+            --gpu-device <id> (AMQL_GPU_DEVICE) picks the GPU: nvidia, amd,
+            or an id from amql-cli gpus such as amd:1; the run fails rather
+            than fall back when that GPU cannot be used.  AMQL_GPU=0 is equivalent to --cpu;
             AMQL_GPU=1 is the same auto-probe as the default.  --cpu and
             --gpu take priority over the env var.
             --max-minutes N stops the command after N minutes (exit 124;

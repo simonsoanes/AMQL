@@ -164,9 +164,16 @@ internal sealed partial class ServerPageTui : ITuiPage
         _memory.SetFields(new Field[]
         {
             new ChoiceField<string>("Device",
-                new[] { (GpuLabel(), "gpu"), ("CPU only", "cpu") },
-                () => Profile.Device == "cpu" ? "cpu" : "gpu", v => Profile.Device = v,
-                "Use the GPU when there is one, or keep everything on the CPU."),
+                new[] { (GpuLabel(), "gpu") }
+                    .Concat((_gpus?.Gpus ?? []).Select(g => ("GPU: " + g.Label, g.Id)))
+                    .Append(("CPU only", "cpu")).ToArray(),
+                () => Profile.Device == "cpu" ? "cpu" : Profile.GpuDevice is { Length: > 0 } id ? id : "gpu",
+                v =>
+                {
+                    Profile.Device = v == "cpu" ? "cpu" : "gpu";
+                    Profile.GpuDevice = v is "cpu" or "gpu" ? "" : v;
+                },
+                "Use the GPU AMQL picks (NVIDIA, then AMD; dedicated before integrated), a GPU of your choice, or the CPU."),
             new BoolField("Limit system memory (RAM)", () => Profile.MaxRamGb is not null,
                 v => Profile.MaxRamGb = v ? _ramValue : null) { HelpText = () => ServerOptions.RamHelp(Profile.MaxRamGb) },
             new TextValueField("RAM limit (GB)", () => Num(Profile.MaxRamGb ?? _ramValue), v =>
@@ -198,13 +205,24 @@ internal sealed partial class ServerPageTui : ITuiPage
         });
     }
 
-    private string GpuLabel() => _gpu is null
-        ? "Use the GPU when there is one"
-        : $"Use the GPU ({_gpu.Name}, {_gpu.TotalBytes / (double)(1L << 30):0} GB{(_gpu.Unified ? " shared" : "")})";
+    private string GpuLabel() => _gpus?.Default is { } d
+        ? $"Use the GPU: automatic ({d.Name})"
+        : _gpu is null
+            ? "Use the GPU when there is one"
+            : $"Use the GPU ({_gpu.Name}, {_gpu.TotalBytes / (double)(1L << 30):0} GB{(_gpu.Unified ? " shared" : "")})";
+
+    private GpuListing? _gpus;
 
     private async Task InitGpuAsync()
     {
-        _gpu = await SystemInfo.SampleGpuAsync();
+        _gpus = await GpuList.GetAsync();
+        var chosen = _gpus?.For(Profile.GpuDevice);
+        // nvidia-smi for an NVIDIA GPU; another GPU's size comes from amql-cli gpus.
+        _gpu = chosen is null || chosen.Vendor == "nvidia" ? await SystemInfo.SampleGpuAsync() : null;
+        if (_gpu is null && chosen is not null)
+        {
+            _gpu = new GpuSample(chosen.Name, chosen.MemoryBytes, 0, 0, null, chosen.Integrated);
+        }
         _gpuValue = Math.Min(_gpuValue, MaxGpuGb);
         BuildMemoryFields();
     }

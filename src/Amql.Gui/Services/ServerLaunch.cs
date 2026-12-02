@@ -67,6 +67,7 @@ public static class ServerLaunch
             "--urls", $"http://{(p.ListenOnNetwork ? "0.0.0.0" : "127.0.0.1")}:{p.Port}",
         };
         if (p.Device == "cpu") a.Add("--cpu");
+        else if (p.GpuDevice is { Length: > 0 } gpu) { a.Add("--gpu-device"); a.Add(gpu); }
         if (p.MaxRamGb is { } ram) { a.Add("--max-ram"); a.Add(Num(ram)); }
         if (p.GpuMemoryGb is { } vram && p.Device != "cpu") { a.Add("--gpu-memory"); a.Add(Num(vram)); }
         if (p.GpuFormat is { Length: > 0 } f) { a.Add("--gpu-format"); a.Add(f); }

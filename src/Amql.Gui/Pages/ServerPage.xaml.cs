@@ -69,6 +69,7 @@ public partial class ServerPage : UserControl
     {
         GpuRadio.IsChecked = Profile.Device != "cpu";
         CpuRadio.IsChecked = Profile.Device == "cpu";
+        SelectGpuDevice();
         RamLimitCheck.IsChecked = Profile.MaxRamGb is not null;
         RamSlider.Value = Profile.MaxRamGb ?? Math.Min(10, RamSlider.Maximum);
         GpuLimitCheck.IsChecked = Profile.GpuMemoryGb is not null;
@@ -113,6 +114,7 @@ public partial class ServerPage : UserControl
             return;
         }
         Profile.Device = CpuRadio.IsChecked == true ? "cpu" : "gpu";
+        Profile.GpuDevice = (GpuDeviceBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
         Profile.MaxRamGb = RamLimitCheck.IsChecked == true ? RamSlider.Value : null;
         Profile.GpuMemoryGb = GpuLimitCheck.IsChecked == true ? GpuSlider.Value : null;
         if (int.TryParse(PortBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int port) && port is > 0 and < 65536)
@@ -148,6 +150,10 @@ public partial class ServerPage : UserControl
         Profile.SeenValues = SeenValuesBox.Text;
         Profile.ExtraArguments = ExtraArgsBox.Text;
         Changed();
+        if (ReferenceEquals(sender, GpuDeviceBox))
+        {
+            _ = UpdateGpuMemoryAsync();
+        }
     }
 
     private void OnSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => OnSettingChanged(sender, e);
@@ -176,22 +182,69 @@ public partial class ServerPage : UserControl
 
     // ── memory ───────────────────────────────────────────────────────────────
 
+    private GpuListing? _gpus;
+
+    /// <summary>Selects the profile's GPU in the list; one the list has not got (yet, or any more)
+    /// is kept as an entry of its own, so it is not lost before the GPUs are listed.</summary>
+    private void SelectGpuDevice()
+    {
+        string want = Profile.GpuDevice ?? "";
+        var item = GpuDeviceBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == want);
+        if (item is null)
+        {
+            item = new ComboBoxItem
+            {
+                Content = _gpus is null ? $"{want} (looking for GPUs…)" : $"{want} (not found on this computer)",
+                Tag = want,
+            };
+            GpuDeviceBox.Items.Add(item);
+        }
+        GpuDeviceBox.SelectedItem = item;
+    }
+
     private async Task InitGpuAsync()
     {
-        var gpu = await SystemInfo.SampleGpuAsync();
-        if (gpu is null)
+        var listing = await GpuList.GetAsync();
+        _gpus = listing;
+        _loading = true;
+        GpuDeviceBox.Items.Clear();
+        GpuDeviceBox.Items.Add(new ComboBoxItem { Content = listing?.AutomaticLabel ?? "Automatic", Tag = "" });
+        foreach (var g in listing?.Gpus ?? [])
+        {
+            GpuDeviceBox.Items.Add(new ComboBoxItem { Content = g.Label, Tag = g.Id });
+        }
+        SelectGpuDevice();
+        _loading = false;
+        var problems = listing?.Problems.Where(p => listing.Gpus.All(g => g.Vendor != p.Key))
+            .Select(p => $"{(p.Key == "amd" ? "AMD" : "NVIDIA")}: {p.Value}").ToList() ?? [];
+        GpuDeviceHelp.Text = string.Join(Environment.NewLine, problems);
+        GpuDeviceHelp.Visibility = problems.Count > 0 && listing!.Gpus.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        await UpdateGpuMemoryAsync();
+    }
+
+    /// <summary>Sizes the GPU memory slider to the GPU the server will use.</summary>
+    private async Task UpdateGpuMemoryAsync()
+    {
+        var chosen = _gpus?.For(Profile.GpuDevice);
+        // nvidia-smi reports an NVIDIA GPU's memory as the driver sees it; others come from amql-cli gpus.
+        var smi = chosen is null || chosen.Vendor == "nvidia" ? await SystemInfo.SampleGpuAsync() : null;
+        long bytes = smi?.TotalBytes ?? chosen?.MemoryBytes ?? 0;
+        if (bytes <= 0)
         {
             GpuSlider.IsEnabled = false;
             GpuLimitCheck.IsEnabled = false;
-            GpuHelp.Text = "No NVIDIA GPU was found (nvidia-smi did not answer), so models run on the CPU.";
+            _gpuTotalGb = 0;
+            GpuHelp.Text = "No GPU was found (NVIDIA or AMD), so models run on the CPU.";
             return;
         }
-        _gpuTotalGb = gpu.TotalBytes / (double)(1L << 30);
+        GpuSlider.IsEnabled = true;
+        GpuLimitCheck.IsEnabled = true;
+        _gpuTotalGb = bytes / (double)(1L << 30);
         _loading = true;
         GpuSlider.Maximum = Math.Max(1, Math.Floor(_gpuTotalGb));
         GpuSlider.Value = Profile.GpuMemoryGb ?? Math.Min(8, GpuSlider.Maximum);
         _loading = false;
-        GpuRadio.Content = $"Use the GPU ({gpu.Name}, {_gpuTotalGb:0} GB)";
+        GpuRadio.Content = chosen is null ? $"Use the GPU ({smi!.Name}, {_gpuTotalGb:0} GB)" : "Use the GPU";
         UpdateMemoryText();
     }
 

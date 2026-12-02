@@ -1,10 +1,16 @@
 # AMD GPUs (HIP / ROCm)
 
 The GPU backend in `native/amql_cuda` builds for AMD GPUs with HIP as well as for NVIDIA GPUs
-with CUDA. Both builds use the same sources and produce the same library, `amql_cuda.dll` or
-`libamql_cuda.so`, with the same C ABI. The managed side (`CudaShim`, `GpuEngine`,
-`CudaBackend`) loads whichever one is there and needs no changes. A checkout builds one or the
-other. To see which one is loaded, call `amql_gpu_backend()`: it returns `"cuda"` or `"hip"`.
+with CUDA. Both builds use the same sources and the same C ABI, and each has its own library:
+
+| GPU | Windows | Linux | Built by |
+|-----|---------|-------|----------|
+| NVIDIA | `amql_cuda.dll` | `libamql_cuda.so` | `build-cuda.cmd` / `build-cuda.sh` |
+| AMD | `amql_hip.dll` | `libamql_hip.so` | `build-hip.cmd` / `build-hip.sh` |
+
+A machine can have both. AMQL loads only the library for the GPU it runs on, when it first needs
+it (see [Choosing the GPU](#choosing-the-gpu)), so an AMD machine never loads the CUDA runtime
+and the other way round. `amql_gpu_backend()` returns `"cuda"` or `"hip"`.
 
 ## Building
 
@@ -24,9 +30,13 @@ native\amql_cuda\build-hip.cmd
 ```
 
 The script reads the GPU's architecture from `amdgpu-arch` or `hipInfo`. Set `HIP_ARCH` to
-override it, for example `gfx1030` or `gfx1030;gfx1100`. The script then copies `amql_cuda.dll`
-into `bin\win-x64\Release`, with the HIP runtime libraries and rocBLAS's kernel library folder,
-because the SDK's `bin` folder is not on `PATH`.
+override it, for example `gfx1030` or `gfx1030;gfx1100`; with several AMD GPUs (an APU and a
+Radeon) it builds for all of them. Files and architectures compile in parallel, up to 8 at once
+(`AMQL_HIP_JOBS` sets the number); building for the one GPU you use (`HIP_ARCH=gfx1032`) halves
+the work on such a laptop. The script then copies `amql_hip.dll` into
+`bin\win-x64\Release`. The HIP runtime is not copied: when AMQL picks an AMD GPU it finds the
+HIP SDK through `HIP_PATH` (which the SDK's installer sets), or else the newest
+`C:\Program Files\AMD\ROCm\<version>`, and loads hipBLAS and hipSOLVER from its `bin` folder.
 
 The build only runs when its prerequisites are present. If the HIP SDK (with hipBLAS and
 hipSOLVER), MSVC, the Windows SDK or an AMD GPU to target is missing, the script names the
@@ -44,13 +54,33 @@ in HIP SDK 7.2:
 
 ### Choosing the GPU
 
-The engine uses device 0, as it does under CUDA. On a laptop with an APU and a discrete Radeon,
-HIP usually lists the integrated GPU first. `hipInfo` shows the order. To run on the discrete
-GPU, hide the other one before starting AMQL:
+`amql-cli gpus` lists every GPU AMQL can use, with its id, and marks the one it picks:
 
 ```
-set HIP_VISIBLE_DEVICES=1
+> amql-cli gpus
+amd:0  AMD Radeon(TM) Graphics (gfx1035, 0.5 GiB, integrated)
+amd:1  AMD Radeon RX 6800S (gfx1032, 8 GiB, dedicated)  ← default
 ```
+
+Without a choice AMQL picks an NVIDIA GPU if there is one, else an AMD GPU, else the CPU. Among
+GPUs of the same maker it prefers a dedicated GPU to an integrated one, then the one with the most
+memory. The AMD library is not loaded at all when an NVIDIA GPU is found.
+
+To pick another GPU:
+
+| Where | How |
+|-------|-----|
+| amql-cli, amql-server | `--gpu-device amd:0` (or `nvidia`, `amd`, `nvidia:1`, …) |
+| the environment | `AMQL_GPU_DEVICE=amd:0` |
+| AMQL Studio | the server page's GPU list beside "Use the GPU", and the Tools page's Device list |
+
+`nvidia` and `amd` mean that maker's preferred GPU. A GPU that is asked for and cannot be used
+(not there, or its library is not built) stops the run with the reason, instead of falling back to
+the CPU. `--cpu` still runs on the CPU. `amql-cli gpus --json` gives the same list to scripts;
+Studio reads it, so it never loads a GPU runtime itself.
+
+`HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` still hide GPUs from their runtimes, and the ids
+then count only the GPUs left visible.
 
 ### Checking a build
 
@@ -64,14 +94,22 @@ To build and run it:
 
 ```
 clang++ -O2 -std=c++17 gpu_smoke.cpp -o bin\gpu_smoke.exe
-cd bin && gpu_smoke
+cd bin && gpu_smoke amql_hip.dll 1
 ```
+
+The arguments are the library (by default `amql_cuda`, else `amql_hip`, beside the program) and
+the GPU's ordinal within that library (default 0). It lists that library's GPUs first. On Windows
+put the HIP SDK's `bin` folder on `PATH` first, since the test does not look for the runtime as
+AMQL does.
 
 ### Linux
 
 ```
 ROCM_PATH=/opt/rocm native/amql_cuda/build-hip.sh
 ```
+
+It writes `bin/libamql_hip.so`, which finds ROCm's libraries through its rpath, and
+`scripts/publish-linux.sh` copies it beside `amql-server` with `libamql_cuda.so`.
 
 It skips in the same way when ROCm, hipBLAS, hipSOLVER or a target GPU is missing.
 `AMQL_HIP_REQUIRED=1` makes that an error here too.

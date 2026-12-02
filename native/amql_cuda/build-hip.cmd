@@ -3,9 +3,9 @@ rem build-hip.cmd — build the optional GPU backend for AMD GPUs with HIP (ROCm
 rem Requires: AMD HIP SDK for Windows (hipcc, hipBLAS, hipSOLVER) and the MSVC
 rem x64 host toolchain with a Windows SDK (Visual Studio "Desktop development
 rem with C++").
-rem Produces: native\amql_cuda\bin\amql_cuda.dll — the same library, ABI and
-rem name as the CUDA build (build-cuda.cmd), so the managed side loads either;
-rem a checkout holds one or the other.
+rem Produces: native\amql_cuda\bin\amql_hip.dll — the AMD library, with the same
+rem exports as the NVIDIA one (amql_cuda.dll, build-cuda.cmd). Both can sit side
+rem by side: AMQL loads the one for the GPU it runs on (docs/hip.md).
 rem
 rem The build is conditional on its prerequisites: when the HIP SDK, MSVC, the
 rem Windows SDK or an AMD GPU to target is missing, it says which and exits 0
@@ -24,7 +24,7 @@ rem                       set it to build on a machine without an AMD GPU)
 rem   VCVARS            — path to vcvars64.bat (default: found with vswhere)
 rem   AMQL_HIP_REQUIRED — 1: a missing prerequisite fails the build
 rem   CLI_OUT           — optional deployment directory (default: the Release
-rem                       build, bin\win-x64\Release); the HIP runtime goes with it
+rem                       build, bin\win-x64\Release)
 
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
@@ -103,43 +103,37 @@ set HIP_HOST_FLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -D_CRT_SECURE_NO_W
 rem ── Build ────────────────────────────────────────────────────────────
 if not exist "bin" mkdir bin
 echo [amql-hip] HIP SDK: %HIP_PATH%
-echo [amql-hip] compiling for %HIP_ARCH% (amql_engine.cu takes several minutes) ...
+rem The files and architectures compile in parallel (-parallel-jobs): up to 8 at
+rem once, fewer on a smaller machine; AMQL_HIP_JOBS overrides (1 to compile one at a time).
+if not defined AMQL_HIP_JOBS (
+    set /a AMQL_HIP_JOBS=%NUMBER_OF_PROCESSORS%
+    if !AMQL_HIP_JOBS! GTR 8 set AMQL_HIP_JOBS=8
+)
+echo [amql-hip] compiling for %HIP_ARCH%, %AMQL_HIP_JOBS% jobs at once (amql_engine.cu takes several minutes) ...
+echo [amql-hip] tip: set HIP_ARCH to the one GPU you run on (e.g. gfx1032) to build faster
 
 rem The SDK's clang directly, with the flags hipcc would pass: hipcc.exe drops
 rem the quotes from paths with spaces (C:\Program Files\...).
 "%HIP_PATH%bin\clang.exe" --driver-mode=g++ %OFFLOAD% -fuse-ld=lld ^
     "--ld-path=%HIP_PATH%bin\lld-link.exe" --hip-link ^
-    -O3 -std=c++17 -DAMQL_HIP=1 -x hip %HIP_HOST_FLAGS% ^
+    -O3 -std=c++17 -DAMQL_HIP=1 -x hip %HIP_HOST_FLAGS% -parallel-jobs=%AMQL_HIP_JOBS% ^
     -Wno-unused-result -Wno-ignored-attributes -Wno-unused-value ^
-    -shared -o bin\amql_cuda.dll ^
+    -shared -o bin\amql_hip.dll ^
     amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu ^
     "-L%HIP_PATH%lib" -lhipblas -lhipsolver -lamdhip64
 if errorlevel 1 (
     echo [amql-hip] hipcc build FAILED for %HIP_ARCH%.
     exit /b 1
 )
-echo [amql-hip] built bin\amql_cuda.dll (HIP, %HIP_ARCH%)
+echo [amql-hip] built bin\amql_hip.dll (HIP, %HIP_ARCH%)
 
 rem ── Stage next to the CLI ────────────────────────────────────────────
-rem The HIP SDK's bin folder is not on PATH by default: its libraries (and
-rem rocBLAS's kernel library folder) go next to the CLI with amql_cuda.dll.
+rem Only amql_hip.dll: AMQL finds the HIP runtime (hipBLAS, rocBLAS and its
+rem kernel library) in the HIP SDK through HIP_PATH when it loads it.
 if not defined CLI_OUT set "CLI_OUT=%~dp0..\..\bin\win-x64\Release"
 if exist "%CLI_OUT%" (
-    copy /y bin\amql_cuda.dll "%CLI_OUT%\" >nul
-    call :stage_runtime "%CLI_OUT%"
-    echo [amql-hip] staged amql_cuda.dll and the HIP runtime into %CLI_OUT%
-)
-exit /b 0
-
-:stage_runtime
-for %%f in (hipblas hipsolver rocblas rocsolver hipblaslt) do (
-    if exist "%HIP_PATH%bin\%%f.dll" copy /y "%HIP_PATH%bin\%%f.dll" "%~1\" >nul
-)
-for %%f in ("%HIP_PATH%bin\amdhip64*.dll" "%HIP_PATH%bin\amd_comgr*.dll" "%HIP_PATH%bin\hiprtc*.dll") do (
-    if exist "%%~f" copy /y "%%~f" "%~1\" >nul
-)
-if exist "%HIP_PATH%bin\rocblas\library" (
-    robocopy "%HIP_PATH%bin\rocblas\library" "%~1\rocblas\library" /e /njh /njs /nfl /ndl /np >nul
+    copy /y bin\amql_hip.dll "%CLI_OUT%\" >nul
+    echo [amql-hip] staged amql_hip.dll into %CLI_OUT%
 )
 exit /b 0
 

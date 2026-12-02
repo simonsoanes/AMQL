@@ -5,8 +5,9 @@
 #   scripts\publish-linux.ps1                     # linux-arm64 → bin\linux-arm64\Release
 #   scripts\publish-linux.ps1 -Rid linux-x64      # x86-64 Linux, or WSL
 #
-# The CUDA library is not cross-compiled: build it on the target with
-#   bash native/amql_cuda/build-cuda.sh
+# The GPU libraries are not cross-compiled: build them on the target with
+#   bash native/amql_cuda/build-cuda.sh   (NVIDIA)
+#   bash native/amql_cuda/build-hip.sh    (AMD)
 # and copy native/amql_cuda/bin/libamql_*.so beside amql-server.
 param(
     [string]$Rid = "linux-arm64",
@@ -26,9 +27,9 @@ foreach ($project in "Amql.Cli", "Amql.Server", "Amql.Gui") {
 }
 
 # The Windows builds of the native libraries come along with Amql.Inference; they are no use on Linux.
-Remove-Item (Join-Path $Out "amql_cuda.dll") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $Out "amql_cuda.dll"), (Join-Path $Out "amql_hip.dll") -ErrorAction SilentlyContinue
 
-foreach ($lib in "libamql_cuda.so") {
+foreach ($lib in "libamql_cuda.so", "libamql_hip.so") {
     $path = Join-Path $root "native\amql_cuda\bin\$lib"
     if (Test-Path $path) { Copy-Item $path $Out }
 }

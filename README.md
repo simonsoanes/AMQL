@@ -181,10 +181,12 @@ be allocated and appended on-device with zero host round-trips. Embeddings, norm
 and the output head stay f32 in every mode (in `disk`, only while they fit the cache). A cuSOLVER fp64 Cholesky path accelerates
 merge normal-equation solves.
 
-On AMD GPUs the same backend builds with HIP (ROCm): `native/amql_cuda/build-hip.cmd`
-(Windows, AMD HIP SDK plus Visual Studio's C++ workload) or `build-hip.sh` (Linux, ROCm). It
-produces the same `amql_cuda` library from the same sources, so nothing else changes. The
-kernels assume 32-lane warps, so it targets RDNA GPUs (gfx10xx and later). NVIDIA-only pieces
+On AMD GPUs the same backend builds with HIP (ROCm) into `amql_hip.dll` / `libamql_hip.so`:
+`native/amql_cuda/build-hip.cmd` (Windows, AMD HIP SDK plus Visual Studio's C++ workload) or
+`build-hip.sh` (Linux, ROCm). AMQL picks an NVIDIA GPU, else an AMD one, else the CPU, and a
+dedicated GPU before an integrated one; `amql-cli gpus` lists them and `--gpu-device amd:1` (or
+`AMQL_GPU_DEVICE`, or Studio's device list) picks another. Both libraries build from the same
+sources, and each is loaded only on a machine that uses its maker's GPU. The kernels assume 32-lane warps, so it targets RDNA GPUs (gfx10xx and later). NVIDIA-only pieces
 have portable stand-ins: the NVFP4 tensor-core GEMM falls back to FP16 tiles, and the tiled
 attention's `mma.sync` is emulated with shuffles. See [docs/hip.md](docs/hip.md).
 

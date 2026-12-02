@@ -332,8 +332,13 @@ internal sealed class ToolsPageTui : ITuiPage
         string Num(double v) => v.ToString("0.#", CultureInfo.InvariantCulture);
         double MaxRam() => Math.Max(4, Math.Floor(SystemInfo.TotalRamBytes / (double)(1L << 30)));
         yield return new HeaderField("Run settings (device, memory, GPU format)", "The CLI's global options, saved in the project.");
-        yield return new ChoiceField<string>("Device", new[] { ("Automatic", "auto"), ("GPU (fail if none)", "gpu"), ("CPU only", "cpu") },
-            () => C().Device is { Length: > 0 } d ? d : "auto", v => C().Device = v, "--gpu / --cpu, or neither.");
+        var gpus = GpuList.GetAsync() is { IsCompletedSuccessfully: true } listed ? listed.Result : null;
+        yield return new ChoiceField<string>("Device",
+            new[] { (gpus?.AutomaticLabel ?? "Automatic", "auto"), ("GPU (fail if none)", "gpu") }
+                .Concat((gpus?.Gpus ?? []).Select(g => ("GPU: " + g.Label, g.Id)))
+                .Append(("CPU only", "cpu")).ToArray(),
+            () => C().Device is { Length: > 0 } d ? d : "auto", v => C().Device = v,
+            "--gpu / --cpu, a GPU of your own (--gpu-device), or neither: an NVIDIA GPU, else an AMD one, dedicated before integrated.");
         yield return new BoolField("Limit memory use", () => C().MaxRamGb is not null, v => C().MaxRamGb = v ? _ramValue : null,
             "--max-ram: the lean working set's process target.");
         yield return new TextValueField("  Memory limit (GB)", () => Num(C().MaxRamGb ?? _ramValue), v =>

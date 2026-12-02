@@ -88,9 +88,16 @@
                 <StackPanel>
                     <TextBlock Text="Memory and device" Style="{StaticResource SectionTitle}"/>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                        <RadioButton x:Name="GpuRadio" Content="Use the GPU when there is one" GroupName="Device" Checked="OnSettingChanged" Margin="0,0,24,0"/>
-                        <RadioButton x:Name="CpuRadio" Content="CPU only" GroupName="Device" Checked="OnSettingChanged"/>
+                        <RadioButton x:Name="GpuRadio" Content="Use the GPU when there is one" GroupName="Device" Checked="OnSettingChanged"
+                                     VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <ComboBox x:Name="GpuDeviceBox" MinWidth="260" Margin="0,0,24,0" VerticalAlignment="Center"
+                                  SelectionChanged="OnSettingChanged" IsEnabled="{Binding IsChecked, ElementName=GpuRadio}"
+                                  ToolTip="Which GPU the server runs on. Automatic picks an NVIDIA GPU, else an AMD one; a dedicated GPU before an integrated one.">
+                            <ComboBoxItem Content="Automatic" Tag=""/>
+                        </ComboBox>
+                        <RadioButton x:Name="CpuRadio" Content="CPU only" GroupName="Device" Checked="OnSettingChanged" VerticalAlignment="Center"/>
                     </StackPanel>
+                    <TextBlock x:Name="GpuDeviceHelp" TextWrapping="Wrap" Opacity="0.7" Margin="0,-6,0,12" Visibility="Collapsed"/>
 
                     <DockPanel>
                         <TextBlock DockPanel.Dock="Right" x:Name="RamValueText" FontWeight="SemiBold" Width="110" TextAlignment="Right"

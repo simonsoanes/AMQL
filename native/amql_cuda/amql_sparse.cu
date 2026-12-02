@@ -186,7 +186,7 @@ AMQE_EXPORT int amqe_index_prep(Engine* e, const float* proj, int ldp, int rows,
     float* q, float* keys, float* blocks, const int* pos, int ratio,
     const float* qNormW, const float* kNormW, float normOff, float normEps,
     const float* invFreq, int pairs, double ropeScale, int interleaved, int rope)
-{
+{ AMQL_BIND_DEVICE();
     IxPrepArgs p{ proj, ldp, heads, d, q, keys, pos, nullptr, nullptr, nullptr,
         qNormW, normOff, normEps, invFreq, pairs, ropeScale, interleaved, rope };
     int rc = launch_index_prep(e, rows, p);
@@ -201,7 +201,7 @@ AMQE_EXPORT int amqe_index_prep_batch(Engine* e, const float* proj, int ldp, int
     float* q, float* const* keyTab, float* const* blockTab, const int* const* poss, int ratio,
     const float* qNormW, const float* kNormW, float normOff, float normEps,
     const float* const* freqTab, int pairs, double ropeScale, int interleaved, int rope)
-{
+{ AMQL_BIND_DEVICE();
     IxPrepArgs p{ proj, ldp, heads, d, q, nullptr, nullptr, keyTab, poss, rope ? freqTab : nullptr,
         qNormW, normOff, normEps, nullptr, pairs, ropeScale, interleaved, rope };
     int rc = launch_index_prep(e, batch, p);
@@ -365,7 +365,7 @@ __global__ void __launch_bounds__(IX_SELECT_THREADS) index_select_kernel(IxSelAr
 AMQE_EXPORT int amqe_index_select(Engine* e, const float* q, int heads, int d,
     const float* blocks, const float* const* blockTab, const int* pos, const int* const* poss, int row0, int rows,
     int ratio, int topK, float scale, float* scores, long long ldScores, int* sel)
-{
+{ AMQL_BIND_DEVICE();
     if (rows < 1 || ratio < 1 || topK < 1 || heads < 1 || d < 1 || ldScores < 1) return -100;
     IxSelArgs a{ q, heads, d, blocks, blockTab, pos, poss, row0, ratio, topK, scale, scores, ldScores, sel };
     unsigned runs = (unsigned)((ldScores + IX_SCORE_BLOCKS - 1) / IX_SCORE_BLOCKS);
@@ -530,7 +530,7 @@ static int sx_splits(int topK, int ratio) { return (int)(((long long)(topK + 1) 
 
 /// Floats of `part` scratch amqe_block_attention needs for `rows` rows.
 AMQE_EXPORT long long amqe_block_attention_part(int rows, int hq, int d, int topK, int ratio)
-{
+{ AMQL_BIND_DEVICE();
     return (long long)rows * hq * sx_splits(topK, ratio) * (d + 2);
 }
 
@@ -556,7 +556,7 @@ AMQE_EXPORT int amqe_block_attention(Engine* e, const float* q, const float* kCa
     const float* const* kCaches, const float* const* vCaches, const float* gate, float* out,
     const int* pos, const int* const* poss, int row0, int rows, int hq, int hkv, int d,
     float scale, float softcap, const int* sel, int topK, int ratio, float* part)
-{
+{ AMQL_BIND_DEVICE();
     if (d < 1 || (d > 256 && d != 512) || rows < 1 || hkv < 1 || hq % hkv != 0 || topK < 1 || ratio < 1) return -100;
     BlockAttnArgs a{ q, kCache, vCache, kCaches, vCaches, pos, poss, row0, hq, hkv, d, scale, softcap,
         sel, topK, ratio, part, sx_splits(topK, ratio) };

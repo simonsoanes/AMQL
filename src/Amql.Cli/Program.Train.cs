@@ -45,11 +45,11 @@ internal static partial class Program
             gpu.Tf32 = HasOption(args, "--tf32");
             return gpu;
         }
-        if (device == "cuda")
+        if (device is "cuda" or "gpu")
         {
-            throw new CliException($"--device cuda: {why}");
+            throw new CliException($"--device {device}: {why}");
         }
-        Console.WriteLine($"device:    CUDA unavailable ({why}); training on the CPU");
+        Console.WriteLine($"device:    GPU unavailable ({why}); training on the CPU");
         return new CpuBackend(threads);
     }
 

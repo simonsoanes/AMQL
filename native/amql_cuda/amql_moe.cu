@@ -45,7 +45,7 @@ struct Marks { cudaEvent_t at[4096]; int n = 0, made = 0; };
 static Marks* gMarks = nullptr;
 
 AMQE_EXPORT int amqe_mark(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (!gMarks || gMarks->n >= 4096) return 0;
     if (gMarks->n == gMarks->made)
     {
@@ -56,7 +56,7 @@ AMQE_EXPORT int amqe_mark(Engine* e)
 }
 
 AMQE_EXPORT int amqe_marks_begin(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (!gMarks) gMarks = new Marks();
     gMarks->n = 0;
     return 0;
@@ -64,7 +64,7 @@ AMQE_EXPORT int amqe_marks_begin(Engine* e)
 
 /// milliseconds[k] = from mark k to the one before it (mark 0: 0). Returns how many.
 AMQE_EXPORT int amqe_marks_end(Engine* e, float* milliseconds, int most)
-{
+{ AMQL_BIND_DEVICE();
     if (!gMarks) return 0;
     int n = gMarks->n < most ? gMarks->n : most;
     for (int k = 0; k < n; k++)
@@ -206,7 +206,7 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(MoeRouteArgs a)
 AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts, int hidden, int topK,
     const float* x, int ldx, int rows, float normEps, const float* inScale, const float* expertScale, int normaliseSelected,
     int* idx, float* wt, const float* inNormW, float inNormOff, float inNormEps, float* normed)
-{
+{ AMQL_BIND_DEVICE();
     if (topK < 1 || topK > 64 || topK > experts) return -100;
     MoeRouteArgs a{ w, experts, hidden, topK, x, ldx, normEps, inScale, expertScale, normaliseSelected, idx, wt,
         inNormW, inNormOff, inNormEps, normed };
@@ -703,7 +703,7 @@ AMQE_EXPORT int amqe_moe_finish(Engine* e, const float* slots, const float* wt, 
     const float* routedNormW, float routedNormOff, float routedNormEps,
     const float* outNormW, float outNormOff, float outNormEps,
     float* x, float resScale, float mul, int replace)
-{
+{ AMQL_BIND_DEVICE();
     size_t smem = (size_t)hidden * sizeof(float);
     if (smem > 44 * 1024) return -101;
     MoeFinishArgs a{ slots, wt, topK, hidden, dense, denseNormW, denseNormOff, denseNormEps,
@@ -1004,7 +1004,7 @@ static int moe_experts_prompt(Engine* e,
 // them as parallel branches.
 
 AMQE_EXPORT int amqe_side_begin(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (!e->moe) e->moe = new MoePrompt();
     MoePrompt& m = *e->moe;
     if (m.inSide) return -100;
@@ -1025,7 +1025,7 @@ AMQE_EXPORT int amqe_side_begin(Engine* e)
 
 /// Back to the main stream, which runs on beside what the side one was given.
 AMQE_EXPORT int amqe_side_end(Engine* e)
-{
+{ AMQL_BIND_DEVICE();
     if (!e->moe || !e->moe->inSide) return -100;
     MoePrompt& m = *e->moe;
     int r = ok(cudaEventRecord(m.join, m.side));
@@ -1035,7 +1035,7 @@ AMQE_EXPORT int amqe_side_end(Engine* e)
 }
 
 /// The main stream waits for the side one.
-AMQE_EXPORT int amqe_side_join(Engine* e) { return ok(cudaStreamWaitEvent(e->stream, e->moe->join, 0)); }
+AMQE_EXPORT int amqe_side_join(Engine* e) { AMQL_BIND_DEVICE(); return ok(cudaStreamWaitEvent(e->stream, e->moe->join, 0)); }
 
 /// slots[pair] = each of a row's topK gated experts over x: amqe_moe_finish weighs
 /// and joins them. A few rows (decode) are mixed here: slots[row] is then the
@@ -1056,7 +1056,7 @@ AMQE_EXPORT int amqe_moe_experts(Engine* e,
     int experts, int hidden, int inter, int topK, int act,
     const float* x, int ldx, int rows, const int* idx, const float* wt,
     int* order, int* groups, float* glu, float* slots, int* mixed)
-{
+{ AMQL_BIND_DEVICE();
     return moe_experts(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
         experts, hidden, inter, topK, act, x, ldx, rows, idx, wt, order, groups, glu, slots, mixed, false);
 }
@@ -1085,7 +1085,7 @@ AMQE_EXPORT int amqe_moe_experts_range(Engine* e,
     int experts, int first, int hidden, int inter, int topK, int act,
     const float* x, int ldx, int rows, const int* idx, const float* wt, int* local,
     int* order, int* groups, float* glu, float* slots, int* mixed)
-{
+{ AMQL_BIND_DEVICE();
     const int pairs = rows * topK;
     if (pairs < 1 || experts < 1 || first < 0) return -100;
     launch(moe_local_kernel, (pairs + 255) / 256, 256, 0, e->stream, idx, pairs, first, experts, local);
@@ -1163,7 +1163,7 @@ AMQE_EXPORT int amqe_moe_experts_paired(Engine* e,
     const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
     int experts, int hidden, int inter, int topK, float gateCap, float upCap,
     const float* x, int ldx, int rows, const int* idx, int* order, int* groups, float* slots)
-{
+{ AMQL_BIND_DEVICE();
     auto takes = [](int t) { return t == 0 || t == 2 || t == 3 || t == WT_MXFP8; };
     if (e->prefillF32 || experts > 4096 || !takes(guType) || !takes(dType) || hidden % 32 != 0 || inter % 32 != 0) return -100;
     if ((guType != 0 && !guScales) || (dType != 0 && !dScales)) return -100;
@@ -1185,7 +1185,7 @@ AMQE_EXPORT int amqe_moe_experts_paired_step(Engine* e,
     const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
     int experts, int hidden, int inter, int topK, float gateCap, float upCap,
     const float* x, int ldx, int rows, const int* idx, float* glu, float* slots)
-{
+{ AMQL_BIND_DEVICE();
     if (rows < 1 || rows > 8 || guType < 0 || guType > 4 || dType < 0 || dType > 4) return -100;
     if ((guType >= 2 && (hidden % 32 != 0 || !guScales)) || (dType >= 2 && (inter % 32 != 0 || !dScales))) return -100;
     int R, rw;
@@ -1221,7 +1221,7 @@ __global__ void add_scaled_mul_kernel(float* y, const float* b, float scale, flo
 }
 
 AMQE_EXPORT int amqe_add_scaled_mul(Engine* e, float* y, const float* b, float scale, float mul, long long count)
-{
+{ AMQL_BIND_DEVICE();
     launch(add_scaled_mul_kernel, (unsigned)((count + 255) / 256), 256, 0, e->stream, y, b, scale, mul, count);
     return ok(cudaGetLastError());
 }
@@ -1242,7 +1242,7 @@ __global__ void moe_gram_gather_kernel(const float* x, long long ldx, int xDiv, 
 /// tmp: [pairs x k] floats; rows: host, the rows each expert had are added to it.
 AMQE_EXPORT int amqe_moe_gram(Engine* e, const int* idx, const float* wt, int rows, int topK, int experts,
     const float* x, int ldx, int xDiv, int k, int* order, int* groups, float* tmp, float* h, long long* rowsOf)
-{
+{ AMQL_BIND_DEVICE();
     int rc = launch_moe_group(e, idx, rows, topK, experts, 0, 0, order, groups);
     if (rc) return rc;
     int counts[4096];
@@ -1283,7 +1283,7 @@ __global__ void __launch_bounds__(1024) norm_join_kernel(float* x, const float* 
 
 AMQE_EXPORT int amqe_norm_join(Engine* e, float* x, const float* b, int rows, int hidden, const float* w, float off, float eps,
     float resScale, float mul)
-{
+{ AMQL_BIND_DEVICE();
     launch(norm_join_kernel, rows, hidden >= 1024 ? 1024 : 256, 0, e->stream, x, b, hidden, w, off, eps, resScale, mul);
     return ok(cudaGetLastError());
 }
