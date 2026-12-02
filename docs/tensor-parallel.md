@@ -1305,6 +1305,31 @@ a native change. Exactness was checked for that reorder: the GPU tests now print
 row they compare (`cluster logits checksum`), equal before and after on all 19 cluster shapes, and 60 greedy
 tokens of the 26B gave the same printed logits.
 
+#### The coordinator's host memory over form/end cycles
+
+Not a leak: it plateaus. `scripts/cluster-memory-check.ps1` runs A (coordinator of qwen3.5-0.8b over B) and B (a
+node) as two amql-server processes, kills and restarts B 30 times (each time x goes to `waiting`, forms again and
+answers a request), then deletes and puts x's distribution 30 times. A test hook, `AMQL_TEST_MEMORY_LOG_SECONDS`
+(`TestMemoryLog`; no route), has A write every 2 s its working set, private bytes, managed heap after a forced
+full collection, the native buffers Amql.Cluster holds by kind (`NativeBuffer.Live`, new: counts and bytes of
+the buffers allocated and not freed), threads and handles; the last line after each cycle is kept.
+
+| After | Working set, MiB | Private, MiB | Managed after GC, MiB | Pinned buffers | Host buffers | Threads | Handles |
+|---|---|---|---|---|---|---|---|
+| the first form | 1,070 | 2,148 | 134 | 3 (138.5 MiB) | 5 (259.0 MiB) | 125 | 947 |
+| restart 1 | 1,235 | 2,321 | 264 | the same | the same | 125 | 988 |
+| restarts 2-30 | 1,238-1,355 | 2,301-2,471 | 248-296 | the same | the same | 117-125 | 972-992 |
+| redistributions 1-30 | 1,357-1,438 | 2,475-2,554 | 264-297 | the same | the same | 119-123 | 977-1,002 |
+
+The first cycle adds a step (+165 MiB working set, +130 MiB managed: something built once, at the first end or
+re-form, and then reused), and switching to delete/put another (+~100 MiB working set); within each phase the
+figures wander and do not climb (private bytes 1.6 MiB a cycle by a least-squares line over the restarts, inside
+a 170 MiB spread; 0.2 MiB a cycle over the redistributions). The managed heap after a full collection stays
+248-297 MiB from the second cycle on, the cluster's native buffers (link and staging buffers) are the same three
+pinned and five host buffers after every cycle, and threads and handles do not grow. The reported 1,098 → 1,268
+MiB over five restarts is the first cycle's step plus that wander. What the one-time 130 MiB of managed memory
+is was not identified.
+
 #### A kill that lands mid-load
 
 The tiny test model loads at once, so `ClusterProcessTests`' "killed during a join" never landed in a shard

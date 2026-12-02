@@ -68,7 +68,19 @@ public sealed unsafe class NativeBuffer : IDisposable
         Kind = kind;
         Device = device;
         _free = free;
+        if (free is not null)
+        {
+            Interlocked.Increment(ref _liveCount[(int)kind]);
+            Interlocked.Add(ref _liveBytes[(int)kind], length);
+        }
     }
+
+    private static readonly long[] _liveCount = new long[8], _liveBytes = new long[8];
+
+    /// <summary>Buffers this process allocated here and has not freed, of one kind, and their bytes (borrowed
+    /// ones, <see cref="Wrap"/>, are not counted): to see a leak of link buffers or staging.</summary>
+    public static (long Count, long Bytes) Live(BufferKind kind) =>
+        (Interlocked.Read(ref _liveCount[(int)kind]), Interlocked.Read(ref _liveBytes[(int)kind]));
 
     /// <summary>Page-aligned system memory, not registered with anything.</summary>
     public static NativeBuffer AllocateHost(long bytes)
@@ -213,9 +225,11 @@ public sealed unsafe class NativeBuffer : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0 && _free is not null)
         {
-            _free?.Invoke(this);
+            _free(this);
+            Interlocked.Decrement(ref _liveCount[(int)Kind]);
+            Interlocked.Add(ref _liveBytes[(int)Kind], -Length);
         }
     }
 
