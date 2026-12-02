@@ -261,7 +261,8 @@ public sealed partial class TpNode : IAsyncDisposable
                     Log($"tp: joining cluster {join.Cluster} as node {join.Node} of {plan.Nodes} for {peer}: {ShardPlan.Gb(plan.Bytes[join.Node])} of {path}" +
                         (patch is null ? "" : $", patched ({patch.Entries.Count} tensors)"));
                     var slice = ShardSlicer.Slice(full, plan, join.Node);
-                    links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate);
+                    links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate,
+                        plan.HeadRows(join.Node).Count);
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                 }
@@ -569,6 +570,7 @@ internal sealed class TpJoin
     public int PlannedSequences { get; set; }
     public string KvFormat { get; set; } = "fp16";
     public int FfnUnitRows { get; set; } = 32;
+    public int VocabularyUnitRows { get; set; } = ShardPlan.VocabularyUnitRows;
     public string Fingerprint { get; set; } = "";
     public int ChunkRows { get; set; }
     public int Hidden { get; set; }
@@ -606,6 +608,7 @@ internal sealed class TpJoin
         PlannedSequences = PlannedSequences,
         KvFormat = KvFormat,
         FfnUnitRows = FfnUnitRows,
+        VocabularyUnitRows = VocabularyUnitRows,
         BytesOf = TpCluster.DeviceBytes(store, patch),
     };
 }

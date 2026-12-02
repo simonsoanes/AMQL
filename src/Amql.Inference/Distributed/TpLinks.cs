@@ -343,7 +343,9 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     private readonly TpDeviceGate? _device;
     private RemoteRegion _remote;
 
-    public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop, TpDeviceGate? device = null)
+    /// <param name="headRows">The vocabulary rows of a divided head this node holds: its replies
+    /// carry their logits too (<see cref="TpWire.ReplyBufferBytes"/>).</param>
+    public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop, TpDeviceGate? device = null, int headRows = 0)
     {
         _link = link;
         _timeout = timeout;
@@ -351,7 +353,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
         _device = device;
         long bytes = TpWire.BufferBytes(rows, hidden);
         _inbox = TpWire.Allocate(bytes);
-        _outbox = TpWire.Allocate(bytes);
+        _outbox = TpWire.Allocate(TpWire.ReplyBufferBytes(rows, hidden, headRows));
         _inboxRegion = link.Register(_inbox);
         _outboxRegion = link.Register(_outbox);
         Rows = rows;
@@ -407,6 +409,13 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     {
         TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows);
         _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + (long)rows * Hidden * 4, TpWire.NoteReply)
+            .GetAwaiter().GetResult();
+    }
+
+    public void ReplyBytes(int layer, bool ffn, int rows, long dataBytes)
+    {
+        TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows);
+        _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + dataBytes, TpWire.NoteReply)
             .GetAwaiter().GetResult();
     }
 

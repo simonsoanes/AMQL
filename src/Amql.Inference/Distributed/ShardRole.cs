@@ -68,6 +68,9 @@ internal interface ITpWorkerLinks
     IntPtr ReplyData { get; }
 
     void Reply(int layer, bool ffn, int rows);
+
+    /// <summary>Sends <paramref name="dataBytes"/> of <see cref="ReplyData"/> (a divided head's logits).</summary>
+    void ReplyBytes(int layer, bool ffn, int rows, long dataBytes);
 }
 
 /// <summary>What a distributed engine is: which node of which shard plan, over which full plan.</summary>

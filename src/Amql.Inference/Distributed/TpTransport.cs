@@ -35,6 +35,23 @@ internal static class TpWire
 
     public static long BufferBytes(int rows, int hidden) => DataAt + (long)rows * hidden * 4;
 
+    /// <summary>The "layer" a divided head's exchange is labelled with (it follows every layer).</summary>
+    public const int HeadLayer = -1;
+
+    /// <summary>The most rows a pass scores: a batch (<see cref="GpuEngine.MaxBatch"/>) or a verify
+    /// (<see cref="GpuEngine.MaxDrafts"/> drafts and the chosen token).</summary>
+    public const int MaxHeadRows = 8;
+
+    /// <summary>
+    /// A buffer that takes a node's replies (the worker's outbox, the coordinator's inbox for it):
+    /// a prompt chunk's partials (<paramref name="rows"/> × <paramref name="hidden"/> f32), or its
+    /// logits for the most rows a pass scores over the <paramref name="headRows"/> vocabulary rows
+    /// it holds (8 × rows × 4 bytes: 7.9 MB for a whole 248k vocabulary), whichever is larger.
+    /// Both sides size it from the plan at the join.
+    /// </summary>
+    public static long ReplyBufferBytes(int rows, int hidden, int headRows) =>
+        DataAt + Math.Max((long)rows * hidden, (long)MaxHeadRows * headRows) * 4;
+
     /// <summary>Link settings for activations: a prompt chunk's rows (a few MB) cut into
     /// 256 KiB chunks so they spread over every TCP stripe, and socket buffers large enough
     /// to keep them flowing. With the library's defaults (4 MiB chunks, the OS's buffers) a

@@ -34,6 +34,10 @@ public static class ShardPlanner
         {
             throw new ArgumentException("FFN units are a positive multiple of 32 rows", nameof(options));
         }
+        if (options.VocabularyUnitRows < 1)
+        {
+            throw new ArgumentException("vocabulary units are at least one row", nameof(options));
+        }
         if (plan.RunsByVisit)
         {
             throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit (a depth loop, a block residual or a row-exact layer op)");
@@ -196,7 +200,7 @@ public static class ShardPlanner
     /// shorter. Its bytes are the scored rows' share of the stored table.</summary>
     private static ShardOperator HeadOperator(OutputOp output, ShardOptions o)
     {
-        int rows = output.VocabSize, unit = ShardPlan.VocabularyUnitRows;
+        int rows = output.VocabSize, unit = o.VocabularyUnitRows;
         long table = Bytes(o, output.Projection, output.StoredRows, output.HiddenSize);
         long bytes = (long)Math.Round((double)table * rows / output.StoredRows);
         long perUnit = Math.Min(bytes, (long)Math.Round((double)bytes * unit / rows));

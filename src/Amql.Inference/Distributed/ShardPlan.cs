@@ -83,6 +83,10 @@ public sealed record ShardHead(ShardOperator Operator, OperatorShard[] Shards, i
 /// format, the FFN unit, and how bytes are counted.</summary>
 public sealed class ShardOptions
 {
+    /// <summary>Stored vocabulary rows per unit of a divided head (1,024; tests of small
+    /// vocabularies take fewer).</summary>
+    public int VocabularyUnitRows { get; init; } = ShardPlan.VocabularyUnitRows;
+
     /// <summary>The second round's divisions this plan may use (all, for inference; training
     /// passes none).</summary>
     public ShardDivisions Divisions { get; init; } =
@@ -109,8 +113,9 @@ public sealed class ShardOptions
 
 /// <summary>
 /// Which node holds which part of every layer's mixer and FFN (see
-/// docs/tensor-parallel.md, "Capacity"). Node 0 is the coordinator: it also holds the
-/// embedding, every norm, the residual, the final norm and the head. Built by
+/// docs/tensor-parallel.md, "Capacity"). Node 0 is the coordinator: it also holds every
+/// norm, the residual and the final norm, and the embedding and the head unless the head is
+/// divided by vocabulary (<see cref="Head"/>). Built by
 /// <see cref="ShardPlanner.Build"/>, deterministic from the plan and the capacities,
 /// so every node can rebuild it and compare <see cref="Fingerprint"/>.
 /// </summary>
@@ -133,7 +138,7 @@ public sealed class ShardPlan
         Fingerprint = ComputeFingerprint();
     }
 
-    /// <summary>Stored vocabulary rows per unit of a divided head.</summary>
+    /// <summary>Stored vocabulary rows per unit of a divided head, unless the options say otherwise.</summary>
     public const int VocabularyUnitRows = 1024;
 
     /// <summary>The head divided by vocabulary rows, or null when it is whole on the
@@ -153,8 +158,9 @@ public sealed class ShardPlan
         {
             return (0, 0);
         }
-        int start = s.Start * VocabularyUnitRows;
-        return (start, Math.Min(h.Rows, (s.Start + s.Count) * VocabularyUnitRows) - start);
+        int unit = h.Operator.UnitRows;
+        int start = s.Start * unit;
+        return (start, Math.Min(h.Rows, (s.Start + s.Count) * unit) - start);
     }
 
     /// <summary>The nodes other than the coordinator that hold part of a divided head.</summary>
@@ -250,7 +256,7 @@ public sealed class ShardPlan
         if (Head is { } head)
         {
             // Only a divided head adds to the text: a plan without one keeps its fingerprint.
-            sb.Append(CultureInfo.InvariantCulture, $"H{head.Rows}:");
+            sb.Append(CultureInfo.InvariantCulture, $"H{head.Rows}u{head.Operator.UnitRows}:");
             for (int n = 0; n < Nodes; n++)
             {
                 sb.Append(head.Shards[n].ToString()).Append(',');

@@ -219,6 +219,7 @@ public sealed partial class GpuEngine
                     rows = Math.Min(_chunkRows, ids.Length - start);
                     Slide(seq, rows);
                     Check(Native.amqe_upload(_engine, _tokens, handle.AddrOfPinnedObject() + start * 4, (nuint)(rows * 4)), "tokens");
+                    _tpTokenHost = handle.AddrOfPinnedObject() + start * 4;   // for lookups on the host
                     Forward(new[] { seq }, rows, head: start + rows == ids.Length);
                     seq.Position += rows;
                 }
@@ -269,6 +270,7 @@ public sealed partial class GpuEngine
         }
         var tp = _shard!.Coordinator!;
         tp.Call(new TpCall(TpCallKind.Step, batch.Select(s => s.TpId).ToArray()));
+        _tpTokenHost = _hostToken;
         try
         {
             StepSegments(batch, () =>
@@ -318,6 +320,7 @@ public sealed partial class GpuEngine
         }
         var tp = _shard!.Coordinator!;
         tp.Call(new TpCall(TpCallKind.Verify, [seq.TpId], n));
+        _tpTokenHost = _hostToken;
         try
         {
             Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(n * 4), 1), "tokens");
@@ -666,7 +669,7 @@ public sealed partial class GpuEngine
         {
             rows = Math.Min(_chunkRows, tokens - start);
             Slide(seq, rows);
-            WorkerForward(new[] { seq }, rows, snap: false);
+            WorkerForward(new[] { seq }, rows, snap: false, headRows: start + rows == tokens ? 1 : 0);
             seq.Position += rows;
         }
         Check(Native.amqe_sync(_engine), "prefill");
@@ -684,7 +687,7 @@ public sealed partial class GpuEngine
             }
             Slide(seq, 1);
         }
-        StepSegments(batch, () => WorkerForward(batch, batch.Length, snap: false));
+        StepSegments(batch, () => WorkerForward(batch, batch.Length, snap: false, headRows: batch.Length));
         Check(Native.amqe_sync(_engine), "step");
         foreach (var seq in batch)
         {
@@ -703,7 +706,7 @@ public sealed partial class GpuEngine
         }
         EnsureSnapshots(seq, n - 1);
         Slide(seq, n);
-        WorkerForward(new[] { seq }, n, snap: n > 1);
+        WorkerForward(new[] { seq }, n, snap: n > 1, headRows: n);
         Check(Native.amqe_sync(_engine), "verify");
         seq.VerifyFrom = seq.Position;
         seq.VerifyRows = n;
@@ -711,8 +714,9 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>A pass on a worker: each operator it holds, in the coordinator's order, as
-    /// its input arrives; then the positions advance as the coordinator's do.</summary>
-    private void WorkerForward(GpuSequence[] seqs, int rows, bool snap)
+    /// its input arrives, then its rows of a divided head over <paramref name="headRows"/> rows
+    /// (none: 0); then the positions advance as the coordinator's do.</summary>
+    private void WorkerForward(GpuSequence[] seqs, int rows, bool snap, int headRows = 0)
     {
         var shard = _shard!;
         var tp = shard.Worker!;
@@ -768,6 +772,10 @@ public sealed partial class GpuEngine
                 Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch2, (nuint)bytes, 2), "tp partial");
             }
             TpHost(() => WorkerReply(tp, layer, true, rows, "worker FFN: wait, compute, reply"));
+        }
+        if (headRows > 0 && HoldsHead)
+        {
+            WorkerHead(tp, headRows);   // GpuEngine.Vocabulary.cs
         }
         foreach (var seq in seqs)
         {

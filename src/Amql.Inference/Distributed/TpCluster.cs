@@ -65,6 +65,9 @@ public sealed class TpClusterOptions
 
     /// <summary>What the nodes call the model in their reports (amql-server: its id); null is the container's folder name.</summary>
     public string? Model { get; init; }
+
+    /// <summary>Vocabulary rows per unit of the divided head (<see cref="ShardOptions.VocabularyUnitRows"/>).</summary>
+    public int VocabularyUnitRows { get; init; } = ShardPlan.VocabularyUnitRows;
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -284,11 +287,11 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 Cluster = id, Node = p.Node, ContainerPath = fullPath, ContainerName = name,
                 Identity = identity, Component = options.Component, Capacities = [.. plan.Capacities],
                 PlannedContext = plan.PlannedContext, PlannedSequences = plan.PlannedSequences, KvFormat = plan.KvFormat,
-                FfnUnitRows = plan.FfnUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
+                FfnUnitRows = plan.FfnUnitRows, VocabularyUnitRows = options.VocabularyUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
                 Model = options.Model ?? name, Build = TpComputation.Build, Graph = TpComputation.GraphOf(container),
                 Settings = TpComputation.Settings, Context = TpContext.Of(context),
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
-            }, patchBytes, rows, hidden, ct)).ToArray();
+            }, patchBytes, TpWire.ReplyBufferBytes(rows, hidden, plan.HeadRows(p.Node).Count), ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
@@ -360,6 +363,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             PlannedContext = plannedContext,
             PlannedSequences = Math.Max(1, options.PlannedSequences),
             KvFormat = options.KvFormat ?? GpuEngine.RequestedKvFormat,
+            VocabularyUnitRows = options.VocabularyUnitRows,
             BytesOf = DeviceBytes(store, patch),
         });
     }
@@ -460,7 +464,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
     }
 
-    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, int rows, int hidden, CancellationToken ct)
+    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, long inboxBytes, CancellationToken ct)
     {
         await p.Control.SendAsync(TpMessage.Join, JsonSerializer.SerializeToUtf8Bytes(join), ct).ConfigureAwait(false);
         if (patch is not null)
@@ -477,7 +481,9 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             throw new TpException($"node {p.Node} ({p.Address}) could not join: {System.Text.Encoding.UTF8.GetString(body)}");
         }
-        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden));
+        // Sized at the join for the node's replies, a divided head's logits included
+        // (TpWire.ReplyBufferBytes); captured segments hold its address.
+        p.Inbox = TpWire.Allocate(inboxBytes);
         p.InboxRegion = p.Link.Register(p.Inbox);
         p.Remote = await p.Link.ExchangeAsync(p.InboxRegion, ct).ConfigureAwait(false);
     }
