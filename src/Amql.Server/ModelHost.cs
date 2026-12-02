@@ -951,6 +951,12 @@ public sealed class TextGenerator : IDisposable
     /// <summary>The batch scheduler, when requests are batched on the GPU engine.</summary>
     internal BatchScheduler? Batch => _batch;
 
+    /// <summary>Whether a reply running alone speculates (a drafter, drafting on; batched replies step).</summary>
+    public bool Speculates => _batch?.Speculates == true;
+
+    /// <summary>Speculative steps run and the drafts they made and kept, since the model loaded.</summary>
+    public (long Steps, long Drafted, long Kept) SpeculationCounts => _batch?.SpeculationCounts ?? default;
+
     /// <summary>The model's identity for memory packs (null: it has none, e.g. no final norm).</summary>
     public string? MemoryKey { get; }
 
@@ -2190,6 +2196,11 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Whether a reply running alone speculates: the engine has a drafter (on a distributed
     /// model, run by its coordinator) and drafting is not turned off.</summary>
     internal bool Speculates => Drafts > 0 && _engine.HasDrafter;
+
+    /// <summary>Speculative steps run and the drafts they kept, since the start (for tests and status).</summary>
+    internal (long Steps, long Drafted, long Kept) SpeculationCounts => (Interlocked.Read(ref _specStepsTotal), Interlocked.Read(ref _specDraftedTotal), Interlocked.Read(ref _specKeptTotal));
+
+    private long _specStepsTotal, _specDraftedTotal, _specKeptTotal;
     /// <summary>Suffix drafts: when the last <c>AMQL_SUFFIX_DRAFT</c> tokens
     /// (default 8; 0 turns it off) appeared earlier in the prompt or the reply,
     /// what followed them there is drafted instead of asking the drafter. An
@@ -2561,6 +2572,9 @@ internal sealed partial class BatchScheduler : IDisposable
         _specCycles++;
         _specDrafted += rows.Length - 1;
         _specKept += kept - 1;
+        Interlocked.Increment(ref _specStepsTotal);
+        Interlocked.Add(ref _specDraftedTotal, rows.Length - 1);
+        Interlocked.Add(ref _specKeptTotal, kept - 1);
         _specTokens += kept;
         if (suffix is null)
         {
