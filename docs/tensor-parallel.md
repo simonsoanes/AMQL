@@ -16,7 +16,15 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Nodes and transport | done: node service and command line (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`) and the `amql-server` routes (`TpClusterBackend`) |
 | Inference | done; decode steps captured between exchanges |
 | Training | done on the command line (`TrainCluster`, `ShardWorker`, `TrainableModel.Shard.cs`, `train --tp`); see [Training, built](#training-built-2026-12-02) |
-| Second round: side data, experts by expert | done for inference; indexed attention not (the device engine has none); see [Built: side data, experts by expert](#built-side-data-experts-by-expert-2026-12-02) |
+| Second round: the smaller points | done; see [Built: the smaller points](#built-the-smaller-points-2026-12-02) |
+| Second round: linear attention by key head | done for inference; see [Built: linear attention by head](#built-linear-attention-by-head-2026-12-02) |
+| Second round: side data, routed experts by expert | done for inference; see [Built: side data, experts by expert](#built-side-data-experts-by-expert-2026-12-02) |
+| Second round: the head and the embedding by vocabulary | done for inference; see [Built: the head and the embedding, by vocabulary](#built-the-head-and-the-embedding-by-vocabulary-2026-12-02) |
+| Second round: indexed attention by head | not divided: the device engine has no indexed attention (a plan with one is refused) |
+| Second round: KV paging and speculative decoding across nodes | not done |
+| Second round in training | not done: training passes `ShardDivisions.None` and plans as in the first round |
+| Operating a cluster (start order, recovery, manager, GUI) | built; the GUI in AMQL Studio ([amql-studio.md](amql-studio.md#running-a-model-across-servers)); see [Built](#built-2026-12-02-everything-above-but-the-gui) |
+| Protocol | `AMQLTP03` (side data, the experts slot, the head's logits) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -408,7 +416,7 @@ computation without changing the plan's geometry (`TpComputation`):
 | settings that change a node's sums | `AMQE_GEMM_FROM` (`--batch-bf16`), `AMQE_ATTN_ROWS`, `AMQE_SIDE`, `AMQL_ATTENTION_SCRATCH_MB`, `AMQL_RESIDENT_BF16`, `AMQL_GPU_FORMAT`, `AMQL_GPU_FORMAT_HEAD` | refused, naming each with both values |
 | the weights | the container's identity; a patch's SHA-256 and length | refused: "the weight patch arrived damaged" |
 
-The protocol's magic is now `AMQLTP02`, so a node of the first version refuses the hello ("not a
+The protocol's magic was then `AMQLTP02` (the second round's is `AMQLTP03`), so a node of the first version refuses the hello ("not a
 tensor-parallel hello of this protocol").
 
 **Bytes on the device.** The planner counted the stored bytes; it now counts what the engine
@@ -655,18 +663,6 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
   measured; a distributed model with 4-bit weights then defaults to that setting unless the user
   set one, and the plan says so.
 
-**The smaller points, built (2026-12-02).** Sliced patches add by row spans (a test keeps the old
-element loop and compares bit patterns). Partials of an operator with two or more worker holders
-are staged as they come (`ReceiveAny`) and added in node order; the copies are launched by the host
-action, so captured segments hold the same launches whatever the order (a GPU test: arrival in node
-order and in reverse give bit-identical logits). Measured on three processes on the one RTX 5090
-(`--tp-local 0,0`, bench pp64/tg128, two rounds interleaved), it gains nothing beyond noise: 0.8B
-tg128 43.5 / 42.7 tok/s before, 44.5 / 41.2 after, an exchange 421 / 420 µs before, 395 / 428
-after; 4B 25.6 / 27.6 before, 24.9 / 27.6 after, 561 / 510 µs before, 575 / 496 after. On one GPU
-the workers' partials come close together, so there is little to overlap. Captured segments record
-the link buffers' addresses and are captured again if one differs (a GPU test moves an inbox). The
-4-bit default is in [Measured](#measured).
-
 ### Rules for this round
 
 - **The local path is still untouched:** `scripts/tp-local-path-check.sh` before and after, same
@@ -679,91 +675,20 @@ the link buffers' addresses and are captured again if one differs (a GPU test mo
   done under the training review rules after the inference side is accepted.
 - The protocol's magic becomes `AMQLTP03`.
 
-## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
+### Built: the smaller points (2026-12-02)
 
-A cluster must survive being started in any order and a node being restarted, without anybody
-calling the API again and without any process exiting. The rule is **desired state**: a model that
-was asked to be loaded across nodes stays wanted until someone unloads it or removes its
-distribution, and the coordinator keeps trying to bring it to that state.
+Sliced patches add by row spans (a test keeps the old
+element loop and compares bit patterns). Partials of an operator with two or more worker holders
+are staged as they come (`ReceiveAny`) and added in node order; the copies are launched by the host
+action, so captured segments hold the same launches whatever the order (a GPU test: arrival in node
+order and in reverse give bit-identical logits). Measured on three processes on the one RTX 5090
+(`--tp-local 0,0`, bench pp64/tg128, two rounds interleaved), it gains nothing beyond noise: 0.8B
+tg128 43.5 / 42.7 tok/s before, 44.5 / 41.2 after, an exchange 421 / 420 µs before, 395 / 428
+after; 4B 25.6 / 27.6 before, 24.9 / 27.6 after, 561 / 510 µs before, 575 / 496 after. On one GPU
+the workers' partials come close together, so there is little to overlap. Captured segments record
+the link buffers' addresses and are captured again if one differs (a GPU test moves an inbox). The
+4-bit default is in [Measured](#measured).
 
-### The coordinator
-
-- **A distributed model never fails the start.** If its nodes cannot be reached, refuse, or lack
-  room when the server starts (or when the model is loaded), the model goes to the state `waiting`
-  with the reason, and the server carries on serving everything else.
-- **Retry:** while a model is wanted and not formed, the coordinator tries again in the background:
-  1 s, doubling to 30 s, with jitter; a change in any node's reachability (the probe below, run with
-  each attempt) is logged once, not every attempt. A request for a waiting model gets 503
-  `model_waiting_for_cluster` with `Retry-After` and the reason; it does not block for the retry.
-- **A cluster that ends** (a node lost or restarted, a pass failed) fails the requests in flight as
-  now, frees every shard it can reach, and puts the model back to `waiting`: the same retry forms
-  it again when every node is back. No request is needed to trigger it.
-- **Refusals that cannot heal by waiting** (another build, a container that differs, a key the node
-  does not hold) are retried at the 30 s rate and reported as such, since an operator may fix the
-  node; they never stop the server.
-- **Explicit actions end the wanting:** unload, delete, or removing the distribution.
-  `POST /v1/models/{id}/cluster/retry` tries now.
-
-### The member
-
-- A restarted node holds nothing and needs nothing but its listen address and key (its start
-  settings); it is joined again by the coordinator's retry.
-- A join for a model from a coordinator replaces a membership the node still holds for the same
-  model from that coordinator's previous life (the old link is dead or silent): the old shard is
-  freed first. A restarted coordinator therefore does not have to wait out the 60 s silence.
-- A shard that cannot load (no room after making room) refuses the join; nothing on the node stops.
-
-### Nothing crashes
-
-Every cluster thread (links, heartbeats, the node's accept loop, a worker's run loop, the retry)
-contains its failures: they end that cluster or membership and are logged with the node named.
-Tests kill and restart each side at each point (while idle, mid-prefill, mid-step, during a join,
-during a shard load) and assert the surviving process serves its other models throughout and the
-model returns without intervention.
-
-### Settings that survive a restart
-
-Models and distributions given in `--config` are there at every start. Those made at run time (a
-model added, a distribution set, loaded or not) are written to the server's state file when it has
-one (`--state <file>`; the manager gives each server one) and applied at the next start, after the
-config. Keys are never written to the state file; a key comes from the start settings.
-
-### What the API reports
-
-- `GET /v1/models/{id}`: `state` gains `waiting`; `cluster` gives `state` (`forming`, `ready`,
-  `waiting`), `attempts`, `next_attempt_in_s`, `last_error`, `since`, and per node `address`,
-  `state` (`ready`, `lost`, `unreachable`, `refused`, `failed`), `error`, `capacity`, `bytes`.
-- `POST /v1/cluster/probe` `{"nodes": [...], "key_name"?, "container"?}`: for each node, without
-  joining: `reachable`, `key_ok`, `version`, `same_build`, `device`, `free_bytes`, `has_container`,
-  `error`.
-- `POST /v1/models/{id}/cluster/plan` with a distribution: the shard plan it would get (JSON and
-  text, bytes per node) and the probe's result, changing nothing.
-
-### The manager and the service
-
-The manager's configuration gives a host its cluster settings (listen address, the key by
-reference to a protected file or the environment, capacity) and a model its distribution; it passes
-them to the servers it runs, gives each a state file, and reports each model's cluster state in its
-own API. The service installers (`scripts/service/install-windows.ps1`, `install-linux.sh`) take
-the listen address and key, store the key readable only by the service account, and print the
-firewall rule the cluster port needs (they add it only when asked with a switch). A server the
-supervisor restarts (a crash, an update) comes back into its clusters by the rules above.
-
-### The GUI
-
-In the server page (the window and the terminal view):
-
-- **Servers:** a saved list of other AMQL servers (name, address); each shows reachable, build,
-  device, free memory (the probe).
-- **Run across servers:** on a model: tick servers, optionally give capacities and a context, see
-  the plan (bytes per node, what divides, what is whole) and any problem per node before applying;
-  Apply sets the distribution and loads. Defaults need no typing beyond the ticks.
-- **Status:** each distributed model shows its state, per-node state and bytes, and while waiting
-  the reason and the time to the next attempt; actions: retry now, run locally again (remove the
-  distribution), unload.
-- **This server:** accept cluster joins (listen address), the key (set, never shown), capacity.
-
-Built in AMQL Studio's Server page and its terminal twin; how to use it: [AMQL Studio](amql-studio.md#running-a-model-across-servers).
 ### Built: linear attention by head (2026-12-02)
 
 **What exists.**
@@ -869,48 +794,11 @@ profiled). Decode tok/s, 5 runs: 0.8B 637-665 before, 639-666 after; 4B 168.5-16
 4B 171.7/319.5/575.1/685.8 before, 172.4/320.4/574.6/688.6 after. Profiled step 2.75 / 2.76 ms
 (0.8B), 6.65 / 6.68 ms (4B). Only distributed code changed.
 
-**Deviations.** The protocol magic is unchanged (`AMQLTP02`): the plan's fingerprint already
-differs when linear attention is divided, so a node of the previous build refuses the join by
-fingerprint or build. `ShardDivisions` is not carried in the join: both sides use the default, and
-a difference shows as a different fingerprint. Dividing linear attention in training is not done
-(as the rules say).
-### Built (2026-12-02, everything above but the GUI)
-
-- **Coordinator** (`ModelRegistry`): the state `waiting`; a distributed model is *wanted* from its first load until
-  unload, delete or the distribution's removal; background retry 1 s doubling to 30 s, ±20% jitter, a refusal that
-  cannot heal at 30 s at once (`ClusterException.Lasting`: another build, container or key, no key here, a model that
-  cannot batch); each attempt probes the nodes first and forms only when all are reachable and accept; reasons and
-  reachability logged on change. A request for a waiting model: 503 `model_waiting_for_cluster` with `Retry-After`.
-  An ended cluster frees what it can and goes back to waiting. `POST …/cluster/retry`; `POST …/load` on a waiting
-  model tries now. A distributed model never stops the start; the node endpoint now opens before the models load.
-- **Member** (`TpNode`): a join replaces a membership with the same lineage (`TpJoin.Lineage`, the server's
-  `--cluster-name`, default machine name and `--urls`), model id, proved key name and link address (the node's own
-  socket's view, `Link.Remote`, new in Amql.Cluster); the old shard is freed (its run loop is stopped) before the new
-  one loads, or the join is refused after 30 s. The key is proved before this runs, and the address cannot be
-  claimed, so a coordinator elsewhere holding the key cannot evict another's membership. It does not wait to see the
-  old link silent: a live coordinator with the same lineage on the same host is a misconfiguration (two servers
-  given one `--cluster-name`), and the two would take the membership from each other.
-- **Probe** (`TpProbe`, `TpQuery.Probe`): hello, key both ways, a query marked as a probe, answered with an offer
-  carrying build, device, free and total memory and whether the container resolves; nothing joined. A node no longer
-  logs a coordinator that asks and goes (a probe, a plan) as a failure.
-- **Containment:** every free in a member's thread is separate and contained; a cluster's `Ended` handlers, the links'
-  fault callback and watch timer, and the retry can no longer throw out of a pool thread.
-- **State file** (`ServerStateFile`, `--state`), the **routes** (`POST /v1/cluster/probe`, `POST …/cluster/plan`,
-  `cluster` in `GET /v1/models/{id}`), the **manager** (`cluster` in manager.json, `cluster`/`cluster_node` on a
-  model, `ServerLaunch`: state file per server, key in the environment, a node-only server when no model takes the
-  port, cluster state in `/v1/manage/models`) and the **installers** as in [server.md](server.md#clusters) and
-  [manager.md](manager.md#clusters).
-
-- A request that reaches a cluster in the moment between a node's death and the coordinator noticing it (the links
-  are watched every second) gets 503 `cluster_failed` with `Retry-After: 1`, not a 500; the cluster then ends and
-  the model waits as above.
-
-Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloading`) for a model that is not wanted;
-`cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
-`bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
-`container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
-error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
-(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
+**Deviations.** When this was built the protocol magic stayed `AMQLTP02` and `ShardDivisions` was
+not carried in the join; both changed later in the round: the join carries `Divisions` (and whether
+the head is divided, with its unit) and the magic is `AMQLTP03`, set with the last of the wire
+changes (see the vocabulary section). Dividing linear attention in training is not done (as the
+rules say).
 
 ### Built: side data, experts by expert (2026-12-02)
 
@@ -1108,8 +996,11 @@ each holder's logits (f32) at its offset in the logits buffer every reader uses,
 the multiplier and softcapping are then applied once, to the assembled rows, with the single
 engine's kernel (`amqe_logit_post`). It is host work between a captured step's segments like the
 other exchanges (the coordinator's sync and send, its wait; a worker's wait and reply), so steps
-stay captured. Every node keeps the receive buffer it had and the reply buffers grow when needed:
-**`DataAt + 4 × max(chunk rows × hidden, 8 × the vocabulary rows the node holds)`** bytes, 8 being
+stay captured. Every node keeps the receive buffer it had (with the experts' side data after the
+rows) and one rule sizes the reply buffers, the worker's outbox and the coordinator's inbox for it
+(`TpWire.ReplyBufferBytes`): **`DataAt + max(4 × chunk rows × hidden + a folded second partial,
+4 × 8 × the vocabulary rows the node holds)`** bytes, the folded second partial being a layer's
+experts' partial when they share the dense FFN's exchange (`ReplyExtraBytes`), 8 being
 the most rows a pass scores (a batch of `MaxBatch`, or a verify of the chosen token and
 `MaxDrafts` drafts); both sides size it from the plan at the join (a node holding all of a 248k
 vocabulary: 7.9 MB). These are the same per-node buffers the layers' partials use, so the captured
@@ -1140,6 +1031,10 @@ images (refused by name on a distributed model), so nothing else reads it.
   itself, exactly as the single engine runs the whole head (fused into the projection when it can
   be), so a holder's logits are the single engine's dot products. Every node has the final norm's
   weights (a few KB).
+- **The join carries the head's state:** beside `Divisions`, `VocabularyUnitRows` and whether the
+  head is divided (`HeadDivided`); a node whose own plan disagrees refuses the join by name (the
+  fingerprint would differ too). With the routed experts' merge the protocol's magic became
+  `AMQLTP03` (side data, the experts slot and the head's logits are all on the wire).
 - **The unit is an option** (`VocabularyUnitRows`, carried in the join): the test fixtures'
   vocabularies are 128 rows, so the GPU tests divide them in units of 32.
 - **The device engine now scores a padded table** (it refused one before): the head is uploaded with
@@ -1215,6 +1110,129 @@ runs here, and 673.3 in the run above; the profiled tg64 662.5 against 659.3 / 6
 4B 172.5/319.8/572.2/683.9, 173.4/322.5/578.7/692.9, 173.9/322.5/578.0/692.6. The local path's
 changes are a null check before the lookup and before the head, and the head uploaded with its
 stored rows and projected with `n: vocab` (the same arguments for an unpadded model).
+
+## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
+
+A cluster must survive being started in any order and a node being restarted, without anybody
+calling the API again and without any process exiting. The rule is **desired state**: a model that
+was asked to be loaded across nodes stays wanted until someone unloads it or removes its
+distribution, and the coordinator keeps trying to bring it to that state.
+
+### The coordinator
+
+- **A distributed model never fails the start.** If its nodes cannot be reached, refuse, or lack
+  room when the server starts (or when the model is loaded), the model goes to the state `waiting`
+  with the reason, and the server carries on serving everything else.
+- **Retry:** while a model is wanted and not formed, the coordinator tries again in the background:
+  1 s, doubling to 30 s, with jitter; a change in any node's reachability (the probe below, run with
+  each attempt) is logged once, not every attempt. A request for a waiting model gets 503
+  `model_waiting_for_cluster` with `Retry-After` and the reason; it does not block for the retry.
+- **A cluster that ends** (a node lost or restarted, a pass failed) fails the requests in flight as
+  now, frees every shard it can reach, and puts the model back to `waiting`: the same retry forms
+  it again when every node is back. No request is needed to trigger it.
+- **Refusals that cannot heal by waiting** (another build, a container that differs, a key the node
+  does not hold) are retried at the 30 s rate and reported as such, since an operator may fix the
+  node; they never stop the server.
+- **Explicit actions end the wanting:** unload, delete, or removing the distribution.
+  `POST /v1/models/{id}/cluster/retry` tries now.
+
+### The member
+
+- A restarted node holds nothing and needs nothing but its listen address and key (its start
+  settings); it is joined again by the coordinator's retry.
+- A join for a model from a coordinator replaces a membership the node still holds for the same
+  model from that coordinator's previous life (the old link is dead or silent): the old shard is
+  freed first. A restarted coordinator therefore does not have to wait out the 60 s silence.
+- A shard that cannot load (no room after making room) refuses the join; nothing on the node stops.
+
+### Nothing crashes
+
+Every cluster thread (links, heartbeats, the node's accept loop, a worker's run loop, the retry)
+contains its failures: they end that cluster or membership and are logged with the node named.
+Tests kill and restart each side at each point (while idle, mid-prefill, mid-step, during a join,
+during a shard load) and assert the surviving process serves its other models throughout and the
+model returns without intervention.
+
+### Settings that survive a restart
+
+Models and distributions given in `--config` are there at every start. Those made at run time (a
+model added, a distribution set, loaded or not) are written to the server's state file when it has
+one (`--state <file>`; the manager gives each server one) and applied at the next start, after the
+config. Keys are never written to the state file; a key comes from the start settings.
+
+### What the API reports
+
+- `GET /v1/models/{id}`: `state` gains `waiting`; `cluster` gives `state` (`forming`, `ready`,
+  `waiting`), `attempts`, `next_attempt_in_s`, `last_error`, `since`, and per node `address`,
+  `state` (`ready`, `lost`, `unreachable`, `refused`, `failed`), `error`, `capacity`, `bytes`.
+- `POST /v1/cluster/probe` `{"nodes": [...], "key_name"?, "container"?}`: for each node, without
+  joining: `reachable`, `key_ok`, `version`, `same_build`, `device`, `free_bytes`, `has_container`,
+  `error`.
+- `POST /v1/models/{id}/cluster/plan` with a distribution: the shard plan it would get (JSON and
+  text, bytes per node) and the probe's result, changing nothing.
+
+### The manager and the service
+
+The manager's configuration gives a host its cluster settings (listen address, the key by
+reference to a protected file or the environment, capacity) and a model its distribution; it passes
+them to the servers it runs, gives each a state file, and reports each model's cluster state in its
+own API. The service installers (`scripts/service/install-windows.ps1`, `install-linux.sh`) take
+the listen address and key, store the key readable only by the service account, and print the
+firewall rule the cluster port needs (they add it only when asked with a switch). A server the
+supervisor restarts (a crash, an update) comes back into its clusters by the rules above.
+
+### The GUI
+
+In the server page (the window and the terminal view):
+
+- **Servers:** a saved list of other AMQL servers (name, address); each shows reachable, build,
+  device, free memory (the probe).
+- **Run across servers:** on a model: tick servers, optionally give capacities and a context, see
+  the plan (bytes per node, what divides, what is whole) and any problem per node before applying;
+  Apply sets the distribution and loads. Defaults need no typing beyond the ticks.
+- **Status:** each distributed model shows its state, per-node state and bytes, and while waiting
+  the reason and the time to the next attempt; actions: retry now, run locally again (remove the
+  distribution), unload.
+- **This server:** accept cluster joins (listen address), the key (set, never shown), capacity.
+
+Built in AMQL Studio's Server page and its terminal twin; how to use it: [AMQL Studio](amql-studio.md#running-a-model-across-servers).
+### Built (2026-12-02, everything above but the GUI)
+
+- **Coordinator** (`ModelRegistry`): the state `waiting`; a distributed model is *wanted* from its first load until
+  unload, delete or the distribution's removal; background retry 1 s doubling to 30 s, ±20% jitter, a refusal that
+  cannot heal at 30 s at once (`ClusterException.Lasting`: another build, container or key, no key here, a model that
+  cannot batch); each attempt probes the nodes first and forms only when all are reachable and accept; reasons and
+  reachability logged on change. A request for a waiting model: 503 `model_waiting_for_cluster` with `Retry-After`.
+  An ended cluster frees what it can and goes back to waiting. `POST …/cluster/retry`; `POST …/load` on a waiting
+  model tries now. A distributed model never stops the start; the node endpoint now opens before the models load.
+- **Member** (`TpNode`): a join replaces a membership with the same lineage (`TpJoin.Lineage`, the server's
+  `--cluster-name`, default machine name and `--urls`), model id, proved key name and link address (the node's own
+  socket's view, `Link.Remote`, new in Amql.Cluster); the old shard is freed (its run loop is stopped) before the new
+  one loads, or the join is refused after 30 s. The key is proved before this runs, and the address cannot be
+  claimed, so a coordinator elsewhere holding the key cannot evict another's membership. It does not wait to see the
+  old link silent: a live coordinator with the same lineage on the same host is a misconfiguration (two servers
+  given one `--cluster-name`), and the two would take the membership from each other.
+- **Probe** (`TpProbe`, `TpQuery.Probe`): hello, key both ways, a query marked as a probe, answered with an offer
+  carrying build, device, free and total memory and whether the container resolves; nothing joined. A node no longer
+  logs a coordinator that asks and goes (a probe, a plan) as a failure.
+- **Containment:** every free in a member's thread is separate and contained; a cluster's `Ended` handlers, the links'
+  fault callback and watch timer, and the retry can no longer throw out of a pool thread.
+- **State file** (`ServerStateFile`, `--state`), the **routes** (`POST /v1/cluster/probe`, `POST …/cluster/plan`,
+  `cluster` in `GET /v1/models/{id}`), the **manager** (`cluster` in manager.json, `cluster`/`cluster_node` on a
+  model, `ServerLaunch`: state file per server, key in the environment, a node-only server when no model takes the
+  port, cluster state in `/v1/manage/models`) and the **installers** as in [server.md](server.md#clusters) and
+  [manager.md](manager.md#clusters).
+
+- A request that reaches a cluster in the moment between a node's death and the coordinator noticing it (the links
+  are watched every second) gets 503 `cluster_failed` with `Retry-After: 1`, not a 500; the cluster then ends and
+  the model waits as above.
+
+Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloading`) for a model that is not wanted;
+`cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
+`bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
+`container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
+error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
+(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
 
 ## Not in the first version
 
