@@ -272,6 +272,11 @@ public sealed partial class TrainableModel : IDisposable
         {
             x = Ops.Scale(tape, x, (float)scale);
         }
+        if (_shard is not null)
+        {
+            // Tensor parallel (TrainableModel.Shard.cs): the layers across the nodes.
+            return ShardHidden(tape, x, batch);
+        }
         if (p.RunsByVisit)
         {
             x = Visits(tape, x, batch);
