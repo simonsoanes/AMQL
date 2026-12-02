@@ -292,6 +292,12 @@ internal static partial class Program
             throw new CliException("--patch applies at the start of a run only (the checkpoint already holds the weights)");
         }
 
+        if (TensorParallelRequested(args) && HasOption(args, "--tp-plan"))
+        {
+            // The shard plan only: nothing is loaded or written.
+            FormTrainNodes(args, containerDir, TrainDevice(args), TrainSelection.From(o.TrainPatterns, o.FreezePatterns), 1, 1, out _, resume ? latest : null);
+            return 0;
+        }
         Directory.CreateDirectory(outDir);
         if (!resume)
         {
@@ -303,6 +309,7 @@ internal static partial class Program
                 ["eval"] = evalPath is null ? null : Path.GetFullPath(evalPath),
                 ["eos"] = eos is not null,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
+                ["tensorParallel"] = TensorParallelRequested(args),
                 ["started"] = DateTime.UtcNow.ToString("o"),
             }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         }
@@ -314,13 +321,20 @@ internal static partial class Program
         Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} sequences" : "")}");
         Console.WriteLine($"device:    {backend.Describe()}");
         var sw = Stopwatch.StartNew();
-        using var model = new TrainableModel(plan, store, backend, selection, Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length)), startPatch)
+        int maxSeq = Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
+        // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
+        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null);
+        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch)
         {
             RecomputeLayers = o.Recompute,
         };
-        Console.WriteLine($"weights:   {model.Parameters.TrainableElements:N0} of {model.Parameters.TotalElements:N0} trained " +
-                          $"({model.Parameters.Trainable.Count()} tensors), loaded in {sw.Elapsed.TotalSeconds:F1} s");
-        if (model.Parameters.TrainableElements == 0)
+        var model = nodes?.Cluster.Model ?? localModel!;
+        model.RecomputeLayers = o.Recompute;
+        var (trainedElements, totalElements, trainedTensors) = nodes?.Cluster.Counts()
+            ?? (model.Parameters.TrainableElements, model.Parameters.TotalElements, model.Parameters.Trainable.Count());
+        Console.WriteLine($"weights:   {trainedElements:N0} of {totalElements:N0} trained " +
+                          $"({trainedTensors} tensors), loaded in {sw.Elapsed.TotalSeconds:F1} s");
+        if (trainedElements == 0)
         {
             throw new CliException("no weight is selected for training (check --train-only / --freeze)");
         }
@@ -380,7 +394,20 @@ internal static partial class Program
         {
             var trainer = new Trainer(model, state, train, eval, outDir, Log);
             CudaBackend.Profile = HasOption(args, "--profile") && model.Backend is CudaBackend;
-            var final = trainer.Run(pause);
+            TrainState final;
+            try
+            {
+                final = trainer.Run(pause);
+            }
+            catch (Amql.Inference.Distributed.TpException e) when (nodes is not null)
+            {
+                // A node lost mid-run: nothing of the unfinished step was applied or saved.
+                Console.Error.WriteLine($"stopped:  a node failed at step {state.Step + 1}: {e.Message}");
+                Console.Error.WriteLine(Trainer.LatestCheckpoint(outDir) is { } last
+                    ? $"          the last checkpoint is {last} (step {Trainer.ReadState(last).Step}); resume it on the same nodes with --resume"
+                    : "          no checkpoint was written yet");
+                return 1;
+            }
             if (HasOption(args, "--profile"))
             {
                 Console.WriteLine();
@@ -502,6 +529,10 @@ internal static partial class Program
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
+        foreach (var line in TrainShard.Coverage(plan, store))
+        {
+            Console.WriteLine($"across nodes: {line}");
+        }
         var refusals = TrainableModel.Unsupported(plan);
         if (refusals.Count > 0)
         {
@@ -589,7 +620,14 @@ internal static partial class Program
             Console.WriteLine($"  {(ok ? "ok " : "BAD")} {p.Key}[{j}]  analytic {grad[j]:G4}  numeric {numeric:G4}");
         }
         Console.WriteLine($"gradient: {probes - failed} of {probes} probes agree within 5%");
-        return failed == 0 ? 0 : 1;
+        // --tp / --tp-local: the same batch across nodes against this one node (Program.TrainParallel.cs).
+        using var nodes = FormTrainNodes(args, containerDir, backend, new TrainSelection(), tokens, tokens, out bool planOnly);
+        if (planOnly)
+        {
+            return 0;
+        }
+        int across = nodes is null ? 0 : TrainCheckAcrossNodes(nodes, model, batch);
+        return failed == 0 && across == 0 ? 0 : 1;
     }
 
 

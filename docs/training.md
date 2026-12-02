@@ -138,6 +138,28 @@ housekeeping options may change; the batch, accumulation, sequence length, seed 
 weights may not (they would change which data each step sees). A changed data file is refused
 unless `--force`.
 
+## Across nodes
+
+A model too large for one device trains across several, in one machine or many: each node holds a
+share of every layer's attention (by KV-head groups) and FFN (by 32-row units), or whole operators
+that do not divide, with their gradients and AdamW moments ([tensor-parallel.md](tensor-parallel.md)).
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/tp --steps 200 --tp-local 0,cpu
+amql-cli tp-worker --listen 0.0.0.0:7400 --cluster-key K --train-device cuda   # on another machine
+amql-cli train containers/qwen3.5-0.8b --data train.jsonl --out runs/tp --steps 200 --tp host:7400 --tp-key K
+```
+
+`--tp-local` starts a worker per entry (a device ordinal, or `cpu` for the managed backend);
+`--tp-capacity GB,…` gives each node's share (the coordinator first), `--tp-plan` prints the plan
+and stops. Recomputation, accumulation, `--freeze`/`--train-only`, evaluation, pausing and resuming
+work as on one node; a resume needs the same nodes and capacities (the checkpoint records the shard
+plan), and a checkpoint is the same files one node writes. A node lost mid-run stops the run; it
+resumes from the last checkpoint. Plans that run by visit and multi-stream residuals are refused;
+`train check <container> --tp-local …` prints what divides and compares the gradients across the
+nodes with one node's. The reviewer's guide, with what is and is not verified, is
+[tensor-parallel-training-review.md](tensor-parallel-training-review.md).
+
 ## In AMQL Studio
 
 The desktop app has a **Train** page (and the text UI the same page, Alt+4) that runs these commands for

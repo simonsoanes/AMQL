@@ -5,7 +5,9 @@ and command line, the distributed engine (see [Built](#built-2026-12-02) at the 
 exists, what deviates from this design and what was measured) and its use by `amql-server`, with
 the handshake's full identity check, weight patches sent to the nodes and decode steps captured
 between exchanges (see [The server, the handshake, patches and captured segments](#the-server-the-handshake-patches-and-captured-segments-2026-12-02)).
-Training is separate work.
+Training is built on the command line (`train --tp/--tp-local`): see
+[Training, built](#training-built-2026-12-02) and the reviewer's guide,
+[tensor-parallel-training-review.md](tensor-parallel-training-review.md).
 
 | Section | Status |
 |---|---|
@@ -13,7 +15,7 @@ Training is separate work.
 | Capacity | done (`ShardPlanner.Build`, `ShardPlan`, `--tp-plan`); bytes counted as on the device |
 | Nodes and transport | done: node service and command line (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`) and the `amql-server` routes (`TpClusterBackend`) |
 | Inference | done; decode steps captured between exchanges |
-| Training | separate work |
+| Training | done on the command line (`TrainCluster`, `ShardWorker`, `TrainableModel.Shard.cs`, `train --tp`); see [Training, built](#training-built-2026-12-02) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -473,6 +475,43 @@ Server A (`--model small=qwen3.5-0.8b --cluster-listen 127.0.0.1:7101`) and serv
   marks the model failed with the reason and the next request forms it again; removing the distribution
   frees the member's shard and the model serves alone; making room unloads idle models in turn or refuses
   with the numbers.
+
+## Training, built (2026-12-02)
+
+`amql-cli train <container> … --tp host:port[,…] | --tp-local d|cpu[,…] [--tp-key K]
+[--tp-capacity GB[,…]] [--tp-plan]` trains across `tp-worker` processes (a worker trains on
+`--train-device auto|cpu|cuda`); `train check … --tp-local …` compares the gradients across the
+nodes with one node's and prints which operators divide. The invariants, the wire, the order of a
+step, the tests and their tolerances, and what is not verified are in
+[tensor-parallel-training-review.md](tensor-parallel-training-review.md). In short:
+
+- the coordinator's tape has one operation per exchange (`TrainCluster.Pending`); each worker
+  keeps a tape per recorded operator until its backward; recomputation, accumulation, `--freeze`
+  and `--train-only` (applied by every node from the same patterns), and evaluation work as on one
+  node;
+- the capacity plan is `ShardPlanner` with training costs (16 bytes an element trained, 4 frozen;
+  no KV); activations are not planned;
+- a step sums each node's Σg² for the clip and the finite check, and every node applies the
+  coordinator's clip scale, learning rate and bias corrections; a non-finite step is dropped on
+  every node;
+- checkpoints are the single-node files (every weight and moment whole, assembled by the
+  coordinator) plus `shard-plan.json`; a resume is planned on the checkpoint's capacities (unless
+  `--tp-capacity` is given) and needs the same number of nodes, each able to hold its share;
+- the export is one ordinary patch;
+- a training join gets the same checks as an inference join (the build, the container's identity,
+  its system graph, the arithmetic settings); it carries no weight patch, and `train --patch` with
+  `--tp` is refused by name; requests and answers carry a sequence number and the answer the kind
+  of its request, and any failure between them fails the run.
+
+Deviations from the design above: **every layer norm stays on the coordinator, including a routed
+FFN's on a worker** (inference sends such a worker the residual; training sends it the normed
+input, and the residual too when the experts sit beside a dense FFN), so no layer norm is held by
+two nodes; **per-head q/k norm weights of a divided attention are replicated** (each holder has
+them whole; their gradients are summed into the lowest holder before the clip and its value and
+moments copied to the others after the step), which the design did not mention; **each node's
+state crosses the wire to the coordinator for a checkpoint** rather than being written by each
+node, so the checkpoint is one atomic directory in the single-node format and works without a
+shared file system.
 
 ## Not in the first version
 

@@ -86,7 +86,7 @@ public sealed record TpNodeStatus(int Node, string Address, string Name, long Ca
 /// rows, drafting (no drafter or MTP head is loaded), calibration, taps, vision, plans that
 /// run by visit.
 /// </remarks>
-public sealed class TpCluster : IAsyncDisposable, IDisposable
+public sealed partial class TpCluster : IAsyncDisposable, IDisposable
 {
     private readonly TpCoordinatorLinks _links;
     private bool _disposed;

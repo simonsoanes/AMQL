@@ -38,6 +38,9 @@ public sealed class Trainer
     public const string OptimizerFile = "optimizer.safetensors";
     public const string StateFile = "state.json";
 
+    /// <summary>The shard plan of a tensor-parallel run, in each of its checkpoints.</summary>
+    public const string ShardPlanFile = "shard-plan.json";
+
     internal static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
@@ -163,6 +166,7 @@ public sealed class Trainer
         var session = Stopwatch.StartNew();
         double startSeconds = State.Seconds;
         var trainable = _model.Parameters.Trainable.ToList();
+        var cluster = _model.Cluster;
         _log("start", new
         {
             device = _b.Describe(),
@@ -173,6 +177,10 @@ public sealed class Trainer
             sequences = _train.Count,
             evalSequences = _eval.Count,
         });
+        if (cluster is not null)
+        {
+            _log("cluster", new { nodes = cluster.Nodes, plan = cluster.Plan.Fingerprint, workers = cluster.Describe(), replicated = cluster.Replicated.Count });
+        }
         if (State.Step == 0 && _eval.Count > 0)
         {
             double e0 = Evaluate();
@@ -209,6 +217,7 @@ public sealed class Trainer
             }
             float weight = 1f / targets;
             _model.Parameters.ZeroGrads();
+            cluster?.ZeroGrads();
             double loss = 0;
             bool dropped = false;
             for (int m = 0; m < batches.Count; m++)
@@ -230,23 +239,31 @@ public sealed class Trainer
             if (dropped)
             {
                 _model.Parameters.ZeroGrads();
+                cluster?.ZeroGrads();
                 break;
             }
 
-            // Clip, step.
-            double norm = Math.Sqrt(trainable.Sum(p => _b.SumSquares(p.Grad!)));
+            // Clip, step. Across nodes: replicated weights' gradients summed first, and the
+            // norm over every node's gradients (a replicated weight counted once).
+            cluster?.ReduceReplicated();
+            double squares = trainable.Sum(p => _b.SumSquares(p.Grad!));
+            double norm = Math.Sqrt(cluster is null ? squares : squares + cluster.SumSquares());
             if (!double.IsFinite(norm) || !double.IsFinite(loss))
             {
                 _log("skip", new { step, reason = $"non-finite loss or gradient (loss {loss}, |g| {norm}); the step is not applied" });
                 _model.Parameters.ZeroGrads();
+                cluster?.ZeroGrads();
                 State.Epoch = epoch;
                 State.Cursor = cursor;
                 State.Step = step;
                 continue;
             }
+            bool clip = false;
+            float clipScale = 1f;
             if (O.ClipNorm > 0 && norm > O.ClipNorm)
             {
                 float s = (float)(O.ClipNorm / norm);
+                (clip, clipScale) = (true, s);
                 foreach (var p in trainable)
                 {
                     _b.Axpby(0f, p.Grad!, s, p.Grad!);
@@ -260,6 +277,8 @@ public sealed class Trainer
                 _b.AdamW(p.Value, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
                     (float)O.WeightDecay, bias1, bias2);
             }
+            // Every worker the same step with the same numbers.
+            cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
             _b.Synchronize();
 
             State.Step = step;
@@ -361,16 +380,25 @@ public sealed class Trainer
         Directory.CreateDirectory(partial);
         var sw = Stopwatch.StartNew();
         var trainable = _model.Parameters.Trainable.ToList();
+        var cluster = _model.Cluster;
+        // Across nodes: every weight and moment whole (assembled from the nodes' slices), the
+        // same files as one node writes, and the shard plan beside them.
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
+            cluster is not null ? cluster.Entries("value", "") :
             trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Value.ToArray())).ToList(),
             new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" });
         TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
+            cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] :
             trainable.SelectMany(p => new[]
             {
                 new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
                 new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
             }).ToList(),
             new Dictionary<string, string> { ["format"] = "amql-train-adamw-v1" });
+        if (cluster is not null)
+        {
+            File.WriteAllText(Path.Combine(partial, ShardPlanFile), cluster.Plan.ToJson());
+        }
         File.WriteAllText(Path.Combine(partial, StateFile), JsonSerializer.Serialize(State, Json));
         if (Directory.Exists(final))
         {
@@ -410,8 +438,13 @@ public sealed class Trainer
         }
         Directory.CreateDirectory(partial);
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
+            _model.Cluster is { } cluster ? cluster.Entries("value", "") :
             _model.Parameters.Trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Value.ToArray())).ToList(),
             new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" });
+        if (_model.Cluster is { } run)
+        {
+            File.WriteAllText(Path.Combine(partial, ShardPlanFile), run.Plan.ToJson());
+        }
         File.WriteAllText(Path.Combine(partial, StateFile), JsonSerializer.Serialize(State, Json));
         if (Directory.Exists(dir))
         {
@@ -427,6 +460,40 @@ public sealed class Trainer
     /// <summary>Loads a checkpoint's weights (and moments, when it has them) into the model.</summary>
     public static void Restore(TrainableModel model, string checkpointDir, bool moments)
     {
+        string planFile = Path.Combine(checkpointDir, ShardPlanFile);
+        if (model.Cluster is { } cluster)
+        {
+            // Across nodes: the same plan only (each node is given its part of every weight).
+            if (!File.Exists(planFile))
+            {
+                throw new InvalidDataException($"{checkpointDir} was written by single-node training; it resumes on one node only");
+            }
+            var saved = Inference.Distributed.ShardPlan.FromJson(File.ReadAllText(planFile));
+            if (saved.Fingerprint != cluster.Plan.Fingerprint)
+            {
+                static string Of(Inference.Distributed.ShardPlan p) =>
+                    $"{p.Nodes} nodes, capacities {string.Join(", ", p.Capacities.Select(TrainCluster.Gb))}";
+                throw new InvalidDataException($"{checkpointDir} was written under shard plan {saved.Fingerprint} ({Of(saved)}); " +
+                                               $"these nodes plan {cluster.Plan.Fingerprint} ({Of(cluster.Plan)}). A resume needs the same " +
+                                               "number of nodes; without --tp-capacity it plans on the checkpoint's capacities.");
+            }
+            using var weightFile = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile));
+            string optPath = Path.Combine(checkpointDir, OptimizerFile);
+            using var optFile = moments && File.Exists(optPath) ? SafetensorsFile.Open(optPath) : null;
+            if (optFile is not null)
+            {
+                model.Parameters.AllocateMoments();   // the workers allocated theirs when they joined
+            }
+            cluster.Restore(
+                key => weightFile.Tensors.TryGetValue(key, out var info) ? weightFile.DecodeF32(info)
+                    : throw new InvalidDataException($"the checkpoint has no '{key}': it was trained with other weights selected"),
+                optFile is null ? null : key => optFile.DecodeF32(optFile.Tensors[key]));
+            return;
+        }
+        if (File.Exists(planFile))
+        {
+            throw new InvalidDataException($"{checkpointDir} was written by tensor-parallel training; it resumes on the same nodes (--tp) only");
+        }
         var b = model.Backend;
         using (var weights = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile)))
         {
@@ -497,6 +564,10 @@ public sealed class Trainer
     /// </summary>
     public static int ExportPatch(TrainableModel model, OperandStore store, WeightPatch? startPatch, string path, string? modelId)
     {
+        if (model.Cluster is { } cluster)
+        {
+            return cluster.ExportPatch(path, modelId);
+        }
         var entries = new List<TensorFileWriter.Entry>();
         foreach (var p in model.Parameters.Trainable)
         {
