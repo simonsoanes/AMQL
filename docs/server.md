@@ -158,8 +158,10 @@ device engine (weights, KV cache, graphs), the embedder's session, the adapters,
 is written to disk first, as at shutdown), the operand store and the container. If the batch thread does not
 stop within 10 s its engine is left allocated and the log says so, since freeing it under a running step would
 crash. Von decision and classifier engines hold no device memory of their own and go with the container.
-Whether the device memory really returns to the driver on a CUDA build is still to be checked on a GPU (see
-[Verification](#verification)).
+On an RTX 5090 it does: a distributed Qwen 3.5 4B unloaded and loaded four times left the card at
+7,002-7,004 MiB each time it was unloaded and 16,016 MiB each time it was loaded (the end-to-end run in
+[Tensor parallelism](tensor-parallel.md#end-to-end-through-amql-server-rtx-5090-2026-12-02)). A part that fails to
+free (an engine whose cluster has ended) no longer keeps the rest: the container and store are freed anyway.
 
 **Authorisation.** These routes, and every route below that changes something, need the API key when one is
 set, as every `/v1` route does. With no key set they answer only callers on this machine (loopback); others get
@@ -173,10 +175,24 @@ Clustering is a property of a model at run time: each model has a distribution (
 loads through the cluster when it has one, on this host alone when not. Models with different node sets and
 local models live side by side.
 
-**This build has no cluster engine.** The server talks to one through a small seam (`IClusterBackend` in
-`src/Amql.Server/ClusterBackend.cs`), and the backend chosen in `ClusterBackends.Create` is `NoClusterBackend`:
-every route in this section answers 501 `cluster_not_available`, `--cluster-listen` and a model's `"cluster"`
-in `--config` stop the start with that error, and the server behaves exactly as before.
+**The engine.** On a host with a CUDA device the backend is the tensor-parallel engine (`TpClusterBackend` over
+`TpCluster` and `TpNode`, [Tensor parallelism](tensor-parallel.md)). Without one (`--cpu`, no device, no native
+library) it is `NoClusterBackend`: every route in this section answers 501 `cluster_not_available` with the
+reason, `--cluster-listen` and a model's `"cluster"` in `--config` stop the start with that error, and the server
+behaves exactly as before.
+
+**What a distributed model does not do.** It is a chat model served by the batch scheduler like a local one
+(continuous batching, prompt prefixes kept and rewound, fork-and-vote, contrast, Entail adapters, tools,
+constraints, memory packs, `--kv-format`), with these exceptions, each also listed under `distributed.not_supported`
+in `GET /v1/models/{id}` (with `"speculation": false`, `"kv_disk": false`, `"images": false`):
+
+- no speculative decoding: no drafter or MTP head is loaded across nodes, so suffix drafts do not run either;
+- no prompt state paged to disk (`--kv-disk`, `kv_dir`): a mark cannot be saved from the nodes; kept prompts stay
+  in GPU memory, as without `--kv-disk`;
+- no images: the vision tower does not run across nodes (the model loads, reading text);
+- not served a request at a time: with `--no-batch`, or an adapter that cannot run once per request, the load
+  fails with the reason (a request held for its whole length would hold the device lock across link waits);
+- embeddings, classification and decisions models do not distribute (the load fails with the reason).
 
 ### A model's distribution
 
@@ -211,8 +227,22 @@ every node.
 
 **A cluster that ends on its own** (a link drops, a node fails, a member leaves): the model is unloaded after its
 requests in flight, which fail with the engine's error, and is marked `failed` with `cluster ended: <reason>`.
+The coordinator watches its links, so a node that goes while the model is idle is noticed within a second.
 The next request for it forms the cluster again, and fails with the reason (503 `model_load_failed`) if a node
 is still missing. Nothing retries in the background.
+
+**What every node must share.** Beyond the key and the container (hashes of `index.json` and the system graph),
+the join carries and checks: the AMQL build (a node of another build refuses, naming both), the model as it
+runs (the system graph after the context extension, which the coordinator sends: a node runs the coordinator's
+`max_context`, whatever its own `--max-context` says), the settings that change a node's arithmetic
+(`--batch-bf16`'s `AMQE_GEMM_FROM`, `AMQE_ATTN_ROWS`, `AMQL_RESIDENT_BF16`, `AMQL_GPU_FORMAT` and the like: a
+difference is refused, naming each), the shard plan (KV format and planned context included) and a weight
+patch's hash. The planner counts the bytes a tensor takes on the device (an FP8 or patched tensor as f32).
+
+**Adapters.** A model's Entail adapters run beside it on the coordinator, over its tokens and logits, as for a
+local model; nothing of them goes to the nodes. A distributed model supports them, batched per request as
+usual. (They are not weight patches: amql-server applies none. A weight patch on a distributed model is
+`amql-cli generate --tp … --patch`, sent to every node at the join; see [Tensor parallelism](tensor-parallel.md).)
 
 ### This host as a node
 
@@ -241,23 +271,35 @@ one. They stay listed and load again on their next request. A join that still do
 numbers.
 
 **The device gate.** On a CUDA build, models that do not batch take turns on the device through one process-wide
-lock (`ModelHost.DeviceGate`), and a batching model's scheduler holds it around each device call, because the
-kernels stage through process-wide buffers. That is unchanged for local models. A member's shard work on this
-host takes the same lock around each of its device calls (the backend is handed it), so it interleaves with the
-local models a step at a time and never runs beside them. The lock must not be held while waiting on a link:
-two hosts that each coordinate a model the other is a member of would otherwise each hold their lock while
-waiting for the other's shard. The engine releases it around an exchange; that is a requirement on the engine
-behind the seam, which the server cannot enforce.
+lock (`ModelHost.DeviceGate`): a request holds it for its whole length. A batching model's scheduler holds it
+around each device call (a step, a prefill, a mark, a rewind, a fork…), so models interleave a step at a time.
+Nothing else takes it: loads, warm-up, unloads and sequence releases run without it, for local and distributed
+models alike. That is unchanged for local models. With clusters:
+
+- the scheduler takes the lock through `ModelHost.DeviceTurns` (a `TpDeviceGate` over the same semaphore), which
+  records which thread holds it;
+- a distributed engine lets the lock go around every wait on a link (an operator's partial, a worker's
+  acknowledgement, the links' own lock while the heartbeat has them) and takes it back after, when the waiting
+  thread is the one holding it; the device work between waits is done under it;
+- a member's shard work takes the lock around each operation it runs, and lets it go while it waits for an
+  operator's input.
+
+So the lock is never held while a link is waited on: two hosts that each coordinate a model the other is a member
+of would otherwise each hold their lock waiting for the other's shard. `ServerClusterTests` runs exactly that, in
+one process (both servers share the one lock, the harder case): with the release removed it deadlocks (the test
+times out after 3 minutes); with it, every request finishes. Holding the lock for a whole request is why a
+distributed model is never served a request at a time. A model's device work that runs without the lock (its
+load, its warm-up) runs beside other models' as it always has.
 
 ### The seam
 
 `IClusterBackend` (`StartNodeAsync`, `FormAsync`, `Memberships`, `LeaveAsync`, `MembershipEnded`, `Listening`,
 `Available`) and `IDistributedModel` (`PlanJson`, `PlanText`, `Nodes`, `CreateSession`, `Ended`,
-`ReleaseAsync`) are what the engine is adapted to; `IClusterHost` (`UnloadIdleModelAsync`) and
-`ClusterKeyRing` are what the server gives it. `CreateSession(plan, store)` returns the session the model's
-generator runs on in place of the local one; `ModelHost.Load(..., sessions)` takes it. Wiring an engine in is
-one line, in `ClusterBackends.Create`. The tests drive every route and state through an in-memory backend
-(`ServerModelRegistryTests`).
+`ReleaseAsync`, `RunsOnBatchScheduler`) are what the engine is adapted to; `IClusterHost` (`UnloadIdleModelAsync`)
+and `ClusterKeyRing` are what the server gives it. `CreateSession(plan, store)` returns the session the model's
+generator runs on in place of the local one; `ModelHost.Load(..., sessions)` takes it. `ClusterBackends.Create`
+picks `TpClusterBackend` (`src/Amql.Server/TpClusterBackend.cs`) when the engine can run. The route and state
+tests drive an in-memory backend (`ServerModelRegistryTests`); `ServerClusterTests` drives the real one (GPU).
 
 ## Concurrency
 

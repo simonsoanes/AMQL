@@ -47,7 +47,7 @@ public sealed class Vindex3Container : IDisposable
     /// memory changes.</param>
     public static Vindex3Container Open(string root, ContextExtension? context = null)
     {
-        context ??= ContextExtension.Requested;
+        context = ReferenceEquals(context, ContextExtension.AsTrained) ? null : context ?? ContextExtension.Requested;
         IReadOnlyList<string> contextNotes = Array.Empty<string>();
         var indexPath = Path.Combine(root, "index.json");
         if (!File.Exists(indexPath))

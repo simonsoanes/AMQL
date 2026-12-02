@@ -229,7 +229,7 @@ internal static class ManagementRoutes
     {
         if (!backend.Available)
         {
-            throw new ApiException(501, NoClusterBackend.Why, "not_implemented", "cluster_not_available");
+            throw new ApiException(501, NoClusterBackend.ReasonOf(backend), "not_implemented", "cluster_not_available");
         }
     }
 

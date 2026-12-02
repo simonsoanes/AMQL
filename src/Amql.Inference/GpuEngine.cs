@@ -3850,6 +3850,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             Native.amqe_sync(_engine);
             DropPasses();
+            FreeTpSchedule();   // a distributed engine's captured segments (GpuEngine.Shard.cs); none otherwise
         }
         if (_visits is { } visits)
         {

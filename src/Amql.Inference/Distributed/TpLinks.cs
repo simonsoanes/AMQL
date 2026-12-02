@@ -46,16 +46,49 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
     private long _exchanges, _exchangeTicks, _sendStarted;
     private int _awaiting;
 
-    public TpCoordinatorLinks(IReadOnlyList<TpPeerLink> peers, NativeBuffer send, int hidden, TimeSpan replyTimeout, TimeSpan heartbeat)
+    // The host's device lock, given up around every wait on a link (null: none, as on the command line).
+    private readonly TpDeviceGate? _device;
+
+    // Told once when the links fail (a pass failed, a link dropped), not when they are disposed.
+    private readonly Action<Exception>? _onFault;
+    private int _faultTold;
+
+    // Notices a link that dropped while the cluster is idle, within a second.
+    private readonly Timer? _watch;
+
+    public TpCoordinatorLinks(IReadOnlyList<TpPeerLink> peers, NativeBuffer send, int hidden, TimeSpan replyTimeout, TimeSpan heartbeat,
+        TpDeviceGate? device = null, Action<Exception>? onFault = null)
     {
         _peers = peers.ToArray();
         _send = send;
         _hidden = hidden;
         _replyTimeout = replyTimeout;
         _heartbeatEvery = heartbeat;
+        _device = device;
+        _onFault = onFault;
         if (heartbeat > TimeSpan.Zero && _peers.Length > 0)
         {
             _heartbeat = new Timer(_ => Heartbeat(), null, heartbeat, heartbeat);
+        }
+        if (onFault is not null && _peers.Length > 0)
+        {
+            _watch = new Timer(_ => Watch(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        }
+    }
+
+    private void Watch()
+    {
+        if (_disposed || _fault is not null)
+        {
+            return;
+        }
+        foreach (var p in _peers)
+        {
+            if (p.Link.Fault is { } lost)
+            {
+                Fault(new TpException($"node {p.Node} ({p.Address}): the link dropped ({lost.Message})", lost));
+                return;
+            }
         }
     }
 
@@ -86,6 +119,11 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
     public void Fault(Exception cause)
     {
         _fault ??= cause;
+        if (!_disposed && _onFault is not null && Interlocked.Exchange(ref _faultTold, 1) == 0)
+        {
+            var first = _fault;
+            ThreadPool.QueueUserWorkItem(_ => _onFault(first));
+        }
     }
 
     private TpPeerLink Peer(int node) => _peers[node - 1];
@@ -93,7 +131,12 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
     public void Call(in TpCall call)
     {
         ThrowIfFaulted();
-        Monitor.Enter(_gate);
+        if (!Monitor.TryEnter(_gate))
+        {
+            // The heartbeat has the links: wait for it without the device lock.
+            using var yielded = _device?.Yield() ?? default;
+            Monitor.Enter(_gate);
+        }
         bool keep = false;
         try
         {
@@ -104,6 +147,7 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
                 var p = _peers[i];
                 writes[i] = p.Link.WriteAsync(p.SendRegion!, 0, p.Remote, 0, length, TpWire.NoteCall);
             }
+            using var waiting = _device?.Yield() ?? default;
             Task.WaitAll(writes);
             foreach (var p in _peers)
             {
@@ -123,8 +167,9 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
         catch (Exception e)
         {
-            Fault(e);
-            throw e as TpException ?? new TpException($"a {call.Kind} on the workers failed: {e.Message}", e);
+            var failed = e as TpException ?? new TpException($"a {call.Kind} on the workers failed: {e.Message}", e);
+            Fault(failed);
+            throw failed;
         }
         finally
         {
@@ -162,8 +207,9 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
         catch (Exception e)
         {
-            Fault(e);
-            throw new TpException($"sending layer {layer}'s input failed: {e.Message}", e);
+            var failed = new TpException($"sending layer {layer}'s input failed: {e.Message}", e);
+            Fault(failed);
+            throw failed;
         }
     }
 
@@ -172,6 +218,7 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         var p = Peer(node);
         try
         {
+            using var waiting = _device?.Yield() ?? default;
             p.Pending?.GetAwaiter().GetResult();
             p.Pending = null;
             uint note = Wait(p);
@@ -187,8 +234,10 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
         catch (Exception e)
         {
-            Fault(e);
-            throw e as TpException ?? new TpException($"node {node} ({p.Address}): {e.Message}", e);
+            // The fault names the node: it is what the cluster's end reports.
+            var failed = e as TpException ?? new TpException($"node {node} ({p.Address}): {e.Message}", e);
+            Fault(failed);
+            throw failed;
         }
         if (--_awaiting == 0)
         {
@@ -261,6 +310,7 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
         _disposed = true;
         _heartbeat?.Dispose();
+        _watch?.Dispose();
         lock (_gate)
         {
             foreach (var p in _peers)
@@ -290,13 +340,15 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     private readonly LocalRegion _inboxRegion, _outboxRegion;
     private readonly TimeSpan _timeout;
     private readonly CancellationToken _stop;
+    private readonly TpDeviceGate? _device;
     private RemoteRegion _remote;
 
-    public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop)
+    public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop, TpDeviceGate? device = null)
     {
         _link = link;
         _timeout = timeout;
         _stop = stop;
+        _device = device;
         long bytes = TpWire.BufferBytes(rows, hidden);
         _inbox = TpWire.Allocate(bytes);
         _outbox = TpWire.Allocate(bytes);
@@ -338,7 +390,11 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
 
     public IntPtr ReceiveData(int layer, bool ffn, int rows)
     {
-        uint note = Wait();
+        uint note;
+        using (_device?.Yield() ?? default)
+        {
+            note = Wait();
+        }
         if (note != TpWire.NoteData)
         {
             throw new InvalidDataException($"notification {note} where layer {layer}'s input was due");
@@ -398,7 +454,17 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
             }
             try
             {
-                engine.ShardExecute(call);
+                // The node's device work under the host's lock, as a local model's steps are;
+                // ReceiveData lets it go while the pass waits for an operator's input.
+                _device?.Enter();
+                try
+                {
+                    engine.ShardExecute(call);
+                }
+                finally
+                {
+                    _device?.Exit();
+                }
                 seen?.Invoke(call);
                 if (!call.RunsLayers || !holdsAny)
                 {

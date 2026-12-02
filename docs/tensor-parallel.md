@@ -1,17 +1,19 @@
 # Tensor parallelism
 
 **Status (2026-12-02):** inference is built — the split, capacity planning, the node service
-and command line, and the distributed engine (see [Built](#built-2026-12-02) at the end for what
-exists, what deviates from this design and what was measured). The server routes are separate
-work; training is not started.
+and command line, the distributed engine (see [Built](#built-2026-12-02) at the end for what
+exists, what deviates from this design and what was measured) and its use by `amql-server`, with
+the handshake's full identity check, weight patches sent to the nodes and decode steps captured
+between exchanges (see [The server, the handshake, patches and captured segments](#the-server-the-handshake-patches-and-captured-segments-2026-12-02)).
+Training is separate work.
 
 | Section | Status |
 |---|---|
 | The split | done (`ShardPlanner`, `ShardSlicer`, `WeightLoader.WithSlices`) |
-| Capacity | done (`ShardPlanner.Build`, `ShardPlan`, `--tp-plan`) |
-| Nodes and transport | node service and command line done (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`); the `amql-server` routes are separate work |
-| Inference | done, uncaptured steps (as planned for the first version) |
-| Training | not started |
+| Capacity | done (`ShardPlanner.Build`, `ShardPlan`, `--tp-plan`); bytes counted as on the device |
+| Nodes and transport | done: node service and command line (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`) and the `amql-server` routes (`TpClusterBackend`) |
+| Inference | done; decode steps captured between exchanges |
+| Training | separate work |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -146,7 +148,7 @@ first version, by name: saving and restoring marks (KV paging), KV downloads, th
 head, calibration (Grams), residual taps.
 
 The whole-step CUDA graph cannot span an exchange, so a *distributed* model's steps run uncaptured
-in the first version; capturing the segments between exchanges is the known next optimisation.
+in the first version; the segments between exchanges are now captured (see [Captured segments](#captured-segments)).
 
 **A model that is not distributed is untouched.** It keeps the whole-step captured graph, the fused
 norms and the projections that write straight into the residual, exactly as today: the distributed
@@ -218,7 +220,7 @@ reads through a sliced `WeightLoader`, so the engine's upload code is unchanged:
   written to the device; a 4-bit column cut must fall on a block boundary (head widths and 32-row
   FFN units make it so) and is refused by name otherwise;
 - f32, FP8 or patched tensors take the managed path: rows read through the map, a patch's delta cut
-  the same way (patches are sliced; `--tp` with `--patch` is refused in the CLI only because the nodes
+  the same way (patches are sliced; the coordinator now sends the patch file to every node at the join, see [Weight patches](#weight-patches); before, `--tp` with `--patch` was refused because the nodes
   would each need the patch file);
 - quantising at load (`AMQL_GPU_FORMAT` over a BF16 container) is refused: a slice's NVFP4 scales
   would differ from the whole tensor's.
@@ -250,8 +252,8 @@ a pass marks the cluster failed (a worker left mid-pass cannot be put back in st
   the residual and the FFN's own norms run on the holder. Only the joined branch comes back.
 - **Uneven bytes per unit:** a whole attention (q/k norm over every head, sinks, a relative bias, an
   indexer, any conditioning) is planned as one unit of its weights plus its whole KV cache.
-- **Not in this version:** capturing graphs between exchanges; mirroring `SaveMark`/`RestoreMark`
-  (refused); a coordinator-side `--patch` (refused in the CLI). The node's container is found by its
+- **Not in this version:** capturing graphs between exchanges (done since, see below); mirroring `SaveMark`/`RestoreMark`
+  (refused); a coordinator-side `--patch` (done since). The node's container is found by its
   path, then by folder name under `--containers` (`TpNodeOptions.ContainerRoots`).
 
 ### Measured
@@ -324,9 +326,157 @@ process) fails 43 tests with a sticky illegal address in `ministral` on the desi
 well as here; each class passes alone. That is an existing isolation problem between those tests,
 not this work.
 
+## The server, the handshake, patches and captured segments (2026-12-02)
+
+### amql-server
+
+`TpClusterBackend` (`src/Amql.Server/TpClusterBackend.cs`) is the server's cluster engine
+([server.md](server.md#clusters)); `ClusterBackends.Create` picks it on a host with a CUDA device.
+
+- **Node:** `--cluster-listen` starts a `TpNode` whose keys are the server's key ring, read at every
+  join (`TpNodeOptions.Keys`): a key set or cleared at run time counts for the next join, and a node
+  may hold several named keys. The node proves itself under each key it holds (one HMAC each) and the
+  coordinator needs one to be its own; the coordinator's proof then names the key, which the membership
+  reports. Before a shard loads, the node makes room (`TpNodeOptions.MakeRoom`): idle local models are
+  unloaded, least recently used first, until the device has the shard's bytes and a 512 MiB margin, or
+  the join is refused with the numbers ("this node has 3.10 GiB free on its device and the shard needs
+  5.20 GiB, after unloading a, b").
+- **Coordinator:** a model's distribution forms a `TpCluster` with the model's context extension and
+  the host's device gate; the model's `DecodeSession` runs on the cluster's engine
+  (`UseDeviceEngine(owns: false)`) and its generator, adapters and batch scheduler are built over it as
+  for a local model. `GET …/cluster` gives the plan (`ShardPlan.ToJson`, `Describe`) and each node's
+  state (`ready`, `lost` when its link dropped, `failed`) and bytes.
+- **Ending:** `TpCluster.Ended` is raised once when a pass fails on a node or a node's link drops; the
+  coordinator's links check every second, so a node that goes while the model is idle ends the cluster
+  within a second rather than at the next ping. A member's `DELETE` ends its link, so its coordinator
+  sees the same. `TpNode.MembershipEnded` reports a membership's end on the node.
+- **Freeing:** releasing a sequence on an ended cluster frees it here and no longer throws, and
+  `ModelHost.Dispose` frees every part even when one fails, so an unload after a node has gone frees
+  the container and the engine.
+
+### The device gate
+
+`TpDeviceGate` wraps the server's device lock and records which thread took it. The scheduler takes
+it through `ModelHost.DeviceTurns`; `TpCoordinatorLinks` lets it go around every wait (a worker's
+acknowledgement, an operator's partial, the links' own lock while the heartbeat holds it) when the
+waiting thread holds it; a worker's `Run` takes it around each operation's device work and lets it go
+while it waits for an operator's input. After a wait the engine sets its own launch setting again
+(the native library's PDL switch is process-wide, and another engine may have run meanwhile). The CLI
+passes no gate and nothing changes there.
+
+### What a join checks
+
+The join carries, beyond the container identity and the plan's fingerprint, what changes the
+computation without changing the plan's geometry (`TpComputation`):
+
+| What | How | A difference |
+|---|---|---|
+| the build | the assembly's informational version (it carries the commit), also in the query | refused: "this node runs AMQL X and the coordinator Y: every node of a cluster must run the same build" |
+| positions and rotary settings, the context | the system graph as it opened, after the context extension, hashed; the extension itself is sent and every node opens the container with it (`ContextExtension.AsTrained` when there is none, whatever the node's `--max-context`) | refused: the graph differs |
+| KV format, planned context, sequences | in the plan (as before) | refused: another plan |
+| prefill precision | mirrored with every change (`ExactPrefill`), as before | — |
+| settings that change a node's sums | `AMQE_GEMM_FROM` (`--batch-bf16`), `AMQE_ATTN_ROWS`, `AMQE_SIDE`, `AMQL_ATTENTION_SCRATCH_MB`, `AMQL_RESIDENT_BF16`, `AMQL_GPU_FORMAT`, `AMQL_GPU_FORMAT_HEAD` | refused, naming each with both values |
+| the weights | the container's identity; a patch's SHA-256 and length | refused: "the weight patch arrived damaged" |
+
+The protocol's magic is now `AMQLTP02`, so a node of the first version refuses the hello ("not a
+tensor-parallel hello of this protocol").
+
+**Bytes on the device.** The planner counted the stored bytes; it now counts what the engine
+uploads (`TpCluster.DeviceBytes`): raw 4-bit tensors as stored with their block scales, BF16 as
+stored, and every other form as f32 (FP8 projections are widened: 4 bytes an element, not 1), a
+patched tensor as f32 too. `StoredBytes` stays for what the file holds.
+
+### Weight patches
+
+`TpClusterOptions.PatchPath` (and `--patch` with `--tp` on `generate`): the coordinator reads the patch
+file, runs its own shard under it, and sends it to every node right after the join, in setting-up
+messages of up to 1 MiB (`TpMessage.PatchChunk`); the node reads it whole, checks its SHA-256, loads
+it and slices it with its shard (`WeightLoader(store, patch).WithSlices`, as patched tensors already
+were). amql-server has no weight patches: a model's adapters are Entail programs that run on the
+coordinator over tokens and logits, so a distributed model runs them as a local one does.
+
+### Captured segments
+
+A decode step (`StepInPlace`, on the coordinator and on each worker) is cut at its host work: the
+sync and send of an operator's input, the wait for each partial, a worker's wait for its input and
+its reply. The launches between two such points are a segment, captured with `amqe_pass_begin/end`
+the first time a batch steps (`StepSegments` records passes and host actions in order) and replayed
+with `amqe_pass_run` after, the host actions run between them. They are stale when the local step
+graph would be (`_graphReady` false: a cache grown, a rope chosen, row-invariance or the kept hidden
+state changed, another batch), and the shard paths now report KV growth there. Prefills and verifies
+run uncaptured, as before. `AMQL_TP_GRAPHS=0` turns it off. No native change.
+
+Measured on the one RTX 5090 (`bench --prompt-tokens 64 --steps 128 --repeat 3`, best of 3, each
+configuration twice, interleaved):
+
+| | Off (`AMQL_TP_GRAPHS=0`) | On |
+|---|---|---|
+| qwen3.5-0.8b, 2 processes (`--tp-local 0`) | 48.8 / 49.2 tok/s, 324 / 321 µs an exchange | 51.8 / 52.2 tok/s, 315 / 304 µs |
+| qwen3.5-4b, 2 processes | 32.3 / 32.3 tok/s, 421 / 420 µs | 33.8 / 35.3 tok/s, 421 / 397 µs |
+| qwen3.5-0.8b, 2 nodes in one process (a test harness, one CUDA context) | 72.6-81.6 tok/s, 174-202 µs | 72.5-86.1 tok/s, 165-202 µs |
+| qwen3.5-4b, 2 nodes in one process | 50.2-52.3 tok/s, 230-243 µs | 50.2-55.8 tok/s, 213-239 µs |
+
+It pays, but little: 3-9%, not the ~280 µs of launches the first version's timing suggested. With
+`AMQL_TP_TIMING=1` and the segments on, the worker's FFN exchange is ~155 µs waiting for its input,
+~151 µs from its segment's launch to the end of its sync, ~105 µs for the reply's write; the
+coordinator ~103 µs to stage its input and ~265 µs waiting. A few kernels of a shard take a few
+microseconds on the device; most of the time is two processes taking turns on one GPU (a context
+switch each way) and the loopback link, which no capture removes. In one process (one context) an
+exchange is ~180 µs either way. It stays on: it is safe under the tests (every GPU test steps
+batches, marks, rewinds and verifies through it) and it is a gain; a link with lower latency or a GPU
+per node is where the rest is.
+
+### The local path, again
+
+`scripts/tp-local-path-check.sh`, the base commit (2ee3fab) built from its own tree, then this build,
+then the base again: the same four checksums (`61903d9638b2ebf0`, `0ba346f870114499` decode;
+`ce620150700a31e1`, `70918af478f94c89` profiled). Decode tok/s, 5 runs: 0.8B before 648-662, after
+638-653, before again 649-668; 4B before 168-170, before again 165-170, after 134-168 in the
+scripted run (disturbed: two runs at 134 and 138), re-run twice 169.8-171.0 and 163-170. Batches of
+1/2/4/8: 0.8B 684/1273/1886/1727 before, 686/1265/1879/1753 after, 679/1263/1832/1704 before again;
+4B 173.0/320.4/573.5/689.4, 173.4/322.4/574.0/692.3, 173.1/322.4/577.7/688.5. The local path's code is
+unchanged but for one line freeing a distributed engine's passes at dispose.
+
+### End to end through amql-server (RTX 5090, 2026-12-02)
+
+Server A (`--model small=qwen3.5-0.8b --cluster-listen 127.0.0.1:7101`) and server B (no model,
+`--cluster-listen 127.0.0.1:7201`) as two processes on the one GPU, key from `AMQL_CLUSTER_KEY`,
+`--kv-format f32`; `PUT /v1/models/dist` with qwen3.5-4b and `"cluster": {"nodes": ["127.0.0.1:7201"],
+"context": 8192}` on A:
+
+- formed in 6.3 s: node 0 4.36 GB, node 1 4.64 GB (linear attention whole on one node or the other,
+  attention and FFNs split); `GET /v1/models/dist` reports `speculation: false`, `kv_disk: false`,
+  `images: false` and the list; B's `GET /v1/cluster` the membership (model, key `default`, bytes).
+- 60 greedy tokens of "Explain in two sentences why the sky is blue." through the cluster, with a
+  request to the local 0.8B at the same time: the same text, byte for byte, as A gave after the
+  distribution was removed and the 4B ran on A alone, and again after the cluster was formed anew.
+- `DELETE /v1/models/dist/cluster`: GPU memory 15,856 → 7,002 MiB (both shards freed; B's membership
+  gone); four unload/load cycles after: 7,002-7,004 MiB unloaded, 16,016 MiB loaded, every time.
+  (Windows reports no per-process figure, so this is the card's total.)
+- a key B does not hold: 503 "node 1 (127.0.0.1:7201) did not prove the cluster key (it holds another
+  key)"; B's key cleared at run time: 503 "… refused: this node has no cluster key set and refuses every
+  join"; set again with `PUT /v1/cluster/key`: the next load formed.
+- B killed 5 s into a 1,500-token reply: the request failed with the link's error, the model went
+  `failed` with "cluster ended: …"; the next request failed 503 (B cannot be reached); with B started
+  again the next request formed the cluster and was answered; the local model served throughout.
+
+### Checks
+
+- `TensorParallelTests` (CPU): several named keys and keys changed at run time; a node of another build
+  refuses with both versions; differing settings are named; the planner counts device bytes (an FP8
+  tensor 4 bytes an element, a patch widening BF16).
+- `TensorParallelGpuTests`: a patch and a context extension (linear, 4x) reach every node: the cluster's
+  logits equal a single engine's under the same patch and extension, and differ from the unpatched.
+- `ServerClusterTests` (GPU, in-process servers): two servers each coordinating a model the other holds a
+  shard of, with a local model beside, 36 greedy requests at once, every reply equal to a local server's
+  (deadlocks with the gate's release removed); no key, a wrong key and a named key; a member leaving
+  marks the model failed with the reason and the next request forms it again; removing the distribution
+  frees the member's shard and the model serves alone; making room unloads idle models in turn or refuses
+  with the numbers.
+
 ## Not in the first version
 
 Finding nodes automatically (addresses are given to the API; the key decides who may be joined);
 encrypted links; dividing routed experts and linear attention inside a layer; visit plans; CPU inference workers;
-weights streamed to a node without the container; a shared-memory link for local workers; captured
-graphs between exchanges; half-precision activations on the wire.
+weights streamed to a node without the container; a shared-memory link for local workers;
+half-precision activations on the wire; capturing prefills and verifies between exchanges.

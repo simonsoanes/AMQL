@@ -109,9 +109,10 @@ public static class InferenceRunner
         var session = new DecodeSession(plan, store, patch, options?.WeightWorkingSet);
         if (Program.DistributedEngine is { } distributed)
         {
-            if (patch is not null)
+            if ((patch is null) != (Program.DistributedPatch is null))
             {
-                throw new CliException("--patch with --tp: a weight patch on a distributed model is not supported yet");
+                // The cluster's weights are what it formed with: --patch on the command reaches every node then.
+                throw new CliException("a distributed engine runs the patch it was formed with, and this command's patch is another");
             }
             session.UseDeviceEngine(distributed, owns: false);   // the cluster owns it
         }

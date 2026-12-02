@@ -433,7 +433,7 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
             {
                 if (!Backend.Available)
                 {
-                    throw new ClusterException(NoClusterBackend.Why);
+                    throw new ClusterException(NoClusterBackend.ReasonOf(Backend));
                 }
                 var key = d.ResolveKey(Keys);
                 Log($"{spec.Id}: forming its cluster over {string.Join(", ", d.Nodes.Select(n => n.Address))}");
@@ -454,6 +454,11 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 };
             }
             host = _loader.Load(spec, path, cluster is null ? null : cluster.CreateSession);
+            if (cluster is { RunsOnBatchScheduler: true } && host.Generator?.Batch is null)
+            {
+                throw new ClusterException("a distributed model is served by the batch scheduler alone, and this one " +
+                    (host.Generator is { } g ? $"would not batch ({g.BatchRefusal})" : "does not generate (only chat models run across nodes)"));
+            }
         }
         catch (Exception e)
         {

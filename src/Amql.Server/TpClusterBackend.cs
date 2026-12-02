@@ -1,0 +1,257 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json.Nodes;
+using Amql.Inference;
+using Amql.Inference.Distributed;
+using Amql.Vindex3;
+
+namespace Amql.Server;
+
+/// <summary>
+/// The cluster backend over the tensor-parallel engine (<see cref="TpCluster"/>, <see cref="TpNode"/>;
+/// docs/tensor-parallel.md). A model's distribution forms a <see cref="TpCluster"/> whose coordinator
+/// engine the model's generator and batch scheduler run on as on a local engine; this host's node
+/// endpoint is a <see cref="TpNode"/> that proves the server's key ring, makes room by unloading idle
+/// local models, and runs its members' device work under the server's device lock.
+/// </summary>
+public sealed class TpClusterBackend : IClusterBackend
+{
+    private TpNode? _node;
+    private ClusterNodeOptions? _nodeOptions;
+
+    /// <summary>Whether this process can run the engine: a CUDA device and the native library.</summary>
+    public static bool EngineAvailable(out string? why)
+    {
+        why = null;
+        try
+        {
+            if (!CudaShim.Enabled)
+            {
+                why = "no CUDA device (a distributed model runs on the GPU engine)";
+                return false;
+            }
+            GpuEngine.DeviceMemory();
+            return true;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or InvalidOperationException or BadImageFormatException)
+        {
+            why = $"the GPU engine cannot be loaded ({e.Message})";
+            return false;
+        }
+    }
+
+    public bool Available => true;
+
+    public string? Listening => _node?.EndPoint.ToString();
+
+    public IReadOnlyList<ClusterMembership> Memberships => _node?.Memberships.Select(Describe).ToList() ?? [];
+
+    public event Action<ClusterMembership, string>? MembershipEnded;
+
+    private static ClusterMembership Describe(TpMembership m) =>
+        new(m.Id.ToString("N"), m.Model, m.Identity, m.Coordinator, m.Bytes, m.Capacity, m.KeyName, new DateTimeOffset(m.Joined, TimeSpan.Zero));
+
+    // One TpDeviceGate per semaphore: it records which thread holds the lock through it.
+    private static readonly ConditionalWeakTable<SemaphoreSlim, TpDeviceGate> Gates = new();
+
+    /// <summary>The device gate over <paramref name="semaphore"/> (the server's is <see cref="ModelHost.DeviceTurns"/>).</summary>
+    internal static TpDeviceGate GateOver(SemaphoreSlim semaphore) =>
+        ReferenceEquals(semaphore, ModelHost.DeviceGate) ? ModelHost.DeviceTurns : Gates.GetValue(semaphore, s => new TpDeviceGate(s));
+
+    private static void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
+
+    public Task StartNodeAsync(ClusterNodeOptions options, CancellationToken cancel)
+    {
+        if (_node is not null)
+        {
+            throw new InvalidOperationException("the node endpoint is already open");
+        }
+        _nodeOptions = options;
+        var node = TpNode.Start(options.Listen, new TpNodeOptions
+        {
+            // Read at each join: a key set or cleared at run time counts for the next one.
+            Keys = () => options.Keys.Keys.Select(k => KeyValuePair.Create(k.Name, Encoding.UTF8.GetString(k.Secret))).ToList(),
+            DefaultCapacityBytes = options.DefaultCapacity,
+            DeviceGate = GateOver(options.DeviceGate),
+            MakeRoom = (bytes, ct) => MakeRoomAsync(options.Host, bytes, ct),
+            Log = Log,
+        });
+        node.MembershipEnded += (m, reason) => MembershipEnded?.Invoke(Describe(m), reason);
+        _node = node;
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Unloads idle local models, least recently used first, until the device has
+    /// <paramref name="bytes"/> free; null when it has, else why not, with the numbers.</summary>
+    public static async Task<string?> MakeRoomAsync(IClusterHost host, long bytes, CancellationToken cancel)
+    {
+        var unloaded = new List<string>();
+        while (true)
+        {
+            long free = GpuEngine.DeviceMemory().Free;
+            if (free >= bytes)
+            {
+                if (unloaded.Count > 0)
+                {
+                    Log($"cluster: made room for a shard of {Gb(bytes)} by unloading {string.Join(", ", unloaded)}");
+                }
+                return null;
+            }
+            if (await host.UnloadIdleModelAsync(cancel) is not { } id)
+            {
+                return $"this node has {Gb(free)} free on its device and the shard needs {Gb(bytes)}" +
+                       (unloaded.Count > 0 ? $", after unloading {string.Join(", ", unloaded)}" : "; no idle local model is left to unload");
+            }
+            unloaded.Add(id);
+        }
+    }
+
+    private static string Gb(long bytes) => (bytes / (double)(1L << 30)).ToString("F2", CultureInfo.InvariantCulture) + " GiB";
+
+    public async Task<IDistributedModel> FormAsync(ClusterFormRequest request, CancellationToken cancel)
+    {
+        var peers = new List<TpPeer>();
+        foreach (var p in request.Peers)
+        {
+            peers.Add(new TpPeer { EndPoint = await ResolveAsync(p.Address, cancel), CapacityBytes = p.Capacity });
+        }
+        var options = new TpClusterOptions
+        {
+            CoordinatorCapacityBytes = request.CoordinatorCapacity ?? _nodeOptions?.DefaultCapacity,
+            Context = request.Context,
+            DeviceGate = GateOver(request.DeviceGate),
+            Model = request.ModelId,
+            Log = line => Log($"{request.ModelId}: {line.TrimEnd()}"),
+        };
+        long planned = request.PlannedContext ?? ModelContext(request.ContainerPath, request.Context);
+        TpCluster cluster;
+        try
+        {
+            cluster = await TpCluster.FormAsync(request.ContainerPath, options, peers, Encoding.UTF8.GetString(request.Key.Secret), planned, cancel);
+        }
+        catch (Exception e) when (e is TpException or ShardPlanException or UnsupportedOperatorException or ContainerException or IOException)
+        {
+            throw new ClusterException(e.Message);
+        }
+        Log($"{request.ModelId}: formed over {cluster.Plan.Nodes} nodes (plan {cluster.Plan.Fingerprint}, {planned:N0} tokens planned): " +
+            string.Join(", ", cluster.Nodes.Select(n => $"node {n.Node} {n.Address} {Gb(n.Bytes)}")));
+        return new TpDistributedModel(cluster, request);
+    }
+
+    /// <summary>The context the model runs at (its trained one, or its extension's).</summary>
+    private static long ModelContext(string path, ContextExtension? context)
+    {
+        using var container = Vindex3Container.Open(path, context);
+        var component = container.Graph?.Components.FirstOrDefault(c => c.Role == ComponentRole.PrimaryText);
+        return component?.Execution?.ContextLength ?? 8192;
+    }
+
+    private static async Task<EndPoint> ResolveAsync(string address, CancellationToken cancel)
+    {
+        if (IPEndPoint.TryParse(address, out var ip) && ip.Port != 0)
+        {
+            return ip;
+        }
+        int colon = address.LastIndexOf(':');
+        if (colon > 0 && int.TryParse(address[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out int port))
+        {
+            string host = address[..colon];
+            var addresses = await Dns.GetHostAddressesAsync(host, cancel);
+            var v4 = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses.FirstOrDefault()
+                ?? throw new ClusterException($"'{host}' has no address");
+            return new IPEndPoint(v4, port);
+        }
+        throw new ClusterException($"'{address}' is not host:port");
+    }
+
+    public async Task<bool> LeaveAsync(string membershipId, CancellationToken cancel)
+    {
+        if (_node is null || !Guid.TryParseExact(membershipId, "N", out var id) && !Guid.TryParse(membershipId, out id))
+        {
+            return false;
+        }
+        if (!_node.Leave(id))
+        {
+            return false;
+        }
+        // Its thread frees the shard as the link closes.
+        for (int i = 0; i < 600 && _node.Memberships.Any(m => m.Id == id); i++)
+        {
+            await Task.Delay(50, cancel);
+        }
+        return true;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_node is { } node)
+        {
+            _node = null;
+            await node.DisposeAsync();
+        }
+    }
+}
+
+/// <summary>A model formed across its nodes, as the coordinator holds it.</summary>
+internal sealed class TpDistributedModel : IDistributedModel
+{
+    private readonly TpCluster _cluster;
+    private readonly ClusterFormRequest _request;
+    private int _released;
+
+    public TpDistributedModel(TpCluster cluster, ClusterFormRequest request)
+    {
+        _cluster = cluster;
+        _request = request;
+        cluster.Ended += reason => Ended?.Invoke(reason);
+        if (cluster.Fault is { } early)
+        {
+            ThreadPool.QueueUserWorkItem(_ => Ended?.Invoke(early.Message));
+        }
+    }
+
+    public TpCluster Cluster => _cluster;
+
+    public bool RunsOnBatchScheduler => true;
+
+    public JsonNode PlanJson => JsonNode.Parse(_cluster.Plan.ToJson())!;
+
+    public string PlanText => _cluster.Plan.Describe();
+
+    public IReadOnlyList<ClusterNodeState> Nodes
+    {
+        get
+        {
+            var faults = _cluster.LinkFaults;
+            bool failed = _cluster.Fault is not null;
+            return _cluster.Nodes.Select(n => new ClusterNodeState(
+                n.Node == 0 ? "coordinator" : _request.Peers[n.Node - 1].Address,
+                n.Node == 0 ? (failed ? "failed" : "ready") : faults[n.Node] is not null ? "lost" : failed ? "failed" : "ready",
+                n.Bytes, n.CapacityBytes)).ToList();
+        }
+    }
+
+    public DecodeSession CreateSession(ComponentOpPlan plan, OperandStore store)
+    {
+        var session = new DecodeSession(plan, store);
+        session.UseDeviceEngine(_cluster.Engine, owns: false);   // the cluster owns it, and frees it at release
+        return session;
+    }
+
+    public event Action<string>? Ended;
+
+    public Task ReleaseAsync(CancellationToken cancel)
+    {
+        if (Interlocked.Exchange(ref _released, 1) != 0)
+        {
+            return Task.CompletedTask;
+        }
+        // Closing the links waits for each node a moment: off the caller's thread.
+        return Task.Run(_cluster.Dispose, CancellationToken.None);
+    }
+
+    public async ValueTask DisposeAsync() => await ReleaseAsync(CancellationToken.None);
+}

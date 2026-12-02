@@ -7,8 +7,8 @@ namespace Amql.Server;
 
 // The seam between amql-server and the tensor-parallel engine (docs/tensor-parallel.md, "Nodes and
 // transport"). The server keeps the models, their states, the routes and the keys; a backend forms
-// and releases clusters and runs this host's node endpoint. The engine is adapted to IClusterBackend
-// at merge time: ClusterBackends.Create is the one line that picks it.
+// and releases clusters and runs this host's node endpoint. The engine's backend is TpClusterBackend;
+// ClusterBackends.Create is the one line that picks it.
 
 /// <summary>A key nodes prove to each other (HMAC-SHA256 challenge and response; the secret is never
 /// sent). <see cref="ToString"/> names it and never shows the secret, so a key in a log line or a
@@ -113,7 +113,8 @@ public sealed record ClusterPeer(string Address, long? Capacity);
 /// <param name="Host">The server's side: making room by unloading idle local models.</param>
 /// <param name="DeviceGate">The process-wide device lock (<see cref="ModelHost.DeviceGate"/>). Shard work
 /// on this host takes it around each device call, as the batch scheduler does, and never holds it while
-/// waiting on a link (a peer may be waiting on this host for the same lock's owner).</param>
+/// waiting on a link (a peer may be waiting on this host for the same lock's owner). The engine takes and
+/// lets it go through <see cref="ModelHost.DeviceTurns"/>, which knows which thread holds it.</param>
 public sealed record ClusterNodeOptions(IPEndPoint Listen, ClusterKeyRing Keys, long? DefaultCapacity, IClusterHost Host,
     SemaphoreSlim DeviceGate);
 
@@ -169,6 +170,12 @@ public interface IDistributedModel : IAsyncDisposable
 
     /// <summary>Frees the model's shards on every node; nothing else on them is touched.</summary>
     Task ReleaseAsync(CancellationToken cancel);
+
+    /// <summary>Whether the model must be served by the batch scheduler: its engine waits on links,
+    /// which only the scheduler's device calls let the device lock go around (a model served a request
+    /// at a time holds the lock for the whole request). The server then refuses a load that would
+    /// not batch (<c>--no-batch</c>, an adapter that cannot run once per request).</summary>
+    bool RunsOnBatchScheduler => false;
 }
 
 /// <summary>A cluster this host is a member of (it holds a shard for another host's model).</summary>
@@ -213,9 +220,15 @@ public sealed class ClusterException(string message) : Exception(message);
 
 /// <summary>The backend of a build with no cluster engine: every cluster route answers 501, and the
 /// server behaves exactly as it did before clusters existed.</summary>
-public sealed class NoClusterBackend : IClusterBackend
+public sealed class NoClusterBackend(string? reason = null) : IClusterBackend
 {
     public const string Why = "this build of amql-server has no cluster engine";
+
+    /// <summary>Why there is no engine here (<see cref="Why"/> unless the server says more, e.g. no CUDA device).</summary>
+    public string Reason { get; } = reason is null ? Why : $"{Why}: {reason}";
+
+    /// <summary>Why <paramref name="backend"/> offers no clusters.</summary>
+    public static string ReasonOf(IClusterBackend backend) => (backend as NoClusterBackend)?.Reason ?? Why;
 
     public bool Available => false;
     public string? Listening => null;
@@ -227,14 +240,16 @@ public sealed class NoClusterBackend : IClusterBackend
         remove { }
     }
 
-    public Task StartNodeAsync(ClusterNodeOptions options, CancellationToken cancel) => throw new NotSupportedException(Why);
-    public Task<IDistributedModel> FormAsync(ClusterFormRequest request, CancellationToken cancel) => throw new NotSupportedException(Why);
-    public Task<bool> LeaveAsync(string membershipId, CancellationToken cancel) => throw new NotSupportedException(Why);
+    public Task StartNodeAsync(ClusterNodeOptions options, CancellationToken cancel) => throw new NotSupportedException(Reason);
+    public Task<IDistributedModel> FormAsync(ClusterFormRequest request, CancellationToken cancel) => throw new NotSupportedException(Reason);
+    public Task<bool> LeaveAsync(string membershipId, CancellationToken cancel) => throw new NotSupportedException(Reason);
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
 /// <summary>Picks the cluster backend. The one place the engine is wired in.</summary>
 public static class ClusterBackends
 {
-    public static IClusterBackend Create() => new NoClusterBackend();
+    /// <summary>The tensor-parallel engine when this process can run it (a CUDA device and the native
+    /// library), else <see cref="NoClusterBackend"/>: every cluster route then answers 501.</summary>
+    public static IClusterBackend Create() => TpClusterBackend.EngineAvailable(out var why) ? new TpClusterBackend() : new NoClusterBackend(why);
 }
