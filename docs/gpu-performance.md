@@ -43,6 +43,10 @@ The engine covers:
   row, rotary (half-split, interleaved, partial, and scaling that does not depend on
   sequence length), sliding windows and softcaps
 - Gated DeltaNet linear attention
+- block-sparse (indexed) softmax attention: an indexer selects each query's blocks of
+  the past, and the attention reads only those and the tail (see
+  [Block-sparse attention](#block-sparse-attention)); not with a sliding window, and a
+  prompt with images through such a layer is refused
 - RMSNorm and LayerNorm in every placement (pre, post, sandwich, parallel)
 - residual scaling, embedding scale, logit multipliers and softcaps, tied or untied
   heads
@@ -485,6 +489,70 @@ The weights the 1-row case reads (30 matrices of 0.9 MB) take ~15 µs at the
 card's bandwidth, so the remaining ~180 µs is fixed cost. That is the next
 target: routing on the host, three uploads and a download, and a stream
 sync each layer.
+
+## Block-sparse attention
+
+A softmax layer with a `SparseIndexerOp` (`GpuEngine.Indexed.cs`,
+`native/amql_cuda/amql_sparse.cu`) computes what `GenericRuntime.SparseAttention.cs` does:
+the indexer projects the attention's normed input to `Heads` query heads and one key head;
+its raw keys are kept per sequence, one row a position; every `CompressRatio` positions a
+block completes and its key (the mean of the block's raw keys, RMS-normed, rotated at the
+block's first position) is kept beside them. A query at position p sees nb = (p + 1) / ratio
+complete blocks: all of them when nb ≤ `BlockTopK`, else the `BlockTopK` that score highest
+(the sum over its heads of relu(q·block key) / √d; ties to the lower block), plus the tail.
+
+The layer runs, after the usual q/k/v projection and prep (which append its KV rows):
+
+- `amqe_index_prep`: the indexer's queries (per-head norm, the attention's rotary on the
+  indexer's head), the raw key appended at the row's position, and the key of every block the
+  rows complete;
+- `amqe_index_select`: scores, then a radix top-k per row, into a block list
+  (`[rows × topK]` int32, ascending, -1 past a row's count);
+- `amqe_block_attention`: attention over each row's listed blocks and tail, split by keys and
+  merged like the decode attention, for one sequence (prompt rows in groups) or a batch, over
+  f32, FP16 and NVFP4 caches.
+
+Selection and attention are separate launches with the list between them, so a node can
+attend under a list another node chose (tensor parallelism divides this attention by head that
+way). Grids depend on the cache capacity or the budget, never on the position, so the decode
+step is captured as usual. The indexer's rows are append-only like the KV cache: mark, rewind,
+verify/accept and reset need nothing; growth, fork and saved marks carry them. A layer without
+an indexer launches exactly what it did before (`scripts/tp-local-path-check.sh`: the same
+checksums and speeds on qwen3.5-0.8b and 4b).
+
+**Checks** (`GpuIndexedAttentionTests`, exact prompts, f32 KV unless said): arch-zoo qwen3
+and qwen3_5-gdn (output gate, partial rotary, linear attention between) with an indexer on
+every softmax layer, two blocks of four a query: prompts of 1 to 800 tokens and 9 greedy steps
+within 3.7e-6 of the managed path's largest logit; every row's block list equal to the managed
+path's (4,960 rows over 800- and 40-token prompts, most dropping blocks, none differing) and
+each layer's attention output within 2.4e-6; rewind across a block boundary, verify of four
+rows and accepting two, a batch of three, a fork, a saved mark restored (bit-equal to the
+rewound sequence) all within 2.4e-6; a budget covering every key equal to the model without
+an indexer to 2.2e-6 (f32), 1.2e-5 (FP16), 1.5e-6 (NVFP4); NVFP4 prompt at once against
+stepped 1.5e-6. FP16 KV is 1.2e-3 from the managed path's f32; NVFP4 KV moves this tiny
+fixture's logits by 0.85 of the largest (0.25 without the indexer: fewer keys, each weighs more).
+
+**The planner** accepts block-sparse attention without a multi-stream gated residual; Qwen4's
+checkpoints still have that residual and the n-gram embedding, which the engine refuses, so
+they still run on the managed path.
+
+**Speed** (RTX 5090; Qwen3.5-0.8B with a random indexer of 4 heads × 128 on its six
+full-attention layers, 64-token blocks, a budget of 2,048 tokens; the same container without
+the indexer declared for comparison; `bench --steps 128 --repeat 3`, best):
+
+| Prompt | Block-sparse: prompt / decode tok/s | Without the indexer | Managed path on the CPU (`--cpu`, 32 steps), sparse / dense |
+|---|---|---|---|
+| 512 | 37,776 / 609 | 59,988 / 642 | 670 / 39.9 · 629 / 35.3 |
+| 4,096 | 14,131 / 526 | 57,652 / 638 | |
+| 16,384 | 11,225 / 522 | 41,954 / 537 | |
+
+Decode on the device is 3-18% slower than the dense model at these lengths (the indexer's
+projection, prep, scoring and selection are five more launches a layer, and 16K positions are
+not yet long enough for reading 2,112 keys instead of every one to pay), and 15x the managed
+path on the CPU (and 56x on a 512-token prompt). Prompts are 1.6-4x slower than dense: the prompt attention runs the decode-style split
+kernel over row groups (each head reads its keys element by element, partials through global
+memory) where dense prompts use cuBLAS, and that has not been tuned. A tiled prompt kernel
+(the rows of a group sharing the tail and most blocks) is the obvious next step.
 
 ## What would go further
 

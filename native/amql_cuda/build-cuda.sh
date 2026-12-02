@@ -53,7 +53,7 @@ echo "[amql-cuda] compiling amql_cuda.cu -arch=$CUDA_ARCH ..."
     -Xcompiler -fPIC \
     --shared \
     -o bin/libamql_cuda.so \
-    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu \
+    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu \
     -lcublas -lcudart
 
 echo "[amql-cuda] built bin/libamql_cuda.so"

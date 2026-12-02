@@ -209,7 +209,8 @@ internal static class TpWire
 
     /// <summary>The largest side data an exchange of this plan carries over <paramref name="rows"/>
     /// rows: a routed layer's selection (expert indices, int32, then weights, f32, per row and
-    /// pick) where the experts are divided. Zero when none is.</summary>
+    /// pick) where the experts are divided, a block-sparse attention's block lists where it is
+    /// divided by head. Zero when none is.</summary>
     public static long SideBytes(ShardPlan plan, ComponentOpPlan full, int rows)
     {
         long most = 0;
@@ -221,9 +222,17 @@ internal static class TpWire
                 long input = plan.ExpertsFolded(l) ? (long)rows * full.HiddenSize * 4 : 0;
                 most = Math.Max(most, input + SelectionBytes(rows, r.TopK));
             }
+            if (plan.SelectsOnCoordinator(l, full))
+            {
+                most = Math.Max(most, BlockListBytes(rows, full.Layers[l].Attention!.Indexer!.BlockTopK));
+            }
         }
         return most;
     }
+
+    /// <summary>A block-sparse attention's block lists over <paramref name="rows"/> rows: <paramref name="topK"/>
+    /// int32 block indices a row (ascending, -1 past its count), the side data of a divided indexed attention's exchange.</summary>
+    public static long BlockListBytes(int rows, int topK) => 4L * rows * topK;
 
     /// <summary>The most a reply carries beyond one partial: a second partial where a layer's dense
     /// FFN and experts are folded into one exchange (<see cref="ShardPlan.ExpertsFolded"/>).</summary>

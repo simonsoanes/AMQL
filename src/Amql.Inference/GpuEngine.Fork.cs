@@ -58,6 +58,7 @@ public sealed partial class GpuEngine
                     }
                 }
             }
+            ForkIndex(source, seq, at);   // a block-sparse indexer's rows; nothing without one
             seq.MtpValid = false;
             if (HasDrafter && source.MtpValid && source.MtpPending != IntPtr.Zero && seq.MtpPending != IntPtr.Zero)
             {

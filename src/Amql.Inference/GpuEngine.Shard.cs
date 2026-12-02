@@ -160,6 +160,7 @@ public sealed partial class GpuEngine
     /// routing of a layer whose experts are divided (it may hold none of them).</summary>
     private void ShardUploadLayer(WeightLoader weights, ShardRole role, int i, LayerDevice ld)
     {
+        ShardUploadIndexer(weights, role, i, ld);   // a block-sparse indexer of attention divided by head (GpuEngine.Indexed.cs)
         if (!role.IsCoordinator || !role.Plan.ExpertsDivided(i) || role.Full.Layers[i].Ffn?.Routed is not { } op)
         {
             return;
@@ -594,7 +595,18 @@ public sealed partial class GpuEngine
         if (full.Attention is not null || full.LinearAttention is not null)
         {
             bool own = shard.Plan.Mixer(i, 0).Holds;
-            Exchange(i, false, _mixerHolders[i], hIn, rows, _branch, own ? () => MixerPartial(l, i, seqs, rows, hIn, _branch, snap) : null);
+            if (SelectedOnCoordinator(i))
+            {
+                // Block-sparse attention by head: the indexer here selects every row's blocks, and the
+                // block lists go to the holders with the input as side data (GpuEngine.Indexed.cs).
+                IndexSelect(l, i, seqs, rows, hIn, null);
+                Exchange(i, false, _mixerHolders[i], hIn, rows, _branch, own ? () => MixerPartial(l, i, seqs, rows, hIn, _branch, snap) : null,
+                    ShardSlot.Mixer, [(_ixSel, BlockListBytes(i, rows))]);
+            }
+            else
+            {
+                Exchange(i, false, _mixerHolders[i], hIn, rows, _branch, own ? () => MixerPartial(l, i, seqs, rows, hIn, _branch, snap) : null);
+            }
             if (l.PostAttn is { } joined && !parallel && Plain(joined))
             {
                 Check(Native.amqe_norm_join(_engine, _x, _branch, rows, hidden, joined.W, joined.Off, joined.Eps, residualScale, 1f), "norm and residual");
@@ -825,7 +837,19 @@ public sealed partial class GpuEngine
             float softcap = attn.LogitSoftcapping ?? 0f;
             int window = attn.Window is { } w ? (int)w : 0;
             long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
-            if (batch)
+            if (attn.Indexer is not null && SelectedOnCoordinator(i))
+            {
+                // This node's heads under the block lists the coordinator selected (in _ixSel: selected
+                // there, or received as the exchange's side data).
+                IndexedPrep(l, i, seqs, rows, qkvWidth);
+                BlockAttention(l, i, seqs, rows, _ixSel, _ctx);
+            }
+            else if (l.Index is not null)
+            {
+                // Block-sparse attention whole on this node: its indexer here too (GpuEngine.Indexed.cs).
+                IndexedAttention(l, i, seqs, rows, hIn, null, qkvWidth);
+            }
+            else if (batch)
             {
                 Check(Native.amqe_attn_prep_batch(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads, attn.HeadDim,
                     attn.OutputGate ? 1 : 0, _q, _gate, Table(i, 0), Table(i, 1), Table(i, 2),
@@ -1043,15 +1067,21 @@ public sealed partial class GpuEngine
             {
                 // The input's wait is host work; the copy in, the partial and the copy out a segment.
                 IntPtr input = IntPtr.Zero;
+                // A block-sparse attention divided by head: the coordinator's block lists follow the rows.
+                long lists = SelectedOnCoordinator(i) ? BlockListBytes(i, rows) : 0;
                 TpHost(() =>
                 {
                     long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    input = tp.ReceiveData(layer, false, rows);
+                    input = lists > 0 ? tp.ReceiveData(layer, ShardSlot.Mixer, rows, lists) : tp.ReceiveData(layer, false, rows);
                     AfterLinkWait();
                     _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     _tpStage = _tpSent - t0;
                 });
                 Check(Native.amqe_copy_async(_engine, _hn, input, (nuint)bytes, 1), "tp input");
+                if (lists > 0)
+                {
+                    Check(Native.amqe_copy_async(_engine, _ixSel, input + (nint)bytes, (nuint)lists, 1), "tp block lists");
+                }
                 MixerPartial(l, i, seqs, rows, _hn, _branch, snap);
                 Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
                 TpHost(() => WorkerReply(tp, layer, false, rows, "worker mixer: wait, compute, reply"));

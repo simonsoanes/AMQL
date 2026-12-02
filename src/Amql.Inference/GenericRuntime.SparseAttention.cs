@@ -66,6 +66,13 @@ public sealed partial class GenericRuntime
         }
         if (!any)
         {
+            if (SparseSelectionTrace is { } every)
+            {
+                foreach (int p in queryPositions)
+                {
+                    every(layer, p, Enumerable.Range(0, (p + 1) / ratio).ToArray(), null);
+                }
+            }
             return null;
         }
         if (positionStreams is not null)
@@ -116,6 +123,7 @@ public sealed partial class GenericRuntime
         }
 
         var selection = new int[]?[queryPositions.Length];
+        var traced = SparseSelectionTrace is null ? null : new (int[] Blocks, double[]? Scores)[queryPositions.Length];
         double scale = 1.0 / Math.Sqrt(hd);
         KernelPool.For(queryPositions.Length, r =>
         {
@@ -124,6 +132,10 @@ public sealed partial class GenericRuntime
             int nb = visible / ratio;
             if (nb <= ix.BlockTopK)
             {
+                if (traced is not null)
+                {
+                    traced[r] = (Enumerable.Range(0, nb).ToArray(), null);
+                }
                 return; // every visible key
             }
             var scores = new double[nb];
@@ -138,6 +150,10 @@ public sealed partial class GenericRuntime
                 scores[b] = total * scale;
             }
             var order = Enumerable.Range(0, nb).OrderByDescending(b => scores[b]).ThenBy(b => b).Take(ix.BlockTopK).ToList();
+            if (traced is not null)
+            {
+                traced[r] = (order.Order().ToArray(), scores);
+            }
             var keep = new List<int>(ix.BlockTopK * ratio + ratio);
             foreach (int b in order)
             {
@@ -153,8 +169,17 @@ public sealed partial class GenericRuntime
             keep.Sort();
             selection[r] = keep.ToArray();
         });
+        for (int r = 0; traced is not null && r < traced.Length; r++)
+        {
+            SparseSelectionTrace!(layer, queryPositions[r], traced[r].Blocks, traced[r].Scores);
+        }
         return selection;
     }
+
+    /// <summary>Research and test hook: when set, every block-sparse layer reports, for each query
+    /// row it runs, (layer, the row's position, the complete blocks it keeps, ascending, and every
+    /// visible block's score — null when the row keeps them all).</summary>
+    public Action<int, int, int[], double[]?>? SparseSelectionTrace { get; set; }
 
     /// <summary>Softmax attention over each query's selected keys (null: every
     /// key up to its position), GQA as the dense kernel does it.</summary>

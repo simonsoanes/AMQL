@@ -20,7 +20,7 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Second round: linear attention by key head | done for inference; see [Built: linear attention by head](#built-linear-attention-by-head-2026-12-02) |
 | Second round: side data, routed experts by expert | done for inference; see [Built: side data, experts by expert](#built-side-data-experts-by-expert-2026-12-02) |
 | Second round: the head and the embedding by vocabulary | done for inference; see [Built: the head and the embedding, by vocabulary](#built-the-head-and-the-embedding-by-vocabulary-2026-12-02) |
-| Second round: indexed attention by head | not divided: the device engine has no indexed attention (a plan with one is refused) |
+| Second round: indexed attention by head | done for inference, with block-sparse attention on the single device engine first; see [Built: indexed attention by head](#built-indexed-attention-by-head-2026-12-02) |
 | Second round: KV paging across nodes | done: each node pages its own part; amql-server's KV on disk works for a distributed model; see [Built: KV paging across nodes](#built-kv-paging-across-nodes-2026-12-02) |
 | Second round: speculative decoding across nodes | done for inference; see [Built: speculative decoding](#built-speculative-decoding-2026-12-02) |
 | Second round in training | not done: training passes `ShardDivisions.None` and plans as in the first round |
@@ -875,7 +875,7 @@ top-k), an attention kernel that reads a per-query list of blocks (plus the tail
 whole past, and the planner/slicer/side-data work above (the selection as side data, holders with
 their heads' KV only). That is a native addition comparable to the attention kernels themselves,
 so per the instructions for this round it stopped there: indexed attention stays whole (and is not
-run on the device at all).
+run on the device at all). (Since built, both: see [Built: indexed attention by head](#built-indexed-attention-by-head-2026-12-02).)
 
 **Checks** (RTX 5090, 2026-12-02).
 
@@ -1486,6 +1486,53 @@ profiled step 0.8B 2.67 / 2.71 / 2.70 ms, 4B 6.63 / 6.64 / 6.65 ms. Speculation 
 309.9 tok/s, the same drafts kept (55%) and 256 of 256 tokens each time. The local path's code
 changes are a null check before the MTP layer's and the drafter's lookup and before the MTP head
 (the same calls with the same arguments).
+
+### Built: indexed attention by head (2026-12-02)
+
+**First, the single engine.** Block-sparse attention now runs on the device engine
+([gpu-performance.md, Block-sparse attention](gpu-performance.md#block-sparse-attention)):
+`amql_sparse.cu`, a translation unit of its own, with selection (`amqe_index_prep`,
+`amqe_index_select`) and attention (`amqe_block_attention`) as separate launches and the
+block list (`[rows × topK]` int32) an explicit buffer between them. The local path's launches
+did not change (`scripts/tp-local-path-check.sh`, base 3f143f3 then this build then the base
+again: checksums `61903d9638b2ebf0` / `ce620150700a31e1` (0.8B) and `0ba346f870114499` /
+`70918af478f94c89` (4B) everywhere; decode 640-671 / 642-669 / 640-667 tok/s on the 0.8B and
+167-171 / 169-170 / 167-171 on the 4B; batches 1/2/4/8 within 1.2% of the base's two runs).
+
+**The division**, as the design says:
+
+| Piece | Where |
+|---|---|
+| `ShardDivisions.IndexedAttention`: an attention with an indexer divides by KV heads (`…, blocks selected on the coordinator`); its projection, norms and per-sequence rows (planned context and sequences) are node 0's fixed pieces. `WholeAttentionReason(attn)` without options still answers "a sparse indexer" (training's question), and so does a plan without the flag | `ShardPlanner.cs` |
+| `ShardPlan.SelectsOnCoordinator(layer, full)` | `ShardPlan.cs` |
+| `TpWire.SideBytes` makes room for the block lists, `TpWire.BlockListBytes` | `TpTransport.cs` |
+| The coordinator uploads the indexer of such a layer whatever heads it holds (`ShardUploadIndexer`), runs it before the mixer exchange, sends the lists after the input rows, and attends with its own heads (if any) under them; a worker copies them from its inbox and runs its heads' KV prep and `amqe_block_attention`; it holds no indexer and keeps no indexer rows | `GpuEngine.Indexed.cs`, `GpuEngine.Shard.cs` |
+
+The slicer needed no change: a node's attention keeps the indexer's geometry (`Heads` copies
+it), and the engine reads it for the attention while uploading nothing of it on a holder. Only
+the coordinator grows, forks and pages indexer rows (in its own part of a saved mark).
+
+**Checks** (`TensorParallelIndexedTests`, in-process nodes over loopback TCP, exact prefill, f32
+KV, against the single engine; tolerance 2e-3 of the largest logit): the plan divides only where
+allowed and counts the indexer on node 0; qwen3 with indexers over 2 nodes 1.3e-6, 3 nodes (one
+holding no head of each layer) 1.1e-6, the coordinator holding no head at all (`0.3:1:1`, every
+layer's heads on the workers, the coordinator selecting for them) 1.1e-6, uneven `3:1` 1.1e-6,
+whole on a node (`ShardDivisions.None`, the indexer with it) 1.2e-6, qwen3_5-gdn (output gate
+split per head, linear attention by key head beside) over 2 nodes 9.3e-6 — each over prompts of
+5 and 700 tokens (two chunks, most blocks dropped), 6 steps across block boundaries, mark and
+rewind, a 4-row verify across a block boundary and accepting 2, a fork, a batch of 3, a mark saved
+to every node's pages and restored (bit-equal to the live sequence). FP16 KV over 2 and 3 nodes:
+1.6e-4 and 3.7e-4 from the single engine at FP16 (FP16 itself 5.6e-3 from f32; bound 1.2e-2);
+NVFP4: 6.4e-6 and 4.5e-6 (bound 0.39). After the change: `TensorParallelTests` 67,
+`TensorParallelGpuTests` 24, `…KvFormatTests` 23, `…PagingTests` 16, `…SpeculationTests` 10,
+`…VocabularyTests` 14, `TrainTensorParallel*` 52, `ServerClusterTests` 4, `GpuEngineTests` 42,
+`KvPagingTests` 13, `GpuBatchTests` 10, `ArchZooTests` 93, `Qwen4ExpTests` 11: all pass.
+
+**Limits.** No checkpoint on this machine has indexed attention the device engine can run: the
+Qwen4 family's also carry a multi-stream gated residual and the n-gram embedding, which it
+refuses; the checks run on arch-zoo fixtures with indexers added, and the speed on Qwen3.5-0.8B
+with a random one. Dividing it in training is not done (training passes `ShardDivisions.None`).
+Not measured across real nodes.
 
 ## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
 
