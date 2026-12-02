@@ -1,5 +1,5 @@
 using System.Runtime.InteropServices;
-using Amql.Inference.Parallel;
+using Amql.Inference.Distributed;
 using Amql.Safetensors;
 using Amql.Vindex3;
 

@@ -2,7 +2,7 @@ using System.Diagnostics;
 using Amql.Cluster.Memory;
 using Amql.Cluster.Transport;
 
-namespace Amql.Inference.Parallel;
+namespace Amql.Inference.Distributed;
 
 /// <summary>One worker as the coordinator holds it: the link, the buffers registered on it.</summary>
 internal sealed class TpPeerLink

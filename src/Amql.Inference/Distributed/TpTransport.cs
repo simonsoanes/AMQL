@@ -4,7 +4,7 @@ using System.Text;
 using Amql.Cluster.Memory;
 using Amql.Cluster.Transport;
 
-namespace Amql.Inference.Parallel;
+namespace Amql.Inference.Distributed;
 
 /// <summary>
 /// The tensor-parallel wire over an <see cref="Amql.Cluster"/> link.

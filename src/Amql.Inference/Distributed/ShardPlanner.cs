@@ -1,6 +1,6 @@
 using Amql.Vindex3;
 
-namespace Amql.Inference.Parallel;
+namespace Amql.Inference.Distributed;
 
 /// <summary>
 /// Divides a planned model over nodes in proportion to their capacities

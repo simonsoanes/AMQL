@@ -6,7 +6,7 @@ using System.Text.Json;
 using Amql.Cluster.Transport;
 using Amql.Vindex3;
 
-namespace Amql.Inference.Parallel;
+namespace Amql.Inference.Distributed;
 
 /// <summary>How a node takes part in clusters.</summary>
 public sealed class TpNodeOptions

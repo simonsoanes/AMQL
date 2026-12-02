@@ -64,7 +64,7 @@ public static class MemoryProjection
                 meanDot[j] = MemoryPack.Dot(b.AsSpan(j * width, width), mean);
             }
             // Y = (X − mean) Bᵀ
-            System.Threading.Tasks.Parallel.For(0, m, options, i =>
+            Parallel.For(0, m, options, i =>
             {
                 var row = rows.AsSpan(i * width, width);
                 for (int j = 0; j < dim; j++)
@@ -74,7 +74,7 @@ public static class MemoryProjection
             });
             // B ← Yᵀ (X − mean), one basis row per task, summed in row order.
             var next = new float[dim * width];
-            System.Threading.Tasks.Parallel.For(0, dim, options, j =>
+            Parallel.For(0, dim, options, j =>
             {
                 var target = next.AsSpan(j * width, width);
                 double weight = 0;

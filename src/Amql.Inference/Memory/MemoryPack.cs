@@ -468,7 +468,7 @@ public sealed unsafe class MemoryPack : IDisposable
         var q = new sbyte[keys.Length];
         float inv = 1f / scale;   // as Project does it, so a stored state looked up finds itself at 0
         var options = new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores };
-        System.Threading.Tasks.Parallel.For(0, count, options, i =>
+        Parallel.For(0, count, options, i =>
         {
             for (int j = 0; j < dim; j++)
             {
@@ -478,7 +478,7 @@ public sealed unsafe class MemoryPack : IDisposable
 
         var centroids = KMeans(q, count, dim, cells, seed, options);
         var cellOf = new int[count];
-        System.Threading.Tasks.Parallel.For(0, count, options, i => cellOf[i] = Nearest(q.AsSpan(i * dim, dim), centroids, cells, dim));
+        Parallel.For(0, count, options, i => cellOf[i] = Nearest(q.AsSpan(i * dim, dim), centroids, cells, dim));
         var starts = new int[cells + 1];
         foreach (int c in cellOf)
         {
@@ -520,7 +520,7 @@ public sealed unsafe class MemoryPack : IDisposable
         int samples = Math.Min(Count, 256);
         var nearest = new double[samples];
         var picks = Enumerable.Range(0, samples).Select(_ => rng.Next(Count)).ToArray();
-        System.Threading.Tasks.Parallel.For(0, samples, new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores }, i =>
+        Parallel.For(0, samples, new ParallelOptions { MaxDegreeOfParallelism = ComputeBudget.Cores }, i =>
         {
             Span<MemoryNeighbour> one = stackalloc MemoryNeighbour[1];
             nearest[i] = SearchExact(Key(picks[i]), 1, one, exclude: picks[i]) == 1 ? one[0].Distance : 0;
@@ -570,7 +570,7 @@ public sealed unsafe class MemoryPack : IDisposable
         for (int it = 0; it < iterations; it++)
         {
             var current = centroids;
-            System.Threading.Tasks.Parallel.For(0, n, options, i => assigned[i] = Nearest(keys.AsSpan(sample[i] * dim, dim), current, cells, dim));
+            Parallel.For(0, n, options, i => assigned[i] = Nearest(keys.AsSpan(sample[i] * dim, dim), current, cells, dim));
             Array.Clear(sums);
             Array.Clear(sizes);
             for (int i = 0; i < n; i++)

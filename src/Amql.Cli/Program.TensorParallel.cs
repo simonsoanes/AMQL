@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using Amql.Inference;
-using Amql.Inference.Parallel;
+using Amql.Inference.Distributed;
 
 namespace Amql.Cli;
 

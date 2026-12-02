@@ -4,7 +4,7 @@ using System.Text.Json;
 using Amql.Cluster.Transport;
 using Amql.Vindex3;
 
-namespace Amql.Inference.Parallel;
+namespace Amql.Inference.Distributed;
 
 /// <summary>A node to join: its cluster endpoint and, optionally, what it is to give this model.</summary>
 public sealed class TpPeer

@@ -1,4 +1,4 @@
-namespace Amql.Inference.Parallel;
+namespace Amql.Inference.Distributed;
 
 /// <summary>The sequence operations a coordinator mirrors to its workers. Each worker
 /// runs the same operation on its own engine, so per-sequence state (positions, KV

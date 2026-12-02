@@ -2,7 +2,7 @@ using System.Net;
 using Amql.Cluster.Transport;
 using Amql.Hf;
 using Amql.Inference;
-using Amql.Inference.Parallel;
+using Amql.Inference.Distributed;
 using Amql.Merge;
 using Amql.Vindex3;
 using Xunit;

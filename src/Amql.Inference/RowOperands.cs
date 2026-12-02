@@ -109,7 +109,7 @@ public sealed class RowMatrix
             return y;
         }
         var input = x.ToArray();
-        System.Threading.Tasks.Parallel.For(0, rows, Budget, r => y[r] = (float)Dot(r, input));
+        Parallel.For(0, rows, Budget, r => y[r] = (float)Dot(r, input));
         return y;
     }
 }

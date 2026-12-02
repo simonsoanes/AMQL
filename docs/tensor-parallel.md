@@ -190,7 +190,7 @@ by a single engine.
 
 | Piece | Where |
 |---|---|
-| Planner: `ShardPlanner.Build(plan, capacities, options)` → `ShardPlan` (`Describe()`, `Fingerprint`, `ToJson`/`FromJson`) | `src/Amql.Inference/Parallel/ShardPlan.cs`, `ShardPlanner.cs` |
+| Planner: `ShardPlanner.Build(plan, capacities, options)` → `ShardPlan` (`Describe()`, `Fingerprint`, `ToJson`/`FromJson`) | `src/Amql.Inference/Distributed/ShardPlan.cs`, `ShardPlanner.cs` |
 | A node's sliced plan and the tensor slices it stands for: `ShardSlicer.Slice` | `Parallel/ShardSlicer.cs` |
 | Slices served on every device read path: `WeightLoader.WithSlices` | `src/Amql.Inference/WeightLoader.Slices.cs`, `OperandStore.ReadStoredRangeToAsync` |
 | The distributed engine: a `GpuEngine` with a `ShardRole` | `src/Amql.Inference/GpuEngine.Shard.cs` |
@@ -244,7 +244,7 @@ a pass marks the cluster failed (a worker left mid-pass cannot be put back in st
 
 - **Biases added once** belong to the node holding the operator's first unit, not the coordinator:
   a coordinator holding none of an operator would otherwise need a broadcast add of its own.
-- **The namespace `Amql.Inference.Parallel`** hides `System.Threading.Tasks.Parallel` inside
+- **The namespace `Amql.Inference.Distributed`** hides `System.Threading.Tasks.Parallel` inside
   `Amql.Inference`, so eleven files there now write `System.Threading.Tasks.Parallel.For` in full.
 - **A worker holding a whole routed FFN** gets the residual, not a normed input: the router reads
   the residual and the FFN's own norms run on the holder. Only the joined branch comes back.

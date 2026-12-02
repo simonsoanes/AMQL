@@ -1,5 +1,5 @@
 using System.Runtime.InteropServices;
-using Amql.Inference.Parallel;
+using Amql.Inference.Distributed;
 
 namespace Amql.Inference;
 

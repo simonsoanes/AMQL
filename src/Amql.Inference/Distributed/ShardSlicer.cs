@@ -1,6 +1,6 @@
 using Amql.Vindex3;
 
-namespace Amql.Inference.Parallel;
+namespace Amql.Inference.Distributed;
 
 /// <summary>A slice of a stored 2-D tensor (or a 1-D bias): rows <c>[Start, Start + Count)</c>,
 /// or with <see cref="Columns"/> those columns of every row.</summary>
