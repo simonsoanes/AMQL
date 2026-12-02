@@ -553,6 +553,30 @@ public class TensorParallelTests
     }
 
     [Fact]
+    public async Task A_Plan_Of_4_Bit_Weights_Says_It_Defaults_To_Exact_Prefill()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is { Length: > 0 })
+        {
+            return;   // set by whoever runs the tests: no default then
+        }
+        using var dir = new TempDir();
+        string source = Encode(dir, "qwen3");
+        string quantised = Path.Combine(dir.Path, "q");
+        QuantiseContainer.Transform(source, quantised, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest });
+        await using var node = Node("sesame");
+        var plain = await TpCluster.PlanAsync(source, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Empty(plain.Defaults);
+        Assert.DoesNotContain("default:", plain.Describe());
+        var plan = await TpCluster.PlanAsync(quantised, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Equal([TpCluster.QuantisedExactPrefill], plan.Defaults);
+        Assert.Contains("default: exact prefill", plan.Describe());
+        // The JSON (the server's cluster GET) carries it, and it does not change the fingerprint.
+        var back = ShardPlan.FromJson(plan.ToJson());
+        Assert.Equal(plan.Defaults, back.Defaults);
+        Assert.Equal(plan.Fingerprint, back.Fingerprint);
+    }
+
+    [Fact]
     public async Task A_Wrong_Key_Is_Refused_Both_Ways()
     {
         using var dir = new TempDir();
@@ -776,6 +800,14 @@ public class TensorParallelGpuTests : IDisposable
             Assert.Equal(shape.Length - 1, nodes.Sum(n => n.Memberships.Count));
             var tp = cluster.Engine;
             Assert.True(tp.IsDistributed);
+            if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 })
+            {
+                // 4-bit weights: exact prefill by default, on every node (mirrored), and a session over it starts so.
+                Assert.Equal(fp4 is not null, tp.ExactPrefill);
+                Assert.Equal(fp4 is not null, cluster.Plan.Defaults.Count > 0);
+                using var defaulted = cluster.OpenSession();
+                Assert.Equal(fp4 is not null, defaulted.ExactGpuPrefill);
+            }
             using var session = new DecodeSession(plan, store);
             var local = session.DeviceEngine()!;
             Assert.False(local.IsDistributed);

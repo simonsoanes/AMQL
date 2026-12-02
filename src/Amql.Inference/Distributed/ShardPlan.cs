@@ -123,6 +123,10 @@ public sealed class ShardPlan
     /// nodes that agree on it hold complementary shards.</summary>
     public string Fingerprint { get; }
 
+    /// <summary>Settings the coordinator chose for this cluster by default (not part of the
+    /// fingerprint), each as a line for people, e.g. a precision applied because the weights are 4-bit.</summary>
+    public IReadOnlyList<string> Defaults { get; internal set; } = [];
+
     public OperatorShard Mixer(int layer, int node) => Mixers[layer][node];
 
     public OperatorShard Ffn(int layer, int node) => Ffns[layer][node];
@@ -188,6 +192,10 @@ public sealed class ShardPlan
             sb.AppendLine(CultureInfo.InvariantCulture,
                 $"  node {n}{(n == 0 ? " (coordinator)" : "")}: {Gb(Bytes[n])} of {Gb(Capacities[n])} ({100.0 * Bytes[n] / Math.Max(1, Capacities[n]):F0}%)");
         }
+        foreach (string line in Defaults)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  default: {line}");
+        }
         sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms)");
         sb.Append("  layer  op     units");
         for (int n = 0; n < Nodes; n++)
@@ -231,6 +239,7 @@ public sealed class ShardPlan
         public List<List<int[]>> Mixers { get; set; } = [];
         public List<List<int[]>> Ffns { get; set; } = [];
         public string Fingerprint { get; set; } = "";
+        public List<string> Defaults { get; set; } = [];
     }
 
     private static int[] Encode(OperatorShard s) => [(int)s.Kind, s.Start, s.Count];
@@ -250,6 +259,7 @@ public sealed class ShardPlan
         Mixers = Mixers.Select(r => r.Select(Encode).ToList()).ToList(),
         Ffns = Ffns.Select(r => r.Select(Encode).ToList()).ToList(),
         Fingerprint = Fingerprint,
+        Defaults = [.. Defaults],
     });
 
     /// <summary>A plan read back; refuses one whose fingerprint does not match its assignment.</summary>
@@ -264,6 +274,7 @@ public sealed class ShardPlan
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");
         }
+        plan.Defaults = dto.Defaults ?? [];
         return plan;
     }
 }

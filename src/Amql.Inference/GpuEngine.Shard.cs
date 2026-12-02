@@ -46,6 +46,11 @@ public sealed partial class GpuEngine
     /// <summary>The shard plan of a distributed engine, or null.</summary>
     public ShardPlan? Distribution => _shard?.Plan;
 
+    /// <summary>Exact prefill is this distributed engine's default (its cluster chose it, see
+    /// <see cref="ShardPlan.Defaults"/>): a session over it starts with it unless
+    /// <c>AMQL_GPU_PREFILL</c> says otherwise. False on every local engine.</summary>
+    internal bool ExactPrefillByDefault { get; set; }
+
     /// <summary>Builds a node's engine over its sliced plan (<see cref="ShardSlicer"/>);
     /// <paramref name="weights"/> serves the slices (<see cref="WeightLoader.WithSlices"/>).</summary>
     internal static GpuEngine CreateShard(ShardRole role, ComponentOpPlan sliced, WeightLoader weights)
