@@ -19,9 +19,9 @@ public static class IndexedFixture
     public const int Heads = 2, HeadDim = 16, Budget = 8, Ratio = 4;   // two blocks of four a query, and the tail
 
     public static string Encode(TempDir dir, string name = "c", int heads = Heads, int headDim = HeadDim, int budget = Budget,
-        int ratio = Ratio, float spread = 1f)
+        int ratio = Ratio, float spread = 1f, string family = "qwen3")
     {
-        string source = Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", "qwen3");
+        string source = Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", family);
         string hf = Path.Combine(dir.Path, name + "-hf");
         Directory.CreateDirectory(hf);
         foreach (var file in Directory.EnumerateFiles(source).Where(f => !f.EndsWith(".safetensors", StringComparison.Ordinal)))
@@ -29,7 +29,8 @@ public static class IndexedFixture
             File.Copy(file, Path.Combine(hf, Path.GetFileName(file)));
         }
         List<TensorPayload> tensors;
-        int hidden, layers;
+        int hidden;
+        int[] attentionLayers;   // the softmax layers (a mixed stack's linear-attention layers have no indexer)
         using (var file = SafetensorsFile.Open(Path.Combine(source, "model.safetensors")))
         {
             tensors = file.TensorNames.Select(n =>
@@ -38,13 +39,14 @@ public static class IndexedFixture
                 return new TensorPayload { Name = n, Dtype = info.Dtype, Shape = info.Shape, Data = file.ReadBytes(n) };
             }).ToList();
             hidden = (int)file.GetTensor("model.embed_tokens.weight").Shape[1];
-            layers = tensors.Count(t => t.Name.EndsWith(".self_attn.q_proj.weight", StringComparison.Ordinal));
+            attentionLayers = tensors.Where(t => t.Name.EndsWith(".self_attn.q_proj.weight", StringComparison.Ordinal))
+                .Select(t => int.Parse(t.Name.Split('.')[2])).Order().ToArray();
         }
         var random = new Random(20261202);
         float Normal() => (float)(Math.Sqrt(-2 * Math.Log(1 - random.NextDouble())) * Math.Cos(2 * Math.PI * random.NextDouble()));
         TensorPayload F32(string tensor, float[] values, params long[] shape) =>
             new() { Name = tensor, Dtype = Dtype.F32, Shape = shape, Data = SyntheticModel.ToBytes(values) };
-        for (int l = 0; l < layers; l++)
+        foreach (int l in attentionLayers)
         {
             string p = $"model.layers.{l}.self_attn.indexer.";
             int rows = (heads + 1) * headDim;
@@ -56,7 +58,7 @@ public static class IndexedFixture
         SafetensorsWriter.Write(Path.Combine(hf, "model.safetensors"), tensors);
 
         string containerDir = Path.Combine(dir.Path, name);
-        ModelToContainer.Encode(hf, containerDir, "qwen3-indexed",
+        ModelToContainer.Encode(hf, containerDir, family + "-indexed",
             new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
         string graphPath = Path.Combine(containerDir, "system_graph.json");
         var graph = JsonNode.Parse(File.ReadAllText(graphPath))!.AsObject();
@@ -78,9 +80,9 @@ public static class IndexedFixture
         return containerDir;
     }
 
-    public static int[] Prompt(int length, int salt = 0)
+    public static int[] Prompt(int length, int salt = 0, string family = "qwen3")
     {
-        var (ids, _) = ArchZooTests.Golden("qwen3");
+        var (ids, _) = ArchZooTests.Golden(family);
         return Enumerable.Range(0, length).Select(i => ids[(i * 7 + salt * 3 + i / ids.Length) % ids.Length]).ToArray();
     }
 
@@ -143,22 +145,26 @@ public sealed class GpuIndexedAttentionTests : IDisposable
     }
 
     /// <summary>Prompts below one block, on block boundaries, at the budget, past it and over two
-    /// prompt chunks; then greedy steps across block boundaries.</summary>
-    [Fact]
-    public void Prompts_And_Steps_Match_The_Managed_Path()
+    /// prompt chunks; then greedy steps across block boundaries. qwen3_5-gdn: an output gate, a
+    /// partial rotary, and linear-attention layers between the indexed ones.</summary>
+    [Theory]
+    [InlineData("qwen3")]
+    [InlineData("qwen3_5-gdn")]
+    public void Prompts_And_Steps_Match_The_Managed_Path(string family)
     {
         if (!GpuAvailable())
         {
             return;
         }
         using var dir = new TempDir();
-        using var container = Vindex3Container.Open(IndexedFixture.Encode(dir));
+        using var container = Vindex3Container.Open(IndexedFixture.Encode(dir, family: family));
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
+        Assert.Null(GpuEngine.Unsupported(plan));
         double worstAll = 0;
         foreach (int length in new[] { 1, 3, 4, 8, 12, 13, 40, 800 })
         {
-            var prompt = IndexedFixture.Prompt(length);
+            var prompt = IndexedFixture.Prompt(length, family: family);
             using var gpu = new DecodeSession(plan, store) { ExactGpuPrefill = true };
             using var cpu = new DecodeSession(plan, store) { AllowGpuEngine = false };
             var a = gpu.Prefill(prompt).FirstRow().ToArray();
@@ -172,7 +178,7 @@ public sealed class GpuIndexedAttentionTests : IDisposable
                 b = cpu.Step(next).FirstRow().ToArray();
                 worst = Math.Max(worst, IndexedFixture.Diff(a, b));
             }
-            _out.WriteLine($"prompt {length}, 9 steps: worst logit diff {worst:G3} of the largest logit");
+            _out.WriteLine($"{family}: prompt {length}, 9 steps: worst logit diff {worst:G3} of the largest logit");
             Assert.True(worst <= Tolerance, $"prompt {length}: worst {worst:G4}");
             worstAll = Math.Max(worstAll, worst);
         }
@@ -183,21 +189,23 @@ public sealed class GpuIndexedAttentionTests : IDisposable
     /// every prompt row, and every row's block list, against the managed path's. Lists that differ
     /// must differ by a tie: the blocks swapped score within 1e-4 of each other on the managed path.</summary>
     [Theory]
-    [InlineData(40)]
-    [InlineData(800)]
-    public void Each_Layer_Selects_And_Attends_As_The_Managed_Path(int length)
+    [InlineData(40, "qwen3")]
+    [InlineData(800, "qwen3")]
+    [InlineData(800, "qwen3_5-gdn")]
+    public void Each_Layer_Selects_And_Attends_As_The_Managed_Path(int length, string family)
     {
         if (!GpuAvailable())
         {
             return;
         }
         using var dir = new TempDir();
-        using var container = Vindex3Container.Open(IndexedFixture.Encode(dir));
+        using var container = Vindex3Container.Open(IndexedFixture.Encode(dir, family: family));
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
         int layers = plan.Layers.Count, topK = IndexedFixture.Budget / IndexedFixture.Ratio;
-        int qDim = plan.Layers[0].Attention!.QDim;
-        var prompt = IndexedFixture.Prompt(length);
+        var indexed = Enumerable.Range(0, layers).Where(l => plan.Layers[l].Attention?.Indexer is not null).ToArray();
+        int qDim = plan.Layers[indexed[0]].Attention!.QDim;
+        var prompt = IndexedFixture.Prompt(length, family: family);
 
         using var cpu = new DecodeSession(plan, store) { AllowGpuEngine = false };
         var cpuContext = Enumerable.Range(0, layers).Select(_ => new List<float>()).ToArray();
@@ -254,7 +262,9 @@ public sealed class GpuIndexedAttentionTests : IDisposable
             }
         }
         double worstContext = 0;
-        for (int l = 0; l < layers; l++)
+        // The managed path hands out the context before an output gate, the engine the projection's input
+        // after it: a gated attention's layers are held to their block lists and the logits only.
+        foreach (int l in indexed.Where(l => !plan.Layers[l].Attention!.OutputGate))
         {
             Assert.Equal(cpuContext[l].Count, gpuContext[l].Count);
             Assert.Equal(length * qDim, gpuContext[l].Count);
@@ -264,9 +274,9 @@ public sealed class GpuIndexedAttentionTests : IDisposable
                 worstContext = Math.Max(worstContext, Math.Abs(gpuContext[l][k] - cpuContext[l][k]) / scale);
             }
         }
-        _out.WriteLine($"prompt {length}: {compared} rows' block lists over {layers} layers ({dropping} dropping blocks), " +
+        _out.WriteLine($"{family}, prompt {length}: {compared} rows' block lists over {indexed.Length} layers ({dropping} dropping blocks), " +
                        $"{differing} differ (worst score gap {worstTie:G3}); attention outputs worst {worstContext:G3}; logits {logits:G3}");
-        Assert.Equal(length * layers, compared);
+        Assert.Equal(length * indexed.Length, compared);
         Assert.True(dropping > 0, "no row dropped a block");
         Assert.True(worstTie <= 1e-4, $"block lists differ by more than a tie: {worstTie:G4}");
         Assert.True(worstContext <= Tolerance, $"attention outputs differ by {worstContext:G4}");
