@@ -320,6 +320,14 @@ public sealed class ShardPlan
         return true;
     }
 
+    /// <summary>Whether the layer's attention has a block-sparse indexer and is divided by KV
+    /// heads (<see cref="ShardDivisions.IndexedAttention"/>): the indexer is then whole on the
+    /// coordinator, which selects each row's blocks and sends the block list ([rows x topK] int32)
+    /// as the mixer exchange's side data; holders attend over it with their heads only.</summary>
+    public bool SelectsOnCoordinator(int layer, ComponentOpPlan full) =>
+        full.Layers[layer].Attention?.Indexer is not null
+        && Operators.Any(o => o.Layer == layer && o.Slot == ShardSlot.Mixer && o.Divisible);
+
     public OperatorShard Shard(int layer, ShardSlot slot, int node) => slot switch
     {
         ShardSlot.Mixer => Mixers[layer][node],

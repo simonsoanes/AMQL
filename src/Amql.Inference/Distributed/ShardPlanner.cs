@@ -285,6 +285,10 @@ public static class ShardPlanner
             {
                 norms += RouterBytes(o, r);   // routers beside divided experts, as FixedBytes counts them
             }
+            if (l.Attention is { Indexer: { } ix } a && WholeAttentionReason(a, o) is null)
+            {
+                norms += IndexerBytes(o, ix, plan.HiddenSize);   // indexers of divided attention, likewise
+            }
         }
         if (plan.Output is { ReusesEmbedding: true } || plan.Embedding is not { } e)
         {
@@ -362,8 +366,11 @@ public static class ShardPlanner
         return op.Bytes - op.FirstBytes - op.UnitBytes * start + first;
     }
 
-    /// <summary>Why an attention cannot be divided by KV-head groups, or null when it can.</summary>
-    public static string? WholeAttentionReason(AttentionOp attn)
+    /// <summary>Why an attention cannot be divided by KV-head groups, or null when it can. One
+    /// with a block-sparse indexer divides only where <paramref name="options"/> allow
+    /// <see cref="ShardDivisions.IndexedAttention"/> (the indexer then whole on the coordinator);
+    /// without options (training's question) it stays whole.</summary>
+    public static string? WholeAttentionReason(AttentionOp attn, ShardOptions? options = null)
     {
         if (attn.QNorm is { } qn && qn.Width != attn.HeadDim)
         {
@@ -377,7 +384,7 @@ public static class ShardPlanner
         {
             return "a QK norm over the whole projection";
         }
-        if (attn.Indexer is not null)
+        if (attn.Indexer is not null && (options is null || !options.Divisions.HasFlag(ShardDivisions.IndexedAttention)))
         {
             return "a sparse indexer";
         }
@@ -469,6 +476,10 @@ public static class ShardPlanner
             {
                 bytes += RouterBytes(o, r);
             }
+            if (l.Attention is { Indexer: { } ix } a && WholeAttentionReason(a, o) is null)
+            {
+                bytes += IndexerBytes(o, ix, plan.HiddenSize);
+            }
         }
         return bytes;
     }
@@ -504,6 +515,16 @@ public static class ShardPlanner
         + (r.SelectionBias is null ? 0 : r.NumExperts * 4L)
         + (r.Hybrid is { } h ? NormBytes(h.DenseOut) + NormBytes(h.RoutedIn) + NormBytes(h.RoutedOut) : 0);
 
+    /// <summary>What the coordinator holds of an attention divided under its block-sparse indexer:
+    /// the indexer's projection and norms, and its raw keys (one row a position) and block keys
+    /// (one row a block) for every planned sequence at the planned context.</summary>
+    private static long IndexerBytes(ShardOptions o, SparseIndexerOp ix, int hidden)
+    {
+        long positions = o.PlannedContext * Math.Max(1, o.PlannedSequences);
+        return Bytes(o, ix.QkProj, (long)(ix.Heads + 1) * ix.HeadDim, hidden) + 2L * ix.HeadDim * 4
+            + (positions + positions / ix.CompressRatio) * ix.HeadDim * 4L;
+    }
+
     /// <summary>Whether routed experts are their own operator (the router and every norm on the
     /// coordinator, a dense FFN beside them divided by rows). Otherwise a routed FFN is one
     /// whole operator with its router and norms, as in the first version (training's plans).</summary>
@@ -538,14 +559,16 @@ public static class ShardPlanner
                     + (a.OBias is null ? 0 : hidden * 4L) + NormBytes(a.QNorm) + NormBytes(a.KNorm);
                 long kvPerHead = KvPerHeadPosition(o.KvFormat, a.HeadDim) * KvPositions(a, o) * seqs;
                 long total = weights + kvPerHead * a.NumKvHeads;
-                if (WholeAttentionReason(a) is { } why)
+                if (WholeAttentionReason(a, o) is { } why)
                 {
                     ops.Add(new ShardOperator(l, false, $"softmax attention ({why})", false, 1, 0, total, total));
                 }
                 else
                 {
+                    // An indexer's weights and rows are the coordinator's fixed pieces (IndexerBytes).
                     int units = a.NumKvHeads;
-                    ops.Add(new ShardOperator(l, false, $"softmax attention, {units} KV heads of {a.NumQHeads / units} queries", true, units, 0,
+                    string selected = a.Indexer is null ? "" : ", blocks selected on the coordinator";
+                    ops.Add(new ShardOperator(l, false, $"softmax attention, {units} KV heads of {a.NumQHeads / units} queries{selected}", true, units, 0,
                         total, total / units));
                 }
             }
