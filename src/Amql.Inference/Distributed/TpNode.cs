@@ -302,6 +302,12 @@ public sealed partial class TpNode : IAsyncDisposable
                         join.SideBytes, TpWire.ReplyBeyondBytes(plan, full, join.ChunkRows, join.Node));
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
+                    if (ShardLoadDelay is { } delay)
+                    {
+                        // A test hook: the shard is on the device and the join not yet answered.
+                        Log($"tp: shard loaded; the join's answer waits {delay.TotalMilliseconds:F0} ms (AMQL_TEST_SHARD_LOAD_DELAY_MS)");
+                        ct.WaitHandle.WaitOne(delay);
+                    }
                 }
                 catch (Exception e)
                 {
@@ -399,6 +405,14 @@ public sealed partial class TpNode : IAsyncDisposable
             return "";
         }
     }
+
+    /// <summary>
+    /// A test hook, not a setting: <c>AMQL_TEST_SHARD_LOAD_DELAY_MS</c> holds a join's shard load open that many
+    /// milliseconds after its weights are on the device and before the node answers the join, so a test can kill
+    /// either side while a shard is loading (a tiny model loads at once). Read only here; unset, nothing waits.
+    /// </summary>
+    private static TimeSpan? ShardLoadDelay =>
+        int.TryParse(Environment.GetEnvironmentVariable("AMQL_TEST_SHARD_LOAD_DELAY_MS"), out int ms) && ms > 0 ? TimeSpan.FromMilliseconds(ms) : null;
 
     /// <summary>How long a join waits for a stale membership's shard to be freed.</summary>
     internal static TimeSpan StaleFreeTimeout { get; set; } = TimeSpan.FromSeconds(30);

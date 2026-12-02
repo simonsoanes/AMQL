@@ -1305,6 +1305,24 @@ a native change. Exactness was checked for that reorder: the GPU tests now print
 row they compare (`cluster logits checksum`), equal before and after on all 19 cluster shapes, and 60 greedy
 tokens of the 26B gave the same printed logits.
 
+#### A kill that lands mid-load
+
+The tiny test model loads at once, so `ClusterProcessTests`' "killed during a join" never landed in a shard
+load. A test hook, **`AMQL_TEST_SHARD_LOAD_DELAY_MS`** (read only by a node's join, `TpNode.ShardLoadDelay`; not a
+setting), holds a join open that many milliseconds after the shard is on the device and before the node answers;
+the node logs `tp: shard loaded; the join's answer waits … ms` when it does. The process test now starts B with
+the hook, waits for that line, checks A's `cluster.state` is `forming` (the join unanswered), kills B, and asserts
+A stays up and serves its local model, x goes to `waiting`, and x forms when B returns (without the hook). A new
+test, `A_Join_Whose_Coordinator_Dies_Mid_Load_Frees_What_It_Loaded`, does the other side with qwen3.5-0.8b (a
+shard large enough to see; skipped when the container is absent): B holds its loaded shard, A is killed, and B's
+membership must go and the card's used memory return to within 256 MiB of B idle (B notices at its answer, when
+the hook's wait ends). Measured in that test: 3,889 MiB with B idle, 6,148 MiB with A up and B's shard (1,452 MiB
+planned) loaded and held, 3,888 MiB after A was killed. The class's device figures now come from `nvidia-smi`
+(the card, every process): the CUDA runtime's free memory as the test process saw it did not move when the
+servers allocated (it read 1,754 MiB idle, formed and formed again), so the class's earlier memory checks
+could not fail; they pass with the card's figures (formed 4,690 MiB, formed again after a coordinator restart
+4,688, A gone 3,888 = idle). All four `ClusterProcessTests` pass.
+
 #### Replies compared by token ids
 
 The test model's replies decode mostly to U+FFFD (byte-level pieces alone), so comparing their text compared
