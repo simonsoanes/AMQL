@@ -17,7 +17,9 @@ namespace Amql.Inference;
 //     a column slice is gathered a block of rows at a time on the host;
 //   - anything widened (f32, FP8, patched): the rows read through the map, columns
 //     gathered from blocks of rows, a patch's delta sliced the same way.
-// A node never reads more of a row-sliced tensor than its rows.
+// A node never reads more of a row-sliced tensor than its rows. A slice of several
+// ranges (a linear attention's q, k and v rows of one projection) is that many direct
+// reads into one allocation, in order; column ranges are gathered side by side.
 
 public sealed partial class WeightLoader
 {
@@ -92,7 +94,7 @@ public sealed partial class WeightLoader
     {
         var (fr, fc) = FullShape(operand);
         int axis = slice.Columns ? fc : fr;
-        if (slice.Start < 0 || slice.Count < 1 || slice.Start + slice.Count > axis)
+        if (slice.Ranges.Any(r => r.Start < 0 || r.Count < 1 || r.End > axis))
         {
             throw new ContainerException($"'{operand.ObjectId}/{operand.TensorName}' [{fr}, {fc}]: {slice} is outside it");
         }
@@ -104,21 +106,39 @@ public sealed partial class WeightLoader
         return (fr, fc);
     }
 
+    // A vector's slice is elements of the vector as stored (a conv weight's channels times
+    // its kernel width, laid out channel by channel).
     private float[] SlicedVector(OperandRef operand, int width, TensorSlice slice)
     {
         var all = _store.ResolveWidened(operand, VectorRead).Values;
-        if (slice.Columns || slice.Start < 0 || slice.Start + slice.Count > all.Length || slice.Count != width)
+        if (slice.Columns || slice.Ranges.Any(r => r.Start < 0 || r.End > all.Length) || slice.Count != width)
         {
             throw new ContainerException($"'{operand.ObjectId}/{operand.TensorName}' ({all.Length} values): {slice} is not {width} of them");
         }
         ApplyPatch(operand, all);
-        return all.AsSpan(slice.Start, slice.Count).ToArray();
+        if (slice.IsSingle)
+        {
+            return all.AsSpan(slice.Start, slice.Count).ToArray();
+        }
+        var cut = new float[width];
+        int at = 0;
+        foreach (var r in slice.Ranges)
+        {
+            Array.Copy(all, r.Start, cut, at, r.Count);
+            at += r.Count;
+        }
+        return cut;
     }
 
     /// <summary>Bytes of the stored payload <c>[rows × rowBytes]</c>, columns
     /// <c>[from, from + count)</c> of each row (in bytes), gathered a block of rows at a time.</summary>
-    private byte[] GatherColumns(string objectId, string tensorName, int rows, long rowBytes, long from, int count)
+    private byte[] GatherColumns(string objectId, string tensorName, int rows, long rowBytes, long from, int count) =>
+        GatherColumns(objectId, tensorName, rows, rowBytes, [(from, count)]);
+
+    /// <summary>As above, for several byte ranges of each row, laid side by side in order.</summary>
+    private byte[] GatherColumns(string objectId, string tensorName, int rows, long rowBytes, (long From, int Count)[] ranges)
     {
+        int count = ranges.Sum(r => r.Count);
         var result = GC.AllocateUninitializedArray<byte>(checked(rows * count));
         int block = (int)Math.Max(1, Math.Min(rows, (64L << 20) / Math.Max(1, rowBytes)));
         for (int r = 0; r < rows; r += block)
@@ -127,11 +147,21 @@ public sealed partial class WeightLoader
             var bytes = _store.ReadStoredRange(objectId, tensorName, r * rowBytes, checked((int)(n * rowBytes)));
             for (int i = 0; i < n; i++)
             {
-                Buffer.BlockCopy(bytes, checked((int)(i * rowBytes + from)), result, (r + i) * count, count);
+                int to = (r + i) * count;
+                foreach (var (from, width) in ranges)
+                {
+                    Buffer.BlockCopy(bytes, checked((int)(i * rowBytes + from)), result, to, width);
+                    to += width;
+                }
             }
         }
         return result;
     }
+
+    /// <summary>A slice's ranges in bytes of a row, element size <paramref name="elementBytes"/>
+    /// (fractional for 4 bits: <paramref name="perElement"/> divides).</summary>
+    private static (long From, int Count)[] ByteRanges(TensorSlice slice, int elementBytes, int perElement = 1) =>
+        slice.Ranges.Select(r => ((long)r.Start * elementBytes / perElement, checked(r.Count * elementBytes / perElement))).ToArray();
 
     /// <summary>The slice's stored bytes, element size <paramref name="elementBytes"/>
     /// (fractional for 4 bits: <paramref name="perElement"/> divides).</summary>
@@ -140,10 +170,21 @@ public sealed partial class WeightLoader
         long rowBytes = (long)fullCols * elementBytes / perElement;
         if (!slice.Columns)
         {
-            return _store.ReadStoredRange(objectId, tensorName, slice.Start * rowBytes, checked((int)(slice.Count * rowBytes)));
+            if (slice.IsSingle)
+            {
+                return _store.ReadStoredRange(objectId, tensorName, slice.Start * rowBytes, checked((int)(slice.Count * rowBytes)));
+            }
+            var rows = new byte[checked((int)(slice.Count * rowBytes))];
+            int at = 0;
+            foreach (var r in slice.Ranges)
+            {
+                var part = _store.ReadStoredRange(objectId, tensorName, r.Start * rowBytes, checked((int)(r.Count * rowBytes)));
+                Buffer.BlockCopy(part, 0, rows, at, part.Length);
+                at += part.Length;
+            }
+            return rows;
         }
-        return GatherColumns(objectId, tensorName, fullRows, rowBytes, (long)slice.Start * elementBytes / perElement,
-            checked(slice.Count * elementBytes / perElement));
+        return GatherColumns(objectId, tensorName, fullRows, rowBytes, ByteRanges(slice, elementBytes, perElement));
     }
 
     private (ushort[]? Bf16, float[]? F32) SlicedDeviceSource(OperandRef operand, int rows, int cols, TensorSlice slice)
@@ -160,7 +201,21 @@ public sealed partial class WeightLoader
         if (!slice.Columns)
         {
             values = new float[(long)rows * cols];
-            _store.ReadRowRange(operand, slice.Start, slice.Count, values);
+            if (slice.IsSingle)
+            {
+                _store.ReadRowRange(operand, slice.Start, slice.Count, values);
+            }
+            else
+            {
+                long at = 0;
+                foreach (var r in slice.Ranges)
+                {
+                    var part = new float[(long)r.Count * cols];
+                    _store.ReadRowRange(operand, r.Start, r.Count, part);
+                    Array.Copy(part, 0, values, at, part.LongLength);
+                    at += part.LongLength;
+                }
+            }
         }
         else
         {
@@ -173,7 +228,12 @@ public sealed partial class WeightLoader
                 _store.ReadRowRange(operand, r, n, buffer);
                 for (int i = 0; i < n; i++)
                 {
-                    Array.Copy(buffer, (long)i * fc + slice.Start, values, (long)(r + i) * cols, cols);
+                    long to = (long)(r + i) * cols;
+                    foreach (var range in slice.Ranges)
+                    {
+                        Array.Copy(buffer, (long)i * fc + range.Start, values, to, range.Count);
+                        to += range.Count;
+                    }
                 }
             }
         }
@@ -211,14 +271,24 @@ public sealed partial class WeightLoader
             }
             if (!slice.Columns)
             {
-                int count = checked(slice.Count * fullCols);
-                AddInto(values.AsSpan(0, count), delta.AsSpan(checked(slice.Start * fullCols), count));
+                int at = 0;
+                foreach (var range in slice.Ranges)
+                {
+                    int count = checked(range.Count * fullCols);
+                    AddInto(values.AsSpan(at, count), delta.AsSpan(checked(range.Start * fullCols), count));
+                    at += count;
+                }
                 return;
             }
             int cols = slice.Count;
             for (int r = 0; r < fullRows; r++)
             {
-                AddInto(values.AsSpan(checked(r * cols), cols), delta.AsSpan(checked(r * fullCols + slice.Start), cols));
+                int to = checked(r * cols);
+                foreach (var range in slice.Ranges)
+                {
+                    AddInto(values.AsSpan(to, range.Count), delta.AsSpan(checked(r * fullCols + range.Start), range.Count));
+                    to += range.Count;
+                }
             }
         }
         if (_added.TryGetValue((operand.ObjectId, operand.TensorName), out var added))
@@ -248,11 +318,58 @@ public sealed partial class WeightLoader
         if (!slice.Columns)
         {
             long rowBytes = (long)fc * size;
-            return _store.ReadStoredRangeToAsync(operand.ObjectId, operand.TensorName, slice.Start * rowBytes, slice.Count * rowBytes, destination, offset);
+            if (slice.IsSingle)
+            {
+                return _store.ReadStoredRangeToAsync(operand.ObjectId, operand.TensorName, slice.Start * rowBytes, slice.Count * rowBytes, destination, offset);
+            }
+            // Several row ranges: that many direct reads, side by side in the allocation, in order.
+            var reads = new List<Task>(slice.Ranges.Count);
+            long at = offset;
+            foreach (var r in slice.Ranges)
+            {
+                reads.Add(_store.ReadStoredRangeToAsync(operand.ObjectId, operand.TensorName, r.Start * rowBytes, r.Count * rowBytes, destination, at));
+                at += r.Count * rowBytes;
+            }
+            return Task.WhenAll(reads);
         }
         var gathered = SliceBytes(operand.ObjectId, operand.TensorName, fr, fc, slice, size);
         destination.Write(offset, gathered);
         return Task.CompletedTask;
+    }
+
+    /// <summary>Why a stored tensor cannot be served as <paramref name="slice"/>, or null when it
+    /// can: the check the loader's reads make, without reading (the planner asks it before it
+    /// divides an operator, and places the operator whole with the reason when one cut cannot be taken).</summary>
+    public string? SliceRefusal(OperandRef operand, TensorSlice slice)
+    {
+        if (!_store.ContainsTensor(operand.ObjectId, operand.TensorName))
+        {
+            return null;
+        }
+        var key = (operand.ObjectId, operand.TensorName);
+        if (_added.ContainsKey(key) || (_patch is not null && _patch.TryGet(operand.ObjectId, operand.TensorName, out _)))
+        {
+            return null;   // patched: the managed path, which takes any cut
+        }
+        if (_store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is { } raw)
+        {
+            int block = raw.Mxfp4 ? 32 : 16;
+            return slice.Columns && slice.Ranges.Any(r => r.Start % block != 0 || r.Count % block != 0)
+                ? $"'{operand.TensorName}' is 4-bit in blocks of {block} and {slice} does not fall on block boundaries"
+                : null;
+        }
+        try
+        {
+            if (_store.IsScaled(operand.ObjectId, operand.TensorName, SegmentRead.Once) && _store.DtypeOf(operand.ObjectId, operand.TensorName) == Dtype.FP4)
+            {
+                return $"'{operand.TensorName}' is FP4 in a block layout that cannot be sliced";
+            }
+        }
+        catch (ContainerException)
+        {
+            // Not a scaled tensor.
+        }
+        return null;
     }
 
     private RawFp4Layout SlicedLayout(OperandRef operand, RawFp4Layout full, TensorSlice slice)
@@ -260,11 +377,11 @@ public sealed partial class WeightLoader
         int block = full.Mxfp4 ? 32 : 16;
         if (slice.Columns)
         {
-            if (slice.Start % block != 0 || slice.Count % block != 0)
+            if (slice.Ranges.Any(r => r.Start % block != 0 || r.Count % block != 0))
             {
                 throw new UnsupportedOperatorException(
                     $"tensor parallelism: '{operand.ObjectId}/{operand.TensorName}' is 4-bit in blocks of {block}, and columns " +
-                    $"[{slice.Start}, {slice.Start + slice.Count}) do not fall on block boundaries");
+                    $"{string.Join(" + ", slice.Ranges.Select(r => $"[{r.Start}, {r.End})"))} do not fall on block boundaries");
             }
             return full with { Cols = slice.Count, ElementBytes = (long)full.Rows * slice.Count / 2, ScaleBytes = (long)full.Rows * slice.Count / block };
         }
@@ -282,12 +399,26 @@ public sealed partial class WeightLoader
         if (!slice.Columns)
         {
             long eRow = full.Cols / 2, sRow = full.Cols / block;
-            var a = _store.ReadStoredRangeToAsync(operand.ObjectId, operand.TensorName, slice.Start * eRow, slice.Count * eRow, elements, elementsOffset);
-            var b = _store.ReadStoredRangeToAsync(operand.ObjectId, scaleName, slice.Start * sRow, slice.Count * sRow, scales, scalesOffset);
-            return Task.WhenAll(a, b);
+            if (slice.IsSingle)
+            {
+                var a = _store.ReadStoredRangeToAsync(operand.ObjectId, operand.TensorName, slice.Start * eRow, slice.Count * eRow, elements, elementsOffset);
+                var b = _store.ReadStoredRangeToAsync(operand.ObjectId, scaleName, slice.Start * sRow, slice.Count * sRow, scales, scalesOffset);
+                return Task.WhenAll(a, b);
+            }
+            // Several row ranges: elements and scales of each, side by side, in order.
+            var reads = new List<Task>(2 * slice.Ranges.Count);
+            long e = elementsOffset, s = scalesOffset;
+            foreach (var r in slice.Ranges)
+            {
+                reads.Add(_store.ReadStoredRangeToAsync(operand.ObjectId, operand.TensorName, r.Start * eRow, r.Count * eRow, elements, e));
+                reads.Add(_store.ReadStoredRangeToAsync(operand.ObjectId, scaleName, r.Start * sRow, r.Count * sRow, scales, s));
+                e += r.Count * eRow;
+                s += r.Count * sRow;
+            }
+            return Task.WhenAll(reads);
         }
-        elements.Write(elementsOffset, GatherColumns(operand.ObjectId, operand.TensorName, full.Rows, full.Cols / 2, slice.Start / 2, slice.Count / 2));
-        scales.Write(scalesOffset, GatherColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, slice.Start / block, slice.Count / block));
+        elements.Write(elementsOffset, GatherColumns(operand.ObjectId, operand.TensorName, full.Rows, full.Cols / 2, ByteRanges(slice, 1, 2)));
+        scales.Write(scalesOffset, GatherColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, ByteRanges(slice, 1, block)));
         return Task.CompletedTask;
     }
 
@@ -303,14 +434,14 @@ public sealed partial class WeightLoader
         string scaleName = operand.TensorName + "_scale";
         if (!slice.Columns)
         {
-            long eRow = full.Cols / 2, sRow = full.Cols / block;
-            elements = _store.ReadStoredRange(operand.ObjectId, operand.TensorName, slice.Start * eRow, checked((int)(slice.Count * eRow)));
-            scales = _store.ReadStoredRange(operand.ObjectId, scaleName, slice.Start * sRow, checked((int)(slice.Count * sRow)));
+            // Row ranges of [rows × Cols] elements are row ranges of [rows × Cols/2] bytes, and of [rows × Cols/block] scales.
+            elements = SliceBytes(operand.ObjectId, operand.TensorName, full.Rows, full.Cols, slice, 1, 2);
+            scales = SliceBytes(operand.ObjectId, scaleName, full.Rows, full.Cols, slice, 1, block);
         }
         else
         {
-            elements = GatherColumns(operand.ObjectId, operand.TensorName, full.Rows, full.Cols / 2, slice.Start / 2, slice.Count / 2);
-            scales = GatherColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, slice.Start / block, slice.Count / block);
+            elements = GatherColumns(operand.ObjectId, operand.TensorName, full.Rows, full.Cols / 2, ByteRanges(slice, 1, 2));
+            scales = GatherColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, ByteRanges(slice, 1, block));
         }
         return (elements, scales, full.Global, full.Mxfp4, layout.Rows, layout.Cols);
     }

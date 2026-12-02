@@ -607,5 +607,6 @@ internal sealed class TpJoin
         KvFormat = KvFormat,
         FfnUnitRows = FfnUnitRows,
         BytesOf = TpCluster.DeviceBytes(store, patch),
+        SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
     };
 }

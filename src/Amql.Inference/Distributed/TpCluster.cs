@@ -382,6 +382,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 fourBit = fourBit || FourBit(store, operand);
                 return bytesOf(operand);
             },
+            SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
         });
         exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
         if (exactPrefill)
