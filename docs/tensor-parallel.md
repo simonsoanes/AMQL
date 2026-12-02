@@ -639,6 +639,117 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
   done under the training review rules after the inference side is accepted.
 - The protocol's magic becomes `AMQLTP03`.
 
+### Built: linear attention by head (2026-12-02)
+
+**What exists.**
+
+- `TensorSlice` is a list of ranges along one axis (`Ranges`, `SliceRange`); one range is the old
+  case (`new TensorSlice(columns, start, count)`, `Start`, `Count`), read exactly as before.
+  Ranges keep their order and adjacent ones are joined (a node holding every head reads one range).
+  `Start` of a slice of several ranges throws; `At(i)` maps a slice index to the whole tensor's.
+- Every slicing read path takes several ranges (`WeightLoader.Slices.cs`): stored BF16 and raw
+  NVFP4/MXFP4 rows are that many direct reads (elements and block scales) into one allocation, in
+  order; columns are gathered side by side a block of rows at a time; the managed path (f32, FP8,
+  patched) reads each row range, or cuts each block's columns; vectors and the conv weight (a vector
+  of `channels × taps`, its slice the channels' taps) are cut from the widened vector.
+  `ApplySlicedPatch` keeps its signature; its loop maps indices through `At` (two lines changed).
+- `WeightLoader.SliceRefusal(operand, slice)`: why a stored tensor cannot be served as a slice
+  (a 4-bit column cut off a block boundary, FP4 in a block layout), or null. `ShardOptions.SliceRefusal`
+  carries it to the planner; `TpCluster` and the node's join set it from the store and patch.
+- `ShardDivisions` (`Experts`, `IndexedAttention`, `LinearAttention`, `Vocabulary`; flags) and
+  `ShardOptions.Divisions`, every one by default. Only `LinearAttention` is used here.
+  `TrainShard.PlanOptions` passes `Divisions = 0`: training's plans are unchanged (all 183 `Train*`
+  tests pass as they were).
+- Planner: a linear attention is divisible, a unit a key head with its value heads
+  (`linear attention, 16 key heads of 2 value heads`); bytes per unit are the operator's weights,
+  recurrent state and conv history at the planned sequences, divided by the key heads. It stays
+  whole, with the reason in its label (and so in `--tp-plan`), when the division is not allowed
+  (labelled `linear attention` exactly as before), with one key head, value heads that do not group
+  over the key heads, or a cut the store refuses (each key head's cut is checked; a run of heads is
+  then a run of aligned cuts). `ShardPlanner.WholeLinearAttentionReason` is the check.
+- Slicer (`ShardSlicer.LinearSlices`): key heads `[k0, k0+kn)` own value heads `[k0·r, (k0+kn)·r)`
+  (`r = NumVHeads / NumKHeads`); the node holds the q, k and v rows of the in-projection (three
+  ranges of one tensor), its z rows, a and b rows, its channels of the conv (the same three ranges,
+  times the taps), its A_log and dt-bias entries, the output projection's columns for its value
+  heads; the per-head-dim norm weight whole. Its plan is the operator with `NumKHeads = kn`,
+  `NumVHeads = kn·r`. There is no output-projection bias in this operator.
+- Engine: no change. `StateBytes`, `ConvHistoryBytes`, the per-sequence state, mark/rewind copies,
+  the verify snapshots (`rows × StateBytes`), fork, reset and the batch tables are all sized from
+  the sliced plan's head counts, so a node holds its heads' state and its channels' history only.
+  Linear attention has no window. The kernels are unchanged.
+
+**Checked before building (native source and CPU reference).** `amqe_gdn`/`amqe_gdn_batch` and the
+CPU `RunLinearAttention`: the in-projection row is `[q (nk·kd) | k (nk·kd) | v (nv·vd) | z (nv·vd) |
+b (nv) | a (nv)]`; value head `h` reads key head `h / (nv/nk)` (the reference's repeat-interleave);
+the q/k L2 norm is per key head (one block of `kd` channels); decay and β per value head from its
+own a, b, A_log, dt bias; the recurrent state is `[nv, kd, vd]`, per value head; the gated RMS norm
+is over each value head's `vd` with a weight shared by all heads; the conv is depthwise, its weight
+and history channel by channel. No term crosses heads before the output projection. The chunked
+prefill's tile width (16 or 32 value columns, chosen from `nv·vd/32` against the SM count) changes
+with fewer heads, but each column's sums run in the same order, so a head's output does not depend
+on it.
+
+**Checks.**
+
+- No GPU (`TensorParallelTests`): a slice of three row ranges and one of two column ranges of BF16
+  (the stored bits read straight, and the widened values), f32, raw NVFP4 and MXFP4 (elements and
+  scales, the direct read and the managed one), block-scaled FP8, BF16 and f32 under a patch, a
+  vector and a `[24, 1, 4]` conv weight: each equal, bit for bit, to the same rows/columns cut from
+  the whole read; off-block 4-bit columns refused in advance and at the read. Planner: linear
+  attention divided over 2, 3 and 5 nodes (more nodes than heads: some hold none of a layer), the
+  slices of a head range exactly, whole when not allowed or when a cut is refused (the reason in
+  `Describe`), the same bytes either way. The shard-reading tests now cover qwen3_5-gdn's divided
+  layers (and at NVFP4). 39 CPU tests pass.
+- GPU (`TensorParallelGpuTests`, exact prefill, f32 KV, tolerance 2e-3), qwen3_5-gdn (2 key heads,
+  4 value heads) with linear attention divided: 2 nodes 2.6e-5, 3 nodes (`0.6,1,1`: the coordinator
+  holds no head of layer 0, node 2 none of layer 2) 2.5e-5, uneven (`3,1`) 2.6e-5, NVFP4 2 nodes
+  2.9e-5 — the largest logit difference over prompts of 5 and 700 tokens (two chunks, the chunked
+  recurrence), 4 greedy steps, mark and rewind, a 3-row verify and accepting 2, a fork stepped
+  apart from its source (new), a batch of 3, a `DecodeSession`. The other shapes as before
+  (qwen3 7e-6 to 9e-6, gemma4-moe 5.8e-5, llama-bias 7.5e-6). All 12 pass.
+
+**Real models** (RTX 5090, one GPU, workers by `--tp-local`, loopback TCP, `scripts/tp-check.ps1`
+with defaults — BF16-rounded prompt GEMMs, FP16 KV; bench `--prompt-tokens 64 --steps 128 --repeat
+3`, best of 3). *Before* is the base commit's build (001f28f, linear attention whole), *after* this
+one; per-node bytes are the same in both (the planner balances bytes either way):
+
+| Model | Nodes | Node GB | Greedy 60, before / after | Top logit, before / after | pp64 / tg128 tok/s, before | after | µs an exchange (bench), before / after |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 2 | 0.81 + 0.81 | 60 / 60 | 0.026 / 0.040 | 826 / 50.2 | 861 / 52.1 | 318 / 300 |
+| | 3 | 0.54 × 3 | 60 / 60 | 0.020 / 0.050 | 691 / 42.9 | 867 / 40.4 | 411 / 433 |
+| | 3 uneven (`-,2,1`) | 1.48 + 0.10 + 0.05 | 60 / 60 | 0.031 / 0.049 | 1,126 / 74.1 | 846 / 51.4 | 466 / 402 |
+| qwen3.5-4b | 2 | 4.37 + 4.37 | 60 / 60 | 0.020 / 0.026 | 401 / 33.1 | 433 / 32.7 | 424 / 384 |
+| | 3 | 2.91 × 3 | 60 / 60 | 0.013 / 0.036 | 354 / 28.3 | 281 / 28.1 | 503 / 660 |
+| | 3 uneven (`-,2,1`) | 7.96 + 0.52 + 0.26 | 60 / 60 | 0.061 / 0.047 | 586 / 46.1 | 346 / 32.7 | 528 / 490 |
+
+With `AMQL_GPU_PREFILL=f32 AMQL_KV_FORMAT=f32` (this build, the same six shapes, greedy only): 60
+of 60 tokens equal everywhere and the top logit within the printed 1e-4, so the larger default
+differences after are a different split rounding BF16 prompt GEMMs and FP16 KV differently, not
+an error in the division.
+
+The plans: before, every linear-attention layer is whole on one node (the 4B's 24 of 32 layers,
+the 0.8B's 18 of 24); after, each is divided (0.8B: 16 key heads of 1 value head, `[0, 4) | [4, 16)`
+on two nodes; 4B: 16 key heads of 2, `[0, 14) | [14, 15) | [15, 16)` on the uneven three). On one
+shared GPU dividing does not pay and should not be expected to: every node now takes part in every
+layer's exchange, so the uneven clusters, whose small nodes held whole layers of few operators
+before, now run 2,562 exchanges for 60 tokens instead of 1,525 (0.8B) and are slower (74 → 51 tok/s
+on the 0.8B, 46 → 33 on the 4B). The division is for a model whose linear-attention layers do not
+fit, or should not sit whole, on one card. Forming the 3-node 4B took 11.9 s against 4.0 s before
+(the output projections' column slices are gathered on the host; not investigated further).
+
+**The local path** (`scripts/tp-local-path-check.sh`, base build then this build): the same four
+checksums (`61903d9638b2ebf0`, `0ba346f870114499` decode; `ce620150700a31e1`, `70918af478f94c89`
+profiled). Decode tok/s, 5 runs: 0.8B 637-665 before, 639-666 after; 4B 168.5-169.5 before,
+169.0-170.0 after. Batches of 1/2/4/8: 0.8B 686/1268/1870/1721 before, 684/1273/1876/1727 after;
+4B 171.7/319.5/575.1/685.8 before, 172.4/320.4/574.6/688.6 after. Profiled step 2.75 / 2.76 ms
+(0.8B), 6.65 / 6.68 ms (4B). Only distributed code changed.
+
+**Deviations.** The protocol magic is unchanged (`AMQLTP02`): the plan's fingerprint already
+differs when linear attention is divided, so a node of the previous build refuses the join by
+fingerprint or build. `ShardDivisions` is not carried in the join: both sides use the default, and
+a difference shows as a different fingerprint. Dividing linear attention in training is not done
+(as the rules say).
+
 ## Not in the first version
 
 Finding nodes automatically (addresses are given to the API; the key decides who may be joined);
