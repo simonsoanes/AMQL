@@ -72,8 +72,93 @@ internal static class ManagementRoutes
             Manager(ctx, settings);
             var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
             using var doc = await Body(ctx, required: false);
-            await registry.UnloadAsync(model, doc is not null && Flag(doc.RootElement, "if_idle"), ctx.RequestAborted);
+            await registry.UnloadAsync(model, doc is not null && Flag(doc.RootElement, "if_idle"), ctx.RequestAborted, endWanting: true);
             return Results.Json(modelJson(model), Json);
+        });
+
+        // ── a waiting model's cluster: try now ──────────────────────────
+        app.MapPost("/v1/models/{id}/cluster/retry", async (HttpContext ctx, string id) =>
+        {
+            Manager(ctx, settings);
+            Available(backend);
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            if (model.Spec.Distribution is null)
+            {
+                throw NoDistribution(id);
+            }
+            await registry.RetryNowAsync(model, ctx.RequestAborted);
+            return Results.Json(DistributionJson(model), Json);
+        });
+
+        // ── what a distribution would get, changing nothing ─────────────
+        app.MapPost("/v1/models/{id}/cluster/plan", async (HttpContext ctx, string id) =>
+        {
+            Manager(ctx, settings);
+            Available(backend);
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            using var doc = await Body(ctx, required: false);
+            ClusterSpec spec;
+            if (doc is null)
+            {
+                spec = model.Spec.Distribution ?? throw new ApiException(400, "give a distribution (as PUT /v1/models/{id}/cluster takes), or set one first");
+            }
+            else
+            {
+                try
+                {
+                    spec = ClusterSpec.Parse(doc.RootElement, "the body", id);
+                }
+                catch (InvalidDataException e)
+                {
+                    throw new ApiException(400, e.Message);
+                }
+            }
+            return Results.Json(await PlanJson(registry, model, spec, ctx.RequestAborted), Json);
+        });
+
+        // ── what other nodes are, without joining them ──────────────────
+        app.MapPost("/v1/cluster/probe", async (HttpContext ctx) =>
+        {
+            Manager(ctx, settings);
+            Available(backend);
+            using var doc = await Body(ctx, required: true);
+            var body = doc!.RootElement;
+            if (!body.TryGetProperty("nodes", out var list) || list.ValueKind != JsonValueKind.Array || list.GetArrayLength() == 0 ||
+                list.EnumerateArray().Any(n => n.ValueKind != JsonValueKind.String))
+            {
+                throw new ApiException(400, "'nodes' lists the nodes to probe, as \"host:port\"", param: "nodes");
+            }
+            var addresses = list.EnumerateArray().Select(n => n.GetString()!.Trim()).ToList();
+            ClusterKey key;
+            try
+            {
+                key = ProbeKey(body, registry.Keys);
+            }
+            catch (ClusterException e)
+            {
+                throw new ApiException(400, e.Message, param: "key_name");
+            }
+            string? container = null;
+            if (body.TryGetProperty("container", out var c))
+            {
+                container = c.ValueKind == JsonValueKind.String && c.GetString() is { Length: > 0 } p ? Path.GetFullPath(p)
+                    : throw new ApiException(400, "'container' is a container's folder on this host", param: "container");
+                if (!File.Exists(Path.Combine(container, "index.json")))
+                {
+                    throw new ApiException(400, $"'{container}' is not a container on this host", param: "container");
+                }
+            }
+            else if (body.TryGetProperty("model", out var mv) && mv.ValueKind == JsonValueKind.String)
+            {
+                container = (registry.Find(mv.GetString()!) ?? throw ModelRegistry.NotFound(mv.GetString()!)).Spec.Path;
+            }
+            var probes = await backend.ProbeAsync(addresses, key, container, ctx.RequestAborted)
+                         ?? throw new ApiException(501, "this cluster backend cannot probe", "not_implemented", "cluster_not_available");
+            return Results.Json(new JsonObject
+            {
+                ["build"] = Amql.Inference.Distributed.TpComputation.Build,
+                ["nodes"] = new JsonArray(probes.Select(p => (JsonNode?)ProbeJson(p)).ToArray()),
+            }, Json);
         });
 
         // ── a model's distribution ──────────────────────────────────────
@@ -201,11 +286,83 @@ internal static class ManagementRoutes
         {
             o["error"] = error;
         }
-        o["distribution"] = ServerApp.ClusterSummary(spec, cluster);
+        o["distribution"] = ServerApp.ClusterSummary(m, spec, cluster);
         if (cluster is not null)
         {
             o["plan"] = cluster.PlanJson.DeepClone();
             o["plan_text"] = cluster.PlanText;
+        }
+        return o;
+    }
+
+    /// <summary>The key a probe proves: <c>"key"</c> (its own), <c>"key_name"</c> (one of this host's), or the default.</summary>
+    private static ClusterKey ProbeKey(JsonElement body, ClusterKeyRing ring)
+    {
+        if (body.TryGetProperty("key", out var k))
+        {
+            return k.ValueKind == JsonValueKind.String && k.GetString() is { Length: > 0 } secret ? new ClusterKey("probe", secret)
+                : throw new ApiException(400, "'key' is a shared secret, as text", param: "key");
+        }
+        string? name = body.TryGetProperty("key_name", out var n) ? n.ValueKind == JsonValueKind.String ? n.GetString() : null : null;
+        return new ClusterSpec([], null, null, name, null).ResolveKey(ring);
+    }
+
+    private static JsonObject ProbeJson(ClusterProbe p) => new()
+    {
+        ["address"] = p.Address,
+        ["reachable"] = p.Reachable,
+        ["key_ok"] = p.KeyOk,
+        ["version"] = p.Version,
+        ["same_build"] = p.SameBuild,
+        ["device"] = p.Device,
+        ["free_bytes"] = p.FreeBytes,
+        ["capacity"] = p.CapacityBytes,
+        ["has_container"] = p.HasContainer,
+        ["state"] = p.State,
+        ["error"] = p.Error,
+    };
+
+    /// <summary>The plan a distribution would get (the nodes asked what they offer; nothing joined) and each
+    /// node's probe. A plan that cannot be made is <c>"plan": null</c> with the reason in <c>error</c>.</summary>
+    private static async Task<JsonObject> PlanJson(ModelRegistry registry, ServedModel model, ClusterSpec spec, CancellationToken cancel)
+    {
+        var backend = registry.Backend;
+        ClusterKey key;
+        try
+        {
+            key = spec.ResolveKey(registry.Keys);
+        }
+        catch (ClusterException e)
+        {
+            throw new ApiException(400, e.Message);
+        }
+        var config = model.Spec;
+        var probes = await backend.ProbeAsync(spec.Nodes.Select(n => n.Address).ToList(), key, config.Path, cancel) ?? [];
+        var o = new JsonObject
+        {
+            ["model"] = model.Id,
+            ["distribution"] = spec.ToJson(),
+            ["nodes"] = new JsonArray(probes.Select(p => (JsonNode?)ProbeJson(p)).ToArray()),
+        };
+        try
+        {
+            var plan = await backend.PlanAsync(new ClusterFormRequest(model.Id, config.Path, config.Context, spec.Context, spec.Nodes, spec.Capacity, key,
+                ModelHost.DeviceGate), cancel);
+            o["plan"] = plan.Plan.DeepClone();
+            o["plan_text"] = plan.Text;
+            var addresses = new[] { "coordinator" }.Concat(spec.Nodes.Select(n => n.Address)).ToList();
+            o["bytes"] = new JsonArray(plan.Bytes.Select((b, i) => (JsonNode?)new JsonObject
+            {
+                ["address"] = i < addresses.Count ? addresses[i] : null,
+                ["bytes"] = b,
+                ["capacity"] = i < plan.Capacities.Count ? plan.Capacities[i] : null,
+            }).ToArray());
+            o["error"] = null;
+        }
+        catch (Exception e) when (e is ClusterException or NotSupportedException or IOException)
+        {
+            o["plan"] = null;
+            o["error"] = e.Message;
         }
         return o;
     }

@@ -270,18 +270,18 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
         var member = Assert.Single(b.Backend.Memberships);
         Assert.Equal("lab", member.KeyName);
 
-        // B leaves: A's model goes failed with the reason; the next request forms the cluster again.
+        // B leaves: A's cluster ends, the model goes back to waiting and the retry forms it again (B is still
+        // there and holds the key), with no request.
         Assert.Equal(HttpStatusCode.OK, (await b.Send(HttpMethod.Delete, $"/v1/cluster/memberships/{member.Id}")).Status);
         var model = a.Registry.Find("x")!;
-        for (int i = 0; i < 300 && model.State != ModelState.Failed; i++)
+        for (int i = 0; i < 600 && !(model.State == ModelState.Loaded && b.Backend.Memberships.Count == 1 && b.Backend.Memberships[0].Id != member.Id); i++)
         {
             await Task.Delay(50);
         }
         var x = (await a.Send(HttpMethod.Get, "/v1/models/x")).Body;
-        Assert.Equal("failed", x["state"]!.GetValue<string>());
-        Assert.Contains("cluster ended", x["error"]!.GetValue<string>());
+        Assert.Equal("loaded", x["state"]!.GetValue<string>());
+        Assert.NotEqual(member.Id, Assert.Single(b.Backend.Memberships).Id);
         Assert.Equal(first, await a.Chat("x", Prompts[0]));
-        Assert.Equal("loaded", (await a.Send(HttpMethod.Get, "/v1/models/x")).Body["state"]!.GetValue<string>());
         Assert.Single(b.Backend.Memberships);
 
         // The distribution removed: B's shard is freed and A serves the model alone.

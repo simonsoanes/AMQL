@@ -4,7 +4,8 @@ using Amql.Vindex3;
 namespace Amql.Server;
 
 /// <summary>Where a served model is in its life. Requests are served only in <see cref="Loaded"/>; a
-/// request for a model in any other state waits for (or starts) the load it needs.</summary>
+/// request for a model in any other state waits for (or starts) the load it needs, except
+/// <see cref="Waiting"/>, which answers at once.</summary>
 public enum ModelState
 {
     /// <summary>Listed, nothing held: the next request (or <c>POST …/load</c>) loads it.</summary>
@@ -19,9 +20,14 @@ public enum ModelState
     /// <summary>Taking no new requests; freed once those in flight have finished.</summary>
     Unloading,
 
-    /// <summary>The last load failed, or its cluster ended; <see cref="ServedModel.Error"/> says why. The
-    /// next request tries the load again.</summary>
+    /// <summary>The last load failed (a model with no distribution); <see cref="ServedModel.Error"/> says why.
+    /// The next request tries the load again.</summary>
     Failed,
+
+    /// <summary>A distributed model that is wanted but not formed (its nodes cannot be reached, refuse, or
+    /// lack room; or its cluster ended): the server tries again in the background, and a request gets 503
+    /// <c>model_waiting_for_cluster</c> at once.</summary>
+    Waiting,
 }
 
 /// <summary>Turns a model's settings into a loaded <see cref="ModelHost"/>.</summary>
@@ -70,6 +76,12 @@ public sealed class LocalModelLoader(string? gpuFormat = null, IReadOnlyList<(st
     }
 }
 
+/// <summary>One node of a distribution as its model reports it (<c>cluster.nodes</c>).</summary>
+/// <param name="State"><c>ready</c>, <c>lost</c>, <c>unreachable</c>, <c>refused</c> or <c>failed</c>; null before anything is known.</param>
+/// <param name="Capacity">What the node gives the model: the distribution's figure, else what it offered or was planned for.</param>
+/// <param name="Bytes">What it holds of the model while formed.</param>
+public sealed record ClusterNodeReport(string? State, string? Error, long? Capacity, long? Bytes);
+
 /// <summary>One model the server lists: its settings, its state and, while loaded, its engines. Every
 /// field that changes is read and written under <see cref="Sync"/>.</summary>
 public sealed class ServedModel
@@ -85,7 +97,7 @@ public sealed class ServedModel
 
     public ModelState State { get; internal set; }
 
-    /// <summary>Why it failed (state <see cref="ModelState.Failed"/>); null otherwise.</summary>
+    /// <summary>Why it failed (state <see cref="ModelState.Failed"/>) or why it is waiting; null otherwise.</summary>
     public string? Error { get; internal set; }
 
     /// <summary>Its engines while loaded (or unloading, for the requests still in flight).</summary>
@@ -106,6 +118,37 @@ public sealed class ServedModel
     public DateTime LastUsedUtc { get; internal set; } = DateTime.UtcNow;
 
     public DateTime? LoadedUtc { get; internal set; }
+
+    /// <summary>Asked to be loaded and not unloaded since: a distributed model that is wanted is kept trying
+    /// for (desired state); the state file records it for every model.</summary>
+    public bool Wanted { get; internal set; }
+
+    // ── its cluster's formation (a model with a distribution) ──
+
+    /// <summary>Attempts to form its cluster since it last began waiting (or the attempt it took).</summary>
+    public int ClusterAttempts { get; internal set; }
+
+    /// <summary>When the next attempt is due, while waiting.</summary>
+    public DateTime? NextAttemptUtc { get; internal set; }
+
+    /// <summary>Why the last attempt failed, or why the cluster ended.</summary>
+    public string? ClusterLastError { get; internal set; }
+
+    /// <summary>When the cluster's current state began.</summary>
+    public DateTime ClusterSinceUtc { get; internal set; } = DateTime.UtcNow;
+
+    /// <summary>The last failure cannot heal by waiting (retried at the slowest rate).</summary>
+    public bool ClusterRefused { get; internal set; }
+
+    /// <summary>Each node by address, as last seen (a probe, a formed cluster, a failure).</summary>
+    public IReadOnlyDictionary<string, ClusterNodeReport> ClusterNodes { get; internal set; } = new Dictionary<string, ClusterNodeReport>();
+
+    /// <summary>A background attempt to form it is under way (it stays <see cref="ModelState.Waiting"/> meanwhile).</summary>
+    public bool Attempting { get; internal set; }
+
+    internal CancellationTokenSource? RetryTimer;
+    internal string? LastLogged;
+    internal string? LastReachability;
 
     /// <summary>The load or unload under way, which requests wait on.</summary>
     internal Task? Transition;
@@ -151,11 +194,19 @@ public sealed class ModelLease : IDisposable
 /// <para>Unloading never frees engines a request is using: the model takes no new requests (they wait,
 /// then load it again), and is freed when the last one in flight ends. A request for an unloaded or
 /// failed model loads it; concurrent requests wait for that one load.</para>
+/// <para>A distributed model is desired state (docs/tensor-parallel.md, "Operating a cluster"): once asked
+/// to load it stays wanted until it is unloaded, deleted or its distribution removed. While wanted and
+/// not formed it is <see cref="ModelState.Waiting"/> and is tried again in the background (1 s doubling to
+/// 30 s, with jitter; a refusal that waiting cannot heal at 30 s); a cluster that ends puts it back to
+/// waiting, and the retry forms it again without any request.</para>
 /// </summary>
 public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
 {
     private readonly List<ServedModel> _models = new();
     private readonly IModelLoader _loader;
+    private readonly Dictionary<string, ConfiguredModel> _startSpecs = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _removedStart = new(StringComparer.Ordinal);
+    private volatile bool _disposing;
 
     public ModelRegistry(IModelLoader loader, IClusterBackend? backend = null, ClusterKeyRing? keys = null)
     {
@@ -166,6 +217,18 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
 
     public IClusterBackend Backend { get; }
     public ClusterKeyRing Keys { get; }
+
+    /// <summary>This server's name for itself that stays the same across its restarts, given to the nodes it
+    /// coordinates (a node still holding a shard of this server's previous life frees it at the next join):
+    /// <c>--cluster-name</c>, else the machine's name and the server's HTTP addresses. Null: none.</summary>
+    public string? Lineage { get; set; }
+
+    /// <summary>Where run-time changes are kept across restarts (<c>--state</c>); null: nowhere.</summary>
+    public ServerStateFile? StateFile { get; set; }
+
+    /// <summary>The retry's first wait and its longest (tests shorten them).</summary>
+    public TimeSpan RetryFirst { get; set; } = TimeSpan.FromSeconds(1);
+    public TimeSpan RetryLongest { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>The models in the order they were added (a snapshot).</summary>
     public IReadOnlyList<ServedModel> Models
@@ -198,6 +261,7 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
             m.Capabilities = loaded.Capabilities;
             m.Notes = loaded.Notes;
             m.LoadedUtc = DateTime.UtcNow;
+            m.Wanted = true;
         }
         lock (_models)
         {
@@ -208,6 +272,36 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
             _models.Add(m);
         }
         return m;
+    }
+
+    /// <summary>Lists a model of the start settings (<c>--model</c>, <c>--config</c>): the state file records
+    /// it only when it changes at run time.</summary>
+    public ServedModel AddFromStart(ConfiguredModel spec)
+    {
+        var m = Add(spec);
+        lock (_models)
+        {
+            _startSpecs[spec.Id] = spec;
+        }
+        return m;
+    }
+
+    /// <summary>Records a start model the state file says was deleted at run time (it is not listed).</summary>
+    public void ForgetStart(string id)
+    {
+        lock (_models)
+        {
+            _removedStart.Add(id);
+        }
+    }
+
+    /// <summary>Replaces a listed model's settings before anything loaded it (the state file's, at start).</summary>
+    public void Respec(ServedModel m, ConfiguredModel spec)
+    {
+        lock (m.Sync)
+        {
+            m.Spec = spec;
+        }
     }
 
     /// <summary>The settings an already-loaded host was loaded with, so it can be loaded again.</summary>
@@ -229,15 +323,21 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
             {
                 var m = new ServedModel(spec);
                 _models.Add(m);
-                return (m, true);
+                _removedStart.Remove(spec.Id);
             }
+        }
+        if (existing is null)
+        {
+            SaveState();
+            return (Find(spec.Id)!, true);
         }
         await ReplaceSpecAsync(existing, _ => spec, cancel);
         return (existing, false);
     }
 
     /// <summary>Sets or clears a model's distribution; a loaded model is unloaded so that its next load
-    /// uses it (released from its old cluster, or its local engines freed).</summary>
+    /// uses it (released from its old cluster, or its local engines freed). A wanted model is formed again
+    /// with the new distribution in the background; removing the distribution ends the wanting.</summary>
     public Task SetDistributionAsync(ServedModel m, ClusterSpec? distribution, CancellationToken cancel) =>
         ReplaceSpecAsync(m, spec => spec with { Distribution = distribution }, cancel);
 
@@ -248,6 +348,11 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         lock (m.Sync)
         {
             m.Spec = change(m.Spec);
+            if (m.Spec.Distribution is null)
+            {
+                m.Wanted = false;   // removing the distribution ends the wanting
+            }
+            m.ClusterNodes = new Dictionary<string, ClusterNodeReport>();
         }
         await UnloadAsync(m, ifIdle: false, cancel);
         lock (m.Sync)
@@ -257,7 +362,18 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 m.State = ModelState.Unloaded;
                 m.Error = null;
             }
+            if (m.State == ModelState.Unloaded && m.Wanted && m.Spec.Distribution is not null && !m.Removed)
+            {
+                // Still wanted: formed again over the new distribution, in the background.
+                m.ClusterAttempts = 0;
+                m.ClusterRefused = false;
+                m.LastLogged = null;
+                m.LastReachability = null;
+                EnterWaiting(m, null);
+                BeginAttempt(m);
+            }
         }
+        SaveState();
     }
 
     /// <summary>Unlists a model: new requests get 404, those in flight finish, then it is freed (and its
@@ -275,6 +391,11 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
             lock (m.Sync)
             {
                 m.Removed = true;
+                m.Wanted = false;
+            }
+            if (_startSpecs.Remove(id))
+            {
+                _removedStart.Add(id);
             }
         }
         await UnloadAsync(m, ifIdle: false, cancel);
@@ -282,14 +403,17 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         {
             _models.Remove(m);
         }
+        SaveState();
         return true;
     }
 
     /// <summary>Holds the model for a request, loading it first when it is not loaded (one load, however
     /// many requests wait on it). Throws 503 <c>model_load_failed</c> when the load it waited on failed,
-    /// 404 when the model was deleted meanwhile.</summary>
+    /// 503 <c>model_waiting_for_cluster</c> (with <c>Retry-After</c>) when the model is waiting for its
+    /// cluster, 404 when the model was deleted meanwhile.</summary>
     public async Task<ModelLease> AcquireAsync(ServedModel m, CancellationToken cancel)
     {
+        bool started = false;
         while (true)
         {
             Task wait;
@@ -306,12 +430,20 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                         m.InFlight++;
                         m.LastUsedUtc = DateTime.UtcNow;
                         return new ModelLease(this, m, m.Host!);
+                    case ModelState.Waiting:
+                        throw WaitingFor(m);
                     case ModelState.Unloaded or ModelState.Failed:
                         StartLoad(m);
+                        started = true;
                         break;
                 }
                 wait = m.Transition!;
                 loading = m.State == ModelState.Loading;
+            }
+            if (started)
+            {
+                SaveState();
+                started = false;
             }
             await wait.WaitAsync(cancel);
             if (loading)
@@ -327,17 +459,74 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         }
     }
 
-    /// <summary>Loads the model if it is not loaded, and waits until it is. Throws as <see cref="AcquireAsync"/>.</summary>
+    /// <summary>Loads the model if it is not loaded, and waits until it is. A waiting model is tried now.
+    /// Throws as <see cref="AcquireAsync"/>.</summary>
     public async Task LoadAsync(ServedModel m, CancellationToken cancel)
     {
+        await RetryNowAsync(m, cancel);
         using var lease = await AcquireAsync(m, cancel);
+    }
+
+    /// <summary>Makes a distributed model wanted and, when it is waiting, tries to form it now (cancelling the
+    /// scheduled attempt), waiting for that attempt; an unloaded one starts loading. Nothing for a model
+    /// already loaded or one without a distribution.</summary>
+    public async Task RetryNowAsync(ServedModel m, CancellationToken cancel)
+    {
+        Task? wait = null;
+        lock (m.Sync)
+        {
+            if (m.Removed || m.Spec.Distribution is null)
+            {
+                return;
+            }
+            switch (m.State)
+            {
+                case ModelState.Waiting:
+                    m.Wanted = true;
+                    if (!m.Attempting)
+                    {
+                        BeginAttempt(m);
+                    }
+                    wait = m.Transition;
+                    break;
+                case ModelState.Unloaded or ModelState.Failed:
+                    StartLoad(m);
+                    wait = m.Transition;
+                    break;
+                case ModelState.Loading:
+                    wait = m.Transition;
+                    break;
+            }
+        }
+        SaveState();
+        if (wait is not null)
+        {
+            try
+            {
+                await wait.WaitAsync(cancel);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                // The attempt reports through the model's state.
+            }
+        }
     }
 
     /// <summary>Frees the model's engines (and releases its cluster), keeping it listed. It takes no new
     /// requests from now on and is freed when those in flight have ended; with <paramref name="ifIdle"/>
-    /// it is refused (409 <c>model_busy</c>) while any are. A model loading is unloaded once loaded.</summary>
-    public async Task UnloadAsync(ServedModel m, bool ifIdle, CancellationToken cancel)
+    /// it is refused (409 <c>model_busy</c>) while any are. A model loading is unloaded once loaded; one
+    /// waiting stops waiting. With <paramref name="endWanting"/> (an operator's unload) a distributed model
+    /// is no longer tried for.</summary>
+    public async Task UnloadAsync(ServedModel m, bool ifIdle, CancellationToken cancel, bool endWanting = false)
     {
+        if (endWanting)
+        {
+            lock (m.Sync)
+            {
+                m.Wanted = false;
+            }
+            SaveState();
+        }
         while (true)
         {
             Task wait;
@@ -348,6 +537,21 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 {
                     case ModelState.Unloaded or ModelState.Failed:
                         return;
+                    case ModelState.Waiting:
+                        CancelRetry(m);
+                        if (!m.Attempting)
+                        {
+                            m.State = ModelState.Unloaded;
+                            m.Error = null;
+                            m.NextAttemptUtc = null;
+                            m.ClusterSinceUtc = DateTime.UtcNow;
+                            return;
+                        }
+                        // An attempt is forming it: it gives up what it formed when the model is no longer wanted,
+                        // deleted or respecified; otherwise it is loaded and unloaded on the next turn.
+                        done = false;
+                        wait = m.Transition!;
+                        break;
                     case ModelState.Loaded:
                         if (ifIdle && m.InFlight > 0)
                         {
@@ -355,15 +559,17 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                         }
                         BeginUnload(m, null);
                         done = true;
+                        wait = m.Transition!;
                         break;
                     case ModelState.Unloading:
                         done = true;
+                        wait = m.Transition!;
                         break;
                     default:   // loading: unload what it loads
                         done = false;
+                        wait = m.Transition!;
                         break;
                 }
-                wait = m.Transition!;
             }
             await wait.WaitAsync(cancel);
             if (done)
@@ -412,16 +618,133 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         }
     }
 
-    // Under m.Sync.
+    // Under m.Sync: a load a caller waits for (state Loading).
     private void StartLoad(ServedModel m)
     {
+        CancelRetry(m);
         m.State = ModelState.Loading;
         m.Error = null;
+        m.Wanted = true;
         var spec = m.Spec;
-        m.Transition = Task.Run(() => LoadCore(m, spec));
+        if (spec.Distribution is not null)
+        {
+            m.ClusterSinceUtc = DateTime.UtcNow;
+            m.ClusterAttempts = 0;
+        }
+        m.Transition = Task.Run(() => LoadCore(m, spec, background: false));
     }
 
-    private async Task LoadCore(ServedModel m, ConfiguredModel spec)
+    // Under m.Sync, state Waiting: an attempt in the background; the model stays Waiting (requests get 503).
+    private void BeginAttempt(ServedModel m)
+    {
+        CancelRetry(m);
+        m.Attempting = true;
+        m.NextAttemptUtc = null;
+        var spec = m.Spec;
+        m.Transition = Task.Run(() => LoadCore(m, spec, background: true));
+    }
+
+    // Under m.Sync.
+    private void EnterWaiting(ServedModel m, string? error)
+    {
+        if (m.State != ModelState.Waiting)
+        {
+            m.ClusterSinceUtc = DateTime.UtcNow;
+        }
+        m.State = ModelState.Waiting;
+        m.Error = error;
+    }
+
+    // Under m.Sync.
+    private static void CancelRetry(ServedModel m)
+    {
+        if (m.RetryTimer is { } timer)
+        {
+            m.RetryTimer = null;
+            timer.Cancel();
+        }
+    }
+
+    /// <summary>How long to wait before attempt number <paramref name="failures"/> + 1: 1 s doubling to 30 s
+    /// (the longest at once for a refusal waiting cannot heal), ±20% jitter so nodes restarted together
+    /// are not all asked at the same instant.</summary>
+    internal TimeSpan RetryDelay(int failures, bool refused)
+    {
+        double first = RetryFirst.TotalSeconds, longest = RetryLongest.TotalSeconds;
+        double seconds = refused ? longest : Math.Min(longest, first * Math.Pow(2, Math.Max(0, failures - 1)));
+        return TimeSpan.FromSeconds(seconds * (0.8 + 0.4 * Random.Shared.NextDouble()));
+    }
+
+    // Under m.Sync, state Waiting.
+    private void ScheduleRetry(ServedModel m)
+    {
+        CancelRetry(m);
+        if (_disposing)
+        {
+            return;
+        }
+        var delay = RetryDelay(m.ClusterAttempts, m.ClusterRefused);
+        m.NextAttemptUtc = DateTime.UtcNow + delay;
+        var timer = new CancellationTokenSource();
+        m.RetryTimer = timer;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delay, timer.Token);
+                lock (m.Sync)
+                {
+                    if (m.RetryTimer != timer || m.State != ModelState.Waiting || !m.Wanted || m.Removed || m.Attempting || _disposing)
+                    {
+                        return;
+                    }
+                    m.RetryTimer = null;
+                    BeginAttempt(m);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled: tried now, unloaded, or replaced.
+            }
+            catch (Exception e)
+            {
+                Log($"{m.Id}: the cluster retry failed: {e.Message}");
+            }
+        });
+    }
+
+    private async Task LoadCore(ServedModel m, ConfiguredModel spec, bool background)
+    {
+        try
+        {
+            await LoadCoreInner(m, spec, background);
+        }
+        catch (Exception e)
+        {
+            // Nothing escapes a load (a pool thread): the model reports it.
+            Log($"{m.Id}: the load failed unexpectedly: {e}");
+            lock (m.Sync)
+            {
+                m.Attempting = false;
+                if (m.State is ModelState.Loading or ModelState.Waiting)
+                {
+                    if (spec.Distribution is not null && m.Wanted && !m.Removed)
+                    {
+                        m.ClusterLastError = e.Message;
+                        EnterWaiting(m, e.Message);
+                        ScheduleRetry(m);
+                    }
+                    else
+                    {
+                        m.State = ModelState.Failed;
+                        m.Error = e.Message;
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task LoadCoreInner(ServedModel m, ConfiguredModel spec, bool background)
     {
         IDistributedModel? cluster = null;
         ModelHost? host = null;
@@ -431,72 +754,103 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
             string path = _loader.ResolvePath(spec);
             if (spec.Distribution is { } d)
             {
+                lock (m.Sync)
+                {
+                    m.ClusterAttempts++;
+                }
                 if (!Backend.Available)
                 {
-                    throw new ClusterException(NoClusterBackend.ReasonOf(Backend));
+                    throw new ClusterException(NoClusterBackend.ReasonOf(Backend), lasting: true);
                 }
                 var key = d.ResolveKey(Keys);
-                Log($"{spec.Id}: forming its cluster over {string.Join(", ", d.Nodes.Select(n => n.Address))}");
+                await ProbeFirstAsync(m, d, key, path);
+                if (!background)
+                {
+                    Log($"{spec.Id}: forming its cluster over {string.Join(", ", d.Nodes.Select(n => n.Address))}");
+                }
                 cluster = await Backend.FormAsync(new ClusterFormRequest(spec.Id, path, spec.Context, d.Context, d.Nodes, d.Capacity, key,
-                    ModelHost.DeviceGate), CancellationToken.None);
+                    ModelHost.DeviceGate) { Lineage = Lineage }, CancellationToken.None);
                 var formed = cluster;
                 cluster.Ended += reason =>
                 {
-                    lock (m.Sync)
+                    try
                     {
-                        if (m.Cluster != formed)
+                        lock (m.Sync)
                         {
-                            endedEarly ??= reason;
-                            return;
+                            if (m.Cluster != formed)
+                            {
+                                endedEarly ??= reason;
+                                return;
+                            }
                         }
+                        OnClusterEnded(m, formed, reason);
                     }
-                    OnClusterEnded(m, formed, reason);
+                    catch (Exception e)
+                    {
+                        Log($"{m.Id}: taking its cluster's end failed: {e.Message}");
+                    }
                 };
             }
             host = _loader.Load(spec, path, cluster is null ? null : cluster.CreateSession);
             if (cluster is { RunsOnBatchScheduler: true } && host.Generator?.Batch is null)
             {
                 throw new ClusterException("a distributed model is served by the batch scheduler alone, and this one " +
-                    (host.Generator is { } g ? $"would not batch ({g.BatchRefusal})" : "does not generate (only chat models run across nodes)"));
+                    (host.Generator is { } g ? $"would not batch ({g.BatchRefusal})" : "does not generate (only chat models run across nodes)"),
+                    lasting: true);
             }
         }
         catch (Exception e)
         {
-            host?.Dispose();
+            try
+            {
+                host?.Dispose();
+            }
+            catch (Exception freeing)
+            {
+                Log($"{spec.Id}: freeing a failed load failed: {freeing.Message}");
+            }
             if (cluster is not null)
             {
                 await ReleaseCluster(spec.Id, cluster);
             }
-            Log($"{spec.Id}: load failed: {e.Message}");
-            lock (m.Sync)
-            {
-                m.State = ModelState.Failed;
-                m.Error = e.Message;
-            }
+            Failed(m, spec, e);
             return;
         }
 
-        bool removed;
+        bool unwanted;
         string? ended;
         lock (m.Sync)
         {
-            removed = m.Removed;
-            if (!removed)
+            m.Attempting = false;
+            unwanted = m.Removed || _disposing || (spec.Distribution is not null && !m.Wanted) || !ReferenceEquals(spec, m.Spec) && background;
+            if (!unwanted)
             {
                 m.Host = host;
                 m.Cluster = cluster;
                 m.Capabilities = host.Capabilities;
                 m.Notes = host.Notes;
                 m.State = ModelState.Loaded;
+                m.Error = null;
                 m.LoadedUtc = m.LastUsedUtc = DateTime.UtcNow;
+                if (cluster is not null)
+                {
+                    m.ClusterSinceUtc = DateTime.UtcNow;
+                    m.ClusterLastError = null;
+                    m.ClusterRefused = false;
+                    m.NextAttemptUtc = null;
+                    m.LastLogged = null;
+                    m.ClusterNodes = NodesOf(spec.Distribution!, cluster, m.ClusterNodes);
+                }
             }
             else
             {
                 m.State = ModelState.Unloaded;
+                m.Error = null;
+                m.NextAttemptUtc = null;
             }
             ended = endedEarly;
         }
-        if (removed)
+        if (unwanted)
         {
             host.Dispose();
             if (cluster is not null)
@@ -512,9 +866,111 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         }
     }
 
+    /// <summary>A load or an attempt failed: a wanted distributed model waits (and is tried again), any other fails.</summary>
+    private void Failed(ServedModel m, ConfiguredModel spec, Exception e)
+    {
+        bool refused = e is ClusterException { Lasting: true };
+        string? node = (e as ClusterException)?.Node;
+        lock (m.Sync)
+        {
+            m.Attempting = false;
+            if (spec.Distribution is not null && m.Wanted && !m.Removed && !_disposing)
+            {
+                // Logged when the reason changes, not at every attempt.
+                if (m.LastLogged != e.Message)
+                {
+                    m.LastLogged = e.Message;
+                    Log($"{spec.Id}: waiting for its cluster{(refused ? " (refused: an operator must change a node or this host)" : "")}: {e.Message}");
+                }
+                m.ClusterLastError = e.Message;
+                m.ClusterRefused = refused;
+                if (node is not null)
+                {
+                    var nodes = new Dictionary<string, ClusterNodeReport>(m.ClusterNodes);
+                    var was = nodes.GetValueOrDefault(node);
+                    nodes[node] = new ClusterNodeReport(refused ? "refused" : "failed", e.Message, was?.Capacity, null);
+                    m.ClusterNodes = nodes;
+                }
+                EnterWaiting(m, e.Message);
+                ScheduleRetry(m);
+            }
+            else if (spec.Distribution is not null && (!m.Wanted || m.Removed || _disposing))
+            {
+                m.State = ModelState.Unloaded;
+                m.Error = null;
+            }
+            else
+            {
+                Log($"{spec.Id}: load failed: {e.Message}");
+                m.State = ModelState.Failed;
+                m.Error = e.Message;
+            }
+        }
+    }
+
+    /// <summary>Asks the distribution's nodes what they are before forming (when the backend can): a node
+    /// that cannot be reached or refuses is reported, and the attempt ends there. A change in the nodes'
+    /// reachability is logged once.</summary>
+    private async Task ProbeFirstAsync(ServedModel m, ClusterSpec d, ClusterKey key, string path)
+    {
+        IReadOnlyList<ClusterProbe>? probes;
+        try
+        {
+            probes = await Backend.ProbeAsync(d.Nodes.Select(n => n.Address).ToList(), key, path, CancellationToken.None);
+        }
+        catch (NotSupportedException)
+        {
+            probes = null;
+        }
+        if (probes is null)
+        {
+            return;
+        }
+        var nodes = new Dictionary<string, ClusterNodeReport>();
+        foreach (var (peer, probe) in d.Nodes.Zip(probes))
+        {
+            nodes[peer.Address] = new ClusterNodeReport(probe.State, probe.Error, peer.Capacity ?? probe.CapacityBytes, null);
+        }
+        string reachability = string.Join(", ", probes.Select(p => $"{p.Address} {p.State}"));
+        lock (m.Sync)
+        {
+            m.ClusterNodes = nodes;
+            if (m.LastReachability != reachability)
+            {
+                if (m.LastReachability is not null || probes.Any(p => p.State != "ready"))
+                {
+                    Log($"{m.Id}: its nodes: {string.Join("; ", probes.Select(p => $"{p.Address} {p.State}{(p.Error is null ? "" : $" ({p.Error})")}"))}");
+                }
+                m.LastReachability = reachability;
+            }
+        }
+        var down = probes.Where(p => p.State != "ready").ToList();
+        if (down.Count > 0)
+        {
+            bool refused = down.Any(p => p.State == "refused");
+            throw new ClusterException(string.Join("; ", down.Select(p => $"{p.Address} {(p.State == "unreachable" ? "cannot be reached" : "refused")}: {p.Error}")),
+                lasting: refused);
+        }
+    }
+
+    /// <summary>Each node of a formed cluster, by the distribution's address.</summary>
+    private static Dictionary<string, ClusterNodeReport> NodesOf(ClusterSpec d, IDistributedModel cluster, IReadOnlyDictionary<string, ClusterNodeReport> before)
+    {
+        var nodes = new Dictionary<string, ClusterNodeReport>();
+        var states = cluster.Nodes;
+        for (int i = 0; i < d.Nodes.Count; i++)
+        {
+            var peer = d.Nodes[i];
+            var state = i + 1 < states.Count ? states[i + 1] : null;
+            nodes[peer.Address] = new ClusterNodeReport(state?.State ?? before.GetValueOrDefault(peer.Address)?.State, null,
+                peer.Capacity ?? state?.Capacity, state?.BytesHeld);
+        }
+        return nodes;
+    }
+
     /// <summary>The cluster of a loaded model ended on its own (a link dropped, a member left): the model is
-    /// unloaded after its requests in flight and marked failed with the reason; its next request forms the
-    /// cluster again.</summary>
+    /// unloaded after its requests in flight (which fail with the engine's error) and, still wanted, goes back
+    /// to waiting: the retry forms it again when every node is back.</summary>
     private void OnClusterEnded(ServedModel m, IDistributedModel cluster, string reason)
     {
         lock (m.Sync)
@@ -524,6 +980,17 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 return;
             }
             Log($"{m.Id}: its cluster ended: {reason}");
+            try
+            {
+                if (m.Spec.Distribution is { } d)
+                {
+                    m.ClusterNodes = NodesOf(d, cluster, m.ClusterNodes);
+                }
+            }
+            catch (Exception)
+            {
+                // The report keeps what it had.
+            }
             BeginUnload(m, $"cluster ended: {reason}");
         }
     }
@@ -559,16 +1026,34 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         {
             await ReleaseCluster(m.Id, cluster);
         }
+        bool waiting;
         lock (m.Sync)
         {
             m.Host = null;
             m.Cluster = null;
             m.Drained = null;
             m.LoadedUtc = null;
-            m.State = failure is null ? ModelState.Unloaded : ModelState.Failed;
-            m.Error = failure;
+            waiting = failure is not null && m.Spec.Distribution is not null && m.Wanted && !m.Removed && !_disposing;
+            if (waiting)
+            {
+                m.ClusterAttempts = 0;
+                m.ClusterLastError = failure;
+                m.ClusterRefused = false;
+                m.LastLogged = null;
+                EnterWaiting(m, failure);
+                ScheduleRetry(m);
+            }
+            else
+            {
+                m.State = failure is null ? ModelState.Unloaded : ModelState.Failed;
+                m.Error = failure;
+                if (cluster is not null)
+                {
+                    m.ClusterSinceUtc = DateTime.UtcNow;
+                }
+            }
         }
-        Log($"{m.Id}: unloaded{(failure is null ? "" : $" ({failure})")}");
+        Log($"{m.Id}: unloaded{(failure is null ? "" : $" ({failure})")}{(waiting ? "; waiting for its cluster, retried in the background" : "")}");
     }
 
     private static async Task ReleaseCluster(string id, IDistributedModel cluster)
@@ -591,17 +1076,90 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         }
     }
 
+    // ── the state file ──────────────────────────────────────────────────
+
+    /// <summary>What the state file holds now: every model (start models only with their wanting, unless
+    /// changed at run time) and the start models deleted.</summary>
+    public ServerState CurrentState()
+    {
+        List<ServedModel> models;
+        Dictionary<string, ConfiguredModel> start;
+        List<string> removed;
+        lock (_models)
+        {
+            models = _models.Where(m => !m.Removed).ToList();
+            start = new Dictionary<string, ConfiguredModel>(_startSpecs, StringComparer.Ordinal);
+            removed = _removedStart.Order(StringComparer.Ordinal).ToList();
+        }
+        var entries = new List<StateEntry>();
+        foreach (var m in models)
+        {
+            ConfiguredModel spec;
+            bool wanted;
+            lock (m.Sync)
+            {
+                (spec, wanted) = (m.Spec, m.Wanted);
+            }
+            bool fromStart = start.TryGetValue(m.Id, out var given);
+            bool changed = !fromStart || Same(given!, spec) is false;
+            entries.Add(new StateEntry(m.Id, fromStart, changed ? spec : null, wanted));
+        }
+        return new ServerState(entries, removed);
+
+        static bool Same(ConfiguredModel a, ConfiguredModel b) =>
+            ServerConfig.ToJson(a, out bool ka).ToJsonString() == ServerConfig.ToJson(b, out bool kb).ToJsonString() &&
+            ka == kb && ReferenceEquals(a.Distribution?.Key, b.Distribution?.Key);
+    }
+
+    /// <summary>Writes the state file (when there is one and something changed). Never throws.</summary>
+    public void SaveState()
+    {
+        if (StateFile is not { } file || _disposing)
+        {
+            return;
+        }
+        try
+        {
+            file.Write(CurrentState());
+        }
+        catch (Exception e)
+        {
+            Log($"state file {file.Path}: not written: {e.Message}");
+        }
+    }
+
+    // ── errors ──────────────────────────────────────────────────────────
+
     internal static ApiException NotFound(string id) =>
         new(404, $"The model '{id}' does not exist", code: "model_not_found", param: "model");
 
     private static ApiException LoadFailed(ServedModel m) =>
         new(503, $"the model '{m.Id}' could not be loaded: {m.Error}", "server_error", "model_load_failed");
 
+    /// <summary>503 for a model waiting for its cluster: the reason, and when the next attempt is due.</summary>
+    internal static ApiException WaitingFor(ServedModel m)
+    {
+        // Under m.Sync.
+        int after = m.NextAttemptUtc is { } next ? Math.Max(1, (int)Math.Ceiling((next - DateTime.UtcNow).TotalSeconds)) : 1;
+        return new ApiException(503, $"the model '{m.Id}' is waiting for its cluster: {m.Error ?? m.ClusterLastError ?? "forming"}", "server_error",
+            "model_waiting_for_cluster") { RetryAfterSeconds = after };
+    }
+
     private static void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
 
-    /// <summary>Unloads every model (after its requests) and releases every cluster, at shutdown.</summary>
+    /// <summary>Unloads every model (after its requests) and releases every cluster, at shutdown. What is
+    /// wanted stays wanted in the state file: the next start brings it back.</summary>
     public async ValueTask DisposeAsync()
     {
+        SaveState();
+        _disposing = true;
+        foreach (var m in Models)
+        {
+            lock (m.Sync)
+            {
+                CancelRetry(m);
+            }
+        }
         foreach (var m in Models)
         {
             try

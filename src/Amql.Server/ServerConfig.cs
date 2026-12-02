@@ -36,12 +36,45 @@ public sealed record ConfiguredModel(string Id, string Path, IReadOnlyList<strin
 /// <param name="Key">The distribution's own key (<c>"key"</c>), named after the model.</param>
 public sealed record ClusterSpec(IReadOnlyList<ClusterPeer> Nodes, long? Capacity, int? Context, string? KeyName, ClusterKey? Key)
 {
-    /// <summary>The key the nodes must prove, or why there is none.</summary>
+    /// <summary>The distribution had its own key (<c>"key"</c>) before a restart: keys are never written to the
+    /// state file, so it has none until it is given again.</summary>
+    public bool OwnKeyNotKept { get; init; }
+
+    /// <summary>The key the nodes must prove, or why there is none (a setting of this host: waiting will not
+    /// heal it, an operator will).</summary>
     public ClusterKey ResolveKey(ClusterKeyRing ring) =>
-        Key ?? ring.Get(KeyName ?? ClusterKeyRing.DefaultName)
-        ?? throw new ClusterException(KeyName is null
-            ? "the distribution names no key and this host has no default cluster key (--cluster-key, AMQL_CLUSTER_KEY or PUT /v1/cluster/key)"
-            : $"this host has no cluster key named '{KeyName}'");
+        OwnKeyNotKept
+            ? throw new ClusterException("the distribution had its own key, which is never written to the state file: give it again " +
+                                         "(PUT /v1/models/{id}/cluster with \"key\", or use \"key_name\")", lasting: true)
+            : Key ?? ring.Get(KeyName ?? ClusterKeyRing.DefaultName)
+              ?? throw new ClusterException(KeyName is null
+                  ? "the distribution names no key and this host has no default cluster key (--cluster-key, AMQL_CLUSTER_KEY or PUT /v1/cluster/key)"
+                  : $"this host has no cluster key named '{KeyName}'", lasting: true);
+
+    /// <summary>The distribution as a <c>--config</c> entry writes it, for the state file: never the key's secret
+    /// (a distribution with its own key is written without it).</summary>
+    public JsonObject ToConfigJson()
+    {
+        var o = new JsonObject
+        {
+            ["nodes"] = new JsonArray(Nodes.Select(n => n.Capacity is { } c
+                ? (JsonNode?)new JsonObject { ["address"] = n.Address, ["capacity"] = c }
+                : n.Address).ToArray()),
+        };
+        if (Capacity is { } cap)
+        {
+            o["capacity"] = cap;
+        }
+        if (Context is { } ctx)
+        {
+            o["context"] = ctx;
+        }
+        if (KeyName is not null)
+        {
+            o["key_name"] = KeyName;
+        }
+        return o;
+    }
 
     /// <summary>The distribution as reports show it: never the key's secret.</summary>
     public JsonObject ToJson() => new()
@@ -158,6 +191,38 @@ public static class ServerConfig
         "id", "path", "adapters", "think", "max_tokens", "temperature", "top_p", "top_k", "ngram_packs", "format", "kv_dir",
         "max_context", "rope_extend", "thinking_budget", "cluster",
     };
+
+    /// <summary>A model's settings as a <c>--config</c> entry (absolute paths), which <see cref="ParseModel"/> reads
+    /// back to the same settings; a distribution's own key is left out (<paramref name="ownKeyLeftOut"/>).</summary>
+    public static JsonObject ToJson(ConfiguredModel spec, out bool ownKeyLeftOut)
+    {
+        var o = new JsonObject { ["id"] = spec.Id, ["path"] = Path.GetFullPath(spec.Path) };
+        if (spec.Adapters is { } adapters)
+        {
+            o["adapters"] = new JsonArray(adapters.Select(a => (JsonNode?)Path.GetFullPath(a)).ToArray());
+        }
+        var d = spec.Defaults;
+        if (d.Think is { } think) o["think"] = think;
+        if (d.MaxTokens is { } mt) o["max_tokens"] = mt;
+        if (d.Temperature is { } t) o["temperature"] = t;
+        if (d.TopP is { } tp) o["top_p"] = tp;
+        if (d.TopK is { } tk) o["top_k"] = tk;
+        if (d.ThinkingBudget is { } tb) o["thinking_budget"] = tb;
+        if (d.NGramPacks is { } packs) o["ngram_packs"] = new JsonArray(packs.Select(p => (JsonNode?)p).ToArray());
+        if (spec.Format is { } f) o["format"] = f;
+        if (spec.KvDir is { } kv) o["kv_dir"] = Path.GetFullPath(kv);
+        if (spec.Context is { } ctx)
+        {
+            o["max_context"] = ctx.Length.ToString(CultureInfo.InvariantCulture);
+            o["rope_extend"] = ctx.Method;
+        }
+        ownKeyLeftOut = spec.Distribution is { } dist && (dist.Key is not null || dist.OwnKeyNotKept);
+        if (spec.Distribution is { } distribution)
+        {
+            o["cluster"] = distribution.ToConfigJson();
+        }
+        return o;
+    }
 
     /// <summary>The models of a <c>--config</c> file: <c>{"models": [{id, path, adapters?, think?, max_tokens?,
     /// temperature?, top_p?, top_k?, cluster?}]}</c>, with paths relative to the file.</summary>

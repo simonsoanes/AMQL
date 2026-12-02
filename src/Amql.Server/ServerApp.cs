@@ -20,6 +20,9 @@ public sealed class ApiException : Exception
     public string? Code { get; }
     public string? Param { get; }
 
+    /// <summary>Sent as <c>Retry-After</c> (seconds) when set.</summary>
+    public int? RetryAfterSeconds { get; init; }
+
     public ApiException(int status, string message, string type = "invalid_request_error", string? code = null, string? param = null)
         : base(message)
     {
@@ -248,7 +251,7 @@ public static class ServerApp
         }
         if (spec.Distribution is { } distribution)
         {
-            o["cluster"] = ClusterSummary(distribution, cluster);
+            o["cluster"] = ClusterSummary(served, distribution, cluster);
         }
         if (host is null)
         {
@@ -299,13 +302,56 @@ public static class ServerApp
         ModelState.Loading => "loading",
         ModelState.Loaded => "loaded",
         ModelState.Unloading => "unloading",
+        ModelState.Waiting => "waiting",
         _ => "failed",
     };
 
-    /// <summary>A model's distribution and, while formed, its nodes: never the key.</summary>
-    internal static JsonObject ClusterSummary(ClusterSpec distribution, IDistributedModel? cluster)
+    /// <summary>A model's distribution and, while formed, its nodes: never the key. Then where its cluster is
+    /// (docs/server.md, "A model's cluster state"): <c>state</c> (<c>forming</c>, <c>ready</c>, <c>waiting</c>;
+    /// <c>unloaded</c>, <c>unloading</c> or <c>failed</c> when it is not wanted), <c>attempts</c>,
+    /// <c>next_attempt_in_s</c>, <c>last_error</c>, <c>since</c>, <c>refused</c>, and in <c>nodes</c> each
+    /// node's <c>address</c>, <c>capacity</c>, <c>state</c>, <c>error</c> and <c>bytes</c>.</summary>
+    internal static JsonObject ClusterSummary(ServedModel m, ClusterSpec distribution, IDistributedModel? cluster)
     {
+        ModelState state;
+        bool attempting;
+        int attempts;
+        DateTime? next;
+        string? lastError;
+        DateTime since;
+        bool refused;
+        IReadOnlyDictionary<string, ClusterNodeReport> reports;
+        lock (m.Sync)
+        {
+            (state, attempting, attempts, next, lastError, since, refused, reports) = (m.State, m.Attempting, m.ClusterAttempts, m.NextAttemptUtc,
+                m.ClusterLastError, m.ClusterSinceUtc, m.ClusterRefused, m.ClusterNodes);
+        }
         var o = distribution.ToJson();
+        var nodes = o["nodes"]!.AsArray();
+        foreach (var n in nodes)
+        {
+            var node = n!.AsObject();
+            string address = node["address"]!.GetValue<string>();
+            var report = reports.GetValueOrDefault(address);
+            node["capacity"] ??= report?.Capacity;
+            node["state"] = report?.State;
+            node["error"] = report?.Error;
+            node["bytes"] = state == ModelState.Loaded ? report?.Bytes : null;
+        }
+        o["state"] = state switch
+        {
+            ModelState.Loading => "forming",
+            ModelState.Waiting => attempting ? "forming" : "waiting",
+            ModelState.Loaded => "ready",
+            _ => StateName(state),
+        };
+        o["attempts"] = attempts;
+        o["next_attempt_in_s"] = state == ModelState.Waiting && !attempting && next is { } due
+            ? Math.Max(0, Math.Round((due - DateTime.UtcNow).TotalSeconds, 1))
+            : null;
+        o["last_error"] = lastError;
+        o["since"] = new DateTimeOffset(since, TimeSpan.Zero).ToString("O");
+        o["refused"] = refused;
         o["formed"] = cluster is not null;
         if (cluster is not null)
         {
@@ -2248,6 +2294,10 @@ public static class ServerApp
     private static Task WriteError(HttpContext ctx, ApiException e)
     {
         ctx.Response.StatusCode = e.Status;
+        if (e.RetryAfterSeconds is { } after)
+        {
+            ctx.Response.Headers.RetryAfter = after.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
         return ctx.Response.WriteAsJsonAsync(new JsonObject
         {
             ["error"] = new JsonObject
