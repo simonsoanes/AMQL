@@ -19,6 +19,7 @@ public partial class ServerPage
     private readonly DispatcherTimer _clusterTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly Dictionary<string, DistributedRow> _distributedRows = new(StringComparer.Ordinal);
     private string _serverRowsShown = "";
+    private string? _distributedPlaceholder;
     private bool _clusterLoading;
     private bool _wasRunning;
 
@@ -182,26 +183,25 @@ public partial class ServerPage
     private void RenderDistributedRows(bool available)
     {
         var models = _cluster.Distributed;
-        bool sameSet = models.Count == _distributedRows.Count && models.All(m => _distributedRows.ContainsKey(m.Id));
+        string placeholder = models.Count > 0 ? ""
+            : available ? "None. Use the network button beside a chat model above to run one across servers."
+            : "None shown: " + (_cluster.Unavailable ?? "the server does not answer");
+        bool sameSet = models.Count == _distributedRows.Count && models.All(m => _distributedRows.ContainsKey(m.Id))
+                       && placeholder == _distributedPlaceholder;
         if (!sameSet)
         {
             DistributedRows.Children.Clear();
             _distributedRows.Clear();
+            _distributedPlaceholder = placeholder;
             foreach (var m in models)
             {
                 var row = BuildDistributedRow(m.Id);
                 _distributedRows[m.Id] = row;
                 DistributedRows.Children.Add(row.Root);
             }
-            if (models.Count == 0)
+            if (placeholder.Length > 0)
             {
-                DistributedRows.Children.Add(new TextBlock
-                {
-                    Text = available
-                        ? "None. Use the network button beside a chat model above to run one across servers."
-                        : "None shown: " + (_cluster.Unavailable ?? "the server does not answer") ,
-                    Style = (Style)FindResource("Caption"),
-                });
+                DistributedRows.Children.Add(new TextBlock { Text = placeholder, Style = (Style)FindResource("Caption") });
             }
         }
         var now = DateTimeOffset.Now;

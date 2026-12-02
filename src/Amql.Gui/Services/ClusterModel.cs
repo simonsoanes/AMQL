@@ -44,8 +44,9 @@ public sealed class ClusterModel
     /// <summary>Something shown changed (after a refresh, a probe, an action).</summary>
     public event Action? Changed;
 
-    /// <summary>Why cluster features are off: no server, or the server's own reason (no CUDA device: <c>cluster_not_available</c>); null when they are on.</summary>
-    public string? Unavailable { get; private set; } = NotRunning;
+    /// <summary>Why cluster features are off, as the last refresh found: no server, or the server's own reason (no CUDA
+    /// device: <c>cluster_not_available</c>); null when they are on or not yet known.</summary>
+    public string? Unavailable { get; private set; }
 
     /// <summary>The last refresh's error, as the server worded it.</summary>
     public string? RefreshError { get; private set; }
