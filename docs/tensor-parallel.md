@@ -1229,10 +1229,76 @@ Batches 1/2/4/8: 0.8B 686/1279/1889/1755, 689/1270/1891/1756, 683/1268/1889/1755
 same code moved into `SaveMarkCore`/`RestoreMarkCore`; `KvPagingTests` (13) and `KvFormatTests`
 (13) pass, `TensorParallelGpuTests` (23), `TensorParallelTests` (46) and `ServerClusterTests` (4).
 
-**Found, not this work's:** gemma4-moe at FP16 KV over 2 or 3 nodes differs from the single engine
-before anything is paged: the 700-token prompt agrees (2e-3 relative) but the first decode steps
-after it are off by 0.12, 0.47 and 2.29 (largest logit ~4.6), with or without captured segments;
-at f32 KV it agrees to 6e-6. The paging test reports it for that shape instead of asserting it.
+After merging main (c6a029c, the head divided by vocabulary) the paging tests also run a cluster
+whose coordinator holds none of the head nor any operator (qwen3 at f32 and qwen3_5-gdn at FP16,
+`0:1:1`): 16 of 16 pass.
+
+gemma4-moe at FP16 KV is not held to the single engine in the paging test (it is held to the
+unpaged cluster, bit for bit): see the next section for why.
+
+### KV formats across nodes: FP16 and NVFP4 against the single engine (2026-12-02)
+
+The question: gemma4-moe at FP16 KV (the default format) over 2 and 3 nodes was 0.12, 0.47 and up to
+2.29 (largest logit ~4.6) from the single engine on its first decode steps after a 700-token prompt,
+while the prompt agreed and f32 KV agreed to 6e-6. A defect or rounding? It is rounding, amplified by
+this fixture and turned into a discrete jump by a near-tied expert pick. No code changed.
+
+**How it was found** (a temporary, environment-guarded tap of every layer's residual and every routed
+layer's selection on both engines, steps taken as 1-row prefills so both run uncaptured; removed after):
+
+- **Bisected by division**, 700 tokens, 2 nodes: `--tp-divide none` (attention by head, routed FFNs
+  whole) 0.12 / 0.47 on steps 0 / 1; all divided 0.004 / 0.002; `none` with the second node a
+  sliver (it holds one layer's half attention, the coordinator everything else) 9e-6 / 2.5e-5. At 100
+  tokens (no window slides) `none` 2 nodes 0.015 / 2.36. At 5 tokens 8e-4 / 3e-3. No division and no
+  kind of layer (windowed or global) is the source alone: the size follows how much of the model is
+  summed in another order, not one operator. Captured segments off (`AMQL_TP_GRAPHS=0`) and a 1-row
+  prefill in place of a step give the same; a step alone and in a batch are bit-identical on the
+  single engine.
+- **The single engine's own sensitivity:** the same engine at FP16 against f32 KV is 0.0295 / 0.237
+  on those steps (700 tokens): the fixture's last layer (global attention, then 8 experts top 2)
+  moves its logits by a tenth of the largest for a change of storage format. An f32-rounding-size
+  perturbation inside the single engine (the prompt read in two pieces instead of one: 8.7e-6 at f32
+  KV) grows at FP16 KV to 1.8e-4 / 5.6e-4 on layers 3 / 4's residual, the size of the cluster's own
+  gaps there (1.9e-4 / 6.4e-4).
+- **Layer by layer at the first jump** (100 tokens, 3 nodes, step 1; 700 tokens, 3 nodes, step 1):
+  layers 0-4 differ from the single engine by 1e-6 to 1.2e-3 in the residual (the single engine's own
+  FP16-against-f32 gap on the same layers: 1e-3 to 1.3e-2), every expert pick of every layer is the
+  same, and then layer 5 picks another second expert ([3,4] for [3,5]; [3,2] for [3,6]) and its
+  residual is 1.47 / 1.73 apart. On the next step all picks agree again and the logits are back to
+  1e-2. The first pick and its weight (within 0.2% / 0.7%) agree; for a residual difference of 1e-3
+  to change the second pick, the second and third candidates' scores must be all but tied (the router's
+  scores themselves were not dumped).
+- **Why FP16 and not f32:** each node rounds its own heads' K and V to FP16 exactly as the single
+  engine does, but the f32 value it rounds differs by summation order (~1e-6 relative). Where that
+  crosses a rounding boundary the stored entry moves by one FP16 step (~5e-4 relative), the same kind
+  of move the format makes everywhere, on few entries: the cluster's FP16 run is a small perturbation
+  of the single engine's FP16 run of the kind FP16 itself is. At f32 KV nothing is rounded and the
+  difference stays at 1e-6.
+
+**Every fixture at FP16 and NVFP4** (`TensorParallelKvFormatTests`, 23 shapes, 700-token prompt and 8
+steps, 2 and 3 nodes): the cluster's largest distance from the single engine at the format, as a share
+of the format's own largest distance from f32 KV on the single engine: qwen3 0.002-0.003, qwen3_5-gdn
+0.03, llama-bias 0.03, qwen3_moe 0.005, mixtral 0.04 (FP16); 1e-6 to 8e-3 at NVFP4 (whose own distance
+from f32 KV on these 16-wide-head fixtures is 0.8 to 5.4); gemma4-moe at FP16 over 2 nodes 0.048. All
+but gemma4-moe and mixtral at NVFP4 are within the f32 tests' 2e-3 relative anyway. The test holds the
+cluster to 2e-3 relative plus a tenth of the format's own distance over the run; gemma4-moe at FP16 over
+3 nodes, whose near tie gives 2.29 against the format's 0.237, is left out of that bound by name and
+reason. (Per step rather than over the run the share reached 1.25 on gemma4-moe over 2 nodes: a
+step's sensitivity to the two perturbations differs.)
+
+**A real model:** gemma-4-26b-a4b-nvfp4-gptq, 60 greedy tokens of the chat prompt, exact prefill
+everywhere (`AMQL_GPU_PREFILL=f32`), local workers on the one GPU, top logit ~20 per step:
+
+| | tokens equal | top logit, largest / median difference |
+|---|---|---|
+| one engine, FP16 against f32 KV | 57 of 60 | 0.073 / 0.0013 |
+| 2 nodes against one engine, FP16 KV | 60 of 60 | 0.020 / 0.0008 |
+| 3 nodes against one engine, FP16 KV | 60 of 60 | 0.005 / 0.0005 |
+| 2 nodes against one engine, f32 KV | 60 of 60 | 0 / 0 (4 decimals printed) |
+| 3 nodes against one engine, f32 KV | 60 of 60 | 0.0001 / 0 |
+
+The cluster at FP16 is nearer the single engine at FP16 than FP16 is to f32 KV, by 4-15 times.
+
 ## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
 
 A cluster must survive being started in any order and a node being restarted, without anybody
