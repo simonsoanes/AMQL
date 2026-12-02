@@ -25,10 +25,24 @@ public class TrainTensorParallelStepTests
     /// <summary>Runs <see cref="Trainer"/> on <paramref name="model"/> with the identity
     /// test's options (clipping on every step, weight decay, warm-up, accumulation of two
     /// micro-batches, evaluation) and returns the state.</summary>
+    /// <summary>
+    /// Tolerance on a weight's update over a run (and on a moment), relative to the largest
+    /// |update| of that weight. Not an a-priori bound: AdamW's m̂/(√v̂ + ε) is scale-free in the
+    /// gradient, so an element's update carries its gradient's relative error, about
+    /// 1e-6·max|g|/|g_i|, which has no bound as |g_i| → 0 (at worst a sign flipped by rounding,
+    /// 2·lr a step). Observed on these models: 2.8e-3 to 5.7e-3 (and 3.6e-3 to 1.0e-2 of the
+    /// four-step patch deltas); a worker that drops the weight decay (wd 0.5) is off by 0.56
+    /// to 0.68. 3e-2 sits three to five times above the first and twenty times below the second.
+    /// The update rule itself is checked exactly, given the same gradients, by
+    /// <see cref="Apply_Is_Bit_Identical_To_One_Node_Given_The_Same_Gradients"/>.
+    /// </summary>
+    internal const double UpdateTolerance = 3e-2;
+
     internal static TrainState RunTrainer(TrainableModel model, string family, string outDir, bool recompute, PauseControl? pause = null,
-        TrainState? resume = null, Action<string, object>? log = null, int vocab = 120)
+        TrainState? resume = null, Action<string, object>? log = null, int vocab = 120, Action<TrainOptions>? adjust = null)
     {
         var options = TrainLocalIdentityTests.Options(0.05, recompute, []);
+        adjust?.Invoke(options);
         var train = TrainLocalIdentityTests.Sequences(5, 10, 13, vocab);
         var eval = TrainLocalIdentityTests.Sequences(6, 3, 13, vocab);
         var state = resume ?? new TrainState { Model = family, Options = options };
@@ -59,6 +73,109 @@ public class TrainTensorParallelStepTests
         }
         output.WriteLine($"{what}: {count} tensors, worst Δ {worst:G3}, {over} beyond {GradTolerance:G3} relative + 1e-6");
         return (worst, over);
+    }
+
+    /// <summary>
+    /// The optimiser step itself, free of any difference in the gradients: every node is
+    /// given single-node training's gradients (each its slice; a replicated weight's to its
+    /// owner, zero to its other holders), then clipped and stepped with a weight decay of 0.5,
+    /// twice; every weight and both moments, assembled, equal single-node training's bit for
+    /// bit (every node on the managed backend, the same kernels per element).
+    /// </summary>
+    [Theory]
+    [InlineData("qwen3", new[] { 1.0, 1.0, 1.0 })]
+    [InlineData("llama-bias", new[] { 1.0, 1.0 })]
+    public async Task Apply_Is_Bit_Identical_To_One_Node_Given_The_Same_Gradients(string family, double[] shape)
+    {
+        await using var rig = new Rig(family);
+        var selection = new TrainSelection();
+        var cluster = await rig.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
+        using var local = rig.Local(new CpuBackend(2), selection);
+        local.Parameters.AllocateMoments();
+        cluster.Model.Parameters.AllocateMoments();
+        var b = local.Backend;
+        var keys = cluster.Keys.Where(k => cluster.Holders(k)[0].Param.Trainable).ToList();
+        for (int step = 1; step <= 2; step++)
+        {
+            var batch = Batch(20 + step, 2, 9, 120);
+            local.Parameters.ZeroGrads();
+            local.Step(batch, 1f / batch.TargetCount, backward: true);
+            foreach (var key in keys)
+            {
+                var g = local.Parameters.Find(key)!.Grad!.ToArray();
+                var (_, cols) = cluster.WholeShape(key);
+                bool replicated = cluster.Replicated.ContainsKey(key);
+                foreach (var (node, p) in cluster.Holders(key))
+                {
+                    cluster.Write(node, key, "grad", replicated && node != cluster.Replicated[key] ? new float[g.Length] : TrainCluster.Cut(g, cols, p));
+                }
+            }
+            float s = 0.7f, lr = 3e-3f, b1 = 0.9f, b2 = 0.95f, eps = 1e-8f, wd = 0.5f;
+            float bias1 = (float)(1 - Math.Pow(b1, step)), bias2 = (float)(1 - Math.Pow(b2, step));
+            foreach (var p in local.Parameters.Trainable)
+            {
+                b.Axpby(0f, p.Grad!, s, p.Grad!);
+                b.AdamW(p.Value, p.Grad!, p.M!, p.V!, lr, b1, b2, eps, wd, bias1, bias2);
+            }
+            var cb = cluster.Model.Backend;
+            foreach (var p in cluster.Model.Parameters.Trainable)
+            {
+                cb.Axpby(0f, p.Grad!, s, p.Grad!);
+                cb.AdamW(p.Value, p.Grad!, p.M!, p.V!, lr, b1, b2, eps, wd, bias1, bias2);
+            }
+            cluster.Apply(true, s, lr, b1, b2, eps, wd, bias1, bias2);
+            foreach (var key in keys)
+            {
+                foreach (var what in new[] { "value", "m", "v" })
+                {
+                    Assert.True(ShardTensor(local, key, what).ToArray().SequenceEqual(cluster.Assemble(key, what)),
+                        $"step {step}: '{key}' {what} differs from single-node training given the same gradients");
+                }
+            }
+        }
+        _output.WriteLine($"{family}: {keys.Count} weights, values and both moments bit-identical after two steps");
+    }
+
+    /// <summary>
+    /// The update each node applies, against single-node training's: with a weight decay of
+    /// 0.5 (fifty times the other tests'), so the decay is a large part of every update, each
+    /// weight's change over the run (after − before) and both moments are compared relative to
+    /// the largest |change| of that weight (the largest |moment|), not to the weight's size.
+    /// Tolerance: <see cref="UpdateTolerance"/>.
+    /// </summary>
+    [Theory]
+    [InlineData("qwen3", new[] { 1.0, 1.0, 1.0 })]
+    [InlineData("llama-bias", new[] { 1.0, 1.0 })]
+    [InlineData("mixtral", new[] { 1.0, 1.0 })]
+    public async Task Updates_With_Large_Weight_Decay_Match_Single_Node(string family, double[] shape)
+    {
+        await using var rig = new Rig(family);
+        var selection = new TrainSelection();
+        var cluster = await rig.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
+        using var local = rig.Local(new CpuBackend(2), selection);
+        var keys = local.Parameters.Trainable.Select(p => p.Key).ToList();
+        var before = keys.ToDictionary(k => k, k => local.Parameters.Find(k)!.Value.ToArray());
+        void Decay(TrainOptions o) => o.WeightDecay = 0.5;
+        RunTrainer(local, family, Path.Combine(rig.Scratch, "local"), true, adjust: Decay);
+        RunTrainer(cluster.Model, family, Path.Combine(rig.Scratch, "tp"), true, adjust: Decay);
+        double worst = 0;
+        foreach (var what in new[] { "value", "m", "v" })
+        {
+            foreach (var k in keys)
+            {
+                var e = ShardTensor(local, k, what).ToArray();
+                var g = DistributedValue(cluster, k, what);
+                if (what == "value")
+                {
+                    e = e.Select((x, i) => x - before[k][i]).ToArray();
+                    g = g.Select((x, i) => x - before[k][i]).ToArray();
+                }
+                var (abs, rel, scale) = Diff(e, g);
+                worst = Math.Max(worst, rel);
+                Assert.True(abs <= UpdateTolerance * scale, $"{family} '{k}' {(what == "value" ? "update" : what)}: differs by {abs:G3} of its largest {scale:G3} ({rel:G3})");
+            }
+        }
+        _output.WriteLine($"{family}: worst update or moment difference {worst:G3} of its own largest value (tolerance {UpdateTolerance:G3})");
     }
 
     [Theory]
