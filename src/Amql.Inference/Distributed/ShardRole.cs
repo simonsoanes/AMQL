@@ -30,6 +30,11 @@ internal enum TpCallKind
     PreparePage,
     RestorePage,
     DropPage,
+
+    // A draft's row through the holders of a divided head's first A rows (no layers, no
+    // sequence): the drafter's normed hidden state in, each holder's logits below A out
+    // (GpuEngine.Speculation.cs). Its value is fixed so other kinds added later do not move it.
+    DraftHead = 40,
 }
 
 /// <summary>A worker's answer to an operation the coordinator asked (<see cref="ITpCoordinatorLinks.Ask"/>):
@@ -44,6 +49,17 @@ internal sealed class TpDeclinedException(string message) : Exception(message);
 internal readonly record struct TpCall(TpCallKind Kind, int[] Seqs, int A = 0, int B = 0)
 {
     public bool RunsLayers => Kind is TpCallKind.Prefill or TpCallKind.Step or TpCallKind.Verify;
+
+    /// <summary>A pass: the workers that take part answer it with data, not an acknowledgement,
+    /// and the coordinator holds the links until <see cref="ITpCoordinatorLinks.EndPass"/>.</summary>
+    public bool IsPass => RunsLayers || Kind == TpCallKind.DraftHead;
+
+    /// <summary>Whether a node takes part in this pass (it then answers with data, not an
+    /// acknowledgement): one holding any operator in a pass over the layers; one holding rows of
+    /// a divided head below <see cref="A"/> in a draft's head.</summary>
+    public bool TakesPart(bool holdsAny, (int Start, int Count) headRows) => Kind == TpCallKind.DraftHead
+        ? headRows.Count > 0 && headRows.Start < A
+        : RunsLayers && holdsAny;
 }
 
 /// <summary>The coordinator's side of the links, as the engine uses it.</summary>

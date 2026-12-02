@@ -284,7 +284,7 @@ public static class ServerApp
             if (m.Distributed)
             {
                 // What a model across a cluster does not do (docs/server.md, "What a distributed model does not do").
-                o["speculation"] = false;
+                o["speculation"] = g.Batch?.Speculates ?? false;   // the drafter runs on the coordinator
                 // Each node pages its own part of a kept prompt to its own disk (docs/tensor-parallel.md).
                 o["kv_disk"] = g.Batch?.Store is not null;
                 o["distributed"] = new JsonObject

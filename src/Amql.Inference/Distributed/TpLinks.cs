@@ -12,6 +12,9 @@ internal sealed class TpPeerLink
     public required TpControl Control { get; init; }
     public required string Address { get; init; }
     public bool HoldsAny { get; set; }
+
+    /// <summary>The scored vocabulary rows the node holds of a divided head (none: count 0).</summary>
+    public (int Start, int Count) HeadRows { get; set; }
     public long Capacity { get; set; }
     public NativeBuffer? Inbox { get; set; }
     public LocalRegion? InboxRegion { get; set; }
@@ -184,18 +187,18 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
             foreach (var p in _peers)
             {
                 // Every operation is acknowledged but a pass, whose replies say how it went;
-                // a worker that holds nothing in a pass acknowledges it too.
+                // a worker that takes no part in a pass acknowledges it too.
                 if (answers is not null)
                 {
                     answers[p.Node - 1] = WaitAnswer(p);
                 }
-                else if (!call.RunsLayers || !p.HoldsAny)
+                else if (!call.TakesPart(p.HoldsAny, p.HeadRows))
                 {
                     WaitAck(p);
                 }
             }
             _lastUse = Stopwatch.GetTimestamp();
-            if (call.RunsLayers)
+            if (call.IsPass)
             {
                 _inPass = true;
                 keep = true;
@@ -684,7 +687,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
                 {
                     Answer(TpWire.AckAnswer, answer);
                 }
-                else if (!call.RunsLayers || !holdsAny)
+                else if (!call.TakesPart(holdsAny, engine.ShardHeadRows))
                 {
                     Ack(null);
                 }

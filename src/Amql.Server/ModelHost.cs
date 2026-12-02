@@ -56,7 +56,6 @@ public sealed class ModelHost : IDisposable
     /// <summary>What a model served across a cluster does not do that a local one does.</summary>
     public static readonly IReadOnlyList<string> DistributedLimits =
     [
-        "speculative decoding: a distributed model loads no drafter or MTP head, and replies step one token at a time",
         "images: the vision tower does not run across nodes",
         "one request at a time (--no-batch, the dense adapter form): a distributed model is served by the batch scheduler only",
     ];
@@ -314,7 +313,9 @@ public sealed class ModelHost : IDisposable
                 {
                     notes.Add("images are not read: the vision tower does not run across a cluster's nodes");
                 }
-                notes.Add("distributed: no speculative decoding (no drafter or MTP head is loaded across nodes)");
+                notes.Add(generator.Batch?.Speculates == true
+                    ? "distributed: speculative decoding with the drafter on the coordinator"
+                    : "distributed: no speculative decoding (the model has no drafter, or drafting is off)");
             }
             else if (VisionPlan.Build(container, store, out string? noVision) is { } vision)
             {
@@ -946,6 +947,12 @@ public sealed class TextGenerator : IDisposable
 
     /// <summary>The batch scheduler, when requests are batched on the GPU engine.</summary>
     internal BatchScheduler? Batch => _batch;
+
+    /// <summary>Whether a reply running alone speculates (a drafter, drafting on; batched replies step).</summary>
+    public bool Speculates => _batch?.Speculates == true;
+
+    /// <summary>Speculative steps run and the drafts they made and kept, since the model loaded.</summary>
+    public (long Steps, long Drafted, long Kept) SpeculationCounts => _batch?.SpeculationCounts ?? default;
 
     /// <summary>The model's identity for memory packs (null: it has none, e.g. no final norm).</summary>
     public string? MemoryKey { get; }
@@ -2213,6 +2220,15 @@ internal sealed partial class BatchScheduler : IDisposable
         int.TryParse(Environment.GetEnvironmentVariable("AMQL_MTP_DRAFTS"), out int d) ? Math.Clamp(d, 0, GpuEngine.MaxDrafts) : null;
 
     private int Drafts => DraftsSet ?? _engine.DraftsThatPay;
+
+    /// <summary>Whether a reply running alone speculates: the engine has a drafter (on a distributed
+    /// model, run by its coordinator) and drafting is not turned off.</summary>
+    internal bool Speculates => Drafts > 0 && _engine.HasDrafter;
+
+    /// <summary>Speculative steps run and the drafts they kept, since the start (for tests and status).</summary>
+    internal (long Steps, long Drafted, long Kept) SpeculationCounts => (Interlocked.Read(ref _specStepsTotal), Interlocked.Read(ref _specDraftedTotal), Interlocked.Read(ref _specKeptTotal));
+
+    private long _specStepsTotal, _specDraftedTotal, _specKeptTotal;
     /// <summary>Suffix drafts: when the last <c>AMQL_SUFFIX_DRAFT</c> tokens
     /// (default 8; 0 turns it off) appeared earlier in the prompt or the reply,
     /// what followed them there is drafted instead of asking the drafter. An
@@ -2584,6 +2600,9 @@ internal sealed partial class BatchScheduler : IDisposable
         _specCycles++;
         _specDrafted += rows.Length - 1;
         _specKept += kept - 1;
+        Interlocked.Increment(ref _specStepsTotal);
+        Interlocked.Add(ref _specDraftedTotal, rows.Length - 1);
+        Interlocked.Add(ref _specKeptTotal, kept - 1);
         _specTokens += kept;
         if (suffix is null)
         {

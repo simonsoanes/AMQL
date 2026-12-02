@@ -22,7 +22,7 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Second round: the head and the embedding by vocabulary | done for inference; see [Built: the head and the embedding, by vocabulary](#built-the-head-and-the-embedding-by-vocabulary-2026-12-02) |
 | Second round: indexed attention by head | not divided: the device engine has no indexed attention (a plan with one is refused) |
 | Second round: KV paging across nodes | done: each node pages its own part; amql-server's KV on disk works for a distributed model; see [Built: KV paging across nodes](#built-kv-paging-across-nodes-2026-12-02) |
-| Second round: speculative decoding across nodes | not done |
+| Second round: speculative decoding across nodes | done for inference; see [Built: speculative decoding](#built-speculative-decoding-2026-12-02) |
 | Second round in training | not done: training passes `ShardDivisions.None` and plans as in the first round |
 | Operating a cluster (start order, recovery, manager, GUI) | built; the GUI in AMQL Studio ([amql-studio.md](amql-studio.md#running-a-model-across-servers)); see [Built](#built-2026-12-02-everything-above-but-the-gui) |
 | Protocol | `AMQLTP03` (side data, the experts slot, the head's logits; the page operations and asked acknowledgements) |
@@ -157,7 +157,8 @@ Workers hold per-sequence state (their heads' KV cache, positions, any whole ope
 state), so the coordinator mirrors sequence operations to them: new, release, reset, reserve, mark,
 rewind, window slide, advance. Operations with no mirror are refused under tensor parallelism in the
 first version, by name: saving and restoring marks (KV paging; since built, see [KV paging across
-nodes](#kv-paging-across-nodes)), KV downloads, the drafter and MTP head, calibration (Grams), residual taps.
+nodes](#kv-paging-across-nodes)), KV downloads, the drafter and MTP head (since run on the coordinator:
+[Built: speculative decoding](#built-speculative-decoding-2026-12-02)), calibration (Grams), residual taps.
 
 The whole-step CUDA graph cannot span an exchange, so a *distributed* model's steps run uncaptured
 in the first version; the segments between exchanges are now captured (see [Captured segments](#captured-segments)).
@@ -1023,7 +1024,8 @@ ids 0, 1, … — the same bytes into the same kernel, so the same bits by const
 checks it for every form (below). So no format needs the exchange with the row's holder that the
 design allowed for, and none was built. A 4-bit table whose block layout the engine converts at
 load (not raw NVFP4/MXFP4) is refused by name. The other users of the table on the coordinator are
-the drafter and the MTP head (never loaded on a distributed engine; `Draft` returns nothing) and
+the drafter and the MTP head (then never loaded on a distributed engine; since, they run on the
+coordinator and look rows up the same way, see [Built: speculative decoding](#built-speculative-decoding-2026-12-02)) and
 images (refused by name on a distributed model), so nothing else reads it.
 
 **Deviations from the design.**
@@ -1177,8 +1179,9 @@ node a process; exact prefill costs the prompt rate against the defaults' BF16 G
 **Deviations.** The coordinator's own part is a page in its own folder, like a worker's, not in
 the record (one format, one prepare). Each node's file is the single engine's save behind a
 header; a node that holds nothing of the model still writes its 16-byte mark header. The drop of a
-record the store lets go of runs on the batch thread (queued), not at once. KV downloads, the
-drafter and the rest stay refused.
+record the store lets go of runs on the batch thread (queued), not at once. KV downloads and the
+rest stay refused (the drafter has since loaded on the coordinator, whose page then carries its
+state: see [Built: speculative decoding](#built-speculative-decoding-2026-12-02)).
 
 **Checks** (RTX 5090, in-process nodes over loopback, exact prefill; `TensorParallelPagingTests`,
 `TpPagesTests`, all 15 pass): prefill 600 tokens, mark, 100 more, three steps, save, two more
@@ -1214,8 +1217,8 @@ asked round trips):
 | 2 nodes | f32 | 4,095 | 321.1 MB | 131 / 122 / 125 | 105 / 96 / 100 | bit for bit |
 
 The cluster's pages are smaller than the single engine's save because the single engine also saves
-its MTP drafter's cache (the distributed engine loads no drafter): one attention layer's KV, 16.8 MB
-at FP16 and 4,095 tokens. The two nodes write in parallel; on one GPU and one disk that gains
+its MTP drafter's cache (the distributed engine loaded no drafter then; since, the coordinator's page
+carries it too): one attention layer's KV, 16.8 MB at FP16 and 4,095 tokens. The two nodes write in parallel; on one GPU and one disk that gains
 nothing, and a restore costs ~15-30% more than one engine's (the prepare round trip, two processes
 taking turns on the device).
 
@@ -1298,6 +1301,186 @@ everywhere (`AMQL_GPU_PREFILL=f32`), local workers on the one GPU, top logit ~20
 | 3 nodes against one engine, f32 KV | 60 of 60 | 0.0001 / 0 |
 
 The cluster at FP16 is nearer the single engine at FP16 than FP16 is to f32 KV, by 4-15 times.
+
+### Built: speculative decoding (2026-12-02)
+
+**Why it was off.** The engine's constructor loaded no MTP layer and no drafter when it had a
+shard role ("it would need a pass of its own over every node"), so `HasDrafter` was false,
+`Draft` returned nothing and the server reported `speculation: false`. Beyond that one refusal,
+three things stood in the way: the coordinator's prefill and verify did not keep the
+final-normed rows the drafter reads (`hidden:`) nor catch it up; the MTP layer's lookup and head
+used `_embed` and `_head` directly, which a divided vocabulary leaves partial or null on the
+coordinator; and the drafter for Gemma 4 (the assistant) is not a model of its own: it reads the
+keys and values of the model's last sliding and last full layer, which are divided by KV head
+over the nodes.
+
+**What exists.**
+
+| Piece | Where |
+|---|---|
+| The MTP layer and the drafter loaded on the coordinator, shaped by the full plan; workers load none | `GpuEngine.cs` (constructor), `GpuEngine.Speculation.cs` |
+| Lookups for the drafter: the device table, or rows read on the host (the vocabulary work's `HostEmbedding`), a drafted token read back first (`EmbedRows`) | `GpuEngine.Speculation.cs` |
+| The MTP layer's head over a divided head: the coordinator's rows, and `TpCallKind.DraftHead` to the holders of rows below the draft vocabulary (`DraftHeadRows`, `WorkerDraftHead`) | `GpuEngine.Speculation.cs`, `ShardRole.cs`, `TpLinks.cs` |
+| The coordinator's prefill and verify keep the final-normed rows and catch the drafter up, as one engine does | `GpuEngine.Shard.cs` |
+| The planner: the drafter a fixed piece of node 0 (`ShardOptions.DrafterBytes`), the mixers a drafter reads whole on node 0 (`CoordinatorMixers`); both in the join | `ShardPlanner.cs`, `ShardPlan.cs`, `TpCluster.cs`, `TpNode.cs` (`TpJoin`) |
+| What the drafter costs the coordinator (`GpuEngine.DrafterPieces`) | `GpuEngine.Speculation.cs` |
+| The server: `speculation: true`, the load note, `TextGenerator.Speculates` / `SpeculationCounts` | `ModelHost.cs`, `ServerApp.cs` |
+| Tests | `TensorParallelSpeculationTests.cs`, `ServerClusterSpeculationTests.cs` |
+
+**Room on the coordinator.** The coordinator's capacity is what it gives the cluster (its free
+device memory less the 1.5 GB reserve, or `--tp-capacity`); the drafter is planned inside it as a
+fixed piece, like the norms: its weights as the planner counts any tensor, an MTP layer's own KV
+cache at the planned context and sequences, and the scratch the engine allocates for drafting (a
+prompt chunk's final-normed rows, the MTP layer's input, the draft logits, and the wider scratch
+its layer needs on a coordinator that holds few heads). The coordinator's target share includes
+it, so it takes that much less of the divided operators; a capacity below the fixed pieces is
+refused with the drafter named. `AMQL_MTP=0` on the coordinator plans none and loads none. On the
+real models at the CLI's planned context (`--tp-plan`, f32 KV): the 0.8B's MTP layer with its cache
+and scratch 0.13 GB, the 4B's 0.42 GB, Gemma's drafter 0.25 GB, beside its layers 28 and 29's
+attention held whole (the plan prints `the drafter X GB` among the fixed pieces).
+
+**The drafter that reads the model's caches.** Its layers attend over the caches of the model's
+last layer of each kind; those mixers are placed **whole on the coordinator** by the planner
+(`CoordinatorMixers`, first, before any other operator; `--tp-plan` says "whole on the
+coordinator: the drafter reads its cache"), so the drafter runs on the coordinator's own caches
+with no exchange. Those layers' attention then needs no exchange either. The engine loads the
+drafter only when the plan holds them so.
+
+**What crosses the wire.** A verify of n rows is one pass with n rows, as before (the head's
+holders score n rows). An accept and a rewind are one mirrored call each (they were already); the
+drafter's own state (an MTP layer's cache, the pending hidden state, its mark) lives on the
+coordinator alone, and each worker keeps what its own rewind needs (its caches, recurrent states,
+verify snapshots, marks). Drafting adds nothing on the wire unless the MTP layer's head is divided
+and the coordinator holds fewer than the draft vocabulary's rows (`AMQL_MTP_VOCAB`, 32,768 by
+default; the coordinator holds the first rows of the head): then each draft is one `DraftHead`
+pass, its normed row out and the holders' logits below the draft vocabulary back. A drafter that
+reads the caches has its own head and needs none. Prompt rows read on the host for lookups need
+the tokens there, so a drafted token is read back from the device (a sync) when the table is not
+on the coordinator's device.
+
+**Wire.** One new call kind, `TpCallKind.DraftHead` (value 40, fixed so other kinds added later do
+not move it), and its data labelled layer `-2`; two JSON fields in the join (`DrafterBytes`,
+`CoordinatorMixers`, absent or zero without a drafter). A node of an older build is refused at
+the join anyway (the build is checked), so the magic stays `AMQLTP03`. A plan without a drafter
+keeps its fingerprint.
+
+**Deviations from the design.** The design calls the drafter its own small model that needs only
+the refusal lifted; the one this codebase has for Gemma reads two of the model's layers' caches,
+so those layers' attention is kept whole on the coordinator (a few MB of weights and their cache).
+Verifies still run uncaptured on a cluster (as before: only steps are captured), which is most of
+a verify's cost on one GPU (below).
+
+**Tests.** `TensorParallelSpeculationTests` (in-process nodes over loopback, exact prefill and f32
+KV): an MTP layer (qwen3_5-gdn with one fitted by `GenerateMtp`) and a drafter that reads the
+caches (gemma4-moe with the assistant fixture), each over 2 nodes, 3 nodes, and 3 with the head
+divided and the coordinator holding none of it (its norms, the drafter and the layers it reads;
+embedding rows on the host, the MTP head's rows from both workers). For each: greedy replies of 48
+tokens after a short prompt and one of two chunks, drafting 1, 3 and 7 a step, equal to the
+cluster's plain replies and the single engine's; the same drafts as the single engine after a
+prompt, rejected drafts (a corrupted last row every verify), accepts of 1 to 5 rows and a rewind;
+the drafter's logits (Gemma's) and every verify row's within 2e-3 (largest 1.6e-5 to 1.0e-4); a
+batch of three stepped together, then one of them verified and drafting again. The fixtures' drafters
+are poor (0 to 2 drafts in ~50 held), so the replies are mostly rejections; the partial accepts are
+forced. The planner (CPU): the drafter in the fixed pieces and the fingerprint, the layers it reads
+whole on node 0, the plan's JSON and a worker's join giving the same fingerprint, refusals.
+`ServerClusterSpeculationTests`: a chat model with an MTP layer across two in-process servers reports
+`speculation: true`, speculates when a reply runs alone (149 speculative steps over four replies, as
+many as the local server's) and
+gives the local server's greedy replies alone and eight at once. Each class run alone after the
+change: `TensorParallelTests` 53, `TensorParallelGpuTests` 23, `TensorParallelVocabularyTests` 14,
+`SpeculativeDecodingTests` 6, `ServerClusterTests` 3, `MtpTests` 3, `GpuEngineTests` 42,
+`KvPagingTests` 13, `ServerModelRegistryTests` 17, `ClusterOperationsTests` 4, all passing.
+
+**Real models** (RTX 5090, `bench --draft 3 --steps 256 --chat "Explain in a short paragraph why the
+sky is blue, then list three facts about Mars."`, `AMQL_GPU_PREFILL=f32 AMQL_KV_FORMAT=f32`; a
+cluster is `--tp-local 0`, its worker a second process on the same GPU over loopback TCP). Every row:
+256 of 256 tokens as plain decode, and the plain reply's token hash the single engine's
+(0.8B `d8109a2450caac13`, 4B `c8c808734f83229d`, 26B `657db5e15d1cacdb`). Drafts kept are identical
+on one engine and on the cluster, draft for draft.
+
+| Model | | plain | 1 draft | 2 drafts | 3 drafts | auto | best gain | kept (1 / 2 / 3) |
+|---|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | one engine | 697 | 800 | 814 | 698 | 760 | 1.17x | 63 / 52 / 43% |
+| | 2 nodes | 44.1 | 63.4 | 76.5 | 79.0 | 64.8 | 1.79x | the same |
+| | 2 nodes, coordinator 0.3 GB (head rows on the worker: each draft a `DraftHead` pass) | 47.5 | 65.5 | 74.4 | 79.1 | 68.6 | 1.67x | the same |
+| qwen3.5-4b | one engine | 175 | 269 | 286 | 274 | 285 | 1.63x | 78 / 57 / 47% |
+| | 2 nodes | 27.5 | 40.2 | 46.7 | 49.2 | 48.1 | 1.79x | the same |
+| | 3 nodes | 26.1 | 40.3 | 43.6 | 44.5 | 45.9 | 1.76x | the same |
+| gemma-4-26b-a4b-nvfp4-gptq (drafter) | one engine | 272 | 327 | 364 | 321 | 325 | 1.34x | 61 / 69 / 52% |
+| | 2 nodes | 30.8 | 41.6 | 53.9 | 53.1 | 43.6 | 1.75x | the same |
+
+(tok/s.) **It pays on one GPU**, more than on one engine: a cluster's step is bound by its round
+trips (two exchanges a layer, 350-500 µs each), and a verify of n rows is the same round trips with n rows,
+so every draft held is nearly a free token. A verify costs a plain step and a little more (the 4B
+over 2 nodes: 38.4 ms for one row against 36 ms a captured step; 46 ms for four rows); drafting is
+0.3-0.5 ms a draft on the coordinator, 1 ms when the MTP head's rows come over the links and the
+drafted token is read back for a lookup on the host. A rejected draft costs only its row in the
+verify and the accept's mirrored call. The pace the server uses (`auto`, at most four, cut at a
+45% chance) is tuned for one engine, where a row costs more than on a cluster; on a cluster a
+fixed 2 or 3 drafts does better (0.8B 79 against 65, 26B 54 against 44): a cluster's pace is not
+tuned here.
+
+**With KV paging across nodes** (after merging main ae44068). The coordinator's page is the single
+engine's own save over its engine, so with the drafter loaded it carries the drafter's state as one
+engine's save does: an MTP layer's cache, its pending hidden state and whether it had kept up; a
+drafter that reads the caches keeps nothing of its own but reads layers the coordinator holds whole,
+which are in the coordinator's page. A page is good only on the formation that saved it, and a
+formation with the drafter has another plan (the drafter is in the fingerprint) and another mark
+geometry (`mtp…` against `mtp-`), so a page saved without the drafter is refused on a formation with
+it and the reverse, by name ("the mark was saved on another formation of the cluster"), before
+anything changes. `TensorParallelSpeculationTests.A_Paged_Mark_Carries_The_Drafter_And_Speculates_On_As_Unpaged`
+(MTP layer and Gemma's drafter, 2 nodes): saved after a 40-token prompt, the sequence speculates on,
+the mark is restored and the unpaged sequence rewound, and both take the rest of the prompt and 8
+speculative cycles: the drafts equal (and one engine's restored mark's), the logits bit for bit for the
+MTP model (Gemma's fixture has windows of 4, whose restored caches start at another row: within
+2e-3, as `TensorParallelPagingTests` holds windows), one engine's within 2e-3. The pages hold 174,775
+and 61,912 bytes against one engine's marks of 174,352 and 61,456 (the drafter's state is there; the
+rest is each page's header).
+
+**Device bytes.** A sequence's `DeviceBytes` on a cluster counts every node (the paging work); the
+coordinator's part, counted as on one engine, now includes the drafter's per-sequence memory: an
+MTP layer's cache and its two hidden states (already counted for an engine with one), and the one
+hidden state of a drafter that reads the caches (now counted on every engine, distributed or not; it
+was missing). The test above checks a cluster sequence's bytes equal one engine's, drafter included;
+the server's KV budget reads `DeviceBytes`.
+
+**The draft pace on a cluster is left as it is.** A fixed 2 or 3 drafts beat `auto` on the cluster
+here, but measured per row the costs are alike on both: a verify row beyond the first costs ~0.07-0.08
+of a step on one engine (4B: a verify of 5.70 ms with no drafts, 7.02 ms with three, of a 5.7 ms step) and on two nodes (38.4
+→ 46.3 ms of a 36 ms step), while a draft costs ~0.07 of a step on one engine and ~0.013 on the
+cluster. What differs is the cost of drafting, and the pace's cut (verify a draft only at ≥45% chance)
+is not derived from either cost; a rule that derived it would change one engine's speculation too,
+which was tuned on real replies and is held unchanged by this work. Left for a measured change of its own.
+
+**The plan prints it.** `--tp-plan` (with any `--tp-divide`) and the server's `GET …/cluster`
+(`plan_text`, and `DrafterBytes`/`CoordinatorMixers` in `plan`) show the drafter among the fixed pieces
+and the layers held whole for it, e.g. the 26B: "fixed on node 0: 0.27 GB (norms, routers, the drafter
+0.25 GB)" and layers 28 and 29 "whole on the coordinator: the drafter reads its cache"; with
+`--tp-divide none`, "fixed on node 0: 0.67 GB (embedding, head, norms, the drafter 0.25 GB)" and the
+same two layers (`ServerClusterSpeculationTests` checks the route).
+
+**After the merge** (main ae44068 into this work, 2a37e40), each class alone: `TensorParallelTests` 53,
+`TensorParallelGpuTests` 23, `TensorParallelVocabularyTests` 14, `TensorParallelSpeculationTests` 10,
+`TensorParallelPagingTests` 16, `TpPagesTests` 1, `TensorParallelKvFormatTests` 23,
+`SpeculativeDecodingTests` 6, `MtpTests` 3, `ServerClusterTests` 4, `ServerClusterSpeculationTests` 1,
+`ClusterOperationsTests` 4, `ClusterProcessTests` 3, `KvPagingTests` 13, `KvFormatTests` 13,
+`GpuEngineTests` 42, `ServerModelRegistryTests` 17, all passing. The local path, ae44068 / the merged
+build / ae44068 again: the same four checksums; decode best of 5, 0.8B 675.4 / 669.5 / 665.7, 4B
+171.3 / 170.9 / 170.9; batches of 1/2/4/8, 0.8B 690/1276/1888/1748, 682/1274/1886/1755,
+684/1271/1882/1758; 4B 173.4/322.7/577.0/693.4, 173.0/321.9/576.5/692.4, 172.7/321.0/576.7/694.3;
+profiled step 0.8B 2.75 / 2.79 / 2.66 ms, 4B 6.65 / 6.65 / 6.63 ms; the 4B speculating on one engine
+(3 drafts) 309.9 / 310.7 / 310.8 tok/s, 55% of drafts kept each time.
+
+**The local path** (`scripts/tp-local-path-check.sh`, the base c6a029c built from its own tree, this
+build, the base again): the same four checksums every time (`61903d9638b2ebf0`, `0ba346f870114499`
+decode; `ce620150700a31e1`, `70918af478f94c89` profiled). Decode best of 5: 0.8B 673.1 / 671.9 /
+672.4, 4B 171.4 / 171.4 / 171.3; batches of 1/2/4/8: 0.8B 688/1275/1889/1730, 688/1266/1884/1754,
+684/1266/1884/1750; 4B 173.0/321.9/575.8/693.2, 173.7/322.9/577.4/693.0, 173.6/323.1/575.3/693.8;
+profiled step 0.8B 2.67 / 2.71 / 2.70 ms, 4B 6.63 / 6.64 / 6.65 ms. Speculation on one engine (the
+4B's MTP layer, `bench --draft 3`, defaults): plain 173.9 / 173.1 / 173.6, 3 drafts 311.6 / 311.9 /
+309.9 tok/s, the same drafts kept (55%) and 256 of 256 tokens each time. The local path's code
+changes are a null check before the MTP layer's and the drafter's lookup and before the MTP head
+(the same calls with the same arguments).
 
 ## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
 

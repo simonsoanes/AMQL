@@ -160,15 +160,18 @@ public sealed partial class GpuEngine
         Check(Native.amqe_copy_async(_engine, _mtpTok, _hostDrafts + DraftTokenAt, 4, 1), "draft");
         for (int i = 0; i < count; i++)
         {
-            DrafterPass(seq, _mtpTok + i * 4, i == 0 ? seq.MtpPending : _mtpH, _drafts + i * 4, _mtpTok + (i + 1) * 4, more: i + 1 < count);
+            DrafterPass(seq, _mtpTok + i * 4, i == 0 ? seq.MtpPending : _mtpH, _drafts + i * 4, _mtpTok + (i + 1) * 4, more: i + 1 < count,
+                hostToken: i == 0 ? _hostDrafts + DraftTokenAt : IntPtr.Zero);
         }
     }
 
-    private void DrafterPass(GpuSequence seq, IntPtr token, IntPtr hidden, IntPtr draftTo, IntPtr nextToken, bool more)
+    /// <param name="hostToken">The token on the host, for a distributed coordinator that looks the
+    /// embedding up there (zero: read back from <paramref name="token"/> when needed).</param>
+    private void DrafterPass(GpuSequence seq, IntPtr token, IntPtr hidden, IntPtr draftTo, IntPtr nextToken, bool more, IntPtr hostToken = default)
     {
         var d = _drafter!;
         int h = d.Plan.HiddenSize, inter = d.Plan.IntermediateSize;
-        Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, token, 1, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, d.Cat), "draft embed");
+        EmbedRows(token, hostToken, 1, d.Cat, "draft embed");   // amqe_embed over the device table, or a row read on the host
         Check(Native.amqe_copy_async(_engine, d.Cat + _hidden * 4, hidden, (nuint)(_hidden * 4), 3), "draft hidden");
         DraftLinear(d, d.Pre, d.Cat, 2 * _hidden, d.X);
         foreach (var l in d.Layers)
