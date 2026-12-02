@@ -167,8 +167,9 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
         catch (Exception e)
         {
-            Fault(e);
-            throw e as TpException ?? new TpException($"a {call.Kind} on the workers failed: {e.Message}", e);
+            var failed = e as TpException ?? new TpException($"a {call.Kind} on the workers failed: {e.Message}", e);
+            Fault(failed);
+            throw failed;
         }
         finally
         {
@@ -206,8 +207,9 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
         catch (Exception e)
         {
-            Fault(e);
-            throw new TpException($"sending layer {layer}'s input failed: {e.Message}", e);
+            var failed = new TpException($"sending layer {layer}'s input failed: {e.Message}", e);
+            Fault(failed);
+            throw failed;
         }
     }
 
@@ -232,8 +234,10 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         }
         catch (Exception e)
         {
-            Fault(e);
-            throw e as TpException ?? new TpException($"node {node} ({p.Address}): {e.Message}", e);
+            // The fault names the node: it is what the cluster's end reports.
+            var failed = e as TpException ?? new TpException($"node {node} ({p.Address}): {e.Message}", e);
+            Fault(failed);
+            throw failed;
         }
         if (--_awaiting == 0)
         {
