@@ -1305,6 +1305,13 @@ a native change. Exactness was checked for that reorder: the GPU tests now print
 row they compare (`cluster logits checksum`), equal before and after on all 19 cluster shapes, and 60 greedy
 tokens of the 26B gave the same printed logits.
 
+#### Replies compared by token ids
+
+The test model's replies decode mostly to U+FFFD (byte-level pieces alone), so comparing their text compared
+little. The chat route now takes `return_tokens_as_token_ids` (as vLLM has it) with `logprobs`: every logprob's
+`token` is `token_id:N`. `ServerClusterTests`, `ClusterOperationsTests` and `ClusterProcessTests` ask for it and
+compare replies as their token ids (`ServerClusterTests.TokenIds`), asserting there are some.
+
 #### A plan ends politely
 
 `[worker 1] tp: … peer closed the connection` during `--tp-plan` was noise from a build before c9bd6d5: a node

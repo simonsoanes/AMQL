@@ -176,13 +176,21 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
             return (response.StatusCode, text.Length == 0 ? new JsonObject() : JsonNode.Parse(text)!.AsObject());
         }
 
+        /// <summary>A greedy reply as its token ids ("token_id:N,…", the server's <c>return_tokens_as_token_ids</c>):
+        /// the test model's text is mostly U+FFFD, so two replies are compared by their tokens. The error's body
+        /// when it fails.</summary>
         public async Task<(HttpStatusCode Status, string Text)> Chat(string model, string prompt, int tokens = 16)
         {
             var (status, body) = await Send(HttpMethod.Post, "/v1/chat/completions", JsonSerializer.Serialize(new
             {
                 model, max_tokens = tokens, temperature = 0, messages = new[] { new { role = "user", content = prompt } },
+                logprobs = true, top_logprobs = 1, return_tokens_as_token_ids = true,
             }));
-            return (status, status == HttpStatusCode.OK ? body["choices"]![0]!["message"]!["content"]!.GetValue<string>() : body.ToJsonString());
+            if (status != HttpStatusCode.OK)
+            {
+                return (status, body.ToJsonString());
+            }
+            return (status, ServerClusterTests.TokenIds(body));
         }
 
         public async Task<string?> State(string model)

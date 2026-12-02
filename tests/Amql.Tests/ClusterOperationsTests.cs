@@ -79,8 +79,10 @@ public sealed class ClusterOperationsTests : IClassFixture<ServerClusterTests.Ch
             {
                 model, max_tokens = tokens, temperature = 0,
                 messages = new[] { new { role = "user", content = prompt } },
+                logprobs = true, top_logprobs = 1, return_tokens_as_token_ids = true,
             }));
-            return (status, status == HttpStatusCode.OK ? body["choices"]![0]!["message"]!["content"]!.GetValue<string>() : body.ToJsonString());
+            // Compared by token ids: the test model's text is mostly U+FFFD.
+            return (status, status == HttpStatusCode.OK ? ServerClusterTests.TokenIds(body) : body.ToJsonString());
         }
 
         public ModelState State(string id) => Registry.Find(id)!.State;
