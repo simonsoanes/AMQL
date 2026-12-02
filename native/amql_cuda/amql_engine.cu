@@ -257,7 +257,7 @@ __global__ void __launch_bounds__(256) gemv_kernel(GemvArgs a)
             {
                 const char* row = reinterpret_cast<const char*>(a.w) + (long long)(s0 == 0 ? j : a.n + j) * rowBytes;
                 for (long long off = (long long)(sub * 32 + lane) * 128; off < rowBytes; off += 128LL * 32 * SPLIT)
-                    asm volatile("prefetch.global.L2 [%0];" :: "l"(row + off));
+                    AMQL_PREFETCH_L2(row + off);
             }
         }
     }
@@ -2824,10 +2824,9 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_kernel(const float* __res
     {
         for (int idx = tid; idx < KD * C / 4; idx += blockDim.x)
         {
-            unsigned a = (unsigned)__cvta_generic_to_shared(dst + idx * 4);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(a), "l"(src + idx * 4));
+            amql_cp_async16(dst + idx * 4, src + idx * 4);
         }
-        asm volatile("cp.async.commit_group;");
+        AMQL_CP_ASYNC_COMMIT();
     };
     stage(w, WT + (long long)h * nC * KD * C);
 
@@ -2836,7 +2835,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_kernel(const float* __res
         int r0 = c * C, L = min(C, rows - r0);
         stage(k, KT + ((long long)h * Rp + r0) * KD);
         float eL = expf(__ldg(G + (long long)h * Rp + r0 + L - 1));
-        asm volatile("cp.async.wait_group 1;");
+        AMQL_CP_ASYNC_WAIT(1);
         __syncthreads();
         float* s0 = S0 + ((long long)h * nC + c) * KD * vd;
         #pragma unroll
@@ -2871,11 +2870,11 @@ __global__ void __launch_bounds__(256) gdn_chunk_state_kernel(const float* __res
         if (c + 1 < nC)
         {
             stage(w, WT + ((long long)h * nC + c + 1) * KD * C);
-            asm volatile("cp.async.wait_group 1;");
+            AMQL_CP_ASYNC_WAIT(1);
         }
         else
         {
-            asm volatile("cp.async.wait_group 0;");
+            AMQL_CP_ASYNC_WAIT(0);
         }
         __syncthreads();
 
@@ -2927,8 +2926,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_out_kernel(const float* __restr
     // Everything through cp.async, so the loads are all in flight at once.
     auto copy = [&](float* dst, const float* src)
     {
-        unsigned a = (unsigned)__cvta_generic_to_shared(dst);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(a), "l"(src));
+        amql_cp_async16(dst, src);
     };
     const float* qg = QT + ((long long)h * nC + c) * KD * C;
     for (int idx = tid; idx < KD * C / 4; idx += blockDim.x) copy(qT + idx * 4, qg + idx * 4);
@@ -2940,8 +2938,8 @@ __global__ void __launch_bounds__(256) gdn_chunk_out_kernel(const float* __restr
     const float* u = U + ((long long)h * Rp + r0) * vd + blockIdx.z * VT;
     for (int idx = tid; idx < C * VT / 4; idx += blockDim.x)
         copy(dv + idx * 4, u + (long long)(idx / (VT / 4)) * vd + (idx % (VT / 4)) * 4);
-    asm volatile("cp.async.commit_group;");
-    asm volatile("cp.async.wait_group 0;");
+    AMQL_CP_ASYNC_COMMIT();
+    AMQL_CP_ASYNC_WAIT(0);
     __syncthreads();
 
     float o[RPT] = {};

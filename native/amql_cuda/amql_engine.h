@@ -3,13 +3,7 @@
 
 #pragma once
 
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_fp4.h>
-#include <cublas_v2.h>
-#include <cusolverDn.h>
+#include "amql_gpu.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -89,6 +83,10 @@ static bool pdl_enabled()
 template <typename... KArgs, typename... Args>
 static void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args&&... args)
 {
+#if defined(AMQL_HIP)
+    // No programmatic dependent launch on HIP: an ordinary stream-ordered launch.
+    kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
     cfg.blockDim = block;
@@ -100,11 +98,17 @@ static void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem,
     cfg.attrs = attr;
     cfg.numAttrs = pdl_enabled() ? 1 : 0;
     cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+#endif
 }
 
 // Let the next kernel launch, then wait for the previous one's results.
+#if defined(AMQL_HIP)
+__device__ __forceinline__ void pdl_trigger() {}
+__device__ __forceinline__ void pdl_wait() {}
+#else
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+#endif
 __device__ __forceinline__ void pdl_enter() { pdl_trigger(); pdl_wait(); }
 
 // ── helpers ────────────────────────────────────────────────────────────────

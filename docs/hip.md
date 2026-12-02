@@ -1,0 +1,78 @@
+# AMD GPUs (HIP / ROCm)
+
+The GPU backend in `native/amql_cuda` builds for AMD GPUs with HIP as well as for NVIDIA GPUs
+with CUDA. Both builds use the same sources and produce the same library, `amql_cuda.dll` or
+`libamql_cuda.so`, with the same C ABI. The managed side (`CudaShim`, `GpuEngine`,
+`CudaBackend`) loads whichever one is there and needs no changes. A checkout builds one or the
+other. To see which one is loaded, call `amql_gpu_backend()`: it returns `"cuda"` or `"hip"`.
+
+## Building
+
+### Windows
+
+Install:
+
+- the **AMD HIP SDK for Windows**, which provides hipcc, hipBLAS, hipSOLVER and rocBLAS and sets
+  `HIP_PATH`
+- **Visual Studio's "Desktop development with C++" workload**, for MSVC and a Windows SDK.
+  HIP's clang uses the MSVC headers and libraries on Windows.
+
+Then run:
+
+```
+native\amql_cuda\build-hip.cmd
+```
+
+The script reads the GPU's architecture from `amdgpu-arch` or `hipInfo`. Set `HIP_ARCH` to
+override it, for example `gfx1030` or `gfx1030;gfx1100`. The script then copies `amql_cuda.dll`
+into `bin\win-x64\Release`, with the HIP runtime libraries and rocBLAS's kernel library folder,
+because the SDK's `bin` folder is not on `PATH`.
+
+The build only runs when its prerequisites are present. If the HIP SDK (with hipBLAS and
+hipSOLVER), MSVC, the Windows SDK or an AMD GPU to target is missing, the script names the
+missing piece, builds nothing and exits 0. A machine without them builds the rest of AMQL as
+before, and the managed side runs on the CPU, or on CUDA where that is built. Set
+`AMQL_HIP_REQUIRED=1` to make a missing prerequisite fail the build, as CI would want. To build
+without an AMD GPU in the machine, set `HIP_ARCH`.
+
+### Linux
+
+```
+ROCM_PATH=/opt/rocm native/amql_cuda/build-hip.sh
+```
+
+It skips in the same way when ROCm, hipBLAS, hipSOLVER or a target GPU is missing.
+`AMQL_HIP_REQUIRED=1` makes that an error here too.
+
+## Which GPUs
+
+The kernels assume a 32-lane warp: they use `threadIdx.x & 31`, shuffle offsets up to 16, and
+32-bit ballots. On AMD that means wave32, so the backend targets **RDNA**: gfx10xx (RX 6000),
+gfx11xx (RX 7000) and gfx12xx (RX 9000). A wave64 target such as CDNA or Instinct (gfx9xx) is
+refused at compile time.
+
+The GPU also needs hipBLAS and rocBLAS kernels for its architecture. The HIP SDK for Windows
+ships those for only some GPUs; check AMD's support table for your architecture.
+
+## What differs from the CUDA build
+
+`amql_gpu.h` is the only place that knows the platform. Under CUDA it includes the CUDA headers.
+Under HIP it maps:
+
+| CUDA | HIP build |
+|------|-----------|
+| CUDA runtime, graphs, events, streams | HIP runtime equivalents |
+| cuBLAS (`GemmEx`, batched, `Sgemm`, …) | hipBLAS (`HIPBLAS_V2` types) |
+| cuSOLVER Dn (`potrf`, `potrs`) | hipSOLVER's Dn compatibility API |
+| TF32 compute and math modes | exact FP32 (no TF32 on these GPUs) |
+| `cuda_fp8.h` / `cuda_fp4.h` conversions | software E4M3 and E2M1, rounding to nearest even with satfinite, like the intrinsics |
+| `__shfl_*_sync`, `__ballot_sync` | HIP's `__shfl_*` and `__ballot` (no mask) |
+| programmatic dependent launch (`cudaLaunchKernelEx`, `griddepcontrol`) | an ordinary `<<<>>>` launch; `pdl_*` are no-ops |
+| `prefetch.global.L2` | no-op |
+| `cp.async` | a plain 16-byte copy (every wait is then satisfied) |
+| `mma.sync.m16n8k16` (tiled attention, `amql_depth.cu`) | the same fragment layout, computed with shuffles and FMAs |
+| cuBLASLt NVFP4 GEMM | unavailable: `nvfp4_tensor_core_gemm` returns "fall back" and NVFP4 products take the FP16 tile path |
+
+Kernels whose dynamic shared memory is larger than the GPU's LDS (64 KiB per workgroup on RDNA)
+fail to launch. They return an error the way they do on an NVIDIA GPU with less shared memory,
+and the caller falls back.

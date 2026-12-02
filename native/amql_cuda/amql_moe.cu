@@ -108,7 +108,7 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(MoeRouteArgs a)
         const char* w = static_cast<const char*>(a.w);
         const long long bytes = (long long)a.experts * a.hidden * sizeof(WT);
         for (long long off = (long long)threadIdx.x * 128; blockIdx.x == 0 && off < bytes; off += 128LL * blockDim.x)
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(w + off));
+            AMQL_PREFETCH_L2(w + off);
     }
     pdl_wait();
     extern __shared__ float buf[];        // hidden + experts floats
