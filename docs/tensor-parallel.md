@@ -910,7 +910,14 @@ stay captured. Every node keeps the receive buffer it had and the reply buffers 
 **`DataAt + 4 × max(chunk rows × hidden, 8 × the vocabulary rows the node holds)`** bytes, 8 being
 the most rows a pass scores (a batch of `MaxBatch`, or a verify of the chosen token and
 `MaxDrafts` drafts); both sides size it from the plan at the join (a node holding all of a 248k
-vocabulary: 7.9 MB).
+vocabulary: 7.9 MB). These are the same per-node buffers the layers' partials use, so the captured
+segments' buffer guard (`TpBuffers`) covers the head too. With two or more worker holders the
+coordinator takes their logits in the order they come (`ReceiveAny`, as `Exchange` stages
+partials), launching the copies from the host action; each holder's rows have their own place in
+the row and nothing is summed, so the order cannot change the result. Before dividing the head the
+planner asks `SliceRefusal` for every unit's row cut of the projection; if one is refused the head
+and the embedding stay on the coordinator as in the first round (the same plan and fingerprint)
+and `ShardPlan.HeadWhole` gives the reason (printed with the plan).
 
 **The embedding.** When the coordinator holds the table whole on its device (an untied table with
 room, or every row of a tied one) the lookup is `amqe_embed` as before. Otherwise the coordinator
@@ -952,9 +959,10 @@ times (captured segments replaying), and a `DecodeSession` over the cluster. The
 difference over every compared row was 3.4e-6 to 1.0e-5 for qwen3 and gemma2, 5.8e-5 for
 gemma4-moe (the attention and FFN splits sum in another order; the head's own rows are the
 single engine's dot products, but a holder's GEMV may split its rows' sums differently when it
-has few rows, so they are not claimed bit-equal). `TensorParallelTests` (CPU, 37), the first
-round's `TensorParallelGpuTests` (10, now with the head divided by default), `ServerClusterTests`
-(3), `GpuEngineTests` (42) and every `Train*` class (183) pass, each class run alone.
+has few rows, so they are not claimed bit-equal). After merging main (04cb140): `TensorParallelTests`
+(CPU, 47), `TensorParallelVocabularyTests` (14), `TensorParallelGpuTests` (14, with the head divided
+by default), `ServerClusterTests` (3), `GpuEngineTests` (42) and every `Train*` class (183) pass,
+each class run alone. The real-model runs below are from before that merge.
 
 **Real models** (RTX 5090, every node a process on the one GPU over loopback TCP,
 `scripts/tp-check.ps1`: 60 greedy tokens of the chat prompt against the single engine with the
@@ -998,9 +1006,13 @@ again): the same four checksums every time (`61903d9638b2ebf0`, `0ba346f87011449
 `ce620150700a31e1`, `70918af478f94c89` profiled). Decode tok/s, best of 5: 0.8B 671.8 / 673.3 /
 674.2, 4B 171.4 / 171.4 / 171.4; batches of 1/2/4/8: 0.8B 690/1279/1883/1751, 689/1276/1886/1753,
 694/1275/1889/1757; 4B 173.8/322.4/578.2/690.8, 173.8/323.1/579.4/693.2, 173.7/322.7/578.8/693.3.
-The local path's changes are a null check before the lookup and before the head, and the head
-uploaded with its stored rows and projected with `n: vocab` (the same arguments for an unpadded
-model).
+After merging main, again (base, the merged build, base): the same four checksums; decode best of
+5: 0.8B 672.2 / 652.7 / 663.0 (runs 5 of each: the merged build's best is the lowest of the six
+runs here, and 673.3 in the run above; the profiled tg64 662.5 against 659.3 / 654.4), 4B 169.9 /
+171.4 / 171.4; batches of 1/2/4/8: 0.8B 692/1282/1887/1755, 686/1249/1900/1757, 689/1277/1890/1760;
+4B 172.5/319.8/572.2/683.9, 173.4/322.5/578.7/692.9, 173.9/322.5/578.0/692.6. The local path's
+changes are a null check before the lookup and before the head, and the head uploaded with its
+stored rows and projected with `n: vocab` (the same arguments for an unpadded model).
 
 ## Not in the first version
 
