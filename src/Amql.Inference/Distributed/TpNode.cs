@@ -263,7 +263,7 @@ public sealed partial class TpNode : IAsyncDisposable
                         (patch is null ? "" : $", patched ({patch.Entries.Count} tensors)"));
                     var slice = ShardSlicer.Slice(full, plan, join.Node);
                     links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate,
-                        join.SideBytes);
+                        join.SideBytes, TpWire.ReplyExtraBytes(plan, full, join.ChunkRows));
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                 }

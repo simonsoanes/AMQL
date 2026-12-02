@@ -202,6 +202,34 @@ public sealed class ShardPlan
     /// FFN slot (by rows).</summary>
     public bool ExpertsDivided(int layer) => _expertsDivided[layer];
 
+    /// <summary>Whether the layer's dense FFN (beside divided experts) and its experts go to their
+    /// workers in one exchange: every worker holds part of both or of neither. The message then
+    /// carries both inputs (the experts' input and selection as side data) and each holder returns
+    /// both partials, one after the other; they are summed apart, as two exchanges would.</summary>
+    public bool ExpertsFolded(int layer)
+    {
+        _folded ??= Enumerable.Range(0, Layers).Select(Folds).ToArray();
+        return _folded[layer];
+    }
+
+    private bool[]? _folded;
+
+    private bool Folds(int layer)
+    {
+        if (!_expertsDivided[layer] || !Operators.Any(o => o.Layer == layer && o.Slot == ShardSlot.Ffn))
+        {
+            return false;
+        }
+        for (int n = 1; n < Nodes; n++)
+        {
+            if (Ffns[layer][n].Holds != ExpertShards[layer][n].Holds)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public OperatorShard Shard(int layer, ShardSlot slot, int node) => slot switch
     {
         ShardSlot.Mixer => Mixers[layer][node],

@@ -170,11 +170,18 @@ internal static class TpWire
         {
             if (plan.ExpertsDivided(l) && full.Layers[l].Ffn?.Routed is { } r)
             {
-                most = Math.Max(most, SelectionBytes(rows, r.TopK));
+                // Folded with the dense FFN's exchange: the experts' input rows come first.
+                long input = plan.ExpertsFolded(l) ? (long)rows * full.HiddenSize * 4 : 0;
+                most = Math.Max(most, input + SelectionBytes(rows, r.TopK));
             }
         }
         return most;
     }
+
+    /// <summary>The most a reply carries beyond one partial: a second partial where a layer's dense
+    /// FFN and experts are folded into one exchange (<see cref="ShardPlan.ExpertsFolded"/>).</summary>
+    public static long ReplyExtraBytes(ShardPlan plan, ComponentOpPlan full, int rows) =>
+        Enumerable.Range(0, full.Layers.Count).Any(plan.ExpertsFolded) ? (long)rows * full.HiddenSize * 4 : 0;
 
     /// <summary>A routed layer's selection over <paramref name="rows"/> rows.</summary>
     public static long SelectionBytes(int rows, int topK) => 8L * rows * topK;

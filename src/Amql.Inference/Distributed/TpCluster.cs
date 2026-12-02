@@ -278,7 +278,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
-            long side = TpWire.SideBytes(plan, full, rows);
+            long side = TpWire.SideBytes(plan, full, rows), replyExtra = TpWire.ReplyExtraBytes(plan, full, rows);
             string identity = TpIdentity.Of(containerPath);
             string fullPath = Path.GetFullPath(containerPath);
             string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
@@ -294,7 +294,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 Settings = TpComputation.Settings, Context = TpContext.Of(context),
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
                 Divisions = (int)plan.Divisions, SideBytes = side,
-            }, patchBytes, rows, hidden, ct)).ToArray();
+            }, patchBytes, rows, hidden, replyExtra, ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
@@ -517,7 +517,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
     }
 
-    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, int rows, int hidden, CancellationToken ct)
+    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, int rows, int hidden, long replyExtra, CancellationToken ct)
     {
         await p.Control.SendAsync(TpMessage.Join, JsonSerializer.SerializeToUtf8Bytes(join), ct).ConfigureAwait(false);
         if (patch is not null)
@@ -537,7 +537,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         // The receive buffers are allocated once, here, and never replaced for the cluster's life
         // (nor is the send buffer): a captured step's segments hold their addresses, and
         // GpuEngine.StepSegments records them at capture and captures again if one differs.
-        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden));
+        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden) + replyExtra);   // a second partial after the first, when folded
         p.InboxRegion = p.Link.Register(p.Inbox);
         p.Remote = await p.Link.ExchangeAsync(p.InboxRegion, ct).ConfigureAwait(false);
     }

@@ -1269,6 +1269,8 @@ public class TensorParallelGpuTests : IDisposable
                 new TpClusterOptions { CoordinatorCapacityBytes = capacities[0], Link = Tcp, KvFormat = "f32", Divisions = divisions }, peers, "sesame", 2048);
             Assert.Equal(shape.Length - 1, nodes.Sum(n => n.Memberships.Count));
             var divided = Enumerable.Range(0, cluster.Plan.Layers).Where(cluster.Plan.ExpertsDivided).ToList();
+            var folded = divided.Where(cluster.Plan.ExpertsFolded).ToList();
+            _output.WriteLine($"experts divided in {divided.Count} layers, folded with their dense FFN's exchange in {folded.Count}");
             if (plan.Layers.Any(l => l.Ffn?.Routed is not null))
             {
                 // Divided by expert when allowed: every layer's experts over more than one node
@@ -1442,8 +1444,8 @@ public class TensorParallelGpuTests : IDisposable
             return k;
         }
         public void Send(int layer, ShardSlot op, int rows, long sideBytes, int[] holders) { }
-        public IntPtr Receive(int node, int layer, ShardSlot op, int rows) => PartialData(node);
-        public int ReceiveAny(int[] nodes, bool[] received, int layer, ShardSlot op, int rows) =>
+        public IntPtr Receive(int node, int layer, ShardSlot op, int rows, long replyExtra = 0) => PartialData(node);
+        public int ReceiveAny(int[] nodes, bool[] received, int layer, ShardSlot op, int rows, long replyExtra = 0) =>
             ReceiveAny(nodes, received, layer, op != ShardSlot.Mixer, rows);
         public void Fault(Exception cause) { }
         public void EndPass() { }
