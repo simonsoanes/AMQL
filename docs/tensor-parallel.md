@@ -1288,6 +1288,22 @@ read's rate. Test: `TensorParallelGpuTests.Column_Slices_Gathered_On_The_Device_
 (BF16, NVFP4 and MXFP4 elements and scales, one column range and three: the device's bytes equal the host
 gather's, byte for byte).
 
+#### The coordinator's staging buffers, counted
+
+`ShardSettle` allocates, on the coordinator's device, a buffer of a prompt chunk's rows × hidden × 4 bytes for
+each worker partial of an operator beyond the first (one less than the most worker holders of any operator),
+and where a layer's dense FFN and experts fold into one exchange a second scratch and a second set. The planner
+counted none of them (it counts no activations or scratch at all, so there was no counted scratch to take them
+from). They are now counted in node 0's fixed bytes (`ShardPlanner.StagingBytes`): `ExchangeBytes` × (nodes − 2),
+plus (nodes − 1) more when experts may fold (divided experts beside a dense FFN in any layer): the most there can
+be, from the node count, the model and the options alone, so the coordinator and every node's join (which both
+set `ShardOptions.ExchangeBytes` from the chunk rows and hidden size the join already carries) plan the same
+and their fingerprints agree. Training never sets `ExchangeBytes` (zero counts none), so its plans are
+unchanged; the `Train*` tests pass as they were. Sizes: 5 MiB a buffer for the 4B (512 rows × 2,560); the
+3-node 4B's plan moved by one unit (node 1 2.92 GB, was 2.91). Test:
+`TensorParallelTests.The_Coordinators_Staging_Buffers_Are_Counted_On_Node_0` (2, 3 and 5 nodes; with experts
+beside a dense FFN; training's options count none).
+
 #### Refusal codes
 
 A refusal carries a code beside its text (`TpRefusal`: other build, container differs, graph differs,

@@ -130,6 +130,12 @@ public sealed class ShardOptions
     /// <summary>FFN rows per unit (a multiple of 32 keeps 4-bit block scales whole).</summary>
     public int FfnUnitRows { get; init; } = 32;
 
+    /// <summary>Bytes of one exchange's partial on the device (a prompt chunk's rows × hidden × 4): the size of
+    /// each staging buffer the coordinator allocates for workers' partials, counted in its fixed bytes
+    /// (<see cref="ShardPlanner.StagingBytes"/>). Inference sets it (the coordinator and every node's join alike);
+    /// zero (training) counts none.</summary>
+    public long ExchangeBytes { get; init; }
+
     /// <summary>Stored bytes of a tensor (the container's, block scales included); null
     /// counts two bytes an element from the plan's shapes.</summary>
     [JsonIgnore]

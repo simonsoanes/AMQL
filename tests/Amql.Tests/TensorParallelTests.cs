@@ -1133,7 +1133,7 @@ public class TensorParallelTests
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var local = ShardPlanner.Build(Planner.Plan(container, "target", store), [1L << 30, 1L << 30, 1L << 30],
-            new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) });
+            new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store), ExchangeBytes = Exchange(container, store) });
         Assert.Equal(local.Fingerprint, plan.Fingerprint);
     }
 
@@ -1282,6 +1282,40 @@ public class TensorParallelTests
         long plain = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
         long patched = ShardPlanner.Build(full, [long.MaxValue / 4], patchedOptions).Bytes[0];
         Assert.Equal(plain + (4 - bytesEach) * count, patched);
+    }
+
+    /// <summary>One exchange's partial on the device, as inference plans it (ShardOptions.ExchangeBytes).</summary>
+    private static long Exchange(Vindex3Container container, OperandStore store)
+    {
+        var full = Planner.Plan(container, "target", store);
+        return (long)GpuEngine.ChunkRowsFor(full) * full.HiddenSize * 4;
+    }
+
+    [Theory]
+    [InlineData("qwen3", 2, 0)]        // one worker: its partial goes to the scratch
+    [InlineData("qwen3", 3, 1)]        // two workers: one staging buffer
+    [InlineData("qwen3", 5, 3)]
+    [InlineData("gemma4-moe", 2, 1)]   // experts beside a dense FFN: a folded exchange's second scratch
+    [InlineData("gemma4-moe", 3, 3)]   // and its staging buffer, beside the first set's
+    public void The_Coordinators_Staging_Buffers_Are_Counted_On_Node_0(string family, int nodes, int buffers)
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, family);
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var caps = Enumerable.Repeat(1L << 30, nodes).ToArray();
+        long exchange = Exchange(container, store);
+        var counted = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange });
+        var none = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32" });
+        Assert.Equal(buffers * exchange, ShardPlanner.StagingBytes(full, nodes, new ShardOptions { ExchangeBytes = exchange }));
+        Assert.Equal(none.FixedBytes + buffers * exchange, counted.FixedBytes);
+        Assert.Equal(none.Bytes.Sum() + buffers * exchange, counted.Bytes.Sum());
+        // The same options give the same plan on every node (deterministic).
+        Assert.Equal(counted.Fingerprint, ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange }).Fingerprint);
+        // Training's options (no exchange size, no divisions) count none: its plans are as before.
+        var training = new ShardOptions { PlannedContext = 512, KvFormat = "f32", Divisions = ShardDivisions.None };
+        Assert.Equal(0, ShardPlanner.StagingBytes(full, nodes, training));
     }
 
     [Fact]

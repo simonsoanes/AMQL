@@ -58,6 +58,7 @@ public static class ShardPlanner
             headOp = HeadOperator(output, options);
             (fixedBytes, embeddingOnDevice) = VocabularyFixedBytes(plan, options, ops.Sum(o => o.Bytes) + headOp.Bytes, caps);
         }
+        fixedBytes += StagingBytes(plan, nodes, options);
         long total = fixedBytes + ops.Sum(o => o.Bytes) + (headOp?.Bytes ?? 0);
         if (total > capacity)
         {
@@ -434,6 +435,29 @@ public static class ShardPlanner
             }
         }
         return bytes;
+    }
+
+    /// <summary>
+    /// The coordinator's device buffers for workers' partials beyond its one scratch (GpuEngine's ShardSettle):
+    /// with several worker holders of an operator, each partial but one is staged in a buffer of its own
+    /// (<see cref="ShardOptions.ExchangeBytes"/> each), and where a layer's dense FFN and experts may share an
+    /// exchange the second partials get a scratch and staging buffers too. Counted for the most there can be
+    /// (every worker holding part of an operator; experts folding wherever they are divided beside a dense FFN),
+    /// so it depends only on the node count, the model and the options, and every node computes the same. Zero
+    /// when the options give no exchange size (training's, whose plans therefore do not change).
+    /// </summary>
+    public static long StagingBytes(ComponentOpPlan plan, int nodes, ShardOptions o)
+    {
+        if (o.ExchangeBytes <= 0 || nodes < 2)
+        {
+            return 0;
+        }
+        long buffers = nodes - 2;   // the most worker holders, less the one the scratch takes
+        if (SeparateExperts(o) && plan.Layers.Any(l => l.Ffn?.Routed?.Hybrid is not null))
+        {
+            buffers += 1 + (nodes - 2);   // a folded exchange's second scratch and its staging buffers
+        }
+        return buffers * o.ExchangeBytes;
     }
 
     /// <summary>What the coordinator holds of a layer whose experts are divided: the router, its

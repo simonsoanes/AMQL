@@ -415,6 +415,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             },
             SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
             Divisions = options.Divisions,
+            ExchangeBytes = (long)GpuEngine.ChunkRowsFor(full) * full.HiddenSize * 4,   // the staging buffers, counted on node 0
         });
         exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
         if (exactPrefill)

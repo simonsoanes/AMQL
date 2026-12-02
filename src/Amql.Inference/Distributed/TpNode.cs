@@ -784,6 +784,7 @@ internal sealed class TpJoin
         FfnUnitRows = FfnUnitRows,
         Divisions = (ShardDivisions)Divisions,
         VocabularyUnitRows = VocabularyUnitRows,
+        ExchangeBytes = (long)ChunkRows * Hidden * 4,   // as the coordinator counts its staging buffers
         BytesOf = TpCluster.DeviceBytes(store, patch),
         SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
     };
