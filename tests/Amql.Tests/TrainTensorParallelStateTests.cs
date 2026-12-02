@@ -179,10 +179,10 @@ public class TrainTensorParallelStateTests
     /// tolerance of <see cref="Steps_Match_Single_Node"/>, on the trained weights the patch
     /// stands for: container + delta) to the patch single-node training of the same run
     /// writes; and a single engine serving it computes what the trained cluster computes.
-    /// The deltas alone are far smaller than the weights, and AdamW's division by √v̂ makes
-    /// an element with a near-zero gradient move by a different fraction of a learning rate,
-    /// so relative to the delta's own size the two patches can differ by about a percent on
-    /// such elements; that is printed, not asserted.
+    /// The deltas themselves (each weight's update over the run) are also asserted, relative to
+    /// the delta's own largest value, within <see cref="TrainTensorParallelStepTests.UpdateTolerance"/>
+    /// (3e-2, reasoned there: AdamW's division by √v̂ makes an element with a near-zero
+    /// gradient move by a different fraction of a learning rate).
     /// </summary>
     [Theory]
     [InlineData("qwen3", new[] { 1.0, 1.0, 1.0 })]
@@ -208,11 +208,13 @@ public class TrainTensorParallelStateTests
             Assert.True(a.TryGet(p.Ref.ObjectId, p.Ref.TensorName, out var ea));
             Assert.True(b.TryGet(p.Ref.ObjectId, p.Ref.TensorName, out var eb), $"the cluster's patch lacks '{p.Key}'");
             var stored = rig.Store.ResolveWidened(p.Ref, SegmentRead.Once).Values;
-            worstDeltaRel = Math.Max(worstDeltaRel, Diff(ea.Delta, eb.Delta).Rel);
+            var (deltaAbs, deltaRel, deltaScale) = Diff(ea.Delta, eb.Delta);
+            worstDeltaRel = Math.Max(worstDeltaRel, deltaRel);
+            Assert.True(deltaAbs <= UpdateTolerance * deltaScale, $"{family} '{p.Key}': the patch deltas differ by {deltaAbs:G3} of {deltaScale:G3} ({deltaRel:G3})");
             pairs.Add((p.Key, stored.Select((s, i) => s + ea.Delta[i]).ToArray(), stored.Select((s, i) => s + eb.Delta[i]).ToArray()));
         }
         Assert.Equal(0, CompareTensors(_output, $"{family} patched weights", pairs).Over);
-        _output.WriteLine($"{family}: the deltas themselves differ by at most {worstDeltaRel:G3} of the largest delta of their weight");
+        _output.WriteLine($"{family}: the deltas themselves differ by at most {worstDeltaRel:G3} of the largest delta of their weight (tolerance {UpdateTolerance:G3})");
 
         var ids = Batch(8, 1, 10, Math.Min(rig.Plan.Output!.VocabSize, 120)).Ids;
         var trained = cluster.Model.Logits(new TokenBatch { Ids = ids, Targets = new int[ids.Length], Batch = 1, Seq = ids.Length });
