@@ -65,6 +65,12 @@ public sealed class TpClusterOptions
 
     /// <summary>What the nodes call the model in their reports (amql-server: its id); null is the container's folder name.</summary>
     public string? Model { get; init; }
+
+    /// <summary>The coordinator's name for itself that stays the same across its restarts (amql-server:
+    /// <c>--cluster-name</c>, else its machine name and HTTP addresses). A node holding a membership for
+    /// the same model from the same lineage, key and address replaces it at the next join instead of
+    /// waiting out the silence. Null: none (a stale membership waits for its timeout).</summary>
+    public string? Lineage { get; init; }
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -127,7 +133,22 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
     {
         if (!_disposed)
         {
-            Ended?.Invoke(cause.Message);
+            // Raised on a pool thread: a handler's failure must not end the process.
+            try
+            {
+                Ended?.Invoke(cause.Message);
+            }
+            catch (Exception e)
+            {
+                try
+                {
+                    Console.Error.WriteLine($"tp: a handler of the cluster's end failed: {e.Message}");
+                }
+                catch
+                {
+                    // Nowhere to say it.
+                }
+            }
         }
     }
 
@@ -286,7 +307,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 PlannedContext = plan.PlannedContext, PlannedSequences = plan.PlannedSequences, KvFormat = plan.KvFormat,
                 FfnUnitRows = plan.FfnUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
                 Model = options.Model ?? name, Build = TpComputation.Build, Graph = TpComputation.GraphOf(container),
-                Settings = TpComputation.Settings, Context = TpContext.Of(context),
+                Settings = TpComputation.Settings, Context = TpContext.Of(context), Lineage = options.Lineage,
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
             }, patchBytes, rows, hidden, ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
