@@ -918,8 +918,14 @@ where experts are divided.
   makes a per-expert stack whole.
 - **Shared experts** are planned (with the first unit) but the device engine refuses models with a
   shared expert altogether (`GpuEngine.Unsupported`), so that part is not exercised on a device.
-- **The dense FFN beside the experts takes its own exchange**, so such a layer makes three
-  exchanges a step instead of two.
+- **The dense FFN beside the experts and the experts share one exchange** where every worker holds
+  part of both or of neither (`ShardPlan.ExpertsFolded`, the usual case): the coordinator routes
+  first, then sends the dense input with the experts' input and the selection as side data, and
+  each holder replies with its dense partial followed by its experts' partial. The two are summed
+  apart, each in node order (the routed-out and dense-out norms come after the sums and are not
+  linear, so one plain sum before them would not be exact): the sums are exactly the two exchanges'.
+  Otherwise (a worker holding one and not the other) the layer takes two exchanges, as first built.
+- **The join carries the divisions** (`TpJoin.Divisions`), and the node plans with them.
 - **Skipping a holder none of whose experts were picked is not done**: the captured segments assume
   the same holders every step, and nothing was measured to show it would pay.
 - **Bytes**: the first version's count of a whole routed FFN left out the router's and the experts'
@@ -977,9 +983,39 @@ exchanges both its dense FFN and its experts with every holder (twice the exchan
 plan, where a layer's FFN was on one node), and a step here is bound by exchanges between processes
 taking turns on one device. Sending the dense FFN's input and the experts' input in one exchange
 (both are known before the experts run; the routing could run before the dense exchange) would bring
-the count back to the first version's; that is the obvious next step and is not done. Greedy text
+the count back to the first version's; that is now done (below). Greedy text
 at the defaults diverges at the same place with experts whole or divided (3 nodes: 57/60 both); at
 exact prefill and f32 KV it is 60/60 on 2 and 3 nodes.
+
+**One exchange for the dense FFN and the experts** (after merging main 04cb140; the same model,
+shapes and bench, `AMQL_GPU_PREFILL=bf16` as above since a 4-bit cluster now defaults to exact
+prefill; both plans measured on this build, the divided one folding all 30 layers):
+
+| Nodes | Plan | Greedy, BF16 prefill | Exact prefill, f32 KV | bench pp64 / tg128, tok/s | Exchanges (60-token generate) |
+|---|---|---|---|---|---|
+| 2 | experts whole | 60/60 (0.433) | | 426 / 43.2 | 2,745 |
+| 2 | divided, two exchanges (before) | 60/60 (0.461) | 60/60, 0 | 231 / 22.8 | 5,490 |
+| 2 | divided, folded | 60/60 (0.461) | 60/60, 0 | 348 / 32.6 | 3,660 |
+| 3 | experts whole | 57/60 (0.428) | | 332 / 34.7 | 3,050 |
+| 3 | divided, two exchanges (before) | 57/60 (0.477) | 60/60, 1e-4 | 221 / 17.8 | 5,490 |
+| 3 | divided, folded | 57/60 (0.477) | 60/60, 1e-4 | 175 / 25.0; again 161 / 24.2 | 3,660 |
+
+Decode gains 40-43% from folding; the divided plan still makes a third more exchanges than the
+whole one (every layer's FFN exchanges with every worker, where whole a layer's FFN is on one node
+and a third of the layers need no exchange at all), and stays 25-30% slower on one GPU. The 3-node
+prompt figure fell (221 to 161-175 in three runs), which was not investigated: a prompt's experts on
+each holder run the tensor-core path, which synchronises the host to size its GEMMs, once a layer.
+
+Tests after the merge and the folding, each class alone: `TensorParallelTests` 46/46,
+`TensorParallelGpuTests` 23/23 (gemma4-moe folds every layer over 2, 3 and 3:1 nodes, 5 of 6 at
+0.4:1:1 and 2 of 6 at 1:1:0.15, so both the folded and the two-exchange paths run, each with several
+worker holders; qwen3_moe and mixtral exchange experts alone with two workers; largest absolute logit
+difference 1.1e-4 against the 2e-3 tolerance), `TrainTensorParallelTests` 26, `…FaultTests` 6,
+`…StateTests` 8, `…StepTests` 12, `TrainLocalIdentityTests` 1, `ServerClusterTests` 3: all pass. The
+local path for gemma-4-26b-a4b-nvfp4-gptq (the base 001f28f against this build, alternately twice, a
+quiet machine): checksums `88d5ae41f91b3872` / `8f08516872ed4837` everywhere; decode 270.1-273.0 and
+271.4-272.8 tok/s before, 271.6-273.6 and 270.9-273.1 after; batches 1/2/4/8 275-278 / 455-457 /
+590-591 / 695-696 both.
 
 The local path (`scripts/tp-local-path-check.sh`, the base 001f28f built from its own tree with its
 own native library, then this build, then the base again; checksums of prefill and last-step logits):
