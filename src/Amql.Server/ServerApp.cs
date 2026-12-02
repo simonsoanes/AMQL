@@ -285,7 +285,8 @@ public static class ServerApp
             {
                 // What a model across a cluster does not do (docs/server.md, "What a distributed model does not do").
                 o["speculation"] = false;
-                o["kv_disk"] = false;
+                // Each node pages its own part of a kept prompt to its own disk (docs/tensor-parallel.md).
+                o["kv_disk"] = g.Batch?.Store is not null;
                 o["distributed"] = new JsonObject
                 {
                     ["nodes"] = cluster?.Nodes.Count,

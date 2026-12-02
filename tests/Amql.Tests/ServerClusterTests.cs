@@ -134,12 +134,14 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
             return (response.StatusCode, text.Length == 0 ? new JsonObject() : JsonNode.Parse(text)!.AsObject());
         }
 
-        public async Task<string> Chat(string model, string prompt, int tokens = 16)
+        public Task<string> Chat(string model, string prompt, int tokens = 16) => Chat(model, [("user", prompt)], tokens);
+
+        public async Task<string> Chat(string model, (string Role, string Content)[] messages, int tokens = 16)
         {
             var (status, body) = await Send(HttpMethod.Post, "/v1/chat/completions", JsonSerializer.Serialize(new
             {
                 model, max_tokens = tokens, temperature = 0,
-                messages = new[] { new { role = "user", content = prompt } },
+                messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray(),
             }));
             Assert.True(status == HttpStatusCode.OK, $"{model}: {status} {body.ToJsonString()}");
             return body["choices"]![0]!["message"]!["content"]!.GetValue<string>();
@@ -293,6 +295,70 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
         Assert.Empty(b.Backend.Memberships);
         Assert.Equal(first, await a.Chat("x", Prompts[0]));
         Assert.Null((await a.Send(HttpMethod.Get, "/v1/models/x")).Body["distributed"]);
+    }
+
+    [Fact]
+    public async Task A_Distributed_Model_Pages_A_Conversation_Out_And_Back_And_Replies_As_Without()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        var saved = (KvPaging.Defaults, KvPaging.DiskRoot, KvPaging.DiskEnabled);
+        using var dir = new TempDir();
+        try
+        {
+            string first = string.Join(" ", Enumerable.Repeat("The quick brown fox jumps over the lazy dog near the river bank.", 20));
+            const string second = "Now say that again, but shorter.";
+
+            // The replies without eviction: a local server keeps the conversation in GPU memory.
+            await using var reference = await Start(null, listen: false);
+            await reference.Send(HttpMethod.Put, "/v1/models/ref", Put(_c.Lm));
+            string r1 = await reference.Chat("ref", first);
+            string r2 = await reference.Chat("ref", [("user", first), ("assistant", r1), ("user", second)]);
+
+            // Every kept prompt leaves GPU memory at once (a budget of 0) and pages to disk: the record
+            // in the model's folder, each node's part in its own folder under the server's KV folder.
+            KvPaging.Defaults = KvPaging.Defaults with { GpuBudgetBytes = 0, MinPageTokens = 1 };
+            KvPaging.DiskRoot = dir.Path;
+            await using var a = await Start("shared-secret");
+            await using var b = await Start("shared-secret");
+            Assert.Equal(HttpStatusCode.Created, (await a.Send(HttpMethod.Put, "/v1/models/x", Put(_c.Lm, $$""", "cluster": {{Spread(b.Node)}}"""))).Status);
+            Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Post, "/v1/models/x/load")).Status);
+            var info = (await a.Send(HttpMethod.Get, "/v1/models/x")).Body;
+            Assert.True(info["kv_disk"]!.GetValue<bool>());
+            Assert.DoesNotContain("paged to disk", info["distributed"]!["not_supported"]!.ToJsonString());
+
+            Assert.Equal(r1, await a.Chat("x", first));
+            string records = Path.Combine(dir.Path, "x"), pages = Path.Combine(dir.Path, "_cluster-pages");
+            for (int i = 0; i < 200 && Directory.GetFiles(records, "*.kvpage").Length == 0; i++)
+            {
+                await Task.Delay(25);   // the record is written in the background
+            }
+            Assert.Single(Directory.GetFiles(records, "*.kvpage"));
+            var nodePages = Directory.GetFiles(pages, "*.tppage", SearchOption.AllDirectories);
+            Assert.Equal(2, nodePages.Length);   // the coordinator's part and node 1's
+            Assert.Equal(2, nodePages.Select(Path.GetDirectoryName).Distinct().Count());
+
+            // The next turn starts with the first: restored from the pages, and the reply is the same.
+            Assert.Equal(r2, await a.Chat("x", [("user", first), ("assistant", r1), ("user", second)]));
+            var generator = a.Registry.Find("x")!.Host!.Generator!;
+            var batch = generator.GetType().GetProperty("Batch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(generator)!;
+            long restored = (long)batch.GetType().GetField("RestoredTokens")!.GetValue(batch)!;
+            Assert.True(restored > 0, "the second turn did not restore from disk");
+
+            // The distribution removed: the cluster's pages go with its memberships.
+            Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Delete, "/v1/models/x/cluster")).Status);
+            for (int i = 0; i < 200 && (b.Backend.Memberships.Count > 0 || Directory.GetFiles(pages, "*.tppage", SearchOption.AllDirectories).Length > 0); i++)
+            {
+                await Task.Delay(50);
+            }
+            Assert.Empty(Directory.GetFiles(pages, "*.tppage", SearchOption.AllDirectories));
+        }
+        finally
+        {
+            (KvPaging.Defaults, KvPaging.DiskRoot, KvPaging.DiskEnabled) = saved;
+        }
     }
 
     [Fact]
