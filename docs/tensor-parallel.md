@@ -1624,6 +1624,30 @@ c6a029c / this build / c6a029c: the same four checksums every time (`61903d9638b
 689/1269/1894/1755, 686/1282/1893/1751; 4B 173.6/321.8/578.3/692.8, 173.0/320.9/580.0/693.4,
 173.7/322.4/580.7/693.4.
 
+**After merging main 7d90dad** (KV paging and speculative decoding across nodes): each class alone,
+`TensorParallelTests` 67, `TensorParallelGpuTests` 24, `TensorParallelVocabularyTests` 14,
+`TensorParallelSpeculationTests` 10, `TensorParallelPagingTests` 16, `TpPagesTests` 1, `TensorParallelKvFormatTests`
+23, `SpeculativeDecodingTests` 6, `MtpTests` 3, `ServerClusterTests` 4, `ServerClusterSpeculationTests` 1,
+`ClusterOperationsTests` 13, `ClusterProcessTests` 4, `KvPagingTests` 13, `KvFormatTests` 13, `GpuEngineTests` 42,
+`ServerModelRegistryTests` 17, `ManagerClusterTests` 4, `StudioClusterTests` 22, every `Train*` class 183: all pass.
+The local path, main 7d90dad / the merge / main: the same four checksums; decode best of 5 0.8B 670.3 / 666.8 /
+668.4, 4B 171.5 / 172.0 / 171.5 tok/s; batches of 1/2/4/8 0.8B 688/1272/1900/1767, 689/1273/1903/1772,
+686/1276/1887/1765; 4B 173.8/323.0/577.5/689.7, 173.3/322.1/579.2/691.0, 173.0/322.6/577.8/692.3.
+`scripts/tp-check.ps1` on the merge (defaults; greedy 60 of the chat prompt against the single engine at its
+defaults; bench pp64 / tg128 best of 3):
+
+| Model | Nodes | Greedy | Top logit | Formed | Bytes by node | pp64 / tg128 tok/s |
+|---|---|---|---|---|---|---|
+| qwen3.5-4b | 2 | 60/60 | 0.022 | 11.6 s (loads 5.8 s and 5.1 s, the first cluster after the single engine's read) | 4.56 / 4.56 GB | 543 / 34.3 |
+| | 3 | 60/60 | 0.071 | 4.4 s | 3.05 / 3.04 / 3.04 GB | 338 / 26.1 |
+| gemma-4-26b-a4b-nvfp4-gptq | 2 | 57/60 | 0.34 | 5.1 s | 7.60 / 7.60 GB | 410 / 32.7 |
+| | 3 | 57/60 | 0.34 | 5.6 s | 5.07 / 5.07 / 5.07 GB | 206 / 25.2 |
+
+The 26B's 57/60 is the comparison described under [Measured](#measured): the cluster defaults to exact
+prefill for 4-bit weights and the single engine here ran at its own default (BF16 prompt GEMMs), which
+diverge from token 57. `scripts/cluster-memory-check.ps1 -Cycles 3`, as committed, ran and wrote its curve
+(managed after GC 134 MiB after the first form, 264-280 MiB after; native buffers, threads and handles flat).
+
 #### Column slices gathered on the device
 
 **Cause.** With `AMQL_LOAD_TIMING=1` and a count added around the gathers, the 3-node qwen3.5-4b
