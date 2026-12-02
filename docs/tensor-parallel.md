@@ -723,6 +723,8 @@ In the server page (the window and the terminal view):
   distribution), unload.
 - **This server:** accept cluster joins (listen address), the key (set, never shown), capacity.
 
+Built in AMQL Studio's Server page and its terminal twin; how to use it: [AMQL Studio](amql-studio.md#running-a-model-across-servers).
+
 ## Not in the first version
 
 Finding nodes automatically (addresses are given to the API; the key decides who may be joined);
