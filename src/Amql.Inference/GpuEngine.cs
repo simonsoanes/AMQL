@@ -2071,7 +2071,19 @@ public sealed partial class GpuEngine : IDisposable
         {
             Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
         }
-        if (!_graphReady)
+        if (SelectionProbe is not null)
+        {
+            // The probe waits for the device inside the pass: the step runs uncaptured.
+            if (b > 1)
+            {
+                UploadBatchTable(batch);
+            }
+            Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(b * 4), 1), "token");
+            Forward(batch, b, head: true);
+            Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)b * _vocab * 4), 2), "logits");
+            _graphReady = false;
+        }
+        else if (!_graphReady)
         {
             if (b > 1)
             {
@@ -2095,7 +2107,10 @@ public sealed partial class GpuEngine : IDisposable
             _graphFor = batch;
         }
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        Check(Native.amqe_graph_launch_async(_engine), "step");
+        if (SelectionProbe is null)
+        {
+            Check(Native.amqe_graph_launch_async(_engine), "step");
+        }
         long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
         Check(Native.amqe_sync(_engine), "step");
         long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -3243,6 +3258,10 @@ public sealed partial class GpuEngine : IDisposable
             (float)(op.RouterInputNormEps ?? 0), moe.RouterScale, moe.ExpertScale,
             op.RoutingPolicy == ExpertRoutingPolicy.NormalisedOverSelected ? 1 : 0, _routeIdx, _routeW,
             inNorm is null ? IntPtr.Zero : nm.W, nm.Off, nm.Eps, _moeIn), "route");
+        if (SelectionProbe is not null)
+        {
+            ProbeSelection(Array.IndexOf(_layers, l), op, moe.Router, moe.RouterScale, moe.ExpertScale, routerIn, rows);
+        }
 
         if (gram)
         {
