@@ -371,7 +371,8 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
     [Fact]
     public async Task Without_A_Cluster_Engine_Every_Cluster_Route_Answers_501()
     {
-        await using var s = await Start(new ModelRegistry(new CountingLoader()));
+        // A host without the engine (no CUDA device): ClusterBackends.Create picks this one then.
+        await using var s = await Start(new ModelRegistry(new CountingLoader(), new NoClusterBackend("no CUDA device")));
         await s.Send(HttpMethod.Put, "/v1/models/lm", Put(_c.Lm));
         foreach (var (method, path, body) in new (HttpMethod, string, string?)[]
                  {

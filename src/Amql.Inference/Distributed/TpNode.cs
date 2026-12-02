@@ -36,6 +36,28 @@ public sealed class TpNodeOptions
 
     /// <summary>Where the node says what it does (joins, leaves, refusals); null is quiet.</summary>
     public Action<string>? Log { get; init; }
+
+    /// <summary>The keys a coordinator may prove, by name, read at each join (amql-server's key
+    /// ring, which changes at run time). When set, <see cref="Key"/> is not used; with none,
+    /// every join is refused.</summary>
+    public Func<IReadOnlyList<KeyValuePair<string, string>>>? Keys { get; init; }
+
+    /// <summary>The host's device lock (amql-server's): a member's device work takes it, and lets
+    /// it go while it waits on its link. Null on a node with nothing else on the device.</summary>
+    public TpDeviceGate? DeviceGate { get; init; }
+
+    /// <summary>Asked, before a shard loads, for room on the device for that many bytes; answers
+    /// null when there is room (after unloading idle local models, say), or why there is not, which
+    /// refuses the join. Null takes the join as it comes.</summary>
+    public Func<long, CancellationToken, Task<string?>>? MakeRoom { get; init; }
+
+    /// <summary>Device memory a shard needs beside its weights and planned KV (activations, scratch),
+    /// for <see cref="MakeRoom"/>.</summary>
+    public long ShardMarginBytes { get; init; } = 1L << 29;
+
+    /// <summary>The build this node says it runs (<see cref="TpComputation.Build"/>); a coordinator
+    /// of another build is refused. Tests of a mixed-version join set another.</summary>
+    public string Build { get; init; } = TpComputation.Build;
 }
 
 /// <summary>One cluster a node is a member of: what it holds and for whom.</summary>
@@ -48,6 +70,18 @@ public sealed class TpMembership
     public required ShardPlan Plan { get; init; }
     public required DateTime Joined { get; init; }
     public long Bytes => Plan.Bytes[Node];
+
+    /// <summary>The model, as the coordinator names it.</summary>
+    public string Model { get; init; } = "";
+
+    /// <summary>The container's identity (<see cref="TpIdentity"/>).</summary>
+    public string Identity { get; init; } = "";
+
+    /// <summary>The name of the key the coordinator proved.</summary>
+    public string KeyName { get; init; } = "";
+
+    /// <summary>The bytes the coordinator planned this node for.</summary>
+    public long Capacity => Plan.Capacities[Node];
 
     /// <summary><c>loading</c>, <c>running</c>, <c>failed: …</c> or <c>released</c>.</summary>
     public string State { get; internal set; } = "loading";
@@ -91,6 +125,10 @@ public sealed class TpNode : IAsyncDisposable
     }
 
     public IReadOnlyList<TpMembership> Memberships => _memberships.Values.OrderBy(m => m.Joined).ToList();
+
+    /// <summary>Raised when a membership ends (released by its coordinator, left from here, its link
+    /// dropped, its coordinator silent past the timeout, or it failed), with its final state.</summary>
+    public event Action<TpMembership, string>? MembershipEnded;
 
     /// <summary>Ends a membership: its shard is freed and the coordinator's cluster ends with it.</summary>
     public bool Leave(Guid id)
@@ -139,7 +177,7 @@ public sealed class TpNode : IAsyncDisposable
             using var setup = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
             setup.CancelAfter(TimeSpan.FromMinutes(10));   // loading a shard may take a while; the handshake does not
             var ct = setup.Token;
-            if (!Authenticate(control, ct))
+            if (Authenticate(control, ct) is not { } keyName)
             {
                 return;
             }
@@ -150,7 +188,7 @@ public sealed class TpNode : IAsyncDisposable
                 if (kind == TpMessage.Query)
                 {
                     var query = JsonSerializer.Deserialize<TpQuery>(body)!;
-                    if (Resolve(query.ContainerPath, query.ContainerName, query.Identity, out _) is { } why)
+                    if ((BuildDiffers(query.Build) ?? Resolve(query.ContainerPath, query.ContainerName, query.Identity, out _)) is { } why)
                     {
                         control.SendTextAsync(TpMessage.Refuse, why, ct).GetAwaiter().GetResult();
                         Log($"tp: refused {peer}: {why}");
@@ -165,16 +203,30 @@ public sealed class TpNode : IAsyncDisposable
                     return;   // the coordinator went away after asking (a plan printed, say)
                 }
                 var join = JsonSerializer.Deserialize<TpJoin>(body)!;
+                // The patch comes right after the join; it is read whole before anything is
+                // checked, so a refusal reaches the coordinator rather than a broken send.
+                byte[]? patchBytes = join.PatchBytes > 0 ? ReceivePatch(control, join.PatchBytes, ct) : null;
                 try
                 {
-                    if (Resolve(join.ContainerPath, join.ContainerName, join.Identity, out string path) is { } refusal)
+                    string path = "";
+                    if ((BuildDiffers(join.Build) ?? Resolve(join.ContainerPath, join.ContainerName, join.Identity, out path)) is { } refusal)
                     {
                         throw new TpException(refusal);
                     }
-                    container = Vindex3Container.Open(path);
+                    container = Vindex3Container.Open(path, join.Context?.ToExtension() ?? ContextExtension.AsTrained);
+                    if (TpComputation.GraphOf(container) != join.Graph)
+                    {
+                        throw new TpException("this node runs the model differently: its system graph, after the context extension " +
+                            $"({join.Context?.ToString() ?? "none"}), differs from the coordinator's");
+                    }
+                    if (TpComputation.SettingsDiffer(join.Settings) is { } differ)
+                    {
+                        throw new TpException(differ);
+                    }
+                    var patch = LoadPatch(patchBytes, join.PatchHash);
                     store = container.CreateOperandStore();
                     var full = Planner.Plan(container, join.Component, store);
-                    var plan = ShardPlanner.Build(full, join.Capacities, join.Options(store));
+                    var plan = ShardPlanner.Build(full, join.Capacities, join.Options(store, patch));
                     if (plan.Fingerprint != join.Fingerprint)
                     {
                         throw new TpException($"this node plans {plan.Fingerprint} where the coordinator planned {join.Fingerprint} (a different container or AMQL version)");
@@ -183,19 +235,26 @@ public sealed class TpNode : IAsyncDisposable
                     {
                         throw new TpException("this node runs the model with other buffer shapes (a different AMQL version)");
                     }
+                    if (_options.MakeRoom is { } makeRoom &&
+                        makeRoom(plan.Bytes[join.Node] + _options.ShardMarginBytes, ct).GetAwaiter().GetResult() is { } noRoom)
+                    {
+                        throw new TpException(noRoom);
+                    }
                     membership = new TpMembership
                     {
                         Id = join.Cluster, Node = join.Node, Container = path, Coordinator = peer, Plan = plan, Joined = DateTime.UtcNow,
+                        Model = join.Model, Identity = join.Identity, KeyName = keyName,
                     };
                     if (!_memberships.TryAdd(join.Cluster, membership))
                     {
                         throw new TpException($"this node is already in cluster {join.Cluster}");
                     }
-                    Log($"tp: joining cluster {join.Cluster} as node {join.Node} of {plan.Nodes} for {peer}: {ShardPlan.Gb(plan.Bytes[join.Node])} of {path}");
+                    Log($"tp: joining cluster {join.Cluster} as node {join.Node} of {plan.Nodes} for {peer}: {ShardPlan.Gb(plan.Bytes[join.Node])} of {path}" +
+                        (patch is null ? "" : $", patched ({patch.Entries.Count} tensors)"));
                     var slice = ShardSlicer.Slice(full, plan, join.Node);
-                    links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token);
+                    links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate);
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
-                    engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+                    engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                 }
                 catch (Exception e)
                 {
@@ -243,46 +302,131 @@ public sealed class TpNode : IAsyncDisposable
             {
                 _memberships.TryRemove(membership.Id, out _);
                 Log($"tp: left cluster {membership.Id} ({membership.State})");
+                try
+                {
+                    MembershipEnded?.Invoke(membership, membership.State);
+                }
+                catch (Exception e)
+                {
+                    Log($"tp: a membership's end was not taken: {e.Message}");
+                }
             }
         }
     }
 
-    /// <summary>The challenge and response: the coordinator's nonce, ours and our proof,
-    /// its proof. True when both proved the key.</summary>
-    private bool Authenticate(TpControl control, CancellationToken ct)
+    private string? BuildDiffers(string build) => build == _options.Build
+        ? null
+        : $"this node runs AMQL {_options.Build} and the coordinator {(build.Length > 0 ? build : "an unknown build")}: " +
+          "every node of a cluster must run the same build";
+
+    /// <summary>The patch that follows a join, in pieces, whole.</summary>
+    private static byte[] ReceivePatch(TpControl control, long bytes, CancellationToken ct)
+    {
+        if (bytes > int.MaxValue)
+        {
+            throw new TpException($"a weight patch of {bytes:N0} bytes is larger than a join takes");
+        }
+        var patch = new byte[bytes];
+        int at = 0;
+        while (at < patch.Length)
+        {
+            var (kind, piece) = control.ReceiveAsync(ct).GetAwaiter().GetResult();
+            if (kind != TpMessage.PatchChunk || piece.Length == 0 || piece.Length > patch.Length - at)
+            {
+                throw new TpException($"message {kind} of {piece.Length:N0} bytes where the weight patch's next piece was due");
+            }
+            piece.CopyTo(patch, at);
+            at += piece.Length;
+        }
+        return patch;
+    }
+
+    /// <summary>The weight patch the coordinator sent, checked against its hash; null for none.</summary>
+    private static WeightPatch? LoadPatch(byte[]? bytes, string? hash)
+    {
+        if (bytes is null)
+        {
+            return hash is null ? null : throw new TpException("the coordinator named a weight patch and sent none");
+        }
+        if (TpComputation.Hash(bytes) != hash)
+        {
+            throw new TpException("the weight patch arrived damaged (its hash differs from the coordinator's)");
+        }
+        string file = Path.Combine(Path.GetTempPath(), $"amql-tp-patch-{Guid.NewGuid():N}.safetensors");
+        try
+        {
+            File.WriteAllBytes(file, bytes);
+            return WeightPatch.Load(file);   // read whole: nothing maps the file after
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (IOException)
+            {
+                // Left in the temp folder.
+            }
+        }
+    }
+
+    /// <summary>The keys a coordinator may prove now, by name.</summary>
+    private IReadOnlyList<KeyValuePair<string, string>> KeysNow() =>
+        (_options.Keys?.Invoke() ?? (string.IsNullOrEmpty(_options.Key) ? [] : [new("default", _options.Key)]))
+        .Where(k => !string.IsNullOrEmpty(k.Value)).ToList();
+
+    /// <summary>The challenge and response: the coordinator's nonce; ours and our proof under
+    /// each key we hold (it needs one to be its own); its proof, which names the key. The key's
+    /// name when both proved it, null otherwise.</summary>
+    private string? Authenticate(TpControl control, CancellationToken ct)
     {
         var (kind, hello) = control.ReceiveAsync(ct).GetAwaiter().GetResult();
         if (kind != TpMessage.Hello || hello.Length != TpHandshake.Magic.Length + TpWire.NonceBytes ||
             !hello.AsSpan(0, TpHandshake.Magic.Length).SequenceEqual(TpHandshake.Magic))
         {
-            control.SendTextAsync(TpMessage.Refuse, "not a tensor-parallel hello (another AMQL version?)", ct).GetAwaiter().GetResult();
-            return false;
+            control.SendTextAsync(TpMessage.Refuse, "not a tensor-parallel hello of this protocol (another AMQL version?)", ct).GetAwaiter().GetResult();
+            return null;
         }
-        if (string.IsNullOrEmpty(_options.Key))
+        var keys = KeysNow();
+        if (keys.Count == 0)
         {
             control.SendTextAsync(TpMessage.Refuse, "this node has no cluster key set and refuses every join", ct).GetAwaiter().GetResult();
             Log($"tp: refused {control.Link.Peer.Node}: no cluster key set");
-            return false;
+            return null;
         }
-        string key = _options.Key;
         var theirs = hello.AsSpan(TpHandshake.Magic.Length).ToArray();
         var ours = RandomNumberGenerator.GetBytes(TpWire.NonceBytes);
-        var message = new byte[TpWire.NonceBytes + 32];
+        var message = new byte[TpWire.NonceBytes + 32 * keys.Count];
         ours.CopyTo(message, 0);
-        TpWire.Proof(key, "node", theirs, ours).CopyTo(message, TpWire.NonceBytes);
+        for (int k = 0; k < keys.Count; k++)
+        {
+            TpWire.Proof(keys[k].Value, "node", theirs, ours).CopyTo(message, TpWire.NonceBytes + 32 * k);
+        }
         control.SendAsync(TpMessage.Proof, message, ct).GetAwaiter().GetResult();
         var (answer, proof) = control.ReceiveAsync(ct).GetAwaiter().GetResult();
-        if (answer != TpMessage.Proof || !CryptographicOperations.FixedTimeEquals(proof, TpWire.Proof(key, "coordinator", ours, theirs)))
+        string? proved = null;
+        if (answer == TpMessage.Proof)
+        {
+            foreach (var key in keys)
+            {
+                if (CryptographicOperations.FixedTimeEquals(proof, TpWire.Proof(key.Value, "coordinator", ours, theirs)))
+                {
+                    proved ??= key.Key;
+                }
+            }
+        }
+        if (proved is null)
         {
             if (answer == TpMessage.Proof)
             {
                 control.SendTextAsync(TpMessage.Refuse, "the coordinator did not prove the cluster key", ct).GetAwaiter().GetResult();
             }
             Log($"tp: refused {control.Link.Peer.Node}: wrong cluster key");
-            return false;
+            return null;
         }
         control.SendAsync(TpMessage.Accept, ReadOnlyMemory<byte>.Empty, ct).GetAwaiter().GetResult();
-        return true;
+        return proved;
     }
 
     /// <summary>Finds the container here; null and its directory when it is the one the
@@ -386,7 +530,7 @@ public static class TpIdentity
 
 internal static class TpHandshake
 {
-    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP01");
+    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP02");
 }
 
 internal sealed class TpQuery
@@ -394,6 +538,7 @@ internal sealed class TpQuery
     public string ContainerPath { get; set; } = "";
     public string ContainerName { get; set; } = "";
     public string Identity { get; set; } = "";
+    public string Build { get; set; } = "";
 }
 
 internal sealed class TpOffer
@@ -419,12 +564,23 @@ internal sealed class TpJoin
     public int ChunkRows { get; set; }
     public int Hidden { get; set; }
 
-    public ShardOptions Options(OperandStore store) => new()
+    // What the computation is beyond the plan's geometry (TpComputation).
+    public string Model { get; set; } = "";
+    public string Build { get; set; } = "";
+    public string Graph { get; set; } = "";
+    public string Settings { get; set; } = "";
+    public TpContext? Context { get; set; }
+
+    // A weight patch, sent right after the join (TpMessage.PatchChunk): its SHA-256 and length.
+    public string? PatchHash { get; set; }
+    public long PatchBytes { get; set; }
+
+    public ShardOptions Options(OperandStore store, WeightPatch? patch) => new()
     {
         PlannedContext = PlannedContext,
         PlannedSequences = PlannedSequences,
         KvFormat = KvFormat,
         FfnUnitRows = FfnUnitRows,
-        BytesOf = TpCluster.StoredBytes(store),
+        BytesOf = TpCluster.DeviceBytes(store, patch),
     };
 }

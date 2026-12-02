@@ -278,7 +278,7 @@ public class TensorParallelTests
     /// <summary>A plan that splits every divisible operator over the nodes (equal capacities).</summary>
     private static ShardPlan Split(ComponentOpPlan plan, OperandStore store, int nodes)
     {
-        var options = new ShardOptions { BytesOf = TpCluster.StoredBytes(store), PlannedContext = 256 };
+        var options = new ShardOptions { BytesOf = TpCluster.DeviceBytes(store), PlannedContext = 256 };
         long total = ShardPlanner.Build(plan, [long.MaxValue / 4], options).Bytes[0];
         return ShardPlanner.Build(plan, Enumerable.Repeat(total, nodes).ToArray(), options);
     }
@@ -483,7 +483,7 @@ public class TensorParallelTests
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var local = ShardPlanner.Build(Planner.Plan(container, "target", store), [1L << 30, 1L << 30, 1L << 30],
-            new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.StoredBytes(store) });
+            new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) });
         Assert.Equal(local.Fingerprint, plan.Fingerprint);
     }
 
@@ -524,6 +524,90 @@ public class TensorParallelTests
         await using var missing = Node("sesame", (_, _) => Path.Combine(dir.Path, "nowhere"));
         var gone = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(missing)], "sesame", 512));
         Assert.Contains("no container", gone.Message);
+    }
+
+    [Fact]
+    public async Task A_Node_Holding_Several_Named_Keys_Takes_Any_And_Reads_Them_At_Each_Join()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        var ring = new List<KeyValuePair<string, string>> { new("lab", "lab-secret"), new("ops", "ops-secret") };
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Keys = () => ring.ToList(), DefaultCapacityBytes = 1L << 30, Link = Tcp,
+        });
+        Assert.Equal(2, (await TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "ops-secret", 512)).Nodes);
+        Assert.Equal(2, (await TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "lab-secret", 512)).Nodes);
+        var wrong = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "dev-secret", 512));
+        Assert.Contains("prove", wrong.Message);
+        // A key cleared at run time no longer joins; one added does.
+        ring.RemoveAt(1);
+        ring.Add(new("dev", "dev-secret"));
+        await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "ops-secret", 512));
+        Assert.Equal(2, (await TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "dev-secret", 512)).Nodes);
+        ring.Clear();
+        var none = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "dev-secret", 512));
+        Assert.Contains("no cluster key", none.Message);
+    }
+
+    [Fact]
+    public async Task A_Node_Of_Another_Build_Refuses_With_Both_Versions()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Key = "sesame", DefaultCapacityBytes = 1L << 30, Link = Tcp, Build = "0.0.1+an-older-commit",
+        });
+        var e = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "sesame", 512));
+        Assert.Contains("0.0.1+an-older-commit", e.Message);
+        Assert.Contains(TpComputation.Build, e.Message);
+        Assert.Contains("same build", e.Message);
+    }
+
+    [Fact]
+    public void Settings_That_Change_The_Arithmetic_Must_Agree()
+    {
+        Assert.Null(TpComputation.SettingsDiffer(TpComputation.Settings));
+        string other = TpComputation.Settings.Contains("AMQE_GEMM_FROM=") ? "" : "AMQE_GEMM_FROM=4";
+        var why = TpComputation.SettingsDiffer(other);
+        Assert.NotNull(why);
+        Assert.Contains("AMQE_GEMM_FROM", why);
+        Assert.Contains("--batch-bf16", why);
+    }
+
+    [Fact]
+    public void The_Planner_Counts_The_Bytes_A_Tensor_Takes_On_The_Device()
+    {
+        // FP8 projections are widened to f32 on the device: four bytes an element, not one.
+        using var dir = new TempDir();
+        using (var container = Vindex3Container.Open(QuantisedCheckpointTests.Encode(dir)))
+        using (var store = container.CreateOperandStore())
+        {
+            var q = new OperandRef("target.decoder_stack", "3.self_attn.q_proj.weight");
+            Assert.Equal(Amql.Safetensors.Dtype.F8_E4M3, store.DtypeOf(q.ObjectId, q.TensorName));
+            long elements = store.ShapeOf(q.ObjectId, q.TensorName).Aggregate(1L, (a, b) => a * b);
+            Assert.Equal(4 * elements, TpCluster.DeviceBytes(store)(q));
+            Assert.True(TpCluster.StoredBytes(store)(q) < 2 * elements, "an FP8 tensor is stored at a byte an element");
+        }
+
+        // BF16 stays BF16 unless a patch widens it; the plan's bytes follow.
+        string containerDir = Encode(dir, "qwen3", "b");
+        using var bf16 = Vindex3Container.Open(containerDir);
+        using var bf16Store = bf16.CreateOperandStore();
+        var full = Planner.Plan(bf16, "target", bf16Store);
+        var o = full.Layers[0].Attention!.OProj;
+        long count = bf16Store.ShapeOf(o.ObjectId, o.TensorName).Aggregate(1L, (a, b) => a * b);
+        long bytesEach = bf16Store.DtypeOf(o.ObjectId, o.TensorName) == Amql.Safetensors.Dtype.BF16 ? 2 : 4;
+        Assert.Equal(bytesEach * count, TpCluster.DeviceBytes(bf16Store)(o));
+        var shape = bf16Store.ShapeOf(o.ObjectId, o.TensorName);
+        var patch = WeightPatch.FromEntries([new WeightPatchEntry(o.ObjectId, o.TensorName, shape, new float[count])]);
+        Assert.Equal(4 * count, TpCluster.DeviceBytes(bf16Store, patch)(o));
+        var options = new ShardOptions { PlannedContext = 256, BytesOf = TpCluster.DeviceBytes(bf16Store) };
+        var patchedOptions = new ShardOptions { PlannedContext = 256, BytesOf = TpCluster.DeviceBytes(bf16Store, patch) };
+        long plain = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
+        long patched = ShardPlanner.Build(full, [long.MaxValue / 4], patchedOptions).Bytes[0];
+        Assert.Equal(plain + (4 - bytesEach) * count, patched);
     }
 
     [Fact]
@@ -612,7 +696,7 @@ public class TensorParallelGpuTests : IDisposable
         Assert.Null(GpuEngine.Unsupported(plan));
 
         long total = ShardPlanner.Build(plan, [long.MaxValue / 4],
-            new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.StoredBytes(store) }).Bytes[0];
+            new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) }).Bytes[0];
         var capacities = shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
         var nodes = new List<TpNode>();
         try
@@ -734,6 +818,65 @@ public class TensorParallelGpuTests : IDisposable
         }
         // Released: the nodes hold nothing.
         Assert.All(nodes, n => Assert.Empty(n.Memberships));
+    }
+
+    [Fact]
+    public async Task A_Patch_And_A_Context_Extension_Reach_Every_Node()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        ContextExtension extension;
+        using (var probe = Vindex3Container.Open(containerDir))
+        {
+            long trained = probe.Graph!.Components.First(c => c.Role == ComponentRole.PrimaryText).Execution!.ContextLength!.Value;
+            extension = new ContextExtension(trained * 4, "linear");   // every sequence at the scaled frequencies
+        }
+        using var container = Vindex3Container.Open(containerDir, extension);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+
+        // A patch on a row-sliced, a column-sliced and an FFN tensor of every layer.
+        var entries = new List<WeightPatchEntry>();
+        foreach (var layer in plan.Layers)
+        {
+            foreach (var operand in new[] { layer.Attention!.QProj, layer.Attention.OProj, layer.Ffn!.Dense!.Down })
+            {
+                var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+                var delta = Enumerable.Range(0, (int)(shape[0] * shape[1])).Select(i => 0.02f * MathF.Sin(i * 0.37f)).ToArray();
+                entries.Add(new WeightPatchEntry(operand.ObjectId, operand.TensorName, shape, delta));
+            }
+        }
+        string patchFile = Path.Combine(dir.Path, "edit.safetensors");
+        WeightPatch.Save(patchFile, entries);
+        var patch = WeightPatch.Load(patchFile);
+
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions { Key = "sesame", Link = Tcp });
+        using var cluster = await TpCluster.FormAsync(containerDir,
+            new TpClusterOptions { CoordinatorCapacityBytes = 1L << 28, Link = Tcp, KvFormat = "f32", PatchPath = patchFile, Context = extension },
+            [new TpPeer { EndPoint = node.EndPoint, CapacityBytes = 1L << 28 }], "sesame", 512);
+        Assert.True(cluster.Plan.HoldsAny(1));
+        var tp = cluster.Engine;
+        using var session = new DecodeSession(plan, store, patch);
+        var (ids, _) = ArchZooTests.Golden("qwen3");
+        var prompt = ids.Take(9).ToArray();
+        session.ExactGpuPrefill = true;
+        var expected = session.Prefill(prompt).FirstRow().ToArray();
+        Assert.Equal("gpu", session.Backend);
+        tp.ExactPrefill = true;
+        var seq = tp.NewSequence();
+        AssertClose(tp.Prefill(seq, prompt), expected, "patched and extended across two nodes");
+
+        // Without the patch the logits are not these: the nodes did run it.
+        using var plain = new DecodeSession(plan, store);
+        plain.ExactGpuPrefill = true;
+        var unpatched = plain.Prefill(prompt).FirstRow().ToArray();
+        Assert.True(unpatched.Zip(expected).Max(p => Math.Abs(p.First - p.Second)) > 1e-2);
     }
 
     [Fact]

@@ -119,6 +119,19 @@ public sealed partial class GpuEngine
         {
             return;
         }
+        if (kind == TpCallKind.Release)
+        {
+            // Freeing must not fail: when the cluster has ended, the workers' sequences went with it.
+            try
+            {
+                tp.Call(new TpCall(kind, seq is null ? [] : [seq.TpId], a, b));
+            }
+            catch (Exception e) when (e is TpException or ObjectDisposedException)
+            {
+                // The links are marked failed; the next pass reports it.
+            }
+            return;
+        }
         tp.Call(new TpCall(kind, seq is null ? [] : [seq.TpId], a, b));
     }
 
@@ -441,6 +454,7 @@ public sealed partial class GpuEngine
         foreach (int node in holders)
         {
             IntPtr partial = tp.Receive(node, layer, ffn, rows);
+            AfterLinkWait();
             if (TpTiming)
             {
                 TpTime(rows, t1 - t0, t2 - t1, t3 - t2, System.Diagnostics.Stopwatch.GetTimestamp() - t3, "coordinator: stage, send, own launch, wait");
@@ -685,6 +699,7 @@ public sealed partial class GpuEngine
             {
                 long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 IntPtr input = tp.ReceiveData(i, false, rows);
+                AfterLinkWait();
                 long t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 Check(Native.amqe_copy_async(_engine, _hn, input, (nuint)bytes, 1), "tp input");
                 MixerPartial(l, i, seqs, rows, _hn, _branch, snap);
@@ -703,6 +718,7 @@ public sealed partial class GpuEngine
                 continue;
             }
             IntPtr fIn = tp.ReceiveData(i, true, rows);
+            AfterLinkWait();
             if (l.Moe is { } moe)
             {
                 // The routed experts whole: the residual in, the branch out (normed, unjoined).
@@ -728,6 +744,11 @@ public sealed partial class GpuEngine
             }
         }
     }
+
+    /// <summary>After a wait on a link: the host's device lock may have been let go meanwhile
+    /// (<see cref="TpDeviceGate"/>) and another engine may have launched with its own
+    /// process-wide launch setting, so this engine's is put back.</summary>
+    private void AfterLinkWait() => Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
 
     // AMQL_TP_TIMING=1: where an exchange's time goes, by row count, every 500 exchanges (stderr).
     private static readonly bool TpTiming = Environment.GetEnvironmentVariable("AMQL_TP_TIMING") is "1";

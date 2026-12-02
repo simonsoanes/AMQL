@@ -20,6 +20,9 @@ internal static partial class Program
     /// <summary>The distributed engine a <c>--tp</c> command runs on (null otherwise).</summary>
     internal static GpuEngine? DistributedEngine { get; private set; }
 
+    /// <summary>The patch file the distributed engine's nodes run under (null: none).</summary>
+    internal static string? DistributedPatch { get; private set; }
+
     private static readonly string[] TpValueOptions = ["--tp", "--tp-local", "--tp-key", "--tp-capacity", "--tp-context"];
 
     private static bool TensorParallelRequested(string[] args) =>
@@ -97,6 +100,8 @@ internal static partial class Program
             var peers = remote.Select((endpoint, i) => new TpPeer { EndPoint = endpoint, CapacityBytes = i + 1 < capacities.Count ? capacities[i + 1] : null }).ToList();
             var options = new TpClusterOptions
             {
+                // A patch goes to every node at the join; the command's own session reads it too.
+                PatchPath = OptionValue(rest, "--patch"),
                 CoordinatorCapacityBytes = capacities.Count > 0 ? capacities[0] : null,
                 Log = CliProgress.Verbose ? line => Console.Error.WriteLine(line.TrimEnd()) : null,   // the plan, with --verbose
             };
@@ -111,6 +116,7 @@ internal static partial class Program
             Console.Error.WriteLine($"tp: {cluster.Plan.Nodes} nodes formed in {clock.Elapsed.TotalSeconds:F1} s (plan {cluster.Plan.Fingerprint}): " +
                 string.Join(", ", cluster.Nodes.Select(n => $"node {n.Node} {n.Address} {ShardPlanGb(n.Bytes)}{(n.Link.Length > 0 ? " " + n.Link : "")}")));
             DistributedEngine = cluster.Engine;
+            DistributedPatch = options.PatchPath;
             try
             {
                 int result = command == "bench" ? Bench(stripped.Skip(1).ToArray()) : Generate(stripped.Skip(1).ToArray());
@@ -121,6 +127,7 @@ internal static partial class Program
             finally
             {
                 DistributedEngine = null;
+                DistributedPatch = null;
             }
         }
         finally

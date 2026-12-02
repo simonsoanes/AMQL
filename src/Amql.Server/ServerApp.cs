@@ -268,6 +268,17 @@ public static class ServerApp
             {
                 o["batching"] = why;
             }
+            if (m.Distributed)
+            {
+                // What a model across a cluster does not do (docs/server.md, "What a distributed model does not do").
+                o["speculation"] = false;
+                o["kv_disk"] = false;
+                o["distributed"] = new JsonObject
+                {
+                    ["nodes"] = cluster?.Nodes.Count,
+                    ["not_supported"] = new JsonArray(ModelHost.DistributedLimits.Select(l => (JsonNode?)l).ToArray()),
+                };
+            }
             o["defaults"] = new JsonObject
             {
                 ["think"] = g.Thinks && Think(m, settings),

@@ -28,6 +28,9 @@ internal static class TpWire
     public const int DataAt = CallArea + HeaderBytes;
     public const int ControlBytes = 1 << 20;
 
+    /// <summary>A weight patch goes to a node in setting-up messages of this many bytes.</summary>
+    public const int PatchChunkBytes = ControlBytes - 64;
+
     public const uint NoteCall = 1, NoteData = 2, NoteAck = 3, NoteReply = 4;
 
     public static long BufferBytes(int rows, int hidden) => DataAt + (long)rows * hidden * 4;
@@ -209,6 +212,9 @@ internal sealed class TpControl : IDisposable
 internal static class TpMessage
 {
     public const byte Hello = 1, Proof = 2, Refuse = 3, Accept = 4, Query = 5, Offer = 6, Join = 7, Joined = 8, Ready = 9;
+
+    /// <summary>A piece of the weight patch that follows a join (TpJoin.PatchBytes in all).</summary>
+    public const byte PatchChunk = 40;
 }
 
 /// <summary>Raised when the cluster cannot form or a node fails while it runs.</summary>

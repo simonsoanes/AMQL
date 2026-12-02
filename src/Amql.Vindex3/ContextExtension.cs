@@ -40,6 +40,10 @@ public sealed record ContextExtension(long Length, string Method = ContextExtens
     /// the call that opens one gives its own (<c>--max-context</c>).</summary>
     public static ContextExtension? Requested { get; set; }
 
+    /// <summary>Passed to <see cref="Vindex3Container.Open"/>: the model as trained, whatever
+    /// <see cref="Requested"/> says (a cluster's node runs what its coordinator says).</summary>
+    public static readonly ContextExtension AsTrained = new(0, "none");
+
     /// <summary>A length as people write it: 1048576, 1M, 512K.</summary>
     public static bool TryParseLength(string? text, out long length)
     {

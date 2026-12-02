@@ -48,6 +48,23 @@ public sealed class ModelHost : IDisposable
     /// On the CPU each model has its own gate and different models run in parallel.</summary>
     public static SemaphoreSlim DeviceGate { get; } = new(1, 1);
 
+    /// <summary><see cref="DeviceGate"/> as the batch scheduler and a cluster's engines take it: it
+    /// knows which thread holds it, so a distributed engine lets it go while it waits on a link
+    /// (docs/server.md, "The device gate").</summary>
+    public static Amql.Inference.Distributed.TpDeviceGate DeviceTurns { get; } = new(DeviceGate);
+
+    /// <summary>What a model served across a cluster does not do that a local one does.</summary>
+    public static readonly IReadOnlyList<string> DistributedLimits =
+    [
+        "speculative decoding: a distributed model loads no drafter or MTP head, and replies step one token at a time",
+        "prompt state paged to disk (--kv-disk, kv_dir): marks are not saved from a cluster's nodes; kept prompts stay in GPU memory",
+        "images: the vision tower does not run across nodes",
+        "one request at a time (--no-batch, the dense adapter form): a distributed model is served by the batch scheduler only",
+    ];
+
+    /// <summary>Whether its generator runs on a cluster's engine.</summary>
+    public bool Distributed { get; private init; }
+
     /// <summary>Whether this model waits behind the others (see <see cref="DeviceGate"/>).</summary>
     public bool SharesDevice => ReferenceEquals(Gate, DeviceGate);
 
@@ -119,6 +136,7 @@ public sealed class ModelHost : IDisposable
     public static ModelHost Load(string id, string path, IReadOnlyList<string>? adapters = null, ModelDefaults? defaults = null, string? kvDir = null,
         ContextExtension? context = null, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions = null)
     {
+        bool distributed = sessions is not null;
         var host = LoadEngines(id, path, adapters, context, sessions);
         void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {id}: {line}");
         var library = host.Generator is { } g
@@ -127,9 +145,14 @@ public sealed class ModelHost : IDisposable
         if (host.Generator?.Batch is { } batch)
         {
             var paging = KvPaging.For(id, path, kvDir);
-            var store = paging.DiskDir is { } dir
+            // A distributed engine cannot save a mark (its KV is spread over the nodes): no disk tier.
+            var store = paging.DiskDir is { } dir && !distributed
                 ? new KvPageStore(dir, KvPageStore.Fingerprint(path, batch.MarkGeometry), paging.DiskBudgetBytes, paging.ExpireSeconds, Log)
                 : null;
+            if (distributed && paging.DiskDir is not null && host.Notes is List<string> pagingNotes)
+            {
+                pagingNotes.Add("prompt state does not page to disk: a distributed model's marks stay on its nodes' GPUs");
+            }
             batch.Configure(paging, store, Log);
             if (host.Notes is List<string> kvNotes && (batch.KvFormat.Format != "f32" || batch.KvFormat.Refusal is not null))
             {
@@ -154,6 +177,7 @@ public sealed class ModelHost : IDisposable
             AdapterDirs = adapters?.ToList() ?? new List<string>(),
             KvDir = kvDir,
             Context = context,
+            Distributed = distributed,
         };
     }
 
@@ -287,7 +311,15 @@ public sealed class ModelHost : IDisposable
             var session = Session(plan, store);
             var generator = new TextGenerator(session, loaded, prior, tokenizer, template,
                 StopTokens.Resolve(path, tokenizer, template), (int)(surface?.ContextLength ?? int.MaxValue));
-            if (VisionPlan.Build(container, store, out string? noVision) is { } vision)
+            if (sessions is not null)
+            {
+                if (container.Graph?.Components.Any(c => c.Role == ComponentRole.Perception) == true)
+                {
+                    notes.Add("images are not read: the vision tower does not run across a cluster's nodes");
+                }
+                notes.Add("distributed: no speculative decoding (no drafter or MTP head is loaded across nodes)");
+            }
+            else if (VisionPlan.Build(container, store, out string? noVision) is { } vision)
             {
                 notes.Add(generator.UseVision(vision, store)
                     ? $"images: up to {vision.SoftTokens} tokens each"
@@ -331,18 +363,36 @@ public sealed class ModelHost : IDisposable
             return;
         }
         Disposed = true;
-        NGram?.Dispose();
-        Generator?.Dispose();
-        Embedder?.Dispose();
+        // Each part goes even when one before it fails (a cluster that has ended fails its engine's
+        // calls): the first failure is thrown after, so a container is never left open by an engine.
+        var failures = new List<Exception>();
+        void Free(Action free)
+        {
+            try
+            {
+                free();
+            }
+            catch (Exception e)
+            {
+                failures.Add(e);
+            }
+        }
+        Free(() => NGram?.Dispose());
+        Free(() => Generator?.Dispose());
+        Free(() => Embedder?.Dispose());
         foreach (var adapter in Generator?.Adapters ?? Array.Empty<IEntailAdapter>())
         {
-            adapter.Dispose();
+            Free(adapter.Dispose);
         }
-        _store?.Dispose();
-        _container.Dispose();
+        Free(() => _store?.Dispose());
+        Free(_container.Dispose);
         if (!SharesDevice)
         {
-            Gate.Dispose();
+            Free(Gate.Dispose);
+        }
+        if (failures.Count > 0)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failures[0]);
         }
     }
 }
@@ -2193,18 +2243,9 @@ internal sealed partial class BatchScheduler : IDisposable
         return job.Done.Task.GetAwaiter().GetResult();
     }
 
-    private static T Device<T>(Func<T> work)
-    {
-        ModelHost.DeviceGate.Wait();
-        try
-        {
-            return work();
-        }
-        finally
-        {
-            ModelHost.DeviceGate.Release();
-        }
-    }
+    // Through DeviceTurns, which knows this thread holds the lock: a distributed engine lets it
+    // go while it waits on a link and takes it back after (docs/server.md, "The device gate").
+    private static T Device<T>(Func<T> work) => ModelHost.DeviceTurns.Run(work);
 
     private void Loop()
     {
