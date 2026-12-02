@@ -674,6 +674,10 @@ special tokens, as `apply_chat_template` does.
   ignored.
 - **Text** is decoded from the accumulated bytes at every step, so a character split across tokens is sent once,
   whole.
+- **Logprobs** (chat, not streamed): `logprobs: true` and `top_logprobs` (1-20, default 5) give each token's
+  logprob and its top alternatives. `return_tokens_as_token_ids: true` (as vLLM has it) writes every `token` as
+  `token_id:N`, so two replies can be compared token by token where their text cannot (a byte-level piece
+  decodes to U+FFFD on its own).
 - **Thinking** is on when `chat_template_kwargs.enable_thinking` is true; else when `reasoning_effort` (chat) or
   `reasoning.effort` (Responses) is anything but `none`/`minimal`; else when the server runs with `--think`. The
   thinking block comes back apart from the answer: `reasoning_content` on the chat message (and in stream

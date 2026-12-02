@@ -139,6 +139,10 @@ public class TensorParallelPagingTests : IDisposable
         {
             capacities[0] = ShardPlanner.Build(plan, [total, total * 1000], options).FixedBytes;
         }
+        // The coordinator's staging buffers (ShardPlanner.StagingBytes, counted on node 0) on top of its share: on
+        // these fixtures they are as large as the weights.
+        capacities[0] += ShardPlanner.StagingBytes(plan, shape.Length,
+            new ShardOptions { Divisions = divisions, ExchangeBytes = (long)GpuEngine.ChunkRowsFor(plan) * plan.HiddenSize * 4 });
         string pages = Path.Combine(dir.Path, "pages");
         var nodes = new List<TpNode>();
         for (int i = 1; i < shape.Length; i++)

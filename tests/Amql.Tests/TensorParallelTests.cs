@@ -1133,8 +1133,30 @@ public class TensorParallelTests
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var local = ShardPlanner.Build(Planner.Plan(container, "target", store), [1L << 30, 1L << 30, 1L << 30],
-            new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) });
+            new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store), ExchangeBytes = Exchange(container, store) });
         Assert.Equal(local.Fingerprint, plan.Fingerprint);
+    }
+
+    [Fact]
+    public async Task A_Plan_Or_A_Probe_Ends_Politely_And_The_Node_Says_Nothing()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Key = "sesame", DefaultCapacityBytes = 1L << 30, Link = Tcp, Log = log.Enqueue,
+        });
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal(2, (await TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "sesame", 512)).Nodes);
+            var probe = await TpProbe.ProbeAsync("node", node.EndPoint, "sesame", containerDir, TimeSpan.FromSeconds(10), Tcp);
+            Assert.True(probe.KeyOk == true && probe.HasContainer == true, probe.Error);
+        }
+        await Task.Delay(500);
+        // A coordinator that only asks says it is done before it closes (TpMessage.Done): nothing to report.
+        Assert.Empty(log);
+        Assert.Empty(node.Memberships);
     }
 
     [Fact]
@@ -1284,12 +1306,216 @@ public class TensorParallelTests
         Assert.Equal(plain + (4 - bytesEach) * count, patched);
     }
 
+    /// <summary>One exchange's partial on the device, as inference plans it (ShardOptions.ExchangeBytes).</summary>
+    private static long Exchange(Vindex3Container container, OperandStore store)
+    {
+        var full = Planner.Plan(container, "target", store);
+        return (long)GpuEngine.ChunkRowsFor(full) * full.HiddenSize * 4;
+    }
+
+    [Theory]
+    [InlineData("qwen3", 2, 0)]        // one worker: its partial goes to the scratch
+    [InlineData("qwen3", 3, 1)]        // two workers: one staging buffer
+    [InlineData("qwen3", 5, 3)]
+    [InlineData("gemma4-moe", 2, 1)]   // experts beside a dense FFN: a folded exchange's second scratch
+    [InlineData("gemma4-moe", 3, 3)]   // and its staging buffer, beside the first set's
+    public void The_Coordinators_Staging_Buffers_Are_Counted_On_Node_0(string family, int nodes, int buffers)
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, family);
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var caps = Enumerable.Repeat(1L << 30, nodes).ToArray();
+        long exchange = Exchange(container, store);
+        // The head whole on node 0, so the fixed bytes differ by the staging alone (with the head divided, a
+        // coordinator's embedding goes to its device only when it fits beside its fixed bytes, staging included).
+        const ShardDivisions whole = ShardDivisions.All & ~ShardDivisions.Vocabulary;
+        var counted = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange, Divisions = whole });
+        var none = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", Divisions = whole });
+        Assert.Equal(buffers * exchange, ShardPlanner.StagingBytes(full, nodes, new ShardOptions { ExchangeBytes = exchange }));
+        Assert.Equal(none.FixedBytes + buffers * exchange, counted.FixedBytes);
+        Assert.Equal(none.Bytes.Sum() + buffers * exchange, counted.Bytes.Sum());
+        // The same options give the same plan on every node (deterministic).
+        Assert.Equal(counted.Fingerprint, ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange, Divisions = whole }).Fingerprint);
+        // Training's options (no exchange size, no divisions) count none: its plans are as before.
+        var training = new ShardOptions { PlannedContext = 512, KvFormat = "f32", Divisions = ShardDivisions.None };
+        Assert.Equal(0, ShardPlanner.StagingBytes(full, nodes, training));
+    }
+
     [Fact]
     public void The_Protocol_Is_The_Second_Rounds()
     {
-        // AMQLTP03: side data, the experts slot and the head's logits on the wire; a node of the
-        // first round's protocol refuses the hello.
-        Assert.Equal("AMQLTP03", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
+        // AMQLTP04: a refusal carries its code beside its text (TpMessage.Refusal); AMQLTP03 had side data,
+        // the experts slot and the head's logits. A node of an older protocol refuses the hello.
+        Assert.Equal("AMQLTP04", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
+    }
+
+    [Fact]
+    public void A_Refusal_Carries_Its_Code_Beside_Its_Text()
+    {
+        foreach (var code in Enum.GetValues<TpRefusal>())
+        {
+            string text = $"refused for {code}: ü";
+            var body = TpMessage.EncodeRefusal(code, text);
+            Assert.Equal((code, text), TpMessage.DecodeRefusal(TpMessage.Refusal, body));
+        }
+        // Text alone is a hello refused by a peer of another protocol; an unknown code is Other; anything else is no refusal.
+        Assert.Equal((TpRefusal.OtherBuild, "not a tensor-parallel hello"),
+            TpMessage.DecodeRefusal(TpMessage.Refuse, System.Text.Encoding.UTF8.GetBytes("not a tensor-parallel hello")));
+        Assert.Equal(TpRefusal.Other, TpMessage.DecodeRefusal(TpMessage.Refusal, TpMessage.EncodeRefusal((TpRefusal)99, "x"))!.Value.Code);
+        Assert.Null(TpMessage.DecodeRefusal(TpMessage.Offer, [1, 2, 3, 4]));
+        // Which codes waiting cannot heal.
+        Assert.Equal([TpRefusal.OtherBuild, TpRefusal.ContainerDiffers, TpRefusal.GraphDiffers, TpRefusal.SettingsDiffer, TpRefusal.Key, TpRefusal.PlanDiffers],
+            Enum.GetValues<TpRefusal>().Where(TpException.Lasting));
+    }
+
+    private static async Task<string> Hello(TpNode node, byte[] magic)
+    {
+        // A hello of another protocol: the node answers with text alone, which an older peer can read.
+        await using var link = await LinkFactory.ConnectAsync(node.EndPoint, Tcp, CancellationToken.None);
+        using var control = new TpControl(link);
+        await control.SendAsync(TpMessage.Hello, magic.Concat(new byte[TpWire.NonceBytes]).ToArray(), CancellationToken.None);
+        var (kind, body) = await control.ReceiveAsync(CancellationToken.None);
+        Assert.Equal(TpMessage.Refuse, kind);
+        return System.Text.Encoding.UTF8.GetString(body);
+    }
+
+    [Fact]
+    public async Task Each_Refusal_Reaches_The_Coordinator_With_Its_Code()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        async Task<TpRefusal?> Refusal(Func<Task> act) => (await Assert.ThrowsAsync<TpException>(act)).Refusal;
+
+        // Key: none on the node; the node's proof not under ours; ours not under the node's.
+        await using (var none = Node(null))
+        {
+            Assert.Equal(TpRefusal.Key, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(none)], "sesame", 512)));
+        }
+        await using var node = Node("sesame");
+        Assert.Equal(TpRefusal.Key, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "open-barley", 512)));
+        // Another build; another container, and none.
+        await using (var older = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0),
+                         new TpNodeOptions { Key = "sesame", DefaultCapacityBytes = 1L << 30, Link = Tcp, Build = "0.0.1+older" }))
+        {
+            var e = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(older)], "sesame", 512));
+            Assert.Equal(TpRefusal.OtherBuild, e.Refusal);
+            Assert.Contains("same build", e.Message);   // the message is kept
+        }
+        string other = Encode(dir, "llama", "other");
+        await using (var differs = Node("sesame", (_, _) => other))
+        {
+            Assert.Equal(TpRefusal.ContainerDiffers, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(differs)], "sesame", 512)));
+        }
+        await using (var missing = Node("sesame", (_, _) => Path.Combine(dir.Path, "nowhere")))
+        {
+            Assert.Equal(TpRefusal.ContainerDiffers, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(missing)], "sesame", 512)));
+        }
+        // A hello of another protocol is refused with text alone; read as another build.
+        Assert.Contains("not a tensor-parallel hello", await Hello(node, System.Text.Encoding.ASCII.GetBytes("AMQLTP03")));
+        Assert.Equal(TpRefusal.OtherBuild, TpMessage.DecodeRefusal(TpMessage.Refuse, [])!.Value.Code);
+    }
+
+    [Theory]
+    [InlineData(TpRefusal.GraphDiffers)]
+    [InlineData(TpRefusal.SettingsDiffer)]
+    [InlineData(TpRefusal.PlanDiffers)]
+    [InlineData(TpRefusal.NoRoom)]
+    [InlineData(TpRefusal.AlreadyMember)]
+    [InlineData(TpRefusal.Other)]
+    public async Task A_Join_Refusal_Reaches_The_Coordinator_With_Its_Code(TpRefusal expected)
+    {
+        // A join made by hand (as TpCluster makes one) that the node refuses for the reason under test.
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        bool full = expected == TpRefusal.NoRoom;
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var model = Planner.Plan(container, "target", store);
+        var plan = ShardPlanner.Build(model, [1L << 30, 1L << 30], new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) });
+        using var training = new HeldTraining(plan);
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Key = "sesame", DefaultCapacityBytes = 1L << 30, Link = Tcp, Training = training,
+            MakeRoom = (_, _) => Task.FromResult(full ? "this node has 0.00 GiB free on its device and the shard needs more" : null),
+        });
+        var cluster = Guid.NewGuid();
+        TpJoin Join() => new()
+        {
+            Cluster = cluster, Node = 1, ContainerPath = Path.GetFullPath(containerDir), ContainerName = Path.GetFileName(containerDir),
+            Identity = TpIdentity.Of(containerDir), Capacities = [.. plan.Capacities], PlannedContext = 512, PlannedSequences = 1, KvFormat = "f32",
+            FfnUnitRows = plan.FfnUnitRows, Fingerprint = expected == TpRefusal.PlanDiffers ? "not-the-plan" : plan.Fingerprint,
+            ChunkRows = GpuEngine.ChunkRowsFor(model), Hidden = model.HiddenSize, Model = "m", Build = TpComputation.Build,
+            Graph = expected == TpRefusal.GraphDiffers ? "another graph" : TpComputation.GraphOf(container),
+            Settings = expected == TpRefusal.SettingsDiffer ? (TpComputation.Settings.Contains("AMQE_GEMM_FROM=") ? "" : "AMQE_GEMM_FROM=4") : TpComputation.Settings,
+            Divisions = (int)plan.Divisions, SideBytes = TpWire.SideBytes(plan, model, GpuEngine.ChunkRowsFor(model)), HeadDivided = plan.Head is not null,
+            // Other: a weight patch named and none sent.
+            PatchHash = expected == TpRefusal.Other ? "0000" : null,
+        };
+        async Task<(byte Kind, byte[] Body)> Send(TpControl control, TpJoin join)
+        {
+            await control.SendAsync(TpMessage.Join, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(join), CancellationToken.None);
+            return await control.ReceiveAsync(CancellationToken.None);
+        }
+        async Task<TpControl> Connect(Link link)
+        {
+            var control = new TpControl(link);
+            var mine = new byte[TpWire.NonceBytes];
+            await control.SendAsync(TpMessage.Hello, TpHandshake.Magic.Concat(mine).ToArray(), CancellationToken.None);
+            var (_, proof) = await control.ReceiveAsync(CancellationToken.None);
+            var theirs = proof.AsSpan(0, TpWire.NonceBytes).ToArray();
+            await control.SendAsync(TpMessage.Proof, TpWire.Proof("sesame", "coordinator", theirs, mine), CancellationToken.None);
+            Assert.Equal(TpMessage.Accept, (await control.ReceiveAsync(CancellationToken.None)).Kind);
+            return control;
+        }
+        Link? first = null;
+        TpControl? held = null;
+        if (expected == TpRefusal.AlreadyMember)
+        {
+            // The node already holds this cluster: a training membership (a stand-in host, no device) under the same id.
+            first = await LinkFactory.ConnectAsync(node.EndPoint, Tcp, CancellationToken.None);
+            held = await Connect(first);
+            var trainingJoin = Join();
+            trainingJoin.Kind = TpJoin.TrainingKind;
+            trainingJoin.MessageBytes = 1 << 16;
+            var (joined, _) = await Send(held, trainingJoin);
+            Assert.Equal(TpMessage.Joined, joined);
+            Assert.Single(node.Memberships);
+        }
+        await using var link = await LinkFactory.ConnectAsync(node.EndPoint, Tcp, CancellationToken.None);
+        using var control = await Connect(link);
+        var (kind, body) = await Send(control, Join());
+        var refusal = TpMessage.DecodeRefusal(kind, body);
+        Assert.NotNull(refusal);
+        Assert.Equal(expected, refusal.Value.Code);
+        Assert.False(string.IsNullOrEmpty(refusal.Value.Text));
+        held?.Dispose();
+        if (first is not null)
+        {
+            await first.DisposeAsync();
+        }
+    }
+
+    /// <summary>A training host whose member holds its membership until stopped (no device).</summary>
+    private sealed class HeldTraining(ShardPlan plan) : ITpTrainingHost, IDisposable
+    {
+        private readonly ManualResetEventSlim _released = new();
+
+        public ITpTrainingMember Join(TpTrainingJoin join) => new Member(plan, _released);
+
+        public void Dispose() => _released.Set();
+
+        private sealed class Member(ShardPlan plan, ManualResetEventSlim released) : ITpTrainingMember
+        {
+            public ShardPlan Plan => plan;
+
+            public void Run(TpTrainChannel channel, CancellationToken stop) => WaitHandle.WaitAny([released.WaitHandle, stop.WaitHandle]);
+
+            public void Dispose()
+            {
+            }
+        }
     }
 
     [Fact]
@@ -1332,7 +1558,12 @@ public class TensorParallelGpuTests : IDisposable
     {
         GpuEngine.RequestedKvFormat = _kvFormat;
         _output.WriteLine($"largest logit difference against the single engine: {_worst:G3} ({_worstWhat})");
+        // The bits of every cluster row compared: equal before and after a change that must not move them.
+        _output.WriteLine($"cluster logits checksum: {_checksum:x16} over {_rows} rows");
     }
+
+    private ulong _checksum = 14695981039346656037UL;
+    private int _rows;
 
     private static bool GpuAvailable()
     {
@@ -1347,6 +1578,11 @@ public class TensorParallelGpuTests : IDisposable
     private void AssertClose(ReadOnlySpan<float> a, ReadOnlySpan<float> b, string what, double tolerance = 2e-3)
     {
         Assert.Equal(a.Length, b.Length);
+        _rows++;
+        foreach (float v in a)
+        {
+            _checksum = (_checksum ^ (uint)BitConverter.SingleToInt32Bits(v)) * 1099511628211UL;
+        }
         double worst = 0, scale = 1e-6;
         for (int i = 0; i < a.Length; i++)
         {
@@ -1358,6 +1594,96 @@ public class TensorParallelGpuTests : IDisposable
             (_worst, _worstWhat) = (worst, what);
         }
         Assert.True(worst <= tolerance * Math.Max(1, scale), $"{what}: logits differ by {worst:G3} (largest {scale:G3})");
+    }
+
+    /// <summary>
+    /// Column slices read into device memory (the whole tensor read straight to the device, its columns placed by
+    /// pitched copies there) give the bytes the host gather gives (the stored rows read a block at a time and cut
+    /// on the host, what a host destination still takes), bit for bit, for every stored form the direct read
+    /// serves: BF16, and raw NVFP4 and MXFP4 elements and block scales; one column range and several.
+    /// </summary>
+    [Fact]
+    public void Column_Slices_Gathered_On_The_Device_Are_The_Host_Gathers_Bytes()
+    {
+        if (!GpuAvailable() || !Amql.Cluster.Gpu.GpuDevice.Available)
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        const string stack = "target.decoder_stack";
+        const int rows = 300, cols = 256;
+        var spec = SyntheticModel.BuildSpec(new Dims());
+        var rng = new Random(5);
+        byte[] Bytes(long n, byte mask = 0xff)
+        {
+            var b = new byte[n];
+            rng.NextBytes(b);
+            for (int i = 0; i < b.Length; i++)
+            {
+                b[i] &= mask;
+            }
+            return b;
+        }
+        var tensors = spec.Representations.Single(r => r.ObjectId == stack).Tensors;
+        tensors.Add(new NamedTensorData { Name = "g.bf16", Dtype = Amql.Safetensors.Dtype.BF16, Shape = [rows, cols], Data = Bytes(rows * cols * 2, 0xBF) });
+        tensors.Add(new NamedTensorData { Name = "g.nvfp4", Dtype = Amql.Safetensors.Dtype.FP4, Shape = [rows, cols], Data = Bytes(rows * cols / 2) });
+        tensors.Add(new NamedTensorData { Name = "g.nvfp4_scale", Dtype = Amql.Safetensors.Dtype.F8_E4M3, Shape = [rows, cols / 16], Data = Bytes(rows * cols / 16, 0x77) });
+        tensors.Add(new NamedTensorData { Name = "g.mxfp4", Dtype = Amql.Safetensors.Dtype.FP4, Shape = [rows, cols], Data = Bytes(rows * cols / 2) });
+        tensors.Add(new NamedTensorData
+        {
+            Name = "g.mxfp4_scale", Dtype = Amql.Safetensors.Dtype.U8, Shape = [rows, cols / 32],
+            Data = Bytes(rows * cols / 32, 0x07).Select(b => (byte)(b + 120)).ToArray(),
+        });
+        string root = Path.Combine(dir.Path, "synthetic");
+        ContainerEncoder.Encode(root, spec);
+        using var container = Vindex3Container.Open(root);
+        using var store = container.CreateOperandStore();
+        var device = Amql.Cluster.Gpu.GpuDevice.Get(0);
+        int compared = 0;
+        foreach (var slice in new[] { new TensorSlice(true, 64, 96), new TensorSlice(true, [new(0, 32), new(96, 64), new(224, 32)]) })
+        {
+            foreach (string name in new[] { "g.bf16", "g.nvfp4", "g.mxfp4" })
+            {
+                var op = new OperandRef(stack, name);
+                Assert.True(store.ReadsDirect(stack, name), "the test container's segment should read directly");
+                var loader = new WeightLoader(store).WithSlices(new Dictionary<OperandRef, TensorSlice> { [op] = slice });
+                // Reads into a host buffer (the host gather) and into device memory (the device gather), then compared.
+                byte[] Host(long bytes, Func<Amql.Cluster.Memory.NativeBuffer, Task> read)
+                {
+                    using var host = Amql.Cluster.Memory.NativeBuffer.AllocateHost(bytes);
+                    read(host).GetAwaiter().GetResult();
+                    return host.AsSpan(0, (int)bytes).ToArray();
+                }
+                byte[] Device(long bytes, Func<Amql.Cluster.Memory.NativeBuffer, Task> read)
+                {
+                    using var on = Amql.Cluster.Memory.NativeBuffer.AllocateDevice(device, bytes);
+                    read(on).GetAwaiter().GetResult();
+                    var back = new byte[bytes];
+                    on.Read(0, back);
+                    return back;
+                }
+                if (name == "g.bf16")
+                {
+                    long bytes = (long)rows * slice.Count * 2;
+                    Assert.Equal(bytes, loader.DeviceBf16Bytes(op, rows, slice.Count));
+                    Assert.Equal(Host(bytes, b => loader.ReadStoredToAsync(op, b, 0)), Device(bytes, b => loader.ReadStoredToAsync(op, b, 0)));
+                    compared++;
+                    continue;
+                }
+                var layout = loader.DeviceRawFp4(op)!.Value;
+                Assert.Equal(slice.Count, layout.Cols);
+                using var hostScales = Amql.Cluster.Memory.NativeBuffer.AllocateHost(layout.ScaleBytes);
+                using var deviceScales = Amql.Cluster.Memory.NativeBuffer.AllocateDevice(device, layout.ScaleBytes);
+                var hostElements = Host(layout.ElementBytes, b => loader.ReadRawFp4ToAsync(op, b, 0, hostScales, 0));
+                var deviceElements = Device(layout.ElementBytes, b => loader.ReadRawFp4ToAsync(op, b, 0, deviceScales, 0));
+                Assert.Equal(hostElements, deviceElements);
+                var scalesBack = new byte[layout.ScaleBytes];
+                deviceScales.Read(0, scalesBack);
+                Assert.Equal(hostScales.AsSpan(0, (int)layout.ScaleBytes).ToArray(), scalesBack);
+                compared++;
+            }
+        }
+        Assert.Equal(6, compared);
     }
 
     /// <summary>The shapes: (family, capacities of the coordinator then each worker, 4-bit).</summary>
@@ -1382,7 +1708,7 @@ public class TensorParallelGpuTests : IDisposable
         { "gemma4-moe", new[] { 1.0, 1.0 }, null, ShardDivisions.All },        // experts and the dense FFN beside them in two
         { "gemma4-moe", new[] { 3.0, 1.0 }, null, ShardDivisions.All },        // uneven
         { "gemma4-moe", new[] { 0.4, 1.0, 1.0 }, null, ShardDivisions.All },   // a coordinator holding few or none
-        { "gemma4-moe", new[] { 1.0, 1.0, 0.15 }, null, ShardDivisions.All },  // a small node holding no experts
+        { "gemma4-moe", new[] { 1.0, 1.0, 0.1 }, null, ShardDivisions.All },   // a small node holding no experts (0.15 before the staging buffers were counted on node 0)
         { "gemma4-moe", new[] { 1.0, 1.0 }, "nvfp4", ShardDivisions.All },     // 4-bit experts
         { "qwen3_moe", new[] { 1.0, 1.0 }, null, ShardDivisions.All },         // experts alone, normalised over the picks
         { "qwen3_moe", new[] { 1.0, 1.0, 1.0 }, null, ShardDivisions.All },
@@ -1416,6 +1742,10 @@ public class TensorParallelGpuTests : IDisposable
         long total = ShardPlanner.Build(plan, [long.MaxValue / 4],
             new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store), Divisions = divisions }).Bytes[0];
         var capacities = shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
+        // The coordinator's staging buffers (counted on node 0, ShardPlanner.StagingBytes) on top of its share: they are
+        // large beside these tiny models' weights.
+        capacities[0] += ShardPlanner.StagingBytes(plan, shape.Length,
+            new ShardOptions { Divisions = divisions, ExchangeBytes = (long)GpuEngine.ChunkRowsFor(plan) * plan.HiddenSize * 4 });
         var nodes = new List<TpNode>();
         try
         {

@@ -274,6 +274,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             foreach (var c in connected)
             {
+                await c.Control.DoneAsync().ConfigureAwait(false);   // only asked: the node ends as asked, not on a dropped link
                 c.Control.Dispose();
                 await c.Link.DisposeAsync().ConfigureAwait(false);
             }
@@ -442,6 +443,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             },
             SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
             Divisions = options.Divisions,
+            ExchangeBytes = (long)GpuEngine.ChunkRowsFor(full) * full.HiddenSize * 4,   // the staging buffers, counted on node 0
         };
         // The drafter runs whole on the coordinator: a fixed piece of its capacity, and the layers
         // whose caches it reads whole there (docs/tensor-parallel.md, "Built: speculative decoding").
@@ -461,6 +463,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             Divisions = shardOptions.Divisions,
             DrafterBytes = drafterBytes,
             CoordinatorMixers = drafterMixers,
+            ExchangeBytes = shardOptions.ExchangeBytes,
         });
         exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
         if (exactPrefill)
@@ -541,9 +544,9 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             var mine = RandomNumberGenerator.GetBytes(TpWire.NonceBytes);
             await control.SendAsync(TpMessage.Hello, TpHandshake.Magic.Concat(mine).ToArray(), timeout.Token).ConfigureAwait(false);
             var (kind, body) = await control.ReceiveAsync(timeout.Token).ConfigureAwait(false);
-            if (kind == TpMessage.Refuse)
+            if (TpMessage.DecodeRefusal(kind, body) is { } refused)
             {
-                throw new TpException($"node {node} ({peer}) refused: {System.Text.Encoding.UTF8.GetString(body)}");
+                throw new TpException(refused.Code, $"node {node} ({peer}) refused: {refused.Text}");
             }
             // The node's nonce, then its proof under each key it holds: one must be ours.
             if (kind != TpMessage.Proof || body.Length < TpWire.NonceBytes + 32 || (body.Length - TpWire.NonceBytes) % 32 != 0)
@@ -559,19 +562,21 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             }
             if (!proved)
             {
-                throw new TpException($"node {node} ({peer}) did not prove the cluster key (it holds another key)");
+                throw new TpException(TpRefusal.Key, $"node {node} ({peer}) did not prove the cluster key (it holds another key)");
             }
             await control.SendAsync(TpMessage.Proof, TpWire.Proof(key, "coordinator", theirs, mine), timeout.Token).ConfigureAwait(false);
             (kind, body) = await control.ReceiveAsync(timeout.Token).ConfigureAwait(false);
             if (kind != TpMessage.Accept)
             {
-                throw new TpException($"node {node} ({peer}) refused: {System.Text.Encoding.UTF8.GetString(body)}");
+                var (code, why) = TpMessage.Unexpected(kind, body);
+                throw new TpException(code, $"node {node} ({peer}) refused: {why}");
             }
             await control.SendAsync(TpMessage.Query, JsonSerializer.SerializeToUtf8Bytes(query), timeout.Token).ConfigureAwait(false);
             (kind, body) = await control.ReceiveAsync(timeout.Token).ConfigureAwait(false);
             if (kind != TpMessage.Offer)
             {
-                throw new TpException($"node {node} ({peer}) refused: {System.Text.Encoding.UTF8.GetString(body)}");
+                var (code, why) = TpMessage.Unexpected(kind, body);
+                throw new TpException(code, $"node {node} ({peer}) refused: {why}");
             }
             var offer = JsonSerializer.Deserialize<TpOffer>(body)!;
             return new TpPeerLink
@@ -603,7 +608,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         var (kind, body) = await p.Control.ReceiveAsync(ct).ConfigureAwait(false);
         if (kind != TpMessage.Joined)
         {
-            throw new TpException($"node {p.Node} ({p.Address}) could not join: {System.Text.Encoding.UTF8.GetString(body)}");
+            var (code, why) = TpMessage.Unexpected(kind, body);
+            throw new TpException(code, $"node {p.Node} ({p.Address}) could not join: {why}");
         }
         // The receive buffers are allocated once, here, and never replaced for the cluster's life
         // (nor is the send buffer): a captured step's segments hold their addresses, and

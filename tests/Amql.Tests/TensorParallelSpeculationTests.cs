@@ -482,6 +482,10 @@ public class TensorParallelSpeculationTests : IDisposable
             var free = ShardPlanner.Build(plan, [total, total * 1000], options);
             capacities[0] = free.FixedBytes + free.Operators.Where(o => o.Slot == ShardSlot.Mixer && options.CoordinatorMixers.Contains(o.Layer)).Sum(o => o.Bytes);
         }
+        // The coordinator's staging buffers (ShardPlanner.StagingBytes, counted on node 0 beside the drafter) on top:
+        // on these fixtures they are as large as the weights.
+        capacities[0] += ShardPlanner.StagingBytes(plan, shape.Length,
+            new ShardOptions { ExchangeBytes = (long)GpuEngine.ChunkRowsFor(plan) * plan.HiddenSize * 4 });
         var nodes = new List<TpNode>();
         double worst = 0;
         try

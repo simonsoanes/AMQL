@@ -149,16 +149,10 @@ public sealed class TpClusterBackend : IClusterBackend
         return new TpDistributedModel(cluster, request);
     }
 
-    // What a refusal says when waiting will not heal it (TpNode's and TpCluster's own words).
-    private static readonly string[] LastingMarks =
-    [
-        "must run the same build", "is not the coordinator's", "no container", "did not prove the cluster key", "no cluster key",
-        "runs the model differently", "plans ", "other buffer shapes", "not a tensor-parallel hello", "cannot run this model",
-    ];
-
     /// <summary>A failure to form, as the server's exception: the node it names (TpCluster says "node N (address)")
-    /// and whether waiting can heal it.</summary>
-    internal static ClusterException Classify(Exception e, IReadOnlyList<ClusterPeer> peers)
+    /// and whether waiting can heal it, from the refusal's code on the wire (<see cref="TpRefusal"/>, see
+    /// <see cref="TpException.Lasting"/>) or the failure's type; the text is not read for it.</summary>
+    public static ClusterException Classify(Exception e, IReadOnlyList<ClusterPeer> peers)
     {
         string? node = null;
         var match = System.Text.RegularExpressions.Regex.Match(e.Message, @"^node (\d+) \(");
@@ -166,7 +160,7 @@ public sealed class TpClusterBackend : IClusterBackend
         {
             node = peers[n - 1].Address;
         }
-        bool lasting = e is UnsupportedOperatorException or ContainerException || LastingMarks.Any(m => e.Message.Contains(m, StringComparison.Ordinal));
+        bool lasting = e is UnsupportedOperatorException or ContainerException || e is TpException { Refusal: { } code } && TpException.Lasting(code);
         return new ClusterException(e.Message, lasting, node);
     }
 

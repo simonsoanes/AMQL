@@ -672,6 +672,7 @@ if (vote is not null)
 }
 app.Urls.Add(urls);
 Console.WriteLine($"listening on {urls}{(apiKey is null ? " (no API key — requests are not authenticated)" : "")}");
+using var memoryLog = TestMemoryLog.Start();   // AMQL_TEST_MEMORY_LOG_SECONDS: a test hook, off unless set
 await app.RunAsync();
 await registry.DisposeAsync();
 await backend.DisposeAsync();

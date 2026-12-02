@@ -87,8 +87,14 @@ public class TensorParallelKvFormatTests(Xunit.Abstractions.ITestOutputHelper ou
             long each = (long)(total * 1.3 / nodeCount);
             nodes.AddRange(Enumerable.Range(1, nodeCount - 1)
                 .Select(_ => TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions { Key = "k", Link = Tcp })));
+            // The coordinator's staging buffers (ShardPlanner.StagingBytes, counted on node 0) on top of its share: on
+            // these fixtures they are as large as the weights. 1.25 times them keeps the plans these shapes had before
+            // the buffers were counted (checked by fingerprint for gemma4-moe over 2 nodes, whose FP16 run is held to
+            // the bound only on a split without a near tie between experts; see the summary above).
+            long staging = ShardPlanner.StagingBytes(plan, nodeCount,
+                new ShardOptions { ExchangeBytes = (long)GpuEngine.ChunkRowsFor(plan) * plan.HiddenSize * 4 });
             using var cluster = await TpCluster.FormAsync(containerDir,
-                new TpClusterOptions { CoordinatorCapacityBytes = each, Link = Tcp, KvFormat = kv },
+                new TpClusterOptions { CoordinatorCapacityBytes = each + staging * 5 / 4, Link = Tcp, KvFormat = kv },
                 nodes.Select(n => new TpPeer { EndPoint = n.EndPoint, CapacityBytes = each }).ToList(), "k", 2048);
             var tp = cluster.Engine;
             Assert.Equal(kv, tp.KvFormat);

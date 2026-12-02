@@ -280,6 +280,26 @@ internal sealed class TpControl : IDisposable
 
     public Task SendTextAsync(byte kind, string text, CancellationToken ct) => SendAsync(kind, Encoding.UTF8.GetBytes(text), ct);
 
+    /// <summary>Says the coordinator is done with a node it only asked (a plan, a probe) before the link closes, so
+    /// the node ends the conversation as asked rather than finding its link dropped. Best effort: a node already
+    /// gone is no error here.</summary>
+    public async Task DoneAsync()
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await SendAsync(TpMessage.Done, ReadOnlyMemory<byte>.Empty, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Gone already.
+        }
+    }
+
+    /// <summary>A refusal with its code (<see cref="TpMessage.Refusal"/>).</summary>
+    public Task RefuseAsync(TpRefusal code, string text, CancellationToken ct) =>
+        SendAsync(TpMessage.Refusal, TpMessage.EncodeRefusal(code, text), ct);
+
     public async Task<(byte Kind, byte[] Body)> ReceiveAsync(CancellationToken ct)
     {
         long n = await _link.ReceiveAsync(_receiveRegion, 0, TpWire.ControlBytes, ct).ConfigureAwait(false);
@@ -303,10 +323,78 @@ internal sealed class TpControl : IDisposable
 /// <summary>Setting-up message kinds.</summary>
 internal static class TpMessage
 {
-    public const byte Hello = 1, Proof = 2, Refuse = 3, Accept = 4, Query = 5, Offer = 6, Join = 7, Joined = 8, Ready = 9;
+    /// <summary><see cref="Refuse"/> carries text alone and is sent only to refuse a hello of another
+    /// protocol (so a peer of an older build can read it); every other refusal is <see cref="Refusal"/>:
+    /// a <see cref="TpRefusal"/> code (int32) and the text.</summary>
+    public const byte Hello = 1, Proof = 2, Refuse = 3, Accept = 4, Query = 5, Offer = 6, Join = 7, Joined = 8, Ready = 9, Refusal = 10;
+
+    /// <summary>The coordinator asked and needs nothing more (a plan, a probe): the node ends the conversation.</summary>
+    public const byte Done = 11;
 
     /// <summary>A piece of the weight patch that follows a join (TpJoin.PatchBytes in all).</summary>
     public const byte PatchChunk = 40;
+
+    /// <summary>A refusal's body: its code, then its text.</summary>
+    public static byte[] EncodeRefusal(TpRefusal code, string text)
+    {
+        var bytes = new byte[4 + Encoding.UTF8.GetByteCount(text)];
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, (int)code);
+        Encoding.UTF8.GetBytes(text, bytes.AsSpan(4));
+        return bytes;
+    }
+
+    /// <summary>The refusal a setting-up message carries, or null when it is not one. A
+    /// <see cref="Refuse"/> (text alone) comes only from a peer of another protocol refusing the hello.</summary>
+    public static (TpRefusal Code, string Text)? DecodeRefusal(byte kind, byte[] body)
+    {
+        if (kind == Refuse)
+        {
+            return (TpRefusal.OtherBuild, Encoding.UTF8.GetString(body));
+        }
+        if (kind != Refusal || body.Length < 4)
+        {
+            return null;
+        }
+        int code = BinaryPrimitives.ReadInt32LittleEndian(body);
+        return (Enum.IsDefined((TpRefusal)code) ? (TpRefusal)code : TpRefusal.Other, Encoding.UTF8.GetString(body, 4, body.Length - 4));
+    }
+
+    /// <summary>What an answer that is not the expected message says: a refusal's text, or the message's kind.</summary>
+    public static (TpRefusal Code, string Text) Unexpected(byte kind, byte[] body) =>
+        DecodeRefusal(kind, body) ?? (TpRefusal.Other, $"message {kind} where another was due");
+}
+
+/// <summary>Why a node refused a coordinator (or a coordinator a node), carried on the wire beside the
+/// refusal's text (<see cref="TpMessage.Refusal"/>), so a caller can tell a refusal that waiting can heal
+/// from one an operator must fix without reading the text.</summary>
+public enum TpRefusal
+{
+    /// <summary>Anything else: a failure loading the shard, a malformed message.</summary>
+    Other = 0,
+
+    /// <summary>The two run another AMQL build or protocol.</summary>
+    OtherBuild = 1,
+
+    /// <summary>The node has no such container, or one that is not the coordinator's.</summary>
+    ContainerDiffers = 2,
+
+    /// <summary>The node's system graph (after the context extension) differs.</summary>
+    GraphDiffers = 3,
+
+    /// <summary>Settings that change a node's arithmetic differ.</summary>
+    SettingsDiffer = 4,
+
+    /// <summary>The key: none set on the node, or one side did not prove it.</summary>
+    Key = 5,
+
+    /// <summary>The node has no room for the shard.</summary>
+    NoRoom = 6,
+
+    /// <summary>The node is already a member of this cluster.</summary>
+    AlreadyMember = 7,
+
+    /// <summary>The node plans otherwise (fingerprint, buffer shapes, the head's division).</summary>
+    PlanDiffers = 8,
 }
 
 /// <summary>Raised when the cluster cannot form or a node fails while it runs.</summary>
@@ -319,4 +407,19 @@ public sealed class TpException : Exception
     public TpException(string message, Exception inner) : base(message, inner)
     {
     }
+
+    public TpException(TpRefusal refusal, string message) : base(message)
+    {
+        Refusal = refusal;
+    }
+
+    /// <summary>Why the join was refused, when it was (by the node, or by the coordinator for a node); null
+    /// for every other failure.</summary>
+    public TpRefusal? Refusal { get; }
+
+    /// <summary>Whether waiting cannot heal the refusal (an operator must change a node, a container, a setting
+    /// or a key): another build, container, graph, settings, plan or key. No room, an old membership still held
+    /// and other failures can heal.</summary>
+    public static bool Lasting(TpRefusal refusal) => refusal is TpRefusal.OtherBuild or TpRefusal.ContainerDiffers or
+        TpRefusal.GraphDiffers or TpRefusal.SettingsDiffer or TpRefusal.Key or TpRefusal.PlanDiffers;
 }

@@ -73,7 +73,7 @@ public sealed partial class GpuEngine
         if (Timing || Environment.GetEnvironmentVariable("AMQL_LOAD_TIMING") is "1")
         {
             Console.Error.WriteLine($"gpu-load: node {role.Node}'s shard on the device in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F2} s" +
-                $" ({engine.DirectBytes / 1e9:F2} GB read straight to the device)");
+                $" ({engine.DirectBytes / 1e9:F2} GB read straight to the device, {engine.DirectWaitSeconds:F2} s waiting on reads; {GatherStats.Describe()})");
         }
         return engine;
     }
@@ -297,10 +297,16 @@ public sealed partial class GpuEngine
     {
         var moe = l.Moe ?? throw new InvalidOperationException("no experts on this node");
         var op = moe.Op;
+        long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         Check(Native.amqe_moe_experts_range(_engine, moe.GateUp.Ptr, moe.GateUp.Type, moe.GateUp.Scales, moe.GateUp.RowScale,
             moe.Down.Ptr, moe.Down.Type, moe.Down.Scales, moe.Down.RowScale,
             op.NumExperts, op.FirstExpert, _hidden, op.ExpertIntermediateSize, op.TopK, moe.Act,
             x, _hidden, rows, idx, wt, _tpLocalIdx, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out int mixed), "experts");
+        if (TpTiming)
+        {
+            // The host's time in the experts' call: its launches, and on the prompt path its wait for the grouping.
+            TpTime(-rows, System.Diagnostics.Stopwatch.GetTimestamp() - t0, 0, 0, 0, "experts call on the host");
+        }
         Check(Native.amqe_moe_finish(_engine, _moeSlots, wt, mixed != 0 ? 0 : op.TopK, _hidden, rows, IntPtr.Zero,
             IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, output, 1f, 1f, 1), "experts join");
     }
@@ -1345,7 +1351,7 @@ public sealed partial class GpuEngine
         var t = _tpTimes.GetValueOrDefault(rows);
         t = (t.N + 1, t.A + a, t.B + b, t.C + c, t.D + d);
         _tpTimes[rows] = t;
-        if (t.N % (rows > 8 ? 50 : 500) == 0)
+        if (t.N % (Math.Abs(rows) > 8 ? 50 : 500) == 0)
         {
             double us(long x) => x * 1e6 / System.Diagnostics.Stopwatch.Frequency / t.N;
             Console.Error.WriteLine($"tp-timing node {_shard!.Node} ({what}), {rows} rows, {t.N} exchanges: " +

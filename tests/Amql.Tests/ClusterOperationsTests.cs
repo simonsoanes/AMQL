@@ -79,8 +79,10 @@ public sealed class ClusterOperationsTests : IClassFixture<ServerClusterTests.Ch
             {
                 model, max_tokens = tokens, temperature = 0,
                 messages = new[] { new { role = "user", content = prompt } },
+                logprobs = true, top_logprobs = 1, return_tokens_as_token_ids = true,
             }));
-            return (status, status == HttpStatusCode.OK ? body["choices"]![0]!["message"]!["content"]!.GetValue<string>() : body.ToJsonString());
+            // Compared by token ids: the test model's text is mostly U+FFFD.
+            return (status, status == HttpStatusCode.OK ? ServerClusterTests.TokenIds(body) : body.ToJsonString());
         }
 
         public ModelState State(string id) => Registry.Find(id)!.State;
@@ -139,6 +141,29 @@ public sealed class ClusterOperationsTests : IClassFixture<ServerClusterTests.Ch
         $$"""{"nodes": [{{JsonSerializer.Serialize(node)}}], "capacity": "1GiB", "context": 2048{{extra}}}""";
 
     private const string Prompt = "What is two plus two?";
+
+    [Theory]
+    [InlineData(TpRefusal.OtherBuild, true)]
+    [InlineData(TpRefusal.ContainerDiffers, true)]
+    [InlineData(TpRefusal.GraphDiffers, true)]
+    [InlineData(TpRefusal.SettingsDiffer, true)]
+    [InlineData(TpRefusal.Key, true)]
+    [InlineData(TpRefusal.PlanDiffers, true)]
+    [InlineData(TpRefusal.NoRoom, false)]
+    [InlineData(TpRefusal.AlreadyMember, false)]
+    [InlineData(TpRefusal.Other, false)]
+    public void A_Refusal_Is_Lasting_By_Its_Code_Not_Its_Words(TpRefusal code, bool lasting)
+    {
+        var peers = new[] { new ClusterPeer("10.0.0.2:7100", null) };
+        // The words of a lasting refusal under a code that can heal, and the other way round: the code decides.
+        string words = lasting ? "node 1 (10.0.0.2:7100) refused: anything at all" : "node 1 (10.0.0.2:7100) refused: must run the same build, no cluster key";
+        var e = TpClusterBackend.Classify(new TpException(code, words), peers);
+        Assert.Equal(lasting, e.Lasting);
+        Assert.Equal(words, e.Message);
+        Assert.Equal("10.0.0.2:7100", e.Node);
+        // A failure that is no refusal (a link dropped) is never lasting, whatever it says.
+        Assert.False(TpClusterBackend.Classify(new TpException("node 1 (10.0.0.2:7100): must run the same build"), peers).Lasting);
+    }
 
     [Fact]
     public async Task Coordinator_First_Waits_Serving_Its_Other_Models_And_Forms_When_The_Node_Appears_Node_First_Forms_At_Once()

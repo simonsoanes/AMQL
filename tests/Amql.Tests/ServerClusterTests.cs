@@ -142,10 +142,21 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
             {
                 model, max_tokens = tokens, temperature = 0,
                 messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray(),
+                logprobs = true, top_logprobs = 1, return_tokens_as_token_ids = true,
             }));
             Assert.True(status == HttpStatusCode.OK, $"{model}: {status} {body.ToJsonString()}");
-            return body["choices"]![0]!["message"]!["content"]!.GetValue<string>();
+            return TokenIds(body);
         }
+    }
+
+    /// <summary>A reply's tokens as "token_id:N,…" (the request asked <c>return_tokens_as_token_ids</c>): the test
+    /// model's text is mostly U+FFFD, so replies are compared by their token ids.</summary>
+    internal static string TokenIds(JsonObject body)
+    {
+        var ids = body["choices"]![0]!["logprobs"]!["content"]!.AsArray().Select(t => t!["token"]!.GetValue<string>()).ToList();
+        Assert.NotEmpty(ids);
+        Assert.All(ids, id => Assert.StartsWith("token_id:", id));
+        return string.Join(",", ids);
     }
 
     private static async Task<Server> Start(string? key, bool listen = true)

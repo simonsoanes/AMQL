@@ -76,7 +76,8 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
             }
         }
 
-        public static ServerProcess Start(string exe, string name, int port, IEnumerable<string> args, ITestOutputHelper output)
+        public static ServerProcess Start(string exe, string name, int port, IEnumerable<string> args, ITestOutputHelper output,
+            IReadOnlyDictionary<string, string>? environment = null)
         {
             var info = new ProcessStartInfo(exe)
             {
@@ -87,6 +88,10 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
                 info.ArgumentList.Add(a);
             }
             info.Environment["AMQL_CLUSTER_KEY"] = Key;
+            foreach (var (k, v) in environment ?? new Dictionary<string, string>())
+            {
+                info.Environment[k] = v;
+            }
             var p = new Process { StartInfo = info };
             var server = new ServerProcess
             {
@@ -176,13 +181,21 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
             return (response.StatusCode, text.Length == 0 ? new JsonObject() : JsonNode.Parse(text)!.AsObject());
         }
 
+        /// <summary>A greedy reply as its token ids ("token_id:N,…", the server's <c>return_tokens_as_token_ids</c>):
+        /// the test model's text is mostly U+FFFD, so two replies are compared by their tokens. The error's body
+        /// when it fails.</summary>
         public async Task<(HttpStatusCode Status, string Text)> Chat(string model, string prompt, int tokens = 16)
         {
             var (status, body) = await Send(HttpMethod.Post, "/v1/chat/completions", JsonSerializer.Serialize(new
             {
                 model, max_tokens = tokens, temperature = 0, messages = new[] { new { role = "user", content = prompt } },
+                logprobs = true, top_logprobs = 1, return_tokens_as_token_ids = true,
             }));
-            return (status, status == HttpStatusCode.OK ? body["choices"]![0]!["message"]!["content"]!.GetValue<string>() : body.ToJsonString());
+            if (status != HttpStatusCode.OK)
+            {
+                return (status, body.ToJsonString());
+            }
+            return (status, ServerClusterTests.TokenIds(body));
         }
 
         public async Task<string?> State(string model)
@@ -190,6 +203,19 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
             try
             {
                 return (await Get($"/v1/models/{model}"))["state"]?.GetValue<string>();
+            }
+            catch (HttpRequestException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>The model's <c>cluster.state</c> (forming, ready, waiting, …), or null.</summary>
+        public async Task<string?> ClusterState(string model)
+        {
+            try
+            {
+                return (await Get($"/v1/models/{model}"))["cluster"]?["state"]?.GetValue<string>();
             }
             catch (HttpRequestException)
             {
@@ -230,8 +256,26 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
         return path;
     }
 
+    /// <summary>The card's used memory, every process's: from nvidia-smi when it answers (on Windows the CUDA
+    /// runtime's free figure, seen from this process, did not move when another process allocated), else from it.</summary>
     private static long UsedMiB()
     {
+        try
+        {
+            using var smi = Process.Start(new ProcessStartInfo("nvidia-smi", "--query-gpu=memory.used --format=csv,noheader,nounits")
+            {
+                RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true,
+            })!;
+            string first = smi.StandardOutput.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+            smi.WaitForExit(10_000);
+            if (long.TryParse(first, out long mib))
+            {
+                return mib;
+            }
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IndexOutOfRangeException)
+        {
+        }
         var (free, total) = GpuEngine.DeviceMemory();
         return (total - free) >> 20;
     }
@@ -242,8 +286,16 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
         return p.Process.Threads.Count;
     }
 
-    private ServerProcess StartNode(string exe, int httpPort, int nodePort, string name = "B") =>
-        ServerProcess.Start(exe, name, httpPort, ["--cluster-listen", $"127.0.0.1:{nodePort}"], _out);
+    private ServerProcess StartNode(string exe, int httpPort, int nodePort, string name = "B", int loadDelayMs = 0) =>
+        ServerProcess.Start(exe, name, httpPort, ["--cluster-listen", $"127.0.0.1:{nodePort}"], _out,
+            loadDelayMs > 0 ? new Dictionary<string, string> { [ShardLoadDelay] = loadDelayMs.ToString(System.Globalization.CultureInfo.InvariantCulture) } : null);
+
+    /// <summary>The node's test hook (TpNode.ShardLoadDelay): its join's answer waits this long after the shard is
+    /// on the device, so a kill lands while the shard is loading.</summary>
+    private const string ShardLoadDelay = "AMQL_TEST_SHARD_LOAD_DELAY_MS";
+
+    /// <summary>What the node logs while its shard load is held open by the hook.</summary>
+    private const string HeldMark = "the join's answer waits";
 
     [Fact]
     public async Task A_Node_Killed_Idle_Mid_Reply_Mid_Prefill_During_A_Join_And_Ten_Times_Over_Comes_Back_Without_Intervention()
@@ -333,18 +385,20 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
             await Until(async () => await a.State("x") == "loaded", "x back after B restarted (mid-prefill kill)");
             Assert.Equal((HttpStatusCode.OK, expected), await a.Chat("x", Prompt));
 
-            // During a join (and its shard load): B killed as soon as it says it is joining.
+            // During a join's shard load: B's load is held open (the test hook) and B is killed while it is, so the
+            // kill lands mid-load whatever the model's size; A's join is still waiting for B's answer.
             b.Kill();
             await Until(async () => await a.State("x") == "waiting", "x waiting before the join kill");
             b.Dispose();
-            b = StartNode(exe, bPort, nodePort);
-            await Until(() => Task.FromResult(b.Log.Contains("joining cluster") || b.Process.HasExited), "B joining", 120);
+            b = StartNode(exe, bPort, nodePort, loadDelayMs: 60_000);
+            await Until(() => Task.FromResult(b.Log.Contains(HeldMark) || b.Process.HasExited), "B's shard loaded and held", 120);
+            Assert.False(b.Process.HasExited, b.Log);
+            Assert.Equal("forming", await a.ClusterState("x"));   // the join has not been answered
             b.Kill();
             _out.WriteLine($"join kill: B's log ended:\n{b.Log[^Math.Min(b.Log.Length, 400)..]}");
             Assert.False(a.Process.HasExited);
             Assert.Equal((HttpStatusCode.OK, expected), await a.Chat("local", Prompt));
-            // The join failed, or finished just before the kill and the cluster then ended: waiting either way.
-            await Until(async () => await a.State("x") == "waiting", "x waiting after the join kill");
+            await Until(async () => await a.ClusterState("x") == "waiting" && await a.State("x") == "waiting", "x waiting after the mid-load kill");
             b.Dispose();
             b = StartNode(exe, bPort, nodePort);
             await Until(async () => await a.State("x") == "loaded", "x back after B restarted (join kill)");
@@ -482,6 +536,66 @@ public sealed class ClusterProcessTests : IClassFixture<ServerClusterTests.ChatM
             if (a is not null)
             {
                 _out.WriteLine($"--- A ---\n{a.Log[^Math.Min(a.Log.Length, 3000)..]}");
+                a.Dispose();
+            }
+            _out.WriteLine($"--- B ---\n{b.Log[^Math.Min(b.Log.Length, 3000)..]}");
+            b.Dispose();
+        }
+    }
+
+    /// <summary>A real model whose shard is large enough to see on the device (skipped where it is not).</summary>
+    private const string VisibleModel = @"D:\Dev\AMQL\containers\qwen3.5-0.8b";
+
+    [Fact]
+    public async Task A_Join_Whose_Coordinator_Dies_Mid_Load_Frees_What_It_Loaded()
+    {
+        if (!Ready(out string exe) || !File.Exists(Path.Combine(VisibleModel, "index.json")))
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        int aPort = ClusterOperationsTests.FreePort(), bPort = ClusterOperationsTests.FreePort(), nodePort = ClusterOperationsTests.FreePort();
+        var b = StartNode(exe, bPort, nodePort, loadDelayMs: 45_000);
+        ServerProcess? a = null;
+        try
+        {
+            await b.WaitHealthy();
+            await Task.Delay(1000);
+            long idle = UsedMiB();
+            string config = Path.Combine(dir.Path, "a.json");
+            File.WriteAllText(config, JsonSerializer.Serialize(new
+            {
+                models = new object[]
+                {
+                    new { id = "x", path = VisibleModel, cluster = new { nodes = new[] { $"127.0.0.1:{nodePort}" }, capacity = "1GiB", context = 2048 } },
+                },
+            }));
+            // Not waited healthy: A forms its distributed models before it answers, and that waits on B's held join.
+            a = ServerProcess.Start(exe, "A", aPort, ["--config", config], _out);
+            await Until(() => Task.FromResult(b.Log.Contains(HeldMark) || b.Process.HasExited || a.Process.HasExited), "B's shard loaded and held", 180);
+            Assert.False(a.Process.HasExited, a.Log);
+            Assert.False(b.Process.HasExited, b.Log);
+            long held = UsedMiB();
+            var member = Assert.Single((await b.Get("/v1/cluster"))["memberships"]!.AsArray())!;
+            long bytes = member["bytes_held"]!.GetValue<long>();
+            _out.WriteLine($"device {idle} MiB with B idle, {held} MiB with A up and B's shard ({bytes >> 20} MiB planned) loaded and held");
+            Assert.True(held - idle > (bytes >> 20) / 2, "the shard is not on the device while the load is held");
+
+            // The coordinator dies while the node's load is held: the node finds it at its answer and frees the shard.
+            a.Kill();
+            await Until(async () => (await b.Get("/v1/cluster"))["memberships"]!.AsArray().Count == 0, "B's membership gone after A died mid-load", 90);
+            await Task.Delay(1000);
+            long after = UsedMiB();
+            _out.WriteLine($"A killed mid-load: device {after} MiB (B idle was {idle} MiB)");
+            Assert.True(after - idle < 256, $"device memory {idle} MiB before, {after} MiB after the coordinator died mid-load: B kept its shard?");
+            Assert.False(b.Process.HasExited);
+            Assert.Contains("left cluster", b.Log);
+        }
+        finally
+        {
+            if (a is not null)
+            {
+                _out.WriteLine($"--- A ---\n{a.Log[^Math.Min(a.Log.Length, 2000)..]}");
                 a.Dispose();
             }
             _out.WriteLine($"--- B ---\n{b.Log[^Math.Min(b.Log.Length, 3000)..]}");

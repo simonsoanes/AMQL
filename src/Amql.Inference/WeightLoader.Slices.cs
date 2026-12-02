@@ -21,6 +21,40 @@ namespace Amql.Inference;
 // ranges (a linear attention's q, k and v rows of one projection) is that many direct
 // reads into one allocation, in order; column ranges are gathered side by side.
 
+/// <summary>Where a shard load's column gathers spend their time (AMQL_LOAD_TIMING): reading the stored rows,
+/// gathering and the copy to the device.</summary>
+internal static class GatherStats
+{
+    private static long _readTicks, _bytes, _gatherTicks, _writeTicks, _count;
+
+    public static void Add(double readSeconds, long bytes)
+    {
+        Interlocked.Add(ref _readTicks, (long)(readSeconds * 1e7));
+        Interlocked.Add(ref _bytes, bytes);
+    }
+
+    public static void AddTotal(double gatherSeconds, double writeSeconds)
+    {
+        Interlocked.Add(ref _gatherTicks, (long)(gatherSeconds * 1e7));
+        Interlocked.Add(ref _writeTicks, (long)(writeSeconds * 1e7));
+        Interlocked.Increment(ref _count);
+    }
+
+    private static long _deviceCount, _deviceBytes;
+
+    /// <summary>A column slice gathered on the device: its whole stored tensor read straight to the device.</summary>
+    public static void AddDevice(long wholeBytes)
+    {
+        Interlocked.Increment(ref _deviceCount);
+        Interlocked.Add(ref _deviceBytes, wholeBytes);
+    }
+
+    public static string Describe() =>
+        $"{_deviceCount} column slices gathered on the device ({_deviceBytes / 1e9:F2} GB of whole tensors read for them), " +
+        $"{_count} on the host: {_bytes / 1e9:F2} GB of stored rows read in {_readTicks / 1e7:F2} s, gathered in {_gatherTicks / 1e7:F2} s " +
+        $"(reads included), written to the device in {_writeTicks / 1e7:F2} s";
+}
+
 public sealed partial class WeightLoader
 {
     private readonly IReadOnlyDictionary<(string ObjectId, string Tensor), TensorSlice>? _slices;
@@ -130,6 +164,98 @@ public sealed partial class WeightLoader
         return cut;
     }
 
+    /// <summary>
+    /// Columns of a stored tensor into device memory: the whole tensor read straight from the drive into a device
+    /// buffer of its own (the storage engine's direct read, in flight with the engine's other reads), then each
+    /// range's columns copied into place on the device by a pitched copy (<c>cuMemcpy2D</c>: the same bytes, moved),
+    /// and the buffer freed. In flight when it returns. The host gather it replaces read the rows a block at a time on
+    /// the building thread, one read in flight, and copied them on the host; that was most of a shard's load
+    /// (docs/tensor-parallel.md, "Loose ends"). Null when the tensor's segment does not read directly or the
+    /// destination is not device memory (the caller gathers on the host then).
+    /// </summary>
+    private Task? DeviceColumns(string objectId, string tensorName, int rows, long rowBytes, (long From, int Count)[] ranges,
+        NativeBuffer destination, long offset)
+    {
+        if (destination.Kind != BufferKind.Device || destination.Device is null || !_store.ReadsDirect(objectId, tensorName) ||
+            Environment.GetEnvironmentVariable("AMQL_TP_HOST_GATHER") is "1")
+        {
+            return null;
+        }
+        long whole = rows * rowBytes;
+        DeviceGatherBudget.Acquire(whole);
+        NativeBuffer? stored = null;
+        try
+        {
+            stored = NativeBuffer.AllocateDevice(destination.Device, whole);
+            var read = _store.ReadStoredRangeToAsync(objectId, tensorName, 0, whole, stored, 0);
+            var task = PlaceColumns(read, stored, whole, rows, rowBytes, ranges, destination, offset);
+            stored = null;   // PlaceColumns frees it
+            GatherStats.AddDevice(whole);
+            return task;
+        }
+        finally
+        {
+            if (stored is not null)
+            {
+                stored.Dispose();
+                DeviceGatherBudget.Release(whole);
+            }
+        }
+    }
+
+    private static async Task PlaceColumns(Task read, NativeBuffer stored, long whole, int rows, long rowBytes, (long From, int Count)[] ranges,
+        NativeBuffer destination, long offset)
+    {
+        try
+        {
+            await read.ConfigureAwait(false);
+            long count = ranges.Sum(r => (long)r.Count);
+            using var stream = destination.Device!.CreateStream();
+            long at = 0;
+            foreach (var (from, width) in ranges)
+            {
+                stream.CopyDeviceToDevice2D(destination.DeviceAt(offset + at), count, stored.DeviceAt(from), rowBytes, width, rows);
+                at += width;
+            }
+            stream.Synchronize();
+        }
+        finally
+        {
+            stored.Dispose();
+            DeviceGatherBudget.Release(whole);
+        }
+    }
+
+    /// <summary>Device memory the whole-tensor buffers of column gathers in flight may take at once (more waits
+    /// for earlier ones to finish; one larger than this alone still goes).</summary>
+    private static class DeviceGatherBudget
+    {
+        private const long Limit = 512L << 20;
+        private static readonly object Gate = new();
+        private static long _inUse;
+
+        public static void Acquire(long bytes)
+        {
+            lock (Gate)
+            {
+                while (_inUse > 0 && _inUse + bytes > Limit)
+                {
+                    Monitor.Wait(Gate);
+                }
+                _inUse += bytes;
+            }
+        }
+
+        public static void Release(long bytes)
+        {
+            lock (Gate)
+            {
+                _inUse -= bytes;
+                Monitor.PulseAll(Gate);
+            }
+        }
+    }
+
     /// <summary>Bytes of the stored payload <c>[rows × rowBytes]</c>, columns
     /// <c>[from, from + count)</c> of each row (in bytes), gathered a block of rows at a time.</summary>
     private byte[] GatherColumns(string objectId, string tensorName, int rows, long rowBytes, long from, int count) =>
@@ -144,7 +270,9 @@ public sealed partial class WeightLoader
         for (int r = 0; r < rows; r += block)
         {
             int n = Math.Min(block, rows - r);
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var bytes = _store.ReadStoredRange(objectId, tensorName, r * rowBytes, checked((int)(n * rowBytes)));
+            GatherStats.Add(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalSeconds, bytes.Length);
             for (int i = 0; i < n; i++)
             {
                 int to = (r + i) * count;
@@ -332,8 +460,15 @@ public sealed partial class WeightLoader
             }
             return Task.WhenAll(reads);
         }
+        if (DeviceColumns(operand.ObjectId, operand.TensorName, fr, (long)fc * size, ByteRanges(slice, size), destination, offset) is { } onDevice)
+        {
+            return onDevice;
+        }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var gathered = SliceBytes(operand.ObjectId, operand.TensorName, fr, fc, slice, size);
+        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
         destination.Write(offset, gathered);
+        GatherStats.AddTotal(System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalSeconds, System.Diagnostics.Stopwatch.GetElapsedTime(t1).TotalSeconds);
         return Task.CompletedTask;
     }
 
@@ -417,8 +552,25 @@ public sealed partial class WeightLoader
             }
             return Task.WhenAll(reads);
         }
-        elements.Write(elementsOffset, GatherColumns(operand.ObjectId, operand.TensorName, full.Rows, full.Cols / 2, ByteRanges(slice, 1, 2)));
-        scales.Write(scalesOffset, GatherColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, ByteRanges(slice, 1, block)));
+        if (DeviceColumns(operand.ObjectId, operand.TensorName, full.Rows, full.Cols / 2, ByteRanges(slice, 1, 2), elements, elementsOffset) is { } e0)
+        {
+            // Elements and scales are two tensors; the scales' segment reads directly when the elements' does
+            // (one segment), else they are gathered on the host as before.
+            var s0 = DeviceColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, ByteRanges(slice, 1, block), scales, scalesOffset);
+            if (s0 is null)
+            {
+                scales.Write(scalesOffset, GatherColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, ByteRanges(slice, 1, block)));
+                return e0;
+            }
+            return Task.WhenAll(e0, s0);
+        }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var e1 = GatherColumns(operand.ObjectId, operand.TensorName, full.Rows, full.Cols / 2, ByteRanges(slice, 1, 2));
+        var s1 = GatherColumns(operand.ObjectId, scaleName, full.Rows, full.Cols / block, ByteRanges(slice, 1, block));
+        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        elements.Write(elementsOffset, e1);
+        scales.Write(scalesOffset, s1);
+        GatherStats.AddTotal(System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalSeconds, System.Diagnostics.Stopwatch.GetElapsedTime(t1).TotalSeconds);
         return Task.CompletedTask;
     }
 

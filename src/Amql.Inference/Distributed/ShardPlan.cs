@@ -130,6 +130,12 @@ public sealed class ShardOptions
     /// <summary>FFN rows per unit (a multiple of 32 keeps 4-bit block scales whole).</summary>
     public int FfnUnitRows { get; init; } = 32;
 
+    /// <summary>Bytes of one exchange's partial on the device (a prompt chunk's rows × hidden × 4): the size of
+    /// each staging buffer the coordinator allocates for workers' partials, counted in its fixed bytes
+    /// (<see cref="ShardPlanner.StagingBytes"/>). Inference sets it (the coordinator and every node's join alike);
+    /// zero (training) counts none.</summary>
+    public long ExchangeBytes { get; init; }
+
     /// <summary>Stored bytes of a tensor (the container's, block scales included); null
     /// counts two bytes an element from the plan's shapes.</summary>
     [JsonIgnore]
@@ -183,6 +189,10 @@ public sealed class ShardPlan
 
     /// <summary>Bytes of the drafter among the coordinator's fixed pieces (0: none planned for).</summary>
     public long DrafterBytes { get; }
+
+    /// <summary>Bytes of the coordinator's staging buffers for workers' partials among its fixed pieces
+    /// (<see cref="ShardPlanner.StagingBytes"/>; 0 when none are counted). Not part of the fingerprint.</summary>
+    public long StagingBytes { get; internal init; }
 
     /// <summary>The layers whose mixer the plan was asked to keep whole on the coordinator (a
     /// drafter there reads their caches). The assignment shows them; this is what to ask again.</summary>
@@ -410,7 +420,8 @@ public sealed class ShardPlan
         }
         // The fixed pieces: the embedding and head unless the head is divided (then the embedding only
         // when it is on the device), every norm, and routers beside divided experts.
-        string routers = (Operators.Any(o => o.Experts) ? ", routers" : "") + (DrafterBytes > 0 ? $", the drafter {Gb(DrafterBytes)}" : "");
+        string routers = (Operators.Any(o => o.Experts) ? ", routers" : "") + (DrafterBytes > 0 ? $", the drafter {Gb(DrafterBytes)}" : "") +
+            (StagingBytes > 0 ? $", staging buffers {Gb(StagingBytes)}" : "");
         if (Head is { } divided)
         {
             string pieces = divided.EmbeddingOnDevice ? "embedding, norms" : "norms";
@@ -509,6 +520,10 @@ public sealed class ShardPlan
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public int[]? CoordinatorMixers { get; set; }
+
+        // The coordinator's staging buffers among its fixed bytes (absent when none are counted).
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public long StagingBytes { get; set; }
     }
 
     private static int[] Encode(OperatorShard s) => [(int)s.Kind, s.Start, s.Count];
@@ -538,6 +553,7 @@ public sealed class ShardPlan
         HeadWhole = HeadWhole,
         DrafterBytes = DrafterBytes,
         CoordinatorMixers = CoordinatorMixers.Count > 0 ? [.. CoordinatorMixers] : null,
+        StagingBytes = StagingBytes,
     });
 
     /// <summary>A plan read back; refuses one whose fingerprint does not match its assignment.</summary>
@@ -555,7 +571,7 @@ public sealed class ShardPlan
                 PlannedContext = dto.PlannedContext, PlannedSequences = dto.PlannedSequences, KvFormat = dto.KvFormat, FfnUnitRows = dto.FfnUnitRows,
                 Divisions = (ShardDivisions)dto.Divisions, DrafterBytes = dto.DrafterBytes, CoordinatorMixers = dto.CoordinatorMixers ?? [],
             },
-            dto.Experts?.Select(r => r.Select(Decode).ToArray()).ToArray(), head) { HeadWhole = dto.HeadWhole };
+            dto.Experts?.Select(r => r.Select(Decode).ToArray()).ToArray(), head) { HeadWhole = dto.HeadWhole, StagingBytes = dto.StagingBytes };
         if (plan.Fingerprint != dto.Fingerprint)
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");

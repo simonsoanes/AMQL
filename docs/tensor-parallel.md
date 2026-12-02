@@ -25,7 +25,7 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Second round: speculative decoding across nodes | done for inference; see [Built: speculative decoding](#built-speculative-decoding-2026-12-02) |
 | Second round in training | not done: training passes `ShardDivisions.None` and plans as in the first round |
 | Operating a cluster (start order, recovery, manager, GUI) | built; the GUI in AMQL Studio ([amql-studio.md](amql-studio.md#running-a-model-across-servers)); see [Built](#built-2026-12-02-everything-above-but-the-gui) |
-| Protocol | `AMQLTP03` (side data, the experts slot, the head's logits; the page operations and asked acknowledgements) |
+| Protocol | `AMQLTP04` (`AMQLTP03`'s side data, experts slot, head's logits, page operations and asked acknowledgements; a refusal's code on the wire) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -138,8 +138,8 @@ test configuration when there is only one card. One GPU per process needs no mul
 the native engine, and a fault in one device's process does not take the others' state with it.
 
 Every node loads its shard from its own copy of the container, reading only the byte ranges it holds
-(row slices are contiguous file ranges and go disk → GPU directly; column slices are gathered a block
-of rows at a time). The handshake compares the containers' identity (hashes of `index.json` and the
+(row slices are contiguous file ranges and go disk → GPU directly; a column slice's tensor is read whole
+to the device and its columns copied into place there). The handshake compares the containers' identity (hashes of `index.json` and the
 system graph) and the shard plan. Sending weights to a node that lacks the container is not done.
 
 All communication is `Amql.Cluster`: control as small messages (`SendAsync`/`ReceiveAsync`),
@@ -229,8 +229,10 @@ reads through a sliced `WeightLoader`, so the engine's upload code is unchanged:
 
 - row slices (Q/K/V, gate, up, their biases) of stored BF16 and raw NVFP4/MXFP4 are one contiguous
   range of the file each (elements and block scales), read straight into the device allocation;
-- column slices (O, down) are gathered a block of rows at a time on the host (64 MiB blocks) and
-  written to the device; a 4-bit column cut must fall on a block boundary (head widths and 32-row
+- column slices (O, down) of a tensor whose segment reads directly are read whole straight into a
+  device buffer and their columns copied into the allocation there (pitched copies; see
+  [Loose ends](#column-slices-gathered-on-the-device)); otherwise, and into host memory, they are
+  gathered a block of rows at a time on the host (64 MiB blocks) and written; a 4-bit column cut must fall on a block boundary (head widths and 32-row
   FFN units make it so) and is refused by name otherwise;
 - f32, FP8 or patched tensors take the managed path: rows read through the map, a patch's delta cut
   the same way (patches are sliced; the coordinator now sends the patch file to every node at the join, see [Weight patches](#weight-patches); before, `--tp` with `--patch` was refused because the nodes
@@ -787,7 +789,8 @@ layer's exchange, so the uneven clusters, whose small nodes held whole layers of
 before, now run 2,562 exchanges for 60 tokens instead of 1,525 (0.8B) and are slower (74 → 51 tok/s
 on the 0.8B, 46 → 33 on the 4B). The division is for a model whose linear-attention layers do not
 fit, or should not sit whole, on one card. Forming the 3-node 4B took 11.9 s against 4.0 s before
-(the output projections' column slices are gathered on the host; not investigated further).
+(the column slices' host gathers; since measured and fixed: 4.3-4.9 s, see
+[Loose ends](#column-slices-gathered-on-the-device)).
 
 **The local path** (`scripts/tp-local-path-check.sh`, base build then this build): the same four
 checksums (`61903d9638b2ebf0`, `0ba346f870114499` decode; `ce620150700a31e1`, `70918af478f94c89`
@@ -930,8 +933,9 @@ prefill; both plans measured on this build, the divided one folding all 30 layer
 Decode gains 40-43% from folding; the divided plan still makes a third more exchanges than the
 whole one (every layer's FFN exchanges with every worker, where whole a layer's FFN is on one node
 and a third of the layers need no exchange at all), and stays 25-30% slower on one GPU. The 3-node
-prompt figure fell (221 to 161-175 in three runs), which was not investigated: a prompt's experts on
-each holder run the tensor-core path, which synchronises the host to size its GEMMs, once a layer.
+prompt figure fell (221 to 161-175 in three runs), which was not investigated then: a prompt's experts on
+each holder run the tensor-core path, which synchronises the host to size its GEMMs, once a layer. (Measured
+since: run-to-run noise, not the folding; see [Loose ends](#the-3-node-prompt-speed-with-experts-folded).)
 
 Tests after the merge and the folding, each class alone: `TensorParallelTests` 46/46,
 `TensorParallelGpuTests` 23/23 (gemma4-moe folds every layer over 2, 3 and 3:1 nodes, 5 of 6 at
@@ -1361,7 +1365,8 @@ on the coordinator's device.
 **Wire.** One new call kind, `TpCallKind.DraftHead` (value 40, fixed so other kinds added later do
 not move it), and its data labelled layer `-2`; two JSON fields in the join (`DrafterBytes`,
 `CoordinatorMixers`, absent or zero without a drafter). A node of an older build is refused at
-the join anyway (the build is checked), so the magic stays `AMQLTP03`. A plan without a drafter
+the join anyway (the build is checked), so the magic stayed `AMQLTP03` (it is now `AMQLTP04`, for the
+refusal codes; see [Loose ends](#refusal-codes)). A plan without a drafter
 keeps its fingerprint.
 
 **Deviations from the design.** The design calls the drafter its own small model that needs only
@@ -1602,8 +1607,206 @@ Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloadin
 `cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
 `bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
 `container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
-error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
-(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
+error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal was first classified from the engine's own words; it is now
+classified by a code on the wire (see [Refusal codes](#refusal-codes)).
+
+### Loose ends (2026-12-02)
+
+Measured on the one RTX 5090, every node a process (`--tp-local`), 2026-12-02; *before* is c6a029c built
+from its own tree.
+
+**Tests and the local path after all of it.** Each class alone: `TensorParallelTests` 67, `TensorParallelVocabularyTests`
+14, `TensorParallelGpuTests` 24, `ServerClusterTests` 3, `ClusterOperationsTests` 13, `ClusterProcessTests` 4,
+`ServerModelRegistryTests` 17, `GpuEngineTests` 42, every `Train*` class 183: all pass. `scripts/tp-local-path-check.sh`,
+c6a029c / this build / c6a029c: the same four checksums every time (`61903d9638b2ebf0`, `0ba346f870114499` decode;
+`ce620150700a31e1`, `70918af478f94c89` profiled); decode best of 5: 0.8B 670.5 / 662.0 / 668.7 tok/s (runs
+650.7-670.5 across all three), 4B 171.5 / 171.6 / 171.2; batches of 1/2/4/8: 0.8B 683/1279/1886/1740,
+689/1269/1894/1755, 686/1282/1893/1751; 4B 173.6/321.8/578.3/692.8, 173.0/320.9/580.0/693.4,
+173.7/322.4/580.7/693.4.
+
+**After merging main 7d90dad** (KV paging and speculative decoding across nodes): each class alone,
+`TensorParallelTests` 67, `TensorParallelGpuTests` 24, `TensorParallelVocabularyTests` 14,
+`TensorParallelSpeculationTests` 10, `TensorParallelPagingTests` 16, `TpPagesTests` 1, `TensorParallelKvFormatTests`
+23, `SpeculativeDecodingTests` 6, `MtpTests` 3, `ServerClusterTests` 4, `ServerClusterSpeculationTests` 1,
+`ClusterOperationsTests` 13, `ClusterProcessTests` 4, `KvPagingTests` 13, `KvFormatTests` 13, `GpuEngineTests` 42,
+`ServerModelRegistryTests` 17, `ManagerClusterTests` 4, `StudioClusterTests` 22, every `Train*` class 183: all pass.
+The local path, main 7d90dad / the merge / main: the same four checksums; decode best of 5 0.8B 670.3 / 666.8 /
+668.4, 4B 171.5 / 172.0 / 171.5 tok/s; batches of 1/2/4/8 0.8B 688/1272/1900/1767, 689/1273/1903/1772,
+686/1276/1887/1765; 4B 173.8/323.0/577.5/689.7, 173.3/322.1/579.2/691.0, 173.0/322.6/577.8/692.3.
+`scripts/tp-check.ps1` on the merge (defaults; greedy 60 of the chat prompt against the single engine at its
+defaults; bench pp64 / tg128 best of 3):
+
+| Model | Nodes | Greedy | Top logit | Formed | Bytes by node | pp64 / tg128 tok/s |
+|---|---|---|---|---|---|---|
+| qwen3.5-4b | 2 | 60/60 | 0.022 | 11.6 s (loads 5.8 s and 5.1 s, the first cluster after the single engine's read) | 4.56 / 4.56 GB | 543 / 34.3 |
+| | 3 | 60/60 | 0.071 | 4.4 s | 3.05 / 3.04 / 3.04 GB | 338 / 26.1 |
+| gemma-4-26b-a4b-nvfp4-gptq | 2 | 57/60 | 0.34 | 5.1 s | 7.60 / 7.60 GB | 410 / 32.7 |
+| | 3 | 57/60 | 0.34 | 5.6 s | 5.07 / 5.07 / 5.07 GB | 206 / 25.2 |
+
+The 26B's 57/60 is the comparison described under [Measured](#measured): the cluster defaults to exact
+prefill for 4-bit weights and the single engine here ran at its own default (BF16 prompt GEMMs), which
+diverge from token 57. `scripts/cluster-memory-check.ps1 -Cycles 3`, as committed, ran and wrote its curve
+(managed after GC 134 MiB after the first form, 264-280 MiB after; native buffers, threads and handles flat).
+
+#### Column slices gathered on the device
+
+**Cause.** With `AMQL_LOAD_TIMING=1` and a count added around the gathers, the 3-node qwen3.5-4b
+(`generate --tp-local 0,0`, three runs each): every node's column slices (64 tensors: the attention and
+linear-attention output projections and the FFN downs) read 2.18 GB of stored rows a block at a time on the
+building thread, one read in flight, and cut them on the host: 3.0 s of node 0's 4.0-4.3 s load and 3.8-4.8 s
+of each worker's 6.4-6.8 s; the 2.8 GB of row slices read straight to the device were already done by then
+(0.00 s waiting). The coordinator loads its own shard after the workers' joins, so the cluster formed in
+11.5-11.8 s (before: 11.5, 11.5, 11.8 s). It is not the division by head: `--tp-divide none` (1.68 GB of
+column gathers) formed in 10.2-10.7 s. Reading the rows through the page cache instead (so three processes
+on one machine read the drive once) was slower: page faults held each worker to ~0.25 GB/s (formed in
+14.1-15.2 s).
+
+**Fix.** A column slice whose segment reads directly and whose destination is device memory
+(`WeightLoader.DeviceColumns`): the whole stored tensor is read straight into a device buffer of its own (the
+storage engine's direct read, left in flight with the engine's other reads), then each range's columns are
+copied into the allocation by a pitched device-to-device copy (`cuMemcpy2DAsync`, new in `GpuStream`), and the
+buffer is freed. The bytes are moved, not computed, so the device holds what the host gather wrote; the
+buffers in flight are held to 512 MiB together. BF16 and raw NVFP4/MXFP4 (elements and scales) take it;
+f32, FP8 and patched tensors keep the managed path, and a host destination the host gather (with
+`AMQL_TP_HOST_GATHER=1` every column slice does, to compare). No CPU work is added: the copies are on the device.
+
+**After.** Shard loads 2.2-2.4 s on the workers and 1.2-1.9 s on node 0; formed in **4.3, 4.3, 4.9 s**
+(before 11.5-11.8). Each node still reads its column-sliced tensors whole (2.18 GB here), now at the direct
+read's rate. Test: `TensorParallelGpuTests.Column_Slices_Gathered_On_The_Device_Are_The_Host_Gathers_Bytes`
+(BF16, NVFP4 and MXFP4 elements and scales, one column range and three: the device's bytes equal the host
+gather's, byte for byte).
+
+#### The 3-node prompt speed with experts folded
+
+Not reproduced as a regression. gemma-4-26b-a4b-nvfp4-gptq over `--tp-local 0,0`, `AMQL_GPU_PREFILL=bf16`
+(the setting of the 161-175 figure), bench pp64 / tg128 best of 3: c6a029c (folded) gave pp64 177.9, 229.9 and
+262.3 tok/s in the three runs of one bench, best 262; this build 225-228, best 228; then, interleaved, before
+(this build without the change below) 260.6 and 304.1, after 281.9 and 291.8, and with `AMQL_TP_TIMING=1` 303.0
+and 296.8. The runs of one bench differ by up to half, so 161-175 against 221 was the shared GPU's noise, not the
+folding. The host sync is real: with `AMQL_TP_TIMING=1` (which now times the experts' call on the host, "experts
+call on the host") a prompt's call holds the host 0.4-0.5 ms on the coordinator and 0.7-0.8 ms on a worker on
+average (first calls included), mostly waiting for the queued work to drain so the grouping's counts can size the
+GEMMs. Launching a worker's experts before its dense FFN, so that wait would not cover the FFN, changed nothing
+measurable (above: the "after" runs) and was not kept; removing the wait needs the GEMM table built on the device,
+a native change. Exactness was checked for that reorder: the GPU tests now print a checksum of every cluster logit
+row they compare (`cluster logits checksum`), equal before and after on all 19 cluster shapes, and 60 greedy
+tokens of the 26B gave the same printed logits.
+
+#### The coordinator's host memory over form/end cycles
+
+Not a leak: it plateaus. `scripts/cluster-memory-check.ps1` runs A (coordinator of qwen3.5-0.8b over B) and B (a
+node) as two amql-server processes, kills and restarts B 30 times (each time x goes to `waiting`, forms again and
+answers a request), then deletes and puts x's distribution 30 times. A test hook, `AMQL_TEST_MEMORY_LOG_SECONDS`
+(`TestMemoryLog`; no route), has A write every 2 s its working set, private bytes, managed heap after a forced
+full collection, the native buffers Amql.Cluster holds by kind (`NativeBuffer.Live`, new: counts and bytes of
+the buffers allocated and not freed), threads and handles; the last line after each cycle is kept.
+
+| After | Working set, MiB | Private, MiB | Managed after GC, MiB | Pinned buffers | Host buffers | Threads | Handles |
+|---|---|---|---|---|---|---|---|
+| the first form | 1,070 | 2,148 | 134 | 3 (138.5 MiB) | 5 (259.0 MiB) | 125 | 947 |
+| restart 1 | 1,235 | 2,321 | 264 | the same | the same | 125 | 988 |
+| restarts 2-30 | 1,238-1,355 | 2,301-2,471 | 248-296 | the same | the same | 117-125 | 972-992 |
+| redistributions 1-30 | 1,357-1,438 | 2,475-2,554 | 264-297 | the same | the same | 119-123 | 977-1,002 |
+
+The first cycle adds a step (+165 MiB working set, +130 MiB managed: something built once, at the first end or
+re-form, and then reused), and switching to delete/put another (+~100 MiB working set); within each phase the
+figures wander and do not climb (private bytes 1.6 MiB a cycle by a least-squares line over the restarts, inside
+a 170 MiB spread; 0.2 MiB a cycle over the redistributions). The managed heap after a full collection stays
+248-297 MiB from the second cycle on, the cluster's native buffers (link and staging buffers) are the same three
+pinned and five host buffers after every cycle, and threads and handles do not grow. The reported 1,098 → 1,268
+MiB over five restarts is the first cycle's step plus that wander. What the one-time 130 MiB of managed memory
+is was not identified.
+
+#### A kill that lands mid-load
+
+The tiny test model loads at once, so `ClusterProcessTests`' "killed during a join" never landed in a shard
+load. A test hook, **`AMQL_TEST_SHARD_LOAD_DELAY_MS`** (read only by a node's join, `TpNode.ShardLoadDelay`; not a
+setting), holds a join open that many milliseconds after the shard is on the device and before the node answers;
+the node logs `tp: shard loaded; the join's answer waits … ms` when it does. The process test now starts B with
+the hook, waits for that line, checks A's `cluster.state` is `forming` (the join unanswered), kills B, and asserts
+A stays up and serves its local model, x goes to `waiting`, and x forms when B returns (without the hook). A new
+test, `A_Join_Whose_Coordinator_Dies_Mid_Load_Frees_What_It_Loaded`, does the other side with qwen3.5-0.8b (a
+shard large enough to see; skipped when the container is absent): B holds its loaded shard, A is killed, and B's
+membership must go and the card's used memory return to within 256 MiB of B idle (B notices at its answer, when
+the hook's wait ends). Measured in that test: 3,889 MiB with B idle, 6,148 MiB with A up and B's shard (1,452 MiB
+planned) loaded and held, 3,888 MiB after A was killed. The class's device figures now come from `nvidia-smi`
+(the card, every process): the CUDA runtime's free memory as the test process saw it did not move when the
+servers allocated (it read 1,754 MiB idle, formed and formed again), so the class's earlier memory checks
+could not fail; they pass with the card's figures (formed 4,690 MiB, formed again after a coordinator restart
+4,688, A gone 3,888 = idle). All four `ClusterProcessTests` pass.
+
+#### Replies compared by token ids
+
+The test model's replies decode mostly to U+FFFD (byte-level pieces alone), so comparing their text compared
+little. The chat route now takes `return_tokens_as_token_ids` (as vLLM has it) with `logprobs`: every logprob's
+`token` is `token_id:N`. `ServerClusterTests`, `ClusterOperationsTests` and `ClusterProcessTests` ask for it and
+compare replies as their token ids (`ServerClusterTests.TokenIds`), asserting there are some.
+
+#### A plan ends politely
+
+`[worker 1] tp: … peer closed the connection` during `--tp-plan` was noise from a build before c9bd6d5: a node
+then logged every conversation that ended on a dropped link, and a plan only asks (hello, key, query, offer) and
+closes. Since c9bd6d5 a node that answered a query and then loses the link returns without a word; the message did not
+appear in 14 plan runs (`generate --tp-plan`: qwen3.5-0.8b over `--tp-local 0,0` five times on c6a029c and three
+on this work's build, qwen3.5-4b over `0` and gemma-4-26b-a4b-nvfp4-gptq over `0,0` three times each on c6a029c). Nothing was closed
+uncleanly: the node's thread frees its control channel and link either way. The close is now explicit as well: a
+coordinator that only asked (a plan, `TpCluster.PlanAsync`; a probe, `TpProbe`) sends `TpMessage.Done` before it
+closes the link (best effort, two seconds), and the node ends the conversation on it rather than on the dropped
+link. Test: `TensorParallelTests.A_Plan_Or_A_Probe_Ends_Politely_And_The_Node_Says_Nothing` (three plans and
+three probes, nothing in the node's log, no membership).
+
+#### The coordinator's staging buffers, counted
+
+`ShardSettle` allocates, on the coordinator's device, a buffer of a prompt chunk's rows × hidden × 4 bytes for
+each worker partial of an operator beyond the first (one less than the most worker holders of any operator),
+and where a layer's dense FFN and experts fold into one exchange a second scratch and a second set. The planner
+counted none of them (it counts no activations or scratch at all, so there was no counted scratch to take them
+from). They are now counted in node 0's fixed bytes (`ShardPlanner.StagingBytes`): `ExchangeBytes` × (nodes − 2),
+plus (nodes − 1) more when experts may fold (divided experts beside a dense FFN in any layer): the most there can
+be, from the node count, the model and the options alone, so the coordinator and every node's join (which both
+set `ShardOptions.ExchangeBytes` from the chunk rows and hidden size the join already carries) plan the same
+and their fingerprints agree. Training never sets `ExchangeBytes` (zero counts none), so its plans are
+unchanged; the `Train*` tests pass as they were. Sizes: 5 MiB a buffer for the 4B (512 rows × 2,560); the
+3-node 4B's plan moved by one unit (node 1 2.92 GB, was 2.91). With the head divided, an untied embedding goes
+to node 0's device only when it fits within node 0's target beside its fixed bytes, the staging included. On the
+test fixtures (hidden sizes of 64 or so) the buffers are as large as the weights, so the GPU tests now give node 0
+its staging on top of its share, and two shapes changed to keep what they test: the small node of the experts'
+1:1:0.15 is now 1:1:0.1 (so it still holds none of some layer's experts), and the vocabulary tests' small
+coordinator gets 1.5 times its fixed bytes beyond its share. Test:
+`TensorParallelTests.The_Coordinators_Staging_Buffers_Are_Counted_On_Node_0` (2, 3 and 5 nodes; with experts
+beside a dense FFN; training's options count none).
+
+With the drafter merged (main 7d90dad), node 0's fixed pieces are the norms (and routers), the drafter
+(`DrafterBytes`) and the staging buffers (`ShardPlan.StagingBytes`, carried in the plan's JSON beside
+`DrafterBytes`, not in the fingerprint); the untied embedding goes to node 0's device only when it fits beside
+all of them, and `Describe` and the "fixed pieces exceed node 0" refusal name both ("norms, routers, the drafter
+… GB, staging buffers … GB"). The tests merged with them that size node 0 from its fixed bytes give it its
+staging on top: `TensorParallelSpeculationTests` (the drafter's clusters; the "none" variant's node 0 is its
+fixed pieces, the drafter's mixers and the staging), `TensorParallelPagingTests` (every rig; "none" likewise)
+and `TensorParallelKvFormatTests`, whose coordinator gets 1.25 times its staging beside its share: with just the
+staging, gemma4-moe at FP16 over 2 nodes planned another split, on which the logits were 0.47 from the single
+engine against a bound of 0.035 (main's split passes; whether this one is a near tie between experts, as its
+summary describes for 3 nodes, was not examined), and 1.25 times gives back the split it tested before, checked
+by fingerprint (78db7285…). No shape changed in these three.
+
+#### Refusal codes
+
+A refusal carries a code beside its text (`TpRefusal`: other build, container differs, graph differs,
+settings differ, key, no room, already member, plan differs, other) in a new setting-up message,
+`TpMessage.Refusal` (an int32 code, then the text, UTF-8); `TpException.Refusal` carries it to the
+caller, and `TpClusterBackend.Classify` decides "cannot heal by waiting" from the code alone
+(`TpException.Lasting`: other build, container, graph, settings, key, plan) or the failure's type
+(an unsupported model, a broken container), no longer from the words (`LastingMarks` is gone). The
+messages are unchanged. Because the payload changed, the magic is now **`AMQLTP04`**: a peer of
+`AMQLTP03` would read the new refusal's code as four bytes of text. The only refusal still sent as
+text alone (`TpMessage.Refuse`) is the hello of another protocol, so an older peer can read why;
+a new peer that receives one reads it as another build (a probe then reports `same_build: false`). Old and new nodes therefore meet only at the
+hello, and each says why it refuses in words the other can read. A node-side failure that is not a
+refusal (a shard that fails to load, say) is `Other` and is retried at the usual rate; before, a
+node's "cannot run this model" counted as lasting by its words (the coordinator refuses such a model
+itself before any join, so nothing reaches a node that way). Tests: `TensorParallelTests`
+(every code through the wire, a hello of `AMQLTP03` answered in text) and
+`ClusterOperationsTests.A_Refusal_Is_Lasting_By_Its_Code_Not_Its_Words`.
 
 ## Not in the first version
 

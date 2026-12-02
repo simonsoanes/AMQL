@@ -786,7 +786,8 @@ public static class ServerApp
                 {
                     ["index"] = 0,
                     ["message"] = message,
-                    ["logprobs"] = ChatLogprobsJson(result, model.Generator!.Tokenizer),
+                    ["logprobs"] = ChatLogprobsJson(result, model.Generator!.Tokenizer,
+                        body.TryGetProperty("return_tokens_as_token_ids", out var ids) && ids.ValueKind == JsonValueKind.True),
                     ["finish_reason"] = FinishReason(result, reply),
                 }),
                 ["usage"] = ChatUsage(result),
@@ -2238,9 +2239,12 @@ public static class ServerApp
 
     /// <summary>Builds the OpenAI-format <c>logprobs</c> object from the
     /// generation result's per-token statistics. Returns null (JSON null)
-    /// when no logprobs were requested.</summary>
-    private static JsonNode? ChatLogprobsJson(GenerationResult result, HfTokenizer tokenizer)
+    /// when no logprobs were requested. With <paramref name="asIds"/> (the request's
+    /// <c>return_tokens_as_token_ids</c>, as vLLM has it) each <c>token</c> is <c>token_id:N</c>, so a
+    /// reply can be compared token by token where the text cannot (a byte-level piece decodes to U+FFFD).</summary>
+    private static JsonNode? ChatLogprobsJson(GenerationResult result, HfTokenizer tokenizer, bool asIds = false)
     {
+        string? Text(int token) => asIds ? $"token_id:{token}" : tokenizer.TokenInfo(token).DecodedText;
         if (result.Logprobs is not { Count: > 0 })
         {
             return null;
@@ -2251,7 +2255,7 @@ public static class ServerApp
             var topArray = new JsonArray();
             foreach (var tlp in lp.TopLogprobs)
             {
-                string? tokenText = tokenizer.TokenInfo(tlp.Token).DecodedText;
+                string? tokenText = Text(tlp.Token);
                 var bytesArray = new JsonArray();
                 if (tokenText is not null)
                 {
@@ -2268,7 +2272,7 @@ public static class ServerApp
             // The selected token is always TopLogprobs[0] since it has the
             // highest probability among the sampled distribution.
             var first = lp.TopLogprobs[0];
-            string? firstText = tokenizer.TokenInfo(first.Token).DecodedText;
+            string? firstText = Text(first.Token);
             var firstBytes = new JsonArray();
             if (firstText is not null)
             {

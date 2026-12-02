@@ -224,9 +224,10 @@ public sealed partial class TpNode : IAsyncDisposable
                         control.SendAsync(TpMessage.Offer, JsonSerializer.SerializeToUtf8Bytes(ProbeOffer(query)), ct).GetAwaiter().GetResult();
                         continue;
                     }
-                    if ((BuildDiffers(query.Build) ?? Resolve(query.ContainerPath, query.ContainerName, query.Identity, out _)) is { } why)
+                    if (Unjoinable(query.Build, query.ContainerPath, query.ContainerName, query.Identity, out _) is { } refused)
                     {
-                        control.SendTextAsync(TpMessage.Refuse, why, ct).GetAwaiter().GetResult();
+                        string why = refused.Message;
+                        control.RefuseAsync(refused.Refusal!.Value, why, ct).GetAwaiter().GetResult();
                         Log($"tp: refused {peer}: {why}");
                         return;
                     }
@@ -236,7 +237,8 @@ public sealed partial class TpNode : IAsyncDisposable
                 }
                 if (kind != TpMessage.Join)
                 {
-                    return;   // the coordinator went away after asking (a plan printed, say)
+                    // Done: the coordinator only asked (a plan printed, a probe) and says so before it closes the link.
+                    return;
                 }
                 var join = JsonSerializer.Deserialize<TpJoin>(body)!;
                 if (join.Kind == TpJoin.TrainingKind)
@@ -250,20 +252,19 @@ public sealed partial class TpNode : IAsyncDisposable
                 byte[]? patchBytes = join.PatchBytes > 0 ? ReceivePatch(control, join.PatchBytes, ct) : null;
                 try
                 {
-                    string path = "";
-                    if ((BuildDiffers(join.Build) ?? Resolve(join.ContainerPath, join.ContainerName, join.Identity, out path)) is { } refusal)
+                    if (Unjoinable(join.Build, join.ContainerPath, join.ContainerName, join.Identity, out string path) is { } refusal)
                     {
-                        throw new TpException(refusal);
+                        throw refusal;
                     }
                     container = Vindex3Container.Open(path, join.Context?.ToExtension() ?? ContextExtension.AsTrained);
                     if (TpComputation.GraphOf(container) != join.Graph)
                     {
-                        throw new TpException("this node runs the model differently: its system graph, after the context extension " +
+                        throw new TpException(TpRefusal.GraphDiffers, "this node runs the model differently: its system graph, after the context extension " +
                             $"({join.Context?.ToString() ?? "none"}), differs from the coordinator's");
                     }
                     if (TpComputation.SettingsDiffer(join.Settings) is { } differ)
                     {
-                        throw new TpException(differ);
+                        throw new TpException(TpRefusal.SettingsDiffer, differ);
                     }
                     var patch = LoadPatch(patchBytes, join.PatchHash);
                     store = container.CreateOperandStore();
@@ -271,16 +272,16 @@ public sealed partial class TpNode : IAsyncDisposable
                     var plan = ShardPlanner.Build(full, join.Capacities, join.Options(store, patch));
                     if (plan.Fingerprint != join.Fingerprint)
                     {
-                        throw new TpException($"this node plans {plan.Fingerprint} where the coordinator planned {join.Fingerprint} (a different container or AMQL version)");
+                        throw new TpException(TpRefusal.PlanDiffers, $"this node plans {plan.Fingerprint} where the coordinator planned {join.Fingerprint} (a different container or AMQL version)");
                     }
                     if (GpuEngine.ChunkRowsFor(full) != join.ChunkRows || full.HiddenSize != join.Hidden ||
                         TpWire.SideBytes(plan, full, join.ChunkRows) != join.SideBytes)
                     {
-                        throw new TpException("this node runs the model with other buffer shapes (a different AMQL version)");
+                        throw new TpException(TpRefusal.PlanDiffers, "this node runs the model with other buffer shapes (a different AMQL version)");
                     }
                     if ((plan.Head is not null) != join.HeadDivided)
                     {
-                        throw new TpException(join.HeadDivided
+                        throw new TpException(TpRefusal.PlanDiffers, join.HeadDivided
                             ? "the coordinator divides the head by vocabulary and this node's plan does not"
                             : "this node's plan divides the head by vocabulary and the coordinator's does not");
                     }
@@ -290,7 +291,7 @@ public sealed partial class TpNode : IAsyncDisposable
                     if (_options.MakeRoom is { } makeRoom &&
                         makeRoom(plan.Bytes[join.Node] + _options.ShardMarginBytes, ct).GetAwaiter().GetResult() is { } noRoom)
                     {
-                        throw new TpException(noRoom);
+                        throw new TpException(TpRefusal.NoRoom, noRoom);
                     }
                     membership = new TpMembership
                     {
@@ -300,7 +301,7 @@ public sealed partial class TpNode : IAsyncDisposable
                     };
                     if (!_memberships.TryAdd(join.Cluster, membership))
                     {
-                        throw new TpException($"this node is already in cluster {join.Cluster}");
+                        throw new TpException(TpRefusal.AlreadyMember, $"this node is already in cluster {join.Cluster}");
                     }
                     Log($"tp: joining cluster {join.Cluster} as node {join.Node} of {plan.Nodes} for {peer}: {ShardPlan.Gb(plan.Bytes[join.Node])} of {path}" +
                         (patch is null ? "" : $", patched ({patch.Entries.Count} tensors)"));
@@ -314,11 +315,17 @@ public sealed partial class TpNode : IAsyncDisposable
                     TpPages.CleanStale(_options.PageRoot, join.Lineage, join.Model, _options.Log);
                     pages = TpPages.Open(_options.PageRoot, join.Lineage, join.Model, join.Cluster, join.Node);
                     engine.TpPageDir = pages.Folder;
+                    if (ShardLoadDelay is { } delay)
+                    {
+                        // A test hook: the shard is on the device and the join not yet answered.
+                        Log($"tp: shard loaded; the join's answer waits {delay.TotalMilliseconds:F0} ms (AMQL_TEST_SHARD_LOAD_DELAY_MS)");
+                        ct.WaitHandle.WaitOne(delay);
+                    }
                 }
                 catch (Exception e)
                 {
                     string why = e is TpException ? e.Message : $"{e.GetType().Name}: {e.Message}";
-                    control.SendTextAsync(TpMessage.Refuse, why, ct).GetAwaiter().GetResult();
+                    control.RefuseAsync((e as TpException)?.Refusal ?? TpRefusal.Other, why, ct).GetAwaiter().GetResult();
                     Log($"tp: refused {peer}'s join: {why}");
                     if (membership is not null)
                     {
@@ -413,6 +420,14 @@ public sealed partial class TpNode : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// A test hook, not a setting: <c>AMQL_TEST_SHARD_LOAD_DELAY_MS</c> holds a join's shard load open that many
+    /// milliseconds after its weights are on the device and before the node answers the join, so a test can kill
+    /// either side while a shard is loading (a tiny model loads at once). Read only here; unset, nothing waits.
+    /// </summary>
+    private static TimeSpan? ShardLoadDelay =>
+        int.TryParse(Environment.GetEnvironmentVariable("AMQL_TEST_SHARD_LOAD_DELAY_MS"), out int ms) && ms > 0 ? TimeSpan.FromMilliseconds(ms) : null;
+
     /// <summary>How long a join waits for a stale membership's shard to be freed.</summary>
     internal static TimeSpan StaleFreeTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -473,6 +488,18 @@ public sealed partial class TpNode : IAsyncDisposable
             offer.HasContainer = offer.ContainerError is null;
         }
         return offer;
+    }
+
+    /// <summary>Why a coordinator of <paramref name="build"/> asking for that container cannot be joined (another
+    /// build; no such container, or another one), with its code; null and the container's directory otherwise.</summary>
+    private TpException? Unjoinable(string build, string containerPath, string name, string identity, out string path)
+    {
+        path = "";
+        if (BuildDiffers(build) is { } other)
+        {
+            return new TpException(TpRefusal.OtherBuild, other);
+        }
+        return Resolve(containerPath, name, identity, out path) is { } missing ? new TpException(TpRefusal.ContainerDiffers, missing) : null;
     }
 
     private string? BuildDiffers(string build) => build == _options.Build
@@ -546,13 +573,14 @@ public sealed partial class TpNode : IAsyncDisposable
         if (kind != TpMessage.Hello || hello.Length != TpHandshake.Magic.Length + TpWire.NonceBytes ||
             !hello.AsSpan(0, TpHandshake.Magic.Length).SequenceEqual(TpHandshake.Magic))
         {
+            // Text alone (TpMessage.Refuse): the peer may be of an older protocol, which reads only that.
             control.SendTextAsync(TpMessage.Refuse, "not a tensor-parallel hello of this protocol (another AMQL version?)", ct).GetAwaiter().GetResult();
             return null;
         }
         var keys = KeysNow();
         if (keys.Count == 0)
         {
-            control.SendTextAsync(TpMessage.Refuse, "this node has no cluster key set and refuses every join", ct).GetAwaiter().GetResult();
+            control.RefuseAsync(TpRefusal.Key, "this node has no cluster key set and refuses every join", ct).GetAwaiter().GetResult();
             Log($"tp: refused {control.Link.Peer.Node}: no cluster key set");
             return null;
         }
@@ -581,7 +609,7 @@ public sealed partial class TpNode : IAsyncDisposable
         {
             if (answer == TpMessage.Proof)
             {
-                control.SendTextAsync(TpMessage.Refuse, "the coordinator did not prove the cluster key", ct).GetAwaiter().GetResult();
+                control.RefuseAsync(TpRefusal.Key, "the coordinator did not prove the cluster key", ct).GetAwaiter().GetResult();
             }
             Log($"tp: refused {control.Link.Peer.Node}: wrong cluster key");
             return null;
@@ -691,7 +719,7 @@ public static class TpIdentity
 
 internal static class TpHandshake
 {
-    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP03");
+    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP04");
 }
 
 internal sealed class TpQuery
@@ -792,6 +820,7 @@ internal sealed class TpJoin
         FfnUnitRows = FfnUnitRows,
         Divisions = (ShardDivisions)Divisions,
         VocabularyUnitRows = VocabularyUnitRows,
+        ExchangeBytes = (long)ChunkRows * Hidden * 4,   // as the coordinator counts its staging buffers
         BytesOf = TpCluster.DeviceBytes(store, patch),
         SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
     };
