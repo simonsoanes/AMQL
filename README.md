@@ -9,10 +9,12 @@ container, then probe token relationships, trace causal pathways, edit weights, 
 LoRA adapters, merge models, prune layers, and export back to a standard checkpoint.
 Built in C# against .NET 11.0 with an optional CUDA backend and a WPF desktop GUI.
 
-This project also includes the AMQL inference runtime, which is a high performance generic
-runtime able to support various models.
+This project includes the AMQL inference runtime, which is a high performance generic
+runtime able to support various models and dynamically sized multi-model and job inference and
+training clusters across both Windows and Linux.
 
-Credit for the VIndex3 design: [Chris Hay](https://github.com/chrishayuk).
+It also provides a complete, C# .NET managed runtime model training platform, with no external
+dependencies and no Python code in the training or inference pathway.
 
 ## What is this for?
 
@@ -522,6 +524,8 @@ multi-million-element matrix is too small to measure downstream. See
 - [MTP Drafter](docs/MTP_DRAFTER.md) — speculative decoding drafter design
 
 ## Contributing
+
+Credit for the VIndex3 design: [Chris Hay](https://github.com/chrishayuk).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines. The project is research-status
 (pre-1.0) — issues and PRs welcome, expect the surface to evolve.
