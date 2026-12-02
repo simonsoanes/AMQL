@@ -171,6 +171,16 @@ public static class ServerApp
                 Log($"{ctx.Request.Method} {ctx.Request.Path} -> 400 invalid JSON: {e.Message}");
                 await WriteError(ctx, new ApiException(400, $"the request body is not valid JSON: {e.Message}"));
             }
+            catch (Amql.Inference.Distributed.TpException e) when (!ctx.Response.HasStarted)
+            {
+                // A request on a cluster that has just ended (a node gone before the coordinator's watch saw it):
+                // the model goes back to waiting, and the client may try again.
+                Log($"{ctx.Request.Method} {ctx.Request.Path} -> 503 cluster_failed: {e.Message}");
+                await WriteError(ctx, new ApiException(503, $"the model's cluster failed: {e.Message}", "server_error", "cluster_failed")
+                {
+                    RetryAfterSeconds = 1,
+                });
+            }
             catch (Exception e) when (e is not OperationCanceledException && !ctx.Response.HasStarted)
             {
                 // A failure of the server's own: logged whole, and reported to the client in the API's shape.
