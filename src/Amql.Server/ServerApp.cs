@@ -328,9 +328,11 @@ public static class ServerApp
         }
         var o = distribution.ToJson();
         var nodes = o["nodes"]!.AsArray();
+        int index = 0;
         foreach (var n in nodes)
         {
             var node = n!.AsObject();
+            node["node"] = ++index;   // the coordinator is node 0
             string address = node["address"]!.GetValue<string>();
             var report = reports.GetValueOrDefault(address);
             node["capacity"] ??= report?.Capacity;

@@ -86,8 +86,10 @@ internal static class ManagementRoutes
             {
                 throw NoDistribution(id);
             }
-            await registry.RetryNowAsync(model, ctx.RequestAborted);
-            return Results.Json(DistributionJson(model), Json);
+            // The attempt runs in the background; the answer is where the cluster is now (forming).
+            var attempt = registry.RetryNowAsync(model, CancellationToken.None);
+            _ = attempt.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            return Results.Json(ClusterJson(model), Json, statusCode: 202);
         });
 
         // ── what a distribution would get, changing nothing ─────────────
@@ -104,16 +106,29 @@ internal static class ManagementRoutes
             }
             else
             {
-                try
-                {
-                    spec = ClusterSpec.Parse(doc.RootElement, "the body", id);
-                }
-                catch (InvalidDataException e)
-                {
-                    throw new ApiException(400, e.Message);
-                }
+                spec = ParseDistribution(doc.RootElement, id, except: null);
             }
-            return Results.Json(await PlanJson(registry, model, spec, ctx.RequestAborted), Json);
+            var config = model.Spec;
+            return Results.Json(await PlanJson(registry, id, config.Path, config.Context, spec, ctx.RequestAborted), Json);
+        });
+
+        // A plan for a container the server does not list (a preview adds nothing to the server).
+        app.MapPost("/v1/cluster/plan", async (HttpContext ctx) =>
+        {
+            Manager(ctx, settings);
+            Available(backend);
+            using var doc = await Body(ctx, required: true);
+            var body = doc!.RootElement;
+            string container = body.TryGetProperty("container", out var c) && c.ValueKind == JsonValueKind.String && c.GetString() is { Length: > 0 } p
+                ? Path.GetFullPath(p)
+                : throw new ApiException(400, "'container' is a container's folder on this host", param: "container");
+            if (!File.Exists(Path.Combine(container, "index.json")))
+            {
+                throw new ApiException(400, $"'{container}' is not a container on this host", param: "container");
+            }
+            string id = Path.GetFileName(Path.TrimEndingDirectorySeparator(container));
+            var spec = ParseDistribution(body, id, except: "container");
+            return Results.Json(await PlanJson(registry, id, container, null, spec, ctx.RequestAborted), Json);
         });
 
         // ── what other nodes are, without joining them ──────────────────
@@ -138,14 +153,16 @@ internal static class ManagementRoutes
             {
                 throw new ApiException(400, e.Message, param: "key_name");
             }
+            // "container": a model id this server lists (preferred) or a container folder; "model" as the id too.
             string? container = null;
             if (body.TryGetProperty("container", out var c))
             {
-                container = c.ValueKind == JsonValueKind.String && c.GetString() is { Length: > 0 } p ? Path.GetFullPath(p)
-                    : throw new ApiException(400, "'container' is a container's folder on this host", param: "container");
+                string given = c.ValueKind == JsonValueKind.String && c.GetString() is { Length: > 0 } p ? p
+                    : throw new ApiException(400, "'container' is a model id of this server or a container's folder on this host", param: "container");
+                container = registry.Find(given)?.Spec.Path ?? Path.GetFullPath(given);
                 if (!File.Exists(Path.Combine(container, "index.json")))
                 {
-                    throw new ApiException(400, $"'{container}' is not a container on this host", param: "container");
+                    throw new ApiException(400, $"'{given}' is neither a model of this server nor a container on this host", param: "container");
                 }
             }
             else if (body.TryGetProperty("model", out var mv) && mv.ValueKind == JsonValueKind.String)
@@ -154,11 +171,7 @@ internal static class ManagementRoutes
             }
             var probes = await backend.ProbeAsync(addresses, key, container, ctx.RequestAborted)
                          ?? throw new ApiException(501, "this cluster backend cannot probe", "not_implemented", "cluster_not_available");
-            return Results.Json(new JsonObject
-            {
-                ["build"] = Amql.Inference.Distributed.TpComputation.Build,
-                ["nodes"] = new JsonArray(probes.Select(p => (JsonNode?)ProbeJson(p)).ToArray()),
-            }, Json);
+            return Results.Json(ProbeAnswer(probes), Json);
         });
 
         // ── a model's distribution ──────────────────────────────────────
@@ -322,49 +335,109 @@ internal static class ManagementRoutes
         ["error"] = p.Error,
     };
 
-    /// <summary>The plan a distribution would get (the nodes asked what they offer; nothing joined) and each
-    /// node's probe. A plan that cannot be made is <c>"plan": null</c> with the reason in <c>error</c>.</summary>
-    private static async Task<JsonObject> PlanJson(ModelRegistry registry, ServedModel model, ClusterSpec spec, CancellationToken cancel)
+    /// <summary>The probe's answer: each node in request order, carrying the address asked for.</summary>
+    private static JsonObject ProbeAnswer(IReadOnlyList<ClusterProbe> probes) => new()
+    {
+        ["build"] = Amql.Inference.Distributed.TpComputation.Build,
+        ["nodes"] = new JsonArray(probes.Select(p => (JsonNode?)ProbeJson(p)).ToArray()),
+    };
+
+    /// <summary>A distribution in a body (<paramref name="except"/>, a field the route reads itself, left out);
+    /// 400 when it is not one.</summary>
+    private static ClusterSpec ParseDistribution(JsonElement body, string id, string? except)
+    {
+        try
+        {
+            if (except is null || !body.TryGetProperty(except, out _))
+            {
+                return ClusterSpec.Parse(body, "the body", id);
+            }
+            var copy = JsonNode.Parse(body.GetRawText())!.AsObject();
+            copy.Remove(except);
+            using var doc = JsonDocument.Parse(copy.ToJsonString());
+            return ClusterSpec.Parse(doc.RootElement, "the body", id);
+        }
+        catch (InvalidDataException e)
+        {
+            throw new ApiException(400, e.Message);
+        }
+    }
+
+    /// <summary>
+    /// The plan a distribution would get (the nodes asked what they offer; nothing joined or loaded), each
+    /// node's bytes and capacity in it (the coordinator first, as <c>"coordinator"</c>), and the probe of the
+    /// container on each node. Always 200: a plan that cannot be made is <c>"plan": null</c> with the reason
+    /// in <c>error</c>, and in a node's <c>error</c> where that node is the cause.
+    /// </summary>
+    private static async Task<JsonObject> PlanJson(ModelRegistry registry, string id, string container, Amql.Vindex3.ContextExtension? context,
+        ClusterSpec spec, CancellationToken cancel)
     {
         var backend = registry.Backend;
-        ClusterKey key;
+        ClusterKey? key = null;
+        string? error = null;
         try
         {
             key = spec.ResolveKey(registry.Keys);
         }
         catch (ClusterException e)
         {
-            throw new ApiException(400, e.Message);
+            error = e.Message;
         }
-        var config = model.Spec;
-        var probes = await backend.ProbeAsync(spec.Nodes.Select(n => n.Address).ToList(), key, config.Path, cancel) ?? [];
-        var o = new JsonObject
+        var addresses = spec.Nodes.Select(n => n.Address).ToList();
+        IReadOnlyList<ClusterProbe> probes = key is null ? [] : await backend.ProbeAsync(addresses, key, container, cancel) ?? [];
+        ClusterPlanPreview? plan = null;
+        string? failedNode = null;
+        if (key is not null)
         {
-            ["model"] = model.Id,
-            ["distribution"] = spec.ToJson(),
-            ["nodes"] = new JsonArray(probes.Select(p => (JsonNode?)ProbeJson(p)).ToArray()),
-        };
-        try
-        {
-            var plan = await backend.PlanAsync(new ClusterFormRequest(model.Id, config.Path, config.Context, spec.Context, spec.Nodes, spec.Capacity, key,
-                ModelHost.DeviceGate), cancel);
-            o["plan"] = plan.Plan.DeepClone();
-            o["plan_text"] = plan.Text;
-            var addresses = new[] { "coordinator" }.Concat(spec.Nodes.Select(n => n.Address)).ToList();
-            o["bytes"] = new JsonArray(plan.Bytes.Select((b, i) => (JsonNode?)new JsonObject
+            try
             {
-                ["address"] = i < addresses.Count ? addresses[i] : null,
-                ["bytes"] = b,
-                ["capacity"] = i < plan.Capacities.Count ? plan.Capacities[i] : null,
-            }).ToArray());
-            o["error"] = null;
+                plan = await backend.PlanAsync(new ClusterFormRequest(id, container, context, spec.Context, spec.Nodes, spec.Capacity, key,
+                    ModelHost.DeviceGate), cancel);
+            }
+            catch (Exception e) when (e is ClusterException or NotSupportedException or IOException)
+            {
+                error = e.Message;
+                failedNode = (e as ClusterException)?.Node;
+            }
         }
-        catch (Exception e) when (e is ClusterException or NotSupportedException or IOException)
+        var nodes = new JsonArray();
+        var all = new List<(string Address, long? Given)> { ("coordinator", spec.Capacity) };
+        all.AddRange(spec.Nodes.Select(n => (n.Address, n.Capacity)));
+        for (int i = 0; i < all.Count; i++)
         {
-            o["plan"] = null;
-            o["error"] = e.Message;
+            var probe = i == 0 ? null : probes.ElementAtOrDefault(i - 1);
+            string? nodeError = i == 0 ? null : probe?.Error ?? (all[i].Address == failedNode ? error : null);
+            nodes.Add(new JsonObject
+            {
+                ["address"] = all[i].Address,
+                ["node"] = i,
+                ["bytes"] = plan is not null && i < plan.Bytes.Count ? plan.Bytes[i] : null,
+                ["capacity"] = plan is not null && i < plan.Capacities.Count ? plan.Capacities[i] : all[i].Given ?? probe?.CapacityBytes,
+                ["error"] = nodeError,
+            });
         }
-        return o;
+        return new JsonObject
+        {
+            ["model"] = id,
+            ["distribution"] = spec.ToJson(),
+            ["plan"] = plan?.Plan.DeepClone(),
+            ["plan_text"] = plan?.Text,
+            ["nodes"] = nodes,
+            ["probe"] = ProbeAnswer(probes),
+            ["error"] = error,
+        };
+    }
+
+    /// <summary>A model's <c>cluster</c> object, as <c>GET /v1/models/{id}</c> gives it.</summary>
+    private static JsonObject ClusterJson(ServedModel m)
+    {
+        ClusterSpec? spec;
+        IDistributedModel? cluster;
+        lock (m.Sync)
+        {
+            (spec, cluster) = (m.Spec.Distribution, m.Cluster);
+        }
+        return ServerApp.ClusterSummary(m, spec ?? throw NoDistribution(m.Id), cluster);
     }
 
     private static JsonObject MembershipJson(ClusterMembership x) => new()

@@ -568,21 +568,40 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         // Both fixed; retry now forms it, without waiting for the 30 s attempt.
         backend.Probe = a => new ClusterProbe(a, true, true, "v", true, "CUDA device", 1L << 30, 1L << 30, true, null);
         var (retried, body) = await s.Send(HttpMethod.Post, "/v1/models/lm/cluster/retry");
-        Assert.Equal(HttpStatusCode.OK, retried);
-        Assert.Equal("loaded", body["state"]!.GetValue<string>());
-        Assert.Equal("ready", body["distribution"]!["state"]!.GetValue<string>());
-        Assert.All(body["distribution"]!["nodes"]!.AsArray(), n => Assert.Equal("ready", n!["state"]!.GetValue<string>()));
+        Assert.Equal(HttpStatusCode.Accepted, retried);
+        Assert.NotNull(body["state"]);           // the model's cluster object, as it is now
+        Assert.Equal(2, body["nodes"]!.AsArray().Count);
+        var model = s.Registry.Find("lm")!;
+        await Until(() => model.State == ModelState.Loaded, "formed after retry");
+        body = (await s.Send(HttpMethod.Get, "/v1/models/lm")).Body["cluster"]!.AsObject();
+        Assert.Equal("ready", body["state"]!.GetValue<string>());
+        Assert.All(body["nodes"]!.AsArray(), n => Assert.Equal("ready", n!["state"]!.GetValue<string>()));
+        Assert.Equal([1, 2], body["nodes"]!.AsArray().Select(n => n!["node"]!.GetValue<int>()));
 
-        // The probe and plan routes.
-        var probe = (await s.Send(HttpMethod.Post, "/v1/cluster/probe", """{"nodes": ["10.0.0.4:7100"], "model": "lm"}""")).Body;
-        var p = probe["nodes"]!.AsArray().Single()!;
+        // The probe (container by model id) and plan routes.
+        var probe = (await s.Send(HttpMethod.Post, "/v1/cluster/probe", """{"nodes": ["10.0.0.4:7100", "10.0.0.5:7100"], "container": "lm"}""")).Body;
+        Assert.Equal(["10.0.0.4:7100", "10.0.0.5:7100"], probe["nodes"]!.AsArray().Select(n => n!["address"]!.GetValue<string>()));
+        var p = probe["nodes"]![0]!;
         Assert.True(p["reachable"]!.GetValue<bool>());
         Assert.True(p["key_ok"]!.GetValue<bool>());
         Assert.True(p["has_container"]!.GetValue<bool>());
         var plan = (await s.Send(HttpMethod.Post, "/v1/models/lm/cluster/plan", """{"nodes": ["10.0.0.4:7100"], "key_name": "default"}""")).Body;
         Assert.Equal("a plan", plan["plan_text"]!.GetValue<string>());
-        Assert.Equal(2, plan["bytes"]!.AsArray().Count);
-        Assert.Single(backend.Formed);   // the plan changed nothing
+        Assert.Equal(["coordinator", "10.0.0.4:7100"], plan["nodes"]!.AsArray().Select(n => n!["address"]!.GetValue<string>()));
+        Assert.Equal(100, plan["nodes"]![1]!["bytes"]!.GetValue<long>());
+        Assert.Single(plan["probe"]!["nodes"]!.AsArray());
+        Assert.Null(plan["error"]);
+        var preview = (await s.Send(HttpMethod.Post, "/v1/cluster/plan",
+            JsonSerializer.Serialize(new { container = _c.Lm, nodes = new[] { "10.0.0.4:7100" } }))).Body;
+        Assert.Equal("a plan", preview["plan_text"]!.GetValue<string>());
+        backend.Refuse = "node 1 (10.0.0.4:7100): offers 1.0 GiB, the shard needs 3.2 GiB";
+        var (planStatus, refused) = await s.Send(HttpMethod.Post, "/v1/models/lm/cluster/plan", """{"nodes": ["10.0.0.4:7100"]}""");
+        Assert.Equal(HttpStatusCode.OK, planStatus);
+        Assert.Null(refused["plan"]);
+        Assert.Contains("3.2 GiB", refused["error"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.NotFound, (await s.Send(HttpMethod.Post, "/v1/models/nope/cluster/plan", """{"nodes": ["a:1"]}""")).Status);
+        Assert.Single(backend.Formed);   // the plans changed nothing
+        Assert.Equal(["lm"], s.Registry.Models.Select(m => m.Id));
     }
 
     [Fact]
