@@ -1248,7 +1248,10 @@ unpaged cluster, bit for bit): see the next section for why.
 The question: gemma4-moe at FP16 KV (the default format) over 2 and 3 nodes was 0.12, 0.47 and up to
 2.29 (largest logit ~4.6) from the single engine on its first decode steps after a 700-token prompt,
 while the prompt agreed and f32 KV agreed to 6e-6. A defect or rounding? It is rounding, amplified by
-this fixture and turned into a discrete jump by a near-tied expert pick. No code changed.
+this fixture and turned into a discrete jump by a near-tied expert pick. No code changed. (Measured
+later with the router's scores, [below](#the-near-tie-measured-router-scores-on-both-engines): it is
+a near tie, but not where this section first placed it: the tie that matters is a prompt row's pick
+in layer 4, and the jumps on the steps follow from it.)
 
 **How it was found** (a temporary, environment-guarded tap of every layer's residual and every routed
 layer's selection on both engines, steps taken as 1-row prefills so both run uncaptured; removed after):
@@ -1274,7 +1277,9 @@ layer's selection on both engines, steps taken as 1-row prefills so both run unc
   residual is 1.47 / 1.73 apart. On the next step all picks agree again and the logits are back to
   1e-2. The first pick and its weight (within 0.2% / 0.7%) agree; for a residual difference of 1e-3
   to change the second pick, the second and third candidates' scores must be all but tied (the router's
-  scores themselves were not dumped).
+  scores themselves were not dumped). **Superseded:** this tap read the step's row only. With every
+  row's picks and scores read, the prompt's rows already differ (layer 4, row 23: margin 3.2e-5), and
+  the step's router input in layer 5 is 13% apart, not rounding-sized; see below.
 - **Why FP16 and not f32:** each node rounds its own heads' K and V to FP16 exactly as the single
   engine does, but the f32 value it rounds differs by summation order (~1e-6 relative). Where that
   crosses a rounding boundary the stored entry moves by one FP16 step (~5e-4 relative), the same kind
@@ -1288,10 +1293,11 @@ of the format's own largest distance from f32 KV on the single engine: qwen3 0.0
 0.03, llama-bias 0.03, qwen3_moe 0.005, mixtral 0.04 (FP16); 1e-6 to 8e-3 at NVFP4 (whose own distance
 from f32 KV on these 16-wide-head fixtures is 0.8 to 5.4); gemma4-moe at FP16 over 2 nodes 0.048. All
 but gemma4-moe and mixtral at NVFP4 are within the f32 tests' 2e-3 relative anyway. The test holds the
-cluster to 2e-3 relative plus a tenth of the format's own distance over the run; gemma4-moe at FP16 over
-3 nodes, whose near tie gives 2.29 against the format's 0.237, is left out of that bound by name and
-reason. (Per step rather than over the run the share reached 1.25 on gemma4-moe over 2 nodes: a
-step's sensitivity to the two perturbations differs.)
+cluster to 2e-3 relative plus a tenth of the format's own distance over the run. (It first left
+gemma4-moe at FP16 over 3 nodes out by name, and later gave node 0 1.25 times its staging so that 2
+nodes kept a split without a flip; both are gone: see below for what the test does now. Per step
+rather than over the run the share reached 1.25 on gemma4-moe over 2 nodes: a step's sensitivity to
+the two perturbations differs.)
 
 **A real model:** gemma-4-26b-a4b-nvfp4-gptq, 60 greedy tokens of the chat prompt, exact prefill
 everywhere (`AMQL_GPU_PREFILL=f32`), local workers on the one GPU, top logit ~20 per step:
@@ -1305,6 +1311,102 @@ everywhere (`AMQL_GPU_PREFILL=f32`), local workers on the one GPU, top logit ~20
 | 3 nodes against one engine, f32 KV | 60 of 60 | 0.0001 / 0 |
 
 The cluster at FP16 is nearer the single engine at FP16 than FP16 is to f32 KV, by 4-15 times.
+
+#### The near tie, measured: router scores on both engines
+
+The account above was inferred from picks; the router's scores were never read, and the 0.47 on the 2-node
+split that 1x staging plans had not been looked at. Measured with a temporary, environment-guarded tap
+(removed; what stayed is the internal `GpuEngine.SelectionProbe`, below): at every routing of both engines,
+every row's router input, the scores computed from it and the router's weights on the host as the router
+kernel computes them, and the picks. Prompt rows and steps, every layer. gemma4-moe, FP16 KV, the test's
+700-token prompt, 8 steps, exact prefill, 4,248 routed rows per run (6 layers x 708).
+
+**Reproduced:** 2 nodes, equal capacities, node 0 given 1x its staging (plan 03fb645c): prompt 0.002, steps
+0.12, **0.471**, then 0.0015-0.011 (bound 0.0354). 3 nodes with 1.25x staging (1b995c78, the plan the test
+left out): 0.12, **2.29**, then <= 0.011.
+
+**Where the engines first pick differently** (every layer, every prompt row and step compared; the same on
+both shapes): no row of layers 0-3 ever picks differently. The first is **layer 4, prompt row 23**:
+
+| | expert 3 | expert 4 | margin (3 minus 4) |
+|---|---|---|---|
+| single engine | 0.1098897 | 0.1098577 | +3.20e-5 (picks [2,3]) |
+| 2 nodes | 0.1098573 | 0.1098852 | -2.79e-5 (picks [2,4]) |
+| 3 nodes | 0.1098527 | 0.1098776 | -2.49e-5 (picks [2,4]) |
+
+The router input of that row (the residual entering layer 4's FFN) is 1.19e-3 apart over a norm of 12.2
+(relative 9.8e-5, largest element 3.5e-4) on 2 nodes, 9.8e-4 on 3; after the router's own norm and scale,
+|dxs| = 9.8e-5 / 8.2e-5 over 0.94. The perturbation of the margin this implies, (W3 - W4) . dxs from the
+router's weights and that difference, is **-5.99e-5** (2 nodes) / -5.68e-5 (3 nodes): about twice the
+margin, so the pick swaps. That perturbation is rounding: the largest router-score difference on any row
+before this one is 2.5e-4 (2 nodes) / 2.4e-4 (3 nodes). 3 nodes also swap layer 4's row 290 (margin
+4.0e-5, perturbation 1.1e-4). **It is a near tie.**
+
+**What follows from it:** row 23's FFN output changes by the swapped expert, so its keys and values in layer
+5 (full attention) do too. Every later prompt row reads them, and layer 5 then picks differently on rows 30,
+58 and 118 (and 406, 692 on 3 nodes) with margins of 3e-3 to 3e-2 against score differences of the same size:
+consequences, not rounding. The steps read those keys and values: their layer-5 router inputs are 13% apart
+(3 nodes, step 1: |dx| 1.50 over 11.6). On 2 nodes every step picks the same experts as the single engine:
+**the 0.47 is the prompt's changed keys and values, not a pick on that step.** On 3 nodes step 1 also picks
+[3,2] for [3,6] (margin 1.75e-2 against a perturbation of 1.77e-2 from that 13% difference), which takes the
+gap to 2.29. So the earlier account had the location wrong (not a rounding-sized difference flipping the
+last layer's pick on the step) and the mechanism right (a near tie).
+
+**No defect besides:** the cluster given the single engine's picks wherever its own differ (weighted from
+its own scores), the same runs, and a sweep of splits and prompts (node 0 with 1x its staging; seed 0 is the
+test's prompt, seeds 1 and 2 are 700 random tokens of the fixture's golden ids). Largest distance from the
+single engine over the run, own picks / picks held equal, and the rows whose set of picks differed in the
+run with its own picks (prompt / steps; later ones include consequences of the first):
+
+| capacities | seed 0 (bound 0.035) | seed 1 (bound 0.137) | seed 2 (bound 0.407) |
+|---|---|---|---|
+| 1:1 | 0.471 / 0.0114 (4 / 0) | 1.25 / 0.0058 (1 / 1) | 0.0071 / 0.0071 (1 / 0) |
+| 2:1 | 0.470 / 0.0065 (7 / 0) | 0.0035 / 0.0035 (0 / 0) | 0.0126 / 0.0126 (0 / 0) |
+| 1:2 | 0.471 / 0.0107 (4 / 0) | 1.25 / 0.0048 (1 / 1) | 0.0083 / 0.0083 (1 / 0) |
+| 3:1 | 0.469 / 0.0058 (4 / 0) | 0.0045 / 0.0045 (0 / 0) | 0.0100 / 0.0100 (0 / 0) |
+| 1:1:1 | 0.471 / 0.0106 (7 / 0) | 1.25 / 0.0051 (1 / 1) | 0.0053 / 0.0053 (1 / 0) |
+| 2:1:1 | 2.29 / 0.0112 (7 / 1) | 1.25 / 0.0057 (1 / 1) | 0.0082 / 0.0082 (1 / 0) |
+
+Also: 1:1 with 1.25x staging (78db7285, the split the test had been tuned back to) has no differing pick and
+is 0.0114; 1:1:1 with 1.25x is 2.29 / 0.0112. f32 KV (1:1 and 1:1:1): no differing pick, 2.7e-5 / 3.3e-5.
+Every first difference is a prompt row in layer 4 with a margin of 1e-5 to 4e-5 against a perturbation of
+2e-5 to 1.1e-4 (seed 1: row 591; seed 2: row 638, which moves nothing visible). With the picks held equal
+every shape is 0.0048-0.0126, the same as the runs where nothing flipped (0.0035-0.0126), under every bound:
+the only source of the large gaps is the swapped picks. Each forced run still has 2-7 rows whose margin is
+under twice their own score difference; 0-2 of them swap.
+
+**What the test does now** (`TensorParallelKvFormatTests`, 24 shapes, 2 and 3 nodes, node 0 given exactly
+its staging beside its share, none left out): `GpuEngine.SelectionProbe` (internal, test-only; every
+routing's scores and picks, steps run uncaptured while it is set; returned picks replace the engine's own)
+is set on the single engine and the cluster's coordinator. Each routing of the cluster is matched with the
+single engine's (in order, per layer; the test fails if the coordinator did not see every routing); where
+a row's set of picks differs, the cluster is given the single engine's and the row is checked to be a near
+tie: the single engine's margin between the swapped experts is below the cluster's perturbation of it,
+and that perturbation is no larger than twice the largest router-score difference on rows where the picks
+agreed in the same run. Both engines' picks are checked to be the top k of their own scores. The logits are
+then held to the same bound as before. Run: 24/24; gemma4-moe FP16 2 nodes 0.0114 (1 row given the single
+engine's picks: layer 4, row 23, margin 3.2e-5, perturbation 6.0e-5), 3 nodes 0.0106 (rows 23 and 290);
+gemma4-moe NVFP4 3 nodes 5 rows of layer 5 (margins 1.3e-3 to 3.0e-2 against perturbations 5e-3 to 4.2e-2,
+under twice that run's 3.5e-2 where the picks agreed: NVFP4's one-step moves are larger) and 0.0098; every
+other shape no differing row. Steps run uncaptured in this test while the probe is set; captured steps are
+covered by the other tensor-parallel tests.
+
+**On a real model:** gemma-4-26b-a4b-nvfp4-gptq, FP16 KV (the default), exact prefill on both, a 30-token chat
+prompt and 200 greedy tokens of the single engine, fed to the cluster (local workers on the one GPU, every
+layer's experts and the head divided: the coordinator routed all 6,030 routings, 30 layers x 201), picks
+compared at every routing, nothing forced:
+
+| | steps with another selection | that step | logits there: largest / top-token difference | other steps: largest (median) / top-token largest (median) | argmax differs |
+|---|---|---|---|---|---|
+| 2 nodes | 1 of 200 (prompt: 0 rows) | step 46, layer 27: expert 71 for 2, margin 1.0e-4, perturbation 1.2e-4 | 0.47 / 0.097 of 22.6 | 0.077 (0.003) / 0.008 (0.0004) | 0 of 201 |
+| 3 nodes | 2 of 200 (prompt: 0 rows) | step 26, layer 19: 113 for 65, margin 1.5e-5, perturbation 2.8e-5; step 46 as on 2 nodes (perturbation 2.6e-4) | 0.25 / 0.049; 0.47 / 0.100 | 0.090 (0.004) / 0.018 (0.0008) | 0 of 201 |
+
+The largest router-score difference where the picks agreed was 0.028 / 0.031 (of 128 experts, top 8). So on
+this model and prompt a near tie swaps one of the 8 experts on 1-2 steps in 200; the logits move by up to 0.47
+on those steps (the top token's by 0.1 of ~22), every greedy token is the same (so the free-running greedy text
+is too), and no prompt row swapped (a 30-token prompt; the fixture's 700-row prompts are where swaps reached
+later steps through the keys and values). One prompt and 200 tokens: how often a swap changes a token on other
+text was not measured.
 
 ### Built: speculative decoding (2026-12-02)
 
@@ -1834,7 +1936,10 @@ and `TensorParallelKvFormatTests`, whose coordinator gets 1.25 times its staging
 staging, gemma4-moe at FP16 over 2 nodes planned another split, on which the logits were 0.47 from the single
 engine against a bound of 0.035 (main's split passes; whether this one is a near tie between experts, as its
 summary describes for 3 nodes, was not examined), and 1.25 times gives back the split it tested before, checked
-by fingerprint (78db7285…). No shape changed in these three.
+by fingerprint (78db7285…). No shape changed in these three. (Since replaced: the 0.47 is a near tie in a
+prompt row's pick, measured with the router's scores, and the KV format test now holds the expert selection
+equal and checks each difference is a near tie, with node 0 given exactly its staging; see
+[the near tie, measured](#the-near-tie-measured-router-scores-on-both-engines).)
 
 #### Refusal codes
 
