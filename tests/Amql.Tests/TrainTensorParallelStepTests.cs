@@ -38,6 +38,15 @@ public class TrainTensorParallelStepTests
     /// </summary>
     internal const double UpdateTolerance = 3e-2;
 
+    /// <summary>
+    /// The weights a family's runs freeze: gemma4-moe's per-layer output scale, which is read
+    /// on the host (never differentiated, as on one node) and first loaded during a forward
+    /// pass, after the moments are allocated, so a single-node checkpoint of it fails with a
+    /// null first moment (a defect of single-node training at 2ee3fab, outside this work).
+    /// </summary>
+    internal static TrainSelection SelectionFor(string family) =>
+        family == "gemma4-moe" ? TrainSelection.From([], ["layer_scalar"]) : new TrainSelection();
+
     internal static TrainState RunTrainer(TrainableModel model, string family, string outDir, bool recompute, PauseControl? pause = null,
         TrainState? resume = null, Action<string, object>? log = null, int vocab = 120, Action<TrainOptions>? adjust = null)
     {
@@ -183,16 +192,29 @@ public class TrainTensorParallelStepTests
     [InlineData("qwen3", new[] { 1.0, 1.0, 1.0 }, false)]
     [InlineData("qwen3_5-gdn", new[] { 0.6, 1.0, 1.0 }, false)]
     [InlineData("llama-bias", new[] { 1.0, 1.0 }, true)]
-    [InlineData("mixtral", new[] { 1.0, 1.0 }, true)]
-    public async Task Steps_Match_Single_Node(string family, double[] shape, bool recompute)
+    [InlineData("mixtral", new[] { 1.0, 1.0 }, true)]                // routed experts
+    [InlineData("gemma4-moe", new[] { 1.0, 1.0, 1.0 }, true, 1e-4)]  // routed experts beside a dense FFN, whole on a worker (ε: see below)
+    public async Task Steps_Match_Single_Node(string family, double[] shape, bool recompute, double epsilon = 1e-8)
     {
+        // AdamW's ε. With the default 1e-8, an element whose gradient is about ε in size
+        // (|g| ~ 1e-8, where the two runs' rounding of g, ~1e-4 of the weight's largest
+        // gradient, is as large as g) moves by a different fraction of the learning rate in
+        // the first step; on gemma4-moe (a deeper model with larger rounding) that left
+        // weights up to 1.25e-3 apart after step 1, all at elements with |g| below 3e-8, with
+        // no expert choice changed (1,440 checked), and the step-2 gradient norms 3.4e-4
+        // apart, beyond the 1e-4 below. Given the same weights its gradients agree within
+        // 8.4e-5. With ε = 1e-4, far above the rounding of g, the update's sensitivity
+        // lr·δg/ε is bounded and the trajectories stay within tolerance; this is what the
+        // gemma4-moe case checks, and the default-ε trajectory difference is reported in
+        // docs/tensor-parallel-training-review.md, not asserted.
         await using var rig = new Rig(family);
-        var selection = new TrainSelection();
+        var selection = SelectionFor(family);
         var cluster = await rig.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
         cluster.Model.RecomputeLayers = recompute;
         using var local = rig.Local(new CpuBackend(2), selection, recompute: recompute);
-        var expected = RunTrainer(local, family, Path.Combine(rig.Scratch, "local"), recompute);
-        var got = RunTrainer(cluster.Model, family, Path.Combine(rig.Scratch, "tp"), recompute);
+        void Epsilon(TrainOptions o) => o.Epsilon = epsilon;
+        var expected = RunTrainer(local, family, Path.Combine(rig.Scratch, "local"), recompute, adjust: Epsilon);
+        var got = RunTrainer(cluster.Model, family, Path.Combine(rig.Scratch, "tp"), recompute, adjust: Epsilon);
         Assert.Equal(expected.History.Count, got.History.Count);
         for (int i = 0; i < expected.History.Count; i++)
         {

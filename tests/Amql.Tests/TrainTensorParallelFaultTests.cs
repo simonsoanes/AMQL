@@ -66,6 +66,117 @@ public class TrainTensorParallelFaultTests
         AssertRefusesEverything(cluster, batch, cluster.Keys.First(k => cluster.Holders(k).Any(h => h.Node == 1)));
     }
 
+    /// <summary>
+    /// A gradient that is not finite on one worker only, while the loss is finite (an
+    /// element of one of its weights' gradients made NaN after its backward): the norm across
+    /// the nodes is not finite, the step is dropped on every node, and no weight or moment on
+    /// any node changes.
+    /// </summary>
+    [Fact]
+    public async Task A_Non_Finite_Gradient_On_A_Worker_Alone_Drops_The_Step_Everywhere()
+    {
+        await using var rig = new Rig("qwen3");
+        var hooks = new ShardWorkerHooks
+        {
+            After = (op, model) =>
+            {
+                if (op == ShardOp.Backward)
+                {
+                    var p = model.Parameters.Trainable.First();
+                    var g = p.Grad!.ToArray();
+                    g[0] = float.NaN;
+                    model.Backend.Upload(p.Grad!, g);
+                }
+            },
+        };
+        var cluster = await rig.Form([1.0, 1.0, 1.0], new CpuBackend(2), _ => new CpuBackend(2), new TrainSelection(),
+            hooks: node => node == 2 ? hooks : null);
+        var before = cluster.Keys.ToDictionary(k => k, k => cluster.Holders(k).Select(h => cluster.Read(h.Node, k, "value")).ToList());
+        var options = TrainLocalIdentityTests.Options(0.05, true, []);
+        options.Steps = 1;
+        options.EvalEvery = 0;
+        var log = new List<(string Kind, object Payload)>();
+        var done = new Trainer(cluster.Model, new TrainState { Model = "qwen3", Options = options }, TrainLocalIdentityTests.Sequences(5, 10, 13, 120),
+            [], Path.Combine(rig.Scratch, "run"), (kind, payload) => log.Add((kind, payload))).Run(new PauseControl());
+        var skip = log.Single(l => l.Kind == "skip").Payload.ToString()!;
+        _output.WriteLine(skip);
+        Assert.Matches(@"loss \d+\.\d+", skip);      // the loss itself was finite
+        Assert.Contains("|g| NaN", skip);
+        Assert.DoesNotContain(log, l => l.Kind == "step");
+        Assert.Equal(1, done.Step);
+        foreach (var key in cluster.Keys.Where(k => cluster.Holders(k)[0].Param.Trainable))
+        {
+            var holders = cluster.Holders(key);
+            for (int i = 0; i < holders.Count; i++)
+            {
+                Assert.Equal(before[key][i], cluster.Read(holders[i].Node, key, "value"));
+                Assert.All(cluster.Read(holders[i].Node, key, "m"), m => Assert.Equal(0f, m));
+                Assert.All(cluster.Read(holders[i].Node, key, "v"), v => Assert.Equal(0f, v));
+            }
+        }
+    }
+
+    /// <summary>
+    /// A worker lost while it applies a step (it dies on its second Apply, before answering;
+    /// the coordinator has already stepped its own weights): the run stops with a
+    /// <see cref="TpException"/>, the last checkpoint (step 1) is byte for byte the one an
+    /// unbroken run writes at step 1, and a resume from it on a new cluster ends bit-identical
+    /// to the unbroken run.
+    /// </summary>
+    [Fact]
+    public async Task A_Node_Lost_During_Apply_Resumes_From_The_Last_Checkpoint()
+    {
+        double[] shape = [1.0, 1.0, 1.0];
+        var selection = new TrainSelection();
+        await using var scratch = new Rig("qwen3");
+        string unbrokenDir = Path.Combine(scratch.Scratch, "unbroken"), lostDir = Path.Combine(scratch.Scratch, "lost");
+        TrainOptions Options()
+        {
+            var o = TrainLocalIdentityTests.Options(0.05, true, []);
+            (o.SaveEvery, o.Keep) = (1, 10);
+            return o;
+        }
+        TrainState Run(TrainableModel model, string dir, TrainState? resume = null) =>
+            new Trainer(model, resume ?? new TrainState { Model = "qwen3", Options = Options() }, TrainLocalIdentityTests.Sequences(5, 10, 13, 120),
+                TrainLocalIdentityTests.Sequences(6, 3, 13, 120), dir, (_, _) => { }).Run(new PauseControl());
+        TrainState unbroken;
+        Dictionary<string, float[]> unbrokenWeights;
+        {
+            await using var r = new Rig("qwen3");
+            var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
+            unbroken = Run(c.Model, unbrokenDir);
+            unbrokenWeights = c.Keys.Where(k => c.Holders(k)[0].Param.Trainable).ToDictionary(k => k, k => c.Assemble(k, "value"));
+        }
+        {
+            int applies = 0;
+            var dies = new ShardWorkerHooks { DieBefore = op => op == ShardOp.Apply && ++applies == 2 };
+            await using var r = new Rig("qwen3");
+            var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection, hooks: node => node == 2 ? dies : null);
+            var e = await Assert.ThrowsAsync<TpException>(() => Task.Run(() => Run(c.Model, lostDir)));
+            _output.WriteLine($"the run stopped: {e.Message}");
+            Assert.Equal(2, applies);
+        }
+        string latest = Trainer.LatestCheckpoint(lostDir)!;
+        Assert.EndsWith("step-0000001", latest);
+        string unbrokenStep1 = Path.Combine(unbrokenDir, Trainer.CheckpointDir, "step-0000001");
+        foreach (var file in new[] { Trainer.WeightsFile, Trainer.OptimizerFile, Trainer.ShardPlanFile })
+        {
+            Assert.Equal(File.ReadAllBytes(Path.Combine(unbrokenStep1, file)), File.ReadAllBytes(Path.Combine(latest, file)));
+        }
+        {
+            await using var r = new Rig("qwen3");
+            var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
+            Trainer.Restore(c.Model, latest, moments: true);
+            var resumed = Run(c.Model, lostDir, Trainer.ReadState(latest));
+            Assert.True(resumed.Finished);
+            Assert.Equal(unbroken.History.Select(h => BitConverter.DoubleToInt64Bits(h.Loss)), resumed.History.Select(h => BitConverter.DoubleToInt64Bits(h.Loss)));
+            foreach (var (key, w) in unbrokenWeights)
+            {
+                Assert.Equal(w, c.Assemble(key, "value"));
+            }
+        }
+    }
+
     /// <summary>An answer that names another request (its kind, or its sequence number) is
     /// refused and fails the cluster.</summary>
     [Theory]

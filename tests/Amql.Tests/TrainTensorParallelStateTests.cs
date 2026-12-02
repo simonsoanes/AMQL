@@ -107,26 +107,29 @@ public class TrainTensorParallelStateTests
     /// checkpoint is the single-node format (whole weights) with the shard plan beside it; a
     /// different plan and a single node both refuse it.
     /// </summary>
-    [Fact]
-    public async Task Pause_And_Resume_Across_Nodes_Is_Exact()
+    [Theory]
+    [InlineData("qwen3")]
+    [InlineData("mixtral")]      // routed experts
+    [InlineData("gemma4-moe")]   // routed experts beside a dense FFN
+    public async Task Pause_And_Resume_Across_Nodes_Is_Exact(string family)
     {
         double[] shape = [1.0, 1.0, 1.0];
-        var selection = new TrainSelection();
-        await using var rig = new Rig("qwen3");
+        var selection = SelectionFor(family);
+        await using var rig = new Rig(family);
         string unbrokenDir = Path.Combine(rig.Scratch, "unbroken"), pausedDir = Path.Combine(rig.Scratch, "paused");
         TrainState unbroken;
         Dictionary<string, float[][]> unbrokenTensors;
         {
-            await using var r = new Rig("qwen3");
+            await using var r = new Rig(family);
             var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
-            unbroken = RunTrainer(c.Model, "qwen3", unbrokenDir, true);
+            unbroken = RunTrainer(c.Model, family, unbrokenDir, true);
             unbrokenTensors = c.Keys.Where(k => c.Holders(k)[0].Param.Trainable)
                 .ToDictionary(k => k, k => new[] { c.Assemble(k, "value"), c.Assemble(k, "m"), c.Assemble(k, "v") });
         }
         {
-            await using var r = new Rig("qwen3");
+            await using var r = new Rig(family);
             var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
-            var paused = RunTrainer(c.Model, "qwen3", pausedDir, true, log: (kind, payload) =>
+            var paused = RunTrainer(c.Model, family, pausedDir, true, log: (kind, payload) =>
             {
                 if (kind == "step" && ((StepRecord)payload).Step == 2)
                 {
@@ -146,17 +149,17 @@ public class TrainTensorParallelStateTests
         }
         {
             // So does another split.
-            await using var r = new Rig("qwen3");
+            await using var r = new Rig(family);
             var c = await r.Form([3.0, 1.0], new CpuBackend(2), _ => new CpuBackend(2), selection);
             Assert.Contains("shard plan", Assert.Throws<InvalidDataException>(() => Trainer.Restore(c.Model, latest, moments: true)).Message);
         }
         {
-            await using var r = new Rig("qwen3");
+            await using var r = new Rig(family);
             var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
             Trainer.Restore(c.Model, latest, moments: true);
             var state = Trainer.ReadState(latest);
             state.StoppedBecause = null;
-            var resumed = RunTrainer(c.Model, "qwen3", pausedDir, true, resume: state);
+            var resumed = RunTrainer(c.Model, family, pausedDir, true, resume: state);
             Assert.True(resumed.Finished);
             Assert.Equal(unbroken.History.Select(h => BitConverter.DoubleToInt64Bits(h.Loss)), resumed.History.Select(h => BitConverter.DoubleToInt64Bits(h.Loss)));
             foreach (var (key, tensors) in unbrokenTensors)
@@ -168,7 +171,7 @@ public class TrainTensorParallelStateTests
         }
         // The checkpoint is the single-node format: the ordinary export reads it.
         string patch = Path.Combine(rig.Scratch, "from-checkpoint.safetensors");
-        Assert.True(Trainer.ExportPatch(Trainer.LatestCheckpoint(pausedDir)!, rig.Store, patch, "qwen3") > 0);
+        Assert.True(Trainer.ExportPatch(Trainer.LatestCheckpoint(pausedDir)!, rig.Store, patch, family) > 0);
     }
 
     /// <summary>
