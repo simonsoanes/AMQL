@@ -216,13 +216,22 @@ public sealed partial class GpuEngine : IDisposable
                     ShardUploadLayer(weights, shard, i, _layers[i]);
                 }
             }
-            // A distributed model has no drafter: it would need a pass of its own over every node.
+            // A distributed model's drafter runs whole on its coordinator, shaped by the full plan
+            // (GpuEngine.Speculation.cs); its workers load none.
             if (shard is null)
             {
                 _mtp = Environment.GetEnvironmentVariable("AMQL_MTP") is "0" ? null : MtpDevice.TryUpload(this, weights, plan);
                 if (Environment.GetEnvironmentVariable("AMQL_MTP") is not "0")
                 {
                     _drafter = DrafterDevice.TryUpload(this, weights, plan.Drafter);
+                }
+            }
+            else if (shard.IsCoordinator && Environment.GetEnvironmentVariable("AMQL_MTP") is not "0")
+            {
+                _mtp = MtpDevice.TryUpload(this, weights, shard.Full);
+                if (DrafterReadsHere(shard, shard.Full.Drafter))
+                {
+                    _drafter = DrafterDevice.TryUpload(this, weights, shard.Full.Drafter);
                 }
             }
             FinishDeferredReads();
@@ -1802,15 +1811,26 @@ public sealed partial class GpuEngine : IDisposable
         if (_drafter is not null)
         {
             Marshal.WriteInt32(_hostDrafts, DraftTokenAt, token);
-            Pass(seq, count + 32, () => DraftShared(seq, count));
+            if (_embed is null)
+            {
+                DraftShared(seq, count);   // a distributed coordinator reading rows on the host between drafts: not captured
+            }
+            else
+            {
+                Pass(seq, count + 32, () => DraftShared(seq, count));
+            }
         }
         else
         {
             Check(Native.amqe_set_int(_engine, _mtpTok, token), "draft");
+            if (_embed is null)
+            {
+                Marshal.WriteInt32(_hostDrafts, DraftTokenAt, token);   // the first draft's lookup on the host
+            }
             for (int i = 0; i < count; i++)
             {
                 MtpPass(seq, 1, _mtpTok + i * 4, i == 0 ? seq.MtpPending : _mtpH, IntPtr.Zero, seq.Position - 1 + i,
-                    draftTo: _drafts + i * 4, nextToken: _mtpTok + (i + 1) * 4);
+                    draftTo: _drafts + i * 4, nextToken: _mtpTok + (i + 1) * 4, hostTokens: i == 0 ? _hostDrafts + DraftTokenAt : IntPtr.Zero);
             }
         }
         Check(Native.amqe_copy_async(_engine, _hostDrafts, _drafts, 2 * MaxDrafts * 4, 2), "draft");
@@ -1841,12 +1861,12 @@ public sealed partial class GpuEngine : IDisposable
         {
             if (rows > 1)
             {
-                MtpPass(seq, rows - 1, _tokens + 4, _hfin, _hfin + _hidden * 4, 0);
+                MtpPass(seq, rows - 1, _tokens + 4, _hfin, _hfin + _hidden * 4, 0, hostTokens: HostTokens(4));
             }
         }
         else
         {
-            MtpPass(seq, rows, _tokens, seq.MtpPending, _hfin, from - 1);
+            MtpPass(seq, rows, _tokens, seq.MtpPending, _hfin, from - 1, hostTokens: HostTokens(0));
         }
         Check(Native.amqe_copy_async(_engine, seq.MtpPending, _hfin + (nint)((long)(rows - 1) * _hidden * 4), (nuint)(_hidden * 4), 3), "mtp");
     }
@@ -1858,13 +1878,15 @@ public sealed partial class GpuEngine : IDisposable
     /// <paramref name="draftTo"/>, the last row goes on through the drafter's norm
     /// and the head, and its argmax is written there and to <paramref name="nextToken"/>,
     /// its normed hidden state to <c>_mtpH</c>.</summary>
+    /// <param name="hostTokens">The tokens on the host, for a distributed coordinator that looks
+    /// the embedding up there (zero: read back from <paramref name="tokens"/> when needed).</param>
     private void MtpPass(GpuSequence seq, int rows, IntPtr tokens, IntPtr hidden0, IntPtr hiddenRest, int pos,
-        IntPtr draftTo = default, IntPtr nextToken = default)
+        IntPtr draftTo = default, IntPtr nextToken = default, IntPtr hostTokens = default)
     {
         var m = _mtp!;
         int h = _hidden;
         long ld = 2L * h;
-        Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, tokens, rows, h, _embedScale, _hasEmbedScale ? 1 : 0, _hn), "mtp embed");
+        EmbedRows(tokens, hostTokens, rows, _hn, "mtp embed");   // amqe_embed over the device table, or rows read on the host
         Check(Native.amqe_norm(_engine, _hn, h, _cat, ld, rows, h, m.PreEmbed.W, m.PreEmbed.Off, m.PreEmbed.B, m.PreEmbed.Eps, m.PreEmbed.Kind), "mtp norm");
         Check(Native.amqe_norm(_engine, hidden0, h, _cat + h * 4, ld, 1, h, m.PreHidden.W, m.PreHidden.Off, m.PreHidden.B, m.PreHidden.Eps, m.PreHidden.Kind), "mtp norm");
         if (rows > 1)
@@ -1882,7 +1904,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             Check(Native.amqe_norm(_engine, _x + (nint)((long)(rows - 1) * h * 4), h, _mtpH, h, 1, h,
                 m.Norm.W, m.Norm.Off, m.Norm.B, m.Norm.Eps, m.Norm.Kind), "mtp norm");
-            Linear(_head, _mtpH, h, 1, _mtpLogits, _vocab, IntPtr.Zero, n: DraftVocab);
+            DraftHeadRows();   // the shared head's first DraftVocab rows; a divided head's over the links
             Check(Native.amqe_draft_pick(_engine, _mtpLogits, DraftVocab, draftTo, nextToken, draftTo + MaxDrafts * 4), "mtp argmax");
         }
     }

@@ -318,11 +318,13 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 Settings = TpComputation.Settings, Context = TpContext.Of(context), Lineage = options.Lineage,
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
                 Divisions = (int)plan.Divisions, SideBytes = side, HeadDivided = plan.Head is not null,
+                DrafterBytes = plan.DrafterBytes, CoordinatorMixers = [.. plan.CoordinatorMixers],
             }, patchBytes, rows, hidden, TpWire.ReplyBeyondBytes(plan, full, rows, p.Node), ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
                 p.HoldsAny = plan.HoldsAny(p.Node);
+                p.HeadRows = plan.HeadRows(p.Node);   // a draft's head asks only those below its vocabulary
             }
             send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden, side));
             foreach (var p in connected)
@@ -402,7 +404,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         // Whether any operator the plan places has 4-bit weights (seen as the planner counts them).
         bool fourBit = false;
         var bytesOf = DeviceBytes(store, patch);
-        var plan = ShardPlanner.Build(full, capacities, new ShardOptions
+        var shardOptions = new ShardOptions
         {
             PlannedContext = plannedContext,
             PlannedSequences = Math.Max(1, options.PlannedSequences),
@@ -415,6 +417,25 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             },
             SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
             Divisions = options.Divisions,
+        };
+        // The drafter runs whole on the coordinator: a fixed piece of its capacity, and the layers
+        // whose caches it reads whole there (docs/tensor-parallel.md, "Built: speculative decoding").
+        var (drafterBytes, drafterMixers, drafter) = GpuEngine.DrafterPieces(full, store, bytesOf, shardOptions);
+        if (drafter is not null)
+        {
+            options.Log?.Invoke($"tp: the coordinator runs {drafter}: {drafterBytes / 1e9:F2} GB of its capacity");
+        }
+        var plan = ShardPlanner.Build(full, capacities, new ShardOptions
+        {
+            PlannedContext = shardOptions.PlannedContext,
+            PlannedSequences = shardOptions.PlannedSequences,
+            KvFormat = shardOptions.KvFormat,
+            VocabularyUnitRows = shardOptions.VocabularyUnitRows,
+            BytesOf = shardOptions.BytesOf,
+            SliceRefusal = shardOptions.SliceRefusal,
+            Divisions = shardOptions.Divisions,
+            DrafterBytes = drafterBytes,
+            CoordinatorMixers = drafterMixers,
         });
         exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
         if (exactPrefill)

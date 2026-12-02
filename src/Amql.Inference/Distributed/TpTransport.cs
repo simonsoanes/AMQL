@@ -42,6 +42,10 @@ internal static class TpWire
     /// <summary>The "layer" a divided head's exchange is labelled with (it follows every layer).</summary>
     public const int HeadLayer = -1;
 
+    /// <summary>The "layer" of a draft's row through a divided head (<see cref="TpCallKind.DraftHead"/>):
+    /// a normed row in, a holder's logits below the draft vocabulary out.</summary>
+    public const int DraftHeadLayer = -2;
+
     /// <summary>The most rows a pass scores: a batch (<see cref="GpuEngine.MaxBatch"/>) or a verify
     /// (<see cref="GpuEngine.MaxDrafts"/> drafts and the chosen token).</summary>
     public const int MaxHeadRows = 8;

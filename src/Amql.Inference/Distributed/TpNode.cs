@@ -763,8 +763,15 @@ internal sealed class TpJoin
     // Whether the coordinator's plan divides the head by vocabulary (VocabularyUnitRows rows a unit).
     public bool HeadDivided { get; set; }
 
+    // The drafter the coordinator runs beside the model: its fixed bytes there, and the layers whose
+    // mixer stays whole there (it reads their caches). Absent (0, none) from a join without one.
+    public long DrafterBytes { get; set; }
+    public int[] CoordinatorMixers { get; set; } = [];
+
     public ShardOptions Options(OperandStore store, WeightPatch? patch) => new()
     {
+        DrafterBytes = DrafterBytes,
+        CoordinatorMixers = CoordinatorMixers ?? [],
         PlannedContext = PlannedContext,
         PlannedSequences = PlannedSequences,
         KvFormat = KvFormat,
