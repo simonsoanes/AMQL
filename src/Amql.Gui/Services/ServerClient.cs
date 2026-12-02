@@ -8,8 +8,8 @@ using System.Text.Json.Serialization;
 
 namespace Amql.Gui.Services;
 
-/// <summary>Talks to a running amql-server: health, status and chat.</summary>
-public sealed class ServerClient
+/// <summary>Talks to a running amql-server: health, status and chat, and (ServerClient.Cluster.cs) its clusters.</summary>
+public sealed partial class ServerClient
 {
     private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
 
@@ -21,15 +21,20 @@ public sealed class ServerClient
 
     private readonly string _baseUrl;
     private readonly string _apiKey;
+    private readonly HttpClient _http;
 
     public ServerClient(string baseUrl, string apiKey)
+        : this(baseUrl, apiKey, Http)
+    {
+    }
+
+    /// <summary>A client over its own <see cref="HttpClient"/> (tests give one over a stub handler).</summary>
+    public ServerClient(string baseUrl, string apiKey, HttpClient http)
     {
         _baseUrl = baseUrl.TrimEnd('/');
         _apiKey = apiKey?.Trim() ?? string.Empty;
+        _http = http;
     }
-
-    public static ServerClient ForRunningServer() =>
-        new(ServerController.Instance.BaseUrl, ServerController.Instance.ApiKey);
 
     private HttpRequestMessage Request(HttpMethod method, string path)
     {
@@ -62,7 +67,7 @@ public sealed class ServerClient
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             cts.CancelAfter(TimeSpan.FromSeconds(3));
-            using var response = await Http.SendAsync(Request(HttpMethod.Get, "/amql/status"), cts.Token);
+            using var response = await _http.SendAsync(Request(HttpMethod.Get, "/amql/status"), cts.Token);
             if (!response.IsSuccessStatusCode)
             {
                 return null;
@@ -79,7 +84,7 @@ public sealed class ServerClient
     /// <summary>The ids and capabilities of the loaded models.</summary>
     public async Task<List<(string Id, string[] Capabilities)>> GetModelsAsync(CancellationToken cancel = default)
     {
-        using var response = await Http.SendAsync(Request(HttpMethod.Get, "/v1/models"), cancel);
+        using var response = await _http.SendAsync(Request(HttpMethod.Get, "/v1/models"), cancel);
         response.EnsureSuccessStatusCode();
         var doc = JsonNode.Parse(await response.Content.ReadAsStringAsync(cancel));
         return doc?["data"]?.AsArray()
@@ -99,7 +104,7 @@ public sealed class ServerClient
         body["stream_options"] = new JsonObject { ["include_usage"] = true };
         var request = Request(HttpMethod.Post, "/v1/chat/completions");
         request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
         if (!response.IsSuccessStatusCode)
         {
             string text = await response.Content.ReadAsStringAsync(cancel);
@@ -163,7 +168,7 @@ public sealed class ServerClient
     {
         var request = Request(HttpMethod.Post, path);
         request.Content = new StringContent(json, Encoding.UTF8, "application/json");
-        using var response = await Http.SendAsync(request, cancel);
+        using var response = await _http.SendAsync(request, cancel);
         string text = await response.Content.ReadAsStringAsync(cancel);
         try
         {
