@@ -280,13 +280,21 @@ public class TensorParallelVocabularyTests : IDisposable
         // routers beside divided experts (a plan where node 0's share is too small for the table).
         long fixedOnly = ShardPlanner.Build(plan, [total, total * 1000], options).FixedBytes;
         Assert.True(fixedOnly >= NormBytes(plan));
+        // The coordinator's staging buffers, counted on node 0 (ShardPlanner.StagingBytes): fixed pieces too, and
+        // large beside these tiny models' weights.
+        long staging = ShardPlanner.StagingBytes(plan, shape.Length,
+            new ShardOptions { ExchangeBytes = (long)GpuEngine.ChunkRowsFor(plan) * plan.HiddenSize * 4 });
         if (none)
         {
-            capacities[0] = fixedOnly;   // the fixed pieces and nothing else
+            capacities[0] = fixedOnly + staging;   // the fixed pieces and nothing else
         }
         else if (variant.Contains("small"))
         {
-            capacities[0] += fixedOnly;  // a sliver beyond them
+            capacities[0] += (fixedOnly + staging) * 3 / 2;  // a sliver beyond them (its target must clear them)
+        }
+        else
+        {
+            capacities[0] += staging;
         }
         var nodes = new List<TpNode>();
         double worst = 0;
@@ -311,7 +319,7 @@ public class TensorParallelVocabularyTests : IDisposable
                     Assert.Equal(2, cluster.Plan.HeadHolders().Count());   // logits from two workers, in any order
                 }
                 Assert.False(head.EmbeddingOnDevice);
-                Assert.Equal(fixedOnly, cluster.Plan.Bytes[0]);
+                Assert.Equal(fixedOnly + staging, cluster.Plan.Bytes[0]);
             }
             if (variant.Contains("small"))
             {

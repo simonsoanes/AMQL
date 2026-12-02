@@ -1306,13 +1306,16 @@ public class TensorParallelTests
         var full = Planner.Plan(container, "target", store);
         var caps = Enumerable.Repeat(1L << 30, nodes).ToArray();
         long exchange = Exchange(container, store);
-        var counted = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange });
-        var none = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32" });
+        // The head whole on node 0, so the fixed bytes differ by the staging alone (with the head divided, a
+        // coordinator's embedding goes to its device only when it fits beside its fixed bytes, staging included).
+        const ShardDivisions whole = ShardDivisions.All & ~ShardDivisions.Vocabulary;
+        var counted = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange, Divisions = whole });
+        var none = ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", Divisions = whole });
         Assert.Equal(buffers * exchange, ShardPlanner.StagingBytes(full, nodes, new ShardOptions { ExchangeBytes = exchange }));
         Assert.Equal(none.FixedBytes + buffers * exchange, counted.FixedBytes);
         Assert.Equal(none.Bytes.Sum() + buffers * exchange, counted.Bytes.Sum());
         // The same options give the same plan on every node (deterministic).
-        Assert.Equal(counted.Fingerprint, ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange }).Fingerprint);
+        Assert.Equal(counted.Fingerprint, ShardPlanner.Build(full, caps, new ShardOptions { PlannedContext = 512, KvFormat = "f32", ExchangeBytes = exchange, Divisions = whole }).Fingerprint);
         // Training's options (no exchange size, no divisions) count none: its plans are as before.
         var training = new ShardOptions { PlannedContext = 512, KvFormat = "f32", Divisions = ShardDivisions.None };
         Assert.Equal(0, ShardPlanner.StagingBytes(full, nodes, training));
@@ -1673,7 +1676,7 @@ public class TensorParallelGpuTests : IDisposable
         { "gemma4-moe", new[] { 1.0, 1.0 }, null, ShardDivisions.All },        // experts and the dense FFN beside them in two
         { "gemma4-moe", new[] { 3.0, 1.0 }, null, ShardDivisions.All },        // uneven
         { "gemma4-moe", new[] { 0.4, 1.0, 1.0 }, null, ShardDivisions.All },   // a coordinator holding few or none
-        { "gemma4-moe", new[] { 1.0, 1.0, 0.15 }, null, ShardDivisions.All },  // a small node holding no experts
+        { "gemma4-moe", new[] { 1.0, 1.0, 0.1 }, null, ShardDivisions.All },   // a small node holding no experts (0.15 before the staging buffers were counted on node 0)
         { "gemma4-moe", new[] { 1.0, 1.0 }, "nvfp4", ShardDivisions.All },     // 4-bit experts
         { "qwen3_moe", new[] { 1.0, 1.0 }, null, ShardDivisions.All },         // experts alone, normalised over the picks
         { "qwen3_moe", new[] { 1.0, 1.0, 1.0 }, null, ShardDivisions.All },
@@ -1707,6 +1710,10 @@ public class TensorParallelGpuTests : IDisposable
         long total = ShardPlanner.Build(plan, [long.MaxValue / 4],
             new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store), Divisions = divisions }).Bytes[0];
         var capacities = shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
+        // The coordinator's staging buffers (counted on node 0, ShardPlanner.StagingBytes) on top of its share: they are
+        // large beside these tiny models' weights.
+        capacities[0] += ShardPlanner.StagingBytes(plan, shape.Length,
+            new ShardOptions { Divisions = divisions, ExchangeBytes = (long)GpuEngine.ChunkRowsFor(plan) * plan.HiddenSize * 4 });
         var nodes = new List<TpNode>();
         try
         {

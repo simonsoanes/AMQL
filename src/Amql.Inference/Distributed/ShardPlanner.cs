@@ -45,7 +45,8 @@ public static class ShardPlanner
         int nodes = capacities.Count;
         var caps = capacities.ToArray();
         var ops = Operators(plan, options);
-        long fixedBytes = FixedBytes(plan, options);
+        long staging = StagingBytes(plan, nodes, options);
+        long fixedBytes = FixedBytes(plan, options) + staging;
         long capacity = caps.Sum();
         // The head by vocabulary (a divisible operator placed after the layers' operators), and
         // an untied embedding on the coordinator's device only when its share has room for it.
@@ -56,9 +57,8 @@ public static class ShardPlanner
             && (headWhole = WholeHeadReason(output, options)) is null)
         {
             headOp = HeadOperator(output, options);
-            (fixedBytes, embeddingOnDevice) = VocabularyFixedBytes(plan, options, ops.Sum(o => o.Bytes) + headOp.Bytes, caps);
+            (fixedBytes, embeddingOnDevice) = VocabularyFixedBytes(plan, options, ops.Sum(o => o.Bytes) + headOp.Bytes, caps, staging);
         }
-        fixedBytes += StagingBytes(plan, nodes, options);
         long total = fixedBytes + ops.Sum(o => o.Bytes) + (headOp?.Bytes ?? 0);
         if (total > capacity)
         {
@@ -243,9 +243,10 @@ public static class ShardPlanner
     /// are read on the host (no device bytes) and it is out of the total. A tied table is the
     /// head's rows, in no fixed piece.
     /// </summary>
-    private static (long Bytes, bool EmbeddingOnDevice) VocabularyFixedBytes(ComponentOpPlan plan, ShardOptions o, long placed, long[] caps)
+    private static (long Bytes, bool EmbeddingOnDevice) VocabularyFixedBytes(ComponentOpPlan plan, ShardOptions o, long placed, long[] caps,
+        long staging)
     {
-        long norms = NormBytes(plan.FinalNorm);
+        long norms = NormBytes(plan.FinalNorm) + staging;   // with the staging buffers, the coordinator's other fixed bytes
         foreach (var l in plan.Layers)
         {
             norms += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);

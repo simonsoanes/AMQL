@@ -1300,7 +1300,12 @@ be, from the node count, the model and the options alone, so the coordinator and
 set `ShardOptions.ExchangeBytes` from the chunk rows and hidden size the join already carries) plan the same
 and their fingerprints agree. Training never sets `ExchangeBytes` (zero counts none), so its plans are
 unchanged; the `Train*` tests pass as they were. Sizes: 5 MiB a buffer for the 4B (512 rows × 2,560); the
-3-node 4B's plan moved by one unit (node 1 2.92 GB, was 2.91). Test:
+3-node 4B's plan moved by one unit (node 1 2.92 GB, was 2.91). With the head divided, an untied embedding goes
+to node 0's device only when it fits within node 0's target beside its fixed bytes, the staging included. On the
+test fixtures (hidden sizes of 64 or so) the buffers are as large as the weights, so the GPU tests now give node 0
+its staging on top of its share, and two shapes changed to keep what they test: the small node of the experts'
+1:1:0.15 is now 1:1:0.1 (so it still holds none of some layer's experts), and the vocabulary tests' small
+coordinator gets 1.5 times its fixed bytes beyond its share. Test:
 `TensorParallelTests.The_Coordinators_Staging_Buffers_Are_Counted_On_Node_0` (2, 3 and 5 nodes; with experts
 beside a dense FFN; training's options count none).
 
