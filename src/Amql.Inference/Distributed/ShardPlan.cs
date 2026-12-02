@@ -83,10 +83,29 @@ public enum ShardDivisions
     All = Experts | IndexedAttention | LinearAttention | Vocabulary,
 }
 
+/// <summary>
+/// The head divided by vocabulary rows (docs/tensor-parallel.md, "The head and the embedding,
+/// by vocabulary"): units of <see cref="ShardPlan.VocabularyUnitRows"/> stored rows of the
+/// projection, the last one shorter; a padded table's rows past <see cref="Rows"/> are in no
+/// unit (never read, never scored).
+/// </summary>
+/// <param name="Operator">The head as a divisible operator (its <see cref="ShardOperator.Layer"/> is
+/// -1: it is in no layer, and runs after every layer); not in <see cref="ShardPlan.Operators"/>.</param>
+/// <param name="Shards">Each node's units.</param>
+/// <param name="Rows">The scored vocabulary.</param>
+/// <param name="EmbeddingOnDevice">An untied embedding table on the coordinator's device; false
+/// when it is read a row at a time on the host (no device bytes), and always false for a tied
+/// table, whose rows are the head's.</param>
+public sealed record ShardHead(ShardOperator Operator, OperatorShard[] Shards, int Rows, bool EmbeddingOnDevice);
+
 /// <summary>Planning settings: the context each node's KV share is sized for, the KV
 /// format, the FFN unit, and how bytes are counted.</summary>
 public sealed class ShardOptions
 {
+    /// <summary>Stored vocabulary rows per unit of a divided head (1,024; tests of small
+    /// vocabularies take fewer).</summary>
+    public int VocabularyUnitRows { get; init; } = ShardPlan.VocabularyUnitRows;
+
     /// <summary>Which second-round divisions the plan may make (every one, for inference;
     /// training passes none, so its plans keep those operators whole).</summary>
     public ShardDivisions Divisions { get; init; } =
@@ -119,15 +138,16 @@ public sealed class ShardOptions
 
 /// <summary>
 /// Which node holds which part of every layer's mixer and FFN (see
-/// docs/tensor-parallel.md, "Capacity"). Node 0 is the coordinator: it also holds the
-/// embedding, every norm, the residual, the final norm and the head. Built by
+/// docs/tensor-parallel.md, "Capacity"). Node 0 is the coordinator: it also holds every
+/// norm, the residual and the final norm, and the embedding and the head unless the head is
+/// divided by vocabulary (<see cref="Head"/>). Built by
 /// <see cref="ShardPlanner.Build"/>, deterministic from the plan and the capacities,
 /// so every node can rebuild it and compare <see cref="Fingerprint"/>.
 /// </summary>
 public sealed class ShardPlan
 {
     internal ShardPlan(long[] capacities, long[] bytes, long fixedBytes, ShardOperator[] operators, OperatorShard[][] mixers,
-        OperatorShard[][] ffns, ShardOptions options, OperatorShard[][]? experts = null)
+        OperatorShard[][] ffns, ShardOptions options, OperatorShard[][]? experts = null, ShardHead? head = null)
     {
         Capacities = capacities;
         Bytes = bytes;
@@ -146,7 +166,49 @@ public sealed class ShardPlan
         KvFormat = options.KvFormat;
         FfnUnitRows = options.FfnUnitRows;
         Divisions = options.Divisions;
+        Head = head;
         Fingerprint = ComputeFingerprint();
+    }
+
+    /// <summary>Stored vocabulary rows per unit of a divided head, unless the options say otherwise.</summary>
+    public const int VocabularyUnitRows = 1024;
+
+    /// <summary>The head divided by vocabulary rows, or null when it is whole on the
+    /// coordinator (with the embedding), as in the first round.</summary>
+    public ShardHead? Head { get; }
+
+    /// <summary>Why the head was not divided although the vocabulary division was allowed (a row cut
+    /// its stored format cannot take), or null. Not part of the fingerprint: the assignment already is.</summary>
+    public string? HeadWhole { get; internal init; }
+
+    /// <summary>What a node holds of the head: its units of a divided head, or (undivided)
+    /// all of it on the coordinator.</summary>
+    public OperatorShard HeadShard(int node) =>
+        Head is { } h ? h.Shards[node] : node == 0 ? OperatorShard.Whole : OperatorShard.None;
+
+    /// <summary>The scored vocabulary rows <c>[Start, Start + Count)</c> a node holds of a
+    /// divided head (none: count 0).</summary>
+    public (int Start, int Count) HeadRows(int node)
+    {
+        if (Head is not { } h || h.Shards[node] is not { Kind: ShardKind.Range } s)
+        {
+            return (0, 0);
+        }
+        int unit = h.Operator.UnitRows;
+        int start = s.Start * unit;
+        return (start, Math.Min(h.Rows, (s.Start + s.Count) * unit) - start);
+    }
+
+    /// <summary>The nodes other than the coordinator that hold part of a divided head.</summary>
+    public IEnumerable<int> HeadHolders()
+    {
+        for (int n = 1; n < Nodes; n++)
+        {
+            if (HeadShard(n).Holds)
+            {
+                yield return n;
+            }
+        }
     }
 
     /// <summary>Nodes, the coordinator first.</summary>
@@ -262,7 +324,7 @@ public sealed class ShardPlan
                 return true;
             }
         }
-        return false;
+        return Head is not null && HeadShard(node).Holds;
     }
 
     private string Canonical()
@@ -292,6 +354,16 @@ public sealed class ShardPlan
             }
             sb.Append(';');
         }
+        if (Head is { } head)
+        {
+            // Only a divided head adds to the text: a plan without one keeps its fingerprint.
+            sb.Append(CultureInfo.InvariantCulture, $"H{head.Rows}u{head.Operator.UnitRows}:");
+            for (int n = 0; n < Nodes; n++)
+            {
+                sb.Append(head.Shards[n].ToString()).Append(',');
+            }
+            sb.Append(head.EmbeddingOnDevice ? "|e;" : "|h;");
+        }
         return sb.ToString();
     }
 
@@ -313,7 +385,20 @@ public sealed class ShardPlan
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"  default: {line}");
         }
-        sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms{(Operators.Any(o => o.Experts) ? ", routers" : "")})");
+        // The fixed pieces: the embedding and head unless the head is divided (then the embedding only
+        // when it is on the device), every norm, and routers beside divided experts.
+        string routers = Operators.Any(o => o.Experts) ? ", routers" : "";
+        if (Head is { } divided)
+        {
+            string pieces = divided.EmbeddingOnDevice ? "embedding, norms" : "norms";
+            string lookups = divided.EmbeddingOnDevice ? "embedding lookups on the device" : "embedding rows read on the host (no device bytes)";
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} ({pieces}{routers}); {lookups}");
+        }
+        else
+        {
+            string whole = HeadWhole is null ? "" : "; the head is whole: " + HeadWhole;
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms{routers}){whole}");
+        }
         int kindWidth = Operators.Any(o => o.Experts) ? 7 : 5;
         sb.Append("  layer  ").Append("op".PadRight(kindWidth)).Append("  units");
         for (int n = 0; n < Nodes; n++)
@@ -337,6 +422,17 @@ public sealed class ShardPlan
                 sb.Append(CultureInfo.InvariantCulture, $"  {cell,-12}");
             }
             sb.Append("  ").Append(op.What).AppendLine();
+        }
+        if (Head is { } head)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"  {"",5}  {"head",-5}  {head.Operator.Units,5}");
+            for (int n = 0; n < Nodes; n++)
+            {
+                var s = head.Shards[n];
+                string cell = s.Holds ? $"[{s.Start}, {s.Start + s.Count})" : "-";
+                sb.Append(CultureInfo.InvariantCulture, $"  {cell,-12}");
+            }
+            sb.Append("  ").Append(head.Operator.What).AppendLine();
         }
         return sb.ToString();
     }
@@ -367,6 +463,22 @@ public sealed class ShardPlan
 
         public string Fingerprint { get; set; } = "";
         public List<string> Defaults { get; set; } = [];
+
+        // A divided head (absent in a plan without one).
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public ShardOperator? HeadOperator { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<int[]>? Head { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public int HeadRows { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool EmbeddingOnDevice { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? HeadWhole { get; set; }
     }
 
     private static int[] Encode(OperatorShard s) => [(int)s.Kind, s.Start, s.Count];
@@ -389,12 +501,20 @@ public sealed class ShardPlan
         Divisions = (int)Divisions,
         Fingerprint = Fingerprint,
         Defaults = [.. Defaults],
+        HeadOperator = Head?.Operator,
+        Head = Head?.Shards.Select(Encode).ToList(),
+        HeadRows = Head?.Rows ?? 0,
+        EmbeddingOnDevice = Head?.EmbeddingOnDevice ?? false,
+        HeadWhole = HeadWhole,
     });
 
     /// <summary>A plan read back; refuses one whose fingerprint does not match its assignment.</summary>
     public static ShardPlan FromJson(string json)
     {
         var dto = JsonSerializer.Deserialize<Dto>(json) ?? throw new InvalidDataException("an empty shard plan");
+        var head = dto.Head is { } shards && dto.HeadOperator is { } headOp
+            ? new ShardHead(headOp, shards.Select(Decode).ToArray(), dto.HeadRows, dto.EmbeddingOnDevice)
+            : null;
         var plan = new ShardPlan(dto.Capacities, dto.Bytes, dto.FixedBytes, [.. dto.Operators],
             dto.Mixers.Select(r => r.Select(Decode).ToArray()).ToArray(),
             dto.Ffns.Select(r => r.Select(Decode).ToArray()).ToArray(),
@@ -403,7 +523,7 @@ public sealed class ShardPlan
                 PlannedContext = dto.PlannedContext, PlannedSequences = dto.PlannedSequences, KvFormat = dto.KvFormat, FfnUnitRows = dto.FfnUnitRows,
                 Divisions = (ShardDivisions)dto.Divisions,
             },
-            dto.Experts?.Select(r => r.Select(Decode).ToArray()).ToArray());
+            dto.Experts?.Select(r => r.Select(Decode).ToArray()).ToArray(), head) { HeadWhole = dto.HeadWhole };
         if (plan.Fingerprint != dto.Fingerprint)
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");

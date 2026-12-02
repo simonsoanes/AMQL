@@ -32,7 +32,7 @@ public class TensorParallelTests
     /// <paramref name="linearEvery"/>th one linear attention instead, when set), dense FFNs
     /// (routed experts every <paramref name="routedEvery"/>th layer, when set).</summary>
     internal static ComponentOpPlan Synthetic(int layers = 8, int hidden = 1024, int heads = 16, int kv = 4, int headDim = 64, int inter = 4096,
-        int linearEvery = 0, int routedEvery = 0, bool wholeAttention = false)
+        int linearEvery = 0, int routedEvery = 0, bool wholeAttention = false, int vocab = 32000, bool tied = false, int? tableRows = null)
     {
         NormOp N(string name, int width) => new() { Weight = R(name), Kind = NormType.RmsNorm, Eps = 1e-6, Width = width };
         var list = new List<LayerPlan>();
@@ -85,10 +85,13 @@ public class TensorParallelTests
         return new ComponentOpPlan
         {
             ComponentId = "target",
-            Embedding = new EmbeddingOp { Table = R("embed"), VocabSize = 32000, HiddenSize = hidden },
+            Embedding = new EmbeddingOp { Table = R("embed"), VocabSize = tableRows ?? vocab, HiddenSize = hidden },
             Layers = list,
             FinalNorm = N("norm", hidden),
-            Output = new OutputOp { Projection = R("head"), VocabSize = 32000, HiddenSize = hidden },
+            Output = new OutputOp
+            {
+                Projection = tied ? R("embed") : R("head"), VocabSize = vocab, HiddenSize = hidden, ReusesEmbedding = tied, TableRows = tableRows,
+            },
         };
     }
 
@@ -133,7 +136,23 @@ public class TensorParallelTests
         {
             Assert.True(plan.Bytes[n] <= plan.Capacities[n], $"node {n} holds {plan.Bytes[n]} of {plan.Capacities[n]}");
         }
-        Assert.Equal(plan.FixedBytes + plan.Operators.Sum(o => o.Bytes), plan.Bytes.Sum());
+        Assert.Equal(plan.FixedBytes + plan.Operators.Sum(o => o.Bytes) + (plan.Head?.Operator.Bytes ?? 0), plan.Bytes.Sum());
+        if (plan.Head is { } head)
+        {
+            // Every scored vocabulary row on exactly one node, in contiguous ranges in node order.
+            int next = 0;
+            for (int n = 0; n < plan.Nodes; n++)
+            {
+                var (start, count) = plan.HeadRows(n);
+                if (count > 0)
+                {
+                    Assert.Equal(next, start);
+                    next += count;
+                }
+            }
+            Assert.Equal(head.Rows, next);
+            Assert.Equal(model.Output!.VocabSize, head.Rows);
+        }
     }
 
     public static TheoryData<int[]> CapacityShapes() => new()
@@ -312,7 +331,11 @@ public class TensorParallelTests
         Assert.Equal(first.Bytes.Sum() + scales, ShardPlanner.Build(model, caps.Select(c => c * 2).ToArray()).Bytes.Sum());
         var routerBytes = model.Layers.Sum(lp => lp.Ffn!.Routed!.NumExperts * 1024L * 2 + 1024 * 4 + lp.Ffn.Routed.NumExperts * 4
             + (lp.Ffn.Routed.Hybrid is null ? 0 : 3 * 1024 * 4));
-        Assert.Equal(first.FixedBytes + routerBytes, a.FixedBytes);
+        // (Experts alone: with every division the head is divided too, and the embedding and head
+        // leave the fixed pieces.)
+        var expertsOnly = ShardPlanner.Build(model, caps, new ShardOptions { Divisions = ShardDivisions.Experts });
+        Assert.Equal(first.FixedBytes + routerBytes, expertsOnly.FixedBytes);
+        Assert.True(a.Head is not null && a.FixedBytes < expertsOnly.FixedBytes);
         // Each experts operator: units are experts; a shared expert goes with the first.
         foreach (var op in a.Operators.Where(o => o.Experts))
         {
@@ -452,6 +475,134 @@ public class TensorParallelTests
         var ffn = plan.Operators.First(o => o.Ffn);
         Assert.Equal(4, ffn.Units);   // 32 + 32 + 32 + 4
         Assert.Throws<ArgumentException>(() => ShardPlanner.Build(model, [1L << 40], new ShardOptions { FfnUnitRows = 48 }));
+    }
+
+    // ── the head and the embedding, by vocabulary ───────────────────────────
+
+    private static readonly ShardOptions FirstRound = new() { Divisions = 0 };
+
+    [Fact]
+    public void The_Head_Divides_In_Units_Of_1024_Rows_With_A_Short_Last_One()
+    {
+        var model = Synthetic(layers: 4, vocab: 32000 + 300);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var plan = ShardPlanner.Build(model, [total / 2, total / 3, total / 3]);
+        AssertCovers(model, plan);
+        var head = Assert.IsType<ShardHead>(plan.Head);
+        Assert.Equal(32, head.Operator.Units);   // 31 of 1,024 rows and one of 556
+        Assert.Equal(1024, head.Operator.UnitRows);
+        Assert.True(plan.HeadHolders().Any(), "the workers hold part of the head");
+        // Its bytes are the table's (two bytes an element, the default count).
+        Assert.Equal(32300L * 1024 * 2, head.Operator.Bytes);
+        // Deterministic, round-trips, and printed.
+        Assert.Equal(plan.Fingerprint, ShardPlanner.Build(model, [total / 2, total / 3, total / 3]).Fingerprint);
+        var back = ShardPlan.FromJson(plan.ToJson());
+        Assert.Equal(plan.Fingerprint, back.Fingerprint);
+        Assert.Equal(plan.Describe(), back.Describe());
+        Assert.Equal(plan.HeadRows(1), back.HeadRows(1));
+        Assert.Contains("head", plan.Describe());
+        Assert.True(plan.HoldsAny(1) && plan.HoldsAny(2));
+    }
+
+    [Fact]
+    public void Without_The_Vocabulary_Division_The_Head_And_Embedding_Stay_On_The_Coordinator()
+    {
+        // Training passes no division: its plans are the first round's, fingerprints included.
+        var model = Synthetic(layers: 6, linearEvery: 3, routedEvery: 2);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4], FirstRound).Bytes[0];
+        var plan = ShardPlanner.Build(model, [total / 2, total / 3, total / 4], FirstRound);
+        Assert.Null(plan.Head);
+        Assert.Equal(OperatorShard.Whole, plan.HeadShard(0));
+        Assert.Empty(plan.HeadHolders());
+        Assert.Equal(2L * 32000 * 1024 * 2 + (6 * 2 + 1) * 1024 * 4, plan.FixedBytes);   // embedding, head, norms
+        Assert.Contains("(embedding, head, norms)", plan.Describe());
+        Assert.DoesNotContain("\"Head\"", plan.ToJson());
+        Assert.Null(ShardPlan.FromJson(plan.ToJson()).Head);
+        // The divided plan is another plan.
+        Assert.NotEqual(plan.Fingerprint, ShardPlanner.Build(model, [total / 2, total / 3, total / 4]).Fingerprint);
+    }
+
+    [Fact]
+    public void A_Table_Larger_Than_The_Coordinator_Now_Plans()
+    {
+        // A 256k vocabulary: embedding and head 0.5 GB each, the coordinator offering less than one.
+        var model = Synthetic(layers: 4, vocab: 256 * 1024);
+        long table = 256L * 1024 * 1024 * 2;
+        long[] caps = [table / 4, 2 * table, 2 * table];
+        var refused = Assert.Throws<ShardPlanException>(() => ShardPlanner.Build(model, caps, FirstRound));
+        Assert.Contains("coordinator", refused.Message);
+        var plan = ShardPlanner.Build(model, caps);
+        AssertCovers(model, plan);
+        Assert.False(plan.Head!.EmbeddingOnDevice);   // its share has no room: rows read on the host
+        Assert.Equal((4 * 2 + 1) * 1024 * 4, plan.FixedBytes);
+        Assert.Contains("read on the host", plan.Describe());
+        Assert.True(plan.Bytes[0] <= caps[0]);
+        // Only a coordinator too small for the norms is refused.
+        Assert.Throws<ShardPlanException>(() => ShardPlanner.Build(model, [1000, 3 * table, 3 * table]));
+    }
+
+    [Fact]
+    public void An_Untied_Embedding_Is_On_The_Device_When_The_Coordinators_Share_Has_Room()
+    {
+        var model = Synthetic(layers: 4);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var even = ShardPlanner.Build(model, [total, total]);
+        Assert.True(even.Head!.EmbeddingOnDevice);
+        Assert.Equal(32000L * 1024 * 2 + (4 * 2 + 1) * 1024 * 4, even.FixedBytes);
+        Assert.Contains("lookups on the device", even.Describe());
+        // A coordinator whose share is smaller than the table reads rows on the host.
+        long embedding = 32000L * 1024 * 2;
+        var small = ShardPlanner.Build(model, [embedding / 2, total, total]);
+        Assert.False(small.Head!.EmbeddingOnDevice);
+        AssertCovers(model, small);
+    }
+
+    [Fact]
+    public void A_Tied_Table_Is_The_Heads_Rows_And_A_Padded_One_Scores_Its_First_Rows()
+    {
+        var tied = Synthetic(layers: 2, vocab: 4000, tied: true, tableRows: 4096);
+        long total = ShardPlanner.Build(tied, [long.MaxValue / 4]).Bytes[0];
+        var plan = ShardPlanner.Build(tied, [total, total]);
+        AssertCovers(tied, plan);
+        var head = plan.Head!;
+        Assert.False(head.EmbeddingOnDevice);
+        Assert.Equal((2 * 2 + 1) * 1024 * 4, plan.FixedBytes);   // the table is counted once, in the head
+        Assert.Equal(4, head.Operator.Units);                   // 4,000 scored rows: 3 x 1,024 + 928
+        Assert.Equal(4000L * 1024 * 2, head.Operator.Bytes);    // the padding rows are in no unit
+        var (s1, c1) = plan.HeadRows(1);
+        Assert.Equal(4000, s1 + c1);
+        // Each holder reads its rows of the one table.
+        var slice = ShardSlicer.Slice(tied, plan, 1);
+        Assert.Equal(new TensorSlice(false, s1, c1), slice.Slices[R("embed")]);
+        Assert.Equal(c1, slice.Plan.Output!.VocabSize);
+        Assert.Null(slice.Plan.Embedding);
+        Assert.Null(slice.Plan.Output.Multiplier);
+    }
+
+    [Fact]
+    public void A_Head_Whose_Rows_Cannot_Be_Cut_Stays_Whole_With_The_Reason()
+    {
+        var model = Synthetic(layers: 2);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var refusing = ShardPlanner.Build(model, [total, total], new ShardOptions
+        {
+            SliceRefusal = (operand, slice) => operand == R("head") ? $"'{operand.TensorName}' cannot be cut by rows" : null,
+        });
+        AssertCovers(model, refusing);
+        Assert.Null(refusing.Head);
+        Assert.Contains("cannot be cut by rows", refusing.HeadWhole);
+        Assert.Contains("the head is whole: 'head' cannot be cut by rows", refusing.Describe());
+        // As the first round plans it, fixed pieces and all; the reason survives the JSON.
+        var first = ShardPlanner.Build(model, [total, total], FirstRound);
+        Assert.Equal(first.Fingerprint, refusing.Fingerprint);
+        Assert.Equal(first.FixedBytes, refusing.FixedBytes);
+        Assert.Equal(refusing.Describe(), ShardPlan.FromJson(refusing.ToJson()).Describe());
+        // Every cut asked is a row cut of a unit.
+        var asked = new List<TensorSlice>();
+        ShardPlanner.Build(model, [total, total], new ShardOptions { SliceRefusal = (o, s) => { if (o == R("head")) { asked.Add(s); } return null; } });
+        Assert.Equal(32, asked.Count);   // 31 of 1,024 rows, one of 256
+        Assert.All(asked, s => Assert.False(s.Columns));
+        Assert.Equal(256, asked[^1].Count);
     }
 
     [Theory]
@@ -1131,6 +1282,14 @@ public class TensorParallelTests
         long plain = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
         long patched = ShardPlanner.Build(full, [long.MaxValue / 4], patchedOptions).Bytes[0];
         Assert.Equal(plain + (4 - bytesEach) * count, patched);
+    }
+
+    [Fact]
+    public void The_Protocol_Is_The_Second_Rounds()
+    {
+        // AMQLTP03: side data, the experts slot and the head's logits on the wire; a node of the
+        // first round's protocol refuses the hello.
+        Assert.Equal("AMQLTP03", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
     }
 
     [Fact]

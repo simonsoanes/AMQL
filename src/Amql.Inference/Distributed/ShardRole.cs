@@ -100,6 +100,9 @@ internal interface ITpWorkerLinks
 
     /// <summary>Sends the partial in <see cref="ReplyData"/>, and <paramref name="extra"/> bytes after it (a second partial).</summary>
     void Reply(int layer, ShardSlot op, int rows, long extra = 0);
+
+    /// <summary>Sends <paramref name="dataBytes"/> of <see cref="ReplyData"/> (a divided head's logits).</summary>
+    void ReplyBytes(int layer, bool ffn, int rows, long dataBytes);
 }
 
 /// <summary>What a distributed engine is: which node of which shard plan, over which full plan.</summary>

@@ -180,7 +180,16 @@ public sealed partial class GpuEngine : IDisposable
                 return;
             }
             bool worker = shard is { IsCoordinator: false };
-            if (worker)
+            if (shard?.Plan.Head is not null)
+            {
+                // The head (and a tied table) divided by vocabulary (GpuEngine.Vocabulary.cs).
+                (_vocab, _embed, _head, _hasEmbedScale, _embedScale) = VocabularyTables(shard, plan, weights);
+                if (!worker || plan.Output is not null)   // a worker holding rows of the head norms them as the coordinator would
+                {
+                    (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind) = Norm(weights, plan.RequireFinalNorm("the GPU engine"));
+                }
+            }
+            else if (worker)
             {
                 // A worker holds no embedding, head or final norm: the coordinator does.
                 _vocab = shard!.Full.Output!.VocabSize;
@@ -193,7 +202,7 @@ public sealed partial class GpuEngine : IDisposable
                 _embed = Matrix(weights, embedOp.Table, embedOp.VocabSize, embedOp.HiddenSize);
                 _hasEmbedScale = embedOp.Scale is not null;
                 _embedScale = (float)(embedOp.Scale ?? 1.0);
-                _head = Matrix(weights, plan.Output.Projection, plan.Output.VocabSize, plan.Output.HiddenSize, project: QuantiseHead);
+                _head = Matrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, project: QuantiseHead);
                 (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind) = Norm(weights, plan.RequireFinalNorm("the GPU engine"));
             }
 
@@ -257,7 +266,7 @@ public sealed partial class GpuEngine : IDisposable
                 _moeSlots = Alloc(rows * _moePairs * _hidden * 4);
                 _moeIn = Alloc(rows * _hidden * 4);
             }
-            long logitRows = worker ? 0 : _vocab;   // a worker has no head
+            long logitRows = worker ? plan.Output?.VocabSize ?? 0 : _vocab;   // a worker: its rows of a divided head, if any
             _logits = Alloc((long)MaxBatch * logitRows * 4);
             _batchTable = Alloc((long)_layers.Length * TableKinds * MaxBatch * 8);
             Check(Native.amqe_host_alloc(out _hostToken, MaxBatch * 4), "host alloc");
@@ -267,6 +276,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 _tpScratch = Alloc(rows * _hidden * 4);
                 ShardSettle(shard);
+                VocabularySettle(shard, weights);
             }
             if (HasDrafter)
             {
@@ -541,10 +551,6 @@ public sealed partial class GpuEngine : IDisposable
             return "a multi-stream gated residual";
         }
         // The visit path's ops (above) run only there.
-        if (plan.Output?.TableRows is not null)
-        {
-            return "a padded vocabulary";
-        }
         foreach (var layer in plan.Layers)
         {
             if (layer.Ngram is not null || layer.Attention?.Indexer is not null)
@@ -2314,7 +2320,14 @@ public sealed partial class GpuEngine : IDisposable
     {
         bool batch = seqs.Length > 1;
         Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
-        Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _x), "embed");
+        if (_embed is not null)
+        {
+            Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _x), "embed");
+        }
+        else
+        {
+            ShardEmbed(rows);   // a distributed coordinator without the table on its device (GpuEngine.Vocabulary.cs)
+        }
         if (images)
         {
             PlaceImages(seqs[0], seqs[0].Position, rows);
@@ -2350,16 +2363,21 @@ public sealed partial class GpuEngine : IDisposable
             int headRows = batch || allRows ? rows : 1;
             IntPtr first = batch || allRows ? _x : _x + (rows - 1) * _hidden * 4;
             KeepHeadRows(first, headRows);   // KeepHidden only
-            if (FusesNorm(headRows, finalNorm))
+            if (_shard?.Plan.Head is not null)
             {
-                Linear(_head, first, _hidden, headRows, _logits, _vocab, IntPtr.Zero, norm: finalNorm, what: "head");
+                ShardHead(first, headRows, finalNorm);   // divided by vocabulary (GpuEngine.Vocabulary.cs)
+            }
+            else if (FusesNorm(headRows, finalNorm))
+            {
+                // n: the scored rows of a padded table (every row of any other)
+                Linear(_head, first, _hidden, headRows, _logits, _vocab, IntPtr.Zero, n: _vocab, norm: finalNorm, what: "head");
             }
             else
             {
                 ApplyNorm(finalNorm, first, _hn, headRows);
-                Linear(_head, _hn, _hidden, headRows, _logits, _vocab, IntPtr.Zero);
+                Linear(_head, _hn, _hidden, headRows, _logits, _vocab, IntPtr.Zero, n: _vocab);
             }
-            var output = _plan.Output!;
+            var output = _shard?.Full.Output ?? _plan.Output!;
             if (output.Multiplier is not null || output.LogitSoftcapping is not null)
             {
                 Check(Native.amqe_logit_post(_engine, _logits, (long)headRows * _vocab, (float)(output.Multiplier ?? 1.0),
@@ -3861,6 +3879,7 @@ public sealed partial class GpuEngine : IDisposable
             DropPasses();
             FreeTpSchedule();   // a distributed engine's captured segments (GpuEngine.Shard.cs); none otherwise
         }
+        FreeVocabulary();       // a distributed coordinator's host lookups (GpuEngine.Vocabulary.cs); none otherwise
         if (_visits is { } visits)
         {
             foreach (var seq in _sequences)
