@@ -20,7 +20,7 @@ public class SegmentIoTests
 
     /// <summary>The synthetic container plus tensors large enough to cross the
     /// direct threshold, with odd shapes so payloads start off block alignment.</summary>
-    private static string WriteContainer(TempDir dir)
+    internal static string WriteContainer(TempDir dir)
     {
         var spec = SyntheticModel.BuildSpec(new Dims());
         var rng = new Random(7);
