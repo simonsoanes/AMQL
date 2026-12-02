@@ -1,0 +1,62 @@
+<Window x:Class="Amql.Gui.Dialogs.SendModelDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Send a model to remote servers" SizeToContent="Height" Width="640" MaxHeight="900"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResizeWithGrip">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="16">
+            <TextBlock Text="Model" FontWeight="SemiBold" Margin="0,0,0,4"/>
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Click="OnBrowse" Margin="6,0,0,0" ToolTip="A container folder on this computer (it holds index.json)">
+                    <TextBlock Style="{StaticResource Icon}" Text="&#xE838;"/>
+                </Button>
+                <ComboBox x:Name="ModelBox" SelectionChanged="OnModelChosen"/>
+            </DockPanel>
+            <TextBlock x:Name="ModelText" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+
+            <Grid Margin="0,10,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="150"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Name in the store" Style="{StaticResource FieldLabel}"/>
+                <TextBox Grid.Column="1" x:Name="NameBox" FontFamily="{StaticResource MonoFont}"
+                         ToolTip="The container's folder name in each server's store. Keep it the same on every server of a cluster: a node finds the coordinator's container by this name."/>
+            </Grid>
+
+            <TextBlock Text="Send to" FontWeight="SemiBold" Margin="0,12,0,4"/>
+            <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="Tick every server that needs it. A model run across servers needs the container on each of them: tick the server that coordinates it and each of its partners."/>
+            <StackPanel x:Name="TargetRows"/>
+            <CheckBox x:Name="ReplaceCheck" Content="Replace a container of the same name already on a server" Margin="0,8,0,0"/>
+
+            <TextBlock Text="When it has arrived" FontWeight="SemiBold" Margin="0,12,0,4"/>
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="150"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBlock Text="Add it as a model on" Style="{StaticResource FieldLabel}"/>
+                <ComboBox Grid.Column="1" x:Name="RegisterBox" HorizontalAlignment="Left" MinWidth="240" Margin="0,2"
+                          ToolTip="The server that serves it (for a model across servers, the one that coordinates it). The others only hold the container."/>
+                <TextBlock Grid.Row="1" Text="Model name" Style="{StaticResource FieldLabel}"/>
+                <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Margin="0,2">
+                    <TextBox x:Name="IdBox" Width="240" ToolTip="The id requests use (&quot;model&quot;: …)"/>
+                    <CheckBox x:Name="LoadCheck" Content="Load it" IsChecked="True" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Grid>
+
+            <TextBlock x:Name="StatusText" TextWrapping="Wrap" Margin="0,12,0,0"/>
+            <ProgressBar x:Name="HashProgress" Height="4" Margin="0,4,0,0" Visibility="Collapsed" Maximum="1"/>
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+                <Button x:Name="SendButton" Content="Send" Width="110" IsDefault="True" Click="OnSend" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,0"/>
+                <Button x:Name="CloseButton" Content="Close" Width="110" Click="OnClose"/>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Window>

@@ -41,6 +41,10 @@ public sealed class ClusterModel
 
     public ClusterSettings Settings { get; }
 
+    /// <summary>What is said when the server cannot be reached: <see cref="NotRunning"/> for this machine's own server,
+    /// which the user starts; a remote server's says it does not answer.</summary>
+    public string NoServer { get; init; } = NotRunning;
+
     /// <summary>Something shown changed (after a refresh, a probe, an action).</summary>
     public event Action? Changed;
 
@@ -93,7 +97,7 @@ public sealed class ClusterModel
             var client = _client();
             if (client is null)
             {
-                Unavailable = NotRunning;
+                Unavailable = NoServer;
                 Info = null;
                 Models = [];
                 RefreshError = null;
@@ -125,7 +129,7 @@ public sealed class ClusterModel
             }
             else
             {
-                Unavailable = cluster.Status == 0 ? NotRunning : null;
+                Unavailable = cluster.Status == 0 ? NoServer : null;
                 RefreshError = cluster.Error;
             }
         }
@@ -212,7 +216,7 @@ public sealed class ClusterModel
         var client = _client();
         if (list.Count == 0 || client is null || ProbeUnsupported is not null || Probing)
         {
-            ProbeError = client is null && list.Count > 0 ? NotRunning : ProbeError;
+            ProbeError = client is null && list.Count > 0 ? NoServer : ProbeError;
             Changed?.Invoke();
             return;
         }
@@ -503,7 +507,7 @@ public sealed class ClusterModel
         }
         if (_client() is not { } client)
         {
-            return RunPreview.Failed(NotRunning);
+            return RunPreview.Failed(NoServer);
         }
         if (PlanUnsupported is not null)
         {
@@ -611,7 +615,7 @@ public sealed class ClusterModel
         }
         if (_client() is not { } client)
         {
-            return new ActionOutcome(false, NotRunning);
+            return new ActionOutcome(false, NoServer);
         }
         if (await EnsureListedAsync(client, run, cancel) is { } listError)
         {
@@ -643,7 +647,7 @@ public sealed class ClusterModel
     {
         if (_client() is not { } client)
         {
-            return new ActionOutcome(false, NotRunning);
+            return new ActionOutcome(false, NoServer);
         }
         if (RetryUnsupported is null)
         {
@@ -671,7 +675,7 @@ public sealed class ClusterModel
     {
         if (_client() is not { } client)
         {
-            return new ActionOutcome(false, NotRunning);
+            return new ActionOutcome(false, NoServer);
         }
         var r = await client.RemoveDistributionAsync(model, cancel);
         await RefreshAsync(cancel);
@@ -682,7 +686,7 @@ public sealed class ClusterModel
     {
         if (_client() is not { } client)
         {
-            return new ActionOutcome(false, NotRunning);
+            return new ActionOutcome(false, NoServer);
         }
         var r = await client.UnloadModelAsync(model, cancel);
         await RefreshAsync(cancel);

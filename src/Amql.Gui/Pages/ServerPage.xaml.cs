@@ -424,6 +424,19 @@ public partial class ServerPage : UserControl
         across.Click += (_, _) => RunAcrossServers(m);
         DockPanel.SetDock(across, Dock.Right);
         row.Children.Add(across);
+        var send = new Button
+        {
+            Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },
+            ToolTip = "Send to remote servers…",
+            Margin = new Thickness(6, 0, 0, 0),
+        };
+        send.Click += (_, _) =>
+        {
+            var local = Served(m) is { } s ? ServerLaunch.ModelEntry(s) : null;
+            new Dialogs.SendModelDialog(m, local, null) { Owner = Window.GetWindow(this) }.ShowDialog();
+        };
+        DockPanel.SetDock(send, Dock.Right);
+        row.Children.Add(send);
 
         var check = new CheckBox { IsChecked = served?.Enabled == true, IsEnabled = servable, VerticalAlignment = VerticalAlignment.Center };
         var label = new StackPanel { Orientation = Orientation.Horizontal };

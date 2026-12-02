@@ -1,0 +1,332 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json.Nodes;
+using Amql.Gui.Services;
+using Amql.Hf;
+using Amql.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// Managing a server on another machine (docs/amql-studio.md, "Remote servers"; docs/server.md, "The model store"):
+/// AMQL Studio's transfer (<see cref="ContainerTransfer"/> over <see cref="ServerClient"/>) against an in-process
+/// amql-server with a model store: a container sent whole, in pieces, resumed after a break, refused when damaged,
+/// replaced only when asked; the store's path checks; a container in use kept; the machine's report. On the CPU,
+/// with the tiny fixture; no GPU and no other process.
+/// </summary>
+public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTests.Fixture>, IDisposable
+{
+    public sealed class Fixture : IDisposable
+    {
+        private readonly TempDir _dir = new();
+
+        /// <summary>A real container, so a model can be added from the store.</summary>
+        public string Lm => Path.Combine(_dir.Path, "lm");
+
+        public Fixture() => ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), Lm, "qwen-lm-tiny");
+
+        public void Dispose() => _dir.Dispose();
+    }
+
+    private readonly Fixture _f;
+    private readonly TempDir _work = new();
+    private readonly long _pieceBefore = ContainerTransfer.PieceBytes;
+
+    public StudioRemoteServerTests(Fixture f) => _f = f;
+
+    public void Dispose()
+    {
+        ContainerTransfer.PieceBytes = _pieceBefore;
+        _work.Dispose();
+    }
+
+    private sealed class Server : IAsyncDisposable
+    {
+        public required WebApplication App { get; init; }
+        public required string Url { get; init; }
+        public required string? Store { get; init; }
+        public required ModelRegistry Registry { get; init; }
+
+        public ServerClient Client(string key = "") => new(Url, key);
+
+        public async ValueTask DisposeAsync() => await App.DisposeAsync();
+    }
+
+    private async Task<Server> Start(bool store = true, string? apiKey = null)
+    {
+        string? folder = store ? Path.Combine(_work.Path, "store-" + Guid.NewGuid().ToString("N")[..6]) : null;
+        var registry = new ModelRegistry(new LocalModelLoader(warm: false));
+        var app = ServerApp.Build(registry, new ServerSettings(ApiKey: apiKey, DefaultMaxTokens: 2) { ModelStore = folder });
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        string url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        return new Server { App = app, Url = url, Store = folder, Registry = registry };
+    }
+
+    /// <summary>A container-shaped folder: an index, a nested file, an empty file, and a kv-cache that must stay behind.</summary>
+    private string MakeContainer(string name, int bigBytes = 300_000)
+    {
+        string dir = Path.Combine(_work.Path, name);
+        Directory.CreateDirectory(Path.Combine(dir, "tensors"));
+        Directory.CreateDirectory(Path.Combine(dir, "kv-cache"));
+        File.WriteAllText(Path.Combine(dir, "index.json"), """{"format":"test"}""");
+        var big = new byte[bigBytes];
+        new Random(7).NextBytes(big);
+        File.WriteAllBytes(Path.Combine(dir, "tensors", "weights.bin"), big);
+        File.WriteAllBytes(Path.Combine(dir, "empty.bin"), []);
+        File.WriteAllText(Path.Combine(dir, "kv-cache", "page.bin"), "not the model");
+        return dir;
+    }
+
+    private static async Task<TransferOutcome> Send(string dir, string name, ServerClient client, bool replace = false)
+    {
+        var files = ContainerTransfer.Files(dir);
+        var hashes = await ContainerTransfer.HashAsync(files, null, CancellationToken.None);
+        return await ContainerTransfer.SendAsync(files, hashes, name, new TransferTarget("test", client), replace, null, CancellationToken.None);
+    }
+
+    private static void AssertSameFiles(string source, string received)
+    {
+        var expected = ContainerTransfer.Files(source).Select(f => f.Path).ToList();
+        var actual = Directory.EnumerateFiles(received, "*", SearchOption.AllDirectories)
+            .Select(f => Path.GetRelativePath(received, f).Replace('\\', '/')).OrderBy(p => p, StringComparer.Ordinal).ToList();
+        Assert.Equal(expected, actual);
+        foreach (var p in expected)
+        {
+            Assert.Equal(File.ReadAllBytes(Path.Combine(source, p)), File.ReadAllBytes(Path.Combine(received, p)));
+        }
+    }
+
+    [Fact]
+    public void Files_leave_the_kv_cache_out_and_names_are_store_safe()
+    {
+        string dir = MakeContainer("Qwen 3 (tiny)");
+        var files = ContainerTransfer.Files(dir).Select(f => f.Path).ToList();
+        Assert.Equal(new[] { "empty.bin", "index.json", "tensors/weights.bin" }, files);
+        Assert.Equal("Qwen-3--tiny-", ContainerTransfer.StoreName(dir));
+        Assert.Null(ContainerTransfer.ValidateName("qwen3-4b_nvfp4.v2"));
+        Assert.NotNull(ContainerTransfer.ValidateName(".hidden"));
+        Assert.NotNull(ContainerTransfer.ValidateName("a/b"));
+    }
+
+    [Fact]
+    public async Task A_container_arrives_in_pieces_whole_and_is_listed()
+    {
+        ContainerTransfer.PieceBytes = 64 << 10;   // weights.bin goes in five pieces
+        await using var s = await Start();
+        string dir = MakeContainer("model-a");
+        var outcome = await Send(dir, "model-a", s.Client());
+        Assert.True(outcome.Ok, outcome.Message);
+        Assert.Equal(Path.Combine(s.Store!, "model-a"), outcome.Stored!.Path);
+        AssertSameFiles(dir, outcome.Stored.Path);
+        Assert.False(Directory.Exists(Path.Combine(s.Store!, "model-a", "kv-cache")));
+
+        var listing = await s.Client().GetStoreAsync();
+        Assert.True(listing.Ok, listing.Error);
+        var c = Assert.Single(listing.Value!.Containers);
+        Assert.Equal("model-a", c.Name);
+        Assert.Equal(3, c.Files);
+        Assert.Empty(c.Models);
+        Assert.Empty(listing.Value.Incoming);
+    }
+
+    [Fact]
+    public async Task A_broken_off_upload_resumes_where_it_stopped()
+    {
+        await using var s = await Start();
+        string dir = MakeContainer("model-b");
+        var files = ContainerTransfer.Files(dir);
+        var client = s.Client();
+        // The first 100,000 bytes of the weights arrive, then the connection "drops".
+        var begun = await client.BeginUploadAsync("model-b", files.Select(f => (f.Path, f.Bytes)), replace: false);
+        Assert.True(begun.Ok, begun.Error);
+        await using (var part = new MemoryStream(File.ReadAllBytes(Path.Combine(dir, "tensors", "weights.bin"))[..100_000]))
+        {
+            var put = await client.PutPieceAsync("model-b", "tensors/weights.bin", 0, part, part.Length);
+            Assert.True(put.Ok, put.Error);
+            Assert.Equal(100_000, put.Value);
+        }
+        var again = await client.BeginUploadAsync("model-b", files.Select(f => (f.Path, f.Bytes)), replace: false);
+        Assert.Equal(100_000, again.Value!.Files.Single(f => f.Path == "tensors/weights.bin").Received);
+        var listed = await client.GetStoreAsync();
+        Assert.Equal(100_000, Assert.Single(listed.Value!.Incoming).Received);
+
+        var outcome = await Send(dir, "model-b", client);
+        Assert.True(outcome.Ok, outcome.Message);
+        AssertSameFiles(dir, outcome.Stored!.Path);
+    }
+
+    [Fact]
+    public async Task A_damaged_file_is_refused_and_sent_again()
+    {
+        await using var s = await Start();
+        string dir = MakeContainer("model-c");
+        var files = ContainerTransfer.Files(dir);
+        var hashes = (await ContainerTransfer.HashAsync(files, null, CancellationToken.None)).ToDictionary();
+        var client = s.Client();
+
+        // A commit whose hash does not match: refused, the file discarded, nothing in the store.
+        await client.BeginUploadAsync("model-c", files.Select(f => (f.Path, f.Bytes)), replace: false);
+        foreach (var f in files)
+        {
+            await using var stream = File.OpenRead(f.FullPath);
+            Assert.True((await client.PutPieceAsync("model-c", f.Path, 0, stream, f.Bytes)).Ok);
+        }
+        var wrong = new Dictionary<string, string>(hashes) { ["tensors/weights.bin"] = new string('0', 64) };
+        var commit = await client.CommitUploadAsync("model-c", wrong.Select(h => (h.Key, h.Value)), replace: false);
+        Assert.False(commit.Ok);
+        Assert.Equal(422, commit.Status);
+        Assert.Equal("upload_corrupt", commit.Code);
+        Assert.False(Directory.Exists(Path.Combine(s.Store!, "model-c")));
+        var state = await client.BeginUploadAsync("model-c", files.Select(f => (f.Path, f.Bytes)), replace: false);
+        Assert.Equal(0, state.Value!.Files.Single(f => f.Path == "tensors/weights.bin").Received);
+
+        // The transfer sends the discarded file again and the commit passes.
+        var outcome = await ContainerTransfer.SendAsync(files, hashes, "model-c", new TransferTarget("test", client), false, null, CancellationToken.None);
+        Assert.True(outcome.Ok, outcome.Message);
+        AssertSameFiles(dir, outcome.Stored!.Path);
+    }
+
+    [Fact]
+    public async Task A_container_of_the_same_name_is_replaced_only_when_asked()
+    {
+        await using var s = await Start();
+        string first = MakeContainer("first", 1000);
+        string second = MakeContainer("second", 2000);
+        Assert.True((await Send(first, "same", s.Client())).Ok);
+
+        var refused = await Send(second, "same", s.Client());
+        Assert.False(refused.Ok);
+        Assert.Contains("already holds", refused.Message);
+
+        var replaced = await Send(second, "same", s.Client(), replace: true);
+        Assert.True(replaced.Ok, replaced.Message);
+        AssertSameFiles(second, replaced.Stored!.Path);
+    }
+
+    [Theory]
+    [InlineData("../escape.bin")]
+    [InlineData("/rooted.bin")]
+    [InlineData("C:/drive.bin")]
+    [InlineData("a/../../b.bin")]
+    [InlineData("a\\b.bin")]
+    [InlineData(".manifest.json")]
+    public async Task Paths_outside_the_container_are_refused(string path)
+    {
+        await using var s = await Start();
+        var r = await s.Client().BeginUploadAsync("model-d", new[] { ("index.json", 2L), (path, 1L) }, replace: false);
+        Assert.False(r.Ok);
+        Assert.Equal(400, r.Status);
+        Assert.False(Directory.Exists(Path.Combine(s.Store!, ".incoming", "model-d")));
+    }
+
+    [Theory]
+    [InlineData("..")]
+    [InlineData(".incoming")]
+    [InlineData("a b")]
+    public async Task Names_that_are_not_one_folder_are_refused(string name)
+    {
+        await using var s = await Start();
+        var r = await s.Client().BeginUploadAsync(name, new[] { ("index.json", 2L) }, replace: false);
+        Assert.False(r.Ok);
+        Assert.True(r.Status is 400 or 404 or 405, $"{r.Status} {r.Error}");
+    }
+
+    [Fact]
+    public async Task More_than_the_manifest_says_is_refused()
+    {
+        await using var s = await Start();
+        var client = s.Client();
+        await client.BeginUploadAsync("model-e", new[] { ("index.json", 4L) }, replace: false);
+        await using var body = new MemoryStream(Encoding.UTF8.GetBytes("12345678"));
+        var put = await client.PutPieceAsync("model-e", "index.json", 0, body, body.Length);
+        Assert.False(put.Ok);
+        Assert.Equal(400, put.Status);
+    }
+
+    [Fact]
+    public async Task A_server_without_a_store_says_so()
+    {
+        await using var s = await Start(store: false);
+        var r = await s.Client().GetStoreAsync();
+        Assert.Equal(501, r.Status);
+        Assert.Equal("no_model_store", r.Code);
+        var check = await RemoteServer.CheckAsync(s.Client());
+        Assert.True(check.Manageable);
+        Assert.False(check.HasStore);
+        Assert.Contains("--model-store", check.Message);
+    }
+
+    [Fact]
+    public async Task A_sent_model_is_added_with_its_settings_and_its_container_kept_while_served()
+    {
+        await using var s = await Start(apiKey: "sk-remote");
+        var client = s.Client("sk-remote");
+        var check = await RemoteServer.CheckAsync(client);
+        Assert.True(check.Manageable, check.Message);
+        Assert.True(check.HasStore);
+        Assert.False((await RemoteServer.CheckAsync(s.Client("wrong"))).Manageable);
+
+        var outcome = await Send(_f.Lm, "tiny", client);
+        Assert.True(outcome.Ok, outcome.Message);
+        var local = new JsonObject { ["id"] = "here", ["path"] = _f.Lm, ["adapters"] = new JsonArray("C:/x"), ["max_tokens"] = 3 };
+        var entry = ContainerTransfer.RemoteEntry(local, outcome.Stored!.Path, load: false);
+        Assert.Null(entry["id"]);
+        Assert.Null(entry["adapters"]);
+        Assert.Equal(3, entry["max_tokens"]!.GetValue<int>());
+        var put = await client.PutModelAsync("tiny-remote", entry);
+        Assert.True(put.Ok, put.Error);
+
+        var listing = await client.GetStoreAsync();
+        Assert.Equal(new[] { "tiny-remote" }, Assert.Single(listing.Value!.Containers).Models);
+        var refused = await client.DeleteContainerAsync("tiny");
+        Assert.Equal(409, refused.Status);
+        Assert.Equal("container_in_use", refused.Code);
+
+        var models = await client.GetRemoteModelsAsync();
+        Assert.Contains(models.Value!, m => m.Id == "tiny-remote");
+        Assert.True((await client.RemoveModelAsync("tiny-remote")).Ok);
+        Assert.True((await client.DeleteContainerAsync("tiny")).Ok);
+        Assert.False(Directory.Exists(Path.Combine(s.Store!, "tiny")));
+    }
+
+    [Fact]
+    public async Task The_machine_is_reported()
+    {
+        await using var s = await Start();
+        var first = await s.Client().GetSystemAsync();
+        Assert.True(first.Ok, first.Error);
+        var h = first.Value!;
+        Assert.Equal(Environment.MachineName, h.Host);
+        Assert.Equal(Environment.ProcessorCount, h.Processors);
+        Assert.Equal(Environment.ProcessId, h.ProcessId);
+        Assert.True(h.MemoryTotalBytes > 0);
+        Assert.Equal(s.Store, h.StorePath);
+        await Task.Delay(600);
+        var second = await s.Client().GetSystemAsync();
+        Assert.NotNull(second.Value!.CpuPercent);   // measured between two calls
+        Assert.InRange(second.Value.CpuPercent!.Value, 0, 100);
+    }
+
+    [Theory]
+    [InlineData("10.0.0.2:8000", "http://10.0.0.2:8000")]
+    [InlineData("http://box:8000/v1/", "http://box:8000")]
+    [InlineData("https://gpu.lan/amql/v1", "https://gpu.lan/amql")]
+    [InlineData("  http://box:8000/  ", "http://box:8000")]
+    public void Urls_are_normalised(string text, string expected) =>
+        Assert.Equal(expected, RemoteServer.NormalizeUrl(text, out _));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ftp://box/")]
+    public void Bad_urls_are_refused(string text)
+    {
+        Assert.Null(RemoteServer.NormalizeUrl(text, out var problem));
+        Assert.NotNull(problem);
+    }
+}

@@ -10,6 +10,9 @@
 
         <DockPanel Grid.Row="0">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                <TextBlock Text="Server" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <ComboBox x:Name="ServerBox" MinWidth="160" SelectionChanged="OnServerChosen" Margin="0,0,14,0"
+                          ToolTip="This computer's server, or a remote server connected from the Home page"/>
                 <TextBlock Text="Model" VerticalAlignment="Center" Margin="0,0,8,0"/>
                 <ComboBox x:Name="ModelBox" MinWidth="220" SelectionChanged="OnModelChanged"/>
                 <Button Click="OnRefreshModels" Margin="6,0,0,0" ToolTip="Ask the server for its models again">

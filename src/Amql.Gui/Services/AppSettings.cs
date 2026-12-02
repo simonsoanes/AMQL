@@ -39,6 +39,9 @@ public sealed class AppSettings
 
     public ServerProfile Server { get; set; } = new();
 
+    /// <summary>amql-servers on other machines this app manages, each with a page of its own.</summary>
+    public List<RemoteServerSettings> RemoteServers { get; set; } = new();
+
     public PlaygroundSettings Playground { get; set; } = new();
 
     /// <summary>The Train page: its form as last left, and where runs are kept.</summary>

@@ -1,0 +1,78 @@
+<UserControl x:Class="Amql.Gui.Pages.ClusterCard"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Border Style="{StaticResource Card}">
+        <StackPanel>
+            <DockPanel Margin="0,0,0,6">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button Click="OnAddClusterServer" Margin="0,0,6,0" ToolTip="Add another AMQL server by its cluster address">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Style="{StaticResource Icon}" Text="&#xE710;" Margin="0,0,6,0"/>
+                            <TextBlock Text="Add server"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="ProbeButton" Click="OnProbeServers" ToolTip="Ask the other servers again (reachable, build, device, free memory)">
+                        <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;"/>
+                    </Button>
+                </StackPanel>
+                <TextBlock Text="Clusters" Style="{StaticResource SectionTitle}" Margin="0"/>
+            </DockPanel>
+            <TextBlock x:Name="IntroText" Style="{StaticResource Caption}" Margin="0,0,0,6"
+                       Text="Run a chat model across the GPUs of several AMQL servers with the network button beside it above. Each server here must accept cluster joins and hold the same cluster key."/>
+            <TextBlock x:Name="ClusterStateText" TextWrapping="Wrap" Margin="0,0,0,4"/>
+
+            <TextBlock Text="Other servers" FontWeight="SemiBold" Margin="0,8,0,4"/>
+            <StackPanel x:Name="ClusterServerRows"/>
+            <TextBlock x:Name="ProbeText" Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+
+            <TextBlock Text="Models across servers" FontWeight="SemiBold" Margin="0,12,0,4"/>
+            <StackPanel x:Name="DistributedRows"/>
+            <StackPanel x:Name="MembershipRows" Margin="0,8,0,0"/>
+            <TextBlock x:Name="ClusterActionText" TextWrapping="Wrap" Margin="0,6,0,0"/>
+
+            <Expander x:Name="ThisServerExpander" Header="This server in clusters" Margin="0,12,0,0">
+                <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="200"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <CheckBox Grid.ColumnSpan="2" x:Name="AcceptJoinsCheck" Content="Accept cluster joins from other servers (--cluster-listen)"
+                              Checked="OnClusterSettingChanged" Unchecked="OnClusterSettingChanged" Margin="0,2,0,6"
+                              ToolTip="Opens the node endpoint when the server starts, so other servers can run models with a share on this one. With it on, the server may start with no models of its own."/>
+                    <TextBlock Grid.Row="1" Text="Listen on" Style="{StaticResource FieldLabel}"/>
+                    <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Margin="0,2">
+                        <TextBox x:Name="ClusterListenBox" Width="160" TextChanged="OnClusterSettingChanged" FontFamily="{StaticResource MonoFont}"
+                                 IsEnabled="{Binding IsChecked, ElementName=AcceptJoinsCheck}"
+                                 ToolTip="The IP address the node endpoint listens on: 0.0.0.0 for every interface"/>
+                        <TextBlock Text=" : " VerticalAlignment="Center"/>
+                        <TextBox x:Name="ClusterPortBox" Width="80" TextChanged="OnClusterSettingChanged"
+                                 IsEnabled="{Binding IsChecked, ElementName=AcceptJoinsCheck}"
+                                 ToolTip="The port other servers join on. Open it in the firewall for them."/>
+                    </StackPanel>
+                    <TextBlock Grid.Row="2" Text="Capacity (GB)" Style="{StaticResource FieldLabel}"/>
+                    <TextBox Grid.Row="2" Grid.Column="1" x:Name="ClusterCapacityBox" Width="100" HorizontalAlignment="Left" Margin="0,2"
+                             TextChanged="OnClusterSettingChanged"
+                             ToolTip="--cluster-capacity: what this server gives a cluster that does not say. Empty: its free GPU memory, less a reserve."/>
+                    <TextBlock Grid.Row="3" Text="Cluster key" Style="{StaticResource FieldLabel}"/>
+                    <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Margin="0,2">
+                        <PasswordBox x:Name="ClusterKeyBox" Width="240"
+                                     ToolTip="The shared secret every server of a cluster holds. A server accepts a join only from a coordinator that proves it."/>
+                        <Button Content="Set" Click="OnSetClusterKey" Margin="6,0,0,0" Padding="12,2"/>
+                        <Button x:Name="ClearKeyButton" Content="Remove" Click="OnClearClusterKey" Margin="6,0,0,0" Padding="12,2"/>
+                    </StackPanel>
+                    <TextBlock Grid.Row="4" Grid.Column="1" x:Name="ClusterKeyText" Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                    <TextBlock Grid.Row="5" Grid.ColumnSpan="2" Style="{StaticResource Caption}" Margin="0,8,0,0"
+                               Text="Accepting joins, the listen address and the capacity take effect when the server starts. A key set while it runs is set on it at once; it is never shown, logged or written to the settings in clear."/>
+                </Grid>
+            </Expander>
+        </StackPanel>
+    </Border>
+</UserControl>

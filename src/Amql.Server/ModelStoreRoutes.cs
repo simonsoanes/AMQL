@@ -1,0 +1,479 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+
+namespace Amql.Server;
+
+/// <summary>
+/// The model store (<c>--model-store DIR</c>, docs/server.md, "The model store"): containers this host keeps for
+/// other machines to manage, listed, received over HTTP and deleted. A container arrives as a manifest (each file's
+/// relative path and size), its files' bytes (in pieces, each at an offset, so an upload broken off resumes where it
+/// stopped), and a commit that checks each file's size and SHA-256 before the folder appears in the store under its
+/// name. A cluster node finds a coordinator's container in its store by the folder's name, so the same container sent
+/// to every node of a cluster under one name is found by each.
+/// <para>Every route here changes or reads the host's disk: it needs the API key when one is set and, with none,
+/// answers only callers on this machine (as the model routes do).</para>
+/// </summary>
+internal static class ModelStoreRoutes
+{
+    /// <summary>The folder in the store that holds uploads in progress, one folder each, with their manifests.</summary>
+    public const string IncomingFolder = ".incoming";
+
+    private const string ManifestFile = ".manifest.json";
+
+    /// <summary>Room left on the store's disk beyond what an upload needs.</summary>
+    private const long DiskMargin = 1L << 30;
+
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    // One begin, commit, abort or delete at a time per container name.
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> Locks = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void Map(WebApplication app, ModelRegistry registry, ServerSettings settings)
+    {
+        app.MapGet("/amql/containers", (Delegate)((HttpContext ctx) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            string store = Store(settings);
+            Directory.CreateDirectory(store);
+            var containers = new JsonArray();
+            foreach (var dir in Directory.EnumerateDirectories(store).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                string name = Path.GetFileName(dir);
+                if (name.StartsWith('.') || !File.Exists(Path.Combine(dir, "index.json")))
+                {
+                    continue;
+                }
+                var (bytes, files) = Measure(dir);
+                containers.Add(new JsonObject
+                {
+                    ["name"] = name,
+                    ["path"] = dir,
+                    ["bytes"] = bytes,
+                    ["files"] = files,
+                    ["models"] = new JsonArray(ModelsUsing(registry, dir).Select(id => (JsonNode?)id).ToArray()),
+                });
+            }
+            var incoming = new JsonArray();
+            string incomingRoot = Path.Combine(store, IncomingFolder);
+            if (Directory.Exists(incomingRoot))
+            {
+                foreach (var dir in Directory.EnumerateDirectories(incomingRoot))
+                {
+                    if (ReadManifest(dir) is { } manifest)
+                    {
+                        incoming.Add(new JsonObject
+                        {
+                            ["name"] = Path.GetFileName(dir),
+                            ["bytes"] = manifest.Sum(f => f.Bytes),
+                            ["received"] = manifest.Sum(f => Received(dir, f)),
+                        });
+                    }
+                }
+            }
+            return Results.Json(new JsonObject
+            {
+                ["object"] = "list",
+                ["store"] = store,
+                ["free_bytes"] = FreeBytes(store),
+                ["data"] = containers,
+                ["incoming"] = incoming,
+            }, Json);
+        }));
+
+        // Begin (or resume) an upload: the manifest, checked against the disk's room; answers what each file already holds.
+        app.MapPost("/amql/containers/{name}/upload", async (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            string store = Store(settings);
+            CheckName(name);
+            using var doc = await ManagementRoutes.Body(ctx, required: true);
+            var body = doc!.RootElement;
+            var manifest = ParseManifest(body);
+            bool replace = ManagementRoutes.Flag(body, "replace");
+            var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                string final = Path.Combine(store, name);
+                if (Directory.Exists(final) && !replace)
+                {
+                    throw new ApiException(409, $"the store already holds a container named '{name}'; send it with \"replace\": true to overwrite it",
+                        code: "container_exists", param: "name");
+                }
+                string dir = IncomingDir(store, name);
+                // A manifest that differs from the one already begun starts over; the same one resumes.
+                if (ReadManifest(dir) is { } before && !SameManifest(before, manifest))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+                Directory.CreateDirectory(dir);
+                long needed = manifest.Sum(f => f.Bytes - Received(dir, f));
+                if (FreeBytes(store) is { } free && free < needed + DiskMargin)
+                {
+                    throw new ApiException(507, $"the store's disk has {Gb(free)} free and the container needs {Gb(needed)} more (and {Gb(DiskMargin)} kept free)",
+                        "server_error", "insufficient_storage");
+                }
+                WriteManifest(dir, manifest);
+                return Results.Json(UploadJson(name, dir, manifest), Json);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+
+        app.MapGet("/amql/containers/{name}/upload", (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            CheckName(name);
+            string dir = IncomingDir(Store(settings), name);
+            return ReadManifest(dir) is { } manifest
+                ? Results.Json(UploadJson(name, dir, manifest), Json)
+                : throw NoUpload(name);
+        });
+
+        // A file's bytes from ?offset= on (the file is cut there first, so a piece sent again replaces itself).
+        app.MapPut("/amql/containers/{name}/files", async (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            CheckName(name);
+            string dir = IncomingDir(Store(settings), name);
+            var manifest = ReadManifest(dir) ?? throw NoUpload(name);
+            string relative = ctx.Request.Query["path"].FirstOrDefault() ?? throw new ApiException(400, "'path' (the file's path in the container) is required", param: "path");
+            var entry = manifest.FirstOrDefault(f => f.Path == relative)
+                        ?? throw new ApiException(400, $"'{relative}' is not in the upload's manifest", param: "path");
+            long offset = long.TryParse(ctx.Request.Query["offset"].FirstOrDefault() ?? "0", out var o) && o >= 0
+                ? o : throw new ApiException(400, "'offset' is a byte position", param: "offset");
+            string target = FileIn(dir, entry.Path);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+            {
+                limit.MaxRequestBodySize = null;   // a piece may be larger than the API's own bodies
+            }
+            FileStream file;
+            try
+            {
+                file = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, 1 << 20, useAsync: true);
+            }
+            catch (IOException)
+            {
+                throw new ApiException(409, $"'{relative}' is being written by another request", code: "upload_busy");
+            }
+            await using (file)
+            {
+                if (offset > file.Length)
+                {
+                    throw new ApiException(409, $"'{relative}' holds {file.Length} bytes; a piece cannot start at {offset}", code: "upload_gap", param: "offset");
+                }
+                file.SetLength(offset);
+                file.Position = offset;
+                var buffer = new byte[1 << 20];
+                long written = offset;
+                int read;
+                while ((read = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted)) > 0)
+                {
+                    if (written + read > entry.Bytes)
+                    {
+                        throw new ApiException(400, $"'{relative}' is {entry.Bytes} bytes in the manifest; more was sent", param: "path");
+                    }
+                    await file.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+                    written += read;
+                }
+                await file.FlushAsync(ctx.RequestAborted);
+                return Results.Json(new JsonObject { ["path"] = relative, ["bytes"] = entry.Bytes, ["received"] = written }, Json);
+            }
+        });
+
+        // Check every file (size and SHA-256) and move the container into the store under its name.
+        app.MapPost("/amql/containers/{name}/commit", async (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            string store = Store(settings);
+            CheckName(name);
+            using var doc = await ManagementRoutes.Body(ctx, required: true);
+            var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (doc!.RootElement.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var f in files.EnumerateArray())
+                {
+                    if (f.ValueKind == JsonValueKind.Object && f.TryGetProperty("path", out var p) && p.GetString() is { } path &&
+                        f.TryGetProperty("sha256", out var h) && h.GetString() is { } hash)
+                    {
+                        hashes[path] = hash.ToLowerInvariant();
+                    }
+                }
+            }
+            bool replace = ManagementRoutes.Flag(doc.RootElement, "replace");
+            var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                string dir = IncomingDir(store, name);
+                var manifest = ReadManifest(dir) ?? throw NoUpload(name);
+                foreach (var entry in manifest)
+                {
+                    long received = Received(dir, entry);
+                    if (received != entry.Bytes)
+                    {
+                        throw new ApiException(409, $"'{entry.Path}' holds {received} of its {entry.Bytes} bytes", code: "upload_incomplete");
+                    }
+                    if (!hashes.TryGetValue(entry.Path, out var expected))
+                    {
+                        throw new ApiException(400, $"'files' gives no sha256 for '{entry.Path}'", param: "files");
+                    }
+                    string actual = await HashAsync(FileIn(dir, entry.Path), ctx.RequestAborted);
+                    if (actual != expected)
+                    {
+                        // The file is cut, so the next upload sends it whole again.
+                        File.Delete(FileIn(dir, entry.Path));
+                        throw new ApiException(422, $"'{entry.Path}' arrived damaged (its SHA-256 differs from the sender's); it has been discarded, send it again",
+                            code: "upload_corrupt");
+                    }
+                }
+                if (!File.Exists(FileIn(dir, "index.json")))
+                {
+                    throw new ApiException(400, "the upload has no index.json: it is not a container", code: "not_a_container");
+                }
+                string final = Path.Combine(store, name);
+                if (Directory.Exists(final))
+                {
+                    if (!replace)
+                    {
+                        throw new ApiException(409, $"the store already holds a container named '{name}'", code: "container_exists", param: "name");
+                    }
+                    if (ModelsUsing(registry, final).ToList() is { Count: > 0 } users)
+                    {
+                        throw new ApiException(409, $"'{name}' is served as {string.Join(", ", users)}: remove those models before replacing it",
+                            code: "container_in_use");
+                    }
+                    Directory.Delete(final, recursive: true);
+                }
+                File.Delete(Path.Combine(dir, ManifestFile));
+                Directory.Move(dir, final);
+                ServerApp.Log($"store: received container '{name}' ({Gb(manifest.Sum(f => f.Bytes))}, {manifest.Count} files)");
+                var (bytes, count) = Measure(final);
+                return Results.Json(new JsonObject { ["name"] = name, ["path"] = final, ["bytes"] = bytes, ["files"] = count }, Json, statusCode: 201);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+
+        app.MapDelete("/amql/containers/{name}/upload", async (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            CheckName(name);
+            var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                string dir = IncomingDir(Store(settings), name);
+                if (!Directory.Exists(dir))
+                {
+                    throw NoUpload(name);
+                }
+                Directory.Delete(dir, recursive: true);
+                return Results.Json(new JsonObject { ["name"] = name, ["object"] = "container.upload", ["deleted"] = true }, Json);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+
+        app.MapDelete("/amql/containers/{name}", async (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            CheckName(name);
+            var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                string dir = Path.Combine(Store(settings), name);
+                if (!File.Exists(Path.Combine(dir, "index.json")))
+                {
+                    throw new ApiException(404, $"the store holds no container named '{name}'", code: "container_not_found", param: "name");
+                }
+                if (ModelsUsing(registry, dir).ToList() is { Count: > 0 } users)
+                {
+                    throw new ApiException(409, $"'{name}' is served as {string.Join(", ", users)}: remove those models first", code: "container_in_use");
+                }
+                Directory.Delete(dir, recursive: true);
+                ServerApp.Log($"store: deleted container '{name}'");
+                return Results.Json(new JsonObject { ["name"] = name, ["object"] = "container", ["deleted"] = true }, Json);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+    }
+
+    // ── helpers ─────────────────────────────────────────────────────────────
+
+    internal sealed record ManifestEntry(string Path, long Bytes);
+
+    private static string Store(ServerSettings settings) => settings.ModelStore
+        ?? throw new ApiException(501, "this server has no model store: start it with --model-store <folder>", "not_implemented", "no_model_store");
+
+    /// <summary>A container's name is one folder name: letters, digits and <c>. _ - +</c>, not starting with a dot.</summary>
+    internal static void CheckName(string name)
+    {
+        if (name.Length is 0 or > 128 || name[0] == '.' || !name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+'))
+        {
+            throw new ApiException(400, "a container's name is one folder name of letters, digits, '.', '_', '-' and '+', not starting with '.'",
+                code: "invalid_container_name", param: "name");
+        }
+    }
+
+    /// <summary>A path in a container: relative, '/'-separated, every part a plain name (no '..', no drive, no root).</summary>
+    internal static bool ValidRelative(string path) =>
+        path.Length is > 0 and < 1024 && !path.Contains('\\') && !path.Contains(':') && !path.StartsWith('/') &&
+        path.Split('/').All(part => part.Length > 0 && part != "." && part != ".." && part.IndexOfAny(Path.GetInvalidFileNameChars()) < 0) &&
+        path != ManifestFile;
+
+    private static string IncomingDir(string store, string name) => Path.Combine(store, IncomingFolder, name);
+
+    private static string FileIn(string dir, string relative)
+    {
+        string full = Path.GetFullPath(Path.Combine(dir, relative.Replace('/', Path.DirectorySeparatorChar)));
+        string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return full.StartsWith(root, StringComparison.Ordinal) ? full : throw new ApiException(400, $"'{relative}' is not a path inside the container", param: "path");
+    }
+
+    private static List<ManifestEntry> ParseManifest(JsonElement body)
+    {
+        if (!body.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array || files.GetArrayLength() == 0)
+        {
+            throw new ApiException(400, "'files' lists the container's files: [{\"path\": \"index.json\", \"bytes\": 1234}, …]", param: "files");
+        }
+        var list = new List<ManifestEntry>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in files.EnumerateArray())
+        {
+            string? path = f.ValueKind == JsonValueKind.Object && f.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            if (path is null || !ValidRelative(path))
+            {
+                throw new ApiException(400, $"'{path}' is not a relative path inside a container", param: "files");
+            }
+            if (!f.TryGetProperty("bytes", out var b) || !b.TryGetInt64(out long bytes) || bytes < 0)
+            {
+                throw new ApiException(400, $"'{path}' needs its size in 'bytes'", param: "files");
+            }
+            if (!seen.Add(path))
+            {
+                throw new ApiException(400, $"'{path}' is listed twice", param: "files");
+            }
+            list.Add(new ManifestEntry(path, bytes));
+        }
+        return list;
+    }
+
+    private static bool SameManifest(List<ManifestEntry> a, List<ManifestEntry> b) =>
+        a.Count == b.Count && a.OrderBy(x => x.Path, StringComparer.Ordinal).SequenceEqual(b.OrderBy(x => x.Path, StringComparer.Ordinal));
+
+    private static List<ManifestEntry>? ReadManifest(string dir)
+    {
+        string path = Path.Combine(dir, ManifestFile);
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            return JsonSerializer.Deserialize<List<ManifestEntry>>(File.ReadAllText(path));
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static void WriteManifest(string dir, List<ManifestEntry> manifest) =>
+        File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+
+    private static long Received(string dir, ManifestEntry f)
+    {
+        var info = new FileInfo(FileIn(dir, f.Path));
+        return info.Exists ? Math.Min(info.Length, f.Bytes) : 0;
+    }
+
+    private static JsonObject UploadJson(string name, string dir, List<ManifestEntry> manifest) => new()
+    {
+        ["name"] = name,
+        ["object"] = "container.upload",
+        ["bytes"] = manifest.Sum(f => f.Bytes),
+        ["received"] = manifest.Sum(f => Received(dir, f)),
+        ["files"] = new JsonArray(manifest.Select(f => (JsonNode?)new JsonObject
+        {
+            ["path"] = f.Path,
+            ["bytes"] = f.Bytes,
+            ["received"] = Received(dir, f),
+        }).ToArray()),
+    };
+
+    private static ApiException NoUpload(string name) =>
+        new(404, $"no upload of '{name}' has begun (POST /amql/containers/{name}/upload with its manifest first)", code: "upload_not_found", param: "name");
+
+    private static IEnumerable<string> ModelsUsing(ModelRegistry registry, string dir)
+    {
+        string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+        foreach (var m in registry.Models)
+        {
+            string path;
+            try
+            {
+                path = Path.GetFullPath(m.Spec.Path).TrimEnd(Path.DirectorySeparatorChar);
+            }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                continue;
+            }
+            if (string.Equals(path, root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                yield return m.Id;
+            }
+        }
+    }
+
+    private static (long Bytes, int Files) Measure(string dir)
+    {
+        long bytes = 0;
+        int files = 0;
+        foreach (var f in new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories))
+        {
+            bytes += f.Length;
+            files++;
+        }
+        return (bytes, files);
+    }
+
+    internal static long? FreeBytes(string folder)
+    {
+        try
+        {
+            return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace;
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string> HashAsync(string path, CancellationToken cancel)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
+        return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancel));
+    }
+
+    private static string Gb(long bytes) => $"{bytes / (double)(1L << 30):0.##} GiB";
+}

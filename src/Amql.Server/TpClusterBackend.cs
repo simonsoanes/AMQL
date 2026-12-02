@@ -75,6 +75,7 @@ public sealed class TpClusterBackend : IClusterBackend
             // Read at each join: a key set or cleared at run time counts for the next one.
             Keys = () => options.Keys.Keys.Select(k => KeyValuePair.Create(k.Name, Encoding.UTF8.GetString(k.Secret))).ToList(),
             DefaultCapacityBytes = options.DefaultCapacity,
+            ContainerRoots = options.ContainerRoots,
             DeviceGate = GateOver(options.DeviceGate),
             MakeRoom = (bytes, ct) => MakeRoomAsync(options.Host, bytes, ct),
             Log = Log,

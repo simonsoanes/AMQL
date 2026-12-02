@@ -115,6 +115,44 @@ a second. It returns:
 Health checks, `/v1/models` and status polls are left out of the counts and lists. The endpoint needs the API
 key when one is set. Each model also reports its `state` (see below), and `error` when it failed.
 
+### The host
+
+`GET /amql/system` reports the machine the server runs on, for a monitor on another machine (AMQL Studio's
+remote servers), which cannot run `nvidia-smi` there itself: `host`, `os`, `architecture`, `processors`,
+`cpu_percent` (the whole host, measured between two calls: null on the first), `memory` (`total_bytes`,
+`available_bytes`), `gpus` (each GPU nvidia-smi lists: `index`, `name`, `memory_total_bytes`,
+`memory_used_bytes`, `utilization_percent`, `temperature_c`, `power_watts`, and `unified` for a GPU that shares
+the system's memory, whose figures are then the machine's), `process` (`pid`, `working_set_bytes`,
+`cpu_seconds`, `gpu_bytes` where the driver reports memory per process, not under WDDM), `uptime_seconds` and,
+with a model store, `store` (`path`, `free_bytes`). nvidia-smi runs at most once every two seconds whatever the
+number of callers; without it `gpus` is empty. The endpoint needs the API key when one is set.
+
+## The model store
+
+`--model-store DIR` (or `AMQL_MODEL_STORE`) gives the server a folder of containers that another machine can
+list, send to and delete from over HTTP, so a server can be given a model without a share or a copy by hand.
+AMQL Studio's *Send to remote servers* uses it. Without a store these routes answer 501 `no_model_store`. They
+change the host's disk, so they follow the model routes' rule: the API key when one is set and, with none,
+callers on this machine only (403 `management_needs_api_key`).
+
+| Route | Body | Does |
+|---|---|---|
+| `GET /amql/containers` | | `{store, free_bytes, data: [{name, path, bytes, files, models}], incoming: [{name, bytes, received}]}`; `models` are the ids that serve each container |
+| `POST /amql/containers/{name}/upload` | `{"files": [{"path", "bytes"}, …], "replace"?: false}` | begins an upload, or resumes the same one (the same manifest); answers each file's `received` bytes. 409 `container_exists` without `replace`; 507 `insufficient_storage` when the disk lacks the room left to send plus 1 GiB |
+| `PUT /amql/containers/{name}/files?path=&offset=` | the bytes | writes a piece of a file from `offset` (the file is cut there first, so a piece sent again replaces itself); 409 `upload_gap` past the file's end; answers `received` |
+| `POST /amql/containers/{name}/commit` | `{"files": [{"path", "sha256"}, …], "replace"?: false}` | checks each file's size and SHA-256 (reading every byte), then moves the folder into the store: 201 `{name, path, bytes, files}`. A file that differs is discarded (422 `upload_corrupt`) and the upload resumes without it |
+| `DELETE /amql/containers/{name}/upload` | | drops an upload in progress |
+| `DELETE /amql/containers/{name}` | | deletes a container; 409 `container_in_use` while a model's path is it |
+
+A name is one folder name (letters, digits, `.`, `_`, `-`, `+`, not starting with `.`); a file's path is
+relative and `/`-separated, with no `..`, drive or root (400 otherwise). Uploads in progress are kept under
+`.incoming` in the store, so one broken off by a dropped connection or a restart resumes where it stopped.
+Replacing a container that a model serves is refused; remove the model first.
+
+As a cluster node, a server with a store looks for a coordinator's container there by its folder name when the
+coordinator's path does not exist on this host. A container sent to every node of a cluster under one name is
+therefore found by each (the join still checks that each node's copy is the coordinator's).
+
 ## Models at run time
 
 The models a server lists can change while it runs. `--model` and `--config` fill the list at start and load

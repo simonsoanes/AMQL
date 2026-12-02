@@ -318,7 +318,7 @@ public static class ClusterJson
 
     private static string? Str(JsonObject o, string name) => ServerClient.Str(o, name);
 
-    private static long? Long(JsonObject o, string name) => Get(o, name) is JsonValue v ? LongOf(v) : null;
+    internal static long? Long(JsonObject o, string name) => Get(o, name) is JsonValue v ? LongOf(v) : null;
 
     private static long? LongOf(JsonValue v)
     {
@@ -328,16 +328,16 @@ public static class ClusterJson
         return null;
     }
 
-    private static double? Double(JsonObject o, string name) =>
+    internal static double? Double(JsonObject o, string name) =>
         Get(o, name) is JsonValue v ? v.TryGetValue<double>(out double d) ? d : v.TryGetValue<long>(out long l) ? l : null : null;
 
-    private static bool? Bool(JsonObject o, string name) =>
+    internal static bool? Bool(JsonObject o, string name) =>
         Get(o, name) is JsonValue v && v.TryGetValue<bool>(out bool b) ? b : null;
 
     private static DateTimeOffset? Time(JsonObject o, string name) =>
         Str(o, name) is { } s && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var t) ? t : null;
 
-    private static IEnumerable<JsonObject> Objects(JsonObject o, string name) =>
+    internal static IEnumerable<JsonObject> Objects(JsonObject o, string name) =>
         Get(o, name) is JsonArray a ? a.OfType<JsonObject>() : [];
 
     /// <summary>An error that is text or <c>{"message": …}</c>.</summary>

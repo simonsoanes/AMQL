@@ -53,6 +53,7 @@ public partial class HomePage : UserControl
         RamText.Text = $"{Format.Bytes(SystemInfo.TotalRamBytes)} installed";
         ServerController.Instance.PropertyChanged += OnServerChanged;
         RefreshServer();
+        RemoteServers.Changed += () => _ = RefreshRemotesAsync();
         IsVisibleChanged += async (_, _) =>
         {
             if (IsVisible)
@@ -64,6 +65,7 @@ public partial class HomePage : UserControl
 
     private async Task RefreshAsync()
     {
+        _ = RefreshRemotesAsync();
         var cli = ToolLocator.Find(ToolLocator.Cli);
         var server = ToolLocator.Find(ToolLocator.Server);
         CliText.Text = cli?.Describe() ?? "Not found — build src/Amql.Cli or put amql-cli on PATH";
@@ -81,6 +83,66 @@ public partial class HomePage : UserControl
         ModelsText.Text = models.Count == 0
             ? "No models found yet. Add the folder that holds your containers, or import one below."
             : $"Found {string.Join(", ", byKind)}. {(chosen == 0 ? "None chosen to load yet." : $"{chosen} chosen to load.")}";
+    }
+
+    // ── remote servers ──────────────────────────────────────────────────────
+
+    /// <summary>Each remote server with whether it answers; a click opens its page.</summary>
+    private async Task RefreshRemotesAsync()
+    {
+        var remotes = RemoteServers.All;
+        RemoteRows.Children.Clear();
+        if (remotes.Count == 0)
+        {
+            RemoteRows.Children.Add(new TextBlock
+            {
+                Text = "None yet. Connect to an amql-server running on another machine to load and unload its models, send it models from here, " +
+                       "run models across servers from it and watch its machine. This computer's own server is not affected.",
+                Style = (Style)FindResource("Caption"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            return;
+        }
+        var states = new List<(RemoteServer Server, System.Windows.Shapes.Ellipse Dot, TextBlock State)>();
+        foreach (var r in remotes)
+        {
+            var server = r;
+            var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+            var open = new Button { Content = "Open", Padding = new Thickness(12, 2, 12, 2) };
+            open.Click += (_, _) => _shell.OpenRemote(server);
+            DockPanel.SetDock(open, Dock.Right);
+            row.Children.Add(open);
+            var dot = new System.Windows.Shapes.Ellipse
+            {
+                Width = 10, Height = 10, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center,
+                Fill = (System.Windows.Media.Brush)FindResource("IdleBrush"),
+            };
+            row.Children.Add(dot);
+            var text = new StackPanel();
+            text.Children.Add(new TextBlock { Text = server.Label, FontWeight = FontWeights.SemiBold });
+            var state = new TextBlock { Text = server.Settings.Url + " · asking…", Style = (Style)FindResource("Caption") };
+            text.Children.Add(state);
+            row.Children.Add(text);
+            RemoteRows.Children.Add(row);
+            states.Add((server, dot, state));
+        }
+        await Task.WhenAll(states.Select(async s =>
+        {
+            var models = await s.Server.Client.GetModelInfosAsync();
+            s.Dot.Fill = (System.Windows.Media.Brush)FindResource(models.Ok ? "GoodBrush" : models.Status == 0 ? "IdleBrush" : "BadBrush");
+            s.State.Text = s.Server.Settings.Url + " · " + (models.Ok
+                ? $"{models.Value!.Count} model{(models.Value!.Count == 1 ? "" : "s")}, {models.Value!.Count(m => m.State == "loaded")} loaded"
+                : models.Status == 401 ? "the API key was refused" : "no answer");
+        }));
+    }
+
+    private void OnConnectRemote(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Dialogs.RemoteServerDialog(null) { Owner = Window.GetWindow(this) };
+        if (dialog.ShowDialog() == true && dialog.Server is { } server)
+        {
+            _shell.OpenRemote(server);
+        }
     }
 
     private void OnServerChanged(object? sender, PropertyChangedEventArgs e) => RefreshServer();

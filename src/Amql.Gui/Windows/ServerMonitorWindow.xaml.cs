@@ -10,7 +10,9 @@ namespace Amql.Gui.Windows;
 /// A live view of the server: what is generating now, how fast, what each
 /// model has done, and the last requests — read from the server's
 /// /amql/status once a second (and the GPU from nvidia-smi every two), so it
-/// shows the state rather than a log to scroll through.
+/// shows the state rather than a log to scroll through. For a remote server
+/// the same view comes over its API, and its machine (CPU, memory, every GPU)
+/// from its /amql/system, since nvidia-smi cannot be run there from here.
 /// </summary>
 public partial class ServerMonitorWindow : Window
 {
@@ -23,6 +25,19 @@ public partial class ServerMonitorWindow : Window
     private bool _haveGpu = true;
     private GpuSample? _gpu;
     private long? _serverVram;
+    private readonly RemoteServer? _remote;
+    private HostSystem? _host;
+    private int _processors = Environment.ProcessorCount;
+
+    /// <summary>The monitor of a server on another machine.</summary>
+    public ServerMonitorWindow(RemoteServer remote)
+        : this()
+    {
+        _remote = remote;
+        Title = $"{remote.Label} — Server Monitor — AMQL Studio";
+        HostTile.Visibility = Visibility.Visible;
+        _lastTokens = null;
+    }
 
     public ServerMonitorWindow()
     {
@@ -37,6 +52,7 @@ public partial class ServerMonitorWindow : Window
             _timer.Start();
             await PollAsync();
         };
+        HostTile.Visibility = Visibility.Collapsed;
         Closed += (_, _) =>
         {
             _timer.Stop();
@@ -49,7 +65,7 @@ public partial class ServerMonitorWindow : Window
 
     private void OnServerChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(ServerController.State) && !ServerController.Instance.IsRunning)
+        if (_remote is null && e.PropertyName == nameof(ServerController.State) && !ServerController.Instance.IsRunning)
         {
             _lastTokens = null;
             _lastCpuSeconds = null;
@@ -67,6 +83,11 @@ public partial class ServerMonitorWindow : Window
         _polling = true;
         try
         {
+            if (_remote is not null)
+            {
+                await PollRemoteAsync(_remote);
+                return;
+            }
             var server = ServerController.Instance;
             if (_haveGpu && _tick++ % 2 == 0)
             {
@@ -89,6 +110,70 @@ public partial class ServerMonitorWindow : Window
         finally
         {
             _polling = false;
+        }
+    }
+
+    private async Task PollRemoteAsync(RemoteServer remote)
+    {
+        var client = remote.Client;
+        var status = await client.GetStatusAsync();
+        if (_tick++ % 2 == 0)
+        {
+            var system = await client.GetSystemAsync();
+            _host = system.Ok ? system.Value : null;
+            if (_host is { Processors: > 0 } h)
+            {
+                _processors = h.Processors;
+            }
+            ShowHost(system);
+        }
+        StateDot.Fill = Res(status is not null ? "GoodBrush" : "BadBrush");
+        if (status is null)
+        {
+            StateText.Text = $"{remote.Label} — no answer";
+            SubText.Text = $"{remote.Settings.Url} does not answer /amql/status: it may be down, the key may be wrong, or its build may be older.";
+            ActiveValue.Text = SpeedValue.Text = RequestsValue.Text = MemoryValue.Text = "–";
+            ActiveSub.Text = SpeedSub.Text = RequestsSub.Text = MemorySub.Text = "";
+            _lastTokens = null;
+            _lastCpuSeconds = null;
+            return;
+        }
+        StateText.Text = $"{remote.Label} · {status.Models.Count} model{(status.Models.Count == 1 ? "" : "s")}";
+        SubText.Text = $"{remote.Settings.Url}/v1 · up {Format.Duration(TimeSpan.FromSeconds(status.UptimeSeconds))} · " +
+                       $"process {status.Process.Pid} · {(status.Process.Gpu ? "GPU" : "CPU only")}" +
+                       (_host is { } host ? $" · {host.Host}" : "");
+        Show(status);
+    }
+
+    /// <summary>A remote machine's CPU, memory and GPUs (every one, the first in the GPU tile and chart).</summary>
+    private void ShowHost(ApiResult<HostSystem> result)
+    {
+        if (!result.Ok)
+        {
+            HostValue.Text = "–";
+            HostSub.Text = result.RouteMissing ? "The server's build does not report its machine" : result.Error ?? "";
+            _haveGpu = false;
+            ShowGpu();
+            return;
+        }
+        var h = result.Value!;
+        HostValue.Text = h.CpuPercent is { } cpu ? $"{cpu:0}%" : "–";
+        HostSub.Text = (h.MemoryTotalBytes is { } total && h.MemoryAvailableBytes is { } free
+                           ? $"memory {Format.Bytes(total - free)} of {Format.Bytes(total)}"
+                           : "") + $" · {h.Host}";
+        var first = h.Gpus.FirstOrDefault();
+        _haveGpu = first is not null;
+        _gpu = first is null ? null : new GpuSample(first.Name, first.TotalBytes ?? 0, first.UsedBytes ?? 0, first.UtilisationPercent ?? 0, first.TemperatureC, first.Unified);
+        _serverVram = h.ProcessGpuBytes;
+        ShowGpu();
+        if (h.Gpus.Count > 1)
+        {
+            GpuSub.Text = string.Join(Environment.NewLine, h.Gpus.Select(Pages.RemoteServerPage.GpuLine));
+        }
+        if (!_haveGpu && h.CpuPercent is { } c)
+        {
+            LoadChart.Add(c);
+            SecondChartTitle.Text = "Host CPU use (%), last 5 minutes";
         }
     }
 
@@ -136,8 +221,8 @@ public partial class ServerMonitorWindow : Window
         double cpuPercent = 0;
         if (_lastCpuSeconds is { } cpuBefore && (now - _lastSampleAt).TotalSeconds > 0.2)
         {
-            cpuPercent = Math.Clamp((s.Process.CpuSeconds - cpuBefore) / (now - _lastSampleAt).TotalSeconds / Environment.ProcessorCount * 100, 0, 100);
-            if (!_haveGpu)
+            cpuPercent = Math.Clamp((s.Process.CpuSeconds - cpuBefore) / (now - _lastSampleAt).TotalSeconds / _processors * 100, 0, 100);
+            if (!_haveGpu && _remote is null)
             {
                 LoadChart.Add(cpuPercent);
             }
@@ -203,7 +288,7 @@ public partial class ServerMonitorWindow : Window
         if (!_haveGpu || _gpu is null)
         {
             GpuValue.Text = "None";
-            GpuSub.Text = "No NVIDIA GPU (or nvidia-smi) found";
+            GpuSub.Text = _remote is null ? "No NVIDIA GPU (or nvidia-smi) found" : "No NVIDIA GPU (or nvidia-smi) on the server's machine";
             SecondChartTitle.Text = "Server CPU use (%), last 5 minutes";
             return;
         }

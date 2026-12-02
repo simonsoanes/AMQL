@@ -36,6 +36,8 @@ public partial class PlaygroundPage : UserControl
         MaxTokensBox.Text = Settings.MaxTokens?.ToString(CultureInfo.InvariantCulture) ?? "";
         _loading = false;
         ServerController.Instance.PropertyChanged += OnServerChanged;
+        RemoteServers.Changed += FillServers;
+        FillServers();
         IsVisibleChanged += async (_, _) =>
         {
             if (IsVisible)
@@ -56,10 +58,57 @@ public partial class PlaygroundPage : UserControl
 
     private async void OnRefreshModels(object sender, RoutedEventArgs e) => await RefreshModelsAsync();
 
+    // ── which server: this computer's, or a remote one ──────────────────────
+
+    private RemoteServer? _remote;
+    private bool _fillingServers;
+
+    /// <summary>The servers to choose from: this computer's, then each remote server.</summary>
+    private void FillServers()
+    {
+        _fillingServers = true;
+        ServerBox.Items.Clear();
+        ServerBox.Items.Add(new ComboBoxItem { Content = "This computer", Tag = null });
+        foreach (var r in RemoteServers.All)
+        {
+            ServerBox.Items.Add(new ComboBoxItem { Content = r.Label, Tag = r, ToolTip = r.Settings.Url });
+        }
+        if (_remote is not null && RemoteServers.Find(_remote.Settings.Id) is null)
+        {
+            _remote = null;
+        }
+        ServerBox.SelectedItem = ServerBox.Items.Cast<ComboBoxItem>().First(i => ReferenceEquals(i.Tag, _remote));
+        _fillingServers = false;
+    }
+
+    /// <summary>Chats with <paramref name="remote"/> (null: this computer's server).</summary>
+    public void UseServer(RemoteServer? remote)
+    {
+        _remote = remote;
+        FillServers();
+        _ = RefreshModelsAsync();
+    }
+
+    private void OnServerChosen(object sender, SelectionChangedEventArgs e)
+    {
+        if (_fillingServers)
+        {
+            return;
+        }
+        _remote = (ServerBox.SelectedItem as ComboBoxItem)?.Tag as RemoteServer;
+        ModelBox.Items.Clear();
+        _ = RefreshModelsAsync();
+    }
+
+    /// <summary>A remote server is taken as up; a request to it says if it is not.</summary>
+    private bool TargetReady => _remote is not null || ServerController.Instance.IsRunning;
+
+    private ServerClient TargetClient() => _remote?.Client ?? ServerClient.ForRunningServer();
+
     private async Task RefreshModelsAsync()
     {
         var server = ServerController.Instance;
-        if (!server.IsRunning)
+        if (_remote is null && !server.IsRunning)
         {
             NoServerBanner.Visibility = Visibility.Visible;
             NoServerText.Text = server.State == ServerState.Starting
@@ -69,13 +118,13 @@ public partial class PlaygroundPage : UserControl
         }
         try
         {
-            _models = await ServerClient.ForRunningServer().GetModelsAsync();
+            _models = await TargetClient().GetModelsAsync();
             NoServerBanner.Visibility = Visibility.Collapsed;
         }
         catch (Exception e)
         {
             NoServerBanner.Visibility = Visibility.Visible;
-            NoServerText.Text = "The server did not answer: " + e.Message;
+            NoServerText.Text = (_remote is null ? "The server" : _remote.Label) + " did not answer: " + e.Message;
             return;
         }
         string? keep = (ModelBox.SelectedItem as ComboBoxItem)?.Tag as string ?? Settings.Model;
@@ -159,7 +208,7 @@ public partial class PlaygroundPage : UserControl
         {
             return;
         }
-        if (!ServerController.Instance.IsRunning || SelectedModel is not { } model)
+        if (!TargetReady || SelectedModel is not { } model)
         {
             await RefreshModelsAsync();
             if (SelectedModel is null)
@@ -217,7 +266,7 @@ public partial class PlaygroundPage : UserControl
         var reasoning = new System.Text.StringBuilder();
         try
         {
-            var usage = await ServerClient.ForRunningServer().StreamChatAsync(body, (delta, isReasoning) =>
+            var usage = await TargetClient().StreamChatAsync(body, (delta, isReasoning) =>
             {
                 Dispatcher.BeginInvoke(() =>
                 {
@@ -414,7 +463,7 @@ public partial class PlaygroundPage : UserControl
 
     private async void OnSendApi(object sender, RoutedEventArgs e)
     {
-        if (!ServerController.Instance.IsRunning)
+        if (!TargetReady)
         {
             ApiResponseBox.Text = "The server isn't running.";
             return;
@@ -424,7 +473,7 @@ public partial class PlaygroundPage : UserControl
         var clock = Stopwatch.StartNew();
         try
         {
-            string result = await ServerClient.ForRunningServer().PostJsonAsync(path, ApiBodyBox.Text, CancellationToken.None);
+            string result = await TargetClient().PostJsonAsync(path, ApiBodyBox.Text, CancellationToken.None);
             ApiResponseBox.Text = $"{result}\n\n({clock.Elapsed.TotalSeconds:0.00} s)";
         }
         catch (Exception ex)

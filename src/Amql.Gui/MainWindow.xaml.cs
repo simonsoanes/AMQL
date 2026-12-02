@@ -20,6 +20,10 @@ public partial class MainWindow : Window
     private readonly List<NavEntry> _entries;
     private readonly Dictionary<string, FrameworkElement> _pages = new();
     private ServerMonitorWindow? _monitor;
+    private readonly Dictionary<string, ServerMonitorWindow> _remoteMonitors = new(StringComparer.Ordinal);
+
+    /// <summary>A remote server's page key: <c>remote:</c> and its id.</summary>
+    public static string RemoteKey(RemoteServer server) => "remote:" + server.Settings.Id;
 
     public MainWindow()
     {
@@ -33,13 +37,8 @@ public partial class MainWindow : Window
             new("tools", "", "Tools", () => new ToolsPage()),
             new("explorer", "", "Explorer", () => new ExplorerPage(this)),
         };
-        foreach (var entry in _entries)
-        {
-            var row = new StackPanel { Orientation = Orientation.Horizontal };
-            row.Children.Add(new TextBlock { Text = entry.Glyph, Style = (Style)FindResource("Icon"), FontSize = 16, Margin = new Thickness(0, 0, 12, 0) });
-            row.Children.Add(new TextBlock { Text = entry.Title, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
-            NavList.Items.Add(new ListBoxItem { Content = row, Tag = entry });
-        }
+        BuildNav();
+        RemoteServers.Changed += OnRemoteServersChanged;
 
         ApplySavedBounds();
         ServerController.Instance.PropertyChanged += OnServerChanged;
@@ -47,6 +46,60 @@ public partial class MainWindow : Window
         Navigate(AppSettings.Current.LastPage ?? "home");
         Loaded += async (_, _) => await ServerController.Instance.DetectExternalAsync(AppSettings.Current.Server);
     }
+
+    /// <summary>The rail: the app's pages, then one entry per remote server.</summary>
+    private void BuildNav()
+    {
+        NavList.Items.Clear();
+        foreach (var entry in _entries)
+        {
+            NavList.Items.Add(NavItem(entry));
+        }
+        var remotes = RemoteServers.All;
+        if (remotes.Count > 0)
+        {
+            NavList.Items.Add(new ListBoxItem
+            {
+                Content = new TextBlock { Text = "REMOTE SERVERS", Style = (Style)FindResource("Caption"), FontSize = 11, Margin = new Thickness(2, 10, 0, 0) },
+                IsEnabled = false,
+                Focusable = false,
+            });
+        }
+        foreach (var remote in remotes)
+        {
+            var server = remote;
+            NavList.Items.Add(NavItem(new NavEntry(RemoteKey(server), "", server.Label, () => new RemoteServerPage(this, server))));
+        }
+    }
+
+    private ListBoxItem NavItem(NavEntry entry)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(new TextBlock { Text = entry.Glyph, Style = (Style)FindResource("Icon"), FontSize = 16, Margin = new Thickness(0, 0, 12, 0) });
+        row.Children.Add(new TextBlock { Text = entry.Title, FontSize = 14, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 160 });
+        return new ListBoxItem { Content = row, Tag = entry, ToolTip = entry.Key.StartsWith("remote:", StringComparison.Ordinal) ? entry.Title : null };
+    }
+
+    /// <summary>A remote server added, renamed or removed: the rail is built again, and a removed one's page and monitor go.</summary>
+    private void OnRemoteServersChanged()
+    {
+        string? current = (NavList.SelectedItem as ListBoxItem)?.Tag is NavEntry e ? e.Key : null;
+        var live = RemoteServers.All.Select(RemoteKey).ToHashSet(StringComparer.Ordinal);
+        foreach (var key in _pages.Keys.Where(k => k.StartsWith("remote:", StringComparison.Ordinal) && !live.Contains(k)).ToList())
+        {
+            _pages.Remove(key);
+            if (_remoteMonitors.Remove(key, out var monitor))
+            {
+                monitor.Close();
+            }
+        }
+        _navigating = true;
+        BuildNav();
+        _navigating = false;
+        Navigate(current is not null && (live.Contains(current) || !current.StartsWith("remote:", StringComparison.Ordinal)) ? current : "home");
+    }
+
+    private bool _navigating;
 
     /// <summary>Puts the window where it was last time, if that is still on a screen.</summary>
     private void ApplySavedBounds()
@@ -74,7 +127,7 @@ public partial class MainWindow : Window
     /// <summary>Shows a page by key (home, server, chat, train, tools, explorer).</summary>
     public FrameworkElement Navigate(string key)
     {
-        var item = NavList.Items.Cast<ListBoxItem>().FirstOrDefault(i => ((NavEntry)i.Tag).Key == key)
+        var item = NavList.Items.Cast<ListBoxItem>().FirstOrDefault(i => i.Tag is NavEntry e && e.Key == key)
                    ?? (ListBoxItem)NavList.Items[0];
         NavList.SelectedItem = item;
         return Page(((NavEntry)item.Tag).Key);
@@ -91,7 +144,9 @@ public partial class MainWindow : Window
     {
         if (!_pages.TryGetValue(key, out var page))
         {
-            page = _entries.First(e => e.Key == key).Create();
+            var entry = _entries.FirstOrDefault(e => e.Key == key)
+                        ?? NavList.Items.Cast<ListBoxItem>().Select(i => i.Tag).OfType<NavEntry>().First(e => e.Key == key);
+            page = entry.Create();
             _pages[key] = page;
         }
         return page;
@@ -99,6 +154,10 @@ public partial class MainWindow : Window
 
     private void OnNavigate(object sender, SelectionChangedEventArgs e)
     {
+        if (_navigating)
+        {
+            return;
+        }
         if (NavList.SelectedItem is ListBoxItem { Tag: NavEntry entry })
         {
             PageHost.Content = Page(entry.Key);
@@ -186,6 +245,24 @@ public partial class MainWindow : Window
         _monitor.Show();
     }
 
+    /// <summary>Opens (or brings forward) the monitor of a remote server.</summary>
+    public void OpenMonitor(RemoteServer server)
+    {
+        string key = RemoteKey(server);
+        if (_remoteMonitors.TryGetValue(key, out var open) && open.IsLoaded)
+        {
+            open.Activate();
+            return;
+        }
+        var monitor = new ServerMonitorWindow(server);
+        monitor.Closed += (_, _) => _remoteMonitors.Remove(key);
+        _remoteMonitors[key] = monitor;
+        monitor.Show();
+    }
+
+    /// <summary>Opens the page of a remote server.</summary>
+    public void OpenRemote(RemoteServer server) => Navigate(RemoteKey(server));
+
     /// <summary>
     /// A training run does not end with the window: it is paused (it saves at the end of
     /// its step and exits by itself) or left going, to be followed again from the Train
@@ -233,6 +310,10 @@ public partial class MainWindow : Window
         AppSettings.Current.WindowMaximized = WindowState == WindowState.Maximized;
         AppSettings.Current.Save();
         _monitor?.Close();
+        foreach (var monitor in _remoteMonitors.Values.ToList())
+        {
+            monitor.Close();
+        }
         if (AppSettings.Current.Server.StopOnExit)
         {
             ServerController.Instance.StopNow();

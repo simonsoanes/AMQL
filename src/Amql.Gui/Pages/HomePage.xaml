@@ -44,6 +44,21 @@
                 </Border>
             </UniformGrid>
 
+            <!-- Remote servers -->
+            <DockPanel Margin="0,0,0,0">
+                <Button DockPanel.Dock="Right" Click="OnConnectRemote" VerticalAlignment="Bottom" Margin="0,0,0,8"
+                        ToolTip="Manage an amql-server already running on another machine">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Style="{StaticResource Icon}" Text="&#xE968;" Margin="0,0,6,0"/>
+                        <TextBlock Text="Connect to remote server"/>
+                    </StackPanel>
+                </Button>
+                <TextBlock Text="Remote servers" Style="{StaticResource SectionTitle}"/>
+            </DockPanel>
+            <Border Style="{StaticResource Card}" Margin="0,0,0,12">
+                <StackPanel x:Name="RemoteRows"/>
+            </Border>
+
             <!-- Common jobs -->
             <TextBlock Text="Common jobs" Style="{StaticResource SectionTitle}"/>
             <WrapPanel x:Name="Shortcuts" Margin="0,0,0,12"/>

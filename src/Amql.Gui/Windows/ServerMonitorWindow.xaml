@@ -49,6 +49,13 @@
                         <TextBlock x:Name="MemorySub" Style="{StaticResource Caption}"/>
                     </StackPanel>
                 </Border>
+                <Border x:Name="HostTile" Style="{StaticResource Tile}">
+                    <StackPanel>
+                        <TextBlock Text="Host CPU" Style="{StaticResource TileLabel}"/>
+                        <TextBlock x:Name="HostValue" Text="–" Style="{StaticResource TileValue}"/>
+                        <TextBlock x:Name="HostSub" Style="{StaticResource Caption}"/>
+                    </StackPanel>
+                </Border>
                 <Border Style="{StaticResource Tile}">
                     <StackPanel>
                         <TextBlock Text="GPU" Style="{StaticResource TileLabel}"/>

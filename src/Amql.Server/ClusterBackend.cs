@@ -116,7 +116,12 @@ public sealed record ClusterPeer(string Address, long? Capacity);
 /// waiting on a link (a peer may be waiting on this host for the same lock's owner). The engine takes and
 /// lets it go through <see cref="ModelHost.DeviceTurns"/>, which knows which thread holds it.</param>
 public sealed record ClusterNodeOptions(IPEndPoint Listen, ClusterKeyRing Keys, long? DefaultCapacity, IClusterHost Host,
-    SemaphoreSlim DeviceGate);
+    SemaphoreSlim DeviceGate)
+{
+    /// <summary>Folders a coordinator's container is looked for in by its folder name when its path does not exist
+    /// here (the model store, <c>--model-store</c>).</summary>
+    public IReadOnlyList<string> ContainerRoots { get; init; } = [];
+}
 
 /// <summary>What the server offers a backend acting as a member.</summary>
 public interface IClusterHost

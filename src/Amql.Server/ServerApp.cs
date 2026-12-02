@@ -54,6 +54,11 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
 
     /// <summary>Memory packs (<c>--memory-pack</c>) and how they are mixed; off unless a request names them.</summary>
     public ServerMemory Memory { get; init; } = new();
+
+    /// <summary>The model store (<c>--model-store</c>): the folder containers are received into and listed from over
+    /// <c>/amql/containers</c>, and where this host, as a cluster node, looks for a coordinator's container by name.
+    /// Null: no store (those routes answer 501).</summary>
+    public string? ModelStore { get; init; }
 }
 
 /// <summary>Responses kept for <c>previous_response_id</c>: each response's
@@ -207,6 +212,10 @@ public static class ServerApp
             ? Results.Json(ModelJson(model, settings), Json)
             : throw ModelRegistry.NotFound(id));
         ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
+        ModelStoreRoutes.Map(app, models, settings);
+
+        // The machine itself, for a monitor on another one: CPU, memory, GPUs, the store's disk.
+        app.MapGet("/amql/system", (Delegate)(async (HttpContext ctx) => Results.Json(await HostSampler.SampleAsync(settings, ctx.RequestAborted), Json)));
 
         // Cast to Delegate: a lambda over HttpContext alone otherwise binds as a
         // RequestDelegate, which discards the returned IResult (an empty 200).
@@ -456,7 +465,7 @@ public static class ServerApp
     }
 
     /// <summary>A line on the server's error stream, timestamped.</summary>
-    private static void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
+    internal static void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}");
 
     // AMQL_SERVER_DUMP=<dir>: every request body is written there, to replay a client's request exactly.
     private static readonly string? DumpDir = Environment.GetEnvironmentVariable("AMQL_SERVER_DUMP");

@@ -166,6 +166,64 @@ a node-only server the way the app starts one, its key in the environment): prob
 equal to the local model's, the node stopped and restarted, a wrong key, Retry now, Run locally, Unload and
 the key set and removed. The window and the terminal view themselves are not exercised by it.
 
+## Remote servers
+
+AMQL Studio can manage `amql-server`s on other machines without running a server on this one. **Connect to
+remote server** on the Home page takes a name, the server's URL (its `--urls`, such as
+`http://10.0.0.2:8000`) and its API key, asks the server, and adds it under **Remote servers** in the rail on
+the left. The key is kept as the cluster key is (DPAPI on Windows, a file of mode 0600 elsewhere). This
+machine's own server is unaffected: it can still be started, stopped, given models and joined to clusters as
+before.
+
+The remote server must listen on the network and, to be changed from here, have an API key: with none, a
+server lets only its own machine manage it (it can still be watched). Give it `--model-store <folder>` to send
+models to it. For example:
+
+```powershell
+amql-server --urls http://0.0.0.0:8000 --api-key <key> --model-store D:\models --cluster-listen 0.0.0.0:7100
+```
+
+Each remote server's page shows:
+
+- **The machine**: host, OS, CPU use and memory, every GPU (use, memory, temperature, power), the server
+  process and the store's disk, from the server's `GET /amql/system`, every two seconds.
+- **Models**: what the server lists, with Load or Unload, Run across servers (chat models) and Remove (the
+  container stays on disk).
+- **Containers on the server**: its model store, with **Add as model…** (a name, and whether to load it),
+  Delete, uploads in progress (sending again resumes one; Discard drops it), and **Send a model from this
+  computer…**.
+- **Clusters**: the same card as on the Server page, over this server: its own list of cluster partners, the
+  probe, the models it runs across servers with their state and actions, and the shares it holds for others.
+  A server's key and listen address are set on its own machine, so that part of the card is left out.
+
+**Monitor** opens the Monitor window over the remote server (with a Host CPU tile and every GPU), and
+**Playground** opens the playground on it; the playground's **Server** list chooses between this computer and
+each remote server. The pencil edits the name, URL or key; the bin takes the server off the list, and nothing
+on the server changes.
+
+### Sending a model
+
+**Send to remote servers…** (the arrow beside a model on the Server page, or the button on a remote server's
+page) copies a container folder to the stores of the servers you tick. The files are read once to work out
+each one's SHA-256, then sent to each server in turn in 64 MiB pieces, with its own progress and speed; each
+server checks every file against the hashes before the container appears in its store. A piece that fails is
+sent again from where the server says the file stopped, and a send that was stopped (the Stop button, the
+dialog closed, the network lost) carries on from there when sent again. The container's `kv-cache` folder
+stays behind.
+
+A model run across servers needs the same container on every one of them (a node loads its shard from its own
+copy): tick the server that coordinates it and each of its partners, and keep the name in the store the same,
+since a node finds the coordinator's container in its store by that name. **Add it as a model on** then adds it
+on the coordinating server with this computer's settings for it (format, context, sampling defaults; adapters
+are folders on this machine and are left out), loaded or not. A container of the same name is replaced only
+when **Replace** is ticked, and one a model serves is never replaced.
+
+`StudioRemoteServerTests` drives the transfer and the store against an in-process server: a container sent in
+pieces and compared byte for byte, a broken-off upload resumed, a damaged file refused and sent again, replace,
+paths and names outside the store refused, a model added from the store with its settings and its container
+kept while served, and the machine's report. The window itself is not exercised by them, and the text UI has
+no remote servers yet.
+
 ## Monitor
 
 ![Server Monitor](../screenshots/Server%20Monitor.png)
@@ -387,5 +445,6 @@ On Linux `%LOCALAPPDATA%` is `~/.local/share`.
 |---|---|
 | Model folders, server setup, playground choices, window position | `%LOCALAPPDATA%\AMQL Studio\settings.json` |
 | The cluster key | in `settings.json` encrypted with DPAPI (Windows); `~/.local/share/AMQL Studio/cluster-key`, mode 0600 (Linux) |
+| Remote servers (name, URL, their cluster partners) | `settings.json`; each API key encrypted with DPAPI (Windows) or in `remote-<id>.key`, mode 0600 (Linux) |
 | The server's model list as last started | `%LOCALAPPDATA%\AMQL Studio\server-models.json` |
 | Tool form values and run history | the open project (`%LOCALAPPDATA%\AMQL Studio\Default.amqlproj` unless you chose another) |

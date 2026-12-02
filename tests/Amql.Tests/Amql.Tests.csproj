@@ -82,6 +82,9 @@
     <Compile Include="..\..\src\Amql.Gui\Services\ClusterModel.cs" Link="Studio\ClusterModel.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ClusterSettings.cs" Link="Studio\ClusterSettings.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\SecretStore.cs" Link="Studio\SecretStore.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Remote.cs" Link="Studio\ServerClient.Remote.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\RemoteServer.cs" Link="Studio\RemoteServer.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ContainerTransfer.cs" Link="Studio\ContainerTransfer.cs" />
   </ItemGroup>
 
   <!-- The locally built CUDA backend (native/amql_cuda, gitignored), so the

@@ -11,6 +11,7 @@ var containers = new List<ConfiguredModel>();
 string? clusterListen = null;
 string? clusterName = null;
 string? statePath = null;
+string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
 long? clusterCapacity = null;
 string? clusterKey = Environment.GetEnvironmentVariable("AMQL_CLUSTER_KEY");
 string? maxContext = null, ropeExtend = null;
@@ -75,6 +76,7 @@ for (int i = 0; i < args.Length; i++)
         case "--cluster-listen": clusterListen = Next(); break;
         case "--cluster-name": clusterName = Next(); break;
         case "--state": statePath = Next(); break;
+        case "--model-store": modelStore = Path.GetFullPath(Next()); break;
         case "--cluster-key": clusterKey = Next(); break;
         case "--cluster-capacity":
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capacityGb) || capacityGb <= 0)
@@ -329,6 +331,9 @@ for (int i = 0; i < args.Length; i++)
                   --cluster-name NAME       this server's name for itself as a coordinator, the same across its restarts
                                             (default: the machine's name and --urls): a node still holding a shard of
                                             its previous life frees it at the next join instead of waiting 60 s
+                  --model-store DIR         a folder of containers other machines can list, send and delete over
+                                            /amql/containers (also AMQL_MODEL_STORE); as a cluster node, a
+                                            coordinator's container is looked for here by its folder name
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
                                             start, after --model/--config. An unreadable file is reported and ignored
@@ -481,10 +486,10 @@ catch (ArgumentException e)
     Console.Error.WriteLine(e.Message);
     return 2;
 }
-if (containers.Count == 0 && clusterListen is null && statePath is null)
+if (containers.Count == 0 && clusterListen is null && statePath is null && modelStore is null)
 {
     Console.Error.WriteLine("amql-server needs at least one --model <container-dir> or --config <models.json> (see --help); " +
-                            "with --cluster-listen it may start with none and be given models (PUT /v1/models/{id}) or joined to clusters");
+                            "with --cluster-listen or --model-store it may start with none and be given models (PUT /v1/models/{id}) or joined to clusters");
     return 2;
 }
 if (containers.GroupBy(c => c.Id).FirstOrDefault(g => g.Count() > 1) is { } dup)
@@ -520,7 +525,10 @@ if (clusterListen is not null)
         Console.Error.WriteLine("--cluster-listen needs ip:port, e.g. --cluster-listen 0.0.0.0:7100");
         return 2;
     }
-    await backend.StartNodeAsync(new ClusterNodeOptions(listen, keys, clusterCapacity, registry, ModelHost.DeviceGate), CancellationToken.None);
+    await backend.StartNodeAsync(new ClusterNodeOptions(listen, keys, clusterCapacity, registry, ModelHost.DeviceGate)
+    {
+        ContainerRoots = modelStore is null ? [] : [modelStore],
+    }, CancellationToken.None);
     Console.WriteLine($"cluster:   node endpoint on {backend.Listening ?? clusterListen}" +
                       (keys.Keys.Count == 0 ? " (no key set: joins are refused until one is, PUT /v1/cluster/key)" : ""));
 }
@@ -665,7 +673,12 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     NGramDefaults = ngram,
     ThinkingBudget = thinkingBudget,
     Vote = vote,
+    ModelStore = modelStore,
 });
+if (modelStore is not null)
+{
+    Console.WriteLine($"store:     containers are received into and listed from {modelStore} (/amql/containers)");
+}
 if (vote is not null)
 {
     Console.WriteLine($"vote:      replies that reason get {AnswerVote.Describe(vote)}, forked where the reasoning closes; the majority answer is returned");

@@ -464,7 +464,7 @@ internal static class ManagementRoutes
     }
 
     /// <summary>A route that changes the server: with no API key set, only a caller on this machine.</summary>
-    private static void Manager(HttpContext ctx, ServerSettings settings)
+    internal static void Manager(HttpContext ctx, ServerSettings settings)
     {
         if (settings.ApiKey is null && !IsLoopback(ctx))
         {
@@ -484,12 +484,12 @@ internal static class ManagementRoutes
     internal static bool IsLoopback(HttpContext ctx) => ctx.Connection.RemoteIpAddress is { } ip &&
         IPAddress.IsLoopback(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip);
 
-    private static bool Flag(JsonElement body, string name) =>
+    internal static bool Flag(JsonElement body, string name) =>
         body.TryGetProperty(name, out var v) && (v.ValueKind == JsonValueKind.True ||
             (v.ValueKind != JsonValueKind.False ? throw new ApiException(400, $"'{name}' is true or false", param: name) : false));
 
     /// <summary>The JSON body (an object), or null when there is none and none is required.</summary>
-    private static async Task<JsonDocument?> Body(HttpContext ctx, bool required)
+    internal static async Task<JsonDocument?> Body(HttpContext ctx, bool required)
     {
         using var copy = new MemoryStream();
         await ctx.Request.Body.CopyToAsync(copy, ctx.RequestAborted);
