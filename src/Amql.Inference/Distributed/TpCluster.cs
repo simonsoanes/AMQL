@@ -361,6 +361,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             PlannedSequences = Math.Max(1, options.PlannedSequences),
             KvFormat = options.KvFormat ?? GpuEngine.RequestedKvFormat,
             BytesOf = DeviceBytes(store, patch),
+            SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
         });
     }
 

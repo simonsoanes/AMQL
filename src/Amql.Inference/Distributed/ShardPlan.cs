@@ -45,10 +45,32 @@ public sealed record ShardOperator(int Layer, bool Ffn, string What, bool Divisi
     public string Label => $"{Layer}.{(Ffn ? "ffn" : "mixer")}";
 }
 
+/// <summary>The divisions of the second round (docs/tensor-parallel.md) a plan may make: an
+/// operator whose division is not allowed is placed whole, as in the first round.</summary>
+[Flags]
+public enum ShardDivisions
+{
+    Experts = 1,
+    IndexedAttention = 2,
+    LinearAttention = 4,
+    Vocabulary = 8,
+}
+
 /// <summary>Planning settings: the context each node's KV share is sized for, the KV
 /// format, the FFN unit, and how bytes are counted.</summary>
 public sealed class ShardOptions
 {
+    /// <summary>Which second-round divisions the plan may make (every one, for inference;
+    /// training passes none, so its plans keep those operators whole).</summary>
+    public ShardDivisions Divisions { get; init; } =
+        ShardDivisions.Experts | ShardDivisions.IndexedAttention | ShardDivisions.LinearAttention | ShardDivisions.Vocabulary;
+
+    /// <summary>Why a stored tensor cannot be served as a slice, or null when it can
+    /// (<see cref="WeightLoader.SliceRefusal"/>); the planner asks before it divides an operator of
+    /// the second round and places it whole with the reason otherwise. Null: every cut is taken.</summary>
+    [JsonIgnore]
+    public Func<OperandRef, TensorSlice, string?>? SliceRefusal { get; init; }
+
     /// <summary>Positions a sequence's KV cache is planned for (a node's attention share
     /// includes its heads' cache at this length).</summary>
     public long PlannedContext { get; init; } = 8192;
