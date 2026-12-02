@@ -66,6 +66,9 @@ public sealed class TpClusterOptions
     /// <summary>What the nodes call the model in their reports (amql-server: its id); null is the container's folder name.</summary>
     public string? Model { get; init; }
 
+    /// <summary>Vocabulary rows per unit of the divided head (<see cref="ShardOptions.VocabularyUnitRows"/>).</summary>
+    public int VocabularyUnitRows { get; init; } = ShardPlan.VocabularyUnitRows;
+
     /// <summary>The coordinator's name for itself that stays the same across its restarts (amql-server:
     /// <c>--cluster-name</c>, else its machine name and HTTP addresses). A node holding a membership for
     /// the same model from the same lineage, key and address replaces it at the next join instead of
@@ -310,7 +313,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
-            long side = TpWire.SideBytes(plan, full, rows), replyExtra = TpWire.ReplyExtraBytes(plan, full, rows);
+            long side = TpWire.SideBytes(plan, full, rows);
             string identity = TpIdentity.Of(containerPath);
             string fullPath = Path.GetFullPath(containerPath);
             string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
@@ -321,12 +324,12 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 Cluster = id, Node = p.Node, ContainerPath = fullPath, ContainerName = name,
                 Identity = identity, Component = options.Component, Capacities = [.. plan.Capacities],
                 PlannedContext = plan.PlannedContext, PlannedSequences = plan.PlannedSequences, KvFormat = plan.KvFormat,
-                FfnUnitRows = plan.FfnUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
+                FfnUnitRows = plan.FfnUnitRows, VocabularyUnitRows = options.VocabularyUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
                 Model = options.Model ?? name, Build = TpComputation.Build, Graph = TpComputation.GraphOf(container),
                 Settings = TpComputation.Settings, Context = TpContext.Of(context), Lineage = options.Lineage,
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
-                Divisions = (int)plan.Divisions, SideBytes = side,
-            }, patchBytes, rows, hidden, replyExtra, ct)).ToArray();
+                Divisions = (int)plan.Divisions, SideBytes = side, HeadDivided = plan.Head is not null,
+            }, patchBytes, rows, hidden, TpWire.ReplyBeyondBytes(plan, full, rows, p.Node), ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
@@ -429,6 +432,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             PlannedContext = plannedContext,
             PlannedSequences = Math.Max(1, options.PlannedSequences),
             KvFormat = options.KvFormat ?? GpuEngine.RequestedKvFormat,
+            VocabularyUnitRows = options.VocabularyUnitRows,
             BytesOf = operand =>
             {
                 fourBit = fourBit || FourBit(store, operand);
@@ -583,7 +587,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         // The receive buffers are allocated once, here, and never replaced for the cluster's life
         // (nor is the send buffer): a captured step's segments hold their addresses, and
         // GpuEngine.StepSegments records them at capture and captures again if one differs.
-        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden) + replyExtra);   // a second partial after the first, when folded
+        // TpWire.ReplyBufferBytes: one partial, a folded second partial, or the node's head logits.
+        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden) + replyExtra);
         p.InboxRegion = p.Link.Register(p.Inbox);
         p.Remote = await p.Link.ExchangeAsync(p.InboxRegion, ct).ConfigureAwait(false);
     }

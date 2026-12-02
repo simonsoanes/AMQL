@@ -39,6 +39,30 @@ internal static class TpWire
     /// <summary>A buffer that also takes an exchange's side data after the rows.</summary>
     public static long BufferBytes(int rows, int hidden, long side) => BufferBytes(rows, hidden) + side;
 
+    /// <summary>The "layer" a divided head's exchange is labelled with (it follows every layer).</summary>
+    public const int HeadLayer = -1;
+
+    /// <summary>The most rows a pass scores: a batch (<see cref="GpuEngine.MaxBatch"/>) or a verify
+    /// (<see cref="GpuEngine.MaxDrafts"/> drafts and the chosen token).</summary>
+    public const int MaxHeadRows = 8;
+
+    /// <summary>
+    /// The one size of a buffer that takes a node's replies (the worker's outbox, and the
+    /// coordinator's inbox for that node), from the plan at the join, whichever reply is largest:
+    /// a prompt chunk's partial (<paramref name="rows"/> × hidden f32) with, where a layer's dense
+    /// FFN and experts are folded into one exchange, the second partial after it
+    /// (<see cref="ReplyExtraBytes"/>); or the node's logits of a divided head for the most rows a
+    /// pass scores (8 × the vocabulary rows it holds × 4 bytes: 7.9 MB for a whole 248k vocabulary).
+    /// </summary>
+    public static long ReplyBufferBytes(ShardPlan plan, ComponentOpPlan full, int rows, int node) =>
+        DataAt + Math.Max((long)rows * full.HiddenSize * 4 + ReplyExtraBytes(plan, full, rows),
+            (long)MaxHeadRows * plan.HeadRows(node).Count * 4);
+
+    /// <summary>What a node's reply buffer holds beyond one partial (<see cref="ReplyBufferBytes"/>
+    /// less <see cref="BufferBytes(int, int)"/>): the size the links' constructors add.</summary>
+    public static long ReplyBeyondBytes(ShardPlan plan, ComponentOpPlan full, int rows, int node) =>
+        ReplyBufferBytes(plan, full, rows, node) - BufferBytes(rows, full.HiddenSize);
+
     /// <summary>Link settings for activations: a prompt chunk's rows (a few MB) cut into
     /// 256 KiB chunks so they spread over every TCP stripe, and socket buffers large enough
     /// to keep them flowing. With the library's defaults (4 MiB chunks, the OS's buffers) a

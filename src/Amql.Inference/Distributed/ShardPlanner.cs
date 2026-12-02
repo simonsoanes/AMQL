@@ -34,6 +34,10 @@ public static class ShardPlanner
         {
             throw new ArgumentException("FFN units are a positive multiple of 32 rows", nameof(options));
         }
+        if (options.VocabularyUnitRows < 1)
+        {
+            throw new ArgumentException("vocabulary units are at least one row", nameof(options));
+        }
         if (plan.RunsByVisit)
         {
             throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit (a depth loop, a block residual or a row-exact layer op)");
@@ -42,8 +46,19 @@ public static class ShardPlanner
         var caps = capacities.ToArray();
         var ops = Operators(plan, options);
         long fixedBytes = FixedBytes(plan, options);
-        long total = fixedBytes + ops.Sum(o => o.Bytes);
         long capacity = caps.Sum();
+        // The head by vocabulary (a divisible operator placed after the layers' operators), and
+        // an untied embedding on the coordinator's device only when its share has room for it.
+        ShardOperator? headOp = null;
+        bool embeddingOnDevice = false;
+        string? headWhole = null;
+        if ((options.Divisions & ShardDivisions.Vocabulary) != 0 && plan.Output is { } output && output.VocabSize > 0
+            && (headWhole = WholeHeadReason(output, options)) is null)
+        {
+            headOp = HeadOperator(output, options);
+            (fixedBytes, embeddingOnDevice) = VocabularyFixedBytes(plan, options, ops.Sum(o => o.Bytes) + headOp.Bytes, caps);
+        }
+        long total = fixedBytes + ops.Sum(o => o.Bytes) + (headOp?.Bytes ?? 0);
         if (total > capacity)
         {
             throw new ShardPlanException(
@@ -55,7 +70,7 @@ public static class ShardPlanner
         if (fixedBytes > caps[0])
         {
             throw new ShardPlanException(
-                $"the coordinator's fixed pieces (embedding, head, norms) need {ShardPlan.Gb(fixedBytes)} but it offers {ShardPlan.Gb(caps[0])}");
+                $"the coordinator's fixed pieces ({(headOp is null ? "embedding, head, norms" : "norms")}) need {ShardPlan.Gb(fixedBytes)} but it offers {ShardPlan.Gb(caps[0])}");
         }
         var target = new double[nodes];
         for (int n = 0; n < nodes; n++)
@@ -156,6 +171,23 @@ public static class ShardPlanner
                 start += units[n];
             }
         }
+
+        // The head last: by largest remainder over what each node still lacks of its target,
+        // so its fine units (1,024 rows) take up what the layers' coarser units left.
+        ShardHead? head = null;
+        if (headOp is not null)
+        {
+            var units = LargestRemainder(headOp, target, load, caps);
+            var shards = new OperatorShard[nodes];
+            int start = 0;
+            for (int n = 0; n < nodes; n++)
+            {
+                shards[n] = OperatorShard.Units(start, units[n]);
+                load[n] += UnitsBytes(headOp, start, units[n]);
+                start += units[n];
+            }
+            head = new ShardHead(headOp, shards, plan.Output!.VocabSize, embeddingOnDevice);
+        }
         for (int n = 0; n < nodes; n++)
         {
             if (load[n] > caps[n])
@@ -165,7 +197,118 @@ public static class ShardPlanner
                     $"(give it more room, or the others more)");
             }
         }
-        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options, experts);
+        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options, experts, head) { HeadWhole = headWhole };
+    }
+
+    /// <summary>Why the head cannot be divided by vocabulary rows, or null when it can: a unit's
+    /// row cut of the projection that the stored format cannot take
+    /// (<see cref="ShardOptions.SliceRefusal"/>). The head and the embedding then stay whole on
+    /// the coordinator, as in the first round, and the plan says why.</summary>
+    private static string? WholeHeadReason(OutputOp output, ShardOptions o)
+    {
+        if (o.SliceRefusal is not { } refusal)
+        {
+            return null;
+        }
+        int unit = o.VocabularyUnitRows;
+        for (int start = 0; start < output.VocabSize; start += unit)
+        {
+            if (refusal(output.Projection, new TensorSlice(false, start, Math.Min(unit, output.VocabSize - start))) is { } why)
+            {
+                return why;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The head as a divisible operator: units of <see cref="ShardPlan.VocabularyUnitRows"/>
+    /// rows of the scored vocabulary (a padded table's unused rows are in none), the last unit
+    /// shorter. Its bytes are the scored rows' share of the stored table.</summary>
+    private static ShardOperator HeadOperator(OutputOp output, ShardOptions o)
+    {
+        int rows = output.VocabSize, unit = o.VocabularyUnitRows;
+        long table = Bytes(o, output.Projection, output.StoredRows, output.HiddenSize);
+        long bytes = (long)Math.Round((double)table * rows / output.StoredRows);
+        long perUnit = Math.Min(bytes, (long)Math.Round((double)bytes * unit / rows));
+        return new ShardOperator(-1, false, $"head, {rows} vocabulary rows{(output.ReusesEmbedding ? " (tied: the embedding's rows)" : "")}",
+            true, (rows + unit - 1) / unit, unit, bytes, perUnit);
+    }
+
+    /// <summary>
+    /// The coordinator's fixed bytes when the head divides: every norm, and an untied embedding
+    /// only when its share has room for it. The rule (deterministic): with the embedding counted
+    /// in the total, node 0's target is <c>total × capacity₀ / Σ capacity</c>; the embedding is on
+    /// its device when the norms and the embedding fit within that target, and otherwise its rows
+    /// are read on the host (no device bytes) and it is out of the total. A tied table is the
+    /// head's rows, in no fixed piece.
+    /// </summary>
+    private static (long Bytes, bool EmbeddingOnDevice) VocabularyFixedBytes(ComponentOpPlan plan, ShardOptions o, long placed, long[] caps)
+    {
+        long norms = NormBytes(plan.FinalNorm);
+        foreach (var l in plan.Layers)
+        {
+            norms += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);
+            if (l.Ffn?.Routed is { } r && SeparateExperts(o))
+            {
+                norms += RouterBytes(o, r);   // routers beside divided experts, as FixedBytes counts them
+            }
+        }
+        if (plan.Output is { ReusesEmbedding: true } || plan.Embedding is not { } e)
+        {
+            return (norms, false);
+        }
+        long embedding = Bytes(o, e.Table, e.VocabSize, e.HiddenSize);
+        long capacity = caps.Sum();
+        double target0 = capacity == 0 ? 0 : (double)(norms + embedding + placed) * caps[0] / capacity;
+        return norms + embedding <= target0 ? (norms + embedding, true) : (norms, false);
+    }
+
+    /// <summary>Units of a divisible operator for each node, by largest remainder over what each
+    /// still lacks of its target (as the layers' operators are split in <see cref="Build"/>).</summary>
+    private static int[] LargestRemainder(ShardOperator op, double[] target, long[] load, long[] caps)
+    {
+        int nodes = caps.Length;
+        var room = new double[nodes];
+        double sum = 0;
+        for (int n = 0; n < nodes; n++)
+        {
+            room[n] = Math.Max(0, target[n] - load[n]);
+            sum += room[n];
+        }
+        if (sum <= 0)
+        {
+            for (int n = 0; n < nodes; n++)
+            {
+                room[n] = Math.Max(0, caps[n] - load[n]);
+                sum += room[n];
+            }
+            if (sum <= 0)
+            {
+                throw new ShardPlanException($"no room left for the {op.What} ({ShardPlan.Gb(op.Bytes)})");
+            }
+        }
+        var units = new int[nodes];
+        var frac = new double[nodes];
+        int given = 0;
+        for (int n = 0; n < nodes; n++)
+        {
+            double quota = op.Units * room[n] / sum;
+            units[n] = (int)Math.Floor(quota);
+            frac[n] = quota - units[n];
+            given += units[n];
+        }
+        var order = Enumerable.Range(0, nodes)
+            .OrderByDescending(n => frac[n]).ThenByDescending(n => room[n]).ThenBy(n => n).ToArray();
+        for (int k = 0; given < op.Units; k = (k + 1) % nodes)
+        {
+            if (room[order[k]] <= 0 && order.Any(n => room[n] > 0))
+            {
+                continue;
+            }
+            units[order[k]]++;
+            given++;
+        }
+        return units;
     }
 
     /// <summary>Bytes of <paramref name="count"/> units of an operator from <paramref name="start"/>

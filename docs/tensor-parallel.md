@@ -16,8 +16,16 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Nodes and transport | done: node service and command line (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`) and the `amql-server` routes (`TpClusterBackend`) |
 | Inference | done; decode steps captured between exchanges |
 | Training | done on the command line (`TrainCluster`, `ShardWorker`, `TrainableModel.Shard.cs`, `train --tp`); see [Training, built](#training-built-2026-12-02) |
-| Second round: KV paging across nodes | done (each node pages its own part; amql-server's KV on disk works for a distributed model); see [KV paging across nodes](#kv-paging-across-nodes) |
-| Second round: side data, experts by expert | done for inference; indexed attention not (the device engine has none); see [Built: side data, experts by expert](#built-side-data-experts-by-expert-2026-12-02) |
+| Second round: the smaller points | done; see [Built: the smaller points](#built-the-smaller-points-2026-12-02) |
+| Second round: linear attention by key head | done for inference; see [Built: linear attention by head](#built-linear-attention-by-head-2026-12-02) |
+| Second round: side data, routed experts by expert | done for inference; see [Built: side data, experts by expert](#built-side-data-experts-by-expert-2026-12-02) |
+| Second round: the head and the embedding by vocabulary | done for inference; see [Built: the head and the embedding, by vocabulary](#built-the-head-and-the-embedding-by-vocabulary-2026-12-02) |
+| Second round: indexed attention by head | not divided: the device engine has no indexed attention (a plan with one is refused) |
+| Second round: KV paging across nodes | done: each node pages its own part; amql-server's KV on disk works for a distributed model; see [Built: KV paging across nodes](#built-kv-paging-across-nodes-2026-12-02) |
+| Second round: speculative decoding across nodes | not done |
+| Second round in training | not done: training passes `ShardDivisions.None` and plans as in the first round |
+| Operating a cluster (start order, recovery, manager, GUI) | built; the GUI in AMQL Studio ([amql-studio.md](amql-studio.md#running-a-model-across-servers)); see [Built](#built-2026-12-02-everything-above-but-the-gui) |
+| Protocol | `AMQLTP03` (side data, the experts slot, the head's logits; the page operations and asked acknowledgements) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -409,7 +417,7 @@ computation without changing the plan's geometry (`TpComputation`):
 | settings that change a node's sums | `AMQE_GEMM_FROM` (`--batch-bf16`), `AMQE_ATTN_ROWS`, `AMQE_SIDE`, `AMQL_ATTENTION_SCRATCH_MB`, `AMQL_RESIDENT_BF16`, `AMQL_GPU_FORMAT`, `AMQL_GPU_FORMAT_HEAD` | refused, naming each with both values |
 | the weights | the container's identity; a patch's SHA-256 and length | refused: "the weight patch arrived damaged" |
 
-The protocol's magic is now `AMQLTP02`, so a node of the first version refuses the hello ("not a
+The protocol's magic was then `AMQLTP02` (the second round's is `AMQLTP03`), so a node of the first version refuses the hello ("not a
 tensor-parallel hello of this protocol").
 
 **Bytes on the device.** The planner counted the stored bytes; it now counts what the engine
@@ -634,109 +642,7 @@ the coordinator chooses; the coordinator's record lists the nodes, the plan's fi
 node's byte count. Restoring asks every node for that id and fails by name on the node that lacks
 it (or whose plan differs) before any node has changed state. Dropping a mark drops it everywhere;
 a membership's end removes its files. The server's KV-on-disk feature then reports available for a
-distributed model.
-
-**KV paging across nodes, built (2026-12-02).** `GpuEngine.Paging.cs`, `Distributed/TpPages.cs`.
-
-- **Save.** `SaveMark` on a coordinator picks a page id (a counter of the engine), writes its own part
-  and has every worker write its own (`TpCallKind.SavePage`), each with the single engine's own save
-  (`SaveMarkCore`, unchanged) over its shard, behind a short header: magic, the plan's fingerprint,
-  the node's `MarkGeometry`, the node, the id, the payload's length. The stream gets the record:
-  the engine's formation (a random id per engine), the fingerprint, the id, the mark's position and
-  each node's bytes (~90 bytes). A worker that cannot write declines; the page is then dropped
-  everywhere and `SaveMark` throws `IOException` naming the node, and the cluster runs on.
-- **Asked operations.** The new kinds are sent with `ITpCoordinatorLinks.Ask`, which gathers each
-  worker's acknowledgement with its status: 2 an answer (its bytes), 3 declined
-  (`TpDeclinedException` on the worker: it changed nothing and stays in step). Status 1 (a failure)
-  fails the links as before. The magic, buffer sizes and planner are unchanged.
-- **Restore.** The record must be this formation's and plan's (else `InvalidDataException`). Then
-  the coordinator checks its own page and asks every worker (`PreparePage`: the file exists, its
-  header names this plan, node, id and geometry, and its length is the header's) and compares each
-  node's bytes with the record's; any refusal throws `InvalidDataException` naming the node ("node 2
-  (127.0.0.1:51469): holds no page 1 (missing from …)", "… page 2 is truncated: 86,956 of its 87,056
-  bytes", "… page 3 was saved under plan 0292…; this node runs 9292…") before any node has changed.
-  Then the coordinator restores its part (quietly: no mirrored calls) and every worker restores its
-  own under the new sequence's id (`RestorePage`). A worker failing at that point leaves the nodes
-  out of step: like any failure mid-pass it fails the cluster (its acknowledgement is a failure).
-  A coordinator failing on its own part first has changed no worker and only throws.
-- **Drop and end.** `DropSavedMark(record)` deletes the page on every node (no-op on a single
-  engine; quiet on an ended cluster). Each membership (and the coordinator's cluster) has a folder
-  `{lineage}~{model}~{cluster}~n{node}` under its page root (`TpNodeOptions.PageRoot`,
-  `TpClusterOptions.PageRoot`, `tp-worker --page-dir`, amql-server `<--kv-dir>/_cluster-pages`,
-  else `amql-tp-pages` in the temp folder) holding a `.live` file opened exclusively for its life;
-  the folder is removed when the membership ends (released, left, link gone, coordinator silent).
-  A join removes folders of the same lineage and model that nobody holds; a node's start (and a
-  cluster's formation) removes any unheld folder unchanged for a day. A held folder is never removed.
-- **Bytes.** `PagedBytes(record)` is the nodes' bytes; amql-server's page store counts them in its
-  disk budget beside the record (`KvPageStore.Put(…, elsewhere)`). `DeviceBytes` on a coordinator
-  counts every node's per-sequence memory (each worker's from its sliced plan, worked out on the
-  coordinator), so the GPU budget does too; at f32 and FP16 KV it equals the single engine's.
-- **amql-server.** The disk tier is no longer turned off for a distributed model and `kv_disk`
-  reports whether it has one. The store tells the batch thread of records it lets go of (budget,
-  expiry, replaced, failed write), whose pages are then dropped; a restored or refused record's
-  pages are dropped; a cancelled request's taken record too. A distributed model's `MarkGeometry`
-  names the formation, so records of an earlier formation are deleted as stale at load, and its
-  kept sequences are not paged out at shutdown (the pages would go with the release).
-
-**Deviations.** The coordinator's own part is a page in its own folder, like a worker's, not in
-the record (one format, one prepare). Each node's file is the single engine's save behind a
-header; a node that holds nothing of the model still writes its 16-byte mark header. The drop of a
-record the store lets go of runs on the batch thread (queued), not at once. KV downloads, the
-drafter and the rest stay refused.
-
-**Checks** (RTX 5090, in-process nodes over loopback, exact prefill; `TensorParallelPagingTests`,
-`TpPagesTests`, all 15 pass): prefill 600 tokens, mark, 100 more, three steps, save, two more
-steps, restore; the restored sequence's 100-token prefill, four steps and a rewind are bit for bit
-those of the same cluster's sequence rewound to the mark (gemma4-moe's windowed layers to 1e-3, as
-on one engine), and within 2e-3 of the single engine (largest relative difference 6e-6): qwen3 over
-2 and 3 nodes (two KV heads over three: one holds none of a layer) at f32, FP16 and NVFP4;
-qwen3_5-gdn (linear attention divided) over 2, and 0.6:1:1 (the coordinator holds no head of a
-layer) at f32 and NVFP4; gemma4-moe (experts divided) over 2 and 3 at f32 and FP16. Pages on disk
-are the single engine's save plus ~200-350 bytes a node (qwen3 f32: 614,842 bytes on 2 nodes
-against 614,416). Refusals (missing, truncated, another plan's on a worker; missing and truncated
-on the coordinator) name the node, leave the cluster running and the sequence continuing bit for
-bit, and a later save and restore works. Three sequences with their own marks save, step on as a
-batch, restore and step as a batch bit for bit. Dropped pages and, at release, every membership's
-folder are gone. `ServerClusterTests` (in-process servers, GPU budget 0, `--kv-dir`): a two-turn
-conversation through a distributed model is paged out after the first turn (the record in the
-model's folder, a page in each node's folder), restored for the second (1,125 tokens restored, 73
-prefilled), and both replies equal a local server's without eviction; removing the distribution
-removes the pages.
-
-**qwen3.5-4b over 2 nodes** (`bench --page --prompt-tokens N --steps 16 --repeat 3 [--tp-local 0]`:
-two processes on the one RTX 5090, loopback TCP, pages in the temp folder on the system SSD; the
-mark after N−1 tokens, saved, restored, then the last prompt token and 16 greedy steps compared
-with the sequence rewound; times include each node's device download and file write, and the
-asked round trips):
-
-| | KV | Mark at | Bytes | Save, ms (3 runs) | Restore, ms (3 runs) | After the restore |
-|---|---|---|---|---|---|---|
-| one engine | FP16 | 4,095 | 203.7 MB | 77 / 88 / 100 | 59 / 44 / 47 | bit for bit |
-| 2 nodes | FP16 | 4,095 | 186.9 MB | 81 / 75 / 89 | 62 / 60 / 65 | bit for bit |
-| 2 nodes | FP16 | 2,047 | 119.8 MB | 63 / 55 / 58 | 48 / 48 / 48 | bit for bit |
-| one engine | f32 | 4,095 | 354.6 MB | 114 / 137 / 158 | 83 / 73 / 74 | bit for bit |
-| 2 nodes | f32 | 4,095 | 321.1 MB | 131 / 122 / 125 | 105 / 96 / 100 | bit for bit |
-
-The cluster's pages are smaller than the single engine's save because the single engine also saves
-its MTP drafter's cache (the distributed engine loads no drafter): one attention layer's KV, 16.8 MB
-at FP16 and 4,095 tokens. The two nodes write in parallel; on one GPU and one disk that gains
-nothing, and a restore costs ~15-30% more than one engine's (the prepare round trip, two processes
-taking turns on the device).
-
-**The local path** (`scripts/tp-local-path-check.sh`, the base dea36e2 built from its own tree,
-then this build, then the base again): the same four checksums (`61903d9638b2ebf0`,
-`0ba346f870114499` decode; `ce620150700a31e1`, `70918af478f94c89` profiled). Decode tok/s, 5 runs:
-0.8B 657-678 before, 655-673 after, 651-675 before again; 4B 170.9-171.7, 169.9-171.1, 169.7-171.3.
-Batches 1/2/4/8: 0.8B 686/1279/1889/1755, 689/1270/1891/1756, 683/1268/1889/1755; 4B
-173.4/321.4/575.1/693.4, 173.6/322.7/577.0/693.1, 173.0/323.0/578.7/694.5. Profiled step 2.78 /
-2.64 / 2.74 ms (0.8B), 6.71 / 6.64 / 6.67 ms (4B). The single engine's save and restore are the
-same code moved into `SaveMarkCore`/`RestoreMarkCore`; `KvPagingTests` (13) and `KvFormatTests`
-(13) pass, `TensorParallelGpuTests` (23), `TensorParallelTests` (46) and `ServerClusterTests` (4).
-
-**Found, not this work's:** gemma4-moe at FP16 KV over 2 or 3 nodes differs from the single engine
-before anything is paged: the 700-token prompt agrees (2e-3 relative) but the first decode steps
-after it are off by 0.12, 0.47 and 2.29 (largest logit ~4.6), with or without captured segments;
-at f32 KV it agrees to 6e-6. The paging test reports it for that shape instead of asserting it.
+distributed model. Built: see [Built: KV paging across nodes](#built-kv-paging-across-nodes-2026-12-02).
 
 ### Speculative decoding across nodes
 
@@ -758,18 +664,6 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
   measured; a distributed model with 4-bit weights then defaults to that setting unless the user
   set one, and the plan says so.
 
-**The smaller points, built (2026-12-02).** Sliced patches add by row spans (a test keeps the old
-element loop and compares bit patterns). Partials of an operator with two or more worker holders
-are staged as they come (`ReceiveAny`) and added in node order; the copies are launched by the host
-action, so captured segments hold the same launches whatever the order (a GPU test: arrival in node
-order and in reverse give bit-identical logits). Measured on three processes on the one RTX 5090
-(`--tp-local 0,0`, bench pp64/tg128, two rounds interleaved), it gains nothing beyond noise: 0.8B
-tg128 43.5 / 42.7 tok/s before, 44.5 / 41.2 after, an exchange 421 / 420 µs before, 395 / 428
-after; 4B 25.6 / 27.6 before, 24.9 / 27.6 after, 561 / 510 µs before, 575 / 496 after. On one GPU
-the workers' partials come close together, so there is little to overlap. Captured segments record
-the link buffers' addresses and are captured again if one differs (a GPU test moves an inbox). The
-4-bit default is in [Measured](#measured).
-
 ### Rules for this round
 
 - **The local path is still untouched:** `scripts/tp-local-path-check.sh` before and after, same
@@ -782,91 +676,20 @@ the link buffers' addresses and are captured again if one differs (a GPU test mo
   done under the training review rules after the inference side is accepted.
 - The protocol's magic becomes `AMQLTP03`.
 
-## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
+### Built: the smaller points (2026-12-02)
 
-A cluster must survive being started in any order and a node being restarted, without anybody
-calling the API again and without any process exiting. The rule is **desired state**: a model that
-was asked to be loaded across nodes stays wanted until someone unloads it or removes its
-distribution, and the coordinator keeps trying to bring it to that state.
+Sliced patches add by row spans (a test keeps the old
+element loop and compares bit patterns). Partials of an operator with two or more worker holders
+are staged as they come (`ReceiveAny`) and added in node order; the copies are launched by the host
+action, so captured segments hold the same launches whatever the order (a GPU test: arrival in node
+order and in reverse give bit-identical logits). Measured on three processes on the one RTX 5090
+(`--tp-local 0,0`, bench pp64/tg128, two rounds interleaved), it gains nothing beyond noise: 0.8B
+tg128 43.5 / 42.7 tok/s before, 44.5 / 41.2 after, an exchange 421 / 420 µs before, 395 / 428
+after; 4B 25.6 / 27.6 before, 24.9 / 27.6 after, 561 / 510 µs before, 575 / 496 after. On one GPU
+the workers' partials come close together, so there is little to overlap. Captured segments record
+the link buffers' addresses and are captured again if one differs (a GPU test moves an inbox). The
+4-bit default is in [Measured](#measured).
 
-### The coordinator
-
-- **A distributed model never fails the start.** If its nodes cannot be reached, refuse, or lack
-  room when the server starts (or when the model is loaded), the model goes to the state `waiting`
-  with the reason, and the server carries on serving everything else.
-- **Retry:** while a model is wanted and not formed, the coordinator tries again in the background:
-  1 s, doubling to 30 s, with jitter; a change in any node's reachability (the probe below, run with
-  each attempt) is logged once, not every attempt. A request for a waiting model gets 503
-  `model_waiting_for_cluster` with `Retry-After` and the reason; it does not block for the retry.
-- **A cluster that ends** (a node lost or restarted, a pass failed) fails the requests in flight as
-  now, frees every shard it can reach, and puts the model back to `waiting`: the same retry forms
-  it again when every node is back. No request is needed to trigger it.
-- **Refusals that cannot heal by waiting** (another build, a container that differs, a key the node
-  does not hold) are retried at the 30 s rate and reported as such, since an operator may fix the
-  node; they never stop the server.
-- **Explicit actions end the wanting:** unload, delete, or removing the distribution.
-  `POST /v1/models/{id}/cluster/retry` tries now.
-
-### The member
-
-- A restarted node holds nothing and needs nothing but its listen address and key (its start
-  settings); it is joined again by the coordinator's retry.
-- A join for a model from a coordinator replaces a membership the node still holds for the same
-  model from that coordinator's previous life (the old link is dead or silent): the old shard is
-  freed first. A restarted coordinator therefore does not have to wait out the 60 s silence.
-- A shard that cannot load (no room after making room) refuses the join; nothing on the node stops.
-
-### Nothing crashes
-
-Every cluster thread (links, heartbeats, the node's accept loop, a worker's run loop, the retry)
-contains its failures: they end that cluster or membership and are logged with the node named.
-Tests kill and restart each side at each point (while idle, mid-prefill, mid-step, during a join,
-during a shard load) and assert the surviving process serves its other models throughout and the
-model returns without intervention.
-
-### Settings that survive a restart
-
-Models and distributions given in `--config` are there at every start. Those made at run time (a
-model added, a distribution set, loaded or not) are written to the server's state file when it has
-one (`--state <file>`; the manager gives each server one) and applied at the next start, after the
-config. Keys are never written to the state file; a key comes from the start settings.
-
-### What the API reports
-
-- `GET /v1/models/{id}`: `state` gains `waiting`; `cluster` gives `state` (`forming`, `ready`,
-  `waiting`), `attempts`, `next_attempt_in_s`, `last_error`, `since`, and per node `address`,
-  `state` (`ready`, `lost`, `unreachable`, `refused`, `failed`), `error`, `capacity`, `bytes`.
-- `POST /v1/cluster/probe` `{"nodes": [...], "key_name"?, "container"?}`: for each node, without
-  joining: `reachable`, `key_ok`, `version`, `same_build`, `device`, `free_bytes`, `has_container`,
-  `error`.
-- `POST /v1/models/{id}/cluster/plan` with a distribution: the shard plan it would get (JSON and
-  text, bytes per node) and the probe's result, changing nothing.
-
-### The manager and the service
-
-The manager's configuration gives a host its cluster settings (listen address, the key by
-reference to a protected file or the environment, capacity) and a model its distribution; it passes
-them to the servers it runs, gives each a state file, and reports each model's cluster state in its
-own API. The service installers (`scripts/service/install-windows.ps1`, `install-linux.sh`) take
-the listen address and key, store the key readable only by the service account, and print the
-firewall rule the cluster port needs (they add it only when asked with a switch). A server the
-supervisor restarts (a crash, an update) comes back into its clusters by the rules above.
-
-### The GUI
-
-In the server page (the window and the terminal view):
-
-- **Servers:** a saved list of other AMQL servers (name, address); each shows reachable, build,
-  device, free memory (the probe).
-- **Run across servers:** on a model: tick servers, optionally give capacities and a context, see
-  the plan (bytes per node, what divides, what is whole) and any problem per node before applying;
-  Apply sets the distribution and loads. Defaults need no typing beyond the ticks.
-- **Status:** each distributed model shows its state, per-node state and bytes, and while waiting
-  the reason and the time to the next attempt; actions: retry now, run locally again (remove the
-  distribution), unload.
-- **This server:** accept cluster joins (listen address), the key (set, never shown), capacity.
-
-Built in AMQL Studio's Server page and its terminal twin; how to use it: [AMQL Studio](amql-studio.md#running-a-model-across-servers).
 ### Built: linear attention by head (2026-12-02)
 
 **What exists.**
@@ -972,48 +795,11 @@ profiled). Decode tok/s, 5 runs: 0.8B 637-665 before, 639-666 after; 4B 168.5-16
 4B 171.7/319.5/575.1/685.8 before, 172.4/320.4/574.6/688.6 after. Profiled step 2.75 / 2.76 ms
 (0.8B), 6.65 / 6.68 ms (4B). Only distributed code changed.
 
-**Deviations.** The protocol magic is unchanged (`AMQLTP02`): the plan's fingerprint already
-differs when linear attention is divided, so a node of the previous build refuses the join by
-fingerprint or build. `ShardDivisions` is not carried in the join: both sides use the default, and
-a difference shows as a different fingerprint. Dividing linear attention in training is not done
-(as the rules say).
-### Built (2026-12-02, everything above but the GUI)
-
-- **Coordinator** (`ModelRegistry`): the state `waiting`; a distributed model is *wanted* from its first load until
-  unload, delete or the distribution's removal; background retry 1 s doubling to 30 s, ±20% jitter, a refusal that
-  cannot heal at 30 s at once (`ClusterException.Lasting`: another build, container or key, no key here, a model that
-  cannot batch); each attempt probes the nodes first and forms only when all are reachable and accept; reasons and
-  reachability logged on change. A request for a waiting model: 503 `model_waiting_for_cluster` with `Retry-After`.
-  An ended cluster frees what it can and goes back to waiting. `POST …/cluster/retry`; `POST …/load` on a waiting
-  model tries now. A distributed model never stops the start; the node endpoint now opens before the models load.
-- **Member** (`TpNode`): a join replaces a membership with the same lineage (`TpJoin.Lineage`, the server's
-  `--cluster-name`, default machine name and `--urls`), model id, proved key name and link address (the node's own
-  socket's view, `Link.Remote`, new in Amql.Cluster); the old shard is freed (its run loop is stopped) before the new
-  one loads, or the join is refused after 30 s. The key is proved before this runs, and the address cannot be
-  claimed, so a coordinator elsewhere holding the key cannot evict another's membership. It does not wait to see the
-  old link silent: a live coordinator with the same lineage on the same host is a misconfiguration (two servers
-  given one `--cluster-name`), and the two would take the membership from each other.
-- **Probe** (`TpProbe`, `TpQuery.Probe`): hello, key both ways, a query marked as a probe, answered with an offer
-  carrying build, device, free and total memory and whether the container resolves; nothing joined. A node no longer
-  logs a coordinator that asks and goes (a probe, a plan) as a failure.
-- **Containment:** every free in a member's thread is separate and contained; a cluster's `Ended` handlers, the links'
-  fault callback and watch timer, and the retry can no longer throw out of a pool thread.
-- **State file** (`ServerStateFile`, `--state`), the **routes** (`POST /v1/cluster/probe`, `POST …/cluster/plan`,
-  `cluster` in `GET /v1/models/{id}`), the **manager** (`cluster` in manager.json, `cluster`/`cluster_node` on a
-  model, `ServerLaunch`: state file per server, key in the environment, a node-only server when no model takes the
-  port, cluster state in `/v1/manage/models`) and the **installers** as in [server.md](server.md#clusters) and
-  [manager.md](manager.md#clusters).
-
-- A request that reaches a cluster in the moment between a node's death and the coordinator noticing it (the links
-  are watched every second) gets 503 `cluster_failed` with `Retry-After: 1`, not a 500; the cluster then ends and
-  the model waits as above.
-
-Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloading`) for a model that is not wanted;
-`cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
-`bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
-`container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
-error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
-(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
+**Deviations.** When this was built the protocol magic stayed `AMQLTP02` and `ShardDivisions` was
+not carried in the join; both changed later in the round: the join carries `Divisions` (and whether
+the head is divided, with its unit) and the magic is `AMQLTP03`, set with the last of the wire
+changes (see the vocabulary section). Dividing linear attention in training is not done (as the
+rules say).
 
 ### Built: side data, experts by expert (2026-12-02)
 
@@ -1178,6 +964,397 @@ base's own two runs differ by 5% and its profiled step by a third), so the machi
 (other work shared the GPU and CPU); the gemma decode was then measured interleaved, base and this
 build alternately, best of 5 each: base 242.0, this 271.6, base 272.2, this 269.6 tok/s. Nothing
 here shows a change in the local path's speed beyond that noise, and its arithmetic is bit-identical.
+
+### Built: the head and the embedding, by vocabulary (2026-12-02)
+
+**What exists.**
+
+| Piece | Where |
+|---|---|
+| `ShardDivisions` (`Experts`, `IndexedAttention`, `LinearAttention`, `Vocabulary`; all by default) and `ShardOptions.Divisions`, `VocabularyUnitRows` (1,024) | `Distributed/ShardPlan.cs` |
+| The head as a divisible operator: `ShardPlan.Head` (`ShardHead`: its shards, the scored rows, where the embedding is), `HeadShard`, `HeadRows`, `HeadHolders`; `HoldsAny` counts it; fingerprint, JSON and `Describe` carry it only when the head divides | `ShardPlan.cs`, `ShardPlanner.cs` |
+| Each holder's rows of the projection (a tied table's rows serve both uses) | `ShardSlicer.cs` |
+| The head exchange, the coordinator's and the workers' rows of the head, lookups on the host | `GpuEngine.Vocabulary.cs` |
+| A matrix's rows in the form the device holds it, read one at a time through the page-cached map | `WeightLoader.Rows.cs` |
+| Reply buffers sized for the logits (`TpWire.ReplyBufferBytes`), `ITpWorkerLinks.ReplyBytes` | `TpTransport.cs`, `TpLinks.cs`, `TpCluster.cs`, `TpNode.cs` |
+| Tests | `TensorParallelTests.cs` (planner), `TensorParallelVocabularyTests.cs` (GPU) |
+
+**The plan.** With `Vocabulary` allowed (inference; training passes no division and plans exactly as
+before, fingerprints included) the head is a divisible operator of `VocabularyUnitRows` rows of the
+*scored* vocabulary, the last unit shorter; a padded table's unused rows are in no unit, never read
+and never scored. It is placed **after the layers' operators**, by the same largest remainder over
+what each node still lacks of its target: its units are much finer than a layer's, so placed last it
+takes up what the layers' units left and the nodes end nearest their targets. The fixed pieces are
+the norms; an **untied** embedding joins them on the coordinator's device by this rule: with the
+embedding counted in the total, node 0's target is `total × capacity₀ / Σ capacity`, and the table
+is on its device when the norms and the table fit within that target; otherwise its rows are read
+on the host and it has no device bytes. A tied table is the head's rows and in no fixed piece.
+"The fixed pieces exceed node 0" can now only be a coordinator offering less than its norms.
+
+**The exchange.** The coordinator sends the rows that need logits (a step: one a sequence; a verify:
+its rows; a prefill: its last) to every other holder, computes its own rows meanwhile, and places
+each holder's logits (f32) at its offset in the logits buffer every reader uses, a row at a time;
+the multiplier and softcapping are then applied once, to the assembled rows, with the single
+engine's kernel (`amqe_logit_post`). It is host work between a captured step's segments like the
+other exchanges (the coordinator's sync and send, its wait; a worker's wait and reply), so steps
+stay captured. Every node keeps the receive buffer it had (with the experts' side data after the
+rows) and one rule sizes the reply buffers, the worker's outbox and the coordinator's inbox for it
+(`TpWire.ReplyBufferBytes`): **`DataAt + max(4 × chunk rows × hidden + a folded second partial,
+4 × 8 × the vocabulary rows the node holds)`** bytes, the folded second partial being a layer's
+experts' partial when they share the dense FFN's exchange (`ReplyExtraBytes`), 8 being
+the most rows a pass scores (a batch of `MaxBatch`, or a verify of the chosen token and
+`MaxDrafts` drafts); both sides size it from the plan at the join (a node holding all of a 248k
+vocabulary: 7.9 MB). These are the same per-node buffers the layers' partials use, so the captured
+segments' buffer guard (`TpBuffers`) covers the head too. With two or more worker holders the
+coordinator takes their logits in the order they come (`ReceiveAny`, as `Exchange` stages
+partials), launching the copies from the host action; each holder's rows have their own place in
+the row and nothing is summed, so the order cannot change the result. Before dividing the head the
+planner asks `SliceRefusal` for every unit's row cut of the projection; if one is refused the head
+and the embedding stay on the coordinator as in the first round (the same plan and fingerprint)
+and `ShardPlan.HeadWhole` gives the reason (printed with the plan).
+
+**The embedding.** When the coordinator holds the table whole on its device (an untied table with
+room, or every row of a tied one) the lookup is `amqe_embed` as before. Otherwise the coordinator
+reads each token's row through the page-cached map (`SegmentRead.Repeated`) in the form the
+device would hold the table in (`WeightLoader.RowForm`: the stored BF16 bits; raw NVFP4/MXFP4
+elements and block scales with the tensor scale; f32 for anything widened, a patch's delta
+added), stages them in pinned memory and runs `amqe_embed` itself over the staged rows with the
+ids 0, 1, … — the same bytes into the same kernel, so the same bits by construction, and a test
+checks it for every form (below). So no format needs the exchange with the row's holder that the
+design allowed for, and none was built. A 4-bit table whose block layout the engine converts at
+load (not raw NVFP4/MXFP4) is refused by name. The other users of the table on the coordinator are
+the drafter and the MTP head (never loaded on a distributed engine; `Draft` returns nothing) and
+images (refused by name on a distributed model), so nothing else reads it.
+
+**Deviations from the design.**
+
+- **The rows sent are the residual, not the final-normed rows:** every holder runs the final norm
+  itself, exactly as the single engine runs the whole head (fused into the projection when it can
+  be), so a holder's logits are the single engine's dot products. Every node has the final norm's
+  weights (a few KB).
+- **The join carries the head's state:** beside `Divisions`, `VocabularyUnitRows` and whether the
+  head is divided (`HeadDivided`); a node whose own plan disagrees refuses the join by name (the
+  fingerprint would differ too). With the routed experts' merge the protocol's magic became
+  `AMQLTP03` (side data, the experts slot and the head's logits are all on the wire).
+- **The unit is an option** (`VocabularyUnitRows`, carried in the join): the test fixtures'
+  vocabularies are 128 rows, so the GPU tests divide them in units of 32.
+- **The device engine now scores a padded table** (it refused one before): the head is uploaded with
+  all its stored rows and projected over the scored ones (`n: vocab`), which for every unpadded
+  model is the same call with the same arguments as before. This was needed to test a padded table
+  against the single engine.
+
+**Tests.** `TensorParallelVocabularyTests` (GPU): rows looked up on the host give the device
+kernel's bits for stored BF16, BF16 under a patch (f32), F16 and F32 (widened), raw NVFP4 with a
+tensor scale of 0.375, a quantised container's NVFP4 and MXFP4, a checkpoint's MXFP8 (widened)
+and NVFP4 experts, each with and without an embedding scale; and clusters with a divided head
+(units of 32 rows over the fixtures' 128) against the single engine at exact prefill and f32 KV —
+2 and 3 nodes, uneven (3:1), a coordinator holding nothing but its norms (no head rows, every
+operator on the workers, embedding rows on the host), tied tables (gemma4-moe, gemma2: both with
+softcapping) on the device and on the host, a multiplier and softcapping added to an untied model,
+a padded table (100 of 128 rows scored), NVFP4 rows of the head; for each, prompts of 5 and 700
+tokens, 4 greedy steps, mark and rewind, a 4-row verify and accepting 2, a batch of 3 stepped 6
+times (captured segments replaying), and a `DecodeSession` over the cluster. The largest logit
+difference over every compared row was 3.4e-6 to 1.0e-5 for qwen3 and gemma2, 5.8e-5 for
+gemma4-moe (the attention and FFN splits sum in another order; the head's own rows are the
+single engine's dot products, but a holder's GEMV may split its rows' sums differently when it
+has few rows, so they are not claimed bit-equal). After merging main (04cb140): `TensorParallelTests`
+(CPU, 47), `TensorParallelVocabularyTests` (14), `TensorParallelGpuTests` (14, with the head divided
+by default), `ServerClusterTests` (3), `GpuEngineTests` (42) and every `Train*` class (183) pass,
+each class run alone. The real-model runs below are from before that merge.
+
+**Real models** (RTX 5090, every node a process on the one GPU over loopback TCP,
+`scripts/tp-check.ps1`: 60 greedy tokens of the chat prompt against the single engine with the
+defaults, bench pp64 / tg128 best of 3; *before* is the design's base commit 001f28f, which keeps
+the head and the embedding on the coordinator). All three tables are tied. A coordinator capacity
+below the table (0.3 GB for the 0.8B's 0.51 GB table, 1.0 GB for the 4B's 1.27 GB and the 26B's
+1.48 GB) plans now, its embedding rows read on the host; before, it is refused (run for the 4B's
+2-node shape: "the coordinator's fixed pieces (embedding, head, norms) need 1.27 GB but it offers
+1.00 GB"; the others follow from the same rule and were not run).
+
+| Model | Nodes (`--tp-capacity`) | Greedy | Top logit | Head rows (units of 1,024) by node | Bytes by node | tg128 before | tg128 after |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 2 | 60/60 | 0.032 | 121 / 122 | 0.81 / 0.81 GB | 53.1 | 57.9 |
+| | 3 | 60/60 | 0.032 | 81 / 80 / 82 | 0.54 ×3 GB | 43.8 | 44.7 |
+| | 2 (`0.3,-`) | 60/60 | 0.032 | 3 / 240 | 0.01 / 1.61 GB | — | 41.6 |
+| | 3 (`0.3,-,-`) | 60/60 | 0.035 | 1 / 121 / 121 | 0.01 / 0.81 / 0.81 GB | — | 41.6 |
+| qwen3.5-4b | 2 | 60/60 | 0.023 | 121 / 122 | 4.37 / 4.37 GB | 34.7 | 34.7 |
+| | 3 | 60/60 | 0.038 | 79 / 81 / 83 | 2.91 ×3 GB | 29.4 | 31.4 |
+| | 2 (`1.0,-`) | 60/60 | 0.032 | 13 / 230 | 0.27 / 8.46 GB | refused | 30.1 |
+| | 3 (`1.0,-,-`) | 60/60 | 0.026 | 7 / 118 / 118 | 0.14 / 4.30 / 4.30 GB | — | 27.0 |
+| gemma-4-26b-a4b-nvfp4-gptq | 2 | 60/60 | 0.41 | 128 / 128 | 7.47 / 7.47 GB | 44.0 | 41.7 |
+| | 3 | 57/60 | 0.47 | 84 / 94 / 78 | 4.98 ×3 GB | 33.8 | 35.0 |
+| | 2 (`1.0,-`) | 60/60 | 0.46 | 70 / 186 | 0.47 / 14.47 GB | — | 32.8 |
+| | 3 (`1.0,-,-`) | 60/60 | 0.40 | 50 / 103 / 103 | 0.24 / 7.35 / 7.35 GB | — | 29.4 |
+
+(The before runs agree with the first round's table: gemma's 3 nodes gave 57/60 there too, with
+the head on the coordinator; the top-logit differences are the defaults' BF16 prompt GEMMs and FP16
+KV, as before.) On the default shapes the head's division costs nothing measurable on one GPU: the
+step's time is the layers' round trips, and tg128 moves by run-to-run noise in both directions.
+
+**What the head exchange costs** (`AMQL_TP_TIMING=1`, 3 nodes with the small coordinator, so both
+workers hold nearly all of the head): the coordinator waits 690 µs (26B), 830 µs (0.8B) and 1,060 µs
+(4B) for the head's logits against ~250 µs for a layer's partial. That wait is the workers' head
+GEMVs (each ~120k rows; on the 4B 0.6 GB of BF16 read a step, run in the workers' processes taking
+turns on the one GPU) and the replies (0.5 MB of f32 each, ~1 MB a step); on one engine the same
+GEMV runs inside the step graph, so on a shared GPU the head costs one round trip more per step,
+and on GPUs of their own its rows would be read in parallel.
+
+**The local path** (`scripts/tp-local-path-check.sh`: the base commit 001f28f, this build, the base
+again): the same four checksums every time (`61903d9638b2ebf0`, `0ba346f870114499` decode;
+`ce620150700a31e1`, `70918af478f94c89` profiled). Decode tok/s, best of 5: 0.8B 671.8 / 673.3 /
+674.2, 4B 171.4 / 171.4 / 171.4; batches of 1/2/4/8: 0.8B 690/1279/1883/1751, 689/1276/1886/1753,
+694/1275/1889/1757; 4B 173.8/322.4/578.2/690.8, 173.8/323.1/579.4/693.2, 173.7/322.7/578.8/693.3.
+After merging main, again (base, the merged build, base): the same four checksums; decode best of
+5: 0.8B 672.2 / 652.7 / 663.0 (runs 5 of each: the merged build's best is the lowest of the six
+runs here, and 673.3 in the run above; the profiled tg64 662.5 against 659.3 / 654.4), 4B 169.9 /
+171.4 / 171.4; batches of 1/2/4/8: 0.8B 692/1282/1887/1755, 686/1249/1900/1757, 689/1277/1890/1760;
+4B 172.5/319.8/572.2/683.9, 173.4/322.5/578.7/692.9, 173.9/322.5/578.0/692.6. The local path's
+changes are a null check before the lookup and before the head, and the head uploaded with its
+stored rows and projected with `n: vocab` (the same arguments for an unpadded model).
+
+**After the routed experts' merge (main dea36e2, the rebuilt native library b3cd9722…; the base build
+keeps its own library).** The local path, base / merged / base, then the 0.8B alone merged / base /
+merged: the same four checksums every time; 0.8B decode best of 5: 668.3 / 673.4 / 676.3, then
+674.8 / 671.7 / 673.9 — the 652.7 above was a slow run, not a change; 4B 171.2 / 170.9 / 171.7;
+batches of 1/2/4/8: 0.8B 681/1259/1877/1751, 687/1279/1887/1756, 690/1271/1886/1754; 4B
+173.0/321.8/576.0/693.0, 173.3/322.9/577.8/694.2, 173.5/323.0/577.3/694.2. Tests, each class alone:
+`TensorParallelTests` 53, `TensorParallelVocabularyTests` 14, `TensorParallelGpuTests` 23,
+`ServerClusterTests` 3, `ClusterOperationsTests` 4, `ClusterProcessTests` 3, `GpuEngineTests` 42,
+`Train*` 183, `ServerModelRegistryTests` 17, all passing.
+
+gemma-4-26b-a4b-nvfp4-gptq with everything divided (attention by KV head, the dense FFN beside the
+experts by rows, the experts by expert, the head by vocabulary; exact prefill by default, the
+coordinator at 1.0 GB, its embedding rows read on the host), against the single engine at
+`AMQL_GPU_PREFILL=f32`, 60 greedy tokens: 2 nodes 60/60, top logit within 0.0031 (bytes 0.47 /
+14.47 GB, head units 10 / 246); 3 nodes 60/60, within 0.020 (0.24 / 7.35 / 7.35 GB, head units 5 /
+126 / 125). Bench pp64 / tg128: 287 / 29.4 tok/s on 2 nodes, 282 / 24.6 on 3 (one RTX 5090, every
+node a process; exact prefill costs the prompt rate against the defaults' BF16 GEMMs).
+
+### Built: KV paging across nodes (2026-12-02)
+
+`GpuEngine.Paging.cs`, `Distributed/TpPages.cs`.
+
+- **Save.** `SaveMark` on a coordinator picks a page id (a counter of the engine), writes its own part
+  and has every worker write its own (`TpCallKind.SavePage`), each with the single engine's own save
+  (`SaveMarkCore`, unchanged) over its shard, behind a short header: magic, the plan's fingerprint,
+  the node's `MarkGeometry`, the node, the id, the payload's length. The stream gets the record:
+  the engine's formation (a random id per engine), the fingerprint, the id, the mark's position and
+  each node's bytes (~90 bytes). A worker that cannot write declines; the page is then dropped
+  everywhere and `SaveMark` throws `IOException` naming the node, and the cluster runs on.
+- **Asked operations.** The new kinds are sent with `ITpCoordinatorLinks.Ask`, which gathers each
+  worker's acknowledgement with its status: 2 an answer (its bytes), 3 declined
+  (`TpDeclinedException` on the worker: it changed nothing and stays in step). Status 1 (a failure)
+  fails the links as before. The magic, buffer sizes and planner are unchanged.
+- **Restore.** The record must be this formation's and plan's (else `InvalidDataException`). Then
+  the coordinator checks its own page and asks every worker (`PreparePage`: the file exists, its
+  header names this plan, node, id and geometry, and its length is the header's) and compares each
+  node's bytes with the record's; any refusal throws `InvalidDataException` naming the node ("node 2
+  (127.0.0.1:51469): holds no page 1 (missing from …)", "… page 2 is truncated: 86,956 of its 87,056
+  bytes", "… page 3 was saved under plan 0292…; this node runs 9292…") before any node has changed.
+  Then the coordinator restores its part (quietly: no mirrored calls) and every worker restores its
+  own under the new sequence's id (`RestorePage`). A worker failing at that point leaves the nodes
+  out of step: like any failure mid-pass it fails the cluster (its acknowledgement is a failure).
+  A coordinator failing on its own part first has changed no worker and only throws.
+- **Drop and end.** `DropSavedMark(record)` deletes the page on every node (no-op on a single
+  engine; quiet on an ended cluster). Each membership (and the coordinator's cluster) has a folder
+  `{lineage}~{model}~{cluster}~n{node}` under its page root (`TpNodeOptions.PageRoot`,
+  `TpClusterOptions.PageRoot`, `tp-worker --page-dir`, amql-server `<--kv-dir>/_cluster-pages`,
+  else `amql-tp-pages` in the temp folder) holding a `.live` file opened exclusively for its life;
+  the folder is removed when the membership ends (released, left, link gone, coordinator silent).
+  A join removes folders of the same lineage and model that nobody holds; a node's start (and a
+  cluster's formation) removes any unheld folder unchanged for a day. A held folder is never removed.
+- **Bytes.** `PagedBytes(record)` is the nodes' bytes; amql-server's page store counts them in its
+  disk budget beside the record (`KvPageStore.Put(…, elsewhere)`). `DeviceBytes` on a coordinator
+  counts every node's per-sequence memory (each worker's from its sliced plan, worked out on the
+  coordinator), so the GPU budget does too; at f32 and FP16 KV it equals the single engine's.
+- **amql-server.** The disk tier is no longer turned off for a distributed model and `kv_disk`
+  reports whether it has one. The store tells the batch thread of records it lets go of (budget,
+  expiry, replaced, failed write), whose pages are then dropped; a restored or refused record's
+  pages are dropped; a cancelled request's taken record too. A distributed model's `MarkGeometry`
+  names the formation, so records of an earlier formation are deleted as stale at load, and its
+  kept sequences are not paged out at shutdown (the pages would go with the release).
+
+**Deviations.** The coordinator's own part is a page in its own folder, like a worker's, not in
+the record (one format, one prepare). Each node's file is the single engine's save behind a
+header; a node that holds nothing of the model still writes its 16-byte mark header. The drop of a
+record the store lets go of runs on the batch thread (queued), not at once. KV downloads, the
+drafter and the rest stay refused.
+
+**Checks** (RTX 5090, in-process nodes over loopback, exact prefill; `TensorParallelPagingTests`,
+`TpPagesTests`, all 15 pass): prefill 600 tokens, mark, 100 more, three steps, save, two more
+steps, restore; the restored sequence's 100-token prefill, four steps and a rewind are bit for bit
+those of the same cluster's sequence rewound to the mark (gemma4-moe's windowed layers to 1e-3, as
+on one engine), and within 2e-3 of the single engine (largest relative difference 6e-6): qwen3 over
+2 and 3 nodes (two KV heads over three: one holds none of a layer) at f32, FP16 and NVFP4;
+qwen3_5-gdn (linear attention divided) over 2, and 0.6:1:1 (the coordinator holds no head of a
+layer) at f32 and NVFP4; gemma4-moe (experts divided) over 2 and 3 at f32 and FP16. Pages on disk
+are the single engine's save plus ~200-350 bytes a node (qwen3 f32: 614,842 bytes on 2 nodes
+against 614,416). Refusals (missing, truncated, another plan's on a worker; missing and truncated
+on the coordinator) name the node, leave the cluster running and the sequence continuing bit for
+bit, and a later save and restore works. Three sequences with their own marks save, step on as a
+batch, restore and step as a batch bit for bit. Dropped pages and, at release, every membership's
+folder are gone. `ServerClusterTests` (in-process servers, GPU budget 0, `--kv-dir`): a two-turn
+conversation through a distributed model is paged out after the first turn (the record in the
+model's folder, a page in each node's folder), restored for the second (1,125 tokens restored, 73
+prefilled), and both replies equal a local server's without eviction; removing the distribution
+removes the pages.
+
+**qwen3.5-4b over 2 nodes** (`bench --page --prompt-tokens N --steps 16 --repeat 3 [--tp-local 0]`:
+two processes on the one RTX 5090, loopback TCP, pages in the temp folder on the system SSD; the
+mark after N−1 tokens, saved, restored, then the last prompt token and 16 greedy steps compared
+with the sequence rewound; times include each node's device download and file write, and the
+asked round trips):
+
+| | KV | Mark at | Bytes | Save, ms (3 runs) | Restore, ms (3 runs) | After the restore |
+|---|---|---|---|---|---|---|
+| one engine | FP16 | 4,095 | 203.7 MB | 77 / 88 / 100 | 59 / 44 / 47 | bit for bit |
+| 2 nodes | FP16 | 4,095 | 186.9 MB | 81 / 75 / 89 | 62 / 60 / 65 | bit for bit |
+| 2 nodes | FP16 | 2,047 | 119.8 MB | 63 / 55 / 58 | 48 / 48 / 48 | bit for bit |
+| one engine | f32 | 4,095 | 354.6 MB | 114 / 137 / 158 | 83 / 73 / 74 | bit for bit |
+| 2 nodes | f32 | 4,095 | 321.1 MB | 131 / 122 / 125 | 105 / 96 / 100 | bit for bit |
+
+The cluster's pages are smaller than the single engine's save because the single engine also saves
+its MTP drafter's cache (the distributed engine loads no drafter): one attention layer's KV, 16.8 MB
+at FP16 and 4,095 tokens. The two nodes write in parallel; on one GPU and one disk that gains
+nothing, and a restore costs ~15-30% more than one engine's (the prepare round trip, two processes
+taking turns on the device).
+
+**The local path** (`scripts/tp-local-path-check.sh`, the base dea36e2 built from its own tree,
+then this build, then the base again): the same four checksums (`61903d9638b2ebf0`,
+`0ba346f870114499` decode; `ce620150700a31e1`, `70918af478f94c89` profiled). Decode tok/s, 5 runs:
+0.8B 657-678 before, 655-673 after, 651-675 before again; 4B 170.9-171.7, 169.9-171.1, 169.7-171.3.
+Batches 1/2/4/8: 0.8B 686/1279/1889/1755, 689/1270/1891/1756, 683/1268/1889/1755; 4B
+173.4/321.4/575.1/693.4, 173.6/322.7/577.0/693.1, 173.0/323.0/578.7/694.5. Profiled step 2.78 /
+2.64 / 2.74 ms (0.8B), 6.71 / 6.64 / 6.67 ms (4B). The single engine's save and restore are the
+same code moved into `SaveMarkCore`/`RestoreMarkCore`; `KvPagingTests` (13) and `KvFormatTests`
+(13) pass, `TensorParallelGpuTests` (23), `TensorParallelTests` (46) and `ServerClusterTests` (4).
+
+**Found, not this work's:** gemma4-moe at FP16 KV over 2 or 3 nodes differs from the single engine
+before anything is paged: the 700-token prompt agrees (2e-3 relative) but the first decode steps
+after it are off by 0.12, 0.47 and 2.29 (largest logit ~4.6), with or without captured segments;
+at f32 KV it agrees to 6e-6. The paging test reports it for that shape instead of asserting it.
+## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
+
+A cluster must survive being started in any order and a node being restarted, without anybody
+calling the API again and without any process exiting. The rule is **desired state**: a model that
+was asked to be loaded across nodes stays wanted until someone unloads it or removes its
+distribution, and the coordinator keeps trying to bring it to that state.
+
+### The coordinator
+
+- **A distributed model never fails the start.** If its nodes cannot be reached, refuse, or lack
+  room when the server starts (or when the model is loaded), the model goes to the state `waiting`
+  with the reason, and the server carries on serving everything else.
+- **Retry:** while a model is wanted and not formed, the coordinator tries again in the background:
+  1 s, doubling to 30 s, with jitter; a change in any node's reachability (the probe below, run with
+  each attempt) is logged once, not every attempt. A request for a waiting model gets 503
+  `model_waiting_for_cluster` with `Retry-After` and the reason; it does not block for the retry.
+- **A cluster that ends** (a node lost or restarted, a pass failed) fails the requests in flight as
+  now, frees every shard it can reach, and puts the model back to `waiting`: the same retry forms
+  it again when every node is back. No request is needed to trigger it.
+- **Refusals that cannot heal by waiting** (another build, a container that differs, a key the node
+  does not hold) are retried at the 30 s rate and reported as such, since an operator may fix the
+  node; they never stop the server.
+- **Explicit actions end the wanting:** unload, delete, or removing the distribution.
+  `POST /v1/models/{id}/cluster/retry` tries now.
+
+### The member
+
+- A restarted node holds nothing and needs nothing but its listen address and key (its start
+  settings); it is joined again by the coordinator's retry.
+- A join for a model from a coordinator replaces a membership the node still holds for the same
+  model from that coordinator's previous life (the old link is dead or silent): the old shard is
+  freed first. A restarted coordinator therefore does not have to wait out the 60 s silence.
+- A shard that cannot load (no room after making room) refuses the join; nothing on the node stops.
+
+### Nothing crashes
+
+Every cluster thread (links, heartbeats, the node's accept loop, a worker's run loop, the retry)
+contains its failures: they end that cluster or membership and are logged with the node named.
+Tests kill and restart each side at each point (while idle, mid-prefill, mid-step, during a join,
+during a shard load) and assert the surviving process serves its other models throughout and the
+model returns without intervention.
+
+### Settings that survive a restart
+
+Models and distributions given in `--config` are there at every start. Those made at run time (a
+model added, a distribution set, loaded or not) are written to the server's state file when it has
+one (`--state <file>`; the manager gives each server one) and applied at the next start, after the
+config. Keys are never written to the state file; a key comes from the start settings.
+
+### What the API reports
+
+- `GET /v1/models/{id}`: `state` gains `waiting`; `cluster` gives `state` (`forming`, `ready`,
+  `waiting`), `attempts`, `next_attempt_in_s`, `last_error`, `since`, and per node `address`,
+  `state` (`ready`, `lost`, `unreachable`, `refused`, `failed`), `error`, `capacity`, `bytes`.
+- `POST /v1/cluster/probe` `{"nodes": [...], "key_name"?, "container"?}`: for each node, without
+  joining: `reachable`, `key_ok`, `version`, `same_build`, `device`, `free_bytes`, `has_container`,
+  `error`.
+- `POST /v1/models/{id}/cluster/plan` with a distribution: the shard plan it would get (JSON and
+  text, bytes per node) and the probe's result, changing nothing.
+
+### The manager and the service
+
+The manager's configuration gives a host its cluster settings (listen address, the key by
+reference to a protected file or the environment, capacity) and a model its distribution; it passes
+them to the servers it runs, gives each a state file, and reports each model's cluster state in its
+own API. The service installers (`scripts/service/install-windows.ps1`, `install-linux.sh`) take
+the listen address and key, store the key readable only by the service account, and print the
+firewall rule the cluster port needs (they add it only when asked with a switch). A server the
+supervisor restarts (a crash, an update) comes back into its clusters by the rules above.
+
+### The GUI
+
+In the server page (the window and the terminal view):
+
+- **Servers:** a saved list of other AMQL servers (name, address); each shows reachable, build,
+  device, free memory (the probe).
+- **Run across servers:** on a model: tick servers, optionally give capacities and a context, see
+  the plan (bytes per node, what divides, what is whole) and any problem per node before applying;
+  Apply sets the distribution and loads. Defaults need no typing beyond the ticks.
+- **Status:** each distributed model shows its state, per-node state and bytes, and while waiting
+  the reason and the time to the next attempt; actions: retry now, run locally again (remove the
+  distribution), unload.
+- **This server:** accept cluster joins (listen address), the key (set, never shown), capacity.
+
+Built in AMQL Studio's Server page and its terminal twin; how to use it: [AMQL Studio](amql-studio.md#running-a-model-across-servers).
+### Built (2026-12-02, everything above but the GUI)
+
+- **Coordinator** (`ModelRegistry`): the state `waiting`; a distributed model is *wanted* from its first load until
+  unload, delete or the distribution's removal; background retry 1 s doubling to 30 s, ±20% jitter, a refusal that
+  cannot heal at 30 s at once (`ClusterException.Lasting`: another build, container or key, no key here, a model that
+  cannot batch); each attempt probes the nodes first and forms only when all are reachable and accept; reasons and
+  reachability logged on change. A request for a waiting model: 503 `model_waiting_for_cluster` with `Retry-After`.
+  An ended cluster frees what it can and goes back to waiting. `POST …/cluster/retry`; `POST …/load` on a waiting
+  model tries now. A distributed model never stops the start; the node endpoint now opens before the models load.
+- **Member** (`TpNode`): a join replaces a membership with the same lineage (`TpJoin.Lineage`, the server's
+  `--cluster-name`, default machine name and `--urls`), model id, proved key name and link address (the node's own
+  socket's view, `Link.Remote`, new in Amql.Cluster); the old shard is freed (its run loop is stopped) before the new
+  one loads, or the join is refused after 30 s. The key is proved before this runs, and the address cannot be
+  claimed, so a coordinator elsewhere holding the key cannot evict another's membership. It does not wait to see the
+  old link silent: a live coordinator with the same lineage on the same host is a misconfiguration (two servers
+  given one `--cluster-name`), and the two would take the membership from each other.
+- **Probe** (`TpProbe`, `TpQuery.Probe`): hello, key both ways, a query marked as a probe, answered with an offer
+  carrying build, device, free and total memory and whether the container resolves; nothing joined. A node no longer
+  logs a coordinator that asks and goes (a probe, a plan) as a failure.
+- **Containment:** every free in a member's thread is separate and contained; a cluster's `Ended` handlers, the links'
+  fault callback and watch timer, and the retry can no longer throw out of a pool thread.
+- **State file** (`ServerStateFile`, `--state`), the **routes** (`POST /v1/cluster/probe`, `POST …/cluster/plan`,
+  `cluster` in `GET /v1/models/{id}`), the **manager** (`cluster` in manager.json, `cluster`/`cluster_node` on a
+  model, `ServerLaunch`: state file per server, key in the environment, a node-only server when no model takes the
+  port, cluster state in `/v1/manage/models`) and the **installers** as in [server.md](server.md#clusters) and
+  [manager.md](manager.md#clusters).
+
+- A request that reaches a cluster in the moment between a node's death and the coordinator noticing it (the links
+  are watched every second) gets 503 `cluster_failed` with `Retry-After: 1`, not a 500; the cluster then ends and
+  the model waits as above.
+
+Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloading`) for a model that is not wanted;
+`cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
+`bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
+`container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
+error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
+(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
 
 ## Not in the first version
 

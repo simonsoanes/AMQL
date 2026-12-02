@@ -278,6 +278,12 @@ public sealed partial class TpNode : IAsyncDisposable
                     {
                         throw new TpException("this node runs the model with other buffer shapes (a different AMQL version)");
                     }
+                    if ((plan.Head is not null) != join.HeadDivided)
+                    {
+                        throw new TpException(join.HeadDivided
+                            ? "the coordinator divides the head by vocabulary and this node's plan does not"
+                            : "this node's plan divides the head by vocabulary and the coordinator's does not");
+                    }
                     // A membership this coordinator holds here from its previous life (same lineage,
                     // model, key and address; its link dead or silent) is freed first.
                     ReplaceStale(join, keyName, peerHost, ct);
@@ -300,7 +306,7 @@ public sealed partial class TpNode : IAsyncDisposable
                         (patch is null ? "" : $", patched ({patch.Entries.Count} tensors)"));
                     var slice = ShardSlicer.Slice(full, plan, join.Node);
                     links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate,
-                        join.SideBytes, TpWire.ReplyExtraBytes(plan, full, join.ChunkRows));
+                        join.SideBytes, TpWire.ReplyBeyondBytes(plan, full, join.ChunkRows, join.Node));
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                     // Its saved marks' pages: a folder of its own; those of this lineage's earlier
@@ -685,7 +691,7 @@ public static class TpIdentity
 
 internal static class TpHandshake
 {
-    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP02");
+    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP03");
 }
 
 internal sealed class TpQuery
@@ -727,6 +733,7 @@ internal sealed class TpJoin
     public int PlannedSequences { get; set; }
     public string KvFormat { get; set; } = "fp16";
     public int FfnUnitRows { get; set; } = 32;
+    public int VocabularyUnitRows { get; set; } = ShardPlan.VocabularyUnitRows;
     public string Fingerprint { get; set; } = "";
     public int ChunkRows { get; set; }
     public int Hidden { get; set; }
@@ -767,6 +774,9 @@ internal sealed class TpJoin
     public int Divisions { get; set; }
     public long SideBytes { get; set; }
 
+    // Whether the coordinator's plan divides the head by vocabulary (VocabularyUnitRows rows a unit).
+    public bool HeadDivided { get; set; }
+
     public ShardOptions Options(OperandStore store, WeightPatch? patch) => new()
     {
         PlannedContext = PlannedContext,
@@ -774,6 +784,7 @@ internal sealed class TpJoin
         KvFormat = KvFormat,
         FfnUnitRows = FfnUnitRows,
         Divisions = (ShardDivisions)Divisions,
+        VocabularyUnitRows = VocabularyUnitRows,
         BytesOf = TpCluster.DeviceBytes(store, patch),
         SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
     };

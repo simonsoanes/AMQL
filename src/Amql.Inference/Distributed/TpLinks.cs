@@ -533,6 +533,8 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
 
     /// <param name="sideBytes">The most side data an exchange brings (<see cref="TpWire.SideBytes"/>):
     /// the inbox takes it after the rows.</param>
+    /// <param name="replyExtra">What the outbox holds beyond one partial (<see cref="TpWire.ReplyBeyondBytes"/>:
+    /// a folded second partial, or a divided head's logits).</param>
     public TpWorkerLinks(Link link, int rows, int hidden, TimeSpan timeout, CancellationToken stop, TpDeviceGate? device = null, long sideBytes = 0, long replyExtra = 0)
     {
         _link = link;
@@ -543,7 +545,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
         // Allocated once for the membership and never moved: a captured step's segments hold the
         // inbox's and outbox's addresses (GpuEngine.StepSegments checks them before a replay).
         _inbox = TpWire.Allocate(bytes + sideBytes);   // and the side data after the rows
-        _outbox = TpWire.Allocate(bytes + replyExtra);   // and a second partial after the first
+        _outbox = TpWire.Allocate(bytes + replyExtra);   // TpWire.ReplyBufferBytes: a second partial, or the head's logits
         _inboxRegion = link.Register(_inbox);
         _outboxRegion = link.Register(_outbox);
         Rows = rows;
@@ -605,6 +607,13 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     {
         TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, (int)op, rows, extra);
         _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + (long)rows * Hidden * 4 + extra, TpWire.NoteReply)
+            .GetAwaiter().GetResult();
+    }
+
+    public void ReplyBytes(int layer, bool ffn, int rows, long dataBytes)
+    {
+        TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, ffn, rows);
+        _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + dataBytes, TpWire.NoteReply)
             .GetAwaiter().GetResult();
     }
 
