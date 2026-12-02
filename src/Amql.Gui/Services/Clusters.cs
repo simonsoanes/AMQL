@@ -14,6 +14,6 @@ public static class Clusters
     public static ClusterRun NewRun(ModelEntry m)
     {
         var served = ServerOptions.Served(AppSettings.Current.Server, m.Path) ?? new ServedModel { Path = m.Path };
-        return new ClusterRun(served.EffectiveId, ServerController.ModelEntry(served));
+        return new ClusterRun(served.EffectiveId, ServerLaunch.ModelEntry(served));
     }
 }

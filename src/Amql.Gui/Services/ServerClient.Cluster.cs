@@ -29,21 +29,33 @@ public sealed partial class ServerClient
         return r.Map(ClusterJson.Cluster);
     }
 
-    /// <summary><c>POST /v1/cluster/probe</c>: each node's reachability, key, build, device and free memory, without joining.</summary>
-    public async Task<ApiResult<IReadOnlyList<NodeProbe>>> ProbeAsync(IEnumerable<string> nodes, string? keyName = null, string? container = null,
+    /// <summary><c>POST /v1/cluster/probe</c>: this host's build and each node's reachability, key, build, device, free
+    /// memory and capacity, without joining. <paramref name="container"/> is a model id the server lists or a container folder.</summary>
+    public async Task<ApiResult<ProbeReport>> ProbeAsync(IEnumerable<string> nodes, string? keyName = null, string? container = null,
         CancellationToken cancel = default)
     {
         var body = new JsonObject { ["nodes"] = new JsonArray(nodes.Select(a => (JsonNode?)a).ToArray()) };
         if (keyName is not null) body["key_name"] = keyName;
         if (container is not null) body["container"] = container;
         var r = await SendJsonAsync(HttpMethod.Post, "/v1/cluster/probe", body, ProbeTimeout, cancel);
-        return r.Map(ClusterJson.Probes);
+        return r.Map(ClusterJson.ProbeReport);
     }
 
-    /// <summary><c>POST /v1/models/{id}/cluster/plan</c>: the shard plan a distribution would get and the probe's result, changing nothing.</summary>
+    /// <summary><c>POST /v1/models/{id}/cluster/plan</c>: the shard plan a distribution of a model the server lists would
+    /// get and the probe's result, changing nothing.</summary>
     public async Task<ApiResult<ClusterPlanPreview>> PlanAsync(string model, JsonObject distribution, CancellationToken cancel = default)
     {
         var r = await SendJsonAsync(HttpMethod.Post, ModelPath(model) + "/cluster/plan", distribution, ProbeTimeout, cancel);
+        return r.Map(ClusterJson.Plan);
+    }
+
+    /// <summary><c>POST /v1/cluster/plan</c>: the same for a container (a folder on the server's host) the server does not
+    /// list; adds nothing to the server.</summary>
+    public async Task<ApiResult<ClusterPlanPreview>> PlanContainerAsync(string container, JsonObject distribution, CancellationToken cancel = default)
+    {
+        var body = (JsonObject)distribution.DeepClone();
+        body["container"] = container;
+        var r = await SendJsonAsync(HttpMethod.Post, "/v1/cluster/plan", body, ProbeTimeout, cancel);
         return r.Map(ClusterJson.Plan);
     }
 
@@ -68,11 +80,12 @@ public sealed partial class ServerClient
         return r.Map(n => ClusterJson.Model(n as JsonObject ?? new JsonObject()));
     }
 
-    /// <summary><c>POST /v1/models/{id}/cluster/retry</c>: forms a waiting model's cluster now.</summary>
-    public async Task<ApiResult<bool>> RetryClusterAsync(string model, CancellationToken cancel = default)
+    /// <summary><c>POST /v1/models/{id}/cluster/retry</c>: forms a waiting model's cluster now. The server answers 202 at
+    /// once with the model's <c>cluster</c> as it is then (the attempt runs in the background).</summary>
+    public async Task<ApiResult<ModelClusterStatus>> RetryClusterAsync(string model, CancellationToken cancel = default)
     {
-        var r = await SendJsonAsync(HttpMethod.Post, ModelPath(model) + "/cluster/retry", new JsonObject(), null, cancel);
-        return r.Map(_ => true);
+        var r = await SendJsonAsync(HttpMethod.Post, ModelPath(model) + "/cluster/retry", null, ProbeTimeout, cancel);
+        return r.Map(n => ClusterJson.ModelCluster(n as JsonObject ?? new JsonObject(), "waiting", null));
     }
 
     /// <summary><c>POST /v1/models/{id}/load</c>.</summary>
@@ -98,7 +111,7 @@ public sealed partial class ServerClient
         return r.Map(_ => true);
     }
 
-    /// <summary><c>DELETE /v1/cluster/key[?name=]</c> (this machine only).</summary>
+    /// <summary><c>DELETE /v1/cluster/key[?name=]</c> (this machine only): the key named <paramref name="name"/>, or every key.</summary>
     public async Task<ApiResult<bool>> ClearClusterKeyAsync(string? name = null, CancellationToken cancel = default)
     {
         string path = "/v1/cluster/key" + (name is null ? "" : "?name=" + Uri.EscapeDataString(name));
@@ -196,12 +209,15 @@ public sealed record ApiResult<T>(T? Value, int Status, string? Error, string? C
 /// <param name="State">unloaded, loading, loaded, unloading, failed or waiting.</param>
 public sealed record ServerModelInfo(string Id, string State, string? Error, int InFlight, ModelClusterStatus? Cluster);
 
-/// <summary>A model's distribution and how it stands.</summary>
-/// <param name="State">forming, ready or waiting as the server reports it; on a server that does not report one, derived
-/// (<c>ready</c> when formed, <c>forming</c> while loading, <c>failed</c>, or <c>unloaded</c>).</param>
+/// <summary>A model's distribution and how it stands (docs/server.md, "A model's cluster state").</summary>
+/// <param name="State">forming, ready, waiting, unloaded or unloading as the server reports it; on an older server that
+/// does not report one, derived (<c>ready</c> when formed, <c>forming</c> while loading, <c>failed</c>, or <c>unloaded</c>).</param>
 /// <param name="StateReported">The server reported <paramref name="State"/> itself.</param>
+/// <param name="Refused">The last failure cannot heal by waiting (another build or container, a key the node does not
+/// hold): the server retries it at the 30 s rate, since a node may be fixed.</param>
 /// <param name="Capacity">Bytes this host gives the model; null: its default.</param>
 /// <param name="Key">Which key: a key's name, or "own"; never the secret.</param>
+/// <param name="Nodes">The other nodes, in the distribution's order (the coordinator is not one of them).</param>
 public sealed record ModelClusterStatus(
     string State,
     bool StateReported,
@@ -213,13 +229,13 @@ public sealed record ModelClusterStatus(
     long? Capacity,
     int? Context,
     string? Key,
-    IReadOnlyList<ClusterNodeStatus> Nodes);
+    IReadOnlyList<ClusterNodeStatus> Nodes,
+    bool Refused = false);
 
 /// <summary>One node of a distribution.</summary>
-/// <param name="State">ready, lost, unreachable, refused or failed; null while the cluster is not formed (on a server
-/// that reports node states only then).</param>
-/// <param name="Capacity">What the node gives the model (bytes); null: its default.</param>
-/// <param name="Bytes">What it holds of the model.</param>
+/// <param name="State">ready, lost, unreachable, refused or failed; null before anything is known of it.</param>
+/// <param name="Capacity">What the node gives the model (bytes): the distribution's, else what it offered or was planned; null: not known.</param>
+/// <param name="Bytes">What it holds of the model while formed.</param>
 public sealed record ClusterNodeStatus(string Address, string? State, string? Error, long? Capacity, long? Bytes);
 
 /// <summary><c>GET /v1/cluster</c>.</summary>
@@ -231,6 +247,8 @@ public sealed record ClusterInfo(string? Listening, IReadOnlyList<string> Keys, 
 public sealed record ClusterMembershipInfo(string Id, string Model, string? Coordinator, long? BytesHeld, long? Capacity, string? Key, DateTimeOffset? Since);
 
 /// <summary>One node as <c>POST /v1/cluster/probe</c> reports it.</summary>
+/// <param name="Capacity">What the node offers a cluster that names no capacity (bytes).</param>
+/// <param name="State">ready, unreachable or refused, as a waiting model would report the node.</param>
 public sealed record NodeProbe(
     string Address,
     bool Reachable,
@@ -240,16 +258,23 @@ public sealed record NodeProbe(
     string? Device,
     long? FreeBytes,
     bool? HasContainer,
-    string? Error);
+    string? Error,
+    long? Capacity = null,
+    string? State = null);
 
-/// <summary>What <c>POST /v1/models/{id}/cluster/plan</c> says a distribution would get.</summary>
+/// <summary>A probe's answer: this host's build and each node, in the order asked.</summary>
+public sealed record ProbeReport(string? Build, IReadOnlyList<NodeProbe> Nodes);
+
+/// <summary>What <c>POST /v1/models/{id}/cluster/plan</c> (or <c>POST /v1/cluster/plan</c>) says a distribution would get.</summary>
 /// <param name="Bytes">Bytes each node would hold, the coordinator (this server) first.</param>
 /// <param name="Capacities">Bytes each node offered, the coordinator first.</param>
-/// <param name="FixedBytes">The coordinator's fixed pieces (embedding, head, norms).</param>
-/// <param name="Divided">Operators split between nodes, by kind.</param>
+/// <param name="FixedBytes">The coordinator's fixed pieces (embedding, head unless divided, norms, routers, drafter, staging).</param>
+/// <param name="Divided">Operators split between nodes, by kind (mixer, FFN, experts, head).</param>
 /// <param name="Whole">Operators one node holds whole, by kind.</param>
+/// <param name="Fixed">What the fixed bytes are, as the plan's text names them.</param>
+/// <param name="Coordinator">This server's line of the plan: its bytes and capacity, and its error.</param>
 /// <param name="Nodes">The other nodes, in the distribution's order, with what the plan and the probe say of each.</param>
-/// <param name="Error">Why there is no plan (the model does not fit, say), as the server words it.</param>
+/// <param name="Error">Why there is no plan (the model does not fit, a node refuses), as the server words it.</param>
 public sealed record ClusterPlanPreview(
     IReadOnlyList<long> Bytes,
     IReadOnlyList<long> Capacities,
@@ -258,16 +283,19 @@ public sealed record ClusterPlanPreview(
     IReadOnlyList<PlanOperatorGroup> Whole,
     string? PlanText,
     IReadOnlyList<PlanNode> Nodes,
-    string? Error);
+    string? Error,
+    IReadOnlyList<string>? Fixed = null,
+    PlanNode? Coordinator = null);
 
-/// <summary>Operators of one kind (mixer or FFN) and what they are.</summary>
+/// <summary>Operators of one kind (mixer, FFN, experts or head) and what they are.</summary>
 public sealed record PlanOperatorGroup(string Kind, int Count, IReadOnlyList<string> What);
 
 /// <summary>A node of a plan preview: its share and its probe.</summary>
 public sealed record PlanNode(string Address, long? Bytes, long? Capacity, NodeProbe? Probe, string? Error);
 
-/// <summary>Reads the cluster routes' JSON, tolerating both the shapes servers give today and the documented ones
-/// (field names snake_case or as the shard plan writes them).</summary>
+/// <summary>Reads the cluster routes' JSON as docs/server.md ("Clusters") gives it: the routes' own fields in
+/// snake_case, the shard plan (<c>plan</c>) as the planner writes it (PascalCase). A server from before the
+/// documented cluster report (no <c>state</c> on its nodes, <c>node_states</c> while formed) is still read.</summary>
 public static class ClusterJson
 {
     /// <summary>A property by name, or failing that the same name in any case or with its underscores dropped.</summary>
@@ -340,44 +368,51 @@ public static class ClusterJson
             ModelCluster(cluster, state, error));
     }
 
-    /// <summary>A model's <c>cluster</c>. The documented report has <c>state</c>, <c>attempts</c>, <c>next_attempt_in_s</c>,
-    /// <c>last_error</c>, <c>since</c> and <c>nodes</c> with <c>state</c>, <c>error</c>, <c>capacity</c>, <c>bytes</c>; servers
-    /// before it give <c>nodes</c> (address, capacity), <c>formed</c> and, while formed, <c>node_states</c> (<c>bytes_held</c>).</summary>
+    /// <summary>A model's <c>cluster</c> (docs/server.md, "A model's cluster state"): <c>state</c>, <c>attempts</c>,
+    /// <c>next_attempt_in_s</c>, <c>last_error</c>, <c>since</c>, <c>refused</c>, <c>formed</c> and in <c>nodes</c> each
+    /// other node's <c>address</c>, <c>node</c>, <c>capacity</c>, <c>state</c>, <c>error</c>, <c>bytes</c>. A server from
+    /// before that report gives <c>nodes</c> without <c>state</c> and, while formed, <c>node_states</c> with
+    /// <c>bytes_held</c> (the coordinator first, as "coordinator"); those are read only then, the coordinator left out.</summary>
     public static ModelClusterStatus ModelCluster(JsonObject c, string modelState, string? modelError)
     {
         var nodes = new List<ClusterNodeStatus>();
-        void Merge(JsonNode? item)
+        bool reportsNodes = false;
+        if (Get(c, "nodes") is JsonArray listed)
         {
-            ClusterNodeStatus? next = item switch
+            foreach (var item in listed)
             {
-                JsonValue v when v.TryGetValue<string>(out var address) => new ClusterNodeStatus(address, null, null, null, null),
-                JsonObject o when Str(o, "address") is { } address => new ClusterNodeStatus(address, Str(o, "state"), Error(o, "error"),
-                    Long(o, "capacity"), Long(o, "bytes") ?? Long(o, "bytes_held")),
-                _ => null,
-            };
-            if (next is null)
-            {
-                return;
-            }
-            int i = nodes.FindIndex(x => string.Equals(x.Address, next.Address, StringComparison.OrdinalIgnoreCase));
-            if (i < 0)
-            {
-                nodes.Add(next);
-            }
-            else
-            {
-                var was = nodes[i];
-                nodes[i] = new ClusterNodeStatus(was.Address, next.State ?? was.State, next.Error ?? was.Error,
-                    next.Capacity ?? was.Capacity, next.Bytes ?? was.Bytes);
+                switch (item)
+                {
+                    case JsonValue v when v.TryGetValue<string>(out var address):
+                        nodes.Add(new ClusterNodeStatus(address, null, null, null, null));
+                        break;
+                    case JsonObject o when Str(o, "address") is { } address:
+                        reportsNodes |= o.ContainsKey("state");
+                        nodes.Add(new ClusterNodeStatus(address, Str(o, "state"), Error(o, "error"), Long(o, "capacity"), Long(o, "bytes")));
+                        break;
+                }
             }
         }
-        foreach (var name in new[] { "nodes", "node_states" })
+        if (!reportsNodes && Get(c, "node_states") is JsonArray states)
         {
-            if (Get(c, name) is JsonArray a)
+            // The deprecated list: the coordinator ("coordinator", node 0) is not one of the distribution's nodes.
+            foreach (var o in states.OfType<JsonObject>())
             {
-                foreach (var item in a)
+                if (Str(o, "address") is not { } address || address == "coordinator")
                 {
-                    Merge(item);
+                    continue;
+                }
+                int i = nodes.FindIndex(x => string.Equals(x.Address, address, StringComparison.OrdinalIgnoreCase));
+                var was = i >= 0 ? nodes[i] : new ClusterNodeStatus(address, null, null, null, null);
+                var next = new ClusterNodeStatus(address, Str(o, "state") ?? was.State, was.Error, Long(o, "capacity") ?? was.Capacity,
+                    Long(o, "bytes_held") ?? was.Bytes);
+                if (i >= 0)
+                {
+                    nodes[i] = next;
+                }
+                else
+                {
+                    nodes.Add(next);
                 }
             }
         }
@@ -394,7 +429,7 @@ public static class ClusterJson
         string? lastError = Error(c, "last_error") ?? (state is "failed" or "waiting" ? modelError : null);
         return new ModelClusterStatus(state, reported is not null, formed || state == "ready", (int?)Long(c, "attempts"),
             Double(c, "next_attempt_in_s"), lastError, Time(c, "since"), Long(c, "capacity"), (int?)Long(c, "context"),
-            Str(c, "key"), nodes);
+            Str(c, "key"), nodes, Bool(c, "refused") ?? false);
     }
 
     public static ClusterInfo Cluster(JsonNode? n)
@@ -418,73 +453,91 @@ public static class ClusterJson
         Str(p, "device"),
         Long(p, "free_bytes"),
         Bool(p, "has_container"),
-        Error(p, "error"));
+        Error(p, "error"),
+        Long(p, "capacity"),
+        Str(p, "state"));
 
-    /// <summary>A probe's answer: <c>{"nodes": [...]}</c> (or <c>data</c>, or the array itself).</summary>
-    public static IReadOnlyList<NodeProbe> Probes(JsonNode? n) => (n switch
+    /// <summary>A probe's answer: <c>{"build": …, "nodes": [...]}</c>.</summary>
+    public static ProbeReport ProbeReport(JsonNode? n)
     {
-        JsonArray a => a.OfType<JsonObject>(),
-        JsonObject o => Get(o, "nodes") is JsonArray a ? a.OfType<JsonObject>() : Objects(o, "data"),
-        _ => [],
-    }).Select(Probe).ToList();
+        var o = n as JsonObject ?? new JsonObject();
+        return new ProbeReport(Str(o, "build"), Objects(o, "nodes").Select(Probe).ToList());
+    }
 
-    /// <summary>A plan preview: <c>plan</c> (the shard plan as JSON), <c>plan_text</c>, the probe (<c>probe</c>, or each
-    /// of <c>nodes</c> with the probe's fields), bytes per node, and <c>error</c> when there is no plan.</summary>
+    /// <summary>A plan preview (docs/server.md, "Plan"): <c>{model, distribution, plan, plan_text, nodes, probe, error}</c>.
+    /// <c>plan</c> is the shard plan as the planner writes it (<c>Capacities</c>, <c>Bytes</c>, <c>FixedBytes</c>,
+    /// <c>Operators</c> with <c>Ffn</c>, <c>Experts</c>, <c>Divisible</c>, <c>What</c>; a divided head's <c>HeadOperator</c>
+    /// and <c>EmbeddingOnDevice</c>, a whole head's reason <c>HeadWhole</c>, <c>DrafterBytes</c>, <c>StagingBytes</c>), null when
+    /// it cannot be made; <c>nodes</c> lists the coordinator first (<c>"node": 0</c>, address "coordinator") and then each
+    /// node with its <c>bytes</c>, <c>capacity</c> and <c>error</c>; <c>probe</c> is the probe's answer.</summary>
     public static ClusterPlanPreview Plan(JsonNode? n)
     {
         var o = n as JsonObject ?? new JsonObject();
         var plan = Get(o, "plan") as JsonObject;
-        if (plan is null && Get(o, "plan") is JsonValue pv && pv.TryGetValue<string>(out var planText))
-        {
-            try
-            {
-                plan = JsonNode.Parse(planText) as JsonObject;
-            }
-            catch (JsonException)
-            {
-            }
-        }
         List<long> Longs(JsonObject? p, string name) => p is not null && Get(p, name) is JsonArray a
             ? a.Select(x => x is JsonValue v ? LongOf(v) ?? 0 : 0).ToList()
             : new List<long>();
-        var bytes = Longs(plan, "bytes");
-        var capacities = Longs(plan, "capacities");
+        var bytes = Longs(plan, "Bytes");
+        var capacities = Longs(plan, "Capacities");
         var divided = new List<PlanOperatorGroup>();
         var whole = new List<PlanOperatorGroup>();
+        var fixedPieces = new List<string>();
         if (plan is not null)
         {
-            foreach (var group in Objects(plan, "operators")
-                         .GroupBy(op => (Divisible: Bool(op, "divisible") ?? false, Kind: Bool(op, "ffn") == true ? "FFN" : "mixer"))
+            static string Kind(JsonObject op) => Bool(op, "Experts") == true ? "experts" : Bool(op, "Ffn") == true ? "FFN" : "mixer";
+            foreach (var group in Objects(plan, "Operators")
+                         .GroupBy(op => (Divisible: Bool(op, "Divisible") ?? false, Kind: Kind(op)))
                          .OrderBy(g => g.Key.Kind, StringComparer.Ordinal))
             {
-                var what = group.Select(op => Str(op, "what")).OfType<string>().Distinct(StringComparer.Ordinal).Take(3).ToList();
+                var what = group.Select(op => Str(op, "What")).OfType<string>().Distinct(StringComparer.Ordinal).Take(3).ToList();
                 (group.Key.Divisible ? divided : whole).Add(new PlanOperatorGroup(group.Key.Kind, group.Count(), what));
+            }
+            bool experts = Objects(plan, "Operators").Any(op => Bool(op, "Experts") == true);
+            if (Get(plan, "HeadOperator") is JsonObject head)
+            {
+                divided.Add(new PlanOperatorGroup("head", 1, Str(head, "What") is { } w ? [w] : []));
+                fixedPieces.AddRange(Bool(plan, "EmbeddingOnDevice") == true ? ["the embedding", "norms"] : ["norms"]);
+            }
+            else
+            {
+                fixedPieces.AddRange(["the embedding", "head", "norms"]);
+            }
+            if (experts)
+            {
+                fixedPieces.Add("routers");
+            }
+            if (Long(plan, "DrafterBytes") is > 0 and var drafter)
+            {
+                fixedPieces.Add($"the drafter ({ClusterModel.Size(drafter)})");
+            }
+            if (Long(plan, "StagingBytes") is > 0 and var staging)
+            {
+                fixedPieces.Add($"staging buffers ({ClusterModel.Size(staging)})");
+            }
+            if (Str(plan, "HeadWhole") is { Length: > 0 } why)
+            {
+                whole.Add(new PlanOperatorGroup("head", 1, [why]));   // on this server, among its fixed pieces
             }
         }
 
-        var probes = Get(o, "probe") is { } probe ? Probes(probe) : [];
+        var probes = Get(o, "probe") is JsonObject probe ? ProbeReport(probe).Nodes : [];
         var nodes = new List<PlanNode>();
-        int index = 1;
+        PlanNode? coordinator = null;
         foreach (var node in Objects(o, "nodes"))
         {
             string address = Str(node, "address") ?? "";
-            var p = probes.FirstOrDefault(x => string.Equals(x.Address, address, StringComparison.OrdinalIgnoreCase))
-                    ?? (Get(node, "reachable") is not null ? Probe(node) : Get(node, "probe") is JsonObject inner ? Probe(inner) with { Address = address } : null);
-            nodes.Add(new PlanNode(address, Long(node, "bytes") ?? (index < bytes.Count ? bytes[index] : null),
-                Long(node, "capacity") ?? (index < capacities.Count ? capacities[index] : null), p,
-                Error(node, "problem") ?? Error(node, "error")));
-            index++;
-        }
-        // A preview that lists only the probe: the nodes in its order, the plan's bytes beside them.
-        if (nodes.Count == 0)
-        {
-            for (int i = 0; i < probes.Count; i++)
+            if (Long(node, "node") == 0 || (node["node"] is null && address == "coordinator"))
             {
-                nodes.Add(new PlanNode(probes[i].Address, i + 1 < bytes.Count ? bytes[i + 1] : null,
-                    i + 1 < capacities.Count ? capacities[i + 1] : null, probes[i], null));
+                coordinator = new PlanNode(address, Long(node, "bytes") ?? (bytes.Count > 0 ? bytes[0] : null),
+                    Long(node, "capacity") ?? (capacities.Count > 0 ? capacities[0] : null), null, Error(node, "error"));
+                continue;
             }
+            int index = (int)(Long(node, "node") ?? nodes.Count + 1);
+            var p = probes.FirstOrDefault(x => string.Equals(x.Address, address, StringComparison.OrdinalIgnoreCase));
+            nodes.Add(new PlanNode(address, Long(node, "bytes") ?? (index < bytes.Count ? bytes[index] : null),
+                Long(node, "capacity") ?? (index < capacities.Count ? capacities[index] : null), p, Error(node, "error")));
         }
-        return new ClusterPlanPreview(bytes, capacities, plan is null ? null : Long(plan, "fixed_bytes"), divided, whole,
-            Str(o, "plan_text") ?? Str(o, "text"), nodes, Error(o, "error"));
+        return new ClusterPlanPreview(bytes, capacities, plan is null ? null : Long(plan, "FixedBytes"), divided, whole,
+            Str(o, "plan_text"), nodes, Error(o, "error"), fixedPieces, coordinator);
     }
 }

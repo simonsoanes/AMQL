@@ -72,8 +72,11 @@
   </ItemGroup>
 
   <!-- Its cluster management likewise: the server client (without the app's controller,
-       which ServerClient.Running.cs adds), the page's logic, its settings and the key store. -->
+       which ServerClient.Running.cs adds), the page's logic, its settings and the key store;
+       and how the app starts a server (its flags, environment and config file). -->
   <ItemGroup>
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerProfile.cs" Link="Studio\ServerProfile.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerLaunch.cs" Link="Studio\ServerLaunch.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.cs" Link="Studio\ServerClient.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Cluster.cs" Link="Studio\ServerClient.Cluster.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ClusterModel.cs" Link="Studio\ClusterModel.cs" />

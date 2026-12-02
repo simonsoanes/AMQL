@@ -133,24 +133,38 @@ page (the **Clusters** tab in the terminal UI) manages it.
    UI). Tick the servers to use. That is all the typing the default needs: capacities per server, this
    server's own, and the context to plan for are optional.
 3. The **plan** follows the ticks: the bytes each server would hold of what it gives, what is divided
-   between the servers (attention by KV-head group, FFNs by row blocks) and what one server holds whole, and
-   each server's problem if it has one: unreachable, wrong key, another build, the container missing, not
-   enough room. **The plan, layer by layer** shows the server's own text.
+   between the servers (attention by KV-head group, FFNs by row blocks, routed experts by expert, a divided
+   head) and what one server holds whole, what stays on this server alone (embedding, head, norms, and a
+   drafter's and the staging buffers' bytes when the plan has them), and each server's problem if it has one:
+   unreachable, wrong key, another build, the container missing, not enough room, in the server's own words.
+   **The plan, layer by layer** shows the server's own text. A preview changes nothing: a model the server
+   lists is planned by its id (`POST /v1/models/{id}/cluster/plan`), one it does not list yet by its container
+   (`POST /v1/cluster/plan`), so nothing is added to the server until Apply.
 4. **Apply** sets the distribution and loads the model (`PUT /v1/models/{id}/cluster` with `"load": true`).
    A model the server does not list yet is added first (`PUT /v1/models/{id}`, with the options set for it
-   on this page). Forming the cluster and loading every share can take minutes.
+   on this page). Forming the cluster and loading every share can take minutes. When a server is not there
+   yet, the distribution is still set: the model waits for it, and the card says why.
 
-**Models across servers** then shows each distributed model: its state (`forming`, `ready`, `waiting`), each
-server's state and the bytes it holds, and while it waits, the reason as the server gives it and the time to
-the next attempt. **Retry now** forms it at once, **Run locally** removes the distribution (the model is
+**Models across servers** then shows each distributed model: its state (`forming`, `ready`, `waiting`,
+`unloaded`), each server's state (`ready`, `lost`, `unreachable`, `refused`, `failed`), its error and the bytes it
+holds, and while it waits, the reason as the server gives it and the time to the next attempt; a refusal that
+waiting will not heal (a wrong key, another build) is marked so, since a server must be fixed (the coordinator
+still retries it every 30 s). **Retry now** forms it at once, **Run locally** removes the distribution (the model is
 unloaded and loads on this server alone next time) and **Unload** unloads it (its shards are released on
 every server; it stays set to run across them). Below it are the shares this server holds for other
 servers' models. The card reads the server once a second while the page shows, as the Monitor does.
 
 Errors are shown as the server words them. A server of an older build may lack the probe, the plan preview
-or the retry: the card then says so (“this server's version has no cluster probe”), leaves out what needs
-it, and the rest still works: Apply without a preview, and Retry as a load. A server without a CUDA device
-says clusters are not available, with its reason.
+(or the preview of a model it does not list) or the retry: the card then says so (“this server's version has
+no cluster probe”), leaves out what needs it, and the rest still works: Apply without a preview, and Retry as
+a load. A server without a CUDA device says clusters are not available, with its reason. **Remove** clears
+the key the app set (the server's `default` key, `DELETE /v1/cluster/key?name=default`); keys set on the
+server some other way are left.
+
+`StudioClusterProcessTests` drives this card's logic against two real servers on one machine (one started as
+a node-only server the way the app starts one, its key in the environment): probe, preview, Apply, a reply
+equal to the local model's, the node stopped and restarted, a wrong key, Retry now, Run locally, Unload and
+the key set and removed. The window and the terminal view themselves are not exercised by it.
 
 ## Monitor
 

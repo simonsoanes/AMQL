@@ -693,7 +693,7 @@ public partial class ServerPage : UserControl
     {
         var models = Profile.Models.Where(m => m.Enabled).Select(m => $"{m.EffectiveId}={m.Path}");
         CommandLineText.Text = "amql-server --config <" + string.Join(", ", models) + "> " +
-                               string.Join(' ', ServerController.Arguments(Profile).Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
+                               string.Join(' ', ServerLaunch.Arguments(Profile).Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
         if (ServerController.Instance.LastCommandLine is { Length: > 0 } last)
         {
             CommandLineText.Text += Environment.NewLine + Environment.NewLine + "Last started as:" + Environment.NewLine + last;
