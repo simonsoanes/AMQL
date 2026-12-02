@@ -56,13 +56,11 @@ public sealed partial class GpuEngine
     /// <summary>Why the engine cannot run this layer's indexed attention, or null.</summary>
     private static string? IndexRefusal(AttentionOp attn, SparseIndexerOp ix)
     {
+        // A multimodal rotary rotates text as the plain one does, which is how the engine rotates
+        // every row; a prompt with images is refused when it runs (IndexSelect), as on the managed path.
         if (attn.Window is not null)
         {
             return "block-sparse attention with a sliding window";
-        }
-        if (ix.Position is PositionRope { Mrope: not null } or PositionPartialRope { Mrope: not null })
-        {
-            return "block-sparse attention over multimodal positions";
         }
         if (ix.Heads < 1 || ix.HeadDim < 1 || ix.CompressRatio < 1 || ix.BlockTopK < 1)
         {
@@ -406,6 +404,12 @@ public sealed partial class GpuEngine
         var ix = l.Index!;
         var op = ix.Op;
         bool batch = seqs.Length > 1;
+        if (seqs.Any(s => s.Images is not null))
+        {
+            // Image rows see the rest of their image and take multimodal positions: neither is
+            // what block selection here (or on the managed path) judges.
+            throw new UnsupportedOperatorException("block-sparse attention over image tokens");
+        }
         int hd = op.HeadDim, rope = ix.InvFreq != IntPtr.Zero ? 1 : 0;
         float eps = (float)op.Eps, scale = (float)(1.0 / Math.Sqrt(hd));
         Linear(ix.Qk, hIn, _hidden, rows, _ixProj, ix.Width, IntPtr.Zero, norm: inNorm, what: "indexer");
