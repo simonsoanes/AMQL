@@ -418,11 +418,14 @@ public sealed partial class GpuEngine
     {
         var tp = _shard!.Coordinator!;
         long bytes = (long)rows * _hidden * 4;
+        long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0, t1 = t0, t2 = t0, t3 = t0;
         if (holders.Length > 0)
         {
             Check(Native.amqe_copy_async(_engine, tp.SendData, input, (nuint)bytes, 2), "tp input");
             Check(Native.amqe_sync(_engine), "tp input");
+            t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             tp.Send(layer, ffn, rows, holders);
+            t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         }
         bool first = true;
         if (own is not null)
@@ -434,9 +437,15 @@ public sealed partial class GpuEngine
         {
             throw new InvalidOperationException($"layer {layer}'s {(ffn ? "FFN" : "mixer")} is held by no node");
         }
+        t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         foreach (int node in holders)
         {
             IntPtr partial = tp.Receive(node, layer, ffn, rows);
+            if (TpTiming)
+            {
+                TpTime(rows, t1 - t0, t2 - t1, t3 - t2, System.Diagnostics.Stopwatch.GetTimestamp() - t3, "coordinator: stage, send, own launch, wait");
+                t3 = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
             if (first)
             {
                 Check(Native.amqe_copy_async(_engine, output, partial, (nuint)bytes, 1), "tp partial");
@@ -674,12 +683,19 @@ public sealed partial class GpuEngine
             var l = _layers[i];
             if (shard.Plan.Mixer(i, shard.Node).Holds)
             {
+                long t0 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 IntPtr input = tp.ReceiveData(i, false, rows);
+                long t1 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 Check(Native.amqe_copy_async(_engine, _hn, input, (nuint)bytes, 1), "tp input");
                 MixerPartial(l, i, seqs, rows, _hn, _branch, snap);
                 Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
                 Check(Native.amqe_sync(_engine), "tp partial");
+                long t2 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 tp.Reply(i, false, rows);
+                if (TpTiming)
+                {
+                    TpTime(rows, t1 - t0, t2 - t1, System.Diagnostics.Stopwatch.GetTimestamp() - t2, 0, "worker mixer: wait, compute, reply");
+                }
             }
             var ffn = shard.Plan.Ffn(i, shard.Node);
             if (!ffn.Holds)
@@ -710,6 +726,23 @@ public sealed partial class GpuEngine
             {
                 Check(Native.amqe_advance(_engine, seq.WinPos, batch ? 1 : rows), "advance");
             }
+        }
+    }
+
+    // AMQL_TP_TIMING=1: where an exchange's time goes, by row count, every 500 exchanges (stderr).
+    private static readonly bool TpTiming = Environment.GetEnvironmentVariable("AMQL_TP_TIMING") is "1";
+    private readonly Dictionary<int, (long N, long A, long B, long C, long D)> _tpTimes = new();
+
+    private void TpTime(int rows, long a, long b, long c, long d, string what)
+    {
+        var t = _tpTimes.GetValueOrDefault(rows);
+        t = (t.N + 1, t.A + a, t.B + b, t.C + c, t.D + d);
+        _tpTimes[rows] = t;
+        if (t.N % (rows > 8 ? 50 : 500) == 0)
+        {
+            double us(long x) => x * 1e6 / System.Diagnostics.Stopwatch.Frequency / t.N;
+            Console.Error.WriteLine($"tp-timing node {_shard!.Node} ({what}), {rows} rows, {t.N} exchanges: " +
+                $"{us(t.A):F0} / {us(t.B):F0} / {us(t.C):F0} / {us(t.D):F0} us");
         }
     }
 

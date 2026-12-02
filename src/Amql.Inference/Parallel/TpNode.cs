@@ -79,7 +79,7 @@ public sealed class TpNode : IAsyncDisposable
     }
 
     public static TpNode Start(IPEndPoint listen, TpNodeOptions options) =>
-        new(LinkListener.Start(listen, options.Link ?? new LinkOptions()), options);
+        new(LinkListener.Start(listen, options.Link ?? TpWire.LinkDefaults()), options);
 
     public EndPoint EndPoint => _listener.LocalEndPoint;
 

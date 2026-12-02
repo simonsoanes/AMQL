@@ -98,7 +98,7 @@ internal static partial class Program
             var options = new TpClusterOptions
             {
                 CoordinatorCapacityBytes = capacities.Count > 0 ? capacities[0] : null,
-                Log = line => Console.Error.WriteLine(line.TrimEnd()),
+                Log = CliProgress.Verbose ? line => Console.Error.WriteLine(line.TrimEnd()) : null,   // the plan, with --verbose
             };
             if (HasOption(rest, "--tp-plan"))
             {
@@ -161,7 +161,8 @@ internal static partial class Program
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
-            foreach (var a in new[] { "tp-worker", "--listen", $"127.0.0.1:{port}", "--device", device.ToString(CultureInfo.InvariantCulture) })
+            foreach (var a in new[] { "tp-worker", "--listen", $"127.0.0.1:{port}", "--device", device.ToString(CultureInfo.InvariantCulture),
+                         "--exit-with", Environment.ProcessId.ToString(CultureInfo.InvariantCulture) })
             {
                 info.ArgumentList.Add(a);
             }
@@ -245,7 +246,28 @@ internal static partial class Program
             stop.Set();
         };
         AppDomain.CurrentDomain.ProcessExit += (_, _) => stop.Set();
+        // A worker started for one command (--tp-local) goes when that command does, however it ends.
+        System.Threading.Timer? watch = null;
+        if (IntOptionOrNull(args, "--exit-with") is { } parent)
+        {
+            watch = new System.Threading.Timer(_ =>
+            {
+                try
+                {
+                    using var p = Process.GetProcessById(parent);
+                    if (p.HasExited)
+                    {
+                        stop.Set();
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    stop.Set();
+                }
+            }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+        }
         stop.Wait();
+        watch?.Dispose();
         node.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(30));
         return ExitOk;
     }

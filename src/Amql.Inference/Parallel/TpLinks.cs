@@ -201,7 +201,7 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
     private uint Wait(TpPeerLink p)
     {
         var note = p.Link.WaitNotificationAsync();
-        if (note.IsCompleted)
+        if (TpWire.SpinFor(ref note))
         {
             return note.Result;
         }
@@ -317,7 +317,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     private uint Wait()
     {
         var note = _link.WaitNotificationAsync(_stop);
-        if (note.IsCompleted)
+        if (TpWire.SpinFor(ref note))
         {
             return note.Result;
         }

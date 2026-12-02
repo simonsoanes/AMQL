@@ -32,6 +32,39 @@ internal static class TpWire
 
     public static long BufferBytes(int rows, int hidden) => DataAt + (long)rows * hidden * 4;
 
+    /// <summary>Link settings for activations: a prompt chunk's rows (a few MB) cut into
+    /// 256 KiB chunks so they spread over every TCP stripe, and socket buffers large enough
+    /// to keep them flowing. With the library's defaults (4 MiB chunks, the OS's buffers) a
+    /// 2 MB exchange went over one stripe at about 150 MB/s on Windows loopback.</summary>
+    public static LinkOptions LinkDefaults() => new() { ChunkBytes = 256 << 10, SocketBufferBytes = 4 << 20 };
+
+    /// <summary>How long a wait for the peer polls before it sleeps (<c>AMQL_TP_SPIN_US</c>,
+    /// 0 sleeps at once). A reply inside a pass usually comes within it, and polling sees it
+    /// land without the thread-pool hop and the wake-up a sleeping wait costs.</summary>
+    public static readonly long SpinTicks = (long)((long.TryParse(Environment.GetEnvironmentVariable("AMQL_TP_SPIN_US"), out long us) && us >= 0 ? us : 200)
+        * System.Diagnostics.Stopwatch.Frequency / 1e6);
+
+    /// <summary>Polls a pending notification for up to <see cref="SpinTicks"/>; true once it has come.</summary>
+    public static bool SpinFor(ref ValueTask<uint> note)
+    {
+        if (note.IsCompleted)
+        {
+            return true;
+        }
+        long until = System.Diagnostics.Stopwatch.GetTimestamp() + SpinTicks;
+        var spin = new SpinWait();
+        while (System.Diagnostics.Stopwatch.GetTimestamp() < until)
+        {
+            if (note.IsCompleted)
+            {
+                return true;
+            }
+            // Never sleep inside the budget: SpinOnce(-1) yields but does not Sleep(1).
+            spin.SpinOnce(-1);
+        }
+        return note.IsCompleted;
+    }
+
     /// <summary>Host memory a link and the device copies can both use well: pinned for the
     /// CUDA runtime when there is a GPU, page-aligned host memory otherwise.</summary>
     public static NativeBuffer Allocate(long bytes) => NativeBuffer.AllocatePinned(bytes);

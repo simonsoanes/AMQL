@@ -184,6 +184,97 @@ Checks: gradients of every trained weight equal to single-node training within t
 optimiser steps giving the same loss curve, pause and resume across nodes, the exported patch served
 by a single engine.
 
+## Built (2026-12-02)
+
+### Code
+
+| Piece | Where |
+|---|---|
+| Planner: `ShardPlanner.Build(plan, capacities, options)` → `ShardPlan` (`Describe()`, `Fingerprint`, `ToJson`/`FromJson`) | `src/Amql.Inference/Parallel/ShardPlan.cs`, `ShardPlanner.cs` |
+| A node's sliced plan and the tensor slices it stands for: `ShardSlicer.Slice` | `Parallel/ShardSlicer.cs` |
+| Slices served on every device read path: `WeightLoader.WithSlices` | `src/Amql.Inference/WeightLoader.Slices.cs`, `OperandStore.ReadStoredRangeToAsync` |
+| The distributed engine: a `GpuEngine` with a `ShardRole` | `src/Amql.Inference/GpuEngine.Shard.cs` |
+| Links at run time: operations, operator inputs, partials | `Parallel/TpLinks.cs`, `TpTransport.cs` |
+| The node service (`TpNode`) and the coordinator's handle (`TpCluster`) | `Parallel/TpNode.cs`, `TpCluster.cs` |
+| `amql-cli tp-worker`, `--tp`, `--tp-local`, `--tp-key`, `--tp-capacity`, `--tp-context`, `--tp-plan` | `src/Amql.Cli/Program.TensorParallel.cs` |
+| Tests | `tests/Amql.Tests/TensorParallelTests.cs` |
+| Checks on real models | `scripts/tp-local-path-check.sh` (the local path before/after), `scripts/tp-check.ps1` (clusters of local workers) |
+
+**How a distributed engine is used.** `TpCluster.FormAsync(container, options, peers, key, plannedContext)`
+returns a cluster whose `Engine` is an ordinary `GpuEngine`: `NewSequence`, `Prefill`, `StepInPlace`
+(batches of up to 8), `Verify`/`Accept`, `Mark`/`Rewind`, `Reserve`, `Fork` all work on it. A
+`DecodeSession` runs on it through `DecodeSession.UseDeviceEngine(engine, owns: false)`
+(`TpCluster.OpenSession()` does this); the server's scheduler can take it the same way. Disposing
+the cluster frees every node's shard.
+
+**Slicing.** A node's shard is the model's own plan with its attention cut to its KV-head groups
+(`NumQHeads`, `NumKvHeads`, and the output-gate rows, which sit beside each head's query rows) and its
+dense FFNs cut to its rows; operators it does not hold are absent. The slices are ordinary operand
+reads through a sliced `WeightLoader`, so the engine's upload code is unchanged:
+
+- row slices (Q/K/V, gate, up, their biases) of stored BF16 and raw NVFP4/MXFP4 are one contiguous
+  range of the file each (elements and block scales), read straight into the device allocation;
+- column slices (O, down) are gathered a block of rows at a time on the host (64 MiB blocks) and
+  written to the device; a 4-bit column cut must fall on a block boundary (head widths and 32-row
+  FFN units make it so) and is refused by name otherwise;
+- f32, FP8 or patched tensors take the managed path: rows read through the map, a patch's delta cut
+  the same way (patches are sliced; `--tp` with `--patch` is refused in the CLI only because the nodes
+  would each need the patch file);
+- quantising at load (`AMQL_GPU_FORMAT` over a BF16 container) is refused: a slice's NVFP4 scales
+  would differ from the whole tensor's.
+
+**The engine.** `Layer()` is not touched. `Forward` calls `ShardLayer` instead when the engine has a
+role; the coordinator there norms, `Exchange`s the operator (input to the holders, its own partial
+meanwhile, the partials added), and joins the residual with the same post-norm and residual
+kernels as `Layer`. `MixerPartial` and `FfnPartial` are the mixer's and FFN's kernels with the
+same arguments as `Layer` but no fused norm and no residual epilogue. A worker holding routed
+experts whole receives the residual and returns the FFN's normed branch (`RoutedFfn(partial: true)`).
+Workers mirror every sequence operation (`TpCall`): new, release, reset, reserve, plan, exact rows,
+mark, rewind, accept, fork, prefill, step, verify and the prefill precision; each runs the same
+bookkeeping on its own engine (KV growth, window slides, positions, snapshots), so none of it is
+sent.
+
+**The wire.** Setting up uses two-sided messages; running uses notified writes between registered
+pinned buffers: an operation (worker acknowledges unless it is a pass it takes part in), then per
+held operator the input rows (f32) and the partial back. An idle coordinator pings every 10 s; a
+worker leaves a membership whose link drops or whose coordinator is silent for 60 s. Any failure in
+a pass marks the cluster failed (a worker left mid-pass cannot be put back in step).
+
+### Deviations from the design
+
+- **Biases added once** belong to the node holding the operator's first unit, not the coordinator:
+  a coordinator holding none of an operator would otherwise need a broadcast add of its own.
+- **The namespace `Amql.Inference.Parallel`** hides `System.Threading.Tasks.Parallel` inside
+  `Amql.Inference`, so eleven files there now write `System.Threading.Tasks.Parallel.For` in full.
+- **A worker holding a whole routed FFN** gets the residual, not a normed input: the router reads
+  the residual and the FFN's own norms run on the holder. Only the joined branch comes back.
+- **Uneven bytes per unit:** a whole attention (q/k norm over every head, sinks, a relative bias, an
+  indexer, any conditioning) is planned as one unit of its weights plus its whole KV cache.
+- **Not in this version:** capturing graphs between exchanges; mirroring `SaveMark`/`RestoreMark`
+  (refused); a coordinator-side `--patch` (refused in the CLI). The node's container is found by its
+  path, then by folder name under `--containers` (`TpNodeOptions.ContainerRoots`).
+
+### Measured
+
+The local path before (the design's base commit) and after, `scripts/tp-local-path-check.sh`,
+RTX 5090, 2026-12-02 (bench: 64-token prompt, 256 greedy steps, best of 5; batch: 256 steps;
+checksum: the bit patterns of the prefill and last-step logits):
+
+Before was run twice (before and after the after-run), to show the noise:
+
+| Model | | before | before, again | after |
+|---|---|---|---|---|
+| qwen3.5-0.8b | checksum | `61903d9638b2ebf0` | `61903d9638b2ebf0` | `61903d9638b2ebf0` |
+| | decode, tok/s (5 runs) | 651.7-669.8 | 655.8-676.5 | 650.1-669.5 |
+| | batch 1/2/4/8, tok/s | 690 / 1282 / 1891 / 1737 | 690 / 1283 / 1893 / 1760 | 685 / 1278 / 1880 / 1753 |
+| | profiled step (`--profile`) | 2.83 ms | 2.84 ms | 2.76 ms, the same calls |
+| qwen3.5-4b | checksum | `0ba346f870114499` | `0ba346f870114499` | `0ba346f870114499` |
+| | decode, tok/s (5 runs) | 169.4-170.5 | 170.3-171.2 | 170.2-170.9 |
+| | batch 1/2/4/8, tok/s | 172.3 / 322.8 / 578.6 / 690.0 | 172.9 / 323.4 / 581.7 / 693.1 | 173.0 / 323.7 / 580.6 / 692.9 |
+| | profiled step (`--profile`) | 6.68 ms | 6.63 ms | 6.63 ms, the same 17 calls |
+
+TP_MEASURED_PLACEHOLDER
+
 ## Not in the first version
 
 Finding nodes automatically (addresses are given to the API; the key decides who may be joined);

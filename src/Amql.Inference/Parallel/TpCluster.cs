@@ -304,7 +304,7 @@ public sealed class TpCluster : IAsyncDisposable, IDisposable
         Link link;
         try
         {
-            link = await LinkFactory.ConnectAsync(peer.EndPoint, options.Link, timeout.Token).ConfigureAwait(false);
+            link = await LinkFactory.ConnectAsync(peer.EndPoint, options.Link ?? TpWire.LinkDefaults(), timeout.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
         {
