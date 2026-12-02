@@ -99,7 +99,7 @@ public class TensorParallelTests
         Assert.Equal(model.Layers.Count, plan.Layers);
         foreach (var op in plan.Operators)
         {
-            var shards = Enumerable.Range(0, plan.Nodes).Select(n => op.Ffn ? plan.Ffn(op.Layer, n) : plan.Mixer(op.Layer, n)).ToList();
+            var shards = Enumerable.Range(0, plan.Nodes).Select(n => plan.Shard(op.Layer, op.Slot, n)).ToList();
             if (op.Divisible)
             {
                 Assert.DoesNotContain(shards, s => s.Kind == ShardKind.Whole);
@@ -168,6 +168,9 @@ public class TensorParallelTests
         }
     }
 
+    // The first version's divisions alone (training's): routed experts whole.
+    private static readonly ShardOptions FirstVersion = new() { Divisions = ShardDivisions.None };
+
     [Theory]
     [InlineData(2)]
     [InlineData(3)]
@@ -175,15 +178,199 @@ public class TensorParallelTests
     public void Whole_Operators_Stay_Whole_And_Spread(int nodes)
     {
         var model = Synthetic(layers: 12, linearEvery: 4, routedEvery: 3);
-        var firstRound = new ShardOptions { Divisions = 0 };   // linear attention whole, as before its division
-        long total = ShardPlanner.Build(model, [long.MaxValue / 4], firstRound).Bytes[0];
-        var plan = ShardPlanner.Build(model, Enumerable.Repeat(total * 2 / nodes, nodes).ToArray(), firstRound);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4], FirstVersion).Bytes[0];
+        var plan = ShardPlanner.Build(model, Enumerable.Repeat(total * 2 / nodes, nodes).ToArray(), FirstVersion);
         AssertCovers(model, plan);
         Assert.Contains(plan.Operators, o => !o.Divisible && !o.Ffn);   // linear attention
         Assert.Contains(plan.Operators, o => !o.Divisible && o.Ffn);    // routed experts
+        Assert.DoesNotContain(plan.Operators, o => o.Experts);
         // With room to spare and the coordinator's fixed pieces, whole operators go to workers too.
         Assert.Contains(Enumerable.Range(1, nodes - 1), n => plan.Operators.Any(o => !o.Divisible &&
             (o.Ffn ? plan.Ffn(o.Layer, n) : plan.Mixer(o.Layer, n)).Kind == ShardKind.Whole));
+    }
+
+    // ── routed experts divided by expert ─────────────────────────────────────
+
+    /// <summary>A plan of routed layers whose experts are large (16 of them, wide), beside a
+    /// dense FFN every other one when <paramref name="hybrid"/>.</summary>
+    private static ComponentOpPlan Routed(int layers = 4, int hidden = 1024, int experts = 16, int inter = 2048, bool hybrid = false, bool shared = false)
+    {
+        NormOp N(string name, int width) => new() { Weight = R(name), Kind = NormType.RmsNorm, Eps = 1e-6, Width = width };
+        var list = new List<LayerPlan>();
+        for (int l = 0; l < layers; l++)
+        {
+            list.Add(new LayerPlan
+            {
+                Attention = new AttentionOp
+                {
+                    NumQHeads = 16, NumKvHeads = 4, HeadDim = 64, Position = new PositionNone(),
+                    QProj = R($"{l}.q"), KProj = R($"{l}.k"), VProj = R($"{l}.v"), OProj = R($"{l}.o"),
+                },
+                Ffn = new LayerFfn
+                {
+                    Routed = new RoutedFfnOp
+                    {
+                        Router = R($"{l}.router"), NumExperts = experts, TopK = 4, ExpertIntermediateSize = inter, HiddenSize = hidden,
+                        Activation = Activation.Silu, RoutingPolicy = ExpertRoutingPolicy.SoftmaxThenSelect,
+                        ExpertGatePrefix = $"{l}.experts.", ExpertUpPrefix = $"{l}.experts.", ExpertDownPrefix = $"{l}.experts.",
+                        RouterScale = R($"{l}.router_scale"), ExpertScale = R($"{l}.expert_scale"),
+                        Hybrid = hybrid && l % 2 == 0
+                            ? new HybridFfn
+                            {
+                                Dense = new DenseFfnOp
+                                {
+                                    Up = R($"{l}.up"), Gate = R($"{l}.gate"), Down = R($"{l}.down"), Activation = Activation.Silu,
+                                    IntermediateSize = 1000, HiddenSize = hidden,
+                                },
+                                DenseOut = N($"{l}.dense_out", hidden), RoutedIn = N($"{l}.routed_in", hidden), RoutedOut = N($"{l}.routed_out", hidden),
+                            }
+                            : null,
+                        SharedExpert = shared
+                            ? new DenseFfnOp
+                            {
+                                Up = R($"{l}.shared.up"), Gate = R($"{l}.shared.gate"), Down = R($"{l}.shared.down"), Activation = Activation.Silu,
+                                IntermediateSize = 512, HiddenSize = hidden,
+                            }
+                            : null,
+                        SharedExpertGate = shared ? R($"{l}.shared_gate") : null,
+                    },
+                },
+                PreAttentionNorm = N($"{l}.ln1", hidden), PreFfnNorm = N($"{l}.ln2", hidden), PostFfnNorm = N($"{l}.ln3", hidden),
+            });
+        }
+        return new ComponentOpPlan
+        {
+            ComponentId = "target",
+            Embedding = new EmbeddingOp { Table = R("embed"), VocabSize = 32000, HiddenSize = hidden },
+            Layers = list,
+            FinalNorm = N("norm", hidden),
+            Output = new OutputOp { Projection = R("head"), VocabSize = 32000, HiddenSize = hidden },
+        };
+    }
+
+    [Fact]
+    public void An_Expert_Stack_Larger_Than_Any_Node_Now_Plans()
+    {
+        var model = Routed(layers: 2);
+        var r = model.Layers[0].Ffn!.Routed!;
+        long stack = 3L * r.NumExperts * r.ExpertIntermediateSize * r.HiddenSize * 2;   // gate, up, down: BF16
+        long whole = ShardPlanner.Build(model, [long.MaxValue / 4], FirstVersion).Bytes[0];
+        // Every node offers less than one layer's experts, together more than the model.
+        long each = Math.Min(stack * 9 / 10, whole);
+        int nodes = (int)(whole * 13 / 10 / each) + 1;
+        var caps = Enumerable.Repeat(each, nodes).ToArray();
+        Assert.True(stack > caps.Max());
+        // Before: the routed FFN is one whole piece that fits on no node.
+        var refused = Assert.Throws<ShardPlanException>(() => ShardPlanner.Build(model, caps, FirstVersion));
+        Assert.Contains("fits on no node", refused.Message);
+        // Now: divided by expert, and every expert of every layer on exactly one node.
+        var plan = ShardPlanner.Build(model, caps);
+        AssertCovers(model, plan);
+        for (int l = 0; l < plan.Layers; l++)
+        {
+            Assert.True(plan.ExpertsDivided(l));
+            Assert.True(Enumerable.Range(0, nodes).Count(n => plan.Experts(l, n).Holds) >= 2, $"layer {l}'s experts are on one node");
+            Assert.False(plan.Ffn(l, 0).Holds);   // no dense FFN beside them: the FFN slot is empty
+        }
+        Assert.Contains("experts", plan.Describe());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Divided_Experts_Add_Up_And_Plan_Deterministically(bool hybrid, bool shared)
+    {
+        var model = Routed(layers: 4, hybrid: hybrid, shared: shared);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        long[] caps = [total / 2, total / 3, total / 4];
+        var a = ShardPlanner.Build(model, caps);
+        var b = ShardPlanner.Build(model, caps);
+        AssertCovers(model, a);
+        Assert.Equal(a.Fingerprint, b.Fingerprint);
+        Assert.Equal(a.Describe(), b.Describe());
+        var back = ShardPlan.FromJson(a.ToJson());
+        Assert.Equal(a.Fingerprint, back.Fingerprint);
+        Assert.Equal(a.Describe(), back.Describe());
+        Assert.Equal(ShardDivisions.All, back.Divisions);
+        for (int l = 0; l < a.Layers; l++)
+        {
+            Assert.Equal(a.ExpertsDivided(l), back.ExpertsDivided(l));
+            for (int n = 0; n < a.Nodes; n++)
+            {
+                Assert.Equal(a.Experts(l, n), back.Experts(l, n));
+            }
+        }
+        // The divided plan differs from the first version's, and its bytes add up: the router and
+        // the norms around the experts are the coordinator's fixed pieces.
+        var first = ShardPlanner.Build(model, caps.Select(c => c * 2).ToArray(), FirstVersion);
+        Assert.NotEqual(first.Fingerprint, ShardPlanner.Build(model, caps.Select(c => c * 2).ToArray()).Fingerprint);
+        // The same bytes but the router's and the experts' scales, which the whole routed FFN's count
+        // left out (they are small) and the coordinator's fixed pieces now count, and the shared
+        // expert's gate, which now goes with the experts' first unit.
+        long scales = model.Layers.Sum(lp => 1024L * 4 + lp.Ffn!.Routed!.NumExperts * 4 + (shared ? 1024L * 2 : 0));
+        Assert.Equal(first.Bytes.Sum() + scales, ShardPlanner.Build(model, caps.Select(c => c * 2).ToArray()).Bytes.Sum());
+        var routerBytes = model.Layers.Sum(lp => lp.Ffn!.Routed!.NumExperts * 1024L * 2 + 1024 * 4 + lp.Ffn.Routed.NumExperts * 4
+            + (lp.Ffn.Routed.Hybrid is null ? 0 : 3 * 1024 * 4));
+        Assert.Equal(first.FixedBytes + routerBytes, a.FixedBytes);
+        // Each experts operator: units are experts; a shared expert goes with the first.
+        foreach (var op in a.Operators.Where(o => o.Experts))
+        {
+            Assert.True(op.Divisible);
+            Assert.Equal(16, op.Units);
+            Assert.Equal(shared ? 3L * 512 * 1024 * 2 + 1024 * 2 : 0, op.FirstBytes);
+            Assert.Equal(op.Bytes, Enumerable.Range(0, a.Nodes).Sum(n => a.Experts(op.Layer, n) is { Holds: true } s
+                ? ShardPlanner.UnitsBytes(op, s.Start, s.Count) : 0));
+        }
+        // A dense FFN beside the experts is its own divisible operator in the FFN slot.
+        Assert.Equal(hybrid ? 2 : 0, a.Operators.Count(o => o.Slot == ShardSlot.Ffn && o.Divisible));
+        // A node's sliced plan: its experts as a stack of their own, nothing of the router.
+        for (int n = 0; n < a.Nodes; n++)
+        {
+            var slice = ShardSlicer.Slice(model, a, n);
+            for (int l = 0; l < a.Layers; l++)
+            {
+                var held = a.Experts(l, n);
+                var routed = slice.Plan.Layers[l].Ffn?.Routed;
+                Assert.Equal(held.Holds, routed is not null);
+                if (routed is not null)
+                {
+                    Assert.True(routed.StackOnly);
+                    Assert.Equal(held.Start, routed.FirstExpert);
+                    Assert.Equal(held.Count, routed.NumExperts);
+                    Assert.Null(routed.Hybrid);
+                    Assert.Null(routed.RouterScale);
+                    Assert.Equal(shared && held.Start == 0, routed.SharedExpert is not null);
+                }
+                Assert.Equal(a.Ffn(l, n).Holds, slice.Plan.Layers[l].Ffn?.Dense is not null);
+                Assert.Equal(n == 0, slice.Plan.Layers[l].PreFfnNorm is not null);
+                Assert.Equal(n == 0, slice.Plan.Layers[l].PostFfnNorm is not null);
+            }
+        }
+    }
+
+    [Fact]
+    public void Training_Plans_Keep_Experts_Whole_As_Before()
+    {
+        // ShardDivisions.None: the routed FFN is one whole piece in the FFN slot, the plan's
+        // text, fingerprint and JSON as the first version wrote them (no experts slot).
+        var model = Routed(layers: 4, hybrid: true);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4], FirstVersion).Bytes[0];
+        var plan = ShardPlanner.Build(model, [total, total], FirstVersion);
+        Assert.Equal(ShardDivisions.None, plan.Divisions);
+        Assert.All(plan.Operators.Where(o => o.Ffn), o => Assert.False(o.Divisible));
+        Assert.DoesNotContain(plan.Operators, o => o.Experts);
+        string json = plan.ToJson();
+        Assert.DoesNotContain("\"Experts\"", json);
+        Assert.DoesNotContain("\"Divisions\"", json);
+        Assert.DoesNotContain("FirstBytes", json);
+        Assert.Equal(plan.Fingerprint, ShardPlan.FromJson(json).Fingerprint);
+        for (int l = 0; l < plan.Layers; l++)
+        {
+            Assert.False(plan.ExpertsDivided(l));
+            Assert.Equal(1, Enumerable.Range(0, 2).Count(n => plan.Ffn(l, n).Kind == ShardKind.Whole));
+        }
+        Assert.Contains("layer  op     units", plan.Describe());
     }
 
     [Fact]
@@ -1025,13 +1212,28 @@ public class TensorParallelGpuTests : IDisposable
         { "qwen3_5-gdn", new[] { 3.0, 1.0 }, null },       // uneven
         { "qwen3_5-gdn", new[] { 1.0, 1.0 }, "nvfp4" },    // a linear attention's 4-bit row ranges and columns
         { "llama-bias", new[] { 1.0, 1.0 }, null },        // biases added once
-        { "gemma4-moe", new[] { 1.0, 1.0, 1.0 }, null },   // routed experts beside a dense FFN, whole
+        { "gemma4-moe", new[] { 1.0, 1.0, 1.0 }, null },   // routed experts beside a dense FFN, divided by expert
         { "qwen3", new[] { 1.0, 1.0 }, "nvfp4" },          // 4-bit slices with their block scales
+    };
+
+    /// <summary>Routed experts: whole (the first version) and divided by expert.</summary>
+    public static TheoryData<string, double[], string?, ShardDivisions> ExpertShapes() => new()
+    {
+        { "gemma4-moe", new[] { 1.0, 1.0, 1.0 }, null, ShardDivisions.None },  // whole on a node, as before
+        { "gemma4-moe", new[] { 1.0, 1.0 }, null, ShardDivisions.All },        // experts and the dense FFN beside them in two
+        { "gemma4-moe", new[] { 3.0, 1.0 }, null, ShardDivisions.All },        // uneven
+        { "gemma4-moe", new[] { 0.4, 1.0, 1.0 }, null, ShardDivisions.All },   // a coordinator holding few or none
+        { "gemma4-moe", new[] { 1.0, 1.0, 0.15 }, null, ShardDivisions.All },  // a small node holding no experts
+        { "gemma4-moe", new[] { 1.0, 1.0 }, "nvfp4", ShardDivisions.All },     // 4-bit experts
+        { "qwen3_moe", new[] { 1.0, 1.0 }, null, ShardDivisions.All },         // experts alone, normalised over the picks
+        { "qwen3_moe", new[] { 1.0, 1.0, 1.0 }, null, ShardDivisions.All },
+        { "mixtral", new[] { 1.0, 1.0, 1.0 }, null, ShardDivisions.All },
     };
 
     [Theory]
     [MemberData(nameof(Shapes))]
-    public async Task A_Cluster_Gives_The_Single_Engines_Logits(string family, double[] shape, string? fp4)
+    [MemberData(nameof(ExpertShapes))]
+    public async Task A_Cluster_Gives_The_Single_Engines_Logits(string family, double[] shape, string? fp4, ShardDivisions divisions = ShardDivisions.All)
     {
         if (!GpuAvailable())
         {
@@ -1053,7 +1255,7 @@ public class TensorParallelGpuTests : IDisposable
         Assert.Null(GpuEngine.Unsupported(plan));
 
         long total = ShardPlanner.Build(plan, [long.MaxValue / 4],
-            new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) }).Bytes[0];
+            new ShardOptions { PlannedContext = 2048, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store), Divisions = divisions }).Bytes[0];
         var capacities = shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
         var nodes = new List<TpNode>();
         try
@@ -1064,8 +1266,25 @@ public class TensorParallelGpuTests : IDisposable
             }
             var peers = nodes.Select((n, i) => new TpPeer { EndPoint = n.EndPoint, CapacityBytes = capacities[i + 1] }).ToList();
             using var cluster = await TpCluster.FormAsync(containerDir,
-                new TpClusterOptions { CoordinatorCapacityBytes = capacities[0], Link = Tcp, KvFormat = "f32" }, peers, "sesame", 2048);
+                new TpClusterOptions { CoordinatorCapacityBytes = capacities[0], Link = Tcp, KvFormat = "f32", Divisions = divisions }, peers, "sesame", 2048);
             Assert.Equal(shape.Length - 1, nodes.Sum(n => n.Memberships.Count));
+            var divided = Enumerable.Range(0, cluster.Plan.Layers).Where(cluster.Plan.ExpertsDivided).ToList();
+            var folded = divided.Where(cluster.Plan.ExpertsFolded).ToList();
+            _output.WriteLine($"experts divided in {divided.Count} layers, folded with their dense FFN's exchange in {folded.Count}");
+            if (plan.Layers.Any(l => l.Ffn?.Routed is not null))
+            {
+                // Divided by expert when allowed: every layer's experts over more than one node
+                // (all of them on one node only if the plan put them there).
+                Assert.Equal(divisions.HasFlag(ShardDivisions.Experts), divided.Count == plan.Layers.Count(l => l.Ffn?.Routed is not null));
+                if (divided.Count > 0)
+                {
+                    Assert.Contains(divided, l => Enumerable.Range(0, shape.Length).Count(n => cluster.Plan.Experts(l, n).Holds) > 1);
+                }
+                if (shape.Length == 3 && shape[2] < 0.2 && divided.Count > 0)
+                {
+                    Assert.Contains(divided, l => !cluster.Plan.Experts(l, 2).Holds);   // the small node holds none of some layer's experts
+                }
+            }
             var tp = cluster.Engine;
             Assert.True(tp.IsDistributed);
             if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 })
@@ -1224,6 +1443,10 @@ public class TensorParallelGpuTests : IDisposable
             received[k] = true;
             return k;
         }
+        public void Send(int layer, ShardSlot op, int rows, long sideBytes, int[] holders) { }
+        public IntPtr Receive(int node, int layer, ShardSlot op, int rows, long replyExtra = 0) => PartialData(node);
+        public int ReceiveAny(int[] nodes, bool[] received, int layer, ShardSlot op, int rows, long replyExtra = 0) =>
+            ReceiveAny(nodes, received, layer, op != ShardSlot.Mixer, rows);
         public void Fault(Exception cause) { }
         public void EndPass() { }
     }

@@ -67,15 +67,18 @@ public static class ShardPlanner
         int layers = plan.Layers.Count;
         var mixers = new OperatorShard[layers][];
         var ffns = new OperatorShard[layers][];
+        var experts = new OperatorShard[layers][];
         for (int l = 0; l < layers; l++)
         {
             mixers[l] = Enumerable.Repeat(OperatorShard.None, nodes).ToArray();
             ffns[l] = Enumerable.Repeat(OperatorShard.None, nodes).ToArray();
+            experts[l] = Enumerable.Repeat(OperatorShard.None, nodes).ToArray();
         }
+        OperatorShard[][] SlotOf(ShardOperator op) => op.Experts ? experts : op.Ffn ? ffns : mixers;
 
         // Whole operators, largest first (ties: in layer order), each on the node furthest
         // below its target among those it fits on.
-        foreach (var op in ops.Where(o => !o.Divisible).OrderByDescending(o => o.Bytes).ThenBy(o => o.Layer).ThenBy(o => o.Ffn))
+        foreach (var op in ops.Where(o => !o.Divisible).OrderByDescending(o => o.Bytes).ThenBy(o => o.Layer).ThenBy(o => o.Slot))
         {
             int best = -1;
             for (int n = 0; n < nodes; n++)
@@ -96,7 +99,7 @@ public static class ShardPlanner
                     string.Join(", ", Enumerable.Range(0, nodes).Select(n => $"node {n} {ShardPlan.Gb(caps[n] - load[n])}")));
             }
             load[best] += op.Bytes;
-            (op.Ffn ? ffns : mixers)[op.Layer][best] = OperatorShard.Whole;
+            SlotOf(op)[op.Layer][best] = OperatorShard.Whole;
         }
 
         // Divisible operators in layer order: each split by largest remainder over what each
@@ -148,7 +151,7 @@ public static class ShardPlanner
             int start = 0;
             for (int n = 0; n < nodes; n++)
             {
-                (op.Ffn ? ffns : mixers)[op.Layer][n] = OperatorShard.Units(start, units[n]);
+                SlotOf(op)[op.Layer][n] = OperatorShard.Units(start, units[n]);
                 load[n] += UnitsBytes(op, start, units[n]);
                 start += units[n];
             }
@@ -162,23 +165,25 @@ public static class ShardPlanner
                     $"(give it more room, or the others more)");
             }
         }
-        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options);
+        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options, experts);
     }
 
     /// <summary>Bytes of <paramref name="count"/> units of an operator from <paramref name="start"/>
-    /// (the last FFN unit may hold fewer rows than the others).</summary>
-    internal static long UnitsBytes(ShardOperator op, int start, int count)
+    /// (the last FFN unit may hold fewer rows than the others; the first unit carries
+    /// <see cref="ShardOperator.FirstBytes"/>).</summary>
+    public static long UnitsBytes(ShardOperator op, int start, int count)
     {
         if (count == 0)
         {
             return 0;
         }
+        long first = start == 0 ? op.FirstBytes : 0;
         if (start + count < op.Units)
         {
-            return op.UnitBytes * count;
+            return op.UnitBytes * count + first;
         }
         // Up to the end: what is left after the units before.
-        return op.Bytes - op.UnitBytes * start;
+        return op.Bytes - op.FirstBytes - op.UnitBytes * start + first;
     }
 
     /// <summary>Why an attention cannot be divided by KV-head groups, or null when it can.</summary>
@@ -280,8 +285,38 @@ public static class ShardPlanner
         foreach (var l in plan.Layers)
         {
             bytes += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);
+            if (l.Ffn?.Routed is { } r && SeparateExperts(o))
+            {
+                bytes += RouterBytes(o, r);
+            }
         }
         return bytes;
+    }
+
+    /// <summary>What the coordinator holds of a layer whose experts are divided: the router, its
+    /// scale, the experts' scale and selection bias, the norms around the experts.</summary>
+    private static long RouterBytes(ShardOptions o, RoutedFfnOp r) =>
+        Bytes(o, r.Router, r.NumExperts, r.HiddenSize)
+        + (r.RouterScale is null ? 0 : r.HiddenSize * 4L) + (r.ExpertScale is null ? 0 : r.NumExperts * 4L)
+        + (r.SelectionBias is null ? 0 : r.NumExperts * 4L)
+        + (r.Hybrid is { } h ? NormBytes(h.DenseOut) + NormBytes(h.RoutedIn) + NormBytes(h.RoutedOut) : 0);
+
+    /// <summary>Whether routed experts are their own operator (the router and every norm on the
+    /// coordinator, a dense FFN beside them divided by rows). Otherwise a routed FFN is one
+    /// whole operator with its router and norms, as in the first version (training's plans).</summary>
+    private static bool SeparateExperts(ShardOptions o) => (o.Divisions & ShardDivisions.Experts) != 0;
+
+    /// <summary>Why a layer's expert stack cannot be cut by expert (it is then placed whole in
+    /// its slot), or null when it can. A stack stored one tensor per expert always can.</summary>
+    public static string? WholeExpertsReason(RoutedFfnOp r)
+    {
+        if (r.Packed is not null)
+        {
+            // 3-D tensors the slices do not serve (such stacks also run by visit, which tensor
+            // parallelism refuses before planning).
+            return "a packed stack the slices cannot serve";
+        }
+        return null;
     }
 
     private static List<ShardOperator> Operators(ComponentOpPlan plan, ShardOptions o)
@@ -342,7 +377,15 @@ public static class ShardPlanner
                 long weights = Bytes(o, conv.InProj, 3L * hidden, hidden) + Bytes(o, conv.OutProj, hidden, hidden) + conv.ConvDim * (long)conv.KernelSize * 4;
                 ops.Add(new ShardOperator(l, false, "short convolution", false, 1, 0, weights, weights));
             }
-            if (lp.Ffn?.Routed is { } r)
+            if (lp.Ffn?.Routed is { } routed && SeparateExperts(o))
+            {
+                if (routed.Hybrid is { } beside)
+                {
+                    ops.Add(DenseOperator(o, l, beside.Dense, "dense FFN beside experts"));
+                }
+                ops.Add(ExpertsOperator(o, l, routed, hidden));
+            }
+            else if (lp.Ffn?.Routed is { } r)
             {
                 long experts = 0;
                 if (r.Packed is { } packed)
@@ -368,14 +411,49 @@ public static class ShardPlanner
             }
             else if (lp.Ffn?.Dense is { } d)
             {
-                long total = DenseBytes(o, d);
-                int unit = o.FfnUnitRows;
-                int units = (d.IntermediateSize + unit - 1) / unit;
-                long perUnit = (long)Math.Round((double)total * unit / d.IntermediateSize);
-                ops.Add(new ShardOperator(l, true, $"dense FFN, {d.IntermediateSize} rows", true, units, unit, total, Math.Min(perUnit, total)));
+                ops.Add(DenseOperator(o, l, d, "dense FFN"));
             }
         }
         return ops;
+    }
+
+    private static ShardOperator DenseOperator(ShardOptions o, int layer, DenseFfnOp d, string what)
+    {
+        long total = DenseBytes(o, d);
+        int unit = o.FfnUnitRows;
+        int units = (d.IntermediateSize + unit - 1) / unit;
+        long perUnit = (long)Math.Round((double)total * unit / d.IntermediateSize);
+        return new ShardOperator(layer, true, $"{what}, {d.IntermediateSize} rows", true, units, unit, total, Math.Min(perUnit, total));
+    }
+
+    /// <summary>A layer's routed experts as their own operator: units are experts (each its gate,
+    /// up and down rows); a shared expert and its gate go with the first unit.</summary>
+    private static ShardOperator ExpertsOperator(ShardOptions o, int layer, RoutedFfnOp r, int hidden)
+    {
+        long stack = 0;
+        if (r.Packed is { } packed)
+        {
+            stack = Bytes(o, packed.GateUp.Elements, 2L * r.NumExperts * r.ExpertIntermediateSize, hidden)
+                + Bytes(o, packed.Down.Elements, (long)r.NumExperts * hidden, r.ExpertIntermediateSize);
+        }
+        else
+        {
+            string id = r.Router.ObjectId;
+            for (int e = 0; e < r.NumExperts; e++)
+            {
+                stack += Bytes(o, new OperandRef(id, $"{r.ExpertGatePrefix}{e}.{r.ExpertGateStem}"), r.ExpertIntermediateSize, hidden)
+                    + Bytes(o, new OperandRef(id, $"{r.ExpertUpPrefix}{e}.{r.ExpertUpStem}"), r.ExpertIntermediateSize, hidden)
+                    + Bytes(o, new OperandRef(id, $"{r.ExpertDownPrefix}{e}.{r.ExpertDownStem}"), hidden, r.ExpertIntermediateSize);
+            }
+        }
+        long shared = (r.SharedExpert is { } s ? DenseBytes(o, s) : 0) + Bytes(o, r.SharedExpertGate, 1, hidden);
+        string what = $"routed experts ({r.NumExperts}, top {r.TopK}{(r.SharedExpert is null ? "" : ", a shared expert with the first")})";
+        if (WholeExpertsReason(r) is { } why)
+        {
+            return new ShardOperator(layer, true, $"{what}, whole: {why}", false, 1, 0, stack + shared, stack + shared) { Experts = true };
+        }
+        long perExpert = stack / r.NumExperts;
+        return new ShardOperator(layer, true, what, true, r.NumExperts, 0, stack + shared, perExpert) { Experts = true, FirstBytes = shared };
     }
 
     private static long DenseBytes(ShardOptions o, DenseFfnOp d) =>

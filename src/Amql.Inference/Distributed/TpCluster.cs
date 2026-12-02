@@ -71,6 +71,10 @@ public sealed class TpClusterOptions
     /// the same model from the same lineage, key and address replaces it at the next join instead of
     /// waiting out the silence. Null: none (a stale membership waits for its timeout).</summary>
     public string? Lineage { get; init; }
+
+    /// <summary>The divisions the planner may make (every one by default; <see cref="ShardDivisions.None"/>
+    /// places routed experts whole, as the first version did).</summary>
+    public ShardDivisions Divisions { get; init; } = ShardDivisions.All;
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -295,6 +299,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
+            long side = TpWire.SideBytes(plan, full, rows), replyExtra = TpWire.ReplyExtraBytes(plan, full, rows);
             string identity = TpIdentity.Of(containerPath);
             string fullPath = Path.GetFullPath(containerPath);
             string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath));
@@ -309,13 +314,14 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 Model = options.Model ?? name, Build = TpComputation.Build, Graph = TpComputation.GraphOf(container),
                 Settings = TpComputation.Settings, Context = TpContext.Of(context), Lineage = options.Lineage,
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
-            }, patchBytes, rows, hidden, ct)).ToArray();
+                Divisions = (int)plan.Divisions, SideBytes = side,
+            }, patchBytes, rows, hidden, replyExtra, ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
                 p.HoldsAny = plan.HoldsAny(p.Node);
             }
-            send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden));
+            send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden, side));
             foreach (var p in connected)
             {
                 p.SendRegion = p.Link.Register(send);
@@ -404,6 +410,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 return bytesOf(operand);
             },
             SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
+            Divisions = options.Divisions,
         });
         exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
         if (exactPrefill)
@@ -531,7 +538,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
     }
 
-    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, int rows, int hidden, CancellationToken ct)
+    private static async Task JoinAsync(TpPeerLink p, TpJoin join, byte[]? patch, int rows, int hidden, long replyExtra, CancellationToken ct)
     {
         await p.Control.SendAsync(TpMessage.Join, JsonSerializer.SerializeToUtf8Bytes(join), ct).ConfigureAwait(false);
         if (patch is not null)
@@ -551,7 +558,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         // The receive buffers are allocated once, here, and never replaced for the cluster's life
         // (nor is the send buffer): a captured step's segments hold their addresses, and
         // GpuEngine.StepSegments records them at capture and captures again if one differs.
-        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden));
+        p.Inbox = TpWire.Allocate(TpWire.BufferBytes(rows, hidden) + replyExtra);   // a second partial after the first, when folded
         p.InboxRegion = p.Link.Register(p.Inbox);
         p.Remote = await p.Link.ExchangeAsync(p.InboxRegion, ct).ConfigureAwait(false);
     }

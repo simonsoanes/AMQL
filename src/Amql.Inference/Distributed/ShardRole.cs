@@ -51,11 +51,22 @@ internal interface ITpCoordinatorLinks
     /// <summary>Waits for one worker's partial output for the operator; host memory, valid until the next send.</summary>
     IntPtr Receive(int node, int layer, bool ffn, int rows);
 
+    /// <summary>Sends the input in <see cref="SendData"/> and the <paramref name="sideBytes"/> of side
+    /// data right after its rows to the holders of the operator in slot <paramref name="op"/>.</summary>
+    void Send(int layer, ShardSlot op, int rows, long sideBytes, int[] holders);
+
+    /// <summary>Waits for one worker's partial output for the operator in slot <paramref name="op"/>
+    /// (with <paramref name="replyExtra"/> bytes after it: a second partial).</summary>
+    IntPtr Receive(int node, int layer, ShardSlot op, int rows, long replyExtra = 0);
+
     /// <summary>Waits for whichever of <paramref name="nodes"/> not yet <paramref name="received"/>
     /// sends its partial first; marks it received and returns its index in <paramref name="nodes"/>
     /// (its data at <see cref="PartialData"/>, valid until the next send). <paramref name="received"/>
     /// is indexed as <paramref name="nodes"/> and may be longer.</summary>
     int ReceiveAny(int[] nodes, bool[] received, int layer, bool ffn, int rows);
+
+    /// <summary><see cref="ReceiveAny(int[], bool[], int, bool, int)"/> for the operator in slot <paramref name="op"/>.</summary>
+    int ReceiveAny(int[] nodes, bool[] received, int layer, ShardSlot op, int rows, long replyExtra = 0);
 
     /// <summary>Where <see cref="Receive"/> puts the worker's partial: fixed for the cluster's life
     /// (a captured step holds it; <see cref="GpuEngine"/> checks it before a replay).</summary>
@@ -74,6 +85,10 @@ internal interface ITpWorkerLinks
     /// <summary>Waits for the operator's input; host memory (rows × hidden f32).</summary>
     IntPtr ReceiveData(int layer, bool ffn, int rows);
 
+    /// <summary>Waits for the input of the operator in slot <paramref name="op"/>, with
+    /// <paramref name="sideBytes"/> of side data right after its rows.</summary>
+    IntPtr ReceiveData(int layer, ShardSlot op, int rows, long sideBytes);
+
     /// <summary>Where <see cref="ReceiveData"/> puts the input: fixed for the membership's life
     /// (a captured step holds it; <see cref="GpuEngine"/> checks it before a replay).</summary>
     IntPtr InputData { get; }
@@ -82,6 +97,9 @@ internal interface ITpWorkerLinks
     IntPtr ReplyData { get; }
 
     void Reply(int layer, bool ffn, int rows);
+
+    /// <summary>Sends the partial in <see cref="ReplyData"/>, and <paramref name="extra"/> bytes after it (a second partial).</summary>
+    void Reply(int layer, ShardSlot op, int rows, long extra = 0);
 }
 
 /// <summary>What a distributed engine is: which node of which shard plan, over which full plan.</summary>

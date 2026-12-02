@@ -239,6 +239,7 @@ __global__ void __launch_bounds__(256) moe_group_kernel(const int* idx, int rows
     for (int i = threadIdx.x; i < pairs; i += blockDim.x)
     {
         const int r = i / topK;
+        if (idx[i] < 0) continue;   // a pair of another node's experts (amqe_moe_experts_range)
         atomicOr(&bits[idx[i] * words + (r >> 5)], 1u << (r & 31));
     }
     __syncthreads();
@@ -272,6 +273,7 @@ __global__ void __launch_bounds__(256) moe_group_kernel(const int* idx, int rows
     for (int i = threadIdx.x; i < pairs; i += blockDim.x)
     {
         const int r = i / topK, e = idx[i], w = r >> 5;
+        if (e < 0) continue;
         order[first[e] + before[e * words + w] + __popc(bits[e * words + w] & ((1u << (r & 31)) - 1u))] = i;
     }
 }
@@ -319,7 +321,7 @@ struct MoeGemvArgs
 // A GLU takes an output's gate and up rows together, so their loads are in
 // flight at once: rows j and n + j, or with PAIR rows 2j and 2j + 1 (gate and
 // up interleaved) through the softcapped GLU.
-template <typename WT, int R, int RW, bool GLU, bool PAIR = false>
+template <typename WT, int R, int RW, bool GLU, bool PAIR = false, bool SKIP = false>
 __global__ void __launch_bounds__(256) moe_gemv_kernel(MoeGemvArgs a)
 {
     pdl_enter();
@@ -335,6 +337,10 @@ __global__ void __launch_bounds__(256) moe_gemv_kernel(MoeGemvArgs a)
         if (live == 0) return;
     }
     else expert = a.idx[g];
+    if constexpr (SKIP)
+    {
+        if (expert < 0) return;   // another node's expert: not computed
+    }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int k = a.k;
     const WT* W = static_cast<const WT*>(a.w);
@@ -455,9 +461,25 @@ static void moe_shape(int rows, int k, int glu, int* R, int* RW)
 }
 
 template <typename WT>
-static int launch_moe_gemv(Engine* e, const MoeGemvArgs& a, int R, int RW, int groups)
+static int launch_moe_gemv(Engine* e, const MoeGemvArgs& a, int R, int RW, int groups, bool skip = false)
 {
     const dim3 grid((a.n + 8 * RW - 1) / (8 * RW), groups);
+    if (skip && !a.order)
+    {
+        // One pair a group, some of them another node's (index -1): those are skipped.
+        if (R != 1 || (RW != 1 && RW != 4)) return -100;
+        if (a.glu)
+        {
+            if (RW == 1) launch(moe_gemv_kernel<WT, 1, 1, true, false, true>, grid, 256, 0, e->stream, a);
+            else launch(moe_gemv_kernel<WT, 1, 4, true, false, true>, grid, 256, 0, e->stream, a);
+        }
+        else
+        {
+            if (RW == 1) launch(moe_gemv_kernel<WT, 1, 1, false, false, true>, grid, 256, 0, e->stream, a);
+            else launch(moe_gemv_kernel<WT, 1, 4, false, false, true>, grid, 256, 0, e->stream, a);
+        }
+        return ok(cudaGetLastError());
+    }
 #define MOE_CASE(r, w) case r * 16 + w: \
         if (a.glu) launch(moe_gemv_kernel<WT, r, w, true>, grid, 256, 0, e->stream, a); \
         else launch(moe_gemv_kernel<WT, r, w, false>, grid, 256, 0, e->stream, a); break;
@@ -470,15 +492,15 @@ static int launch_moe_gemv(Engine* e, const MoeGemvArgs& a, int R, int RW, int g
     return ok(cudaGetLastError());
 }
 
-static int moe_gemv(Engine* e, int wType, const MoeGemvArgs& a, int R, int RW, int groups)
+static int moe_gemv(Engine* e, int wType, const MoeGemvArgs& a, int R, int RW, int groups, bool skip = false)
 {
     switch (wType)
     {
-        case 0: return launch_moe_gemv<__nv_bfloat16>(e, a, R, RW, groups);
-        case 1: return launch_moe_gemv<float>(e, a, R, RW, groups);
-        case 2: return launch_moe_gemv<Fp4Nv>(e, a, R, RW, groups);
-        case 3: return launch_moe_gemv<Fp4Mx>(e, a, R, RW, groups);
-        case 4: return launch_moe_gemv<Fp8Mx>(e, a, R, RW, groups);   // MXFP8: amqe_moe_experts_paired_step only
+        case 0: return launch_moe_gemv<__nv_bfloat16>(e, a, R, RW, groups, skip);
+        case 1: return launch_moe_gemv<float>(e, a, R, RW, groups, skip);
+        case 2: return launch_moe_gemv<Fp4Nv>(e, a, R, RW, groups, skip);
+        case 3: return launch_moe_gemv<Fp4Mx>(e, a, R, RW, groups, skip);
+        case 4: return launch_moe_gemv<Fp8Mx>(e, a, R, RW, groups, skip);   // MXFP8: amqe_moe_experts_paired_step only
         default: return -100;
     }
 }
@@ -494,13 +516,29 @@ struct MoeMixArgs
 
 // The down projection of a decode step: an output takes its row's topK experts
 // together, weighted, in the order they were picked. One warp per RW outputs.
-template <typename WT, int RW>
+template <typename WT, int RW, bool SKIP = false>
 __global__ void __launch_bounds__(256) moe_mix_kernel(MoeMixArgs a)
 {
     pdl_enter();
     constexpr int WARPS = 8, AHEAD = 4;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int r = blockIdx.y, k = a.k;
+    // SKIP: only the row's slots whose expert this node holds (index >= 0), in their order.
+    __shared__ int liveSlot[SKIP ? 64 : 1];
+    __shared__ int liveCount;
+    int slots = a.topK;
+    if constexpr (SKIP)
+    {
+        if (threadIdx.x == 0)
+        {
+            int n = 0;
+            for (int s = 0; s < a.topK; s++)
+                if (a.idx[(long long)r * a.topK + s] >= 0) liveSlot[n++] = s;
+            liveCount = n;
+        }
+        __syncthreads();
+        slots = liveCount;
+    }
     const int jb = (blockIdx.x * WARPS + warp) * RW;
     if (jb >= a.n) return;
     const WT* W = static_cast<const WT*>(a.w);
@@ -511,15 +549,17 @@ __global__ void __launch_bounds__(256) moe_mix_kernel(MoeMixArgs a)
     #pragma unroll
     for (int q = 0; q < RW; q++) out[q] = 0.f;
     // AHEAD slots' first loads are in flight together.
-    for (int s0 = 0; s0 < a.topK; s0 += AHEAD)
+    for (int s0 = 0; s0 < slots; s0 += AHEAD)
     {
         float acc[AHEAD][RW];
         long long rowAt[AHEAD];
         const float* x[AHEAD];
+        int slotAt[AHEAD];
         #pragma unroll
         for (int t = 0; t < AHEAD; t++)
         {
-            const int slot = min(s0 + t, a.topK - 1);
+            const int slot = SKIP ? liveSlot[min(s0 + t, slots - 1)] : min(s0 + t, a.topK - 1);
+            slotAt[t] = slot;
             rowAt[t] = (long long)a.idx[(long long)r * a.topK + slot] * a.n;
             x[t] = a.glu + ((long long)r * a.topK + slot) * k;
             #pragma unroll
@@ -576,8 +616,8 @@ __global__ void __launch_bounds__(256) moe_mix_kernel(MoeMixArgs a)
         #pragma unroll
         for (int t = 0; t < AHEAD; t++)
         {
-            if (s0 + t >= a.topK) break;
-            const float wt = a.wt[(long long)r * a.topK + s0 + t];
+            if (s0 + t >= slots) break;
+            const float wt = a.wt[(long long)r * a.topK + (SKIP ? slotAt[t] : s0 + t)];
             #pragma unroll
             for (int q = 0; q < RW; q++)
                 out[q] = fmaf(wt * (a.rowScale ? a.rowScale[rowAt[t] + min(jb + q, a.n - 1)] : 1.f), acc[t][q], out[q]);
@@ -592,9 +632,10 @@ __global__ void __launch_bounds__(256) moe_mix_kernel(MoeMixArgs a)
 }
 
 template <typename WT>
-static void launch_moe_mix(Engine* e, const MoeMixArgs& a, int rows)
+static void launch_moe_mix(Engine* e, const MoeMixArgs& a, int rows, bool skip = false)
 {
-    launch(moe_mix_kernel<WT, 2>, dim3((a.n + 15) / 16, rows), 256, 0, e->stream, a);
+    if (skip) launch(moe_mix_kernel<WT, 2, true>, dim3((a.n + 15) / 16, rows), 256, 0, e->stream, a);
+    else launch(moe_mix_kernel<WT, 2>, dim3((a.n + 15) / 16, rows), 256, 0, e->stream, a);
 }
 
 struct MoeFinishArgs
@@ -1002,6 +1043,13 @@ AMQE_EXPORT int amqe_side_join(Engine* e) { return ok(cudaStreamWaitEvent(e->str
 /// rows, then its up rows); down: [experts x hidden] rows of inter. Scratch: order
 /// and groups [3 x (pairs + experts)] ints, glu [pairs x inter] floats. Prompts (BF16,
 /// enough rows) run on tensor cores; decode, and prompts kept at f32, on the f32 kernels.
+static int moe_experts(Engine* e,
+    const void* gateUp, int guType, const unsigned char* guScales, const float* guRowScale,
+    const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
+    int experts, int hidden, int inter, int topK, int act,
+    const float* x, int ldx, int rows, const int* idx, const float* wt,
+    int* order, int* groups, float* glu, float* slots, int* mixed, bool skip);
+
 AMQE_EXPORT int amqe_moe_experts(Engine* e,
     const void* gateUp, int guType, const unsigned char* guScales, const float* guRowScale,
     const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
@@ -1009,14 +1057,62 @@ AMQE_EXPORT int amqe_moe_experts(Engine* e,
     const float* x, int ldx, int rows, const int* idx, const float* wt,
     int* order, int* groups, float* glu, float* slots, int* mixed)
 {
+    return moe_experts(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
+        experts, hidden, inter, topK, act, x, ldx, rows, idx, wt, order, groups, glu, slots, mixed, false);
+}
+
+// A pair's expert as this node's stack numbers it: e - first when e is one of its
+// count experts, -1 (skipped) otherwise.
+__global__ void moe_local_kernel(const int* idx, int pairs, int first, int count, int* local)
+{
+    pdl_enter();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const int e = idx[i] - first;
+    local[i] = e >= 0 && e < count ? e : -1;
+}
+
+/// amqe_moe_experts over a node's share of a layer's experts (tensor parallelism):
+/// its stack holds experts [first, first + experts) of the layer's, and idx/wt are the
+/// coordinator's selection over all of them. Pairs of other experts are skipped, not
+/// computed: their slots are zero (with *mixed, a row's mixture is over its own pairs
+/// alone, zero when it has none). local: [rows x topK] ints of scratch, the selection
+/// re-based. The weights are the selection's own, so amqe_moe_finish over the slots
+/// gives this node's part of the mixture.
+AMQE_EXPORT int amqe_moe_experts_range(Engine* e,
+    const void* gateUp, int guType, const unsigned char* guScales, const float* guRowScale,
+    const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
+    int experts, int first, int hidden, int inter, int topK, int act,
+    const float* x, int ldx, int rows, const int* idx, const float* wt, int* local,
+    int* order, int* groups, float* glu, float* slots, int* mixed)
+{
+    const int pairs = rows * topK;
+    if (pairs < 1 || experts < 1 || first < 0) return -100;
+    launch(moe_local_kernel, (pairs + 255) / 256, 256, 0, e->stream, idx, pairs, first, experts, local);
+    int rc = ok(cudaGetLastError());
+    if (rc) return rc;
+    return moe_experts(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
+        experts, hidden, inter, topK, act, x, ldx, rows, local, wt, order, groups, glu, slots, mixed, true);
+}
+
+static int moe_experts(Engine* e,
+    const void* gateUp, int guType, const unsigned char* guScales, const float* guRowScale,
+    const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
+    int experts, int hidden, int inter, int topK, int act,
+    const float* x, int ldx, int rows, const int* idx, const float* wt,
+    int* order, int* groups, float* glu, float* slots, int* mixed, bool skip)
+{
     *mixed = 0;
     if ((guType >= 2 && (hidden % 32 != 0 || !guScales)) || (dType >= 2 && (inter % 32 != 0 || !dScales))) return -100;
     const int pairs = rows * topK;
     static int from = -1;   // AMQE_MOE_GEMM_FROM: rows from which a prompt takes the tensor cores
     if (from < 0) { const char* v = getenv("AMQE_MOE_GEMM_FROM"); from = v ? atoi(v) : 64; if (from < 2) from = 64; }
+    // Skipping: only the pairs of the node's own experts get slots, so the others are zero.
+    auto zero = [&]() { return skip ? ok(cudaMemsetAsync(slots, 0, (size_t)pairs * hidden * sizeof(float), e->stream)) : 0; };
     if (rows >= from && !e->prefillF32 && experts <= 4096 && guType != 1 && dType != 1 && hidden % 8 == 0 && inter % 8 == 0)
     {
         int rc = launch_moe_group(e, idx, rows, topK, experts, 0, 0, order, groups);
+        if (!rc) rc = zero();
         if (rc) return rc;
         return moe_experts_prompt(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
             experts, hidden, inter, act, x, ldx, topK, pairs, order, groups, slots);
@@ -1034,24 +1130,26 @@ AMQE_EXPORT int amqe_moe_experts(Engine* e,
     }
     const int* ord = R > 1 ? order : nullptr;
     MoeGemvArgs a{ gateUp, guScales, guRowScale, inter, hidden, 2 * inter, x, ldx, topK, ord, groups, idx, glu, act, 1 };
-    int rc = moe_gemv(e, guType, a, R, rwUp, count);
+    int rc = moe_gemv(e, guType, a, R, rwUp, count, skip);
     if (rc) return rc;
     if (rows <= 8)
     {
         MoeMixArgs mixArgs{ down, dScales, dRowScale, hidden, inter, topK, glu, idx, wt, slots };
         switch (dType)
         {
-            case 0: launch_moe_mix<__nv_bfloat16>(e, mixArgs, rows); break;
-            case 1: launch_moe_mix<float>(e, mixArgs, rows); break;
-            case 2: launch_moe_mix<Fp4Nv>(e, mixArgs, rows); break;
-            case 3: launch_moe_mix<Fp4Mx>(e, mixArgs, rows); break;
+            case 0: launch_moe_mix<__nv_bfloat16>(e, mixArgs, rows, skip); break;
+            case 1: launch_moe_mix<float>(e, mixArgs, rows, skip); break;
+            case 2: launch_moe_mix<Fp4Nv>(e, mixArgs, rows, skip); break;
+            case 3: launch_moe_mix<Fp4Mx>(e, mixArgs, rows, skip); break;
             default: return -100;
         }
         *mixed = 1;
         return ok(cudaGetLastError());
     }
+    rc = zero();
+    if (rc) return rc;
     MoeGemvArgs b{ down, dScales, dRowScale, hidden, inter, hidden, glu, inter, 1, ord, groups, idx, slots, ACT_NONE, 0 };
-    return moe_gemv(e, dType, b, R, rwDown, count);
+    return moe_gemv(e, dType, b, R, rwDown, count, skip);
 }
 
 /// A prompt's experts on the tensor cores, for gate and up rows interleaved

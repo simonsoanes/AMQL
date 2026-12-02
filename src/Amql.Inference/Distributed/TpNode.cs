@@ -265,7 +265,8 @@ public sealed partial class TpNode : IAsyncDisposable
                     {
                         throw new TpException($"this node plans {plan.Fingerprint} where the coordinator planned {join.Fingerprint} (a different container or AMQL version)");
                     }
-                    if (GpuEngine.ChunkRowsFor(full) != join.ChunkRows || full.HiddenSize != join.Hidden)
+                    if (GpuEngine.ChunkRowsFor(full) != join.ChunkRows || full.HiddenSize != join.Hidden ||
+                        TpWire.SideBytes(plan, full, join.ChunkRows) != join.SideBytes)
                     {
                         throw new TpException("this node runs the model with other buffer shapes (a different AMQL version)");
                     }
@@ -290,7 +291,8 @@ public sealed partial class TpNode : IAsyncDisposable
                     Log($"tp: joining cluster {join.Cluster} as node {join.Node} of {plan.Nodes} for {peer}: {ShardPlan.Gb(plan.Bytes[join.Node])} of {path}" +
                         (patch is null ? "" : $", patched ({patch.Entries.Count} tensors)"));
                     var slice = ShardSlicer.Slice(full, plan, join.Node);
-                    links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate);
+                    links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate,
+                        join.SideBytes, TpWire.ReplyExtraBytes(plan, full, join.ChunkRows));
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                 }
@@ -746,12 +748,18 @@ internal sealed class TpJoin
     public string? PatchHash { get; set; }
     public long PatchBytes { get; set; }
 
+    // The divisions the coordinator planned with (ShardDivisions), and the most side data an
+    // exchange brings (TpWire.SideBytes).
+    public int Divisions { get; set; }
+    public long SideBytes { get; set; }
+
     public ShardOptions Options(OperandStore store, WeightPatch? patch) => new()
     {
         PlannedContext = PlannedContext,
         PlannedSequences = PlannedSequences,
         KvFormat = KvFormat,
         FfnUnitRows = FfnUnitRows,
+        Divisions = (ShardDivisions)Divisions,
         BytesOf = TpCluster.DeviceBytes(store, patch),
         SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
     };
