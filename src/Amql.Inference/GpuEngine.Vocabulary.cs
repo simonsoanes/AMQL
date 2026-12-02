@@ -15,6 +15,10 @@ namespace Amql.Inference;
 // uses. The multiplier and softcapping are applied once, to the assembled rows, with
 // the single engine's kernel. A worker's reply buffer holds 8 rows (a batch, or a
 // verify of the chosen token and seven drafts) of its vocabulary rows (TpWire.ReplyBufferBytes).
+// The logits land in the same per-node receive buffers as the layers' partials (and a worker
+// replies from the same outbox), so the captured segments' buffer guard (TpBuffers) covers them.
+// With several worker holders their logits are placed as they arrive (ReceiveAny), as Exchange
+// stages partials; each holder's rows have their own place, so the order cannot change them.
 //
 // The embedding: when the coordinator holds the table whole on its device (an untied
 // table with room, or every row of a tied one) the lookup runs there as before;
@@ -27,6 +31,7 @@ public sealed partial class GpuEngine
 {
     // The coordinator's other holders of the head (workers only), and its lookups on the host.
     private int[] _headHolders = [];
+    private bool[] _headReceived = [];   // which of them have answered, in an exchange under way
     private HostEmbedding? _tpEmbedRows;
 
     // The token ids of the rows Forward embeds, on the host (a prefill chunk's, a step's).
@@ -71,6 +76,7 @@ public sealed partial class GpuEngine
             return;
         }
         _headHolders = role.Plan.HeadHolders().ToArray();
+        _headReceived = new bool[_headHolders.Length];
         if (_embed is null)
         {
             var e = role.Full.Embedding!;
@@ -132,9 +138,33 @@ public sealed partial class GpuEngine
         {
             HeadRows(first, rows, finalNorm, _logits, _vocab);   // the coordinator's rows start at 0
         }
+        if (holders.Length > 1)
+        {
+            // Several workers, as Exchange takes them: each one's logits go to the device as they
+            // come, whichever is first, launched by the host action (outside any captured segment).
+            // Every holder's rows have their own place in the row, so where they land does not
+            // depend on the order they came; nothing is summed.
+            TpHost(() =>
+            {
+                long t3 = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                Array.Clear(_headReceived);
+                for (int n = 0; n < holders.Length; n++)
+                {
+                    int k = tp.ReceiveAny(holders, _headReceived, TpWire.HeadLayer, false, rows);
+                    AfterLinkWait();
+                    PlaceLogits(plan, holders[k], tp.PartialData(holders[k]), rows);
+                }
+                if (TpTiming)
+                {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                    HeadTime(rows, _tpStage, _tpSend, t3 - _tpSent, now - t3, "coordinator: stage, send, own launch, wait (any order)");
+                    _tpSent = now;
+                }
+            });
+            return;
+        }
         foreach (int node in holders)
         {
-            var (start, count) = plan.HeadRows(node);
             IntPtr partial = IntPtr.Zero;
             TpHost(() =>
             {
@@ -144,15 +174,39 @@ public sealed partial class GpuEngine
                 if (TpTiming)
                 {
                     long now = System.Diagnostics.Stopwatch.GetTimestamp();
-                    TpTime(-rows, _tpStage, _tpSend, t3 - _tpSent, now - t3, "coordinator head: stage, send, own launch, wait");
+                    HeadTime(rows, _tpStage, _tpSend, t3 - _tpSent, now - t3, "coordinator: stage, send, own launch, wait");
                     _tpSent = now;
                 }
             });
-            for (int r = 0; r < rows; r++)
-            {
-                Check(Native.amqe_copy_async(_engine, _logits + (nint)(((long)r * _vocab + start) * 4), partial + (nint)((long)r * count * 4),
-                    (nuint)((long)count * 4), 1), "tp logits");
-            }
+            PlaceLogits(plan, node, partial, rows);
+        }
+    }
+
+    /// <summary>A holder's logits (rows × its vocabulary rows, f32, in host memory) into
+    /// <c>_logits</c> at its vocabulary offset, a row at a time.</summary>
+    private void PlaceLogits(ShardPlan plan, int node, IntPtr partial, int rows)
+    {
+        var (start, count) = plan.HeadRows(node);
+        for (int r = 0; r < rows; r++)
+        {
+            Check(Native.amqe_copy_async(_engine, _logits + (nint)(((long)r * _vocab + start) * 4), partial + (nint)((long)r * count * 4),
+                (nuint)((long)count * 4), 1), "tp logits");
+        }
+    }
+
+    // AMQL_TP_TIMING=1 for the head's exchanges, apart from the layers' (as TpTime prints those).
+    private readonly Dictionary<int, (long N, long A, long B, long C, long D)> _headTimes = new();
+
+    private void HeadTime(int rows, long a, long b, long c, long d, string what)
+    {
+        var t = _headTimes.GetValueOrDefault(rows);
+        t = (t.N + 1, t.A + a, t.B + b, t.C + c, t.D + d);
+        _headTimes[rows] = t;
+        if (t.N % 500 == 0)
+        {
+            double us(long x) => x * 1e6 / System.Diagnostics.Stopwatch.Frequency / t.N;
+            Console.Error.WriteLine($"tp-timing node {_shard!.Node} head ({what}), {rows} rows, {t.N} exchanges: " +
+                $"{us(t.A):F0} / {us(t.B):F0} / {us(t.C):F0} / {us(t.D):F0} us");
         }
     }
 
@@ -196,7 +250,7 @@ public sealed partial class GpuEngine
             tp.ReplyBytes(TpWire.HeadLayer, false, rows, bytes);
             if (TpTiming)
             {
-                TpTime(-rows, _tpStage, t2 - _tpSent, System.Diagnostics.Stopwatch.GetTimestamp() - t2, 0, "worker head: wait, compute, reply");
+                HeadTime(rows, _tpStage, t2 - _tpSent, System.Diagnostics.Stopwatch.GetTimestamp() - t2, 0, "worker: wait, compute, reply");
             }
         });
     }
@@ -294,7 +348,7 @@ public sealed partial class GpuEngine
     /// <paramref name="table"/> (any matrix) by the device kernel over the whole table uploaded as
     /// the engine uploads it, and over rows read on the host as a distributed coordinator reads them;
     /// both results, and the device form the rows were read in (0 BF16, 1 f32, 2 NVFP4, 3 MXFP4).</summary>
-    public static (float[] Device, float[] Host, int Form) EmbedBothWays(WeightLoader weights, OperandRef table, int rows, int cols, int[] ids, float? scale)
+    internal static (float[] Device, float[] Host, int Form) EmbedBothWays(WeightLoader weights, OperandRef table, int rows, int cols, int[] ids, float? scale)
     {
         using var engine = new GpuEngine();
         var whole = engine.Matrix(weights, table, rows, cols);
