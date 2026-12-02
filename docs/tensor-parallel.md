@@ -3,7 +3,9 @@
 **Status (2026-12-02):** inference is built — the split, capacity planning, the node service
 and command line, and the distributed engine (see [Built](#built-2026-12-02) at the end for what
 exists, what deviates from this design and what was measured). The server routes are separate
-work; training is not started.
+work. Training is built on the command line (`train --tp/--tp-local`): see
+[Training, built](#training-built-2026-12-02) and the reviewer's guide,
+[tensor-parallel-training-review.md](tensor-parallel-training-review.md).
 
 | Section | Status |
 |---|---|
@@ -11,7 +13,7 @@ work; training is not started.
 | Capacity | done (`ShardPlanner.Build`, `ShardPlan`, `--tp-plan`) |
 | Nodes and transport | node service and command line done (`TpNode`, `TpCluster`, `tp-worker`, `--tp`, `--tp-local`); the `amql-server` routes are separate work |
 | Inference | done, uncaptured steps (as planned for the first version) |
-| Training | not started |
+| Training | done on the command line (`TrainCluster`, `ShardWorker`, `TrainableModel.Shard.cs`, `train --tp`); see [Training, built](#training-built-2026-12-02) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -323,6 +325,38 @@ The same GPU test set run together (`GpuEngineTests` after `KvPagingTests`/`KvFo
 process) fails 43 tests with a sticky illegal address in `ministral` on the design's base commit as
 well as here; each class passes alone. That is an existing isolation problem between those tests,
 not this work.
+
+## Training, built (2026-12-02)
+
+`amql-cli train <container> … --tp host:port[,…] | --tp-local d|cpu[,…] [--tp-key K]
+[--tp-capacity GB[,…]] [--tp-plan]` trains across `tp-worker` processes (a worker trains on
+`--train-device auto|cpu|cuda`); `train check … --tp-local …` compares the gradients across the
+nodes with one node's and prints which operators divide. The invariants, the wire, the order of a
+step, the tests and their tolerances, and what is not verified are in
+[tensor-parallel-training-review.md](tensor-parallel-training-review.md). In short:
+
+- the coordinator's tape has one operation per exchange (`TrainCluster.Pending`); each worker
+  keeps a tape per recorded operator until its backward; recomputation, accumulation, `--freeze`
+  and `--train-only` (applied by every node from the same patterns), and evaluation work as on one
+  node;
+- the capacity plan is `ShardPlanner` with training costs (16 bytes an element trained, 4 frozen;
+  no KV); activations are not planned;
+- a step sums each node's Σg² for the clip and the finite check, and every node applies the
+  coordinator's clip scale, learning rate and bias corrections; a non-finite step is dropped on
+  every node;
+- checkpoints are the single-node files (every weight and moment whole, assembled by the
+  coordinator) plus `shard-plan.json`; a resume needs the same plan;
+- the export is one ordinary patch.
+
+Deviations from the design above: **every layer norm stays on the coordinator, including a routed
+FFN's on a worker** (inference sends such a worker the residual; training sends it the normed
+input, and the residual too when the experts sit beside a dense FFN), so no layer norm is held by
+two nodes; **per-head q/k norm weights of a divided attention are replicated** (each holder has
+them whole; their gradients are summed into the lowest holder before the clip and its value and
+moments copied to the others after the step), which the design did not mention; **each node's
+state crosses the wire to the coordinator for a checkpoint** rather than being written by each
+node, so the checkpoint is one atomic directory in the single-node format and works without a
+shared file system.
 
 ## Not in the first version
 
