@@ -266,7 +266,8 @@ public class TrainTensorParallelStepTests
 /// device and the others managed (the training kernels keep one native context per process,
 /// so two in-process device nodes would share its handles from two threads; device on every
 /// node is checked with worker processes, through <c>train check --tp-local</c>). Without a
-/// device these return at once, as the repository's other device tests do.
+/// device or the kernels they are reported as skipped (<see cref="CudaFactAttribute"/>), and
+/// with <c>AMQL_TEST_REQUIRE_GPU=1</c> they run and fail instead, as TensorParallelGpuTests do.
 /// </summary>
 [Collection("gpu")]
 public class TrainTensorParallelCudaTests
@@ -275,11 +276,20 @@ public class TrainTensorParallelCudaTests
 
     public TrainTensorParallelCudaTests(ITestOutputHelper output) => _output = output;
 
-    private static IBackend? Cuda() => CudaBackend.TryCreate(out _);
+    private static IBackend Cuda() => CudaBackend.TryCreate(out string? why)
+        ?? throw new InvalidOperationException($"AMQL_TEST_REQUIRE_GPU=1 but the CUDA backend is unavailable: {why}");
 
-    /// <summary>The managed against the device backend: TrainArchTests' tolerance for the
-    /// same model on the two backends (3e-3 of the largest gradient).</summary>
-    private const double CrossBackend = 3e-3;
+    /// <summary>
+    /// Gradient tolerance with one node on the device, against single-node training on either
+    /// backend, relative to the weight's largest gradient. Besides the order of sums (the
+    /// managed-backend bound, <see cref="TrainTensorParallelTests.GradTolerance"/>: 8e-5 for
+    /// four layers, about 1.5e-4 for gemma4-moe's six with routed experts), the two backends'
+    /// exp, tanh and sigmoid differ by a few units in the last place, which compound the same
+    /// way. Observed: 2.8e-6 to 1.1e-5 on qwen3 and qwen3_5-gdn, 6.5e-5 and 1.3e-4 on
+    /// gemma4-moe. 5e-4 is about three times that bound and four times the worst observed
+    /// (TrainArchTests compares whole models on the two backends at 3e-3).
+    /// </summary>
+    private const double CrossBackend = 5e-4;
 
     public static TheoryData<string, double[], bool> Shapes() => new()
     {
@@ -292,28 +302,21 @@ public class TrainTensorParallelCudaTests
 
     /// <summary>Gradients against single-node training on the coordinator's backend, and
     /// against single-node training on the other backend.</summary>
-    [Theory]
+    [CudaTheory]
     [MemberData(nameof(Shapes))]
     public async Task Gradients_Match_Single_Node_Across_Backends(string family, double[] shape, bool coordinatorOnDevice)
     {
-        using (var probe = Cuda())
-        {
-            if (probe is null)
-            {
-                return;
-            }
-        }
         await using var rig = new TrainTensorParallelTests.Rig(family);
         var selection = new TrainSelection();
-        var cluster = await rig.Form(shape, coordinatorOnDevice ? Cuda()! : new CpuBackend(2),
-            node => !coordinatorOnDevice && node == 1 ? Cuda()! : new CpuBackend(2), selection);
+        var cluster = await rig.Form(shape, coordinatorOnDevice ? Cuda() : new CpuBackend(2),
+            node => !coordinatorOnDevice && node == 1 ? Cuda() : new CpuBackend(2), selection);
         var batch = TrainTensorParallelTests.Batch(3, 2, 9, Math.Min(rig.Plan.Output!.VocabSize, 120));
         string what = $"{family} [{string.Join(",", shape)}] coordinator on {(coordinatorOnDevice ? "cuda" : "cpu")}";
         using (var cpu = rig.Local(new CpuBackend(2), selection))
         {
             TrainTensorParallelTests.CompareGradients(_output, rig, cluster, cpu, batch, what + " vs one node on cpu", CrossBackend);
         }
-        using (var gpu = rig.Local(Cuda()!, selection))
+        using (var gpu = rig.Local(Cuda(), selection))
         {
             TrainTensorParallelTests.CompareGradients(_output, rig, cluster, gpu, batch, what + " vs one node on cuda", CrossBackend);
         }
@@ -322,20 +325,13 @@ public class TrainTensorParallelCudaTests
     /// <summary>Steps with a device coordinator and managed workers: losses within the
     /// cross-backend tolerance of single-node training on the device, and every replicated
     /// weight's copies identical bit for bit on both backends (the owner's are copied).</summary>
-    [Fact]
+    [CudaFact]
     public async Task Steps_On_Mixed_Backends_Keep_Replicas_Identical()
     {
-        using (var probe = Cuda())
-        {
-            if (probe is null)
-            {
-                return;
-            }
-        }
         await using var rig = new TrainTensorParallelTests.Rig("qwen3");
         var selection = new TrainSelection();
-        var cluster = await rig.Form([1.0, 1.0, 1.0], Cuda()!, _ => new CpuBackend(2), selection);
-        using var local = rig.Local(Cuda()!, selection);
+        var cluster = await rig.Form([1.0, 1.0, 1.0], Cuda(), _ => new CpuBackend(2), selection);
+        using var local = rig.Local(Cuda(), selection);
         var expected = TrainTensorParallelStepTests.RunTrainer(local, "qwen3", Path.Combine(rig.Scratch, "local"), true);
         var got = TrainTensorParallelStepTests.RunTrainer(cluster.Model, "qwen3", Path.Combine(rig.Scratch, "tp"), true);
         for (int i = 0; i < expected.History.Count; i++)
@@ -357,4 +353,41 @@ public class TrainTensorParallelCudaTests
             }
         }
     }
+}
+
+/// <summary>
+/// A test that needs the CUDA training backend: reported as skipped (with the reason) when
+/// there is no device or no kernels, unless <c>AMQL_TEST_REQUIRE_GPU=1</c>, which runs it so
+/// it fails. The device is probed once, when the tests are discovered.
+/// </summary>
+public sealed class CudaFactAttribute : FactAttribute
+{
+    public CudaFactAttribute()
+    {
+        Skip = CudaProbe.SkipReason;
+    }
+}
+
+/// <summary>The theory form of <see cref="CudaFactAttribute"/>.</summary>
+public sealed class CudaTheoryAttribute : TheoryAttribute
+{
+    public CudaTheoryAttribute()
+    {
+        Skip = CudaProbe.SkipReason;
+    }
+}
+
+internal static class CudaProbe
+{
+    private static readonly Lazy<string?> s_reason = new(() =>
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_TEST_REQUIRE_GPU") is "1")
+        {
+            return null;
+        }
+        using var probe = CudaBackend.TryCreate(out string? why);
+        return probe is null ? $"no CUDA training backend: {why}" : null;
+    });
+
+    public static string? SkipReason => s_reason.Value;
 }
