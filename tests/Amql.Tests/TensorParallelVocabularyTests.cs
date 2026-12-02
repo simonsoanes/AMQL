@@ -298,6 +298,10 @@ public class TensorParallelVocabularyTests : IDisposable
             {
                 Assert.False(cluster.Plan.HeadShard(0).Holds);
                 Assert.NotEmpty(cluster.Plan.HeadHolders());
+                if (family == "qwen3")
+                {
+                    Assert.Equal(2, cluster.Plan.HeadHolders().Count());   // logits from two workers, in any order
+                }
                 Assert.False(head.EmbeddingOnDevice);
                 Assert.Equal(NormBytes(plan), cluster.Plan.Bytes[0]);
             }

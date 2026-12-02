@@ -51,7 +51,9 @@ public static class ShardPlanner
         // an untied embedding on the coordinator's device only when its share has room for it.
         ShardOperator? headOp = null;
         bool embeddingOnDevice = false;
-        if ((options.Divisions & ShardDivisions.Vocabulary) != 0 && plan.Output is { } output && output.VocabSize > 0)
+        string? headWhole = null;
+        if ((options.Divisions & ShardDivisions.Vocabulary) != 0 && plan.Output is { } output && output.VocabSize > 0
+            && (headWhole = WholeHeadReason(output, options)) is null)
         {
             headOp = HeadOperator(output, options);
             (fixedBytes, embeddingOnDevice) = VocabularyFixedBytes(plan, options, ops.Sum(o => o.Bytes) + headOp.Bytes, caps);
@@ -192,7 +194,28 @@ public static class ShardPlanner
                     $"(give it more room, or the others more)");
             }
         }
-        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options, head);
+        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options, head) { HeadWhole = headWhole };
+    }
+
+    /// <summary>Why the head cannot be divided by vocabulary rows, or null when it can: a unit's
+    /// row cut of the projection that the stored format cannot take
+    /// (<see cref="ShardOptions.SliceRefusal"/>). The head and the embedding then stay whole on
+    /// the coordinator, as in the first round, and the plan says why.</summary>
+    private static string? WholeHeadReason(OutputOp output, ShardOptions o)
+    {
+        if (o.SliceRefusal is not { } refusal)
+        {
+            return null;
+        }
+        int unit = o.VocabularyUnitRows;
+        for (int start = 0; start < output.VocabSize; start += unit)
+        {
+            if (refusal(output.Projection, new TensorSlice(false, start, Math.Min(unit, output.VocabSize - start))) is { } why)
+            {
+                return why;
+            }
+        }
+        return null;
     }
 
     /// <summary>The head as a divisible operator: units of <see cref="ShardPlan.VocabularyUnitRows"/>

@@ -143,6 +143,10 @@ public sealed class ShardPlan
     /// coordinator (with the embedding), as in the first round.</summary>
     public ShardHead? Head { get; }
 
+    /// <summary>Why the head was not divided although the vocabulary division was allowed (a row cut
+    /// its stored format cannot take), or null. Not part of the fingerprint: the assignment already is.</summary>
+    public string? HeadWhole { get; internal init; }
+
     /// <summary>What a node holds of the head: its units of a divided head, or (undivided)
     /// all of it on the coordinator.</summary>
     public OperatorShard HeadShard(int node) =>
@@ -294,7 +298,8 @@ public sealed class ShardPlan
         }
         else
         {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms)");
+            string whole = HeadWhole is null ? "" : "; the head is whole: " + HeadWhole;
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  fixed on node 0: {Gb(FixedBytes)} (embedding, head, norms){whole}");
         }
         sb.Append("  layer  op     units");
         for (int n = 0; n < Nodes; n++)
@@ -363,6 +368,9 @@ public sealed class ShardPlan
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public bool EmbeddingOnDevice { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? HeadWhole { get; set; }
     }
 
     private static int[] Encode(OperatorShard s) => [(int)s.Kind, s.Start, s.Count];
@@ -387,6 +395,7 @@ public sealed class ShardPlan
         Head = Head?.Shards.Select(Encode).ToList(),
         HeadRows = Head?.Rows ?? 0,
         EmbeddingOnDevice = Head?.EmbeddingOnDevice ?? false,
+        HeadWhole = HeadWhole,
     });
 
     /// <summary>A plan read back; refuses one whose fingerprint does not match its assignment.</summary>
@@ -400,7 +409,7 @@ public sealed class ShardPlan
             dto.Mixers.Select(r => r.Select(Decode).ToArray()).ToArray(),
             dto.Ffns.Select(r => r.Select(Decode).ToArray()).ToArray(),
             new ShardOptions { PlannedContext = dto.PlannedContext, PlannedSequences = dto.PlannedSequences, KvFormat = dto.KvFormat, FfnUnitRows = dto.FfnUnitRows },
-            head);
+            head) { HeadWhole = dto.HeadWhole };
         if (plan.Fingerprint != dto.Fingerprint)
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");

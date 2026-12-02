@@ -388,6 +388,32 @@ public class TensorParallelTests
         Assert.Null(slice.Plan.Output.Multiplier);
     }
 
+    [Fact]
+    public void A_Head_Whose_Rows_Cannot_Be_Cut_Stays_Whole_With_The_Reason()
+    {
+        var model = Synthetic(layers: 2);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var refusing = ShardPlanner.Build(model, [total, total], new ShardOptions
+        {
+            SliceRefusal = (operand, slice) => operand == R("head") ? $"'{operand.TensorName}' cannot be cut by rows" : null,
+        });
+        AssertCovers(model, refusing);
+        Assert.Null(refusing.Head);
+        Assert.Contains("cannot be cut by rows", refusing.HeadWhole);
+        Assert.Contains("the head is whole: 'head' cannot be cut by rows", refusing.Describe());
+        // As the first round plans it, fixed pieces and all; the reason survives the JSON.
+        var first = ShardPlanner.Build(model, [total, total], FirstRound);
+        Assert.Equal(first.Fingerprint, refusing.Fingerprint);
+        Assert.Equal(first.FixedBytes, refusing.FixedBytes);
+        Assert.Equal(refusing.Describe(), ShardPlan.FromJson(refusing.ToJson()).Describe());
+        // Every cut asked is a row cut of a unit.
+        var asked = new List<TensorSlice>();
+        ShardPlanner.Build(model, [total, total], new ShardOptions { SliceRefusal = (o, s) => { if (o == R("head")) { asked.Add(s); } return null; } });
+        Assert.Equal(32, asked.Count);   // 31 of 1,024 rows, one of 256
+        Assert.All(asked, s => Assert.False(s.Columns));
+        Assert.Equal(256, asked[^1].Count);
+    }
+
     [Theory]
     [InlineData(2)]
     [InlineData(3)]
