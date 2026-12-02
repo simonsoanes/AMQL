@@ -18,7 +18,7 @@ namespace Amql.Gui.Tui;
 /// optional behaviours. Every change is saved straight away, to the same
 /// settings the desktop app uses.
 /// </summary>
-internal sealed class ServerPageTui : ITuiPage
+internal sealed partial class ServerPageTui : ITuiPage
 {
     private readonly Shell _shell;
     private readonly View _root = new() { CanFocus = true };
@@ -67,6 +67,7 @@ internal sealed class ServerPageTui : ITuiPage
         _modelList.SetSource(_modelRows);
         _modelList.KeyDown += OnModelKey;
         TuiKit.OnLetter(_modelList, 'e', ExploreSelected);
+        TuiKit.OnLetter(_modelList, 'c', RunSelectedAcrossServers);
         _modelList.Accepting += (_, e) =>
         {
             e.Handled = true;
@@ -80,8 +81,9 @@ internal sealed class ServerPageTui : ITuiPage
         var explore = TuiKit.Button("Explore", ExploreSelected, Pos.Right(options) + 1, 0);
         var folders = TuiKit.Button("Folders", ManageFolders, Pos.Right(explore) + 1, 0);
         var delete = TuiKit.Button("Delete", DeleteSelected, Pos.Right(folders) + 1, 0);
-        buttons.Add(addFolder, addModel, rescan, options, explore, folders, delete);
-        buttons.Add(new Label { Text = "Space tick · Enter options · e explore", X = Pos.Right(delete) + 2, Y = 0, Width = Dim.Fill() });
+        var across = TuiKit.Button("Across", RunSelectedAcrossServers, Pos.Right(delete) + 1, 0);
+        buttons.Add(addFolder, addModel, rescan, options, explore, folders, delete, across);
+        buttons.Add(new Label { Text = "Space tick · Enter options · e explore · c across servers", X = Pos.Right(across) + 2, Y = 0, Width = Dim.Fill() });
         models.Add(_folders, _modelList, _selection, buttons);
 
         // Memory and device
@@ -102,7 +104,7 @@ internal sealed class ServerPageTui : ITuiPage
         _outputTab.Add(TuiKit.Button("Copy", () => TuiKit.Copy(_console.Text), Pos.AnchorEnd(8), 6));
         _outputTab.Add(_console);
 
-        _tabs.Add(models, memory, advanced, _outputTab);
+        _tabs.Add(models, BuildClustersTab(), memory, advanced, _outputTab);
         _root.Add(_tabs);
 
         BuildMemoryFields();
@@ -125,13 +127,13 @@ internal sealed class ServerPageTui : ITuiPage
             _scanned = true;
             TuiKit.GuardAsync(RescanAsync);
         }
+        UpdateClusterPolling(shown: true);
     }
 
     public void Focus() => _modelList.SetFocus();
 
-    public void Hidden()
-    {
-    }
+    /// <summary>Cluster polling stops while another page is showing.</summary>
+    public void Hidden() => UpdateClusterPolling(shown: false);
 
     // ── memory and device ───────────────────────────────────────────────────
 

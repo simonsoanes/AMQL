@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using Amql.Cluster.Transport;
 using Amql.Hf;
 using Amql.Inference;
@@ -193,8 +194,9 @@ public class TensorParallelTests
     public void Whole_Operators_Stay_Whole_And_Spread(int nodes)
     {
         var model = Synthetic(layers: 12, linearEvery: 4, routedEvery: 3);
-        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
-        var plan = ShardPlanner.Build(model, Enumerable.Repeat(total * 2 / nodes, nodes).ToArray());
+        var firstRound = new ShardOptions { Divisions = 0 };   // linear attention whole, as before its division
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4], firstRound).Bytes[0];
+        var plan = ShardPlanner.Build(model, Enumerable.Repeat(total * 2 / nodes, nodes).ToArray(), firstRound);
         AssertCovers(model, plan);
         Assert.Contains(plan.Operators, o => !o.Divisible && !o.Ffn);   // linear attention
         Assert.Contains(plan.Operators, o => !o.Divisible && o.Ffn);    // routed experts
@@ -286,7 +288,7 @@ public class TensorParallelTests
 
     // ── the head and the embedding, by vocabulary ───────────────────────────
 
-    private static readonly ShardOptions FirstRound = new() { Divisions = default };
+    private static readonly ShardOptions FirstRound = new() { Divisions = 0 };
 
     [Fact]
     public void The_Head_Divides_In_Units_Of_1024_Rows_With_A_Short_Last_One()
@@ -386,6 +388,94 @@ public class TensorParallelTests
         Assert.Null(slice.Plan.Output.Multiplier);
     }
 
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(5)]   // more nodes than key heads: some hold none of a layer
+    public void Linear_Attention_Divides_By_Key_Heads(int nodes)
+    {
+        var model = Synthetic(layers: 8, linearEvery: 4);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        var plan = ShardPlanner.Build(model, Enumerable.Repeat(total * 2 / nodes, nodes).ToArray());
+        AssertCovers(model, plan);
+        var linear = plan.Operators.Where(o => !o.Ffn && model.Layers[o.Layer].LinearAttention is not null).ToList();
+        Assert.NotEmpty(linear);
+        Assert.All(linear, o =>
+        {
+            Assert.True(o.Divisible);
+            Assert.Equal(4, o.Units);   // key heads, each with its two value heads
+            Assert.Contains("key heads", o.What);
+        });
+        if (nodes > 4)
+        {
+            Assert.Contains(linear, o => Enumerable.Range(0, nodes).Any(n => !plan.Mixer(o.Layer, n).Holds));
+        }
+        // Each holder's sliced plan has its heads; its state follows (the engine sizes it from these).
+        for (int n = 0; n < nodes; n++)
+        {
+            var shard = ShardSlicer.Slice(model, plan, n);
+            foreach (var o in linear)
+            {
+                var s = plan.Mixer(o.Layer, n);
+                var held = shard.Plan.Layers[o.Layer].LinearAttention;
+                Assert.Equal(s.Holds ? s.Count : 0, held?.NumKHeads ?? 0);
+                Assert.Equal(s.Holds ? 2 * s.Count : 0, held?.NumVHeads ?? 0);
+            }
+        }
+    }
+
+    [Fact]
+    public void Linear_Attention_Slices_Are_Its_Heads_Rows_Channels_And_Columns()
+    {
+        var lin = Synthetic(layers: 1, linearEvery: 2).Layers[0].LinearAttention!;
+        // Key heads 1 and 2 of 4 (64 wide), value heads 2..5 of 8 (64 wide), conv taps 4.
+        var slices = ShardSlicer.LinearSlices(lin, 1, 2).ToDictionary(p => p.Operand, p => p.Slice);
+        int keyDim = lin.KeyDim;
+        Assert.Equal(new TensorSlice(false, [new(64, 128), new(keyDim + 64, 128), new(2 * keyDim + 128, 256)]), slices[lin.InProjQkv]);
+        Assert.Equal(new TensorSlice(false, 128, 256), slices[lin.InProjZ]);
+        Assert.Equal(new TensorSlice(false, 2, 4), slices[lin.InProjA]);
+        Assert.Equal(new TensorSlice(false, 2, 4), slices[lin.InProjB]);
+        Assert.Equal(new TensorSlice(false, 2, 4), slices[lin.ALog]);
+        Assert.Equal(new TensorSlice(false, 2, 4), slices[lin.DtBias]);
+        Assert.Equal(new TensorSlice(false, [new(64 * 4, 128 * 4), new((keyDim + 64) * 4, 128 * 4), new((2 * keyDim + 128) * 4, 256 * 4)]),
+            slices[lin.Conv1d]);
+        Assert.Equal(new TensorSlice(true, 128, 256), slices[lin.OutProj]);
+        Assert.False(slices.ContainsKey(lin.NormWeight));
+        // Every head: one range (adjacent ranges are joined).
+        Assert.Equal(new TensorSlice(false, 0, lin.ConvDim), ShardSlicer.LinearSlices(lin, 0, 4).First().Slice);
+        Assert.Throws<InvalidOperationException>(() => slices[lin.InProjQkv].Start);
+        Assert.Equal(512, slices[lin.InProjQkv].Count);
+        Assert.Equal(2 * keyDim + 128 + 5, slices[lin.InProjQkv].At(128 + 128 + 5));
+    }
+
+    [Fact]
+    public void Linear_Attention_Stays_Whole_When_Not_Allowed_Or_A_Cut_Cannot_Be_Taken()
+    {
+        var model = Synthetic(layers: 4, linearEvery: 2);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4]).Bytes[0];
+        long[] caps = [total, total];
+        // Not allowed (training's plans): whole, named exactly as before the division.
+        var none = ShardPlanner.Build(model, caps, new ShardOptions { Divisions = 0 });
+        AssertCovers(model, none);
+        Assert.All(none.Operators.Where(o => !o.Ffn && model.Layers[o.Layer].LinearAttention is not null), o =>
+        {
+            Assert.False(o.Divisible);
+            Assert.Equal("linear attention", o.What);
+        });
+        // A cut the stored format cannot take: whole, the reason printed with the plan.
+        var refusing = ShardPlanner.Build(model, caps, new ShardOptions
+        {
+            SliceRefusal = (operand, slice) => slice.Columns ? $"'{operand.TensorName}' cannot be cut by columns" : null,
+        });
+        AssertCovers(model, refusing);
+        var whole = refusing.Operators.Where(o => !o.Ffn && model.Layers[o.Layer].LinearAttention is not null).ToList();
+        Assert.All(whole, o => Assert.False(o.Divisible));
+        Assert.Contains("cannot be cut by columns", refusing.Describe());
+        // The same bytes either way: only where they go differs.
+        Assert.Equal(none.Bytes.Sum(), refusing.Bytes.Sum());
+        Assert.Equal(none.Bytes.Sum(), ShardPlanner.Build(model, caps).Bytes.Sum());
+    }
+
     // ── slicing ──────────────────────────────────────────────────────────────
 
     private static string Encode(TempDir dir, string family, string name = "c")
@@ -404,32 +494,42 @@ public class TensorParallelTests
         return ShardPlanner.Build(plan, Enumerable.Repeat(total, nodes).ToArray(), options);
     }
 
-    private static float[] Cut(float[] full, int rows, int cols, TensorSlice s)
+    /// <summary>A slice taken from the whole tensor's values: its row ranges (or each row's
+    /// column ranges) one after another. A 1-D vector is one row (its slice's ranges are elements).</summary>
+    internal static T[] Cut<T>(T[] full, int rows, int cols, TensorSlice s)
+    {
+        var cut = new List<T>();
+        if (!s.Columns)
+        {
+            foreach (var r in s.Ranges)
+            {
+                cut.AddRange(full.AsSpan(r.Start * cols, r.Count * cols).ToArray());
+            }
+            return [.. cut];
+        }
+        for (int row = 0; row < rows; row++)
+        {
+            foreach (var r in s.Ranges)
+            {
+                cut.AddRange(full.AsSpan(row * cols + r.Start, r.Count).ToArray());
+            }
+        }
+        return [.. cut];
+    }
+
+    /// <summary>A slice of a vector's elements.</summary>
+    internal static T[] CutVector<T>(T[] full, TensorSlice s) => Cut(full, 1, 1, new TensorSlice(false, s.Ranges));
+
+    /// <summary>A slice of stored bytes, <paramref name="perByte"/> elements a byte along the
+    /// columns (2 for 4-bit elements, the block size for their scales): row ranges are whole
+    /// rows of <paramref name="rowBytes"/>; column ranges are those elements' bytes of each row.</summary>
+    internal static byte[] CutBytes(byte[] full, int rows, int rowBytes, TensorSlice s, int perByte)
     {
         if (!s.Columns)
         {
-            return full.AsSpan(s.Start * cols, s.Count * cols).ToArray();
+            return Cut(full, rows, rowBytes, s);
         }
-        var cut = new float[rows * s.Count];
-        for (int r = 0; r < rows; r++)
-        {
-            Array.Copy(full, r * cols + s.Start, cut, r * s.Count, s.Count);
-        }
-        return cut;
-    }
-
-    private static byte[] CutBytes(byte[] full, int rows, int rowBytes, int from, int count, bool columns)
-    {
-        if (!columns)
-        {
-            return full.AsSpan(from * rowBytes, count * rowBytes).ToArray();
-        }
-        var cut = new byte[rows * count];
-        for (int r = 0; r < rows; r++)
-        {
-            Array.Copy(full, r * rowBytes + from, cut, r * count, count);
-        }
-        return cut;
+        return Cut(full, rows, rowBytes, new TensorSlice(true, s.Ranges.Select(r => new SliceRange(r.Start / perByte, r.Count / perByte))));
     }
 
     [Theory]
@@ -455,9 +555,11 @@ public class TensorParallelTests
             {
                 var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
                 var all = store.ResolveWidened(operand).Values;
-                if (shape.Length == 1)
+                bool conv = full.Layers.Any(l => l.LinearAttention?.Conv1d == operand);
+                if (shape.Length == 1 || conv)
                 {
-                    Assert.Equal(all.AsSpan(slice.Start, slice.Count).ToArray(), loader.Vector(operand, slice.Count));
+                    // Vectors, and a conv weight read as its channels' taps.
+                    Assert.Equal(CutVector(all, slice), loader.Vector(operand, slice.Count));
                     continue;
                 }
                 int rows = (int)shape[0], cols = (int)shape[1];
@@ -484,6 +586,15 @@ public class TensorParallelTests
                     Assert.Equal(m.Count * a.NumQHeads / a.NumKvHeads, shard.Plan.Layers[l].Attention!.NumQHeads);
                     Assert.Equal(m.Start == 0 ? a.OBias : null, shard.Plan.Layers[l].Attention!.OBias);
                 }
+                if (plan.Mixer(l, node) is { Kind: ShardKind.Range } lm && full.Layers[l].LinearAttention is { } lin)
+                {
+                    var held = shard.Plan.Layers[l].LinearAttention!;
+                    Assert.Equal(lm.Count, held.NumKHeads);
+                    Assert.Equal(lm.Count * lin.NumVHeads / lin.NumKHeads, held.NumVHeads);
+                    // Its q, k and v rows (one range when it holds every head).
+                    Assert.Equal(lm.Count == lin.NumKHeads ? 1 : 3, shard.Slices[lin.InProjQkv].Ranges.Count);
+                    Assert.False(shard.Slices.ContainsKey(lin.NormWeight));       // whole on every holder
+                }
                 if (plan.Ffn(l, node) is { Kind: ShardKind.None })
                 {
                     Assert.Null(shard.Plan.Layers[l].Ffn);
@@ -495,12 +606,13 @@ public class TensorParallelTests
     }
 
     [Theory]
-    [InlineData(Fp4Format.Nvfp4)]
-    [InlineData(Fp4Format.Mxfp4)]
-    public void A_4_Bit_Shard_Reads_Its_Elements_And_Block_Scales(Fp4Format format)
+    [InlineData(Fp4Format.Nvfp4, "qwen3")]
+    [InlineData(Fp4Format.Mxfp4, "qwen3")]
+    [InlineData(Fp4Format.Nvfp4, "qwen3_5-gdn")]   // a linear attention's three row ranges of one tensor
+    public void A_4_Bit_Shard_Reads_Its_Elements_And_Block_Scales(Fp4Format format, string family)
     {
         using var dir = new TempDir();
-        string source = Encode(dir, "qwen3");
+        string source = Encode(dir, family);
         string quantised = Path.Combine(dir.Path, "q");
         QuantiseContainer.Transform(source, quantised, new QuantiseOptions(format) { Rounding = Fp4Rounding.Nearest });
         using var container = Vindex3Container.Open(quantised);
@@ -522,26 +634,162 @@ public class TensorParallelTests
                 }
                 int rows = raw.Rows, cols = raw.Cols;
                 int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
-                if (slice.Columns && (slice.Start % block != 0 || slice.Count % block != 0))
+                if (slice.Columns && slice.Ranges.Any(r => r.Start % block != 0 || r.Count % block != 0))
                 {
                     Assert.Throws<UnsupportedOperatorException>(() => loader.ReadAsDevice(operand, sr, sc));
                     continue;
                 }
                 var reads = loader.ReadAsDevice(operand, sr, sc);
-                Assert.Equal(slice.Columns
-                        ? CutBytes(raw.Elements, rows, cols / 2, slice.Start / 2, slice.Count / 2, true)
-                        : CutBytes(raw.Elements, rows, cols / 2, slice.Start, slice.Count, false),
-                    reads.Fp4Elements);
-                Assert.Equal(slice.Columns
-                        ? CutBytes(raw.Scales, rows, cols / block, slice.Start / block, slice.Count / block, true)
-                        : CutBytes(raw.Scales, rows, cols / block, slice.Start, slice.Count, false),
-                    reads.Fp4Scales);
+                Assert.Equal(CutBytes(raw.Elements, rows, cols / 2, slice, 2), reads.Fp4Elements);
+                Assert.Equal(CutBytes(raw.Scales, rows, cols / block, slice, block), reads.Fp4Scales);
                 // The decoded values are the full tensor's decoded values, cut.
                 Assert.Equal(Cut(store.ResolveWidened(operand).Values, rows, cols, slice), reads.Values);
                 checkedFp4++;
             }
         }
         Assert.True(checkedFp4 > 0);
+    }
+
+    private static int[] Bits(float[] values) => values.Select(BitConverter.SingleToInt32Bits).ToArray();
+
+    /// <summary>
+    /// A slice of several ranges, rows or columns, of every stored form the loader serves —
+    /// BF16 (its stored bits, read straight into one allocation), f32, raw NVFP4 and MXFP4
+    /// (elements and block scales; the direct read and the managed one), block-scaled FP8,
+    /// BF16 and f32 under a patch, a vector and a 3-D conv weight read as a vector — equals the
+    /// same rows or columns taken from the whole tensor's read, bit for bit.
+    /// </summary>
+    [Fact]
+    public void A_Slice_Of_Several_Ranges_Is_Those_Rows_And_Columns_Of_The_Whole_In_Every_Stored_Form()
+    {
+        using var dir = new TempDir();
+        const string stack = "target.decoder_stack";
+        const int rows = 40, cols = 128;
+        var spec = SyntheticModel.BuildSpec(new Dims());
+        var rng = new Random(11);
+        byte[] Bytes(long n, byte mask = 0xff)
+        {
+            var b = new byte[n];
+            rng.NextBytes(b);
+            for (int i = 0; i < b.Length; i++)
+            {
+                b[i] &= mask;
+            }
+            return b;
+        }
+        float[] Floats(int n) => Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        var tensors = spec.Representations.Single(r => r.ObjectId == stack).Tensors;
+        var bf16 = new byte[rows * cols * 2];
+        for (int i = 0; i < rows * cols; i++)
+        {
+            ushort v = (ushort)(rng.Next(0, 0x10000) & 0xBFFF);   // finite
+            bf16[2 * i] = (byte)v;
+            bf16[2 * i + 1] = (byte)(v >> 8);
+        }
+        tensors.Add(new NamedTensorData { Name = "tp.bf16", Dtype = Amql.Safetensors.Dtype.BF16, Shape = [rows, cols], Data = bf16 });
+        tensors.Add(new NamedTensorData { Name = "tp.f32", Dtype = Amql.Safetensors.Dtype.F32, Shape = [rows, cols], Data = SyntheticModel.ToBytes(Floats(rows * cols)) });
+        tensors.Add(new NamedTensorData { Name = "tp.nvfp4", Dtype = Amql.Safetensors.Dtype.FP4, Shape = [rows, cols], Data = Bytes(rows * cols / 2) });
+        tensors.Add(new NamedTensorData { Name = "tp.nvfp4_scale", Dtype = Amql.Safetensors.Dtype.F8_E4M3, Shape = [rows, cols / 16], Data = Bytes(rows * cols / 16, 0x77) });
+        tensors.Add(new NamedTensorData { Name = "tp.nvfp4_scale_2", Dtype = Amql.Safetensors.Dtype.F32, Shape = [1], Data = SyntheticModel.ToBytes([0.375f]) });
+        tensors.Add(new NamedTensorData { Name = "tp.mxfp4", Dtype = Amql.Safetensors.Dtype.FP4, Shape = [rows, cols], Data = Bytes(rows * cols / 2) });
+        tensors.Add(new NamedTensorData
+        {
+            Name = "tp.mxfp4_scale", Dtype = Amql.Safetensors.Dtype.U8, Shape = [rows, cols / 32],
+            Data = Bytes(rows * cols / 32, 0x07).Select(b => (byte)(b + 120)).ToArray(),
+        });
+        tensors.Add(new NamedTensorData { Name = "tp.vec", Dtype = Amql.Safetensors.Dtype.F32, Shape = [rows], Data = SyntheticModel.ToBytes(Floats(rows)) });
+        tensors.Add(new NamedTensorData { Name = "tp.conv", Dtype = Amql.Safetensors.Dtype.F32, Shape = [24, 1, 4], Data = SyntheticModel.ToBytes(Floats(96)) });
+        string root = Path.Combine(dir.Path, "synthetic");
+        ContainerEncoder.Encode(root, spec);
+        using var container = Vindex3Container.Open(root);
+        using var store = container.CreateOperandStore();
+        OperandRef Op(string name) => new(stack, name);
+
+        var rowRanges = new TensorSlice(false, [new(1, 3), new(8, 5), new(39, 1)]);
+        var colRanges = new TensorSlice(true, [new(32, 32), new(96, 32)]);   // on 4-bit block boundaries (16 and 32)
+        var patch = WeightPatch.FromEntries(new[] { "tp.bf16", "tp.f32" }.Select(n =>
+            new WeightPatchEntry(stack, n, [rows, cols], Enumerable.Range(0, rows * cols).Select(i => 0.01f * MathF.Sin(i)).ToArray())).ToList());
+        var storedRawFp4 = typeof(WeightLoader).GetMethod("StoredRawFp4",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        int compared = 0, direct = 0;
+        foreach (var (name, patched) in new[] { ("tp.bf16", false), ("tp.f32", false), ("tp.nvfp4", false), ("tp.mxfp4", false), ("tp.bf16", true), ("tp.f32", true) })
+        {
+            var op = Op(name);
+            var loader = new WeightLoader(store, patched ? patch : null);
+            var whole = loader.ReadAsDevice(op, rows, cols);
+            foreach (var slice in new[] { rowRanges, colRanges })
+            {
+                var cut = loader.WithSlices(new Dictionary<OperandRef, TensorSlice> { [op] = slice });
+                Assert.Null(cut.SliceRefusal(op, slice));
+                int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
+                var reads = cut.ReadAsDevice(op, sr, sc);
+                Assert.Equal(Bits(Cut(whole.Values, rows, cols, slice)), Bits(reads.Values));
+                if (whole.StoredBf16 is { } bits)
+                {
+                    // The bytes read straight to the device: the stored bits of those rows or columns.
+                    var all = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(bits).ToArray();
+                    var got = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(reads.StoredBf16!).ToArray();
+                    Assert.Equal(Cut(all, rows, cols, slice), got);
+                    direct++;
+                }
+                if (whole.Fp4Elements is { } elements)
+                {
+                    int block = name == "tp.mxfp4" ? 32 : 16;
+                    Assert.Equal(CutBytes(elements, rows, cols / 2, slice, 2), reads.Fp4Elements);
+                    Assert.Equal(CutBytes(whole.Fp4Scales!, rows, cols / block, slice, block), reads.Fp4Scales);
+                    // The managed read (a segment that does not read directly) cuts the same bytes.
+                    var managed = ((byte[], byte[], float, bool, int, int))storedRawFp4.Invoke(cut, [op])!;
+                    Assert.Equal(reads.Fp4Elements, managed.Item1);
+                    Assert.Equal(reads.Fp4Scales, managed.Item2);
+                    Assert.Equal((sr, sc), (managed.Item5, managed.Item6));
+                    if (store.ReadsDirect(stack, name))
+                    {
+                        direct++;
+                    }
+                }
+                compared++;
+            }
+        }
+        Assert.Equal(12, compared);
+        Assert.True(direct > 0 || !SegmentIo.Direct, "no direct read was exercised");
+
+        // Vectors: elements of the vector; a conv weight [channels, 1, taps] by its channels' taps.
+        var plain = new WeightLoader(store);
+        var vec = store.ResolveWidened(Op("tp.vec")).Values;
+        Assert.Equal(Bits(CutVector(vec, rowRanges)),
+            Bits(plain.WithSlices(new Dictionary<OperandRef, TensorSlice> { [Op("tp.vec")] = rowRanges }).Vector(Op("tp.vec"), rowRanges.Count)));
+        var convSlice = new TensorSlice(false, [new(2 * 4, 3 * 4), new(10 * 4, 5 * 4)]);
+        var conv = store.ResolveWidened(Op("tp.conv")).Values;
+        Assert.Equal(Bits(CutVector(conv, convSlice)),
+            Bits(plain.WithSlices(new Dictionary<OperandRef, TensorSlice> { [Op("tp.conv")] = convSlice }).Vector(Op("tp.conv"), convSlice.Count)));
+
+        // A cut a 4-bit format cannot take is known before any read.
+        var offBlock = new TensorSlice(true, [new(0, 16), new(40, 8)]);
+        Assert.Contains("block", plain.SliceRefusal(Op("tp.mxfp4"), offBlock));
+        Assert.Contains("block", plain.SliceRefusal(Op("tp.nvfp4"), offBlock));
+        Assert.Null(plain.SliceRefusal(Op("tp.bf16"), offBlock));
+        Assert.Throws<UnsupportedOperatorException>(() =>
+            plain.WithSlices(new Dictionary<OperandRef, TensorSlice> { [Op("tp.nvfp4")] = offBlock }).ReadAsDevice(Op("tp.nvfp4"), rows, offBlock.Count));
+
+        // Block-scaled FP8 (widened on the managed path), several row and column ranges.
+        string fp8Dir = QuantisedCheckpointTests.Encode(dir);
+        using var fp8Container = Vindex3Container.Open(fp8Dir);
+        using var fp8Store = fp8Container.CreateOperandStore();
+        var q = new OperandRef("target.decoder_stack", "3.self_attn.q_proj.weight");
+        Assert.Equal(Amql.Safetensors.Dtype.F8_E4M3, fp8Store.DtypeOf(q.ObjectId, q.TensorName));
+        var shape = fp8Store.ShapeOf(q.ObjectId, q.TensorName);
+        int fr = (int)shape[0], fc = (int)shape[1];
+        var fp8Whole = new WeightLoader(fp8Store).ReadAsDevice(q, fr, fc).Values;
+        foreach (var slice in new[]
+        {
+            new TensorSlice(false, [new(0, 2), new(5, 3), new(fr - 1, 1)]),
+            new TensorSlice(true, [new(0, fc / 4), new(fc / 2, fc / 4)]),
+        })
+        {
+            var cut = new WeightLoader(fp8Store).WithSlices(new Dictionary<OperandRef, TensorSlice> { [q] = slice });
+            int sr = slice.Columns ? fr : slice.Count, sc = slice.Columns ? slice.Count : fc;
+            Assert.Equal(Bits(Cut(fp8Whole, fr, fc, slice)), Bits(cut.ReadAsDevice(q, sr, sc).Values));
+        }
     }
 
     [Fact]
@@ -580,6 +828,70 @@ public class TensorParallelTests
         }
     }
 
+    // The element-wise loop ApplySlicedPatch had before it worked by row spans: the reference.
+    private static void AddSlicedDeltaElementwise(float[] values, float[] delta, int fullRows, int fullCols, TensorSlice slice)
+    {
+        int rows = slice.Columns ? fullRows : slice.Count, cols = slice.Columns ? slice.Count : fullCols;
+        for (int r = 0; r < rows; r++)
+        {
+            long from = slice.Columns ? (long)r * fullCols + slice.Start : (long)(slice.Start + r) * fullCols;
+            long to = (long)r * cols;
+            for (int c = 0; c < cols; c++)
+            {
+                values[to + c] += delta[from + c];
+            }
+        }
+    }
+
+    [Fact]
+    public void A_Sliced_Patch_By_Rows_Is_Bit_Identical_To_The_Element_Loop()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var attn = full.Layers[0].Attention!;
+        var ffn = full.Layers[0].Ffn!.Dense!;
+        var operands = new[] { attn.QProj, attn.OProj, ffn.Up, ffn.Down };
+        var entries = new List<WeightPatchEntry>();
+        foreach (var operand in operands)
+        {
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            // Magnitudes that make every add round.
+            var delta = Enumerable.Range(0, (int)(shape[0] * shape[1])).Select(i => (float)(Math.Sin(i * 0.37) * Math.Pow(10, i % 7 - 3))).ToArray();
+            entries.Add(new WeightPatchEntry(operand.ObjectId, operand.TensorName, shape, delta));
+        }
+        var patch = WeightPatch.FromEntries(entries);
+        var unpatched = new WeightLoader(store);
+        int checkedRows = 0, checkedColumns = 0;
+        foreach (var operand in operands)
+        {
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
+            int rows = (int)shape[0], cols = (int)shape[1];
+            var whole = unpatched.ReadAsDevice(operand, rows, cols).Values;
+            var delta = entries.Single(e => e.TensorName == operand.TensorName && e.ObjectId == operand.ObjectId).Delta;
+            // At offset 0 and past it, whole and partial vector widths, a single row or column.
+            var slices = new[]
+            {
+                new TensorSlice(false, 0, rows / 2), new TensorSlice(false, 3, rows - 5), new TensorSlice(false, rows - 1, 1),
+                new TensorSlice(true, 0, cols / 2), new TensorSlice(true, 7, cols - 20), new TensorSlice(true, cols - 1, 1),
+            };
+            foreach (var slice in slices)
+            {
+                var loader = new WeightLoader(store, patch).WithSlices(new Dictionary<OperandRef, TensorSlice> { [operand] = slice });
+                int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
+                var expected = Cut(whole, rows, cols, slice);
+                AddSlicedDeltaElementwise(expected, delta, rows, cols, slice);
+                var actual = loader.ReadAsDevice(operand, sr, sc).Values;
+                Assert.Equal(expected.Select(BitConverter.SingleToInt32Bits), actual.Select(BitConverter.SingleToInt32Bits));
+                if (slice.Columns) { checkedColumns++; } else { checkedRows++; }
+            }
+        }
+        Assert.Equal(12, checkedRows);
+        Assert.Equal(12, checkedColumns);
+    }
+
     // ── the handshake ────────────────────────────────────────────────────────
 
     private static TpNode Node(string? key, Func<string, string, string?>? resolve = null) =>
@@ -606,6 +918,30 @@ public class TensorParallelTests
         var local = ShardPlanner.Build(Planner.Plan(container, "target", store), [1L << 30, 1L << 30, 1L << 30],
             new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) });
         Assert.Equal(local.Fingerprint, plan.Fingerprint);
+    }
+
+    [Fact]
+    public async Task A_Plan_Of_4_Bit_Weights_Says_It_Defaults_To_Exact_Prefill()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is { Length: > 0 })
+        {
+            return;   // set by whoever runs the tests: no default then
+        }
+        using var dir = new TempDir();
+        string source = Encode(dir, "qwen3");
+        string quantised = Path.Combine(dir.Path, "q");
+        QuantiseContainer.Transform(source, quantised, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest });
+        await using var node = Node("sesame");
+        var plain = await TpCluster.PlanAsync(source, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Empty(plain.Defaults);
+        Assert.DoesNotContain("default:", plain.Describe());
+        var plan = await TpCluster.PlanAsync(quantised, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Equal([TpCluster.QuantisedExactPrefill], plan.Defaults);
+        Assert.Contains("default: exact prefill", plan.Describe());
+        // The JSON (the server's cluster GET) carries it, and it does not change the fingerprint.
+        var back = ShardPlan.FromJson(plan.ToJson());
+        Assert.Equal(plan.Defaults, back.Defaults);
+        Assert.Equal(plan.Fingerprint, back.Fingerprint);
     }
 
     [Fact]
@@ -755,8 +1091,23 @@ public class TensorParallelGpuTests : IDisposable
     private static readonly LinkOptions Tcp = new() { Transport = TransportPreference.TcpOnly, Stripes = 2 };
 
     private readonly string _kvFormat = GpuEngine.RequestedKvFormat;
-    public TensorParallelGpuTests() => GpuEngine.RequestedKvFormat = "f32";
-    public void Dispose() => GpuEngine.RequestedKvFormat = _kvFormat;
+    private readonly Xunit.Abstractions.ITestOutputHelper _output;
+
+    // The largest difference seen by AssertClose in this test (printed at its end).
+    private double _worst;
+    private string _worstWhat = "";
+
+    public TensorParallelGpuTests(Xunit.Abstractions.ITestOutputHelper output)
+    {
+        _output = output;
+        GpuEngine.RequestedKvFormat = "f32";
+    }
+
+    public void Dispose()
+    {
+        GpuEngine.RequestedKvFormat = _kvFormat;
+        _output.WriteLine($"largest logit difference against the single engine: {_worst:G3} ({_worstWhat})");
+    }
 
     private static bool GpuAvailable()
     {
@@ -768,7 +1119,7 @@ public class TensorParallelGpuTests : IDisposable
         return CudaShim.Enabled;
     }
 
-    private static void AssertClose(ReadOnlySpan<float> a, ReadOnlySpan<float> b, string what, double tolerance = 2e-3)
+    private void AssertClose(ReadOnlySpan<float> a, ReadOnlySpan<float> b, string what, double tolerance = 2e-3)
     {
         Assert.Equal(a.Length, b.Length);
         double worst = 0, scale = 1e-6;
@@ -776,6 +1127,10 @@ public class TensorParallelGpuTests : IDisposable
         {
             worst = Math.Max(worst, Math.Abs(a[i] - b[i]));
             scale = Math.Max(scale, Math.Abs(b[i]));
+        }
+        if (worst >= _worst)
+        {
+            (_worst, _worstWhat) = (worst, what);
         }
         Assert.True(worst <= tolerance * Math.Max(1, scale), $"{what}: logits differ by {worst:G3} (largest {scale:G3})");
     }
@@ -786,8 +1141,10 @@ public class TensorParallelGpuTests : IDisposable
         { "qwen3", new[] { 1.0, 1.0 }, null },             // every operator split in two
         { "qwen3", new[] { 1.0, 1.0, 1.0 }, null },        // two KV heads over three nodes: one holds none
         { "qwen3", new[] { 3.0, 1.0 }, null },             // uneven
-        { "qwen3_5-gdn", new[] { 1.0, 1.0 }, null },       // linear attention whole on a node, output gate split per head
-        { "qwen3_5-gdn", new[] { 0.6, 1.0, 1.0 }, null },  // whole operators on the workers
+        { "qwen3_5-gdn", new[] { 1.0, 1.0 }, null },       // linear attention by key head (one each), output gate split per head
+        { "qwen3_5-gdn", new[] { 0.6, 1.0, 1.0 }, null },  // two key heads over three nodes: one holds none of a layer
+        { "qwen3_5-gdn", new[] { 3.0, 1.0 }, null },       // uneven
+        { "qwen3_5-gdn", new[] { 1.0, 1.0 }, "nvfp4" },    // a linear attention's 4-bit row ranges and columns
         { "llama-bias", new[] { 1.0, 1.0 }, null },        // biases added once
         { "gemma4-moe", new[] { 1.0, 1.0, 1.0 }, null },   // routed experts beside a dense FFN, whole
         { "qwen3", new[] { 1.0, 1.0 }, "nvfp4" },          // 4-bit slices with their block scales
@@ -832,6 +1189,14 @@ public class TensorParallelGpuTests : IDisposable
             Assert.Equal(shape.Length - 1, nodes.Sum(n => n.Memberships.Count));
             var tp = cluster.Engine;
             Assert.True(tp.IsDistributed);
+            if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 })
+            {
+                // 4-bit weights: exact prefill by default, on every node (mirrored), and a session over it starts so.
+                Assert.Equal(fp4 is not null, tp.ExactPrefill);
+                Assert.Equal(fp4 is not null, cluster.Plan.Defaults.Count > 0);
+                using var defaulted = cluster.OpenSession();
+                Assert.Equal(fp4 is not null, defaulted.ExactGpuPrefill);
+            }
             using var session = new DecodeSession(plan, store);
             var local = session.DeviceEngine()!;
             Assert.False(local.IsDistributed);
@@ -859,6 +1224,20 @@ public class TensorParallelGpuTests : IDisposable
                     AssertClose(la, lb, $"{family}: step {step} after {length}");
                     Assert.Equal(Sampler.ArgMax(lb), Sampler.ArgMax(la));
                     token = Sampler.ArgMax(lb);
+                }
+                if (length == 700)
+                {
+                    // A fork carries every node's state (KV, recurrent state, conv history): the
+                    // fork and its source then go their own ways.
+                    var fa = tp.Fork(a);
+                    var fb = local.Fork(b);
+                    for (int step = 0; step < 2; step++)
+                    {
+                        AssertClose(tp.Step(new[] { fa }, [ids[step]])[0], local.Step(new[] { fb }, [ids[step]])[0], $"{family}: fork, step {step}");
+                        AssertClose(tp.Step(new[] { a }, [ids[step + 3]])[0], local.Step(new[] { b }, [ids[step + 3]])[0], $"{family}: fork's source, step {step}");
+                    }
+                    tp.Release(fa);
+                    local.Release(fb);
                 }
                 if (length == 5)
                 {
@@ -911,6 +1290,9 @@ public class TensorParallelGpuTests : IDisposable
             // The workers did take part: every one holds something here, and operators were exchanged.
             Assert.All(Enumerable.Range(1, shape.Length - 1), n => Assert.True(cluster.Plan.HoldsAny(n), $"node {n} holds nothing"));
             Assert.True(cluster.ExchangeStats.Count > 0);
+            // Linear attention is divided by key heads, not placed whole.
+            Assert.All(cluster.Plan.Operators.Where(o => !o.Ffn && plan.Layers[o.Layer].LinearAttention is not null), o => Assert.True(o.Divisible, o.What));
+            _output.WriteLine(cluster.Plan.Describe());
 
             // What a distributed engine cannot do, it refuses by name.
             var probe = tp.NewSequence();
@@ -939,6 +1321,157 @@ public class TensorParallelGpuTests : IDisposable
         }
         // Released: the nodes hold nothing.
         Assert.All(nodes, n => Assert.Empty(n.Memberships));
+    }
+
+    /// <summary>A coordinator's links with no worker behind them: every partial is read from
+    /// <see cref="Partial"/> (or a node's own buffer in <see cref="ByNode"/>), which the test may
+    /// move; partials of several workers come in node order or, with <see cref="Reverse"/>, the other way.</summary>
+    private sealed class MovableInboxLinks(int bytes) : ITpCoordinatorLinks
+    {
+        private int _id;
+        public IntPtr Outbox { get; } = GpuEngine.HostAlloc(bytes);
+        public IntPtr Partial { get; set; }
+        public IntPtr[]? ByNode { get; set; }
+        public bool Reverse { get; set; }
+        public int NextSequenceId() => ++_id;
+        public void Call(in TpCall call) { }
+        public IntPtr SendData => Outbox;
+        public void Send(int layer, bool ffn, int rows, int[] holders) { }
+        public IntPtr Receive(int node, int layer, bool ffn, int rows) => PartialData(node);
+        public IntPtr PartialData(int node) => ByNode?[node] ?? Partial;
+        public int ReceiveAny(int[] nodes, bool[] received, int layer, bool ffn, int rows)
+        {
+            int k = Reverse ? Array.LastIndexOf(received, false, nodes.Length - 1) : Array.IndexOf(received, false, 0, nodes.Length);
+            received[k] = true;
+            return k;
+        }
+        public void Fault(Exception cause) { }
+        public void EndPass() { }
+    }
+
+    [Fact]
+    public void Partials_Of_Several_Workers_Sum_Alike_In_Any_Order_Of_Arrival()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var options = new ShardOptions { PlannedContext = 256, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) };
+        long total = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
+        var plan = ShardPlanner.Build(full, [total, total, total], options);
+        Assert.Contains(Enumerable.Range(0, plan.Layers), l => plan.Holders(l, ffn: true).Count() == 2);
+        int count = GpuEngine.ChunkRowsFor(full) * full.HiddenSize;
+        var links = new MovableInboxLinks(count * 4);
+        // Each worker's partial its own values, of magnitudes whose sums round differently by order.
+        var buffers = new IntPtr[3];
+        try
+        {
+            for (int n = 1; n < 3; n++)
+            {
+                buffers[n] = GpuEngine.HostAlloc(count * 4);
+                int node = n;
+                Marshal.Copy(Enumerable.Range(0, count).Select(i => (float)(Math.Sin(i * 0.7 + node) * Math.Pow(10, (i + node) % 5 - 3))).ToArray(),
+                    0, buffers[n], count);
+            }
+            links.ByNode = buffers;
+            var slice = ShardSlicer.Slice(full, plan, 0);
+            using var engine = GpuEngine.CreateShard(new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links },
+                slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+            var (ids, _) = ArchZooTests.Golden("qwen3");
+            var prompt = ids.Take(9).ToArray();
+            float[] Run(bool reverse, out float[] step)
+            {
+                links.Reverse = reverse;
+                var seq = engine.NewSequence();
+                var logits = engine.Prefill(seq, prompt);
+                step = engine.Step(new[] { seq }, [Sampler.ArgMax(logits)])[0];
+                step = engine.Step(new[] { seq }, [Sampler.ArgMax(step)])[0];   // a replay of the captured step
+                engine.Release(seq);
+                return logits;
+            }
+            var inOrder = Run(false, out var stepInOrder);
+            var reversed = Run(true, out var stepReversed);
+            Assert.Equal(inOrder.Select(BitConverter.SingleToInt32Bits), reversed.Select(BitConverter.SingleToInt32Bits));
+            Assert.Equal(stepInOrder.Select(BitConverter.SingleToInt32Bits), stepReversed.Select(BitConverter.SingleToInt32Bits));
+        }
+        finally
+        {
+            foreach (var b in buffers)
+            {
+                GpuEngine.HostFree(b);
+            }
+            GpuEngine.HostFree(links.Outbox);
+        }
+    }
+
+    [Fact]
+    public void Captured_Segments_Are_Captured_Again_When_A_Receive_Buffer_Moves()
+    {
+        if (!GpuAvailable() || Environment.GetEnvironmentVariable("AMQL_TP_GRAPHS") is "0")
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen3"), containerDir, "qwen3",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var full = Planner.Plan(container, "target", store);
+        var options = new ShardOptions { PlannedContext = 256, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) };
+        long total = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];
+        var plan = ShardPlanner.Build(full, [total, total], options);
+        Assert.True(plan.HoldsAny(1));
+        int count = GpuEngine.ChunkRowsFor(full) * full.HiddenSize;
+        var links = new MovableInboxLinks(count * 4);
+        IntPtr a = GpuEngine.HostAlloc(count * 4), b = GpuEngine.HostAlloc(count * 4);
+        void Fill(IntPtr at, float value) => Marshal.Copy(Enumerable.Repeat(value, count).ToArray(), 0, at, count);
+        try
+        {
+            Fill(a, 0f);
+            Fill(b, 0f);
+            links.Partial = a;
+            var slice = ShardSlicer.Slice(full, plan, 0);
+            using var engine = GpuEngine.CreateShard(new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links },
+                slice.Plan, new WeightLoader(store).WithSlices(slice.Slices));
+            var (ids, _) = ArchZooTests.Golden("qwen3");
+            var seq = engine.NewSequence();
+            engine.Reserve(seq, 64);   // no cache growth (which captures again on its own) in what follows
+            int token = Sampler.ArgMax(engine.Prefill(seq, ids.Take(5).ToArray()));
+            token = Sampler.ArgMax(engine.Step(new[] { seq }, [token])[0]);
+            Assert.Equal(1, engine.TpCaptures);
+            token = Sampler.ArgMax(engine.Step(new[] { seq }, [token])[0]);
+            Assert.Equal(1, engine.TpCaptures);   // replayed
+
+            // The partial moves; the old buffer would poison a replay that still read it.
+            Fill(a, float.NaN);
+            links.Partial = b;
+            var moved = engine.Step(new[] { seq }, [token])[0];
+            Assert.All(moved, v => Assert.True(float.IsFinite(v)));
+            Assert.Equal(2, engine.TpCaptures);
+
+            // And the replays do read the partial: poisoned where it now is, the logits are too.
+            engine.Step(new[] { seq }, [Sampler.ArgMax(moved)]);
+            Assert.Equal(2, engine.TpCaptures);
+            Fill(b, float.NaN);
+            var poisoned = engine.Step(new[] { seq }, [Sampler.ArgMax(moved)])[0];
+            Assert.Equal(2, engine.TpCaptures);
+            Assert.Contains(poisoned, float.IsNaN);
+            engine.Release(seq);
+        }
+        finally
+        {
+            GpuEngine.HostFree(a);
+            GpuEngine.HostFree(b);
+            GpuEngine.HostFree(links.Outbox);
+        }
     }
 
     [Fact]

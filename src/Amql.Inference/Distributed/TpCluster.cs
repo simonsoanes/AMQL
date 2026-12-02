@@ -232,7 +232,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         var connected = await ConnectAllAsync(containerPath, options, peers, key, ct).ConfigureAwait(false);
         try
         {
-            return BuildPlan(full, store, patch, options, connected, plannedContext);
+            return BuildPlan(full, store, patch, options, connected, plannedContext, out _);
         }
         finally
         {
@@ -273,7 +273,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 throw new UnsupportedOperatorException($"tensor parallelism: the device engine cannot run this model ({why})");
             }
             connected = await ConnectAllAsync(containerPath, options, peers, key, ct).ConfigureAwait(false);
-            var plan = BuildPlan(full, store, patch, options, connected, plannedContext);
+            var plan = BuildPlan(full, store, patch, options, connected, plannedContext, out bool exactPrefill);
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
@@ -310,6 +310,20 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             var slice = ShardSlicer.Slice(full, plan, 0);
             var role = new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links };
             var engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
+            if (exactPrefill)
+            {
+                // Mirrored to every worker (TpCallKind.ExactPrefill), as every later change is.
+                try
+                {
+                    engine.ExactPrefill = true;
+                }
+                catch
+                {
+                    engine.Dispose();
+                    throw;
+                }
+                engine.ExactPrefillByDefault = true;
+            }
             var nodes = new List<TpNodeStatus> { new(0, "local", Environment.MachineName, plan.Capacities[0], plan.Bytes[0], "") };
             nodes.AddRange(connected.Select(p => new TpNodeStatus(p.Node, p.Address, p.Link.Peer.Node, plan.Capacities[p.Node], plan.Bytes[p.Node], p.Link.Description)));
             formed = new TpCluster(id, container, store, full, plan, links, engine, nodes) { Patch = patch };
@@ -349,7 +363,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
     }
 
     private static ShardPlan BuildPlan(ComponentOpPlan full, OperandStore store, WeightPatch? patch, TpClusterOptions options,
-        IReadOnlyList<TpPeerLink> connected, long plannedContext)
+        IReadOnlyList<TpPeerLink> connected, long plannedContext, out bool exactPrefill)
     {
         long coordinator = options.CoordinatorCapacityBytes ?? Math.Max(0, GpuEngine.DeviceMemory().Free - options.ReserveBytes);
         var capacities = new long[connected.Count + 1];
@@ -358,14 +372,50 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             capacities[p.Node] = p.Capacity;
         }
-        return ShardPlanner.Build(full, capacities, new ShardOptions
+        // Whether any operator the plan places has 4-bit weights (seen as the planner counts them).
+        bool fourBit = false;
+        var bytesOf = DeviceBytes(store, patch);
+        var plan = ShardPlanner.Build(full, capacities, new ShardOptions
         {
             PlannedContext = plannedContext,
             PlannedSequences = Math.Max(1, options.PlannedSequences),
             KvFormat = options.KvFormat ?? GpuEngine.RequestedKvFormat,
             VocabularyUnitRows = options.VocabularyUnitRows,
-            BytesOf = DeviceBytes(store, patch),
+            BytesOf = operand =>
+            {
+                fourBit = fourBit || FourBit(store, operand);
+                return bytesOf(operand);
+            },
+            SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
         });
+        exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
+        if (exactPrefill)
+        {
+            plan.Defaults = [QuantisedExactPrefill];
+        }
+        return plan;
+    }
+
+    /// <summary>
+    /// The default a cluster of a model with 4-bit weights takes, unless <c>AMQL_GPU_PREFILL</c> is set:
+    /// exact (f32) prompt projections on every node. With the BF16-rounded prompt GEMMs a split rounds
+    /// differently from one engine, and a 4-bit model's greedy text drifted from the single engine's
+    /// over three nodes; exact prefill alone brought it back (docs/tensor-parallel.md, Measured).
+    /// </summary>
+    internal const string QuantisedExactPrefill =
+        "exact prefill (f32 prompt projections), because the weights are 4-bit; AMQL_GPU_PREFILL=bf16 or =f32 chooses";
+
+    private static bool FourBit(OperandStore store, OperandRef operand)
+    {
+        try
+        {
+            return store.ContainsTensor(operand.ObjectId, operand.TensorName)
+                && store.DtypeOf(operand.ObjectId, operand.TensorName) == Amql.Safetensors.Dtype.FP4;
+        }
+        catch (ContainerException)
+        {
+            return false;
+        }
     }
 
     private static async Task<List<TpPeerLink>> ConnectAllAsync(string containerPath, TpClusterOptions options, IReadOnlyList<TpPeer> peers, string key,
@@ -481,8 +531,10 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             throw new TpException($"node {p.Node} ({p.Address}) could not join: {System.Text.Encoding.UTF8.GetString(body)}");
         }
-        // Sized at the join for the node's replies, a divided head's logits included
-        // (TpWire.ReplyBufferBytes); captured segments hold its address.
+        // The receive buffers are allocated once, here, and never replaced for the cluster's life
+        // (nor is the send buffer): a captured step's segments hold their addresses, and
+        // GpuEngine.StepSegments records them at capture and captures again if one differs.
+        // Sized for the node's replies, a divided head's logits included (TpWire.ReplyBufferBytes).
         p.Inbox = TpWire.Allocate(inboxBytes);
         p.InboxRegion = p.Link.Register(p.Inbox);
         p.Remote = await p.Link.ExchangeAsync(p.InboxRegion, ct).ConfigureAwait(false);

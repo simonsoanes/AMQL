@@ -45,22 +45,14 @@ public sealed record ShardOperator(int Layer, bool Ffn, string What, bool Divisi
     public string Label => $"{Layer}.{(Ffn ? "ffn" : "mixer")}";
 }
 
-/// <summary>The divisions of the second round (docs/tensor-parallel.md, "Second round") a
-/// plan may use. Inference allows them all; training allows none, so its plans are the
-/// first round's.</summary>
+/// <summary>The divisions of the second round (docs/tensor-parallel.md) a plan may make: an
+/// operator whose division is not allowed is placed whole, as in the first round.</summary>
 [Flags]
 public enum ShardDivisions
 {
-    /// <summary>Routed experts by expert.</summary>
     Experts = 1,
-
-    /// <summary>Indexed attention by head.</summary>
     IndexedAttention = 2,
-
-    /// <summary>Linear attention by head.</summary>
     LinearAttention = 4,
-
-    /// <summary>The head (and a tied embedding) by vocabulary rows.</summary>
     Vocabulary = 8,
 }
 
@@ -87,10 +79,16 @@ public sealed class ShardOptions
     /// vocabularies take fewer).</summary>
     public int VocabularyUnitRows { get; init; } = ShardPlan.VocabularyUnitRows;
 
-    /// <summary>The second round's divisions this plan may use (all, for inference; training
-    /// passes none).</summary>
+    /// <summary>Which second-round divisions the plan may make (every one, for inference;
+    /// training passes none, so its plans keep those operators whole).</summary>
     public ShardDivisions Divisions { get; init; } =
         ShardDivisions.Experts | ShardDivisions.IndexedAttention | ShardDivisions.LinearAttention | ShardDivisions.Vocabulary;
+
+    /// <summary>Why a stored tensor cannot be served as a slice, or null when it can
+    /// (<see cref="WeightLoader.SliceRefusal"/>); the planner asks before it divides an operator of
+    /// the second round and places it whole with the reason otherwise. Null: every cut is taken.</summary>
+    [JsonIgnore]
+    public Func<OperandRef, TensorSlice, string?>? SliceRefusal { get; init; }
 
     /// <summary>Positions a sequence's KV cache is planned for (a node's attention share
     /// includes its heads' cache at this length).</summary>
@@ -205,6 +203,10 @@ public sealed class ShardPlan
     /// nodes that agree on it hold complementary shards.</summary>
     public string Fingerprint { get; }
 
+    /// <summary>Settings the coordinator chose for this cluster by default (not part of the
+    /// fingerprint), each as a line for people, e.g. a precision applied because the weights are 4-bit.</summary>
+    public IReadOnlyList<string> Defaults { get; internal set; } = [];
+
     public OperatorShard Mixer(int layer, int node) => Mixers[layer][node];
 
     public OperatorShard Ffn(int layer, int node) => Ffns[layer][node];
@@ -280,6 +282,10 @@ public sealed class ShardPlan
             sb.AppendLine(CultureInfo.InvariantCulture,
                 $"  node {n}{(n == 0 ? " (coordinator)" : "")}: {Gb(Bytes[n])} of {Gb(Capacities[n])} ({100.0 * Bytes[n] / Math.Max(1, Capacities[n]):F0}%)");
         }
+        foreach (string line in Defaults)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  default: {line}");
+        }
         if (Head is { } divided)
         {
             string pieces = divided.EmbeddingOnDevice ? "norms, embedding" : "norms";
@@ -343,6 +349,7 @@ public sealed class ShardPlan
         public List<List<int[]>> Mixers { get; set; } = [];
         public List<List<int[]>> Ffns { get; set; } = [];
         public string Fingerprint { get; set; } = "";
+        public List<string> Defaults { get; set; } = [];
 
         // A divided head (absent in a plan without one).
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -375,6 +382,7 @@ public sealed class ShardPlan
         Mixers = Mixers.Select(r => r.Select(Encode).ToList()).ToList(),
         Ffns = Ffns.Select(r => r.Select(Encode).ToList()).ToList(),
         Fingerprint = Fingerprint,
+        Defaults = [.. Defaults],
         HeadOperator = Head?.Operator,
         Head = Head?.Shards.Select(Encode).ToList(),
         HeadRows = Head?.Rows ?? 0,
@@ -397,6 +405,7 @@ public sealed class ShardPlan
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");
         }
+        plan.Defaults = dto.Defaults ?? [];
         return plan;
     }
 }

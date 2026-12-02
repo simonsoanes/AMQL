@@ -340,6 +340,10 @@ public sealed class DecodeSession : IDisposable
         _gpuRefused = false;
         GpuRefusal = null;
         _onGpu = false;
+        if (engine.ExactPrefillByDefault && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 })
+        {
+            ExactGpuPrefill = true;   // the cluster's default (a distributed model with 4-bit weights), unless set
+        }
     }
 
     /// <summary>Releases the device engine's memory.</summary>

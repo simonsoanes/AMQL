@@ -610,5 +610,6 @@ internal sealed class TpJoin
         FfnUnitRows = FfnUnitRows,
         VocabularyUnitRows = VocabularyUnitRows,
         BytesOf = TpCluster.DeviceBytes(store, patch),
+        SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
     };
 }

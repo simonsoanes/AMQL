@@ -46,6 +46,7 @@ public partial class ServerPage : UserControl
         RamSlider.Maximum = Math.Max(4, Math.Floor(SystemInfo.TotalRamBytes / (double)(1L << 30)));
         LoadSettings();
         _loading = false;
+        InitClusters();
 
         ServerController.Instance.PropertyChanged += OnServerChanged;
         ServerController.Instance.ConsoleLine += OnConsoleLine;
@@ -413,6 +414,16 @@ public partial class ServerPage : UserControl
         explore.Click += (_, _) => ((ExplorerPage)_shell.Navigate("explorer")).Open(m.Path);
         DockPanel.SetDock(explore, Dock.Right);
         row.Children.Add(explore);
+        var across = new Button
+        {
+            Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },
+            ToolTip = m.Kind == ModelKind.Chat ? "Run across servers…" : "Only chat models run across servers",
+            IsEnabled = m.Kind == ModelKind.Chat,
+            Margin = new Thickness(6, 0, 0, 0),
+        };
+        across.Click += (_, _) => RunAcrossServers(m);
+        DockPanel.SetDock(across, Dock.Right);
+        row.Children.Add(across);
 
         var check = new CheckBox { IsChecked = served?.Enabled == true, IsEnabled = servable, VerticalAlignment = VerticalAlignment.Center };
         var label = new StackPanel { Orientation = Orientation.Horizontal };

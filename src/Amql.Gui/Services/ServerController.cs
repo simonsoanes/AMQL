@@ -139,9 +139,9 @@ public sealed class ServerController : INotifyPropertyChanged
             return;
         }
         var models = profile.Models.Where(m => m.Enabled && Directory.Exists(m.Path)).ToList();
-        if (models.Count == 0)
+        if (models.Count == 0 && !profile.Cluster.AcceptJoins)
         {
-            throw new InvalidOperationException("Choose at least one model to load.");
+            throw new InvalidOperationException("Choose at least one model to load (or accept cluster joins, under Clusters, to start with none).");
         }
         if (models.GroupBy(m => m.EffectiveId, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } dup)
         {
@@ -154,8 +154,12 @@ public sealed class ServerController : INotifyPropertyChanged
         }
 
         var tool = ToolLocator.Require(ToolLocator.Server);
-        string configPath = WriteConfig(models);
-        var argv = new List<string>(tool.PrefixArguments) { "--config", configPath };
+        var argv = new List<string>(tool.PrefixArguments);
+        if (models.Count > 0)
+        {
+            argv.Add("--config");
+            argv.Add(WriteConfig(models));
+        }
         argv.AddRange(Arguments(profile));
 
         var psi = new ProcessStartInfo
@@ -176,6 +180,11 @@ public sealed class ServerController : INotifyPropertyChanged
         if (!string.IsNullOrWhiteSpace(profile.ApiKey))
         {
             psi.Environment["AMQL_API_KEY"] = profile.ApiKey.Trim();
+        }
+        // The cluster key goes in the environment, never on the command line (which the page shows and the OS lists).
+        foreach (var (name, value) in ClusterModel.ServerEnvironment(profile.Cluster, AppSettings.Folder))
+        {
+            psi.Environment[name] = value;
         }
         LastCommandLine = Quote(tool.FileName) + " " + string.Join(' ', argv.Select(Quote));
 
@@ -414,8 +423,28 @@ public sealed class ServerController : INotifyPropertyChanged
             a.Add("--memory-pack");
             a.Add(pack);
         }
+        a.AddRange(ClusterModel.ServerArguments(p.Cluster));
         a.AddRange(SplitArguments(p.ExtraArguments));
         return a;
+    }
+
+    /// <summary>A model as a --config entry, which is also the body of PUT /v1/models/{id}.</summary>
+    public static JsonObject ModelEntry(ServedModel m)
+    {
+        var o = new JsonObject
+        {
+            ["id"] = m.EffectiveId,
+            ["path"] = Path.GetFullPath(m.Path),
+        };
+        if (m.Adapters.Count > 0) o["adapters"] = new JsonArray(m.Adapters.Select(x => (JsonNode?)Path.GetFullPath(x)).ToArray());
+        if (m.Format is { Length: > 0 } f) o["format"] = f;
+        if (m.MaxContext.Trim() is { Length: > 0 } context) o["max_context"] = context;
+        if (m.Think is { } think) o["think"] = think;
+        if (m.MaxTokens is { } mt) o["max_tokens"] = mt;
+        if (m.Temperature is { } t) o["temperature"] = t;
+        if (m.TopP is { } tp) o["top_p"] = tp;
+        if (m.TopK is { } tk) o["top_k"] = tk;
+        return o;
     }
 
     /// <summary>Writes the models as an amql-server --config file and returns its path.</summary>
@@ -424,20 +453,7 @@ public sealed class ServerController : INotifyPropertyChanged
         var array = new JsonArray();
         foreach (var m in models)
         {
-            var o = new JsonObject
-            {
-                ["id"] = m.EffectiveId,
-                ["path"] = Path.GetFullPath(m.Path),
-            };
-            if (m.Adapters.Count > 0) o["adapters"] = new JsonArray(m.Adapters.Select(x => (JsonNode?)Path.GetFullPath(x)).ToArray());
-            if (m.Format is { Length: > 0 } f) o["format"] = f;
-            if (m.MaxContext.Trim() is { Length: > 0 } context) o["max_context"] = context;
-            if (m.Think is { } think) o["think"] = think;
-            if (m.MaxTokens is { } mt) o["max_tokens"] = mt;
-            if (m.Temperature is { } t) o["temperature"] = t;
-            if (m.TopP is { } tp) o["top_p"] = tp;
-            if (m.TopK is { } tk) o["top_k"] = tk;
-            array.Add(o);
+            array.Add(ModelEntry(m));
         }
         Directory.CreateDirectory(AppSettings.Folder);
         string path = Path.Combine(AppSettings.Folder, "server-models.json");

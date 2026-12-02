@@ -300,6 +300,33 @@ in two sentences why the sky is blue.", 60 greedy tokens on the single engine an
 | gemma-4-26b-a4b-nvfp4-gptq (routed experts whole, NVFP4 slices) | 2 | 60/60 | 0.43 | 30/30, 0 | 474 / 41.0 | 423 |
 | | 3 | 57/60 | 0.43 | 60/60, 1e-4 | 352 / 33.1 | 505 |
 
+**Which setting the 4-bit model needs** (2026-12-02, the same method: `tp-check.ps1 -NoBench`, the
+single engine and the cluster under the same environment, gemma-4-26b-a4b-nvfp4-gptq; "defaults"
+here is before the default below existed):
+
+| Setting | 2 nodes (`0`) | 3 nodes (`0,0`) |
+|---|---|---|
+| defaults (BF16-rounded prompt GEMMs, FP16 KV) | 60/60, top logit 0.433 | 57/60, 0.428 |
+| exact prefill alone (`AMQL_GPU_PREFILL=f32`, FP16 KV) | 60/60, 0.0012 | **60/60, 0.005** |
+| f32 KV alone (`AMQL_KV_FORMAT=f32`) | 60/60, 0.153 | 57/60, 0.363 |
+| both | 60/60, 0.0001 | 60/60, 0.0001 |
+
+The divergence comes from the prompt's rounding, not the cache's, so exact prefill alone is the
+smallest setting that gives 60/60, and FP16 KV (half f32's cache) is kept. **A distributed model
+with 4-bit weights now defaults to exact prefill** on every node (the coordinator sets it and the
+setting is mirrored, as any change of it is), unless `AMQL_GPU_PREFILL` is set; the plan says so
+(`ShardPlan.Defaults`: a `default:` line in `Describe`, `--tp-plan` and the server's cluster GET,
+`defaults` in its JSON; `tp: default: …` on the command line), and a session over the cluster's
+engine starts with it. Exact prefill costs prompt speed (FP32 SGEMM instead of BF16 tensor cores);
+it was not benchmarked here.
+
+With the default and no environment set, the clusters give the exact-prefill single engine's text:
+60/60 on 2 and on 3 nodes (top logit 0.0012 and 0.005, as above). Note what that is compared with:
+a single engine at *its* default (BF16 prompt GEMMs) gives other text from token 57 on, so against
+it both clusters now read 57/60 (top logit 0.338), where the 2-node cluster read 60/60 before. The
+default makes a cluster agree with one engine at exact prefill, whatever the split, not with one
+engine at BF16.
+
 Batches work as on one engine; the 4B over two nodes: 31.9 / 61.2 / 109.5 / 174.3 tok/s for 1 / 2 /
 4 / 8 sequences (one engine: 172 / 323 / 579 / 690).
 
@@ -627,6 +654,18 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
   measured; a distributed model with 4-bit weights then defaults to that setting unless the user
   set one, and the plan says so.
 
+**The smaller points, built (2026-12-02).** Sliced patches add by row spans (a test keeps the old
+element loop and compares bit patterns). Partials of an operator with two or more worker holders
+are staged as they come (`ReceiveAny`) and added in node order; the copies are launched by the host
+action, so captured segments hold the same launches whatever the order (a GPU test: arrival in node
+order and in reverse give bit-identical logits). Measured on three processes on the one RTX 5090
+(`--tp-local 0,0`, bench pp64/tg128, two rounds interleaved), it gains nothing beyond noise: 0.8B
+tg128 43.5 / 42.7 tok/s before, 44.5 / 41.2 after, an exchange 421 / 420 µs before, 395 / 428
+after; 4B 25.6 / 27.6 before, 24.9 / 27.6 after, 561 / 510 µs before, 575 / 496 after. On one GPU
+the workers' partials come close together, so there is little to overlap. Captured segments record
+the link buffers' addresses and are captured again if one differs (a GPU test moves an inbox). The
+4-bit default is in [Measured](#measured).
+
 ### Rules for this round
 
 - **The local path is still untouched:** `scripts/tp-local-path-check.sh` before and after, same
@@ -638,6 +677,202 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
   reviewed. Dividing experts, linear attention and the vocabulary in training is separate work,
   done under the training review rules after the inference side is accepted.
 - The protocol's magic becomes `AMQLTP03`.
+
+## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
+
+A cluster must survive being started in any order and a node being restarted, without anybody
+calling the API again and without any process exiting. The rule is **desired state**: a model that
+was asked to be loaded across nodes stays wanted until someone unloads it or removes its
+distribution, and the coordinator keeps trying to bring it to that state.
+
+### The coordinator
+
+- **A distributed model never fails the start.** If its nodes cannot be reached, refuse, or lack
+  room when the server starts (or when the model is loaded), the model goes to the state `waiting`
+  with the reason, and the server carries on serving everything else.
+- **Retry:** while a model is wanted and not formed, the coordinator tries again in the background:
+  1 s, doubling to 30 s, with jitter; a change in any node's reachability (the probe below, run with
+  each attempt) is logged once, not every attempt. A request for a waiting model gets 503
+  `model_waiting_for_cluster` with `Retry-After` and the reason; it does not block for the retry.
+- **A cluster that ends** (a node lost or restarted, a pass failed) fails the requests in flight as
+  now, frees every shard it can reach, and puts the model back to `waiting`: the same retry forms
+  it again when every node is back. No request is needed to trigger it.
+- **Refusals that cannot heal by waiting** (another build, a container that differs, a key the node
+  does not hold) are retried at the 30 s rate and reported as such, since an operator may fix the
+  node; they never stop the server.
+- **Explicit actions end the wanting:** unload, delete, or removing the distribution.
+  `POST /v1/models/{id}/cluster/retry` tries now.
+
+### The member
+
+- A restarted node holds nothing and needs nothing but its listen address and key (its start
+  settings); it is joined again by the coordinator's retry.
+- A join for a model from a coordinator replaces a membership the node still holds for the same
+  model from that coordinator's previous life (the old link is dead or silent): the old shard is
+  freed first. A restarted coordinator therefore does not have to wait out the 60 s silence.
+- A shard that cannot load (no room after making room) refuses the join; nothing on the node stops.
+
+### Nothing crashes
+
+Every cluster thread (links, heartbeats, the node's accept loop, a worker's run loop, the retry)
+contains its failures: they end that cluster or membership and are logged with the node named.
+Tests kill and restart each side at each point (while idle, mid-prefill, mid-step, during a join,
+during a shard load) and assert the surviving process serves its other models throughout and the
+model returns without intervention.
+
+### Settings that survive a restart
+
+Models and distributions given in `--config` are there at every start. Those made at run time (a
+model added, a distribution set, loaded or not) are written to the server's state file when it has
+one (`--state <file>`; the manager gives each server one) and applied at the next start, after the
+config. Keys are never written to the state file; a key comes from the start settings.
+
+### What the API reports
+
+- `GET /v1/models/{id}`: `state` gains `waiting`; `cluster` gives `state` (`forming`, `ready`,
+  `waiting`), `attempts`, `next_attempt_in_s`, `last_error`, `since`, and per node `address`,
+  `state` (`ready`, `lost`, `unreachable`, `refused`, `failed`), `error`, `capacity`, `bytes`.
+- `POST /v1/cluster/probe` `{"nodes": [...], "key_name"?, "container"?}`: for each node, without
+  joining: `reachable`, `key_ok`, `version`, `same_build`, `device`, `free_bytes`, `has_container`,
+  `error`.
+- `POST /v1/models/{id}/cluster/plan` with a distribution: the shard plan it would get (JSON and
+  text, bytes per node) and the probe's result, changing nothing.
+
+### The manager and the service
+
+The manager's configuration gives a host its cluster settings (listen address, the key by
+reference to a protected file or the environment, capacity) and a model its distribution; it passes
+them to the servers it runs, gives each a state file, and reports each model's cluster state in its
+own API. The service installers (`scripts/service/install-windows.ps1`, `install-linux.sh`) take
+the listen address and key, store the key readable only by the service account, and print the
+firewall rule the cluster port needs (they add it only when asked with a switch). A server the
+supervisor restarts (a crash, an update) comes back into its clusters by the rules above.
+
+### The GUI
+
+In the server page (the window and the terminal view):
+
+- **Servers:** a saved list of other AMQL servers (name, address); each shows reachable, build,
+  device, free memory (the probe).
+- **Run across servers:** on a model: tick servers, optionally give capacities and a context, see
+  the plan (bytes per node, what divides, what is whole) and any problem per node before applying;
+  Apply sets the distribution and loads. Defaults need no typing beyond the ticks.
+- **Status:** each distributed model shows its state, per-node state and bytes, and while waiting
+  the reason and the time to the next attempt; actions: retry now, run locally again (remove the
+  distribution), unload.
+- **This server:** accept cluster joins (listen address), the key (set, never shown), capacity.
+
+Built in AMQL Studio's Server page and its terminal twin; how to use it: [AMQL Studio](amql-studio.md#running-a-model-across-servers).
+### Built: linear attention by head (2026-12-02)
+
+**What exists.**
+
+- `TensorSlice` is a list of ranges along one axis (`Ranges`, `SliceRange`); one range is the old
+  case (`new TensorSlice(columns, start, count)`, `Start`, `Count`), read exactly as before.
+  Ranges keep their order and adjacent ones are joined (a node holding every head reads one range).
+  `Start` of a slice of several ranges throws; `At(i)` maps a slice index to the whole tensor's.
+- Every slicing read path takes several ranges (`WeightLoader.Slices.cs`): stored BF16 and raw
+  NVFP4/MXFP4 rows are that many direct reads (elements and block scales) into one allocation, in
+  order; columns are gathered side by side a block of rows at a time; the managed path (f32, FP8,
+  patched) reads each row range, or cuts each block's columns; vectors and the conv weight (a vector
+  of `channels × taps`, its slice the channels' taps) are cut from the widened vector.
+  `ApplySlicedPatch` keeps its signature; its loop maps indices through `At` (two lines changed).
+- `WeightLoader.SliceRefusal(operand, slice)`: why a stored tensor cannot be served as a slice
+  (a 4-bit column cut off a block boundary, FP4 in a block layout), or null. `ShardOptions.SliceRefusal`
+  carries it to the planner; `TpCluster` and the node's join set it from the store and patch.
+- `ShardDivisions` (`Experts`, `IndexedAttention`, `LinearAttention`, `Vocabulary`; flags) and
+  `ShardOptions.Divisions`, every one by default. Only `LinearAttention` is used here.
+  `TrainShard.PlanOptions` passes `Divisions = 0`: training's plans are unchanged (all 183 `Train*`
+  tests pass as they were).
+- Planner: a linear attention is divisible, a unit a key head with its value heads
+  (`linear attention, 16 key heads of 2 value heads`); bytes per unit are the operator's weights,
+  recurrent state and conv history at the planned sequences, divided by the key heads. It stays
+  whole, with the reason in its label (and so in `--tp-plan`), when the division is not allowed
+  (labelled `linear attention` exactly as before), with one key head, value heads that do not group
+  over the key heads, or a cut the store refuses (each key head's cut is checked; a run of heads is
+  then a run of aligned cuts). `ShardPlanner.WholeLinearAttentionReason` is the check.
+- Slicer (`ShardSlicer.LinearSlices`): key heads `[k0, k0+kn)` own value heads `[k0·r, (k0+kn)·r)`
+  (`r = NumVHeads / NumKHeads`); the node holds the q, k and v rows of the in-projection (three
+  ranges of one tensor), its z rows, a and b rows, its channels of the conv (the same three ranges,
+  times the taps), its A_log and dt-bias entries, the output projection's columns for its value
+  heads; the per-head-dim norm weight whole. Its plan is the operator with `NumKHeads = kn`,
+  `NumVHeads = kn·r`. There is no output-projection bias in this operator.
+- Engine: no change. `StateBytes`, `ConvHistoryBytes`, the per-sequence state, mark/rewind copies,
+  the verify snapshots (`rows × StateBytes`), fork, reset and the batch tables are all sized from
+  the sliced plan's head counts, so a node holds its heads' state and its channels' history only.
+  Linear attention has no window. The kernels are unchanged.
+
+**Checked before building (native source and CPU reference).** `amqe_gdn`/`amqe_gdn_batch` and the
+CPU `RunLinearAttention`: the in-projection row is `[q (nk·kd) | k (nk·kd) | v (nv·vd) | z (nv·vd) |
+b (nv) | a (nv)]`; value head `h` reads key head `h / (nv/nk)` (the reference's repeat-interleave);
+the q/k L2 norm is per key head (one block of `kd` channels); decay and β per value head from its
+own a, b, A_log, dt bias; the recurrent state is `[nv, kd, vd]`, per value head; the gated RMS norm
+is over each value head's `vd` with a weight shared by all heads; the conv is depthwise, its weight
+and history channel by channel. No term crosses heads before the output projection. The chunked
+prefill's tile width (16 or 32 value columns, chosen from `nv·vd/32` against the SM count) changes
+with fewer heads, but each column's sums run in the same order, so a head's output does not depend
+on it.
+
+**Checks.**
+
+- No GPU (`TensorParallelTests`): a slice of three row ranges and one of two column ranges of BF16
+  (the stored bits read straight, and the widened values), f32, raw NVFP4 and MXFP4 (elements and
+  scales, the direct read and the managed one), block-scaled FP8, BF16 and f32 under a patch, a
+  vector and a `[24, 1, 4]` conv weight: each equal, bit for bit, to the same rows/columns cut from
+  the whole read; off-block 4-bit columns refused in advance and at the read. Planner: linear
+  attention divided over 2, 3 and 5 nodes (more nodes than heads: some hold none of a layer), the
+  slices of a head range exactly, whole when not allowed or when a cut is refused (the reason in
+  `Describe`), the same bytes either way. The shard-reading tests now cover qwen3_5-gdn's divided
+  layers (and at NVFP4). 39 CPU tests pass.
+- GPU (`TensorParallelGpuTests`, exact prefill, f32 KV, tolerance 2e-3), qwen3_5-gdn (2 key heads,
+  4 value heads) with linear attention divided: 2 nodes 2.6e-5, 3 nodes (`0.6,1,1`: the coordinator
+  holds no head of layer 0, node 2 none of layer 2) 2.5e-5, uneven (`3,1`) 2.6e-5, NVFP4 2 nodes
+  2.9e-5 — the largest logit difference over prompts of 5 and 700 tokens (two chunks, the chunked
+  recurrence), 4 greedy steps, mark and rewind, a 3-row verify and accepting 2, a fork stepped
+  apart from its source (new), a batch of 3, a `DecodeSession`. The other shapes as before
+  (qwen3 7e-6 to 9e-6, gemma4-moe 5.8e-5, llama-bias 7.5e-6). All 12 pass.
+
+**Real models** (RTX 5090, one GPU, workers by `--tp-local`, loopback TCP, `scripts/tp-check.ps1`
+with defaults — BF16-rounded prompt GEMMs, FP16 KV; bench `--prompt-tokens 64 --steps 128 --repeat
+3`, best of 3). *Before* is the base commit's build (001f28f, linear attention whole), *after* this
+one; per-node bytes are the same in both (the planner balances bytes either way):
+
+| Model | Nodes | Node GB | Greedy 60, before / after | Top logit, before / after | pp64 / tg128 tok/s, before | after | µs an exchange (bench), before / after |
+|---|---|---|---|---|---|---|---|
+| qwen3.5-0.8b | 2 | 0.81 + 0.81 | 60 / 60 | 0.026 / 0.040 | 826 / 50.2 | 861 / 52.1 | 318 / 300 |
+| | 3 | 0.54 × 3 | 60 / 60 | 0.020 / 0.050 | 691 / 42.9 | 867 / 40.4 | 411 / 433 |
+| | 3 uneven (`-,2,1`) | 1.48 + 0.10 + 0.05 | 60 / 60 | 0.031 / 0.049 | 1,126 / 74.1 | 846 / 51.4 | 466 / 402 |
+| qwen3.5-4b | 2 | 4.37 + 4.37 | 60 / 60 | 0.020 / 0.026 | 401 / 33.1 | 433 / 32.7 | 424 / 384 |
+| | 3 | 2.91 × 3 | 60 / 60 | 0.013 / 0.036 | 354 / 28.3 | 281 / 28.1 | 503 / 660 |
+| | 3 uneven (`-,2,1`) | 7.96 + 0.52 + 0.26 | 60 / 60 | 0.061 / 0.047 | 586 / 46.1 | 346 / 32.7 | 528 / 490 |
+
+With `AMQL_GPU_PREFILL=f32 AMQL_KV_FORMAT=f32` (this build, the same six shapes, greedy only): 60
+of 60 tokens equal everywhere and the top logit within the printed 1e-4, so the larger default
+differences after are a different split rounding BF16 prompt GEMMs and FP16 KV differently, not
+an error in the division.
+
+The plans: before, every linear-attention layer is whole on one node (the 4B's 24 of 32 layers,
+the 0.8B's 18 of 24); after, each is divided (0.8B: 16 key heads of 1 value head, `[0, 4) | [4, 16)`
+on two nodes; 4B: 16 key heads of 2, `[0, 14) | [14, 15) | [15, 16)` on the uneven three). On one
+shared GPU dividing does not pay and should not be expected to: every node now takes part in every
+layer's exchange, so the uneven clusters, whose small nodes held whole layers of few operators
+before, now run 2,562 exchanges for 60 tokens instead of 1,525 (0.8B) and are slower (74 → 51 tok/s
+on the 0.8B, 46 → 33 on the 4B). The division is for a model whose linear-attention layers do not
+fit, or should not sit whole, on one card. Forming the 3-node 4B took 11.9 s against 4.0 s before
+(the output projections' column slices are gathered on the host; not investigated further).
+
+**The local path** (`scripts/tp-local-path-check.sh`, base build then this build): the same four
+checksums (`61903d9638b2ebf0`, `0ba346f870114499` decode; `ce620150700a31e1`, `70918af478f94c89`
+profiled). Decode tok/s, 5 runs: 0.8B 637-665 before, 639-666 after; 4B 168.5-169.5 before,
+169.0-170.0 after. Batches of 1/2/4/8: 0.8B 686/1268/1870/1721 before, 684/1273/1876/1727 after;
+4B 171.7/319.5/575.1/685.8 before, 172.4/320.4/574.6/688.6 after. Profiled step 2.75 / 2.76 ms
+(0.8B), 6.65 / 6.68 ms (4B). Only distributed code changed.
+
+**Deviations.** The protocol magic is unchanged (`AMQLTP02`): the plan's fingerprint already
+differs when linear attention is divided, so a node of the previous build refuses the join by
+fingerprint or build. `ShardDivisions` is not carried in the join: both sides use the default, and
+a difference shows as a different fingerprint. Dividing linear attention in training is not done
+(as the rules say).
 
 ### Built: the head and the embedding, by vocabulary (2026-12-02)
 

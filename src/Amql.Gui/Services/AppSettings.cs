@@ -187,6 +187,9 @@ public sealed class ServerProfile
     /// <summary>Stop the server when AMQL Studio closes.</summary>
     public bool StopOnExit { get; set; } = true;
 
+    /// <summary>Clusters: accepting joins, the key (protected), capacity, and the other servers.</summary>
+    public ClusterSettings Cluster { get; set; } = new();
+
     [JsonIgnore]
     public string BaseUrl => $"http://127.0.0.1:{Port}";
 }

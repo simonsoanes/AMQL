@@ -74,7 +74,7 @@ public static class TrainShard
         PlannedSequences = 1,
         KvFormat = "f32",
         FfnUnitRows = 32,
-        Divisions = default,   // none of the second round's: the head and embedding stay on the coordinator
+        Divisions = 0,   // none of the second round's divisions: training's plans stay as reviewed
         BytesOf = operand =>
         {
             if (!store.ContainsTensor(operand.ObjectId, operand.TensorName))

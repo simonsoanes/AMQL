@@ -102,6 +102,56 @@ server's own output for diagnosing a start that fails.
 
 Changes are saved straight away. While the server runs, the page notes that they take effect on restart.
 
+### Running a model across servers
+
+A chat model can be spread over the GPUs of several machines, each running its own AMQL server
+([Clusters](server.md#clusters), [Tensor parallelism](tensor-parallel.md)). The server you start here
+coordinates: it holds a share of the model and the others hold the rest. The **Clusters** card on the Server
+page (the **Clusters** tab in the terminal UI) manages it.
+
+**Once, on every machine:**
+
+1. Open **This server in clusters** and tick **Accept cluster joins**. The listen address (0.0.0.0, every
+   interface) and port (7100) are the defaults; open the port in the firewall for the other machines. With
+   this on, a server may start with no models of its own.
+2. Set the **cluster key**, the same secret on every machine. The key is never shown, logged or written to
+   the settings in clear. On Windows it is kept encrypted with DPAPI for your Windows account (only that
+   account on that machine can read it back); on Linux, where there is no DPAPI, it is kept in
+   `cluster-key` beside the settings, readable by you alone (mode 0600). The server gets it in
+   `AMQL_CLUSTER_KEY` when the app starts it, never on its command line; set while the server runs, it is
+   also set on the server at once (`PUT /v1/cluster/key`, which answers only this machine).
+3. **Capacity** (optional) is what the machine gives a cluster that does not say; empty, it gives its free GPU
+   memory less a reserve.
+4. Start the server.
+
+**On the machine that coordinates:**
+
+1. **Add server** for each other machine: a name for people and its cluster address, `host:port` (its
+   listen address above). Each row shows what the server's probe found: reachable or not, its build and
+   whether it matches this one, its GPU and its free memory. Refresh asks again.
+2. Press the network button beside a chat model under **Models to load** (`c`, or **Across**, in the terminal
+   UI). Tick the servers to use. That is all the typing the default needs: capacities per server, this
+   server's own, and the context to plan for are optional.
+3. The **plan** follows the ticks: the bytes each server would hold of what it gives, what is divided
+   between the servers (attention by KV-head group, FFNs by row blocks) and what one server holds whole, and
+   each server's problem if it has one: unreachable, wrong key, another build, the container missing, not
+   enough room. **The plan, layer by layer** shows the server's own text.
+4. **Apply** sets the distribution and loads the model (`PUT /v1/models/{id}/cluster` with `"load": true`).
+   A model the server does not list yet is added first (`PUT /v1/models/{id}`, with the options set for it
+   on this page). Forming the cluster and loading every share can take minutes.
+
+**Models across servers** then shows each distributed model: its state (`forming`, `ready`, `waiting`), each
+server's state and the bytes it holds, and while it waits, the reason as the server gives it and the time to
+the next attempt. **Retry now** forms it at once, **Run locally** removes the distribution (the model is
+unloaded and loads on this server alone next time) and **Unload** unloads it (its shards are released on
+every server; it stays set to run across them). Below it are the shares this server holds for other
+servers' models. The card reads the server once a second while the page shows, as the Monitor does.
+
+Errors are shown as the server words them. A server of an older build may lack the probe, the plan preview
+or the retry: the card then says so (“this server's version has no cluster probe”), leaves out what needs
+it, and the rest still works: Apply without a preview, and Retry as a load. A server without a CUDA device
+says clusters are not available, with its reason.
+
 ## Monitor
 
 ![Server Monitor](../screenshots/Server%20Monitor.png)
@@ -322,5 +372,6 @@ On Linux `%LOCALAPPDATA%` is `~/.local/share`.
 | What | Where |
 |---|---|
 | Model folders, server setup, playground choices, window position | `%LOCALAPPDATA%\AMQL Studio\settings.json` |
+| The cluster key | in `settings.json` encrypted with DPAPI (Windows); `~/.local/share/AMQL Studio/cluster-key`, mode 0600 (Linux) |
 | The server's model list as last started | `%LOCALAPPDATA%\AMQL Studio\server-models.json` |
 | Tool form values and run history | the open project (`%LOCALAPPDATA%\AMQL Studio\Default.amqlproj` unless you chose another) |
