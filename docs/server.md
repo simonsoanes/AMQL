@@ -23,6 +23,7 @@ doing; everything below applies whichever way it is started.
 | Generative decoder with a chat template | `POST /v1/chat/completions`, `POST /v1/responses`, streaming (SSE) or not, with the reasoning and tools its [template](#chat-templates) writes |
 | Every model | `GET /v1/models`, `GET /v1/models/{id}` (with `capabilities`, and for chat models `context_length`, `tools`, `thinking`, `adapters` and `defaults`), `GET /health` |
 | The server itself | `GET /amql/status`: what it is doing (see [Status](#status)) |
+| Management | `PUT`/`DELETE /v1/models/{id}`, `POST /v1/models/{id}/load`, `/unload` (see [Models at run time](#models-at-run-time)); the cluster routes (see [Clusters](#clusters)) |
 
 A sequence classifier or a bare encoder loads but is offered no endpoint (the log notes `amql-cli classify`).
 
@@ -112,7 +113,151 @@ a second. It returns:
   when generation starts), `decode_tps` (tokens after the first over the time after it) and finish reason.
 
 Health checks, `/v1/models` and status polls are left out of the counts and lists. The endpoint needs the API
-key when one is set.
+key when one is set. Each model also reports its `state` (see below), and `error` when it failed.
+
+## Models at run time
+
+The models a server lists can change while it runs. `--model` and `--config` fill the list at start and load
+each model then, in order, exactly as before (a model that fails to load there stops the start, exit 1); the
+routes below change the same list.
+
+| Route | Body | Answer |
+|---|---|---|
+| `PUT /v1/models/{id}` | a `--config` model entry (`path` required, `id` optional and equal to the route's; `adapters`, `kv_dir`, `max_context`, `format`, defaults, `cluster`), and `"load": true` to load it at once | the model as `GET /v1/models/{id}` gives it; 201 added, 200 replaced |
+| `DELETE /v1/models/{id}` | | `{"id", "object": "model", "deleted": true}` |
+| `POST /v1/models/{id}/load` | | the model, loaded; 503 `model_load_failed` with the reason |
+| `POST /v1/models/{id}/unload` | optional `{"if_idle": true}` | the model, unloaded; 409 `model_busy` with `if_idle` while requests are in flight |
+
+Relative paths in a `PUT` body are taken from the server's working directory. `PUT` on a listed id replaces its
+settings: a loaded model is unloaded (after its requests in flight) and the next load uses the new ones.
+
+`GET /v1/models` and `GET /v1/models/{id}` give each model's `state` and `in_flight` (requests holding it),
+`error` when it failed, and `cluster` when it has a distribution (see [Clusters](#clusters)):
+
+- `unloaded`: listed, nothing held. The next request that names it, or `POST …/load`, loads it.
+- `loading`: its engines are being built (and its cluster formed). Every request for it waits for this one
+  load; none starts a second.
+- `loaded`: serving.
+- `unloading`: it takes no new requests and is freed when those in flight have finished.
+- `failed`: the last load failed, or its cluster ended; `error` says why. The next request tries the load again.
+
+An unloaded model reports what it served when it was last loaded; one never loaded yet reports no capabilities,
+so a request that leaves `model` out is routed only among models whose capabilities are known (start models
+always are). A request that names an unloaded model loads it and is then served; it waits for the load (warming
+included). If it waited on a load that failed it gets 503 `model_load_failed`.
+
+**Unloading with requests in flight.** Unloading never frees an engine a request is using. A request holds its
+model from routing until its response has ended (streamed replies included); an unload marks the model
+`unloading`, so no new request reaches its engines, and frees them once the last hold is released. The `POST`
+returns then. A request that arrives meanwhile waits for the unload to finish and then loads the model again: an
+explicit unload is not a ban, `DELETE` is. With `{"if_idle": true}` an unload is refused instead (409) while any
+request is in flight.
+
+**What is freed.** The batch thread is stopped first (it owns the engine), then the generator's session and its
+device engine (weights, KV cache, graphs), the embedder's session, the adapters, the KV page store (kept state
+is written to disk first, as at shutdown), the operand store and the container. If the batch thread does not
+stop within 10 s its engine is left allocated and the log says so, since freeing it under a running step would
+crash. Von decision and classifier engines hold no device memory of their own and go with the container.
+Whether the device memory really returns to the driver on a CUDA build is still to be checked on a GPU (see
+[Verification](#verification)).
+
+**Authorisation.** These routes, and every route below that changes something, need the API key when one is
+set, as every `/v1` route does. With no key set they answer only callers on this machine (loopback); others get
+403 `management_needs_api_key`. A reverse proxy on the same machine counts as loopback: put a key on a server
+that one forwards to. AMQL Manager forwards only its own list of inference paths, none of these.
+
+## Clusters
+
+A model can be spread over the GPUs of several hosts, the design in [Tensor parallelism](tensor-parallel.md#nodes-and-transport).
+Clustering is a property of a model at run time: each model has a distribution (its node set) or none, and
+loads through the cluster when it has one, on this host alone when not. Models with different node sets and
+local models live side by side.
+
+**This build has no cluster engine.** The server talks to one through a small seam (`IClusterBackend` in
+`src/Amql.Server/ClusterBackend.cs`), and the backend chosen in `ClusterBackends.Create` is `NoClusterBackend`:
+every route in this section answers 501 `cluster_not_available`, `--cluster-listen` and a model's `"cluster"`
+in `--config` stop the start with that error, and the server behaves exactly as before.
+
+### A model's distribution
+
+```jsonc
+// PUT /v1/models/{id}/cluster, or "cluster" in a --config model entry
+{
+  "nodes": ["10.0.0.2:7100", { "address": "10.0.0.3:7100", "capacity": "12GiB" }],
+  "capacity": "8GiB",      // what this host (the coordinator) gives the model; default: its own default
+  "context": 32768,        // tokens of KV cache to plan for; default: the model's context
+  "key_name": "lab",       // one of this host's keys; or "key": "<secret>", the distribution's own
+  "load": true             // PUT only: load now
+}
+```
+
+Sizes are bytes or text (`"12GiB"`, `"512MB"`; GB and GiB are both 2^30). A node's capacity is what it gives
+*this* model; left out, the node gives its default (its free device memory at the join, less a reserve, or its
+`--cluster-capacity`).
+
+- `PUT /v1/models/{id}/cluster` sets it; a loaded model is unloaded (after its requests) so the next load forms
+  the cluster. Answers as `GET`.
+- `GET /v1/models/{id}/cluster`: `model`, `state`, `error`, `distribution` (the nodes, capacities, context,
+  which key: `"own"`, or the key's name, never the secret; `formed`, and each node's `state`, `bytes_held` and
+  `capacity` while formed), and while formed `plan` (the shard plan as JSON) and `plan_text`. 404
+  `no_distribution` when the model has none.
+- `DELETE /v1/models/{id}/cluster` removes it: the model is unloaded (its shards released on every node) and
+  loads on this host alone next time.
+
+At load the coordinator forms the cluster (connects, proves the key, agrees the container and the shard plan,
+loads every node's shard), then builds the model over it as over a local engine: tokenizer, template, adapters
+and batch scheduler as usual. Unloading, deleting the model or removing its distribution releases the shards on
+every node.
+
+**A cluster that ends on its own** (a link drops, a node fails, a member leaves): the model is unloaded after its
+requests in flight, which fail with the engine's error, and is marked `failed` with `cluster ended: <reason>`.
+The next request for it forms the cluster again, and fails with the reason (503 `model_load_failed`) if a node
+is still missing. Nothing retries in the background.
+
+### This host as a node
+
+- `--cluster-listen IP:PORT` opens the node endpoint, so other hosts' coordinators can join this one. Off by
+  default: without it the server opens no cluster port (it can still coordinate its own models).
+- `--cluster-capacity GB`: what this node gives a cluster that does not say.
+- A node accepts a join only when the coordinator proves one of its keys. `--cluster-key KEY` or
+  `AMQL_CLUSTER_KEY` sets the key named `default`; `PUT /v1/cluster/key` `{"key": "<secret>", "name"?: "lab"}`
+  sets one at run time and `DELETE /v1/cluster/key[?name=lab]` clears one (or all). The key routes answer only
+  callers on this machine, whatever the API key. With no key set every join is refused. Named keys let two
+  groups overlap on a node without trusting each other; a distribution names the one it uses (`key_name`), gives
+  its own (`key`), or uses `default`.
+- Keys never appear in an answer or a log line: reports name them, request bodies on these routes are never
+  written to `AMQL_SERVER_DUMP`, and a body that is not JSON is refused without quoting it.
+- `GET /v1/cluster`: `listening` (the node endpoint, or null), `keys` (names only), `coordinating` (each model
+  with a distribution, as `GET /v1/models/{id}/cluster`) and `memberships` (each cluster this host holds a shard
+  of: `id`, `model`, `container`, `coordinator`, `bytes_held`, `capacity`, `key` (name), `since`).
+- `DELETE /v1/cluster/memberships/{id}` leaves one: its shard is freed here and that cluster ends (its coordinator
+  marks the model failed, as above). A link that drops or a coordinator that goes releases a membership after
+  the backend's timeout.
+
+**Memberships and this host's own models.** Being a member never blocks the host's own models; only memory is
+shared. When a join needs room the backend asks the server to unload idle local models, least recently used
+first, one at a time until its device has the room: never a model with a request in flight, never a distributed
+one. They stay listed and load again on their next request. A join that still does not fit is refused with the
+numbers.
+
+**The device gate.** On a CUDA build, models that do not batch take turns on the device through one process-wide
+lock (`ModelHost.DeviceGate`), and a batching model's scheduler holds it around each device call, because the
+kernels stage through process-wide buffers. That is unchanged for local models. A member's shard work on this
+host takes the same lock around each of its device calls (the backend is handed it), so it interleaves with the
+local models a step at a time and never runs beside them. The lock must not be held while waiting on a link:
+two hosts that each coordinate a model the other is a member of would otherwise each hold their lock while
+waiting for the other's shard. The engine releases it around an exchange; that is a requirement on the engine
+behind the seam, which the server cannot enforce.
+
+### The seam
+
+`IClusterBackend` (`StartNodeAsync`, `FormAsync`, `Memberships`, `LeaveAsync`, `MembershipEnded`, `Listening`,
+`Available`) and `IDistributedModel` (`PlanJson`, `PlanText`, `Nodes`, `CreateSession`, `Ended`,
+`ReleaseAsync`) are what the engine is adapted to; `IClusterHost` (`UnloadIdleModelAsync`) and
+`ClusterKeyRing` are what the server gives it. `CreateSession(plan, store)` returns the session the model's
+generator runs on in place of the local one; `ModelHost.Load(..., sessions)` takes it. Wiring an engine in is
+one line, in `ClusterBackends.Create`. The tests drive every route and state through an in-memory backend
+(`ServerModelRegistryTests`).
 
 ## Concurrency
 
@@ -810,3 +955,20 @@ a changed result; not a re-read, nor a search that echoes its pattern over lines
 its tools and when it closes calls, the relation's two forms and its patterns, when a check is owed, and the bound on
 how often a turn is steered. The regeneration itself is the repeated-call guard's and is not run against a model
 there.
+
+`tests/Amql.Tests/ServerModelRegistryTests.cs`, for models at run time and clusters (on the CPU, the tiny
+fixtures, an in-memory cluster backend that records its calls): a model added by `PUT` loads on its first
+request and unloads freeing its engines; `"load": true`, replaced settings; four concurrent requests wait for one
+load, with `loading` visible meanwhile; a failed load reported and tried again; an unload waits for a request in
+flight, which keeps working on its engines, and a request arriving meanwhile loads the model again; `if_idle`
+refused while busy; start models are the same registry; the API key on management routes; every cluster route
+501 without an engine; a distributed model formed at load with the given nodes, capacities, context and key,
+built over the cluster's session, released at unload, local again without its distribution; a cluster that ends
+leaving its model failed with the reason and the next request forming it again; a cluster that cannot form;
+keys set, listed by name and absent from every report; memberships listed and left; room for a join taken from
+the least recently used idle local model, never a busy or distributed one; the config file's distribution.
+
+Not yet checked on a GPU: that unloading a model on a CUDA build returns its device memory. The check: start a
+server with `--model` on a container the GPU engine runs, note the device's used memory (`nvidia-smi
+--query-gpu=memory.used --format=csv`), `POST /v1/models/{id}/unload`, and read it again; then load and unload a
+few times and see that it does not grow.
