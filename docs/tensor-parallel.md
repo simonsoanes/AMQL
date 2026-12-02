@@ -1261,6 +1261,15 @@ classified by a code on the wire (see [Refusal codes](#refusal-codes)).
 Measured on the one RTX 5090, every node a process (`--tp-local`), 2026-12-02; *before* is c6a029c built
 from its own tree.
 
+**Tests and the local path after all of it.** Each class alone: `TensorParallelTests` 67, `TensorParallelVocabularyTests`
+14, `TensorParallelGpuTests` 24, `ServerClusterTests` 3, `ClusterOperationsTests` 13, `ClusterProcessTests` 4,
+`ServerModelRegistryTests` 17, `GpuEngineTests` 42, every `Train*` class 183: all pass. `scripts/tp-local-path-check.sh`,
+c6a029c / this build / c6a029c: the same four checksums every time (`61903d9638b2ebf0`, `0ba346f870114499` decode;
+`ce620150700a31e1`, `70918af478f94c89` profiled); decode best of 5: 0.8B 670.5 / 662.0 / 668.7 tok/s (runs
+650.7-670.5 across all three), 4B 171.5 / 171.6 / 171.2; batches of 1/2/4/8: 0.8B 683/1279/1886/1740,
+689/1269/1894/1755, 686/1282/1893/1751; 4B 173.6/321.8/578.3/692.8, 173.0/320.9/580.0/693.4,
+173.7/322.4/580.7/693.4.
+
 #### Column slices gathered on the device
 
 **Cause.** With `AMQL_LOAD_TIMING=1` and a count added around the gathers, the 3-node qwen3.5-4b
