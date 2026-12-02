@@ -513,6 +513,132 @@ state crosses the wire to the coordinator for a checkpoint** rather than being w
 node, so the checkpoint is one atomic directory in the single-node format and works without a
 shared file system.
 
+## Second round (design, 2026-12-02)
+
+A review of the first version found that whole operators are the ceiling for the models this is
+meant for (linear attention, indexed attention and routed experts in most layers: little divides,
+and one layer's expert stack can exceed a node), that KV paging and speculative decoding are
+refused, that the head and embedding are fixed on the coordinator, and four smaller points. This
+section is the design for all of it. Nothing here names a model family.
+
+### One rule: the coordinator decides, the holders compute
+
+A routed FFN and an indexed attention are sums over an inner dimension once a *selection* is fixed
+(which experts with what weights; which blocks of the past each query reads). The selection is
+computed once, on the coordinator, by the kernels that compute it today, and travels with the
+operator's input as **side data** of the exchange. Every holder computes its part under that
+selection, so no two nodes can choose differently (different cards, different builds of the
+arithmetic), and there is no extra round trip.
+
+An exchange therefore carries: the input rows (f32), and optionally side data (a typed block of
+int32/f32 whose size is fixed by the operator and the row count). The partial comes back as now.
+
+### Routed experts, by expert
+
+- **Units:** experts. A node holds experts `[e0, e0 + n)`: for packed stacks, the matching row
+  ranges of the gate/up and down tensors (and their 4-bit scales and companions); for stacks stored
+  one tensor per expert, those tensors whole. A cut that a stored format cannot take (a block
+  boundary) makes the planner place the stack whole, with the reason printed; it never fails at load.
+- **Coordinator:** holds the router, its scale, the expert scale and selection bias, and every norm
+  of the layer (as training already does; inference no longer sends the residual to a worker and
+  lets it norm). It runs the routing kernel as now and sends each holder the experts' input and the
+  selection: per row, `TopK` expert indices and their final weights (every policy's normalisation
+  and scale applied).
+- **Holder:** runs the expert kernel over its own stack with the selection restricted to its range
+  (indices re-based, pairs outside its range skipped, not computed at weight zero) and returns
+  `Σ weight · expert(x)` over its pairs, before the routed-out norm. Rows that select none of its
+  experts give zero.
+- **Join:** the coordinator adds the partials, then the routed-out norm, the dense branch and the
+  post norm as on one engine.
+- **A dense FFN beside the experts, a shared expert:** the dense FFN is its own divisible operator
+  (rows, as any dense FFN) with its own exchange; a shared expert and its gate are one whole piece
+  placed with the experts' first unit.
+- A layer has up to three operators in the plan: mixer, dense FFN, experts.
+- A holder none of whose experts were selected in a pass may be skipped for it; do this only if it
+  is measured to pay and stays exact (a captured step's segments assume the same holders each step).
+
+### Linear attention, by head
+
+Every head's recurrence is independent and the output projection sums over heads.
+
+- **Units:** key heads, each with its value heads (`NumVHeads / NumKHeads`).
+- **A node's shard:** its heads' rows of the q, k and v blocks of the input projection (three row
+  ranges of one tensor), of the z, a and b projections, its channels of the depthwise conv, its
+  entries of the per-head vectors, the columns of the output projection for its value heads; the
+  per-head-dim norm weight whole on every holder. Its state: its heads' recurrent state and its
+  channels' conv history only.
+- `TensorSlice` becomes a list of ranges along one axis (one range is the present case); a row
+  slice of several ranges is that many direct reads into one device allocation.
+- The kernels are unchanged: a shard is the operator with fewer heads.
+
+### Indexed attention, by head
+
+The indexer (its projection, norms and pooled keys) stays whole on the coordinator, which runs it
+and sends the selected blocks as side data; holders run their heads' attention over those blocks
+and keep only their heads' KV. This needs the attention kernel to take a selection it did not
+compute; if selection and attention are one kernel today, the selection is split out without
+changing the single-engine path's launches (the local-path check below applies).
+
+Attention that is whole for other reasons (a norm over every head, sinks, a relative bias,
+conditioning) stays whole.
+
+### The head and the embedding, by vocabulary
+
+- **Head:** a divisible operator, units of 1,024 vocabulary rows (stored rows; a padded table's
+  unused rows are not scored). The coordinator sends the final-normed rows that need logits (one a
+  step; a verify's rows; a prefill's last) and each holder returns its logits (f32), which the
+  coordinator places at its offset. Softcapping and the multiplier are applied once, on the
+  coordinator, to the assembled row. Samplers, adapters and constraints see the same full row as now.
+- **Tied tables:** the head's row slices serve both uses.
+- **Embedding lookups:** a few rows a step. When the coordinator holds the table whole they run on
+  the device as now. Otherwise the coordinator reads the rows on the host through the page-cached
+  map (the path lean mode uses), provided that is shown bit-equal to the device kernel for every
+  stored format; a format where it is not takes an exchange with the row's holder instead.
+- **Planner:** the fixed pieces become the norms, the router-side tensors and indexers, and an
+  untied embedding only when the coordinator's share has room for it (otherwise host rows, zero
+  device bytes). "The fixed pieces exceed node 0" can then only happen for a few megabytes.
+
+### KV paging across nodes
+
+Saving a mark writes each node's own KV (and recurrent state) to that node's own disk, under an id
+the coordinator chooses; the coordinator's record lists the nodes, the plan's fingerprint and each
+node's byte count. Restoring asks every node for that id and fails by name on the node that lacks
+it (or whose plan differs) before any node has changed state. Dropping a mark drops it everywhere;
+a membership's end removes its files. The server's KV-on-disk feature then reports available for a
+distributed model.
+
+### Speculative decoding across nodes
+
+Verify and accept already span the nodes. A drafter is its own small model on the coordinator and
+needs only the refusal lifted and the rewinds mirrored. An extra prediction head that reads the
+model's last hidden state is a fixed piece on the coordinator; where it uses the shared embedding
+or head it goes through the vocabulary exchange. Every node keeps the state a rewind needs.
+
+### Smaller points
+
+- **Sliced patches:** `ApplySlicedPatch` applies a delta by rows (span operations), not element by
+  element.
+- **Partials:** each node's partial is staged to the device as it arrives; the sum is still taken
+  in node order, so results do not depend on arrival order.
+- **Captured segments and receive buffers:** a captured segment holds the addresses of the
+  receive buffers. They are allocated once at the join; this is now stated at the allocation and
+  checked (segments record the buffers they captured and are discarded if one differs).
+- **Quantised models:** which of exact prefill and f32 KV removes the 3-node divergence is
+  measured; a distributed model with 4-bit weights then defaults to that setting unless the user
+  set one, and the plan says so.
+
+### Rules for this round
+
+- **The local path is still untouched:** `scripts/tp-local-path-check.sh` before and after, same
+  checksums and speed.
+- **Every division is checked against the single engine** at exact prefill and f32 KV (2 and 3
+  nodes, uneven capacities, a node with no share), plus mark/rewind, verify/accept and a batch.
+- **Training plans do not change in this round:** `ShardOptions` says which divisions are allowed
+  and training allows none of the new ones, so its assignments, tests and checkpoints are as
+  reviewed. Dividing experts, linear attention and the vocabulary in training is separate work,
+  done under the training review rules after the inference side is accepted.
+- The protocol's magic becomes `AMQLTP03`.
+
 ## Not in the first version
 
 Finding nodes automatically (addresses are given to the API; the key decides who may be joined);
