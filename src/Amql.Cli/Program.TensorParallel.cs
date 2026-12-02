@@ -148,7 +148,8 @@ internal static partial class Program
 
     /// <summary>Starts a tp-worker process per device ordinal on loopback (CUDA_VISIBLE_DEVICES
     /// set to the ordinal, the key in its environment) and waits until each listens.</summary>
-    private static List<IPEndPoint> StartLocalWorkers(IReadOnlyList<int> devices, string key, List<Process> started)
+    private static List<IPEndPoint> StartLocalWorkers(IReadOnlyList<int> devices, string key, List<Process> started,
+        IReadOnlyList<string>? extraArgs = null)
     {
         var endpoints = new List<IPEndPoint>();
         string exe = Environment.ProcessPath ?? throw new CliException("cannot find this executable to start local workers");
@@ -162,7 +163,7 @@ internal static partial class Program
                 UseShellExecute = false,
             };
             foreach (var a in new[] { "tp-worker", "--listen", $"127.0.0.1:{port}", "--device", device.ToString(CultureInfo.InvariantCulture),
-                         "--exit-with", Environment.ProcessId.ToString(CultureInfo.InvariantCulture) })
+                         "--exit-with", Environment.ProcessId.ToString(CultureInfo.InvariantCulture) }.Concat(extraArgs ?? []))
             {
                 info.ArgumentList.Add(a);
             }
@@ -232,10 +233,11 @@ internal static partial class Program
         var options = new TpNodeOptions
         {
             Key = key,
-            DefaultCapacityBytes = Gigabytes(OptionValue(args, "--capacity")),
+            DefaultCapacityBytes = Gigabytes(OptionValue(args, "--capacity")) ?? TrainWorkerCapacity(args),
             ContainerRoots = (OptionValue(args, "--containers") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
             CoordinatorTimeout = TimeSpan.FromSeconds(IntOption(args, "--timeout", 60)),
             Log = line => Console.WriteLine(line),
+            Training = TrainWorkerHost(args),   // training memberships (Program.TrainParallel.cs)
         };
         var node = TpNode.Start(listen, options);
         Console.WriteLine($"tp-worker: listening on {node.EndPoint}");
