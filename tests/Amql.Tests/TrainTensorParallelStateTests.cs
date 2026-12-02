@@ -22,6 +22,85 @@ public class TrainTensorParallelStateTests
     public TrainTensorParallelStateTests(ITestOutputHelper output) => _output = output;
 
     /// <summary>
+    /// A resumed run is planned on its checkpoint's capacities, not on what the nodes offer
+    /// when it restarts (measured capacities change from run to run). Nodes now offering more,
+    /// and in other proportions: planned on what they offer, the plan differs and the resume is
+    /// refused with both plans named; planned on the checkpoint's capacities, it resumes and
+    /// ends bit-identical to an unbroken run. Fewer nodes, or a node offering less than its
+    /// share, are refused by name.
+    /// </summary>
+    [Fact]
+    public async Task A_Resume_Plans_On_The_Checkpoints_Capacities()
+    {
+        double[] shape = [1.0, 1.0, 1.0], later = [1.5, 1.0, 1.0];
+        var selection = new TrainSelection();
+        await using var scratch = new Rig("qwen3");
+        string unbrokenDir = Path.Combine(scratch.Scratch, "unbroken"), pausedDir = Path.Combine(scratch.Scratch, "paused");
+        TrainState unbroken;
+        Dictionary<string, float[][]> unbrokenTensors;
+        {
+            await using var r = new Rig("qwen3");
+            var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
+            unbroken = RunTrainer(c.Model, "qwen3", unbrokenDir, true);
+            unbrokenTensors = c.Keys.Where(k => c.Holders(k)[0].Param.Trainable)
+                .ToDictionary(k => k, k => new[] { c.Assemble(k, "value"), c.Assemble(k, "m"), c.Assemble(k, "v") });
+        }
+        {
+            await using var r = new Rig("qwen3");
+            var c = await r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection);
+            RunTrainer(c.Model, "qwen3", pausedDir, true, log: (kind, payload) =>
+            {
+                if (kind == "step" && ((StepRecord)payload).Step == 2)
+                {
+                    File.WriteAllText(Path.Combine(pausedDir, "PAUSE"), "");
+                }
+            });
+        }
+        File.Delete(Path.Combine(pausedDir, "PAUSE"));
+        string latest = Trainer.LatestCheckpoint(pausedDir)!;
+        var saved = ShardPlan.FromJson(File.ReadAllText(Path.Combine(latest, Trainer.ShardPlanFile)));
+        {
+            // Planned on what the nodes offer now: another plan, refused with both named.
+            await using var r = new Rig("qwen3");
+            var c = await r.Form(later, new CpuBackend(2), _ => new CpuBackend(2), selection, room: 2.0);
+            Assert.NotEqual(saved.Fingerprint, c.Plan.Fingerprint);
+            var e = Assert.Throws<InvalidDataException>(() => Trainer.Restore(c.Model, latest, moments: true));
+            _output.WriteLine(e.Message);
+            Assert.Contains("--tp-capacity", e.Message);
+            Assert.Contains("3 nodes", e.Message);
+        }
+        {
+            await using var r = new Rig("qwen3");
+            var c = await r.Form(later, new CpuBackend(2), _ => new CpuBackend(2), selection, room: 2.0, resumePlan: saved);
+            Assert.Equal(saved.Fingerprint, c.Plan.Fingerprint);
+            Trainer.Restore(c.Model, latest, moments: true);
+            var state = Trainer.ReadState(latest);
+            state.StoppedBecause = null;
+            var resumed = RunTrainer(c.Model, "qwen3", pausedDir, true, resume: state);
+            Assert.True(resumed.Finished);
+            Assert.Equal(unbroken.History.Select(h => BitConverter.DoubleToInt64Bits(h.Loss)), resumed.History.Select(h => BitConverter.DoubleToInt64Bits(h.Loss)));
+            foreach (var (key, tensors) in unbrokenTensors)
+            {
+                Assert.Equal(tensors[0], c.Assemble(key, "value"));
+                Assert.Equal(tensors[1], c.Assemble(key, "m"));
+                Assert.Equal(tensors[2], c.Assemble(key, "v"));
+            }
+        }
+        {
+            await using var r = new Rig("qwen3");
+            var e = await Assert.ThrowsAsync<TpException>(() => r.Form([1.0, 1.0], new CpuBackend(2), _ => new CpuBackend(2), selection, resumePlan: saved));
+            _output.WriteLine(e.Message);
+            Assert.Contains("same number of nodes", e.Message);
+        }
+        {
+            await using var r = new Rig("qwen3");
+            var e = await Assert.ThrowsAsync<TpException>(() => r.Form(shape, new CpuBackend(2), _ => new CpuBackend(2), selection, room: 0.5, resumePlan: saved));
+            _output.WriteLine(e.Message);
+            Assert.Contains("--tp-capacity", e.Message);
+        }
+    }
+
+    /// <summary>
     /// Pause, checkpoint and resume across nodes: a run paused after step 2 (a PAUSE file),
     /// its cluster released, a new cluster formed on the same capacities and resumed from the
     /// checkpoint, ends bit-identical to an unbroken run (weights, moments, every loss). The

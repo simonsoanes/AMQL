@@ -21,6 +21,11 @@ public sealed class TrainClusterOptions
 
     public LinkOptions? Link { get; init; }
 
+    /// <summary>A resumed run's plan (its checkpoint's shard-plan.json): the run is planned on
+    /// its capacities, not the ones measured now, and refused unless it has as many nodes and
+    /// each offers at least what the plan gives it.</summary>
+    public ShardPlan? ResumePlan { get; init; }
+
     /// <summary>How long the coordinator waits for one worker's answer.</summary>
     public TimeSpan ReplyTimeout { get; init; } = TimeSpan.FromMinutes(10);
 
@@ -112,7 +117,7 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
         var links = await TpCluster.ConnectForTrainingAsync(containerPath, TpOptions(options), peers, key, ct).ConfigureAwait(false);
         try
         {
-            return TrainShard.Plan(full, store, selection, Capacities(backend, options, links));
+            return TrainShard.Plan(full, store, selection, ResumeCapacities(options.ResumePlan, Capacities(backend, options, links)));
         }
         finally
         {
@@ -152,7 +157,12 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
                 throw new UnsupportedOperatorException("tensor-parallel training: " + why);
             }
             links = await TpCluster.ConnectForTrainingAsync(containerPath, TpOptions(options), peers, key, ct).ConfigureAwait(false);
-            var plan = TrainShard.Plan(full, store, selection, Capacities(backend, options, links));
+            var plan = TrainShard.Plan(full, store, selection, ResumeCapacities(options.ResumePlan, Capacities(backend, options, links)));
+            if (options.ResumePlan is { } resumed && plan.Fingerprint != resumed.Fingerprint)
+            {
+                throw new TpException($"on the checkpoint's capacities these nodes plan {plan.Fingerprint}, not the checkpoint's {resumed.Fingerprint}: " +
+                                      "a different container, selection of weights or AMQL version");
+            }
             options.Log?.Invoke(plan.Describe());
             var settings = System.Text.Json.JsonSerializer.Serialize(new TrainShardSettings
             {
@@ -206,6 +216,39 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     {
         Component = o.Component, Link = o.Link, ConnectTimeout = o.ConnectTimeout, Log = o.Log,
     };
+
+    /// <summary>Bytes for a message: GB with two decimals, or MB (three significant digits) below 1 GB.</summary>
+    public static string Gb(long bytes) => bytes >= 1_000_000_000
+        ? (bytes / 1e9).ToString("F2", System.Globalization.CultureInfo.InvariantCulture) + " GB"
+        : (bytes / 1e6).ToString("G3", System.Globalization.CultureInfo.InvariantCulture) + " MB";
+
+    /// <summary>
+    /// The capacities to plan on: what the nodes offer now, or for a resumed run the
+    /// checkpoint's own (capacities measured at start differ from run to run, and a different
+    /// plan could not take the checkpoint), after checking that there are as many nodes and
+    /// that each offers at least what the checkpoint's plan gives it.
+    /// </summary>
+    internal static long[] ResumeCapacities(ShardPlan? resume, long[] offered)
+    {
+        if (resume is null)
+        {
+            return offered;
+        }
+        if (resume.Nodes != offered.Length)
+        {
+            throw new TpException($"the checkpoint was trained on {resume.Nodes} nodes (the coordinator and {resume.Nodes - 1} workers); " +
+                                  $"this run has {offered.Length}. A resume needs the same number of nodes.");
+        }
+        for (int n = 0; n < offered.Length; n++)
+        {
+            if (offered[n] < resume.Bytes[n])
+            {
+                throw new TpException($"node {n} offers {Gb(offered[n])}, but the checkpoint's plan gives it {Gb(resume.Bytes[n])}: " +
+                                      "free its device or give it more with --tp-capacity (the coordinator's first)");
+            }
+        }
+        return [.. resume.Capacities];
+    }
 
     private static long[] Capacities(IBackend backend, TrainClusterOptions options, IReadOnlyList<TpTrainingLink> links)
     {

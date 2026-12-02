@@ -295,7 +295,7 @@ internal static partial class Program
         if (TensorParallelRequested(args) && HasOption(args, "--tp-plan"))
         {
             // The shard plan only: nothing is loaded or written.
-            FormTrainNodes(args, containerDir, TrainDevice(args), TrainSelection.From(o.TrainPatterns, o.FreezePatterns), 1, 1, out _);
+            FormTrainNodes(args, containerDir, TrainDevice(args), TrainSelection.From(o.TrainPatterns, o.FreezePatterns), 1, 1, out _, resume ? latest : null);
             return 0;
         }
         Directory.CreateDirectory(outDir);
@@ -323,7 +323,7 @@ internal static partial class Program
         var sw = Stopwatch.StartNew();
         int maxSeq = Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
-        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _);
+        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null);
         using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch)
         {
             RecomputeLayers = o.Recompute,

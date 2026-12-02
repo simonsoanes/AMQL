@@ -94,9 +94,11 @@ internal static partial class Program
     }
 
     /// <summary>Forms the run for a training command; null when the command names no nodes.
-    /// <c>--tp-plan</c> prints the plan and returns null with <paramref name="planOnly"/> set.</summary>
+    /// <c>--tp-plan</c> prints the plan and returns null with <paramref name="planOnly"/> set.
+    /// A resumed run (<paramref name="resumeCheckpoint"/>) is planned on its checkpoint's
+    /// capacities unless <c>--tp-capacity</c> is given.</summary>
     private static TrainNodes? FormTrainNodes(string[] args, string containerDir, IBackend backend, TrainSelection selection, int maxSeq,
-        int maxRows, out bool planOnly)
+        int maxRows, out bool planOnly, string? resumeCheckpoint = null)
     {
         planOnly = false;
         if (!TensorParallelRequested(args))
@@ -116,6 +118,7 @@ internal static partial class Program
                 Component = OptionValue(args, "--component") ?? "target",
                 CoordinatorCapacityBytes = coordinator,
                 MaxRows = maxRows,
+                ResumePlan = ResumePlanOf(args, resumeCheckpoint),
                 Log = CliProgress.Verbose ? line => Console.Error.WriteLine(line.TrimEnd()) : null,
             };
             if (HasOption(args, "--tp-plan"))
@@ -137,6 +140,24 @@ internal static partial class Program
             StopWorkers(workers);
             throw;
         }
+    }
+
+    /// <summary>The shard plan a resumed run keeps: its checkpoint's, unless --tp-capacity
+    /// names new capacities (the resume then needs them to plan the same).</summary>
+    private static ShardPlan? ResumePlanOf(string[] args, string? checkpoint)
+    {
+        if (checkpoint is null || OptionValue(args, "--tp-capacity") is not null)
+        {
+            return null;
+        }
+        string file = Path.Combine(checkpoint, Trainer.ShardPlanFile);
+        if (!File.Exists(file))
+        {
+            throw new CliException($"{checkpoint} was written by single-node training; resume it without --tp/--tp-local");
+        }
+        var plan = ShardPlan.FromJson(File.ReadAllText(file));
+        Console.WriteLine($"resume:    planning on the checkpoint's capacities ({string.Join(", ", plan.Capacities.Select(TrainCluster.Gb))}), plan {plan.Fingerprint}");
+        return plan;
     }
 
     // ── tp-worker: the training host ────────────────────────────────────

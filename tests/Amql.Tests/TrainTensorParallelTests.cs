@@ -74,18 +74,19 @@ public class TrainTensorParallelTests
         public string Scratch => _dir.Path;
 
         /// <summary>Capacities in the proportions of <paramref name="shape"/> with 30% room.</summary>
-        public long[] Capacities(double[] shape, TrainSelection selection)
+        public long[] Capacities(double[] shape, TrainSelection selection, double room = 1.3)
         {
             long total = TrainShard.Plan(Plan, Store, selection, [long.MaxValue / 4]).Bytes[0];
-            return shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
+            return shape.Select(s => (long)(total * room * s / shape.Sum())).ToArray();
         }
 
         /// <summary>Starts a node per worker (each training on the backend its factory makes)
         /// and forms the run; node 0 trains on <paramref name="coordinator"/>.</summary>
         public async Task<TrainCluster> Form(double[] shape, IBackend coordinator, Func<int, IBackend> worker, TrainSelection selection,
-            int maxSeq = 16, int maxRows = 64, string key = "sesame", Func<int, ShardWorkerHooks?>? hooks = null)
+            int maxSeq = 16, int maxRows = 64, string key = "sesame", Func<int, ShardWorkerHooks?>? hooks = null,
+            double room = 1.3, ShardPlan? resumePlan = null)
         {
-            var capacities = Capacities(shape, selection);
+            var capacities = Capacities(shape, selection, room);
             for (int i = 1; i < shape.Length; i++)
             {
                 int node = i;
@@ -96,7 +97,7 @@ public class TrainTensorParallelTests
             }
             var peers = _nodes.Select((n, i) => new TpPeer { EndPoint = n.EndPoint, CapacityBytes = capacities[i + 1] }).ToList();
             Cluster = await TrainCluster.FormAsync(Path, coordinator, selection, maxSeq,
-                new TrainClusterOptions { CoordinatorCapacityBytes = capacities[0], MaxRows = maxRows, Link = Tcp }, peers, key);
+                new TrainClusterOptions { CoordinatorCapacityBytes = capacities[0], MaxRows = maxRows, Link = Tcp, ResumePlan = resumePlan }, peers, key);
             return Cluster;
         }
 

@@ -471,8 +471,11 @@ public sealed class Trainer
             var saved = Inference.Distributed.ShardPlan.FromJson(File.ReadAllText(planFile));
             if (saved.Fingerprint != cluster.Plan.Fingerprint)
             {
-                throw new InvalidDataException($"{checkpointDir} was written under shard plan {saved.Fingerprint}; these nodes plan " +
-                                               $"{cluster.Plan.Fingerprint}. A resume needs the same nodes and capacities.");
+                static string Of(Inference.Distributed.ShardPlan p) =>
+                    $"{p.Nodes} nodes, capacities {string.Join(", ", p.Capacities.Select(TrainCluster.Gb))}";
+                throw new InvalidDataException($"{checkpointDir} was written under shard plan {saved.Fingerprint} ({Of(saved)}); " +
+                                               $"these nodes plan {cluster.Plan.Fingerprint} ({Of(cluster.Plan)}). A resume needs the same " +
+                                               "number of nodes; without --tp-capacity it plans on the checkpoint's capacities.");
             }
             using var weightFile = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile));
             string optPath = Path.Combine(checkpointDir, OptimizerFile);
