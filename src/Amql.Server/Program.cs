@@ -9,6 +9,8 @@ using System.Text.Json;
 
 var containers = new List<ConfiguredModel>();
 string? clusterListen = null;
+string? clusterName = null;
+string? statePath = null;
 long? clusterCapacity = null;
 string? clusterKey = Environment.GetEnvironmentVariable("AMQL_CLUSTER_KEY");
 string? maxContext = null, ropeExtend = null;
@@ -71,6 +73,8 @@ for (int i = 0; i < args.Length; i++)
             break;
         }
         case "--cluster-listen": clusterListen = Next(); break;
+        case "--cluster-name": clusterName = Next(); break;
+        case "--state": statePath = Next(); break;
         case "--cluster-key": clusterKey = Next(); break;
         case "--cluster-capacity":
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capacityGb) || capacityGb <= 0)
@@ -322,6 +326,15 @@ for (int i = 0; i < args.Length; i++)
                                             or PUT /v1/cluster/key from this machine); with none, joins are refused
                   --cluster-capacity GB     what this node gives a cluster that does not say (default: free device
                                             memory at the join, less a reserve)
+                  --cluster-name NAME       this server's name for itself as a coordinator, the same across its restarts
+                                            (default: the machine's name and --urls): a node still holding a shard of
+                                            its previous life frees it at the next join instead of waiting 60 s
+                  --state FILE              keep run-time changes here (models added, distributions set or removed,
+                                            which models are wanted loaded; never keys) and apply them at the next
+                                            start, after --model/--config. An unreadable file is reported and ignored
+                A distributed model never stops the start: while its nodes cannot be reached or refuse it waits
+                (state "waiting", requests get 503 model_waiting_for_cluster with Retry-After) and is tried again
+                in the background; a cluster that ends goes back to waiting and forms again by itself.
 
                 Chat runs the model's own chat template and serves tools (OpenAI function calling) in the
                 form it writes calls, learned from it. It returns thinking as reasoning_content (chat) or reasoning items (responses), and keeps responses for
@@ -468,7 +481,7 @@ catch (ArgumentException e)
     Console.Error.WriteLine(e.Message);
     return 2;
 }
-if (containers.Count == 0 && clusterListen is null)
+if (containers.Count == 0 && clusterListen is null && statePath is null)
 {
     Console.Error.WriteLine("amql-server needs at least one --model <container-dir> or --config <models.json> (see --help); " +
                             "with --cluster-listen it may start with none and be given models (PUT /v1/models/{id}) or joined to clusters");
@@ -493,33 +506,13 @@ if ((clusterListen is not null || containers.Any(c => c.Distribution is not null
     Console.Error.WriteLine($"{(clusterListen is not null ? "--cluster-listen" : "a model's \"cluster\" in --config")}: {NoClusterBackend.ReasonOf(backend)} (cluster_not_available)");
     return 2;
 }
-var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, warm), backend, keys);
-var models = new List<ModelHost>();
-foreach (var spec in containers)
+var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, warm), backend, keys)
 {
-    var served = registry.Add(spec);
-    try
-    {
-        await registry.LoadAsync(served, CancellationToken.None);
-    }
-    catch (ApiException)
-    {
-        Console.Error.WriteLine($"{spec.Id}: {served.Error}");
-        return 1;
-    }
-    var host = served.Host!;
-    Console.WriteLine($"  {spec.Id}: {(host.Capabilities == Capability.None ? "no endpoint" : string.Join(", ", ServerApp.CapabilityNames(host.Capabilities)))}");
-    foreach (var note in host.Notes)
-    {
-        Console.WriteLine($"    note: {note}");
-    }
-    models.Add(host);
-}
-if (models.Count > 0 && models.All(m => m.Capabilities == Capability.None))
-{
-    Console.Error.WriteLine("none of the containers can serve an endpoint");
-    return 2;
-}
+    Lineage = clusterName ?? $"{Environment.MachineName}|{urls}",
+};
+
+// The node endpoint opens first, so a coordinator waiting for this host forms as soon as it can, whatever
+// this host's own models are doing.
 if (clusterListen is not null)
 {
     if (!System.Net.IPEndPoint.TryParse(clusterListen, out var listen) || listen.Port == 0)
@@ -531,6 +524,100 @@ if (clusterListen is not null)
     Console.WriteLine($"cluster:   node endpoint on {backend.Listening ?? clusterListen}" +
                       (keys.Keys.Count == 0 ? " (no key set: joins are refused until one is, PUT /v1/cluster/key)" : ""));
 }
+
+// The start settings, then the state file's run-time changes over them.
+ServerState? state = null;
+if (statePath is not null)
+{
+    var file = new ServerStateFile(statePath);
+    state = file.Read(out string? stateError);
+    if (state is null)
+    {
+        Console.Error.WriteLine($"state:     {file.Path} cannot be read ({stateError}); ignored (kept as {Path.GetFileName(file.Path)}.unreadable), and written anew");
+    }
+    else
+    {
+        Console.WriteLine($"state:     {file.Path}: {state.Models.Count(m => m.Spec is not null)} model(s) changed at run time, " +
+                          $"{state.RemovedConfig.Count} start model(s) deleted");
+    }
+    registry.StateFile = file;
+}
+var startOrder = new List<(ServedModel Model, bool FromStart, bool Load)>();
+foreach (var spec in containers)
+{
+    if (state?.RemovedConfig.Contains(spec.Id) == true)
+    {
+        Console.WriteLine($"  {spec.Id}: deleted at run time before the last stop (state file); not listed");
+        registry.ForgetStart(spec.Id);
+        continue;
+    }
+    var served = registry.AddFromStart(spec);
+    var entry = state?.Models.FirstOrDefault(e => e.Id == spec.Id && e.FromConfig);
+    if (entry?.Spec is { } changed)
+    {
+        registry.Respec(served, changed);
+    }
+    startOrder.Add((served, entry?.Spec is null, entry?.Wanted ?? true));
+}
+foreach (var entry in state?.Models ?? [])
+{
+    if (entry.FromConfig)
+    {
+        if (containers.All(c => c.Id != entry.Id))
+        {
+            Console.WriteLine($"  {entry.Id}: in the state file as a start model, no longer in the start settings; not listed");
+        }
+        continue;
+    }
+    if (registry.Find(entry.Id) is not null)
+    {
+        Console.Error.WriteLine($"  {entry.Id}: in the state file and the start settings; the start settings' kept");
+        continue;
+    }
+    startOrder.Add((registry.Add(entry.Spec!), false, entry.Wanted));
+}
+var models = new List<ModelHost>();
+foreach (var (served, fromStart, load) in startOrder)
+{
+    if (!load)
+    {
+        Console.WriteLine($"  {served.Id}: listed, not loaded (unloaded at run time before the last stop)");
+        continue;
+    }
+    try
+    {
+        await registry.LoadAsync(served, CancellationToken.None);
+    }
+    catch (ApiException e)
+    {
+        // A distributed model never stops the start: it waits for its nodes and is tried in the background.
+        if (served.Spec.Distribution is not null)
+        {
+            Console.Error.WriteLine($"  {served.Id}: waiting for its cluster ({served.Error ?? e.Message}); tried again in the background");
+            continue;
+        }
+        if (!fromStart)
+        {
+            Console.Error.WriteLine($"  {served.Id}: {served.Error ?? e.Message} (from the state file; left unloaded)");
+            continue;
+        }
+        Console.Error.WriteLine($"{served.Id}: {served.Error}");
+        return 1;
+    }
+    var host = served.Host!;
+    Console.WriteLine($"  {served.Id}: {(host.Capabilities == Capability.None ? "no endpoint" : string.Join(", ", ServerApp.CapabilityNames(host.Capabilities)))}");
+    foreach (var note in host.Notes)
+    {
+        Console.WriteLine($"    note: {note}");
+    }
+    models.Add(host);
+}
+if (models.Count > 0 && models.All(m => m.Capabilities == Capability.None))
+{
+    Console.Error.WriteLine("none of the containers can serve an endpoint");
+    return 2;
+}
+registry.SaveState();
 
 // CUDA status — same diagnostic the CLI prints, so the operator knows
 // whether GPU acceleration is engaged before the first request lands.

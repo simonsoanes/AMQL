@@ -10,7 +10,7 @@ dotnet build -c Release src/Amql.Server
                           --urls http://127.0.0.1:8000 [--api-key KEY] [--max-tokens N] [--no-warm] \
                           [--adapter [id=]<dir>[,<dir>…]] [--think] [--temperature T] [--top-p P] [--top-k K] \
                           [--vote K] [--vote-temperature T] \
-                          [--config <models.json>] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--batch-bf16]
+                          [--config <models.json>] [--state <file>] [--cluster-listen IP:PORT] [--cluster-name NAME] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--batch-bf16]
 ```
 
 [AMQL Studio](amql-studio.md) starts and stops the server with the models you choose and shows what it is
@@ -118,15 +118,16 @@ key when one is set. Each model also reports its `state` (see below), and `error
 ## Models at run time
 
 The models a server lists can change while it runs. `--model` and `--config` fill the list at start and load
-each model then, in order, exactly as before (a model that fails to load there stops the start, exit 1); the
-routes below change the same list.
+each model then, in order, exactly as before (a model that fails to load there stops the start, exit 1, except a
+distributed one, which waits for its nodes: see [Clusters](#clusters)); the routes below change the same list, and
+`--state <file>` keeps those changes across restarts (see [Settings that survive a restart](#settings-that-survive-a-restart)).
 
 | Route | Body | Answer |
 |---|---|---|
 | `PUT /v1/models/{id}` | a `--config` model entry (`path` required, `id` optional and equal to the route's; `adapters`, `kv_dir`, `max_context`, `format`, defaults, `cluster`), and `"load": true` to load it at once | the model as `GET /v1/models/{id}` gives it; 201 added, 200 replaced |
 | `DELETE /v1/models/{id}` | | `{"id", "object": "model", "deleted": true}` |
 | `POST /v1/models/{id}/load` | | the model, loaded; 503 `model_load_failed` with the reason |
-| `POST /v1/models/{id}/unload` | optional `{"if_idle": true}` | the model, unloaded; 409 `model_busy` with `if_idle` while requests are in flight |
+| `POST /v1/models/{id}/unload` | optional `{"if_idle": true}` | the model, unloaded; 409 `model_busy` with `if_idle` while requests are in flight. A distributed model is no longer wanted (no more attempts to form it) |
 
 Relative paths in a `PUT` body are taken from the server's working directory. `PUT` on a listed id replaces its
 settings: a loaded model is unloaded (after its requests in flight) and the next load uses the new ones.
@@ -139,7 +140,11 @@ settings: a loaded model is unloaded (after its requests in flight) and the next
   load; none starts a second.
 - `loaded`: serving.
 - `unloading`: it takes no new requests and is freed when those in flight have finished.
-- `failed`: the last load failed, or its cluster ended; `error` says why. The next request tries the load again.
+- `failed`: the last load of a model without a distribution failed; `error` says why. The next request tries the
+  load again.
+- `waiting`: a distributed model that is wanted but not formed (its nodes cannot be reached, refuse, or lack room;
+  or its cluster ended). The server tries again in the background; a request gets 503 `model_waiting_for_cluster`
+  at once, with `Retry-After` and the reason (see [Clusters](#clusters)).
 
 An unloaded model reports what it served when it was last loaded; one never loaded yet reports no capabilities,
 so a request that leaves `model` out is routed only among models whose capabilities are known (start models
@@ -225,11 +230,40 @@ loads every node's shard), then builds the model over it as over a local engine:
 and batch scheduler as usual. Unloading, deleting the model or removing its distribution releases the shards on
 every node.
 
-**A cluster that ends on its own** (a link drops, a node fails, a member leaves): the model is unloaded after its
-requests in flight, which fail with the engine's error, and is marked `failed` with `cluster ended: <reason>`.
-The coordinator watches its links, so a node that goes while the model is idle is noticed within a second.
-The next request for it forms the cluster again, and fails with the reason (503 `model_load_failed`) if a node
-is still missing. Nothing retries in the background.
+**Desired state.** A distributed model that was asked to load (at start, `POST …/load`, `"load": true`, a request)
+stays *wanted* until it is unloaded (`POST …/unload`), deleted, or its distribution removed; the server keeps trying
+to bring it to that state, so a cluster survives being started in any order and a node being restarted with no one
+calling the API.
+
+- **It never stops the start.** If its nodes cannot be reached, refuse, or lack room (at start or at a load), the
+  model goes to `waiting` with the reason and the server serves everything else.
+- **Retry.** While wanted and not formed it is tried again in the background: 1 s, doubling to 30 s, ±20% jitter.
+  Each attempt first probes the nodes (as `POST /v1/cluster/probe` does) and forms only when every node is
+  reachable and accepts; a change in the nodes' reachability, and a change in the reason, is logged once, not at
+  every attempt.
+- **A request for a waiting model** gets 503 `model_waiting_for_cluster` at once, with `Retry-After` (seconds to the
+  next attempt) and the reason; it does not block for the retry. `POST …/load` on a waiting model tries now and
+  waits for that attempt.
+- **A cluster that ends on its own** (a link drops, a node fails or restarts, a member leaves): the requests in
+  flight fail with the engine's error ("node 1 (10.0.0.2:7100): the link dropped …"), every shard it can reach is
+  freed, and the model goes back to `waiting`; the retry forms it again when every node is back. No request is
+  needed. The coordinator watches its links, so a node that goes while the model is idle is noticed within a
+  second.
+- **Refusals that cannot heal by waiting** (another build, a container that differs or is missing, a key the node
+  does not hold, no key on this host, a model that cannot batch) are retried at the 30 s rate and reported with
+  `"refused": true`, since an operator may fix the node; they never stop the server.
+- **Explicit actions end the wanting:** unload, delete, or removing the distribution (`DELETE …/cluster`). Setting
+  another distribution (`PUT …/cluster`) on a wanted model forms it again over the new nodes, in the background.
+- `POST /v1/models/{id}/cluster/retry` tries now (and makes the model wanted).
+
+**A restarted node** holds nothing and needs only its start settings (`--cluster-listen`, its key): the coordinator's
+retry joins it again. **A restarted coordinator** comes back with its models (from `--config`, or its state file)
+and forms them again; a node that still holds a membership for the same model from the coordinator's previous life
+frees that shard before loading the new one, rather than waiting out the 60 s silence. "The same coordinator and
+model" is all of: the coordinator's lineage (`--cluster-name`, by default the machine's name and `--urls`), the
+model's id, the key it proved (by the node's name for it), and the address its link comes from as the node's socket
+sees it (not as the coordinator names itself). A coordinator elsewhere, even with the key, cannot evict another's
+membership by naming its lineage: its address differs. Two servers on one machine must not share a `--cluster-name`.
 
 **What every node must share.** Beyond the key and the container (hashes of `index.json` and the system graph),
 the join carries and checks: the AMQL build (a node of another build refuses, naming both), the model as it
@@ -261,8 +295,9 @@ usual. (They are not weight patches: amql-server applies none. A weight patch on
   with a distribution, as `GET /v1/models/{id}/cluster`) and `memberships` (each cluster this host holds a shard
   of: `id`, `model`, `container`, `coordinator`, `bytes_held`, `capacity`, `key` (name), `since`).
 - `DELETE /v1/cluster/memberships/{id}` leaves one: its shard is freed here and that cluster ends (its coordinator
-  marks the model failed, as above). A link that drops or a coordinator that goes releases a membership after
-  the backend's timeout.
+  puts the model back to waiting, as above, and its retry may join this host again while the model is wanted).
+  A link that drops or a coordinator that goes releases a membership after the backend's timeout (60 s of
+  silence), or at once when the same coordinator joins again after a restart.
 
 **Memberships and this host's own models.** Being a member never blocks the host's own models; only memory is
 shared. When a join needs room the backend asks the server to unload idle local models, least recently used
@@ -291,10 +326,176 @@ times out after 3 minutes); with it, every request finishes. Holding the lock fo
 distributed model is never served a request at a time. A model's device work that runs without the lock (its
 load, its warm-up) runs beside other models' as it always has.
 
+### A model's cluster state
+
+`GET /v1/models/{id}` (and each entry of `GET /v1/models`) gives a distributed model's `cluster`, one shape in
+both: the distribution (`nodes`, `capacity`, `context`, `key` as `"own"` or a name, never the secret; `formed`) and
+where it is. `node_states` (with `bytes_held`, the coordinator first, while formed) is still given but
+**deprecated**: read `nodes[]`.
+
+| Field | |
+|---|---|
+| `state` | `forming` (an attempt under way), `ready` (formed and serving), `waiting`; when the model is not wanted (explicitly unloaded, or never loaded), `unloaded`; also `unloading` while it goes |
+| `attempts` | attempts since it last began waiting (while ready: the attempts it took) |
+| `next_attempt_in_s` | seconds to the next attempt while waiting; null otherwise |
+| `last_error` | why the last attempt failed or why the cluster ended; null once formed |
+| `since` | when the cluster's current state began (ISO 8601, UTC) |
+| `refused` | the last failure cannot heal by waiting (retried at the 30 s rate) |
+| `nodes[]` | each other node, in the distribution's order: `address`, `node` (its number in the cluster; the coordinator is 0), `capacity` (the distribution's, else what it offered or was planned), `state` (`ready`, `lost`, `unreachable`, `refused`, `failed`; null before anything is known), `error`, `bytes` (held while formed, else null) |
+
+```jsonc
+// GET /v1/models/big  (a model waiting for one of its nodes)
+{
+  "id": "big", "object": "model", "state": "waiting", "in_flight": 0,
+  "error": "10.0.0.3:7100 cannot be reached: cannot connect: No connection could be made …",
+  "cluster": {
+    "nodes": [
+      { "address": "10.0.0.2:7100", "capacity": 13421772800, "node": 1, "state": "ready", "error": null, "bytes": null },
+      { "address": "10.0.0.3:7100", "capacity": 12884901888, "node": 2, "state": "unreachable", "error": "cannot connect: …", "bytes": null }
+    ],
+    "capacity": 8589934592, "context": 32768, "key": "default",
+    "state": "waiting", "attempts": 4, "next_attempt_in_s": 6.3,
+    "last_error": "10.0.0.3:7100 cannot be reached: cannot connect: …",
+    "since": "2026-12-02T09:14:03.1200000+00:00", "refused": false, "formed": false
+  }
+}
+```
+
+A request for it:
+
+```
+HTTP/1.1 503 Service Unavailable
+Retry-After: 7
+
+{"error": {"message": "the model 'big' is waiting for its cluster: 10.0.0.3:7100 cannot be reached: …",
+           "type": "server_error", "param": null, "code": "model_waiting_for_cluster"}}
+```
+
+### Cluster routes
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /v1/models/{id}/cluster` | | the distribution and its state (above), the plan while formed |
+| `PUT /v1/models/{id}/cluster` | a distribution, `"load"`? | as `GET` |
+| `DELETE /v1/models/{id}/cluster` | | the model, now local |
+| `POST /v1/models/{id}/cluster/retry` | | 202 with the model's `cluster` object as it is now; the attempt runs in the background (poll `GET /v1/models/{id}`) |
+| `POST /v1/models/{id}/cluster/plan` | a distribution (none: the model's own) | the plan it would get and each node's probe; changes nothing |
+| `POST /v1/cluster/plan` | `{"container": "<folder>", …a distribution}` | the same for a container the server does not list; adds nothing to the server |
+| `POST /v1/cluster/probe` | `{"nodes": [...], "key_name"?, "key"?, "container"?}` | each node, without joining it |
+| `GET /v1/cluster` | | this host: `listening`, `keys` (names), `coordinating`, `memberships` |
+| `DELETE /v1/cluster/memberships/{id}` | | leaves one |
+| `PUT /v1/cluster/key` | `{"key", "name"?}` | sets a key (callers on this machine only, whatever the API key) |
+| `DELETE /v1/cluster/key[?name=lab]` | | clears one key, or all (callers on this machine only); 404 `key_not_found` when there is none |
+
+Every 404 these routes give for something that does not exist (`model_not_found`, `no_distribution`,
+`membership_not_found`, `key_not_found`) carries the usual JSON `{"error": {…}}` body; an empty-bodied 404 or 405
+means the route itself is missing (an older server). A server started with only `--cluster-listen` (no model) is a
+valid node and lists no models.
+
+**Retry now.**
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/models/big/cluster/retry
+# 202 {"nodes": [{"address": "10.0.0.2:7100", "node": 1, "state": "unreachable", …}], "capacity": …, "context": …,
+#      "key": "default", "state": "forming", "attempts": 5, "next_attempt_in_s": null, "last_error": "…", "since": "…",
+#      "refused": false, "formed": false}
+```
+
+**Probe** asks each node what it is, without joining it: connects, proves the key both ways (the key named by
+`key_name`, else the distribution-style `key` given here, else the default key), and asks. `container` is optional:
+a model id this server lists (preferred: its container is used) or a container folder on this host; with one, each
+node says whether it holds the same container (by identity, as a join checks), and `has_container` is null without
+one. Every entry carries the `address` as asked, in the order asked. Nothing on the node changes.
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/cluster/probe -H 'Content-Type: application/json' \
+     -d '{"nodes": ["10.0.0.2:7100", "10.0.0.9:7100"], "container": "big"}'
+```
+
+```jsonc
+{
+  "build": "1.4.0+6609eb8",             // this host's
+  "nodes": [
+    { "address": "10.0.0.2:7100", "reachable": true, "key_ok": true, "version": "1.4.0+6609eb8", "same_build": true,
+      "device": "CUDA device, 31.84 GiB", "free_bytes": 30064771072, "capacity": 29527900160, "has_container": true,
+      "state": "ready", "error": null },
+    { "address": "10.0.0.9:7100", "reachable": false, "key_ok": null, "version": null, "same_build": null,
+      "device": null, "free_bytes": null, "capacity": null, "has_container": null,
+      "state": "unreachable", "error": "cannot connect: …" }
+  ]
+}
+```
+
+A node with another key answers `"key_ok": false` (and no version: it says nothing more before the key is proved);
+one with no key set refuses the hello (`"key_ok": false`, "this node has no cluster key set …"); one of another
+build `"same_build": false` with both versions in `error`; one without the container `"has_container": false`.
+`capacity` is what the node offers a cluster that names none.
+
+**Plan** gives the shard plan a distribution would get from what its nodes offer now (the nodes are asked, as a
+join's first step, and nothing is joined or loaded), with the probe of the model's container on each node beside it
+(the plan route always checks the container itself). `POST /v1/cluster/plan` takes the same body plus
+`"container"` (a folder on this host) for a model the server does not list yet:
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/models/big/cluster/plan -H 'Content-Type: application/json' \
+     -d '{"nodes": ["10.0.0.2:7100"], "capacity": "8GiB", "context": 32768}'
+```
+
+```jsonc
+{
+  "model": "big",
+  "distribution": { "nodes": [{"address": "10.0.0.2:7100", "capacity": null}], "capacity": 8589934592, "context": 32768, "key": "default" },
+  "plan": { … },                        // ShardPlan.ToJson, as GET …/cluster gives while formed; null when it cannot be made
+  "plan_text": "node 0 …\nnode 1 …",    // null when it cannot be made
+  "nodes": [ { "address": "coordinator", "node": 0, "bytes": 4363145216, "capacity": 8589934592, "error": null },
+             { "address": "10.0.0.2:7100", "node": 1, "bytes": 4637851648, "capacity": 29527900160, "error": null } ],
+  "probe": { "build": "…", "nodes": [ { "address": "10.0.0.2:7100", "reachable": true, "key_ok": true, … } ] },
+  "error": null
+}
+```
+
+When the plan cannot be made (a node unreachable or refusing, the model does not fit, no such key here) `plan` and
+`plan_text` are null, `error` says why, and a node's `error` says what that node answered when it is the cause; the
+answer is still 200. A 4xx is only a malformed request (400) or an unknown model (404).
+
+### Settings that survive a restart
+
+Models and distributions given at start (`--model`, `--config`) are there at every start. Changes made at run time
+are written to the state file when the server has one (`--state <file>`; AMQL Manager gives each server one) and
+applied at the next start, after the start settings:
+
+- a model added at run time (`PUT /v1/models/{id}`), with its settings;
+- a start model whose settings changed at run time (a distribution set or removed): its new settings;
+- a start model deleted at run time: not listed at the next start (`PUT` it again to bring it back);
+- whether each model is wanted loaded: a model loaded when the server stopped loads again, one unloaded stays
+  unloaded (a start model too), a distributed one waits for its nodes as above.
+
+Keys are never written: a key comes from the start settings (`--cluster-key`, `AMQL_CLUSTER_KEY`). A distribution
+that had its own key (`"key"`) is written without it and waits after a restart, refused, until it is given again
+(`PUT …/cluster` with `"key"`, or use `"key_name"`). Writes are atomic (a temporary file beside it, flushed, then
+moved over it) and made only when something changed. A state file that cannot be read (not JSON, another version)
+is reported at start, kept beside it as `<file>.unreadable`, and ignored; a missing one is an empty one. Neither
+stops the start.
+
+```jsonc
+// the state file
+{
+  "version": 1,
+  "models": [
+    { "id": "local", "source": "config", "wanted": true },
+    { "id": "big", "source": "runtime", "wanted": true,
+      "model": { "id": "big", "path": "D:\\models\\qwen3.5-4b",
+                 "cluster": { "nodes": ["10.0.0.2:7100"], "capacity": 8589934592, "context": 32768 } } }
+  ],
+  "removed": []
+}
+```
+
 ### The seam
 
 `IClusterBackend` (`StartNodeAsync`, `FormAsync`, `Memberships`, `LeaveAsync`, `MembershipEnded`, `Listening`,
-`Available`) and `IDistributedModel` (`PlanJson`, `PlanText`, `Nodes`, `CreateSession`, `Ended`,
+`Available`, and `ProbeAsync` and `PlanAsync`, which a backend may leave out: the server then forms without
+probing first and the plan route answers with the reason) and `IDistributedModel` (`PlanJson`, `PlanText`, `Nodes`, `CreateSession`, `Ended`,
 `ReleaseAsync`, `RunsOnBatchScheduler`) are what the engine is adapted to; `IClusterHost` (`UnloadIdleModelAsync`)
 and `ClusterKeyRing` are what the server gives it. `CreateSession(plan, store)` returns the session the model's
 generator runs on in place of the local one; `ModelHost.Load(..., sessions)` takes it. `ClusterBackends.Create`

@@ -873,6 +873,43 @@ differs when linear attention is divided, so a node of the previous build refuse
 fingerprint or build. `ShardDivisions` is not carried in the join: both sides use the default, and
 a difference shows as a different fingerprint. Dividing linear attention in training is not done
 (as the rules say).
+### Built (2026-12-02, everything above but the GUI)
+
+- **Coordinator** (`ModelRegistry`): the state `waiting`; a distributed model is *wanted* from its first load until
+  unload, delete or the distribution's removal; background retry 1 s doubling to 30 s, ±20% jitter, a refusal that
+  cannot heal at 30 s at once (`ClusterException.Lasting`: another build, container or key, no key here, a model that
+  cannot batch); each attempt probes the nodes first and forms only when all are reachable and accept; reasons and
+  reachability logged on change. A request for a waiting model: 503 `model_waiting_for_cluster` with `Retry-After`.
+  An ended cluster frees what it can and goes back to waiting. `POST …/cluster/retry`; `POST …/load` on a waiting
+  model tries now. A distributed model never stops the start; the node endpoint now opens before the models load.
+- **Member** (`TpNode`): a join replaces a membership with the same lineage (`TpJoin.Lineage`, the server's
+  `--cluster-name`, default machine name and `--urls`), model id, proved key name and link address (the node's own
+  socket's view, `Link.Remote`, new in Amql.Cluster); the old shard is freed (its run loop is stopped) before the new
+  one loads, or the join is refused after 30 s. The key is proved before this runs, and the address cannot be
+  claimed, so a coordinator elsewhere holding the key cannot evict another's membership. It does not wait to see the
+  old link silent: a live coordinator with the same lineage on the same host is a misconfiguration (two servers
+  given one `--cluster-name`), and the two would take the membership from each other.
+- **Probe** (`TpProbe`, `TpQuery.Probe`): hello, key both ways, a query marked as a probe, answered with an offer
+  carrying build, device, free and total memory and whether the container resolves; nothing joined. A node no longer
+  logs a coordinator that asks and goes (a probe, a plan) as a failure.
+- **Containment:** every free in a member's thread is separate and contained; a cluster's `Ended` handlers, the links'
+  fault callback and watch timer, and the retry can no longer throw out of a pool thread.
+- **State file** (`ServerStateFile`, `--state`), the **routes** (`POST /v1/cluster/probe`, `POST …/cluster/plan`,
+  `cluster` in `GET /v1/models/{id}`), the **manager** (`cluster` in manager.json, `cluster`/`cluster_node` on a
+  model, `ServerLaunch`: state file per server, key in the environment, a node-only server when no model takes the
+  port, cluster state in `/v1/manage/models`) and the **installers** as in [server.md](server.md#clusters) and
+  [manager.md](manager.md#clusters).
+
+- A request that reaches a cluster in the moment between a node's death and the coordinator noticing it (the links
+  are watched every second) gets 503 `cluster_failed` with `Retry-After: 1`, not a 500; the cluster then ends and
+  the model waits as above.
+
+Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloading`) for a model that is not wanted;
+`cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
+`bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
+`container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
+error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
+(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
 
 ## Not in the first version
 

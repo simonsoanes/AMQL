@@ -128,11 +128,25 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
             return Task.CompletedTask;
         }
 
+        /// <summary>When set, each node's probe (null: this backend does not probe).</summary>
+        public Func<string, ClusterProbe>? Probe;
+        public bool RefuseLasting;
+        public int Attempts;
+
+        public Task<IReadOnlyList<ClusterProbe>?> ProbeAsync(IReadOnlyList<string> addresses, ClusterKey key, string? containerPath, CancellationToken cancel) =>
+            Task.FromResult(Probe is { } p ? (IReadOnlyList<ClusterProbe>?)addresses.Select(p).ToList() : null);
+
+        public Task<ClusterPlanPreview> PlanAsync(ClusterFormRequest request, CancellationToken cancel) =>
+            Refuse is { } why ? throw new ClusterException(why)
+                : Task.FromResult(new ClusterPlanPreview(new JsonObject { ["nodes"] = 1 + request.Peers.Count }, "a plan",
+                    Enumerable.Repeat(100L, 1 + request.Peers.Count).ToList(), Enumerable.Repeat(1000L, 1 + request.Peers.Count).ToList()));
+
         public Task<IDistributedModel> FormAsync(ClusterFormRequest request, CancellationToken cancel)
         {
+            Interlocked.Increment(ref Attempts);
             if (Refuse is { } why)
             {
-                throw new ClusterException(why);
+                throw new ClusterException(why, RefuseLasting);
             }
             var d = new FakeDistributed(request);
             lock (Formed)
@@ -439,50 +453,212 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         Assert.Single(backend.Formed);
     }
 
+    private static async Task Until(Func<bool> done, string what, int ms = 10_000)
+    {
+        for (int waited = 0; !done(); waited += 20)
+        {
+            Assert.True(waited < ms, $"not within {ms} ms: {what}");
+            await Task.Delay(20);
+        }
+    }
+
     [Fact]
-    public async Task A_Cluster_That_Ends_Leaves_Its_Model_Failed_With_The_Reason_And_The_Next_Request_Forms_It_Again()
+    public async Task A_Cluster_That_Ends_Goes_Back_To_Waiting_And_Forms_Again_Without_Any_Request()
     {
         var backend = new FakeBackend();
         var keys = new ClusterKeyRing();
         keys.Set(new ClusterKey("lab", "lab-secret"));
-        await using var s = await Start(new ModelRegistry(new CountingLoader(), backend, keys));
+        await using var s = await Start(new ModelRegistry(new CountingLoader(), backend, keys) { RetryFirst = TimeSpan.FromMilliseconds(100) });
         await s.Send(HttpMethod.Put, "/v1/models/lm", Put(_c.Lm, """, "cluster": {"nodes": ["10.0.0.2:7100"], "key_name": "lab"}, "load": true"""));
         var first = backend.Formed.Single();
         Assert.Equal("lab", first.Request.Key.Name);
 
+        // The node is gone for now: the cluster ends, the model waits, a request gets 503 at once with Retry-After.
+        backend.Refuse = "node 1 (10.0.0.2:7100): cannot connect: refused";
         first.End("link to 10.0.0.2:7100 dropped");
         var model = s.Registry.Find("lm")!;
-        for (int i = 0; i < 200 && model.State != ModelState.Failed; i++)
-        {
-            await Task.Delay(20);
-        }
+        await Until(() => model.State == ModelState.Waiting, "waiting");
         var body = (await s.Send(HttpMethod.Get, "/v1/models/lm")).Body;
-        Assert.Equal("failed", body["state"]!.GetValue<string>());
-        Assert.Contains("link to 10.0.0.2:7100 dropped", body["error"]!.GetValue<string>());
+        Assert.Equal("waiting", body["state"]!.GetValue<string>());
+        Assert.NotNull(body["cluster"]!["last_error"]);
+        Assert.NotNull(body["error"]);
         Assert.Equal(1, first.Releases);
+        using (var request = new HttpRequestMessage(HttpMethod.Post, "/v1/chat/completions")
+               {
+                   Content = new StringContent("""{"model":"lm","messages":[{"role":"user","content":"hi"}],"max_tokens":2}""", Encoding.UTF8, "application/json"),
+               })
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            using var response = await s.Client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            Assert.True(response.Headers.RetryAfter?.Delta is { TotalSeconds: >= 1 }, "Retry-After");
+            Assert.Contains("model_waiting_for_cluster", await response.Content.ReadAsStringAsync());
+            Assert.True(clock.ElapsedMilliseconds < 2000, "a request for a waiting model does not block for the retry");
+        }
 
+        // The retry keeps trying in the background, and forms it once the node is back: no request needed.
+        await Until(() => backend.Attempts >= 3, "attempts in the background");
+        backend.Refuse = null;
+        await Until(() => model.State == ModelState.Loaded, "formed again by the retry");
+        Assert.Equal(2, backend.Formed.Count);
+        body = (await s.Send(HttpMethod.Get, "/v1/models/lm")).Body;
+        Assert.Equal("ready", body["cluster"]!["state"]!.GetValue<string>());
         Assert.Equal(HttpStatusCode.OK, (await s.Send(HttpMethod.Post, "/v1/chat/completions",
             """{"model":"lm","messages":[{"role":"user","content":"hi"}],"max_tokens":2}""")).Status);
-        Assert.Equal(2, backend.Formed.Count);
-        Assert.Equal("loaded", await s.State("lm"));
     }
 
     [Fact]
-    public async Task A_Cluster_That_Cannot_Form_Fails_The_Load_With_Its_Reason()
+    public async Task A_Cluster_That_Cannot_Form_Waits_With_Its_Reason_And_A_Refusal_Is_Retried_At_The_Slowest_Rate()
     {
         var backend = new FakeBackend();
         await using var s = await Start(new ModelRegistry(new CountingLoader(), backend));
-        // No key anywhere.
+        // No key anywhere: a setting of this host, which waiting does not heal.
         var (status, body) = await s.Send(HttpMethod.Put, "/v1/models/lm", Put(_c.Lm, """, "cluster": {"nodes": ["10.0.0.2:7100"]}, "load": true"""));
         Assert.Equal(HttpStatusCode.ServiceUnavailable, status);
+        Assert.Equal("model_waiting_for_cluster", body["error"]!["code"]!.GetValue<string>());
         Assert.Contains("no default cluster key", body["error"]!["message"]!.GetValue<string>());
+        var cluster = (await s.Send(HttpMethod.Get, "/v1/models/lm")).Body["cluster"]!;
+        Assert.Equal("waiting", cluster["state"]!.GetValue<string>());
+        Assert.True(cluster["refused"]!.GetValue<bool>());
+        Assert.InRange(cluster["next_attempt_in_s"]!.GetValue<double>(), 20, 37);
 
+        // A node short of room heals by waiting: the next attempt is due in about a second.
         backend.Refuse = "10.0.0.2:7100 offers 1.0 GiB, the shard needs 3.2 GiB";
         await s.Send(HttpMethod.Put, "/v1/models/lm/cluster", """{"nodes": ["10.0.0.2:7100"], "key": "own-secret"}""");
         (status, body) = await s.Send(HttpMethod.Post, "/v1/models/lm/load");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, status);
         Assert.Contains("needs 3.2 GiB", body["error"]!["message"]!.GetValue<string>());
+        cluster = (await s.Send(HttpMethod.Get, "/v1/models/lm")).Body["cluster"]!;
+        Assert.False(cluster["refused"]!.GetValue<bool>());
+        Assert.True(cluster["next_attempt_in_s"]!.GetValue<double>() <= 3);
+        Assert.True(cluster["attempts"]!.GetValue<int>() >= 1);
         Assert.Empty(backend.Formed);
+
+        // An explicit unload ends the wanting: no more attempts.
+        Assert.Equal(HttpStatusCode.OK, (await s.Send(HttpMethod.Post, "/v1/models/lm/unload")).Status);
+        Assert.Equal("unloaded", await s.State("lm"));
+        int attempts = backend.Attempts;
+        await Task.Delay(3000);
+        Assert.Equal(attempts, backend.Attempts);
+    }
+
+    [Fact]
+    public async Task Probed_Nodes_Are_Reported_Per_Node_And_Retry_Tries_Now()
+    {
+        var backend = new FakeBackend
+        {
+            Probe = a => a.StartsWith("10.0.0.2")
+                ? new ClusterProbe(a, false, null, null, null, null, null, null, null, "cannot connect: refused")
+                : new ClusterProbe(a, true, false, null, null, null, null, null, null, "did not prove the cluster key"),
+        };
+        var keys = new ClusterKeyRing();
+        keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, "k"));
+        await using var s = await Start(new ModelRegistry(new CountingLoader(), backend, keys));
+        var (status, _) = await s.Send(HttpMethod.Put, "/v1/models/lm",
+            Put(_c.Lm, """, "cluster": {"nodes": ["10.0.0.2:7100", "10.0.0.3:7100"]}, "load": true"""));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, status);
+        var cluster = (await s.Send(HttpMethod.Get, "/v1/models/lm")).Body["cluster"]!;
+        var nodes = cluster["nodes"]!.AsArray();
+        Assert.Equal("unreachable", nodes[0]!["state"]!.GetValue<string>());
+        Assert.Equal("refused", nodes[1]!["state"]!.GetValue<string>());
+        Assert.Contains("prove", nodes[1]!["error"]!.GetValue<string>());
+        Assert.True(cluster["refused"]!.GetValue<bool>());
+        Assert.Equal(0, backend.Attempts);   // not formed while a node is down
+
+        // Both fixed; retry now forms it, without waiting for the 30 s attempt.
+        backend.Probe = a => new ClusterProbe(a, true, true, "v", true, "CUDA device", 1L << 30, 1L << 30, true, null);
+        var (retried, body) = await s.Send(HttpMethod.Post, "/v1/models/lm/cluster/retry");
+        Assert.Equal(HttpStatusCode.Accepted, retried);
+        Assert.NotNull(body["state"]);           // the model's cluster object, as it is now
+        Assert.Equal(2, body["nodes"]!.AsArray().Count);
+        var model = s.Registry.Find("lm")!;
+        await Until(() => model.State == ModelState.Loaded, "formed after retry");
+        body = (await s.Send(HttpMethod.Get, "/v1/models/lm")).Body["cluster"]!.AsObject();
+        Assert.Equal("ready", body["state"]!.GetValue<string>());
+        Assert.All(body["nodes"]!.AsArray(), n => Assert.Equal("ready", n!["state"]!.GetValue<string>()));
+        Assert.Equal([1, 2], body["nodes"]!.AsArray().Select(n => n!["node"]!.GetValue<int>()));
+
+        // The probe (container by model id) and plan routes.
+        var probe = (await s.Send(HttpMethod.Post, "/v1/cluster/probe", """{"nodes": ["10.0.0.4:7100", "10.0.0.5:7100"], "container": "lm"}""")).Body;
+        Assert.Equal(["10.0.0.4:7100", "10.0.0.5:7100"], probe["nodes"]!.AsArray().Select(n => n!["address"]!.GetValue<string>()));
+        var p = probe["nodes"]![0]!;
+        Assert.True(p["reachable"]!.GetValue<bool>());
+        Assert.True(p["key_ok"]!.GetValue<bool>());
+        Assert.True(p["has_container"]!.GetValue<bool>());
+        var plan = (await s.Send(HttpMethod.Post, "/v1/models/lm/cluster/plan", """{"nodes": ["10.0.0.4:7100"], "key_name": "default"}""")).Body;
+        Assert.Equal("a plan", plan["plan_text"]!.GetValue<string>());
+        Assert.Equal(["coordinator", "10.0.0.4:7100"], plan["nodes"]!.AsArray().Select(n => n!["address"]!.GetValue<string>()));
+        Assert.Equal(100, plan["nodes"]![1]!["bytes"]!.GetValue<long>());
+        Assert.Single(plan["probe"]!["nodes"]!.AsArray());
+        Assert.Null(plan["error"]);
+        var preview = (await s.Send(HttpMethod.Post, "/v1/cluster/plan",
+            JsonSerializer.Serialize(new { container = _c.Lm, nodes = new[] { "10.0.0.4:7100" } }))).Body;
+        Assert.Equal("a plan", preview["plan_text"]!.GetValue<string>());
+        backend.Refuse = "node 1 (10.0.0.4:7100): offers 1.0 GiB, the shard needs 3.2 GiB";
+        var (planStatus, refused) = await s.Send(HttpMethod.Post, "/v1/models/lm/cluster/plan", """{"nodes": ["10.0.0.4:7100"]}""");
+        Assert.Equal(HttpStatusCode.OK, planStatus);
+        Assert.Null(refused["plan"]);
+        Assert.Contains("3.2 GiB", refused["error"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.NotFound, (await s.Send(HttpMethod.Post, "/v1/models/nope/cluster/plan", """{"nodes": ["a:1"]}""")).Status);
+        Assert.Single(backend.Formed);   // the plans changed nothing
+        Assert.Equal(["lm"], s.Registry.Models.Select(m => m.Id));
+    }
+
+    [Fact]
+    public async Task The_State_File_Keeps_Run_Time_Models_Distributions_And_Wanting_Never_Keys()
+    {
+        using var dir = new TempDir();
+        string path = Path.Combine(dir.Path, "state.json");
+        var backend = new FakeBackend();
+        var keys = new ClusterKeyRing();
+        keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, "k"));
+        var start = new ConfiguredModel("emb", _c.Emb, null, new ModelDefaults());
+        var registry = new ModelRegistry(new CountingLoader(), backend, keys) { StateFile = new ServerStateFile(path) };
+        registry.AddFromStart(start);
+        await using (var s = await Start(registry))
+        {
+            await s.Send(HttpMethod.Put, "/v1/models/lm", Put(_c.Lm, """, "cluster": {"nodes": ["10.0.0.2:7100"]}, "load": true"""));
+            await s.Send(HttpMethod.Put, "/v1/models/own", Put(_c.Lm, """, "cluster": {"nodes": ["10.0.0.5:7100"], "key": "never-written-secret"}"""));
+            Assert.Equal(HttpStatusCode.OK, (await s.Send(HttpMethod.Delete, "/v1/models/emb")).Status);
+        }
+        string text = File.ReadAllText(path);
+        Assert.DoesNotContain("never-written-secret", text);
+        var state = new ServerStateFile(path).Read(out var error)!;
+        Assert.Null(error);
+        var lm = state.Models.Single(m => m.Id == "lm");
+        Assert.True(lm.Wanted);
+        Assert.Equal("10.0.0.2:7100", lm.Spec!.Distribution!.Nodes.Single().Address);
+        var own = state.Models.Single(m => m.Id == "own");
+        Assert.False(own.Wanted);
+        Assert.True(own.Spec!.Distribution!.OwnKeyNotKept);
+        Assert.Throws<ClusterException>(() => own.Spec.Distribution.ResolveKey(keys));
+        Assert.Equal(["emb"], state.RemovedConfig);
+
+        // Unloading ends the wanting, across a restart too.
+        var again = new ModelRegistry(new CountingLoader(), backend, keys) { StateFile = new ServerStateFile(path) };
+        foreach (var e in state.Models)
+        {
+            var m = again.Add(e.Spec!);
+            if (e.Wanted)
+            {
+                await again.LoadAsync(m, CancellationToken.None);
+            }
+        }
+        Assert.Equal(ModelState.Loaded, again.Find("lm")!.State);
+        await again.UnloadAsync(again.Find("lm")!, ifIdle: false, CancellationToken.None, endWanting: true);
+        await again.DisposeAsync();
+        Assert.False(new ServerStateFile(path).Read(out _)!.Models.Single(m => m.Id == "lm").Wanted);
+
+        // A corrupt file is reported and ignored (kept aside), never thrown.
+        File.WriteAllText(path, "{ not json");
+        Assert.Null(new ServerStateFile(path).Read(out error));
+        Assert.NotNull(error);
+        Assert.True(File.Exists(path + ".unreadable"));
+        File.WriteAllText(path, """{"version": 99, "models": []}""");
+        Assert.Null(new ServerStateFile(path).Read(out error));
+        Assert.Contains("version", error);
+        Assert.Empty(new ServerStateFile(Path.Combine(dir.Path, "missing.json")).Read(out error)!.Models);
+        Assert.Null(error);
     }
 
     [Fact]

@@ -50,6 +50,10 @@ public abstract class Link : IAsyncDisposable
     /// <summary>Who is on the other end, and what it can do.</summary>
     public PeerInfo Peer { get; }
 
+    /// <summary>The other end's address as this side's control connection sees it (not what the peer
+    /// says about itself); null when unknown.</summary>
+    public System.Net.EndPoint? Remote { get; protected init; }
+
     /// <summary>The path in use, e.g. "rdma mlx5_0 RoCEv2 gpudirect" or "tcp x8".</summary>
     public abstract string Description { get; }
 

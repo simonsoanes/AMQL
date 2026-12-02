@@ -17,20 +17,41 @@
   The service "AMQL" starts automatically and restarts on failure. The management API listens
   on -Urls; a key is generated unless one is given, and printed once.
 
+  Clusters (docs/manager.md, "Clusters"): -ClusterListen ip:port opens this host's cluster port
+  (other hosts' coordinators join it). The cluster key is taken from -ClusterKey (a SecureString),
+  or from -ClusterKeyFile, or asked for without echo; it is written to <Root>\cluster.key, readable
+  only by Administrators and SYSTEM (the service account), and never printed or logged. The
+  firewall rule the port needs is printed; it is added only with -AddFirewallRule.
+
 .EXAMPLE
   scripts/service/install-windows.ps1 -Source dist/amql-1.1.0-win-x64.zip
   scripts/service/install-windows.ps1 -Source bin/win-x64/Release -Urls http://0.0.0.0:8100
+  scripts/service/install-windows.ps1 -Source dist/amql-1.1.0-win-x64.zip -ClusterListen 0.0.0.0:7100 -AddFirewallRule
 #>
 param(
     [Parameter(Mandatory)] [string] $Source,
     [string] $Root = "$env:ProgramData\AMQL",
     [string] $Urls = 'http://127.0.0.1:8100',
     [string] $ApiKey,
-    [string] $ServiceName = 'AMQL'
+    [string] $ServiceName = 'AMQL',
+    [string] $ClusterListen,
+    [securestring] $ClusterKey,
+    [string] $ClusterKeyFile,
+    [string] $ClusterCapacity,
+    [switch] $AddFirewallRule
 )
 $ErrorActionPreference = 'Stop'
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'run this in an elevated PowerShell (it creates a service)'
+}
+$clusterPort = $null
+if ($ClusterListen) {
+    $endpoint = $null
+    if (-not [Net.IPEndPoint]::TryParse($ClusterListen, [ref] $endpoint) -or $endpoint.Port -eq 0) {
+        throw "-ClusterListen needs ip:port (e.g. 0.0.0.0:7100), not '$ClusterListen'"
+    }
+    $clusterPort = $endpoint.Port
+    if ($ClusterKey -and $ClusterKeyFile) { throw 'give -ClusterKey or -ClusterKeyFile, not both' }
 }
 
 $work = $null
@@ -79,6 +100,52 @@ if (-not (Test-Path "$Root\manager.json")) {
     icacls "$Root\manager.json" /inheritance:r /grant:r 'Administrators:F' 'SYSTEM:F' | Out-Null
 }
 
+if ($ClusterListen) {
+    # The cluster key: from -ClusterKey, -ClusterKeyFile, or asked for without echo. It goes to a file only
+    # Administrators and SYSTEM (the service's account) can read, and is never printed.
+    $keyPath = "$Root\cluster.key"
+    if ($ClusterKeyFile) {
+        $plain = (Get-Content -LiteralPath $ClusterKeyFile -TotalCount 1).Trim()
+    } else {
+        if (-not $ClusterKey) {
+            if (Test-Path $keyPath) { $plain = $null } else { $ClusterKey = Read-Host -AsSecureString 'Cluster key (every node of a cluster holds the same one)' }
+        }
+        if ($ClusterKey) { $plain = [Net.NetworkCredential]::new('', $ClusterKey).Password }
+    }
+    if ($null -ne $plain) {
+        if ($plain.Length -eq 0) { throw 'the cluster key is empty' }
+        if (Test-Path $keyPath) { Remove-Item -Force $keyPath }
+        New-Item -ItemType File $keyPath | Out-Null
+        # Restricted before the secret is written.
+        icacls $keyPath /inheritance:r /grant:r 'Administrators:F' 'SYSTEM:F' | Out-Null
+        [IO.File]::WriteAllText($keyPath, $plain)
+        $plain = $null
+    }
+    # manager.json's cluster section: the listen address and the key by reference (never the key itself).
+    $config = Get-Content -Raw "$Root\manager.json" | ConvertFrom-Json -AsHashtable
+    $cluster = if ($config.ContainsKey('cluster') -and $config['cluster']) { $config['cluster'] } else { @{} }
+    $cluster['listen'] = $ClusterListen
+    $cluster['key_file'] = $keyPath
+    if ($cluster.ContainsKey('key_env')) { $cluster.Remove('key_env') }
+    if ($ClusterCapacity) { $cluster['capacity'] = $ClusterCapacity }
+    $config['cluster'] = $cluster
+    $config | ConvertTo-Json -Depth 8 | Set-Content "$Root\manager.json"
+    icacls "$Root\manager.json" /inheritance:r /grant:r 'Administrators:F' 'SYSTEM:F' | Out-Null
+
+    $rule = "New-NetFirewallRule -DisplayName 'AMQL cluster' -Direction Inbound -Protocol TCP -LocalPort $clusterPort -Action Allow"
+    if ($AddFirewallRule) {
+        if (-not (Get-NetFirewallRule -DisplayName 'AMQL cluster' -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName 'AMQL cluster' -Direction Inbound -Protocol TCP -LocalPort $clusterPort -Action Allow | Out-Null
+            Write-Host "Firewall: added the inbound rule for TCP $clusterPort ('AMQL cluster')."
+        } else {
+            Write-Host "Firewall: the rule 'AMQL cluster' exists; check it allows TCP $clusterPort."
+        }
+    } else {
+        Write-Host "The cluster port needs an inbound firewall rule (not added; rerun with -AddFirewallRule, or run):"
+        Write-Host "  $rule"
+    }
+}
+
 $bin = "`"$Root\supervisor\amql-manager.exe`" supervise --root `"$Root`""
 if (Get-Service $ServiceName -ErrorAction SilentlyContinue) {
     sc.exe config $ServiceName binPath= $bin start= auto | Out-Null
@@ -93,3 +160,4 @@ if ($work) { Remove-Item -Recurse -Force $work }
 Write-Host "AMQL $version installed in $Root and running as the '$ServiceName' service."
 Write-Host "Management API: $Urls (see docs/manager.md). Add models in $Root\manager.json, then Restart-Service $ServiceName."
 if ($printKey) { Write-Host "API key (shown once, also in $Root\manager.json): $ApiKey" }
+if ($ClusterListen) { Write-Host "Cluster: this host listens on $ClusterListen; its key is in $Root\cluster.key (Administrators and SYSTEM only)." }

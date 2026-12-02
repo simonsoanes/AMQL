@@ -82,13 +82,20 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         {
             return;
         }
-        foreach (var p in _peers)
+        try
         {
-            if (p.Link.Fault is { } lost)
+            foreach (var p in _peers)
             {
-                Fault(new TpException($"node {p.Node} ({p.Address}): the link dropped ({lost.Message})", lost));
-                return;
+                if (p.Link.Fault is { } lost)
+                {
+                    Fault(new TpException($"node {p.Node} ({p.Address}): the link dropped ({lost.Message})", lost));
+                    return;
+                }
             }
+        }
+        catch
+        {
+            // A timer's callback: nothing escapes it.
         }
     }
 
@@ -122,7 +129,17 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         if (!_disposed && _onFault is not null && Interlocked.Exchange(ref _faultTold, 1) == 0)
         {
             var first = _fault;
-            ThreadPool.QueueUserWorkItem(_ => _onFault(first));
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    _onFault(first);
+                }
+                catch
+                {
+                    // Contained: the links are failed whatever the handler did.
+                }
+            });
         }
     }
 
