@@ -177,6 +177,26 @@ public class TrainTensorParallelFaultTests
         }
     }
 
+    /// <summary>A training join gets the same computation checks as an inference join: a node
+    /// running another build refuses it, by name.</summary>
+    [Fact]
+    public async Task A_Node_Of_Another_Build_Refuses_A_Training_Join()
+    {
+        await using var rig = new Rig("qwen3");
+        var selection = new TrainSelection();
+        var capacities = rig.Capacities([1.0, 1.0], selection);
+        await using var other = TpNode.Start(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Key = "sesame", Link = Tcp, Build = "another-build", Training = new TrainShardHost(() => new CpuBackend(2)),
+        });
+        var e = await Assert.ThrowsAsync<TpException>(() => TrainCluster.FormAsync(rig.Path, new CpuBackend(2), selection, 16,
+            new TrainClusterOptions { CoordinatorCapacityBytes = capacities[0], MaxRows = 64, Link = Tcp },
+            [new TpPeer { EndPoint = other.EndPoint, CapacityBytes = capacities[1] }], "sesame"));
+        _output.WriteLine(e.Message);
+        Assert.Contains("same build", e.Message);
+        Assert.Empty(other.Memberships);
+    }
+
     /// <summary>An answer that names another request (its kind, or its sequence number) is
     /// refused and fails the cluster.</summary>
     [Theory]
