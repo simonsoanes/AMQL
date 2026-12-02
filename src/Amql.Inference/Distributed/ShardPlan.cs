@@ -140,6 +140,15 @@ public sealed class ShardOptions
     /// counts two bytes an element from the plan's shapes.</summary>
     [JsonIgnore]
     public Func<OperandRef, long>? BytesOf { get; init; }
+
+    /// <summary>Device bytes of the drafter the coordinator runs beside the model (an MTP layer's
+    /// weights and its own KV cache at the planned context, or a drafter's weights, and their
+    /// scratch): a fixed piece of node 0 (docs/tensor-parallel.md, "Built: speculative decoding").</summary>
+    public long DrafterBytes { get; init; }
+
+    /// <summary>Layers whose mixer is placed whole on the coordinator, whatever else could divide it:
+    /// a drafter there reads their caches.</summary>
+    public IReadOnlyList<int> CoordinatorMixers { get; init; } = [];
 }
 
 /// <summary>
@@ -172,9 +181,22 @@ public sealed class ShardPlan
         KvFormat = options.KvFormat;
         FfnUnitRows = options.FfnUnitRows;
         Divisions = options.Divisions;
+        DrafterBytes = options.DrafterBytes;
+        CoordinatorMixers = [.. options.CoordinatorMixers];
         Head = head;
         Fingerprint = ComputeFingerprint();
     }
+
+    /// <summary>Bytes of the drafter among the coordinator's fixed pieces (0: none planned for).</summary>
+    public long DrafterBytes { get; }
+
+    /// <summary>Bytes of the coordinator's staging buffers for workers' partials among its fixed pieces
+    /// (<see cref="ShardPlanner.StagingBytes"/>; 0 when none are counted). Not part of the fingerprint.</summary>
+    public long StagingBytes { get; internal init; }
+
+    /// <summary>The layers whose mixer the plan was asked to keep whole on the coordinator (a
+    /// drafter there reads their caches). The assignment shows them; this is what to ask again.</summary>
+    public IReadOnlyList<int> CoordinatorMixers { get; }
 
     /// <summary>Stored vocabulary rows per unit of a divided head, unless the options say otherwise.</summary>
     public const int VocabularyUnitRows = 1024;
@@ -370,6 +392,11 @@ public sealed class ShardPlan
             }
             sb.Append(head.EmbeddingOnDevice ? "|e;" : "|h;");
         }
+        if (DrafterBytes > 0)
+        {
+            // Only a plan with a drafter adds to the text: one without keeps its fingerprint.
+            sb.Append(CultureInfo.InvariantCulture, $"D{DrafterBytes};");
+        }
         return sb.ToString();
     }
 
@@ -393,7 +420,8 @@ public sealed class ShardPlan
         }
         // The fixed pieces: the embedding and head unless the head is divided (then the embedding only
         // when it is on the device), every norm, and routers beside divided experts.
-        string routers = Operators.Any(o => o.Experts) ? ", routers" : "";
+        string routers = (Operators.Any(o => o.Experts) ? ", routers" : "") + (DrafterBytes > 0 ? $", the drafter {Gb(DrafterBytes)}" : "") +
+            (StagingBytes > 0 ? $", staging buffers {Gb(StagingBytes)}" : "");
         if (Head is { } divided)
         {
             string pieces = divided.EmbeddingOnDevice ? "embedding, norms" : "norms";
@@ -485,6 +513,17 @@ public sealed class ShardPlan
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? HeadWhole { get; set; }
+
+        // The drafter's fixed bytes on the coordinator (absent without one).
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public long DrafterBytes { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public int[]? CoordinatorMixers { get; set; }
+
+        // The coordinator's staging buffers among its fixed bytes (absent when none are counted).
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public long StagingBytes { get; set; }
     }
 
     private static int[] Encode(OperatorShard s) => [(int)s.Kind, s.Start, s.Count];
@@ -512,6 +551,9 @@ public sealed class ShardPlan
         HeadRows = Head?.Rows ?? 0,
         EmbeddingOnDevice = Head?.EmbeddingOnDevice ?? false,
         HeadWhole = HeadWhole,
+        DrafterBytes = DrafterBytes,
+        CoordinatorMixers = CoordinatorMixers.Count > 0 ? [.. CoordinatorMixers] : null,
+        StagingBytes = StagingBytes,
     });
 
     /// <summary>A plan read back; refuses one whose fingerprint does not match its assignment.</summary>
@@ -527,9 +569,9 @@ public sealed class ShardPlan
             new ShardOptions
             {
                 PlannedContext = dto.PlannedContext, PlannedSequences = dto.PlannedSequences, KvFormat = dto.KvFormat, FfnUnitRows = dto.FfnUnitRows,
-                Divisions = (ShardDivisions)dto.Divisions,
+                Divisions = (ShardDivisions)dto.Divisions, DrafterBytes = dto.DrafterBytes, CoordinatorMixers = dto.CoordinatorMixers ?? [],
             },
-            dto.Experts?.Select(r => r.Select(Decode).ToArray()).ToArray(), head) { HeadWhole = dto.HeadWhole };
+            dto.Experts?.Select(r => r.Select(Decode).ToArray()).ToArray(), head) { HeadWhole = dto.HeadWhole, StagingBytes = dto.StagingBytes };
         if (plan.Fingerprint != dto.Fingerprint)
         {
             throw new InvalidDataException($"shard plan fingerprint {dto.Fingerprint} does not match its assignment ({plan.Fingerprint})");

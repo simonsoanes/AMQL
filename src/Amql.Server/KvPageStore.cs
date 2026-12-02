@@ -145,12 +145,19 @@ public sealed class KvPageStore : IDisposable
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
     }
 
+    /// <summary>Told of a state the store lets go of without giving it back (past the budget,
+    /// expired, replaced by a newer one, a write that failed), with its bytes: a distributed
+    /// model's state is a record of pages on its nodes, which must be dropped there too. Called
+    /// under the store's lock, on any thread: it should only take note.</summary>
+    public Action<Stream>? Dropped { get; set; }
+
     /// <summary>Keeps a state saved after <paramref name="tokens"/>; it is
     /// written to disk in the background. Refused (false) when it alone is
-    /// over the budget.</summary>
-    public bool Put(int[] tokens, ChunkedBuffer state, DateTime lastUsed)
+    /// over the budget. <paramref name="elsewhere"/>: bytes the state holds
+    /// outside it (a distributed model's pages on its nodes), counted in the budget.</summary>
+    public bool Put(int[] tokens, ChunkedBuffer state, DateTime lastUsed, long elsewhere = 0)
     {
-        long bytes = HeaderBytes(tokens.Length) + state.Length;
+        long bytes = HeaderBytes(tokens.Length) + state.Length + elsewhere;
         if (bytes > _budget)
         {
             _log?.Invoke($"kv: not paged out ({tokens.Length} tokens, {Mb(bytes)} is over the {Mb(_budget)} disk budget)");
@@ -248,6 +255,17 @@ public sealed class KvPageStore : IDisposable
     private void Remove(Entry e)
     {
         _entries.Remove(e);
+        if (Dropped is { } dropped)
+        {
+            try
+            {
+                dropped(e.Pending?.View() ?? ReadState(e.File!, e.Tokens.Length));
+            }
+            catch (Exception x) when (x is IOException or InvalidDataException or UnauthorizedAccessException or EndOfStreamException)
+            {
+                _log?.Invoke($"kv: a dropped state could not be read: {x.Message}");
+            }
+        }
         e.Pending = null;
         Delete(e.File);
     }

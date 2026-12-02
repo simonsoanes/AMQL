@@ -1883,7 +1883,7 @@ public class TensorParallelGpuTests : IDisposable
 
             // What a distributed engine cannot do, it refuses by name.
             var probe = tp.NewSequence();
-            Assert.Throws<UnsupportedOperatorException>(() => tp.SaveMark(probe, Stream.Null));
+            Assert.Throws<InvalidOperationException>(() => tp.SaveMark(probe, Stream.Null));   // pages now; but it has no mark
             Assert.Throws<UnsupportedOperatorException>(() => tp.DownloadKv(probe, 0, false, 1));
             Assert.Throws<UnsupportedOperatorException>(() => tp.BeginGrams(0));
             Assert.False(tp.HasDrafter);

@@ -61,6 +61,11 @@ public sealed class TpNodeOptions
 
     /// <summary>Takes training memberships (TpNode.Training.cs); null refuses them by name.</summary>
     public ITpTrainingHost? Training { get; init; }
+
+    /// <summary>Where a member keeps the pages of its sequences' saved marks (KV paging across nodes): a
+    /// folder per membership under it, removed when the membership ends. Null is a folder under the
+    /// system's temp folder (amql-server gives its own KV folder's).</summary>
+    public string? PageRoot { get; init; }
 }
 
 /// <summary>One cluster a node is a member of: what it holds and for whom.</summary>
@@ -119,6 +124,8 @@ public sealed partial class TpNode : IAsyncDisposable
     {
         _listener = listener;
         _options = options;
+        // Pages left by memberships of an earlier life of this node (a crash, a restart) that nobody holds.
+        TpPages.Sweep(options.PageRoot, TimeSpan.FromDays(1), options.Log);
         _accepting = AcceptLoopAsync();
     }
 
@@ -180,6 +187,7 @@ public sealed partial class TpNode : IAsyncDisposable
         TpWorkerLinks? links = null;
         Vindex3Container? container = null;
         OperandStore? store = null;
+        TpPages? pages = null;
         string peer = link.Peer.Node;
         string peerHost = HostOf(link);
         bool asked = false;   // a query answered: a coordinator that then goes away (a probe, a plan) is not a failure
@@ -302,6 +310,11 @@ public sealed partial class TpNode : IAsyncDisposable
                         join.SideBytes, TpWire.ReplyBeyondBytes(plan, full, join.ChunkRows, join.Node));
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
+                    // Its saved marks' pages: a folder of its own; those of this lineage's earlier
+                    // memberships for the model that nobody holds any more go first.
+                    TpPages.CleanStale(_options.PageRoot, join.Lineage, join.Model, _options.Log);
+                    pages = TpPages.Open(_options.PageRoot, join.Lineage, join.Model, join.Cluster, join.Node);
+                    engine.TpPageDir = pages.Folder;
                     if (ShardLoadDelay is { } delay)
                     {
                         // A test hook: the shard is on the device and the join not yet answered.
@@ -341,6 +354,7 @@ public sealed partial class TpNode : IAsyncDisposable
             // Every part is freed even when one fails, and nothing escapes this thread: an exception
             // here would end the process, and the host serves other models and memberships.
             Free(() => engine?.Dispose(), "its shard's engine");
+            Free(() => pages?.Dispose(), "its saved marks' pages");
             Free(() => links?.Dispose(), "its link buffers");
             Free(() => control?.Dispose(), "its control channel");
             Free(() => store?.Dispose(), "its operand store");
@@ -791,8 +805,15 @@ internal sealed class TpJoin
     // Whether the coordinator's plan divides the head by vocabulary (VocabularyUnitRows rows a unit).
     public bool HeadDivided { get; set; }
 
+    // The drafter the coordinator runs beside the model: its fixed bytes there, and the layers whose
+    // mixer stays whole there (it reads their caches). Absent (0, none) from a join without one.
+    public long DrafterBytes { get; set; }
+    public int[] CoordinatorMixers { get; set; } = [];
+
     public ShardOptions Options(OperandStore store, WeightPatch? patch) => new()
     {
+        DrafterBytes = DrafterBytes,
+        CoordinatorMixers = CoordinatorMixers ?? [],
         PlannedContext = PlannedContext,
         PlannedSequences = PlannedSequences,
         KvFormat = KvFormat,

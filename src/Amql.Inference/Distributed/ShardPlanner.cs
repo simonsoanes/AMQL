@@ -42,9 +42,25 @@ public static class ShardPlanner
         {
             throw new UnsupportedOperatorException("tensor parallelism: a plan that runs by visit (a depth loop, a block residual or a row-exact layer op)");
         }
+        if (options.DrafterBytes < 0)
+        {
+            throw new ArgumentException("the drafter's bytes cannot be negative", nameof(options));
+        }
         int nodes = capacities.Count;
         var caps = capacities.ToArray();
         var ops = Operators(plan, options);
+        // Mixers a drafter on the coordinator reads the caches of: whole there, whatever could divide them.
+        var pinned = new HashSet<int>(options.CoordinatorMixers);
+        bool Pinned(ShardOperator op) => op.Slot == ShardSlot.Mixer && pinned.Contains(op.Layer);
+        for (int k = 0; k < ops.Count; k++)
+        {
+            if (Pinned(ops[k]))
+            {
+                var op = ops[k];
+                ops[k] = op with { Divisible = false, Units = 1, UnitRows = 0, UnitBytes = op.Bytes, What = op.What + "; whole on the coordinator: the drafter reads its cache" };
+            }
+        }
+        // Node 0's fixed pieces: the norms (and routers, a drafter) and the staging buffers for workers' partials.
         long staging = StagingBytes(plan, nodes, options);
         long fixedBytes = FixedBytes(plan, options) + staging;
         long capacity = caps.Sum();
@@ -70,8 +86,10 @@ public static class ShardPlanner
         }
         if (fixedBytes > caps[0])
         {
+            string drafter = (options.DrafterBytes > 0 ? $", the drafter {ShardPlan.Gb(options.DrafterBytes)}" : "") +
+                (staging > 0 ? $", staging buffers {ShardPlan.Gb(staging)}" : "");
             throw new ShardPlanException(
-                $"the coordinator's fixed pieces ({(headOp is null ? "embedding, head, norms" : "norms")}) need {ShardPlan.Gb(fixedBytes)} but it offers {ShardPlan.Gb(caps[0])}");
+                $"the coordinator's fixed pieces ({(headOp is null ? "embedding, head, norms" : "norms")}{drafter}) need {ShardPlan.Gb(fixedBytes)} but it offers {ShardPlan.Gb(caps[0])}");
         }
         var target = new double[nodes];
         for (int n = 0; n < nodes; n++)
@@ -92,9 +110,21 @@ public static class ShardPlanner
         }
         OperatorShard[][] SlotOf(ShardOperator op) => op.Experts ? experts : op.Ffn ? ffns : mixers;
 
+        // The mixers the drafter reads, first, on the coordinator.
+        foreach (var op in ops.Where(Pinned))
+        {
+            if (load[0] + op.Bytes > caps[0])
+            {
+                throw new ShardPlanException(
+                    $"layer {op.Layer}'s {op.What} ({ShardPlan.Gb(op.Bytes)}) must be on the coordinator, which has {ShardPlan.Gb(caps[0] - load[0])} left");
+            }
+            load[0] += op.Bytes;
+            mixers[op.Layer][0] = OperatorShard.Whole;
+        }
+
         // Whole operators, largest first (ties: in layer order), each on the node furthest
         // below its target among those it fits on.
-        foreach (var op in ops.Where(o => !o.Divisible).OrderByDescending(o => o.Bytes).ThenBy(o => o.Layer).ThenBy(o => o.Slot))
+        foreach (var op in ops.Where(o => !o.Divisible && !Pinned(o)).OrderByDescending(o => o.Bytes).ThenBy(o => o.Layer).ThenBy(o => o.Slot))
         {
             int best = -1;
             for (int n = 0; n < nodes; n++)
@@ -198,7 +228,7 @@ public static class ShardPlanner
                     $"(give it more room, or the others more)");
             }
         }
-        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options, experts, head) { HeadWhole = headWhole };
+        return new ShardPlan(caps, load, fixedBytes, ops.ToArray(), mixers, ffns, options, experts, head) { HeadWhole = headWhole, StagingBytes = staging };
     }
 
     /// <summary>Why the head cannot be divided by vocabulary rows, or null when it can: a unit's
@@ -246,7 +276,8 @@ public static class ShardPlanner
     private static (long Bytes, bool EmbeddingOnDevice) VocabularyFixedBytes(ComponentOpPlan plan, ShardOptions o, long placed, long[] caps,
         long staging)
     {
-        long norms = NormBytes(plan.FinalNorm) + staging;   // with the staging buffers, the coordinator's other fixed bytes
+        // The drafter and the staging buffers are fixed pieces too: the embedding goes to the device only beside them.
+        long norms = NormBytes(plan.FinalNorm) + o.DrafterBytes + staging;
         foreach (var l in plan.Layers)
         {
             norms += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);
@@ -412,12 +443,16 @@ public static class ShardPlanner
         _ => 2L * headDim * 2,
     };
 
+    /// <summary>An attention's whole KV cache at the planned context, every planned sequence.</summary>
+    internal static long KvBytes(AttentionOp a, ShardOptions o) =>
+        KvPerHeadPosition(o.KvFormat, a.HeadDim) * KvPositions(a, o) * Math.Max(1, o.PlannedSequences) * a.NumKvHeads;
+
     private static long KvPositions(AttentionOp a, ShardOptions o) =>
         a.Window is { } w ? Math.Min(o.PlannedContext, 2 * (w + 64) + GpuEngine.ChunkRows) : o.PlannedContext;
 
     private static long FixedBytes(ComponentOpPlan plan, ShardOptions o)
     {
-        long bytes = 0;
+        long bytes = o.DrafterBytes;
         if (plan.Embedding is { } e)
         {
             bytes += Bytes(o, e.Table, e.VocabSize, e.HiddenSize);

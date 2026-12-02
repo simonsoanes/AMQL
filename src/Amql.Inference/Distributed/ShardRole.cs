@@ -23,12 +23,43 @@ internal enum TpCallKind
     Prefill,
     Step,
     Verify,
+
+    // A saved mark's pages on each node's own disk (GpuEngine.Paging.cs): asked with
+    // ITpCoordinatorLinks.Ask, so a node can answer (its bytes) or decline without failing.
+    SavePage,
+    PreparePage,
+    RestorePage,
+    DropPage,
+
+    // A draft's row through the holders of a divided head's first A rows (no layers, no
+    // sequence): the drafter's normed hidden state in, each holder's logits below A out
+    // (GpuEngine.Speculation.cs). Its value is fixed so other kinds added later do not move it.
+    DraftHead = 40,
 }
+
+/// <summary>A worker's answer to an operation the coordinator asked (<see cref="ITpCoordinatorLinks.Ask"/>):
+/// its text, or why it declined (a decline leaves the cluster running).</summary>
+internal readonly record struct TpAnswer(string? Text, string? Declined);
+
+/// <summary>Thrown by a worker's operation that it declines without changing its state (a page
+/// it does not hold, a page it could not write): answered as such, and the member stays in step.</summary>
+internal sealed class TpDeclinedException(string message) : Exception(message);
 
 /// <summary>One mirrored operation: the sequences it is on (by id) and up to two arguments.</summary>
 internal readonly record struct TpCall(TpCallKind Kind, int[] Seqs, int A = 0, int B = 0)
 {
     public bool RunsLayers => Kind is TpCallKind.Prefill or TpCallKind.Step or TpCallKind.Verify;
+
+    /// <summary>A pass: the workers that take part answer it with data, not an acknowledgement,
+    /// and the coordinator holds the links until <see cref="ITpCoordinatorLinks.EndPass"/>.</summary>
+    public bool IsPass => RunsLayers || Kind == TpCallKind.DraftHead;
+
+    /// <summary>Whether a node takes part in this pass (it then answers with data, not an
+    /// acknowledgement): one holding any operator in a pass over the layers; one holding rows of
+    /// a divided head below <see cref="A"/> in a draft's head.</summary>
+    public bool TakesPart(bool holdsAny, (int Start, int Count) headRows) => Kind == TpCallKind.DraftHead
+        ? headRows.Count > 0 && headRows.Start < A
+        : RunsLayers && holdsAny;
 }
 
 /// <summary>The coordinator's side of the links, as the engine uses it.</summary>
@@ -77,6 +108,14 @@ internal interface ITpCoordinatorLinks
 
     /// <summary>The pass a <see cref="Call"/> that runs layers began is over (on the thread that began it).</summary>
     void EndPass();
+
+    /// <summary>Sends an operation that runs no layers to every worker and gathers each one's
+    /// answer (index: node − 1). A worker's failure fails the links as in <see cref="Call"/>; a
+    /// worker that declines (<see cref="TpDeclinedException"/>) does not.</summary>
+    IReadOnlyList<TpAnswer> Ask(in TpCall call) => throw new NotSupportedException("these links take no questions");
+
+    /// <summary>A worker as messages name it ("node 1 (host:port)").</summary>
+    string Describe(int node) => $"node {node}";
 }
 
 /// <summary>A worker's side of its link to the coordinator, as the engine uses it.</summary>

@@ -42,6 +42,10 @@ internal static class TpWire
     /// <summary>The "layer" a divided head's exchange is labelled with (it follows every layer).</summary>
     public const int HeadLayer = -1;
 
+    /// <summary>The "layer" of a draft's row through a divided head (<see cref="TpCallKind.DraftHead"/>):
+    /// a normed row in, a holder's logits below the draft vocabulary out.</summary>
+    public const int DraftHeadLayer = -2;
+
     /// <summary>The most rows a pass scores: a batch (<see cref="GpuEngine.MaxBatch"/>) or a verify
     /// (<see cref="GpuEngine.MaxDrafts"/> drafts and the chosen token).</summary>
     public const int MaxHeadRows = 8;
@@ -149,6 +153,25 @@ internal static class TpWire
         int status = BinaryPrimitives.ReadInt32LittleEndian(from);
         int n = BinaryPrimitives.ReadInt32LittleEndian(from[4..]);
         return status == 0 ? null : Encoding.UTF8.GetString(from.Slice(8, Math.Clamp(n, 0, CallArea - 8)));
+    }
+
+    // Beyond an acknowledgement's 0 (done) and 1 (failed: the member is broken), an asked
+    // operation's answers: 2 with its text, 3 declined with why (the member is still in step).
+    public const int AckDone = 0, AckFailed = 1, AckAnswer = 2, AckDeclined = 3;
+
+    public static int EncodeAnswer(Span<byte> to, int status, string? text)
+    {
+        BinaryPrimitives.WriteInt32LittleEndian(to, status);
+        int n = text is null ? 0 : Encoding.UTF8.GetBytes(text.AsSpan(0, Math.Min(text.Length, 16000)), to[8..]);
+        BinaryPrimitives.WriteInt32LittleEndian(to[4..], n);
+        return 8 + n;
+    }
+
+    public static (int Status, string? Text) DecodeAnswer(ReadOnlySpan<byte> from)
+    {
+        int status = BinaryPrimitives.ReadInt32LittleEndian(from);
+        int n = BinaryPrimitives.ReadInt32LittleEndian(from[4..]);
+        return (status, status == AckDone && n == 0 ? null : Encoding.UTF8.GetString(from.Slice(8, Math.Clamp(n, 0, CallArea - 8))));
     }
 
     // An operator's code in a header: its slot (ShardSlot: 0 mixer, 1 FFN, 2 experts).

@@ -438,7 +438,13 @@ public sealed partial class GpuEngine
                     Slide(seq, rows);
                     Check(Native.amqe_upload(_engine, _tokens, handle.AddrOfPinnedObject() + start * 4, (nuint)(rows * 4)), "tokens");
                     _tpTokenHost = handle.AddrOfPinnedObject() + start * 4;   // for lookups on the host
-                    Forward(new[] { seq }, rows, head: start + rows == ids.Length);
+                    // The drafter on the coordinator reads the chunk's final-normed rows, as on one engine.
+                    bool drafting = _mtp is not null ? seq.MtpValid : _drafter is not null && start + rows == ids.Length;
+                    Forward(new[] { seq }, rows, head: start + rows == ids.Length, hidden: drafting);
+                    if (drafting)
+                    {
+                        CatchUp(seq, seq.Position, rows);
+                    }
                     seq.Position += rows;
                 }
             }
@@ -542,7 +548,8 @@ public sealed partial class GpuEngine
         try
         {
             Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(n * 4), 1), "tokens");
-            Forward(new[] { seq }, n, head: true, allRows: true, snap: n > 1);
+            bool drafting = _drafter is not null || (_mtp is not null && seq.MtpValid);   // Accept catches the drafter up
+            Forward(new[] { seq }, n, head: true, allRows: true, hidden: drafting, snap: n > 1);
             Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)n * _vocab * 4), 2), "logits");
             Check(Native.amqe_sync(_engine), "verify");
         }
@@ -888,6 +895,7 @@ public sealed partial class GpuEngine
     {
         GpuSequence Seq(int k) => _tpSequences.TryGetValue(call.Seqs[k], out var s)
             ? s : throw new InvalidOperationException($"no sequence {call.Seqs[k]} on node {_shard!.Node}");
+        _tpAnswer = null;
         switch (call.Kind)
         {
             case TpCallKind.Ping:
@@ -937,6 +945,21 @@ public sealed partial class GpuEngine
                 break;
             case TpCallKind.Verify:
                 WorkerVerify(Seq(0), call.A);
+                break;
+            case TpCallKind.SavePage:
+                _tpAnswer = WorkerSavePage(Seq(0), call.A).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            case TpCallKind.PreparePage:
+                _tpAnswer = PreparePage(call.A).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            case TpCallKind.RestorePage:
+                _tpSequences.Add(call.Seqs[0], RestorePage(call.A));
+                break;
+            case TpCallKind.DropPage:
+                DropPage(call.A);
+                break;
+            case TpCallKind.DraftHead:
+                WorkerDraftHead(call.A);   // GpuEngine.Speculation.cs
                 break;
             default:
                 throw new InvalidOperationException($"unknown tensor-parallel operation {call.Kind}");

@@ -56,8 +56,6 @@ public sealed class ModelHost : IDisposable
     /// <summary>What a model served across a cluster does not do that a local one does.</summary>
     public static readonly IReadOnlyList<string> DistributedLimits =
     [
-        "speculative decoding: a distributed model loads no drafter or MTP head, and replies step one token at a time",
-        "prompt state paged to disk (--kv-disk, kv_dir): marks are not saved from a cluster's nodes; kept prompts stay in GPU memory",
         "images: the vision tower does not run across nodes",
         "one request at a time (--no-batch, the dense adapter form): a distributed model is served by the batch scheduler only",
     ];
@@ -145,14 +143,12 @@ public sealed class ModelHost : IDisposable
         if (host.Generator?.Batch is { } batch)
         {
             var paging = KvPaging.For(id, path, kvDir);
-            // A distributed engine cannot save a mark (its KV is spread over the nodes): no disk tier.
-            var store = paging.DiskDir is { } dir && !distributed
+            // A distributed engine's saved state is a record here and each node's part on that node's
+            // own disk (docs/tensor-parallel.md, "KV paging across nodes"); its geometry names the
+            // cluster's formation, so records of an earlier formation are deleted as stale at load.
+            var store = paging.DiskDir is { } dir
                 ? new KvPageStore(dir, KvPageStore.Fingerprint(path, batch.MarkGeometry), paging.DiskBudgetBytes, paging.ExpireSeconds, Log)
                 : null;
-            if (distributed && paging.DiskDir is not null && host.Notes is List<string> pagingNotes)
-            {
-                pagingNotes.Add("prompt state does not page to disk: a distributed model's marks stay on its nodes' GPUs");
-            }
             batch.Configure(paging, store, Log);
             if (host.Notes is List<string> kvNotes && (batch.KvFormat.Format != "f32" || batch.KvFormat.Refusal is not null))
             {
@@ -317,7 +313,9 @@ public sealed class ModelHost : IDisposable
                 {
                     notes.Add("images are not read: the vision tower does not run across a cluster's nodes");
                 }
-                notes.Add("distributed: no speculative decoding (no drafter or MTP head is loaded across nodes)");
+                notes.Add(generator.Batch?.Speculates == true
+                    ? "distributed: speculative decoding with the drafter on the coordinator"
+                    : "distributed: no speculative decoding (the model has no drafter, or drafting is off)");
             }
             else if (VisionPlan.Build(container, store, out string? noVision) is { } vision)
             {
@@ -949,6 +947,12 @@ public sealed class TextGenerator : IDisposable
 
     /// <summary>The batch scheduler, when requests are batched on the GPU engine.</summary>
     internal BatchScheduler? Batch => _batch;
+
+    /// <summary>Whether a reply running alone speculates (a drafter, drafting on; batched replies step).</summary>
+    public bool Speculates => _batch?.Speculates == true;
+
+    /// <summary>Speculative steps run and the drafts they made and kept, since the model loaded.</summary>
+    public (long Steps, long Drafted, long Kept) SpeculationCounts => _batch?.SpeculationCounts ?? default;
 
     /// <summary>The model's identity for memory packs (null: it has none, e.g. no final norm).</summary>
     public string? MemoryKey { get; }
@@ -2172,6 +2176,37 @@ internal sealed partial class BatchScheduler : IDisposable
         _paging = paging;
         _store = store;
         _log = log;
+        if (store is not null && _engine.IsDistributed)
+        {
+            // A record the store lets go of names pages on the nodes: dropped there by the batch thread.
+            store.Dropped = record =>
+            {
+                var copy = new ChunkedBuffer();
+                record.CopyTo(copy);
+                copy.Position = 0;
+                _dropped.Enqueue(copy);
+            };
+        }
+    }
+
+    // Records of a distributed model's saved marks the store let go of, whose pages the batch thread drops.
+    private readonly System.Collections.Concurrent.ConcurrentQueue<ChunkedBuffer> _dropped = new();
+
+    /// <summary>Drops the pages of a saved mark that is no longer kept (nothing on a single engine).</summary>
+    private void DropPages(ChunkedBuffer record)
+    {
+        try
+        {
+            Device(() =>
+            {
+                _engine.DropSavedMark(record.View());
+                return 0;
+            });
+        }
+        catch (Exception e)
+        {
+            _log?.Invoke($"kv: a saved state's pages could not be dropped on the nodes: {e.Message}");
+        }
     }
     private readonly Thread _thread;
 
@@ -2185,6 +2220,15 @@ internal sealed partial class BatchScheduler : IDisposable
         int.TryParse(Environment.GetEnvironmentVariable("AMQL_MTP_DRAFTS"), out int d) ? Math.Clamp(d, 0, GpuEngine.MaxDrafts) : null;
 
     private int Drafts => DraftsSet ?? _engine.DraftsThatPay;
+
+    /// <summary>Whether a reply running alone speculates: the engine has a drafter (on a distributed
+    /// model, run by its coordinator) and drafting is not turned off.</summary>
+    internal bool Speculates => Drafts > 0 && _engine.HasDrafter;
+
+    /// <summary>Speculative steps run and the drafts they kept, since the start (for tests and status).</summary>
+    internal (long Steps, long Drafted, long Kept) SpeculationCounts => (Interlocked.Read(ref _specStepsTotal), Interlocked.Read(ref _specDraftedTotal), Interlocked.Read(ref _specKeptTotal));
+
+    private long _specStepsTotal, _specDraftedTotal, _specKeptTotal;
     /// <summary>Suffix drafts: when the last <c>AMQL_SUFFIX_DRAFT</c> tokens
     /// (default 8; 0 turns it off) appeared earlier in the prompt or the reply,
     /// what followed them there is drafted instead of asking the drafter. An
@@ -2262,7 +2306,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     _deferred = null;
                     Admit(deferred, active);
                 }
-                else if (active.Count == 0 && _waiting.TryTake(out var first, _free.Count > 0 ? 1000 : Timeout.Infinite))
+                else if (active.Count == 0 && _waiting.TryTake(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : Timeout.Infinite))
                 {
                     Admit(first, active);
                 }
@@ -2556,6 +2600,9 @@ internal sealed partial class BatchScheduler : IDisposable
         _specCycles++;
         _specDrafted += rows.Length - 1;
         _specKept += kept - 1;
+        Interlocked.Increment(ref _specStepsTotal);
+        Interlocked.Add(ref _specDraftedTotal, rows.Length - 1);
+        Interlocked.Add(ref _specKeptTotal, kept - 1);
         _specTokens += kept;
         if (suffix is null)
         {
@@ -2587,6 +2634,12 @@ internal sealed partial class BatchScheduler : IDisposable
         if (job.Run.Cancelled)
         {
             // The client went while the request waited to be admitted: its prompt is not read.
+            if (job.Paged is { } taken && _engine.IsDistributed)
+            {
+                // A state it took from disk is gone with it (as on one engine), and so are its pages on the nodes.
+                DropPages(taken.State);
+                job.Paged = null;
+            }
             job.Run.Abort("cancelled");
             Complete(job);
             return;
@@ -2638,6 +2691,21 @@ internal sealed partial class BatchScheduler : IDisposable
                         _log?.Invoke($"kv: could not restore a paged-out state ({e.Message}); prefilling");
                         paged = null;
                     }
+                    finally
+                    {
+                        if (paged is null && _engine.IsDistributed)
+                        {
+                            // Taken from the store: its pages on the nodes are not needed again.
+                            try
+                            {
+                                _engine.DropSavedMark(p.State.View());
+                            }
+                            catch (Exception e)
+                            {
+                                _log?.Invoke($"kv: a restored state's pages could not be dropped on the nodes: {e.Message}");
+                            }
+                        }
+                    }
                 }
                 if (!fromDisk && seq is not null)
                 {
@@ -2657,7 +2725,10 @@ internal sealed partial class BatchScheduler : IDisposable
             if (paged is { } unused && _store is { } store)
             {
                 // A kept sequence went further: the state read from disk goes back.
-                store.Put(prompt[..unused.Mark], unused.State.View(), DateTime.UtcNow);
+                if (!store.Put(prompt[..unused.Mark], unused.State.View(), DateTime.UtcNow, _engine.PagedBytes(unused.State.View())))
+                {
+                    DropPages(unused.State);
+                }
             }
             job.Adapters = _adapters.Select(a => a.Sibling()).ToArray();
             double[]? prior = null;
@@ -2863,6 +2934,10 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Releases kept sequences unused for the idle time. At most once a second.</summary>
     private void Housekeep()
     {
+        while (_dropped.TryDequeue(out var record))
+        {
+            DropPages(record);
+        }
         long now = Environment.TickCount64;
         if (now - _lastHousekeep < 1000 || _paging.IdleSeconds <= 0)
         {
@@ -2890,7 +2965,7 @@ internal sealed partial class BatchScheduler : IDisposable
 
     /// <summary>Takes a kept sequence out of GPU memory: to disk first when
     /// the model has a disk tier and the state is worth loading back.</summary>
-    private void Evict(GpuSequence seq, string why)
+    private void Evict(GpuSequence seq, string why, bool page = true)
     {
         _free.Remove(seq);
         var usedAt = _usedAt.Remove(seq, out var t) ? t : DateTime.UtcNow;
@@ -2899,7 +2974,7 @@ internal sealed partial class BatchScheduler : IDisposable
         string where = "released";
         try
         {
-            if (_store is { } store && held is not null && seq.MarkedAt >= _paging.MinPageTokens && held.Length >= seq.MarkedAt)
+            if (page && _store is { } store && held is not null && seq.MarkedAt >= _paging.MinPageTokens && held.Length >= seq.MarkedAt)
             {
                 var state = new ChunkedBuffer();
                 Device(() =>
@@ -2907,9 +2982,13 @@ internal sealed partial class BatchScheduler : IDisposable
                     _engine.SaveMark(seq, state);
                     return 0;
                 });
-                if (store.Put(held[..seq.MarkedAt], state, usedAt))
+                if (store.Put(held[..seq.MarkedAt], state, usedAt, _engine.PagedBytes(state.View())))
                 {
                     where = "paged out";
+                }
+                else
+                {
+                    DropPages(state);   // a distributed model's pages, not kept
                 }
             }
         }
@@ -2953,10 +3032,11 @@ internal sealed partial class BatchScheduler : IDisposable
         _waiting.CompleteAdding();
         if (_thread.Join(TimeSpan.FromSeconds(10)))
         {
-            // The batch thread has stopped: what is kept goes to disk, for after a restart.
+            // The batch thread has stopped: what is kept goes to disk, for after a restart. Not a
+            // distributed model's: its pages go with the cluster's memberships when it is released.
             foreach (var seq in _free.ToList())
             {
-                Evict(seq, "shutting down");
+                Evict(seq, "shutting down", page: !_engine.IsDistributed);
             }
         }
         _store?.Dispose();

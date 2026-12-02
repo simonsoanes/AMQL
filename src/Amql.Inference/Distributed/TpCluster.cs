@@ -78,6 +78,11 @@ public sealed class TpClusterOptions
     /// <summary>The divisions the planner may make (every one by default; <see cref="ShardDivisions.None"/>
     /// places routed experts whole, as the first version did).</summary>
     public ShardDivisions Divisions { get; init; } = ShardDivisions.All;
+
+    /// <summary>Where the coordinator keeps its own part of its sequences' saved marks (each node keeps
+    /// its own, <see cref="TpNodeOptions.PageRoot"/>): a folder for the cluster under it, removed at
+    /// release. Null is a folder under the system's temp folder.</summary>
+    public string? PageRoot { get; init; }
 }
 
 /// <summary>A node of a formed cluster, for status.</summary>
@@ -95,8 +100,8 @@ public sealed record TpNodeStatus(int Node, string Address, string Name, long Ca
 /// A distributed engine goes wherever a <see cref="GpuEngine"/> does: hand it to a
 /// <see cref="DecodeSession"/> with <see cref="OpenSession"/>
 /// (<see cref="DecodeSession.UseDeviceEngine"/>), or use it directly (NewSequence, Prefill,
-/// StepInPlace, batches). What it cannot do it refuses by name: paging marks out, reading KV
-/// rows, drafting (no drafter or MTP head is loaded), calibration, taps, vision, plans that
+/// StepInPlace, batches, SaveMark/RestoreMark with each node's part on its own disk). What it
+/// cannot do it refuses by name: reading KV rows, calibration, taps, vision, plans that
 /// run by visit.
 /// </remarks>
 public sealed partial class TpCluster : IAsyncDisposable, IDisposable
@@ -161,6 +166,12 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
 
     /// <summary>The patch the model runs under, or null.</summary>
     public WeightPatch? Patch { get; private init; }
+
+    // The coordinator's folder for its part of saved marks.
+    private TpPages? Pages { get; init; }
+
+    /// <summary>The coordinator's folder for its part of saved marks (removed at release).</summary>
+    public string? PageFolder => Pages?.Folder;
 
     /// <summary>Each node's link to the coordinator: null for the coordinator, else the link's
     /// failure (null while it stands).</summary>
@@ -319,11 +330,13 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 Settings = TpComputation.Settings, Context = TpContext.Of(context), Lineage = options.Lineage,
                 PatchHash = patchBytes is null ? null : TpComputation.Hash(patchBytes), PatchBytes = patchBytes?.LongLength ?? 0,
                 Divisions = (int)plan.Divisions, SideBytes = side, HeadDivided = plan.Head is not null,
+                DrafterBytes = plan.DrafterBytes, CoordinatorMixers = [.. plan.CoordinatorMixers],
             }, patchBytes, rows, hidden, TpWire.ReplyBeyondBytes(plan, full, rows, p.Node), ct)).ToArray();
             await Task.WhenAll(joins).ConfigureAwait(false);
             foreach (var p in connected)
             {
                 p.HoldsAny = plan.HoldsAny(p.Node);
+                p.HeadRows = plan.HeadRows(p.Node);   // a draft's head asks only those below its vocabulary
             }
             send = TpWire.Allocate(TpWire.BufferBytes(rows, hidden, side));
             foreach (var p in connected)
@@ -352,9 +365,23 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 }
                 engine.ExactPrefillByDefault = true;
             }
+            TpPages pages;
+            try
+            {
+                // The coordinator's part of saved marks, in a folder of its own (as each node's).
+                TpPages.Sweep(options.PageRoot, TimeSpan.FromDays(1), options.Log);
+                TpPages.CleanStale(options.PageRoot, options.Lineage, options.Model ?? name, options.Log);
+                pages = TpPages.Open(options.PageRoot, options.Lineage, options.Model ?? name, id, 0);
+                engine.TpPageDir = pages.Folder;
+            }
+            catch
+            {
+                engine.Dispose();
+                throw;
+            }
             var nodes = new List<TpNodeStatus> { new(0, "local", Environment.MachineName, plan.Capacities[0], plan.Bytes[0], "") };
             nodes.AddRange(connected.Select(p => new TpNodeStatus(p.Node, p.Address, p.Link.Peer.Node, plan.Capacities[p.Node], plan.Bytes[p.Node], p.Link.Description)));
-            formed = new TpCluster(id, container, store, full, plan, links, engine, nodes) { Patch = patch };
+            formed = new TpCluster(id, container, store, full, plan, links, engine, nodes) { Patch = patch, Pages = pages };
             if (links.Faulted is { } early)
             {
                 formed.OnFault(early);   // a link that dropped while the engine was built
@@ -403,7 +430,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         // Whether any operator the plan places has 4-bit weights (seen as the planner counts them).
         bool fourBit = false;
         var bytesOf = DeviceBytes(store, patch);
-        var plan = ShardPlanner.Build(full, capacities, new ShardOptions
+        var shardOptions = new ShardOptions
         {
             PlannedContext = plannedContext,
             PlannedSequences = Math.Max(1, options.PlannedSequences),
@@ -417,6 +444,26 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
             Divisions = options.Divisions,
             ExchangeBytes = (long)GpuEngine.ChunkRowsFor(full) * full.HiddenSize * 4,   // the staging buffers, counted on node 0
+        };
+        // The drafter runs whole on the coordinator: a fixed piece of its capacity, and the layers
+        // whose caches it reads whole there (docs/tensor-parallel.md, "Built: speculative decoding").
+        var (drafterBytes, drafterMixers, drafter) = GpuEngine.DrafterPieces(full, store, bytesOf, shardOptions);
+        if (drafter is not null)
+        {
+            options.Log?.Invoke($"tp: the coordinator runs {drafter}: {drafterBytes / 1e9:F2} GB of its capacity");
+        }
+        var plan = ShardPlanner.Build(full, capacities, new ShardOptions
+        {
+            PlannedContext = shardOptions.PlannedContext,
+            PlannedSequences = shardOptions.PlannedSequences,
+            KvFormat = shardOptions.KvFormat,
+            VocabularyUnitRows = shardOptions.VocabularyUnitRows,
+            BytesOf = shardOptions.BytesOf,
+            SliceRefusal = shardOptions.SliceRefusal,
+            Divisions = shardOptions.Divisions,
+            DrafterBytes = drafterBytes,
+            CoordinatorMixers = drafterMixers,
+            ExchangeBytes = shardOptions.ExchangeBytes,
         });
         exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
         if (exactPrefill)
@@ -595,7 +642,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         }
         finally
         {
-            _links.Dispose();   // the workers see their links close and free their shards
+            _links.Dispose();   // the workers see their links close and free their shards (and pages)
+            Pages?.Dispose();
             Store.Dispose();
             Container.Dispose();
         }

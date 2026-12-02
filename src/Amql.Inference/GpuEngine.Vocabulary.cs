@@ -88,6 +88,8 @@ public sealed partial class GpuEngine
     {
         _tpEmbedRows?.Dispose();
         _tpEmbedRows = null;
+        HostFree(_tpDraftTokens);   // a draft's tokens read back for the host lookups (GpuEngine.Speculation.cs)
+        _tpDraftTokens = IntPtr.Zero;
     }
 
     /// <summary>The embedding lookup on a coordinator without the table on its device: the
