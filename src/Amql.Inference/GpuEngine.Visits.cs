@@ -299,7 +299,11 @@ public sealed partial class GpuEngine
     private DepthMat DepthMatrix(WeightLoader weights, OperandRef operand, int rows, int cols, int? readRows = null)
     {
         var key = (operand.ObjectId, operand.TensorName);
-        if (!_matrixCache.TryGetValue(key, out var m))
+        if (!_matrixCache.TryGetValue(key, out var m) && DirectBf16Bytes(weights, operand, rows, cols) is var stored and >= 0)
+        {
+            m = _matrixCache[key] = ReadBf16(weights, operand, stored, rows, cols);
+        }
+        else if (m is null)
         {
             var (bf16, f32) = weights.DeviceSource(operand, rows, cols);
             m = bf16 is not null
@@ -323,8 +327,11 @@ public sealed partial class GpuEngine
         {
             throw new ContainerException($"{e.ObjectId}/{e.TensorName}: expected [{experts}x{rows}x{cols}], found [{string.Join("x", shape)}]");
         }
-        OperandResolution Part(OperandRef? r, string what) =>
-            store.Resolve(r ?? throw new ContainerException($"{e.TensorName} is stored {dtype.Label()} but its '{what}' is not bound"));
+        OperandRef Bound(OperandRef? r, string what) =>
+            r ?? throw new ContainerException($"{e.TensorName} is stored {dtype.Label()} but its '{what}' is not bound");
+        OperandResolution Part(OperandRef? r, string what) => store.Resolve(Bound(r, what), SegmentRead.Once);
+        // A bound tensor's stored dtype and byte length, from its header alone.
+        (Dtype Dtype, long Bytes) Stored(OperandRef r) => (store.DtypeOf(r.ObjectId, r.TensorName), store.StoredLength(r.ObjectId, r.TensorName));
         switch (dtype)
         {
             case Dtype.FP4:
@@ -333,10 +340,11 @@ public sealed partial class GpuEngine
                 {
                     throw new ContainerException($"{e.TensorName}: NVFP4 rows of {cols} are not whole blocks of 16");
                 }
-                var scale = Part(operand.Scale, "scale");
+                var scaleRef = Bound(operand.Scale, "scale");
+                var scale = Stored(scaleRef);
                 var amax = BitPattern.WidenToF32(Dtype.F32, Part(operand.Amax, "amax").Payload);
                 var den = BitPattern.WidenToF32(Dtype.F32, Part(operand.Denominator, "denominator").Payload);
-                if (scale.Dtype != Dtype.F8_E4M3 || scale.Payload.LongLength != (long)experts * rows * cols / 16 || amax.Length != experts || den.Length != 1)
+                if (scale.Dtype != Dtype.F8_E4M3 || scale.Bytes != (long)experts * rows * cols / 16 || amax.Length != experts || den.Length != 1)
                 {
                     throw new ContainerException($"{e.TensorName}: NVFP4 needs an E4M3 scale per 16, an amax per expert and one denominator");
                 }
@@ -345,8 +353,8 @@ public sealed partial class GpuEngine
                 {
                     factor[i] = amax[i] / den[0];
                 }
-                var w = UploadBytes(store.Resolve(e).Payload);
-                var scales = UploadBytes(scale.Payload);
+                var w = UploadStored(store, e);
+                var scales = UploadStored(store, scaleRef);
                 var fac = UploadFloats(factor);
                 long count = (long)experts * rows;
                 var rowScale = Alloc(count * 4);
@@ -360,25 +368,26 @@ public sealed partial class GpuEngine
                 {
                     throw new ContainerException($"{e.TensorName}: MXFP8 rows of {cols} are not whole blocks of 32");
                 }
-                var scale = Part(operand.Scale, "scale");
-                if (scale.Dtype is not (Dtype.U8 or Dtype.F8_E8M0) || scale.Payload.LongLength != (long)experts * rows * cols / 32)
+                var scaleRef = Bound(operand.Scale, "scale");
+                var scale = Stored(scaleRef);
+                if (scale.Dtype is not (Dtype.U8 or Dtype.F8_E8M0) || scale.Bytes != (long)experts * rows * cols / 32)
                 {
                     throw new ContainerException($"{e.TensorName}: MXFP8 needs an E8M0 exponent per 32");
                 }
+                var w = UploadStored(store, e);
                 return new DepthExperts
                 {
-                    W = UploadBytes(store.Resolve(e).Payload), Scales = UploadBytes(scale.Payload), Type = WMxfp8, Rows = rows, Cols = cols,
+                    W = w, Scales = UploadStored(store, scaleRef), Type = WMxfp8, Rows = rows, Cols = cols,
                 };
             }
+            case Dtype.BF16:
+                return new DepthExperts { W = UploadStored(store, e), Type = BF16, Rows = rows, Cols = cols };
+            case Dtype.F32:
+                return new DepthExperts { W = UploadStored(store, e), Type = F32, Rows = rows, Cols = cols };
             default:
             {
-                var plain = store.Resolve(e);
-                return plain.Dtype switch
-                {
-                    Dtype.BF16 => new DepthExperts { W = UploadBytes(plain.Payload), Type = BF16, Rows = rows, Cols = cols },
-                    Dtype.F32 => new DepthExperts { W = UploadBytes(plain.Payload), Type = F32, Rows = rows, Cols = cols },
-                    _ => new DepthExperts { W = UploadFloats(BitPattern.WidenToF32(plain.Dtype, plain.Payload)), Type = F32, Rows = rows, Cols = cols },
-                };
+                var plain = store.Resolve(e, SegmentRead.Once);
+                return new DepthExperts { W = UploadFloats(BitPattern.WidenToF32(plain.Dtype, plain.Payload)), Type = F32, Rows = rows, Cols = cols };
             }
         }
     }

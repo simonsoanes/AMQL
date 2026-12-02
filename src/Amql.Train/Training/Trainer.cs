@@ -465,12 +465,12 @@ public sealed class Trainer
         {
             int slash = name.IndexOf('/');
             var operand = new OperandRef(name[..slash], name[(slash + 1)..]);
-            var shape = store.ResolveWidened(operand).Shape;
+            var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
             string key = name;
             entries.Add(new TensorFileWriter.Entry(key, shape, () =>
             {
                 var trained = weights.DecodeF32(weights.Tensors[key]);
-                var baseValues = store.ResolveWidened(operand).Values;
+                var baseValues = store.ResolveWidened(operand, SegmentRead.Once).Values;
                 if (baseValues.LongLength != trained.LongLength)
                 {
                     throw new InvalidDataException($"'{key}': the checkpoint holds {trained.LongLength} values, the container {baseValues.LongLength}");
@@ -504,7 +504,7 @@ public sealed class Trainer
             entries.Add(new TensorFileWriter.Entry(param.Key, param.Shape, () =>
             {
                 var trained = param.Value.ToArray();
-                var baseValues = store.ResolveWidened(param.Ref).Values;
+                var baseValues = store.ResolveWidened(param.Ref, SegmentRead.Once).Values;
                 // The delta is against the container as stored; a starting patch is part of what was trained.
                 for (long i = 0; i < trained.LongLength; i++)
                 {

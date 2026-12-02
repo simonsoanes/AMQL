@@ -371,7 +371,10 @@ public sealed class StorageEngine : IDisposable
         }
     }
 
-    /// <summary>Pinned, block-aligned slots made on first use, plus a copy stream for their device.</summary>
+    /// <summary>Block-aligned slots made on first use. A device's pool is pinned for
+    /// that device and has a copy stream; the host pool (unaligned edges of host
+    /// transfers) is plain aligned memory and never touches CUDA, so a CPU-only
+    /// process neither initialises the driver nor pins memory.</summary>
     private sealed class SlotPool : IDisposable
     {
         private readonly NativeBuffer _memory;
@@ -382,7 +385,7 @@ public sealed class StorageEngine : IDisposable
         {
             Count = count;
             SlotBytes = (int)NativeBuffer.RoundUp(slotBytes, NativeBuffer.Alignment);
-            _memory = gpu != null || GpuDevice.Available
+            _memory = gpu != null
                 ? NativeBuffer.AllocatePinned((long)Count * SlotBytes, gpu)
                 : NativeBuffer.AllocateHost((long)Count * SlotBytes);
             for (int i = 0; i < count; i++)

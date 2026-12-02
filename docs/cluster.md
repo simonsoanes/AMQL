@@ -190,6 +190,109 @@ The **pinned pipeline** works like this:
 Switches: `AMQL_IO_URING=0`, `AMQL_IORING=0`, `AMQL_GDS=0` and
 `AMQL_CLUSTER_GPU=0` turn the corresponding paths off.
 
+## Loading
+
+Every read of a segment says whether it is a one-shot load or may be
+repeated during generation (`SegmentRead.Once` / `SegmentRead.Repeated` on
+`SegmentFile` and `OperandStore`; `Repeated` is the default), and that decides
+the route:
+
+- **One-shot loads go through the storage engine**, unbuffered
+  (`src/Amql.Vindex3/SegmentIo.cs`, one shared `StorageEngine`: queue depth
+  32, 16 slots of 8 MiB).
+  - *Into the GPU.* A weight the device engine holds exactly as stored is read
+    from the segment straight into the engine's allocation (`cudaMalloc`
+    memory wrapped as a `Device` buffer: `GpuDevice.Get(0)` retains the same
+    primary context the CUDA runtime uses). That covers stored BF16 matrices
+    (alone, or several stacked by rows into one allocation), raw NVFP4 and
+    MXFP4 elements and block scales (a row's tensor scale is still a small
+    host upload), and the visit path's packed expert stacks. While the engine
+    is built, up to 64 reads (1 GiB) stay in flight so the drive always has
+    the next tensors queued; all are waited for before the constructor
+    returns, and before anything is freed if it fails. A weight that is
+    patched, has a delta added, is cached as f32, is quantised or decoded at
+    load, or is `FromScaled` keeps the old managed path
+    (`WeightLoader.DeviceSource`, `Fp4Of`), still read once.
+  - *Into host memory, then held:* the resident working set's matrices and
+    vectors, `RowOperands`, the vision tower, training parameters
+    (`Amql.Train`'s `Parameters` and `Trainer`). A BF16 tensor is one engine
+    read into the pinned `ushort[]`; a widened one is read 64 MiB at a time
+    from the calling thread into a reused block placed so the drive fills it
+    directly, then widened on every core.
+- **Repeated reads go through the memory map**, so the page cache serves the
+  re-reads as before: the lean and disk working sets (`MatrixLean`,
+  `LeanFromStore`, `MatrixFromDisk`, evicted experts read again),
+  disk-streamed products and row gathers (`StreamedProduct`, `GatherRows`,
+  `ReadRows`, `ReadRowRange`, `ReadRowsWidened`, `SegmentFile.ReadInto`), and
+  every caller that does not say otherwise.
+
+Each route is only opened when it is used. A segment's header is read through
+a temporary mapped view, unmapped at once; the lasting map is made by the first
+repeated read, the unbuffered handle by the first one-shot read. Both matter on
+Windows:
+
+- While a file has a mapped view or a cached handle open, every unbuffered read
+  of it pays a cache coherency check. Reading a 1.3 GB segment to the GPU
+  measured 4.2–4.7 GB/s with nothing else open on the file, 3.8 GB/s (once
+  2.0) with a mapped view, 2.7–3.9 GB/s with a buffered handle that had read a
+  few pages, and 2.0–3.9 GB/s just after such a handle had been closed (the
+  cache keeps its state for a while). A view unmapped before the read costs
+  nothing measurable (3.5–4.7 GB/s, the same spread as none). Reading the
+  header through a plain handle made the NVFP4 4B's load 1.8–2.8 s instead of
+  0.9–1.1 s. A device-engine load maps no segment (`AMQL_LOAD_TIMING=1` prints
+  the count).
+- Opening a file unbuffered drops its pages from the cache. A process that
+  only reads repeatedly (a `--cpu` or lean run) never opens one, so it keeps
+  the pages an earlier run left; a device-engine load drops them.
+
+Repeated reads, old path (`AMQL_SEGMENT_IO=mmap`) against new, 2026-12-02:
+
+| Run | old | new |
+|---|---|---|
+| `--cpu --max-ram 4 generate qwen3.5-4b --steps 8` (lean, 4 GB cache for 8.7 GB) | prompt 2.34 s, 1.9 tok/s, wall 7.71 s | prompt 2.26–2.29 s, 1.9 tok/s, wall 7.61–7.71 s |
+| `--cpu generate qwen3.5-0.8b --steps 200` (resident f32) | 40.8–43.0 tok/s, wall 6.08–7.62 s | 41.8–42.6 tok/s, wall 5.88–6.18 s |
+
+(The lean run's first old-path run after a device-engine load took 6.37 s for
+the prompt: that load had dropped the pages.)
+
+The staging slots of a host read are plain aligned memory: a CPU-only process
+neither initialises the CUDA driver nor pins memory. Only a GPU destination's
+slots are pinned, for that device.
+
+`AMQL_SEGMENT_IO=mmap` restores the old behaviour everywhere: each segment is
+mapped on open and every read copies out of the map. `AMQL_LOAD_TIMING=1`
+prints the device engine's load time, the bytes read straight to the device
+and the path taken.
+
+Unbuffered reads skip the page cache, so a load that the old path served
+from RAM (a model loaded a moment ago) now comes from the drive again: warm
+and cold loads take about the same time.
+
+Measured 2026-12-02 on HYDRA2 (RTX 5090; the containers are on a Lexar
+NQ790 4 TB NVMe that reads these files at 3.5–4.6 GB/s when cool and drops
+to about 1 GB/s after a few minutes of sustained reads, so runs were spaced
+20–30 s apart). `amql-cli generate <container> --prompt Hi --steps 1`; *load*
+is the `gpu-load` line, *wall* the whole process; cold = the segments
+evicted from the Windows cache first, warm = run again straight after.
+
+| Container (GB on the device) | | old (mmap) load | old wall | new load | new wall |
+|---|---|---|---|---|---|
+| qwen3.5-4b, BF16 (8.65) | cold | 6.91, 6.87 s | 8.65, 8.63 s | 2.81, 2.88 s | 3.64, 3.74 s |
+| | warm | 2.47, 2.40 s | 4.18, 4.08 s | 2.97, 3.01 s | 3.78, 3.83 s |
+| qwen3.5-4b-nvfp4 (3.35) | cold | 4.05, 4.37 s | 5.27, 5.60 s | 1.01, 0.93 s | 1.81, 1.73 s |
+| | warm | 1.98, 1.99 s | 3.17, 3.17 s | 1.10, 1.00 s | 1.90, 1.79 s |
+| gemma-4-26b-a4b-nvfp4-gptq (14.45) | cold | 46.47, 48.44 s | 48.94, 51.23 s | 4.03, 3.99 s | 5.37, 5.40 s |
+| | warm | 11.07, 11.10 s | 13.78, 13.84 s | 4.97, 4.51 s | 6.32, 5.90 s |
+| kaja-ink, visit path (18.89) | cold | 25.67 s | 29.65 s | 4.90 s | 5.95 s |
+| | warm | 12.10 s | 15.96 s | 4.61 s | 5.68 s |
+
+The 4B rows were measured again after the one-shot/repeated split (the
+Gemma and Kaja-Ink rows are from just before it; their loads take the same
+path). The case that comes out slower is the warm BF16 4B: 2.8–3.0 s against
+2.4–2.5 s for the old path, which then reads from RAM while the new one reads
+from the drive at whatever rate it has left (a single 4B load right after a
+4.3 GB/s probe of the drive took 2.47 s; earlier runs 2.15–2.54 s).
+
 ## Measured (2026-12-01, HYDRA2: RTX 5090, NVMe, Windows 11)
 
 `.research/ClusterTest` (`cluster-test caps | loopback | serve | connect | disk | rawtcp`)

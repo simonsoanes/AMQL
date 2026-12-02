@@ -2,6 +2,9 @@ using System.IO.MemoryMappedFiles;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Amql.Cluster;
+using Amql.Cluster.Memory;
+using Amql.Cluster.Storage;
 using Amql.Safetensors;
 
 namespace Amql.Vindex3;
@@ -252,14 +255,21 @@ public sealed record NamedTensorData
 }
 
 /// <summary>
-/// A memory-mapped segment providing random access to tensor payloads
-/// (payload start from the header, offsets relative to it). The reader
-/// parses the JSON header only; payload bytes are read on demand.
+/// A segment providing random access to tensor payloads (payload start from
+/// the header, offsets relative to it). The reader parses the JSON header only;
+/// payload bytes are read on demand. With <see cref="SegmentIo.Direct"/> (the
+/// default) one-shot loads (<see cref="SegmentRead.Once"/>, <see cref="ReadTo"/>)
+/// go through Amql.Cluster's storage engine, unbuffered, and reads that may be
+/// repeated (<see cref="SegmentRead.Repeated"/>, <see cref="ReadInto"/>) through
+/// the memory map, which is made only when such a read happens: on Windows an open map or cached handle
+/// costs every unbuffered read of the file a cache coherency check, measured
+/// at about a fifth of the drive's rate lost. With <c>AMQL_SEGMENT_IO=mmap</c> the file
+/// is mapped on open and every read copies from the map, as before.
 /// </summary>
 public sealed class SegmentFile : IDisposable
 {
-    private readonly MemoryMappedFile _mapped;
-    private readonly MemoryMappedViewAccessor _accessor;
+    private MemoryMappedFile? _mapped;
+    private MemoryMappedViewAccessor? _accessor;
     private readonly Dictionary<string, SegmentTensor> _byName;
 
     private SegmentFile(
@@ -267,8 +277,8 @@ public sealed class SegmentFile : IDisposable
         SegmentHeader header,
         long payloadStart,
         long fileLength,
-        MemoryMappedFile mapped,
-        MemoryMappedViewAccessor accessor)
+        MemoryMappedFile? mapped,
+        MemoryMappedViewAccessor? accessor)
     {
         Path = path;
         Header = header;
@@ -284,16 +294,128 @@ public sealed class SegmentFile : IDisposable
     public long PayloadStart { get; }
     public long FileLength { get; }
 
-    public static SegmentFile Open(string path)
+    private readonly object _mapLock = new();
+
+    /// <summary>The read-only view of the whole file, mapped on first use.</summary>
+    private MemoryMappedViewAccessor Accessor
+    {
+        get
+        {
+            if (Volatile.Read(ref _accessor) is { } ready)
+            {
+                return ready;
+            }
+            lock (_mapLock)
+            {
+                if (_accessor is null)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    var (mapped, accessor) = Map(Path);
+                    _mapped = mapped;
+                    Volatile.Write(ref _accessor, accessor);
+                }
+                return _accessor;
+            }
+        }
+    }
+
+    private static (MemoryMappedFile, MemoryMappedViewAccessor) Map(string path)
     {
         var mapped = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        var accessor = mapped.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        SegmentIo.CountMap();
         try
         {
+            return (mapped, mapped.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read));
+        }
+        catch
+        {
+            mapped.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Opens the file for unbuffered reads, or null when that is off or fails (the map serves then).</summary>
+    private static DirectFile? TryOpenDirect(string path)
+    {
+        if (!SegmentIo.Direct)
+        {
+            return null;
+        }
+        try
+        {
+            var file = DirectFile.Open(path);
+            SegmentIo.CountDirect();
+            return file;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ClusterException or DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Bytes at a file offset into an array, through the engine.</summary>
+    private static unsafe void ReadDirect(DirectFile file, long at, byte[] buffer, int count)
+    {
+        if (count == 0)
+        {
+            return;
+        }
+        fixed (byte* p = buffer)
+        {
+            using var target = NativeBuffer.Wrap((nint)p, count, BufferKind.Host);
+            SegmentIo.Engine.ReadAsync(file, at, target, 0, count).GetAwaiter().GetResult();
+        }
+    }
+
+    /// <summary>Bytes at a file offset through a temporary view, unmapped before it returns.</summary>
+    private static void ReadThroughView(MemoryMappedFile mapped, long offset, byte[] buffer)
+    {
+        using var view = mapped.CreateViewAccessor(offset, buffer.Length, MemoryMappedFileAccess.Read);
+        view.ReadArray(0, buffer, 0, buffer.Length);
+    }
+
+    public static SegmentFile Open(string path)
+    {
+        // With direct I/O on, neither the unbuffered handle nor a lasting map is
+        // opened here: the header is read through a temporary view, unmapped at
+        // once. On Windows, opening a file unbuffered drops its pages from the
+        // cache, which a process that only reads it repeatedly (lean, disk, CPU
+        // paths) relies on; and a lingering map or cached handle (a plain read
+        // leaves one for a while after its handle closes) slows every unbuffered
+        // read after it. A short-lived view does neither. The unbuffered handle is
+        // opened by the first one-shot read, the lasting map by the first repeated one.
+        bool direct = SegmentIo.Direct;
+        MemoryMappedFile? mapped = null;
+        MemoryMappedViewAccessor? accessor = null;
+        MemoryMappedFile? temporary = null;
+        try
+        {
+            if (direct)
+            {
+                temporary = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+            }
+            else
+            {
+                (mapped, accessor) = Map(path);
+            }
             long fileLength = new FileInfo(path).Length;
-            long headerLength = accessor.ReadInt64(0);
+            if (fileLength < SegmentFormat.HeaderLengthBytes)
+            {
+                throw new ContainerException($"segment '{path}': {fileLength} bytes is too short for a header");
+            }
+            long headerLength;
+            if (temporary is not null)
+            {
+                var lengthBytes = new byte[SegmentFormat.HeaderLengthBytes];
+                ReadThroughView(temporary, 0, lengthBytes);
+                headerLength = BitConverter.ToInt64(lengthBytes);
+            }
+            else
+            {
+                headerLength = accessor!.ReadInt64(0);
+            }
             long payloadStart = checked(SegmentFormat.HeaderLengthBytes + headerLength);
-            if (payloadStart > fileLength)
+            if (headerLength < 0 || payloadStart > fileLength)
             {
                 throw new ContainerException($"segment '{path}': header claims {headerLength} bytes, file is {fileLength}");
             }
@@ -304,7 +426,16 @@ public sealed class SegmentFile : IDisposable
             }
 
             var headerBytes = new byte[headerLength];
-            accessor.ReadArray(SegmentFormat.HeaderLengthBytes, headerBytes, 0, checked((int)headerLength));
+            if (temporary is not null)
+            {
+                ReadThroughView(temporary, SegmentFormat.HeaderLengthBytes, headerBytes);
+                temporary.Dispose();
+                temporary = null;
+            }
+            else
+            {
+                accessor!.ReadArray(SegmentFormat.HeaderLengthBytes, headerBytes, 0, checked((int)headerLength));
+            }
 
             SegmentHeader header;
             try
@@ -335,8 +466,9 @@ public sealed class SegmentFile : IDisposable
         }
         catch
         {
-            accessor.Dispose();
-            mapped.Dispose();
+            accessor?.Dispose();
+            mapped?.Dispose();
+            temporary?.Dispose();
             throw;
         }
     }
@@ -352,9 +484,12 @@ public sealed class SegmentFile : IDisposable
         throw new ContainerException($"segment '{Path}' has no tensor '{name}'");
     }
 
-    /// <summary>Copies a tensor payload region out of the mapping. The
-    /// caller owns widening; this returns storage bytes.</summary>
-    public byte[] ReadBytes(string name)
+    /// <summary>Copies a tensor payload region out of the segment: a one-shot
+    /// read (<see cref="SegmentRead.Once"/>) through the storage engine when
+    /// direct I/O is on, a read that may be repeated through the memory map
+    /// (see <see cref="SegmentIo"/>). The caller owns widening; this returns
+    /// storage bytes.</summary>
+    public byte[] ReadBytes(string name, SegmentRead read = SegmentRead.Repeated)
     {
         var tensor = GetTensor(name);
         if (tensor.Len > int.MaxValue)
@@ -363,20 +498,162 @@ public sealed class SegmentFile : IDisposable
                 $"tensor '{name}' is {tensor.Len} bytes — over the single-buffer ceiling; " +
                 "read it chunked (ReadBytes(name, offset, count))");
         }
-        var buffer = new byte[(int)tensor.Len];
+        var buffer = GC.AllocateUninitializedArray<byte>((int)tensor.Len);
         if (tensor.Len > 0)
         {
-            _accessor.ReadArray(checked(PayloadStart + tensor.Offset), buffer, 0, (int)tensor.Len);
+            CopyOut(checked(PayloadStart + tensor.Offset), buffer, (int)tensor.Len, read);
         }
         return buffer;
     }
 
-    /// <summary>Copies a sub-range of a tensor payload out of the mapping —
-    /// chunked reads for operands beyond the 2 GiB single-buffer ceiling
-    /// (Qwen3.8-27B's 2.37 GiB embedding).</summary>
+    /// <summary>A one-shot <see cref="ReadBytes(string, SegmentRead)"/> returning
+    /// while the storage-engine read is in flight (into a pinned array), so many
+    /// small tensors can be read at once; a map read completes before it returns.</summary>
+    public Task<byte[]> ReadBytesAsync(string name)
+    {
+        var tensor = GetTensor(name);
+        if (tensor.Len == 0 || tensor.Len > int.MaxValue || Direct is not { } file)
+        {
+            return Task.FromResult(ReadBytes(name, SegmentRead.Once));
+        }
+        int count = (int)tensor.Len;
+        var buffer = GC.AllocateUninitializedArray<byte>(count, pinned: true);
+        var target = NativeBuffer.Wrap(System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(buffer, 0), count, BufferKind.Host);
+        var read = SegmentIo.Engine.ReadAsync(file, checked(PayloadStart + tensor.Offset), target, 0, count);
+        return Finish(read, buffer);
+
+        static async Task<byte[]> Finish(Task read, byte[] buffer)
+        {
+            await read.ConfigureAwait(false);
+            return buffer;
+        }
+    }
+
+    // ── direct (unbuffered) reads ────────────────────────────────────────────
+
+    private DirectFile? _direct;
+    private bool _directTried;
+    private bool _disposed;
+    private readonly object _directLock = new();
+
+    /// <summary>The segment opened for unbuffered reads, or null when
+    /// <see cref="SegmentIo.Direct"/> is off or the open failed (the map serves
+    /// then). A segment opened with direct I/O off opens it here if the switch
+    /// is turned on later.</summary>
+    private DirectFile? Direct
+    {
+        get
+        {
+            if (!SegmentIo.Direct)
+            {
+                return null;
+            }
+            lock (_directLock)
+            {
+                if (!_directTried && !_disposed)
+                {
+                    _directTried = true;
+                    _direct = TryOpenDirect(Path);
+                }
+                return _direct;
+            }
+        }
+    }
+
+    /// <summary>Whether this segment's one-shot reads go through the storage engine.
+    /// Asking opens the unbuffered handle, which on Windows drops the file's pages
+    /// from the cache: ask only on a one-shot path.</summary>
+    public bool ReadsDirect => Direct is not null;
+
+    /// <summary><paramref name="count"/> bytes at absolute file offset
+    /// <paramref name="at"/> into a managed array: a one-shot read through the
+    /// storage engine when direct I/O is on (whatever the size, so no map is made
+    /// for it), anything else from the map. The array is pinned for the read only.</summary>
+    private void CopyOut(long at, byte[] buffer, int count, SegmentRead read)
+    {
+        if (read == SegmentRead.Once && Direct is { } file)
+        {
+            ReadDirect(file, at, buffer, count);
+            return;
+        }
+        Accessor.ReadArray(at, buffer, 0, count);
+    }
+
+    /// <summary>
+    /// Copies <paramref name="count"/> bytes of a tensor's payload, from
+    /// <paramref name="offset"/> within it, into native memory: host memory, or
+    /// GPU memory (a <see cref="BufferKind.Device"/> buffer) with the bytes never
+    /// passing through a managed array; a one-shot read. With direct I/O on, the storage engine
+    /// reads it (a host destination whose address is congruent with the file
+    /// offset modulo <see cref="DirectFile.BlockSize"/> is filled by the drive
+    /// itself, others through a pinned slot); with it off, it is copied from the
+    /// map (into GPU memory by a synchronous copy).
+    /// </summary>
+    public void ReadTo(string name, long offset, NativeBuffer destination, long destinationOffset, long count) =>
+        ReadToAsync(name, offset, destination, destinationOffset, count).GetAwaiter().GetResult();
+
+    /// <summary>As <see cref="ReadTo"/>, returning while a storage-engine read is
+    /// in flight (a map copy is done before it returns). The destination must stay
+    /// valid until the task completes.</summary>
+    public unsafe Task ReadToAsync(string name, long offset, NativeBuffer destination, long destinationOffset, long count)
+    {
+        var tensor = GetTensor(name);
+        if (offset < 0 || count < 0 || offset + count > tensor.Len)
+        {
+            throw new ContainerException(
+                $"segment '{Path}': range [{offset}, {offset + count}) is outside '{name}' ({tensor.Len} bytes)");
+        }
+        if (destinationOffset < 0 || destinationOffset + count > destination.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(destinationOffset),
+                $"[{destinationOffset}, {destinationOffset + count}) is outside a {destination.Length}-byte buffer");
+        }
+        if (count == 0)
+        {
+            return Task.CompletedTask;
+        }
+        long at = checked(PayloadStart + tensor.Offset + offset);
+        if (Direct is { } file)
+        {
+            return SegmentIo.Engine.ReadAsync(file, at, destination, destinationOffset, count);
+        }
+        var accessor = Accessor;
+        byte* map = null;
+        var view = accessor.SafeMemoryMappedViewHandle;
+        view.AcquirePointer(ref map);
+        try
+        {
+            byte* from = map + accessor.PointerOffset + at;
+            if (destination.IsHostAccessible)
+            {
+                Buffer.MemoryCopy(from, (void*)destination.HostAt(destinationOffset), count, count);
+            }
+            else
+            {
+                const int Piece = 1 << 30;
+                for (long done = 0; done < count; done += Piece)
+                {
+                    int n = (int)Math.Min(Piece, count - done);
+                    destination.Write(destinationOffset + done, new ReadOnlySpan<byte>(from + done, n));
+                }
+            }
+        }
+        finally
+        {
+            view.ReleasePointer();
+        }
+        return Task.CompletedTask;
+    }
+
+    /// <summary>The absolute file offset of a tensor's payload byte (for
+    /// choosing a block-congruent destination address).</summary>
+    public long FileOffsetOf(string name, long offset) => checked(PayloadStart + GetTensor(name).Offset + offset);
+
     /// <summary>Copies a sub-range of a tensor's payload into a caller's
     /// buffer (pooled, so streaming a tensor allocates nothing per chunk).
-    /// Safe to call from several threads at once.</summary>
+    /// Safe to call from several threads at once. Always from the memory map
+    /// (made on first use): the CPU paths call this per row, often from inside
+    /// parallel loops, where the page cache is what they want.</summary>
     public void ReadInto(string name, long offset, byte[] buffer, int count)
     {
         var tensor = GetTensor(name);
@@ -387,11 +664,11 @@ public sealed class SegmentFile : IDisposable
         }
         if (count > 0)
         {
-            _accessor.ReadArray(checked(PayloadStart + tensor.Offset + offset), buffer, 0, count);
+            Accessor.ReadArray(checked(PayloadStart + tensor.Offset + offset), buffer, 0, count);
         }
     }
 
-    public byte[] ReadBytes(string name, long offset, int count)
+    public byte[] ReadBytes(string name, long offset, int count, SegmentRead read = SegmentRead.Repeated)
     {
         var tensor = GetTensor(name);
         if (offset < 0 || count < 0 || offset + count > tensor.Len)
@@ -399,10 +676,10 @@ public sealed class SegmentFile : IDisposable
             throw new ContainerException(
                 $"segment '{Path}': range [{offset}, {offset + count}) is outside '{name}' ({tensor.Len} bytes)");
         }
-        var buffer = new byte[count];
+        var buffer = GC.AllocateUninitializedArray<byte>(count);
         if (count > 0)
         {
-            _accessor.ReadArray(checked(PayloadStart + tensor.Offset + offset), buffer, 0, count);
+            CopyOut(checked(PayloadStart + tensor.Offset + offset), buffer, count, read);
         }
         return buffer;
     }
@@ -420,14 +697,26 @@ public sealed class SegmentFile : IDisposable
         var buffer = new byte[length];
         if (length > 0)
         {
-            _accessor.ReadArray(PayloadStart, buffer, 0, checked((int)length));
+            CopyOut(PayloadStart, buffer, checked((int)length), SegmentRead.Once);
         }
         return buffer;
     }
 
     public void Dispose()
     {
-        _accessor.Dispose();
-        _mapped.Dispose();
+        lock (_directLock)
+        {
+            _disposed = true;
+            _direct?.Dispose();
+            _direct = null;
+            _directTried = true;
+        }
+        lock (_mapLock)
+        {
+            _accessor?.Dispose();
+            _mapped?.Dispose();
+            _accessor = null;
+            _mapped = null;
+        }
     }
 }

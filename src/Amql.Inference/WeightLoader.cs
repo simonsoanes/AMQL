@@ -171,7 +171,7 @@ public sealed class WeightLoader
         var shape = new[] { (long)rows, cols };
         Tensor2D matrix;
         if (_workingSet != WeightWorkingSet.ResidentF32 && Compactable(operand, shape) &&
-            !_store.IsScaled(operand.ObjectId, operand.TensorName))
+            !_store.IsScaled(operand.ObjectId, operand.TensorName, SegmentRead.Once))
         {
             matrix = _workingSet == WeightWorkingSet.OnDemandBf16
                 ? MatrixOnDemandBf16(operand, rows, cols)
@@ -184,7 +184,7 @@ public sealed class WeightLoader
             // kernels widen them in registers (bit-identical results, half the
             // bytes streamed per token); Data widens on first touch.
             ChargeWidened(operand, ((long)rows * cols + 1) / 2);
-            var (bf16Shape, bits) = _store.ResolveBf16(operand.ObjectId, operand.TensorName);
+            var (bf16Shape, bits) = _store.ResolveBf16(operand.ObjectId, operand.TensorName, SegmentRead.Once);
             if (bf16Shape.Length == 0 || ElementCount(bf16Shape) != (long)rows * cols)
             {
                 throw new ContainerException(
@@ -200,7 +200,7 @@ public sealed class WeightLoader
             // never allocates: the caller's shape IS the element count.
             ChargeWidened(operand, (long)rows * cols);
 
-            var resolution = _store.ResolveWidened(operand);
+            var resolution = _store.ResolveWidened(operand, SegmentRead.Once);
             if (resolution.Shape.Length == 0 || ElementCount(resolution.Shape) != (long)rows * cols)
             {
                 throw new ContainerException(
@@ -238,7 +238,7 @@ public sealed class WeightLoader
         var key = (operand.ObjectId, operand.TensorName);
         if (!_raw.TryGetValue(key, out var stored))
         {
-            stored = _store.Resolve(operand);
+            stored = _store.Resolve(operand, SegmentRead.Once);
             if (stored.Shape.Length == 0 || ElementCount(stored.Shape) != (long)rows * cols)
             {
                 throw new ContainerException(
@@ -286,7 +286,7 @@ public sealed class WeightLoader
             // Build the pack from a transient f32 widen (one tensor at a
             // time — freed after packing), so the pack is the only
             // resident copy of the projection.
-            var resolution = _store.ResolveWidened(operand);
+            var resolution = _store.ResolveWidened(operand, SegmentRead.Once);
             if (resolution.Shape.Length == 0 || ElementCount(resolution.Shape) != (long)rows * cols)
             {
                 throw new ContainerException(
@@ -371,7 +371,7 @@ public sealed class WeightLoader
     /// no device copy is made, so GPU memory is not a limit either.</summary>
     private Tensor2D MatrixFromDisk(OperandRef operand, int rows, int cols)
     {
-        var resolution = _store.ResolveWidened(operand);
+        var resolution = _store.ResolveWidened(operand, SegmentRead.Repeated);
         if (resolution.Shape.Length == 0 || ElementCount(resolution.Shape) != (long)rows * cols)
         {
             throw new ContainerException(
@@ -657,7 +657,7 @@ public sealed class WeightLoader
     {
         DiskReads++;
         long count = (long)rows * cols;
-        if (!Patched(operand) && _store.ResolveScaled(operand) is { } scaled)
+        if (!Patched(operand) && _store.ResolveScaled(operand, SegmentRead.Repeated) is { } scaled)
         {
             // A quantised checkpoint's weight: held at its stored size.
             if (scaled.Rows != rows || scaled.Cols != cols)
@@ -671,7 +671,7 @@ public sealed class WeightLoader
         if (HoldAsBf16Always(operand))
         {
             var (shape, bits) = _store.ResolveBf16(operand.ObjectId, operand.TensorName,
-                recycled ? Rent<ushort>(count) : null);
+                recycled ? Rent<ushort>(count) : null, SegmentRead.Repeated);
             if (shape.Length == 0 || ElementCount(shape) != (long)rows * cols)
             {
                 throw new ContainerException(
@@ -682,7 +682,7 @@ public sealed class WeightLoader
             return Tensor2D.FromBf16(bits, rows, cols);
         }
         var resolution = _store.ResolveWidened(operand.ObjectId, operand.TensorName,
-            recycled ? Rent<float>(count) : null);
+            recycled ? Rent<float>(count) : null, SegmentRead.Repeated);
         if (resolution.Shape.Length == 0 || ElementCount(resolution.Shape) != (long)rows * cols)
         {
             throw new ContainerException(
@@ -1101,6 +1101,12 @@ public sealed class WeightLoader
     }
 
     /// <summary>Loads a 1-D weight (norm scales).</summary>
+    /// <summary>How a vector is read: held once loaded, but in the lean and disk
+    /// working sets the segments are read again and again through the page cache,
+    /// and a one-shot unbuffered read would drop the file's cached pages.</summary>
+    private SegmentRead VectorRead =>
+        _workingSet is WeightWorkingSet.Lean or WeightWorkingSet.Disk ? SegmentRead.Repeated : SegmentRead.Once;
+
     public float[] Vector(OperandRef operand, int width)
     {
         var key = (operand.ObjectId, operand.TensorName);
@@ -1112,7 +1118,7 @@ public sealed class WeightLoader
 
         ChargeWidened(operand, width);
 
-        var resolution = _store.ResolveWidened(operand);
+        var resolution = _store.ResolveWidened(operand, VectorRead);
         if (ElementCount(resolution.Shape) != width)
         {
             throw new ContainerException(
@@ -1235,7 +1241,7 @@ public sealed class WeightLoader
         }
         if (HoldAsBf16(operand))
         {
-            var (shape, bits) = _store.ResolveBf16(operand.ObjectId, operand.TensorName);
+            var (shape, bits) = _store.ResolveBf16(operand.ObjectId, operand.TensorName, SegmentRead.Once);
             if (shape.Length == 0 || ElementCount(shape) != (long)rows * cols)
             {
                 throw new ContainerException(
@@ -1244,7 +1250,7 @@ public sealed class WeightLoader
             }
             return (bits, null);
         }
-        var resolution = _store.ResolveWidened(operand);
+        var resolution = _store.ResolveWidened(operand, SegmentRead.Once);
         if (resolution.Shape.Length == 0 || ElementCount(resolution.Shape) != (long)rows * cols)
         {
             throw new ContainerException(
@@ -1255,6 +1261,63 @@ public sealed class WeightLoader
         ApplyPatch(operand, data);
         return (null, data);
     }
+
+    /// <summary>
+    /// The byte length of a matrix that can go to the device exactly as stored
+    /// BF16, read from the drive into device memory by
+    /// <see cref="ReadStoredToAsync"/>: the case where <see cref="DeviceSource"/>
+    /// would return the stored bits (nothing patches or adds to it, and no f32
+    /// copy is cached here) and its segment reads through the storage engine.
+    /// -1 otherwise (the caller takes <see cref="DeviceSource"/>).
+    /// </summary>
+    internal long DeviceBf16Bytes(OperandRef operand, int rows, int cols)
+    {
+        var key = (operand.ObjectId, operand.TensorName);
+        if (_matrices.TryGetValue(key, out var cached) && cached.Bf16Bits is null)
+        {
+            return -1;
+        }
+        if (!HoldAsBf16(operand) || !_store.ReadsDirect(operand.ObjectId, operand.TensorName))
+        {
+            return -1;
+        }
+        var shape = _store.ShapeOf(operand.ObjectId, operand.TensorName);
+        if (shape.Length == 0 || ElementCount(shape) != (long)rows * cols)
+        {
+            throw new ContainerException(
+                $"operand '{operand.ObjectId}/{operand.TensorName}' resolves to shape " +
+                $"[{string.Join(",", shape)}] — expected [{rows} x {cols}]");
+        }
+        long bytes = _store.StoredLength(operand.ObjectId, operand.TensorName);
+        return bytes == (long)rows * cols * 2 ? bytes : -1;
+    }
+
+    /// <summary>The operand's stored bytes into native memory (host or device)
+    /// at <paramref name="offset"/>, in flight when it returns; see <see cref="DeviceBf16Bytes"/>.</summary>
+    internal Task ReadStoredToAsync(OperandRef operand, Amql.Cluster.Memory.NativeBuffer destination, long offset) =>
+        _store.ReadStoredToAsync(operand.ObjectId, operand.TensorName, destination, offset, out _);
+
+    /// <summary>The form of an operand <see cref="StoredRawFp4"/> would return,
+    /// without its bytes, when its segment reads through the storage engine
+    /// (so <see cref="ReadRawFp4ToAsync"/> can fill device memory); null otherwise.</summary>
+    internal RawFp4Layout? DeviceRawFp4(OperandRef operand)
+    {
+        var key = (operand.ObjectId, operand.TensorName);
+        if (_added.ContainsKey(key) || (_patch is not null && _patch.TryGet(operand.ObjectId, operand.TensorName, out _)))
+        {
+            return null;
+        }
+        if (!_store.ContainsTensor(operand.ObjectId, operand.TensorName) || !_store.ReadsDirect(operand.ObjectId, operand.TensorName))
+        {
+            return null;
+        }
+        return _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once);
+    }
+
+    /// <summary>A raw FP4 operand's elements and block scales into native memory.</summary>
+    internal Task ReadRawFp4ToAsync(OperandRef operand, Amql.Cluster.Memory.NativeBuffer elements, long elementsOffset,
+        Amql.Cluster.Memory.NativeBuffer scales, long scalesOffset) =>
+        _store.ReadRawFp4ToAsync(operand.ObjectId, operand.TensorName, elements, elementsOffset, scales, scalesOffset);
 
     /// <summary>The operand as stored when it is FP4 (an NVFP4 or MXFP4
     /// container, or a quantised checkpoint), and nothing patches it; else null.</summary>
@@ -1267,7 +1330,7 @@ public sealed class WeightLoader
         }
         try
         {
-            if (!_store.IsScaled(operand.ObjectId, operand.TensorName))
+            if (!_store.IsScaled(operand.ObjectId, operand.TensorName, SegmentRead.Once))
             {
                 return null;
             }
@@ -1276,7 +1339,7 @@ public sealed class WeightLoader
         {
             return null;
         }
-        return _store.ResolveScaled(operand) is { Element: Dtype.FP4 } m ? m : null;
+        return _store.ResolveScaled(operand, SegmentRead.Once) is { Element: Dtype.FP4 } m ? m : null;
     }
 
     /// <summary>The operand's stored NVFP4 or MXFP4 bytes, undecoded; null when it is
@@ -1288,14 +1351,14 @@ public sealed class WeightLoader
         {
             return null;
         }
-        return _store.ContainsTensor(operand.ObjectId, operand.TensorName) ? _store.ResolveRawFp4(operand.ObjectId, operand.TensorName) : null;
+        return _store.ContainsTensor(operand.ObjectId, operand.TensorName) ? _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once) : null;
     }
 
     /// <summary>The operand's values as stored, widened to f32 (patched, if a
     /// patch covers it), never through a BF16-resident copy.</summary>
     internal float[] StoredValues(OperandRef operand, int rows, int cols)
     {
-        var resolution = _store.ResolveWidened(operand);
+        var resolution = _store.ResolveWidened(operand, SegmentRead.Once);
         if (ElementCount(resolution.Shape) != (long)rows * cols)
         {
             throw new ContainerException(

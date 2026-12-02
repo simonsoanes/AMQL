@@ -15,7 +15,11 @@ What the engine does:
 - **Weights are uploaded once.** They go up as BF16 when stored as BF16 and nothing
   changes them, otherwise as f32 (a patch, an added delta or an f32 container).
   Weights that share an input are stacked into one device matrix: q/k/v, an FFN's
-  gate and up, and the four Gated DeltaNet in-projections.
+  gate and up, and the four Gated DeltaNet in-projections. A weight used exactly
+  as stored (BF16, raw NVFP4/MXFP4) is read from the drive straight into its
+  device allocation, unbuffered, with no managed copy on the way
+  ([cluster.md, Loading](cluster.md#loading); `AMQL_SEGMENT_IO=mmap` for the
+  old path).
 - **Everything stays on the device.** Activations, the KV cache and the recurrent
   state never leave it.
 - **Each decode step is one CUDA graph.** The token id goes up, every layer runs,

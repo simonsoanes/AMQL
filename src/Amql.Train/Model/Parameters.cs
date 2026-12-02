@@ -89,7 +89,7 @@ public sealed class ParameterSet : IDisposable
             }
             throw new UnsupportedOperatorException($"'{key}' is read as {rows}x{cols} and as {existing.Value.Rows}x{existing.Value.Cols}");
         }
-        var resolved = _store.ResolveWidened(operand);
+        var resolved = _store.ResolveWidened(operand, SegmentRead.Once);
         var values = resolved.Values;
         long elements = values.LongLength;
         int storedRows = rows;

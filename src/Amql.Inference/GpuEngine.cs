@@ -154,6 +154,7 @@ public sealed partial class GpuEngine : IDisposable
         WeightsVersion = weights.Version;
         try
         {
+            BeginDeferredReads();
             if (plan.RunsByVisit)
             {
                 // The visit path (GpuEngine.Visits.cs): its own layers, scratch and sequences.
@@ -161,6 +162,7 @@ public sealed partial class GpuEngine : IDisposable
                 _layers = [];
                 _embed = _head = null!;   // the visit path's own (VisitDevice)
                 BuildVisitDevice(plan, weights);
+                FinishDeferredReads();
                 Check(Native.amqe_host_alloc(out _hostLogits, (nuint)((long)_vocab * 4)), "host alloc");
                 _main = NewSequence();
                 return;
@@ -184,6 +186,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 _drafter = DrafterDevice.TryUpload(this, weights, plan.Drafter);
             }
+            FinishDeferredReads();
             if (_mtp?.Layer is { } mtpLayer)
             {
                 _projWidth = Math.Max(_projWidth, mtpLayer.Qkv!.Rows);
@@ -416,6 +419,10 @@ public sealed partial class GpuEngine : IDisposable
     /// holds the whole. Parts that are not all 4-bit in one format go the other way.</summary>
     private DeviceMatrix Stack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
     {
+        if (DirectRawFp4(weights, cols, parts) is { } layouts)
+        {
+            return ReadRawFp4(weights, cols, parts, layouts, alwaysRowScale: true);
+        }
         var first = Fp4Of(weights, parts[0].Operand, parts[0].Rows, cols, project: true);
         if (first is null)
         {
@@ -461,7 +468,16 @@ public sealed partial class GpuEngine : IDisposable
         }
         try
         {
-            return new GpuEngine(plan, weights);
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool timed = Timing || Environment.GetEnvironmentVariable("AMQL_LOAD_TIMING") is "1";
+            double since = timed ? (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds : 0;
+            var engine = new GpuEngine(plan, weights);
+            if (timed)
+            {
+                Console.Error.WriteLine($"gpu-load: weights on the device in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F2} s" +
+                    $" ({engine.DirectBytes / 1e9:F2} GB read straight to the device, {engine.DirectWaitSeconds:F2} s waiting on reads, {SegmentIo.Describe()}, {SegmentIo.MapsOpened} segments mapped; began {since:F2} s after process start)");
+            }
+            return engine;
         }
         catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
         {
@@ -3399,6 +3415,15 @@ public sealed partial class GpuEngine : IDisposable
 
     private DeviceMatrix Matrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project = false)
     {
+        if (DirectRawFp4(weights, operand, rows, cols) is { } raw)
+        {
+            var rawKey = (operand.ObjectId, operand.TensorName + "#fp4");
+            if (_matrixCache.TryGetValue(rawKey, out var hit))
+            {
+                return hit;
+            }
+            return _matrixCache[rawKey] = ReadRawFp4(weights, cols, [(operand, rows)], [raw], alwaysRowScale: false);
+        }
         var fp4 = Fp4Of(weights, operand, rows, cols, project);
         var key = (operand.ObjectId, operand.TensorName + (fp4 is null ? "" : "#fp4"));
         if (_matrixCache.TryGetValue(key, out var cached))
@@ -3408,6 +3433,10 @@ public sealed partial class GpuEngine : IDisposable
         if (fp4 is not null)
         {
             return _matrixCache[key] = UploadFp4(fp4, rows, cols);
+        }
+        if (DirectBf16Bytes(weights, operand, rows, cols) is var stored and >= 0)
+        {
+            return _matrixCache[key] = ReadBf16(weights, operand, stored, rows, cols);
         }
         var (bf16, f32) = weights.DeviceSource(operand, rows, cols);
         var matrix = bf16 is not null
@@ -3425,6 +3454,10 @@ public sealed partial class GpuEngine : IDisposable
         int rows = parts.Sum(p => p.Rows);
         // 4-bit when every part is, in one format: elements and block scales
         // stack by rows, and each row keeps its own part's tensor scale.
+        if (DirectRawFp4(weights, cols, parts) is { } layouts)
+        {
+            return ReadRawFp4(weights, cols, parts, layouts, alwaysRowScale: false);
+        }
         var fp4 = parts.Select(p => Fp4Of(weights, p.Operand, p.Rows, cols, project: true)).ToArray();
         if (fp4.All(f => f is not null) && fp4.Select(f => f!.Type).Distinct().Count() == 1)
         {
@@ -3432,6 +3465,10 @@ public sealed partial class GpuEngine : IDisposable
             var scales = Joined(fp4.Select(f => f!.Scales));
             var rowScale = Joined(fp4.Select(f => f!.RowScale));
             return UploadFp4(new Fp4Source(packed, scales, rowScale, fp4[0]!.Type), rows, cols);
+        }
+        if (ReadBf16Concat(weights, cols, parts) is { } direct)
+        {
+            return direct;
         }
         var sources = parts.Select(p => weights.DeviceSource(p.Operand, p.Rows, cols)).ToArray();
         if (sources.All(s => s.Bf16 is not null))
@@ -3691,6 +3728,7 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
         _disposed = true;
+        FinishDeferredReads(quiet: true);   // nothing is freed under a read still landing
         if (Timing && _timedSteps > 0)
         {
             double us(long t) => t * 1e6 / System.Diagnostics.Stopwatch.Frequency / _timedSteps;

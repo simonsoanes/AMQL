@@ -203,7 +203,7 @@ public sealed class PackedExpertStack
                 {
                     factor[i] = amax[i] / denominator[0];
                 }
-                return new PackedExpertStack(experts, rows, cols, Dtype.FP4, store.Resolve(e).Payload, scale.Payload, e8m0: false, block: 16, factor);
+                return new PackedExpertStack(experts, rows, cols, Dtype.FP4, store.Resolve(e, SegmentRead.Once).Payload, scale.Payload, e8m0: false, block: 16, factor);
             }
             case Dtype.F8_E4M3:
             {
@@ -212,19 +212,19 @@ public sealed class PackedExpertStack
                 {
                     throw new ContainerException($"{e.TensorName}: MXFP8 needs U8 exponents [{experts}x{rows}x{cols / 32}]");
                 }
-                return new PackedExpertStack(experts, rows, cols, Dtype.F8_E4M3, store.Resolve(e).Payload, scale.Payload, e8m0: true, block: 32, factor: null);
+                return new PackedExpertStack(experts, rows, cols, Dtype.F8_E4M3, store.Resolve(e, SegmentRead.Once).Payload, scale.Payload, e8m0: true, block: 32, factor: null);
             }
             default:
-                return new PackedExpertStack(experts, rows, cols, RowMatrix.From(dtype, store.Resolve(e).Payload, checked(experts * rows), cols));
+                return new PackedExpertStack(experts, rows, cols, RowMatrix.From(dtype, store.Resolve(e, SegmentRead.Once).Payload, checked(experts * rows), cols));
         }
 
-        OperandResolution Companion(OperandRef? r, string part) => store.Resolve(r ?? throw Missing(part));
+        OperandResolution Companion(OperandRef? r, string part) => store.Resolve(r ?? throw Missing(part), SegmentRead.Once);
         ContainerException Missing(string part) => new($"{e.TensorName} is stored {dtype.Label()} but its '{part}' is not bound");
     }
 
     private static float[] Vector(OperandStore store, OperandRef r, int length)
     {
-        var resolved = store.Resolve(r);
+        var resolved = store.Resolve(r, SegmentRead.Once);
         var values = BitPattern.WidenToF32(resolved.Dtype, resolved.Payload);
         if (values.Length != length)
         {
@@ -306,7 +306,7 @@ public sealed class RowOperands
             {
                 return cached;
             }
-            var r = _store.Resolve(operand);
+            var r = _store.Resolve(operand, SegmentRead.Once);
             long elements = r.Shape.Aggregate(1L, (a, b) => a * b);
             if (elements != (long)rows * cols)
             {
@@ -330,7 +330,7 @@ public sealed class RowOperands
             {
                 return cached;
             }
-            var r = _store.Resolve(operand);
+            var r = _store.Resolve(operand, SegmentRead.Once);
             var values = Patched(operand, r.Dtype, r.Payload) ?? BitPattern.WidenToF32(r.Dtype, r.Payload);
             if (values.Length != length)
             {
@@ -358,7 +358,7 @@ public sealed class RowOperands
                 if (_patch is not null && _patch.TryGet(e.ObjectId, e.TensorName, out _))
                 {
                     // A patched stack is held widened, with its delta added (a trained one).
-                    var r = _store.Resolve(e);
+                    var r = _store.Resolve(e, SegmentRead.Once);
                     if (operand.Scale is not null || operand.Amax is not null || operand.Denominator is not null)
                     {
                         throw new UnsupportedOperatorException(

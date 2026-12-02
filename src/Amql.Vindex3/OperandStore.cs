@@ -1,3 +1,5 @@
+using Amql.Cluster.Memory;
+using Amql.Cluster.Storage;
 using Amql.Safetensors;
 
 namespace Amql.Vindex3;
@@ -67,7 +69,7 @@ public sealed class OperandStore : IDisposable
         return OpenSegment(entry.Segment).GetTensor(tensorName).Shape;
     }
 
-    public OperandResolution Resolve(string objectId, string tensorName)
+    public OperandResolution Resolve(string objectId, string tensorName, SegmentRead read = SegmentRead.Repeated)
     {
         ThrowIfDisposed();
 
@@ -80,7 +82,7 @@ public sealed class OperandStore : IDisposable
 
         var segment = OpenSegment(entry.Segment);
         var tensor = segment.GetTensor(tensorName);
-        var payload = segment.ReadBytes(tensorName);
+        var payload = segment.ReadBytes(tensorName, read);
 
         _touched.Add(objectId);
         Loads++;
@@ -145,7 +147,8 @@ public sealed class OperandStore : IDisposable
         return OpenSegment(path).Header.Tensors.Select(t => t.Name).ToList();
     }
 
-    public OperandResolution Resolve(OperandRef operand) => Resolve(operand.ObjectId, operand.TensorName);
+    public OperandResolution Resolve(OperandRef operand, SegmentRead read = SegmentRead.Repeated) =>
+        Resolve(operand.ObjectId, operand.TensorName, read);
 
     // ── Scaled (block-quantised) tensors ────────────────────────────────────
 
@@ -167,7 +170,7 @@ public sealed class OperandStore : IDisposable
     /// <c>{name}_scale_2</c> tensor scale (NVFP4). A row-sharded table's shards
     /// share <c>{table}.weight_scale</c>. U8 scales are E8M0 exponents.
     /// </summary>
-    private ScaleGrid? ScaleGridOf(string segmentPath, SegmentFile segment, SegmentTensor tensor)
+    private ScaleGrid? ScaleGridOf(string segmentPath, SegmentFile segment, SegmentTensor tensor, SegmentRead read)
     {
         if (_scaleGrids.TryGetValue((segmentPath, tensor.Name), out var known))
         {
@@ -188,7 +191,7 @@ public sealed class OperandStore : IDisposable
             {
                 long rows = tensor.Shape.Length == 2 ? tensor.Shape[0] : 1;
                 var scale = segment.GetTensor(scaleName);
-                var scales = ReadSmallWidened(segment, scale);
+                var scales = ReadSmallWidened(segment, scale, read);
                 int scaleRows, scaleCols;
                 if (scale.Shape.Length == 2)
                 {
@@ -210,7 +213,7 @@ public sealed class OperandStore : IDisposable
                 float global = 1f;
                 if (segment.Contains(tensor.Name + "_scale_2"))
                 {
-                    var second = ReadSmallWidened(segment, segment.GetTensor(tensor.Name + "_scale_2"));
+                    var second = TensorScale(segmentPath, segment, segment.GetTensor(tensor.Name + "_scale_2"), read);
                     if (second.Length != 1)
                     {
                         throw new ContainerException($"'{tensor.Name}_scale_2' should hold one value, not {second.Length}");
@@ -229,34 +232,65 @@ public sealed class OperandStore : IDisposable
         return grid;
     }
 
-    private static float[] ReadSmallWidened(SegmentFile segment, SegmentTensor tensor)
+    private static float[] ReadSmallWidened(SegmentFile segment, SegmentTensor tensor, SegmentRead read) =>
+        WidenSmall(tensor, segment.ReadBytes(tensor.Name, read));
+
+    private static float[] WidenSmall(SegmentTensor tensor, byte[] bytes)
     {
         var dtype = DtypeExtensions.FromLabel(tensor.Dtype);
         if (dtype == Dtype.U8)
         {
             dtype = Dtype.F8_E8M0; // MX block scales are stored as raw exponent bytes
         }
-        var bytes = segment.ReadBytes(tensor.Name);
         var values = new float[bytes.Length / BitPattern.WidenedElementBytes(dtype)];
         BitPattern.WidenInto(dtype, bytes, values);
         return values;
     }
 
+    // Tensor scales ({name}_scale_2) of each segment read through the storage
+    // engine, all of a segment's at once on the first request: one value per
+    // quantised matrix, thousands in a model of small experts, each a separate
+    // unbuffered request that would otherwise wait in line behind the weights.
+    private readonly Dictionary<string, Dictionary<string, float[]>> _tensorScales = new(StringComparer.Ordinal);
+
+    private float[] TensorScale(string segmentPath, SegmentFile segment, SegmentTensor tensor, SegmentRead read)
+    {
+        if (read != SegmentRead.Once || !tensor.Name.EndsWith("_scale_2", StringComparison.Ordinal) || !segment.ReadsDirect)
+        {
+            return ReadSmallWidened(segment, tensor, read);
+        }
+        if (!_tensorScales.TryGetValue(segmentPath, out var all))
+        {
+            var small = segment.Header.Tensors
+                .Where(t => t.Name.EndsWith("_scale_2", StringComparison.Ordinal) && t.Len is > 0 and <= 64)
+                .ToList();
+            var reads = small.Select(t => segment.ReadBytesAsync(t.Name)).ToArray();
+            Task.WaitAll(reads);
+            all = new Dictionary<string, float[]>(small.Count, StringComparer.Ordinal);
+            for (int i = 0; i < small.Count; i++)
+            {
+                all[small[i].Name] = WidenSmall(small[i], reads[i].Result);
+            }
+            _tensorScales[segmentPath] = all;
+        }
+        return all.TryGetValue(tensor.Name, out var values) ? values : ReadSmallWidened(segment, tensor, read);
+    }
+
     /// <summary>Whether the operand is stored scaled (see <see cref="ResolveScaled"/>).</summary>
-    public bool IsScaled(string objectId, string tensorName)
+    public bool IsScaled(string objectId, string tensorName, SegmentRead read = SegmentRead.Repeated)
     {
         var (path, segment, tensor) = Locate(objectId, tensorName);
-        return ScaleGridOf(path, segment, tensor) is not null;
+        return ScaleGridOf(path, segment, tensor, read) is not null;
     }
 
     /// <summary>
     /// A 2-D operand stored as low-precision elements times block scales,
     /// as it is stored: the elements are not widened. Null for a plain tensor.
     /// </summary>
-    public ScaledMatrix? ResolveScaled(string objectId, string tensorName)
+    public ScaledMatrix? ResolveScaled(string objectId, string tensorName, SegmentRead read = SegmentRead.Repeated)
     {
         var (path, segment, tensor) = Locate(objectId, tensorName);
-        if (ScaleGridOf(path, segment, tensor) is not { } grid)
+        if (ScaleGridOf(path, segment, tensor, read) is not { } grid)
         {
             return null;
         }
@@ -264,7 +298,7 @@ public sealed class OperandStore : IDisposable
         {
             throw new ContainerException($"scaled operand '{objectId}/{tensorName}' is not 2-D");
         }
-        var elements = segment.ReadBytes(tensorName);
+        var elements = segment.ReadBytes(tensorName, read);
         _touched.Add(objectId);
         Loads++;
         return new ScaledMatrix(DtypeExtensions.FromLabel(tensor.Dtype), elements,
@@ -276,9 +310,27 @@ public sealed class OperandStore : IDisposable
     /// its tensor scale: NVFP4 (an E4M3 byte per 16 elements) or MXFP4 (an E8M0
     /// exponent byte per 32). Null for any other form. Nothing is decoded and
     /// nothing is kept, so a model larger than memory streams through.</summary>
-    public (byte[] Elements, byte[] Scales, float Global, bool Mxfp4, int Rows, int Cols)? ResolveRawFp4(string objectId, string tensorName)
+    public (byte[] Elements, byte[] Scales, float Global, bool Mxfp4, int Rows, int Cols)? ResolveRawFp4(string objectId, string tensorName,
+        SegmentRead read = SegmentRead.Repeated)
     {
-        var (_, segment, tensor) = Locate(objectId, tensorName);
+        if (RawFp4LayoutOf(objectId, tensorName, read) is not { } layout)
+        {
+            return null;
+        }
+        var (_, segment, _) = Locate(objectId, tensorName);
+        _touched.Add(objectId);
+        Loads++;
+        return (segment.ReadBytes(tensorName, read), segment.ReadBytes(tensorName + "_scale", read), layout.Global, layout.Mxfp4, layout.Rows, layout.Cols);
+    }
+
+    /// <summary>
+    /// What <see cref="ResolveRawFp4"/> would return, without reading the
+    /// elements or the block scales: the tensor scale (a small read), the
+    /// format, the shape and the stored byte lengths. Null for any other form.
+    /// </summary>
+    public RawFp4Layout? RawFp4LayoutOf(string objectId, string tensorName, SegmentRead read = SegmentRead.Repeated)
+    {
+        var (segmentPath, segment, tensor) = Locate(objectId, tensorName);
         if (DtypeExtensions.FromLabel(tensor.Dtype) != Dtype.FP4 || tensor.Shape.Length != 2 || !segment.Contains(tensorName + "_scale"))
         {
             return null;
@@ -295,19 +347,67 @@ public sealed class OperandStore : IDisposable
         float global = 1f;
         if (segment.Contains(tensorName + "_scale_2"))
         {
-            var second = ReadSmallWidened(segment, segment.GetTensor(tensorName + "_scale_2"));
+            var second = TensorScale(segmentPath, segment, segment.GetTensor(tensorName + "_scale_2"), read);
             if (second.Length != 1)
             {
                 throw new ContainerException($"'{tensorName}_scale_2' should hold one value, not {second.Length}");
             }
             global = second[0];
         }
-        _touched.Add(objectId);
-        Loads++;
-        return (segment.ReadBytes(tensorName), segment.ReadBytes(tensorName + "_scale"), global, mx, rows, cols);
+        return new RawFp4Layout(global, mx, rows, cols, tensor.Len, scale.Len);
     }
 
-    public ScaledMatrix? ResolveScaled(OperandRef operand) => ResolveScaled(operand.ObjectId, operand.TensorName);
+    /// <summary>A raw FP4 operand's elements and block scales (see
+    /// <see cref="RawFp4LayoutOf"/>) read straight into native memory, host or
+    /// GPU, at the given offsets.</summary>
+    public void ReadRawFp4To(string objectId, string tensorName, NativeBuffer elements, long elementsOffset, NativeBuffer scales, long scalesOffset) =>
+        ReadRawFp4ToAsync(objectId, tensorName, elements, elementsOffset, scales, scalesOffset).GetAwaiter().GetResult();
+
+    /// <summary>As <see cref="ReadRawFp4To"/>, returning while the reads are in
+    /// flight; the destinations must stay valid until the task completes.</summary>
+    public Task ReadRawFp4ToAsync(string objectId, string tensorName, NativeBuffer elements, long elementsOffset, NativeBuffer scales, long scalesOffset)
+    {
+        var (_, segment, tensor) = Locate(objectId, tensorName);
+        var scale = segment.GetTensor(tensorName + "_scale");
+        var a = segment.ReadToAsync(tensorName, 0, elements, elementsOffset, tensor.Len);
+        var b = segment.ReadToAsync(scale.Name, 0, scales, scalesOffset, scale.Len);
+        _touched.Add(objectId);
+        Loads++;
+        return Task.WhenAll(a, b);
+    }
+
+    /// <summary>A tensor's stored payload length in bytes, from its segment header alone.</summary>
+    public long StoredLength(string objectId, string tensorName) => Locate(objectId, tensorName).Tensor.Len;
+
+    /// <summary>A tensor's stored payload, every byte as stored, read straight
+    /// into native memory (host or GPU) at <paramref name="destinationOffset"/>.
+    /// Returns the byte count.</summary>
+    public long ReadStoredTo(string objectId, string tensorName, NativeBuffer destination, long destinationOffset)
+    {
+        ReadStoredToAsync(objectId, tensorName, destination, destinationOffset, out long bytes).GetAwaiter().GetResult();
+        return bytes;
+    }
+
+    /// <summary>As <see cref="ReadStoredTo"/>, returning while the read is in
+    /// flight; the destination must stay valid until the task completes.</summary>
+    public Task ReadStoredToAsync(string objectId, string tensorName, NativeBuffer destination, long destinationOffset, out long bytes)
+    {
+        var (_, segment, tensor) = Locate(objectId, tensorName);
+        var read = segment.ReadToAsync(tensorName, 0, destination, destinationOffset, tensor.Len);
+        _touched.Add(objectId);
+        Loads++;
+        bytes = tensor.Len;
+        return read;
+    }
+
+    /// <summary>Whether large reads of the operand's segment go through the
+    /// storage engine (<see cref="SegmentIo"/>), so a GPU destination can be
+    /// filled from the drive without a managed copy.</summary>
+    public bool ReadsDirect(string objectId, string tensorName) =>
+        SegmentIo.Direct && Locate(objectId, tensorName).Segment.ReadsDirect;
+
+    public ScaledMatrix? ResolveScaled(OperandRef operand, SegmentRead read = SegmentRead.Repeated) =>
+        ResolveScaled(operand.ObjectId, operand.TensorName, read);
 
     private (string Path, SegmentFile Segment, SegmentTensor Tensor) Locate(string objectId, string tensorName)
     {
@@ -359,12 +459,12 @@ public sealed class OperandStore : IDisposable
     /// widened chunk-by-chunk — consumers that only need the f32 values
     /// (weight loaders, merge alignment, inspection) never materialise a
     /// raw byte[] that cannot exist.</summary>
-    public WidenedResolution ResolveWidened(string objectId, string tensorName) =>
-        ResolveWidened(objectId, tensorName, null);
+    public WidenedResolution ResolveWidened(string objectId, string tensorName, SegmentRead read = SegmentRead.Repeated) =>
+        ResolveWidened(objectId, tensorName, null, read);
 
     /// <summary>As <see cref="ResolveWidened(string,string)"/>, filling
     /// <paramref name="reuse"/> when it is exactly the tensor's length.</summary>
-    public WidenedResolution ResolveWidened(string objectId, string tensorName, float[]? reuse)
+    public WidenedResolution ResolveWidened(string objectId, string tensorName, float[]? reuse, SegmentRead read = SegmentRead.Repeated)
     {
         ThrowIfDisposed();
 
@@ -378,7 +478,7 @@ public sealed class OperandStore : IDisposable
         var segment = OpenSegment(entry.Segment);
         var tensor = segment.GetTensor(tensorName);
         var dtype = DtypeExtensions.FromLabel(tensor.Dtype);
-        if (ScaleGridOf(entry.Segment, segment, tensor) is { } grid)
+        if (ScaleGridOf(entry.Segment, segment, tensor, read) is { } grid)
         {
             // Stored as elements times block scales: decoded through them.
             long height = tensor.Shape.Length == 2 ? tensor.Shape[0] : 1;
@@ -419,6 +519,13 @@ public sealed class OperandStore : IDisposable
         var values = reuse is not null && reuse.LongLength == elements
             ? reuse
             : GC.AllocateUninitializedArray<float>(checked((int)elements));
+        if (UseDirect(segment, read))
+        {
+            WidenDirect(segment, tensorName, dtype, 0, elements, values);
+            _touched.Add(objectId);
+            Loads++;
+            return new WidenedResolution(dtype, tensor.Shape, values);
+        }
         long chunks = (elements + WidenChunkElements - 1) / WidenChunkElements;
         Parallel.For(0L, chunks, chunk =>
         {
@@ -441,8 +548,8 @@ public sealed class OperandStore : IDisposable
         return new WidenedResolution(dtype, tensor.Shape, values);
     }
 
-    public WidenedResolution ResolveWidened(OperandRef operand) =>
-        ResolveWidened(operand.ObjectId, operand.TensorName);
+    public WidenedResolution ResolveWidened(OperandRef operand, SegmentRead read = SegmentRead.Repeated) =>
+        ResolveWidened(operand.ObjectId, operand.TensorName, read);
 
     /// <summary>A tensor's storage dtype from its segment header alone — no payload read.</summary>
     public Dtype DtypeOf(string objectId, string tensorName)
@@ -463,13 +570,13 @@ public sealed class OperandStore : IDisposable
     /// kernel that widens in registers can stream half the bytes. Element
     /// counts up to the array ceiling are legal even when the payload exceeds
     /// 2 GiB.</summary>
-    public (long[] Shape, ushort[] Bits) ResolveBf16(string objectId, string tensorName) =>
-        ResolveBf16(objectId, tensorName, null);
+    public (long[] Shape, ushort[] Bits) ResolveBf16(string objectId, string tensorName, SegmentRead read = SegmentRead.Repeated) =>
+        ResolveBf16(objectId, tensorName, null, read);
 
     /// <summary>As <see cref="ResolveBf16(string,string)"/>, filling
     /// <paramref name="reuse"/> when it is exactly the tensor's length (a buffer
     /// recycled by the caller) instead of allocating.</summary>
-    public (long[] Shape, ushort[] Bits) ResolveBf16(string objectId, string tensorName, ushort[]? reuse)
+    public (long[] Shape, ushort[] Bits) ResolveBf16(string objectId, string tensorName, ushort[]? reuse, SegmentRead read = SegmentRead.Repeated)
     {
         ThrowIfDisposed();
         var representationId = _container.CanonicalRepresentationId(objectId);
@@ -497,6 +604,13 @@ public sealed class OperandStore : IDisposable
         var bits = reuse is not null && reuse.LongLength == elements
             ? reuse
             : GC.AllocateUninitializedArray<ushort>(checked((int)elements));
+        if (UseDirect(segment, read))
+        {
+            ReadToArray(segment, tensorName, 0, bits, tensor.Len);
+            _touched.Add(objectId);
+            Loads++;
+            return (tensor.Shape, bits);
+        }
         long chunks = (elements + WidenChunkElements - 1) / WidenChunkElements;
         Parallel.For(0L, chunks, chunk =>
         {
@@ -541,7 +655,7 @@ public sealed class OperandStore : IDisposable
         {
             throw new ContainerException($"operand '{operand.ObjectId}/{operand.TensorName}' is not a 2-D table");
         }
-        if (ScaleGridOf(entry.Segment, segment, tensor) is { } scaled)
+        if (ScaleGridOf(entry.Segment, segment, tensor, SegmentRead.Repeated) is { } scaled)
         {
             if (target.Length < rows.Length * tensor.Shape[1])
             {
@@ -586,7 +700,9 @@ public sealed class OperandStore : IDisposable
     /// <paramref name="target"/>: widened to f32, or as raw BF16 bit patterns
     /// when <paramref name="bf16"/> is set (the tensor must then be BF16). One
     /// contiguous slice of the segment, read a chunk per core, so a matrix too
-    /// large to hold can be used a block of rows at a time.
+    /// large to hold can be used a block of rows at a time. Always through the
+    /// memory map: its callers (disk-streamed products) read the same rows
+    /// again every forward pass, and the page cache is what serves them.
     /// </summary>
     public void ReadRowRange(OperandRef operand, long first, int count, float[] target) =>
         ReadRowRange(operand, first, count, target.Length, null, target);
@@ -611,7 +727,7 @@ public sealed class OperandStore : IDisposable
         {
             throw new ContainerException($"operand '{operand.ObjectId}/{operand.TensorName}' is not 2-D");
         }
-        if (values is not null && ScaleGridOf(entry.Segment, segment, tensor) is { } scaled)
+        if (values is not null && ScaleGridOf(entry.Segment, segment, tensor, SegmentRead.Repeated) is { } scaled)
         {
             var ids = new long[count];
             for (int i = 0; i < count; i++)
@@ -670,6 +786,68 @@ public sealed class OperandStore : IDisposable
     /// <summary>Elements widened per chunk (4 MiB of f32).</summary>
     private const long WidenChunkElements = 1L << 20;
 
+    // ── direct reads (SegmentIo) ─────────────────────────────────────────────
+
+    private readonly object _blockLock = new();
+    private NativeBuffer? _block;
+
+    /// <summary>A whole-tensor read that is read once and held (<see cref="SegmentRead.Once"/>)
+    /// takes the storage engine when the segment reads directly; a tensor that may
+    /// be read again goes through the map, so the page cache serves the re-reads.</summary>
+    private static bool UseDirect(SegmentFile segment, SegmentRead read) =>
+        read == SegmentRead.Once && SegmentIo.Direct && segment.ReadsDirect;
+
+    /// <summary>A payload range straight into a managed array (pinned for the read).</summary>
+    private static unsafe void ReadToArray<T>(SegmentFile segment, string tensorName, long offset, T[] target, long bytes) where T : unmanaged
+    {
+        fixed (T* p = target)
+        {
+            using var buffer = NativeBuffer.Wrap((nint)p, bytes, BufferKind.Host);
+            segment.ReadTo(tensorName, offset, buffer, 0, bytes);
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="elements"/> values from byte <paramref name="byteOffset"/>
+    /// of a tensor, widened into <paramref name="values"/> from index 0: one
+    /// storage-engine read per block from this thread (into a reused block placed
+    /// so the drive fills it directly), then the block widened on every core. The
+    /// read stays outside the parallel loop, so no pool thread waits on I/O.
+    /// Widening is per element, so the values equal the chunked map path's.
+    /// </summary>
+    private unsafe void WidenDirect(SegmentFile segment, string tensorName, Dtype dtype, long byteOffset, long elements, float[] values)
+    {
+        int size = BitPattern.WidenedElementBytes(dtype);
+        long blockBytes = Math.Max(size, SegmentIo.WidenBlockBytes);
+        long blockElements = blockBytes / size;
+        lock (_blockLock)
+        {
+            if (_block is not null && _block.Length < blockElements * size + DirectFile.BlockSize)
+            {
+                _block.Dispose();
+                _block = null;
+            }
+            _block ??= NativeBuffer.AllocateHost(blockElements * size + DirectFile.BlockSize);
+            for (long done = 0; done < elements; done += blockElements)
+            {
+                long n = Math.Min(blockElements, elements - done);
+                long from = byteOffset + done * size;
+                long lead = segment.FileOffsetOf(tensorName, from) & (DirectFile.BlockSize - 1);
+                segment.ReadTo(tensorName, from, _block, lead, n * size);
+                nint origin = _block.HostAt(lead);
+                long at = done;
+                long chunks = (n + WidenChunkElements - 1) / WidenChunkElements;
+                Parallel.For(0L, chunks, chunk =>
+                {
+                    long first = chunk * WidenChunkElements;
+                    int count = (int)Math.Min(WidenChunkElements, n - first);
+                    BitPattern.WidenInto(dtype, new ReadOnlySpan<byte>((byte*)origin + first * size, count * size),
+                        values.AsSpan((int)(at + first), count));
+                });
+            }
+        }
+    }
+
     private SegmentFile OpenSegment(string relativePath)
     {
         if (_open.TryGetValue(relativePath, out var cached))
@@ -696,6 +874,11 @@ public sealed class OperandStore : IDisposable
             return;
         }
         _disposed = true;
+        lock (_blockLock)
+        {
+            _block?.Dispose();
+            _block = null;
+        }
         foreach (var segment in _open.Values)
         {
             segment.Dispose();
@@ -708,3 +891,8 @@ public sealed class OperandStore : IDisposable
 /// plus a segment-relative tensor name. Never a raw HF tensor name — those
 /// were stripped at encode time.</summary>
 public sealed record OperandRef(string ObjectId, string TensorName);
+
+/// <summary>A raw FP4 operand's form without its bytes: the tensor scale, MXFP4
+/// (an E8M0 exponent per 32) or NVFP4 (an E4M3 scale per 16), the shape, and the
+/// stored byte lengths of the elements and the block scales.</summary>
+public readonly record struct RawFp4Layout(float Global, bool Mxfp4, int Rows, int Cols, long ElementBytes, long ScaleBytes);

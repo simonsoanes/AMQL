@@ -42,9 +42,9 @@ public sealed partial class GpuEngine
             {
                 if (store.DtypeOf(obj, name) == Dtype.BF16)
                 {
-                    return store.ResolveBf16(obj, name);
+                    return store.ResolveBf16(obj, name, SegmentRead.Once);
                 }
-                var wide = store.ResolveWidened(obj, name);
+                var wide = store.ResolveWidened(obj, name, SegmentRead.Once);
                 return (wide.Shape, Array.ConvertAll(wide.Values, v =>
                 {
                     uint b = BitConverter.SingleToUInt32Bits(v), low = b & 0xFFFF, up = b >> 16;
@@ -57,7 +57,7 @@ public sealed partial class GpuEngine
                 return actual.SequenceEqual(shape) ? bits
                     : throw new ContainerException($"the vision tower's '{name}' is [{string.Join(", ", actual)}], expected [{string.Join(", ", shape)}]");
             }
-            float[] F32(string name) => store.ResolveWidened(VisionPlan.Tower, name).Values;
+            float[] F32(string name) => store.ResolveWidened(VisionPlan.Tower, name, SegmentRead.Once).Values;
             Patch = Bf16("patch_embedder.input_proj.weight", h, 3L * plan.PatchSize * plan.PatchSize);
             var table = Bf16("patch_embedder.position_embedding_table", 2, plan.Positions, h);
             // A side is never longer than the largest budget's patches in one row.
