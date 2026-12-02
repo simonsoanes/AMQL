@@ -163,6 +163,7 @@ public sealed class Trainer
         var session = Stopwatch.StartNew();
         double startSeconds = State.Seconds;
         var trainable = _model.Parameters.Trainable.ToList();
+        var cluster = _model.Cluster;
         _log("start", new
         {
             device = _b.Describe(),
@@ -173,6 +174,10 @@ public sealed class Trainer
             sequences = _train.Count,
             evalSequences = _eval.Count,
         });
+        if (cluster is not null)
+        {
+            _log("cluster", new { nodes = cluster.Nodes, plan = cluster.Plan.Fingerprint, workers = cluster.Describe(), replicated = cluster.Replicated.Count });
+        }
         if (State.Step == 0 && _eval.Count > 0)
         {
             double e0 = Evaluate();
@@ -209,6 +214,7 @@ public sealed class Trainer
             }
             float weight = 1f / targets;
             _model.Parameters.ZeroGrads();
+            cluster?.ZeroGrads();
             double loss = 0;
             bool dropped = false;
             for (int m = 0; m < batches.Count; m++)
@@ -230,23 +236,31 @@ public sealed class Trainer
             if (dropped)
             {
                 _model.Parameters.ZeroGrads();
+                cluster?.ZeroGrads();
                 break;
             }
 
-            // Clip, step.
-            double norm = Math.Sqrt(trainable.Sum(p => _b.SumSquares(p.Grad!)));
+            // Clip, step. Across nodes: replicated weights' gradients summed first, and the
+            // norm over every node's gradients (a replicated weight counted once).
+            cluster?.ReduceReplicated();
+            double squares = trainable.Sum(p => _b.SumSquares(p.Grad!));
+            double norm = Math.Sqrt(cluster is null ? squares : squares + cluster.SumSquares());
             if (!double.IsFinite(norm) || !double.IsFinite(loss))
             {
                 _log("skip", new { step, reason = $"non-finite loss or gradient (loss {loss}, |g| {norm}); the step is not applied" });
                 _model.Parameters.ZeroGrads();
+                cluster?.ZeroGrads();
                 State.Epoch = epoch;
                 State.Cursor = cursor;
                 State.Step = step;
                 continue;
             }
+            bool clip = false;
+            float clipScale = 1f;
             if (O.ClipNorm > 0 && norm > O.ClipNorm)
             {
                 float s = (float)(O.ClipNorm / norm);
+                (clip, clipScale) = (true, s);
                 foreach (var p in trainable)
                 {
                     _b.Axpby(0f, p.Grad!, s, p.Grad!);
@@ -260,6 +274,8 @@ public sealed class Trainer
                 _b.AdamW(p.Value, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
                     (float)O.WeightDecay, bias1, bias2);
             }
+            // Every worker the same step with the same numbers.
+            cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
             _b.Synchronize();
 
             State.Step = step;
