@@ -104,7 +104,10 @@ internal static partial class Program
         }
         double plainRate = (steps - 2) / sw.Elapsed.TotalSeconds;
         engine.Release(plain);
-        Console.WriteLine($"plain:     {plainRate,8:F1} tok/s");
+        // The reply's tokens as a hash, to compare engines (a cluster's against one engine's) without printing them.
+        string replyHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            expected.SelectMany(BitConverter.GetBytes).ToArray()))[..16].ToLowerInvariant();
+        Console.WriteLine($"plain:     {plainRate,8:F1} tok/s   reply {replyHash} ({steps} tokens)");
         float floor = FloatOption(args, "--draft-floor", 0f);
         for (int n = 0; n <= drafts + 1; n++)
         {
