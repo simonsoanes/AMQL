@@ -120,13 +120,28 @@ public static class ShardSlicer
                 ParallelResidual = lp.ParallelResidual,
             });
         }
+        var output = coordinator ? full.Output : null;
+        if (plan.Head is not null)
+        {
+            // A divided head: the node's rows of the projection (a tied table's rows serve the
+            // embedding too), scored here without the multiplier or softcapping, which the
+            // coordinator applies once to the assembled row.
+            var o = full.Output!;
+            var (r0, rn) = plan.HeadRows(node);
+            output = null;
+            if (rn > 0)
+            {
+                Add(o.Projection, new TensorSlice(false, r0, rn));
+                output = new OutputOp { Projection = o.Projection, VocabSize = rn, HiddenSize = o.HiddenSize, ReusesEmbedding = o.ReusesEmbedding };
+            }
+        }
         var sliced = new ComponentOpPlan
         {
             ComponentId = full.ComponentId,
             Embedding = coordinator ? full.Embedding : null,
             Layers = layers,
             FinalNorm = full.FinalNorm,
-            Output = coordinator ? full.Output : null,
+            Output = output,
             ResidualScale = full.ResidualScale,
         };
         return new ShardSlice { Node = node, Plan = sliced, Slices = slices };
