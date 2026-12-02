@@ -639,6 +639,90 @@ or head it goes through the vocabulary exchange. Every node keeps the state a re
   done under the training review rules after the inference side is accepted.
 - The protocol's magic becomes `AMQLTP03`.
 
+## Operating a cluster: start order, recovery, the manager and the GUI (design, 2026-12-02)
+
+A cluster must survive being started in any order and a node being restarted, without anybody
+calling the API again and without any process exiting. The rule is **desired state**: a model that
+was asked to be loaded across nodes stays wanted until someone unloads it or removes its
+distribution, and the coordinator keeps trying to bring it to that state.
+
+### The coordinator
+
+- **A distributed model never fails the start.** If its nodes cannot be reached, refuse, or lack
+  room when the server starts (or when the model is loaded), the model goes to the state `waiting`
+  with the reason, and the server carries on serving everything else.
+- **Retry:** while a model is wanted and not formed, the coordinator tries again in the background:
+  1 s, doubling to 30 s, with jitter; a change in any node's reachability (the probe below, run with
+  each attempt) is logged once, not every attempt. A request for a waiting model gets 503
+  `model_waiting_for_cluster` with `Retry-After` and the reason; it does not block for the retry.
+- **A cluster that ends** (a node lost or restarted, a pass failed) fails the requests in flight as
+  now, frees every shard it can reach, and puts the model back to `waiting`: the same retry forms
+  it again when every node is back. No request is needed to trigger it.
+- **Refusals that cannot heal by waiting** (another build, a container that differs, a key the node
+  does not hold) are retried at the 30 s rate and reported as such, since an operator may fix the
+  node; they never stop the server.
+- **Explicit actions end the wanting:** unload, delete, or removing the distribution.
+  `POST /v1/models/{id}/cluster/retry` tries now.
+
+### The member
+
+- A restarted node holds nothing and needs nothing but its listen address and key (its start
+  settings); it is joined again by the coordinator's retry.
+- A join for a model from a coordinator replaces a membership the node still holds for the same
+  model from that coordinator's previous life (the old link is dead or silent): the old shard is
+  freed first. A restarted coordinator therefore does not have to wait out the 60 s silence.
+- A shard that cannot load (no room after making room) refuses the join; nothing on the node stops.
+
+### Nothing crashes
+
+Every cluster thread (links, heartbeats, the node's accept loop, a worker's run loop, the retry)
+contains its failures: they end that cluster or membership and are logged with the node named.
+Tests kill and restart each side at each point (while idle, mid-prefill, mid-step, during a join,
+during a shard load) and assert the surviving process serves its other models throughout and the
+model returns without intervention.
+
+### Settings that survive a restart
+
+Models and distributions given in `--config` are there at every start. Those made at run time (a
+model added, a distribution set, loaded or not) are written to the server's state file when it has
+one (`--state <file>`; the manager gives each server one) and applied at the next start, after the
+config. Keys are never written to the state file; a key comes from the start settings.
+
+### What the API reports
+
+- `GET /v1/models/{id}`: `state` gains `waiting`; `cluster` gives `state` (`forming`, `ready`,
+  `waiting`), `attempts`, `next_attempt_in_s`, `last_error`, `since`, and per node `address`,
+  `state` (`ready`, `lost`, `unreachable`, `refused`, `failed`), `error`, `capacity`, `bytes`.
+- `POST /v1/cluster/probe` `{"nodes": [...], "key_name"?, "container"?}`: for each node, without
+  joining: `reachable`, `key_ok`, `version`, `same_build`, `device`, `free_bytes`, `has_container`,
+  `error`.
+- `POST /v1/models/{id}/cluster/plan` with a distribution: the shard plan it would get (JSON and
+  text, bytes per node) and the probe's result, changing nothing.
+
+### The manager and the service
+
+The manager's configuration gives a host its cluster settings (listen address, the key by
+reference to a protected file or the environment, capacity) and a model its distribution; it passes
+them to the servers it runs, gives each a state file, and reports each model's cluster state in its
+own API. The service installers (`scripts/service/install-windows.ps1`, `install-linux.sh`) take
+the listen address and key, store the key readable only by the service account, and print the
+firewall rule the cluster port needs (they add it only when asked with a switch). A server the
+supervisor restarts (a crash, an update) comes back into its clusters by the rules above.
+
+### The GUI
+
+In the server page (the window and the terminal view):
+
+- **Servers:** a saved list of other AMQL servers (name, address); each shows reachable, build,
+  device, free memory (the probe).
+- **Run across servers:** on a model: tick servers, optionally give capacities and a context, see
+  the plan (bytes per node, what divides, what is whole) and any problem per node before applying;
+  Apply sets the distribution and loads. Defaults need no typing beyond the ticks.
+- **Status:** each distributed model shows its state, per-node state and bytes, and while waiting
+  the reason and the time to the next attempt; actions: retry now, run locally again (remove the
+  distribution), unload.
+- **This server:** accept cluster joins (listen address), the key (set, never shown), capacity.
+
 ## Not in the first version
 
 Finding nodes automatically (addresses are given to the API; the key decides who may be joined);
