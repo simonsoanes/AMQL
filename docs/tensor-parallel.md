@@ -24,7 +24,7 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Second round: KV paging and speculative decoding across nodes | not done |
 | Second round in training | not done: training passes `ShardDivisions.None` and plans as in the first round |
 | Operating a cluster (start order, recovery, manager, GUI) | built; the GUI in AMQL Studio ([amql-studio.md](amql-studio.md#running-a-model-across-servers)); see [Built](#built-2026-12-02-everything-above-but-the-gui) |
-| Protocol | `AMQLTP03` (side data, the experts slot, the head's logits) |
+| Protocol | `AMQLTP04` (`AMQLTP03`'s side data, experts slot and head's logits; a refusal's code on the wire) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the
@@ -1252,8 +1252,8 @@ Deviations, as settled with the GUI: `cluster.state` is `unloaded` (or `unloadin
 `cluster` adds `refused`; per-node entries keep the distribution's `nodes` array (with `node`, `state`, `error`,
 `bytes`) and `node_states` stays, deprecated; the probe adds `capacity`, `state` and `build`, takes `key`, and its
 `container` is a model id or a folder; the plan answers `{plan, plan_text, nodes[{address, node, bytes, capacity,
-error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal is classified from the engine's own words
-(`TpClusterBackend.LastingMarks`), not a code on the wire, since the protocol is unchanged here.
+error}], probe, error}` and is also `POST /v1/cluster/plan` for an unlisted container; retry answers 202 at once. A refusal was first classified from the engine's own words; it is now
+classified by a code on the wire (see [Refusal codes](#refusal-codes)).
 
 ### Loose ends (2026-12-02)
 
@@ -1288,6 +1288,24 @@ read's rate. Test: `TensorParallelGpuTests.Column_Slices_Gathered_On_The_Device_
 (BF16, NVFP4 and MXFP4 elements and scales, one column range and three: the device's bytes equal the host
 gather's, byte for byte).
 
+#### Refusal codes
+
+A refusal carries a code beside its text (`TpRefusal`: other build, container differs, graph differs,
+settings differ, key, no room, already member, plan differs, other) in a new setting-up message,
+`TpMessage.Refusal` (an int32 code, then the text, UTF-8); `TpException.Refusal` carries it to the
+caller, and `TpClusterBackend.Classify` decides "cannot heal by waiting" from the code alone
+(`TpException.Lasting`: other build, container, graph, settings, key, plan) or the failure's type
+(an unsupported model, a broken container), no longer from the words (`LastingMarks` is gone). The
+messages are unchanged. Because the payload changed, the magic is now **`AMQLTP04`**: a peer of
+`AMQLTP03` would read the new refusal's code as four bytes of text. The only refusal still sent as
+text alone (`TpMessage.Refuse`) is the hello of another protocol, so an older peer can read why;
+a new peer that receives one reads it as another build (a probe then reports `same_build: false`). Old and new nodes therefore meet only at the
+hello, and each says why it refuses in words the other can read. A node-side failure that is not a
+refusal (a shard that fails to load, say) is `Other` and is retried at the usual rate; before, a
+node's "cannot run this model" counted as lasting by its words (the coordinator refuses such a model
+itself before any join, so nothing reaches a node that way). Tests: `TensorParallelTests`
+(every code through the wire, a hello of `AMQLTP03` answered in text) and
+`ClusterOperationsTests.A_Refusal_Is_Lasting_By_Its_Code_Not_Its_Words`.
 
 ## Not in the first version
 

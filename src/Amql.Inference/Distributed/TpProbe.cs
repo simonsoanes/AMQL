@@ -70,11 +70,14 @@ public static class TpProbe
             var mine = RandomNumberGenerator.GetBytes(TpWire.NonceBytes);
             await control.SendAsync(TpMessage.Hello, TpHandshake.Magic.Concat(mine).ToArray(), deadline.Token).ConfigureAwait(false);
             var (kind, body) = await control.ReceiveAsync(deadline.Token).ConfigureAwait(false);
-            if (kind == TpMessage.Refuse)
+            if (TpMessage.DecodeRefusal(kind, body) is { } refused)
             {
-                string why = Encoding.UTF8.GetString(body);
                 // A node with no key refuses the hello; one of another protocol too.
-                return new TpProbeResult { Address = address, Reachable = true, KeyOk = why.Contains("no cluster key") ? false : null, Error = $"refused: {why}" };
+                return new TpProbeResult
+                {
+                    Address = address, Reachable = true, KeyOk = refused.Code == TpRefusal.Key ? false : null, Error = $"refused: {refused.Text}",
+                    SameBuild = refused.Code == TpRefusal.OtherBuild ? false : null,
+                };
             }
             if (kind != TpMessage.Proof || body.Length < TpWire.NonceBytes + 32 || (body.Length - TpWire.NonceBytes) % 32 != 0)
             {
@@ -95,7 +98,7 @@ public static class TpProbe
             (kind, body) = await control.ReceiveAsync(deadline.Token).ConfigureAwait(false);
             if (kind != TpMessage.Accept)
             {
-                return new TpProbeResult { Address = address, Reachable = true, KeyOk = false, Error = $"refused: {Encoding.UTF8.GetString(body)}" };
+                return new TpProbeResult { Address = address, Reachable = true, KeyOk = false, Error = $"refused: {TpMessage.Unexpected(kind, body).Text}" };
             }
             var query = new TpQuery { Build = TpComputation.Build, Probe = true };
             if (containerPath is not null)
@@ -109,7 +112,7 @@ public static class TpProbe
             (kind, body) = await control.ReceiveAsync(deadline.Token).ConfigureAwait(false);
             if (kind != TpMessage.Offer)
             {
-                return new TpProbeResult { Address = address, Reachable = true, KeyOk = true, Error = $"refused: {Encoding.UTF8.GetString(body)}" };
+                return new TpProbeResult { Address = address, Reachable = true, KeyOk = true, Error = $"refused: {TpMessage.Unexpected(kind, body).Text}" };
             }
             var offer = JsonSerializer.Deserialize<TpOffer>(body)!;
             bool same = offer.Build == TpComputation.Build;

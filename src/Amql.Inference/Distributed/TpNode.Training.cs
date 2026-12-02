@@ -29,10 +29,9 @@ public sealed partial class TpNode
                 {
                     throw new TpException("this node takes no training memberships (it was started without a training host)");
                 }
-                string path = "";
-                if ((BuildDiffers(join.Build) ?? Resolve(join.ContainerPath, join.ContainerName, join.Identity, out path)) is { } refusal)
+                if (Unjoinable(join.Build, join.ContainerPath, join.ContainerName, join.Identity, out string path) is { } refusal)
                 {
-                    throw new TpException(refusal);
+                    throw refusal;
                 }
                 if (join.PatchBytes > 0 || join.PatchHash is not null)
                 {
@@ -46,12 +45,12 @@ public sealed partial class TpNode
                 {
                     if (TpComputation.GraphOf(opened) != join.Graph)
                     {
-                        throw new TpException("this node runs the model differently: its system graph differs from the coordinator's");
+                        throw new TpException(TpRefusal.GraphDiffers, "this node runs the model differently: its system graph differs from the coordinator's");
                     }
                 }
                 if (TpComputation.SettingsDiffer(join.Settings) is { } differ)
                 {
-                    throw new TpException(differ);
+                    throw new TpException(TpRefusal.SettingsDiffer, differ);
                 }
                 if (join.MessageBytes < 4096)
                 {
@@ -65,7 +64,7 @@ public sealed partial class TpNode
                 });
                 if (member.Plan.Fingerprint != join.Fingerprint)
                 {
-                    throw new TpException($"this node plans {member.Plan.Fingerprint} where the coordinator planned {join.Fingerprint}");
+                    throw new TpException(TpRefusal.PlanDiffers, $"this node plans {member.Plan.Fingerprint} where the coordinator planned {join.Fingerprint}");
                 }
                 membership = new TpMembership
                 {
@@ -75,7 +74,7 @@ public sealed partial class TpNode
                 if (!_memberships.TryAdd(join.Cluster, membership))
                 {
                     membership = null;
-                    throw new TpException($"this node is already in cluster {join.Cluster}");
+                    throw new TpException(TpRefusal.AlreadyMember, $"this node is already in cluster {join.Cluster}");
                 }
                 var idle = TimeSpan.FromSeconds(Math.Max(join.IdleSeconds, _options.CoordinatorTimeout.TotalSeconds));
                 channel = new TpTrainChannel(link, join.MessageBytes, idle);
@@ -83,7 +82,7 @@ public sealed partial class TpNode
             catch (Exception e)
             {
                 string why = e is TpException ? e.Message : $"{e.GetType().Name}: {e.Message}";
-                control.SendTextAsync(TpMessage.Refuse, why, ct).GetAwaiter().GetResult();
+                control.RefuseAsync((e as TpException)?.Refusal ?? TpRefusal.Other, why, ct).GetAwaiter().GetResult();
                 Log($"tp: refused {peer}'s training join: {why}");
                 if (membership is not null)
                 {

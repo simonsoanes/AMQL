@@ -94,7 +94,8 @@ public sealed class TpTrainingLink : IAsyncDisposable
         var (kind, body) = await _peer.Control.ReceiveAsync(ct).ConfigureAwait(false);
         if (kind != TpMessage.Joined)
         {
-            throw new TpException($"node {Node} ({Address}) could not join: {Encoding.UTF8.GetString(body)}");
+            var (code, why) = TpMessage.Unexpected(kind, body);
+            throw new TpException(code, $"node {Node} ({Address}) could not join: {why}");
         }
         return new TpTrainChannel(_peer.Link, messageBytes, replyTimeout);
     }

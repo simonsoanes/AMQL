@@ -1287,9 +1287,176 @@ public class TensorParallelTests
     [Fact]
     public void The_Protocol_Is_The_Second_Rounds()
     {
-        // AMQLTP03: side data, the experts slot and the head's logits on the wire; a node of the
-        // first round's protocol refuses the hello.
-        Assert.Equal("AMQLTP03", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
+        // AMQLTP04: a refusal carries its code beside its text (TpMessage.Refusal); AMQLTP03 had side data,
+        // the experts slot and the head's logits. A node of an older protocol refuses the hello.
+        Assert.Equal("AMQLTP04", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
+    }
+
+    [Fact]
+    public void A_Refusal_Carries_Its_Code_Beside_Its_Text()
+    {
+        foreach (var code in Enum.GetValues<TpRefusal>())
+        {
+            string text = $"refused for {code}: ü";
+            var body = TpMessage.EncodeRefusal(code, text);
+            Assert.Equal((code, text), TpMessage.DecodeRefusal(TpMessage.Refusal, body));
+        }
+        // Text alone is a hello refused by a peer of another protocol; an unknown code is Other; anything else is no refusal.
+        Assert.Equal((TpRefusal.OtherBuild, "not a tensor-parallel hello"),
+            TpMessage.DecodeRefusal(TpMessage.Refuse, System.Text.Encoding.UTF8.GetBytes("not a tensor-parallel hello")));
+        Assert.Equal(TpRefusal.Other, TpMessage.DecodeRefusal(TpMessage.Refusal, TpMessage.EncodeRefusal((TpRefusal)99, "x"))!.Value.Code);
+        Assert.Null(TpMessage.DecodeRefusal(TpMessage.Offer, [1, 2, 3, 4]));
+        // Which codes waiting cannot heal.
+        Assert.Equal([TpRefusal.OtherBuild, TpRefusal.ContainerDiffers, TpRefusal.GraphDiffers, TpRefusal.SettingsDiffer, TpRefusal.Key, TpRefusal.PlanDiffers],
+            Enum.GetValues<TpRefusal>().Where(TpException.Lasting));
+    }
+
+    private static async Task<string> Hello(TpNode node, byte[] magic)
+    {
+        // A hello of another protocol: the node answers with text alone, which an older peer can read.
+        await using var link = await LinkFactory.ConnectAsync(node.EndPoint, Tcp, CancellationToken.None);
+        using var control = new TpControl(link);
+        await control.SendAsync(TpMessage.Hello, magic.Concat(new byte[TpWire.NonceBytes]).ToArray(), CancellationToken.None);
+        var (kind, body) = await control.ReceiveAsync(CancellationToken.None);
+        Assert.Equal(TpMessage.Refuse, kind);
+        return System.Text.Encoding.UTF8.GetString(body);
+    }
+
+    [Fact]
+    public async Task Each_Refusal_Reaches_The_Coordinator_With_Its_Code()
+    {
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        async Task<TpRefusal?> Refusal(Func<Task> act) => (await Assert.ThrowsAsync<TpException>(act)).Refusal;
+
+        // Key: none on the node; the node's proof not under ours; ours not under the node's.
+        await using (var none = Node(null))
+        {
+            Assert.Equal(TpRefusal.Key, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(none)], "sesame", 512)));
+        }
+        await using var node = Node("sesame");
+        Assert.Equal(TpRefusal.Key, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(node)], "open-barley", 512)));
+        // Another build; another container, and none.
+        await using (var older = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0),
+                         new TpNodeOptions { Key = "sesame", DefaultCapacityBytes = 1L << 30, Link = Tcp, Build = "0.0.1+older" }))
+        {
+            var e = await Assert.ThrowsAsync<TpException>(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(older)], "sesame", 512));
+            Assert.Equal(TpRefusal.OtherBuild, e.Refusal);
+            Assert.Contains("same build", e.Message);   // the message is kept
+        }
+        string other = Encode(dir, "llama", "other");
+        await using (var differs = Node("sesame", (_, _) => other))
+        {
+            Assert.Equal(TpRefusal.ContainerDiffers, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(differs)], "sesame", 512)));
+        }
+        await using (var missing = Node("sesame", (_, _) => Path.Combine(dir.Path, "nowhere")))
+        {
+            Assert.Equal(TpRefusal.ContainerDiffers, await Refusal(() => TpCluster.PlanAsync(containerDir, PlanOptions, [Peer(missing)], "sesame", 512)));
+        }
+        // A hello of another protocol is refused with text alone; read as another build.
+        Assert.Contains("not a tensor-parallel hello", await Hello(node, System.Text.Encoding.ASCII.GetBytes("AMQLTP03")));
+        Assert.Equal(TpRefusal.OtherBuild, TpMessage.DecodeRefusal(TpMessage.Refuse, [])!.Value.Code);
+    }
+
+    [Theory]
+    [InlineData(TpRefusal.GraphDiffers)]
+    [InlineData(TpRefusal.SettingsDiffer)]
+    [InlineData(TpRefusal.PlanDiffers)]
+    [InlineData(TpRefusal.NoRoom)]
+    [InlineData(TpRefusal.AlreadyMember)]
+    [InlineData(TpRefusal.Other)]
+    public async Task A_Join_Refusal_Reaches_The_Coordinator_With_Its_Code(TpRefusal expected)
+    {
+        // A join made by hand (as TpCluster makes one) that the node refuses for the reason under test.
+        using var dir = new TempDir();
+        string containerDir = Encode(dir, "qwen3");
+        bool full = expected == TpRefusal.NoRoom;
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var model = Planner.Plan(container, "target", store);
+        var plan = ShardPlanner.Build(model, [1L << 30, 1L << 30], new ShardOptions { PlannedContext = 512, KvFormat = "f32", BytesOf = TpCluster.DeviceBytes(store) });
+        using var training = new HeldTraining(plan);
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions
+        {
+            Key = "sesame", DefaultCapacityBytes = 1L << 30, Link = Tcp, Training = training,
+            MakeRoom = (_, _) => Task.FromResult(full ? "this node has 0.00 GiB free on its device and the shard needs more" : null),
+        });
+        var cluster = Guid.NewGuid();
+        TpJoin Join() => new()
+        {
+            Cluster = cluster, Node = 1, ContainerPath = Path.GetFullPath(containerDir), ContainerName = Path.GetFileName(containerDir),
+            Identity = TpIdentity.Of(containerDir), Capacities = [.. plan.Capacities], PlannedContext = 512, PlannedSequences = 1, KvFormat = "f32",
+            FfnUnitRows = plan.FfnUnitRows, Fingerprint = expected == TpRefusal.PlanDiffers ? "not-the-plan" : plan.Fingerprint,
+            ChunkRows = GpuEngine.ChunkRowsFor(model), Hidden = model.HiddenSize, Model = "m", Build = TpComputation.Build,
+            Graph = expected == TpRefusal.GraphDiffers ? "another graph" : TpComputation.GraphOf(container),
+            Settings = expected == TpRefusal.SettingsDiffer ? (TpComputation.Settings.Contains("AMQE_GEMM_FROM=") ? "" : "AMQE_GEMM_FROM=4") : TpComputation.Settings,
+            Divisions = (int)plan.Divisions, SideBytes = TpWire.SideBytes(plan, model, GpuEngine.ChunkRowsFor(model)), HeadDivided = plan.Head is not null,
+            // Other: a weight patch named and none sent.
+            PatchHash = expected == TpRefusal.Other ? "0000" : null,
+        };
+        async Task<(byte Kind, byte[] Body)> Send(TpControl control, TpJoin join)
+        {
+            await control.SendAsync(TpMessage.Join, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(join), CancellationToken.None);
+            return await control.ReceiveAsync(CancellationToken.None);
+        }
+        async Task<TpControl> Connect(Link link)
+        {
+            var control = new TpControl(link);
+            var mine = new byte[TpWire.NonceBytes];
+            await control.SendAsync(TpMessage.Hello, TpHandshake.Magic.Concat(mine).ToArray(), CancellationToken.None);
+            var (_, proof) = await control.ReceiveAsync(CancellationToken.None);
+            var theirs = proof.AsSpan(0, TpWire.NonceBytes).ToArray();
+            await control.SendAsync(TpMessage.Proof, TpWire.Proof("sesame", "coordinator", theirs, mine), CancellationToken.None);
+            Assert.Equal(TpMessage.Accept, (await control.ReceiveAsync(CancellationToken.None)).Kind);
+            return control;
+        }
+        Link? first = null;
+        TpControl? held = null;
+        if (expected == TpRefusal.AlreadyMember)
+        {
+            // The node already holds this cluster: a training membership (a stand-in host, no device) under the same id.
+            first = await LinkFactory.ConnectAsync(node.EndPoint, Tcp, CancellationToken.None);
+            held = await Connect(first);
+            var trainingJoin = Join();
+            trainingJoin.Kind = TpJoin.TrainingKind;
+            trainingJoin.MessageBytes = 1 << 16;
+            var (joined, _) = await Send(held, trainingJoin);
+            Assert.Equal(TpMessage.Joined, joined);
+            Assert.Single(node.Memberships);
+        }
+        await using var link = await LinkFactory.ConnectAsync(node.EndPoint, Tcp, CancellationToken.None);
+        using var control = await Connect(link);
+        var (kind, body) = await Send(control, Join());
+        var refusal = TpMessage.DecodeRefusal(kind, body);
+        Assert.NotNull(refusal);
+        Assert.Equal(expected, refusal.Value.Code);
+        Assert.False(string.IsNullOrEmpty(refusal.Value.Text));
+        held?.Dispose();
+        if (first is not null)
+        {
+            await first.DisposeAsync();
+        }
+    }
+
+    /// <summary>A training host whose member holds its membership until stopped (no device).</summary>
+    private sealed class HeldTraining(ShardPlan plan) : ITpTrainingHost, IDisposable
+    {
+        private readonly ManualResetEventSlim _released = new();
+
+        public ITpTrainingMember Join(TpTrainingJoin join) => new Member(plan, _released);
+
+        public void Dispose() => _released.Set();
+
+        private sealed class Member(ShardPlan plan, ManualResetEventSlim released) : ITpTrainingMember
+        {
+            public ShardPlan Plan => plan;
+
+            public void Run(TpTrainChannel channel, CancellationToken stop) => WaitHandle.WaitAny([released.WaitHandle, stop.WaitHandle]);
+
+            public void Dispose()
+            {
+            }
+        }
     }
 
     [Fact]

@@ -140,6 +140,29 @@ public sealed class ClusterOperationsTests : IClassFixture<ServerClusterTests.Ch
 
     private const string Prompt = "What is two plus two?";
 
+    [Theory]
+    [InlineData(TpRefusal.OtherBuild, true)]
+    [InlineData(TpRefusal.ContainerDiffers, true)]
+    [InlineData(TpRefusal.GraphDiffers, true)]
+    [InlineData(TpRefusal.SettingsDiffer, true)]
+    [InlineData(TpRefusal.Key, true)]
+    [InlineData(TpRefusal.PlanDiffers, true)]
+    [InlineData(TpRefusal.NoRoom, false)]
+    [InlineData(TpRefusal.AlreadyMember, false)]
+    [InlineData(TpRefusal.Other, false)]
+    public void A_Refusal_Is_Lasting_By_Its_Code_Not_Its_Words(TpRefusal code, bool lasting)
+    {
+        var peers = new[] { new ClusterPeer("10.0.0.2:7100", null) };
+        // The words of a lasting refusal under a code that can heal, and the other way round: the code decides.
+        string words = lasting ? "node 1 (10.0.0.2:7100) refused: anything at all" : "node 1 (10.0.0.2:7100) refused: must run the same build, no cluster key";
+        var e = TpClusterBackend.Classify(new TpException(code, words), peers);
+        Assert.Equal(lasting, e.Lasting);
+        Assert.Equal(words, e.Message);
+        Assert.Equal("10.0.0.2:7100", e.Node);
+        // A failure that is no refusal (a link dropped) is never lasting, whatever it says.
+        Assert.False(TpClusterBackend.Classify(new TpException("node 1 (10.0.0.2:7100): must run the same build"), peers).Lasting);
+    }
+
     [Fact]
     public async Task Coordinator_First_Waits_Serving_Its_Other_Models_And_Forms_When_The_Node_Appears_Node_First_Forms_At_Once()
     {
