@@ -82,6 +82,8 @@ public class TensorParallelPagingTests : IDisposable
         { "gemma4-moe", new[] { 1.0, 1.0 }, "f32" },
         { "gemma4-moe", new[] { 1.0, 1.0, 1.0 }, "fp16" },
         { "qwen3", new[] { 1.0, 1.0, 1.0 }, "fp16" },
+        { "qwen3", new[] { 0.0, 1.0, 1.0 }, "f32" },          // the head divided by vocabulary, none of it (nor anything) on the coordinator
+        { "qwen3_5-gdn", new[] { 0.0, 1.0, 1.0 }, "fp16" },
     };
 
     private sealed class Rig : IAsyncDisposable
@@ -118,7 +120,9 @@ public class TensorParallelPagingTests : IDisposable
         }
     }
 
-    private static async Task<Rig> Form(string family, double[] shape, string kv)
+    /// <summary>The coordinator given its fixed pieces' bytes and nothing more (shape[0] == 0): it
+    /// holds none of the head (divided by vocabulary, units of 32 rows) nor of any operator.</summary>
+    private static async Task<Rig> Form(string family, double[] shape, string kv, ShardDivisions divisions = ShardDivisions.All)
     {
         GpuEngine.RequestedKvFormat = kv;
         var dir = new TempDir();
@@ -128,9 +132,13 @@ public class TensorParallelPagingTests : IDisposable
         var container = Vindex3Container.Open(containerDir);
         var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
-        long total = ShardPlanner.Build(plan, [long.MaxValue / 4],
-            new ShardOptions { PlannedContext = 2048, KvFormat = kv, BytesOf = TpCluster.DeviceBytes(store) }).Bytes[0];
+        var options = new ShardOptions { PlannedContext = 2048, KvFormat = kv, BytesOf = TpCluster.DeviceBytes(store), Divisions = divisions, VocabularyUnitRows = 32 };
+        long total = ShardPlanner.Build(plan, [long.MaxValue / 4], options).Bytes[0];
         var capacities = shape.Select(s => (long)(total * 1.3 * s / shape.Sum())).ToArray();
+        if (shape[0] == 0)
+        {
+            capacities[0] = ShardPlanner.Build(plan, [total, total * 1000], options).FixedBytes;
+        }
         string pages = Path.Combine(dir.Path, "pages");
         var nodes = new List<TpNode>();
         for (int i = 1; i < shape.Length; i++)
@@ -139,7 +147,13 @@ public class TensorParallelPagingTests : IDisposable
         }
         var peers = nodes.Select((n, i) => new TpPeer { EndPoint = n.EndPoint, CapacityBytes = capacities[i + 1] }).ToList();
         var cluster = await TpCluster.FormAsync(containerDir,
-            new TpClusterOptions { CoordinatorCapacityBytes = capacities[0], Link = Tcp, KvFormat = kv, PageRoot = pages }, peers, "sesame", 2048);
+            new TpClusterOptions { CoordinatorCapacityBytes = capacities[0], Link = Tcp, KvFormat = kv, PageRoot = pages, Divisions = divisions, VocabularyUnitRows = 32 },
+            peers, "sesame", 2048);
+        if (shape[0] == 0)
+        {
+            Assert.NotNull(cluster.Plan.Head);
+            Assert.False(cluster.Plan.HeadShard(0).Holds);
+        }
         var session = new DecodeSession(plan, store);
         var rig = new Rig
         {
@@ -181,10 +195,11 @@ public class TensorParallelPagingTests : IDisposable
         var (tp, local) = (rig.Tp, rig.Local);
         bool windowed = rig.Plan.Layers.Any(l => l.Attention?.Window is not null);
         _output.WriteLine(rig.Cluster.Plan.Describe());
-        // gemma4-moe (sliding-window layers) at FP16 KV: a cluster's first decode step after a 700-token
-        // prompt is ~2.6% of the largest logit from the single engine's before anything is paged (with or
-        // without captured segments; at f32 KV it agrees). Not this work's: paging is held to the cluster
-        // itself there, bit for bit as everywhere, and the difference is reported, not asserted.
+        // gemma4-moe at FP16 KV: rounding-size differences (each node rounds f32 values summed in another
+        // order) cross FP16 rounding boundaries, and this fixture's last layer amplifies them, up to swapping
+        // a near-tied expert pick (TensorParallelKvFormatTests, docs/tensor-parallel.md "KV formats across
+        // nodes"). Before anything is paged; paging is held to the cluster itself there, bit for bit as
+        // everywhere, and the distance from one engine is reported, not asserted.
         _notAgainstOne = family == "gemma4-moe" && kv == "fp16";
         var prompt = Prompt(family, 700);
         const int mark = 600;
