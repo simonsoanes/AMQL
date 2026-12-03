@@ -495,6 +495,10 @@ public partial class ServerPage : UserControl
         var label = new StackPanel { Orientation = Orientation.Horizontal };
         label.Children.Add(new TextBlock { Text = served is { Id.Length: > 0 } ? served.Id : m.Name, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         label.Children.Add(Badge(m.KindLabel, m.Kind));
+        foreach (var input in m.Inputs)
+        {
+            label.Children.Add(InputBadge(input));
+        }
         label.Children.Add(new TextBlock
         {
             Text = "  " + m.SizeLabel + (m.ContextLength is { } c ? $" · {c / 1024}K context" : "") + (m.StoredFormat is { } f ? $" · {f.ToUpperInvariant()}" : "")
@@ -534,6 +538,23 @@ public partial class ServerPage : UserControl
             Background = new SolidColorBrush(Color.FromArgb(0x30, color.R, color.G, color.B)),
             Child = new TextBlock { Text = text, FontSize = 11.5, Foreground = new SolidColorBrush(color), FontWeight = FontWeights.SemiBold },
         };
+    }
+
+    /// <summary>One input the model takes (text, image, audio, video): an outlined pill
+    /// beside the kind, so the two read apart.</summary>
+    private Border InputBadge(string input)
+    {
+        var badge = new Border
+        {
+            Style = (Style)FindResource("Badge"),
+            Background = Brushes.Transparent,
+            BorderBrush = (Brush)FindResource("CardStrokeColorDefaultBrush"),
+            BorderThickness = new Thickness(1),
+            Margin = new Thickness(4, 0, 0, 0),
+            ToolTip = $"Takes {input} input",
+            Child = new TextBlock { Text = input, FontSize = 11, Opacity = 0.8 },
+        };
+        return badge;
     }
 
     private ServedModel Ensure(ModelEntry m)

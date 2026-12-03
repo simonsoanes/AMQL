@@ -39,10 +39,18 @@ public sealed class ModelEntry
         _ => "Not servable",
     };
 
+    /// <summary>What the model takes in: "text", then each perception component's
+    /// modality ("image", "audio", "video") as the container records it. Empty when
+    /// it cannot be served.</summary>
+    public IReadOnlyList<string> Inputs { get; init; } = [];
+
+    /// <summary>The inputs as one line ("text · image"), or null when none are known.</summary>
+    public string? InputsLabel => Inputs.Count == 0 ? null : string.Join(" · ", Inputs);
+
     public string SizeLabel => Format.Bytes(SizeBytes);
 
     public string Summary =>
-        $"{KindLabel} · {SizeLabel}" +
+        $"{KindLabel}{(InputsLabel is { } inputs ? " · " + inputs : "")} · {SizeLabel}" +
         (ContextLength is { } c ? $" · {c / 1024}K context" : "") +
         (StoredFormat is { } f ? $" · {f.ToUpperInvariant()}" : "");
 
@@ -151,6 +159,7 @@ public static class ModelLibrary
             {
                 Path = path, Name = name, Kind = kind, Problem = problem, SizeBytes = size,
                 ContextLength = surface?.ContextLength, StoredFormat = stored,
+                Inputs = kind is ModelKind.Unservable ? [] : ModelInputs.Of(container.Graph!),
             };
         }
         catch (Exception e)

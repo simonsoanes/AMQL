@@ -67,6 +67,10 @@ Each container's kind is read from its system graph, the way the server decides 
 | Decisions | `/v1/decisions`, `/v1/systemone`, `/api/v1/decisions` |
 | Not servable | nothing. The reason is shown (no tokenizer, no chat template, a bare encoder…) |
 
+Outlined pills beside the badge give the inputs the model takes: **text** for every servable model, then each
+modality a perception component of its graph declares (**image** for a vision tower; **audio** and **video**
+when a container records them). The terminal UI lists them before the size (`text · image`).
+
 Tick any mix of them. They load together, each under its own name, behind one endpoint, and requests choose
 one with `"model"`. **Start server** writes them to a `--config` file and starts `amql-server`. The status
 card shows each model as it loads, then the endpoint URL to copy into any OpenAI-compatible client. If the

@@ -363,7 +363,7 @@ internal sealed partial class ServerPageTui : ITuiPage
         {
             var served = ServerOptions.Served(Profile, m.Path);
             string mark = !Servable(m) ? "[-]" : served?.Enabled == true ? "[x]" : "[ ]";
-            string details = m.SizeLabel + (m.ContextLength is { } c ? $" · {c / 1024}K context" : "") +
+            string details = (m.InputsLabel is { } inputs ? inputs + " · " : "") + m.SizeLabel + (m.ContextLength is { } c ? $" · {c / 1024}K context" : "") +
                              (m.StoredFormat is { } f ? $" · {f.ToUpperInvariant()}" : "") + (m.Problem is { } p ? $" · {p}" : "");
             string options = served is { } s && (s.Format.Length > 0 || s.MaxContext.Length > 0 || s.Think is not null || s.Adapters.Count > 0) ? " ⚙" : "";
             _modelRows.Add($"{mark} {TuiKit.Shorten(DisplayName(m), nameWidth).PadRight(nameWidth)} {m.KindLabel,-11} {details}{options}");
