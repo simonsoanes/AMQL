@@ -32,8 +32,9 @@ upstream code.
 
 ### 0.1 Import and run (2026-11-17)
 
-AMQL now **imports and runs** qwen4_exp on the managed (CPU) path; the device engine refuses it by
-name. The pieces, each transcribed from transformers' `modeling_qwen4_exp.py`:
+AMQL now **imports and runs** qwen4_exp on the managed (CPU) path, the device engine, and across
+nodes (tensor-parallel inference and training) — see [qwen4-device-tp.md](qwen4-device-tp.md).
+The pieces, each transcribed from transformers' `modeling_qwen4_exp.py`:
 
 | Piece | Container | Runtime |
 |---|---|---|
@@ -53,8 +54,12 @@ spellings: `full_attention` (the checkpoint), `qwen_sparse_attention` (transform
 PLE on, a 4-token QSA budget over 20 tokens and Flash-Next's sigmoid gate. Prefilled or decoded
 token by token, AMQL matches its logits within 2e-3. Run densely, the fixture moves by 2.4, and
 without PLE by 3.3, so both are exercised. A Qwen3.5 model exported with `--arch qwen4-next`
-re-imports and matches the source's transformers logits. **Not yet tried:** the real Flash-Next
-checkpoint (≈360 GB). Decode is CPU-bound until the device engine learns the three operators.
+re-imports and matches the source's transformers logits. The device engine and tensor parallelism
+run `fixtures/arch-zoo/qwen4_exp-gdn-tiny` (the same model at a Gated DeltaNet geometry the device
+kernels run) against the managed path and the transformers golden. **Not yet tried:** the real
+Flash-Next checkpoint (≈360 GB). Its ~51B-parameter n-gram table stays in the container on the
+device engine too (the host reads the hashed rows each pass); its MXFP8-stored projections are not
+an engine weight format yet and remain the lean working set's (§0.2).
 
 ### 0.2 Running it in under 10 GB (2026-11-17)
 

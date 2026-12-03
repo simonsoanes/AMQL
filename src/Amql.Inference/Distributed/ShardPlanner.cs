@@ -70,6 +70,7 @@ public static class ShardPlanner
         bool embeddingOnDevice = false;
         string? headWhole = null;
         if ((options.Divisions & ShardDivisions.Vocabulary) != 0 && plan.Output is { } output && output.VocabSize > 0
+            && plan.FinalMixer is null   // the gated residual's final read stays whole on the coordinator
             && (headWhole = WholeHeadReason(output, options)) is null)
         {
             headOp = HeadOperator(output, options);
@@ -468,10 +469,15 @@ public static class ShardPlanner
         {
             bytes += Bytes(o, head.Projection, head.StoredRows, head.HiddenSize);
         }
-        bytes += NormBytes(plan.FinalNorm);
+        bytes += NormBytes(plan.FinalNorm) + HyperBytes(o, plan.FinalMixer);
         foreach (var l in plan.Layers)
         {
             bytes += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);
+            bytes += HyperBytes(o, l.MixerHyperConnection) + HyperBytes(o, l.FfnHyperConnection);
+            if (l.Ngram is { } ng)
+            {
+                bytes += NgramBytes(o, ng);
+            }
             if (l.Ffn?.Routed is { } r && SeparateExperts(o))
             {
                 bytes += RouterBytes(o, r);
@@ -482,6 +488,31 @@ public static class ShardPlanner
             }
         }
         return bytes;
+    }
+
+    /// <summary>The coordinator's gated residual read/write: its norm and low-rank
+    /// mix (never divided; the workers read and return hidden-wide rows).</summary>
+    private static long HyperBytes(ShardOptions o, HyperConnectionOp? h) => h is null ? 0
+        : h.Width * 4L + Bytes(o, h.Down, h.Lowrank, h.Width) + Bytes(o, h.Up, h.Width, h.Lowrank)
+          + (h.Inject is null ? 0 : Bytes(o, h.Inject, h.Streams, h.Width));
+
+    /// <summary>The coordinator's n-gram embedding: its projections, norms, conv,
+    /// table shards and per-sequence histories. A table too large for the
+    /// coordinator is the plan's to refuse (the lean working set reads it instead).</summary>
+    private static long NgramBytes(ShardOptions o, NgramEmbeddingOp ng)
+    {
+        var surface = ng.Surface;
+        long width = ng.Width;
+        long bytes = Bytes(o, ng.KeyProj, width, surface.EmbedDim) + Bytes(o, ng.ValueProj, ng.HiddenSize, surface.EmbedDim)
+            + 3 * width * 4L + width * surface.ConvKernel * 4L;
+        var layout = NgramHashing.For(surface, ng.PleIndex);
+        for (int s = 0; s < ng.Shards.Count; s++)
+        {
+            long rows = (s + 1 < ng.Shards.Count ? ng.ShardStarts[s + 1] : layout.PaddedRows) - ng.ShardStarts[s];
+            bytes += Bytes(o, ng.Shards[s], rows, ng.RowWidth);
+        }
+        long state = (surface.NgramSize - 1) * 4L + (long)(surface.ConvKernel - 1) * surface.NgramSize * width * 4;
+        return bytes + state * Math.Max(1, o.PlannedSequences);
     }
 
     /// <summary>

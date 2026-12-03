@@ -151,7 +151,7 @@ __device__ __forceinline__ float gelu_tanh(float x)
 }
 
 // Activation codes shared with the managed side.
-enum { ACT_NONE = 0, ACT_SILU = 1, ACT_GELU = 2, ACT_RELU = 3 };
+enum { ACT_NONE = 0, ACT_SILU = 1, ACT_GELU = 2, ACT_RELU = 3, ACT_SIGMOID = 4 };
 
 __device__ __forceinline__ float activate(float x, int act)
 {

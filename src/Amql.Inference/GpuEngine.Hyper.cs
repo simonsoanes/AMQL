@@ -1,0 +1,125 @@
+using Amql.Vindex3;
+
+namespace Amql.Inference;
+
+// ── the multi-stream gated residual (hyper-connections) on the device ──────
+//
+// Qwen4 (qwen4_exp, Qwen3.8-Flash-Next) carries its residual as several parallel
+// streams: each sub-block reads a gated mean of them and writes back into every
+// stream with its own gate, and a final mixer reads them in place of the final
+// norm. The mathematics is GenericRuntime.HyperConnection.cs's, to rounding;
+// the kernels are native/amql_cuda/amql_hyper.cu. The residual buffer (_x) is
+// streams·hidden wide; every operator still reads and writes hidden-wide rows,
+// so the projections, attention and experts are the ordinary ones.
+
+public sealed partial class GpuEngine
+{
+    /// <summary>The residual's stream count (1 without a gated residual) and width.</summary>
+    private int _streams = 1, _resWidth;
+
+    // The hyper read's scratch: the grouped-normed streams, the up-projection's
+    // gates, the low-rank mix and the per-stream write gates.
+    private IntPtr _hyNormed, _hyGates, _hyMix, _hyInj;
+    private int _maxLowrank;
+
+    /// <summary>The final read in place of the final norm, or null.</summary>
+    private HyperDevice? _finalMixer;
+
+    /// <summary>One gated residual read/write site: its norms and low-rank mix.</summary>
+    private sealed class HyperDevice
+    {
+        public required HyperConnectionOp Op { get; init; }
+        public required IntPtr NormW { get; init; }
+        public required float NormOff { get; init; }
+        public required float NormEps { get; init; }
+        public required DeviceMatrix Down { get; init; }
+        public required DeviceMatrix Up { get; init; }
+        public DeviceMatrix? Inject { get; init; }
+        public int Streams => Op.Streams;
+        public int Lowrank => Op.Lowrank;
+    }
+
+    private HyperDevice UploadHyper(WeightLoader weights, HyperConnectionOp op)
+    {
+        _maxLowrank = Math.Max(_maxLowrank, op.Lowrank);
+        return new HyperDevice
+        {
+            Op = op,
+            NormW = Vector(weights, op.Norm, op.Width),
+            NormOff = op.NormWeightOffset,
+            NormEps = (float)op.Eps,
+            Down = Matrix(weights, op.Down, op.Lowrank, op.Width, project: true),
+            Up = Matrix(weights, op.Up, op.Width, op.Lowrank, project: true),
+            Inject = op.Inject is { } inj ? Matrix(weights, inj, op.Streams, op.Width, project: true) : null,
+        };
+    }
+
+    /// <summary>
+    /// The gated read: normalise each stream, gate it with a low-rank mix of all
+    /// of them, and average into one hidden-wide row in <paramref name="read"/>.
+    /// With an inject weight, also the per-stream write gates in <paramref name="inject"/>.
+    /// </summary>
+    private void HyperRead(HyperDevice h, IntPtr x, int rows, IntPtr read, IntPtr inject)
+    {
+        int streams = h.Streams, hidden = _hidden, width = streams * hidden;
+        Check(Native.amqe_norm_grouped(_engine, x, width, _hyNormed, width, rows, width, hidden,
+            h.NormW, h.NormOff, h.NormEps), "hyper norm");
+        Linear(h.Down, _hyNormed, width, rows, _hyMix, h.Lowrank, IntPtr.Zero, what: "hyper down");
+        Check(Native.amqe_act_scaled(_engine, _hyMix, (long)rows * h.Lowrank, 1f / streams, 1, 1f), "hyper mix");
+        Linear(h.Up, _hyMix, h.Lowrank, rows, _hyGates, width, IntPtr.Zero, what: "hyper up");
+        if (h.Inject is not null)
+        {
+            Linear(h.Inject, _hyNormed, width, rows, inject, streams, IntPtr.Zero, what: "hyper inject");
+            Check(Native.amqe_act_scaled(_engine, inject, (long)rows * streams, 1f / streams, 4, 2f), "hyper inject gates");
+        }
+        Check(Native.amqe_hyper_mix(_engine, _hyNormed, _hyGates, read, rows, streams, hidden), "hyper read");
+    }
+
+    /// <summary>The gated write: <c>x_s += branch · inject_s</c> on every stream.</summary>
+    private void HyperWrite(IntPtr x, IntPtr branch, IntPtr inject, int rows)
+    {
+        Check(Native.amqe_hyper_write(_engine, x, _resWidth, branch, inject, rows, _streams, _hidden), "hyper write");
+    }
+
+    /// <summary>Why a multi-stream plan cannot run on the engine, or null. The
+    /// gated residual replaces every norm site: a layer that keeps norms, a
+    /// parallel block, an output scale or experts beside a dense FFN is a form
+    /// qwen4_exp does not have, refused by name.</summary>
+    private static string? HyperRefusal(ComponentOpPlan plan)
+    {
+        if (plan.ResidualScale != 1.0)
+        {
+            return "residual scaling beside a multi-stream gated residual";
+        }
+        for (int l = 0; l < plan.Layers.Count; l++)
+        {
+            var layer = plan.Layers[l];
+            if (layer.MixerHyperConnection is null && layer.FfnHyperConnection is null)
+            {
+                continue;   // a worker's share: the coordinator holds the gated residual
+            }
+            if (layer.MixerHyperConnection is null || layer.FfnHyperConnection is null)
+            {
+                return $"layer {l}: a layer without its gated residual in a multi-stream stack";
+            }
+            if (layer.PreAttentionNorm is not null || layer.PostAttentionNorm is not null ||
+                layer.PreFfnNorm is not null || layer.PostFfnNorm is not null)
+            {
+                return $"layer {l}: norms beside a multi-stream gated residual";
+            }
+            if (layer.ParallelResidual)
+            {
+                return $"layer {l}: a parallel block beside a multi-stream gated residual";
+            }
+            if (layer.OutputScale is not null)
+            {
+                return $"layer {l}: an output scale beside a multi-stream gated residual";
+            }
+            if (layer.Ffn?.Routed?.Hybrid is not null)
+            {
+                return $"layer {l}: experts beside a dense FFN in a multi-stream stack";
+            }
+        }
+        return null;
+    }
+}

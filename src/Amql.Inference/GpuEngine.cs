@@ -180,6 +180,12 @@ public sealed partial class GpuEngine : IDisposable
                 return;
             }
             bool worker = shard is { IsCoordinator: false };
+            _streams = worker ? 1 : plan.ResidualStreams;
+            _resWidth = _streams * _hidden;
+            if (plan.FinalMixer is not null && shard?.Plan.Head is not null)
+            {
+                throw new UnsupportedOperatorException("tensor parallelism: a divided head beside a multi-stream gated residual");
+            }
             if (shard?.Plan.Head is not null)
             {
                 // The head (and a tied table) divided by vocabulary (GpuEngine.Vocabulary.cs).
@@ -203,7 +209,14 @@ public sealed partial class GpuEngine : IDisposable
                 _hasEmbedScale = embedOp.Scale is not null;
                 _embedScale = (float)(embedOp.Scale ?? 1.0);
                 _head = Matrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, project: QuantiseHead);
-                (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind) = Norm(weights, plan.RequireFinalNorm("the GPU engine"));
+                if (plan.FinalMixer is { } fm)
+                {
+                    _finalMixer = UploadHyper(weights, fm);
+                }
+                else
+                {
+                    (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind) = Norm(weights, plan.RequireFinalNorm("the GPU engine"));
+                }
             }
 
             _layers = new LayerDevice[plan.Layers.Count];
@@ -251,7 +264,7 @@ public sealed partial class GpuEngine : IDisposable
             _chunkRows = (shard is null ? _moePairs > 0 : AnyRouted(shard.Full)) ? MoeChunkRows : ChunkRows;
             long rows = _chunkRows;
             _tokens = Alloc(rows * 4);
-            _x = Alloc(rows * _hidden * 4);
+            _x = Alloc(rows * _resWidth * 4);
             _hn = Alloc(rows * _hidden * 4);
             _proj = Alloc(rows * projWidth * 4);
             _q = Alloc(rows * qWidth * 4);
@@ -265,6 +278,23 @@ public sealed partial class GpuEngine : IDisposable
             _branch = Alloc(rows * _hidden * 4);
             _branch2 = Alloc(rows * _hidden * 4);
             _raw = Alloc(rows * projWidth * 4);
+            if (_streams > 1)
+            {
+                _hyNormed = Alloc(rows * _resWidth * 4);
+                _hyGates = Alloc(rows * _resWidth * 4);
+                _hyMix = Alloc(rows * Math.Max(1, _maxLowrank) * 4);
+                _hyInj = Alloc(rows * _streams * 4);
+            }
+            if (_ngHeads > 0)
+            {
+                _ngIds = Alloc(rows * _ngHeads * 8L);
+                _ngEmbed = Alloc(rows * _ngEmbedDim * 4L);
+                _ngKey = Alloc(rows * _resWidth * 4L);
+                _ngValue = Alloc(rows * _hidden * 4L);
+                _ngGated = Alloc(rows * _resWidth * 4L);
+                _ngConvIn = Alloc(rows * _resWidth * 4L);
+                _ngTable = Alloc((long)_layers.Length * NgTableKinds * MaxBatch * 8);
+            }
             if (_moePairs > 0)
             {
                 _routeIdx = Alloc(rows * _moePairs * 4);
@@ -325,6 +355,9 @@ public sealed partial class GpuEngine : IDisposable
                 ld.PostAttn = lp.PostAttentionNorm is { } n2 ? Norm(weights, n2) : null;
                 ld.PreFfn = lp.PreFfnNorm is { } n3 ? Norm(weights, n3) : null;
                 ld.PostFfn = lp.PostFfnNorm is { } n4 ? Norm(weights, n4) : null;
+                ld.MixerHc = lp.MixerHyperConnection is { } mh ? UploadHyper(weights, mh) : null;
+                ld.FfnHc = lp.FfnHyperConnection is { } fh ? UploadHyper(weights, fh) : null;
+                ld.Ngram = lp.Ngram is { } ng ? UploadNgram(weights, ng) : null;
 
                 if (lp.Attention is { } attn)
                 {
@@ -408,6 +441,7 @@ public sealed partial class GpuEngine : IDisposable
                     _moePairs = Math.Max(_moePairs, routed.TopK);
                     _moeInter = Math.Max(_moeInter, routed.ExpertIntermediateSize);
                     _moeExperts = Math.Max(_moeExperts, routed.NumExperts);
+                    ffnWidth = Math.Max(ffnWidth, routed.SharedExpert?.IntermediateSize ?? 0);
                 }
                 if ((lp.Ffn?.Dense ?? lp.Ffn?.Routed?.Hybrid?.Dense) is { } dense)
                 {
@@ -466,6 +500,17 @@ public sealed partial class GpuEngine : IDisposable
             DenseOut = op.Hybrid?.DenseOut is { } n1 ? Norm(weights, n1) : null,
             RoutedIn = op.Hybrid?.RoutedIn is { } n2 ? Norm(weights, n2) : null,
             RoutedOut = op.Hybrid?.RoutedOut is { } n3 ? Norm(weights, n3) : null,
+            SharedGateUp = op.SharedExpert is not { } se ? null
+                : se.IsGated ? Concat(weights, se.HiddenSize, (se.Gate!, se.IntermediateSize), (se.Up, se.IntermediateSize))
+                : Matrix(weights, se.Up, se.IntermediateSize, se.HiddenSize, project: true),
+            SharedUpBias = op.SharedExpert is not { } se2 ? IntPtr.Zero
+                : se2.IsGated ? ConcatBias(weights, (se2.GateBias, se2.IntermediateSize), (se2.UpBias, se2.IntermediateSize))
+                : OptionalVector(weights, se2.UpBias, se2.IntermediateSize),
+            SharedDown = op.SharedExpert is not { } se3 ? null : Matrix(weights, se3.Down, se3.HiddenSize, se3.IntermediateSize, project: true),
+            SharedDownBias = op.SharedExpert is not { } se4 ? IntPtr.Zero : OptionalVector(weights, se4.DownBias, se4.HiddenSize),
+            SharedGateW = OptionalVector(weights, op.SharedExpertGate, op.HiddenSize),
+            SharedAct = op.SharedExpert is { } se5 ? ActivationCode(se5.Activation) : 0,
+            SharedGated = op.SharedExpert?.IsGated ?? false,
         };
     }
 
@@ -560,24 +605,20 @@ public sealed partial class GpuEngine : IDisposable
         {
             return "masked diffusion";
         }
-        if (plan.FinalMixer is not null)
+        if (plan.FinalMixer is not null && HyperRefusal(plan) is { } hyper)
         {
-            return "a multi-stream gated residual";
+            return hyper;
         }
         // The visit path's ops (above) run only there.
         foreach (var layer in plan.Layers)
         {
-            if (layer.Ngram is not null)
+            if (layer.Ngram is not null && plan.FinalMixer is null)
             {
-                return "n-gram embedding";
+                return "n-gram embedding outside a multi-stream gated residual";
             }
             if (layer.Attention is { Indexer: { } indexer } indexed && IndexRefusal(indexed, indexer) is { } why)
             {
                 return why;
-            }
-            if (layer.LinearAttention is { SigmoidGate: true })
-            {
-                return "sigmoid-gated linear attention";
             }
         }
         if (plan.Embedding is not { } embed || plan.Output is null)
@@ -600,9 +641,9 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (layer.Ffn?.Routed is { } experts)
             {
-                if (experts.SharedExpert is not null)
+                if (experts.SharedExpert is not null && experts.Hybrid is not null)
                 {
-                    return "a shared expert";
+                    return "a shared expert beside a dense FFN";
                 }
                 if (experts.TopK > 64 || experts.NumExperts > 2048 || experts.HiddenSize + experts.NumExperts > 11 * 1024)
                 {
@@ -778,6 +819,11 @@ public sealed partial class GpuEngine : IDisposable
                 seq.State[i] = Alloc(_layers[i].StateBytes);
                 seq.Conv[i] = _layers[i].ConvHistoryBytes > 0 ? Alloc(_layers[i].ConvHistoryBytes) : IntPtr.Zero;
             }
+            if (_layers[i].Ngram is { } ng)
+            {
+                seq.NgramTok[i] = Alloc(ng.TokBytes);
+                seq.NgramConv[i] = Alloc(ng.ConvBytes);
+            }
         }
         if (_window > 0)
         {
@@ -829,6 +875,9 @@ public sealed partial class GpuEngine : IDisposable
         }
         foreach (var ptr in seq.K.Concat(seq.V).Concat(seq.State).Concat(seq.Conv).Concat(seq.MarkState ?? []).Concat(seq.MarkConv ?? [])
                      .Concat(seq.SnapState ?? []).Concat(seq.SnapConv ?? [])
+                     .Concat(seq.NgramTok).Concat(seq.NgramConv)
+                     .Concat(seq.MarkNgramTok ?? []).Concat(seq.MarkNgramConv ?? [])
+                     .Concat(seq.SnapNgramTok ?? []).Concat(seq.SnapNgramConv ?? [])
                      .Concat(seq.MarkWinK ?? []).Concat(seq.MarkWinV ?? [])
                      .Concat(seq.IxKeys ?? []).Concat(seq.IxBlocks ?? [])
                      .Concat([seq.Pos, seq.WinPos, seq.MtpK, seq.MtpV, seq.MtpPos, seq.MtpPending, seq.MarkMtpPending]))
@@ -874,6 +923,11 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     Check(Native.amqe_memset(_engine, seq.Conv[i], 0, (nuint)_layers[i].ConvHistoryBytes), "reset");
                 }
+            }
+            if (seq.NgramTok[i] != IntPtr.Zero)
+            {
+                var ng = _layers[i].Ngram!;
+                Check(Native.amqe_ngram_init(_engine, seq.NgramTok[i], ng.Eos, ng.N - 1, seq.NgramConv[i], (nuint)ng.ConvBytes), "reset ngram");
             }
         }
         Check(Native.amqe_sync(_engine), "reset");
@@ -922,6 +976,26 @@ public sealed partial class GpuEngine : IDisposable
                 Check(Native.amqe_copy_async(_engine, seq.MarkConv[i], seq.Conv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "mark");
             }
         }
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (seq.NgramTok[i] == IntPtr.Zero)
+            {
+                continue;
+            }
+            var ng = _layers[i].Ngram!;
+            seq.MarkNgramTok ??= new IntPtr[_layers.Length];
+            seq.MarkNgramConv ??= new IntPtr[_layers.Length];
+            if (seq.MarkNgramTok[i] == IntPtr.Zero)
+            {
+                seq.MarkNgramTok[i] = Alloc(ng.TokBytes);
+            }
+            if (seq.MarkNgramConv[i] == IntPtr.Zero)
+            {
+                seq.MarkNgramConv[i] = Alloc(ng.ConvBytes);
+            }
+            Check(Native.amqe_copy_async(_engine, seq.MarkNgramTok[i], seq.NgramTok[i], (nuint)ng.TokBytes, 3), "mark");
+            Check(Native.amqe_copy_async(_engine, seq.MarkNgramConv[i], seq.NgramConv[i], (nuint)ng.ConvBytes, 3), "mark");
+        }
         if (_mtp is not null)
         {
             // The drafter's cache holds every pair before the mark; the hidden
@@ -966,6 +1040,16 @@ public sealed partial class GpuEngine : IDisposable
             {
                 Check(Native.amqe_copy_async(_engine, seq.Conv[i], seq.MarkConv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "rewind");
             }
+        }
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (seq.NgramTok[i] == IntPtr.Zero || seq.MarkNgramTok is null || seq.MarkNgramTok[i] == IntPtr.Zero)
+            {
+                continue;
+            }
+            var ng = _layers[i].Ngram!;
+            Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], seq.MarkNgramTok[i], (nuint)ng.TokBytes, 3), "rewind");
+            Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], seq.MarkNgramConv![i], (nuint)ng.ConvBytes, 3), "rewind");
         }
         if (_mtp is not null && seq.MarkMtpPending != IntPtr.Zero)
         {
@@ -1417,6 +1501,11 @@ public sealed partial class GpuEngine : IDisposable
             {
                 bytes += _layers[i].StateBytes + _layers[i].ConvHistoryBytes;
             }
+            if (seq.NgramTok[i] != IntPtr.Zero)
+            {
+                var ng = _layers[i].Ngram!;
+                bytes += ng.TokBytes + ng.ConvBytes;
+            }
         }
         if (_mtp is not null)
         {
@@ -1501,6 +1590,12 @@ public sealed partial class GpuEngine : IDisposable
                     {
                         Out(seq.MarkConv[i], _layers[i].ConvHistoryBytes);
                     }
+                }
+                if (seq.NgramTok[i] != IntPtr.Zero)
+                {
+                    var ng = _layers[i].Ngram!;
+                    Out(seq.MarkNgramTok![i], ng.TokBytes);
+                    Out(seq.MarkNgramConv![i], ng.ConvBytes);
                 }
             }
             if (_mtp is not null)
@@ -1598,6 +1693,16 @@ public sealed partial class GpuEngine : IDisposable
                             seq.MarkConv[i] = Alloc(_layers[i].ConvHistoryBytes);
                             In(seq.MarkConv[i], _layers[i].ConvHistoryBytes);
                         }
+                    }
+                    if (seq.NgramTok[i] != IntPtr.Zero)
+                    {
+                        var ng = _layers[i].Ngram!;
+                        seq.MarkNgramTok ??= new IntPtr[_layers.Length];
+                        seq.MarkNgramConv ??= new IntPtr[_layers.Length];
+                        seq.MarkNgramTok[i] = Alloc(ng.TokBytes);
+                        In(seq.MarkNgramTok[i], ng.TokBytes);
+                        seq.MarkNgramConv[i] = Alloc(ng.ConvBytes);
+                        In(seq.MarkNgramConv[i], ng.ConvBytes);
                     }
                 }
                 if (_mtp is not null)
@@ -1825,6 +1930,16 @@ public sealed partial class GpuEngine : IDisposable
                     Check(Native.amqe_copy_async(_engine, seq.Conv[i], seq.SnapConv![i] + (nint)((rows - 1) * cb), (nuint)cb, 3), "accept");
                 }
             }
+            for (int i = 0; i < _layers.Length; i++)
+            {
+                if (seq.NgramTok[i] == IntPtr.Zero)
+                {
+                    continue;
+                }
+                var ng = _layers[i].Ngram!;
+                Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], seq.SnapNgramTok![i] + (nint)((rows - 1) * ng.TokBytes), (nuint)ng.TokBytes, 3), "accept");
+                Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], seq.SnapNgramConv![i] + (nint)((rows - 1) * ng.ConvBytes), (nuint)ng.ConvBytes, 3), "accept");
+            }
             Check(Native.amqe_set_int(_engine, seq.Pos, seq.VerifyFrom + rows), "accept");
             if (seq.WinPos != IntPtr.Zero)
             {
@@ -1998,6 +2113,26 @@ public sealed partial class GpuEngine : IDisposable
                 seq.SnapConv[i] = Alloc(rows * _layers[i].ConvHistoryBytes);
             }
         }
+        seq.SnapNgramTok ??= new IntPtr[_layers.Length];
+        seq.SnapNgramConv ??= new IntPtr[_layers.Length];
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (seq.NgramTok[i] == IntPtr.Zero)
+            {
+                continue;
+            }
+            var ng = _layers[i].Ngram!;
+            if (seq.SnapNgramTok[i] != IntPtr.Zero)
+            {
+                Free(seq.SnapNgramTok[i]);
+            }
+            seq.SnapNgramTok[i] = Alloc(rows * ng.TokBytes);
+            if (seq.SnapNgramConv[i] != IntPtr.Zero)
+            {
+                Free(seq.SnapNgramConv[i]);
+            }
+            seq.SnapNgramConv[i] = Alloc(rows * ng.ConvBytes);
+        }
         seq.SnapRows = rows;
     }
 
@@ -2071,9 +2206,10 @@ public sealed partial class GpuEngine : IDisposable
         {
             Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
         }
-        if (SelectionProbe is not null)
+        if (SelectionProbe is not null || NgramOnHost)
         {
-            // The probe waits for the device inside the pass: the step runs uncaptured.
+            // The probe, or an n-gram table read from the host, waits for the
+            // device inside the pass: the step runs uncaptured.
             if (b > 1)
             {
                 UploadBatchTable(batch);
@@ -2107,7 +2243,7 @@ public sealed partial class GpuEngine : IDisposable
             _graphFor = batch;
         }
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (SelectionProbe is null)
+        if (SelectionProbe is null && !NgramOnHost)
         {
             Check(Native.amqe_graph_launch_async(_engine), "step");
         }
@@ -2385,6 +2521,7 @@ public sealed partial class GpuEngine : IDisposable
             handle.Free();
         }
         UploadIndexTable(batch);   // nothing without a block-sparse indexer
+        UploadNgramTable(batch);   // nothing without an n-gram embedding
     }
 
     private IntPtr Table(int layer, int kind) => _batchTable + (layer * TableKinds + kind) * MaxBatch * 8;
@@ -2419,7 +2556,16 @@ public sealed partial class GpuEngine : IDisposable
         Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
         if (_embed is not null)
         {
-            Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _x), "embed");
+            if (_streams > 1)
+            {
+                // The gated residual starts every stream as a copy of the embedding.
+                Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _hn), "embed");
+                Check(Native.amqe_repeat_streams(_engine, _hn, _x, rows, _streams, _hidden), "embed streams");
+            }
+            else
+            {
+                Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _x), "embed");
+            }
         }
         else
         {
@@ -2427,6 +2573,10 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (images)
         {
+            if (_streams > 1)
+            {
+                throw new UnsupportedOperatorException("vision beside a multi-stream gated residual");
+            }
             PlaceImages(seqs[0], seqs[0].Position, rows);
         }
         TapResidual(-1, _x, rows);
@@ -2448,7 +2598,14 @@ public sealed partial class GpuEngine : IDisposable
         if (hidden)
         {
             // Every row's final-normed hidden state, for the drafter.
-            ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), _x, _hfin, rows);
+            if (_finalMixer is not null)
+            {
+                HyperRead(_finalMixer, _x, rows, _hfin, _hyInj);
+            }
+            else
+            {
+                ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), _x, _hfin, rows);
+            }
         }
         KeepAllRows(rows);   // PrefillHidden only
 
@@ -2458,11 +2615,16 @@ public sealed partial class GpuEngine : IDisposable
             // the head. A batch: every row, each its own sequence's next token.
             var finalNorm = (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind);
             int headRows = batch || allRows ? rows : 1;
-            IntPtr first = batch || allRows ? _x : _x + (rows - 1) * _hidden * 4;
+            IntPtr first = batch || allRows ? _x : _x + (rows - 1) * _resWidth * 4;
             KeepHeadRows(first, headRows);   // KeepHidden only
             if (_shard?.Plan.Head is not null)
             {
                 ShardHead(first, headRows, finalNorm);   // divided by vocabulary (GpuEngine.Vocabulary.cs)
+            }
+            else if (_finalMixer is not null)
+            {
+                HyperRead(_finalMixer, first, headRows, _hn, _hyInj);
+                Linear(_head, _hn, _hidden, headRows, _logits, _vocab, IntPtr.Zero, n: _vocab, what: "head");
             }
             else if (FusesNorm(headRows, finalNorm))
             {
@@ -2598,6 +2760,10 @@ public sealed partial class GpuEngine : IDisposable
     public void BeginGrams(int layer)
     {
         RefuseDistributed("calibration (Grams)");
+        if (_finalMixer is not null)
+        {
+            throw new UnsupportedOperatorException("calibration (Grams) on a multi-stream gated residual");
+        }
         EndGrams(out _);
         ReleaseGrams();
         _gramLayer = layer;
@@ -2869,11 +3035,11 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
         Check(Native.amqe_sync(_engine), "residual tap");
-        var row = new float[_hidden];
+        var row = new float[_resWidth];
         var handle = GCHandle.Alloc(row, GCHandleType.Pinned);
         try
         {
-            Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), x + (nint)((long)(rows - 1) * _hidden * 4), (nuint)(_hidden * 4)), "residual tap");
+            Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), x + (nint)((long)(rows - 1) * _resWidth * 4), (nuint)(_resWidth * 4)), "residual tap");
         }
         finally
         {
@@ -2907,6 +3073,10 @@ public sealed partial class GpuEngine : IDisposable
     /// its state after every row but the last (a single sequence's verify).</summary>
     private void Layer(LayerDevice l, int i, GpuSequence[] seqs, int rows, KvTarget? kv, bool snap)
     {
+        if (_streams > 1 && l.MixerHc is null)
+        {
+            throw new InvalidOperationException($"layer {i}: a layer without its gated residual in a multi-stream stack");
+        }
         int hidden = _hidden;
         bool batch = seqs.Length > 1;
         float residualScale = (float)_plan.ResidualScale;
@@ -2915,7 +3085,18 @@ public sealed partial class GpuEngine : IDisposable
 
         IntPtr hIn = _x;
         (IntPtr, IntPtr, float, float, int)? inNorm = null;
-        if (l.PreAttn is { } pre)
+        if (l.MixerHc is not null)
+        {
+            // The n-gram embedding joins every stream before the gated read.
+            if (l.Ngram is not null)
+            {
+                NgramEmbed(l, i, seqs, rows, snap);
+            }
+            // The gated residual's read: the mixer reads its hidden-wide output.
+            HyperRead(l.MixerHc, _x, rows, _hn, _hyInj);
+            hIn = _hn;
+        }
+        else if (l.PreAttn is { } pre)
         {
             if (!parallel && FusesNorm(rows, pre))
             {
@@ -2929,8 +3110,8 @@ public sealed partial class GpuEngine : IDisposable
         }
 
         // The mixer's output joins the residual straight out of its last
-        // projection unless a post-norm or a parallel block needs it apart.
-        bool mixerDirect = l.PostAttn is null && !parallel;
+        // projection unless a post-norm, a parallel block or a gated write needs it apart.
+        bool mixerDirect = l.PostAttn is null && !parallel && l.MixerHc is null;
         IntPtr mixerOut = mixerDirect ? _x : _branch;
         bool gram = _gramLayer >= 0 && i == _gramLayer;
         if (gram)
@@ -3051,7 +3232,8 @@ public sealed partial class GpuEngine : IDisposable
             {
                 Check(Native.amqe_gdn_batch(_engine, _proj, inWidth, rows, lin.KeyDim, lin.ValueDim,
                     lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, Table(i, 4),
-                    l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, Table(i, 3), _conv, _qk, _gb, _gdn), "gated deltanet");
+                    l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, Table(i, 3), _conv, _qk, _gb, _gdn,
+                    lin.SigmoidGate ? 1 : 0), "gated deltanet");
             }
             for (int s = 0; s < (batch ? 0 : seqs.Length); s++)
             {
@@ -3060,7 +3242,8 @@ public sealed partial class GpuEngine : IDisposable
                     lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, seqs[s].Conv[i],
                     l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, seqs[s].State[i], _conv, _qk, _gb,
                     _gdn + (nint)(at * lin.ValueDim * 4),
-                    snap ? seqs[s].SnapState![i] : IntPtr.Zero, snap ? seqs[s].SnapConv![i] : IntPtr.Zero), "gated deltanet");
+                    snap ? seqs[s].SnapState![i] : IntPtr.Zero, snap ? seqs[s].SnapConv![i] : IntPtr.Zero,
+                    lin.SigmoidGate ? 1 : 0), "gated deltanet");
             }
             if (gram)
             {
@@ -3071,7 +3254,16 @@ public sealed partial class GpuEngine : IDisposable
                 residual: mixerDirect ? _x : IntPtr.Zero, resScale: residualScale);
         }
 
-        if (!mixerDirect)
+        if (l.MixerHc is not null)
+        {
+            HyperWrite(_x, _branch, _hyInj, rows);
+            if (l.FfnHc is null)
+            {
+                return;
+            }
+            HyperRead(l.FfnHc, _x, rows, _hn, _hyInj);
+        }
+        else if (!mixerDirect)
         {
             if (l.PostAttn is { } joined && !parallel && Plain(joined))
             {
@@ -3089,7 +3281,15 @@ public sealed partial class GpuEngine : IDisposable
 
         if (l.Moe is { } moe)
         {
-            RoutedFfn(l, moe, rows, residualScale, gram);
+            if (l.MixerHc is not null)
+            {
+                RoutedFfn(l, moe, rows, residualScale, gram, partial: true, hyperIn: _hn);
+                HyperWrite(_x, _branch, _hyInj, rows);
+            }
+            else
+            {
+                RoutedFfn(l, moe, rows, residualScale, gram);
+            }
             return;
         }
         if (l.Up is null)
@@ -3105,7 +3305,7 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
 
-        IntPtr fIn = parallel ? hIn : _x;
+        IntPtr fIn = parallel ? hIn : l.MixerHc is not null ? _hn : _x;
         (IntPtr, IntPtr, float, float, int)? ffnNorm = null;
         if (!parallel && l.PreFfn is { } preFfn)
         {
@@ -3134,11 +3334,16 @@ public sealed partial class GpuEngine : IDisposable
         {
             Gram(GramDownIn, _ffn, inter, rows, inter);
         }
-        bool ffnDirect = l.PostFfn is null && !parallel && l.OutScale == 1f;
+        bool ffnDirect = l.PostFfn is null && !parallel && l.OutScale == 1f && l.MixerHc is null;
         Linear(l.Down!, _ffn, inter, rows, ffnDirect ? _x : _branch2, hidden, l.DownBias,
             residual: ffnDirect ? _x : IntPtr.Zero, resScale: residualScale);
         if (!ffnDirect)
         {
+            if (l.MixerHc is not null)
+            {
+                HyperWrite(_x, _branch2, _hyInj, rows);
+                return;
+            }
             if (!parallel && l.PostFfn is { } joined && Plain(joined))
             {
                 Check(Native.amqe_norm_join(_engine, _x, _branch2, rows, hidden, joined.W, joined.Off, joined.Eps, residualScale, l.OutScale), "norm and residual");
@@ -3178,13 +3383,20 @@ public sealed partial class GpuEngine : IDisposable
     /// beside its dense FFN (<see cref="HybridFfn"/>), joined back to it.</summary>
     /// <param name="partial">A distributed model's worker: the joined branch (normed) is left
     /// in <c>_branch</c> for the coordinator, not added to the residual.</param>
-    private void RoutedFfn(LayerDevice l, MoeDevice moe, int rows, float residualScale, bool gram, bool partial = false)
+    private void RoutedFfn(LayerDevice l, MoeDevice moe, int rows, float residualScale, bool gram, bool partial = false, IntPtr hyperIn = default)
     {
         int hidden = _hidden;
         var op = moe.Op;
         IntPtr routerIn = _x, expertsIn = _moeIn;
         (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? inNorm = null;
-        if (op.Hybrid is not null)
+        if (hyperIn != IntPtr.Zero)
+        {
+            // The gated residual's read: the router and the experts read it without
+            // a norm, and the joined branch goes back for the gated write.
+            routerIn = expertsIn = hyperIn;
+            partial = true;
+        }
+        else if (op.Hybrid is not null)
         {
             // The router reads the residual; what the experts read, its normalised copy,
             // is written as it routes (the same sum of squares serves both norms).
@@ -3281,6 +3493,22 @@ public sealed partial class GpuEngine : IDisposable
         {
             Check(Native.amqe_set_prefill_f32(_engine, _exactPrefill ? 1 : 0), "prefill precision");
             ExpertGrams(moe, expertsIn, rows);
+        }
+
+        if (moe.SharedGateUp is not null)
+        {
+            // Every token also passes through the shared expert, scaled by
+            // sigmoid(gate·x) where the layer carries that gate; it joins the
+            // mixture as the dense FFN beside the experts does.
+            int sInter = op.SharedExpert!.IntermediateSize;
+            Linear(moe.SharedGateUp, expertsIn, hidden, rows, _ffn, sInter, moe.SharedUpBias,
+                act: moe.SharedAct, glu: moe.SharedGated, n: sInter, what: "shared up");
+            Linear(moe.SharedDown!, _ffn, sInter, rows, _branch2, hidden, moe.SharedDownBias, what: "shared down");
+            if (moe.SharedGateW != IntPtr.Zero)
+            {
+                Check(Native.amqe_gate_rows(_engine, _branch2, moe.SharedGateW, expertsIn, rows, hidden), "shared gate");
+            }
+            dense = _branch2;
         }
 
         // The mixture, the norms around it and the residual, in one pass where every
@@ -3529,6 +3757,12 @@ public sealed partial class GpuEngine : IDisposable
 
         /// <summary>The attention's block-sparse indexer (GpuEngine.Indexed.cs), or null.</summary>
         public IndexDevice? Index;
+
+        /// <summary>The layer's gated residual reads (GpuEngine.Hyper.cs), or null.</summary>
+        public HyperDevice? MixerHc, FfnHc;
+
+        /// <summary>The layer's hashed n-gram embedding (GpuEngine.Ngram.cs), or null.</summary>
+        public NgramDevice? Ngram;
     }
 
     /// <summary>A layer's routed experts: gate and up rows of every expert end to
@@ -3540,6 +3774,13 @@ public sealed partial class GpuEngine : IDisposable
         public IntPtr RouterScale, ExpertScale;
         public (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? DenseOut, RoutedIn, RoutedOut;
         public int Act;
+
+        /// <summary>The shared expert every token also passes through, and its
+        /// sigmoid gate (GpuEngine.cs's RoutedFfn); null without one.</summary>
+        public DeviceMatrix? SharedGateUp, SharedDown;
+        public IntPtr SharedUpBias, SharedDownBias, SharedGateW;
+        public int SharedAct;
+        public bool SharedGated;
     }
 
     /// <summary>
@@ -4164,7 +4405,7 @@ public sealed partial class GpuEngine : IDisposable
         public static extern int amqe_gdn(IntPtr e, IntPtr proj, int ldp, int rows, int keyDim, int valueDim,
             int nk, int nv, int kd, int vd, IntPtr convW, int kernel, IntPtr history,
             IntPtr aLog, IntPtr dtBias, IntPtr normW, float normEps,
-            IntPtr state, IntPtr conv, IntPtr qk, IntPtr gb, IntPtr output, IntPtr stateSnap, IntPtr histSnap);
+            IntPtr state, IntPtr conv, IntPtr qk, IntPtr gb, IntPtr output, IntPtr stateSnap, IntPtr histSnap, int gateAct);
 
         [DllImport(Lib)] public static extern int amqe_set_int(IntPtr e, IntPtr p, int v);
         [DllImport(Lib)] public static extern int amqe_argmax(IntPtr e, IntPtr x, int n, IntPtr output, IntPtr output2);
@@ -4196,7 +4437,35 @@ public sealed partial class GpuEngine : IDisposable
         public static extern int amqe_gdn_batch(IntPtr e, IntPtr proj, int ldp, int batch, int keyDim, int valueDim,
             int nk, int nv, int kd, int vd, IntPtr convW, int kernel, IntPtr histories,
             IntPtr aLog, IntPtr dtBias, IntPtr normW, float normEps,
-            IntPtr states, IntPtr conv, IntPtr qk, IntPtr gb, IntPtr output);
+            IntPtr states, IntPtr conv, IntPtr qk, IntPtr gb, IntPtr output, int gateAct);
+
+        // The multi-stream gated residual and the shared expert's gate (amql_hyper.cu).
+        [DllImport(Lib)]
+        public static extern int amqe_norm_grouped(IntPtr e, IntPtr x, long ldx, IntPtr output, long ldo,
+            int rows, int width, int group, IntPtr w, float off, float eps);
+        [DllImport(Lib)] public static extern int amqe_act_scaled(IntPtr e, IntPtr x, long count, float pre, int act, float post);
+        [DllImport(Lib)]
+        public static extern int amqe_hyper_mix(IntPtr e, IntPtr normed, IntPtr gates, IntPtr output, int rows, int streams, int hidden);
+        [DllImport(Lib)]
+        public static extern int amqe_hyper_write(IntPtr e, IntPtr x, long ldx, IntPtr output, IntPtr inject, int rows, int streams, int hidden);
+        [DllImport(Lib)]
+        public static extern int amqe_repeat_streams(IntPtr e, IntPtr x, IntPtr output, int rows, int streams, int hidden);
+        [DllImport(Lib)]
+        public static extern int amqe_gate_rows(IntPtr e, IntPtr output, IntPtr gateW, IntPtr input, int rows, int hidden);
+
+        // The hashed n-gram embedding (amql_hyper.cu, GpuEngine.Ngram.cs).
+        [DllImport(Lib)] public static extern int amqe_ngram_init(IntPtr e, IntPtr tok, int eos, int nMinus1, IntPtr conv, nuint convBytes);
+        [DllImport(Lib)]
+        public static extern int amqe_ngram_hash(IntPtr e, IntPtr tokens, IntPtr histories, int batched, IntPtr mult, IntPtr sizes, IntPtr offsets,
+            int n, int perNgram, int heads, int eos, int seqs, int rowsPerSeq, IntPtr ids, IntPtr tokSnap);
+        [DllImport(Lib)]
+        public static extern int amqe_ngram_gather(IntPtr e, IntPtr ids, IntPtr tables, int wType, IntPtr shardStarts, int shards,
+            int rows, int heads, int rowWidth, IntPtr output);
+        [DllImport(Lib)]
+        public static extern int amqe_ngram_gate(IntPtr e, IntPtr key, IntPtr query, IntPtr value, IntPtr output, int rows, int streams, int hidden);
+        [DllImport(Lib)]
+        public static extern int amqe_ngram_conv(IntPtr e, IntPtr convIn, IntPtr gated, IntPtr w, IntPtr histories, int batched,
+            int seqs, int rowsPerSeq, int width, int kernel, int dilation, IntPtr output, IntPtr convSnap);
         [DllImport(Lib)] public static extern int amqe_attention_split_keys();
         [DllImport(Lib)] public static extern int amqe_attention_part_slots(int nsplit);
         [DllImport(Lib)] public static extern int amqe_set_attention_mass(IntPtr e, IntPtr output, IntPtr scratch, int splits);
@@ -4220,10 +4489,18 @@ public sealed class GpuSequence
         V = new IntPtr[layers];
         State = new IntPtr[layers];
         Conv = new IntPtr[layers];
+        NgramTok = new IntPtr[layers];
+        NgramConv = new IntPtr[layers];
     }
 
     internal IntPtr Pos;
     internal readonly IntPtr[] K, V, State, Conv;
+
+    // An n-gram embedding's per-sequence state: the last (n-1) tokens and the
+    // dilated conv's history (GpuEngine.Ngram.cs), by layer; zero without one.
+    internal readonly IntPtr[] NgramTok, NgramConv;
+    internal IntPtr[]? MarkNgramTok, MarkNgramConv;
+    internal IntPtr[]? SnapNgramTok, SnapNgramConv;
 
     // A block-sparse indexer's rows, by layer (null without one): its raw keys by position and
     // its block keys by block, for IxCapacity positions (GpuEngine.Indexed.cs).

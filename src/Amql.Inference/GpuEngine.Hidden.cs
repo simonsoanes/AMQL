@@ -129,7 +129,14 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), first, _keptDevice, headRows);
+        if (_finalMixer is not null)
+        {
+            HyperRead(_finalMixer, first, headRows, _keptDevice, _hyInj);
+        }
+        else
+        {
+            ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), first, _keptDevice, headRows);
+        }
         if (_inPrefill)
         {
             // Not captured: the prefill syncs before it returns.
@@ -164,7 +171,14 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), _x, _allHiddenDevice, rows);
+        if (_finalMixer is not null)
+        {
+            HyperRead(_finalMixer, _x, rows, _allHiddenDevice, _hyInj);
+        }
+        else
+        {
+            ApplyNorm((_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind), _x, _allHiddenDevice, rows);
+        }
         Check(Native.amqe_sync(_engine), "hidden rows");
         var handle = GCHandle.Alloc(sink, GCHandleType.Pinned);
         try

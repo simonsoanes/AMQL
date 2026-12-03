@@ -189,7 +189,13 @@ public sealed partial class GpuEngine
         var plan = _shard!.Plan;
         IntPtr routerIn = _x, expertsIn = _moeIn;
         (IntPtr W, IntPtr B, float Off, float Eps, int Kind)? inNorm = null;
-        if (op.Hybrid is not null)
+        if (l.MixerHc is not null)
+        {
+            // The gated residual's FFN read: the router and the experts read it
+            // without a norm; the caller writes the joined branch back gated.
+            routerIn = expertsIn = _hn;
+        }
+        else if (op.Hybrid is not null)
         {
             if (route.RoutedIn is { } routedIn && Plain(routedIn))
             {
@@ -291,6 +297,10 @@ public sealed partial class GpuEngine
         {
             ApplyNorm(post, _branch, _branch, rows);
         }
+        if (l.MixerHc is not null)
+        {
+            return;   // the caller's gated write joins the branch to every stream
+        }
         JoinResidual(l, _branch, residualScale, rows);
     }
 
@@ -314,6 +324,20 @@ public sealed partial class GpuEngine
         }
         Check(Native.amqe_moe_finish(_engine, _moeSlots, wt, mixed != 0 ? 0 : op.TopK, _hidden, rows, IntPtr.Zero,
             IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, output, 1f, 1f, 1), "experts join");
+        if (moe.SharedGateUp is not null)
+        {
+            // The shared expert goes with the first expert share: every token passes
+            // through it too, scaled by sigmoid(gate·x) where the layer carries one.
+            int sInter = op.SharedExpert!.IntermediateSize;
+            Linear(moe.SharedGateUp, x, _hidden, rows, _ffn, sInter, moe.SharedUpBias,
+                act: moe.SharedAct, glu: moe.SharedGated, n: sInter, what: "shared up");
+            Linear(moe.SharedDown!, _ffn, sInter, rows, _branch2, _hidden, moe.SharedDownBias, what: "shared down");
+            if (moe.SharedGateW != IntPtr.Zero)
+            {
+                Check(Native.amqe_gate_rows(_engine, _branch2, moe.SharedGateW, x, rows, _hidden), "shared gate");
+            }
+            Check(Native.amqe_add_scaled(_engine, output, _branch2, 1f, (long)rows * _hidden), "shared join");
+        }
     }
 
     private static bool AnyRouted(ComponentOpPlan plan) => plan.Layers.Any(l => l.Ffn?.Routed is not null);
@@ -591,7 +615,16 @@ public sealed partial class GpuEngine
         bool parallel = full.ParallelResidual;
 
         IntPtr hIn = _x;
-        if (l.PreAttn is { } pre)
+        if (l.MixerHc is not null)
+        {
+            if (l.Ngram is not null)
+            {
+                NgramEmbed(l, i, seqs, rows, snap);
+            }
+            HyperRead(l.MixerHc, _x, rows, _hn, _hyInj);
+            hIn = _hn;
+        }
+        else if (l.PreAttn is { } pre)
         {
             ApplyNorm(pre, _x, _hn, rows);
             hIn = _hn;
@@ -611,7 +644,15 @@ public sealed partial class GpuEngine
             {
                 Exchange(i, false, _mixerHolders[i], hIn, rows, _branch, own ? () => MixerPartial(l, i, seqs, rows, hIn, _branch, snap) : null);
             }
-            if (l.PostAttn is { } joined && !parallel && Plain(joined))
+            if (l.MixerHc is not null)
+            {
+                HyperWrite(_x, _branch, _hyInj, rows);
+                if (l.FfnHc is not null)
+                {
+                    HyperRead(l.FfnHc, _x, rows, _hn, _hyInj);
+                }
+            }
+            else if (l.PostAttn is { } joined && !parallel && Plain(joined))
             {
                 Check(Native.amqe_norm_join(_engine, _x, _branch, rows, hidden, joined.W, joined.Off, joined.Eps, residualScale, 1f), "norm and residual");
             }
@@ -619,7 +660,7 @@ public sealed partial class GpuEngine
             {
                 ApplyNorm(post, _branch, _branch, rows);
             }
-            if (!parallel && !(l.PostAttn is { } done && Plain(done)))
+            if (l.MixerHc is null && !parallel && !(l.PostAttn is { } done && Plain(done)))
             {
                 Check(Native.amqe_add_scaled(_engine, _x, _branch, residualScale, (long)rows * hidden), "residual");
             }
@@ -630,16 +671,36 @@ public sealed partial class GpuEngine
             if (shard.Plan.ExpertsDivided(i))
             {
                 ShardExperts(l, i, rows, residualScale);
+                if (l.MixerHc is not null)
+                {
+                    HyperWrite(_x, _branch, _hyInj, rows);
+                }
                 return;
             }
             if (shard.Plan.Ffn(i, 0).Kind == ShardKind.Whole)
             {
-                RoutedFfn(l, l.Moe!, rows, residualScale, gram: false);
+                if (l.MixerHc is not null)
+                {
+                    RoutedFfn(l, l.Moe!, rows, residualScale, gram: false, partial: true, hyperIn: _hn);
+                    HyperWrite(_x, _branch, _hyInj, rows);
+                }
+                else
+                {
+                    RoutedFfn(l, l.Moe!, rows, residualScale, gram: false);
+                }
                 return;
             }
-            // Whole on a worker: it reads the residual and returns the joined branch, normed.
-            Exchange(i, true, _ffnHolders[i], _x, rows, _branch, null);
-            JoinResidual(l, _branch, residualScale, rows);
+            // Whole on a worker: it reads the residual (the gated read under a
+            // multi-stream stack) and returns the joined branch, normed.
+            Exchange(i, true, _ffnHolders[i], l.MixerHc is not null ? _hn : _x, rows, _branch, null);
+            if (l.MixerHc is not null)
+            {
+                HyperWrite(_x, _branch, _hyInj, rows);
+            }
+            else
+            {
+                JoinResidual(l, _branch, residualScale, rows);
+            }
             return;
         }
         if (full.Ffn?.Dense is null)
@@ -654,14 +715,19 @@ public sealed partial class GpuEngine
             }
             return;
         }
-        IntPtr fIn = parallel ? hIn : _x;
-        if (!parallel && l.PreFfn is { } preFfn)
+        IntPtr fIn = l.MixerHc is not null ? _hn : parallel ? hIn : _x;
+        if (l.MixerHc is null && !parallel && l.PreFfn is { } preFfn)
         {
             ApplyNorm(preFfn, _x, _hn, rows);
             fIn = _hn;
         }
         bool ownFfn = shard.Plan.Ffn(i, 0).Holds;
         Exchange(i, true, _ffnHolders[i], fIn, rows, _branch2, ownFfn ? () => FfnPartial(l, rows, fIn, _branch2) : null);
+        if (l.MixerHc is not null)
+        {
+            HyperWrite(_x, _branch2, _hyInj, rows);
+            return;
+        }
         if (!parallel && l.PostFfn is { } ffnJoined && Plain(ffnJoined))
         {
             Check(Native.amqe_norm_join(_engine, _x, _branch2, rows, hidden, ffnJoined.W, ffnJoined.Off, ffnJoined.Eps, residualScale, l.OutScale), "norm and residual");
@@ -893,7 +959,8 @@ public sealed partial class GpuEngine
         {
             Check(Native.amqe_gdn_batch(_engine, _proj, inWidth, rows, lin.KeyDim, lin.ValueDim,
                 lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, Table(i, 4),
-                l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, Table(i, 3), _conv, _qk, _gb, _gdn), "gated deltanet");
+                l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, Table(i, 3), _conv, _qk, _gb, _gdn,
+                lin.SigmoidGate ? 1 : 0), "gated deltanet");
         }
         else
         {
@@ -901,7 +968,8 @@ public sealed partial class GpuEngine
             Check(Native.amqe_gdn(_engine, _proj, inWidth, rows, lin.KeyDim, lin.ValueDim,
                 lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, seq.Conv[i],
                 l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, seq.State[i], _conv, _qk, _gb, _gdn,
-                snap ? seq.SnapState![i] : IntPtr.Zero, snap ? seq.SnapConv![i] : IntPtr.Zero), "gated deltanet");
+                snap ? seq.SnapState![i] : IntPtr.Zero, snap ? seq.SnapConv![i] : IntPtr.Zero,
+                lin.SigmoidGate ? 1 : 0), "gated deltanet");
         }
         Linear(l.Out!, _gdn, lin.ValueDim, rows, output, hidden, IntPtr.Zero);
     }
@@ -1267,7 +1335,7 @@ public sealed partial class GpuEngine
     /// each host point): replayed from the segments captured for this batch, or recorded now.</summary>
     private void StepSegments(GpuSequence[] batch, Action launch)
     {
-        if (!TpGraphs || SelectionProbe is not null)
+        if (!TpGraphs || SelectionProbe is not null || NgramOnHost)
         {
             if (SelectionProbe is not null)
             {

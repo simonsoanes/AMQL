@@ -2414,7 +2414,7 @@ __global__ void gdn_prep_kernel(const float* conv, int keyDim, int convDim, int 
 template <int KD, bool FUSED>
 __global__ void __launch_bounds__(FUSED ? 512 : 128) gdn_scan_kernel(const float* conv, const float* qk, const float* gb,
     int rows, int keyDim, int convDim, int nk, int nv, int vd, float* state, float* out, int valueDim,
-    const float* proj, int ldp, int zOff, const float* normW, float normEps, float* stateSnap)
+    const float* proj, int ldp, int zOff, const float* normW, float normEps, float* stateSnap, int gateAct)
 {
     pdl_enter();
     constexpr int KP = KD / 4;
@@ -2476,7 +2476,7 @@ __global__ void __launch_bounds__(FUSED ? 512 : 128) gdn_scan_kernel(const float
             if (part == 0)
             {
                 float z = proj[(long long)r * ldp + zOff + h * vd + col];
-                out[(long long)r * valueDim + h * vd + col] = o * rsqrtf(ss / vd + normEps) * normW[col] * silu(z);
+                out[(long long)r * valueDim + h * vd + col] = o * rsqrtf(ss / vd + normEps) * normW[col] * (gateAct ? sigmoidf_(z) : silu(z));
             }
         }
         else if (part == 0)
@@ -3037,9 +3037,10 @@ static int gdn_chunked(Engine* e, const float* qk, const float* conv, const floa
     return 0;
 }
 
-// z-gated RMSNorm over each value head, in place: y = ô · w · silu(z).
+// z-gated RMSNorm over each value head, in place: y = ô · w · gate(z)
+// (silu, or sigmoid where the model's output_gate_type says so).
 __global__ void gdn_gate_norm_kernel(float* o, int valueDim, int vd, const float* proj, int ldp, int zOff,
-    const float* normW, float eps)
+    const float* normW, float eps, int gateAct)
 {
     pdl_enter();
     __shared__ float red[32];
@@ -3049,7 +3050,11 @@ __global__ void gdn_gate_norm_kernel(float* o, int valueDim, int vd, const float
     for (int d = threadIdx.x; d < vd; d += blockDim.x) ss += row[d] * row[d];
     float inv = rsqrtf(block_sum(ss, red) / vd + eps);
     const float* z = proj + (long long)r * ldp + zOff + h * vd;
-    for (int d = threadIdx.x; d < vd; d += blockDim.x) row[d] = row[d] * inv * normW[d] * silu(z[d]);
+    for (int d = threadIdx.x; d < vd; d += blockDim.x)
+    {
+        float g = gateAct ? sigmoidf_(z[d]) : silu(z[d]);
+        row[d] = row[d] * inv * normW[d] * g;
+    }
 }
 
 /// The whole Gated DeltaNet mixer after its in-projection: proj holds
@@ -3059,7 +3064,7 @@ __global__ void gdn_gate_norm_kernel(float* o, int valueDim, int vd, const float
 AMQE_EXPORT int amqe_gdn(Engine* e, const float* proj, int ldp, int rows, int keyDim, int valueDim,
     int nk, int nv, int kd, int vd, const float* convW, int kernel, float* history,
     const float* aLog, const float* dtBias, const float* normW, float normEps,
-    float* state, float* conv, float* qk, float* gb, float* out, float* stateSnap, float* histSnap)
+    float* state, float* conv, float* qk, float* gb, float* out, float* stateSnap, float* histSnap, int gateAct)
 { AMQL_BIND_DEVICE();
     if (vd % 32 != 0 || (kd != 64 && kd != 128) || kernel < 1 || kernel > 9) return -100;
     int convDim = 2 * keyDim + valueDim;
@@ -3105,7 +3110,7 @@ AMQE_EXPORT int amqe_gdn(Engine* e, const float* proj, int ldp, int rows, int ke
             ? gdn_chunked<128>(e, qk, conv, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, vt)
             : gdn_chunked<64>(e, qk, conv, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, vt);
         if (rc) return rc;
-        launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps);
+        launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps, gateAct);
         return ok(cudaGetLastError());
     }
     if (!few && rowsScan && vd % 8 == 0)
@@ -3113,23 +3118,23 @@ AMQE_EXPORT int amqe_gdn(Engine* e, const float* proj, int ldp, int rows, int ke
         dim3 g(nv, vd / 8);
         if (kd == 128) launch(gdn_scan_rows_kernel<128>, g, 64, 0, e->stream, qk, conv, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim);
         else launch(gdn_scan_rows_kernel<64>, g, 32, 0, e->stream, qk, conv, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim);
-        launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps);
+        launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps, gateAct);
         return ok(cudaGetLastError());
     }
     dim3 grid(nv, fused ? 1 : vd / 32);
     int threads = fused ? vd * 4 : 128;
     if (kd == 128)
     {
-        if (fused) launch(gdn_scan_kernel<128, true>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap);
-        else launch(gdn_scan_kernel<128, false>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap);
+        if (fused) launch(gdn_scan_kernel<128, true>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
+        else launch(gdn_scan_kernel<128, false>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
     }
     else
     {
-        if (fused) launch(gdn_scan_kernel<64, true>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap);
-        else launch(gdn_scan_kernel<64, false>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap);
+        if (fused) launch(gdn_scan_kernel<64, true>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
+        else launch(gdn_scan_kernel<64, false>, grid, threads, 0, e->stream, conv, qk, gb, rows, keyDim, convDim, nk, nv, vd, state, out, valueDim, proj, ldp, zOff, normW, normEps, stateSnap, gateAct);
     }
     if (!fused)
-        launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps);
+        launch(gdn_gate_norm_kernel, dim3(rows, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps, gateAct);
     return ok(cudaGetLastError());
 }
 
@@ -3188,7 +3193,7 @@ __global__ void gdn_conv_prep_batch_kernel(const float* proj, int ldp, int chann
 template <int KD, bool FUSED>
 __global__ void __launch_bounds__(FUSED ? 512 : 128) gdn_scan_batch_kernel(const float* conv, const float* qk, const float* gb,
     int keyDim, int convDim, int nk, int nv, int vd, float* const* states, float* out, int valueDim,
-    const float* proj, int ldp, int zOff, const float* normW, float normEps)
+    const float* proj, int ldp, int zOff, const float* normW, float normEps, int gateAct)
 {
     pdl_enter();
     constexpr int KP = KD / 4;
@@ -3249,7 +3254,7 @@ __global__ void __launch_bounds__(FUSED ? 512 : 128) gdn_scan_batch_kernel(const
         if (part == 0)
         {
             float z = proj[(long long)r * ldp + zOff + h * vd + col];
-            out[(long long)r * valueDim + h * vd + col] = o * rsqrtf(ss / vd + normEps) * normW[col] * silu(z);
+            out[(long long)r * valueDim + h * vd + col] = o * rsqrtf(ss / vd + normEps) * normW[col] * (gateAct ? sigmoidf_(z) : silu(z));
         }
     }
     else if (part == 0)
@@ -3263,7 +3268,7 @@ __global__ void __launch_bounds__(FUSED ? 512 : 128) gdn_scan_batch_kernel(const
 AMQE_EXPORT int amqe_gdn_batch(Engine* e, const float* proj, int ldp, int batch, int keyDim, int valueDim,
     int nk, int nv, int kd, int vd, const float* convW, int kernel, float* const* histories,
     const float* aLog, const float* dtBias, const float* normW, float normEps,
-    float* const* states, float* conv, float* qk, float* gb, float* out)
+    float* const* states, float* conv, float* qk, float* gb, float* out, int gateAct)
 { AMQL_BIND_DEVICE();
     if (vd % 32 != 0 || (kd != 64 && kd != 128) || kernel < 1 || kernel > 9 || batch < 1) return -100;
     int convDim = 2 * keyDim + valueDim;
@@ -3276,16 +3281,16 @@ AMQE_EXPORT int amqe_gdn_batch(Engine* e, const float* proj, int ldp, int batch,
     int threads = fused ? vd * 4 : 128;
     if (kd == 128)
     {
-        if (fused) launch(gdn_scan_batch_kernel<128, true>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps);
-        else launch(gdn_scan_batch_kernel<128, false>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps);
+        if (fused) launch(gdn_scan_batch_kernel<128, true>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps, gateAct);
+        else launch(gdn_scan_batch_kernel<128, false>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps, gateAct);
     }
     else
     {
-        if (fused) launch(gdn_scan_batch_kernel<64, true>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps);
-        else launch(gdn_scan_batch_kernel<64, false>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps);
+        if (fused) launch(gdn_scan_batch_kernel<64, true>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps, gateAct);
+        else launch(gdn_scan_batch_kernel<64, false>, grid, threads, 0, e->stream, conv, qk, gb, keyDim, convDim, nk, nv, vd, states, out, valueDim, proj, ldp, zOff, normW, normEps, gateAct);
     }
     if (!fused)
-        launch(gdn_gate_norm_kernel, dim3(batch, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps);
+        launch(gdn_gate_norm_kernel, dim3(batch, nv), vd < 64 ? 64 : (vd > 256 ? 256 : vd), 0, e->stream, out, valueDim, vd, proj, ldp, zOff, normW, normEps, gateAct);
     return ok(cudaGetLastError());
 }
 

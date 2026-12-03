@@ -23,11 +23,10 @@ public class GpuEngineTests : IDisposable
     public void Dispose() => GpuEngine.RequestedKvFormat = _kvFormat;
 
     /// <summary>Families whose plans need an operator the engine leaves to the
-    /// managed path (a shared expert, length-dependent rope, Qwen4's gated
-    /// residual, QSA and n-gram embedding).</summary>
+    /// managed path (length-dependent rope, Qwen4's n-gram embedding).</summary>
     private static readonly HashSet<string> Refused = new(StringComparer.Ordinal)
     {
-        "qwen2_moe", "llama-dynamic", "phi3-longrope-long", "phi3-longrope-short",
+        "llama-dynamic", "phi3-longrope-long", "phi3-longrope-short",
         "qwen4_exp-tiny", "qwen4_exp-nvfp4-tiny",
     };
 

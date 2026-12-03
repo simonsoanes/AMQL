@@ -107,6 +107,21 @@ public sealed partial class TrainableModel
         var exchange = _shard!.Exchange ?? throw new InvalidOperationException("a worker's shard runs operators on request, not a forward pass");
         tape.Own(exchange.BeginPass());
         var p = _plan;
+        if (p.FinalMixer is not null)
+        {
+            // The gated residual: the streams, the hyper reads and writes and the
+            // n-gram embedding are the coordinator's; the operators divide as before.
+            int streams = p.ResidualStreams, hidden = p.HiddenSize;
+            x = Ops.GatherCols(tape, x, Map($"mod:{streams}:{hidden}", () => Enumerable.Range(0, streams * hidden).Select(c => c % hidden).ToArray()));
+            for (int l = 0; l < p.Layers.Count; l++)
+            {
+                int layer = l;
+                x = RecomputeLayers
+                    ? Ops.Recompute(tape, x, (t, input) => ShardHyperLayer(t, input, layer, batch))
+                    : ShardHyperLayer(tape, x, layer, batch);
+            }
+            return HyperRead(tape, x, p.FinalMixer).Read;
+        }
         for (int l = 0; l < p.Layers.Count; l++)
         {
             int layer = l;
@@ -115,6 +130,31 @@ public sealed partial class TrainableModel
                 : ShardLayer(tape, x, layer, batch.Batch, batch.Seq);
         }
         return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
+    }
+
+    /// <summary><see cref="HyperLayer"/> on the coordinator, with the mixer and the
+    /// FFN each replaced by <see cref="Exchange"/>: the gated reads and writes, the
+    /// n-gram embedding and the residual are its own.</summary>
+    private Var ShardHyperLayer(Tape tape, Var x, int l, TokenBatch batch)
+    {
+        var lp = _plan.Layers[l];
+        var full = _shard!.Full.Layers[l];
+        if (lp.Ngram is { } ngram)
+        {
+            x = Ops.Add(tape, x, NgramEmbedding(tape, x, ngram, batch.Ids, batch.Batch, batch.Seq));
+        }
+        var mixerHc = lp.MixerHyperConnection!;
+        var (h, inject) = HyperRead(tape, x, mixerHc);
+        Var mix = Exchange(tape, l, false, [h], batch.Batch, batch.Seq, () => Operator(tape, lp, false, [h], batch.Batch, batch.Seq));
+        x = HyperWrite(tape, x, mix, inject!, mixerHc);
+        if (full.Ffn is { IsPresent: true })
+        {
+            var ffnHc = lp.FfnHyperConnection!;
+            var (hf, ffnInject) = HyperRead(tape, x, ffnHc);
+            Var f = Exchange(tape, l, true, [hf], batch.Batch, batch.Seq, () => Operator(tape, lp, true, [hf], batch.Batch, batch.Seq));
+            x = HyperWrite(tape, x, f, ffnInject!, ffnHc);
+        }
+        return x;
     }
 
     /// <summary>

@@ -218,6 +218,8 @@ public class TrainTensorParallelTests
         { "llama-bias", new[] { 1.0, 1.0 } },        // q/k/v biases divided, the o and down biases on one node
         { "gemma4-moe", new[] { 1.0, 1.0, 1.0 } },   // routed experts beside a dense FFN, whole on a node; the residual as a second input
         { "mixtral", new[] { 1.0, 1.0 } },           // routed experts, whole
+        { "qwen4_exp-gdn-tiny", new[] { 1.0, 1.0 } },        // the gated residual, PLE and final mixer on the coordinator; QSA and the sigmoid GDN gate divided
+        { "qwen4_exp-gdn-tiny", new[] { 0.6, 1.0, 1.0 } },   // whole operators (a routed FFN with its shared expert) on the workers
     };
 
     [Theory]
@@ -437,7 +439,6 @@ public class TrainTensorParallelTests
 
     [Theory]
     [InlineData("inkling2_loop", "runs by visit")]
-    [InlineData("qwen4_exp-tiny", "")]
     public async Task Models_That_Cannot_Be_Divided_Are_Refused_By_Name(string family, string reason)
     {
         await using var rig = new Rig(family);
@@ -448,6 +449,35 @@ public class TrainTensorParallelTests
         var e = await Assert.ThrowsAsync<UnsupportedOperatorException>(() =>
             rig.Form([1.0, 1.0], new CpuBackend(2), _ => new CpuBackend(2), new TrainSelection()));
         Assert.Contains(why, e.Message);
+    }
+
+    /// <summary>Qwen4's gated residual, final mixer and n-gram embedding are the
+    /// coordinator's whole: no worker holds a piece of them.</summary>
+    [Fact]
+    public async Task Qwen4_Gated_Residual_And_Ngram_Are_The_Coordinators()
+    {
+        await using var rig = new Rig("qwen4_exp-gdn-tiny");
+        var selection = new TrainSelection();
+        var cluster = await rig.Form([1.0, 1.0], new CpuBackend(2), _ => new CpuBackend(2), selection);
+        var operands = new List<OperandRef?> { rig.Plan.FinalMixer!.Down, rig.Plan.FinalMixer.Up, rig.Plan.FinalMixer.Inject, rig.Plan.FinalMixer.Norm };
+        foreach (var l in rig.Plan.Layers)
+        {
+            foreach (var hc in new[] { l.MixerHyperConnection, l.FfnHyperConnection })
+            {
+                operands.AddRange(new[] { hc!.Down, hc.Up, hc.Inject, hc.Norm });
+            }
+            if (l.Ngram is { } ng)
+            {
+                operands.AddRange(new[] { ng.KeyProj, ng.ValueProj, ng.NormKey, ng.NormQuery, ng.NormConv, ng.Conv });
+                operands.AddRange(ng.Shards);
+            }
+        }
+        foreach (var r in operands.OfType<OperandRef>())
+        {
+            var holders = cluster.Holders(r.ObjectId + "/" + r.TensorName);
+            Assert.NotEmpty(holders);
+            Assert.All(holders, h => Assert.Equal(0, h.Node));
+        }
     }
 
     [Fact]

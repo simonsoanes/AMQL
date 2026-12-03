@@ -241,6 +241,11 @@ public static class ShardSlicer
                 Ffn = layerFfn,
                 OutputScale = coordinator ? lp.OutputScale : null,
                 ParallelResidual = lp.ParallelResidual,
+                // The gated residual and the n-gram embedding are the coordinator's,
+                // as every norm is: the workers read and return hidden-wide rows.
+                MixerHyperConnection = coordinator ? lp.MixerHyperConnection : null,
+                FfnHyperConnection = coordinator ? lp.FfnHyperConnection : null,
+                Ngram = coordinator ? lp.Ngram : null,
             });
         }
         var output = coordinator ? full.Output : null;
@@ -264,6 +269,9 @@ public static class ShardSlicer
             Embedding = coordinator ? full.Embedding : null,
             Layers = layers,
             FinalNorm = full.FinalNorm,
+            // A worker keeps the final mixer only for the plan's hidden size and
+            // stream count, as it keeps the final norm; it never reads it.
+            FinalMixer = full.FinalMixer,
             Output = output,
             ResidualScale = full.ResidualScale,
         };

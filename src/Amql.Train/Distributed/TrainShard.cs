@@ -24,9 +24,10 @@ public static class TrainShard
 {
     /// <summary>
     /// Why a model cannot be trained across nodes, or null. Besides what training itself
-    /// does not cover: plans that run by visit (the planner refuses them), and the operators
-    /// <see cref="ShardSlicer"/> does not carry into a node's plan (a multi-stream residual and
-    /// its final read, an n-gram embedding), which a sliced plan would otherwise silently lose.
+    /// does not cover: plans that run by visit (the planner refuses them). The gated
+    /// residual, its final read and the n-gram embedding are the coordinator's whole
+    /// (<see cref="ShardSlicer"/> carries them to node 0); the workers train their
+    /// operators' shares as before.
     /// </summary>
     public static string? Refusal(ComponentOpPlan full)
     {
@@ -38,21 +39,9 @@ public static class TrainShard
         {
             return "a plan that runs by visit (a depth loop, a block residual or a row-exact layer op)";
         }
-        if (full.FinalMixer is not null)
-        {
-            return "a multi-stream gated residual (hyper-connections)";
-        }
         for (int l = 0; l < full.Layers.Count; l++)
         {
             var layer = full.Layers[l];
-            if (layer.MixerHyperConnection is not null || layer.FfnHyperConnection is not null)
-            {
-                return $"layer {l}: a multi-stream gated residual (hyper-connections)";
-            }
-            if (layer.Ngram is not null)
-            {
-                return $"layer {l}: a hashed n-gram embedding";
-            }
             if (layer.Attention is null && layer.LinearAttention is null && layer.Conv is null)
             {
                 return $"layer {l}: no token mixer";
@@ -131,6 +120,7 @@ public static class TrainShard
             ComponentId = slice.Plan.ComponentId,
             Layers = layers,
             FinalNorm = full.FinalNorm,
+            FinalMixer = full.FinalMixer,   // the hidden size and stream count; a worker never reads it
             ResidualScale = full.ResidualScale,
         };
         return new ShardSlice { Node = node, Plan = workerPlan, Slices = slice.Slices };

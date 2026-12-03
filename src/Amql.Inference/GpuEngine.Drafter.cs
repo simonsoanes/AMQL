@@ -105,6 +105,11 @@ public sealed partial class GpuEngine
     /// captured the first time, replayed after.</summary>
     private void Pass(GpuSequence seq, int key, Action launch)
     {
+        if (NgramOnHost)
+        {
+            launch();   // the host reads n-gram rows mid-pass: nothing to capture
+            return;
+        }
         if (!ReferenceEquals(_passesFor, seq))
         {
             DropPasses();

@@ -1085,6 +1085,9 @@ public sealed partial class WeightLoader
         return _store.DtypeOf(operand.ObjectId, operand.TensorName) == Dtype.BF16;
     }
 
+    /// <summary>How an operand is stored in the container.</summary>
+    public Dtype DtypeOf(OperandRef operand) => _store.DtypeOf(operand.ObjectId, operand.TensorName);
+
     /// <summary>Reads chosen rows of a table straight from storage, widened to
     /// f32 — nothing cached, nothing charged to the working set. For tables too
     /// large to load (a hashed n-gram embedding). A patch on the table refuses:

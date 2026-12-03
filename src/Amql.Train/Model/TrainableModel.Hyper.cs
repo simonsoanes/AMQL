@@ -20,6 +20,10 @@ public sealed partial class TrainableModel
         for (int l = 0; l < plan.Layers.Count; l++)
         {
             var layer = plan.Layers[l];
+            if (layer.MixerHyperConnection is null && layer.FfnHyperConnection is null)
+            {
+                continue;   // a worker's share: the coordinator holds the gated residual
+            }
             if (layer.MixerHyperConnection is null || layer.FfnHyperConnection is null)
             {
                 return $"layer {l}: a layer without its gated residual in a multi-stream stack";

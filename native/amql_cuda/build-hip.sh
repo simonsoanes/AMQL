@@ -59,7 +59,7 @@ mkdir -p bin
 "$HIPCC" "${offload[@]}" -O3 -std=c++17 -DAMQL_HIP=1 -x hip -fPIC -parallel-jobs="$jobs" \
     -Wno-unused-result -Wno-ignored-attributes -Wno-unused-value \
     -shared -o bin/libamql_hip.so \
-    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu \
+    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu \
     -L"$ROCM_PATH/lib" -lhipblas -lhipsolver -lamdhip64 -Wl,-rpath,"$ROCM_PATH/lib"
 
 echo "[amql-hip] built bin/libamql_hip.so (HIP, $HIP_ARCH)"

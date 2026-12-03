@@ -57,6 +57,12 @@ public sealed partial class GpuEngine
                         Check(Native.amqe_copy_async(_engine, seq.Conv[i], source.Conv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "fork");
                     }
                 }
+                if (source.NgramTok[i] != IntPtr.Zero)
+                {
+                    var ng = _layers[i].Ngram!;
+                    Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], source.NgramTok[i], (nuint)ng.TokBytes, 3), "fork");
+                    Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], source.NgramConv[i], (nuint)ng.ConvBytes, 3), "fork");
+                }
             }
             ForkIndex(source, seq, at);   // a block-sparse indexer's rows; nothing without one
             seq.MtpValid = false;
