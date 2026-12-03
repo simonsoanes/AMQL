@@ -58,8 +58,8 @@ re-imports and matches the source's transformers logits. The device engine and t
 run `fixtures/arch-zoo/qwen4_exp-gdn-tiny` (the same model at a Gated DeltaNet geometry the device
 kernels run) against the managed path and the transformers golden. **Not yet tried:** the real
 Flash-Next checkpoint (≈360 GB). Its ~51B-parameter n-gram table stays in the container on the
-device engine too (the host reads the hashed rows each pass); its MXFP8-stored projections are not
-an engine weight format yet and remain the lean working set's (§0.2).
+device engine too (the host reads the hashed rows each pass), and its MXFP8-stored projections run on the engine as
+stored. The NVFP4 fixture itself (16-wide GDN heads) stays on the managed path.
 
 ### 0.2 Running it in under 10 GB (2026-11-17)
 

@@ -699,7 +699,7 @@ __global__ void epilogue_kernel(const float* raw, int ldraw, int rows, int n,
     y[(long long)r * ldy + j] = v;
 }
 
-// A 4-bit weight decoded, eight elements a thread: to BF16 (exact) without
+// A 4-bit or MXFP8 weight decoded, eight elements a thread: to BF16 (exact) without
 // the row scale, for the tensor-core GEMM whose epilogue applies it, or to
 // f32 with it, as the managed path decodes (element × block scale × tensor scale).
 template <typename F, typename OUT>
@@ -710,7 +710,7 @@ __global__ void dequant_fp4_kernel(const F* w, const unsigned char* scales, cons
     long long i = (blockIdx.x * (long long)blockDim.x + threadIdx.x) * 8;
     if (i >= count) return;
     float v[8];
-    load8_fp4(w, scales, i, v);
+    loadw(w, scales, i, v);
     float rs = rowScale ? rowScale[i / k] : 1.f;
     #pragma unroll
     for (int t = 0; t < 8; t++)
@@ -724,7 +724,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
     int n, int k, const float* x, int ldx, int rows, float* y, int ldy,
     const float* bias, const float* residual, int ldr, float resScale, int act, int glu, float* raw);
 
-/// y = epilogue(x · Wᵀ). wType 0 = BF16, 1 = f32, 2 = NVFP4, 3 = MXFP4 (the
+/// y = epilogue(x · Wᵀ). wType 0 = BF16, 1 = f32, 2 = NVFP4, 3 = MXFP4, 4 = MXFP8 (the
 /// 4-bit layout above: wScales the block scales, rowScale each output row's
 /// tensor scale or null). `raw` is scratch for the batched path,
 /// [rows × (glu ? 2n : n)] floats.
@@ -752,6 +752,7 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
             case 1: return launch_gemv<float>(e, a, rows);
             case 2: return launch_gemv<Fp4Nv>(e, a, rows);
             case 3: return launch_gemv<Fp4Mx>(e, a, rows);
+            case 4: return launch_gemv<Fp8Mx>(e, a, rows);
             default: return -100;
         }
     }
@@ -854,6 +855,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
         }
         __nv_bfloat16* wb = reinterpret_cast<__nv_bfloat16*>(e->widen);
         if (wType == 2) launch(dequant_fp4_kernel<Fp4Nv, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp4Nv*)w, wScales, (const float*)nullptr, k, count, wb);
+        else if (wType == 4) launch(dequant_fp4_kernel<Fp8Mx, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp8Mx*)w, wScales, (const float*)nullptr, k, count, wb);
         else launch(dequant_fp4_kernel<Fp4Mx, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp4Mx*)w, wScales, (const float*)nullptr, k, count, wb);
         size_t needX = (size_t)rows * k;
         if (needX > e->xbElems)
@@ -885,6 +887,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
         e->widenElems = need;
     }
     if (wType == 2) launch(dequant_fp4_kernel<Fp4Nv, float>, blocks, 256, 0, e->stream, (const Fp4Nv*)w, wScales, rowScale, k, count, e->widen);
+    else if (wType == 4) launch(dequant_fp4_kernel<Fp8Mx, float>, blocks, 256, 0, e->stream, (const Fp8Mx*)w, wScales, rowScale, k, count, e->widen);
     else launch(dequant_fp4_kernel<Fp4Mx, float>, blocks, 256, 0, e->stream, (const Fp4Mx*)w, wScales, rowScale, k, count, e->widen);
     auto st = cublasSgemm(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, outRows, rows, k,
         &alpha, e->widen, k, x, ldx, &beta0, raw, outRows);

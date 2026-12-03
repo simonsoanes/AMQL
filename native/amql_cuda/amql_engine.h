@@ -196,6 +196,7 @@ __device__ __forceinline__ float load1(const float* w, long long idx) { return w
 #endif
 struct Fp4Nv { unsigned char b; };   // tags: the pointer type picks the reader
 struct Fp4Mx { unsigned char b; };
+struct Fp8Mx { unsigned char b; };   // MXFP8: E4M3 elements, an E8M0 scale per 32
 
 template <typename WT> struct WTraits
 {
@@ -325,6 +326,28 @@ __device__ __forceinline__ float loadw1(const __nv_bfloat16* w, const unsigned c
 __device__ __forceinline__ float loadw1(const float* w, const unsigned char*, long long idx) { return load1(w, idx); }
 __device__ __forceinline__ float loadw1(const Fp4Nv* w, const unsigned char* sc, long long idx) { return load1_fp4(w, sc, idx); }
 __device__ __forceinline__ float loadw1(const Fp4Mx* w, const unsigned char* sc, long long idx) { return load1_fp4(w, sc, idx); }
+// MXFP8: E4M3 bytes, each times its block's E8M0 scale (eight from idx, a multiple of 8).
+__device__ __forceinline__ void loadw(const Fp8Mx* w, const unsigned char* sc, long long idx, float* o)
+{
+    const uint2 q = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const unsigned char*>(w) + idx));
+    const float s = e8m0_value(__ldg(sc + (idx >> 5)));
+    const unsigned int words[2] = { q.x, q.y };
+    #pragma unroll
+    for (int k = 0; k < 2; k++)
+    {
+        __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(words[k] & 0xffffu), __NV_E4M3);
+        __half2_raw hi = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(words[k] >> 16), __NV_E4M3);
+        const float2 a = __half22float2(*reinterpret_cast<__half2*>(&lo)), b = __half22float2(*reinterpret_cast<__half2*>(&hi));
+        o[4 * k] = a.x * s; o[4 * k + 1] = a.y * s; o[4 * k + 2] = b.x * s; o[4 * k + 3] = b.y * s;
+    }
+}
+
+__device__ __forceinline__ float loadw1(const Fp8Mx* w, const unsigned char* sc, long long idx)
+{
+    __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)__ldg(reinterpret_cast<const unsigned char*>(w) + idx), __NV_E4M3);
+    return __half2float(*reinterpret_cast<__half*>(&h)) * e8m0_value(__ldg(sc + (idx >> 5)));
+}
+
 
 __device__ __forceinline__ float warp_max(float v)
 {

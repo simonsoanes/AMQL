@@ -7,28 +7,6 @@
 // E4M3 elements, an E8M0 exponent per 32 (packed experts stored MXFP8).
 // The tag picks the reader, as Fp4Nv and Fp4Mx do; a row is k bytes.
 
-struct Fp8Mx { unsigned char b; };
-
-__device__ __forceinline__ void loadw(const Fp8Mx* w, const unsigned char* sc, long long idx, float* o)
-{
-    const uint2 q = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const unsigned char*>(w) + idx));
-    const float s = e8m0_value(__ldg(sc + (idx >> 5)));
-    const unsigned int words[2] = { q.x, q.y };
-    #pragma unroll
-    for (int k = 0; k < 2; k++)
-    {
-        __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(words[k] & 0xffffu), __NV_E4M3);
-        __half2_raw hi = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(words[k] >> 16), __NV_E4M3);
-        const float2 a = __half22float2(*reinterpret_cast<__half2*>(&lo)), b = __half22float2(*reinterpret_cast<__half2*>(&hi));
-        o[4 * k] = a.x * s; o[4 * k + 1] = a.y * s; o[4 * k + 2] = b.x * s; o[4 * k + 3] = b.y * s;
-    }
-}
-
-__device__ __forceinline__ float loadw1(const Fp8Mx* w, const unsigned char* sc, long long idx)
-{
-    __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)__ldg(reinterpret_cast<const unsigned char*>(w) + idx), __NV_E4M3);
-    return __half2float(*reinterpret_cast<__half*>(&h)) * e8m0_value(__ldg(sc + (idx >> 5)));
-}
 
 // The softcapped GLU (ExpertGateSoftcappedGlu): cap(g) . sigmoid(g) . cap(u), cap(v) = c . tanh(v / c).
 __device__ __forceinline__ float softcapped_glu(float g, float u, float gateCap, float upCap)

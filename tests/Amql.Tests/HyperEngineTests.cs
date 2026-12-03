@@ -246,6 +246,99 @@ public class HyperEngineTests
         }
     }
 
+    /// <summary>The GDN fixture with its attention and linear-attention projections
+    /// stored MXFP8, as the NVFP4-QAD checkpoint stores them (ModelOpt
+    /// MIXED_PRECISION: E4M3 <c>weight</c>, E8M0 <c>weight_scale</c> per 32).</summary>
+    internal static string Mxfp8Fixture(TempDir dir)
+    {
+        string src = Path.Combine(Zoo, "qwen4_exp-gdn-tiny");
+        string dst = Path.Combine(dir.Path, "mxfp8");
+        Directory.CreateDirectory(dst);
+        foreach (var file in Directory.GetFiles(src).Where(f => !f.EndsWith(".safetensors") && !f.EndsWith("config.json")))
+        {
+            File.Copy(file, Path.Combine(dst, Path.GetFileName(file)));
+        }
+        string[] projections = [".linear_attn.in_proj_", ".linear_attn.out_proj.", ".self_attn.q_proj.",
+            ".self_attn.k_proj.", ".self_attn.v_proj.", ".self_attn.o_proj."];
+        var layers = new JsonObject();
+        var tensors = new List<TensorPayload>();
+        using (var st = SafetensorsFile.Open(Path.Combine(src, "model.safetensors")))
+        {
+            foreach (var name in st.TensorNames)
+            {
+                var info = st.GetTensor(name);
+                if (name.EndsWith(".weight") && info.Shape.Length == 2 && info.Shape[1] % 32 == 0 &&
+                    projections.Any(name.Contains))
+                {
+                    int rows = (int)info.Shape[0], cols = (int)info.Shape[1];
+                    var q = Mxfp8.Quantize(st.DecodeF32(name), rows, cols);
+                    string stem = name[..^"weight".Length];
+                    tensors.Add(new TensorPayload { Name = name, Dtype = Dtype.F8_E4M3, Shape = [rows, cols], Data = q.Elements });
+                    tensors.Add(new TensorPayload { Name = stem + "weight_scale", Dtype = Dtype.U8, Shape = [rows, cols / 32], Data = q.Mxfp8ScaleBytes() });
+                    layers[name[..^".weight".Length]] = new JsonObject { ["quant_algo"] = "MXFP8", ["group_size"] = 32 };
+                }
+                else
+                {
+                    tensors.Add(new TensorPayload { Name = name, Dtype = info.Dtype, Shape = info.Shape.ToArray(), Data = st.ReadBytes(name) });
+                }
+            }
+        }
+        SafetensorsWriter.Write(Path.Combine(dst, "model.safetensors"), tensors);
+        var config = JsonNode.Parse(File.ReadAllText(Path.Combine(src, "config.json")))!.AsObject();
+        config["quantization_config"] = new JsonObject
+        {
+            ["quant_method"] = "modelopt",
+            ["quant_algo"] = "MIXED_PRECISION",
+            ["quantized_layers"] = layers,
+        };
+        File.WriteAllText(Path.Combine(dst, "config.json"), config.ToJsonString());
+        Assert.True(layers.Count >= 8, $"only {layers.Count} projections quantised");
+        return dst;
+    }
+
+    /// <summary>MXFP8-stored projections run on the engine as stored (a byte an
+    /// element, an exponent per 32): the single-row GEMV, the prompt GEMM and a
+    /// batch match the managed path, which decodes the same bytes.</summary>
+    [Fact]
+    public void Engine_Runs_Mxfp8_Projections_As_Stored()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Mxfp8Fixture(dir), containerDir, "mxfp8-tiny",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        Assert.Equal(Dtype.F8_E4M3, store.DtypeOf("target.decoder_stack", "0.linear_attn.in_proj_qkv.weight"));
+        var plan = Planner.Plan(container, "target", store);
+        Assert.Null(GpuEngine.Unsupported(plan));
+        var (ids, _) = ArchZooTests.Golden("qwen4_exp-gdn-tiny");
+        foreach (int length in new[] { 3, 40 })
+        {
+            var prompt = Enumerable.Range(0, length).Select(i => ids[i % ids.Length]).ToArray();
+            using var gpu = new DecodeSession(plan, store) { ExactGpuPrefill = true };
+            using var cpu = new DecodeSession(plan, store) { AllowGpuEngine = false };
+            var a = gpu.Prefill(prompt).FirstRow().ToArray();
+            var b = cpu.Prefill(prompt).FirstRow().ToArray();
+            Assert.Equal("gpu", gpu.Backend);
+            Assert.True(gpu.DeviceEngine()!.Mxfp8Matrices > 0, "no projection held as MXFP8");
+            for (int step = 0; ; step++)
+            {
+                AssertClose(a, b, $"mxfp8 qwen4, {length}-token prompt, step {step}");
+                if (step == 3)
+                {
+                    break;
+                }
+                int next = Sampler.ArgMax(b);
+                a = gpu.Step(next).FirstRow().ToArray();
+                b = cpu.Step(next).FirstRow().ToArray();
+            }
+        }
+    }
+
     private static void AssertClose(float[] actual, float[] expected, string where, double tolerance = 1e-3)
     {
         Assert.Equal(expected.Length, actual.Length);

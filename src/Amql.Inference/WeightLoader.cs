@@ -1085,6 +1085,26 @@ public sealed partial class WeightLoader
         return _store.DtypeOf(operand.ObjectId, operand.TensorName) == Dtype.BF16;
     }
 
+    /// <summary>A matrix stored as MXFP8 (E4M3 elements, an E8M0 exponent per 32
+    /// along a row), as its element and exponent bytes for the device; null when
+    /// it is stored otherwise, patched, added, or a tensor-parallel slice of it.</summary>
+    internal (byte[] Elements, byte[] Scales)? StoredMxfp8(OperandRef operand, int rows, int cols)
+    {
+        if ((_slices is not null && SliceOf(operand) is not null) || Patched(operand) ||
+            cols % Mxfp8.BlockElements != 0 ||
+            _store.DtypeOf(operand.ObjectId, operand.TensorName) != Dtype.F8_E4M3 ||
+            _store.ResolveScaled(operand, SegmentRead.Once) is not { IsMxfp8: true } scaled)
+        {
+            return null;
+        }
+        if (scaled.Rows != rows || scaled.Cols != cols)
+        {
+            throw new ContainerException(
+                $"operand '{operand.ObjectId}/{operand.TensorName}' is [{scaled.Rows} x {scaled.Cols}] — expected [{rows} x {cols}]");
+        }
+        return (scaled.Elements, scaled.Mxfp8ScaleBytes());
+    }
+
     /// <summary>How an operand is stored in the container.</summary>
     public Dtype DtypeOf(OperandRef operand) => _store.DtypeOf(operand.ObjectId, operand.TensorName);
 

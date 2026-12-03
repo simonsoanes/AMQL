@@ -92,9 +92,14 @@ C# side (`GpuEngine.cs` + new partial `GpuEngine.Hyper.cs`):
   reads just those rows (`WeightLoader.ReadRows`, one read per shard, widened to f32)
   and uploads them in the gather kernel's layout. Those passes wait for the device
   mid-way, so the engine's steps, verify passes and tensor-parallel segments run
-  uncaptured. `GpuEngine.NgramTablesOnHost` forces it (tests). MXFP8-stored weights
-  (the NVFP4-QAD checkpoint's projections) are not an engine weight format yet; that
-  fixture stays on the lean path.
+  uncaptured. `GpuEngine.NgramTablesOnHost` forces it (tests).
+- MXFP8-stored projections (the NVFP4-QAD checkpoint's attention, GDN and indexer
+  projections) stay MXFP8 on the engine: weight type 4, E4M3 bytes and an E8M0
+  exponent per 32, decoded in registers by the GEMV and widened to BF16 for the
+  prompt GEMM, as the 4-bit types are. Parts that share an input stack as MXFP8 when
+  all are. Routed experts, routers, the embedding and tensor-parallel slices still
+  widen from MXFP8 as before. `Engine_Runs_Mxfp8_Projections_As_Stored` holds the
+  GDN fixture with MXFP8 projections to the managed path.
 
 ## 4. Tensor-parallel inference
 
@@ -161,8 +166,8 @@ transformers golden, so the managed oracle stays anchored.
 
 - **The real ~360 GB checkpoint is still untried** (as before this work). Fixture parity
   is the evidence; the lean path remains the way to run the real checkpoint on one machine.
-- **MXFP8 engine weights** (NVFP4-QAD projections) are out of scope; the lean path covers
-  them. The **51B n-gram table** is read from the host each pass (above): it costs a
+- **MXFP8 projections** run as stored on one node; a tensor-parallel slice of one is
+  widened (BF16/f32) on its node. The **51B n-gram table** is read from the host each pass (above): it costs a
   device wait and a host read per pass, and the steps lose graph capture.
 - **HIP:** the new kernels compile under HIP (no CUDA-only intrinsics beyond what
   `amql_engine.h` already guards); verified on the CUDA build here, HIP build kept in sync.

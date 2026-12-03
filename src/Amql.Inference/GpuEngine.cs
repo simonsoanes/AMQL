@@ -208,7 +208,7 @@ public sealed partial class GpuEngine : IDisposable
                 _embed = Matrix(weights, embedOp.Table, embedOp.VocabSize, embedOp.HiddenSize);
                 _hasEmbedScale = embedOp.Scale is not null;
                 _embedScale = (float)(embedOp.Scale ?? 1.0);
-                _head = Matrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, project: QuantiseHead);
+                _head = Matrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, project: QuantiseHead, linear: true);
                 if (plan.FinalMixer is { } fm)
                 {
                     _finalMixer = UploadHyper(weights, fm);
@@ -534,7 +534,7 @@ public sealed partial class GpuEngine : IDisposable
         var first = Fp4Of(weights, parts[0].Operand, parts[0].Rows, cols, project: true);
         if (first is null)
         {
-            return Concat(weights, cols, parts.ToArray());
+            return Concat(weights, cols, stored8: false, parts.ToArray());   // the expert kernels take no MXFP8 here
         }
         int rows = parts.Sum(p => p.Rows);
         int block = first.Type == NVFP4 ? 16 : 32;
@@ -3595,7 +3595,10 @@ public sealed partial class GpuEngine : IDisposable
         public IntPtr RowScale { get; init; }
     }
 
-    private const int NVFP4 = 2, MXFP4 = 3;
+    private const int NVFP4 = 2, MXFP4 = 3, MXFP8 = 4;
+
+    /// <summary>Matrices the engine holds as stored MXFP8.</summary>
+    public int Mxfp8Matrices { get; private set; }
 
     /// <summary>A 4-bit weight on its way to the device: packed elements,
     /// block-scale bytes, and each row's tensor scale.</summary>
@@ -3906,8 +3909,18 @@ public sealed partial class GpuEngine : IDisposable
         }
     }
 
-    private DeviceMatrix Matrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project = false)
+    private DeviceMatrix Matrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project = false, bool linear = false)
     {
+        if ((project || linear) && weights.StoredMxfp8(operand, rows, cols) is { } fp8)
+        {
+            // A projection stored MXFP8 stays so: a byte an element and an exponent per 32.
+            var fp8Key = (operand.ObjectId, operand.TensorName + "#fp8");
+            if (_matrixCache.TryGetValue(fp8Key, out var hit8))
+            {
+                return hit8;
+            }
+            return _matrixCache[fp8Key] = UploadMxfp8([(fp8.Elements, fp8.Scales)], rows, cols);
+        }
         if (DirectRawFp4(weights, operand, rows, cols) is { } raw)
         {
             var rawKey = (operand.ObjectId, operand.TensorName + "#fp4");
@@ -3942,7 +3955,12 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>Weights that share an input, stacked by rows into one device
     /// matrix so a single pass over them produces every output. BF16 when
     /// every part is BF16, otherwise all f32 (BF16 widens exactly).</summary>
-    private DeviceMatrix Concat(WeightLoader weights, int cols, params (OperandRef Operand, int Rows)[] parts)
+    private DeviceMatrix Concat(WeightLoader weights, int cols, params (OperandRef Operand, int Rows)[] parts) =>
+        Concat(weights, cols, stored8: true, parts);
+
+    /// <summary><see cref="Concat(WeightLoader, int, ValueTuple{OperandRef, int}[])"/>; with
+    /// <paramref name="stored8"/>, parts all stored MXFP8 stay so (for the linear kernels).</summary>
+    private DeviceMatrix Concat(WeightLoader weights, int cols, bool stored8, params (OperandRef Operand, int Rows)[] parts)
     {
         int rows = parts.Sum(p => p.Rows);
         // 4-bit when every part is, in one format: elements and block scales
@@ -3950,6 +3968,11 @@ public sealed partial class GpuEngine : IDisposable
         if (DirectRawFp4(weights, cols, parts) is { } layouts)
         {
             return ReadRawFp4(weights, cols, parts, layouts, alwaysRowScale: false);
+        }
+        var fp8 = stored8 ? parts.Select(p => weights.StoredMxfp8(p.Operand, p.Rows, cols)).ToArray() : [null];
+        if (fp8.All(f => f is not null))
+        {
+            return UploadMxfp8(fp8.Select(f => f!.Value).ToArray(), rows, cols);
         }
         var fp4 = parts.Select(p => Fp4Of(weights, p.Operand, p.Rows, cols, project: true)).ToArray();
         if (fp4.All(f => f is not null) && fp4.Select(f => f!.Type).Distinct().Count() == 1)
@@ -3993,6 +4016,21 @@ public sealed partial class GpuEngine : IDisposable
             }
         }
         return new DeviceMatrix { Ptr = UploadFloats(f32), Type = F32, Rows = rows, Cols = cols };
+    }
+
+    /// <summary>MXFP8 parts stacked by rows: elements end to end, exponents end to end.</summary>
+    private DeviceMatrix UploadMxfp8((byte[] Elements, byte[] Scales)[] parts, int rows, int cols)
+    {
+        var matrix = new DeviceMatrix
+        {
+            Ptr = UploadBytes(Joined(parts.Select(p => p.Elements))),
+            Scales = UploadBytes(Joined(parts.Select(p => p.Scales))),
+            Type = MXFP8,
+            Rows = rows,
+            Cols = cols,
+        };
+        Mxfp8Matrices++;
+        return matrix;
     }
 
     private static T[] Joined<T>(IEnumerable<T[]> parts) where T : unmanaged
