@@ -115,7 +115,9 @@ public static class ServerStats
                     ["errors"] = c.Errors,
                     ["prompt_tokens"] = c.PromptTokens,
                     ["completion_tokens"] = c.CompletionTokens,
-                    ["mean_decode_tps"] = c.GenerateSeconds > 0 ? Math.Round(c.CompletionTokens / c.GenerateSeconds, 1) : null,
+                    // Over the last few replies: a lifetime figure would mix prefill time and old runs in.
+                    ["mean_decode_tps"] = MeanOfLast(recent, served.Id, t => t.DecodeTps()),
+                    ["mean_prefill_tps"] = MeanOfLast(recent, served.Id, t => t.PrefillTps()),
                     ["last_used"] = c.LastUsedUtc?.ToString("O"),
                 };
             }
@@ -157,8 +159,18 @@ public static class ServerStats
         };
     }
 
+    private const int MeanOver = 5;
+
+    private static double? MeanOfLast(RequestTrace[] recent, string model, Func<RequestTrace, double?> pick)
+    {
+        var values = recent.Where(t => t.Model == model && t.Status < 400)
+            .Select(pick).OfType<double>().Take(MeanOver).ToArray();
+        return values.Length == 0 ? null : Math.Round(values.Average(), 1);
+    }
+
     private static bool IsPoll(string path) =>
-        path.StartsWith("/amql", StringComparison.Ordinal) || path == "/health" || path == "/v1/models" || path == "/v1/cluster";
+        path.StartsWith("/amql", StringComparison.Ordinal) || path == "/health" || path == "/v1/models" ||
+        path == "/v1/cluster" || path == "/v1/cluster/probe";
 
     private sealed class ModelCounters
     {
@@ -202,6 +214,49 @@ public sealed class RequestTrace
 
     public void GenerateStarted() => _generateStartSeconds ??= _clock.Elapsed.TotalSeconds;
 
+    private double? _readStartSeconds, _readEndSeconds;
+    private int _promptLength, _promptRead;
+
+    /// <summary>The batch began reading the prompt (after any wait for its turn).</summary>
+    public void ReadStarted(int promptLength)
+    {
+        _promptLength = promptLength;
+        _readStartSeconds ??= _clock.Elapsed.TotalSeconds;
+    }
+
+    /// <summary>A slice of the prompt was read.</summary>
+    public void Read(int tokens)
+    {
+        Interlocked.Add(ref _promptRead, tokens);
+        _readEndSeconds = _clock.Elapsed.TotalSeconds;
+    }
+
+    /// <summary>Prompt tokens read per second: measured from the slices when the batch read it,
+    /// else the whole prompt over the time to first token.</summary>
+    public double? PrefillTps()
+    {
+        if (_readStartSeconds is { } rs && _promptRead > 0)
+        {
+            double end = _readEndSeconds is { } re && (_firstTokenSeconds is not null || FinishedUtc is not null)
+                ? re
+                : _clock.Elapsed.TotalSeconds;
+            return end - rs > 0.001 ? Math.Round(_promptRead / (end - rs), 0) : null;
+        }
+        return _firstTokenSeconds is { } f && _generateStartSeconds is { } g && f - g > 0.001 && PromptTokens > 0
+            ? Math.Round(PromptTokens / (f - g), 0)
+            : null;
+    }
+
+    /// <summary>Output tokens per second after the first, so prefill is not in it.</summary>
+    public double? DecodeTps()
+    {
+        int tokens = FinishedUtc is null ? Math.Max(CompletionTokens, _streamed) : CompletionTokens;
+        double? end = _generateEndSeconds ?? (FinishedUtc is null ? _clock.Elapsed.TotalSeconds : null);
+        return _firstTokenSeconds is { } first && end is { } last && last - first > 0.05 && tokens > 1
+            ? Math.Round((tokens - 1) / (last - first), 1)
+            : null;
+    }
+
     /// <summary>A piece of the reply came out: the first marks time to first token.</summary>
     public void Delta()
     {
@@ -229,16 +284,8 @@ public sealed class RequestTrace
     {
         double elapsed = FinishedUtc is null ? _clock.Elapsed.TotalSeconds : Seconds;
         int tokens = FinishedUtc is null ? Math.Max(CompletionTokens, _streamed) : CompletionTokens;
-        // Decode speed counts the tokens after the first over the time after it, so prefill is not in it.
-        double? decodeTps = null;
-        double? end = _generateEndSeconds ?? (FinishedUtc is null ? _clock.Elapsed.TotalSeconds : null);
-        if (_firstTokenSeconds is { } first && end is { } last && last - first > 0.05 && tokens > 1)
-        {
-            decodeTps = Math.Round((tokens - 1) / (last - first), 1);
-        }
-        double? prefillTps = _firstTokenSeconds is { } f && _generateStartSeconds is { } g && f - g > 0.001 && PromptTokens > 0
-            ? Math.Round(PromptTokens / (f - g), 0)
-            : null;
+        double? decodeTps = DecodeTps();
+        double? prefillTps = PrefillTps();
         return new JsonObject
         {
             ["id"] = Id,
@@ -253,6 +300,8 @@ public sealed class RequestTrace
             ["ttft_seconds"] = _firstTokenSeconds is { } t && _generateStartSeconds is { } s ? Math.Round(t - s, 3) : null,
             ["decode_tps"] = decodeTps,
             ["prefill_tps"] = prefillTps,
+            ["prompt_length"] = _promptLength > 0 ? _promptLength : null,
+            ["prompt_read"] = _promptRead > 0 ? _promptRead : null,
             ["finish_reason"] = FinishReason,
         };
     }

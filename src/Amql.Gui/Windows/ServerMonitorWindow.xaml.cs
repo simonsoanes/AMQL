@@ -252,6 +252,7 @@ public partial class ServerMonitorWindow : Window
             Requests = m.Requests.ToString("N0") + (m.Errors > 0 ? $" ({m.Errors} failed)" : ""),
             TokensOut = m.CompletionTokens.ToString("N0"),
             Decode = m.MeanDecodeTps is { } t ? $"{t:0.#} tok/s" : "–",
+            Prefill = m.MeanPrefillTps is { } p ? $"{p:N0} tok/s" : "–",
             LastUsed = m.LastUsed is { } u ? Ago(u) : "never",
         }).ToList();
 
@@ -261,10 +262,7 @@ public partial class ServerMonitorWindow : Window
         {
             Model = a.Model ?? "(routing)",
             Endpoint = a.Path,
-            Progress = $"{a.Seconds:0.0} s" +
-                       (a.CompletionTokens > 0 ? $" · {a.CompletionTokens} tokens" : " · reading the prompt") +
-                       (a.DecodeTps is { } d ? $" · {d:0.#} tok/s" : "") +
-                       (a.TtftSeconds is { } f ? $" · first token after {f:0.00} s" : ""),
+            Progress = a.Progress(),
         }).ToList();
 
         // Recent
@@ -279,6 +277,7 @@ public partial class ServerMonitorWindow : Window
             CompletionTokens = r.CompletionTokens > 0 ? r.CompletionTokens.ToString("N0") : "",
             Ttft = r.TtftSeconds is { } t ? $"{t:0.00} s" : "",
             Decode = r.DecodeTps is { } d ? $"{d:0.#} tok/s" : "",
+            Prefill = r.PrefillTps is { } p ? $"{p:N0} tok/s" : "",
             Duration = Format.Duration(TimeSpan.FromSeconds(r.Seconds)),
         }).ToList();
     }

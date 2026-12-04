@@ -101,7 +101,8 @@
                             <DataGridTextColumn Header="State" Binding="{Binding State}" Width="*"/>
                             <DataGridTextColumn Header="Requests" Binding="{Binding Requests}" Width="*"/>
                             <DataGridTextColumn Header="Tokens out" Binding="{Binding TokensOut}" Width="*"/>
-                            <DataGridTextColumn Header="Avg decode" Binding="{Binding Decode}" Width="*"/>
+                            <DataGridTextColumn Header="Avg prompt (last 5)" Binding="{Binding Prefill}" Width="*"/>
+                            <DataGridTextColumn Header="Avg decode (last 5)" Binding="{Binding Decode}" Width="*"/>
                             <DataGridTextColumn Header="Last used" Binding="{Binding LastUsed}" Width="*"/>
                         </DataGrid.Columns>
                     </DataGrid>
@@ -157,6 +158,7 @@
                             <DataGridTextColumn Header="In" Binding="{Binding PromptTokens}" Width="*"/>
                             <DataGridTextColumn Header="Out" Binding="{Binding CompletionTokens}" Width="*"/>
                             <DataGridTextColumn Header="First token" Binding="{Binding Ttft}" Width="*"/>
+                            <DataGridTextColumn Header="Prompt" Binding="{Binding Prefill}" Width="*"/>
                             <DataGridTextColumn Header="Decode" Binding="{Binding Decode}" Width="*"/>
                             <DataGridTextColumn Header="Total" Binding="{Binding Duration}" Width="*"/>
                         </DataGrid.Columns>

@@ -1308,6 +1308,9 @@ internal sealed partial class GenerationRun
     /// <summary>The finished reply, once <see cref="Next"/> has returned null.</summary>
     public GenerationResult? Result { get; private set; }
 
+    /// <summary>The request this reply serves, for the monitor (taken on the request's own flow).</summary>
+    public RequestTrace? Trace { get; } = ServerStats.Current;
+
     public GenerationRun(TextGenerator g, int[] prompt, GenerationParams p, Action<string>? onDelta,
         CancellationToken cancel, int? logprobsTopK)
     {
@@ -2815,6 +2818,7 @@ internal sealed partial class BatchScheduler : IDisposable
     /// if the request is cancelled.</summary>
     private float[] Read(Job job, GpuSequence seq, int[] prompt, int to, List<Job> active)
     {
+        job.Run.Trace?.ReadStarted(prompt.Length);
         while (true)
         {
             int at = seq.Position;
@@ -2825,6 +2829,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 n = cut.Start - at;
             }
             var logits = Device(() => _engine.Prefill(seq, prompt.AsSpan(at, n)));
+            job.Run.Trace?.Read(seq.Position - at);
             if (seq.Position >= to)
             {
                 return logits;

@@ -220,10 +220,7 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
         _active.Text = generating == 0
             ? "Nothing is running."
             : string.Join("\n", s.Active.Select(a =>
-                $"{a.Model ?? "(routing)"}  {a.Path}  {a.Seconds:0.0} s" +
-                (a.CompletionTokens > 0 ? $" · {a.CompletionTokens} tokens" : " · reading the prompt") +
-                (a.DecodeTps is { } d ? $" · {d:0.#} tok/s" : "") +
-                (a.TtftSeconds is { } f ? $" · first token after {f:0.00} s" : "")));
+                $"{a.Model ?? "(routing)"}  {a.Path}  {a.Progress()}"));
         ShowRecent(s.Recent);
     }
 
@@ -236,6 +233,7 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
             ["State"] = m => m.Active > 0 ? $"● Busy ({m.Active})" : "○ Idle",
             ["Requests"] = m => m.Requests.ToString("N0") + (m.Errors > 0 ? $" ({m.Errors} failed)" : ""),
             ["Tokens out"] = m => m.CompletionTokens.ToString("N0"),
+            ["Avg prompt"] = m => m.MeanPrefillTps is { } p ? $"{p:N0} tok/s" : "–",
             ["Avg decode"] = m => m.MeanDecodeTps is { } t ? $"{t:0.#} tok/s" : "–",
             ["Last used"] = m => m.LastUsed is { } u ? Ago(u) : "never",
         });
@@ -252,6 +250,7 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
             ["In"] = r => r.PromptTokens > 0 ? r.PromptTokens.ToString("N0") : "",
             ["Out"] = r => r.CompletionTokens > 0 ? r.CompletionTokens.ToString("N0") : "",
             ["First token"] = r => r.TtftSeconds is { } t ? $"{t:0.00} s" : "",
+            ["Prompt"] = r => r.PrefillTps is { } p ? $"{p:N0} tok/s" : "",
             ["Decode"] = r => r.DecodeTps is { } d ? $"{d:0.#} tok/s" : "",
             ["Total"] = r => Format.Duration(TimeSpan.FromSeconds(r.Seconds)),
         });

@@ -227,6 +227,7 @@ public sealed class ModelStatus
     public long PromptTokens { get; set; }
     public long CompletionTokens { get; set; }
     public double? MeanDecodeTps { get; set; }
+    public double? MeanPrefillTps { get; set; }
     public DateTime? LastUsed { get; set; }
     public int Active { get; set; }
     public int? ContextLength { get; set; }
@@ -248,5 +249,18 @@ public sealed class RequestStatus
     public double? TtftSeconds { get; set; }
     public double? DecodeTps { get; set; }
     public double? PrefillTps { get; set; }
+    public int? PromptLength { get; set; }
+    public int? PromptRead { get; set; }
     public string? FinishReason { get; set; }
+
+    /// <summary>How far a request in flight has got: reading the prompt (with its speed), then writing.</summary>
+    public string Progress() =>
+        $"{Seconds:0.0} s" +
+        (CompletionTokens > 0
+            ? $" · {CompletionTokens} tokens" + (DecodeTps is { } d ? $" · {d:0.#} tok/s" : "") +
+              (TtftSeconds is { } f ? $" · first token after {f:0.00} s" : "") +
+              (PrefillTps is { } p ? $" · prompt read at {p:N0} tok/s" : "")
+            : " · reading the prompt" +
+              (PromptRead is { } read && PromptLength is { } len ? $" {read:N0} of {len:N0}" : "") +
+              (PrefillTps is { } q ? $" · {q:N0} tok/s" : ""));
 }
