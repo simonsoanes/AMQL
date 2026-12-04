@@ -75,7 +75,7 @@ public sealed partial class GpuEngine
                     Check(Native.amqe_copy_async(_engine, seq.MtpK, source.MtpK, (nuint)mtp, 3), "fork");
                     Check(Native.amqe_copy_async(_engine, seq.MtpV, source.MtpV, (nuint)mtp, 3), "fork");
                 }
-                Check(Native.amqe_copy_async(_engine, seq.MtpPending, source.MtpPending, (nuint)(_hidden * 4), 3), "fork");
+                Check(Native.amqe_copy_async(_engine, seq.MtpPending, source.MtpPending, (nuint)(MtpWidth * 4), 3), "fork");
                 seq.MtpValid = true;
             }
             seq.RopeDelta = source.RopeDelta;

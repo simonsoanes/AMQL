@@ -475,6 +475,28 @@ public sealed class SegmentFile : IDisposable
 
     public bool Contains(string name) => _byName.ContainsKey(name);
 
+    /// <summary>Names <paramref name="name"/> a tensor that is <paramref name="bytes"/> bytes of
+    /// <paramref name="of"/> from <paramref name="byteOffset"/> on, read as <paramref name="dtype"/>
+    /// [<paramref name="shape"/>]: one expert's rows of a packed expert tensor, say. It reads like any
+    /// tensor of the segment but is not in its header (so not listed, exported or hashed).</summary>
+    public void AddView(string name, string of, long byteOffset, long bytes, string dtype, long[] shape)
+    {
+        var source = GetTensor(of);
+        if (byteOffset < 0 || bytes <= 0 || byteOffset + bytes > source.Len)
+        {
+            throw new ContainerException($"a view of '{of}' at {byteOffset} for {bytes} bytes falls outside its {source.Len}");
+        }
+        if (_byName.TryGetValue(name, out var known))
+        {
+            if (known.Offset == source.Offset + byteOffset && known.Len == bytes)
+            {
+                return;
+            }
+            throw new ContainerException($"segment '{Path}' already has a tensor '{name}'");
+        }
+        _byName[name] = new SegmentTensor(name, dtype, shape, source.Offset + byteOffset, bytes);
+    }
+
     public SegmentTensor GetTensor(string name)
     {
         if (_byName.TryGetValue(name, out var tensor))

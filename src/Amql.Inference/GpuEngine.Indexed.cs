@@ -206,6 +206,29 @@ public sealed partial class GpuEngine
             seq.IxKeys[i] = keys;
             seq.IxBlocks[i] = blocks;
         }
+        if (_mtp?.Layer?.Index is { } mix)
+        {
+            // The drafter's layer keeps its own index rows, one per position like its KV rows.
+            var keys = Alloc(IndexKeyBytes(mix, capacity));
+            var blocks = Alloc(IndexBlockBytes(mix, capacity) + mix.Op.HeadDim * 4L);
+            if (seq.MtpIxKeys != IntPtr.Zero)
+            {
+                long used = IndexKeyBytes(mix, seq.Position), usedBlocks = IndexBlockBytes(mix, seq.Position);
+                if (used > 0)
+                {
+                    Check(Native.amqe_copy_async(_engine, keys, seq.MtpIxKeys, (nuint)used, 3), "index grow");
+                }
+                if (usedBlocks > 0)
+                {
+                    Check(Native.amqe_copy_async(_engine, blocks, seq.MtpIxBlocks, (nuint)usedBlocks, 3), "index grow");
+                }
+                Check(Native.amqe_sync(_engine), "index grow");
+                Free(seq.MtpIxKeys);
+                Free(seq.MtpIxBlocks);
+            }
+            seq.MtpIxKeys = keys;
+            seq.MtpIxBlocks = blocks;
+        }
         seq.IxCapacity = capacity;
         EnsureIndexScores(capacity);
     }
@@ -231,6 +254,18 @@ public sealed partial class GpuEngine
             if (blocks > 0)
             {
                 Check(Native.amqe_copy_async(_engine, seq.IxBlocks![i], source.IxBlocks![i], (nuint)blocks, 3), "fork");
+            }
+        }
+        if (_mtp?.Layer?.Index is { } mix && source.MtpIxKeys != IntPtr.Zero && seq.MtpIxKeys != IntPtr.Zero)
+        {
+            long keys = IndexKeyBytes(mix, at), blocks = IndexBlockBytes(mix, at);
+            if (keys > 0)
+            {
+                Check(Native.amqe_copy_async(_engine, seq.MtpIxKeys, source.MtpIxKeys, (nuint)keys, 3), "fork");
+            }
+            if (blocks > 0)
+            {
+                Check(Native.amqe_copy_async(_engine, seq.MtpIxBlocks, source.MtpIxBlocks, (nuint)blocks, 3), "fork");
             }
         }
     }
@@ -322,16 +357,16 @@ public sealed partial class GpuEngine
     /// <paramref name="hIn"/> is the attention's input, normed by <paramref name="inNorm"/> when given.
     /// </summary>
     private void IndexedAttention(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr hIn,
-        (IntPtr, IntPtr, float, float, int)? inNorm, int qkvWidth)
+        (IntPtr, IntPtr, float, float, int)? inNorm, int qkvWidth, KvTarget? kv = null)
     {
-        IndexedPrep(l, i, seqs, rows, qkvWidth);
-        IndexSelect(l, i, seqs, rows, hIn, inNorm);
-        BlockAttention(l, i, seqs, rows, _ixSel, _ctx);
+        IndexedPrep(l, i, seqs, rows, qkvWidth, kv);
+        IndexSelect(l, i, seqs, rows, hIn, inNorm, kv);
+        BlockAttention(l, i, seqs, rows, _ixSel, _ctx, kv);
     }
 
     /// <summary>The attention's q/k/v prep from <c>_proj</c> (norms, rotary, the KV rows appended),
     /// as for any attention, before the attention over the block lists.</summary>
-    private void IndexedPrep(LayerDevice l, int i, GpuSequence[] seqs, int rows, int qkvWidth)
+    private void IndexedPrep(LayerDevice l, int i, GpuSequence[] seqs, int rows, int qkvWidth, KvTarget? kv = null)
     {
         var attn = l.Plan.Attention!;
         bool batch = seqs.Length > 1;
@@ -348,7 +383,7 @@ public sealed partial class GpuEngine
         {
             var seq = seqs[0];
             Check(Native.amqe_attn_prep(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads,
-                attn.HeadDim, attn.OutputGate ? 1 : 0, _q, _gate, seq.K[i], seq.V[i], seq.Pos,
+                attn.HeadDim, attn.OutputGate ? 1 : 0, _q, _gate, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], kv?.Pos ?? seq.Pos,
                 qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
                 InvFreq(l, seq), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, rope, l.VNormEps), "attn prep");
         }
@@ -399,7 +434,7 @@ public sealed partial class GpuEngine
     /// <summary>The indexer over the rows: its prep (queries, keys, the blocks they complete)
     /// and each row's block list into <c>_ixSel</c> ([rows x topK]).</summary>
     private void IndexSelect(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr hIn,
-        (IntPtr, IntPtr, float, float, int)? inNorm)
+        (IntPtr, IntPtr, float, float, int)? inNorm, KvTarget? kv = null)
     {
         var ix = l.Index!;
         var op = ix.Op;
@@ -424,16 +459,16 @@ public sealed partial class GpuEngine
         }
         var seq = seqs[0];
         Check(IndexNative.amqe_index_prep(_engine, _ixProj, ix.Width, rows, op.Heads, hd, _ixQ,
-            seq.IxKeys![i], seq.IxBlocks![i], seq.Pos, ix.Ratio, ix.QNormW, ix.KNormW, op.NormWeightOffset, eps,
+            kv?.IxKeys ?? seq.IxKeys![i], kv?.IxBlocks ?? seq.IxBlocks![i], kv?.Pos ?? seq.Pos, ix.Ratio, ix.QNormW, ix.KNormW, op.NormWeightOffset, eps,
             IndexFreq(ix, seq), ix.RopePairs, ix.RopeScale, op.RopeInterleaved ? 1 : 0, rope), "index prep");
         for (int r0 = 0; r0 < rows; r0 += _ixScoreRows)
         {
             int n = Math.Min(_ixScoreRows, rows - r0);
             Check(IndexNative.amqe_index_select(_engine, _ixQ + (nint)((long)r0 * op.Heads * hd * 4), op.Heads, hd,
-                seq.IxBlocks[i], IntPtr.Zero, seq.Pos, IntPtr.Zero, r0, n, ix.Ratio, ix.TopK, scale,
+                kv?.IxBlocks ?? seq.IxBlocks![i], IntPtr.Zero, kv?.Pos ?? seq.Pos, IntPtr.Zero, r0, n, ix.Ratio, ix.TopK, scale,
                 _ixScores, _ixLd, _ixSel + (nint)((long)r0 * ix.TopK * 4)), "index select");
         }
-        if (_probeFrom >= 0 && BlockListProbe is { } probe)
+        if (_probeFrom >= 0 && kv is null && BlockListProbe is { } probe)
         {
             // Prompt chunks only: never inside a captured graph.
             var lists = new int[rows * ix.TopK];
@@ -449,7 +484,7 @@ public sealed partial class GpuEngine
 
     /// <summary>The layer's attention (of the heads this engine holds) over each row's block
     /// list in <paramref name="sel"/>, from <c>_q</c> (and <c>_gate</c>) into <paramref name="ctx"/>.</summary>
-    private void BlockAttention(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr sel, IntPtr ctx)
+    private void BlockAttention(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr sel, IntPtr ctx, KvTarget? kv = null)
     {
         var attn = l.Plan.Attention!;
         var ix = attn.Indexer!;   // its geometry: a node attending under another's selection holds no indexer
@@ -468,8 +503,8 @@ public sealed partial class GpuEngine
         {
             int n = Math.Min(_ixAttnRows, rows - r0);
             nint at = (nint)(r0 * qRow);
-            Check(IndexNative.amqe_block_attention(_engine, _q + at, seq.K[i], seq.V[i], IntPtr.Zero, IntPtr.Zero,
-                attn.OutputGate ? _gate + at : IntPtr.Zero, ctx + at, seq.Pos, IntPtr.Zero, r0, n,
+            Check(IndexNative.amqe_block_attention(_engine, _q + at, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], IntPtr.Zero, IntPtr.Zero,
+                attn.OutputGate ? _gate + at : IntPtr.Zero, ctx + at, kv?.Pos ?? seq.Pos, IntPtr.Zero, r0, n,
                 attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap,
                 sel + (nint)((long)r0 * topK * 4), topK, ratio, _ixPart), "block attention");
         }

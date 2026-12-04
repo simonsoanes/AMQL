@@ -21,6 +21,12 @@ public class ArchZooTests
         var data = new TheoryData<string>();
         foreach (var dir in Directory.EnumerateDirectories(Zoo).Order(StringComparer.Ordinal))
         {
+            // A golden for a prompt with images in it (its rows' features come from the
+            // tower) is held by the vision tests, not by these text-only sweeps.
+            if (File.ReadAllText(Path.Combine(dir, "golden.json")).Contains("\"grid_thw\"", StringComparison.Ordinal))
+            {
+                continue;
+            }
             data.Add(Path.GetFileName(dir));
         }
         return data;
@@ -158,7 +164,9 @@ public class ArchZooTests
         using (var original = Amql.Safetensors.ModelDirectory.Open(source))
         using (var exported = Amql.Safetensors.ModelDirectory.Open(exportDir))
         {
-            Assert.Equal(original.TensorNames.Order(StringComparer.Ordinal), exported.TensorNames.Order(StringComparer.Ordinal));
+            // What the import leaves out (a drafter's mtp.* tensors) is not exported.
+            Assert.Equal(original.TensorNames.Where(n => !n.StartsWith("mtp.", StringComparison.Ordinal)).Order(StringComparer.Ordinal),
+                exported.TensorNames.Order(StringComparer.Ordinal));
         }
         using (var a = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(source, "config.json"))))
         using (var b = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(exportDir, "config.json"))))

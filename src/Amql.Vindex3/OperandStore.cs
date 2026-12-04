@@ -136,6 +136,14 @@ public sealed class OperandStore : IDisposable
         return OpenSegment(path).Contains(tensorName);
     }
 
+    /// <summary>A tensor of <paramref name="objectId"/> read as a contiguous byte range of another
+    /// (see <see cref="SegmentFile.AddView"/>), for this store's reads.</summary>
+    public void AddView(string objectId, string name, string of, long byteOffset, long bytes, Dtype dtype, long[] shape)
+    {
+        var (_, segment, _) = Locate(objectId, of);
+        segment.AddView(name, of, byteOffset, bytes, dtype.Label(), shape);
+    }
+
     /// <summary>A tensor's dtype, shape and stored bytes from its segment header alone (no payload read).</summary>
     public (Dtype Dtype, long[] Shape, long Bytes) TensorInfo(string objectId, string tensorName)
     {

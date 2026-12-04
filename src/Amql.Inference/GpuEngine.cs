@@ -70,6 +70,17 @@ public sealed partial class GpuEngine : IDisposable
     private readonly MtpDevice? _mtp;
     private readonly IntPtr _hfin, _cat, _mtpH, _mtpLogits, _mtpTok, _drafts, _hostDrafts;
 
+    /// <summary>The multi-stream drafter's head input (its mixer's read of <c>_mtpH</c>) and a
+    /// stream gate of 1 per row and stream (its embedding joins every stream whole).</summary>
+    private readonly IntPtr _mtpRead, _mtpOnes;
+
+    /// <summary>What the drafter reads of a main row, in floats: the residual's streams before the
+    /// final mixer (the multi-stream drafter), else the final-normed hidden state.</summary>
+    private int MtpWidth => _mtp is { Streams: true } ? _resWidth : _hidden;
+
+    /// <summary>What the shared head reads for a draft: the drafter's normed hidden state, or its mixer's read.</summary>
+    private IntPtr MtpHeadInput => _mtp is { Streams: true } ? _mtpRead : _mtpH;
+
     /// <summary>The most drafts one <see cref="Draft"/> proposes; a verify is
     /// the chosen token and up to this many drafts, within the 8-row GEMV.</summary>
     public const int MaxDrafts = 7;
@@ -250,8 +261,8 @@ public sealed partial class GpuEngine : IDisposable
             FinishDeferredReads();
             if (_mtp?.Layer is { } mtpLayer)
             {
-                _projWidth = Math.Max(_projWidth, mtpLayer.Qkv!.Rows);
-                _projWidth = Math.Max(_projWidth, mtpLayer.Up!.Rows);
+                _projWidth = Math.Max(_projWidth, mtpLayer.Qkv?.Rows ?? 0);
+                _projWidth = Math.Max(_projWidth, mtpLayer.Up?.Rows ?? 0);   // a routed FFN has none: its experts use the routed scratch
             }
             int projWidth = _projWidth, qWidth = _qWidth, ctxWidth = _ctxWidth, convWidth = _convWidth, gdnWidth = _gdnWidth,
                 ffnWidth = _ffnWidth, keyWidth = _keyWidth, vHeads = _vHeads;
@@ -320,9 +331,17 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (HasDrafter)
             {
-                _hfin = Alloc(rows * _hidden * 4);
-                _cat = Alloc(_mtp is null ? 16 : rows * 2 * _hidden * 4);
-                _mtpH = Alloc(_hidden * 4);
+                _hfin = Alloc(rows * MtpWidth * 4L);
+                // One-stream form: [embedding ; hidden] rows. Streams: the normed embeddings, the
+                // normed streams and the embeddings' projection.
+                _cat = Alloc(_mtp is null ? 16 : _mtp.Streams ? rows * (MtpWidth + 2L * _hidden) * 4 : rows * 2L * _hidden * 4);
+                _mtpH = Alloc(MtpWidth * 4);
+                if (_mtp is { Streams: true })
+                {
+                    _mtpRead = Alloc(_hidden * 4);
+                    _mtpOnes = Alloc(rows * (long)_streams * 4);
+                    Upload(_mtpOnes, Enumerable.Repeat(1f, (int)(rows * _streams)).ToArray());
+                }
                 _mtpLogits = Alloc((long)_vocab * 4);
                 _mtpTok = Alloc((MaxDrafts + 1) * 4);
                 // The drafts, then the drafter's share of its softmax on each; on the host, the token drafted from too.
@@ -839,7 +858,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (HasDrafter)
         {
-            seq.MtpPending = Alloc(_hidden * 4);
+            seq.MtpPending = Alloc(MtpWidth * 4);
         }
         _sequences.Add(seq);
         if (_kvAllF16)
@@ -884,7 +903,7 @@ public sealed partial class GpuEngine : IDisposable
                      .Concat(seq.SnapNgramTok ?? []).Concat(seq.SnapNgramConv ?? [])
                      .Concat(seq.MarkWinK ?? []).Concat(seq.MarkWinV ?? [])
                      .Concat(seq.IxKeys ?? []).Concat(seq.IxBlocks ?? [])
-                     .Concat([seq.Pos, seq.WinPos, seq.MtpK, seq.MtpV, seq.MtpPos, seq.MtpPending, seq.MarkMtpPending, seq.RopeAxes]))
+                     .Concat([seq.Pos, seq.WinPos, seq.MtpK, seq.MtpV, seq.MtpPos, seq.MtpPending, seq.MarkMtpPending, seq.RopeAxes, seq.MtpIxKeys, seq.MtpIxBlocks]))
         {
             if (ptr != IntPtr.Zero)
             {
@@ -1008,9 +1027,9 @@ public sealed partial class GpuEngine : IDisposable
             // state at the mark's last position waits for the token after it.
             if (seq.MarkMtpPending == IntPtr.Zero)
             {
-                seq.MarkMtpPending = Alloc(_hidden * 4);
+                seq.MarkMtpPending = Alloc(MtpWidth * 4);
             }
-            Check(Native.amqe_copy_async(_engine, seq.MarkMtpPending, seq.MtpPending, (nuint)(_hidden * 4), 3), "mark");
+            Check(Native.amqe_copy_async(_engine, seq.MarkMtpPending, seq.MtpPending, (nuint)(MtpWidth * 4), 3), "mark");
             seq.MarkMtpValid = seq.MtpValid;
         }
         Check(Native.amqe_sync(_engine), "mark");
@@ -1059,7 +1078,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (_mtp is not null && seq.MarkMtpPending != IntPtr.Zero)
         {
-            Check(Native.amqe_copy_async(_engine, seq.MtpPending, seq.MarkMtpPending, (nuint)(_hidden * 4), 3), "rewind");
+            Check(Native.amqe_copy_async(_engine, seq.MtpPending, seq.MarkMtpPending, (nuint)(MtpWidth * 4), 3), "rewind");
             seq.MtpValid = seq.MarkMtpValid;
         }
         else
@@ -1466,7 +1485,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (_mtp is not null)
         {
-            bytes += 2L * MtpKvBytes(seq.KvCapacity, seq) + 2L * _hidden * 4;
+            bytes += 2L * MtpKvBytes(seq.KvCapacity, seq) + 2L * MtpWidth * 4;
         }
         else if (_drafter is not null && seq.MtpPending != IntPtr.Zero)
         {
@@ -1517,7 +1536,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (_mtp is not null)
         {
-            bytes += 2 * MtpKvBytes(at, seq) + _hidden * 4L;
+            bytes += 2 * MtpKvBytes(at, seq) + MtpWidth * 4L;
         }
         return bytes;
     }
@@ -1612,7 +1631,7 @@ public sealed partial class GpuEngine : IDisposable
                 Out(seq.MtpV, MtpKvBytes(at, seq));
                 if (seq.MarkMtpPending != IntPtr.Zero)
                 {
-                    Out(seq.MarkMtpPending, _hidden * 4L);
+                    Out(seq.MarkMtpPending, MtpWidth * 4L);
                 }
                 else
                 {
@@ -1717,8 +1736,8 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     In(seq.MtpK, MtpKvBytes(at, seq));
                     In(seq.MtpV, MtpKvBytes(at, seq));
-                    seq.MarkMtpPending = Alloc(_hidden * 4);
-                    In(seq.MarkMtpPending, _hidden * 4L);
+                    seq.MarkMtpPending = Alloc(MtpWidth * 4);
+                    In(seq.MarkMtpPending, MtpWidth * 4L);
                     seq.MarkMtpValid = head[4] != 0;
                 }
             }
@@ -2044,14 +2063,14 @@ public sealed partial class GpuEngine : IDisposable
         {
             if (rows > 1)
             {
-                MtpPass(seq, rows - 1, _tokens + 4, _hfin, _hfin + _hidden * 4, 0, hostTokens: HostTokens(4));
+                MtpPass(seq, rows - 1, _tokens + 4, _hfin, _hfin + MtpWidth * 4, 0, hostTokens: HostTokens(4));
             }
         }
         else
         {
             MtpPass(seq, rows, _tokens, seq.MtpPending, _hfin, from - 1, hostTokens: HostTokens(0));
         }
-        Check(Native.amqe_copy_async(_engine, seq.MtpPending, _hfin + (nint)((long)(rows - 1) * _hidden * 4), (nuint)(_hidden * 4), 3), "mtp");
+        Check(Native.amqe_copy_async(_engine, seq.MtpPending, _hfin + (nint)((long)(rows - 1) * MtpWidth * 4), (nuint)(MtpWidth * 4), 3), "mtp");
     }
 
     /// <summary>One drafter pass over <paramref name="rows"/> pairs at
@@ -2067,6 +2086,11 @@ public sealed partial class GpuEngine : IDisposable
         IntPtr draftTo = default, IntPtr nextToken = default, IntPtr hostTokens = default)
     {
         var m = _mtp!;
+        if (m.Streams)
+        {
+            MtpStreamsPass(m, seq, rows, tokens, hidden0, hiddenRest, pos, draftTo, nextToken, hostTokens);
+            return;
+        }
         int h = _hidden;
         long ld = 2L * h;
         EmbedRows(tokens, hostTokens, rows, _hn, "mtp embed");   // amqe_embed over the device table, or rows read on the host
@@ -2077,7 +2101,7 @@ public sealed partial class GpuEngine : IDisposable
             Check(Native.amqe_norm(_engine, hiddenRest, h, _cat + (nint)(ld * 4) + h * 4, ld, rows - 1, h,
                 m.PreHidden.W, m.PreHidden.Off, m.PreHidden.B, m.PreHidden.Eps, m.PreHidden.Kind), "mtp norm");
         }
-        Linear(m.Fc, _cat, (int)ld, rows, _x, h, IntPtr.Zero);
+        Linear(m.Fc!, _cat, (int)ld, rows, _x, h, IntPtr.Zero);
         if (m.Layer is not null)
         {
             Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
@@ -2088,6 +2112,40 @@ public sealed partial class GpuEngine : IDisposable
             Check(Native.amqe_norm(_engine, _x + (nint)((long)(rows - 1) * h * 4), h, _mtpH, h, 1, h,
                 m.Norm.W, m.Norm.Off, m.Norm.B, m.Norm.Eps, m.Norm.Kind), "mtp norm");
             DraftHeadRows();   // the shared head's first DraftVocab rows; a divided head's over the links
+            Check(Native.amqe_draft_pick(_engine, _mtpLogits, DraftVocab, draftTo, nextToken, draftTo + MaxDrafts * 4), "mtp argmax");
+        }
+    }
+
+    /// <summary><see cref="MtpPass"/> for the multi-stream drafter (<see cref="MtpDevice.Streams"/>): row r's
+    /// streams are <c>fc_hidden</c> of each of its hidden streams (normed over all of them together)
+    /// plus <c>fc_embedding</c> of its token's normed embedding, then the drafter's layer over them.
+    /// A draft keeps the last row's streams in <c>_mtpH</c> for the next and reads them through the
+    /// drafter's mixer into <c>_mtpRead</c> for the head.</summary>
+    private void MtpStreamsPass(MtpDevice m, GpuSequence seq, int rows, IntPtr tokens, IntPtr hidden0, IntPtr hiddenRest, int pos,
+        IntPtr draftTo, IntPtr nextToken, IntPtr hostTokens)
+    {
+        int h = _hidden, w = _resWidth;
+        IntPtr normedEmbed = _cat, normedStreams = _cat + (nint)((long)rows * h * 4), embed = normedStreams + (nint)((long)rows * w * 4);
+        EmbedRows(tokens, hostTokens, rows, _hn, "mtp embed");
+        Check(Native.amqe_norm(_engine, _hn, h, normedEmbed, h, rows, h, m.PreEmbed.W, m.PreEmbed.Off, m.PreEmbed.B, m.PreEmbed.Eps, m.PreEmbed.Kind), "mtp norm");
+        Linear(m.FcEmbed!, normedEmbed, h, rows, embed, h, IntPtr.Zero, what: "mtp embedding");
+        Check(Native.amqe_norm(_engine, hidden0, w, normedStreams, w, 1, w, m.PreHidden.W, m.PreHidden.Off, m.PreHidden.B, m.PreHidden.Eps, m.PreHidden.Kind), "mtp norm");
+        if (rows > 1)
+        {
+            Check(Native.amqe_norm(_engine, hiddenRest, w, normedStreams + (nint)((long)w * 4), w, rows - 1, w,
+                m.PreHidden.W, m.PreHidden.Off, m.PreHidden.B, m.PreHidden.Eps, m.PreHidden.Kind), "mtp norm");
+        }
+        // Every stream of every row through the same projection: [rows x streams] rows of hidden.
+        Linear(m.FcHidden!, normedStreams, h, rows * _streams, _x, h, IntPtr.Zero, what: "mtp hidden");
+        Check(Native.amqe_hyper_write(_engine, _x, w, embed, _mtpOnes, rows, _streams, h), "mtp streams");
+        Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
+        Check(Native.amqe_set_int(_engine, seq.MtpPos + 12, seq.RopeDelta), "mtp rope offset");
+        Layer(m.Layer!, -1, new[] { seq }, rows, new KvTarget(seq.MtpK, seq.MtpV, seq.MtpPos, pos, seq.MtpIxKeys, seq.MtpIxBlocks), snap: false);
+        if (draftTo != IntPtr.Zero)
+        {
+            Check(Native.amqe_copy_async(_engine, _mtpH, _x + (nint)((long)(rows - 1) * w * 4), (nuint)(w * 4), 3), "mtp streams");
+            HyperRead(m.Mixer!, _mtpH, 1, _mtpRead, _hyInj);
+            DraftHeadRows();
             Check(Native.amqe_draft_pick(_engine, _mtpLogits, DraftVocab, draftTo, nextToken, draftTo + MaxDrafts * 4), "mtp argmax");
         }
     }
@@ -2615,8 +2673,13 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (hidden)
         {
-            // Every row's final-normed hidden state, for the drafter.
-            if (_finalMixer is not null)
+            // Every row's final-normed hidden state, for the drafter; the streams themselves for one
+            // that reads them.
+            if (_mtp is { Streams: true })
+            {
+                Check(Native.amqe_copy_async(_engine, _hfin, _x, (nuint)((long)rows * _resWidth * 4), 3), "mtp streams");
+            }
+            else if (_finalMixer is not null)
             {
                 HyperRead(_finalMixer, _x, rows, _hfin, _hyInj);
             }
@@ -3079,7 +3142,10 @@ public sealed partial class GpuEngine : IDisposable
 
     /// <summary>The drafter's attention target: its own KV cache and position
     /// in place of the sequence's layer <c>i</c>.</summary>
-    private readonly record struct KvTarget(IntPtr K, IntPtr V, IntPtr Pos, int HostPos);
+    /// <summary>A cache other than the sequence's own for one layer (a drafter's): keys and values,
+    /// the position block, the first row's position on the host, and a block-sparse indexer's keys
+    /// and blocks (zero without one).</summary>
+    private readonly record struct KvTarget(IntPtr K, IntPtr V, IntPtr Pos, int HostPos, IntPtr IxKeys = default, IntPtr IxBlocks = default);
 
     /// <summary>One layer over the rows in <c>_x</c> (in place). With
     /// <paramref name="kv"/> its attention reads and writes that cache instead
@@ -3159,11 +3225,11 @@ public sealed partial class GpuEngine : IDisposable
             if (indexed)
             {
                 // Block-sparse: the indexer picks each row's blocks (GpuEngine.Indexed.cs).
-                if (kv is not null)
+                if (kv is { IxKeys: 0 } || (kv is not null && batch))
                 {
-                    throw new InvalidOperationException("block-sparse attention reads the sequence's own caches");
+                    throw new InvalidOperationException("block-sparse attention over another cache needs its indexer's, and one sequence");
                 }
-                IndexedAttention(l, i, seqs, rows, hIn, inNorm, qkvWidth);
+                IndexedAttention(l, i, seqs, rows, hIn, inNorm, qkvWidth, kv);
             }
             else if (batch)
             {
@@ -3813,14 +3879,29 @@ public sealed partial class GpuEngine : IDisposable
     private sealed class MtpDevice
     {
         public required LayerDevice? Layer;
-        public required DeviceMatrix Fc;
+        public DeviceMatrix? Fc;
         public required (IntPtr W, IntPtr B, float Off, float Eps, int Kind) PreEmbed, PreHidden, Norm;
         public required int KvDim;
+
+        /// <summary>The multi-stream form (a stack under a gated residual, Qwen4's): the drafter reads
+        /// the residual's streams before the final mixer, each through the same <see cref="FcHidden"/>
+        /// after one norm over all of them (<see cref="PreHidden"/>), plus the next token's embedding
+        /// through <see cref="PreEmbed"/> and <see cref="FcEmbed"/> added to every stream; its layer
+        /// is the stack's full-attention layer over those streams, and its own <see cref="Mixer"/>
+        /// narrows them for the shared head. The streams before that mixer are what the next draft
+        /// reads. Null in the one-stream form.</summary>
+        public DeviceMatrix? FcEmbed, FcHidden;
+        public HyperDevice? Mixer;
+        public bool Streams => Mixer is not null;
 
         private const string Stack = "mtp.stack";
 
         public static MtpDevice? TryUpload(GpuEngine engine, WeightLoader weights, ComponentOpPlan plan)
         {
+            if (plan.FinalMixer is { } finalMixer)
+            {
+                return TryUploadStreams(engine, weights, plan, finalMixer);
+            }
             var fc = new OperandRef(Stack, "fc.weight");
             if (!weights.Contains(fc) || plan.FinalNorm is not { } finalNorm)
             {
@@ -3920,6 +4001,92 @@ public sealed partial class GpuEngine : IDisposable
                 Norm = engine.Norm(weights, Top("norm.weight")),
                 KvDim = a.KvDim,
             };
+        }
+        /// <summary>The multi-stream form (see <see cref="Streams"/>): null when the container's
+        /// drafter is not of it.</summary>
+        private static MtpDevice? TryUploadStreams(GpuEngine engine, WeightLoader weights, ComponentOpPlan plan, HyperConnectionOp finalMixer)
+        {
+            var names = new[] { "fc_embedding.weight", "fc_hidden.weight", "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight",
+                "layers.0.self_attn.q_proj.weight" };
+            if (names.Any(n => !weights.Contains(new OperandRef(Stack, n))))
+            {
+                return null;
+            }
+            // The drafter's layer is the stack's last full-attention layer over its own tensors
+            // (layers.0.* of the drafter), without the n-gram embedding the drafter has none of.
+            int trunk = plan.Layers.FindLastIndex(l => l.Attention is not null && l.MixerHyperConnection is not null);
+            if (trunk < 0)
+            {
+                return null;
+            }
+            string from = $"{trunk}.", to = "layers.0.";
+            OperandRef Rebind(OperandRef r) => r.TensorName.StartsWith(from, StringComparison.Ordinal)
+                ? new OperandRef(Stack, to + r.TensorName[from.Length..])
+                : throw new UnsupportedOperatorException($"MTP: cannot rebind {r.ObjectId}/{r.TensorName}");
+            string RebindPrefix(string prefix) => prefix.StartsWith(from, StringComparison.Ordinal) ? to + prefix[from.Length..] : prefix;
+            var source = plan.Layers[trunk];
+            var layer = PlanRebind.Copy(new LayerPlan
+            {
+                Attention = source.Attention, Ffn = source.Ffn,
+                MixerHyperConnection = source.MixerHyperConnection, FfnHyperConnection = source.FfnHyperConnection,
+            }, Rebind, RebindPrefix);
+            if (layer.Ffn?.Routed is { } routed)
+            {
+                ViewPackedExperts(weights.Store, routed);
+            }
+            var mixer = PlanRebind.Copy(finalMixer, r => new OperandRef(Stack, "hyper_connection_mixer." + r.TensorName), p => p);
+            int hidden = plan.HiddenSize, width = finalMixer.Width;
+            // Both norms are RMS over their whole width, with the stack's own weight offset.
+            NormOp Pre(string name, int w) => new()
+            {
+                Weight = new OperandRef(Stack, name), Kind = NormType.RmsNorm, Eps = finalMixer.Eps,
+                WeightOffset = finalMixer.NormWeightOffset, Width = w,
+            };
+            return new MtpDevice
+            {
+                Layer = engine.UploadLayer(weights, layer),
+                FcEmbed = engine.Matrix(weights, new OperandRef(Stack, "fc_embedding.weight"), hidden, hidden, project: true),
+                FcHidden = engine.Matrix(weights, new OperandRef(Stack, "fc_hidden.weight"), hidden, hidden, project: true),
+                PreEmbed = engine.Norm(weights, Pre("pre_fc_norm_embedding.weight", hidden)),
+                PreHidden = engine.Norm(weights, Pre("pre_fc_norm_hidden.weight", width)),
+                Norm = default,
+                Mixer = engine.UploadHyper(weights, mixer),
+                KvDim = layer.Attention!.KvDim,
+            };
+        }
+
+        /// <summary>A routed FFN's experts stored packed ([experts, 2 x intermediate, hidden] gate rows
+        /// then up rows, and [experts, hidden, intermediate]), as checkpoints ship them, read as the
+        /// one tensor per expert and role the FFN names: views of the packed bytes, nothing copied.</summary>
+        private static void ViewPackedExperts(OperandStore store, RoutedFfnOp routed)
+        {
+            string obj = Stack;
+            string gateFirst = routed.ExpertGatePrefix + "0." + routed.ExpertGateStem;
+            if (store.ContainsTensor(obj, gateFirst))
+            {
+                return;   // stored one per expert
+            }
+            string module = routed.ExpertGatePrefix;   // "layers.0.mlp.experts."
+            string gateUp = module + "gate_up_proj", down = module + "down_proj";
+            if (!store.ContainsTensor(obj, gateUp) || !store.ContainsTensor(obj, down))
+            {
+                return;   // the upload names what is missing
+            }
+            var (gDtype, gShape, gBytes) = store.TensorInfo(obj, gateUp);
+            var (dDtype, dShape, dBytes) = store.TensorInfo(obj, down);
+            int e = routed.NumExperts, inter = routed.ExpertIntermediateSize, h = routed.HiddenSize;
+            if (!gShape.SequenceEqual(new long[] { e, 2L * inter, h }) || !dShape.SequenceEqual(new long[] { e, h, inter }))
+            {
+                throw new ContainerException($"MTP: packed experts are [{string.Join(", ", gShape)}] and [{string.Join(", ", dShape)}], " +
+                    $"expected [{e}, {2 * inter}, {h}] and [{e}, {h}, {inter}]");
+            }
+            long gPer = gBytes / e, dPer = dBytes / e, half = gPer / 2;
+            for (int x = 0; x < e; x++)
+            {
+                store.AddView(obj, $"{routed.ExpertGatePrefix}{x}.{routed.ExpertGateStem}", gateUp, x * gPer, half, gDtype, [inter, h]);
+                store.AddView(obj, $"{routed.ExpertUpPrefix}{x}.{routed.ExpertUpStem}", gateUp, x * gPer + half, half, gDtype, [inter, h]);
+                store.AddView(obj, $"{routed.ExpertDownPrefix}{x}.{routed.ExpertDownStem}", down, x * dPer, dPer, dDtype, [h, inter]);
+            }
         }
     }
 
@@ -4574,6 +4741,7 @@ public sealed class GpuSequence
     // and whether its cache has kept up with every position (a batch step does
     // not update it).
     internal IntPtr MtpK, MtpV, MtpPos, MtpPending, MarkMtpPending;
+    internal IntPtr MtpIxKeys, MtpIxBlocks;   // the drafter layer's block-sparse indexer rows
     internal bool MtpValid, MarkMtpValid;
 
     /// <summary>The images of the prompt being read, by position in the sequence: set before

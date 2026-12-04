@@ -72,7 +72,22 @@ public sealed partial class GpuEngine
         var mixers = new List<int>();
         var what = new List<string>();
         const string mtp = "mtp.stack";
-        if (Has(mtp, "fc.weight"))
+        if (Has(mtp, "fc_hidden.weight") && full.FinalMixer is not null)
+        {
+            // The multi-stream form: its layer is a copy of the last attention layer's structure
+            // over its own weights, and it runs with the engine's scratch.
+            long weights = Stack(mtp);
+            long width = hidden * Math.Max(1, full.FinalMixer.Streams);
+            bytes += weights + rows * 4 * (2 * width + 2 * hidden + width);   // _hfin, _cat
+            int trunk = full.Layers.FindLastIndex(l => l.Attention is not null && l.MixerHyperConnection is not null);
+            if (trunk >= 0)
+            {
+                long kv = ShardPlanner.KvBytes(full.Layers[trunk].Attention!, options);
+                bytes += kv;
+                what.Add($"an MTP layer ({Gb(weights)} and its KV cache {Gb(kv)})");
+            }
+        }
+        else if (Has(mtp, "fc.weight"))
         {
             long weights = Stack(mtp);
             bytes += weights + rows * hidden * 4 * 3;   // its weights; _hfin and _cat (two rows' width)
@@ -152,6 +167,15 @@ public sealed partial class GpuEngine
         table.Launch(rows, output, _embedScale, _hasEmbedScale);
     }
 
+    /// <summary>For tests: the logits the last draft chose among (the head's first
+    /// <see cref="DraftVocab"/> rows).</summary>
+    public float[] LastDraftLogits()
+    {
+        var logits = new float[Math.Min(DraftVocab, _vocab)];
+        Download(logits, _mtpLogits);
+        return logits;
+    }
+
     /// <summary>The MTP layer's head: its normed hidden state (<c>_mtpH</c>) through the shared head's
     /// first <see cref="DraftVocab"/> rows into <c>_mtpLogits</c>. A divided head: the coordinator's
     /// own rows here, the rows of every other holder below the draft vocabulary over the links.</summary>
@@ -159,7 +183,7 @@ public sealed partial class GpuEngine
     {
         if (_shard?.Plan.Head is null)
         {
-            Linear(_head, _mtpH, _hidden, 1, _mtpLogits, _vocab, IntPtr.Zero, n: DraftVocab);
+            Linear(_head, MtpHeadInput, _hidden, 1, _mtpLogits, _vocab, IntPtr.Zero, n: DraftVocab);
             return;
         }
         var tp = _shard.Coordinator!;
@@ -169,18 +193,18 @@ public sealed partial class GpuEngine
         int own = Math.Min(plan.HeadRows(0).Count, vocab);   // the coordinator's rows start at 0
         if (holders.Length == 0)
         {
-            Linear(_head, _mtpH, _hidden, 1, _mtpLogits, _vocab, IntPtr.Zero, n: own);
+            Linear(_head, MtpHeadInput, _hidden, 1, _mtpLogits, _vocab, IntPtr.Zero, n: own);
             return;
         }
         tp.Call(new TpCall(TpCallKind.DraftHead, [], vocab));
         try
         {
-            Check(Native.amqe_copy_async(_engine, tp.SendData, _mtpH, (nuint)(_hidden * 4), 2), "tp draft head");
+            Check(Native.amqe_copy_async(_engine, tp.SendData, MtpHeadInput, (nuint)(_hidden * 4), 2), "tp draft head");
             Check(Native.amqe_sync(_engine), "tp draft head");
             tp.Send(TpWire.DraftHeadLayer, false, 1, holders);
             if (own > 0)
             {
-                Linear(_head, _mtpH, _hidden, 1, _mtpLogits, _vocab, IntPtr.Zero, n: own);
+                Linear(_head, MtpHeadInput, _hidden, 1, _mtpLogits, _vocab, IntPtr.Zero, n: own);
             }
             foreach (int node in holders)
             {
