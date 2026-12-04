@@ -18,8 +18,14 @@ namespace Amql.Hf;
 /// </summary>
 public static partial class ArchMapper
 {
+    /// <summary>A checkpoint of this family: its config declares the gated residual
+    /// (<c>hc_count</c>), whatever <c>model_type</c> it goes by (<c>qwen4_exp</c> for the
+    /// preview, <c>qwen4_moe</c> for the release).</summary>
     public static bool IsQwen4Exp(TextArchitectureFacts facts) =>
-        facts.ModelType is "qwen4_exp" or "qwen4_exp_text";
+        facts.ModelType is "qwen4_exp" or "qwen4_exp_text" ||
+        (facts.SourceConfig is { } root &&
+         (root.TryGetProperty("text_config", out var text) && text.ValueKind == JsonValueKind.Object ? text : root)
+             .TryGetProperty("hc_count", out var hc) && hc.ValueKind == JsonValueKind.Number);
 
     /// <summary>Families whose packed experts are known to be laid out as
     /// transformers' <c>Qwen3_5MoeExperts</c> / <c>Qwen4ExpTextExperts</c>:
@@ -56,7 +62,7 @@ public static partial class ArchMapper
         {
             return null;
         }
-        if (!GateThenUpPackedExperts.Contains(facts.ModelType))
+        if (!GateThenUpPackedExperts.Contains(facts.ModelType) && !IsQwen4Exp(facts))
         {
             return null; // refused by name when the roles are judged
         }

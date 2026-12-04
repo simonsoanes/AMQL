@@ -76,10 +76,10 @@ public static class ModelToContainer
         // tokenizer.json it is copied into the container root, so text
         // commands can run without an explicit --tokenizer.
         bool tokenizerCopied = false;
-        var tokenizerPath = Path.Combine(modelDir, "tokenizer.json");
-        if (File.Exists(tokenizerPath))
+        string? tokenizerDir = TokenizerDir(modelDir);
+        if (tokenizerDir is not null)
         {
-            File.Copy(tokenizerPath, Path.Combine(containerOut, "tokenizer.json"), overwrite: false);
+            File.Copy(Path.Combine(tokenizerDir, "tokenizer.json"), Path.Combine(containerOut, "tokenizer.json"), overwrite: false);
             tokenizerCopied = true;
         }
 
@@ -89,6 +89,15 @@ public static class ModelToContainer
         // loses its image/video processor settings — neither is recoverable
         // from the tensors, so the container is the only place to keep them.
         var ancillaryCopied = HfAncillaryFiles.CopyInto(modelDir, containerOut);
+        if (tokenizerDir is not null && tokenizerDir != modelDir)
+        {
+            // A tokenizer kept in a folder of its own brings the template and
+            // tokenizer config written for it, over the root's.
+            ancillaryCopied = ancillaryCopied
+                .Concat(HfAncillaryFiles.CopyInto(tokenizerDir, containerOut)
+                    .Select(f => Path.GetFileName(tokenizerDir) + "/" + f))
+                .ToList();
+        }
 
         // The config itself rides along too, as the base an export overwrites
         // with the container's judged facts: keys this build has no notion of
@@ -144,6 +153,22 @@ public static class ModelToContainer
         var encoding = result.Index.Representations.Values.FirstOrDefault()?.Encoding ?? "?";
         return new EncodeReport(modelName, containerOut, encoding, payload, tensors, tokenizerCopied,
             ancillaryCopied, result.Segments);
+    }
+
+    /// <summary>Where the checkpoint's <c>tokenizer.json</c> is: its root, or else the one
+    /// folder directly under it that holds one (a checkpoint whose own tokenizer is
+    /// code may ship a <c>tokenizer.json</c> and template for other tools beside it,
+    /// as Qwen4's <c>tokenizer-compat/</c>). Null when there is none, or more than one.</summary>
+    internal static string? TokenizerDir(string modelDir)
+    {
+        if (File.Exists(Path.Combine(modelDir, "tokenizer.json")))
+        {
+            return modelDir;
+        }
+        var found = Directory.EnumerateDirectories(modelDir)
+            .Where(d => File.Exists(Path.Combine(d, "tokenizer.json")))
+            .Take(2).ToList();
+        return found.Count == 1 ? found[0] : null;
     }
 
     private static Dictionary<string, string> RenamesFor(string modelDir, Bootstrap.ArchitectureDefinition architecture)
