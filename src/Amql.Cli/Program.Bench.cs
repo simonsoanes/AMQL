@@ -9,7 +9,7 @@ namespace Amql.Cli;
 internal static partial class Program
 {
     /// <summary>
-    /// <c>bench &lt;container&gt; [--prompt-tokens N] [--steps M] [--repeat R] [--weights mode] [--profile] [--compare] [--batch N] [--draft N [--chat text]]</c>.
+    /// <c>bench &lt;container&gt; [--prompt-tokens N] [--steps M] [--repeat R] [--weights mode] [--profile] [--compare] [--batch N] [--draft N [--chat text]] [--text file]</c>.
     /// Loads the model, runs one untimed warm-up request (so weights are
     /// resident and the kernels compiled — "once loaded"), then R timed
     /// requests of an N-token prefill followed by M greedy decode steps.
@@ -58,6 +58,21 @@ internal static partial class Program
         for (int i = 0; i < promptTokens; i++)
         {
             prompt[i] = Math.Min(1000, vocab / 2) + (i * 7919) % Math.Max(1, vocab - Math.Min(1000, vocab / 2));
+        }
+        if (OptionValue(args, "--text") is { } textFile)
+        {
+            // Real text routes a mixture of experts as a reply's prompt does; the pseudo-prompt
+            // above sends most rows to the same few, which a routed model reads far faster.
+            var tokenizer = Amql.Hf.HfTokenizer.FromTokenizerFile(Path.Combine(containerDir, "tokenizer.json"));
+            var ids = tokenizer.EncodeToIds(File.ReadAllText(textFile)).ToArray();
+            if (ids.Length == 0)
+            {
+                throw new CliException($"bench: '{textFile}' has no tokens");
+            }
+            for (int i = 0; i < promptTokens; i++)
+            {
+                prompt[i] = ids[i % ids.Length];
+            }
         }
 
         // Warm-up: loads the weights and compiles the kernels.
