@@ -6,8 +6,8 @@ namespace Amql.Gui.Services;
 /// <summary>A server a container is sent to.</summary>
 public sealed record TransferTarget(string Label, ServerClient Client);
 
-/// <summary>How a send stands: <paramref name="Phase"/> is "hashing", "sending", "checking" (the server reads every
-/// byte back), "done" or "failed"; <paramref name="Target"/> is null while hashing, which is done once for all.</summary>
+/// <summary>How a send stands: <paramref name="Phase"/> is "hashing" (reading what a server already held, to finish
+/// a file's hash), "sending", "checking" (the server reads every byte back), "done" or "failed".</summary>
 public sealed record TransferProgress(string? Target, string Phase, long Done, long Total, string? File);
 
 /// <summary>What became of a send to one server: the container as the server's store now holds it, or the reason.</summary>
@@ -18,10 +18,12 @@ public sealed record ContainerFile(string Path, long Bytes, string FullPath);
 
 /// <summary>
 /// Sends a container folder from this machine to remote servers' model stores (docs/server.md, "The model store"):
-/// each file's SHA-256 is worked out once, then each server gets the manifest, the files in pieces of
+/// each server gets the manifest, the files in pieces of
 /// <see cref="PieceBytes"/> (a piece that fails is sent again from where the server says the file stopped, so a
 /// dropped connection or a send stopped and started again resumes rather than restarting), and a commit that the
-/// server checks against the hashes before the container appears in its store. Servers are sent to one after the
+/// server checks against each file's SHA-256 before the container appears in its store. The hashes are taken from the
+/// bytes as they are read to be sent, so a file is read once, not once to hash and again to send; a
+/// <see cref="TransferHashes"/> shared between servers keeps them, so a later server's send reads nothing extra. Servers are sent to one after the
 /// other: they share this machine's uplink. A container's <c>kv-cache</c> folder (a server's saved prompt state, not
 /// the model) is left out. No UI: both front ends and the tests use it.
 /// </summary>
@@ -85,36 +87,9 @@ public static class ContainerTransfer
             ? "Use one folder name of letters, digits, '.', '_', '-' and '+', not starting with '.'"
             : null;
 
-    /// <summary>Each file's SHA-256, read once for every server.</summary>
-    public static async Task<IReadOnlyDictionary<string, string>> HashAsync(IReadOnlyList<ContainerFile> files, IProgress<TransferProgress>? progress,
-        CancellationToken cancel)
-    {
-        long total = files.Sum(f => f.Bytes), done = 0, reported = 0;
-        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
-        var buffer = new byte[4 << 20];
-        foreach (var f in files)
-        {
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            await using var stream = new FileStream(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
-            int read;
-            while ((read = await stream.ReadAsync(buffer, cancel)) > 0)
-            {
-                hash.AppendData(buffer, 0, read);
-                done += read;
-                if (done - reported >= 64L << 20 || done == total)
-                {
-                    reported = done;
-                    progress?.Report(new TransferProgress(null, "hashing", done, total, f.Path));
-                }
-            }
-            hashes[f.Path] = Convert.ToHexStringLower(hash.GetHashAndReset());
-        }
-        return hashes;
-    }
-
     /// <summary>Sends the container to one server's store as <paramref name="name"/>. Never throws for what the server or
     /// the network says (the outcome carries it); cancelling throws, and leaves what arrived for a later send to resume.</summary>
-    public static async Task<TransferOutcome> SendAsync(IReadOnlyList<ContainerFile> files, IReadOnlyDictionary<string, string> hashes, string name,
+    public static async Task<TransferOutcome> SendAsync(IReadOnlyList<ContainerFile> files, TransferHashes hashes, string name,
         TransferTarget target, bool replace, IProgress<TransferProgress>? progress, CancellationToken cancel)
     {
         long total = files.Sum(f => f.Bytes);
@@ -136,10 +111,13 @@ public static class ContainerTransfer
             foreach (var f in files)
             {
                 long offset = received.GetValueOrDefault(f.Path);
+                var hash = hashes.For(f);
                 if (offset == f.Bytes && f.Bytes > 0)
                 {
+                    await hash.FinishAsync(f, target.Label, progress, total, done, cancel);   // held already: read it once, to hash
                     continue;
                 }
+                await hash.CatchUpAsync(f, offset, target.Label, progress, total, done, cancel);
                 do
                 {
                     long length = Math.Min(PieceBytes, f.Bytes - offset);
@@ -149,7 +127,7 @@ public static class ContainerTransfer
                     {
                         await using var file = new FileStream(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
                         file.Position = start;
-                        var piece = new PieceStream(file, length, sent =>
+                        var piece = new PieceStream(file, start, length, hash, sent =>
                             progress?.Report(new TransferProgress(target.Label, "sending", sentBefore + sent, total, f.Path)));
                         return await target.Client.PutPieceAsync(name, f.Path, start, piece, length, cancel);
                     }, cancel, async () =>
@@ -172,10 +150,11 @@ public static class ContainerTransfer
                     offset = put.Value;
                 }
                 while (offset < f.Bytes);
+                await hash.FinishAsync(f, target.Label, progress, total, done, cancel);
             }
 
             progress?.Report(new TransferProgress(target.Label, "checking", total, total, null));
-            var commit = await target.Client.CommitUploadAsync(name, files.Select(f => (f.Path, hashes[f.Path])), replace, cancel);
+            var commit = await target.Client.CommitUploadAsync(name, files.Select(f => (f.Path, hashes.For(f).Hex!)), replace, cancel);
             if (commit.Ok)
             {
                 progress?.Report(new TransferProgress(target.Label, "done", total, total, null));
@@ -185,6 +164,7 @@ public static class ContainerTransfer
             {
                 return Failed(target, total, progress, $"{target.Label}: {commit.Error}");
             }
+            hashes.Forget();   // read again with the files sent again: a file that changed here shows as changed
         }
         return Failed(target, total, progress, $"{target.Label}: the container kept arriving damaged");
     }
@@ -222,9 +202,9 @@ public static class ContainerTransfer
         }
     }
 
-    /// <summary>A piece of a file: at most <c>length</c> bytes from where the file stands, reporting what has been read.
-    /// It does not close the file, which the caller owns.</summary>
-    private sealed class PieceStream(Stream inner, long length, Action<long> read) : Stream
+    /// <summary>A piece of a file: at most <c>length</c> bytes from <c>start</c> (where the file stands), reporting what
+    /// has been read and passing each byte to the file's hash. It does not close the file, which the caller owns.</summary>
+    private sealed class PieceStream(Stream inner, long start, long length, FileHash hash, Action<long> read) : Stream
     {
         private long _position;
         private long _reported;
@@ -245,6 +225,7 @@ public static class ContainerTransfer
                 return 0;
             }
             int n = await inner.ReadAsync(buffer[..want], cancellationToken);
+            hash.Saw(start + _position, buffer.Span[..n]);
             _position += n;
             if (_position - _reported >= 4L << 20 || _position == length)
             {
@@ -261,5 +242,116 @@ public static class ContainerTransfer
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}
+
+/// <summary>Each file's SHA-256 as a send reads it: shared between the servers of one send, so the file is read for
+/// its hash only once in all (with the first server's pieces).</summary>
+public sealed class TransferHashes
+{
+    private readonly Dictionary<string, FileHash> _files = new(StringComparer.Ordinal);
+
+    internal FileHash For(ContainerFile f)
+    {
+        lock (_files)
+        {
+            if (!_files.TryGetValue(f.Path, out var h))
+            {
+                _files[f.Path] = h = new FileHash();
+            }
+            return h;
+        }
+    }
+
+    /// <summary>Drops every hash, to be read again from the bytes sent next.</summary>
+    internal void Forget()
+    {
+        lock (_files)
+        {
+            foreach (var h in _files.Values)
+            {
+                h.Dispose();
+            }
+            _files.Clear();
+        }
+    }
+}
+
+/// <summary>One file's hash as it is read: bytes are added once, in order (a piece read again after a failure adds
+/// only what lies past what the hash holds).</summary>
+internal sealed class FileHash : IDisposable
+{
+    private IncrementalHash? _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+    private long _hashed;
+
+    /// <summary>The finished hash in lower-case hex, once the whole file has been read.</summary>
+    public string? Hex { get; private set; }
+
+    /// <summary>Bytes read from <paramref name="at"/> on.</summary>
+    public void Saw(long at, ReadOnlySpan<byte> bytes)
+    {
+        if (Hex is not null || _hash is null)
+        {
+            return;
+        }
+        long end = at + bytes.Length;
+        if (at > _hashed || end <= _hashed)
+        {
+            return;   // a gap is caught up before sending (CatchUpAsync); bytes already in the hash add nothing
+        }
+        _hash.AppendData(bytes[(int)(_hashed - at)..]);
+        _hashed = end;
+    }
+
+    /// <summary>Reads what lies between the hash and <paramref name="offset"/> (a server that already held the start
+    /// of the file), so the bytes sent from there on continue it.</summary>
+    public Task CatchUpAsync(ContainerFile f, long offset, string label, IProgress<TransferProgress>? progress, long total, long done,
+        CancellationToken cancel) =>
+        Hex is not null || offset <= _hashed ? Task.CompletedTask : ReadAsync(f, offset, label, progress, total, done, cancel);
+
+    /// <summary>Reads whatever of the file the hash has not seen, then finishes it.</summary>
+    public async Task FinishAsync(ContainerFile f, string label, IProgress<TransferProgress>? progress, long total, long done,
+        CancellationToken cancel)
+    {
+        if (Hex is not null)
+        {
+            return;
+        }
+        if (_hashed < f.Bytes)
+        {
+            await ReadAsync(f, f.Bytes, label, progress, total, done, cancel);
+        }
+        Hex = Convert.ToHexStringLower(_hash!.GetHashAndReset());
+        _hash.Dispose();
+        _hash = null;
+    }
+
+    private async Task ReadAsync(ContainerFile f, long to, string label, IProgress<TransferProgress>? progress, long total, long done,
+        CancellationToken cancel)
+    {
+        var buffer = new byte[4 << 20];
+        await using var stream = new FileStream(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
+        stream.Position = _hashed;
+        long reported = _hashed;
+        while (_hashed < to)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, to - _hashed)), cancel);
+            if (read == 0)
+            {
+                throw new IOException($"{f.Path} is shorter here than when the send began");
+            }
+            Saw(_hashed, buffer.AsSpan(0, read));
+            if (_hashed - reported >= 64L << 20 || _hashed == to)
+            {
+                reported = _hashed;
+                progress?.Report(new TransferProgress(label, "hashing", done, total, f.Path));
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        _hash?.Dispose();
+        _hash = null;
     }
 }

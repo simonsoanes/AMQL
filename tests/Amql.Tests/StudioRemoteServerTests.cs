@@ -86,8 +86,43 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
     private static async Task<TransferOutcome> Send(string dir, string name, ServerClient client, bool replace = false)
     {
         var files = ContainerTransfer.Files(dir);
-        var hashes = await ContainerTransfer.HashAsync(files, null, CancellationToken.None);
-        return await ContainerTransfer.SendAsync(files, hashes, name, new TransferTarget("test", client), replace, null, CancellationToken.None);
+        return await ContainerTransfer.SendAsync(files, new TransferHashes(), name, new TransferTarget("test", client), replace, null, CancellationToken.None);
+    }
+
+    /// <summary>Times a 2 GB send over loopback, the send and the server's check apart
+    /// (AMQL_TRANSFER_BENCH=1; it writes 2 GB to the temp folder).</summary>
+    [Fact]
+    public async Task Transfer_speed()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_TRANSFER_BENCH") != "1")
+        {
+            return;
+        }
+        await using var s = await Start();
+        string dir = MakeContainer("speed", 1000);
+        var chunk = new byte[64 << 20];
+        new Random(3).NextBytes(chunk);
+        await using (var big = File.Create(Path.Combine(dir, "tensors", "big.bin")))
+        {
+            for (int i = 0; i < 32; i++)
+            {
+                await big.WriteAsync(chunk);
+            }
+        }
+        var files = ContainerTransfer.Files(dir);
+        var phases = new System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>();
+        var progress = new SyncProgress(p => phases.TryAdd(p.Phase, DateTime.UtcNow));
+        var started = DateTime.UtcNow;
+        var outcome = await ContainerTransfer.SendAsync(files, new TransferHashes(), "speed", new TransferTarget("test", s.Client()), false, progress, CancellationToken.None);
+        var ended = DateTime.UtcNow;
+        Assert.True(outcome.Ok, outcome.Message);
+        double sending = (phases["checking"] - started).TotalSeconds, checking = (ended - phases["checking"]).TotalSeconds;
+        Console.WriteLine($"TRANSFER 2 GiB: send {sending:F1} s ({2048 / sending:F0} MiB/s), server check {checking:F1} s ({2048 / checking:F0} MiB/s)");
+    }
+
+    private sealed class SyncProgress(Action<TransferProgress> report) : IProgress<TransferProgress>
+    {
+        public void Report(TransferProgress value) => report(value);
     }
 
     private static void AssertSameFiles(string source, string received)
@@ -167,7 +202,7 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
         await using var s = await Start();
         string dir = MakeContainer("model-c");
         var files = ContainerTransfer.Files(dir);
-        var hashes = (await ContainerTransfer.HashAsync(files, null, CancellationToken.None)).ToDictionary();
+        var hashes = files.ToDictionary(f => f.Path, f => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f.FullPath))));
         var client = s.Client();
 
         // A commit whose hash does not match: refused, the file discarded, nothing in the store.
@@ -187,7 +222,7 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
         Assert.Equal(0, state.Value!.Files.Single(f => f.Path == "tensors/weights.bin").Received);
 
         // The transfer sends the discarded file again and the commit passes.
-        var outcome = await ContainerTransfer.SendAsync(files, hashes, "model-c", new TransferTarget("test", client), false, null, CancellationToken.None);
+        var outcome = await ContainerTransfer.SendAsync(files, new TransferHashes(), "model-c", new TransferTarget("test", client), false, null, CancellationToken.None);
         Assert.True(outcome.Ok, outcome.Message);
         AssertSameFiles(dir, outcome.Stored!.Path);
     }

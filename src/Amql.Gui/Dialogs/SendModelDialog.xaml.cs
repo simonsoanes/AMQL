@@ -177,14 +177,7 @@ public partial class SendModelDialog : Window
         try
         {
             var files = await Task.Run(() => ContainerTransfer.Files(_path));
-            HashProgress.Visibility = Visibility.Visible;
-            var hashProgress = new Progress<TransferProgress>(p =>
-            {
-                HashProgress.Value = p.Total == 0 ? 1 : p.Done / (double)p.Total;
-                Status($"Reading {Format.Bytes(p.Done)} of {Format.Bytes(p.Total)} to check it arrives whole…");
-            });
-            var hashes = await Task.Run(() => ContainerTransfer.HashAsync(files, hashProgress, _cts.Token));
-            HashProgress.Visibility = Visibility.Collapsed;
+            var hashes = new TransferHashes();   // taken as the files are read to send: one read, not two
 
             foreach (var t in chosen)
             {
@@ -201,6 +194,7 @@ public partial class SendModelDialog : Window
                     t.Text.Text = p.Phase switch
                     {
                         "sending" => $"Sending {Format.Bytes(p.Done)} of {Format.Bytes(p.Total)}{rate}",
+                        "hashing" => $"Reading what {t.Server.Label} already holds of {p.File}, to check it arrives whole…",
                         "checking" => "The server is checking every file…",
                         "done" => "Arrived",
                         _ => t.Text.Text,
@@ -238,7 +232,6 @@ public partial class SendModelDialog : Window
         }
         finally
         {
-            HashProgress.Visibility = Visibility.Collapsed;
             _cts.Dispose();
             _cts = null;
             SetBusy(false);

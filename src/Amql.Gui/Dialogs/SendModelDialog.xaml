@@ -51,7 +51,6 @@
             </Grid>
 
             <TextBlock x:Name="StatusText" TextWrapping="Wrap" Margin="0,12,0,0"/>
-            <ProgressBar x:Name="HashProgress" Height="4" Margin="0,4,0,0" Visibility="Collapsed" Maximum="1"/>
 
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
                 <Button x:Name="SendButton" Content="Send" Width="110" IsDefault="True" Click="OnSend" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,0"/>
