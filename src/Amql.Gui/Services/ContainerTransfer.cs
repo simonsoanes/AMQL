@@ -32,6 +32,12 @@ public static class ContainerTransfer
     /// <summary>How much one request carries (tests make it small to cover pieces and resumes).</summary>
     public static long PieceBytes { get; set; } = 64L << 20;
 
+    /// <summary>The largest piece a fast link grows to: a piece that took under two seconds doubles the next, up to
+    /// this, so a 10 Gb/s link is not held to one 64 MiB request at a time. Smaller pieces (tests) stay as set.</summary>
+    public static long MaxPieceBytes { get; set; } = 1L << 30;
+
+    private const int ReadBlock = 8 << 20;
+
     /// <summary>Folders at a container's top level that are a server's working state, not the model.</summary>
     public static readonly IReadOnlySet<string> SkippedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "kv-cache" };
 
@@ -105,6 +111,7 @@ public static class ContainerTransfer
                     : begun.Code == "no_model_store" ? $"{target.Label} has no model store: start its server with --model-store <folder>"
                     : $"{target.Label}: {begun.Error}");
             }
+            long pieceBytes = PieceBytes;
             var received = begun.Value!.Files.ToDictionary(f => f.Path, f => f.Received, StringComparer.Ordinal);
             long done = received.Values.Sum();
             progress?.Report(new TransferProgress(target.Label, "sending", done, total, null));
@@ -120,12 +127,13 @@ public static class ContainerTransfer
                 await hash.CatchUpAsync(f, offset, target.Label, progress, total, done, cancel);
                 do
                 {
-                    long length = Math.Min(PieceBytes, f.Bytes - offset);
+                    long length = Math.Min(pieceBytes, f.Bytes - offset);
+                    long pieceStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                     long start = offset;
                     long sentBefore = done;
                     var put = await WithRetries(async () =>
                     {
-                        await using var file = new FileStream(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
+                        await using var file = new FileStream(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, ReadBlock, useAsync: true);
                         file.Position = start;
                         var piece = new PieceStream(file, start, length, hash, sent =>
                             progress?.Report(new TransferProgress(target.Label, "sending", sentBefore + sent, total, f.Path)));
@@ -138,7 +146,7 @@ public static class ContainerTransfer
                         {
                             done += now.Received - start;
                             start = now.Received;
-                            length = Math.Min(PieceBytes, f.Bytes - start);
+                            length = Math.Min(pieceBytes, f.Bytes - start);
                             sentBefore = done;
                         }
                     });
@@ -148,6 +156,11 @@ public static class ContainerTransfer
                     }
                     done += put.Value - start;
                     offset = put.Value;
+                    if (pieceBytes >= 64L << 20 && length == pieceBytes &&
+                        System.Diagnostics.Stopwatch.GetElapsedTime(pieceStarted) < TimeSpan.FromSeconds(2))
+                    {
+                        pieceBytes = Math.Min(pieceBytes * 2, Math.Max(MaxPieceBytes, PieceBytes));
+                    }
                 }
                 while (offset < f.Bytes);
                 await hash.FinishAsync(f, target.Label, progress, total, done, cancel);

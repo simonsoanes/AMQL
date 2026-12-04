@@ -161,7 +161,8 @@ internal static class ModelStoreRoutes
             FileStream file;
             try
             {
-                file = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, 1 << 20, useAsync: true);
+                // Unbuffered: the blocks below are written as they are, not cut to a FileStream buffer.
+                file = new FileStream(target, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, bufferSize: 0, useAsync: true);
             }
             catch (IOException)
             {
@@ -175,17 +176,39 @@ internal static class ModelStoreRoutes
                 }
                 file.SetLength(offset);
                 file.Position = offset;
-                var buffer = new byte[1 << 20];
+                // The network hands the body over in small reads; they are gathered into one block and
+                // written at once, so storage (a NAS over SMB above all) sees few large writes.
+                var buffer = GC.AllocateUninitializedArray<byte>(MaxWriteBlock);
                 long written = offset;
-                int read;
-                while ((read = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted)) > 0)
+                bool ended = false;
+                while (!ended)
                 {
-                    if (written + read > entry.Bytes)
+                    int block = Volatile.Read(ref _writeBlock), filled = 0;
+                    while (filled < block)
+                    {
+                        int read = await ctx.Request.Body.ReadAsync(buffer.AsMemory(filled, block - filled), ctx.RequestAborted);
+                        if (read == 0)
+                        {
+                            ended = true;
+                            break;
+                        }
+                        filled += read;
+                    }
+                    if (filled == 0)
+                    {
+                        break;
+                    }
+                    if (written + filled > entry.Bytes)
                     {
                         throw new ApiException(400, $"'{relative}' is {entry.Bytes} bytes in the manifest; more was sent", param: "path");
                     }
-                    await file.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
-                    written += read;
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    await file.WriteAsync(buffer.AsMemory(0, filled), ctx.RequestAborted);
+                    written += filled;
+                    if (filled == block)
+                    {
+                        AdaptWriteBlock(block, System.Diagnostics.Stopwatch.GetElapsedTime(t0));
+                    }
                 }
                 await file.FlushAsync(ctx.RequestAborted);
                 return Results.Json(new JsonObject { ["path"] = relative, ["bytes"] = entry.Bytes, ["received"] = written }, Json);
@@ -467,6 +490,20 @@ internal static class ModelStoreRoutes
         {
             return null;
         }
+    }
+
+    private const int MinWriteBlock = 4 << 20, MaxWriteBlock = 64 << 20;
+
+    /// <summary>The size an upload's writes are gathered to: starts at 4 MiB and doubles to 64 MiB while a block
+    /// is written quickly (fast storage takes larger writes better), halving again when writes slow.</summary>
+    private static int _writeBlock = MinWriteBlock;
+
+    private static void AdaptWriteBlock(int block, TimeSpan took)
+    {
+        int next = took < TimeSpan.FromMilliseconds(50) ? Math.Min(block * 2, MaxWriteBlock)
+            : took > TimeSpan.FromMilliseconds(500) ? Math.Max(block / 2, MinWriteBlock)
+            : block;
+        Volatile.Write(ref _writeBlock, next);
     }
 
     private static async Task<string> HashAsync(string path, CancellationToken cancel)

@@ -77,7 +77,7 @@ public sealed partial class ServerClient
         {
             using var request = Request(HttpMethod.Put,
                 $"{ContainerPath(name)}/files?path={Uri.EscapeDataString(path)}&offset={offset}");
-            var body = new StreamContent(content, 1 << 20);
+            var body = new StreamContent(content, 8 << 20);   // large sends: a fast link is not fed 1 MiB at a time
             body.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
             body.Headers.ContentLength = length;
             request.Content = body;
