@@ -413,7 +413,9 @@ internal sealed partial class ServerPageTui
             {
                 list.SelectedItem = Math.Min(k, rows.Count - 1);
             }
-            options.Text = $"This server gives: {(run.CoordinatorCapacity.Trim().Length > 0 ? run.CoordinatorCapacity.Trim() : "its default")} · " +
+            options.Text = (run.ThisServer
+                               ? $"This server gives: {(run.CoordinatorCapacity.Trim().Length > 0 ? run.CoordinatorCapacity.Trim() : "its default")} · "
+                               : "This server: coordinates only (the layers go to the ticked servers) · ") +
                            $"context: {(run.Context.Trim().Length > 0 ? run.Context.Trim() : "the model's own")}";
         }
 
@@ -501,8 +503,15 @@ internal sealed partial class ServerPageTui
         own.Accepting += (_, e) =>
         {
             e.Handled = true;
-            while (TuiKit.Ask("This server's capacity", "What this server gives the model (GB, or 12GiB; empty: its default)", run.CoordinatorCapacity) is { } typed)
+            while (TuiKit.Ask("This server's capacity", "What this server gives the model (GB, or 12GiB; empty: its default; 0: coordinate only, the layers on the ticked servers)",
+                       run.ThisServer ? run.CoordinatorCapacity : "0") is { } typed)
             {
+                run.ThisServer = typed.Trim() != "0";
+                if (!run.ThisServer)
+                {
+                    Ticked();
+                    break;
+                }
                 if (ClusterModel.ValidateCapacity(typed) is { } problem)
                 {
                     TuiKit.Error("Capacity", problem);

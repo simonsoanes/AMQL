@@ -345,6 +345,18 @@ public sealed class StudioClusterTests : IDisposable
     }
 
     [Fact]
+    public void Unticking_this_server_puts_the_layers_on_the_others_alone()
+    {
+        var run = new ClusterRun("big", null) { CoordinatorCapacity = "12" };
+        run.Tick("10.0.0.2:7100", true);
+        Assert.Equal("12GiB", (string?)ClusterModel.Distribution(run, load: false)["capacity"]);
+        run.ThisServer = false;
+        run.CoordinatorCapacity = "nonsense";   // not asked for while unticked
+        Assert.Equal(0, (int)ClusterModel.Distribution(run, load: false)["capacity"]!);
+        Assert.Null(Model().Validate(run));
+    }
+
+    [Fact]
     public async Task With_this_server_stopped_the_app_probes_the_others_itself()
     {
         var model = Model(running: false);

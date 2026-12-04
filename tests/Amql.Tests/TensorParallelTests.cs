@@ -268,6 +268,19 @@ public class TensorParallelTests
     }
 
     [Fact]
+    public void A_Coordinator_Offering_Nothing_Keeps_Its_Fixed_Pieces_And_No_Operator()
+    {
+        var model = Synthetic(layers: 12, linearEvery: 4, routedEvery: 3);
+        long total = ShardPlanner.Build(model, [long.MaxValue / 4], FirstVersion).Bytes[0];
+        var plan = ShardPlanner.Build(model, [0, total * 2, total * 2], FirstVersion);
+        AssertCovers(model, plan);
+        Assert.Equal(plan.FixedBytes, plan.Bytes[0]);   // the embedding, head and norms alone
+        Assert.True(plan.Bytes[1] > 0 && plan.Bytes[2] > 0);
+        // Alone, a coordinator offering nothing still cannot hold the model.
+        Assert.Throws<ShardPlanException>(() => ShardPlanner.Build(model, [0], FirstVersion));
+    }
+
+    [Fact]
     public void An_Expert_Stack_Larger_Than_Any_Node_Now_Plans()
     {
         var model = Routed(layers: 2);

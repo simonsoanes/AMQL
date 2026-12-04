@@ -18,7 +18,15 @@
             <StackPanel>
                 <TextBlock x:Name="HeaderText" Style="{StaticResource SectionTitle}" Margin="0,0,0,4"/>
                 <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,10"
-                           Text="Tick the servers to spread the model over. This server coordinates and holds a share too. Capacities and the context are optional: left empty, each server gives its free GPU memory (less a reserve) and the plan covers the model's own context. Every server must hold this server's cluster key."/>
+                           Text="Tick the servers to spread the model over. This server always coordinates (requests come to it, and it keeps the embedding, head and norms); untick it to put the layers on the other servers alone. Capacities and the context are optional: left empty, each server gives its free GPU memory (less a reserve) and the plan covers the model's own context."/>
+
+                <CheckBox x:Name="ThisServerCheck" IsChecked="True" Margin="0,3,12,3" Checked="OnThisServerChanged" Unchecked="OnThisServerChanged">
+                    <StackPanel>
+                        <TextBlock Text="This server" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="ThisServerNote" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                   Text="Holds a share of the layers, as well as coordinating."/>
+                    </StackPanel>
+                </CheckBox>
 
                 <Grid x:Name="ServerGrid">
                     <Grid.ColumnDefinitions>
@@ -41,7 +49,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
-                    <TextBlock Text="This server gives it (GB, optional)" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="OwnCapacityLabel" Text="This server gives it (GB, optional)" VerticalAlignment="Center"/>
                     <TextBox Grid.Column="1" x:Name="OwnCapacityBox" Margin="0,2" TextChanged="OnTextChanged"
                              ToolTip="What this server gives the model: GB (12) or a size (12GiB, 512MB). Empty: its default."/>
                     <TextBlock Grid.Row="1" Text="Context to plan for (tokens, optional)" VerticalAlignment="Center"/>

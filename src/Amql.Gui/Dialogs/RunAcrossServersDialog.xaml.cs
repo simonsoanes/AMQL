@@ -27,6 +27,7 @@ public partial class RunAcrossServersDialog : Window
         _run = run;
         InitializeComponent();
         HeaderText.Text = $"Run {run.Model} across servers";
+        ThisServerCheck.IsChecked = run.ThisServer;
         _debounce.Tick += async (_, _) =>
         {
             _debounce.Stop();
@@ -119,6 +120,20 @@ public partial class RunAcrossServersDialog : Window
     {
         _run.CoordinatorCapacity = OwnCapacityBox.Text;
         _run.Context = ContextBox.Text;
+        PreviewSoon();
+    }
+
+    private void OnThisServerChanged(object sender, RoutedEventArgs e)
+    {
+        if (!IsInitialized || OwnCapacityBox is null)
+        {
+            return;
+        }
+        _run.ThisServer = ThisServerCheck.IsChecked == true;
+        OwnCapacityBox.IsEnabled = OwnCapacityLabel.IsEnabled = _run.ThisServer;
+        ThisServerNote.Text = _run.ThisServer
+            ? "Holds a share of the layers, as well as coordinating."
+            : "Coordinates only: keeps the embedding, head and norms; the layers go to the ticked servers.";
         PreviewSoon();
     }
 

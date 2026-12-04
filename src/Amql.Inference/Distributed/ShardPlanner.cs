@@ -9,6 +9,7 @@ namespace Amql.Inference.Distributed;
 /// <item>counts the bytes of every placeable piece: the coordinator's fixed pieces
 /// (embedding, head, norms), whole operators, and each divisible operator per unit (a
 /// KV-head group with its share of the KV cache at the planned context; 32 FFN rows);</item>
+/// <item>a coordinator capacity of 0 means its fixed pieces alone: every operator goes to the other nodes;</item>
 /// <item>gives each node a target of <c>capacity / Σ capacity</c> of the total, and fails
 /// with the numbers when the total exceeds the capacities;</item>
 /// <item>places the fixed pieces on node 0, whole operators largest first on the node
@@ -75,6 +76,12 @@ public static class ShardPlanner
         {
             headOp = HeadOperator(output, options);
             (fixedBytes, embeddingOnDevice) = VocabularyFixedBytes(plan, options, ops.Sum(o => o.Bytes) + headOp.Bytes, caps, staging);
+        }
+        if (capacities[0] == 0 && nodes > 1)
+        {
+            // The coordinator gives nothing beyond its fixed pieces: every operator goes to the other nodes.
+            caps[0] = fixedBytes;
+            capacity = caps.Sum();
         }
         long total = fixedBytes + ops.Sum(o => o.Bytes) + (headOp?.Bytes ?? 0);
         if (total > capacity)

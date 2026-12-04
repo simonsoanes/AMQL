@@ -558,7 +558,11 @@ public sealed class ClusterModel
                 : JsonValue.Create(address));
         }
         var o = new JsonObject { ["nodes"] = nodes };
-        if (SizeText(run.CoordinatorCapacity) is { } own)
+        if (!run.ThisServer)
+        {
+            o["capacity"] = 0;   // the embedding, head and norms only: the layers go to the other servers
+        }
+        else if (SizeText(run.CoordinatorCapacity) is { } own)
         {
             o["capacity"] = own;
         }
@@ -615,7 +619,11 @@ public sealed class ClusterModel
                 return $"{LabelOf(address)}: {p}";
             }
         }
-        return ValidateCapacity(run.CoordinatorCapacity) is { } own ? "This server: " + own : ValidateContext(run.Context);
+        if (run.ThisServer && ValidateCapacity(run.CoordinatorCapacity) is { } own)
+        {
+            return "This server: " + own;
+        }
+        return ValidateContext(run.Context);
     }
 
     /// <summary>Lists the model on the server (<c>PUT /v1/models/{id}</c>, not loaded) when it is not there yet.</summary>
@@ -771,15 +779,15 @@ public sealed class ClusterModel
             // The distribution is set and the model wanted; it could not form yet and the server keeps trying.
             var now = Models.FirstOrDefault(m => string.Equals(m.Id, run.Model, StringComparison.Ordinal));
             return new ActionOutcome(true, now?.Cluster is not null
-                ? $"{run.Model} is set to run across {run.Nodes.Count + 1} servers: {StateText(now, DateTimeOffset.Now)}"
-                : $"{run.Model} is set to run across {run.Nodes.Count + 1} servers and waits for them: {r.Error}");
+                ? $"{run.Model} is set to run across {run.Nodes.Count + (run.ThisServer ? 1 : 0)} servers: {StateText(now, DateTimeOffset.Now)}"
+                : $"{run.Model} is set to run across {run.Nodes.Count + (run.ThisServer ? 1 : 0)} servers and waits for them: {r.Error}");
         }
         if (!r.Ok)
         {
             return new ActionOutcome(false, r.Error!);
         }
         return new ActionOutcome(true, r.Value!.Cluster is null
-            ? $"{run.Model} is set to run across {run.Nodes.Count + 1} servers."
+            ? $"{run.Model} is set to run across {run.Nodes.Count + (run.ThisServer ? 1 : 0)} servers."
             : $"{run.Model}: {StateText(r.Value, DateTimeOffset.Now)}");
     }
 
@@ -911,6 +919,10 @@ public sealed class ClusterRun
 
     /// <summary>What this server gives the model, as typed; empty: its default.</summary>
     public string CoordinatorCapacity { get; set; } = "";
+
+    /// <summary>This server holds a share of the layers too. Unticked it still coordinates (requests come to it, and it
+    /// keeps the embedding, head and norms) but the layers go to the ticked servers alone: capacity 0 to the server.</summary>
+    public bool ThisServer { get; set; } = true;
 
     /// <summary>Tokens of KV cache to plan for, as typed; empty: the model's context.</summary>
     public string Context { get; set; } = "";

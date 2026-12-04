@@ -120,7 +120,10 @@ public sealed record ClusterSpec(IReadOnlyList<ClusterPeer> Nodes, long? Capacit
             }
             peers.Add(peer);
         }
-        long? capacity = e.TryGetProperty("capacity", out var cap) ? Bytes(cap, $"{where}.capacity") : null;
+        // 0: this host coordinates and keeps its fixed pieces (embedding, head, norms) but holds none of the layers.
+        long? capacity = e.TryGetProperty("capacity", out var cap)
+            ? cap.ValueKind == JsonValueKind.Number && cap.TryGetInt64(out long none) && none == 0 ? 0 : Bytes(cap, $"{where}.capacity")
+            : null;
         int? context = null;
         if (e.TryGetProperty("context", out var ctx))
         {
