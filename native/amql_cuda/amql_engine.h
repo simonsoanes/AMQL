@@ -201,6 +201,9 @@ __device__ __forceinline__ float load1(const float* w, long long idx) { return w
 #ifndef FP4_UNROLL
 #define FP4_UNROLL 1   // past one activation row the 4-bit step loop is long already: unrolling it thrashed the instruction cache
 #endif
+// A #pragma's expression is not macro-expanded, so the unroll count must be a
+// real constant for nvcc to evaluate it (CUDA 13.0 rejects the bare macro).
+constexpr int kFp4Unroll = FP4_UNROLL;
 struct Fp4Nv { unsigned char b; };   // tags: the pointer type picks the reader
 struct Fp4Mx { unsigned char b; };
 struct Fp8Mx { unsigned char b; };   // MXFP8: E4M3 elements, an E8M0 scale per 32

@@ -330,7 +330,7 @@ __global__ void __launch_bounds__(256) gemv_kernel(GemvArgs a)
             // 32 FP4 elements (16 bytes, one load for four groups of 8).
             constexpr bool fp4 = WTraits<WT>::fp4;
             constexpr int E = fp4 ? 32 : 8;
-            #pragma unroll (fp4 ? (R == 1 ? 2 : FP4_UNROLL) : 4)
+            #pragma unroll (fp4 ? (R == 1 ? 2 : kFp4Unroll) : 4)
             for (int c0 = (sub * 32 + lane) * E; c0 < kv; c0 += 32 * E * SPLIT)
             {
             uint4 packs[RW];
