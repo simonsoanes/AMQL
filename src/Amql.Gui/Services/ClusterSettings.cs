@@ -42,6 +42,13 @@ public sealed class ClusterServer
     /// <summary>host:port of its node endpoint.</summary>
     public string Address { get; set; } = string.Empty;
 
+    /// <summary>Its own cluster key, when it holds a different one from this server's, as <see cref="SecretStore"/>
+    /// keeps it; null: it holds this server's key.</summary>
+    public string? ProtectedKey { get; set; }
+
+    [JsonIgnore]
+    public bool HasOwnKey => !string.IsNullOrEmpty(ProtectedKey);
+
     [JsonIgnore]
     public string Label => string.IsNullOrWhiteSpace(Name) ? Address : Name.Trim();
 }

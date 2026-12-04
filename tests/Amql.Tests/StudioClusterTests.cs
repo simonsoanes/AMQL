@@ -199,7 +199,7 @@ public sealed class StudioClusterTests : IDisposable
         Assert.Equal(21474836480, p["10.0.0.2:7100"].Capacity);
         Assert.Equal("ready", p["10.0.0.2:7100"].State);
         Assert.Equal("unreachable: connection refused", ClusterModel.Problem(p["10.0.0.3:7100"], null));
-        Assert.Equal("wrong key: it does not hold this server's cluster key (the node does not hold this key)", ClusterModel.Problem(p["10.0.0.4:7100"], null));
+        Assert.Equal("wrong key: it does not hold the cluster key it was probed with (the node does not hold this key)", ClusterModel.Problem(p["10.0.0.4:7100"], null));
         Assert.StartsWith("another build: it runs 1.2+def", ClusterModel.Problem(p["10.0.0.5:7100"], null));
         Assert.EndsWith("(the node runs 1.2+def, this host 1.3+abc)", ClusterModel.Problem(p["10.0.0.5:7100"], null));
         Assert.StartsWith("container missing", ClusterModel.Problem(p["10.0.0.6:7100"], null));
@@ -306,6 +306,42 @@ public sealed class StudioClusterTests : IDisposable
         Assert.False(down.Good);
         Assert.Equal("gpu-2", model.LabelOf("10.0.0.2:7100"));
         Assert.Equal("10.0.0.3:7100", model.LabelOf("10.0.0.3:7100"));
+    }
+
+    [Fact]
+    public async Task A_server_with_a_different_cluster_key_is_probed_and_run_with_its_own()
+    {
+        _server.On("POST", "/v1/cluster/probe", 200, ProbeAnswer);
+        _server.On("GET", "/v1/models", 200, """{"data": [{"id": "big", "state": "unloaded"}]}""");
+        _server.On("POST", "/v1/models/big/cluster/plan", 200, PlanAnswer);
+        var model = Model();
+        Assert.Null(model.SaveServer(null, "gpu-2", "10.0.0.2:7100", key: "other-secret"));
+        Assert.Null(model.SaveServer(null, "laptop", "10.0.0.6:7100"));
+        Assert.True(_settings.Servers[0].HasOwnKey);
+        Assert.DoesNotContain("other-secret", _settings.Servers[0].ProtectedKey!, StringComparison.Ordinal);
+
+        await model.ProbeAsync();
+        var probes = _server.Requests.Where(q => q.Path == "/v1/cluster/probe").Select(q => JsonNode.Parse(q.Body!)!.AsObject()).ToList();
+        Assert.Equal(2, probes.Count);
+        Assert.Contains(probes, b => (string?)b["key"] == "other-secret" && b["nodes"]!.AsArray().Single()!.GetValue<string>() == "10.0.0.2:7100");
+        Assert.Contains(probes, b => b["key"] is null && b["nodes"]!.AsArray().Single()!.GetValue<string>() == "10.0.0.6:7100");
+
+        // Servers holding different keys cannot share one cluster.
+        var mixed = new ClusterRun("big", null);
+        mixed.Tick("10.0.0.2:7100", true);
+        mixed.Tick("10.0.0.6:7100", true);
+        Assert.Contains("different cluster keys", model.Validate(mixed));
+
+        var run = new ClusterRun("big", null);
+        run.Tick("10.0.0.2:7100", true);
+        Assert.Null((await model.PreviewAsync(run)).Error);
+        var plan = JsonNode.Parse(_server.Requests.Last(q => q.Path.EndsWith("/plan", StringComparison.Ordinal)).Body!)!.AsObject();
+        Assert.Equal("other-secret", (string?)plan["key"]);
+
+        // Back to this server's key.
+        Assert.Null(model.SaveServer(0, "gpu-2", "10.0.0.2:7100", useThisServersKey: true));
+        Assert.False(_settings.Servers[0].HasOwnKey);
+        Assert.Null(model.Validate(mixed));
     }
 
     [Fact]

@@ -13,6 +13,8 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
         <TextBlock Grid.Row="0" Text="Name" Style="{StaticResource FieldLabel}" Margin="0,6,12,6"/>
@@ -23,9 +25,17 @@
                  ToolTip="host:port where that server accepts cluster joins (its --cluster-listen), such as 10.0.0.2:7100"/>
 
         <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,8,0,0"
-                   Text="The address that server listens on for cluster joins: on that server, AMQL Studio's Clusters ▸ This server, or amql-server --cluster-listen. It must hold the same cluster key as this one."/>
+                   Text="The address that server listens on for cluster joins: on that server, AMQL Studio's Clusters ▸ This server, or amql-server --cluster-listen."/>
 
-        <StackPanel Grid.Row="3" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+        <CheckBox Grid.Row="3" Grid.ColumnSpan="2" x:Name="OwnKeyCheck" Margin="0,12,0,4" Checked="OnOwnKeyChanged" Unchecked="OnOwnKeyChanged"
+                  Content="It holds a different cluster key from this server"/>
+        <TextBlock Grid.Row="4" Text="Its cluster key" Style="{StaticResource FieldLabel}" Margin="0,6,12,6"/>
+        <PasswordBox Grid.Row="4" Grid.Column="1" x:Name="KeyBox" Margin="0,3" IsEnabled="False"
+                     ToolTip="The key that server was given (its --cluster-key, AMQL_CLUSTER_KEY or Clusters ▸ This server). Saved protected for your account."/>
+        <TextBlock Grid.Row="5" Grid.ColumnSpan="2" x:Name="KeyNote" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0"
+                   Text="Unticked, it must hold the same cluster key as this server. A model runs across servers that share one key."/>
+
+        <StackPanel Grid.Row="6" Grid.ColumnSpan="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
             <Button Content="Save" Width="100" IsDefault="True" Click="OnSave" Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,0"/>
             <Button Content="Cancel" Width="100" IsCancel="True"/>
         </StackPanel>

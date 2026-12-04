@@ -32,10 +32,11 @@ public sealed partial class ServerClient
     /// <summary><c>POST /v1/cluster/probe</c>: this host's build and each node's reachability, key, build, device, free
     /// memory and capacity, without joining. <paramref name="container"/> is a model id the server lists or a container folder.</summary>
     public async Task<ApiResult<ProbeReport>> ProbeAsync(IEnumerable<string> nodes, string? keyName = null, string? container = null,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default, string? key = null)
     {
         var body = new JsonObject { ["nodes"] = new JsonArray(nodes.Select(a => (JsonNode?)a).ToArray()) };
-        if (keyName is not null) body["key_name"] = keyName;
+        if (key is not null) body["key"] = key;
+        else if (keyName is not null) body["key_name"] = keyName;
         if (container is not null) body["container"] = container;
         var r = await SendJsonAsync(HttpMethod.Post, "/v1/cluster/probe", body, ProbeTimeout, cancel);
         return r.Map(ClusterJson.ProbeReport);

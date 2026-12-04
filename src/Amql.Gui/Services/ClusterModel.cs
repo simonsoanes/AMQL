@@ -163,7 +163,10 @@ public sealed class ClusterModel
     }
 
     /// <summary>Adds a server or, with <paramref name="index"/>, changes one. An error message, or null when saved.</summary>
-    public string? SaveServer(int? index, string name, string address)
+    /// <param name="key">Its own cluster key, when it holds a different one from this server's; null or empty keeps
+    /// what it had (none for a new server).</param>
+    /// <param name="useThisServersKey">Forget its own key: it holds this server's.</param>
+    public string? SaveServer(int? index, string name, string address, string? key = null, bool useThisServersKey = false)
     {
         if (ValidateAddress(address) is { } problem)
         {
@@ -183,22 +186,47 @@ public sealed class ClusterModel
             {
                 return "That server is no longer on the list.";
             }
-            Settings.Servers[at].Name = name.Trim();
-            Settings.Servers[at].Address = a;
+            var server = Settings.Servers[at];
+            server.Name = name.Trim();
+            server.Address = a;
+            SetServerKey(server, key, useThisServersKey);
         }
         else
         {
-            Settings.Servers.Add(new ClusterServer { Name = name.Trim(), Address = a });
+            var server = new ClusterServer { Name = name.Trim(), Address = a };
+            SetServerKey(server, key, useThisServersKey);
+            Settings.Servers.Add(server);
         }
         _save();
         Changed?.Invoke();
         return null;
     }
 
+    private void SetServerKey(ClusterServer server, string? key, bool useThisServersKey)
+    {
+        if (useThisServersKey || !string.IsNullOrEmpty(key))
+        {
+            SecretStore.Forget(server.ProtectedKey, _secretFolder);
+            server.ProtectedKey = null;
+        }
+        if (!useThisServersKey && !string.IsNullOrEmpty(key))
+        {
+            server.ProtectedKey = SecretStore.Protect(key, _secretFolder, KeyFileName + "-" + Guid.NewGuid().ToString("N"));
+        }
+    }
+
+    /// <summary>The key a server holds when it is not this server's (its own, from the add-server dialog), or null.</summary>
+    public string? OwnKeyOf(string address) =>
+        Settings.Servers.FirstOrDefault(s => string.Equals(s.Address, address, StringComparison.OrdinalIgnoreCase)) is { HasOwnKey: true } s
+            ? SecretStore.Unprotect(s.ProtectedKey, _secretFolder) ?? throw new InvalidOperationException(
+                $"{s.Label}: its saved cluster key cannot be read here (saved by another user or machine); enter it again")
+            : null;
+
     public void RemoveServer(int index)
     {
         if (index >= 0 && index < Settings.Servers.Count)
         {
+            SecretStore.Forget(Settings.Servers[index].ProtectedKey, _secretFolder);
             Settings.Servers.RemoveAt(index);
             _save();
             Changed?.Invoke();
@@ -224,27 +252,47 @@ public sealed class ClusterModel
         Changed?.Invoke();
         try
         {
-            var r = await client.ProbeAsync(list, cancel: cancel);
-            if (r.RouteMissing)
+            // Each server is probed with the key it holds: its own when it has one, else this server's.
+            var groups = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            string? keyError = null;
+            foreach (string address in list)
             {
-                ProbeUnsupported = NoProbe;
-                ProbeError = null;
+                string? own;
+                try
+                {
+                    own = OwnKeyOf(address);
+                }
+                catch (InvalidOperationException e)
+                {
+                    keyError = e.Message;
+                    continue;
+                }
+                string k = own ?? "";
+                (groups.TryGetValue(k, out var g) ? g : groups[k] = new List<string>()).Add(address);
             }
-            else if (!r.Ok)
+            ProbeError = keyError;
+            var next = new Dictionary<string, NodeProbe>(_probes, StringComparer.OrdinalIgnoreCase);
+            foreach (var (k, group) in groups)
             {
-                ProbeError = r.Error;
-            }
-            else
-            {
-                ProbeError = null;
+                var r = await client.ProbeAsync(group, key: k.Length > 0 ? k : null, cancel: cancel);
+                if (r.RouteMissing)
+                {
+                    ProbeUnsupported = NoProbe;
+                    ProbeError = null;
+                    break;
+                }
+                if (!r.Ok)
+                {
+                    ProbeError = r.Error;
+                    continue;
+                }
                 Build = r.Value!.Build ?? Build;
-                var next = new Dictionary<string, NodeProbe>(_probes, StringComparer.OrdinalIgnoreCase);
                 foreach (var p in r.Value.Nodes)
                 {
                     next[p.Address] = p;
                 }
-                _probes = next;
             }
+            _probes = next;
         }
         finally
         {
@@ -283,7 +331,7 @@ public sealed class ClusterModel
         }
         if (p.KeyOk == false)
         {
-            return "wrong key: it does not hold this server's cluster key" + (p.Error is { Length: > 0 } e ? $" ({e})" : "");
+            return "wrong key: it does not hold the cluster key it was probed with" + (p.Error is { Length: > 0 } e ? $" ({e})" : "");
         }
         if (p.SameBuild == false)
         {
@@ -429,7 +477,8 @@ public sealed class ClusterModel
 
     /// <summary>The distribution a run asks for: the ticked servers (with a capacity where one is given), this server's
     /// capacity and the context when given. The key is this server's default key, so the default path names none.</summary>
-    public static JsonObject Distribution(ClusterRun run, bool load)
+    /// <param name="key">The nodes' own key, when they hold a different one from this server's (<see cref="RunKey"/>).</param>
+    public static JsonObject Distribution(ClusterRun run, bool load, string? key = null)
     {
         var nodes = new JsonArray();
         foreach (string address in run.Nodes)
@@ -451,7 +500,23 @@ public sealed class ClusterModel
         {
             o["load"] = true;
         }
+        if (key is not null)
+        {
+            o["key"] = key;   // the distribution's own key: the server keeps it in memory, never in its state file
+        }
         return o;
+    }
+
+    /// <summary>The key the ticked servers share when it is their own (not this server's), or null for this server's.
+    /// One cluster has one key, so servers holding different keys cannot be run across together.</summary>
+    public string? RunKey(ClusterRun run)
+    {
+        var keys = run.Nodes.Select(OwnKeyOf).Distinct().ToList();
+        if (keys.Count > 1)
+        {
+            throw new InvalidOperationException("The ticked servers hold different cluster keys: a model runs across servers that share one key.");
+        }
+        return keys.Count == 1 ? keys[0] : null;
     }
 
     /// <summary>What stops a run from being previewed or applied, or null.</summary>
@@ -464,6 +529,14 @@ public sealed class ClusterModel
         if (run.Nodes.Count == 0)
         {
             return "Tick at least one other server.";
+        }
+        try
+        {
+            RunKey(run);
+        }
+        catch (InvalidOperationException e)
+        {
+            return e.Message;
         }
         foreach (var (address, capacity) in run.Capacities.Where(c => run.Nodes.Contains(c.Key, StringComparer.OrdinalIgnoreCase)))
         {
@@ -523,7 +596,7 @@ public sealed class ClusterModel
         ApiResult<ClusterPlanPreview> r;
         if (listed)
         {
-            r = await client.PlanAsync(run.Model, Distribution(run, load: false), cancel);
+            r = await client.PlanAsync(run.Model, Distribution(run, load: false, RunKey(run)), cancel);
             if (r.RouteMissing)
             {
                 PlanUnsupported = NoPlan;
@@ -532,7 +605,7 @@ public sealed class ClusterModel
         }
         else if (ServerClient.Str(run.Entry, "path") is { Length: > 0 } container)
         {
-            r = await client.PlanContainerAsync(container, Distribution(run, load: false), cancel);
+            r = await client.PlanContainerAsync(container, Distribution(run, load: false, RunKey(run)), cancel);
             if (r.RouteMissing)
             {
                 // An older server plans only the models it lists: no preview until Apply has added this one.
@@ -621,7 +694,7 @@ public sealed class ClusterModel
         {
             return new ActionOutcome(false, listError);
         }
-        var r = await client.SetDistributionAsync(run.Model, Distribution(run, load: true), cancel);
+        var r = await client.SetDistributionAsync(run.Model, Distribution(run, load: true, RunKey(run)), cancel);
         await RefreshAsync(cancel);
         if (r.Code == "model_waiting_for_cluster")
         {

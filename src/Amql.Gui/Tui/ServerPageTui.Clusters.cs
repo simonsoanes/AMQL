@@ -253,11 +253,19 @@ internal sealed partial class ServerPageTui
         while (true)
         {
             if (TuiKit.Ask(index is null ? "Add a server" : "Edit server", "Cluster address (host:port)", address,
-                    help: "Where that server accepts cluster joins: its --cluster-listen, such as 10.0.0.2:7100. It must hold this server's cluster key.") is not { } typed)
+                    help: "Where that server accepts cluster joins: its --cluster-listen, such as 10.0.0.2:7100.") is not { } typed)
             {
                 return;
             }
-            if (_cluster.SaveServer(index, name, typed) is { } problem)
+            if (TuiKit.Ask(index is null ? "Add a server" : "Edit server", "Its cluster key", "", secret: true,
+                    help: current.HasOwnKey
+                        ? "Its own key is saved: leave empty to keep it, or type a new one. Type a single - to use this server's key."
+                        : "Leave empty when it holds this server's cluster key; otherwise type the key it holds.") is not { } key)
+            {
+                return;
+            }
+            bool useThisServers = key == "-";
+            if (_cluster.SaveServer(index, name, typed, useThisServers ? null : key, useThisServers) is { } problem)
             {
                 TuiKit.Error("Other servers", problem);
                 address = typed;
