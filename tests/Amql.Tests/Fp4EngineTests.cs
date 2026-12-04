@@ -400,16 +400,16 @@ public class Fp4EngineTests : IDisposable
     }
 
     [Theory]
-    [InlineData(Fp4Format.Nvfp4)]
-    [InlineData(Fp4Format.Mxfp4)]
-    public void A_Gptq_Container_Runs_On_The_Engine_As_The_Managed_Path_Does(Fp4Format format)
+    [InlineData(Fp4Format.Nvfp4, "qwen3_5-gdn")]
+    [InlineData(Fp4Format.Mxfp4, "qwen3_5-gdn")]
+    [InlineData(Fp4Format.Nvfp4, "qwen4_exp-gdn-tiny")]   // calibrated under a multi-stream gated residual
+    public void A_Gptq_Container_Runs_On_The_Engine_As_The_Managed_Path_Does(Fp4Format format, string family)
     {
         CudaShim.Reset();
         if (!CudaShim.Enabled)
         {
             return;
         }
-        const string family = "qwen3_5-gdn";
         using var dir = new TempDir();
         string quantised = Path.Combine(dir.Path, "q");
         var (ids, _) = ArchZooTests.Golden(family);

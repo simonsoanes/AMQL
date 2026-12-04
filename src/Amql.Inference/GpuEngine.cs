@@ -2760,10 +2760,6 @@ public sealed partial class GpuEngine : IDisposable
     public void BeginGrams(int layer)
     {
         RefuseDistributed("calibration (Grams)");
-        if (_finalMixer is not null)
-        {
-            throw new UnsupportedOperatorException("calibration (Grams) on a multi-stream gated residual");
-        }
         EndGrams(out _);
         ReleaseGrams();
         _gramLayer = layer;
