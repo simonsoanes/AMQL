@@ -3246,7 +3246,7 @@ internal static partial class Program
                             and why a GPU library is unusable; --gpu-device <id> picks another
               amql-cli bench <container-dir>
                               [--prompt-tokens 32] [--steps 64] [--repeat 3]
-                              [--weights f32|bf16|mxfp4|disk] [--profile] [--batch N] [--page]
+                              [--weights f32|bf16|mxfp4|disk] [--profile] [--batch N] [--page] [--text <file>]
                             single-request prefill and decode tokens/s after a warm-up,
                             with a checksum of the logits' bit patterns; --page times saving
                             and restoring the prompt's mark (KV paging) and checks the restore
