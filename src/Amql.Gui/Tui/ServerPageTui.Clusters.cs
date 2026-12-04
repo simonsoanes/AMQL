@@ -156,7 +156,7 @@ internal sealed partial class ServerPageTui
         _probeNote.Text = _cluster.ProbeUnsupported is { } none
             ? none + ": reachability, build and memory cannot be shown; running across servers still works."
             : _cluster.ProbeError is { } error ? "Probe: " + error
-            : !running && servers.Count > 0 ? "The probe runs from this server: start it to see the others' state."
+            : !running && !_cluster.ProbeFromHere && servers.Count > 0 ? "The probe runs from that server: start it to see the others' state."
             : _cluster.Probing ? "Asking the servers…" : "";
 
         int? keepModel = _distributedList.SelectedItem;

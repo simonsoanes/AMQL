@@ -137,11 +137,12 @@ public partial class ClusterCard : UserControl
 
     private void RenderServerRows(bool serving)
     {
-        ProbeButton.IsEnabled = serving && _cluster.ProbeUnsupported is null && !_cluster.Probing;
+        bool canProbe = serving ? _cluster.ProbeUnsupported is null : _cluster.ProbeFromHere;
+        ProbeButton.IsEnabled = canProbe && !_cluster.Probing;
         ProbeText.Text = _cluster.ProbeUnsupported is { } none
             ? none + ": reachability, build and memory cannot be shown; running across servers still works."
             : _cluster.ProbeError is { } error ? "Probe: " + error
-            : !serving && _cluster.Settings.Servers.Count > 0 ? "The probe runs from this server. " + _cluster.NoServer
+            : !serving && !_cluster.ProbeFromHere && _cluster.Settings.Servers.Count > 0 ? "The probe runs from this server. " + _cluster.NoServer
             : _cluster.Probing ? "Asking the servers…" : "";
 
         var servers = _cluster.Settings.Servers;

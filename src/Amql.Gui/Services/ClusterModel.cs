@@ -255,9 +255,10 @@ public sealed class ClusterModel
     {
         var list = (addresses ?? Settings.Servers.Select(s => s.Address)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var client = _client();
-        if (list.Count == 0 || client is null || ProbeUnsupported is not null || Probing)
+        bool local = client is null && ProbeFromHere;
+        if (list.Count == 0 || (client is null && !local) || (!local && ProbeUnsupported is not null) || Probing)
         {
-            ProbeError = client is null && list.Count > 0 ? NoServer : ProbeError;
+            ProbeError = client is null && !local && list.Count > 0 ? NoServer : ProbeError;
             Changed?.Invoke();
             return;
         }
@@ -287,7 +288,23 @@ public sealed class ClusterModel
             var next = new Dictionary<string, NodeProbe>(_probes, StringComparer.OrdinalIgnoreCase);
             foreach (var (k, group) in groups)
             {
-                var r = await client.ProbeAsync(group, key: k.Length > 0 ? k : null, cancel: cancel);
+                if (local)
+                {
+                    // This machine's server is not running: the app probes from here, as it would.
+                    string? secret = k.Length > 0 ? k : SecretStore.Unprotect(Settings.ProtectedKey, _secretFolder);
+                    if (string.IsNullOrEmpty(secret))
+                    {
+                        ProbeError = "No cluster key is saved for this server (Clusters ▸ This server), so servers that hold it cannot be probed.";
+                        continue;
+                    }
+                    foreach (var p in await Task.WhenAll(group.Select(a => ProbeHereAsync(a, secret, cancel))))
+                    {
+                        next[p.Address] = p;
+                    }
+                    Build = Amql.Inference.Distributed.TpComputation.Build;
+                    continue;
+                }
+                var r = await client!.ProbeAsync(group, key: k.Length > 0 ? k : null, cancel: cancel);
                 if (r.RouteMissing)
                 {
                     ProbeUnsupported = NoProbe;
@@ -312,6 +329,46 @@ public sealed class ClusterModel
             Probing = false;
             Changed?.Invoke();
         }
+    }
+
+    /// <summary>Probe from the app itself while this machine's server is not running (true for this machine's
+    /// own page; a remote server's page probes through that server, the one that would form the cluster).</summary>
+    public bool ProbeFromHere { get; init; } = true;
+
+    /// <summary>How long a probe from here waits for a server.</summary>
+    public static TimeSpan ProbeTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    private static async Task<NodeProbe> ProbeHereAsync(string address, string key, CancellationToken cancel)
+    {
+        System.Net.EndPoint endpoint;
+        try
+        {
+            endpoint = await ResolveAsync(address, cancel);
+        }
+        catch (Exception e) when (e is System.Net.Sockets.SocketException or ArgumentException or InvalidOperationException)
+        {
+            return new NodeProbe(address, false, null, null, null, null, null, null, $"cannot resolve: {e.Message}");
+        }
+        var r = await Amql.Inference.Distributed.TpProbe.ProbeAsync(address, endpoint, key, null, ProbeTimeout, ct: cancel);
+        return new NodeProbe(address, r.Reachable, r.KeyOk, r.Version, r.SameBuild, r.Device, r.FreeBytes, r.HasContainer, r.Error,
+            r.CapacityBytes);
+    }
+
+    private static async Task<System.Net.EndPoint> ResolveAsync(string address, CancellationToken cancel)
+    {
+        if (System.Net.IPEndPoint.TryParse(address, out var ip) && ip.Port != 0)
+        {
+            return ip;
+        }
+        int colon = address.LastIndexOf(':');
+        if (colon > 0 && int.TryParse(address[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out int port))
+        {
+            var found = await System.Net.Dns.GetHostAddressesAsync(address[..colon], cancel);
+            var v4 = found.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) ?? found.FirstOrDefault()
+                ?? throw new InvalidOperationException($"'{address[..colon]}' has no address");
+            return new System.Net.IPEndPoint(v4, port);
+        }
+        throw new ArgumentException($"'{address}' is not host:port");
     }
 
     /// <summary>What the probe says of a server, for a row: one status and the build, device and free-memory cells.</summary>

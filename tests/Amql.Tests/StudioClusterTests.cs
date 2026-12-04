@@ -345,6 +345,26 @@ public sealed class StudioClusterTests : IDisposable
     }
 
     [Fact]
+    public async Task With_this_server_stopped_the_app_probes_the_others_itself()
+    {
+        var model = Model(running: false);
+        Assert.Null(model.SaveServer(null, "nobody", "127.0.0.1:1"));
+        await model.ProbeAsync();
+        Assert.Contains("No cluster key is saved", model.ProbeError);   // nothing to prove yet
+
+        Assert.Null(model.SaveServer(0, "nobody", "127.0.0.1:1", key: "sesame"));
+        await model.ProbeAsync();
+        Assert.Null(model.ProbeError);
+        Assert.StartsWith("unreachable", model.Summarize("127.0.0.1:1").Status);
+        Assert.Empty(_server.Requests);
+
+        // A remote server's page still probes through that server.
+        var remote = new ClusterModel(_settings, () => null, _dir, () => { }) { NoServer = "gone", ProbeFromHere = false };
+        await remote.ProbeAsync();
+        Assert.Equal("gone", remote.ProbeError);
+    }
+
+    [Fact]
     public async Task Without_the_probe_route_the_probe_is_off_with_the_reason_and_not_asked_again()
     {
         var model = Model();

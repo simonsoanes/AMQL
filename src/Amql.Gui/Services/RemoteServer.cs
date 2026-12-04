@@ -51,6 +51,7 @@ public sealed class RemoteServer
         Cluster = new ClusterModel(settings.Cluster, () => Client, secretFolder, save)
         {
             NoServer = $"{settings.Label} does not answer at {settings.Url}.",
+            ProbeFromHere = false,
         };
     }
 
