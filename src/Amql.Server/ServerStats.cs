@@ -37,7 +37,7 @@ public static class ServerStats
     {
         trace.Finish(status);
         Active.TryRemove(trace.Id, out _);
-        // Health and status polls are not activity worth counting or listing.
+        // Health, status and cluster polls are not activity worth counting or listing.
         if (IsPoll(trace.Path))
         {
             return;
@@ -158,7 +158,7 @@ public static class ServerStats
     }
 
     private static bool IsPoll(string path) =>
-        path.StartsWith("/amql", StringComparison.Ordinal) || path == "/health" || path == "/v1/models";
+        path.StartsWith("/amql", StringComparison.Ordinal) || path == "/health" || path == "/v1/models" || path == "/v1/cluster";
 
     private sealed class ModelCounters
     {
