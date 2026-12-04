@@ -143,9 +143,22 @@ public sealed class ClusterModel
     // ── other servers ───────────────────────────────────────────────────────
 
     /// <summary>A problem with a node address, or null when it is host:port.</summary>
-    public static string? ValidateAddress(string address)
+    /// <summary>The address as host:port: a pasted scheme (<c>http://</c>, <c>tcp://</c>) and a trailing slash dropped,
+    /// since the node endpoint speaks its own protocol, not a URL's.</summary>
+    public static string NormaliseAddress(string address)
     {
         string a = address.Trim();
+        int scheme = a.IndexOf("://", StringComparison.Ordinal);
+        if (scheme > 0)
+        {
+            a = a[(scheme + 3)..];
+        }
+        return a.TrimEnd('/');
+    }
+
+    public static string? ValidateAddress(string address)
+    {
+        string a = NormaliseAddress(address);
         int colon = a.LastIndexOf(':');
         if (a.Length == 0)
         {
@@ -172,7 +185,7 @@ public sealed class ClusterModel
         {
             return problem;
         }
-        string a = address.Trim();
+        string a = NormaliseAddress(address);
         for (int i = 0; i < Settings.Servers.Count; i++)
         {
             if (i != index && string.Equals(Settings.Servers[i].Address, a, StringComparison.OrdinalIgnoreCase))

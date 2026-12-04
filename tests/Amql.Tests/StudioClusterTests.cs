@@ -678,6 +678,9 @@ public sealed class StudioClusterTests : IDisposable
         Assert.Equal("renamed", _settings.Servers.Single().Name);
         model.RemoveServer(0);
         Assert.Empty(_settings.Servers);
+        Assert.Null(model.SaveServer(null, "dgx", "http://dgx-01.example:7100/"));   // a pasted URL keeps host:port
+        Assert.Equal("dgx-01.example:7100", _settings.Servers.Single().Address);
+        model.RemoveServer(0);
 
         var run = new ClusterRun("m", null);
         Assert.Equal("Tick at least one other server.", model.Validate(run));
