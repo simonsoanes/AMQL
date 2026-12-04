@@ -68,6 +68,123 @@ public sealed class MergedVisionTests
         static (int, int) GpuEngineCells(int r) => GpuEngine.MergedCell(r, 4, 2);
     }
 
+    private static string VlTiny => Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", "qwen4_exp-vl-tiny");
+
+    private static System.Text.Json.JsonElement VlGolden() =>
+        System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(VlTiny, "golden.json"))).RootElement;
+
+    [Fact]
+    public void Positions_In_A_Prompt_With_Images_Are_Transformers_Rope_Index()
+    {
+        // Two images (3 x 2 and 2 x 4 tokens) among text, as make_qwen4_exp_vl_tiny.py lays them out.
+        var golden = VlGolden();
+        var ids = golden.GetProperty("ids").EnumerateArray().Select(v => v.GetInt32()).ToArray();
+        var grids = golden.GetProperty("grid_thw").EnumerateArray().Select(g => g.EnumerateArray().Select(v => v.GetInt32()).ToArray()).ToArray();
+        var spans = new List<ImageSpan>();
+        for (int i = 0, k = 0; i < ids.Length; i++)
+        {
+            if (ids[i] == 125 && (i == 0 || ids[i - 1] != 125))
+            {
+                int across = grids[k][2] / 2, down = grids[k][1] / 2;
+                spans.Add(new ImageSpan(i, across * down, [], across, down));
+                k++;
+            }
+        }
+        var (axes, rows, delta) = GpuEngine.RopePositions(spans);
+        var expected = golden.GetProperty("positions").EnumerateArray().Select(a => a.EnumerateArray().Select(v => v.GetInt32()).ToArray()).ToArray();
+        Assert.Equal(golden.GetProperty("delta").GetInt32(), delta);
+        for (int r = 0; r < ids.Length; r++)
+        {
+            for (int axis = 0; axis < 3; axis++)
+            {
+                int position = r < rows ? axes[3 * r + axis] : r + delta;
+                Assert.True(expected[axis][r] == position, $"row {r}, axis {axis}: {position}, transformers {expected[axis][r]}");
+            }
+        }
+    }
+
+    /// <summary>The tiny Qwen4 with its tower: the tower's tokens in place, their rotary positions on
+    /// three axes, the text after each image counted on from the image's larger side, and every
+    /// stream of the gated residual starting from the image, held to transformers' logits for the
+    /// whole prompt, a prompt cut between its images, and steps through the text after them.</summary>
+    [Fact]
+    public void A_Prompt_With_Two_Images_Gives_What_Transformers_Gives()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        string before = GpuEngine.RequestedKvFormat;
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(VlTiny, containerDir, "qwen4-vl-tiny",
+            new ArchMapper.EncodeOptions { IncludeVision = true, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        try
+        {
+            GpuEngine.RequestedKvFormat = "f32";
+            var plan = Planner.Plan(container, "target", store);
+            var vision = VisionPlan.Build(container, store, out string? reason);
+            Assert.True(vision is not null, reason);
+            Assert.Equal(TowerForm.MergedMlp, vision!.Form);
+            Assert.Equal((-1, -1, 125), (vision.BeginToken, vision.EndToken, vision.ImageToken));
+            using var host = new DecodeSession(plan, store);
+            host.Prefill(new[] { 1 });
+            var engine = host.DeviceEngine()!;
+            engine.UseVision(vision, store);
+            engine.ExactPrefill = true;   // random routers make much of BF16's rounding
+
+            var golden = VlGolden();
+            var expectedIds = golden.GetProperty("ids").EnumerateArray().Select(v => v.GetInt32()).ToArray();
+            var logits = golden.GetProperty("logits").EnumerateArray().Select(r => r.EnumerateArray().Select(v => v.GetSingle()).ToArray()).ToArray();
+            // The prompt as a server builds it: each image mark widened to the image's ids.
+            var prompt = new List<int>();
+            var spans = new List<ImageSpan>();
+            int picture = 0;
+            foreach (int id in expectedIds.Where((id, i) => id != 125 || expectedIds[i - 1] != 125))
+            {
+                if (id != 125)
+                {
+                    prompt.Add(id);
+                    continue;
+                }
+                var image = vision.Prepare(File.ReadAllBytes(Path.Combine(VlTiny, $"picture{picture++}.png")));
+                spans.Add(vision.Span(prompt.Count, image, engine.EncodeImage(image)));
+                vision.Expand(prompt, image);
+            }
+            var ids = prompt.ToArray();
+            Assert.Equal(expectedIds.Length, ids.Length);
+            Assert.Equal(golden.GetProperty("image_tokens").EnumerateArray().Select(v => v.GetInt32()), spans.Select(s => s.Tokens));
+            // The tower runs on BF16 weights (the golden in F32): 0.16% to 0.83% measured across these rows. A
+            // text row given the wrong rotary offset was 6.9% off, so the bound still catches a position fault.
+            static double Apart(float[] a, float[] b) => a.Zip(b).Max(p => Math.Abs(p.First - p.Second)) / b.Max(Math.Abs);
+
+            var seq = engine.NewSequence();
+            seq.Images = spans;
+            var row = engine.Prefill(seq, ids);
+            Assert.True(Apart(row, logits[^1]) < 1.5e-2, $"the whole prompt: {Apart(row, logits[^1]):P2}");
+
+            // Cut after the first image's text; then step through the second image's tail text.
+            int cut = spans[1].Start - 2, last = spans[1].Start + spans[1].Tokens + 1;
+            engine.Reset(seq);
+            row = engine.Prefill(seq, ids[..cut]);
+            Assert.True(Apart(row, logits[cut - 1]) < 1.5e-2, $"to row {cut - 1}: {Apart(row, logits[cut - 1]):P2}");
+            row = engine.Prefill(seq, ids[cut..last]);
+            Assert.True(Apart(row, logits[last - 1]) < 1.5e-2, $"to row {last - 1}: {Apart(row, logits[last - 1]):P2}");
+            for (int t = last; t < ids.Length; t++)
+            {
+                row = engine.Step(new[] { seq }, new[] { ids[t] })[0];
+                Assert.True(Apart(row, logits[t]) < 1.5e-2, $"step to row {t}: {Apart(row, logits[t]):P2}");
+            }
+        }
+        finally
+        {
+            GpuEngine.RequestedKvFormat = before;
+        }
+    }
+
     private static string? TowerDir()
     {
         string dir = Environment.GetEnvironmentVariable("AMQL_QWEN4_TOWER")

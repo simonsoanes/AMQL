@@ -1063,6 +1063,10 @@ struct AttnPrepArgs
     float* const* kCaches; float* const* vCaches; const int* const* poss;
     const float* const* invFreqs;    // a batch: row r's own rotary frequencies
     float vNormEps;                  // > 0: each head's value is RMS-normalised (no weight)
+    // Multi-axis rotary (see Engine::ropeAxes): rows at absolute positions [axFirst, axFirst + axCount)
+    // turn pair i by their axis pairAxis[i]'s position. Else every pair turns by the row's position
+    // plus the sequence's rotary offset, pos[3].
+    const int* axes; const signed char* pairAxis; int axFirst, axCount;
 };
 
 template <bool FP4>
@@ -1106,11 +1110,14 @@ __global__ void attn_prep_kernel(AttnPrepArgs a)
     if (a.rope)
     {
         const float* invFreq = a.invFreqs ? a.invFreqs[r] : a.invFreq;
+        int at = position + rowBase;
+        int ropeAt = at + (a.poss ? a.poss[r][3] : a.pos[3]);
+        const int* ax = a.axes && at >= a.axFirst && at < a.axFirst + a.axCount ? a.axes + 3LL * (at - a.axFirst) : nullptr;
         for (int i = threadIdx.x; i < a.pairs; i += blockDim.x)
         {
             int ia = a.interleaved ? 2 * i : i;
             int ib = a.interleaved ? ia + 1 : i + a.pairs;
-            double angle = (double)(position + rowBase) * invFreq[i];
+            double angle = (double)(ax ? ax[a.pairAxis[i]] : ropeAt) * invFreq[i];
             double s, c;
             sincos(angle, &s, &c);
             c *= a.ropeScale; s *= a.ropeScale;
@@ -1203,8 +1210,20 @@ AMQE_EXPORT int amqe_attn_prep(Engine* e, const float* qkv, int ldqkv, int rows,
 { AMQL_BIND_DEVICE();
     AttnPrepArgs a{ qkv, ldqkv, rows, hq, hkv, d, gated, q, gate, kCache, vCache, pos,
         qNormW, qNormOff, qNormEps, kNormW, kNormOff, kNormEps, invFreq, pairs, ropeScale, interleaved, rope,
-        nullptr, nullptr, nullptr, nullptr, vNormEps };
+        nullptr, nullptr, nullptr, nullptr, vNormEps,
+        e->ropeAxes, e->ropePairAxis, e->ropeAxesFirst, e->ropeAxesCount };
     return launch_attn_prep(e, dim3(rows, hq + hkv), d, a);
+}
+
+// Multi-axis rotary positions for the prompt rows at absolute positions [first, first + count):
+// axes [count x 3] and pairAxis [pairs], both device memory the caller keeps until it clears them
+// (count 0). Single-sequence attention prep reads them; batched decode does not.
+AMQE_EXPORT int amqe_rope_axes(Engine* e, const int* axes, const signed char* pairAxis, int first, int count)
+{ AMQL_BIND_DEVICE();
+    e->ropeAxes = count > 0 ? axes : nullptr;
+    e->ropePairAxis = count > 0 ? pairAxis : nullptr;
+    e->ropeAxesFirst = first; e->ropeAxesCount = count > 0 ? count : 0;
+    return 0;
 }
 
 // One row's queries alone (norm and rotary at *pos), for attention over another layer's caches.

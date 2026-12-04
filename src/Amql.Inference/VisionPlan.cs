@@ -93,6 +93,10 @@ public sealed class VisionPlan
 
     /// <summary>Adds an image to a prompt in place of its marker: the begin token when the model has one
     /// the template does not write, the image's ids, the end token likewise.</summary>
+    /// <summary>Where an image's tokens stand in a prompt, with the grid they lie on.</summary>
+    public ImageSpan Span(int start, PreparedImage image, float[] features) =>
+        new(start, image.Tokens, features, image.Across / Side, image.Down / Side);
+
     public void Expand(List<int> prompt, PreparedImage image)
     {
         if (BeginToken >= 0)

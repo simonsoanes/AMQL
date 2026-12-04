@@ -404,11 +404,11 @@ public sealed partial class GpuEngine
         var ix = l.Index!;
         var op = ix.Op;
         bool batch = seqs.Length > 1;
-        if (seqs.Any(s => s.Images is not null))
+        if (_visionPlan is { WholeImages: true } && seqs.Any(s => s.Images is not null))
         {
-            // Image rows see the rest of their image and take multimodal positions: neither is
-            // what block selection here (or on the managed path) judges.
-            throw new UnsupportedOperatorException("block-sparse attention over image tokens");
+            // Image rows that see the rest of their image are not what block selection judges.
+            // Causal image rows are: their multi-axis positions reach the indexer as they reach attention.
+            throw new UnsupportedOperatorException("block-sparse attention over images whose rows see the whole image");
         }
         int hd = op.HeadDim, rope = ix.InvFreq != IntPtr.Zero ? 1 : 0;
         float eps = (float)op.Eps, scale = (float)(1.0 / Math.Sqrt(hd));

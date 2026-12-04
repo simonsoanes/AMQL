@@ -14,10 +14,11 @@ public sealed record ChatToolCall(string Name, JsonElement Arguments)
 /// <summary>A piece of a turn's content: text, or (without any) an image.</summary>
 public sealed record ChatPart(string? Text)
 {
-    /// <summary>The image's file, and the most tokens it may take (null: the model's own).</summary>
+    /// <summary>The image's file, and how finely it is read: <c>low</c> or <c>high</c> (the least and
+    /// most tokens the model's tower reads an image at), or null for the model's own.</summary>
     public byte[]? Image { get; init; }
 
-    public int? ImageTokens { get; init; }
+    public string? ImageDetail { get; init; }
 }
 
 /// <summary>One chat turn, already flattened to text. An assistant turn may

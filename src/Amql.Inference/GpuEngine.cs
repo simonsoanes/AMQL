@@ -395,6 +395,10 @@ public sealed partial class GpuEngine : IDisposable
                         ld.InvFreq = UploadFloats(r.InvFreq.Select(f => (float)f).ToArray());
                         ld.RopePairs = r.InvFreq.Length;
                         ld.RopeScale = r.Scale;
+                        if (attn.Position switch { PositionRope pr => pr.Mrope, PositionPartialRope pp => pp.Mrope, _ => null } is { } axes)
+                        {
+                            _ropePairAxis ??= Enumerable.Range(0, ld.RopePairs).Select(pair => (sbyte)axes.StreamOf(pair)).ToArray();
+                        }
                         ld.InvFreqLong = ld.InvFreq;
                         if (ExtensionOf(attn) is { } beyond && RopeFor(attn, extended: true) is { } longer)
                         {
@@ -880,7 +884,7 @@ public sealed partial class GpuEngine : IDisposable
                      .Concat(seq.SnapNgramTok ?? []).Concat(seq.SnapNgramConv ?? [])
                      .Concat(seq.MarkWinK ?? []).Concat(seq.MarkWinV ?? [])
                      .Concat(seq.IxKeys ?? []).Concat(seq.IxBlocks ?? [])
-                     .Concat([seq.Pos, seq.WinPos, seq.MtpK, seq.MtpV, seq.MtpPos, seq.MtpPending, seq.MarkMtpPending]))
+                     .Concat([seq.Pos, seq.WinPos, seq.MtpK, seq.MtpV, seq.MtpPos, seq.MtpPending, seq.MarkMtpPending, seq.RopeAxes]))
         {
             if (ptr != IntPtr.Zero)
             {
@@ -906,6 +910,8 @@ public sealed partial class GpuEngine : IDisposable
         }
         Live(seq);
         // Position 0, the sequence's exact rows kept (see SetExactRows).
+        seq.RopeDelta = 0;
+        seq.RopeImages = null;   // the offset is written again with the images' axes
         UploadPos(seq.Pos, 0, ExactSpec(seq));
         seq.WinBase = 0;
         seq.MarkWinRows = 0;
@@ -1075,7 +1081,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             seq.WinBase = seq.MarkedAt - seq.MarkWinRows;
         }
-        UploadPos(seq.Pos, seq.MarkedAt, ExactSpec(seq));
+        UploadPos(seq.Pos, seq.MarkedAt, ExactSpec(seq), ropeDelta: seq.RopeDelta);
         UploadWinPos(seq, seq.MarkedAt);
         Check(Native.amqe_sync(_engine), "rewind");
         seq.Position = seq.MarkedAt;
@@ -1217,6 +1223,8 @@ public sealed partial class GpuEngine : IDisposable
             _graphReady = false;
         }
         EnsureKv(seq, Math.Max(capacity, 1024));
+        seq.RopeDelta = 0;
+        seq.RopeImages = null;   // the offset is written again with the images' axes
         UploadPos(seq.Pos, 0, ExactSpec(seq));
         UploadWinPos(seq, 0);
         if (seq.MtpPos != IntPtr.Zero)
@@ -1257,7 +1265,7 @@ public sealed partial class GpuEngine : IDisposable
     {
         if (seq.WinPos != IntPtr.Zero)
         {
-            UploadPos(seq.WinPos, position - seq.WinBase, WinExact(seq), seq.WinBase);
+            UploadPos(seq.WinPos, position - seq.WinBase, WinExact(seq), seq.WinBase, seq.RopeDelta);
         }
     }
 
@@ -1310,9 +1318,9 @@ public sealed partial class GpuEngine : IDisposable
         UploadWinPos(seq, seq.Position);
     }
 
-    private void UploadPos(IntPtr pos, int position, int exact, int rowBase = 0)
+    private void UploadPos(IntPtr pos, int position, int exact, int rowBase = 0, int ropeDelta = 0)
     {
-        var values = new[] { position, exact, rowBase, 0 };
+        var values = new[] { position, exact, rowBase, ropeDelta };
         var handle = GCHandle.Alloc(values, GCHandleType.Pinned);
         try
         {
@@ -1794,7 +1802,9 @@ public sealed partial class GpuEngine : IDisposable
         var ids = tokens.ToArray();
         for (int i = 0; i < ids.Length; i++)
         {
-            // An image's ids stand for no token: its rows are written over the embeddings.
+            // An image's ids stand for no token: its rows are written over the embeddings. What reads
+            // ids beside the embedding (an n-gram embedding, a drafter) sees the image token there, as
+            // in the checkpoint's own prompts.
             if (ids[i] < 0)
             {
                 int at = seq.Position + i;
@@ -1802,7 +1812,7 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     throw new ArgumentException($"the prompt's position {at} stands for an image that was not given", nameof(tokens));
                 }
-                ids[i] = 0;
+                ids[i] = _visionPlan is { ImageToken: >= 0 } plan ? plan.ImageToken : 0;
             }
         }
         for (int start = 0, rows; start < ids.Length; start += rows)
@@ -2560,6 +2570,10 @@ public sealed partial class GpuEngine : IDisposable
             {
                 // The gated residual starts every stream as a copy of the embedding.
                 Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, _tokens, rows, _hidden, _embedScale, _hasEmbedScale ? 1 : 0, _hn), "embed");
+                if (images)
+                {
+                    PlaceImages(seqs[0], seqs[0].Position, rows, _hn);   // every stream starts with the image
+                }
                 Check(Native.amqe_repeat_streams(_engine, _hn, _x, rows, _streams, _hidden), "embed streams");
             }
             else
@@ -2571,13 +2585,17 @@ public sealed partial class GpuEngine : IDisposable
         {
             ShardEmbed(rows);   // a distributed coordinator without the table on its device (GpuEngine.Vocabulary.cs)
         }
-        if (images)
+        if (images && (_streams == 1 || _embed is null))
         {
             if (_streams > 1)
             {
-                throw new UnsupportedOperatorException("vision beside a multi-stream gated residual");
+                throw new UnsupportedOperatorException("vision beside a multi-stream gated residual without the embedding on this device");
             }
-            PlaceImages(seqs[0], seqs[0].Position, rows);
+            PlaceImages(seqs[0], seqs[0].Position, rows, _x);
+        }
+        if (!batch)
+        {
+            RopeAxes(seqs[0], seqs[0].Position, rows);
         }
         TapResidual(-1, _x, rows);
         for (int i = 0; i < _layers.Length; i++)
@@ -4442,6 +4460,7 @@ public sealed partial class GpuEngine : IDisposable
             IntPtr state, IntPtr conv, IntPtr qk, IntPtr gb, IntPtr output, IntPtr stateSnap, IntPtr histSnap, int gateAct);
 
         [DllImport(Lib)] public static extern int amqe_set_int(IntPtr e, IntPtr p, int v);
+        [DllImport(Lib)] public static extern int amqe_rope_axes(IntPtr e, IntPtr axes, IntPtr pairAxis, int first, int count);
         [DllImport(Lib)] public static extern int amqe_argmax(IntPtr e, IntPtr x, int n, IntPtr output, IntPtr output2);
         [DllImport(Lib)] public static extern int amqe_set_row_invariant(IntPtr e, int on);
         [DllImport(Lib)] public static extern int amqe_gram(IntPtr e, IntPtr x, int ldx, int rows, int k, IntPtr h);
@@ -4560,6 +4579,14 @@ public sealed class GpuSequence
     /// <summary>The images of the prompt being read, by position in the sequence: set before
     /// <see cref="GpuEngine.Prefill(GpuSequence, ReadOnlySpan{int})"/> reads them.</summary>
     public IReadOnlyList<ImageSpan>? Images { get; set; }
+
+    /// <summary>With multi-axis rotary positions: how far past its row a text row's rotary position
+    /// lies, the images before it having taken fewer positions than rows (in the position block's
+    /// fourth slot); and the device table of the prompt's rows' axis positions, for <see cref="RopeImages"/>.</summary>
+    internal int RopeDelta;
+    internal IntPtr RopeAxes;
+    internal int RopeAxesRows;
+    internal IReadOnlyList<ImageSpan>? RopeImages;
 
 
     // A verify's recurrent state after each of its rows but the last, by layer,

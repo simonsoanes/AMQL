@@ -73,15 +73,21 @@ static __device__ __forceinline__ void sx_rms(float* buf, int d, const float* w,
     __syncthreads();
 }
 
+// Multi-axis rotary positions (see Engine::ropeAxes): a row inside the table turns pair i by its
+// axis pairAxis[i]'s position; any other row by its position plus the sequence's offset (pos[3]).
+struct SxAxes { const int* axes; const signed char* pairAxis; int first, count; };
+
 // The rotary at `position`, as amql_engine.cu's attention prep rotates (pairs i and
 // i + pairs, or 2i and 2i + 1 interleaved; angles in double).
-static __device__ __forceinline__ void sx_rope(float* buf, int position, const float* invFreq, int pairs, double ropeScale, int interleaved)
+static __device__ __forceinline__ void sx_rope(float* buf, int position, const float* invFreq, int pairs, double ropeScale, int interleaved,
+    int delta = 0, SxAxes ax = SxAxes{})
 {
+    const int* row = ax.axes && position >= ax.first && position < ax.first + ax.count ? ax.axes + 3LL * (position - ax.first) : nullptr;
     for (int i = threadIdx.x; i < pairs; i += blockDim.x)
     {
         int ia = interleaved ? 2 * i : i;
         int ib = interleaved ? ia + 1 : i + pairs;
-        double angle = (double)position * invFreq[i];
+        double angle = (double)(row ? row[ax.pairAxis[i]] : position + delta) * invFreq[i];
         double s, c;
         sincos(angle, &s, &c);
         c *= ropeScale; s *= ropeScale;
@@ -103,6 +109,7 @@ struct IxPrepArgs
     float* const* keyTab; const int* const* posTab; const float* const* freqTab;   // a batch: row r its own
     const float* normW; float normOff, normEps;
     const float* invFreq; int pairs; double ropeScale; int interleaved, rope;
+    SxAxes axes;
 };
 
 // One block per (row, head); head == heads is the key, stored raw at the row's position.
@@ -123,7 +130,8 @@ __global__ void index_prep_kernel(IxPrepArgs a)
     for (int c = threadIdx.x; c < d; c += blockDim.x) buf[c] = src[c];
     __syncthreads();
     if (a.normW) sx_rms(buf, d, a.normW, a.normOff, a.normEps, red);
-    if (a.rope) sx_rope(buf, position, a.freqTab ? a.freqTab[r] : a.invFreq, a.pairs, a.ropeScale, a.interleaved);
+    int delta = a.posTab ? a.posTab[r][3] : a.pos[3];
+    if (a.rope) sx_rope(buf, position, a.freqTab ? a.freqTab[r] : a.invFreq, a.pairs, a.ropeScale, a.interleaved, delta, a.axes);
     for (int c = threadIdx.x; c < d; c += blockDim.x) a.q[(long long)r * a.heads * d + (long long)h * d + c] = buf[c];
 }
 
@@ -134,6 +142,7 @@ struct IxPoolArgs
     int d, ratio;
     const float* normW; float normOff, normEps;
     const float* invFreq; int pairs; double ropeScale; int interleaved, rope;
+    SxAxes axes;
 };
 
 // The blocks this pass's rows complete: block b's key is the mean of its raw keys
@@ -159,7 +168,10 @@ __global__ void index_pool_kernel(IxPoolArgs a)
     }
     __syncthreads();
     if (a.normW) sx_rms(buf, d, a.normW, a.normOff, a.normEps, red);
-    if (a.rope) sx_rope(buf, b * ratio, batch && a.freqTab ? a.freqTab[r] : a.invFreq, a.pairs, a.ropeScale, a.interleaved);
+    // Rotated at its first row's position. A batch carries no axis table: a block that completes in
+    // decode starts in the prompt's last rows, past its images (an image never ends a prompt).
+    int delta = batch ? a.posTab[r][3] : a.pos[3];
+    if (a.rope) sx_rope(buf, b * ratio, batch && a.freqTab ? a.freqTab[r] : a.invFreq, a.pairs, a.ropeScale, a.interleaved, delta, a.axes);
     for (int c = threadIdx.x; c < d; c += blockDim.x) blocks[(long long)b * d + c] = buf[c];
 }
 
@@ -188,11 +200,13 @@ AMQE_EXPORT int amqe_index_prep(Engine* e, const float* proj, int ldp, int rows,
     const float* invFreq, int pairs, double ropeScale, int interleaved, int rope)
 { AMQL_BIND_DEVICE();
     IxPrepArgs p{ proj, ldp, heads, d, q, keys, pos, nullptr, nullptr, nullptr,
-        qNormW, normOff, normEps, invFreq, pairs, ropeScale, interleaved, rope };
+        qNormW, normOff, normEps, invFreq, pairs, ropeScale, interleaved, rope,
+        SxAxes{ e->ropeAxes, e->ropePairAxis, e->ropeAxesFirst, e->ropeAxesCount } };
     int rc = launch_index_prep(e, rows, p);
     if (rc != 0) return rc;
     IxPoolArgs b{ keys, blocks, pos, rows, nullptr, nullptr, nullptr, nullptr, d, ratio,
-        kNormW, normOff, normEps, invFreq, pairs, ropeScale, interleaved, rope };
+        kNormW, normOff, normEps, invFreq, pairs, ropeScale, interleaved, rope,
+        SxAxes{ e->ropeAxes, e->ropePairAxis, e->ropeAxesFirst, e->ropeAxesCount } };
     return launch_index_pool(e, dim3(rows / (ratio > 0 ? ratio : 1) + 1, 1), b);
 }
 

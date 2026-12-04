@@ -220,8 +220,8 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>Puts the images of the chunk at <paramref name="at"/> in place of their embeddings
-    /// in <c>_x</c>, and notes how far their rows see.</summary>
-    private void PlaceImages(GpuSequence seq, int at, int rows)
+    /// in <paramref name="target"/> ([rows × hidden]), and notes how far their rows see.</summary>
+    private void PlaceImages(GpuSequence seq, int at, int rows, IntPtr target)
     {
         _reaching = false;
         int[]? reach = null;
@@ -235,7 +235,7 @@ public sealed partial class GpuEngine
             var handle = GCHandle.Alloc(image.Features, GCHandleType.Pinned);
             try
             {
-                Check(Native.amqe_upload(_engine, _x + (nint)((long)(from - at) * _hidden * 4),
+                Check(Native.amqe_upload(_engine, target + (nint)((long)(from - at) * _hidden * 4),
                     handle.AddrOfPinnedObject() + (nint)((long)(from - image.Start) * _hidden * 4), (nuint)((long)(to - from) * _hidden * 4)), "image tokens");
             }
             finally
@@ -261,5 +261,96 @@ public sealed partial class GpuEngine
         }
         Upload(_reach, reach);
         _reaching = true;
+    }
+
+    // ── multi-axis rotary positions ──────────────────────────────────────────
+
+    /// <summary>With multi-axis rotary positions (a text model whose rotary pairs turn by a time, a
+    /// row and a column position): rotary pair i's axis; null otherwise.</summary>
+    private sbyte[]? _ropePairAxis;
+    private IntPtr _ropePairAxisDevice;
+
+    /// <summary>The rotary positions of a prompt with images, as transformers' get_rope_index gives
+    /// them: text rows count on from where the last thing stopped, on all three axes alike; an
+    /// image's tokens all stand at that time, at that position plus their row and plus their column;
+    /// after an image the count goes on from one past the larger of its rows and columns. The axes of
+    /// rows 0 to the last image's end, [rows × 3], and how far later rows' positions lie past them.</summary>
+    internal static (int[] Axes, int Rows, int Delta) RopePositions(IReadOnlyList<ImageSpan> images)
+    {
+        var sorted = images.OrderBy(i => i.Start).ToArray();
+        int rows = sorted[^1].Start + sorted[^1].Tokens;
+        var axes = new int[3 * rows];
+        int row = 0, next = 0;
+        foreach (var image in sorted)
+        {
+            if (image.Across <= 0 || image.Down <= 0 || image.Across * image.Down != image.Tokens)
+            {
+                throw new ArgumentException("an image in a prompt with multi-axis positions needs the grid its tokens lie on");
+            }
+            for (; row < image.Start; row++, next++)
+            {
+                axes[3 * row] = axes[3 * row + 1] = axes[3 * row + 2] = next;
+            }
+            for (int k = 0; k < image.Tokens; k++, row++)
+            {
+                axes[3 * row] = next;
+                axes[3 * row + 1] = next + k / image.Across;
+                axes[3 * row + 2] = next + k % image.Across;
+            }
+            next += Math.Max(image.Across, image.Down);
+        }
+        return (axes, rows, next - rows);
+    }
+
+    /// <summary>Before the single sequence's rows [<paramref name="at"/>, +<paramref name="rows"/>) run:
+    /// its rotary offset in its position blocks, and the axis table when those rows reach into it.</summary>
+    private void RopeAxes(GpuSequence seq, int at, int rows)
+    {
+        if (_ropePairAxis is null)
+        {
+            return;
+        }
+        if (!ReferenceEquals(seq.RopeImages, seq.Images))
+        {
+            seq.RopeImages = seq.Images;
+            if (seq.RopeAxes != IntPtr.Zero)
+            {
+                Check(Native.amqe_sync(_engine), "rope axes");
+                Free(seq.RopeAxes);
+                seq.RopeAxes = IntPtr.Zero;
+            }
+            seq.RopeAxesRows = 0;
+            int delta = 0;
+            if (seq.Images is { Count: > 0 } images)
+            {
+                var (axes, count, d) = RopePositions(images);
+                seq.RopeAxes = Alloc(4L * axes.Length);
+                Upload(seq.RopeAxes, axes);
+                seq.RopeAxesRows = count;
+                delta = d;
+            }
+            if (delta != seq.RopeDelta)
+            {
+                seq.RopeDelta = delta;
+                Check(Native.amqe_set_int(_engine, seq.Pos + 12, delta), "rope offset");
+                if (seq.WinPos != IntPtr.Zero)
+                {
+                    Check(Native.amqe_set_int(_engine, seq.WinPos + 12, delta), "rope offset");
+                }
+            }
+        }
+        if (seq.RopeAxes != IntPtr.Zero && at < seq.RopeAxesRows)
+        {
+            if (_ropePairAxisDevice == IntPtr.Zero)
+            {
+                _ropePairAxisDevice = Alloc(_ropePairAxis.Length);
+                Upload(_ropePairAxisDevice, _ropePairAxis);
+            }
+            Check(Native.amqe_rope_axes(_engine, seq.RopeAxes, _ropePairAxisDevice, 0, seq.RopeAxesRows), "rope axes");
+        }
+        else
+        {
+            Check(Native.amqe_rope_axes(_engine, IntPtr.Zero, IntPtr.Zero, 0, 0), "rope axes");
+        }
     }
 }

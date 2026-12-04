@@ -37,6 +37,12 @@ struct Engine
     size_t chunkElems = 0;
     int rowInvariant = 0;        // 1: a decode GEMV computes each row the same for 1 to 8 rows
     int kvFp4 = 0;               // 1: KV caches hold NVFP4 rows (see kv4_row_bytes), else f32
+    // Multi-axis rotary positions for a span of a sequence (images in a prompt): for absolute
+    // positions [ropeAxesFirst, +ropeAxesCount), ropeAxes holds each row's three axis positions and
+    // ropePairAxis[i] names the axis rotary pair i turns by. Null outside such a prompt.
+    const int* ropeAxes = nullptr;
+    const signed char* ropePairAxis = nullptr;
+    int ropeAxesFirst = 0, ropeAxesCount = 0;
     float* kvWiden = nullptr;    // prompt attention's f32 copy of an NVFP4 key/value span
     size_t kvWidenElems = 0;
     // Where one-row attention lands: when set, each decode-path attention adds the

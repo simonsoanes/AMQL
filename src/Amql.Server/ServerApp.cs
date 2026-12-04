@@ -2200,7 +2200,7 @@ public static class ServerApp
                 string url = (image.ValueKind == JsonValueKind.Object ? image.TryGetProperty("url", out var u) ? u : default : image) is { ValueKind: JsonValueKind.String } s
                     ? s.GetString()! : "";
                 string? detail = holder.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
-                list.Add(new ChatPart(null) { Image = DataUrl(url, where), ImageTokens = DetailTokens(detail, where) });
+                list.Add(new ChatPart(null) { Image = DataUrl(url, where), ImageDetail = Detail(detail, where) });
                 continue;
             }
             if (type is not ("text" or "input_text" or "output_text") || !part.TryGetProperty("text", out var text))
@@ -2230,13 +2230,12 @@ public static class ServerApp
         }
     }
 
-    /// <summary>The tokens an image may take: <c>low</c>, <c>high</c> (the least and most the server
-    /// reads it at), or <c>auto</c>, which leaves it to the model.</summary>
-    private static int? DetailTokens(string? detail, string where) => detail switch
+    /// <summary>How finely an image is read: <c>low</c>, <c>high</c> (the least and most tokens the model
+    /// reads it at), or <c>auto</c> (null), which leaves it to the model.</summary>
+    private static string? Detail(string? detail, string where) => detail switch
     {
         null or "auto" => null,
-        "low" => VisionPlan.Budgets[0],
-        "high" => VisionPlan.Budgets[^1],
+        "low" or "high" => detail,
         _ => throw new ApiException(400, $"{where}: an image's 'detail' is low, high or auto, not '{detail}'", param: where),
     };
 

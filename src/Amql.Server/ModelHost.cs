@@ -998,11 +998,14 @@ public sealed class TextGenerator : IDisposable
                 continue;
             }
             var part = images[placed.Count];
-            var image = Images.Get(vision, part.Image!, part.ImageTokens);
-            prompt.Add(vision.BeginToken);
-            placed.Add(new PromptImage(prompt.Count, image));
-            prompt.AddRange(image.Image.Ids());
-            prompt.Add(vision.EndToken);
+            var image = Images.Get(vision, part.Image!, part.ImageDetail switch
+            {
+                "low" => vision.Limits[0],
+                "high" => vision.Limits[^1],
+                _ => null,
+            });
+            placed.Add(new PromptImage(prompt.Count + (vision.BeginToken >= 0 ? 1 : 0), image));
+            vision.Expand(prompt, image.Image);
         }
         return (prompt.ToArray(), placed);
     }
@@ -2252,9 +2255,12 @@ internal sealed partial class BatchScheduler : IDisposable
         _thread.Start();
     }
 
+    private VisionPlan? _visionPlan;
+
     /// <summary>Gives the engine the container's vision tower.</summary>
     public void UseVision(VisionPlan plan, OperandStore store) => Device(() =>
     {
+        _visionPlan = plan;
         _engine.UseVision(plan, store);
         return 0;
     });
@@ -2265,11 +2271,11 @@ internal sealed partial class BatchScheduler : IDisposable
         List<ImageSpan>? spans = null;
         foreach (var image in run.Images)
         {
-            if (image.Start + image.Image.Image.Tokens > reused)
-            {
-                var features = image.Image.Features ??= Device(() => _engine.EncodeImage(image.Image.Image));
-                (spans ??= new()).Add(new ImageSpan(image.Start, image.Image.Image.Tokens, features));
-            }
+            // Every image, for the positions of what follows it; the tower runs only on those still to be read.
+            var features = image.Start + image.Image.Image.Tokens > reused
+                ? image.Image.Features ??= Device(() => _engine.EncodeImage(image.Image.Image))
+                : [];
+            (spans ??= new()).Add(_visionPlan!.Span(image.Start, image.Image.Image, features));
         }
         return spans;
     }

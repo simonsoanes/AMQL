@@ -78,7 +78,8 @@ public sealed partial class GpuEngine
                 Check(Native.amqe_copy_async(_engine, seq.MtpPending, source.MtpPending, (nuint)(_hidden * 4), 3), "fork");
                 seq.MtpValid = true;
             }
-            UploadPos(seq.Pos, at, ExactSpec(seq));
+            seq.RopeDelta = source.RopeDelta;
+            UploadPos(seq.Pos, at, ExactSpec(seq), ropeDelta: seq.RopeDelta);
             UploadWinPos(seq, at);
             Check(Native.amqe_sync(_engine), "fork");
             seq.Position = at;

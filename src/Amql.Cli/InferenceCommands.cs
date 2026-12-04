@@ -66,10 +66,9 @@ public static class InferenceRunner
                 continue;
             }
             var image = vision.Prepare(File.ReadAllBytes(files[spans.Count]));
-            prompt.Add(vision.BeginToken);
-            spans.Add(new ImageSpan(prompt.Count, image.Tokens, engine.EncodeImage(image)));
-            prompt.AddRange(image.Ids());
-            prompt.Add(vision.EndToken);
+            int start = prompt.Count + (vision.BeginToken >= 0 ? 1 : 0);
+            spans.Add(vision.Span(start, image, engine.EncodeImage(image)));
+            vision.Expand(prompt, image);
         }
         engine.Images = spans;
         return prompt.ToArray();
