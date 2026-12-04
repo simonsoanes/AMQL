@@ -28,7 +28,14 @@ struct VisionPrepArgs
     const int* pos;                                 // [rows, 2]
     const float* qNormW; const float* kNormW; float eps;
     const float* invFreq;                           // [d / 4]
+    int flags;                                      // VISION_PREP_*
 };
+
+// No RMS norm on q, k or v (a tower with neither q/k norms nor a normed v).
+#define VISION_PREP_NO_NORM 1
+// The head rotated as one: pair (i, i + d/2), the first d/4 pairs by y's angle and the next d/4 by
+// x's, each axis with the same d/4 frequencies (in place of each half rotated by one coordinate).
+#define VISION_PREP_ROTATE_HALF 2
 
 // One block per row, head and q, k or v: RMS norm (weighted for q and k), and
 // for q and k the first half of the head rotated by x, the second by y.
@@ -41,11 +48,29 @@ __global__ void vision_prep_kernel(VisionPrepArgs a)
     const float* src = a.qkv + (long long)r * a.ldqkv + ((long long)kind * a.heads + h) * d;
     float ss = 0.f;
     for (int c = threadIdx.x; c < d; c += blockDim.x) { buf[c] = src[c]; ss += src[c] * src[c]; }
-    const float inv = rsqrtf(block_sum(ss, red) / d + a.eps);
-    const float* w = kind == 0 ? a.qNormW : kind == 1 ? a.kNormW : nullptr;
-    for (int c = threadIdx.x; c < d; c += blockDim.x) buf[c] = buf[c] * inv * (w ? w[c] : 1.f);
+    if (!(a.flags & VISION_PREP_NO_NORM))
+    {
+        const float inv = rsqrtf(block_sum(ss, red) / d + a.eps);
+        const float* w = kind == 0 ? a.qNormW : kind == 1 ? a.kNormW : nullptr;
+        for (int c = threadIdx.x; c < d; c += blockDim.x) buf[c] = buf[c] * inv * (w ? w[c] : 1.f);
+    }
     __syncthreads();
-    if (kind < 2)
+    if (kind < 2 && (a.flags & VISION_PREP_ROTATE_HALF))
+    {
+        const int half = d / 2, n = d / 4;
+        for (int i = threadIdx.x; i < half; i += blockDim.x)
+        {
+            // pos holds (x, y): the first n pairs turn by y (the row), the next n by x (the column).
+            const int axis = i < n ? 1 : 0, p = i % n;
+            float s, c;
+            sincosf((float)a.pos[2 * r + axis] * a.invFreq[p], &s, &c);
+            const float x1 = buf[i], x2 = buf[i + half];
+            buf[i] = x1 * c - x2 * s;
+            buf[i + half] = x1 * s + x2 * c;
+        }
+        __syncthreads();
+    }
+    else if (kind < 2)
     {
         const int half = d / 2, n = d / 4;
         for (int i = threadIdx.x; i < 2 * n; i += blockDim.x)
@@ -65,10 +90,10 @@ __global__ void vision_prep_kernel(VisionPrepArgs a)
 }
 
 AMQE_EXPORT int amqe_vision_prep(Engine* e, const float* qkv, int ldqkv, int rows, int heads, int d,
-    float* q, float* k, float* v, const int* pos, const float* qNormW, const float* kNormW, float eps, const float* invFreq)
+    float* q, float* k, float* v, const int* pos, const float* qNormW, const float* kNormW, float eps, const float* invFreq, int flags)
 { AMQL_BIND_DEVICE();
     if (d % 4 != 0) return -100;
-    VisionPrepArgs a{ qkv, ldqkv, heads, d, q, k, v, pos, qNormW, kNormW, eps, invFreq };
+    VisionPrepArgs a{ qkv, ldqkv, heads, d, q, k, v, pos, qNormW, kNormW, eps, invFreq, flags };
     launch(vision_prep_kernel, dim3(rows, 3 * heads), 64, d * sizeof(float), e->stream, a);
     return ok(cudaGetLastError());
 }

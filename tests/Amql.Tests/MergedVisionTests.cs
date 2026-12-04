@@ -1,0 +1,136 @@
+using System.Text;
+using Amql.Hf;
+using Amql.Inference;
+using Amql.Vindex3;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// A tower of the merged form (TowerForm.MergedMlp; Qwen4's): images sized and cut as transformers'
+/// Qwen2-VL processor cuts them, and on the GPU the features transformers' tower gives. The tower
+/// checks run against the released Qwen4-35B-A3B's own tower when a slim container of it is on this
+/// machine (AMQL_QWEN4_TOWER, default containers/Qwen4-vl-tower beside the repo) with its golden
+/// (AMQL_QWEN4_TOWER_GOLDEN: picture.png, pixel_values.npy, image_features.npy made by
+/// qwen4_tower_golden.py); without them they pass without checking.
+/// </summary>
+[Collection("gpu")]
+public sealed class MergedVisionTests
+{
+    private static VisionPlan Plan(long min = 65536, long max = 16777216) => new()
+    {
+        Form = TowerForm.MergedMlp, HiddenSize = 8, Layers = 1, Heads = 2, HeadDim = 4, Intermediate = 8,
+        PatchSize = 16, Side = 2, Positions = 4, GridSide = 2, Frames = 2, OutWidth = 8, Theta = 10000, Eps = 1e-6f,
+        Standardise = false, MinPixels = min, MaxPixels = max, SoftTokens = 64, WholeImages = false,
+        ImageToken = 5, BeginToken = -1, EndToken = -1,
+    };
+
+    [Fact]
+    public void An_Image_Is_Sized_As_The_Processor_Sizes_It()
+    {
+        var plan = Plan();
+        Assert.Equal((320, 224), plan.MergedSize(100, 72));          // grown to the least pixels: grid 20 x 14
+        Assert.Equal((96, 64), Plan(min: 1024).MergedSize(100, 72));  // nearest multiple of 32 each side
+        Assert.Equal((64, 64), Plan(min: 1024).MergedSize(80, 80));   // 2.5 rounds to even
+        var (w, h) = Plan(max: 512 * 512).MergedSize(4000, 3000);
+        Assert.True(w * h <= 512 * 512 && w % 32 == 0 && h % 32 == 0);
+        Assert.Throws<ImageException>(() => plan.MergedSize(4000, 10));
+    }
+
+    [Fact]
+    public void Patches_Lie_Square_By_Square_Each_Frame_The_Same_Picture()
+    {
+        var plan = Plan(min: 64 * 32);
+        // 64 x 32: 4 x 2 patches, two squares side by side; each pixel's red value is its column.
+        var pixels = new byte[64 * 32 * 3];
+        for (int y = 0; y < 32; y++)
+        {
+            for (int x = 0; x < 64; x++)
+            {
+                pixels[3 * (y * 64 + x)] = (byte)x;
+                pixels[3 * (y * 64 + x) + 1] = (byte)y;
+            }
+        }
+        var image = plan.Prepare(new RgbImage(64, 32, pixels));
+        Assert.Equal((4, 2, 2), (image.Across, image.Down, image.Tokens));
+        int values = 3 * 2 * 16 * 16;
+        float Red(int patch, int frame, int y, int x) => image.Patches[patch * values + (0 * 2 + frame) * 256 + y * 16 + x];
+        float Green(int patch, int y, int x) => image.Patches[patch * values + (1 * 2 + 0) * 256 + y * 16 + x];
+        static float Norm(int v) => v / 127.5f - 1f;
+        // Square 0 holds patches (0,0) (0,1) (1,0) (1,1); square 1 the next two columns.
+        Assert.Equal(Norm(0), Red(0, 0, 0, 0), 1e-6f);
+        Assert.Equal(Norm(16), Red(1, 0, 0, 0), 1e-6f);
+        Assert.Equal(Norm(16), Green(2, 0, 0), 1e-6f);           // the patch below, at row 16
+        Assert.Equal(Norm(32), Red(4, 0, 0, 0), 1e-6f);          // square 1 starts at column 32
+        Assert.Equal(Red(3, 0, 5, 7), Red(3, 1, 5, 7));          // both frames are the picture
+        Assert.Equal((1, 1), GpuEngineCells(3));
+        Assert.Equal((0, 2), GpuEngineCells(4));
+
+        static (int, int) GpuEngineCells(int r) => GpuEngine.MergedCell(r, 4, 2);
+    }
+
+    private static string? TowerDir()
+    {
+        string dir = Environment.GetEnvironmentVariable("AMQL_QWEN4_TOWER")
+                     ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "containers", "Qwen4-vl-tower"));
+        return Directory.Exists(dir) ? dir : null;
+    }
+
+    private static string? GoldenDir()
+    {
+        string dir = Environment.GetEnvironmentVariable("AMQL_QWEN4_TOWER_GOLDEN") ?? @"D:\Models\Qwen\Qwen4-tower-golden";
+        return File.Exists(Path.Combine(dir, "image_features.npy")) ? dir : null;
+    }
+
+    /// <summary>A little-endian f32 .npy: its shape and values.</summary>
+    internal static (int[] Shape, float[] Values) Npy(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        int headerLength = bytes[8] | bytes[9] << 8;
+        string header = Encoding.ASCII.GetString(bytes, 10, headerLength);
+        Assert.Contains("'<f4'", header);
+        int open = header.IndexOf("'shape': (", StringComparison.Ordinal) + 10;
+        var shape = header[open..header.IndexOf(')', open)].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(int.Parse).ToArray();
+        var values = new float[(bytes.Length - 10 - headerLength) / 4];
+        Buffer.BlockCopy(bytes, 10 + headerLength, values, 0, values.Length * 4);
+        return (shape, values);
+    }
+
+    [Fact]
+    public void The_Released_Tower_Cuts_The_Patches_And_Gives_The_Features_Transformers_Gives()
+    {
+        if (TowerDir() is not { } tower || GoldenDir() is not { } golden)
+        {
+            return;
+        }
+        using var container = Vindex3Container.Open(tower);
+        using var store = container.CreateOperandStore();
+        var vision = VisionPlan.Build(container, store, out string? reason);
+        Assert.True(vision is not null, reason);
+        Assert.Equal(TowerForm.MergedMlp, vision!.Form);
+        var image = vision.Prepare(File.ReadAllBytes(Path.Combine(golden, "picture.png")));
+        var (shape, patches) = Npy(Path.Combine(golden, "pixel_values.npy"));
+        Assert.Equal(shape[0], image.Across * image.Down);
+        Assert.Equal(patches.Length, image.Patches.Length);
+        Assert.True(patches.Zip(image.Patches).Max(p => Math.Abs(p.First - p.Second)) < 1e-5f, "patches differ");
+
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        var plan = Planner.Plan(container, "target", store);
+        using var host = new DecodeSession(plan, store);
+        host.Prefill(new[] { 1 });
+        var engine = host.DeviceEngine()!;
+        engine.UseVision(vision, store);
+        var features = engine.EncodeImage(image);
+        var (fShape, expected) = Npy(Path.Combine(golden, "image_features.npy"));
+        Assert.Equal(fShape[0], image.Tokens);
+        Assert.Equal(expected.Length, features.Length);
+        double error = Math.Sqrt(expected.Zip(features).Sum(p => Math.Pow(p.First - p.Second, 2)) / expected.Sum(v => v * (double)v));
+        // 2.7% measured. The golden is transformers in F32; transformers' own tower in BF16 lands 10.2% from
+        // it on this picture, so a 4% bound leaves room for rounding over 27 blocks but not for a wiring fault.
+        Assert.True(error < 0.04, $"features {error:P2} apart");
+    }
+}

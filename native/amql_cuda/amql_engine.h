@@ -151,7 +151,7 @@ __device__ __forceinline__ float gelu_tanh(float x)
 }
 
 // Activation codes shared with the managed side.
-enum { ACT_NONE = 0, ACT_SILU = 1, ACT_GELU = 2, ACT_RELU = 3, ACT_SIGMOID = 4 };
+enum { ACT_NONE = 0, ACT_SILU = 1, ACT_GELU = 2, ACT_RELU = 3, ACT_SIGMOID = 4, ACT_GELU_ERF = 5 };
 
 __device__ __forceinline__ float activate(float x, int act)
 {
@@ -160,6 +160,7 @@ __device__ __forceinline__ float activate(float x, int act)
         case ACT_SILU: return silu(x);
         case ACT_GELU: return gelu_tanh(x);
         case ACT_RELU: return x > 0.f ? x : 0.f;
+        case ACT_GELU_ERF: return 0.5f * x * (1.f + erff(x * 0.7071067811865476f));
         default: return x;
     }
 }

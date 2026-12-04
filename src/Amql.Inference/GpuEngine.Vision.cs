@@ -11,7 +11,7 @@ public sealed partial class GpuEngine
     private VisionPlan? _visionPlan;
 
     /// <summary>Whether the engine can turn an image into tokens.</summary>
-    public bool HasVision => _vision is not null;
+    public bool HasVision => _vision is not null || _merged is not null;
 
     /// <summary>Gives the engine the container's vision tower. Its weights are read when the first
     /// image comes, stay in host memory and are copied over a layer at a time while an image is
@@ -20,6 +20,11 @@ public sealed partial class GpuEngine
     {
         RefuseDistributed("vision (an image's rows attend within the image on every node)");
         _visionPlan = plan;
+        if (plan.Form == TowerForm.MergedMlp)
+        {
+            _merged = new Lazy<MergedTower>(() => new MergedTower(plan, store));
+            return;
+        }
         _vision = new Lazy<VisionHost>(() => new VisionHost(plan, store));
     }
 
@@ -90,6 +95,10 @@ public sealed partial class GpuEngine
     /// <summary>The image's tokens as the model reads them, [tokens × hidden].</summary>
     public float[] EncodeImage(PreparedImage image)
     {
+        if (_merged is not null)
+        {
+            return EncodeMerged(image);
+        }
         var host = _vision?.Value ?? throw new InvalidOperationException("the engine has no vision tower");
         var plan = host.Plan;
         int rows = image.Across * image.Down, h = plan.HiddenSize, q = plan.Heads * plan.HeadDim, inter = plan.Intermediate;
@@ -153,7 +162,7 @@ public sealed partial class GpuEngine
                 Upload(kn, l.KNorm);
                 RmsNorm(x, hn, n1);
                 Mul(wQkv, 3 * q, h, hn, qkv);
-                Check(Native.amqe_vision_prep(_engine, qkv, 3 * q, rows, plan.Heads, plan.HeadDim, qs, ks, vs, pos, qn, kn, plan.Eps, freq), "vision heads");
+                Check(Native.amqe_vision_prep(_engine, qkv, 3 * q, rows, plan.Heads, plan.HeadDim, qs, ks, vs, pos, qn, kn, plan.Eps, freq, 0), "vision heads");
                 Check(Native.amqe_set_reach(_engine, ahead), "vision");
                 Check(Native.amqe_attention_rows(_engine, qs, ks, vs, IntPtr.Zero, ctx, 0, rows, plan.Heads, plan.Heads, plan.HeadDim, 1f, 0f, 0, 0), "vision attention");
                 Check(Native.amqe_set_reach(_engine, IntPtr.Zero), "vision");

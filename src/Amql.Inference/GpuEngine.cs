@@ -4377,7 +4377,7 @@ public sealed partial class GpuEngine : IDisposable
 
         [DllImport(Lib)]
         public static extern int amqe_vision_prep(IntPtr e, IntPtr qkv, int ldqkv, int rows, int heads, int d, IntPtr q, IntPtr k, IntPtr v,
-            IntPtr pos, IntPtr qNormW, IntPtr kNormW, float eps, IntPtr invFreq);
+            IntPtr pos, IntPtr qNormW, IntPtr kNormW, float eps, IntPtr invFreq, int flags);
 
         [DllImport(Lib)]
         public static extern int amqe_vision_pool(IntPtr e, IntPtr x, IntPtr output, int tokens, int hidden, int width, int side, float scale,
