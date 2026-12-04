@@ -136,6 +136,14 @@ public sealed class OperandStore : IDisposable
         return OpenSegment(path).Contains(tensorName);
     }
 
+    /// <summary>A tensor's dtype, shape and stored bytes from its segment header alone (no payload read).</summary>
+    public (Dtype Dtype, long[] Shape, long Bytes) TensorInfo(string objectId, string tensorName)
+    {
+        var (_, segment, _) = Locate(objectId, tensorName);
+        var t = segment.GetTensor(tensorName);
+        return (DtypeExtensions.FromLabel(t.Dtype), t.Shape, t.Len);
+    }
+
     /// <summary>Every tensor name the object's segment carries (header only).</summary>
     public IReadOnlyList<string> TensorNames(string objectId)
     {

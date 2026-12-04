@@ -308,6 +308,7 @@ internal static partial class Program
                 "export-onnx" => ExportOnnx(args[1..]),
                 "create-model" => CreateModel(args[1..]),
                 "strip" => Strip(args[1..]),
+                "weights" => Weights(args[1..]),
                 _ => throw new CliException($"unknown command '{args[0]}'"),
             };
         }
@@ -3192,6 +3193,9 @@ internal static partial class Program
                               a repository it makes is private unless --public; files the Hub holds unchanged
                               are not sent again (HF_TOKEN with write access, or 'huggingface-cli login')
               amql-cli strip <container-dir> --keep <encoding> [--out <slim-dir>]   slim copy
+              amql-cli weights <container-dir> [list] [--object <id>] [--match <text>]   every tensor: dtype, shape, bytes (headers only)
+              amql-cli weights <container-dir> stats|show|dump <object> <tensor> [--rows a:b] [--count n] [--out f.npy] [--raw] [--chunk-mb 16]
+                                         read one tensor a chunk of rows at a time (memory stays at one chunk)
               amql-cli verify <container-dir>                     integrity + readiness
               amql-cli graph upgrade <container-dir> [--out <dir>] [--dry-run]
                               rewrite system_graph.json with the generic surfaces the planner reads, from
