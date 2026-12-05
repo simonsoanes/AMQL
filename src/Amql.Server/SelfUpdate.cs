@@ -244,7 +244,15 @@ internal static class SelfUpdate
         string commit = (await Capture("git", $"-C \"{req.Repo}\" rev-parse --short HEAD", req.Repo)).Trim();
         await File.WriteAllTextAsync(Path.Combine(req.Stage, "build-info.json"),
             JsonSerializer.Serialize(new { commit, @ref = req.Ref, built = DateTimeOffset.UtcNow.ToString("O") }));
-        await Run(run, log, "bash", $"\"{Path.Combine(req.Repo, "native/amql_cuda/build-cuda.sh")}\"", req.Repo);
+        // Point the native build at the shared cluster cache so an unchanged native tree is
+        // fetched, not recompiled (binary-cache.sh). Honour an existing override, else the mount.
+        var buildEnv = new Dictionary<string, string>
+        {
+            ["AMQL_CACHE_SOURCE"] = Environment.GetEnvironmentVariable("AMQL_CACHE_SOURCE") ?? "/mnt/cluster/AMQL-cache",
+            ["AMQL_CACHE_DEST"] = Environment.GetEnvironmentVariable("AMQL_CACHE_DEST") ?? "/mnt/cluster/AMQL-cache",
+        };
+        Directory.CreateDirectory(buildEnv["AMQL_CACHE_DEST"]);
+        await Run(run, log, "bash", $"\"{Path.Combine(req.Repo, "native/amql_cuda/build-cuda.sh")}\"", req.Repo, buildEnv);
         string dotnet = req.Dotnet;
         foreach (var proj in new[] { "Amql.Cli", "Amql.Server" })
         {
@@ -288,7 +296,8 @@ internal static class SelfUpdate
         }
     }
 
-    private static async Task Run(UpdateRun run, string log, string file, string args, string cwd)
+    private static async Task Run(UpdateRun run, string log, string file, string args, string cwd,
+        IReadOnlyDictionary<string, string>? env = null)
     {
         run.Say($"$ {file} {args}");
         var psi = new ProcessStartInfo
@@ -300,6 +309,13 @@ internal static class SelfUpdate
             RedirectStandardError = true,
             UseShellExecute = false,
         };
+        if (env is not null)
+        {
+            foreach (var (k, v) in env)
+            {
+                psi.Environment[k] = v;
+            }
+        }
         using var p = Process.Start(psi)!;
         string output = await p.StandardOutput.ReadToEndAsync() + await p.StandardError.ReadToEndAsync();
         await p.WaitForExitAsync();
