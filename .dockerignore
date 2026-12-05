@@ -1,0 +1,11 @@
+# Only sources go into the build context: no models, logs or build output.
+**/bin/
+**/obj/
+.git/
+.claude/
+containers/
+export/
+benchmarks/
+screenshots/
+*.log
+corpus.txt
