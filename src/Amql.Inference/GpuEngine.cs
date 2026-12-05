@@ -337,11 +337,15 @@ public sealed partial class GpuEngine : IDisposable
                 _moeIn = Alloc(rows * _hidden * 4);
             }
             long logitRows = worker ? plan.Output?.VocabSize ?? 0 : _vocab;   // a worker: its rows of a divided head, if any
-            _logits = Alloc((long)MaxBatch * logitRows * 4);
+            // A batched verify scores every row of every sequence's drafts: up to MaxBatch
+            // sequences of MaxDrafts+1 rows each (GpuEngine.VerifyMany). Without a drafter,
+            // a pass scores at most MaxBatch rows (a batch step, or a shared prefill's last rows).
+            long logitCap = HasDrafter ? (long)MaxBatch * (MaxDrafts + 1) : MaxBatch;
+            _logits = Alloc(logitCap * logitRows * 4);
             _batchTable = Alloc((long)_layers.Length * TableKinds * MaxBatch * 8);
             AllocIndexScratch(rows);   // a layer with a block-sparse indexer only (GpuEngine.Indexed.cs)
             Check(Native.amqe_host_alloc(out _hostToken, MaxBatch * 4), "host alloc");
-            Check(Native.amqe_host_alloc(out _hostLogits, (nuint)Math.Max(16, (long)MaxBatch * logitRows * 4)), "host alloc");
+            Check(Native.amqe_host_alloc(out _hostLogits, (nuint)Math.Max(16, logitCap * logitRows * 4)), "host alloc");
             Check(Native.amqe_host_alloc(out _hostPrefillLogits, (nuint)Math.Max(16, logitRows * 4)), "host alloc");
             if (shard is not null)
             {
@@ -1888,6 +1892,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             if (drafting)
             {
+                seq.VerifySegStart = 0;   // a prompt's rows are this sequence's alone
                 CatchUp(seq, seq.Position, rows);
             }
             seq.Position += rows;
@@ -1944,6 +1949,7 @@ public sealed partial class GpuEngine : IDisposable
         Check(Native.amqe_sync(_engine), "verify");
         seq.VerifyFrom = seq.Position;
         seq.VerifyRows = n;
+        seq.VerifySegStart = 0;
         seq.Position += n;
         _lastRows = n;
         Kept(n);
@@ -2005,6 +2011,97 @@ public sealed partial class GpuEngine : IDisposable
         {
             Mirror(TpCallKind.Accept, seq, rows);
         }
+    }
+
+    /// <summary>
+    /// Verifies each sequence's rows — its chosen token then its drafts — in ONE segmented
+    /// pass: the projections, the experts and the head read every weight once for all of them,
+    /// while attention, the indexer, Gated DeltaNet and the n-gram run per sequence over its own
+    /// cache and state (<see cref="PrefillMany"/> for prompts). Each sequence stands after its
+    /// rows, its snapshots kept for <see cref="Accept"/>; row <c>r</c> of sequence <c>s</c> is
+    /// <see cref="HostLogits"/>(<c>VerifySegStart_s + r</c>). Where a shared pass is not available
+    /// (a looped or distributed model, a probe, one sequence) it verifies them one at a time.
+    /// </summary>
+    public void VerifyMany(IReadOnlyList<GpuSequence> seqs, IReadOnlyList<int[]> tokens)
+    {
+        if (seqs.Count != tokens.Count)
+        {
+            throw new ArgumentException("one row-set per sequence");
+        }
+        if (seqs.Count < 2 || seqs.Count > MaxBatch || _visits is not null || _shard is not null ||
+            SelectionProbe is not null || QueryProbe is not null || BlockListProbe is not null ||
+            ResidualTap is not null || MixerInputTap is not null || _massOut != IntPtr.Zero ||
+            _keepHidden || _allHidden is not null || _gramLayer >= 0 || seqs.Distinct().Count() != seqs.Count)
+        {
+            for (int s = 0; s < seqs.Count; s++)
+            {
+                Verify(seqs[s], tokens[s]);
+            }
+            return;
+        }
+        int count = seqs.Count, rows = 0;
+        var start = new int[count];
+        var segRows = new int[count];
+        for (int s = 0; s < count; s++)
+        {
+            if (tokens[s].Length < 1 || tokens[s].Length > MaxDrafts + 1)
+            {
+                throw new ArgumentException($"a verify takes 1 to {MaxDrafts + 1} rows");
+            }
+            start[s] = rows;
+            segRows[s] = tokens[s].Length;
+            rows += segRows[s];
+        }
+        bool drafting = _drafter is not null || _mtp is not null;
+        for (int s = 0; s < count; s++)
+        {
+            var seq = seqs[s];
+            Live(seq);
+            if (EnsureKv(seq, seq.Position + segRows[s] + MaxDrafts))
+            {
+                _graphReady = false;
+            }
+            EnsureSnapshots(seq, segRows[s] - 1);
+            ChooseRope(seq, segRows[s]);
+            Slide(seq, segRows[s]);
+        }
+        var ids = new int[rows];
+        for (int s = 0; s < count; s++)
+        {
+            tokens[s].CopyTo(ids, start[s]);
+        }
+        var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
+        try
+        {
+            Check(Native.amqe_upload(_engine, _tokens, handle.AddrOfPinnedObject(), (nuint)(rows * 4)), "tokens");
+        }
+        finally
+        {
+            handle.Free();
+        }
+        _graphReady = false;   // the pass is not captured; the next plain step re-captures
+        _segStart = start;
+        _segRows = segRows;
+        try
+        {
+            Forward(seqs.ToArray(), rows, head: true, allRows: true, hidden: drafting, snap: true);
+        }
+        finally
+        {
+            _segStart = _segRows = null;
+        }
+        Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)rows * _vocab * 4), 2), "logits");
+        Check(Native.amqe_sync(_engine), "verify many");
+        for (int s = 0; s < count; s++)
+        {
+            var seq = seqs[s];
+            seq.VerifyFrom = seq.Position;
+            seq.VerifyRows = segRows[s];
+            seq.VerifySegStart = start[s];
+            seq.Position += segRows[s];
+        }
+        _lastRows = rows;
+        Kept(rows);
     }
 
     /// <summary>
@@ -2071,6 +2168,11 @@ public sealed partial class GpuEngine : IDisposable
     /// waits for the token chosen after it.</summary>
     private void CatchUp(GpuSequence seq, int from, int rows)
     {
+        // A batched verify holds every sequence's rows in one pass: this sequence's
+        // segment starts at VerifySegStart (0 for a lone verify or a prompt).
+        int o = seq.VerifySegStart;
+        IntPtr tokens = _tokens + (nint)(o * 4);
+        IntPtr hfin = _hfin + (nint)((long)o * MtpWidth * 4);
         if (_drafter is not null)
         {
             seq.MtpValid = true;   // it reads the model's caches and has nothing of its own to fill
@@ -2083,14 +2185,14 @@ public sealed partial class GpuEngine : IDisposable
         {
             if (rows > 1)
             {
-                MtpPass(seq, rows - 1, _tokens + 4, _hfin, _hfin + MtpWidth * 4, 0, hostTokens: HostTokens(4));
+                MtpPass(seq, rows - 1, tokens + 4, hfin, hfin + MtpWidth * 4, 0, hostTokens: HostTokens((o + 1) * 4));
             }
         }
         else
         {
-            MtpPass(seq, rows, _tokens, seq.MtpPending, _hfin, from - 1, hostTokens: HostTokens(0));
+            MtpPass(seq, rows, tokens, seq.MtpPending, hfin, from - 1, hostTokens: HostTokens(o * 4));
         }
-        Check(Native.amqe_copy_async(_engine, seq.MtpPending, _hfin + (nint)((long)(rows - 1) * MtpWidth * 4), (nuint)(MtpWidth * 4), 3), "mtp");
+        Check(Native.amqe_copy_async(_engine, seq.MtpPending, hfin + (nint)((long)(rows - 1) * MtpWidth * 4), (nuint)(MtpWidth * 4), 3), "mtp");
     }
 
     /// <summary>One drafter pass over <paramref name="rows"/> pairs at
@@ -2740,9 +2842,11 @@ public sealed partial class GpuEngine : IDisposable
             // One sequence: only its last row goes through the final norm and
             // the head. A batch: every row, each its own sequence's next token.
             var finalNorm = (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind);
-            int headRows = segmented ? seqs.Length : batch || allRows ? rows : 1;
+            // A batched verify (segmented, allRows) scores every row of every segment;
+            // a shared prefill gathers each segment's last row only.
+            int headRows = segmented ? (allRows ? rows : seqs.Length) : batch || allRows ? rows : 1;
             IntPtr first = batch || allRows ? _x : _x + (rows - 1) * _resWidth * 4;
-            if (segmented)
+            if (segmented && !allRows)
             {
                 GatherLastRows(seqs.Length, _branch2);   // each sequence's last row
                 first = _branch2;
@@ -4835,6 +4939,9 @@ public sealed class GpuSequence
     internal IntPtr[]? SnapState, SnapConv;
     internal int SnapRows;
     internal int VerifyFrom, VerifyRows;
+    // The sequence's row offset in the last verify pass (0 for a lone verify): CatchUp
+    // reads its segment of the pass's tokens and hidden states (GpuEngine.VerifyMany).
+    internal int VerifySegStart;
 
     // Windowed layers: their position counter, the position their first cache row
     // stands for, and the rows before the mark once the caches have slid past it.

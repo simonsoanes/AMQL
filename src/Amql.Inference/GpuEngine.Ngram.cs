@@ -207,12 +207,14 @@ public sealed partial class GpuEngine
         IntPtr tok = batch ? NgTable(i, 0) : seqs[0].NgramTok[i];
         if (Segmented)
         {
-            // Each sequence's rows hash over its own history.
+            // Each sequence's rows hash over its own history; a verify keeps each row's
+            // history beside it, so accepting a prefix restores the state there.
             for (int s = 0; s < seqs.Length; s++)
             {
                 long at = SegAt(s);
                 Check(Native.amqe_ngram_hash(_engine, _tokens + (nint)(at * 4), seqs[s].NgramTok[i], 0, ng.Mult, ng.Sizes, ng.Offsets,
-                    ng.N, ng.PerNgram, ng.Heads, ng.Eos, 1, SegRows(s, rows), _ngIds + (nint)(at * ng.Heads * 8), IntPtr.Zero), "ngram hash");
+                    ng.N, ng.PerNgram, ng.Heads, ng.Eos, 1, SegRows(s, rows), _ngIds + (nint)(at * ng.Heads * 8),
+                    snap ? seqs[s].SnapNgramTok![i] : IntPtr.Zero), "ngram hash");
             }
         }
         else
@@ -261,7 +263,7 @@ public sealed partial class GpuEngine
             {
                 nint at = (nint)((long)SegAt(s) * ng.Width * 4);
                 Check(Native.amqe_ngram_conv(_engine, _ngConvIn + at, _ngGated + at, ng.ConvW, seqs[s].NgramConv[i], 0, 1, SegRows(s, rows),
-                    ng.Width, ng.Kernel, ng.N, _ngGated + at, IntPtr.Zero), "ple conv");
+                    ng.Width, ng.Kernel, ng.N, _ngGated + at, snap ? seqs[s].SnapNgramConv![i] : IntPtr.Zero), "ple conv");
             }
         }
         else

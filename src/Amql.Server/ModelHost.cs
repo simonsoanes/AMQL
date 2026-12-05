@@ -166,7 +166,7 @@ public sealed class ModelHost : IDisposable
                                $"(up to {paging.DiskBudgetBytes / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
             }
         }
-        return new ModelHost(host, defaults ?? new ModelDefaults(),
+        return new ModelHost(host, GenerationDefaults.Fill(defaults ?? new ModelDefaults(), path),
             (adapters ?? Array.Empty<string>()).Select(d => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(d).TrimEnd('/', '\\'))).ToList())
         {
             NGram = library,
@@ -494,6 +494,35 @@ public static class StopTokens
             ids.Add(afterCall);
         }
         return ids;
+    }
+}
+
+/// <summary>The sampling a model's makers ship in <c>generation_config.json</c>
+/// (<c>temperature</c>, <c>top_p</c>, <c>top_k</c>), used where the model's own settings leave
+/// one out, so a request that names none samples the way the model was tuned and evaluated.</summary>
+public static class GenerationDefaults
+{
+    public static ModelDefaults Fill(ModelDefaults defaults, string dir)
+    {
+        string file = System.IO.Path.Combine(dir, "generation_config.json");
+        if (!File.Exists(file))
+        {
+            return defaults;
+        }
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(file));
+        var root = doc.RootElement;
+        if (root.TryGetProperty("do_sample", out var sample) && sample.ValueKind == JsonValueKind.False)
+        {
+            return defaults;   // a greedy model: its sampling fields are not meant for use
+        }
+        float? Float(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetSingle() : null;
+        int? Int(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int i) ? i : null;
+        return defaults with
+        {
+            Temperature = defaults.Temperature ?? Float("temperature"),
+            TopP = defaults.TopP ?? Float("top_p"),
+            TopK = defaults.TopK ?? Int("top_k"),
+        };
     }
 }
 
@@ -2268,6 +2297,10 @@ internal sealed partial class BatchScheduler : IDisposable
     internal static int? DraftsSet =
         int.TryParse(Environment.GetEnvironmentVariable("AMQL_MTP_DRAFTS"), out int d) ? Math.Clamp(d, 0, GpuEngine.MaxDrafts) : null;
 
+    /// <summary>Whether replies running together speculate as one batched verify
+    /// (<c>AMQL_BATCH_SPEC=0</c> turns it off, leaving plain batched steps).</summary>
+    internal static bool BatchSpeculation = Environment.GetEnvironmentVariable("AMQL_BATCH_SPEC") != "0";
+
     private int Drafts => DraftsSet ?? _engine.DraftsThatPay;
 
     /// <summary>Whether a reply running alone speculates: the engine has a drafter (on a distributed
@@ -2391,6 +2424,11 @@ internal sealed partial class BatchScheduler : IDisposable
                         active.Clear();
                         Finished(done, active, 0);
                     }
+                    continue;
+                }
+                // Replies running together speculate as one batched verify (AMQL_BATCH_SPEC=0 off).
+                if (active.Count > 1 && Drafts > 0 && _engine.HasDrafter && BatchSpeculation && SpeculateAll(active))
+                {
                     continue;
                 }
 
@@ -2547,6 +2585,150 @@ internal sealed partial class BatchScheduler : IDisposable
                 _tChoose = _tDevice = _tFeed = _steps = _rows = 0;
             }
         }
+    }
+
+    /// <summary>
+    /// Speculative steps for replies running TOGETHER: each drafts tokens to follow the one
+    /// chosen, all their rows verify in one pass (<see cref="GpuEngine.VerifyMany"/> — the
+    /// weights read once for the whole batch), and each reply takes the prefix it would have
+    /// chosen anyway, its first other choice becoming the next step's token. Exactly what
+    /// plain batched steps give, sampled or greedy. Returns false (the caller runs
+    /// <see cref="StepAll"/>) for a contrasted reply or an adapter, which the lone-reply
+    /// <see cref="Speculate"/> handles; finished replies are completed here.
+    /// </summary>
+    private bool SpeculateAll(List<Job> active)
+    {
+        if (active.Any(j => j.Run.WantsContrast || j.Adapters.Length > 0))
+        {
+            return false;
+        }
+        // The verify scores every draft row in one pass; keep it within MaxBatch rows so it
+        // runs in the same f32 GEMV regime as plain batched steps (a larger pass crosses into
+        // the bf16 GEMM, whose rounding moves a near-tie token). A full batch has no draft room.
+        int room = GpuEngine.MaxBatch - active.Count;
+        if (room <= 0)
+        {
+            return false;
+        }
+        int perSeq = room / active.Count, extra = room % active.Count;
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var next = new int?[active.Count];
+        for (int i = 0; i < active.Count; i++)
+        {
+            var pending = active[i].Pending;
+            active[i].Pending = null;
+            next[i] = pending ?? active[i].Run.Next();
+        }
+        var joining = new List<Job>();
+        for (int i = active.Count - 1; i >= 0; i--)
+        {
+            if (next[i] is { } token)
+            {
+                active[i].Token = token;
+            }
+            else
+            {
+                var job = active[i];
+                active.RemoveAt(i);
+                Finished(job, joining, active.Count);
+            }
+        }
+        if (active.Count == 0)
+        {
+            active.AddRange(joining);
+            return true;
+        }
+        try
+        {
+            var seqs = active.Select(j => j.Seq!).ToList();
+            var proposals = new int[active.Count][];
+            var rows = new int[active.Count][];
+            var start = new int[active.Count];
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            Device(() =>
+            {
+                int at = 0;
+                for (int i = 0; i < active.Count; i++)
+                {
+                    var job = active[i];
+                    job.Pace ??= new DraftPace(Drafts);
+                    job.Context ??= new List<int>(job.Run.Prompt);
+                    job.Context.Add(job.Token);
+                    int cap = perSeq + (i < extra ? 1 : 0);
+                    var proposal = _engine.Draft(job.Seq!, job.Token, Math.Min(job.Pace.Next, cap));
+                    proposals[i] = proposal[..Math.Min(proposal.Length, _engine.WorthVerifying(DraftPace.Floor))];
+                    rows[i] = new[] { job.Token }.Concat(proposals[i]).ToArray();
+                    start[i] = at;
+                    at += rows[i].Length;
+                }
+                _engine.VerifyMany(seqs, rows);
+                return 0;
+            });
+            long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _tDraft += t1 - t0;
+            _tVerify += t2 - t1;
+            var done = new List<Job>();
+            for (int i = 0; i < active.Count; i++)
+            {
+                var job = active[i];
+                int kept = 0;
+                bool going = true;
+                while (true)
+                {
+                    job.Row = start[i] + kept;
+                    job.Run.Fed(() => _engine.HostLogits(job.Row), EntailVerdict.Merge([]));
+                    kept++;
+                    if (job.Run.Next() is not { } choice)
+                    {
+                        going = false;
+                        break;
+                    }
+                    if (kept == rows[i].Length || choice != rows[i][kept])
+                    {
+                        job.Pending = choice;
+                        break;
+                    }
+                    job.Context!.Add(choice);
+                }
+                Device(() =>
+                {
+                    _engine.Accept(job.Seq!, kept);
+                    return 0;
+                });
+                job.Pace!.Saw(proposals[i].Length, kept - 1);
+                _specCycles++;
+                _specDrafted += proposals[i].Length;
+                _specKept += kept - 1;
+                _specTokens += kept;
+                Interlocked.Increment(ref _specStepsTotal);
+                Interlocked.Add(ref _specDraftedTotal, proposals[i].Length);
+                Interlocked.Add(ref _specKeptTotal, kept - 1);
+                if (!going)
+                {
+                    done.Add(job);
+                }
+            }
+            _tSpecFeed += System.Diagnostics.Stopwatch.GetTimestamp() - t2;
+            foreach (var job in done)
+            {
+                active.Remove(job);
+                Finished(job, joining, active.Count);
+            }
+            if (Timing && _specCycles % 200 == 0)
+            {
+                double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency / _specCycles;
+                Console.Error.WriteLine($"batched speculative: {_specCycles} steps, {(double)_specTokens / _specCycles:F2} tokens/step, " +
+                    $"{100.0 * _specKept / Math.Max(1, _specDrafted):F0}% of drafts kept; per step draft {ms(_tDraft):F2} ms, " +
+                    $"verify {ms(_tVerify):F2} ms, choose {ms(_tSpecFeed):F2} ms");
+                _specCycles = _specDrafted = _specKept = _specTokens = 0;
+                _tDraft = _tVerify = _tSpecFeed = 0;
+            }
+        }
+        finally
+        {
+            active.AddRange(joining);
+        }
+        return true;
     }
 
     /// <summary>
