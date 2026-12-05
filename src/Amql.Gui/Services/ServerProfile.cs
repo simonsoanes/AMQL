@@ -37,6 +37,23 @@ public sealed class ServerProfile
     /// <summary>--kv-format: "" (the server's, FP16), "nvfp4" or "f32".</summary>
     public string KvFormat { get; set; } = string.Empty;
 
+    /// <summary>--kv-gpu-reserve GiB: device memory the dynamic prefix cache leaves free for active
+    /// work; null keeps the server's default (4). The cache grows into free memory beyond this.</summary>
+    public double? KvGpuReserveGb { get; set; }
+
+    /// <summary>--kv-gpu-budget GiB: a hard cap on the prefix cache; null is dynamic (the default —
+    /// the cache grows into free memory beyond the reserve and releases it under load).</summary>
+    public double? KvGpuBudgetGb { get; set; }
+
+    /// <summary>--kv-idle seconds: a kept sequence is released after this long unused; null keeps 300.</summary>
+    public double? KvIdleSeconds { get; set; }
+
+    /// <summary>--kv-disk-budget GiB: the disk tier's size (with --kv-disk); null keeps 1.</summary>
+    public double? KvDiskBudgetGb { get; set; }
+
+    /// <summary>--kv-expire seconds: a paged-out state is deleted after this long unused; null keeps 1800.</summary>
+    public double? KvExpireSeconds { get; set; }
+
     // Defaults for chat models.
     public bool Think { get; set; }
     public int? MaxTokens { get; set; }

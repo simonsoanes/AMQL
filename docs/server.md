@@ -621,11 +621,14 @@ prefills only the rest.
 - **What it saves:** replaying eight calls of a Hydra turn on the 4B, prefill went from 1.5-2.0 s to 125-212 ms
   for every call after the first (17-20k tokens reused of 18-21k), and a 64-token reply from 2.2-2.8 s to 0.8 s.
 - **Kept by time and memory, not by count.** Every finished sequence is kept, so any number of conversations
-  pick up where they left off, until it has sat unused for `--kv-idle` seconds (default 300) or the kept
-  sequences pass `--kv-gpu-budget` GiB of GPU memory (default 4), least recently used first. Then its memory is
-  released. Each holds its KV cache at its capacity: about 2.3 GiB at 32k positions on the 4B (KV is f32, 64 KiB
-  a token, plus the drafter's 8 KiB), 150 MiB for a 1.7k-token prompt on the 0.8B. `--kv-idle 0` keeps them
-  until the budget needs the room.
+  pick up where they left off, until it has sat unused for `--kv-idle` seconds (default 300) or the device
+  needs the memory. By default the cache is **dynamic**: it grows into whatever GPU memory is free beyond
+  `--kv-gpu-reserve` GiB (default 4) kept for active work, and releases least-recently-used sequences as active
+  work takes it — so a server with memory to spare (a DGX) keeps many more prompts warm, and one under load
+  gives the memory back. `--kv-gpu-budget N` sets a hard cap instead (N GiB; 0, the default, is dynamic). Each
+  holds its KV cache at its capacity: about 2.3 GiB at 32k positions on the 4B (KV is f32, 64 KiB a token, plus
+  the drafter's 8 KiB), 150 MiB for a 1.7k-token prompt on the 0.8B. `--kv-idle 0` keeps them until the memory
+  is needed.
 - **Numerics:** a rewound sequence gives exactly the logits it gave at the mark, steps after it included
   (tested on plain and Gated DeltaNet models). A prompt prefilled in two pieces rather than one agrees with
   the one-piece prefill to f32 rounding in exact mode. In the default BF16 mode the split moves rounding,

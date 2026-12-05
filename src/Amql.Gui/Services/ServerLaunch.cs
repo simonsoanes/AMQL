@@ -84,6 +84,11 @@ public static class ServerLaunch
         if (p.NoBatch) a.Add("--no-batch");
         if (p.NoPrefixReuse) a.Add("--no-prefix-reuse");
         if (p.KvDisk && !p.NoPrefixReuse) a.Add("--kv-disk");
+        if (p.KvGpuReserveGb is { } kvReserve) { a.Add("--kv-gpu-reserve"); a.Add(Num(kvReserve)); }
+        if (p.KvGpuBudgetGb is { } kvBudget) { a.Add("--kv-gpu-budget"); a.Add(Num(kvBudget)); }
+        if (p.KvIdleSeconds is { } kvIdle) { a.Add("--kv-idle"); a.Add(Num(kvIdle)); }
+        if (p.KvDisk && !p.NoPrefixReuse && p.KvDiskBudgetGb is { } kvDiskBudget) { a.Add("--kv-disk-budget"); a.Add(Num(kvDiskBudget)); }
+        if (p.KvExpireSeconds is { } kvExpire) { a.Add("--kv-expire"); a.Add(Num(kvExpire)); }
         if (p.BatchBf16) a.Add("--batch-bf16");
         if (p.NoLoopGuard) a.Add("--no-loop-guard");
         if (p.FreeToolCalls) a.Add("--free-tool-calls");

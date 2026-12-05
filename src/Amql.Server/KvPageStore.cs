@@ -13,9 +13,18 @@ public sealed record KvPaging
     /// is released (paged to disk first when the disk tier is on); 0 never.</summary>
     public double IdleSeconds { get; init; } = 300;
 
-    /// <summary>Bytes of GPU memory unused kept sequences may hold; past it
-    /// the least recently used leave first.</summary>
-    public long GpuBudgetBytes { get; init; } = 4L << 30;
+    /// <summary>A hard cap on the GPU memory unused kept sequences may hold; past it the
+    /// least recently used leave first. 0 (the default) is no hard cap: the cache grows
+    /// into whatever device memory is free beyond <see cref="GpuReserveBytes"/> and releases
+    /// it again when active work needs the room — so a server with memory to spare keeps
+    /// more prompts warm, and one under load gives it back.</summary>
+    public long GpuBudgetBytes { get; init; } = 0;
+
+    /// <summary>Device memory the prefix cache leaves free for active work (a prompt's
+    /// scratch and growing caches, the dense decode cache, a safety margin) when its budget
+    /// is dynamic (<see cref="GpuBudgetBytes"/> 0). Kept sequences leave, least recently used
+    /// first, while free memory is below this.</summary>
+    public long GpuReserveBytes { get; init; } = 4L << 30;
 
     /// <summary>The disk tier's folder for this model, or null with the disk tier off.</summary>
     public string? DiskDir { get; init; }

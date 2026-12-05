@@ -146,12 +146,12 @@ for (int i = 0; i < args.Length; i++)
         case "--no-warm": warm = false; break;
         case "--no-batch": TextGenerator.BatchingEnabled = false; break;
         case "--no-prefix-reuse": BatchScheduler.PrefixReuse = false; break;
-        case "--kv-idle" or "--kv-expire" or "--kv-gpu-budget" or "--kv-disk-budget":
+        case "--kv-idle" or "--kv-expire" or "--kv-gpu-budget" or "--kv-gpu-reserve" or "--kv-disk-budget":
         {
             string flag = args[i];
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || v < 0)
             {
-                Console.Error.WriteLine($"{flag} needs a number ({(flag.EndsWith("budget") ? "GiB" : "seconds, 0 for never")})");
+                Console.Error.WriteLine($"{flag} needs a number ({(flag.EndsWith("budget") || flag.EndsWith("reserve") ? "GiB" : "seconds, 0 for never")})");
                 return 2;
             }
             KvPaging.Defaults = flag switch
@@ -159,6 +159,7 @@ for (int i = 0; i < args.Length; i++)
                 "--kv-idle" => KvPaging.Defaults with { IdleSeconds = v },
                 "--kv-expire" => KvPaging.Defaults with { ExpireSeconds = v },
                 "--kv-gpu-budget" => KvPaging.Defaults with { GpuBudgetBytes = (long)(v * (1L << 30)) },
+                "--kv-gpu-reserve" => KvPaging.Defaults with { GpuReserveBytes = (long)(v * (1L << 30)) },
                 _ => KvPaging.Defaults with { DiskBudgetBytes = (long)(v * (1L << 30)) },
             };
             break;

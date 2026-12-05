@@ -637,6 +637,32 @@ public sealed class StudioClusterTests : IDisposable
     }
 
     [Fact]
+    public void The_prefix_cache_settings_become_server_flags()
+    {
+        var profile = new ServerProfile
+        {
+            KvGpuReserveGb = 8, KvGpuBudgetGb = 20, KvIdleSeconds = 120, KvDisk = true, KvDiskBudgetGb = 50, KvExpireSeconds = 600,
+        };
+        var args = ServerLaunch.Arguments(profile);
+        string? Val(string flag)
+        {
+            int i = args.IndexOf(flag);
+            return i >= 0 && i + 1 < args.Count ? args[i + 1] : null;
+        }
+        Assert.Equal("8", Val("--kv-gpu-reserve"));
+        Assert.Equal("20", Val("--kv-gpu-budget"));
+        Assert.Equal("120", Val("--kv-idle"));
+        Assert.Equal("50", Val("--kv-disk-budget"));
+        Assert.Equal("600", Val("--kv-expire"));
+        Assert.Contains("--kv-disk", args);
+        // Dynamic by default: no budget/reserve flag, and the disk budget only with the disk tier on.
+        var dynamic = ServerLaunch.Arguments(new ServerProfile());
+        Assert.DoesNotContain("--kv-gpu-budget", dynamic);
+        Assert.DoesNotContain("--kv-gpu-reserve", dynamic);
+        Assert.DoesNotContain("--kv-disk-budget", dynamic);
+    }
+
+    [Fact]
     public async Task The_key_is_saved_protected_and_set_on_the_running_server()
     {
         _server.On("PUT", "/v1/cluster/key", 200, """{"name": "default", "set": true}""");

@@ -3363,11 +3363,16 @@ internal sealed partial class BatchScheduler : IDisposable
             DropPages(record);
         }
         long now = Environment.TickCount64;
-        if (now - _lastHousekeep < 1000 || _paging.IdleSeconds <= 0)
+        if (now - _lastHousekeep < 1000)
         {
             return;
         }
         _lastHousekeep = now;
+        TrimToBudget();   // give cached prefixes back as active work takes the device memory
+        if (_paging.IdleSeconds <= 0)
+        {
+            return;
+        }
         var cutoff = DateTime.UtcNow - TimeSpan.FromSeconds(_paging.IdleSeconds);
         foreach (var seq in _free.Where(s => _usedAt[s] < cutoff).ToList())
         {
@@ -3375,15 +3380,29 @@ internal sealed partial class BatchScheduler : IDisposable
         }
     }
 
-    /// <summary>Releases the least recently used kept sequences until the rest fit the GPU budget.</summary>
+    /// <summary>Releases the least recently used kept sequences until the rest fit the budget:
+    /// a hard cap when one is set, and — dynamically — while the device's free memory is below
+    /// the reserve active work needs. With no hard cap the cache grows into free memory (a
+    /// server with room keeps more prompts warm) and gives it back as active work takes it.</summary>
     private void TrimToBudget()
     {
-        long total = _free.Sum(_engine.DeviceBytes);
-        while (_free.Count > 0 && total > _paging.GpuBudgetBytes)
+        if (_free.Count == 0)
+        {
+            return;
+        }
+        long cap = _paging.GpuBudgetBytes;
+        long total = cap > 0 ? _free.Sum(_engine.DeviceBytes) : 0;
+        // The dynamic free-memory check is a GPU one; a CPU server keeps to the hard cap and idle.
+        bool gpu = CudaShim.Enabled;
+        long free = gpu ? GpuEngine.DeviceMemory().Free : long.MaxValue;
+        while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && free < _paging.GpuReserveBytes)))
         {
             var oldest = _free[0];
-            total -= _engine.DeviceBytes(oldest);
-            Evict(oldest, "over the GPU budget");
+            long bytes = _engine.DeviceBytes(oldest);
+            bool overCap = cap > 0 && total > cap;
+            total -= bytes;
+            free += bytes;   // released back to the device
+            Evict(oldest, overCap ? "over the GPU budget" : "device memory needed for active work");
         }
     }
 

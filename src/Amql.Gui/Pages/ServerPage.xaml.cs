@@ -87,6 +87,11 @@ public partial class ServerPage : UserControl
         VoteTemperatureBox.Text = Num(Profile.VoteTemperature);
         GpuFormatBox.SelectedItem = GpuFormatBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.GpuFormat) ?? GpuFormatBox.Items[0];
         KvFormatBox.SelectedItem = KvFormatBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.KvFormat) ?? KvFormatBox.Items[0];
+        KvGpuReserveBox.Text = Num(Profile.KvGpuReserveGb);
+        KvGpuBudgetBox.Text = Num(Profile.KvGpuBudgetGb);
+        KvIdleBox.Text = Num(Profile.KvIdleSeconds);
+        KvDiskBudgetBox.Text = Num(Profile.KvDiskBudgetGb);
+        KvExpireBox.Text = Num(Profile.KvExpireSeconds);
         for (int i = 0; i < Behaviours.Length; i++)
         {
             _behaviourChecks[i].IsChecked = Behaviours[i].Get(Profile);
@@ -133,6 +138,11 @@ public partial class ServerPage : UserControl
         Profile.VoteTemperature = Double(VoteTemperatureBox.Text);
         Profile.GpuFormat = (GpuFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
         Profile.KvFormat = (KvFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
+        Profile.KvGpuReserveGb = Double(KvGpuReserveBox.Text);
+        Profile.KvGpuBudgetGb = Double(KvGpuBudgetBox.Text);
+        Profile.KvIdleSeconds = Double(KvIdleBox.Text);
+        Profile.KvDiskBudgetGb = Double(KvDiskBudgetBox.Text);
+        Profile.KvExpireSeconds = Double(KvExpireBox.Text);
         for (int i = 0; i < Behaviours.Length; i++)
         {
             Behaviours[i].Set(Profile, _behaviourChecks[i].IsChecked == true);

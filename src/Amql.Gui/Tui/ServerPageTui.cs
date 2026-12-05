@@ -273,6 +273,28 @@ internal sealed partial class ServerPageTui : ITuiPage
         {
             fields.Add(new BoolField(b.Label, () => b.Get(Profile), v => b.Set(Profile, v), b.Help));
         }
+        fields.Add(new HeaderField("Prompt prefix cache",
+            "Kept finished prompts reuse their prefix for a lower time-to-first-token. By default the cache grows into free GPU memory beyond the reserve and releases it under load; a hard budget caps it instead. The disk tier keeps evicted large prompts restorable."));
+        fields.Add(new TextValueField("Cache GPU reserve GiB", () => Num(Profile.KvGpuReserveGb),
+            v => Profile.KvGpuReserveGb = Double(v),
+            "--kv-gpu-reserve: free GPU memory the dynamic prefix cache leaves for active work; kept prompts leave, least recently used first, while free memory is below it.")
+            { Placeholder = "4", Validate = TextValueField.OptionalNumber });
+        fields.Add(new TextValueField("Cache GPU budget GiB", () => Num(Profile.KvGpuBudgetGb),
+            v => Profile.KvGpuBudgetGb = Double(v),
+            "--kv-gpu-budget: a hard cap on kept prompts' GPU memory. Empty (0) is dynamic: the cache grows into free memory beyond the reserve and gives it back under load — more warm prompts on a server with memory to spare.")
+            { Placeholder = "dynamic", Validate = TextValueField.OptionalNumber });
+        fields.Add(new TextValueField("Cache idle seconds", () => Num(Profile.KvIdleSeconds),
+            v => Profile.KvIdleSeconds = Double(v),
+            "--kv-idle: a kept prompt unused this long is released (paged to disk first with the disk tier); 0 keeps it until the memory is needed.")
+            { Placeholder = "300", Validate = TextValueField.OptionalNumber });
+        fields.Add(new TextValueField("Cache disk budget GiB", () => Num(Profile.KvDiskBudgetGb),
+            v => Profile.KvDiskBudgetGb = Double(v),
+            "--kv-disk-budget: with the disk tier on, evicted prompt states page to disk up to this size, oldest deleted first; a large prompt restores far faster than it re-prefills.")
+            { Placeholder = "1", Validate = TextValueField.OptionalNumber });
+        fields.Add(new TextValueField("Cache disk expiry seconds", () => Num(Profile.KvExpireSeconds),
+            v => Profile.KvExpireSeconds = Double(v),
+            "--kv-expire: a paged-out state unused this long is deleted; 0 never.")
+            { Placeholder = "1800", Validate = TextValueField.OptionalNumber });
         fields.Add(new TextValueField("Thinking budget", () => Profile.ThinkingBudget?.ToString(CultureInfo.InvariantCulture) ?? "",
             v => Profile.ThinkingBudget = Int(v) is > 0 and var budget ? budget : null,
             "--thinking-budget N: a reply's thinking is closed after N tokens, at the end of a line, so the answer is written.")

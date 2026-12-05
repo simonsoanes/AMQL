@@ -212,6 +212,24 @@
                             <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8"
                                        Text="Each of these turns off something the server does by default."/>
                             <WrapPanel x:Name="BehaviourPanel" Orientation="Horizontal"/>
+                            <TextBlock Text="Prompt prefix cache" Style="{StaticResource SectionTitle}" Margin="0,16,0,4"/>
+                            <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8" TextWrapping="Wrap"
+                                       Text="Kept finished prompts reuse their prefix, for a lower time-to-first-token. By default the cache grows into free GPU memory beyond the reserve and releases it under load; a hard budget caps it instead. The disk tier (above) keeps evicted large prompts restorable rather than re-prefilled."/>
+                            <TextBlock Text="GPU reserve GiB — free memory kept for active work (empty: 4)" Margin="0,4,0,4"/>
+                            <TextBox x:Name="KvGpuReserveBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--kv-gpu-reserve: the dynamic prefix cache leaves this much GPU memory free for active prompts; kept prompts leave, least recently used first, while free memory is below it"/>
+                            <TextBlock Text="GPU budget GiB — hard cap (empty: dynamic, grows into free memory)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="KvGpuBudgetBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--kv-gpu-budget: a fixed cap on kept prompts' GPU memory. Empty (0) is dynamic: the cache uses free memory beyond the reserve and gives it back as active work needs it — more warm prompts on a server with memory to spare"/>
+                            <TextBlock Text="Idle seconds — release a kept prompt after this long unused (empty: 300)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="KvIdleBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--kv-idle: a kept sequence unused this long is released (paged to disk first with the disk tier); 0 keeps it until the memory is needed"/>
+                            <TextBlock Text="Disk budget GiB — the disk tier's size (empty: 1)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="KvDiskBudgetBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--kv-disk-budget: with the disk tier on, evicted prompt states page to disk up to this size, oldest deleted first; a large prompt restores from disk far faster than it re-prefills"/>
+                            <TextBlock Text="Disk expiry seconds — delete a paged-out state after this long unused (empty: 1800)" Margin="0,12,0,4"/>
+                            <TextBox x:Name="KvExpireBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                     ToolTip="--kv-expire: a paged-out state unused this long is deleted; 0 never"/>
                             <TextBlock Text="Thinking budget (tokens a reply may think for; empty: no limit)" Margin="0,12,0,4"/>
                             <TextBox x:Name="ThinkingBudgetBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
                                      ToolTip="--thinking-budget N: a reply's thinking is closed after N tokens, at the end of a line, so the answer is written. A budget has measured better than unlimited thinking on small models."/>
