@@ -138,9 +138,19 @@ then (the binaries are identical).
 
 The self-replace mechanism (drain → successor → port handoff → model restore from the
 state file) was validated live on a running server, and the coordinated rolling update
-(peers first, coordinator last) on the two-node DGX cluster. The first deploy of this
-feature was manual, as the running build predates the API; every update since uses
-`POST /amql/update`.
+(peers first, coordinator last) on the two-node DGX cluster. A full `mode=full` run —
+git pull → native compile → publish → coordinate the peer → replace self — was exercised
+end to end, including a same-commit rebuild (the coordinator recognizes the peer's
+restart by its process start time, not only a build change). The drain waits for genuine
+long requests: a 154-second generation held the coordinator's drain until it finished,
+then the replace proceeded; a request still in flight at `drain_minutes` fails safe. The
+first deploy of this feature was manual, as the running build predates the API; every
+update since uses `POST /amql/update`.
+
+Two bugs found and fixed during live validation: the successor must wait for the
+predecessor to exit fully before binding (the cluster node port binds before HTTP and
+would otherwise race — `AMQL_PREDECESSOR_PID`); and prep's final chmod must run in-process
+(a `bash -c '…'` argument string is mangled by `ProcessStartInfo` quote parsing).
 
 ## Safety notes and failure modes
 
