@@ -2109,22 +2109,56 @@ __global__ void kv4_widen_kernel(const float* cache, float* out, int kStart, int
 // GEMM), a masked softmax over each score row, then O = P·V. Tensor cores
 // (TF32) unless the engine keeps prompts exact, where it is plain FP32.
 
+// A row's block list (amqe_set_block_list) as a bitmap in shared memory: a key
+// in a complete block is seen only when its block is listed; the tail after
+// the last complete block is always seen (block-sparse prompts through the GEMMs).
+constexpr int SEL_BLOCKS_MAX = 16384;   // 64K keys at a ratio of 4: 2 KB of bits
+struct BlockMask
+{
+    const int* sel; int topK, ratio;
+};
+
+__device__ __forceinline__ void block_mask_load(const BlockMask& bm, unsigned* bits, int r, int nb)
+{
+    int words = (nb + 31) >> 5;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) bits[w] = 0u;
+    __syncthreads();
+    const int* s = bm.sel + (long long)r * bm.topK;
+    for (int t = threadIdx.x; t < bm.topK; t += blockDim.x)
+    {
+        int b = s[t];
+        if (b >= 0 && b < nb) atomicOr(&bits[b >> 5], 1u << (b & 31));
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ bool block_unlisted(const BlockMask& bm, const unsigned* bits, int key, int nb)
+{
+    int b = key / bm.ratio;
+    return b < nb && !((bits[b >> 5] >> (b & 31)) & 1u);
+}
+
 // One block per (row, head in group): scale, softcap, causal and window
 // mask, softmax, written back in place as probabilities.
+template <bool SEL>
 __global__ void attn_softmax_rows_kernel(float* scores, int rows, int keys, int kStart, int pos0,
-    float scale, float softcap, int window, const int* reach)
+    float scale, float softcap, int window, const int* reach, BlockMask bm)
 {
     pdl_enter();
     __shared__ float red[32];
+    __shared__ unsigned bits[SEL ? SEL_BLOCKS_MAX / 32 : 1];
     int r = blockIdx.x;
     float* row = scores + ((long long)blockIdx.y * rows + r) * keys;
     int qPos = pos0 + r;
     int ahead = qPos + (reach ? reach[r] : 0);   // the last key this row sees
+    int nb = SEL ? (qPos + 1) / bm.ratio : 0;
+    if constexpr (SEL) block_mask_load(bm, bits, r, nb);
     float m = -INFINITY;
     for (int j = threadIdx.x; j < keys; j += blockDim.x)
     {
         int key = kStart + j;
         bool masked = key > ahead || (window > 0 && qPos - key >= window);
+        if constexpr (SEL) masked = masked || block_unlisted(bm, bits, key, nb);
         float v = masked ? -INFINITY : softcapped(row[j] * scale, softcap);
         row[j] = v;
         m = fmaxf(m, v);
@@ -2151,20 +2185,25 @@ __global__ void attn_gate_kernel(float* out, const float* gate, long long count)
 
 // One segment's part of a score row: masked, softmaxed against the segment's
 // own maximum, and its maximum and sum kept for the merge.
+template <bool SEL>
 __global__ void attn_seg_softmax_kernel(float* scores, float* segM, float* segS, int rows, int keys, int kStart, int pos0,
-    float scale, float softcap, int window, int hq, int head0, const int* reach)
+    float scale, float softcap, int window, int hq, int head0, const int* reach, BlockMask bm)
 {
     pdl_enter();
     __shared__ float red[32];
+    __shared__ unsigned bits[SEL ? SEL_BLOCKS_MAX / 32 : 1];
     int r = blockIdx.x;
     float* row = scores + ((long long)blockIdx.y * rows + r) * keys;
     int qPos = pos0 + r;
     int ahead = qPos + (reach ? reach[r] : 0);   // the last key this row sees
+    int nb = SEL ? (qPos + 1) / bm.ratio : 0;
+    if constexpr (SEL) block_mask_load(bm, bits, r, nb);
     float m = -INFINITY;
     for (int j = threadIdx.x; j < keys; j += blockDim.x)
     {
         int key = kStart + j;
         bool masked = key > ahead || (window > 0 && qPos - key >= window);
+        if constexpr (SEL) masked = masked || block_unlisted(bm, bits, key, nb);
         float v = masked ? -INFINITY : softcapped(row[j] * scale, softcap);
         row[j] = v;
         m = fmaxf(m, v);
@@ -2273,8 +2312,12 @@ static int attention_rows_segmented(Engine* e, const float* q, const float* kCac
                 &one, kSpan + kh * d, CUDA_R_32F, kvDim, 0, q + (long long)kh * g * d, CUDA_R_32F, hq * d, d,
                 &zero, e->scores, CUDA_R_32F, n, strideS, g, ct, CUBLAS_GEMM_DEFAULT);
             if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
-            launch(attn_seg_softmax_kernel, dim3(rows, g), 256, 0, e->stream, e->scores, segM, segS, rows, n, from, pos0,
-                scale, softcap, window, hq, kh * g, e->reach);
+            if (e->blockSel)
+                launch(attn_seg_softmax_kernel<true>, dim3(rows, g), 256, 0, e->stream, e->scores, segM, segS, rows, n, from, pos0,
+                    scale, softcap, window, hq, kh * g, e->reach, BlockMask{ e->blockSel, e->selTopK, e->selRatio });
+            else
+                launch(attn_seg_softmax_kernel<false>, dim3(rows, g), 256, 0, e->stream, e->scores, segM, segS, rows, n, from, pos0,
+                    scale, softcap, window, hq, kh * g, e->reach, BlockMask{});
             st = cublasGemmStridedBatchedEx(e->blas, CUBLAS_OP_N, CUBLAS_OP_N, d, rows, n,
                 &one, vSpan + kh * d, CUDA_R_32F, kvDim, 0, e->scores, CUDA_R_32F, n, strideS,
                 &zero, tmp + (long long)kh * g * d, CUDA_R_32F, hq * d, d, g, ct, CUBLAS_GEMM_DEFAULT);
@@ -2303,6 +2346,7 @@ AMQE_EXPORT int amqe_attention_rows(Engine* e, const float* q, const float* kCac
     int g = hq / hkv;
     int kvDim = hkv * d;
     int last = pos0 + rows - 1;
+    if (e->blockSel && (last + 1) / e->selRatio > SEL_BLOCKS_MAX) return -100;
     int kStart = window > 0 ? max(0, pos0 - window + 1) : 0;
     int keys = last + 1 - kStart;
     size_t need = (size_t)g * rows * keys;
@@ -2354,8 +2398,12 @@ AMQE_EXPORT int amqe_attention_rows(Engine* e, const float* q, const float* kCac
             &one, K, CUDA_R_32F, kvDim, 0, Q, CUDA_R_32F, hq * d, d,
             &zero, e->scores, CUDA_R_32F, keys, strideS, g, ct, CUBLAS_GEMM_DEFAULT);
         if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
-        launch(attn_softmax_rows_kernel, dim3(rows, g), 256, 0, e->stream, e->scores, rows, keys, kStart, pos0,
-            scale, softcap, window, e->reach);
+        if (e->blockSel)
+            launch(attn_softmax_rows_kernel<true>, dim3(rows, g), 256, 0, e->stream, e->scores, rows, keys, kStart, pos0,
+                scale, softcap, window, e->reach, BlockMask{ e->blockSel, e->selTopK, e->selRatio });
+        else
+            launch(attn_softmax_rows_kernel<false>, dim3(rows, g), 256, 0, e->stream, e->scores, rows, keys, kStart, pos0,
+                scale, softcap, window, e->reach, BlockMask{});
         // O[d x rows] = V . P.
         st = cublasGemmStridedBatchedEx(e->blas, CUBLAS_OP_N, CUBLAS_OP_N, d, rows, keys,
             &one, V, CUDA_R_32F, kvDim, 0, e->scores, CUDA_R_32F, keys, strideS,
@@ -2373,6 +2421,21 @@ AMQE_EXPORT int amqe_attention_rows(Engine* e, const float* q, const float* kCac
 /// Until it is set to null: how far past its own position each row of amqe_attention_rows
 /// sees ([rows]; the keys of the rows ahead are in the cache, being the same chunk's).
 AMQE_EXPORT int amqe_set_reach(Engine* e, const int* reach) { AMQL_BIND_DEVICE(); e->reach = reach; return 0; }
+
+/// Until it is set to null: each row of amqe_attention_rows sees, of the complete blocks
+/// before it, only those in its list ([rows x topK] as amqe_index_select writes it), and
+/// its whole tail. The span must hold at most amqe_block_list_keys() keys (-100 otherwise).
+AMQE_EXPORT int amqe_set_block_list(Engine* e, const int* sel, int topK, int ratio)
+{ AMQL_BIND_DEVICE();
+    if (sel && (topK < 1 || ratio < 1)) return -100;
+    e->blockSel = sel;
+    e->selTopK = sel ? topK : 0;
+    e->selRatio = sel ? ratio : 0;
+    return 0;
+}
+
+/// The most positions (from 0) a block-listed amqe_attention_rows span may end at, for a ratio.
+AMQE_EXPORT int amqe_block_list_keys(int ratio) { AMQL_BIND_DEVICE(); return SEL_BLOCKS_MAX * ratio; }
 
 /// For tests: how many splits (decode) and keys (prompts) a segment takes, and
 /// the scratch bytes past which a prompt runs in segments. 0 is the default.

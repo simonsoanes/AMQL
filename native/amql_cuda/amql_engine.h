@@ -52,6 +52,8 @@ struct Engine
     int massSplits = 0;
     MoePrompt* moe = nullptr;       // routed prompts' scratch (amql_moe.cu)
     const int* reach = nullptr;     // how far ahead a prompt's rows see (amqe_set_reach)
+    const int* blockSel = nullptr;  // each prompt row's block list [rows x selTopK] (amqe_set_block_list)
+    int selTopK = 0, selRatio = 0;
 };
 
 void moe_prompt_free(Engine* e);

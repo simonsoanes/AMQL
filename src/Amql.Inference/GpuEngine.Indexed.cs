@@ -494,6 +494,16 @@ public sealed partial class GpuEngine
     /// block indices, ascending, -1 past a row's count). Not called for decode steps or verifies.</summary>
     public Action<int, int, int[]>? BlockListProbe { get; set; }
 
+    /// <summary>Prompt chunks of block-sparse layers through the cuBLAS attention with a block
+    /// mask (<c>AMQE_BLOCK_ROWS=0</c> keeps them on the block kernel).</summary>
+    private static readonly bool BlockRowsAttention = Environment.GetEnvironmentVariable("AMQE_BLOCK_ROWS") is not "0";
+
+    /// <summary>Past this many positions a prompt chunk's block-sparse attention takes the block
+    /// kernel, whose work stays at the budget while the dense scores grow with the span
+    /// (<c>AMQE_BLOCK_ROWS_KEYS</c>).</summary>
+    private static readonly int BlockRowsMaxKeys =
+        int.TryParse(Environment.GetEnvironmentVariable("AMQE_BLOCK_ROWS_KEYS"), out int k) && k > 0 ? k : 65536;
+
     /// <summary>The layer's attention (of the heads this engine holds) over each row's block
     /// list in <paramref name="sel"/>, from <c>_q</c> (and <c>_gate</c>) into <paramref name="ctx"/>.</summary>
     private void BlockAttention(LayerDevice l, int i, GpuSequence[] seqs, int rows, IntPtr sel, IntPtr ctx, KvTarget? kv = null)
@@ -515,6 +525,27 @@ public sealed partial class GpuEngine
             var seq = seqs[s];
             long first = SegAt(s);
             int segRows = SegRows(s, rows);
+            if (segRows > 8 && RowsAttention && BlockRowsAttention)
+            {
+                // A prompt chunk: dense scores through cuBLAS, each row masked to its listed blocks
+                // and tail in the softmax. The same keys as the block kernel, on tensor cores, and
+                // far faster while the span is short enough for every key's score to be cheap.
+                int pos0 = kv?.HostPos ?? RowOf(seq, i);
+                if (pos0 + segRows <= Math.Min(IndexNative.amqe_block_list_keys(ratio), BlockRowsMaxKeys))
+                {
+                    nint at = (nint)(first * qRow);
+                    Check(IndexNative.amqe_set_block_list(_engine, sel + (nint)(first * topK * 4), topK, ratio), "block attention");
+                    int rc = Native.amqe_attention_rows(_engine, _q + at, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i],
+                        attn.OutputGate ? _gate + at : IntPtr.Zero, ctx + at, pos0, segRows,
+                        attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap, 0, LayerExact(seq, i));
+                    Check(IndexNative.amqe_set_block_list(_engine, IntPtr.Zero, 0, 0), "block attention");
+                    if (rc != -200)
+                    {
+                        Check(rc, "block attention");
+                        continue;
+                    }
+                }
+            }
             for (int r0 = 0; r0 < segRows; r0 += _ixAttnRows)
             {
                 int n = Math.Min(_ixAttnRows, segRows - r0);
@@ -547,6 +578,9 @@ public sealed partial class GpuEngine
         public static extern int amqe_index_select(IntPtr e, IntPtr q, int heads, int d,
             IntPtr blocks, IntPtr blockTab, IntPtr pos, IntPtr poss, int row0, int rows,
             int ratio, int topK, float scale, IntPtr scores, long ldScores, IntPtr sel);
+
+        [DllImport(Lib)] public static extern int amqe_set_block_list(IntPtr e, IntPtr sel, int topK, int ratio);
+        [DllImport(Lib)] public static extern int amqe_block_list_keys(int ratio);
 
         [DllImport(Lib)]
         public static extern long amqe_block_attention_part(int rows, int hq, int d, int topK, int ratio);

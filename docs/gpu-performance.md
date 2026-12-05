@@ -512,6 +512,15 @@ The layer runs, after the usual q/k/v projection and prep (which append its KV r
   merged like the decode attention, for one sequence (prompt rows in groups) or a batch, over
   f32, FP16 and NVFP4 caches.
 
+A prompt chunk (more than 8 rows of one sequence, its span within 64K positions) attends
+instead through the cuBLAS prompt attention (`amqe_attention_rows`) with the block lists
+set by `amqe_set_block_list`: dense scores, each row's softmax masked to its listed blocks
+and tail. The keys are the same; the GEMMs run on tensor cores (TF32, or FP32 with exact
+prompts) where the block kernel re-reads every key per row and head. On
+Qwen4-35B-A3B (NVFP4 GPTQ, RTX 5090) prefill went from 3,158 to 8,272 tok/s at 4,096
+tokens and from 2,185 to 4,695 at 32,000. `AMQE_BLOCK_ROWS=0` keeps the block kernel;
+`AMQE_BLOCK_ROWS_KEYS` lowers the span limit.
+
 Selection and attention are separate launches with the list between them, so a node can
 attend under a list another node chose (tensor parallelism divides this attention by head that
 way). Grids depend on the cache capacity or the budget, never on the position, so the decode
