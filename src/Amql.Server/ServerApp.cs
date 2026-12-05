@@ -194,9 +194,42 @@ public static class ServerApp
             }
         });
 
+        // A self-update drains the server: new inference requests are refused (503) while the ones
+        // in flight finish; management, health and the update endpoint stay open. The drain waits on
+        // the count this middleware keeps.
+        app.Use(async (ctx, next) =>
+        {
+            string path = ctx.Request.Path.Value ?? "";
+            if (SelfUpdate.Blocks(path))
+            {
+                throw new ApiException(503, "the server is draining for an update; retry shortly", "server_error", "server_draining")
+                {
+                    RetryAfterSeconds = 2,
+                };
+            }
+            bool inference = SelfUpdate.IsInferencePath(path);
+            if (inference)
+            {
+                SelfUpdate.EnterInference();
+            }
+            try
+            {
+                await next(ctx);
+            }
+            finally
+            {
+                if (inference)
+                {
+                    SelfUpdate.ExitInference();
+                }
+            }
+        });
+
         app.MapGet("/health", () => Results.Json(new JsonObject
         {
             ["status"] = "ok",
+            ["build"] = SelfUpdate.Build,
+            ["draining"] = SelfUpdate.IsDraining,
             ["models"] = new JsonArray(models.Models.Select(m => (JsonNode?)m.Id).ToArray()),
         }, Json));
 
@@ -213,6 +246,7 @@ public static class ServerApp
             : throw ModelRegistry.NotFound(id));
         ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
         ModelStoreRoutes.Map(app, models, settings);
+        UpdateRoutes.Map(app, models, settings);
 
         // The machine itself, for a monitor on another one: CPU, memory, GPUs, the store's disk.
         app.MapGet("/amql/system", (Delegate)(async (HttpContext ctx) => Results.Json(await HostSampler.SampleAsync(settings, ctx.RequestAborted), Json)));

@@ -698,7 +698,29 @@ if (vote is not null)
 app.Urls.Add(urls);
 Console.WriteLine($"listening on {urls}{(apiKey is null ? " (no API key — requests are not authenticated)" : "")}");
 using var memoryLog = TestMemoryLog.Start();   // AMQL_TEST_MEMORY_LOG_SECONDS: a test hook, off unless set
-await app.RunAsync();
+// A self-update successor (AMQL_BIND_RETRY) waits for the draining predecessor to release the port
+// instead of failing the start; every other start binds at once, as before.
+if (int.TryParse(Environment.GetEnvironmentVariable("AMQL_BIND_RETRY"), out int bindRetry) && bindRetry > 0)
+{
+    var bindDeadline = DateTime.UtcNow.AddSeconds(bindRetry);
+    while (true)
+    {
+        try
+        {
+            await app.StartAsync();
+            break;
+        }
+        catch (IOException) when (DateTime.UtcNow < bindDeadline)
+        {
+            await Task.Delay(500);
+        }
+    }
+    await app.WaitForShutdownAsync();
+}
+else
+{
+    await app.RunAsync();
+}
 await registry.DisposeAsync();
 await backend.DisposeAsync();
 return 0;

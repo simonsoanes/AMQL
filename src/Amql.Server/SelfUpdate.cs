@@ -1,0 +1,491 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Inference.Distributed;
+using Microsoft.AspNetCore.Builder;
+
+namespace Amql.Server;
+
+/// <summary>
+/// A running server replaces itself with a newer build without dropping the requests it is
+/// answering, and — when it coordinates a cluster — rolls the update across the other nodes
+/// first and itself last (docs/cluster-update.md).
+/// <para>
+/// The lifecycle is <b>prep → drain → replace</b>. <i>Prep</i> fetches the code and compiles it
+/// into a staging directory every node can read (the shared cluster mount). <i>Drain</i> stops
+/// accepting new inference requests (503 <c>server_draining</c>) and waits for the ones in flight
+/// to finish. <i>Replace</i> spawns a successor process from the staging directory with the same
+/// arguments and a state file holding the loaded models, then releases the port; the successor
+/// binds it (retrying until the old process lets go) and reloads the models. Management, health
+/// and the update endpoint itself stay answerable throughout, so a coordinator can watch a node
+/// come back on the new build.
+/// </para>
+/// <para>
+/// A distributed model spans nodes, so updating both its nodes at once would end it twice; the
+/// coordinator therefore updates one node at a time. A model spread over two nodes that both need
+/// the update still blips while each node replaces itself — the cluster ends and reforms around
+/// the gap — which is the minimum impact a binary swap of both holders allows.
+/// </para>
+/// </summary>
+internal static class SelfUpdate
+{
+    /// <summary>This build's identity (the informational version, which carries the commit).</summary>
+    public static string Build => TpComputation.Build;
+
+    private static readonly object Gate = new();
+    private static UpdateRun? _current;
+    private static int _inference;
+    private static volatile bool _draining;
+
+    /// <summary>Whether new inference requests are being refused while the server drains.</summary>
+    public static bool IsDraining => _draining;
+
+    /// <summary>The inference paths a drain refuses (management, health and update stay open).</summary>
+    public static bool Blocks(string path) => _draining && IsInferencePath(path);
+
+    /// <summary>Whether a path is an inference request the drain counts and waits on.</summary>
+    public static bool IsInferencePath(string path) =>
+        path.StartsWith("/v1/chat/", StringComparison.Ordinal) ||
+        path.StartsWith("/v1/responses", StringComparison.Ordinal) ||
+        path.StartsWith("/v1/decisions", StringComparison.Ordinal) ||
+        path.StartsWith("/v1/systemone", StringComparison.Ordinal) ||
+        path.StartsWith("/api/v1/decisions", StringComparison.Ordinal) ||
+        path.StartsWith("/v1/embeddings", StringComparison.Ordinal) ||
+        path.StartsWith("/v1/classify", StringComparison.Ordinal);
+
+    /// <summary>Counts an inference request for the drain to wait on (the request middleware).</summary>
+    public static void EnterInference() => Interlocked.Increment(ref _inference);
+
+    public static void ExitInference() => Interlocked.Decrement(ref _inference);
+
+    /// <summary>The current or last update, as the API reports it; null when none has run.</summary>
+    public static JsonObject? Status()
+    {
+        lock (Gate)
+        {
+            return _current?.ToJson();
+        }
+    }
+
+    /// <summary>Starts an update in the background; refuses (409) when one is already running.</summary>
+    public static JsonObject Start(ModelRegistry registry, WebApplication app, UpdateRequest request)
+    {
+        lock (Gate)
+        {
+            if (_current is { Phase: not ("done" or "failed") })
+            {
+                throw new ApiException(409, "an update is already running on this server", "conflict", "update_in_progress");
+            }
+            var run = new UpdateRun(request);
+            _current = run;
+            _ = Task.Run(() => RunAsync(run, registry, app));
+            return run.ToJson();
+        }
+    }
+
+    private sealed class UpdateRun
+    {
+        public UpdateRequest Request { get; }
+        public string Phase { get; set; } = "starting";
+        public string? Error { get; set; }
+        public string? TargetBuild { get; set; }
+        public List<string> Log { get; } = new();
+        public List<NodeProgress> Nodes { get; } = new();
+        public DateTimeOffset Started { get; } = DateTimeOffset.UtcNow;
+        public DateTimeOffset? Finished { get; set; }
+
+        public UpdateRun(UpdateRequest request) => Request = request;
+
+        public void Say(string line)
+        {
+            lock (Log)
+            {
+                Log.Add($"{DateTimeOffset.UtcNow:HH:mm:ss} {line}");
+            }
+        }
+
+        public JsonObject ToJson()
+        {
+            lock (Log)
+            {
+                return new JsonObject
+                {
+                    ["phase"] = Phase,
+                    ["build"] = Build,
+                    ["target_build"] = TargetBuild,
+                    ["mode"] = Request.Mode,
+                    ["stage"] = Request.Stage,
+                    ["error"] = Error,
+                    ["started"] = Started.ToString("O"),
+                    ["finished"] = Finished?.ToString("O"),
+                    ["draining"] = _draining,
+                    ["in_flight"] = _inference,
+                    ["nodes"] = new JsonArray(Nodes.Select(n => (JsonNode?)n.ToJson()).ToArray()),
+                    ["log"] = new JsonArray(Log.Select(l => (JsonNode?)l).ToArray()),
+                };
+            }
+        }
+    }
+
+    private sealed class NodeProgress
+    {
+        public string Address { get; init; } = "";
+        public string State { get; set; } = "pending";
+        public string? Error { get; set; }
+
+        public JsonObject ToJson() => new()
+        {
+            ["address"] = Address,
+            ["state"] = State,
+            ["error"] = Error,
+        };
+    }
+
+    private static async Task RunAsync(UpdateRun run, ModelRegistry registry, WebApplication app)
+    {
+        var req = run.Request;
+        try
+        {
+            // ── prep: fetch + compile into the staging directory ──────────
+            if (req.Mode is "full" or "prep")
+            {
+                run.Phase = "prep";
+                run.Say($"prep: ref={req.Ref} repo={req.Repo} stage={req.Stage}");
+                await PrepAsync(run, req);
+                run.TargetBuild = ReadStagedBuild(req.Stage);
+                run.Say($"prep done; staged build {run.TargetBuild ?? "(unknown)"}");
+                if (req.Mode == "prep")
+                {
+                    run.Phase = "done";
+                    run.Finished = DateTimeOffset.UtcNow;
+                    return;
+                }
+            }
+            else
+            {
+                run.TargetBuild = ReadStagedBuild(req.Stage);
+            }
+
+            if (string.IsNullOrEmpty(req.Stage) || !File.Exists(Path.Combine(req.Stage, "amql-server")))
+            {
+                throw new InvalidOperationException($"the staging directory '{req.Stage}' has no amql-server; prep first or give a built stage");
+            }
+
+            // ── coordinate: the other nodes first, one at a time ──────────
+            if (req.Nodes.Count > 0)
+            {
+                run.Phase = "coordinating";
+                foreach (var address in req.Nodes)
+                {
+                    var node = new NodeProgress { Address = address };
+                    run.Nodes.Add(node);
+                    await UpdateNodeAsync(run, node, req);
+                }
+            }
+
+            // ── replace self last ─────────────────────────────────────────
+            run.Phase = "draining";
+            run.Say("draining: refusing new inference, waiting for requests in flight");
+            _draining = true;
+            await WaitDrainedAsync(registry, TimeSpan.FromMinutes(req.DrainMinutes));
+            run.Say("drained; spawning successor");
+            run.Phase = "replacing";
+            SpawnSuccessor(run, req, registry);
+            // Let the successor bind the port we are about to release.
+            await Task.Delay(500);
+            run.Say("stopping this process; the successor takes over");
+            run.Phase = "done";
+            run.Finished = DateTimeOffset.UtcNow;
+            await app.StopAsync();
+        }
+        catch (Exception e)
+        {
+            run.Phase = "failed";
+            run.Error = e.Message;
+            run.Finished = DateTimeOffset.UtcNow;
+            run.Say($"failed: {e.Message}");
+            _draining = false;
+        }
+    }
+
+    private static async Task WaitDrainedAsync(ModelRegistry registry, TimeSpan timeout)
+    {
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            int active = _inference + registry.Models.Sum(m => m.InFlight);
+            if (active == 0)
+            {
+                return;
+            }
+            await Task.Delay(250);
+        }
+        throw new TimeoutException($"requests still in flight after {timeout.TotalMinutes:0.#} min; not replacing");
+    }
+
+    /// <summary>Fetches the code and compiles native + managed into the staging directory.</summary>
+    private static async Task PrepAsync(UpdateRun run, UpdateRequest req)
+    {
+        if (string.IsNullOrEmpty(req.Repo) || !Directory.Exists(req.Repo))
+        {
+            throw new InvalidOperationException("prep needs 'repo' (the AMQL checkout) or AMQL_REPO_DIR");
+        }
+        Directory.CreateDirectory(req.Stage);
+        string log = Path.Combine(req.Stage, "build.log");
+        await Run(run, log, "git", $"-C \"{req.Repo}\" fetch origin", req.Repo);
+        await Run(run, log, "git", $"-C \"{req.Repo}\" checkout {req.Ref}", req.Repo);
+        await Run(run, log, "git", $"-C \"{req.Repo}\" pull --ff-only", req.Repo);
+        string commit = (await Capture("git", $"-C \"{req.Repo}\" rev-parse --short HEAD", req.Repo)).Trim();
+        await File.WriteAllTextAsync(Path.Combine(req.Stage, "build-info.json"),
+            JsonSerializer.Serialize(new { commit, @ref = req.Ref, built = DateTimeOffset.UtcNow.ToString("O") }));
+        await Run(run, log, "bash", $"\"{Path.Combine(req.Repo, "native/amql_cuda/build-cuda.sh")}\"", req.Repo);
+        string dotnet = req.Dotnet;
+        foreach (var proj in new[] { "Amql.Cli", "Amql.Server" })
+        {
+            await Run(run, log, dotnet,
+                $"publish \"{Path.Combine(req.Repo, "src", proj, proj + ".csproj")}\" -c Release -r linux-arm64 --self-contained true " +
+                $"-p:PublishSingleFile=false -o \"{req.Stage}\" -nologo -v quiet -m:1 -p:UseSharedCompilation=false", req.Repo);
+        }
+        File.Copy(Path.Combine(req.Repo, "native/amql_cuda/bin/libamql_cuda.so"), Path.Combine(req.Stage, "libamql_cuda.so"), overwrite: true);
+        foreach (var extra in new[] { "start-amql-node.sh", "test-secret.txt" })
+        {
+            string src = Path.Combine(req.Stage, extra);
+            // Keep the launcher and secret already beside the running server, if the stage has none.
+            if (!File.Exists(src))
+            {
+                string beside = Path.Combine(AppContext.BaseDirectory, extra);
+                if (File.Exists(beside))
+                {
+                    File.Copy(beside, src, overwrite: true);
+                }
+            }
+        }
+        await Run(run, log, "bash", $"-c 'chmod +x \"{req.Stage}/amql-server\" \"{req.Stage}/amql-cli\"; rm -f \"{req.Stage}/amql_cuda.dll\" \"{req.Stage}/amql_hip.dll\"'", req.Repo);
+    }
+
+    private static async Task Run(UpdateRun run, string log, string file, string args, string cwd)
+    {
+        run.Say($"$ {file} {args}");
+        var psi = new ProcessStartInfo
+        {
+            FileName = file,
+            Arguments = args,
+            WorkingDirectory = cwd,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        using var p = Process.Start(psi)!;
+        string output = await p.StandardOutput.ReadToEndAsync() + await p.StandardError.ReadToEndAsync();
+        await p.WaitForExitAsync();
+        await File.AppendAllTextAsync(log, $"$ {file} {args}\n{output}\n");
+        if (p.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"{file} exited {p.ExitCode}: {Tail(output)}");
+        }
+    }
+
+    private static string Tail(string s)
+    {
+        var lines = s.Split('\n');
+        return string.Join('\n', lines.TakeLast(6));
+    }
+
+    private static async Task<string> Capture(string file, string args, string cwd)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = file,
+            Arguments = args,
+            WorkingDirectory = cwd,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        using var p = Process.Start(psi)!;
+        string output = await p.StandardOutput.ReadToEndAsync();
+        await p.WaitForExitAsync();
+        return output;
+    }
+
+    /// <summary>The build id the staged binaries report (read from their version file).</summary>
+    private static string? ReadStagedBuild(string stage)
+    {
+        try
+        {
+            string marker = Path.Combine(stage, "build-info.json");
+            if (File.Exists(marker))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(marker));
+                return doc.RootElement.TryGetProperty("commit", out var b) ? b.GetString() : null;
+            }
+        }
+        catch (Exception)
+        {
+            // Best effort: the coordinator falls back to polling the node's reported build.
+        }
+        return null;
+    }
+
+    /// <summary>Tells one node to replace itself from the shared stage, and waits for it to come
+    /// back healthy on the new build with its models loaded.</summary>
+    private static async Task UpdateNodeAsync(UpdateRun run, NodeProgress node, UpdateRequest req)
+    {
+        node.State = "updating";
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(req.DrainMinutes + 5) };
+        string key = req.ApiKey ?? "";
+        string baseUrl = node.Address.TrimEnd('/');
+        // The build the node runs now, so we can tell when it has changed.
+        string? original = await NodeBuildAsync(http, baseUrl, key);
+        run.Say($"node {node.Address}: on build {original ?? "(unknown)"}; triggering replace from {req.Stage}");
+        using (var trigger = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/amql/update"))
+        {
+            trigger.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
+            trigger.Content = new StringContent(
+                JsonSerializer.Serialize(new { mode = "replace", stage = req.Stage, drain_minutes = req.DrainMinutes }),
+                Encoding.UTF8, "application/json");
+            using var resp = await http.SendAsync(trigger);
+            if (!resp.IsSuccessStatusCode)
+            {
+                node.State = "failed";
+                node.Error = $"trigger answered {(int)resp.StatusCode}";
+                throw new InvalidOperationException($"node {node.Address}: {node.Error}");
+            }
+        }
+        // The node restarts, so connections refuse for a moment; wait for it to come back on a
+        // different build with its models loaded.
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(req.DrainMinutes + 5);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(2000);
+            try
+            {
+                using var health = await http.GetAsync(baseUrl + "/health");
+                if (!health.IsSuccessStatusCode)
+                {
+                    continue;
+                }
+                using var doc = JsonDocument.Parse(await health.Content.ReadAsStringAsync());
+                string? build = doc.RootElement.TryGetProperty("build", out var b) ? b.GetString() : null;
+                bool modelsBack = doc.RootElement.TryGetProperty("models", out var ms) && ms.GetArrayLength() > 0;
+                bool changed = build is not null && build != original;
+                bool onTarget = run.TargetBuild is not null && build == run.TargetBuild;
+                if ((changed || onTarget) && modelsBack)
+                {
+                    node.State = "done";
+                    run.Say($"node {node.Address}: back on build {build}");
+                    return;
+                }
+            }
+            catch (HttpRequestException)
+            {
+                // The node is down mid-replace; keep waiting.
+            }
+            catch (TaskCanceledException)
+            {
+                // Timeout on one poll; keep waiting.
+            }
+        }
+        node.State = "failed";
+        node.Error = "did not come back on the new build in time";
+        throw new InvalidOperationException($"node {node.Address}: {node.Error}");
+    }
+
+    private static async Task<string?> NodeBuildAsync(HttpClient http, string baseUrl, string key)
+    {
+        try
+        {
+            using var msg = new HttpRequestMessage(HttpMethod.Get, baseUrl + "/health");
+            msg.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
+            using var resp = await http.SendAsync(msg);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            return doc.RootElement.TryGetProperty("build", out var b) ? b.GetString() : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Spawns the successor process from the staging directory with the same arguments and
+    /// a state file holding the loaded models; it retries binding the port until this process lets go.</summary>
+    private static void SpawnSuccessor(UpdateRun run, UpdateRequest req, ModelRegistry registry)
+    {
+        string exe = Path.Combine(req.Stage, "amql-server");
+        if (!File.Exists(exe))
+        {
+            throw new InvalidOperationException($"no amql-server in '{req.Stage}'");
+        }
+        // Persist the loaded models so the successor restores them.
+        string stateFile = Path.Combine(Path.GetTempPath(), $"amql-update-state-{Guid.NewGuid():N}.json");
+        registry.StateFile = new ServerStateFile(stateFile);
+        registry.SaveState();
+
+        var original = Environment.GetCommandLineArgs();
+        var psi = new ProcessStartInfo
+        {
+            FileName = exe,
+            WorkingDirectory = Directory.GetCurrentDirectory(),
+            UseShellExecute = false,
+        };
+        // Skip arg0 (the old executable/dll); keep the rest verbatim.
+        foreach (string arg in original.Skip(1))
+        {
+            psi.ArgumentList.Add(arg);
+        }
+        psi.ArgumentList.Add("--state");
+        psi.ArgumentList.Add(stateFile);
+        psi.Environment["AMQL_BIND_RETRY"] = "60";
+        run.Say($"successor: {exe} {string.Join(' ', psi.ArgumentList)}");
+        var child = Process.Start(psi);
+        if (child is null)
+        {
+            throw new InvalidOperationException("could not spawn the successor process");
+        }
+        run.Say($"successor pid {child.Id}");
+    }
+}
+
+/// <summary>The body of <c>POST /amql/update</c>.</summary>
+/// <param name="Mode">"full" (prep + coordinate + replace), "prep" (build only), "replace" (drain + swap from a built stage).</param>
+/// <param name="Stage">The directory the new binaries are built into / read from (shared by the nodes).</param>
+/// <param name="Ref">The git ref to update to (full/prep).</param>
+/// <param name="Repo">The AMQL checkout to build from (full/prep; or AMQL_REPO_DIR).</param>
+/// <param name="Nodes">The other servers' base URLs to update first, in order (the coordinator goes last).</param>
+/// <param name="DrainMinutes">How long to wait for requests in flight before replacing.</param>
+internal sealed record UpdateRequest(string Mode, string Stage, string Ref, string? Repo, string Dotnet,
+    IReadOnlyList<string> Nodes, double DrainMinutes, string? ApiKey)
+{
+    public static UpdateRequest Parse(JsonElement body, string? apiKey)
+    {
+        string Str(string name, string fallback) =>
+            body.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 } s ? s : fallback;
+        string mode = Str("mode", "full");
+        if (mode is not ("full" or "prep" or "replace"))
+        {
+            throw new ApiException(400, "'mode' is full, prep or replace", param: "mode");
+        }
+        string stage = Str("stage", Path.Combine(AppContext.BaseDirectory, "..", "amql-new"));
+        stage = Path.GetFullPath(stage);
+        string repo = Str("repo", Environment.GetEnvironmentVariable("AMQL_REPO_DIR") ?? "");
+        string dotnet = Str("dotnet", Environment.GetEnvironmentVariable("AMQL_DOTNET") ?? "dotnet");
+        var nodes = new List<string>();
+        if (body.TryGetProperty("nodes", out var ns) && ns.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var n in ns.EnumerateArray())
+            {
+                if (n.ValueKind == JsonValueKind.String && n.GetString() is { Length: > 0 } a)
+                {
+                    nodes.Add(a);
+                }
+            }
+        }
+        double drain = body.TryGetProperty("drain_minutes", out var dm) && dm.ValueKind == JsonValueKind.Number ? dm.GetDouble() : 10;
+        if (drain <= 0 || drain > 120)
+        {
+            throw new ApiException(400, "'drain_minutes' is between 0 and 120", param: "drain_minutes");
+        }
+        return new UpdateRequest(mode, stage, Str("ref", "main"), repo.Length > 0 ? repo : null, dotnet, nodes, drain, apiKey);
+    }
+}

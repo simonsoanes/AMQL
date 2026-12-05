@@ -1,0 +1,152 @@
+# Updating a running cluster
+
+`amql-server` can replace itself with a newer build without dropping the requests it is
+answering, and roll that update across a cluster one node at a time. This page is the
+standard procedure: what the API does, how a node replaces itself safely, and how to
+trigger it for the DGX cluster.
+
+## The API
+
+Every server exposes two routes (authenticated with the API key, like all management
+routes; with no key set, only a caller on the machine itself):
+
+| Route | What it does |
+| --- | --- |
+| `POST /amql/update` | Start an update in the background. Answers `202` with the run's status. |
+| `GET /amql/update` | The current or last run: phase, build, per-node progress, log. |
+
+`GET /health` also reports `build` (the informational version, which carries the git
+commit) and `draining`, so a coordinator can tell when a node has come back on a new
+build.
+
+### `POST /amql/update` body
+
+```json
+{
+  "mode": "full",
+  "ref": "main",
+  "repo": "/home/simon/AMQL",
+  "stage": "/mnt/cluster/amql-new",
+  "nodes": ["http://198.18.1.96:8010"],
+  "drain_minutes": 10,
+  "dotnet": "/home/simon/.dotnet/dotnet"
+}
+```
+
+- **`mode`** — `full` (prep + coordinate the nodes + replace self), `prep` (fetch and
+  compile into `stage`, change nothing running), `replace` (drain and swap from an
+  already-built `stage`; no build). A node told to update by a coordinator runs `replace`.
+- **`ref`** — the git ref to update to (default `main`).
+- **`repo`** — the AMQL checkout to build from (or `AMQL_REPO_DIR`). Needed for `full`/`prep`.
+- **`stage`** — the directory the new binaries are built into and read from. **Every node
+  must be able to read it** — on the DGX cluster it is a folder on the shared NAS mount.
+- **`nodes`** — the other servers' base URLs, updated **first, in order, one at a time**;
+  the server you call replaces itself **last**. Omit it to update only this server.
+- **`drain_minutes`** — how long to wait for requests in flight before replacing (default 10).
+- **`dotnet`** — the SDK to publish with (or `AMQL_DOTNET`; default `dotnet` on `PATH`).
+
+## What a node does: prep → drain → replace
+
+1. **Prep** (`full`/`prep`, on the coordinating node, which has the SDK and `nvcc`):
+   `git fetch` + `checkout <ref>` + `pull --ff-only`, compile the native library
+   (`native/amql_cuda/build-cuda.sh`), publish `Amql.Cli` and `Amql.Server` self-contained
+   into `stage`, copy `libamql_cuda.so` beside them, and write `stage/build-info.json`
+   (the commit). The build log is `stage/build.log`. DGX-02 has no SDK, so it never builds;
+   it reads the staged binaries the coordinator built.
+
+2. **Drain**: the node sets `draining` — new inference requests (`/v1/chat/completions`,
+   `/v1/responses`, `/v1/decisions`, `/v1/systemone`, `/v1/embeddings`, `/v1/classify`) get
+   `503 server_draining` with `Retry-After`, while management, `/health` and `/amql/update`
+   stay open. It waits until no inference request is in flight (its own count plus the
+   models' in-flight generations). A router in front of the nodes fails traffic over to a
+   node that is not draining.
+
+3. **Replace**: the node writes a state file holding its loaded models, then spawns a
+   **successor** process — `<stage>/amql-server` with the *same arguments* plus
+   `--state <file>` and `AMQL_BIND_RETRY=60`. The successor retries binding the port until
+   the predecessor releases it; the predecessor then stops and exits. The successor loads
+   the new binaries, restores the models from the state file, and serves. The handoff is a
+   brief gap the router covers; no in-flight request is aborted (they finished in the drain).
+
+The successor inherits the predecessor's working directory and stdout (the same
+`~/amql-server.log`), and runs the binaries from `stage` (the .NET apphost resolves its DLLs
+beside its own executable, not the working directory).
+
+## Cluster coordination
+
+The server you call with a `nodes` list is the **update coordinator**. It:
+
+1. preps the build into the shared `stage`;
+2. for each node in `nodes`, in order: records the node's current build, `POST`s it
+   `/amql/update` with `mode: replace` and the shared `stage`, then polls its `/health`
+   until it reports a **different build** with its models loaded again;
+3. only when every listed node is back does it drain and replace **itself**.
+
+So a head node updates its peers first and itself last — there is always a node serving
+while another replaces itself.
+
+### Models spread across nodes
+
+A distributed (tensor-parallel) model spans several nodes. Updating one node ends the
+cluster (the coordinator sees the node go) and it reforms when the node returns; the model
+blips while that node replaces itself. The coordinator updates **one node at a time**, so a
+spread model loses at most one holder at once. If a model is spread over two nodes that
+*both* need the update, it blips once per node — that is the minimum impact a binary swap of
+both holders allows; there is no way to replace both holders of a shard without a gap.
+Plan such updates for a quiet moment, or accept the brief `503 model_waiting_for_cluster`
+while the cluster reforms.
+
+## Standard procedure for the DGX cluster
+
+Both nodes run from the shared NAS (`/mnt/cluster/amql`), local model stores (`/models`),
+cluster endpoints on the 100G fabric. gx10-4385 has the SDK and `nvcc`; DGX-02 does not.
+The router fails traffic over automatically (both nodes down → cloud).
+
+Trigger the whole rolling update from gx10-4385 (the coordinator), updating DGX-02 first:
+
+```bash
+KEY=$(cat /mnt/cluster/amql/test-secret.txt)
+curl -s -X POST http://198.18.1.102:8010/amql/update \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{
+        "mode": "full",
+        "ref": "main",
+        "repo": "/home/simon/AMQL",
+        "stage": "/mnt/cluster/amql-new",
+        "nodes": ["http://198.18.1.96:8010"],
+        "drain_minutes": 10,
+        "dotnet": "/home/simon/.dotnet/dotnet"
+      }'
+```
+
+Watch it:
+
+```bash
+curl -s http://198.18.1.102:8010/amql/update -H "Authorization: Bearer $KEY" | python3 -m json.tool
+```
+
+`scripts/cluster-update.sh` wraps this (it reads the key and the node list). After the run
+reports `done`, both nodes are on the new build with their models restored. The canonical
+`/mnt/cluster/amql` still holds the previous build until you promote the stage over it
+(`rsync -a /mnt/cluster/amql-new/ /mnt/cluster/amql/`) — do that once both nodes are verified,
+so a later plain restart uses the new build. The nodes keep running from `amql-new` until
+then (the binaries are identical).
+
+## Safety notes and failure modes
+
+- **One update at a time per node**: a second `POST /amql/update` while one runs answers
+  `409 update_in_progress`.
+- **Prep failure** (build error, dirty checkout that will not fast-forward): the run reports
+  `failed` with the build log tail; nothing running is touched.
+- **A node does not come back**: the coordinator marks that node `failed` and stops before
+  replacing itself, so the coordinator stays on the old build and keeps serving. Inspect
+  `~/amql-server.log` on the failed node.
+- **Drain timeout**: if requests are still in flight after `drain_minutes`, the node does
+  **not** replace itself (it reports `failed` and clears `draining`); raise the timeout for
+  long generations.
+- **Successor fails to start**: the predecessor has already drained and stopped. The node is
+  down until restarted by hand (`bash /mnt/cluster/amql/start-amql-node.sh <fabric-ip>` with
+  `MODEL_STORE=/models`). The stage is validated (an `amql-server` must exist) before draining
+  to make this unlikely; keep a known-good build to fall back to.
+- The state file restores the models that were **loaded**; a model that was listed but
+  unloaded stays unloaded (as the state file records `wanted`).
