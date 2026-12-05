@@ -132,6 +132,14 @@ reports `done`, both nodes are on the new build with their models restored. The 
 so a later plain restart uses the new build. The nodes keep running from `amql-new` until
 then (the binaries are identical).
 
+## Validated
+
+The self-replace mechanism (drain → successor → port handoff → model restore from the
+state file) was validated live on a running server, and the coordinated rolling update
+(peers first, coordinator last) on the two-node DGX cluster. The first deploy of this
+feature was manual, as the running build predates the API; every update since uses
+`POST /amql/update`.
+
 ## Safety notes and failure modes
 
 - **One update at a time per node**: a second `POST /amql/update` while one runs answers
