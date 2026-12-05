@@ -44,6 +44,14 @@ echo "[amql-cuda] target: $CUDA_ARCH ($(uname -m))"
 # ── Build ────────────────────────────────────────────────────────────
 mkdir -p bin
 
+# Prebuilt binary first (binary-cache.sh; AMQL_CACHE=0 always builds).
+if CUDA_ROOT="$CUDA_ROOT" ./binary-cache.sh fetch cuda "$CUDA_ARCH"; then
+    fetched=1
+else
+    fetched=0
+fi
+
+if [ "$fetched" = 0 ]; then
 echo "[amql-cuda] nvcc: $("$CUDA_ROOT/bin/nvcc" --version | grep -i release || true)"
 echo "[amql-cuda] compiling amql_cuda.cu -arch=$CUDA_ARCH ..."
 
@@ -57,6 +65,8 @@ echo "[amql-cuda] compiling amql_cuda.cu -arch=$CUDA_ARCH ..."
     -lcublasLt -lcublas -lcusolver -lcudart
 
 echo "[amql-cuda] built bin/libamql_cuda.so"
+CUDA_ROOT="$CUDA_ROOT" ./binary-cache.sh upload cuda "$CUDA_ARCH" || true
+fi
 
 # ── Stage next to the CLI / server ───────────────────────────────────
 for out in ${CLI_OUT:-}; do

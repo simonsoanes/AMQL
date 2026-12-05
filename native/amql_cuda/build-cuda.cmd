@@ -54,6 +54,10 @@ if not defined CUDA_ARCH (
 rem ── Output ───────────────────────────────────────────────────────────
 if not exist "bin" mkdir bin
 
+rem ── Prebuilt binary (binary-cache.ps1; AMQL_CACHE=0 always builds) ───
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0binary-cache.ps1" -Action fetch -Backend cuda -Arch %CUDA_ARCH%
+if not errorlevel 1 goto stage
+
 if defined VCVARS_VER (
     call "%VCVARS%" -vcvars_ver=%VCVARS_VER% >nul 2>&1
 ) else (
@@ -81,7 +85,11 @@ if errorlevel 1 (
 
 echo [amql-cuda] built bin\amql_cuda.dll
 
+rem ── Share it on the binary cache when the server is reachable ────────
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0binary-cache.ps1" -Action upload -Backend cuda -Arch %CUDA_ARCH%
+
 rem ── Stage next to the CLI ────────────────────────────────────────────
+:stage
 if not defined CLI_OUT (
     set CLI_OUT=%~dp0..\..\bin\win-x64\Release
 )

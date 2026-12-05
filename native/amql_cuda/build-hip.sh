@@ -56,6 +56,13 @@ if [ -z "${AMQL_HIP_JOBS:-}" ] && [ "$jobs" -gt 8 ]; then jobs=8; fi
 echo "[amql-hip] target: $HIP_ARCH, $jobs jobs at once (set HIP_ARCH to one GPU to build faster)"
 
 mkdir -p bin
+# Prebuilt binary first (binary-cache.sh; AMQL_CACHE=0 always builds).
+if ROCM_PATH="$ROCM_PATH" ./binary-cache.sh fetch hip "$HIP_ARCH"; then
+    fetched=1
+else
+    fetched=0
+fi
+if [ "$fetched" = 0 ]; then
 "$HIPCC" "${offload[@]}" -O3 -std=c++17 -DAMQL_HIP=1 -x hip -fPIC -parallel-jobs="$jobs" \
     -Wno-unused-result -Wno-ignored-attributes -Wno-unused-value \
     -shared -o bin/libamql_hip.so \
@@ -63,6 +70,8 @@ mkdir -p bin
     -L"$ROCM_PATH/lib" -lhipblas -lhipsolver -lamdhip64 -Wl,-rpath,"$ROCM_PATH/lib"
 
 echo "[amql-hip] built bin/libamql_hip.so (HIP, $HIP_ARCH)"
+ROCM_PATH="$ROCM_PATH" ./binary-cache.sh upload hip "$HIP_ARCH" || true
+fi
 
 for out in ${CLI_OUT:-}; do
     if [ -d "$out" ]; then

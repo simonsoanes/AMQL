@@ -103,6 +103,9 @@ set HIP_HOST_FLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -D_CRT_SECURE_NO_W
 rem ── Build ────────────────────────────────────────────────────────────
 if not exist "bin" mkdir bin
 echo [amql-hip] HIP SDK: %HIP_PATH%
+rem Prebuilt binary first (binary-cache.ps1; AMQL_CACHE=0 always builds).
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0binary-cache.ps1" -Action fetch -Backend hip -Arch "%HIP_ARCH%"
+if not errorlevel 1 goto stage
 rem The files and architectures compile in parallel (-parallel-jobs): up to 8 at
 rem once, fewer on a smaller machine; AMQL_HIP_JOBS overrides (1 to compile one at a time).
 if not defined AMQL_HIP_JOBS (
@@ -126,6 +129,8 @@ if errorlevel 1 (
     exit /b 1
 )
 echo [amql-hip] built bin\amql_hip.dll (HIP, %HIP_ARCH%)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0binary-cache.ps1" -Action upload -Backend hip -Arch "%HIP_ARCH%"
+:stage
 
 rem ── Stage next to the CLI ────────────────────────────────────────────
 rem Only amql_hip.dll: AMQL finds the HIP runtime (hipBLAS, rocBLAS and its
