@@ -24,11 +24,32 @@ public sealed class NomicBertEncoder
         Tensor2D Fc11, Tensor2D Fc12, Tensor2D Fc2, float[] Norm2W, float[] Norm2B,
         float[] InvFreq);
 
+    /// <summary>Device-resident F32 weights for the fused GPU forward (the activation
+    /// stays on the device across all projections — no per-GEMM copy-back).</summary>
+    private sealed class GpuWeights
+    {
+        public IntPtr Words, TokenTypes, EmbLnW, EmbLnB;
+        public IntPtr[] Wqkv = Array.Empty<IntPtr>(), Wo = Array.Empty<IntPtr>();
+        public IntPtr[] N1W = Array.Empty<IntPtr>(), N1B = Array.Empty<IntPtr>();
+        public IntPtr[] Fc11 = Array.Empty<IntPtr>(), Fc12 = Array.Empty<IntPtr>(), Fc2 = Array.Empty<IntPtr>();
+        public IntPtr[] N2W = Array.Empty<IntPtr>(), N2B = Array.Empty<IntPtr>();
+    }
+
     private readonly float[] _words;
     private readonly float[] _tokenTypes;
     private readonly float[] _embNormW, _embNormB;
     private readonly Layer[] _layers;
     private readonly double _eps;
+    private readonly GpuWeights? _gpu;
+    private readonly float _ropeTheta;
+
+    [System.Runtime.InteropServices.DllImport("amql_cuda")]
+    private static extern int amql_nomic_forward(int[] ids, int t,
+        int hidden, int heads, int headDim, int inter, int layers, float eps, float ropeTheta, int vocab,
+        IntPtr words, IntPtr tokenTypes, IntPtr embLnW, IntPtr embLnB,
+        IntPtr[] wqkv, IntPtr[] wo, IntPtr[] n1w, IntPtr[] n1b,
+        IntPtr[] fc11, IntPtr[] fc12, IntPtr[] fc2, IntPtr[] n2w, IntPtr[] n2b,
+        float[] output);
 
     public int HiddenSize { get; }
     public int NumHeads { get; }
@@ -39,7 +60,8 @@ public sealed class NomicBertEncoder
     public long ContextLength { get; }
 
     private NomicBertEncoder(float[] words, float[] tokenTypes, float[] embNormW, float[] embNormB,
-        Layer[] layers, double eps, int hidden, int heads, int headDim, int intermediate, int vocab, long context)
+        Layer[] layers, double eps, int hidden, int heads, int headDim, int intermediate, int vocab, long context,
+        GpuWeights? gpu, float ropeTheta)
     {
         _words = words;
         _tokenTypes = tokenTypes;
@@ -47,6 +69,8 @@ public sealed class NomicBertEncoder
         _embNormB = embNormB;
         _layers = layers;
         _eps = eps;
+        _gpu = gpu;
+        _ropeTheta = ropeTheta;
         HiddenSize = hidden;
         NumHeads = heads;
         HeadDim = headDim;
@@ -109,14 +133,17 @@ public sealed class NomicBertEncoder
             return t;
         }
 
-        var words = Mat("target.embedding", "word_embeddings.weight", vocab, hidden).Data;
-        var tokenTypes = Mat("target.embedding", "token_type_embeddings.weight", 2, hidden).Data;
+        var wordsT = Mat("target.embedding", "word_embeddings.weight", vocab, hidden);
+        var tokenTypesT = Mat("target.embedding", "token_type_embeddings.weight", 2, hidden);
+        var words = wordsT.Data;
+        var tokenTypes = tokenTypesT.Data;
         var embNormW = Vec("target.final_norm", "weight", hidden);
         var embNormB = Vec("target.final_norm", "bias", hidden);
 
         var policies = component.Attention ?? throw new ContainerException("encoder declares no per-layer attention table");
         var layers = new Layer[component.NumLayers];
         const string stack = "target.encoder_stack";
+        float ropeTheta = 10000f;
         for (int l = 0; l < layers.Length; l++)
         {
             var policy = policies[l];
@@ -125,6 +152,7 @@ public sealed class NomicBertEncoder
             {
                 throw new UnsupportedOperatorException($"layer {l}: nomic-bert serves full-span RoPE softmax attention only");
             }
+            ropeTheta = (float)rope.Theta;
             layers[l] = new Layer(
                 Mat(stack, $"{l}.attn.Wqkv.weight", 3 * hidden, hidden),
                 Mat(stack, $"{l}.attn.out_proj.weight", hidden, hidden),
@@ -138,8 +166,43 @@ public sealed class NomicBertEncoder
                 InverseFrequencies(rope.Theta, headDim));
         }
 
+        // Build the GPU-resident weight set for the fused forward. The matrices already
+        // carry a device copy from Mat(); upload the small norm vectors too. If any upload
+        // fails (or no CUDA), the encoder falls back to the managed CPU path.
+        GpuWeights? gpu = null;
+        if (CudaShim.Enabled && headDim is > 0 and <= 256 &&
+            wordsT.DeviceWeightF32 != IntPtr.Zero && tokenTypesT.DeviceWeightF32 != IntPtr.Zero)
+        {
+            IntPtr Up(float[] v, string key) => CudaShim.UploadRawF32(key, v, 1, v.Length);
+            var g = new GpuWeights
+            {
+                Words = wordsT.DeviceWeightF32,
+                TokenTypes = tokenTypesT.DeviceWeightF32,
+                EmbLnW = Up(embNormW, "nomic/emb_ln.w"),
+                EmbLnB = Up(embNormB, "nomic/emb_ln.b"),
+                Wqkv = layers.Select(x => x.Wqkv.DeviceWeightF32).ToArray(),
+                Wo = layers.Select(x => x.Wo.DeviceWeightF32).ToArray(),
+                Fc11 = layers.Select(x => x.Fc11.DeviceWeightF32).ToArray(),
+                Fc12 = layers.Select(x => x.Fc12.DeviceWeightF32).ToArray(),
+                Fc2 = layers.Select(x => x.Fc2.DeviceWeightF32).ToArray(),
+                N1W = layers.Select((x, l) => Up(x.Norm1W, $"nomic/{l}/n1.w")).ToArray(),
+                N1B = layers.Select((x, l) => Up(x.Norm1B, $"nomic/{l}/n1.b")).ToArray(),
+                N2W = layers.Select((x, l) => Up(x.Norm2W, $"nomic/{l}/n2.w")).ToArray(),
+                N2B = layers.Select((x, l) => Up(x.Norm2B, $"nomic/{l}/n2.b")).ToArray(),
+            };
+            bool allPresent = g.EmbLnW != IntPtr.Zero && g.EmbLnB != IntPtr.Zero &&
+                g.Wqkv.All(p => p != IntPtr.Zero) && g.Wo.All(p => p != IntPtr.Zero) &&
+                g.Fc11.All(p => p != IntPtr.Zero) && g.Fc12.All(p => p != IntPtr.Zero) && g.Fc2.All(p => p != IntPtr.Zero) &&
+                g.N1W.All(p => p != IntPtr.Zero) && g.N1B.All(p => p != IntPtr.Zero) &&
+                g.N2W.All(p => p != IntPtr.Zero) && g.N2B.All(p => p != IntPtr.Zero);
+            if (allPresent)
+            {
+                gpu = g;
+            }
+        }
+
         return new NomicBertEncoder(words, tokenTypes, embNormW, embNormB, layers, eps,
-            hidden, heads, headDim, inter, vocab, surface.ContextLength ?? long.MaxValue);
+            hidden, heads, headDim, inter, vocab, surface.ContextLength ?? long.MaxValue, gpu, ropeTheta);
     }
 
     /// <summary>Runs the encoder over one sequence and returns its hidden
@@ -156,6 +219,21 @@ public sealed class NomicBertEncoder
             throw new ArgumentException($"sequence of {t} tokens exceeds the {ContextLength}-token context");
         }
         int h = HiddenSize;
+        // GPU-resident forward: the whole stack runs on the device, activation never
+        // returns to the host between projections. Falls back to the managed path below
+        // if the native call reports any failure.
+        if (_gpu is { } g)
+        {
+            var outBuf = new float[t * h];
+            int rc = amql_nomic_forward(ids.ToArray(), t, h, NumHeads, HeadDim, IntermediateSize, NumLayers,
+                (float)_eps, _ropeTheta, VocabSize,
+                g.Words, g.TokenTypes, g.EmbLnW, g.EmbLnB,
+                g.Wqkv, g.Wo, g.N1W, g.N1B, g.Fc11, g.Fc12, g.Fc2, g.N2W, g.N2B, outBuf);
+            if (rc == 0)
+            {
+                return new Tensor2D(outBuf, t, h);
+            }
+        }
         var x = new Tensor2D(new float[t * h], t, h);
         for (int i = 0; i < t; i++)
         {

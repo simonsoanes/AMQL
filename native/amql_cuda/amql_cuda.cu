@@ -3144,3 +3144,287 @@ AMQL_EXPORT int amql_cuda_nvfp4_bench(const void* w, int m, int k, int n, float 
     cudaFree(c);
     return 0;
 }
+
+// ── GPU-resident nomic-bert encoder ──────────────────────────────────────
+//
+// The whole encoder forward runs on the device: the activation never returns
+// to the host between projections, so there is no per-GEMM launch/copy-back
+// ping-pong (which made the hybrid CPU/GPU path slower than CPU for short
+// inputs). Weights are F32 device pointers uploaded once by the caller; the
+// projections use cuBLAS Sgemm and the elementwise/attention stages are small
+// custom kernels. One host round-trip per request: ids in, pooled embedding out.
+
+namespace nomic {
+
+struct Buffers
+{
+    void* ids = nullptr; size_t idsBytes = 0;       // int[t]
+    void* x = nullptr; size_t xBytes = 0;           // f32[t, hidden]
+    void* qkv = nullptr; size_t qkvBytes = 0;       // f32[t, 3*hidden]
+    void* attn = nullptr; size_t attnBytes = 0;     // f32[t, hidden]
+    void* up = nullptr; size_t upBytes = 0;         // f32[t, inter]
+    void* gate = nullptr; size_t gateBytes = 0;     // f32[t, inter]
+    void* resid = nullptr; size_t residBytes = 0;   // f32[t, hidden]
+};
+static Buffers gBuf{};
+
+// x[i,:] = words[ids[i],:] + tokenTypes[:], one thread per (i, h).
+__global__ void embed_add(const int* __restrict__ ids, const float* __restrict__ words,
+    const float* __restrict__ tokenTypes, float* __restrict__ x, int t, int hidden, int vocab)
+{
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)t * hidden;
+    if (idx >= total) return;
+    int i = (int)(idx / hidden), h = (int)(idx % hidden);
+    int id = ids[i];
+    if (id < 0 || id >= vocab) id = 0;
+    x[idx] = words[(long)id * hidden + h] + tokenTypes[h];
+}
+
+// Row-wise LayerNorm with weight and bias, optionally adding a residual first:
+// x = LN(x + resid, w, b). One block per row, blockDim threads over the row.
+__global__ void residual_ln(float* __restrict__ x, const float* __restrict__ resid,
+    const float* __restrict__ w, const float* __restrict__ b, int hidden, float eps, int addResid)
+{
+    int row = blockIdx.x;
+    float* xr = x + (long)row * hidden;
+    const float* rr = resid ? resid + (long)row * hidden : nullptr;
+    extern __shared__ float sh[];
+    double local = 0;
+    for (int h = threadIdx.x; h < hidden; h += blockDim.x)
+    {
+        float v = xr[h] + (addResid ? rr[h] : 0.f);
+        xr[h] = v;
+        local += v;
+    }
+    sh[threadIdx.x] = (float)local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    float mean = sh[0] / hidden;
+    __syncthreads();
+    double var = 0;
+    for (int h = threadIdx.x; h < hidden; h += blockDim.x)
+    {
+        float d = xr[h] - mean;
+        var += (double)d * d;
+    }
+    sh[threadIdx.x] = (float)var;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    float inv = rsqrtf(sh[0] / hidden + eps);
+    for (int h = threadIdx.x; h < hidden; h += blockDim.x)
+    {
+        xr[h] = (xr[h] - mean) * inv * w[h] + b[h];
+    }
+}
+
+// Rotate-half RoPE on the q and k thirds of qkv[t, 3*hidden]. theta per head.
+// One thread per (i, head, pair). q at [0,hidden), k at [hidden,2hidden).
+__global__ void rope(float* __restrict__ qkv, int t, int hidden, int heads, int headDim, float theta)
+{
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    int half = headDim / 2;
+    long total = (long)t * heads * half;
+    if (idx >= total) return;
+    int pair = (int)(idx % half);
+    int head = (int)((idx / half) % heads);
+    int i = (int)(idx / ((long)half * heads));
+    float inv = 1.f / powf(theta, (2.f * pair) / headDim);
+    float angle = i * inv;
+    float c = cosf(angle), s = sinf(angle);
+    long base = (long)i * (3 * hidden) + head * headDim;
+    for (int part = 0; part < 2; part++)
+    {
+        long o = base + part * hidden;
+        float a = qkv[o + pair], bb = qkv[o + pair + half];
+        qkv[o + pair] = a * c - bb * s;
+        qkv[o + pair + half] = bb * c + a * s;
+    }
+}
+
+// Bidirectional multi-head attention. One block per (head, query i); blockDim =
+// headDim threads. scores over all keys in dynamic shared memory, softmax, then
+// context = probs @ v. q,k,v are the thirds of qkv[t, 3*hidden].
+__global__ void attention(const float* __restrict__ qkv, float* __restrict__ out,
+    int t, int hidden, int heads, int headDim, float scale)
+{
+    int head = blockIdx.x;
+    int i = blockIdx.y;
+    int d = threadIdx.x;                 // 0..headDim-1
+    extern __shared__ float sh[];        // scores[t] then reduction scratch
+    float* scores = sh;
+    const float* q = qkv + (long)i * (3 * hidden) + head * headDim;
+    float qd = q[d];
+    // score[j] = dot(q[i,head,:], k[j,head,:]) * scale
+    for (int j = 0; j < t; j++)
+    {
+        const float* k = qkv + (long)j * (3 * hidden) + hidden + head * headDim;
+        float prod = qd * k[d];
+        // block reduction over headDim
+        __shared__ float red[256];
+        red[d] = prod;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1)
+        {
+            if (d < s) red[d] += red[d + s];
+            __syncthreads();
+        }
+        if (d == 0) scores[j] = red[0] * scale;
+        __syncthreads();
+    }
+    // softmax over scores[0..t)
+    __shared__ float mx, sum;
+    if (d == 0)
+    {
+        float m = scores[0];
+        for (int j = 1; j < t; j++) m = fmaxf(m, scores[j]);
+        mx = m;
+    }
+    __syncthreads();
+    float local = 0;
+    for (int j = d; j < t; j += blockDim.x) local += expf(scores[j] - mx);
+    __shared__ float red2[256];
+    red2[d] = local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (d < s) red2[d] += red2[d + s];
+        __syncthreads();
+    }
+    if (d == 0) sum = red2[0];
+    __syncthreads();
+    for (int j = d; j < t; j += blockDim.x) scores[j] = expf(scores[j] - mx) / sum;
+    __syncthreads();
+    // context[i,head,d] = sum_j scores[j] * v[j,head,d]
+    float acc = 0;
+    for (int j = 0; j < t; j++)
+    {
+        const float* v = qkv + (long)j * (3 * hidden) + 2 * hidden + head * headDim;
+        acc += scores[j] * v[d];
+    }
+    out[(long)i * hidden + head * headDim + d] = acc;
+}
+
+// SwiGLU: up = silu(gate) * up (in place on up).
+__global__ void swiglu(float* __restrict__ up, const float* __restrict__ gate, long total)
+{
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float g = gate[idx];
+    up[idx] = (g / (1.f + expf(-g))) * up[idx];
+}
+
+// Mean pool over rows then L2-normalise into out[hidden].
+__global__ void meanpool_l2(const float* __restrict__ x, float* __restrict__ out, int t, int hidden)
+{
+    int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= hidden) return;
+    double acc = 0;
+    for (int i = 0; i < t; i++) acc += x[(long)i * hidden + h];
+    out[h] = (float)(acc / t);
+}
+
+__global__ void l2norm(float* __restrict__ out, int hidden)
+{
+    __shared__ float red[256];
+    double local = 0;
+    for (int h = threadIdx.x; h < hidden; h += blockDim.x) local += (double)out[h] * out[h];
+    red[threadIdx.x] = (float)local;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0]);
+    for (int h = threadIdx.x; h < hidden; h += blockDim.x) out[h] *= inv;
+}
+
+// C[m,n] = x[m,k] @ W[n,k]^T, all F32 device pointers, row-major.
+static int sgemm_tb(const float* x, const float* w, float* c, int m, int k, int n)
+{
+    float alpha = 1.f, beta = 0.f;
+    cublasStatus_t st = cublasSgemm(gCtx.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        n, m, k, &alpha, w, k, x, k, &beta, c, n);
+    return st == CUBLAS_STATUS_SUCCESS ? 0 : -1;
+}
+
+} // namespace nomic
+
+AMQL_EXPORT int amql_nomic_forward(
+    const int* ids, int t,
+    int hidden, int heads, int headDim, int inter, int layers, float eps, float ropeTheta, int vocab,
+    const float* words, const float* tokenTypes, const float* embLnW, const float* embLnB,
+    const float* const* wqkv, const float* const* wo,
+    const float* const* n1w, const float* const* n1b,
+    const float* const* fc11, const float* const* fc12, const float* const* fc2,
+    const float* const* n2w, const float* const* n2b,
+    float* out)
+{
+    AMQL_BIND_DEVICE();
+    if (ctx_ensure() != 0) return -1;
+    if (t <= 0 || heads * headDim != hidden) return -2;
+    cudaStream_t stream = gCtx.stream;
+    using namespace nomic;
+    auto reserve = [](void** slot, size_t* bytes, size_t want) -> int {
+        return scratch_reserve(slot, bytes, want);
+    };
+    if (reserve(&gBuf.ids, &gBuf.idsBytes, (size_t)t * sizeof(int)) ||
+        reserve(&gBuf.x, &gBuf.xBytes, (size_t)t * hidden * 4) ||
+        reserve(&gBuf.qkv, &gBuf.qkvBytes, (size_t)t * 3 * hidden * 4) ||
+        reserve(&gBuf.attn, &gBuf.attnBytes, (size_t)t * hidden * 4) ||
+        reserve(&gBuf.up, &gBuf.upBytes, (size_t)t * inter * 4) ||
+        reserve(&gBuf.gate, &gBuf.gateBytes, (size_t)t * inter * 4) ||
+        reserve(&gBuf.resid, &gBuf.residBytes, (size_t)t * hidden * 4))
+    {
+        return -3;
+    }
+    if (cudaMemcpyAsync(gBuf.ids, ids, (size_t)t * sizeof(int), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        return -4;
+    float* x = (float*)gBuf.x;
+    float* qkv = (float*)gBuf.qkv;
+    float* attn = (float*)gBuf.attn;
+    float* up = (float*)gBuf.up;
+    float* gate = (float*)gBuf.gate;
+    float* resid = (float*)gBuf.resid;
+    int threads = 256;
+    long totalXH = (long)t * hidden;
+    // embed + token_type, then emb LayerNorm
+    nomic::embed_add<<<(int)((totalXH + threads - 1) / threads), threads, 0, stream>>>(
+        (const int*)gBuf.ids, words, tokenTypes, x, t, hidden, vocab);
+    nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, nullptr, embLnW, embLnB, hidden, eps, 0);
+    float scale = 1.f / sqrtf((float)headDim);
+    for (int l = 0; l < layers; l++)
+    {
+        if (sgemm_tb(x, wqkv[l], qkv, t, hidden, 3 * hidden)) return -5;
+        long ropeTotal = (long)t * heads * (headDim / 2);
+        nomic::rope<<<(int)((ropeTotal + threads - 1) / threads), threads, 0, stream>>>(
+            qkv, t, hidden, heads, headDim, ropeTheta);
+        dim3 grid(heads, t);
+        size_t shmem = (size_t)t * sizeof(float);
+        nomic::attention<<<grid, headDim, shmem, stream>>>(qkv, attn, t, hidden, heads, headDim, scale);
+        if (sgemm_tb(attn, wo[l], resid, t, hidden, hidden)) return -6;
+        nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, resid, n1w[l], n1b[l], hidden, eps, 1);
+        if (sgemm_tb(x, fc11[l], up, t, hidden, inter)) return -7;
+        if (sgemm_tb(x, fc12[l], gate, t, hidden, inter)) return -8;
+        long totalUI = (long)t * inter;
+        nomic::swiglu<<<(int)((totalUI + threads - 1) / threads), threads, 0, stream>>>(up, gate, totalUI);
+        if (sgemm_tb(up, fc2[l], resid, t, inter, hidden)) return -9;
+        nomic::residual_ln<<<t, 256, 256 * sizeof(float), stream>>>(x, resid, n2w[l], n2b[l], hidden, eps, 1);
+    }
+    // Return the final hidden states (t × hidden); the caller pools (mean/last/cls
+    // + L2) so the pooling rule stays with the embedding container. One device→host
+    // copy at the end, not per projection.
+    if (cudaMemcpyAsync(out, x, (size_t)t * hidden * 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+        return -10;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return -11;
+    return 0;
+}
