@@ -229,6 +229,7 @@ public static class ServerApp
         {
             ["status"] = "ok",
             ["build"] = SelfUpdate.Build,
+            ["started"] = SelfUpdate.Started,
             ["draining"] = SelfUpdate.IsDraining,
             ["models"] = new JsonArray(models.Models.Select(m => (JsonNode?)m.Id).ToArray()),
         }, Json));

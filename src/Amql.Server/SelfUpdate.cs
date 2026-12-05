@@ -33,6 +33,11 @@ internal static class SelfUpdate
     /// <summary>This build's identity (the informational version, which carries the commit).</summary>
     public static string Build => TpComputation.Build;
 
+    /// <summary>This process's start time — a restart marker a coordinator watches to tell that a
+    /// node replaced itself, even when the build id is unchanged (a rebuild of the same commit).</summary>
+    public static string Started { get; } =
+        System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().ToString("O");
+
     private static readonly object Gate = new();
     private static UpdateRun? _current;
     private static int _inference;
@@ -261,7 +266,26 @@ internal static class SelfUpdate
                 }
             }
         }
-        await Run(run, log, "bash", $"-c 'chmod +x \"{req.Stage}/amql-server\" \"{req.Stage}/amql-cli\"; rm -f \"{req.Stage}/amql_cuda.dll\" \"{req.Stage}/amql_hip.dll\"'", req.Repo);
+        // Mark the apphosts executable and drop the wrong-platform native stubs the publish
+        // copies. Done in-process: a `bash -c '…'` argument string is mangled by
+        // ProcessStartInfo's quote parsing (single quotes are not honoured).
+        foreach (var exe in new[] { "amql-server", "amql-cli" })
+        {
+            string p = Path.Combine(req.Stage, exe);
+            if (File.Exists(p))
+            {
+                File.SetUnixFileMode(p, File.GetUnixFileMode(p)
+                    | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+            }
+        }
+        foreach (var dll in new[] { "amql_cuda.dll", "amql_hip.dll" })
+        {
+            string p = Path.Combine(req.Stage, dll);
+            if (File.Exists(p))
+            {
+                File.Delete(p);
+            }
+        }
     }
 
     private static async Task Run(UpdateRun run, string log, string file, string args, string cwd)
@@ -336,9 +360,9 @@ internal static class SelfUpdate
         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(req.DrainMinutes + 5) };
         string key = req.ApiKey ?? "";
         string baseUrl = node.Address.TrimEnd('/');
-        // The build the node runs now, so we can tell when it has changed.
-        string? original = await NodeBuildAsync(http, baseUrl, key);
-        run.Say($"node {node.Address}: on build {original ?? "(unknown)"}; triggering replace from {req.Stage}");
+        // The node's build and process-start now, so we can tell when it has replaced itself.
+        var (originalBuild, originalStarted) = await NodeHealthAsync(http, baseUrl, key);
+        run.Say($"node {node.Address}: build {originalBuild ?? "(unknown)"}; triggering replace from {req.Stage}");
         using (var trigger = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/amql/update"))
         {
             trigger.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
@@ -353,8 +377,8 @@ internal static class SelfUpdate
                 throw new InvalidOperationException($"node {node.Address}: {node.Error}");
             }
         }
-        // The node restarts, so connections refuse for a moment; wait for it to come back on a
-        // different build with its models loaded.
+        // The node restarts, so connections refuse for a moment; wait for a NEW process (its start
+        // time changes, even on a same-build rebuild) with its models loaded again.
         var deadline = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(req.DrainMinutes + 5);
         while (DateTimeOffset.UtcNow < deadline)
         {
@@ -368,13 +392,14 @@ internal static class SelfUpdate
                 }
                 using var doc = JsonDocument.Parse(await health.Content.ReadAsStringAsync());
                 string? build = doc.RootElement.TryGetProperty("build", out var b) ? b.GetString() : null;
+                string? started = doc.RootElement.TryGetProperty("started", out var st) ? st.GetString() : null;
                 bool modelsBack = doc.RootElement.TryGetProperty("models", out var ms) && ms.GetArrayLength() > 0;
-                bool changed = build is not null && build != original;
-                bool onTarget = run.TargetBuild is not null && build == run.TargetBuild;
-                if ((changed || onTarget) && modelsBack)
+                bool restarted = started is not null && started != originalStarted;
+                bool newBuild = build is not null && build != originalBuild;
+                if ((restarted || newBuild) && modelsBack)
                 {
                     node.State = "done";
-                    run.Say($"node {node.Address}: back on build {build}");
+                    run.Say($"node {node.Address}: back on build {build} (restarted)");
                     return;
                 }
             }
@@ -392,7 +417,7 @@ internal static class SelfUpdate
         throw new InvalidOperationException($"node {node.Address}: {node.Error}");
     }
 
-    private static async Task<string?> NodeBuildAsync(HttpClient http, string baseUrl, string key)
+    private static async Task<(string? Build, string? Started)> NodeHealthAsync(HttpClient http, string baseUrl, string key)
     {
         try
         {
@@ -400,11 +425,13 @@ internal static class SelfUpdate
             msg.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
             using var resp = await http.SendAsync(msg);
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-            return doc.RootElement.TryGetProperty("build", out var b) ? b.GetString() : null;
+            string? build = doc.RootElement.TryGetProperty("build", out var b) ? b.GetString() : null;
+            string? started = doc.RootElement.TryGetProperty("started", out var st) ? st.GetString() : null;
+            return (build, started);
         }
         catch (Exception)
         {
-            return null;
+            return (null, null);
         }
     }
 
