@@ -25,6 +25,10 @@ public sealed partial class GpuEngine
     private int _ngHeads, _ngEmbedDim;
     private WeightLoader? _ngWeights;   // set when some layer's table stays on the host
 
+    // The pass's hashes ran at its start (Forward), a mark recorded after them:
+    // the host's row read waits on the mark alone while the device runs on.
+    private bool _ngramHashed;
+
     /// <summary>Keep every n-gram table on the host whatever its size (tests).</summary>
     public static bool NgramTablesOnHost { get; set; }
 
@@ -191,20 +195,17 @@ public sealed partial class GpuEngine
     private IntPtr NgTable(int layer, int kind) => _ngTable + (layer * NgTableKinds + kind) * MaxBatch * 8;
 
     /// <summary>One layer's n-gram embedding, added to every residual stream in
-    /// <c>_x</c> before the mixer's gated read. A batch step: row r is sequence
-    /// r's one token; otherwise the rows are one sequence's pass.</summary>
-    private void NgramEmbed(LayerDevice l, int i, GpuSequence[] seqs, int rows, bool snap)
+    /// <summary>The pass's n-gram ids: each sequence's rows hashed over its own
+    /// history. Runs at the pass's start when a table is on the host (the read
+    /// of its rows then overlaps the layers before the gather), else in place.</summary>
+    private void NgramHash(LayerDevice l, int i, GpuSequence[] seqs, int rows, bool snap)
     {
         var ng = l.Ngram!;
         bool batch = seqs.Length > 1 && !Segmented;
-        bool segmented = Segmented;
         int seqCount = batch ? rows : 1;
         int rowsPerSeq = batch ? 1 : rows;
         IntPtr tok = batch ? NgTable(i, 0) : seqs[0].NgramTok[i];
-        IntPtr conv = batch ? NgTable(i, 1) : seqs[0].NgramConv[i];
-        float off = ng.Op.NormWeightOffset;
-        float eps = (float)ng.Op.Eps;
-        if (segmented)
+        if (Segmented)
         {
             // Each sequence's rows hash over its own history.
             for (int s = 0; s < seqs.Length; s++)
@@ -219,6 +220,24 @@ public sealed partial class GpuEngine
             Check(Native.amqe_ngram_hash(_engine, _tokens, tok, batch ? 1 : 0, ng.Mult, ng.Sizes, ng.Offsets,
                 ng.N, ng.PerNgram, ng.Heads, ng.Eos, seqCount, rowsPerSeq, _ngIds,
                 snap ? seqs[0].SnapNgramTok![i] : IntPtr.Zero), "ngram hash");
+        }
+    }
+
+    /// <c>_x</c> before the mixer's gated read. A batch step: row r is sequence
+    /// r's one token; otherwise the rows are one sequence's pass.</summary>
+    private void NgramEmbed(LayerDevice l, int i, GpuSequence[] seqs, int rows, bool snap)
+    {
+        var ng = l.Ngram!;
+        bool batch = seqs.Length > 1 && !Segmented;
+        bool segmented = Segmented;
+        int seqCount = batch ? rows : 1;
+        int rowsPerSeq = batch ? 1 : rows;
+        IntPtr conv = batch ? NgTable(i, 1) : seqs[0].NgramConv[i];
+        float off = ng.Op.NormWeightOffset;
+        float eps = (float)ng.Op.Eps;
+        if (!_ngramHashed)
+        {
+            NgramHash(l, i, seqs, rows, snap);
         }
         if (ng.OnHost)
         {
@@ -260,11 +279,22 @@ public sealed partial class GpuEngine
     {
         int count = rows * ng.Heads;
         var ids = new long[count];
-        Check(Native.amqe_sync(_engine), "ngram ids");
+        // The hashes ran at the pass's start: wait on their mark alone, and read
+        // the ids without dragging in the layers the device is running meanwhile.
+        if (_ngramHashed)
+        {
+            Check(Native.amqe_stream_wait(_engine), "ngram ids");
+        }
+        else
+        {
+            Check(Native.amqe_sync(_engine), "ngram ids");
+        }
         var idHandle = System.Runtime.InteropServices.GCHandle.Alloc(ids, System.Runtime.InteropServices.GCHandleType.Pinned);
         try
         {
-            Check(Native.amqe_download(_engine, idHandle.AddrOfPinnedObject(), _ngIds, (nuint)(count * 8L)), "ngram ids");
+            Check(_ngramHashed
+                ? Native.amqe_download_now(_engine, idHandle.AddrOfPinnedObject(), _ngIds, (nuint)(count * 8L))
+                : Native.amqe_download(_engine, idHandle.AddrOfPinnedObject(), _ngIds, (nuint)(count * 8L)), "ngram ids");
         }
         finally
         {

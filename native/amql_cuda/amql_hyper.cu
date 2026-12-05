@@ -85,6 +85,215 @@ AMQE_EXPORT int amqe_hyper_mix(Engine* e, const float* normed, const float* gate
     return ok(cudaGetLastError());
 }
 
+// ── the whole gated read, one launch, for a step's few rows ────────────────
+//
+// norm → down → silu(/S) → up → (inject → 2·sigmoid(/S)) → gated mean, the
+// seven launches above as one kernel: a block a row, 1024 threads. The normed
+// streams and the gates sit in shared memory (2·width·4 bytes, over the static
+// limit: opted in), the low-rank mix beside them. Decode and verify rows take
+// this; a prompt's many rows keep the cuBLAS path. The sums are the same
+// products in a different order, to rounding.
+
+template <typename WT>
+__global__ void __launch_bounds__(1024) hyper_read_kernel(const float* x, long long ldx,
+    int streams, int hidden, int lowrank, const float* normW, float normOff, float normEps,
+    const WT* down, const unsigned char* downScales, const float* downRowScale,
+    const WT* up, const unsigned char* upScales, const float* upRowScale,
+    const WT* inject, const unsigned char* injectScales, const float* injectRowScale,
+    float* read, float* injectOut)
+{
+    pdl_enter();
+    extern __shared__ float sm[];
+    float* normed = sm;                       // [streams·hidden]
+    float* gates = normed + streams * hidden; // [streams·hidden]
+    float* mix = gates + streams * hidden;    // [lowrank]
+    float* ss = mix + lowrank;                // [streams]
+    float* injRaw = ss + streams;             // [streams]
+    float* inv = injRaw + streams;            // [streams]
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int width = streams * hidden;
+    const float* xr = x + (long long)r * ldx;
+    const int S = streams;
+    if (tid < S) { ss[tid] = 0.f; injRaw[tid] = 0.f; }
+    __syncthreads();
+    // Per-stream sum of squares: a warp reduces its lanes' share, one atomic a warp.
+    for (int s = 0; s < S; s++)
+    {
+        float part = 0.f;
+        for (int c = s * hidden + tid; c < (s + 1) * hidden; c += blockDim.x)
+        {
+            const float v = xr[c];
+            part += v * v;
+        }
+        part = warp_sum(part);
+        if (lane == 0) atomicAdd(&ss[s], part);
+    }
+    __syncthreads();
+    if (tid < S) inv[tid] = rsqrtf(ss[tid] / hidden + normEps);
+    __syncthreads();
+    for (int c = tid; c < width; c += blockDim.x)
+        normed[c] = xr[c] * inv[c / hidden] * (normW[c] + normOff);
+    __syncthreads();
+    // down: a warp an output, the dot over the normed row in shared memory.
+    for (int l = warp; l < lowrank; l += blockDim.x >> 5)
+    {
+        float dot = 0.f;
+        for (int c = lane * 8; c < width; c += 256)
+        {
+            float wv[8];
+            loadw(down, downScales, (long long)l * width + c, wv);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) dot = fmaf(wv[i], normed[c + i], dot);
+        }
+        dot = warp_sum(dot);
+        if (lane == 0)
+        {
+            const float rs = downRowScale ? downRowScale[l] : 1.f;
+            mix[l] = silu(dot * rs / S);
+        }
+    }
+    __syncthreads();
+    // up: a thread its columns' gates, the dot over the mix in shared memory.
+    for (int c = tid; c < width; c += blockDim.x)
+    {
+        float dot = 0.f;
+        for (int l = 0; l < lowrank; l += 8)
+        {
+            float wv[8];
+            loadw(up, upScales, (long long)c * lowrank + l, wv);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) dot = fmaf(wv[i], mix[l + i], dot);
+        }
+        const float rs = upRowScale ? upRowScale[c] : 1.f;
+        gates[c] = dot * rs;
+    }
+    __syncthreads();
+    // inject: the write gates, a warp-reduced dot per stream over the WHOLE
+    // width-wide normed row (Inject_s is width-wide, not hidden-wide).
+    if (inject)
+    {
+        for (int s = 0; s < S; s++)
+        {
+            float part = 0.f;
+            for (int c = tid; c < width; c += blockDim.x)
+                part = fmaf(loadw1(inject, injectScales, (long long)s * width + c), normed[c], part);
+            part = warp_sum(part);
+            if (lane == 0) atomicAdd(&injRaw[s], part);
+        }
+        __syncthreads();
+        if (tid < S)
+        {
+            const float rs = injectRowScale ? injectRowScale[tid] : 1.f;
+            injectOut[(long long)r * S + tid] = 2.f * sigmoidf_(injRaw[tid] * rs / S);
+        }
+    }
+    // The gated mean: sigmoid(gate) · normed, summed over the streams.
+    for (int i = tid; i < hidden; i += blockDim.x)
+    {
+        float acc = 0.f;
+        for (int s = 0; s < S; s++)
+            acc += sigmoidf_(gates[(long long)s * hidden + i]) * normed[(long long)s * hidden + i];
+        read[(long long)r * hidden + i] = acc / S;
+    }
+}
+
+// 0: done; -100: a shape or form this kernel does not take (the caller runs the
+// seven-launch path). inject may be absent (injectType -1).
+AMQE_EXPORT int amqe_hyper_read(Engine* e, const float* x, long long ldx, int rows, int streams, int hidden, int lowrank,
+    const float* normW, float normOff, float normEps,
+    const void* down, int downType, const unsigned char* downScales, const float* downRowScale,
+    const void* up, int upType, const unsigned char* upScales, const float* upRowScale,
+    const void* inject, int injectType, const unsigned char* injectScales, const float* injectRowScale,
+    float* read, float* injectOut)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || rows > 8 || streams < 1 || streams > 16 || hidden < 32 || hidden % 32 != 0 ||
+        (hidden > 1024 && hidden % 1024 != 0) ||
+        lowrank < 8 || lowrank % 8 != 0 || (streams * hidden) % 8 != 0) return -100;
+    const int threads = hidden < 1024 ? hidden : 1024;
+    if (downType != upType || (inject && injectType != downType)) return -100;
+    if (downType < 0 || downType > 3) return -100;
+    if ((downType >= 2 && (!downScales || !upScales || (inject && !injectScales)))) return -100;
+    const size_t smem = (size_t)(2 * streams * hidden + lowrank + 3 * streams) * sizeof(float);
+    static int most = 0;
+    if (most == 0)
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || most <= 0) most = 48 * 1024;
+        cudaGetLastError();
+    }
+    if (smem > (size_t)most) return -100;
+    static bool attrSet[4] = {};
+    const dim3 grid(rows);
+    #define HYPER_READ_LAUNCH(WT) \
+        do { \
+            if (!attrSet[downType]) { \
+                if (cudaFuncSetAttribute(hyper_read_kernel<WT>, cudaFuncAttributeMaxDynamicSharedMemorySize, most) != cudaSuccess) return ok(cudaGetLastError()); \
+                attrSet[downType] = true; \
+            } \
+            launch(hyper_read_kernel<WT>, grid, threads, smem, e->stream, x, ldx, streams, hidden, lowrank, normW, normOff, normEps, \
+                (const WT*)down, downScales, downRowScale, (const WT*)up, upScales, upRowScale, \
+                (const WT*)inject, injectScales, injectRowScale, read, injectOut); \
+        } while (0)
+    switch (downType)
+    {
+        case 0: HYPER_READ_LAUNCH(__nv_bfloat16); break;
+        case 1: HYPER_READ_LAUNCH(float); break;
+        case 2: HYPER_READ_LAUNCH(Fp4Nv); break;
+        default: HYPER_READ_LAUNCH(Fp4Mx); break;
+    }
+    #undef HYPER_READ_LAUNCH
+    return ok(cudaGetLastError());
+}
+
+// ── the write gates alone, for a prompt's many rows ────────────────────────
+// inject[r,s] = 2·sigmoid(dot(normed_r, Inject_s) · rowScale_s / S). A block a
+// (row, stream): the dot on 8-element weight reads, one reduction. The cuBLAS
+// GEMM of four output rows is a shape it handles poorly at prompt rows.
+
+template <typename WT>
+__global__ void hyper_inject_kernel(const float* normed, long long ldn, int streams, int hidden,
+    const WT* w, const unsigned char* scales, const float* rowScale, float* out)
+{
+    pdl_enter();
+    __shared__ float red[32];
+    const int r = blockIdx.x / streams, s = blockIdx.x % streams;
+    const int width = streams * hidden;
+    // Inject_s is width-wide: the dot is over the whole normed row, not a slice.
+    const float* nr = normed + (long long)r * ldn;
+    float dot = 0.f;
+    for (int c = threadIdx.x * 8; c < width; c += blockDim.x * 8)
+    {
+        float wv[8];
+        loadw(w, scales, (long long)s * width + c, wv);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) dot = fmaf(wv[i], nr[c + i], dot);
+    }
+    dot = block_sum(dot, red);
+    if (threadIdx.x == 0)
+    {
+        const float rs = rowScale ? rowScale[s] : 1.f;
+        out[(long long)r * streams + s] = 2.f * sigmoidf_(dot * rs / streams);
+    }
+}
+
+// 0: done; -100: a shape or form the seven-launch path should take instead.
+AMQE_EXPORT int amqe_hyper_inject(Engine* e, const float* normed, long long ldn, int rows, int streams, int hidden,
+    const void* w, int wType, const unsigned char* scales, const float* rowScale, float* out)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || streams < 1 || streams > 16 || hidden < 8 || hidden % 8 != 0) return -100;
+    if (wType < 0 || wType > 3 || (wType >= 2 && !scales)) return -100;
+    const dim3 grid(rows * streams);
+    switch (wType)
+    {
+        case 0: launch(hyper_inject_kernel<__nv_bfloat16>, grid, 256, 0, e->stream, normed, ldn, streams, hidden, (const __nv_bfloat16*)w, scales, rowScale, out); break;
+        case 1: launch(hyper_inject_kernel<float>, grid, 256, 0, e->stream, normed, ldn, streams, hidden, (const float*)w, scales, rowScale, out); break;
+        case 2: launch(hyper_inject_kernel<Fp4Nv>, grid, 256, 0, e->stream, normed, ldn, streams, hidden, (const Fp4Nv*)w, scales, rowScale, out); break;
+        default: launch(hyper_inject_kernel<Fp4Mx>, grid, 256, 0, e->stream, normed, ldn, streams, hidden, (const Fp4Mx*)w, scales, rowScale, out); break;
+    }
+    return ok(cudaGetLastError());
+}
+
 // ── the gated write ────────────────────────────────────────────────────────
 // x[r,s·h+i] += out[r,i] · inject[r,s] on every stream.
 

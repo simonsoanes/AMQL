@@ -132,8 +132,10 @@ public sealed partial class GpuEngine
                 read?.Invoke(s, take[0]);
                 continue;
             }
+            // The head (and the vocabulary-wide download) only when a prompt ends here.
+            bool closes = members.Select((s, j) => done[s] + take[j] == prompts[s].Length).Any(c => c);
             var logits = SharedPass(members.Select(s => seqs[s]).ToArray(),
-                members.Select((s, j) => prompts[s].AsSpan(done[s], take[j]).ToArray()).ToArray());
+                members.Select((s, j) => prompts[s].AsSpan(done[s], take[j]).ToArray()).ToArray(), closes);
             for (int j = 0; j < members.Count; j++)
             {
                 int s = members[j];
@@ -149,8 +151,9 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>One pass over a segment of each sequence: its tokens at its position.
-    /// Returns each sequence's last row's logits.</summary>
-    private float[][] SharedPass(GpuSequence[] seqs, int[][] tokens)
+    /// Returns each sequence's last row's logits when <paramref name="head"/> (a prompt
+    /// ends in this pass); null rows otherwise, which no caller reads.</summary>
+    private float[][] SharedPass(GpuSequence[] seqs, int[][] tokens, bool head)
     {
         int count = seqs.Length, rows = 0;
         var start = new int[count];
@@ -193,19 +196,25 @@ public sealed partial class GpuEngine
         _segRows = segRows;
         try
         {
-            Forward(seqs, rows, head: true);
+            Forward(seqs, rows, head);
         }
         finally
         {
             _segStart = _segRows = null;
         }
         Check(Native.amqe_sync(_engine), "shared prefill");
-        var all = new float[(long)count * _vocab];
-        Download(all, _logits);
         var logits = new float[count][];
+        if (head)
+        {
+            var all = new float[(long)count * _vocab];
+            Download(all, _logits);
+            for (int s = 0; s < count; s++)
+            {
+                logits[s] = all.AsSpan(s * _vocab, _vocab).ToArray();
+            }
+        }
         for (int s = 0; s < count; s++)
         {
-            logits[s] = all.AsSpan(s * _vocab, _vocab).ToArray();
             var seq = seqs[s];
             seq.Position += segRows[s];
             // The drafter did not see these rows: it drafts again from the next step.

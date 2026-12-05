@@ -2643,7 +2643,23 @@ public sealed partial class GpuEngine : IDisposable
         // A batch: one row per sequence. Segmented: several rows of each (GpuEngine.Many.cs).
         bool segmented = Segmented;
         bool batch = seqs.Length > 1 && !segmented;
-        Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
+        // FP4 decode GEMVs measurably lose to dependent launch (amql_engine.h); a prompt
+        // pass, whose kernels are larger, may gain it back (AMQL_FP4_PREFILL_PDL=0 settles it).
+        Native.amqe_set_pdl(Fp4Matrices == 0 || (Fp4PrefillPdl && rows > 8) ? 1 : 0);
+        // A host-read n-gram table: hash at the pass's start and mark the place, so
+        // the host's row read overlaps the layers before the gather (GpuEngine.Ngram.cs).
+        if (NgramOnHost && NgramEarlyHash)
+        {
+            for (int i = 0; i < _layers.Length; i++)
+            {
+                if (_layers[i].Ngram is not null)
+                {
+                    NgramHash(_layers[i], i, seqs, rows, snap);
+                }
+            }
+            Check(Native.amqe_stream_mark(_engine), "ngram mark");
+            _ngramHashed = true;
+        }
         if (_embed is not null)
         {
             if (_streams > 1)
@@ -2768,6 +2784,7 @@ public sealed partial class GpuEngine : IDisposable
                 Check(Native.amqe_advance(_engine, seq.WinPos, advance), "advance");
             }
         }
+        _ngramHashed = false;
     }
 
     // ── calibration and 4-bit rounding ──────────────────────────────────────
@@ -3691,6 +3708,13 @@ public sealed partial class GpuEngine : IDisposable
     private static readonly int GemmFrom =
         int.TryParse(Environment.GetEnvironmentVariable("AMQE_GEMM_FROM"), out int g) && g >= 2 ? g : 9;
 
+    // Dependent launch on an FP4 model's prompt passes (decode keeps it off; see Forward).
+    private static readonly bool Fp4PrefillPdl = Environment.GetEnvironmentVariable("AMQL_FP4_PREFILL_PDL") != "0";
+
+    // Hash a host-read n-gram table at the pass's start so the row read overlaps the
+    // layers before the gather (AMQL_NGRAM_EARLY=0 hashes in place at the layer instead).
+    private static readonly bool NgramEarlyHash = Environment.GetEnvironmentVariable("AMQL_NGRAM_EARLY") != "0";
+
     private void ApplyNorm((IntPtr W, IntPtr B, float Off, float Eps, int Kind) norm, IntPtr x, IntPtr output, int rows)
     {
         Check(Native.amqe_norm(_engine, x, _hidden, output, _hidden, rows, _hidden, norm.W, norm.Off, norm.B, norm.Eps, norm.Kind), "norm");
@@ -4549,6 +4573,9 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)] public static extern int amqe_copy_async(IntPtr e, IntPtr dst, IntPtr src, nuint bytes, int kind);
         [DllImport(Lib)] public static extern int amqe_memset(IntPtr e, IntPtr dst, int value, nuint bytes);
         [DllImport(Lib)] public static extern int amqe_sync(IntPtr e);
+        [DllImport(Lib)] public static extern int amqe_stream_mark(IntPtr e);
+        [DllImport(Lib)] public static extern int amqe_stream_wait(IntPtr e);
+        [DllImport(Lib)] public static extern int amqe_download_now(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
 
         [DllImport(Lib)] public static extern int amqe_set_prefill_f32(IntPtr e, int f32);
         [DllImport(Lib)] public static extern int amqe_set_kv_format(IntPtr e, int fmt);
@@ -4702,6 +4729,16 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)] public static extern int amqe_act_scaled(IntPtr e, IntPtr x, long count, float pre, int act, float post);
         [DllImport(Lib)]
         public static extern int amqe_hyper_mix(IntPtr e, IntPtr normed, IntPtr gates, IntPtr output, int rows, int streams, int hidden);
+        [DllImport(Lib)]
+        public static extern int amqe_hyper_read(IntPtr e, IntPtr x, long ldx, int rows, int streams, int hidden, int lowrank,
+            IntPtr normW, float normOff, float normEps,
+            IntPtr down, int downType, IntPtr downScales, IntPtr downRowScale,
+            IntPtr up, int upType, IntPtr upScales, IntPtr upRowScale,
+            IntPtr inject, int injectType, IntPtr injectScales, IntPtr injectRowScale,
+            IntPtr read, IntPtr injectOut);
+        [DllImport(Lib)]
+        public static extern int amqe_hyper_inject(IntPtr e, IntPtr normed, long ldn, int rows, int streams, int hidden,
+            IntPtr w, int wType, IntPtr scales, IntPtr rowScale, IntPtr output);
         [DllImport(Lib)]
         public static extern int amqe_hyper_write(IntPtr e, IntPtr x, long ldx, IntPtr output, IntPtr inject, int rows, int streams, int hidden);
         [DllImport(Lib)]

@@ -17,6 +17,19 @@ public sealed partial class GpuEngine
     /// <summary>The residual's stream count (1 without a gated residual) and width.</summary>
     private int _streams = 1, _resWidth;
 
+    // The fused one-launch decode read is opt-in (AMQL_HYPER_FUSED=1). It is correct
+    // (greedy decode matches the seven-launch path on the real 35B) but SLOWER there:
+    // one block a row puts the down/up GEMVs on a single SM, where the seven-launch
+    // path spreads them over many. tg64 30 tok/s fused vs 87 seven-launch on a 5090.
+    // It needs a multi-block (grid-synced) design to win; kept for that work.
+    private static readonly bool HyperFusedRead = Environment.GetEnvironmentVariable("AMQL_HYPER_FUSED") == "1";
+
+    // The write-gate dot kernel is opt-in (AMQL_HYPER_INJECT=1): it matches the tiny
+    // fixtures but diverges from the cuBLAS GEMM on the real 35B at width 8192 (the
+    // real-container shared-prefill test catches it), so the GEMM stays the default
+    // until that is found. The fused decode read's own inject phase is validated.
+    private static readonly bool HyperInjectKernel = Environment.GetEnvironmentVariable("AMQL_HYPER_INJECT") == "1";
+
     // The hyper read's scratch: the grouped-normed streams, the up-projection's
     // gates, the low-rank mix and the per-stream write gates.
     private IntPtr _hyNormed, _hyGates, _hyMix, _hyInj;
@@ -62,6 +75,25 @@ public sealed partial class GpuEngine
     private void HyperRead(HyperDevice h, IntPtr x, int rows, IntPtr read, IntPtr inject)
     {
         int streams = h.Streams, hidden = _hidden, width = streams * hidden;
+        // A step's few rows: the whole read in one launch (amql_hyper.cu), the
+        // seven below as one kernel. A shape it does not take falls through.
+        if (rows <= 8 && HyperFusedRead)
+        {
+            int rc = Native.amqe_hyper_read(_engine, x, width, rows, streams, hidden, h.Lowrank,
+                h.NormW, h.NormOff, h.NormEps,
+                h.Down.Ptr, h.Down.Type, h.Down.Scales, h.Down.RowScale,
+                h.Up.Ptr, h.Up.Type, h.Up.Scales, h.Up.RowScale,
+                h.Inject?.Ptr ?? IntPtr.Zero, h.Inject?.Type ?? -1, h.Inject?.Scales ?? IntPtr.Zero, h.Inject?.RowScale ?? IntPtr.Zero,
+                read, inject);
+            if (rc == 0)
+            {
+                return;
+            }
+            if (rc != -100)
+            {
+                Check(rc, "hyper read");
+            }
+        }
         Check(Native.amqe_norm_grouped(_engine, x, width, _hyNormed, width, rows, width, hidden,
             h.NormW, h.NormOff, h.NormEps), "hyper norm");
         Linear(h.Down, _hyNormed, width, rows, _hyMix, h.Lowrank, IntPtr.Zero, what: "hyper down");
@@ -69,8 +101,20 @@ public sealed partial class GpuEngine
         Linear(h.Up, _hyMix, h.Lowrank, rows, _hyGates, width, IntPtr.Zero, what: "hyper up");
         if (h.Inject is not null)
         {
-            Linear(h.Inject, _hyNormed, width, rows, inject, streams, IntPtr.Zero, what: "hyper inject");
-            Check(Native.amqe_act_scaled(_engine, inject, (long)rows * streams, 1f / streams, 4, 2f), "hyper inject gates");
+            // The write gates: a dot a (row, stream), not a four-row cuBLAS GEMM.
+            int rc = HyperInjectKernel
+                ? Native.amqe_hyper_inject(_engine, _hyNormed, width, rows, streams, hidden,
+                    h.Inject.Ptr, h.Inject.Type, h.Inject.Scales, h.Inject.RowScale, inject)
+                : -100;
+            if (rc != 0)
+            {
+                if (rc != -100)
+                {
+                    Check(rc, "hyper inject");
+                }
+                Linear(h.Inject, _hyNormed, width, rows, inject, streams, IntPtr.Zero, what: "hyper inject");
+                Check(Native.amqe_act_scaled(_engine, inject, (long)rows * streams, 1f / streams, 4, 2f), "hyper inject gates");
+            }
         }
         Check(Native.amqe_hyper_mix(_engine, _hyNormed, _hyGates, read, rows, streams, hidden), "hyper read");
     }

@@ -20,6 +20,13 @@
 
 #include "amql_engine.h"
 
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+static void dense_cache_free(Engine* e);
+static void stream_marks_free(Engine* e);
+
 int gPdlWanted = 1;
 
 /// Whether the kernels launched from now on take part in dependent launch (a
@@ -49,6 +56,8 @@ AMQE_EXPORT void amqe_destroy(Engine* e)
     if (e->scores) cudaFree(e->scores);
     if (e->kvWiden) cudaFree(e->kvWiden);
     if (e->chunk) cudaFree(e->chunk);
+    dense_cache_free(e);
+    stream_marks_free(e);
     moe_prompt_free(e);
     if (e->blas) cublasDestroy(e->blas);
     if (e->stream) cudaStreamDestroy(e->stream);
@@ -100,6 +109,62 @@ AMQE_EXPORT int amqe_memset(Engine* e, void* dst, int value, size_t bytes)
 }
 
 AMQE_EXPORT int amqe_sync(Engine* e) { AMQL_BIND_DEVICE(); return ok(cudaStreamSynchronize(e->stream)); }
+
+// ── a point in the stream, waited on alone ─────────────────────────────────
+//
+// The host's n-gram row read wants the hash's ids, not the whole pass: the
+// hash runs at the pass's start, a mark records its place, and the read waits
+// on the mark while the device runs the layers before the gather. The copy
+// that follows is a plain cudaMemcpy (the engine's stream is non-blocking, so
+// it does not drag the stream's later work in); the mark guarantees the ids.
+
+static std::mutex gStreamMarkMutex;
+static std::unordered_map<Engine*, cudaEvent_t> gStreamMarks;
+
+AMQE_EXPORT int amqe_stream_mark(Engine* e)
+{ AMQL_BIND_DEVICE();
+    std::lock_guard<std::mutex> lock(gStreamMarkMutex);
+    cudaEvent_t ev;
+    auto it = gStreamMarks.find(e);
+    if (it == gStreamMarks.end())
+    {
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return ok(cudaGetLastError());
+        gStreamMarks[e] = ev;
+    }
+    else
+    {
+        ev = it->second;
+    }
+    return ok(cudaEventRecord(ev, e->stream));
+}
+
+AMQE_EXPORT int amqe_stream_wait(Engine* e)
+{ AMQL_BIND_DEVICE();
+    cudaEvent_t ev;
+    {
+        std::lock_guard<std::mutex> lock(gStreamMarkMutex);
+        auto it = gStreamMarks.find(e);
+        if (it == gStreamMarks.end()) return -100;
+        ev = it->second;
+    }
+    return ok(cudaEventSynchronize(ev));
+}
+
+static void stream_marks_free(Engine* e)
+{
+    std::lock_guard<std::mutex> lock(gStreamMarkMutex);
+    auto it = gStreamMarks.find(e);
+    if (it == gStreamMarks.end()) return;
+    cudaEventDestroy(it->second);
+    gStreamMarks.erase(it);
+}
+
+/// A copy that waits for nothing but its own bytes: the caller guarantees the
+/// source is written (amqe_stream_wait). The engine's stream is non-blocking.
+AMQE_EXPORT int amqe_download_now(Engine* e, void* dst, const void* src, size_t bytes)
+{ AMQL_BIND_DEVICE();
+    return ok(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+}
 /// The engine's stream, for kernels in other sources (amql_depth.cu) that run beside the engine's calls.
 AMQE_EXPORT cudaStream_t amqe_stream(Engine* e) { AMQL_BIND_DEVICE(); return e->stream; }
 
@@ -830,10 +895,77 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
     return ok(cudaGetLastError());
 }
 
-// Batched rows over a 4-bit weight: decoded whole into scratch, then the BF16
-// path (exact BF16 weights, the row scale in the epilogue) or, with prefill at
-// f32, the SGEMM path over the f32 decode. The decode is a read of the 4-bit
-// weight and a write of its wide copy, small next to the GEMM over 512 rows.
+// ── decoded dense weights, kept across chunks ─────────────────────────────
+//
+// A dense 4-bit projection decodes to a BF16 copy for the tensor-core GEMM.
+// The copy is exact and the weights never change, so it is kept: a long prompt
+// decodes each dense matrix once, not once a chunk. The cache has a byte budget
+// (AMQE_DENSE_CACHE_MB, default 4096; 0 disables) and keeps the device's free
+// memory above a reserve, evicting at random — a prompt cycles through every
+// layer, which LRU would thrash. A matrix over the budget, or an allocation
+// that fails, decodes into scratch as before.
+
+struct DenseCache
+{
+    struct Entry { const void* w; __nv_bfloat16* bf16; size_t bytes; };
+    std::unordered_map<const void*, Entry> byWeight;
+    std::vector<const void*> order;
+    size_t total = 0, budget = 0;
+};
+static std::mutex gDenseMutex;
+static std::unordered_map<Engine*, DenseCache*> gDense;
+static const size_t kDenseReserve = (size_t)2560 << 20;   // device bytes left free
+
+static DenseCache* dense_cache(Engine* e)
+{
+    static long long budgetMb = -1;
+    if (budgetMb < 0) { const char* v = getenv("AMQE_DENSE_CACHE_MB"); budgetMb = v ? atoll(v) : 4096; }
+    if (budgetMb <= 0) return nullptr;
+    std::lock_guard<std::mutex> lock(gDenseMutex);
+    auto it = gDense.find(e);
+    if (it != gDense.end()) return it->second;
+    auto* c = new DenseCache();
+    c->budget = (size_t)budgetMb << 20;
+    gDense[e] = c;
+    return c;
+}
+
+// Evicts until the entry fits the budget and the device keeps its reserve.
+static bool dense_cache_room(DenseCache* c, size_t need)
+{
+    size_t freeB = 0, totalB = 0;
+    cudaMemGetInfo(&freeB, &totalB);
+    while (c->total + need > c->budget || freeB < kDenseReserve)
+    {
+        if (c->order.empty()) break;
+        const size_t pick = (size_t)rand() % c->order.size();
+        const void* key = c->order[pick];
+        auto it = c->byWeight.find(key);
+        cudaFree(it->second.bf16);
+        c->total -= it->second.bytes;
+        c->byWeight.erase(it);
+        c->order[pick] = c->order.back();
+        c->order.pop_back();
+        cudaMemGetInfo(&freeB, &totalB);
+    }
+    return c->total + need <= c->budget;
+}
+
+static void dense_cache_free(Engine* e)
+{
+    std::lock_guard<std::mutex> lock(gDenseMutex);
+    auto it = gDense.find(e);
+    if (it == gDense.end()) return;
+    for (auto& kv : it->second->byWeight) cudaFree(kv.second.bf16);
+    delete it->second;
+    gDense.erase(it);
+}
+
+// Batched rows over a 4-bit weight: decoded whole into scratch (or its cached
+// copy), then the BF16 path (exact BF16 weights, the row scale in the epilogue)
+// or, with prefill at f32, the SGEMM path over the f32 decode. The decode is a
+// read of the 4-bit weight and a write of its wide copy, small next to the GEMM
+// over 512 rows — and paid once, not every chunk, when the cache holds it.
 static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned char* wScales, const float* rowScale,
     int n, int k, const float* x, int ldx, int rows, float* y, int ldy,
     const float* bias, const float* residual, int ldr, float resScale, int act, int glu, float* raw)
@@ -854,9 +986,38 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
             e->widenElems = need;
         }
         __nv_bfloat16* wb = reinterpret_cast<__nv_bfloat16*>(e->widen);
-        if (wType == 2) launch(dequant_fp4_kernel<Fp4Nv, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp4Nv*)w, wScales, (const float*)nullptr, k, count, wb);
-        else if (wType == 4) launch(dequant_fp4_kernel<Fp8Mx, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp8Mx*)w, wScales, (const float*)nullptr, k, count, wb);
-        else launch(dequant_fp4_kernel<Fp4Mx, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp4Mx*)w, wScales, (const float*)nullptr, k, count, wb);
+        bool decode = true;
+        if (DenseCache* cache = dense_cache(e))
+        {
+            std::lock_guard<std::mutex> lock(gDenseMutex);
+            auto it = cache->byWeight.find(w);
+            if (it != cache->byWeight.end())
+            {
+                wb = it->second.bf16;
+                decode = false;
+            }
+            else if (need * 2 <= cache->budget && dense_cache_room(cache, need * 2))
+            {
+                __nv_bfloat16* buf = nullptr;
+                if (cudaMalloc(&buf, need * 2) == cudaSuccess)
+                {
+                    cache->byWeight[w] = { w, buf, need * 2 };
+                    cache->order.push_back(w);
+                    cache->total += need * 2;
+                    wb = buf;
+                }
+                else
+                {
+                    cudaGetLastError();
+                }
+            }
+        }
+        if (decode)
+        {
+            if (wType == 2) launch(dequant_fp4_kernel<Fp4Nv, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp4Nv*)w, wScales, (const float*)nullptr, k, count, wb);
+            else if (wType == 4) launch(dequant_fp4_kernel<Fp8Mx, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp8Mx*)w, wScales, (const float*)nullptr, k, count, wb);
+            else launch(dequant_fp4_kernel<Fp4Mx, __nv_bfloat16>, blocks, 256, 0, e->stream, (const Fp4Mx*)w, wScales, (const float*)nullptr, k, count, wb);
+        }
         size_t needX = (size_t)rows * k;
         if (needX > e->xbElems)
         {
