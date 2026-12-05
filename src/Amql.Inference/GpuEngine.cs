@@ -2276,13 +2276,18 @@ public sealed partial class GpuEngine : IDisposable
     /// <paramref name="rows"/> rows.</summary>
     private void EnsureSnapshots(GpuSequence seq, int rows)
     {
+        // The arrays must exist even for a zero-row verify (a reply carrying no drafts):
+        // the segmented pass reads snap[i] for every sequence, and a null array there is a
+        // NullReferenceException. A zero element means "no snapshot", which the kernels accept.
+        seq.SnapState ??= new IntPtr[_layers.Length];
+        seq.SnapConv ??= new IntPtr[_layers.Length];
+        seq.SnapNgramTok ??= new IntPtr[_layers.Length];
+        seq.SnapNgramConv ??= new IntPtr[_layers.Length];
         if (rows <= seq.SnapRows)
         {
             return;
         }
         _graphReady = false;
-        seq.SnapState ??= new IntPtr[_layers.Length];
-        seq.SnapConv ??= new IntPtr[_layers.Length];
         for (int i = 0; i < _layers.Length; i++)
         {
             if (seq.State[i] == IntPtr.Zero)
@@ -2303,8 +2308,6 @@ public sealed partial class GpuEngine : IDisposable
                 seq.SnapConv[i] = Alloc(rows * _layers[i].ConvHistoryBytes);
             }
         }
-        seq.SnapNgramTok ??= new IntPtr[_layers.Length];
-        seq.SnapNgramConv ??= new IntPtr[_layers.Length];
         for (int i = 0; i < _layers.Length; i++)
         {
             if (seq.NgramTok[i] == IntPtr.Zero)
