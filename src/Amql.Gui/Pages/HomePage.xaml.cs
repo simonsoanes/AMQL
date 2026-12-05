@@ -54,6 +54,8 @@ public partial class HomePage : UserControl
         ServerController.Instance.PropertyChanged += OnServerChanged;
         RefreshServer();
         RemoteServers.Changed += () => _ = RefreshRemotesAsync();
+        NodeStatsHub.Start();
+        NodeStatsHub.Updated += ShowLoad;
         IsVisibleChanged += async (_, _) =>
         {
             if (IsVisible)
@@ -88,8 +90,34 @@ public partial class HomePage : UserControl
     // ── remote servers ──────────────────────────────────────────────────────
 
     /// <summary>Each remote server with whether it answers; a click opens its page.</summary>
+    private readonly List<(RemoteServer Server, Windows.UtilisationMeter Meter, TextBlock Percent, Windows.RequestBars Bars)> _load = new();
+
+    /// <summary>Each remote row's utilisation and requests-per-minute bars, from the shared sampler. Every row's bars share one
+    /// scale, so they compare how the traffic is split between the servers.</summary>
+    private void ShowLoad()
+    {
+        var rows = _load.Select(l => (Row: l, Node: NodeStatsHub.Find(l.Server))).ToList();
+        long scale = Math.Max(1, rows.Where(r => r.Node is not null).SelectMany(r => r.Node!.RequestsPerMinute).DefaultIfEmpty(0).Max());
+        foreach (var (row, node) in rows)
+        {
+            if (node is null)
+            {
+                continue;
+            }
+            row.Meter.Set(node.Utilisation);
+            row.Percent.Text = node.Utilisation is { } u ? $"{u:0}%" : "–";
+            var avg = node.Averages();
+            row.Meter.ToolTip = row.Percent.ToolTip = node.Utilisation is { } now
+                ? $"{node.UtilisationSource} {now:0}% now" + (avg.Utilisation is { } a ? $", {a:0}% on average" : "") +
+                  $" · {node.Active} generating · {node.TokensPerSecond:0} tok/s"
+                : "Not known yet";
+            row.Bars.Set(node.RequestsPerMinute, scale);
+        }
+    }
+
     private async Task RefreshRemotesAsync()
     {
+        _load.Clear();
         var remotes = RemoteServers.All;
         RemoteRows.Children.Clear();
         if (remotes.Count == 0)
@@ -112,6 +140,17 @@ public partial class HomePage : UserControl
             open.Click += (_, _) => _shell.OpenRemote(server);
             DockPanel.SetDock(open, Dock.Right);
             row.Children.Add(open);
+            var bars = new Windows.RequestBars { Margin = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(bars, Dock.Right);
+            row.Children.Add(bars);
+            var load = new StackPanel { Width = 64, VerticalAlignment = VerticalAlignment.Center };
+            var percent = new TextBlock { Text = "–", Style = (Style)FindResource("Caption"), HorizontalAlignment = HorizontalAlignment.Right };
+            var meter = new Windows.UtilisationMeter { Width = 64, Margin = new Thickness(0, 2, 0, 0) };
+            load.Children.Add(percent);
+            load.Children.Add(meter);
+            DockPanel.SetDock(load, Dock.Right);
+            row.Children.Add(load);
+            _load.Add((server, meter, percent, bars));
             var dot = new System.Windows.Shapes.Ellipse
             {
                 Width = 10, Height = 10, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center,
@@ -126,6 +165,7 @@ public partial class HomePage : UserControl
             RemoteRows.Children.Add(row);
             states.Add((server, dot, state));
         }
+        ShowLoad();
         await Task.WhenAll(states.Select(async s =>
         {
             var models = await s.Server.Client.GetModelInfosAsync();

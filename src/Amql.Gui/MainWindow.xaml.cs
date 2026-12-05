@@ -31,6 +31,7 @@ public partial class MainWindow : Window
         _entries = new()
         {
             new("home", "", "Home", () => new HomePage(this)),
+            new("dashboard", "", "Dashboard", () => new DashboardPage(this)),
             new("server", "", "Server", () => new ServerPage(this)),
             new("chat", "", "Playground", () => new PlaygroundPage(this)),
             new("train", "", "Train", () => new TrainPage()),
