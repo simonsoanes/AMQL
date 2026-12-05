@@ -523,6 +523,28 @@ var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, w
     Lineage = clusterName ?? $"{Environment.MachineName}|{urls}",
 };
 
+// A self-update successor waits for its predecessor to exit fully — releasing the cluster node
+// port and the HTTP port — before binding anything, so it never races the old process for a port.
+if (int.TryParse(Environment.GetEnvironmentVariable("AMQL_PREDECESSOR_PID"), out int predecessorPid) && predecessorPid > 0)
+{
+    var predecessorDeadline = DateTime.UtcNow.AddSeconds(60);
+    while (DateTime.UtcNow < predecessorDeadline)
+    {
+        try
+        {
+            if (System.Diagnostics.Process.GetProcessById(predecessorPid).HasExited)
+            {
+                break;
+            }
+        }
+        catch (ArgumentException)
+        {
+            break;   // the predecessor is gone
+        }
+        await Task.Delay(250);
+    }
+}
+
 // The node endpoint opens first, so a coordinator waiting for this host forms as soon as it can, whatever
 // this host's own models are doing.
 if (clusterListen is not null)

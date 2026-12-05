@@ -437,6 +437,9 @@ internal static class SelfUpdate
         psi.ArgumentList.Add("--state");
         psi.ArgumentList.Add(stateFile);
         psi.Environment["AMQL_BIND_RETRY"] = "60";
+        // The successor waits for this process to exit fully (releasing the cluster and HTTP
+        // ports) before it binds anything, so it never races us for a port.
+        psi.Environment["AMQL_PREDECESSOR_PID"] = Environment.ProcessId.ToString();
         run.Say($"successor: {exe} {string.Join(' ', psi.ArgumentList)}");
         var child = Process.Start(psi);
         if (child is null)
