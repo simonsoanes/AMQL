@@ -453,7 +453,9 @@ internal static class SelfUpdate
         var psi = new ProcessStartInfo
         {
             FileName = exe,
-            WorkingDirectory = Directory.GetCurrentDirectory(),
+            // Run with the stage as the working directory (not the predecessor's, which may be
+            // an old stage): the successor's logs and cuFile log belong beside the binaries it runs.
+            WorkingDirectory = req.Stage,
             UseShellExecute = false,
         };
         // Skip arg0 (the old executable/dll); keep the rest verbatim.
