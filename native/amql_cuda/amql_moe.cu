@@ -1,6 +1,7 @@
 // amql_moe.cu — routed experts for the device-resident engine (amql_engine.cu).
 
 #include "amql_engine.h"
+#include <mma.h>
 
 // ── MXFP8 weights ──────────────────────────────────────────────────────────
 //
@@ -260,6 +261,21 @@ __global__ void __launch_bounds__(256) moe_group_kernel(const int* idx, int rows
 static size_t moe_group_smem(int rows, int experts)
 {
     return (2 * ((size_t)(rows + 31) / 32) + 1) * experts * sizeof(int);
+}
+
+// The most rows one grouping takes on this device (its shared memory per block).
+static int moe_group_rows(int experts)
+{
+    static int most = 0;
+    if (most == 0)
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || most <= 0) most = 48 * 1024;
+        cudaGetLastError();
+    }
+    const long long words = ((long long)most / ((long long)experts * (long long)sizeof(int)) - 1) / 2;
+    return words < 1 ? 32 : (int)(words * 32);
 }
 
 static int launch_moe_group(Engine* e, const int* idx, int rows, int topK, int experts, int R, int maxGroups, int* order, int* groups)
@@ -830,6 +846,92 @@ static int moe_decode(Engine* e, const void* w, int type, const unsigned char* s
     return ok(cudaGetLastError());
 }
 
+// ── FP4 experts straight from their packed weights ────────────────────────
+//
+// raw[block row][n] = Σk xb[block row][k] · W_expert[n][k], for every 32-row block
+// of one expert's pairs: the weight tile is decoded into shared memory as BF16
+// (element times block scale is exact there) and multiplied on the tensor cores.
+// The weights are read once, at 4 bits, instead of decoded to a BF16 copy and
+// read again. A CTA: one block's 32 rows by 64 columns, K in steps of 64.
+constexpr int FG_N = 64, FG_K = 64, FG_PAD = 8;
+
+template <typename WT>
+__global__ void __launch_bounds__(128) moe_fp4_gemm_kernel(const unsigned char* w, const unsigned char* scales,
+    const int* blocks, const __nv_bfloat16* xb, int n, int k, float* raw)
+{
+    pdl_enter();
+    using namespace nvcuda;
+    __shared__ __align__(32) __nv_bfloat16 xs[MOE_BLOCK][FG_K + FG_PAD];
+    __shared__ __align__(32) __nv_bfloat16 ws[FG_N][FG_K + FG_PAD];
+    const int b = blockIdx.y, n0 = blockIdx.x * FG_N, tid = threadIdx.x, warp = tid >> 5;
+    const long long expertBase = (long long)blocks[3 * b] * n * k;
+    const __nv_bfloat16* xrow = xb + (long long)b * MOE_BLOCK * k;
+    // This thread's weight piece: 32 elements of one row.
+    const int wr = tid >> 1, wc = (tid & 1) * 32;
+    const long long wRow = expertBase + (long long)(n0 + wr) * k + wc;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+    wmma::fill_fragment(acc[0], 0.f);
+    wmma::fill_fragment(acc[1], 0.f);
+    for (int k0 = 0; k0 < k; k0 += FG_K)
+    {
+        // Activations: 32 x 64 BF16, two 16-byte pieces a thread.
+        #pragma unroll
+        for (int p = 0; p < 2; p++)
+        {
+            const int piece = tid + p * 128, r = piece >> 3, c = (piece & 7) * 8;
+            *reinterpret_cast<uint4*>(&xs[r][c]) = __ldg(reinterpret_cast<const uint4*>(xrow + (long long)r * k + k0 + c));
+        }
+        // Weights: 32 packed elements a thread, decoded with their block scales.
+        const long long at = wRow + k0;
+        const uint4 packed = __ldg(reinterpret_cast<const uint4*>(w + (at >> 1)));
+        const unsigned int words[4] = { packed.x, packed.y, packed.z, packed.w };
+        const float s0 = fp4_block_scale((const WT*)nullptr, scales, at), s1 = fp4_block_scale((const WT*)nullptr, scales, at + 16);
+        #pragma unroll
+        for (int t = 0; t < 4; t++)
+        {
+            float v[8];
+            decode8_e2m1(words[t], v);
+            const float sc = t < 2 ? s0 : s1;
+            unsigned int p[4];
+            #pragma unroll
+            for (int q = 0; q < 4; q++)
+                p[q] = (__float_as_uint(v[2 * q + 1] * sc) & 0xffff0000u) | (__float_as_uint(v[2 * q] * sc) >> 16);
+            *reinterpret_cast<uint4*>(&ws[wr][wc + 8 * t]) = make_uint4(p[0], p[1], p[2], p[3]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < FG_K; kk += 16)
+        {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
+            wmma::load_matrix_sync(bf, &ws[warp * 16][kk], FG_K + FG_PAD);
+            #pragma unroll
+            for (int m = 0; m < 2; m++)
+            {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
+                wmma::load_matrix_sync(af, &xs[m * 16][kk], FG_K + FG_PAD);
+                wmma::mma_sync(acc[m], af, bf, acc[m]);
+            }
+        }
+        __syncthreads();
+    }
+    float* out = raw + (long long)b * MOE_BLOCK * n + n0 + warp * 16;
+    wmma::store_matrix_sync(out, acc[0], n, wmma::mem_row_major);
+    wmma::store_matrix_sync(out + 16LL * n, acc[1], n, wmma::mem_row_major);
+}
+
+// 0: done; -100: not a form or shape this kernel takes.
+static int moe_fp4_gemm(Engine* e, const void* w, int type, const unsigned char* scales, const int* blocks, int count,
+                        const __nv_bfloat16* xb, int n, int k, float* raw)
+{
+    static int off = -1;   // AMQE_MOE_FP4_GEMM=0: the decode-then-cuBLAS path
+    if (off < 0) { const char* v = getenv("AMQE_MOE_FP4_GEMM"); off = v && v[0] == '0' ? 1 : 0; }
+    if (off || (type != 2 && type != 3) || n % FG_N != 0 || k % FG_K != 0 || count < 1) return -100;
+    const dim3 grid(n / FG_N, count);
+    if (type == 2) launch(moe_fp4_gemm_kernel<Fp4Nv>, grid, 128, 0, e->stream, (const unsigned char*)w, scales, blocks, xb, n, k, raw);
+    else launch(moe_fp4_gemm_kernel<Fp4Mx>, grid, 128, 0, e->stream, (const unsigned char*)w, scales, blocks, xb, n, k, raw);
+    return ok(cudaGetLastError());
+}
+
 struct MoePrompt   // scratch of the prompt path, grown as needed, and the side stream
 {
     void* buf[5] = {};
@@ -948,7 +1050,9 @@ static int moe_experts_prompt(Engine* e,
     const float one = 1.f, zero = 0.f;
     const dim3 grid(blocks, MOE_BLOCK);
     launch(moe_gather_kernel, grid, 256, 0, e->stream, x, (long long)ldx, topK, order, blk, hidden, xb);
-    for (int u0 = 0; u0 < used; u0 += MOE_DECODE_EXPERTS)
+    int fused = moe_fp4_gemm(e, gateUp, guType, guScales, blk, blocks, xb, 2 * inter, hidden, raw);
+    if (fused != 0 && fused != -100) return fused;
+    for (int u0 = 0; fused != 0 && u0 < used; u0 += MOE_DECODE_EXPERTS)
     {
         const int n = used - u0 < MOE_DECODE_EXPERTS ? used - u0 : MOE_DECODE_EXPERTS;
         if (guType >= 2) { int rc = moe_decode(e, gateUp, guType, guScales, idd + u0, n, guElems, wb); if (rc) return rc; }
@@ -960,7 +1064,9 @@ static int moe_experts_prompt(Engine* e,
     }
     if (paired) launch(moe_glu_pairs_kernel, grid, 256, 0, e->stream, raw, inter, blk, guRowScale, 2 * inter, gateCap, upCap, xb);
     else launch(moe_glu_kernel, grid, 256, 0, e->stream, raw, inter, blk, guRowScale, 2 * inter, act, xb);
-    for (int u0 = 0; u0 < used; u0 += MOE_DECODE_EXPERTS)
+    fused = moe_fp4_gemm(e, down, dType, dScales, blk, blocks, xb, hidden, inter, raw);
+    if (fused != 0 && fused != -100) return fused;
+    for (int u0 = 0; fused != 0 && u0 < used; u0 += MOE_DECODE_EXPERTS)
     {
         const int n = used - u0 < MOE_DECODE_EXPERTS ? used - u0 : MOE_DECODE_EXPERTS;
         if (dType >= 2) { int rc = moe_decode(e, down, dType, dScales, idd + u0, n, dElems, wb); if (rc) return rc; }
@@ -1089,6 +1195,22 @@ static int moe_experts(Engine* e,
     auto zero = [&]() { return skip ? ok(cudaMemsetAsync(slots, 0, (size_t)pairs * hidden * sizeof(float), e->stream)) : 0; };
     if (rows >= from && !e->prefillF32 && experts <= 4096 && guType != 1 && dType != 1 && hidden % 8 == 0 && inter % 8 == 0)
     {
+        // A chunk longer than one grouping holds runs as pieces of rows, each its own pass.
+        const int most = moe_group_rows(experts);
+        if (rows > most)
+        {
+            const int pieces = (rows + most - 1) / most, step = (rows + pieces - 1) / pieces;
+            for (int r0 = 0; r0 < rows; r0 += step)
+            {
+                const int n = rows - r0 < step ? rows - r0 : step;
+                const long long p0 = (long long)r0 * topK;
+                int rc = moe_experts(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
+                    experts, hidden, inter, topK, act, x + (long long)r0 * ldx, ldx, n, idx + p0, wt + p0,
+                    order, groups, glu, slots + p0 * hidden, mixed, skip);
+                if (rc) return rc;
+            }
+            return 0;
+        }
         int rc = launch_moe_group(e, idx, rows, topK, experts, 0, 0, order, groups);
         if (!rc) rc = zero();
         if (rc) return rc;
@@ -1145,6 +1267,19 @@ AMQE_EXPORT int amqe_moe_experts_paired(Engine* e,
     auto takes = [](int t) { return t == 0 || t == 2 || t == 3 || t == WT_MXFP8; };
     if (e->prefillF32 || experts > 4096 || !takes(guType) || !takes(dType) || hidden % 32 != 0 || inter % 32 != 0) return -100;
     if ((guType != 0 && !guScales) || (dType != 0 && !dScales)) return -100;
+    const int most = moe_group_rows(experts);
+    if (rows > most)
+    {
+        for (int r0 = 0; r0 < rows; r0 += most)
+        {
+            const int n = rows - r0 < most ? rows - r0 : most;
+            const long long p0 = (long long)r0 * topK;
+            int rc = amqe_moe_experts_paired(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
+                experts, hidden, inter, topK, gateCap, upCap, x + (long long)r0 * ldx, ldx, n, idx + p0, order, groups, slots + p0 * hidden);
+            if (rc) return rc;
+        }
+        return 0;
+    }
     int rc = launch_moe_group(e, idx, rows, topK, experts, 0, 0, order, groups);
     if (rc) return rc;
     return moe_experts_prompt(e, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
@@ -1221,6 +1356,19 @@ __global__ void moe_gram_gather_kernel(const float* x, long long ldx, int xDiv, 
 AMQE_EXPORT int amqe_moe_gram(Engine* e, const int* idx, const float* wt, int rows, int topK, int experts,
     const float* x, int ldx, int xDiv, int k, int* order, int* groups, float* tmp, float* h, long long* rowsOf)
 { AMQL_BIND_DEVICE();
+    const int most = moe_group_rows(experts);
+    if (rows > most)
+    {
+        // The Grams are sums over rows: pieces of rows add up to the whole.
+        for (int r0 = 0; r0 < rows; r0 += most)
+        {
+            const int n = rows - r0 < most ? rows - r0 : most;
+            const long long p0 = (long long)r0 * topK;
+            int rc = amqe_moe_gram(e, idx + p0, wt + p0, n, topK, experts, x + (p0 / xDiv) * ldx, ldx, xDiv, k, order, groups, tmp, h, rowsOf);
+            if (rc) return rc;
+        }
+        return 0;
+    }
     int rc = launch_moe_group(e, idx, rows, topK, experts, 0, 0, order, groups);
     if (rc) return rc;
     int counts[4096];
