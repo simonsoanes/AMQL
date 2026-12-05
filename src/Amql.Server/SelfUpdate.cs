@@ -272,7 +272,7 @@ internal static class SelfUpdate
         foreach (var exe in new[] { "amql-server", "amql-cli" })
         {
             string p = Path.Combine(req.Stage, exe);
-            if (File.Exists(p))
+            if (File.Exists(p) && !OperatingSystem.IsWindows())
             {
                 File.SetUnixFileMode(p, File.GetUnixFileMode(p)
                     | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
