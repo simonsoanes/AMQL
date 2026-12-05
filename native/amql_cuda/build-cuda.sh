@@ -11,6 +11,12 @@
 #   CLI_OUT    — optional deployment directory (one or more, space-separated):
 #                the libraries are copied there, e.g. the folder
 #                scripts/publish-linux.sh writes
+#   AMQL_CACHE_SOURCE — directory to reuse a previously compiled engine from
+#                (default /mnt/cluster/AMQL-cache, the shared cluster mount)
+#   AMQL_CACHE_DEST   — directory to store a freshly compiled engine into for
+#                reuse (default /mnt/cluster/AMQL-cache). The cache key is a
+#                hash of the native sources, this script, nvcc and the arch,
+#                so an unchanged native tree skips the ~15-minute compile.
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -41,6 +47,26 @@ if [ -z "${CUDA_ARCH:-}" ]; then
 fi
 echo "[amql-cuda] target: $CUDA_ARCH ($(uname -m))"
 
+# ── Build cache ──────────────────────────────────────────────────────
+# Reuse a compiled engine whose sources, flags, nvcc and arch match, so an
+# update that does not touch the native tree skips the long compile.
+CACHE_SOURCE="${AMQL_CACHE_SOURCE:-/mnt/cluster/AMQL-cache}"
+CACHE_DEST="${AMQL_CACHE_DEST:-/mnt/cluster/AMQL-cache}"
+cache_key="$( { cat ./*.cu ./*.h build-cuda.sh; "$CUDA_ROOT/bin/nvcc" --version; echo "$CUDA_ARCH $(uname -m)"; } 2>/dev/null | sha256sum | cut -c1-16 )"
+cached="$CACHE_SOURCE/libamql_cuda-$cache_key.so"
+if [ -f "$cached" ]; then
+    mkdir -p bin
+    cp "$cached" bin/libamql_cuda.so
+    echo "[amql-cuda] reused cached build: $cached"
+    for out in ${CLI_OUT:-}; do
+        if [ -d "$out" ]; then
+            cp bin/libamql_*.so "$out/"
+            echo "[amql-cuda] staged $(cd bin && echo libamql_*.so) into $out"
+        fi
+    done
+    exit 0
+fi
+
 # ── Build ────────────────────────────────────────────────────────────
 mkdir -p bin
 
@@ -57,6 +83,13 @@ echo "[amql-cuda] compiling amql_cuda.cu -arch=$CUDA_ARCH ..."
     -lcublasLt -lcublas -lcusolver -lcudart
 
 echo "[amql-cuda] built bin/libamql_cuda.so"
+
+# ── Store the build for reuse ────────────────────────────────────────
+if [ -n "$CACHE_DEST" ]; then
+    if mkdir -p "$CACHE_DEST" 2>/dev/null && cp bin/libamql_cuda.so "$CACHE_DEST/libamql_cuda-$cache_key.so" 2>/dev/null; then
+        echo "[amql-cuda] cached build -> $CACHE_DEST/libamql_cuda-$cache_key.so"
+    fi
+fi
 
 # ── Stage next to the CLI / server ───────────────────────────────────
 for out in ${CLI_OUT:-}; do

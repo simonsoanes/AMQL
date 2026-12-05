@@ -36,6 +36,12 @@ done
 
 KEY="${AMQL_API_KEY:-$(cat /mnt/cluster/amql/test-secret.txt)}"
 
+# CUDA build cache on the shared cluster mount (reused across updates whose native
+# tree is unchanged). The server's prep inherits these; build-cuda.sh defaults here too.
+export AMQL_CACHE_SOURCE="${AMQL_CACHE_SOURCE:-/mnt/cluster/AMQL-cache}"
+export AMQL_CACHE_DEST="${AMQL_CACHE_DEST:-/mnt/cluster/AMQL-cache}"
+mkdir -p "$AMQL_CACHE_DEST"
+
 # Build the nodes JSON array from the space-separated list.
 NODES_JSON=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$NODES")
 
