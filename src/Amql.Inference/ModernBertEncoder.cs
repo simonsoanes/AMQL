@@ -424,9 +424,11 @@ public sealed class ModernBertEncoder
 /// </summary>
 public static class EncoderGemm
 {
-    /// <summary>The GPU dispatch floor — same threshold as
-    /// <see cref="TensorOps"/>. Below this, launch and copy-back overhead
-    /// dominate the work.</summary>
+    /// <summary>The GPU dispatch floor — same threshold as <see cref="TensorOps"/>. Below it
+    /// the per-call launch + activation copy-back (the encoder interleaves CPU RoPE/norm/
+    /// attention between projections) outweighs the GPU's compute win, so a short embedding
+    /// is faster on the CPU SIMD path. The persistent kernel pool below removes the cold-start
+    /// ramp that used to make the first embedding after a pause take seconds.</summary>
     private const long CudaMinimumMacs = 8L << 20; // 8M MACs
 
     public static Tensor2D MatMulTransposedB(Tensor2D x, Tensor2D w)
@@ -454,7 +456,7 @@ public static class EncoderGemm
         }
 
         int vw = System.Numerics.Vector<float>.Count;
-        if (k % vw != 0 || m < 4)
+        if (k % vw != 0)
         {
             return TensorOps.MatMulTransposedB(x, w);
         }
@@ -465,7 +467,10 @@ public static class EncoderGemm
         int pairsPerWorker = (pairs + workers - 1) / workers;
         // Keep a block of weight rows hot in L2 while every activation row passes over it.
         int blockPairs = Math.Max(1, (128 * 1024) / (2 * k * sizeof(float)));
-        Parallel.For(0, workers, worker =>
+        // The persistent kernel pool, not Parallel.For: the .NET thread pool ramps workers up
+        // slowly after an idle gap (seconds for a full core count), which made the first
+        // embedding after a pause take ~7s. These workers wake in microseconds.
+        KernelPool.For(workers, worker =>
         {
             int p0 = worker * pairsPerWorker, p1 = Math.Min(pairs, p0 + pairsPerWorker);
             for (int pb = p0; pb < p1; pb += blockPairs)
