@@ -63,10 +63,12 @@ build.
 
 3. **Replace**: the node writes a state file holding its loaded models, then spawns a
    **successor** process — `<stage>/amql-server` with the *same arguments* plus
-   `--state <file>` and `AMQL_BIND_RETRY=60`. The successor retries binding the port until
-   the predecessor releases it; the predecessor then stops and exits. The successor loads
-   the new binaries, restores the models from the state file, and serves. The handoff is a
-   brief gap the router covers; no in-flight request is aborted (they finished in the drain).
+   `--state <file>`, `AMQL_BIND_RETRY=60` and `AMQL_PREDECESSOR_PID=<its own pid>`. The
+   successor **waits for the predecessor to exit fully** (releasing the cluster node port
+   *and* the HTTP port) before binding anything, so it never races the old process for a
+   port; the predecessor then stops and exits. The successor loads the new binaries,
+   restores the models from the state file, and serves. The handoff is a brief gap the
+   router covers; no in-flight request is aborted (they finished in the drain).
 
 The successor inherits the predecessor's working directory and stdout (the same
 `~/amql-server.log`), and runs the binaries from `stage` (the .NET apphost resolves its DLLs
@@ -142,6 +144,13 @@ feature was manual, as the running build predates the API; every update since us
 
 ## Safety notes and failure modes
 
+- **The stage must not be the directory a server is running from.** A running .NET
+  apphost holds its executable open (`ETXTBSY`), so publishing into the running directory
+  fails. After an update the nodes run *from the stage*; the next update therefore uses a
+  **fresh stage directory** (e.g. `amql-new2`, `amql-new3`), or you promote the stage over
+  the canonical `/mnt/cluster/amql` and restart the nodes from there first. The canonical
+  promotion (`rsync -a <stage>/ /mnt/cluster/amql/`) is safe while the nodes run from the
+  stage, and makes a later plain restart use the new build.
 - **One update at a time per node**: a second `POST /amql/update` while one runs answers
   `409 update_in_progress`.
 - **Prep failure** (build error, dirty checkout that will not fast-forward): the run reports
