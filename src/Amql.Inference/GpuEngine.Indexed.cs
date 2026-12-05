@@ -369,7 +369,7 @@ public sealed partial class GpuEngine
     private void IndexedPrep(LayerDevice l, int i, GpuSequence[] seqs, int rows, int qkvWidth, KvTarget? kv = null)
     {
         var attn = l.Plan.Attention!;
-        bool batch = seqs.Length > 1;
+        bool batch = seqs.Length > 1 && !Segmented;
         IntPtr qNormW = l.QNormRow ? IntPtr.Zero : l.QNormW, kNormW = l.KNormRow ? IntPtr.Zero : l.KNormW;
         int rope = l.InvFreq != IntPtr.Zero ? 1 : 0;
         if (batch)
@@ -381,11 +381,16 @@ public sealed partial class GpuEngine
         }
         else
         {
-            var seq = seqs[0];
-            Check(Native.amqe_attn_prep(_engine, _proj, qkvWidth, rows, attn.NumQHeads, attn.NumKvHeads,
-                attn.HeadDim, attn.OutputGate ? 1 : 0, _q, _gate, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], kv?.Pos ?? seq.Pos,
-                qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
-                InvFreq(l, seq), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, rope, l.VNormEps), "attn prep");
+            long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
+            for (int s = 0; s < seqs.Length; s++)
+            {
+                var seq = seqs[s];
+                long at = SegAt(s);
+                Check(Native.amqe_attn_prep(_engine, _proj + (nint)(at * qkvWidth * 4), qkvWidth, SegRows(s, rows), attn.NumQHeads, attn.NumKvHeads,
+                    attn.HeadDim, attn.OutputGate ? 1 : 0, _q + (nint)(at * qRow), _gate + (nint)(at * qRow), kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], kv?.Pos ?? seq.Pos,
+                    qNormW, l.QNormOff, l.QNormEps, kNormW, l.KNormOff, l.KNormEps,
+                    InvFreq(l, seq), l.RopePairs, l.RopeScale, attn.RopeInterleaved ? 1 : 0, rope, l.VNormEps), "attn prep");
+            }
         }
     }
 
@@ -438,7 +443,7 @@ public sealed partial class GpuEngine
     {
         var ix = l.Index!;
         var op = ix.Op;
-        bool batch = seqs.Length > 1;
+        bool batch = seqs.Length > 1 && !Segmented;
         if (_visionPlan is { WholeImages: true } && seqs.Any(s => s.Images is not null))
         {
             // Image rows that see the rest of their image are not what block selection judges.
@@ -457,16 +462,23 @@ public sealed partial class GpuEngine
                 0, rows, ix.Ratio, ix.TopK, scale, _ixScores, _ixLd, _ixSel), "index select");
             return;
         }
-        var seq = seqs[0];
-        Check(IndexNative.amqe_index_prep(_engine, _ixProj, ix.Width, rows, op.Heads, hd, _ixQ,
-            kv?.IxKeys ?? seq.IxKeys![i], kv?.IxBlocks ?? seq.IxBlocks![i], kv?.Pos ?? seq.Pos, ix.Ratio, ix.QNormW, ix.KNormW, op.NormWeightOffset, eps,
-            IndexFreq(ix, seq), ix.RopePairs, ix.RopeScale, op.RopeInterleaved ? 1 : 0, rope), "index prep");
-        for (int r0 = 0; r0 < rows; r0 += _ixScoreRows)
+        for (int s = 0; s < seqs.Length; s++)
         {
-            int n = Math.Min(_ixScoreRows, rows - r0);
-            Check(IndexNative.amqe_index_select(_engine, _ixQ + (nint)((long)r0 * op.Heads * hd * 4), op.Heads, hd,
-                kv?.IxBlocks ?? seq.IxBlocks![i], IntPtr.Zero, kv?.Pos ?? seq.Pos, IntPtr.Zero, r0, n, ix.Ratio, ix.TopK, scale,
-                _ixScores, _ixLd, _ixSel + (nint)((long)r0 * ix.TopK * 4)), "index select");
+            // Each sequence's rows over its own index keys; r0 counts from its segment's first row.
+            var seq = seqs[s];
+            long at = SegAt(s);
+            int segRows = SegRows(s, rows);
+            IntPtr ixQ = _ixQ + (nint)(at * op.Heads * hd * 4), ixSel = _ixSel + (nint)(at * ix.TopK * 4);
+            Check(IndexNative.amqe_index_prep(_engine, _ixProj + (nint)(at * ix.Width * 4), ix.Width, segRows, op.Heads, hd, ixQ,
+                kv?.IxKeys ?? seq.IxKeys![i], kv?.IxBlocks ?? seq.IxBlocks![i], kv?.Pos ?? seq.Pos, ix.Ratio, ix.QNormW, ix.KNormW, op.NormWeightOffset, eps,
+                IndexFreq(ix, seq), ix.RopePairs, ix.RopeScale, op.RopeInterleaved ? 1 : 0, rope), "index prep");
+            for (int r0 = 0; r0 < segRows; r0 += _ixScoreRows)
+            {
+                int n = Math.Min(_ixScoreRows, segRows - r0);
+                Check(IndexNative.amqe_index_select(_engine, ixQ + (nint)((long)r0 * op.Heads * hd * 4), op.Heads, hd,
+                    kv?.IxBlocks ?? seq.IxBlocks![i], IntPtr.Zero, kv?.Pos ?? seq.Pos, IntPtr.Zero, r0, n, ix.Ratio, ix.TopK, scale,
+                    _ixScores, _ixLd, ixSel + (nint)((long)r0 * ix.TopK * 4)), "index select");
+            }
         }
         if (_probeFrom >= 0 && kv is null && BlockListProbe is { } probe)
         {
@@ -491,22 +503,27 @@ public sealed partial class GpuEngine
         int topK = ix.BlockTopK, ratio = ix.CompressRatio;
         float softcap = attn.LogitSoftcapping ?? 0f;
         long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
-        if (seqs.Length > 1)
+        if (seqs.Length > 1 && !Segmented)
         {
             Check(IndexNative.amqe_block_attention(_engine, _q, IntPtr.Zero, IntPtr.Zero, Table(i, 0), Table(i, 1),
                 attn.OutputGate ? _gate : IntPtr.Zero, ctx, IntPtr.Zero, Table(i, 2), 0, rows,
                 attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap, sel, topK, ratio, _ixPart), "block attention");
             return;
         }
-        var seq = seqs[0];
-        for (int r0 = 0; r0 < rows; r0 += _ixAttnRows)
+        for (int s = 0; s < seqs.Length; s++)
         {
-            int n = Math.Min(_ixAttnRows, rows - r0);
-            nint at = (nint)(r0 * qRow);
-            Check(IndexNative.amqe_block_attention(_engine, _q + at, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], IntPtr.Zero, IntPtr.Zero,
-                attn.OutputGate ? _gate + at : IntPtr.Zero, ctx + at, kv?.Pos ?? seq.Pos, IntPtr.Zero, r0, n,
-                attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap,
-                sel + (nint)((long)r0 * topK * 4), topK, ratio, _ixPart), "block attention");
+            var seq = seqs[s];
+            long first = SegAt(s);
+            int segRows = SegRows(s, rows);
+            for (int r0 = 0; r0 < segRows; r0 += _ixAttnRows)
+            {
+                int n = Math.Min(_ixAttnRows, segRows - r0);
+                nint at = (nint)((first + r0) * qRow);
+                Check(IndexNative.amqe_block_attention(_engine, _q + at, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], IntPtr.Zero, IntPtr.Zero,
+                    attn.OutputGate ? _gate + at : IntPtr.Zero, ctx + at, kv?.Pos ?? seq.Pos, IntPtr.Zero, r0, n,
+                    attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, softcap,
+                    sel + (nint)((first + r0) * topK * 4), topK, ratio, _ixPart), "block attention");
+            }
         }
     }
 

@@ -33,9 +33,29 @@ public sealed partial class GpuEngine : IDisposable
     /// prompts run in chunks (the recurrent state and KV cache carry over).</summary>
     public const int ChunkRows = 512;
 
-    // A routed layer decodes its experts once a chunk, whatever the rows: longer chunks.
-    private const int MoeChunkRows = 1024;
+    /// <summary>
+    /// Rows of a prompt chunk on a model with routed experts, whose cost falls as
+    /// each expert gets more rows at once: <c>AMQL_PROMPT_CHUNK</c> (512 to 16384),
+    /// else 4096 on a device of 64 GB or more and 1024 on a smaller one. A prompt
+    /// shorter than this is one chunk, so only longer requests read in larger
+    /// ones. The scratch grows with it (about 0.3 MB a row on a 35B-A3B model).
+    /// Every node of a distributed model must agree on it.
+    /// </summary>
+    public static int MoeChunkRows { get; set; } = DefaultMoeChunkRows();
+
+    private static int DefaultMoeChunkRows()
+    {
+        if (int.TryParse(Environment.GetEnvironmentVariable("AMQL_PROMPT_CHUNK"), out int set) && set > 0)
+        {
+            return Math.Clamp(set / 64 * 64, 512, 16384);
+        }
+        return CudaShim.TryMemoryInfo(out _, out long total) && total >= 64L << 30 ? 4096 : 1024;
+    }
+
     private readonly int _chunkRows = ChunkRows;
+
+    /// <summary>Rows of one prompt chunk on this engine.</summary>
+    public int PromptChunkRows => _chunkRows;
 
     private const int BF16 = 0, F32 = 1;
 
@@ -2620,7 +2640,9 @@ public sealed partial class GpuEngine : IDisposable
     /// </summary>
     private void Forward(GpuSequence[] seqs, int rows, bool head, bool allRows = false, bool hidden = false, bool snap = false, bool images = false)
     {
-        bool batch = seqs.Length > 1;
+        // A batch: one row per sequence. Segmented: several rows of each (GpuEngine.Many.cs).
+        bool segmented = Segmented;
+        bool batch = seqs.Length > 1 && !segmented;
         Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
         if (_embed is not null)
         {
@@ -2651,7 +2673,14 @@ public sealed partial class GpuEngine : IDisposable
             }
             PlaceImages(seqs[0], seqs[0].Position, rows, _x);
         }
-        if (!batch)
+        if (segmented)
+        {
+            for (int s = 0; s < seqs.Length; s++)
+            {
+                RopeAxes(seqs[s], seqs[s].Position, SegRows(s, rows));
+            }
+        }
+        else if (!batch)
         {
             RopeAxes(seqs[0], seqs[0].Position, rows);
         }
@@ -2695,8 +2724,13 @@ public sealed partial class GpuEngine : IDisposable
             // One sequence: only its last row goes through the final norm and
             // the head. A batch: every row, each its own sequence's next token.
             var finalNorm = (_finalNormW, _finalNormB, _finalNormOff, _finalNormEps, _finalNormKind);
-            int headRows = batch || allRows ? rows : 1;
+            int headRows = segmented ? seqs.Length : batch || allRows ? rows : 1;
             IntPtr first = batch || allRows ? _x : _x + (rows - 1) * _resWidth * 4;
+            if (segmented)
+            {
+                GatherLastRows(seqs.Length, _branch2);   // each sequence's last row
+                first = _branch2;
+            }
             KeepHeadRows(first, headRows);   // KeepHidden only
             if (_shard?.Plan.Head is not null)
             {
@@ -2724,12 +2758,14 @@ public sealed partial class GpuEngine : IDisposable
                     output.Multiplier is null ? 0 : 1, output.LogitSoftcapping ?? 0f), "logit post");
             }
         }
-        foreach (var seq in seqs)
+        for (int s = 0; s < seqs.Length; s++)
         {
-            Check(Native.amqe_advance(_engine, seq.Pos, batch ? 1 : rows), "advance");
+            var seq = seqs[s];
+            int advance = batch ? 1 : SegRows(s, rows);
+            Check(Native.amqe_advance(_engine, seq.Pos, advance), "advance");
             if (seq.WinPos != IntPtr.Zero)
             {
-                Check(Native.amqe_advance(_engine, seq.WinPos, batch ? 1 : rows), "advance");
+                Check(Native.amqe_advance(_engine, seq.WinPos, advance), "advance");
             }
         }
     }
@@ -3158,7 +3194,7 @@ public sealed partial class GpuEngine : IDisposable
             throw new InvalidOperationException($"layer {i}: a layer without its gated residual in a multi-stream stack");
         }
         int hidden = _hidden;
-        bool batch = seqs.Length > 1;
+        bool batch = seqs.Length > 1 && !Segmented;   // one row a sequence; segmented passes loop below
         float residualScale = (float)_plan.ResidualScale;
         var lp = l.Plan;
         bool parallel = lp.ParallelResidual;
@@ -3246,8 +3282,8 @@ public sealed partial class GpuEngine : IDisposable
             for (int s = 0; s < (batch || indexed ? 0 : seqs.Length); s++)
             {
                 var seq = seqs[s];
-                int n = batch ? 1 : rows;
-                long at = batch ? s : 0;
+                int n = batch ? 1 : SegRows(s, rows);
+                long at = batch ? s : SegAt(s);
                 IntPtr q = _q + (nint)(at * qRow), gateRow = _gate + (nint)(at * qRow), ctx = _ctx + (nint)(at * qRow);
                 Check(Native.amqe_attn_prep(_engine, _proj + (nint)(at * qkvWidth * 4), qkvWidth, n, attn.NumQHeads, attn.NumKvHeads,
                     attn.HeadDim, attn.OutputGate ? 1 : 0, q, gateRow, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i], kv?.Pos ?? PosOf(seq, i),
@@ -3317,8 +3353,8 @@ public sealed partial class GpuEngine : IDisposable
             }
             for (int s = 0; s < (batch ? 0 : seqs.Length); s++)
             {
-                long at = batch ? s : 0;
-                Check(Native.amqe_gdn(_engine, _proj + (nint)(at * inWidth * 4), inWidth, batch ? 1 : rows, lin.KeyDim, lin.ValueDim,
+                long at = batch ? s : SegAt(s);
+                Check(Native.amqe_gdn(_engine, _proj + (nint)(at * inWidth * 4), inWidth, batch ? 1 : SegRows(s, rows), lin.KeyDim, lin.ValueDim,
                     lin.NumKHeads, lin.NumVHeads, lin.HeadKDim, lin.HeadVDim, l.ConvW, lin.ConvKernel, seqs[s].Conv[i],
                     l.ALog, l.DtBias, l.GdnNormW, (float)lin.NormEps, seqs[s].State[i], _conv, _qk, _gb,
                     _gdn + (nint)(at * lin.ValueDim * 4),

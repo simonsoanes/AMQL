@@ -196,16 +196,30 @@ public sealed partial class GpuEngine
     private void NgramEmbed(LayerDevice l, int i, GpuSequence[] seqs, int rows, bool snap)
     {
         var ng = l.Ngram!;
-        bool batch = seqs.Length > 1;
+        bool batch = seqs.Length > 1 && !Segmented;
+        bool segmented = Segmented;
         int seqCount = batch ? rows : 1;
         int rowsPerSeq = batch ? 1 : rows;
         IntPtr tok = batch ? NgTable(i, 0) : seqs[0].NgramTok[i];
         IntPtr conv = batch ? NgTable(i, 1) : seqs[0].NgramConv[i];
         float off = ng.Op.NormWeightOffset;
         float eps = (float)ng.Op.Eps;
-        Check(Native.amqe_ngram_hash(_engine, _tokens, tok, batch ? 1 : 0, ng.Mult, ng.Sizes, ng.Offsets,
-            ng.N, ng.PerNgram, ng.Heads, ng.Eos, seqCount, rowsPerSeq, _ngIds,
-            snap ? seqs[0].SnapNgramTok![i] : IntPtr.Zero), "ngram hash");
+        if (segmented)
+        {
+            // Each sequence's rows hash over its own history.
+            for (int s = 0; s < seqs.Length; s++)
+            {
+                long at = SegAt(s);
+                Check(Native.amqe_ngram_hash(_engine, _tokens + (nint)(at * 4), seqs[s].NgramTok[i], 0, ng.Mult, ng.Sizes, ng.Offsets,
+                    ng.N, ng.PerNgram, ng.Heads, ng.Eos, 1, SegRows(s, rows), _ngIds + (nint)(at * ng.Heads * 8), IntPtr.Zero), "ngram hash");
+            }
+        }
+        else
+        {
+            Check(Native.amqe_ngram_hash(_engine, _tokens, tok, batch ? 1 : 0, ng.Mult, ng.Sizes, ng.Offsets,
+                ng.N, ng.PerNgram, ng.Heads, ng.Eos, seqCount, rowsPerSeq, _ngIds,
+                snap ? seqs[0].SnapNgramTok![i] : IntPtr.Zero), "ngram hash");
+        }
         if (ng.OnHost)
         {
             GatherFromHost(ng, rows);
@@ -222,8 +236,20 @@ public sealed partial class GpuEngine
         Check(Native.amqe_ngram_gate(_engine, _ngKey, _ngConvIn, _ngValue, _ngGated, rows, _streams, _hidden), "ple gate");
         // The conv reads the normalised gated value; its silu joins the pre-norm one.
         Check(Native.amqe_norm_grouped(_engine, _ngGated, ng.Width, _ngConvIn, ng.Width, rows, ng.Width, _hidden, ng.NormConv, off, eps), "ple conv norm");
-        Check(Native.amqe_ngram_conv(_engine, _ngConvIn, _ngGated, ng.ConvW, conv, batch ? 1 : 0, seqCount, rowsPerSeq,
-            ng.Width, ng.Kernel, ng.N, _ngGated, snap ? seqs[0].SnapNgramConv![i] : IntPtr.Zero), "ple conv");
+        if (segmented)
+        {
+            for (int s = 0; s < seqs.Length; s++)
+            {
+                nint at = (nint)((long)SegAt(s) * ng.Width * 4);
+                Check(Native.amqe_ngram_conv(_engine, _ngConvIn + at, _ngGated + at, ng.ConvW, seqs[s].NgramConv[i], 0, 1, SegRows(s, rows),
+                    ng.Width, ng.Kernel, ng.N, _ngGated + at, IntPtr.Zero), "ple conv");
+            }
+        }
+        else
+        {
+            Check(Native.amqe_ngram_conv(_engine, _ngConvIn, _ngGated, ng.ConvW, conv, batch ? 1 : 0, seqCount, rowsPerSeq,
+                ng.Width, ng.Kernel, ng.N, _ngGated, snap ? seqs[0].SnapNgramConv![i] : IntPtr.Zero), "ple conv");
+        }
         Check(Native.amqe_add_scaled(_engine, _x, _ngGated, 1f, (long)rows * ng.Width), "ple add");
     }
 

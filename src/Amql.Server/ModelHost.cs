@@ -2317,16 +2317,27 @@ internal sealed partial class BatchScheduler : IDisposable
                 }
                 else if (active.Count == 0 && _waiting.TryTake(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : Timeout.Infinite))
                 {
-                    Admit(first, active);
+                    // Whatever else is already waiting comes in with it, read in shared passes.
+                    var together = new List<Job> { first };
+                    while (_awaitingRoom.Count == 0 && together.Sum(RowsFor) < GpuEngine.MaxBatch && TakeWaiting(together, out var also))
+                    {
+                        together.Add(also);
+                    }
+                    AdmitTogether(together, active);
                 }
                 if (active.Count == 0)
                 {
                     continue;
                 }
                 // A reply waiting for rows to fork its answers into goes before new requests.
-                while (_awaitingRoom.Count == 0 && TakeWaiting(active, out var waiting))
+                var joining = new List<Job>();
+                while (_awaitingRoom.Count == 0 && TakeWaiting(active.Concat(joining).ToList(), out var waiting))
                 {
-                    Admit(waiting, active);
+                    joining.Add(waiting);
+                }
+                if (joining.Count > 0)
+                {
+                    AdmitTogether(joining, active);
                 }
 
                 if (active.Count == 1 && !active[0].Run.WantsContrast && Drafts > 0 && _engine.HasDrafter && !Waiting)
@@ -2636,9 +2647,188 @@ internal sealed partial class BatchScheduler : IDisposable
         return going;
     }
 
+    /// <summary>A reply on its way in: its sequence is ready and its cache reserved, its prompt not yet read.</summary>
+    private sealed class Admission(Job job, int[] prompt, int mark, int reused, bool fromDisk, long planned, double[]? prior, long started)
+    {
+        public readonly Job Job = job;
+        public readonly int[] Prompt = prompt;
+        public readonly int Mark = mark, Reused = reused;
+        public readonly bool FromDisk = fromDisk;
+        public readonly long Planned = planned, Started = started;
+        public readonly double[]? Prior = prior;
+    }
+
     /// <summary>Gives a waiting reply a sequence and prefills its prompt (and,
     /// for an adapter that weighs tokens against the prior, the blank prompt first).</summary>
     private void Admit(Job job, List<Job> active)
+    {
+        if (Prepare(job) is not { } a)
+        {
+            return;
+        }
+        try
+        {
+            var seqNow = job.Seq!;
+            // Up to the mark, save the state there, then the rest of the prompt.
+            if (PrefixReuse && a.Mark > a.Reused)
+            {
+                Read(job, seqNow, a.Prompt, a.Mark, active);
+                Device(() =>
+                {
+                    _engine.Mark(seqNow);
+                    return 0;
+                });
+            }
+            var logits = Read(job, seqNow, a.Prompt, a.Prompt.Length, active);
+            Begin(a, logits, active);
+        }
+        catch (Exception e)
+        {
+            Fail(job, e);
+        }
+    }
+
+    /// <summary>Several replies that came together: their prompts are read in shared passes
+    /// (GpuEngine.PrefillMany), so the experts of a routed model see every prompt's rows at once.
+    /// A reply with images or one that reads hidden states is read on its own.</summary>
+    private void AdmitTogether(List<Job> jobs, List<Job> active)
+    {
+        if (jobs.Count == 1)
+        {
+            Admit(jobs[0], active);
+            return;
+        }
+        var shared = new List<Admission>();
+        var alone = new List<Job>();
+        foreach (var job in jobs)
+        {
+            if (job.Run.Images.Count > 0 || job.Run.WantsHidden)
+            {
+                alone.Add(job);
+            }
+            else if (Prepare(job) is { } a)
+            {
+                shared.Add(a);
+            }
+        }
+        if (shared.Count > 0)
+        {
+            try
+            {
+                // Each to its mark (saved there), then each to its end.
+                var marked = shared.Where(a => PrefixReuse && a.Mark > a.Reused).ToList();
+                if (marked.Count > 0)
+                {
+                    ReadTogether(marked, marked.Select(a => a.Mark).ToArray(), active);
+                    Device(() =>
+                    {
+                        foreach (var a in marked)
+                        {
+                            _engine.Mark(a.Job.Seq!);
+                        }
+                        return 0;
+                    });
+                }
+                var logits = ReadTogether(shared, shared.Select(a => a.Prompt.Length).ToArray(), active);
+                for (int s = 0; s < shared.Count; s++)
+                {
+                    try
+                    {
+                        Begin(shared[s], logits[s], active);
+                    }
+                    catch (Exception e)
+                    {
+                        Fail(shared[s].Job, e);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                foreach (var a in shared.Where(a => !active.Contains(a.Job)))
+                {
+                    Fail(a.Job, e);
+                }
+            }
+        }
+        foreach (var job in alone)
+        {
+            Admit(job, active);
+        }
+    }
+
+    /// <summary>Reads each admission's prompt from its sequence's position to its target, in
+    /// shared passes, with the running replies' turns between slices as <see cref="Read"/> gives
+    /// them; returns each one's logits after its target. A reply cancelled meanwhile fails alone.</summary>
+    private float[][] ReadTogether(List<Admission> group, int[] to, List<Job> active)
+    {
+        var result = new float[group.Count][];
+        foreach (var a in group)
+        {
+            a.Job.Run.Trace?.ReadStarted(a.Prompt.Length);
+        }
+        while (true)
+        {
+            var members = new List<int>();
+            for (int s = 0; s < group.Count; s++)
+            {
+                if (group[s].Job.Seq!.Position < to[s])
+                {
+                    members.Add(s);
+                }
+            }
+            if (members.Count == 0)
+            {
+                return result;
+            }
+            int slice = ReadSlice;
+            var seqs = members.Select(s => group[s].Job.Seq!).ToList();
+            var prompts = members.Select(s =>
+            {
+                int at = group[s].Job.Seq!.Position;
+                return group[s].Prompt[at..Math.Min(to[s], at + slice)];
+            }).ToList();
+            var logits = Device(() => _engine.PrefillMany(seqs, prompts, (j, n) => group[members[j]].Job.Run.Trace?.Read(n)));
+            for (int j = 0; j < members.Count; j++)
+            {
+                result[members[j]] = logits[j];
+            }
+            if (members.All(s => group[s].Job.Seq!.Position >= to[s]))
+            {
+                return result;
+            }
+            if (members.Any(s => group[s].Job.Run.Cancelled))
+            {
+                throw new OperationCanceledException("a request was cancelled while its prompt was read");
+            }
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            while (active.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds < TurnMilliseconds)
+            {
+                try
+                {
+                    StepAll(active);
+                }
+                catch (Exception e)
+                {
+                    FailAll(active, e);
+                }
+            }
+        }
+    }
+
+    /// <summary>A reply that could not be admitted: its sequence's state is let go and it ends with the error.</summary>
+    private void Fail(Job job, Exception e)
+    {
+        if (job.Seq is { } failed)
+        {
+            _held.Remove(failed);
+        }
+        Release(job);
+        job.Done.TrySetException(e);
+    }
+
+    /// <summary>A reply's sequence (a kept one rewound, one from disk, or a new one), its prior
+    /// and its reserved cache; null when it was cancelled or failed (and is finished).</summary>
+    private Admission? Prepare(Job job)
     {
         if (job.Run.Cancelled)
         {
@@ -2651,7 +2841,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
             job.Run.Abort("cancelled");
             Complete(job);
-            return;
+            return null;
         }
         try
         {
@@ -2756,59 +2946,57 @@ internal sealed partial class BatchScheduler : IDisposable
             KeepHiddenFor(job);
             Reserve(seqNow, prompt.Length + 1, plannedLength);
             seqNow.Images = Spans(job.Run, reused);
-            // Up to the mark, save the state there, then the rest of the prompt.
-            if (PrefixReuse && mark > reused)
-            {
-                Read(job, seqNow, prompt, mark, active);
-                Device(() =>
-                {
-                    _engine.Mark(seqNow);
-                    return 0;
-                });
-            }
-            var logits = Read(job, seqNow, prompt, prompt.Length, active);
-            var firstHidden = FirstHidden(job);   // before anything else runs on the device
-            seqNow.Images = null;
-            _held[seqNow] = prompt;
-            ReusedTokens += reused;
-            PrefilledTokens += prompt.Length - reused;
-            if (fromDisk)
-            {
-                RestoredTokens += reused;
-                _log?.Invoke($"kv: restored {reused} tokens from disk, prefilled {prompt.Length - reused}");
-            }
-            long a1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            var verdict = EntailVerdict.Merge(job.Adapters.Select(a =>
-            {
-                a.Reset();
-                return a.Prefill(prompt);
-            }).ToList());
-            if (Timing)
-            {
-                double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency;
-                Console.Error.WriteLine($"admit: {prompt.Length} prompt tokens, {reused} reused, prefill {ms(a1 - a0):F0} ms, adapters {ms(System.Diagnostics.Stopwatch.GetTimestamp() - a1):F0} ms");
-            }
-            AdmitWithout(job, active, plannedLength);
-            job.Prior = prior;
-            job.Run.Begin(() => logits, verdict, prior);
-            HiddenFor(job, firstHidden);
-            BeginWithout(job);
-            active.Add(job);
+            return new Admission(job, prompt, mark, reused, fromDisk, plannedLength, prior, a0);
         }
         catch (Exception e)
         {
-            if (job.Seq is { } failed)
-            {
-                _held.Remove(failed);
-            }
-            Release(job);
-            job.Done.TrySetException(e);
+            Fail(job, e);
+            return null;
         }
+    }
+
+    /// <summary>After its prompt is read: the reply's first logits, its adapters and its contrast, and it joins the batch.</summary>
+    private void Begin(Admission a, float[] logits, List<Job> active)
+    {
+        var job = a.Job;
+        var seqNow = job.Seq!;
+        int[] prompt = a.Prompt;
+        int reused = a.Reused;
+        bool fromDisk = a.FromDisk;
+        long plannedLength = a.Planned, a0 = a.Started;
+        double[]? prior = a.Prior;
+        var firstHidden = FirstHidden(job);   // before anything else runs on the device
+        seqNow.Images = null;
+        _held[seqNow] = prompt;
+        ReusedTokens += reused;
+        PrefilledTokens += prompt.Length - reused;
+        if (fromDisk)
+        {
+            RestoredTokens += reused;
+            _log?.Invoke($"kv: restored {reused} tokens from disk, prefilled {prompt.Length - reused}");
+        }
+        long a1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var verdict = EntailVerdict.Merge(job.Adapters.Select(adapter =>
+        {
+            adapter.Reset();
+            return adapter.Prefill(prompt);
+        }).ToList());
+        if (Timing)
+        {
+            double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency;
+            Console.Error.WriteLine($"admit: {prompt.Length} prompt tokens, {reused} reused, prefill {ms(a1 - a0):F0} ms, adapters {ms(System.Diagnostics.Stopwatch.GetTimestamp() - a1):F0} ms");
+        }
+        AdmitWithout(job, active, plannedLength);
+        job.Prior = prior;
+        job.Run.Begin(() => logits, verdict, prior);
+        HiddenFor(job, firstHidden);
+        BeginWithout(job);
+        active.Add(job);
     }
 
     /// <summary>Tokens of a long prompt read before the running replies get a
     /// turn (whole prompt chunks, so reading in slices changes nothing).</summary>
-    private const int ReadSlice = 4096;
+    private int ReadSlice => (4096 + _engine.PromptChunkRows - 1) / _engine.PromptChunkRows * _engine.PromptChunkRows;
 
     /// <summary>How long the running replies generate between two slices of a long prompt.</summary>
     private const double TurnMilliseconds = 250;
