@@ -54,6 +54,14 @@ build.
    (the commit). The build log is `stage/build.log`. DGX-02 has no SDK, so it never builds;
    it reads the staged binaries the coordinator built.
 
+   **CUDA build cache.** `build-cuda.sh` reuses a compiled `libamql_cuda.so` whose native
+   sources, script, `nvcc` and arch match (a hash key), skipping the ~15-minute compile when
+   an update does not touch the native tree — prep then takes ~30 s instead of ~15 min.
+   `AMQL_CACHE_SOURCE` (read) and `AMQL_CACHE_DEST` (write) name the cache, defaulting to
+   `/mnt/cluster/AMQL-cache` on the shared mount so both nodes and future builds reuse it;
+   the launcher and `scripts/cluster-update.sh` export them and create the folder. A changed
+   native tree compiles once and repopulates the cache.
+
 2. **Drain**: the node sets `draining` — new inference requests (`/v1/chat/completions`,
    `/v1/responses`, `/v1/decisions`, `/v1/systemone`, `/v1/embeddings`, `/v1/classify`) get
    `503 server_draining` with `Retry-After`, while management, `/health` and `/amql/update`
