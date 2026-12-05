@@ -49,6 +49,13 @@
                         <TextBlock x:Name="MemorySub" Style="{StaticResource Caption}"/>
                     </StackPanel>
                 </Border>
+                <Border Style="{StaticResource Tile}" ToolTip="Prompt tokens found in the KV cache (prefix reuse) instead of read again">
+                    <StackPanel>
+                        <TextBlock Text="Prompt cache" Style="{StaticResource TileLabel}"/>
+                        <TextBlock x:Name="CacheValue" Text="–" Style="{StaticResource TileValue}"/>
+                        <TextBlock x:Name="CacheSub" Style="{StaticResource Caption}"/>
+                    </StackPanel>
+                </Border>
                 <Border x:Name="HostTile" Style="{StaticResource Tile}">
                     <StackPanel>
                         <TextBlock Text="Host CPU" Style="{StaticResource TileLabel}"/>
@@ -101,6 +108,8 @@
                             <DataGridTextColumn Header="State" Binding="{Binding State}" Width="*"/>
                             <DataGridTextColumn Header="Requests" Binding="{Binding Requests}" Width="*"/>
                             <DataGridTextColumn Header="Tokens out" Binding="{Binding TokensOut}" Width="*"/>
+                            <DataGridTextColumn Header="Cache hits" Binding="{Binding CacheHits}" Width="*"/>
+                            <DataGridTextColumn Header="Cached / request" Binding="{Binding CachedPerRequest}" Width="*"/>
                             <DataGridTextColumn Header="Avg prompt (last 5)" Binding="{Binding Prefill}" Width="*"/>
                             <DataGridTextColumn Header="Avg decode (last 5)" Binding="{Binding Decode}" Width="*"/>
                             <DataGridTextColumn Header="Last used" Binding="{Binding LastUsed}" Width="*"/>
@@ -156,6 +165,7 @@
                             <DataGridTextColumn Header="Endpoint" Binding="{Binding Endpoint}" Width="2*"/>
                             <DataGridTextColumn Header="Status" Binding="{Binding StatusText}" Width="*"/>
                             <DataGridTextColumn Header="In" Binding="{Binding PromptTokens}" Width="*"/>
+                            <DataGridTextColumn Header="Cached" Binding="{Binding CachedTokens}" Width="*"/>
                             <DataGridTextColumn Header="Out" Binding="{Binding CompletionTokens}" Width="*"/>
                             <DataGridTextColumn Header="First token" Binding="{Binding Ttft}" Width="*"/>
                             <DataGridTextColumn Header="Prompt" Binding="{Binding Prefill}" Width="*"/>

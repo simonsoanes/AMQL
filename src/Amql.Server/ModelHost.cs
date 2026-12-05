@@ -3195,6 +3195,7 @@ internal sealed partial class BatchScheduler : IDisposable
         _held[seqNow] = prompt;
         ReusedTokens += reused;
         PrefilledTokens += prompt.Length - reused;
+        job.Run.Trace?.Cached(reused);
         if (fromDisk)
         {
             RestoredTokens += reused;

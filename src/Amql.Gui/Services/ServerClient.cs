@@ -227,6 +227,17 @@ public sealed class ModelStatus
     public long PromptTokens { get; set; }
     public long CompletionTokens { get; set; }
     public double? MeanDecodeTps { get; set; }
+
+    /// <summary>Prompt tokens found in the KV cache, over the requests that went through it
+    /// (<see cref="CacheRequests"/>, of which <see cref="CacheHits"/> found any; <see cref="CachePromptTokens"/> their prompt tokens).
+    /// Zero from a server too old to report it.</summary>
+    public long CachedTokens { get; set; }
+    public long CacheRequests { get; set; }
+    public long CacheHits { get; set; }
+    public long CachePromptTokens { get; set; }
+
+    /// <summary>Share of prompt tokens served from the cache; null before any request went through it.</summary>
+    public double? CacheTokenRate => CachePromptTokens > 0 ? (double)CachedTokens / CachePromptTokens : null;
     public double? MeanPrefillTps { get; set; }
     public DateTime? LastUsed { get; set; }
     public int Active { get; set; }
@@ -251,6 +262,9 @@ public sealed class RequestStatus
     public double? PrefillTps { get; set; }
     public int? PromptLength { get; set; }
     public int? PromptRead { get; set; }
+
+    /// <summary>Prompt tokens found in the KV cache; null where the request did not go through it.</summary>
+    public int? CachedTokens { get; set; }
     public string? FinishReason { get; set; }
 
     /// <summary>How far a request in flight has got: reading the prompt (with its speed), then writing.</summary>

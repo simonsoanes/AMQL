@@ -54,6 +54,10 @@ public static class ServerStats
             {
                 c.Requests++;
                 c.PromptTokens += trace.PromptTokens;
+                c.CachedTokens += trace.CachedTokens ?? 0;
+                c.PromptsRead += trace.CachedTokens is null ? 0 : 1;
+                c.PromptsHit += trace.CachedTokens > 0 ? 1 : 0;
+                c.PromptTokensRead += trace.CachedTokens is null ? 0 : trace.PromptTokens;
                 c.CompletionTokens += trace.CompletionTokens;
                 c.GenerateSeconds += trace.GenerateSeconds;
                 if (status >= 400) c.Errors++;
@@ -115,6 +119,11 @@ public static class ServerStats
                     ["errors"] = c.Errors,
                     ["prompt_tokens"] = c.PromptTokens,
                     ["completion_tokens"] = c.CompletionTokens,
+                    // Prefix reuse: prompt tokens found in the KV cache, of the requests that went through it.
+                    ["cached_tokens"] = c.CachedTokens,
+                    ["cache_requests"] = c.PromptsRead,
+                    ["cache_hits"] = c.PromptsHit,
+                    ["cache_prompt_tokens"] = c.PromptTokensRead,
                     // Over the last few replies: a lifetime figure would mix prefill time and old runs in.
                     ["mean_decode_tps"] = MeanOfLast(recent, served.Id, t => t.DecodeTps()),
                     ["mean_prefill_tps"] = MeanOfLast(recent, served.Id, t => t.PrefillTps()),
@@ -175,6 +184,7 @@ public static class ServerStats
     private sealed class ModelCounters
     {
         public long Requests, Errors, PromptTokens, CompletionTokens;
+        public long CachedTokens, PromptsRead, PromptsHit, PromptTokensRead;
         public double GenerateSeconds;
         public DateTime? LastUsedUtc;
     }
@@ -206,6 +216,13 @@ public sealed class RequestTrace
     public string? Model { get; set; }
     public int PromptTokens { get; set; }
     public int CompletionTokens { get; set; }
+
+    /// <summary>Prompt tokens found in the KV cache (prefix reuse) instead of read; null where the path
+    /// that served it has no cache.</summary>
+    public int? CachedTokens { get; private set; }
+
+    /// <summary>The batch admitted the prompt with <paramref name="tokens"/> of it already cached.</summary>
+    public void Cached(int tokens) => CachedTokens = (CachedTokens ?? 0) + tokens;
     public string? FinishReason { get; set; }
 
     /// <summary>Seconds spent generating (first prompt token in to last token out).</summary>
@@ -302,6 +319,7 @@ public sealed class RequestTrace
             ["prefill_tps"] = prefillTps,
             ["prompt_length"] = _promptLength > 0 ? _promptLength : null,
             ["prompt_read"] = _promptRead > 0 ? _promptRead : null,
+            ["cached_tokens"] = CachedTokens,
             ["finish_reason"] = FinishReason,
         };
     }

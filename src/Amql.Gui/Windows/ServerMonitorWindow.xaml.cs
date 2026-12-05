@@ -241,6 +241,7 @@ public partial class ServerMonitorWindow : Window
         RequestsSub.Text = $"{s.Totals.RequestsLastMinute} in the last minute" + (s.Totals.Failures > 0 ? $" · {s.Totals.Failures} failed" : "");
         MemoryValue.Text = Format.Bytes(s.Process.WorkingSetBytes);
         MemorySub.Text = $"{Format.Bytes(s.Process.PrivateBytes)} committed" + (_haveGpu ? "" : $" · CPU {cpuPercent:0}%");
+        ShowCache(s);
 
         // Models
         ModelsGrid.ItemsSource = s.Models.Select(m => new
@@ -251,6 +252,8 @@ public partial class ServerMonitorWindow : Window
             StateBrush = Res(m.Active > 0 ? "WarnBrush" : "GoodBrush"),
             Requests = m.Requests.ToString("N0") + (m.Errors > 0 ? $" ({m.Errors} failed)" : ""),
             TokensOut = m.CompletionTokens.ToString("N0"),
+            CacheHits = m.CacheRequests == 0 ? "–" : $"{m.CacheTokenRate:P0} of tokens · {m.CacheHits:N0}/{m.CacheRequests:N0}",
+            CachedPerRequest = m.CacheRequests == 0 ? "–" : $"{(double)m.CachedTokens / m.CacheRequests:N0}",
             Decode = m.MeanDecodeTps is { } t ? $"{t:0.#} tok/s" : "–",
             Prefill = m.MeanPrefillTps is { } p ? $"{p:N0} tok/s" : "–",
             LastUsed = m.LastUsed is { } u ? Ago(u) : "never",
@@ -274,12 +277,31 @@ public partial class ServerMonitorWindow : Window
             StatusText = r.Status is { } code ? (code < 400 ? $"{code} {r.FinishReason}".Trim() : $"{code} error") : "…",
             StatusBrush = Res(r.Status is >= 500 ? "BadBrush" : r.Status is >= 400 ? "WarnBrush" : "GoodBrush"),
             PromptTokens = r.PromptTokens > 0 ? r.PromptTokens.ToString("N0") : "",
+            CachedTokens = r.CachedTokens is { } cached
+                ? cached.ToString("N0") + (r.PromptTokens > 0 ? $" ({(double)cached / r.PromptTokens:P0})" : "")
+                : "",
             CompletionTokens = r.CompletionTokens > 0 ? r.CompletionTokens.ToString("N0") : "",
             Ttft = r.TtftSeconds is { } t ? $"{t:0.00} s" : "",
             Decode = r.DecodeTps is { } d ? $"{d:0.#} tok/s" : "",
             Prefill = r.PrefillTps is { } p ? $"{p:N0} tok/s" : "",
             Duration = Format.Duration(TimeSpan.FromSeconds(r.Seconds)),
         }).ToList();
+    }
+
+    /// <summary>Prefix reuse across every model: the share of prompt tokens found in the KV cache, the share of
+    /// requests that found any, and the mean cached tokens a request.</summary>
+    private void ShowCache(ServerStatus s)
+    {
+        long requests = s.Models.Sum(m => m.CacheRequests);
+        if (requests == 0)
+        {
+            CacheValue.Text = "–";
+            CacheSub.Text = s.Models.Any(m => m.Requests > 0) ? "not reported by this server" : "no prompts yet";
+            return;
+        }
+        long cached = s.Models.Sum(m => m.CachedTokens), prompt = s.Models.Sum(m => m.CachePromptTokens), hits = s.Models.Sum(m => m.CacheHits);
+        CacheValue.Text = prompt > 0 ? $"{(double)cached / prompt:P0}" : "–";
+        CacheSub.Text = $"of prompt tokens · {hits:N0} of {requests:N0} requests hit · {(double)cached / requests:N0} cached/request";
     }
 
     private void ShowGpu()

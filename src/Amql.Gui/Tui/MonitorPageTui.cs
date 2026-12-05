@@ -22,8 +22,8 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
     private readonly Label _state = new() { X = 2, Y = 0, Width = Dim.Fill(30), Height = 1 };
     private readonly Label _sub = new() { X = 2, Y = 1, Width = Dim.Fill(), Height = 1 };
     private readonly CheckBox _pause = new() { Text = "_Pause", X = Pos.AnchorEnd(10), Y = 0 };
-    private readonly Label[] _tileValue = new Label[5];
-    private readonly Label[] _tileSub = new Label[5];
+    private readonly Label[] _tileValue = new Label[6];
+    private readonly Label[] _tileSub = new Label[6];
     private readonly Label _speedTitle = new() { X = 0, Y = 7, Width = Dim.Fill(), Height = 1, Text = "Tokens per second, last 5 minutes" };
     private readonly ColorLabel _speedChart = new(TuiKit.Accent) { X = 0, Y = 8, Width = Dim.Fill(), Height = 1 };
     private readonly Label _loadTitle = new() { X = 0, Y = 9, Width = Dim.Fill(), Height = 1, Text = "GPU utilisation (%), last 5 minutes" };
@@ -46,10 +46,10 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
     public MonitorPageTui()
     {
         _root.Add(_dot, _state, _sub, _pause);
-        string[] titles = { "Generating now", "Output speed", "Requests", "Server memory", "GPU" };
+        string[] titles = { "Generating now", "Output speed", "Requests", "Server memory", "GPU", "Prompt cache" };
         for (int i = 0; i < titles.Length; i++)
         {
-            var tile = new FrameView { Title = titles[i], X = Pos.Percent(i * 20), Y = 2, Width = Dim.Percent(20), Height = 4 };
+            var tile = new FrameView { Title = titles[i], X = Pos.Percent(i * 100 / titles.Length), Y = 2, Width = Dim.Percent(100 / titles.Length), Height = 4 };
             _tileValue[i] = new Label { X = 0, Y = 0, Width = Dim.Fill(), Height = 1, Text = "–" };
             _tileSub[i] = new Label { X = 0, Y = 1, Width = Dim.Fill(), Height = 1 };
             tile.Add(_tileValue[i], _tileSub[i]);
@@ -216,6 +216,12 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
         _tileValue[3].Text = Format.Bytes(s.Process.WorkingSetBytes);
         _tileSub[3].Text = $"{Format.Bytes(s.Process.PrivateBytes)} committed" + (_haveGpu ? "" : $" · CPU {cpuPercent:0}%");
 
+        long cacheRequests = s.Models.Sum(m => m.CacheRequests);
+        long cached = s.Models.Sum(m => m.CachedTokens), cachePrompt = s.Models.Sum(m => m.CachePromptTokens);
+        _tileValue[5].Text = cacheRequests == 0 || cachePrompt == 0 ? "–" : $"{(double)cached / cachePrompt:P0} of tokens";
+        _tileSub[5].Text = cacheRequests == 0 ? "no prompts yet"
+            : $"{s.Models.Sum(m => m.CacheHits):N0}/{cacheRequests:N0} hit · {(double)cached / cacheRequests:N0}/req";
+
         ShowModels(s.Models);
         _active.Text = generating == 0
             ? "Nothing is running."
@@ -233,6 +239,8 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
             ["State"] = m => m.Active > 0 ? $"● Busy ({m.Active})" : "○ Idle",
             ["Requests"] = m => m.Requests.ToString("N0") + (m.Errors > 0 ? $" ({m.Errors} failed)" : ""),
             ["Tokens out"] = m => m.CompletionTokens.ToString("N0"),
+            ["Cache hits"] = m => m.CacheRequests == 0 ? "–" : $"{m.CacheTokenRate:P0} · {m.CacheHits:N0}/{m.CacheRequests:N0}",
+            ["Cached/req"] = m => m.CacheRequests == 0 ? "–" : $"{(double)m.CachedTokens / m.CacheRequests:N0}",
             ["Avg prompt"] = m => m.MeanPrefillTps is { } p ? $"{p:N0} tok/s" : "–",
             ["Avg decode"] = m => m.MeanDecodeTps is { } t ? $"{t:0.#} tok/s" : "–",
             ["Last used"] = m => m.LastUsed is { } u ? Ago(u) : "never",
@@ -248,6 +256,7 @@ internal sealed class MonitorPageTui : ITuiPage, IDisposable
             ["Endpoint"] = r => $"{r.Method} {r.Path}",
             ["Status"] = r => r.Status is { } code ? (code < 400 ? $"{code} {r.FinishReason}".Trim() : $"{code} error") : "…",
             ["In"] = r => r.PromptTokens > 0 ? r.PromptTokens.ToString("N0") : "",
+            ["Cached"] = r => r.CachedTokens is { } c ? c.ToString("N0") : "",
             ["Out"] = r => r.CompletionTokens > 0 ? r.CompletionTokens.ToString("N0") : "",
             ["First token"] = r => r.TtftSeconds is { } t ? $"{t:0.00} s" : "",
             ["Prompt"] = r => r.PrefillTps is { } p ? $"{p:N0} tok/s" : "",
