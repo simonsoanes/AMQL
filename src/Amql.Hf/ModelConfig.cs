@@ -205,6 +205,28 @@ public static class ModelConfig
             bool wrapped = root.TryGetProperty("text_config", out var nested) && nested.ValueKind == JsonValueKind.Object;
             JsonElement text = wrapped ? nested : root;
 
+            // nomic-bert spells its dimensions in the GPT-2 vocabulary
+            // (n_embd/n_head/n_layer/n_inner/n_positions); read them under the
+            // standard names the facts reader and the nomic mapper expect.
+            // It is multi-head attention: every head is its own KV head.
+            if (text.TryGetProperty("model_type", out var nomicType) && nomicType.GetString() == "nomic_bert" &&
+                text.TryGetProperty("n_embd", out _))
+            {
+                var node = System.Text.Json.Nodes.JsonNode.Parse(text.GetRawText())!.AsObject();
+                void Alias(string from, string to)
+                {
+                    if (node[from] is { } v && node[to] is null)
+                        node[to] = v.GetValue<int>();
+                }
+                Alias("n_embd", "hidden_size");
+                Alias("n_layer", "num_hidden_layers");
+                Alias("n_head", "num_attention_heads");
+                Alias("n_head", "num_key_value_heads");
+                Alias("n_inner", "intermediate_size");
+                Alias("n_positions", "max_position_embeddings");
+                text = JsonDocument.Parse(node.ToJsonString()).RootElement.Clone();
+            }
+
             var layerTypes = new List<string>();
             if (text.TryGetProperty("layer_types", out var types) && types.ValueKind == JsonValueKind.Array)
             {

@@ -2938,7 +2938,7 @@ internal static partial class Program
     private static int Decide(string[] args)
     {
         var containerDir = Arg(args, 0) ?? throw new CliException(
-            "decide requires a container directory, e.g. amql-cli decide <von-container> --request @request.json");
+            "decide requires a container directory, e.g. amql-cli decide <decision-container> --request @request.json");
         string requestArg = OptionValue(args, "--request") ?? throw new CliException(
             "decide requires '--request <json | @file | ->' — the /v1/decisions body");
         string envelope = OptionValue(args, "--envelope") ?? "none";
@@ -2989,10 +2989,27 @@ internal static partial class Program
         {
             using var container = Vindex3Container.Open(containerDir);
             CliProgress.Phase("load");
-            var engine = VonDecisionEngine.Load(container);
-            if (attention != "auto")
+            IDecisionEngine engine;
+            if (Tev1DecisionEngine.Serves(containerDir))
             {
-                engine.IndependentOptions = attention == "independent";
+                var component = container.Graph?.Components.FirstOrDefault(c => c.Role == ComponentRole.PrimaryText)
+                    ?? throw new CliException("container records no primary text component");
+                var store = container.CreateOperandStore();
+                var plan = Planner.Plan(container, component.Id, store);
+                var tokenizer = HfTokenizer.FromTokenizerFile(Path.Combine(containerDir, "tokenizer.json"));
+                var template = ChatTemplate.Load(containerDir)
+                    ?? throw new CliException("the decision container carries no chat template");
+                engine = new Tev1DecisionEngine(new DecodeSession(plan, store), tokenizer, template,
+                    (int)(component.Execution?.ContextLength ?? int.MaxValue), container.Index.Model);
+            }
+            else
+            {
+                var von = VonDecisionEngine.Load(container);
+                if (attention != "auto")
+                {
+                    von.IndependentOptions = attention == "independent";
+                }
+                engine = von;
             }
 
             CliProgress.Phase("decide");
@@ -3004,6 +3021,10 @@ internal static partial class Program
             catch (DecisionRequestException e)
             {
                 return Reject(e.Message);
+            }
+            finally
+            {
+                (engine as IDisposable)?.Dispose();
             }
 
             JsonNode output = envelope == "jevai"
@@ -3211,7 +3232,7 @@ internal static partial class Program
                                | --input "text" | --jsonl <path | ->)
                               [--format labels|json|jsonl|csv] [--max-tokens 4096] [--patch <p>]
                               run a sequence-classification head (template → pool → score)
-              amql-cli decide <von-container> --request <json | @file | ->
+              amql-cli decide <decision-container> --request <json | @file | ->
                               [--envelope none|jevai] [--attention auto|independent|full] [--compact]
                               answer a TypeSafe /v1/decisions request (choice / score / noul
                               questions over one state) with a Von decision model, in-process

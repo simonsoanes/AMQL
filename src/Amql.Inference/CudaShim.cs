@@ -304,6 +304,22 @@ public static class CudaShim
         }
     }
 
+    /// <summary>Allocates device memory and copies F32 weights to it, for the
+    /// F32 cuBLAS GEMM path. Returns the device pointer (Zero on failure).</summary>
+    public static IntPtr UploadRawF32(string key, float[] f32, int rows, int cols)
+    {
+        if (!Enabled || _deviceFailed) return IntPtr.Zero;
+        lock (Lock)
+        {
+            if (_deviceWeights.TryGetValue((key, "f32"), out var existing)) return existing;
+            nuint bytes = checked((nuint)((long)rows * cols * 4));
+            if (amql_cuda_malloc(out var dev, bytes) != 0) { _deviceFailed = true; return IntPtr.Zero; }
+            if (amql_cuda_host_to_device_f32(dev, f32, bytes) != 0) { amql_cuda_free(dev); _deviceFailed = true; return IntPtr.Zero; }
+            _deviceWeights[(key, "f32")] = dev;
+            return dev;
+        }
+    }
+
     /// <summary>Copies bytes host → device; 0 on success.</summary>
     public static int CopyHostToDevice(IntPtr dst, byte[] src, long bytes)
     {

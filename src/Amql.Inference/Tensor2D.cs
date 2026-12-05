@@ -77,13 +77,19 @@ public sealed class Tensor2D
     public bool DeviceFirst => (_reload is not null && OnGpu) || DeviceNvfp4 != IntPtr.Zero || DeviceMxfp8 != IntPtr.Zero;
 
     /// <summary>Whether a device copy of this weight exists, in any format.</summary>
-    public bool OnGpu => DeviceWeightF16 != IntPtr.Zero || DeviceNvfp4 != IntPtr.Zero || DeviceMxfp8 != IntPtr.Zero;
+    public bool OnGpu => DeviceWeightF16 != IntPtr.Zero || DeviceWeightF32 != IntPtr.Zero || DeviceNvfp4 != IntPtr.Zero || DeviceMxfp8 != IntPtr.Zero;
 
     /// <summary>When non-zero, a device-resident FP16 copy of this tensor
     /// (a weight the MXFP4 working set uploaded once) exists and
     /// <see cref="TensorOps.MatMulTransposedB"/> routes the GEMM through
     /// CUDA. Zero (the default) keeps everything on the managed path.</summary>
     public IntPtr DeviceWeightF16 { get; set; }
+
+    /// <summary>When non-zero, a device-resident F32 copy of this tensor
+    /// exists; the encoder GEMMs route through the F32 cuBLAS path, which
+    /// this platform's driver computes correctly (the mixed-FP16 GemmEx
+    /// path returns garbage on GB10/CUDA 13).</summary>
+    public IntPtr DeviceWeightF32 { get; set; }
 
     public Tensor2D(float[] data, int rows, int cols)
     {

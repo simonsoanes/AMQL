@@ -13,6 +13,17 @@ public sealed class DecisionRequestException : Exception
     public DecisionRequestException(string message) : base(message) { }
 }
 
+/// <summary>What serves <c>/v1/decisions</c> and <c>/v1/systemone</c>: a Von
+/// option-marker encoder or a generative decision model (Tev1). Both answer
+/// the same TypeSafe request contract.</summary>
+public interface IDecisionEngine
+{
+    /// <summary>The model id stamped on responses when the request names none.</summary>
+    string ModelId { get; }
+
+    JsonObject Decide(JsonElement request);
+}
+
 /// <summary>
 /// Answers TypeSafe-style decision requests (<c>POST /v1/decisions</c> on
 /// jevai.org, <c>/v1/systemone</c> on openjev.sh) with a Von container:
@@ -33,7 +44,7 @@ public sealed class DecisionRequestException : Exception
 /// any drift there changes the tokens and so the answer.
 /// </para>
 /// </summary>
-public sealed class VonDecisionEngine
+public sealed class VonDecisionEngine : IDecisionEngine
 {
     public const int MaxChoiceOptions = 255;
     public const int MaxScoreLevels = 10;

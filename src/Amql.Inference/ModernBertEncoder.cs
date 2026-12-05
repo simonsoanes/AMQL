@@ -124,11 +124,11 @@ public sealed class ModernBertEncoder
             {
                 throw new ContainerException($"{obj}/{name}: expected [{rows}x{cols}], found [{string.Join("x", r.Shape)}]");
             }
-            var t = new Tensor2D(BitPattern.WidenToF32(r.Dtype, r.Payload), rows, cols);
+            var f32 = BitPattern.WidenToF32(r.Dtype, r.Payload);
+            var t = new Tensor2D(f32, rows, cols);
             if (CudaShim.Enabled)
             {
-                t.DeviceWeightF16 = CudaShim.UploadRawF16(
-                    $"{obj}/{name}", Bf16ToFp16Raw(r.Payload), rows, cols);
+                t.DeviceWeightF32 = CudaShim.UploadRawF32($"{obj}/{name}", f32, rows, cols);
             }
             return t;
         }
@@ -437,10 +437,16 @@ public static class EncoderGemm
             throw new ArgumentException($"shape mismatch: x {m}x{k}, weight {n}x{w.Cols}");
         }
 
-        // GPU fast path: when the weight carries a device-resident FP16
-        // copy (uploaded by the encoder loader or the MXFP4/OnDemand paths),
-        // dispatch to CUDA before falling into the CPU kernels.
+        // GPU fast path: when the weight carries a device-resident copy,
+        // dispatch to CUDA before falling into the CPU kernels. The F32
+        // path is preferred: this platform's mixed-FP16 GemmEx computes
+        // garbage (GB10/CUDA 13), while the F32 Sgemm is verified.
         long macs = (long)m * k * n;
+        if (w.DeviceWeightF32 != IntPtr.Zero && macs >= CudaMinimumMacs &&
+            CudaShim.TryGemmTransposedBF32(x.Data, m, k, w.DeviceWeightF32, n, out var gpuF32))
+        {
+            return new Tensor2D(gpuF32!, m, n);
+        }
         if (w.DeviceWeightF16 != IntPtr.Zero && macs >= CudaMinimumMacs &&
             CudaShim.TryGemmTransposedB(x.Data, m, k, w.DeviceWeightF16, n, out var gpuResult))
         {

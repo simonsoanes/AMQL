@@ -38,6 +38,9 @@ public static class HfAncillaryFiles
         // independent_options flag its weights must be run with.
         "marker_calibration.json",
         "calibration.json",
+        // A generative decision model's renderer marker (from-gguf writes it
+        // for a GGUF tagged decision-model): the container serves /v1/decisions.
+        "decision.json",
     };
 
     /// <summary>Copies whichever of <see cref="Names"/> exist from

@@ -91,7 +91,7 @@ public sealed class ModelHost : IDisposable
             }
         });
 
-    public VonDecisionEngine? Decisions { get; }
+    public IDecisionEngine? Decisions { get; }
     public TextGenerator? Generator { get; }
     public Embedder? Embedder { get; }
     public ClassificationService? Classifier { get; }
@@ -100,7 +100,7 @@ public sealed class ModelHost : IDisposable
     /// not offered — reported at startup instead of failing a request later.</summary>
     public IReadOnlyList<string> Notes { get; }
 
-    private ModelHost(string id, string path, Vindex3Container container, OperandStore? store, VonDecisionEngine? decisions,
+    private ModelHost(string id, string path, Vindex3Container container, OperandStore? store, IDecisionEngine? decisions,
         TextGenerator? generator, Embedder? embedder, ClassificationService? classifier, List<string> notes)
     {
         Id = id;
@@ -216,6 +216,37 @@ public sealed class ModelHost : IDisposable
                 return new ModelHost(id, path, container, null, VonDecisionEngine.Load(container), null, null, null, notes);
             }
 
+            // nomic-bert: a bidirectional encoder with its own kernels, served
+            // as embeddings by the recorded pooling rule.
+            if (NomicBertEncoder.Serves(container))
+            {
+                if (surface?.Embedding is null)
+                {
+                    notes.Add("nomic-bert encoder without an embedding surface: run 'amql-cli convert-to-embedding' on it");
+                    return new ModelHost(id, path, container, null, null, null, null, null, notes);
+                }
+                string tokenizerPathNomic = System.IO.Path.Combine(path, "tokenizer.json");
+                if (!File.Exists(tokenizerPathNomic))
+                {
+                    notes.Add("no tokenizer.json: the embedding endpoint needs the container's own tokenizer");
+                    return new ModelHost(id, path, container, null, null, null, null, null, notes);
+                }
+                var storeNomic = container.CreateOperandStore();
+                try
+                {
+                    var encoder = NomicBertEncoder.Load(container, storeNomic);
+                    var embedder = new Embedder(encoder, HfTokenizer.FromTokenizerFile(tokenizerPathNomic),
+                        EmbeddingPooling.From(surface.Embedding.Value), (int)(surface.ContextLength ?? int.MaxValue));
+                    return new ModelHost(id, path, container, storeNomic, null, null, embedder, null, notes);
+                }
+                catch (Exception e)
+                {
+                    storeNomic.Dispose();
+                    notes.Add($"nomic-bert encoder could not be loaded: {e.Message}");
+                    return new ModelHost(id, path, container, null, null, null, null, null, notes);
+                }
+            }
+
             if (surface?.Classifier is not null)
             {
                 string tokenizerPathCls = System.IO.Path.Combine(path, "tokenizer.json");
@@ -293,6 +324,17 @@ public sealed class ModelHost : IDisposable
             {
                 notes.Add($"chat template not rendered by this build: {e.Message}");
                 return new ModelHost(id, path, container, store, null, null, null, null, notes);
+            }
+            // A generative decision model (Tev1): the same engine a chat model
+            // runs on, but only the decisions endpoint serves it — each
+            // question is one greedy pass scored over the option letters.
+            if (Tev1DecisionEngine.Serves(path))
+            {
+                var decisionSession = Session(plan, store);
+                var decisions = new Tev1DecisionEngine(decisionSession, tokenizer, template,
+                    (int)(surface?.ContextLength ?? int.MaxValue), container.Index.Model);
+                notes.Add("decision model: /v1/decisions and /v1/systemone answer typed questions; no chat surface");
+                return new ModelHost(id, path, container, store, decisions, null, null, null, notes);
             }
             var loaded = new List<IEntailAdapter>();
             foreach (string named in adapters ?? Array.Empty<string>())
@@ -378,6 +420,7 @@ public sealed class ModelHost : IDisposable
         Free(() => NGram?.Dispose());
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());
+        Free(() => (Decisions as IDisposable)?.Dispose());
         foreach (var adapter in Generator?.Adapters ?? Array.Empty<IEntailAdapter>())
         {
             Free(adapter.Dispose);
@@ -3264,22 +3307,32 @@ public sealed record EmbeddingPooling(string Kind, bool L2Normalise)
 
 /// <summary>Embeds text with an embedding container: forward, take every
 /// position's post-final-norm hidden state, pool by the recorded rule,
-/// optionally L2-normalise.</summary>
+/// optionally L2-normalise. Runs on a decode session (a causal stack) or a
+/// bidirectional encoder (nomic-bert).</summary>
 public sealed class Embedder : IDisposable
 {
-    private readonly DecodeSession _session;
+    private readonly DecodeSession? _session;
+    private readonly NomicBertEncoder? _encoder;
 
     /// <summary>Frees the session's device engine.</summary>
-    public void Dispose() => _session.Dispose();
+    public void Dispose() => _session?.Dispose();
 
     public HfTokenizer Tokenizer { get; }
     public EmbeddingPooling Pooling { get; }
     public int ContextLength { get; }
-    public int Dimensions => _session.Runtime.Plan.HiddenSize;
+    public int Dimensions => _session?.Runtime.Plan.HiddenSize ?? _encoder!.HiddenSize;
 
     public Embedder(DecodeSession session, HfTokenizer tokenizer, EmbeddingPooling pooling, int contextLength)
     {
         _session = session;
+        Tokenizer = tokenizer;
+        Pooling = pooling;
+        ContextLength = contextLength;
+    }
+
+    public Embedder(NomicBertEncoder encoder, HfTokenizer tokenizer, EmbeddingPooling pooling, int contextLength)
+    {
+        _encoder = encoder;
         Tokenizer = tokenizer;
         Pooling = pooling;
         ContextLength = contextLength;
@@ -3297,8 +3350,16 @@ public sealed class Embedder : IDisposable
         {
             throw new ArgumentException("cannot embed an empty input");
         }
-        _session.Reset();
-        var hidden = _session.PrefillHiddenStates(ids);
+        Tensor2D hidden;
+        if (_encoder is not null)
+        {
+            hidden = _encoder.Forward(ids);
+        }
+        else
+        {
+            _session!.Reset();
+            hidden = _session.PrefillHiddenStates(ids);
+        }
         int h = hidden.Cols;
         var v = new float[h];
         switch (Pooling.Kind)

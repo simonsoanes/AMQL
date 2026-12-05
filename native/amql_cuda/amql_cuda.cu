@@ -330,16 +330,19 @@ AMQL_EXPORT int amql_cuda_free(void* ptr)
 
 AMQL_EXPORT int amql_cuda_host_to_device(void* dst, const void* src, size_t bytes)
 { AMQL_BIND_DEVICE();
-    if (gUnifiedMemory)
+    // Always copy: dst may be a fresh cudaMalloc buffer (weight uploads),
+    // which holds garbage until written even under unified memory. The
+    // zero-copy shortcut is only valid when dst aliases the host buffer.
+    if (dst == src)
     {
-        return 0;   // GPU accesses host memory directly via NVLink-C2C
+        return 0;
     }
     return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
 }
 
 AMQL_EXPORT int amql_cuda_host_to_device_f32(void* dst, const float* src, size_t bytes)
 { AMQL_BIND_DEVICE();
-    if (gUnifiedMemory)
+    if (dst == src)
     {
         return 0;
     }
@@ -348,9 +351,9 @@ AMQL_EXPORT int amql_cuda_host_to_device_f32(void* dst, const float* src, size_t
 
 AMQL_EXPORT int amql_cuda_device_to_host(void* dst, const void* src, size_t bytes)
 { AMQL_BIND_DEVICE();
-    if (gUnifiedMemory)
+    if (dst == src)
     {
-        return 0;
+        return 0;   // zero-copy aliasing: the host already holds the data
     }
     return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }

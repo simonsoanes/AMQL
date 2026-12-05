@@ -55,6 +55,9 @@ public sealed class HfTokenizer
     /// <summary>SentencePiece-style: what a space is written as ("▁"); null for byte-level BPE.</summary>
     private readonly string? _spaceMark;
 
+    /// <summary>The BERT WordPiece pipeline (nomic-bert); null for the BPE families.</summary>
+    private readonly WordPieceModel? _wordPiece;
+
     private HfTokenizer(
         Dictionary<string, int> vocab,
         Dictionary<(string, string), int> mergeRanks,
@@ -64,8 +67,10 @@ public sealed class HfTokenizer
         string[] tokensById,
         HashSet<int> specialIds,
         (int[] Prefix, int[] Suffix)? singleTemplate,
-        string? spaceMark)
+        string? spaceMark,
+        WordPieceModel? wordPiece = null)
     {
+        _wordPiece = wordPiece;
         _spaceMark = spaceMark;
         _singleTemplate = singleTemplate;
         _addedById = new Dictionary<int, AddedToken>();
@@ -116,9 +121,14 @@ public sealed class HfTokenizer
         {
             var root = doc.RootElement;
             var model = root.GetProperty("model");
-            if (model.GetProperty("type").GetString() != "BPE")
+            string modelType = model.GetProperty("type").GetString() ?? "";
+            if (modelType == "WordPiece")
             {
-                throw new TokenizerException($"'{path}': model type '{model.GetProperty("type").GetString()}' is not the BPE this build serves");
+                return FromWordPieceFile(root, model, path);
+            }
+            if (modelType != "BPE")
+            {
+                throw new TokenizerException($"'{path}': model type '{modelType}' is not the BPE or WordPiece this build serves");
             }
 
             // Vocab + merges.
@@ -222,6 +232,102 @@ public sealed class HfTokenizer
     }
 
     private static readonly Regex NoSplit = new(".+", RegexOptions.Singleline | RegexOptions.CultureInvariant);
+
+    /// <summary>The BERT WordPiece file (nomic-bert): vocab with a "##"
+    /// continuation prefix, BertNormalizer, BertPreTokenizer, and the
+    /// [CLS] … [SEP] template. Every stage is judged; a foreign one refuses
+    /// the file by name.</summary>
+    private static HfTokenizer FromWordPieceFile(JsonElement root, JsonElement model, string path)
+    {
+        var vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var entry in model.GetProperty("vocab").EnumerateObject())
+        {
+            vocab[entry.Name] = entry.Value.GetInt32();
+        }
+        string unk = model.TryGetProperty("unk_token", out var u) && u.ValueKind == JsonValueKind.String
+            ? u.GetString()! : "[UNK]";
+        if (!vocab.TryGetValue(unk, out int unkId))
+        {
+            throw new TokenizerException($"'{path}': WordPiece unk_token '{unk}' is not in the vocabulary");
+        }
+        string prefix = model.TryGetProperty("continuing_subword_prefix", out var p) && p.ValueKind == JsonValueKind.String
+            ? p.GetString()! : "##";
+        int maxChars = model.TryGetProperty("max_input_chars_per_word", out var mc) && mc.ValueKind == JsonValueKind.Number
+            ? mc.GetInt32() : 100;
+
+        bool lowercase = true, cleanText = true, handleChinese = true;
+        if (root.TryGetProperty("normalizer", out var norm) && norm.ValueKind == JsonValueKind.Object)
+        {
+            if (norm.GetProperty("type").GetString() != "BertNormalizer")
+            {
+                throw new TokenizerException(
+                    $"'{path}': normalizer '{norm.GetProperty("type").GetString()}' is not the BertNormalizer this build serves");
+            }
+            lowercase = !norm.TryGetProperty("lowercase", out var lc) || lc.GetBoolean();
+            cleanText = !norm.TryGetProperty("clean_text", out var ct) || ct.GetBoolean();
+            handleChinese = !norm.TryGetProperty("handle_chinese_chars", out var hc) || hc.GetBoolean();
+        }
+        // strip_accents null follows lowercase, as HF's BertNormalizer does.
+        bool stripAccents = root.TryGetProperty("normalizer", out var n2) && n2.ValueKind == JsonValueKind.Object &&
+                            n2.TryGetProperty("strip_accents", out var sa) && sa.ValueKind != JsonValueKind.Null
+            ? sa.GetBoolean()
+            : lowercase;
+
+        if (root.TryGetProperty("pre_tokenizer", out var pre) && pre.ValueKind == JsonValueKind.Object &&
+            pre.GetProperty("type").GetString() != "BertPreTokenizer")
+        {
+            throw new TokenizerException(
+                $"'{path}': pre-tokenizer '{pre.GetProperty("type").GetString()}' is not the BertPreTokenizer this build serves");
+        }
+        if (root.TryGetProperty("decoder", out var dec) && dec.ValueKind == JsonValueKind.Object &&
+            dec.GetProperty("type").GetString() != "WordPiece")
+        {
+            throw new TokenizerException(
+                $"'{path}': decoder '{dec.GetProperty("type").GetString()}' is not the WordPiece decoder this build serves");
+        }
+
+        var wp = new WordPieceModel
+        {
+            Vocab = vocab,
+            UnkId = unkId,
+            Prefix = prefix,
+            MaxInputCharsPerWord = maxChars,
+            Lowercase = lowercase,
+            StripAccents = stripAccents,
+            CleanText = cleanText,
+            HandleChineseChars = handleChinese,
+        };
+
+        var addedTokens = new List<AddedToken>();
+        var addedByContent = new Dictionary<string, AddedToken>(StringComparer.Ordinal);
+        if (root.TryGetProperty("added_tokens", out var added) && added.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in added.EnumerateArray())
+            {
+                int id = entry.GetProperty("id").GetInt32();
+                string content = entry.GetProperty("content").GetString() ?? string.Empty;
+                bool special = entry.TryGetProperty("special", out var sp) && sp.GetBoolean();
+                bool lstrip = entry.TryGetProperty("lstrip", out var ls) && ls.GetBoolean();
+                bool rstrip = entry.TryGetProperty("rstrip", out var rs) && rs.GetBoolean();
+                var token = new AddedToken(id, content, special, lstrip, rstrip);
+                addedTokens.Add(token);
+                addedByContent[content] = token;
+            }
+        }
+
+        int maxId = Math.Max(
+            vocab.Count > 0 ? vocab.Values.Max() : -1,
+            addedTokens.Count > 0 ? addedTokens.Max(a => a.Id) : -1);
+        var tokensById = new string[maxId + 1];
+        foreach (var (token, id) in vocab)
+        {
+            tokensById[id] = token;
+        }
+        var specialIds = new HashSet<int>(addedTokens.Where(a => a.IsSpecial).Select(a => a.Id));
+
+        return new HfTokenizer(vocab, new Dictionary<(string, string), int>(), addedByContent, addedTokens,
+            NoSplit, tokensById, specialIds, ReadSingleTemplate(root, path), null, wp);
+    }
 
     /// <summary>The space mark of a SentencePiece-style file: normalizer
     /// <c>Replace " " → mark</c>, a pre-tokenizer that splits only on spaces (there
@@ -417,6 +523,10 @@ public sealed class HfTokenizer
 
     public TokenizationResult Encode(string text)
     {
+        if (_wordPiece is { } wp)
+        {
+            return EncodeWordPiece(text, wp);
+        }
         if (_spaceMark is not null)
         {
             return EncodeMarked(text);
@@ -450,6 +560,30 @@ public sealed class HfTokenizer
     }
 
     public IReadOnlyList<int> EncodeToIds(string text) => Encode(text).Ids;
+
+    /// <summary>BERT pipeline: BertNormalizer, added-token carving,
+    /// BertPreTokenizer splits, greedy WordPiece per word.</summary>
+    private TokenizationResult EncodeWordPiece(string text, WordPieceModel wp)
+    {
+        string normalized = wp.Normalize(text);
+        var pieces = new List<TokenPiece>();
+        foreach (var (start, end, token) in Scatter(normalized))
+        {
+            if (token is not null)
+            {
+                pieces.Add(PieceFor(token, token.Content));
+                continue;
+            }
+            foreach (string word in WordPieceModel.PreTokenize(normalized.Substring(start, end - start)))
+            {
+                foreach (int id in wp.TokenizeWord(word))
+                {
+                    pieces.Add(PieceFor(id));
+                }
+            }
+        }
+        return new TokenizationResult(pieces, pieces.Select(p => p.Id).ToArray());
+    }
 
     /// <summary>SentencePiece-style: added tokens are carved from the text as it is,
     /// and each run between them is one word of the BPE, its spaces marked.</summary>
@@ -690,6 +824,14 @@ public sealed class HfTokenizer
             throw new TokenizerException($"cannot decode unknown id {id}");
         }
         string token = _tokensById[id];
+        if (_wordPiece is { } wp)
+        {
+            // The continuation prefix is a join artifact, not word content.
+            string wpWord = wp.Prefix.Length > 0 && token.StartsWith(wp.Prefix, StringComparison.Ordinal)
+                ? token[wp.Prefix.Length..]
+                : token;
+            return new TokenPiece(id, token, wpWord, false);
+        }
         if (_spaceMark is not null)
         {
             return new TokenPiece(id, token, Encoding.UTF8.GetString(MarkedBytes(token)), false);
@@ -709,6 +851,10 @@ public sealed class HfTokenizer
     /// </summary>
     public byte[] DecodeBytes(IReadOnlyList<int> ids, bool skipSpecialTokens)
     {
+        if (_wordPiece is not null)
+        {
+            return Encoding.UTF8.GetBytes(DecodeText(ids, skipSpecialTokens));
+        }
         var bytes = new List<byte>();
         foreach (int id in ids)
         {
@@ -735,9 +881,34 @@ public sealed class HfTokenizer
     }
 
     /// <summary>Decodes to text through <see cref="DecodeBytes"/>; invalid
-    /// UTF-8 (a sequence cut mid-character) becomes U+FFFD.</summary>
-    public string DecodeText(IReadOnlyList<int> ids, bool skipSpecialTokens = true) =>
-        Encoding.UTF8.GetString(DecodeBytes(ids, skipSpecialTokens));
+    /// UTF-8 (a sequence cut mid-character) becomes U+FFFD. WordPiece joins
+    /// its tokens instead: spaces between words, "##" fused, punctuation
+    /// tidied.</summary>
+    public string DecodeText(IReadOnlyList<int> ids, bool skipSpecialTokens = true)
+    {
+        if (_wordPiece is { } wp)
+        {
+            var tokens = new List<string>();
+            foreach (int id in ids)
+            {
+                if (_addedById.TryGetValue(id, out var added))
+                {
+                    if (!(added.IsSpecial && skipSpecialTokens))
+                    {
+                        tokens.Add(added.Content);
+                    }
+                    continue;
+                }
+                if (id < 0 || id >= _tokensById.Length || _tokensById[id] is null)
+                {
+                    throw new TokenizerException($"cannot decode id {id}");
+                }
+                tokens.Add(_tokensById[id]);
+            }
+            return wp.Decode(tokens, cleanup: true);
+        }
+        return Encoding.UTF8.GetString(DecodeBytes(ids, skipSpecialTokens));
+    }
 
     /// <summary>Whether an id is a special added token.</summary>
     public bool IsSpecial(int id) => _specialIds.Contains(id);
