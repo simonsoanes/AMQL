@@ -20,6 +20,8 @@ public sealed class UpdateTests
         Assert.Equal("main", req.Ref);
         Assert.Equal(10, req.DrainMinutes);
         Assert.Empty(req.Nodes);
+        // No explicit stage: prep names it by the commit being built (never the running dir).
+        Assert.Empty(req.Stage);
     }
 
     [Fact]

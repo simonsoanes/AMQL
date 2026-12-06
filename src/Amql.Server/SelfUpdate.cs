@@ -156,7 +156,7 @@ internal static class SelfUpdate
             if (req.Mode is "full" or "prep")
             {
                 run.Phase = "prep";
-                run.Say($"prep: ref={req.Ref} repo={req.Repo} stage={req.Stage}");
+                run.Say($"prep: ref={req.Ref} repo={req.Repo} stage={(string.IsNullOrEmpty(req.Stage) ? "(auto: commit-named)" : req.Stage)}");
                 await PrepAsync(run, req);
                 run.TargetBuild = ReadStagedBuild(req.Stage);
                 run.Say($"prep done; staged build {run.TargetBuild ?? "(unknown)"}");
@@ -236,12 +236,35 @@ internal static class SelfUpdate
         {
             throw new InvalidOperationException("prep needs 'repo' (the AMQL checkout) or AMQL_REPO_DIR");
         }
+        // Fetch and check out first so the default stage can be named by the exact commit
+        // being built. A commit-named directory is never the one the live server executes
+        // from, so publishing the new apphost over it cannot fail with ETXTBSY — the old
+        // default (BaseDirectory/../amql-new) resolved back to the running dir itself.
+        string bootLog = Path.Combine(Path.GetTempPath(), $"amql-prep-{Guid.NewGuid():N}.log");
+        await Run(run, bootLog, "git", $"-C \"{req.Repo}\" fetch origin", req.Repo);
+        await Run(run, bootLog, "git", $"-C \"{req.Repo}\" checkout {req.Ref}", req.Repo);
+        await Run(run, bootLog, "git", $"-C \"{req.Repo}\" pull --ff-only", req.Repo);
+        string commit = (await Capture("git", $"-C \"{req.Repo}\" rev-parse --short HEAD", req.Repo)).Trim();
+        if (string.IsNullOrEmpty(req.Stage))
+        {
+            string parent = Path.GetDirectoryName(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))
+                ?? AppContext.BaseDirectory;
+            req.Stage = Path.Combine(parent, $"amql-{commit}");
+            // A same-commit rebuild would otherwise land on the running dir again.
+            string running = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+            if (Path.GetFullPath(req.Stage).TrimEnd(Path.DirectorySeparatorChar) == running)
+            {
+                req.Stage += "-r" + DateTimeOffset.UtcNow.ToString("HHmmss");
+            }
+            run.Say($"stage: {req.Stage} (named by commit {commit})");
+        }
         Directory.CreateDirectory(req.Stage);
         string log = Path.Combine(req.Stage, "build.log");
-        await Run(run, log, "git", $"-C \"{req.Repo}\" fetch origin", req.Repo);
-        await Run(run, log, "git", $"-C \"{req.Repo}\" checkout {req.Ref}", req.Repo);
-        await Run(run, log, "git", $"-C \"{req.Repo}\" pull --ff-only", req.Repo);
-        string commit = (await Capture("git", $"-C \"{req.Repo}\" rev-parse --short HEAD", req.Repo)).Trim();
+        if (File.Exists(bootLog))
+        {
+            File.Copy(bootLog, log, overwrite: true);
+            File.Delete(bootLog);
+        }
         await File.WriteAllTextAsync(Path.Combine(req.Stage, "build-info.json"),
             JsonSerializer.Serialize(new { commit, @ref = req.Ref, built = DateTimeOffset.UtcNow.ToString("O") }));
         // Point the native build at the shared cluster cache so an unchanged native tree is
@@ -497,14 +520,17 @@ internal static class SelfUpdate
 
 /// <summary>The body of <c>POST /amql/update</c>.</summary>
 /// <param name="Mode">"full" (prep + coordinate + replace), "prep" (build only), "replace" (drain + swap from a built stage).</param>
-/// <param name="Stage">The directory the new binaries are built into / read from (shared by the nodes).</param>
 /// <param name="Ref">The git ref to update to (full/prep).</param>
 /// <param name="Repo">The AMQL checkout to build from (full/prep; or AMQL_REPO_DIR).</param>
 /// <param name="Nodes">The other servers' base URLs to update first, in order (the coordinator goes last).</param>
 /// <param name="DrainMinutes">How long to wait for requests in flight before replacing.</param>
-internal sealed record UpdateRequest(string Mode, string Stage, string Ref, string? Repo, string Dotnet,
+internal sealed record UpdateRequest(string Mode, string Ref, string? Repo, string Dotnet,
     IReadOnlyList<string> Nodes, double DrainMinutes, string? ApiKey)
 {
+    /// <summary>The staging directory. Empty means "name it by the commit being built"
+    /// (resolved during prep), which can never collide with the running server's own dir.</summary>
+    public string Stage { get; set; } = "";
+
     public static UpdateRequest Parse(JsonElement body, string? apiKey)
     {
         string Str(string name, string fallback) =>
@@ -514,10 +540,13 @@ internal sealed record UpdateRequest(string Mode, string Stage, string Ref, stri
         {
             throw new ApiException(400, "'mode' is full, prep or replace", param: "mode");
         }
-        string stage = Str("stage", Path.Combine(AppContext.BaseDirectory, "..", "amql-new"));
-        stage = Path.GetFullPath(stage);
+        string stage = Str("stage", "");
+        if (stage.Length > 0)
+        {
+            stage = Path.GetFullPath(stage);
+        }
         string repo = Str("repo", Environment.GetEnvironmentVariable("AMQL_REPO_DIR") ?? "");
-        string dotnet = Str("dotnet", Environment.GetEnvironmentVariable("AMQL_DOTNET") ?? "dotnet");
+        string dotnet = Str("dotnet", DefaultDotnet());
         var nodes = new List<string>();
         if (body.TryGetProperty("nodes", out var ns) && ns.ValueKind == JsonValueKind.Array)
         {
@@ -534,6 +563,22 @@ internal sealed record UpdateRequest(string Mode, string Stage, string Ref, stri
         {
             throw new ApiException(400, "'drain_minutes' is between 0 and 120", param: "drain_minutes");
         }
-        return new UpdateRequest(mode, stage, Str("ref", "main"), repo.Length > 0 ? repo : null, dotnet, nodes, drain, apiKey);
+        return new UpdateRequest(mode, Str("ref", "main"), repo.Length > 0 ? repo : null, dotnet, nodes, drain, apiKey) { Stage = stage };
+    }
+
+    /// <summary>The dotnet to build with: an explicit AMQL_DOTNET, else the user-local SDK
+    /// (~/.dotnet, which carries the .NET 11 the projects target), else PATH. The system
+    /// dotnet may be an older SDK that cannot target net11.0 (NETSDK1045).</summary>
+    private static string DefaultDotnet()
+    {
+        string? env = Environment.GetEnvironmentVariable("AMQL_DOTNET");
+        if (!string.IsNullOrEmpty(env))
+        {
+            return env;
+        }
+        string home = Environment.GetEnvironmentVariable("HOME")
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string local = Path.Combine(home, ".dotnet", "dotnet");
+        return File.Exists(local) ? local : "dotnet";
     }
 }
