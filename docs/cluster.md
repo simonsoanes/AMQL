@@ -140,8 +140,8 @@ reads, sends). The queue pair underneath is `VerbsQueuePair` on Linux or
   `DllGetClassObject(IID_IND2Provider)`. The ND2 interfaces are called through
   their vtables, with slot numbers from `ndspi.h`.
 - **The adapter** is the one that owns the local address of the link's TCP
-  connection. So connect to the peer's address on the RDMA network (e.g.
-  `198.18.1.x`), not its name on another network.
+  connection. So connect to the peer's address on the RDMA network, not its
+  name on another network.
 - **Connecting.** ND connects queue pairs through its own connection manager,
   so the TCP listener's node also opens an ND listener and puts its port in
   its Hello. The other node dials it.

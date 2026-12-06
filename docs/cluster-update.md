@@ -25,11 +25,11 @@ build.
 {
   "mode": "full",
   "ref": "main",
-  "repo": "/home/simon/AMQL",
-  "stage": "/mnt/cluster/amql-new",
-  "nodes": ["http://198.18.1.96:8010"],
+  "repo": "<path to the AMQL checkout>",
+  "stage": "<shared>/amql-new",
+  "nodes": ["http://<node>:8010"],
   "drain_minutes": 10,
-  "dotnet": "/home/simon/.dotnet/dotnet"
+  "dotnet": "<path to dotnet>"
 }
 ```
 
@@ -51,14 +51,14 @@ build.
    `git fetch` + `checkout <ref>` + `pull --ff-only`, compile the native library
    (`native/amql_cuda/build-cuda.sh`), publish `Amql.Cli` and `Amql.Server` self-contained
    into `stage`, copy `libamql_cuda.so` beside them, and write `stage/build-info.json`
-   (the commit). The build log is `stage/build.log`. DGX-02 has no SDK, so it never builds;
+   (the commit). The build log is `stage/build.log`. A node without the SDK never builds;
    it reads the staged binaries the coordinator built.
 
    **CUDA build cache.** `build-cuda.sh` reuses a compiled `libamql_cuda.so` whose native
    sources, script, `nvcc` and arch match (a hash key), skipping the ~15-minute compile when
    an update does not touch the native tree — prep then takes ~30 s instead of ~15 min.
    `AMQL_CACHE_SOURCE` (read) and `AMQL_CACHE_DEST` (write) name the cache, defaulting to
-   `/mnt/cluster/AMQL-cache` on the shared mount so both nodes and future builds reuse it;
+   `<shared>/AMQL-cache` on the shared mount so both nodes and future builds reuse it;
    the launcher and `scripts/cluster-update.sh` export them and create the folder. A changed
    native tree compiles once and repopulates the cache.
 
@@ -106,39 +106,39 @@ both holders allows; there is no way to replace both holders of a shard without 
 Plan such updates for a quiet moment, or accept the brief `503 model_waiting_for_cluster`
 while the cluster reforms.
 
-## Standard procedure for the DGX cluster
+## Standard procedure for a two-node cluster
 
-Both nodes run from the shared NAS (`/mnt/cluster/amql`), local model stores (`/models`),
-cluster endpoints on the 100G fabric. gx10-4385 has the SDK and `nvcc`; DGX-02 does not.
-The router fails traffic over automatically (both nodes down → cloud).
+A typical layout: both nodes run from a shared mount (`<shared>/amql`), each has a local
+model store, and the cluster endpoints are on the fast fabric. Only the coordinator needs
+the .NET SDK and `nvcc`; the other node runs what it builds.
 
-Trigger the whole rolling update from gx10-4385 (the coordinator), updating DGX-02 first:
+Trigger the whole rolling update from the coordinator, which updates the other node first:
 
 ```bash
-KEY=$(cat /mnt/cluster/amql/test-secret.txt)
-curl -s -X POST http://198.18.1.102:8010/amql/update \
+KEY=<the cluster's API key>
+curl -s -X POST http://<coordinator>:8010/amql/update \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{
         "mode": "full",
         "ref": "main",
-        "repo": "/home/simon/AMQL",
-        "stage": "/mnt/cluster/amql-new",
-        "nodes": ["http://198.18.1.96:8010"],
+        "repo": "<path to the AMQL checkout>",
+        "stage": "<shared>/amql-new",
+        "nodes": ["http://<node>:8010"],
         "drain_minutes": 10,
-        "dotnet": "/home/simon/.dotnet/dotnet"
+        "dotnet": "<path to dotnet>"
       }'
 ```
 
 Watch it:
 
 ```bash
-curl -s http://198.18.1.102:8010/amql/update -H "Authorization: Bearer $KEY" | python3 -m json.tool
+curl -s http://<coordinator>:8010/amql/update -H "Authorization: Bearer $KEY" | python3 -m json.tool
 ```
 
 `scripts/cluster-update.sh` wraps this (it reads the key and the node list). After the run
 reports `done`, both nodes are on the new build with their models restored. The canonical
-`/mnt/cluster/amql` still holds the previous build until you promote the stage over it
-(`rsync -a /mnt/cluster/amql-new/ /mnt/cluster/amql/`) — do that once both nodes are verified,
+`<shared>/amql` still holds the previous build until you promote the stage over it
+(`rsync -a <shared>/amql-new/ <shared>/amql/`) — do that once both nodes are verified,
 so a later plain restart uses the new build. The nodes keep running from `amql-new` until
 then (the binaries are identical).
 
@@ -166,8 +166,8 @@ would otherwise race — `AMQL_PREDECESSOR_PID`); and prep's final chmod must ru
   apphost holds its executable open (`ETXTBSY`), so publishing into the running directory
   fails. After an update the nodes run *from the stage*; the next update therefore uses a
   **fresh stage directory** (e.g. `amql-new2`, `amql-new3`), or you promote the stage over
-  the canonical `/mnt/cluster/amql` and restart the nodes from there first. The canonical
-  promotion (`rsync -a <stage>/ /mnt/cluster/amql/`) is safe while the nodes run from the
+  the canonical `<shared>/amql` and restart the nodes from there first. The canonical
+  promotion (`rsync -a <stage>/ <shared>/amql/`) is safe while the nodes run from the
   stage, and makes a later plain restart use the new build.
 - **One update at a time per node**: a second `POST /amql/update` while one runs answers
   `409 update_in_progress`.
@@ -180,8 +180,8 @@ would otherwise race — `AMQL_PREDECESSOR_PID`); and prep's final chmod must ru
   **not** replace itself (it reports `failed` and clears `draining`); raise the timeout for
   long generations.
 - **Successor fails to start**: the predecessor has already drained and stopped. The node is
-  down until restarted by hand (`bash /mnt/cluster/amql/start-amql-node.sh <fabric-ip>` with
-  `MODEL_STORE=/models`). The stage is validated (an `amql-server` must exist) before draining
+  down until restarted by hand (`bash <shared>/amql/start-amql-node.sh <fabric-ip>` with
+  `MODEL_STORE=<model store>`). The stage is validated (an `amql-server` must exist) before draining
   to make this unlikely; keep a known-good build to fall back to.
 - The state file restores the models that were **loaded**; a model that was listed but
   unloaded stays unloaded (as the state file records `wanted`).
