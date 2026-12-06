@@ -678,6 +678,9 @@ public sealed record GenerationResult(string Text, string FinishReason, int Prom
     /// round removed (what the reply had to say, once).</summary>
     public string? Looped { get; init; }
 
+    /// <summary>Prompt tokens whose state was reused from an earlier request rather than prefilled.</summary>
+    public int CachedTokens { get; init; }
+
     /// <summary>The generated token ids (stop token excluded).</summary>
     public IReadOnlyList<int> Tokens { get; init; } = Array.Empty<int>();
 
@@ -1373,6 +1376,9 @@ internal sealed partial class GenerationRun
     private IReadOnlyList<double>? _prior;
 
     public int[] Prompt { get; }
+
+    /// <summary>How many of <see cref="Prompt"/>'s tokens were reused rather than prefilled.</summary>
+    public int CachedTokens { get; set; }
 
     /// <summary>The prompt's images.</summary>
     public IReadOnlyList<PromptImage> Images => _p.Images ?? [];
@@ -2109,6 +2115,7 @@ internal sealed partial class GenerationRun
         }
         return new GenerationResult(text, finish, Prompt.Length, _generated.Count)
         {
+            CachedTokens = CachedTokens,
             Tokens = _generated.ToList(),
             Logprobs = _logprobs,
             Perplexity = perplexity,
@@ -3198,6 +3205,7 @@ internal sealed partial class BatchScheduler : IDisposable
         ReusedTokens += reused;
         PrefilledTokens += prompt.Length - reused;
         job.Run.Trace?.Cached(reused);
+        job.Run.CachedTokens = reused;
         if (fromDisk)
         {
             RestoredTokens += reused;

@@ -906,6 +906,7 @@ public static class ServerApp
         ["prompt_tokens"] = r.PromptTokens,
         ["completion_tokens"] = r.CompletionTokens,
         ["total_tokens"] = r.PromptTokens + r.CompletionTokens,
+        ["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = r.CachedTokens },
     }, r);
 
     /// <summary>Usage with the vote's report, an extension, when one was asked for (see <see cref="AnswerVote"/>).</summary>
@@ -1017,6 +1018,7 @@ public static class ServerApp
                 ["input_tokens"] = result.PromptTokens,
                 ["output_tokens"] = result.CompletionTokens,
                 ["total_tokens"] = result.PromptTokens + result.CompletionTokens,
+                ["input_tokens_details"] = new JsonObject { ["cached_tokens"] = result.CachedTokens },
             }, result),
         };
         string StatusOf(GenerationResult r, ReplyParser reply) =>
