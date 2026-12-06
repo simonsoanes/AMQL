@@ -2277,6 +2277,40 @@ public sealed partial class GpuEngine : IDisposable
         }
     }
 
+    /// <summary>Frees what a sequence needs only while it generates: the recurrent-state
+    /// snapshots its verify passes write (several copies of every Gated DeltaNet layer's
+    /// state). A sequence kept for its prefix needs its state at the mark, not these;
+    /// the next verify allocates them again.</summary>
+    public void Slim(GpuSequence seq)
+    {
+        if (seq.SnapRows == 0 || _shard is not null)
+        {
+            return;
+        }
+        Check(Native.amqe_sync(_engine), "slim");
+        void FreeAll(IntPtr[]? ptrs)
+        {
+            if (ptrs is null)
+            {
+                return;
+            }
+            for (int i = 0; i < ptrs.Length; i++)
+            {
+                if (ptrs[i] != IntPtr.Zero)
+                {
+                    Free(ptrs[i]);
+                    ptrs[i] = IntPtr.Zero;
+                }
+            }
+        }
+        FreeAll(seq.SnapState);
+        FreeAll(seq.SnapConv);
+        FreeAll(seq.SnapNgramTok);
+        FreeAll(seq.SnapNgramConv);
+        seq.SnapRows = 0;
+        _graphReady = false;
+    }
+
     /// <summary>Room for a verify's recurrent state after each of
     /// <paramref name="rows"/> rows.</summary>
     private void EnsureSnapshots(GpuSequence seq, int rows)

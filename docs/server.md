@@ -623,9 +623,22 @@ prefills only the rest.
 - **Kept by time and memory, not by count.** Every finished sequence is kept, so any number of conversations
   pick up where they left off, until it has sat unused for `--kv-idle` seconds (default 300) or the device
   needs the memory. By default the cache is **dynamic**: it grows into whatever GPU memory is free beyond
-  `--kv-gpu-reserve` GiB (default 4) kept for active work, and releases least-recently-used sequences as active
+  `--kv-gpu-reserve` GiB kept for active work, and releases least-recently-used sequences as active
   work takes it — so a server with memory to spare (a DGX) keeps many more prompts warm, and one under load
-  gives the memory back. `--kv-gpu-budget N` sets a hard cap instead (N GiB; 0, the default, is dynamic). Each
+  gives the memory back. The reserve defaults to a quarter of the memory free once the model loaded, at least
+  1 GiB and at most 4 GiB. A fixed 4 GiB kept nothing for Qwen4-35B-A3B on a 32 GB card, which has about 2 GB
+  free after loading, so every turn read its whole conversation again. A request that needs more memory than
+  is free still evicts kept prefixes first. A kept sequence also drops its verify snapshots (several copies of
+  every Gated DeltaNet layer's state, most of a hybrid model's sequence) until it generates again.
+
+  Time to first token for Qwen4-35B-A3B (NVFP4 GPTQ) on an RTX 5090, streaming, before and after that change:
+
+  | Request | Before | After |
+  |---|---|---|
+  | Short question, new conversation | 95 ms | 63 ms |
+  | Next turn of a short conversation | 98 ms | 40 ms |
+  | Next turn after an 8K-token history | 1,163 ms | 54 ms |
+  | 8K-token prompt, new conversation | 1,144 ms | 1,076 ms | `--kv-gpu-budget N` sets a hard cap instead (N GiB; 0, the default, is dynamic). Each
   holds its KV cache at its capacity: about 2.3 GiB at 32k positions on the 4B (KV is f32, 64 KiB a token, plus
   the drafter's 8 KiB), 150 MiB for a 1.7k-token prompt on the 0.8B. `--kv-idle 0` keeps them until the memory
   is needed.

@@ -2229,6 +2229,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private readonly int? _turnStart, _userRole, _resultStart, _replyStart;
     private GpuSequence? _priorSeq;
     private KvPaging _paging = KvPaging.Defaults;
+    private readonly long _freeAfterLoad;   // device memory free once the model was on it (auto reserve)
     private KvPageStore? _store;
     private Action<string>? _log;
     private long _lastHousekeep;
@@ -2325,6 +2326,7 @@ internal sealed partial class BatchScheduler : IDisposable
     public BatchScheduler(GpuEngine engine, TextGenerator g, IReadOnlyList<IEntailAdapter> adapters, Func<int[], int[]?>? priorPrompt)
     {
         _engine = engine;
+        _freeAfterLoad = CudaShim.Enabled ? GpuEngine.DeviceMemory().Free : long.MaxValue;
         _g = g;
         _adapters = adapters;
         _priorPrompt = priorPrompt;
@@ -3340,7 +3342,13 @@ internal sealed partial class BatchScheduler : IDisposable
     {
         if (PrefixReuse && _held.ContainsKey(seq) && seq.MarkedAt > 0)
         {
-            // Kept for the next requests while it fits the GPU budget.
+            // Kept for the next requests while it fits the GPU budget, without what only
+            // generating needs (the verify snapshots: most of a hybrid model's sequence).
+            Device(() =>
+            {
+                _engine.Slim(seq);
+                return 0;
+            });
             _free.Add(seq);
             _usedAt[seq] = DateTime.UtcNow;
             TrimToBudget();
@@ -3396,7 +3404,8 @@ internal sealed partial class BatchScheduler : IDisposable
         // The dynamic free-memory check is a GPU one; a CPU server keeps to the hard cap and idle.
         bool gpu = CudaShim.Enabled;
         long free = gpu ? GpuEngine.DeviceMemory().Free : long.MaxValue;
-        while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && free < _paging.GpuReserveBytes)))
+        long reserve = _paging.ReserveFor(_freeAfterLoad);
+        while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && free < reserve)))
         {
             var oldest = _free[0];
             long bytes = _engine.DeviceBytes(oldest);

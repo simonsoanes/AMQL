@@ -233,7 +233,7 @@
                             <TextBlock Text="Prompt prefix cache" Style="{StaticResource SectionTitle}" Margin="0,16,0,4"/>
                             <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8" TextWrapping="Wrap"
                                        Text="Kept finished prompts reuse their prefix, for a lower time-to-first-token. By default the cache grows into free GPU memory beyond the reserve and releases it under load; a hard budget caps it instead. The disk tier (above) keeps evicted large prompts restorable rather than re-prefilled."/>
-                            <TextBlock Text="GPU reserve GiB — free memory kept for active work (empty: 4)" Margin="0,4,0,4"/>
+                            <TextBlock Text="GPU reserve GiB — free memory kept for active work (empty: auto, up to 4)" Margin="0,4,0,4"/>
                             <TextBox x:Name="KvGpuReserveBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
                                      ToolTip="--kv-gpu-reserve: the dynamic prefix cache leaves this much GPU memory free for active prompts; kept prompts leave, least recently used first, while free memory is below it"/>
                             <TextBlock Text="GPU budget GiB — hard cap (empty: dynamic, grows into free memory)" Margin="0,12,0,4"/>

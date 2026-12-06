@@ -23,8 +23,17 @@ public sealed record KvPaging
     /// <summary>Device memory the prefix cache leaves free for active work (a prompt's
     /// scratch and growing caches, the dense decode cache, a safety margin) when its budget
     /// is dynamic (<see cref="GpuBudgetBytes"/> 0). Kept sequences leave, least recently used
-    /// first, while free memory is below this.</summary>
-    public long GpuReserveBytes { get; init; } = 4L << 30;
+    /// first, while free memory is below this. -1 (the default) is auto: a quarter of the
+    /// memory free once the model loaded, at least 1 GiB and at most 4 GiB. A fixed 4 GiB kept
+    /// no prefix at all for a model that fills most of its GPU (Qwen4-35B-A3B on a 32 GB card
+    /// leaves about 2 GB), so every turn read its whole conversation again. A request that
+    /// needs more than is free still evicts kept prefixes first (BatchScheduler.Reserve).</summary>
+    public long GpuReserveBytes { get; init; } = -1;
+
+    /// <summary>The reserve in force: <see cref="GpuReserveBytes"/>, or auto's given the
+    /// device memory free after the model loaded.</summary>
+    public long ReserveFor(long freeAfterLoad) =>
+        GpuReserveBytes >= 0 ? GpuReserveBytes : Math.Clamp(Math.Max(0, freeAfterLoad) / 4, 1L << 30, 4L << 30);
 
     /// <summary>The disk tier's folder for this model, or null with the disk tier off.</summary>
     public string? DiskDir { get; init; }

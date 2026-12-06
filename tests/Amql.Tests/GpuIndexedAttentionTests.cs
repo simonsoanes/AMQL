@@ -332,6 +332,56 @@ public sealed class GpuIndexedAttentionTests : IDisposable
     }
 
     /// <summary>A verify of four rows across a block boundary, accepting two, then steps.</summary>
+    /// <summary>A sequence slimmed while kept (its verify snapshots freed), rewound to its mark
+    /// and verified again gives what one never slimmed gives.</summary>
+    [Fact]
+    public void Slimmed_Sequence_Verifies_After_Rewind()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        using var container = Vindex3Container.Open(IndexedFixture.Encode(dir));
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        using var session = new DecodeSession(plan, store) { ExactGpuPrefill = true };
+        var engine = session.DeviceEngine()!;
+        engine.ExactPrefill = true;
+        var prompt = IndexedFixture.Prompt(42);
+        var rows = IndexedFixture.Prompt(4, salt: 3);
+        float[][] Run(bool slim)
+        {
+            var seq = engine.NewSequence();
+            try
+            {
+                engine.Prefill(seq, prompt.AsSpan(0, 30));
+                engine.Mark(seq);
+                engine.Prefill(seq, prompt.AsSpan(30));
+                engine.Verify(seq, rows);   // allocates the snapshots
+                engine.Accept(seq, 1);
+                if (slim)
+                {
+                    engine.Slim(seq);
+                }
+                engine.Rewind(seq);
+                engine.Prefill(seq, prompt.AsSpan(30));
+                engine.Verify(seq, rows);
+                return Enumerable.Range(0, 4).Select(r => engine.HostLogits(r).ToArray()).ToArray();
+            }
+            finally
+            {
+                engine.Release(seq);
+            }
+        }
+        var kept = Run(slim: false);
+        var slimmed = Run(slim: true);
+        for (int r = 0; r < 4; r++)
+        {
+            Assert.Equal(kept[r], slimmed[r]);
+        }
+    }
+
     [Fact]
     public void Verify_And_Accept_Match_Steps()
     {
