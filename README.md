@@ -46,12 +46,11 @@ that can be grafted to any model to add various capabilities.
 
 ## What it runs today
 
-All of this runs on one AMD Threadripper and NVIDIA RTX 5090 workstation, and on a
-two-node DGX Spark cluster.
+The figures below were measured on an AMD Threadripper and NVIDIA RTX 5090 workstation.
 
-- **Qwen4-35B-A3B in production.** The released Qwen4 (256 routed experts, block-sparse
-  attention, a four-stream gated residual and a 38 GiB hashed n-gram table) is served by
-  `amql-server` from an NVFP4 GPTQ container on a single RTX 5090: ~155 tok/s decode,
+- **Qwen4-35B-A3B, production grade.** The released Qwen4 (256 routed experts, block-sparse
+  attention, a four-stream gated residual and a 38 GiB hashed n-gram table) runs in
+  `amql-server` from an NVFP4 GPTQ container; on one RTX 5090: ~155 tok/s decode,
   8,272 tok/s prefill at 4K tokens, its MTP drafter batched across concurrent replies
   (155 to 222 tok/s for three), and a prompt-prefix cache that starts the next turn of an
   8K conversation in 54 ms ([docs](docs/gpu-performance.md#qwen4-35b-a3b)).

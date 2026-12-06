@@ -45,8 +45,7 @@ took (`ClusterCapabilities.Describe()`).
   re-probes their cluster nodes on a timer ([amql-studio.md](amql-studio.md)).
 
 The same build runs on Windows and on Linux (x64 and arm64, DGX Spark / GB10
-included), and as a container image ([server.md](server.md)). A two-node DGX Spark
-cluster on a 100 Gb fabric runs it with rolling updates.
+included), and as a container image ([server.md](server.md)).
 
 NCCL is not used. cuFile is the one NVIDIA library involved, and it is
 optional: the nvidia-fs kernel driver only talks to cuFile, so there is no

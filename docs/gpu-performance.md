@@ -128,8 +128,8 @@ from the pages linked; see each for how they were measured and what was compared
 
 The released Qwen4 (`qwen4_moe`): 40 layers (30 Gated DeltaNet, 10 block-sparse
 attention), 256 routed experts (top 8) and a shared expert, a four-stream gated
-residual, and a hashed n-gram embedding whose BF16 table alone is 38 GiB. AMQL runs it
-as a production service on one RTX 5090 from an NVFP4 GPTQ container
+residual, and a hashed n-gram embedding whose BF16 table alone is 38 GiB. The figures
+here are for one RTX 5090 and an NVFP4 GPTQ container
 ([nvfp4-moe-perf.md](nvfp4-moe-perf.md), [qwen4-device-tp.md](qwen4-device-tp.md)).
 
 - **The n-gram table does not fit beside the model**, so it is pinned in host memory
