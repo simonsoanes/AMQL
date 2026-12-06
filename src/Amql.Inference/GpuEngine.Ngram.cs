@@ -32,6 +32,9 @@ public sealed partial class GpuEngine
     /// <summary>Keep every n-gram table on the host whatever its size (tests).</summary>
     public static bool NgramTablesOnHost { get; set; }
 
+    private WeightLoader? _ngWeightSource;
+    private readonly List<IntPtr> _ngPinned = [];   // pinned, device-mapped host tables (freed with the engine)
+
     /// <summary>True when an n-gram table is read from the host each pass: steps then run uncaptured.</summary>
     private bool NgramOnHost => _ngWeights is not null;
 
@@ -50,9 +53,10 @@ public sealed partial class GpuEngine
         public required IntPtr Sizes { get; init; }       // heads int64 vocab sizes
         public required IntPtr Offsets { get; init; }     // heads int64 table offsets
         public required IntPtr ShardStarts { get; init; } // shards int64 first rows
-        public required IntPtr Tables { get; init; }       // device shards, or zero when OnHost
-        public bool OnHost { get; init; }
-        public required int WType { get; init; }          // the table's stored form (0 BF16, 1 f32)
+        public required IntPtr Tables { get; init; }      // the shards' addresses (device or mapped host)
+        public bool OnHost { get; set; }                  // read by the host each pass (steps uncaptured)
+        public int WType { get; set; } = -1;              // the rows' form (amqe_ngram_row_bytes): 0 BF16, 1 f32, 5 Q8, 6 NVFP4
+        public string Placement { get; set; } = "";       // where the table went, for the load report
         public long TokBytes { get; init; }               // (n-1) ints
         public long ConvBytes { get; init; }              // (kernel-1)·n · width floats
         public int N { get; init; }
@@ -74,34 +78,9 @@ public sealed partial class GpuEngine
             throw new UnsupportedOperatorException($"n-gram size {n} outside the device hash (2 to 16)");
         }
         var layout = NgramHashing.For(surface, op.PleIndex);
-        long tableBytes = 0;
-        bool narrow = false;
-        foreach (var shard in op.Shards)
-        {
-            tableBytes += weights.Rows.RowsOf(shard) * op.RowWidth * 2L;
-            narrow |= weights.DtypeOf(shard) is not (Dtype.BF16 or Dtype.F32);
-        }
-        bool onHost = NgramTablesOnHost || narrow || tableBytes > DeviceMemory().Free / 2;
-        var tables = new IntPtr[op.Shards.Count];
-        int wType = onHost ? 1 : -1;
-        for (int s = 0; !onHost && s < op.Shards.Count; s++)
-        {
-            long rows = weights.Rows.RowsOf(op.Shards[s]);
-            var m = Matrix(weights, op.Shards[s], checked((int)rows), op.RowWidth);
-            if (wType < 0)
-            {
-                wType = m.Type;
-            }
-            else if (m.Type != wType)
-            {
-                throw new UnsupportedOperatorException("n-gram table shards in two stored forms");
-            }
-            tables[s] = m.Ptr;
-        }
-        if (onHost)
-        {
-            _ngWeights = weights;
-        }
+        // The table itself is placed after every other weight (PlaceNgramTables), when the
+        // device's free memory says what is left for it.
+        _ngWeightSource = weights;
         _ngHeads = Math.Max(_ngHeads, heads);
         _ngEmbedDim = Math.Max(_ngEmbedDim, surface.EmbedDim);
         int width = op.Width;
@@ -118,9 +97,7 @@ public sealed partial class GpuEngine
             Sizes = UploadLongs(layout.HeadVocabSizes),
             Offsets = UploadLongs(layout.HeadOffsets),
             ShardStarts = UploadLongs(op.ShardStarts.ToArray()),
-            Tables = onHost ? IntPtr.Zero : UploadPointers(tables),
-            OnHost = onHost,
-            WType = wType,
+            Tables = Alloc(op.Shards.Count * 8L),
             TokBytes = (n - 1) * 4L,
             ConvBytes = (long)(surface.ConvKernel - 1) * n * width * 4,
             N = n,

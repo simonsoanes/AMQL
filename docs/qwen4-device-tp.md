@@ -86,13 +86,36 @@ C# side (`GpuEngine.cs` + new partial `GpuEngine.Hyper.cs`):
   mark/rewind and verify/accept exactly as the GDN state and conv history are
   (`SnapState`/`SnapConv` pattern). Everything stays device-side so decode graphs
   capture as before.
-- An n-gram table that would take more than half the device's free memory, or is
-  stored 4-bit or 8-bit, stays in the container (the real Flash-Next's ~51B-parameter
-  table among them). The device still hashes; each pass the host waits for the ids,
-  reads just those rows (`WeightLoader.ReadRows`, one read per shard, widened to f32)
-  and uploads them in the gather kernel's layout. Those passes wait for the device
-  mid-way, so the engine's steps, verify passes and tensor-parallel segments run
-  uncaptured. `GpuEngine.NgramTablesOnHost` forces it (tests).
+- N-gram tables are placed after every other weight (`GpuEngine.NgramPlace.cs`):
+  1. **On the device** when they fit in the free memory less a reserve (4 GiB or an
+     eighth). On a unified-memory GPU (integrated, or pageable access through host page
+     tables, as on a DGX Spark) this is the only copy: nothing is loaded twice.
+  2. **Pinned in host memory, mapped into the device's address space**, when the host
+     has the room (`--ngram-pin auto`, the default; `on` pins whatever the host's free
+     memory says). The gather kernel (a warp a row) reads the rows over the bus inside
+     the captured step.
+  3. **Read from the container each pass** otherwise (`--ngram-pin off`, or when
+     pinning fails). The device still hashes; the host waits for the ids, reads just
+     those rows (`WeightLoader.ReadRows`) and uploads them. These passes wait for the
+     device mid-way, so steps, verify passes and tensor-parallel segments run uncaptured.
+     `GpuEngine.NgramTablesOnHost` forces it (tests).
+
+  `--ngram-format stored|q8|nvfp4` (`AMQL_NGRAM_FORMAT`) quantises the rows on the
+  device as they load, with no prepared copy: Q8 is a byte a value and an f32 scale a
+  row, and NVFP4 has the NVFP4 KV rows' layout (rows a multiple of 16 values). With the
+  stored form and `auto` pinning, a table that fits nowhere as stored tries Q8, then
+  NVFP4, before the slow path.
+
+  Qwen4-35B-A3B (NVFP4 GPTQ container, 38.1 GiB BF16 table) on an RTX 5090, pp512 / tg128:
+
+  | Table | Decode | Prefill |
+  |---|---|---|
+  | read from the container each pass | 95.3 tok/s | 7,343 tok/s |
+  | pinned, BF16 (38.1 GiB) | 155.5 tok/s | 7,561 tok/s |
+  | pinned, Q8 (21.5 GiB) | 156.3 tok/s | 7,702 tok/s |
+  | pinned, NVFP4 (11.9 GiB) | 153.9 tok/s | 7,703 tok/s |
+
+  Once the rows are read inside the step, the table's form does not change the speed.
 - MXFP8-stored projections (the NVFP4-QAD checkpoint's attention, GDN and indexer
   projections) stay MXFP8 on the engine: weight type 4, E4M3 bytes and an E8M0
   exponent per 32, decoded in registers by the GEMV and widened to BF16 for the

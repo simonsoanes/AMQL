@@ -37,6 +37,18 @@ public static class ServerOptions
         ("Server default (FP16)", ""), ("NVFP4 (4-bit, long contexts)", "nvfp4"), ("F32", "f32"),
     };
 
+    /// <summary>--ngram-pin.</summary>
+    public static readonly (string Label, string Value)[] NgramPins =
+    {
+        ("Auto (when there is room)", ""), ("Always", "on"), ("Never (read from disk each step)", "off"),
+    };
+
+    /// <summary>--ngram-format.</summary>
+    public static readonly (string Label, string Value)[] NgramFormats =
+    {
+        ("As stored", ""), ("Q8 (half the size)", "q8"), ("NVFP4 (4-bit)", "nvfp4"),
+    };
+
     /// <summary>A model's own GPU format.</summary>
     public static readonly (string Label, string Value)[] ModelFormats =
     {

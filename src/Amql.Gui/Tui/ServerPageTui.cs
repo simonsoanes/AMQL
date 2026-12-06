@@ -266,6 +266,10 @@ internal sealed partial class ServerPageTui : ITuiPage
                 "NVFP4/MXFP4 serve each container's GPTQ-rounded 4-bit copy, built beside it the first time."),
             new ChoiceField<string>("Prompt state (KV) format", ServerOptions.KvFormats, () => Profile.KvFormat, v => Profile.KvFormat = v,
                 "How a conversation is held in GPU memory. NVFP4 takes about a third of FP16's memory, for contexts past 256K."),
+            new ChoiceField<string>("Pin N-Gram tables", ServerOptions.NgramPins, () => Profile.NgramPin, v => Profile.NgramPin = v,
+                "An n-gram table (Qwen4's engram) too big for the GPU goes to pinned RAM the GPU reads directly, keeping decode fast. On a unified-memory GPU it is loaded once."),
+            new ChoiceField<string>("N-Gram table format", ServerOptions.NgramFormats, () => Profile.NgramFormat, v => Profile.NgramFormat = v,
+                "Quantise the n-gram table while loading: Q8 halves it, NVFP4 takes about a third."),
 
             new HeaderField("Serving behaviour", "Each of these turns off something the server does by default."),
         };

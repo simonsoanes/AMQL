@@ -87,6 +87,8 @@ public partial class ServerPage : UserControl
         VoteTemperatureBox.Text = Num(Profile.VoteTemperature);
         GpuFormatBox.SelectedItem = GpuFormatBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.GpuFormat) ?? GpuFormatBox.Items[0];
         KvFormatBox.SelectedItem = KvFormatBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.KvFormat) ?? KvFormatBox.Items[0];
+        NgramPinBox.SelectedItem = NgramPinBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.NgramPin) ?? NgramPinBox.Items[0];
+        NgramFormatBox.SelectedItem = NgramFormatBox.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == Profile.NgramFormat) ?? NgramFormatBox.Items[0];
         KvGpuReserveBox.Text = Num(Profile.KvGpuReserveGb);
         KvGpuBudgetBox.Text = Num(Profile.KvGpuBudgetGb);
         KvIdleBox.Text = Num(Profile.KvIdleSeconds);
@@ -138,6 +140,8 @@ public partial class ServerPage : UserControl
         Profile.VoteTemperature = Double(VoteTemperatureBox.Text);
         Profile.GpuFormat = (GpuFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
         Profile.KvFormat = (KvFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
+        Profile.NgramPin = (NgramPinBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
+        Profile.NgramFormat = (NgramFormatBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
         Profile.KvGpuReserveGb = Double(KvGpuReserveBox.Text);
         Profile.KvGpuBudgetGb = Double(KvGpuBudgetBox.Text);
         Profile.KvIdleSeconds = Double(KvIdleBox.Text);

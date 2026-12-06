@@ -37,6 +37,12 @@ public sealed class ServerProfile
     /// <summary>--kv-format: "" (the server's, FP16), "nvfp4" or "f32".</summary>
     public string KvFormat { get; set; } = string.Empty;
 
+    /// <summary>--ngram-pin: "" (auto), "on" or "off": "Pin N-Gram tables" in host memory when they do not fit on the GPU.</summary>
+    public string NgramPin { get; set; } = string.Empty;
+
+    /// <summary>--ngram-format: "" (as stored), "q8" or "nvfp4".</summary>
+    public string NgramFormat { get; set; } = string.Empty;
+
     /// <summary>--kv-gpu-reserve GiB: device memory the dynamic prefix cache leaves free for active
     /// work; null keeps the server's default (4). The cache grows into free memory beyond this.</summary>
     public double? KvGpuReserveGb { get; set; }

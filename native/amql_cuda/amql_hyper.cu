@@ -464,14 +464,53 @@ AMQE_EXPORT int amqe_ngram_hash(Engine* e, const int* tokens, void* histories, i
     return ok(cudaGetLastError());
 }
 
+// ── n-gram table rows ──────────────────────────────────────────────────────
+//
+// A table row (rowWidth values) is held as one of:
+//   0  BF16                    2 bytes a value
+//   1  f32                     4 bytes a value
+//   5  Q8: int8 codes, then an f32 scale (|max| / 127); padded to 16 bytes
+//   6  NVFP4: E2M1 codes two to a byte (low nibble first), an E4M3 scale per 16
+//      values, then an f32 scale (|max| / (448·6)); padded to 16 bytes (the
+//      NVFP4 KV row of one head)
+// The tables may be device memory or pinned host memory mapped into the
+// device's address space: the gather reads either inside a captured graph.
+
+constexpr int NG_BF16 = 0, NG_F32 = 1, NG_Q8 = 5, NG_NVFP4 = 6;
+
+__host__ __device__ __forceinline__ int ng4_scale_off(int w) { return ((w / 2 + w / 16) + 3) & ~3; }
+
+__host__ __device__ __forceinline__ long long ng_row_bytes(int w, int type)
+{
+    switch (type)
+    {
+        case NG_BF16: return 2LL * w;
+        case NG_F32: return 4LL * w;
+        case NG_Q8: return ((long long)w + 4 + 15) & ~15LL;
+        case NG_NVFP4: return ((long long)ng4_scale_off(w) + 4 + 15) & ~15LL;
+        default: return -1;
+    }
+}
+
+/// Bytes of one row of rowWidth values in table format type, or -1.
+AMQE_EXPORT long long amqe_ngram_row_bytes(int rowWidth, int type)
+{ AMQL_BIND_DEVICE();
+    if (rowWidth < 1) return -1;
+    if (type == NG_NVFP4 && rowWidth % 16 != 0) return -1;
+    return ng_row_bytes(rowWidth, type);
+}
+
 // Each hashed id's row, from whichever shard holds it, widened into the
 // embedding: out[(r·heads + h)·rowWidth ..] = table_shard(id)[id - start ..].
-template <typename WT>
+// A warp a row, its lanes on neighbouring values: a mapped host table is read
+// in whole PCIe transactions.
+template <int TYPE>
 __global__ void ngram_gather_kernel(const long long* ids, const void* const* tables, const long long* starts,
     int shards, int rows, int heads, int rowWidth, float* out)
 {
     pdl_wait();
-    long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    long long i = (blockIdx.x * (long long)blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
     if (i >= (long long)rows * heads) return;
     long long id = ids[i];
     int lo = 0, hi = shards - 1;
@@ -480,9 +519,30 @@ __global__ void ngram_gather_kernel(const long long* ids, const void* const* tab
         int mid = (lo + hi + 1) / 2;
         if (starts[mid] <= id) lo = mid; else hi = mid - 1;
     }
-    const WT* row = (const WT*)tables[lo] + (id - starts[lo]) * rowWidth;
+    const unsigned char* row = (const unsigned char*)tables[lo] + (id - starts[lo]) * ng_row_bytes(rowWidth, TYPE);
     float* o = out + i * rowWidth;
-    for (int c = 0; c < rowWidth; c++) o[c] = load1(row, c);
+    if constexpr (TYPE == NG_BF16)
+    {
+        for (int c = lane; c < rowWidth; c += 32) o[c] = __bfloat162float(((const __nv_bfloat16*)row)[c]);
+    }
+    else if constexpr (TYPE == NG_F32)
+    {
+        for (int c = lane; c < rowWidth; c += 32) o[c] = ((const float*)row)[c];
+    }
+    else if constexpr (TYPE == NG_Q8)
+    {
+        float s = *(const float*)(row + rowWidth);
+        for (int c = lane; c < rowWidth; c += 32) o[c] = (float)((const signed char*)row)[c] * s;
+    }
+    else
+    {
+        float s0 = *(const float*)(row + ng4_scale_off(rowWidth));
+        for (int c = lane; c < rowWidth; c += 32)
+        {
+            unsigned int code = (row[c >> 1] >> ((c & 1) << 2)) & 15u;
+            o[c] = e2m1_of(code) * e4m3_value(row[rowWidth / 2 + (c >> 4)]) * s0;
+        }
+    }
 }
 
 AMQE_EXPORT int amqe_ngram_gather(Engine* e, const long long* ids, const void* const* tables, int wType,
@@ -490,14 +550,128 @@ AMQE_EXPORT int amqe_ngram_gather(Engine* e, const long long* ids, const void* c
 { AMQL_BIND_DEVICE();
     if (rows < 1 || heads < 1 || shards < 1) return -100;
     long long count = (long long)rows * heads;
-    unsigned grid = (unsigned)((count + 255) / 256);
+    unsigned grid = (unsigned)((count * 32 + 255) / 256);
     switch (wType)
     {
-        case 0: launch(ngram_gather_kernel<__nv_bfloat16>, grid, 256, 0, e->stream, ids, tables, starts, shards, rows, heads, rowWidth, out); break;
-        case 1: launch(ngram_gather_kernel<float>, grid, 256, 0, e->stream, ids, tables, starts, shards, rows, heads, rowWidth, out); break;
+        case NG_BF16: launch(ngram_gather_kernel<NG_BF16>, grid, 256, 0, e->stream, ids, tables, starts, shards, rows, heads, rowWidth, out); break;
+        case NG_F32: launch(ngram_gather_kernel<NG_F32>, grid, 256, 0, e->stream, ids, tables, starts, shards, rows, heads, rowWidth, out); break;
+        case NG_Q8: launch(ngram_gather_kernel<NG_Q8>, grid, 256, 0, e->stream, ids, tables, starts, shards, rows, heads, rowWidth, out); break;
+        case NG_NVFP4:
+            if (rowWidth % 16 != 0) return -100;
+            launch(ngram_gather_kernel<NG_NVFP4>, grid, 256, 0, e->stream, ids, tables, starts, shards, rows, heads, rowWidth, out); break;
         default: return -100;
     }
     return ok(cudaGetLastError());
+}
+
+// BF16 rows into Q8 or NVFP4 rows, a warp a row (rowWidth ≤ 1024).
+template <int TYPE>
+__global__ void ngram_quantise_kernel(const __nv_bfloat16* src, unsigned char* dst, long long rows, int w)
+{
+    extern __shared__ float rowBuf[];   // a warp's row each
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    long long r = blockIdx.x * (long long)(blockDim.x >> 5) + warp;
+    if (r >= rows) return;
+    float* x = rowBuf + warp * w;
+    const __nv_bfloat16* in = src + r * w;
+    float am = 0.f;
+    for (int c = lane; c < w; c += 32)
+    {
+        float v = __bfloat162float(in[c]);
+        x[c] = v;
+        am = fmaxf(am, fabsf(v));
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    __syncwarp();
+    unsigned char* out = dst + r * ng_row_bytes(w, TYPE);
+    if constexpr (TYPE == NG_Q8)
+    {
+        float s = am / 127.f;
+        float inv = s > 0.f ? 1.f / s : 0.f;
+        for (int c = lane; c < w; c += 32)
+            ((signed char*)out)[c] = (signed char)max(-127, min(127, __float2int_rn(x[c] * inv)));
+        if (lane == 0) *(float*)(out + w) = s;
+    }
+    else
+    {
+        float s0 = am / (448.f * 6.f);
+        for (int b = lane; b < w / 16; b += 32)
+        {
+            const float* blk = x + b * 16;
+            float bm = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 16; j++) bm = fmaxf(bm, fabsf(blk[j]));
+            unsigned char sb = s0 > 0.f ? (unsigned char)__nv_cvt_float_to_fp8(bm / 6.f / s0, __NV_SATFINITE, __NV_E4M3) : 0;
+            float s = e4m3_value(sb) * s0;
+            float inv = s > 0.f ? 1.f / s : 0.f;
+            #pragma unroll
+            for (int j = 0; j < 8; j++)
+            {
+                unsigned int lo = s > 0.f ? e2m1_code(blk[2 * j] * inv) : 0u;
+                unsigned int hi = s > 0.f ? e2m1_code(blk[2 * j + 1] * inv) : 0u;
+                out[b * 8 + j] = (unsigned char)(lo | (hi << 4));
+            }
+            out[w / 2 + b] = sb;
+        }
+        if (lane == 0) *(float*)(out + ng4_scale_off(w)) = s0;
+    }
+}
+
+/// rows BF16 rows of rowWidth values (device) into table format type (5 Q8, 6 NVFP4)
+/// at dst (device, amqe_ngram_row_bytes apart). On the engine's stream.
+AMQE_EXPORT int amqe_ngram_quantise(Engine* e, const void* src, void* dst, long long rows, int rowWidth, int type)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || rowWidth < 1 || rowWidth > 1024) return -100;
+    const int warps = 8;
+    unsigned grid = (unsigned)((rows + warps - 1) / warps);
+    size_t smem = (size_t)warps * rowWidth * sizeof(float);
+    switch (type)
+    {
+        case NG_Q8:
+            if (smem > 48 * 1024 && cudaFuncSetAttribute(ngram_quantise_kernel<NG_Q8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) return -100;
+            launch(ngram_quantise_kernel<NG_Q8>, grid, warps * 32, smem, e->stream, (const __nv_bfloat16*)src, (unsigned char*)dst, rows, rowWidth);
+            break;
+        case NG_NVFP4:
+            if (rowWidth % 16 != 0) return -100;
+            if (smem > 48 * 1024 && cudaFuncSetAttribute(ngram_quantise_kernel<NG_NVFP4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) return -100;
+            launch(ngram_quantise_kernel<NG_NVFP4>, grid, warps * 32, smem, e->stream, (const __nv_bfloat16*)src, (unsigned char*)dst, rows, rowWidth);
+            break;
+        default: return -100;
+    }
+    return ok(cudaGetLastError());
+}
+
+/// Pinned host memory mapped into the device's address space: *host for the
+/// host's copies, *device for kernels (the same address on most systems).
+AMQE_EXPORT int amqe_host_alloc_mapped(void** host, void** device, size_t bytes)
+{ AMQL_BIND_DEVICE();
+    *host = nullptr;
+    *device = nullptr;
+    int rc = ok(cudaHostAlloc(host, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    if (rc != 0) { cudaGetLastError(); return rc; }
+    rc = ok(cudaHostGetDevicePointer(device, *host, 0));
+    if (rc != 0) { cudaFreeHost(*host); *host = nullptr; }
+    return rc;
+}
+
+/// 1 when the device shares the host's memory (an integrated GPU, or unified
+/// memory such as Grace systems): a device allocation is then host memory too.
+AMQE_EXPORT int amqe_device_integrated(void)
+{ AMQL_BIND_DEVICE();
+    int dev = 0, integrated = 0, pageable = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+    cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev);
+    cudaGetLastError();
+    return integrated || pageable ? 1 : 0;
+}
+
+/// Copies device bytes to host memory on the engine's stream and waits.
+AMQE_EXPORT int amqe_download_sync(Engine* e, void* host, const void* device, size_t bytes)
+{ AMQL_BIND_DEVICE();
+    int rc = ok(cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, e->stream));
+    return rc != 0 ? rc : ok(cudaStreamSynchronize(e->stream));
 }
 
 // The streams gate the value: g = sigmoid(sign(d)·sqrt(max(|d|, 1e-6))),

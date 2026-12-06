@@ -98,6 +98,11 @@ __device__ __forceinline__ void amql_cp_async16(void* sharedDst, const void* glo
 #define cudaFree hipFree
 #define cudaMallocHost(p, n) hipHostMalloc((p), (n), hipHostMallocDefault)
 #define cudaFreeHost hipHostFree
+#define cudaHostAlloc hipHostMalloc
+#define cudaHostAllocMapped hipHostMallocMapped
+#define cudaHostAllocPortable hipHostMallocPortable
+#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaDevAttrPageableMemoryAccessUsesHostPageTables hipDeviceAttributePageableMemoryAccessUsesHostPageTables
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync

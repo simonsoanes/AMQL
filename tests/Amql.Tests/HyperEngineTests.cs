@@ -194,6 +194,75 @@ public class HyperEngineTests
         }
     }
 
+    /// <summary>An n-gram table pinned in host memory and read by the device inside
+    /// captured steps gives the resident engine's logits; quantised to Q8 or NVFP4
+    /// (resident or pinned) it stays close to them.</summary>
+    [Fact]
+    public void Engine_Ngram_Table_Pinned_And_Quantised()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen4_exp-gdn-tiny"), containerDir, "qwen4_exp-gdn-tiny",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        var (ids, _) = ArchZooTests.Golden("qwen4_exp-gdn-tiny");
+        var lengths = new[] { 5, 9, 13 };
+
+        (List<float[]> Outs, string Placement) Run(bool pinned, string format)
+        {
+            GpuEngine.NgramForcePinned = pinned;
+            GpuEngine.NgramFormat = format;
+            try
+            {
+                using var container = Vindex3Container.Open(containerDir);
+                using var store = container.CreateOperandStore();
+                var plan = Planner.Plan(container, "target", store);
+                using var session = new DecodeSession(plan, store) { ExactGpuPrefill = true };
+                var engine = session.DeviceEngine()!;
+                var outs = new List<float[]>();
+                var seqs = lengths.Select(_ => engine.NewSequence()).ToList();
+                for (int s = 0; s < seqs.Count; s++)
+                {
+                    engine.Prefill(seqs[s], ids.Take(lengths[s]).ToArray());
+                    outs.Add(engine.Step(new[] { seqs[s] }, new[] { ids[lengths[s]] })[0]);
+                    outs.Add(engine.Step(new[] { seqs[s] }, new[] { ids[lengths[s] + 1] })[0]);   // a captured step
+                }
+                outs.AddRange(engine.Step(seqs, lengths.Select(n => ids[n + 2]).ToArray()));
+                return (outs, string.Join("; ", engine.NgramPlacements));
+            }
+            finally
+            {
+                GpuEngine.NgramForcePinned = false;
+                GpuEngine.NgramFormat = "stored";
+            }
+        }
+
+        var resident = Run(false, "stored");
+        Assert.StartsWith("device", resident.Placement.Replace("unified memory", "device"));
+        var pinned = Run(true, "stored");
+        Assert.StartsWith("pinned", pinned.Placement);
+        for (int i = 0; i < resident.Outs.Count; i++)
+        {
+            AssertClose(pinned.Outs[i], resident.Outs[i], $"step {i}: pinned vs resident", 1e-6);
+        }
+        foreach (var (format, tol) in new[] { ("q8", 0.05), ("nvfp4", 0.25) })
+        {
+            foreach (bool pin in new[] { false, true })
+            {
+                var q = Run(pin, format);
+                // NVFP4 needs rows a multiple of 16 values; other tables stay as stored.
+                Assert.True(q.Placement.Contains(format) || format == "nvfp4", q.Placement);
+                for (int i = 0; i < resident.Outs.Count; i++)
+                {
+                    AssertClose(q.Outs[i], resident.Outs[i], $"step {i}: {format}{(pin ? " pinned" : "")} vs resident", tol);
+                }
+            }
+        }
+    }
+
     /// <summary>An n-gram table kept in the container (read row by row each pass,
     /// as a table too large for the device is) gives the resident engine's logits:
     /// a prompt, single steps and a batch step, all uncaptured.</summary>

@@ -199,6 +199,28 @@ for (int i = 0; i < args.Length; i++)
             Amql.Inference.GpuEngine.RequestedKvFormat = f;
             break;
         }
+        case "--ngram-pin":
+        {
+            string v = Next().ToLowerInvariant();
+            if (v is not ("auto" or "on" or "off"))
+            {
+                Console.Error.WriteLine("--ngram-pin needs auto, on or off");
+                return 2;
+            }
+            Amql.Inference.GpuEngine.NgramPin = v;
+            break;
+        }
+        case "--ngram-format":
+        {
+            string v = Next().ToLowerInvariant();
+            if (v is not ("stored" or "q8" or "nvfp4"))
+            {
+                Console.Error.WriteLine("--ngram-format needs stored, q8 or nvfp4");
+                return 2;
+            }
+            Amql.Inference.GpuEngine.NgramFormat = v;
+            break;
+        }
         case "--max-context": maxContext = Next(); break;
         case "--rope-extend": ropeExtend = Next(); break;
         case "--kv-dir": KvPaging.DiskRoot = Next(); KvPaging.DiskEnabled = true; break;
@@ -386,6 +408,13 @@ for (int i = 0; i < args.Length; i++)
                                 f32 keeps the values as computed. nvfp4 (E2M1 values, an E4M3 scale per 16, an f32
                                 scale per head) takes ~7x less memory a token than f32, with replies that differ
                                 slightly from f32's (also AMQL_KV_FORMAT)
+                  --ngram-pin auto|on|off  a hashed n-gram table (Qwen4's engram) that does not fit in GPU
+                                memory goes to pinned host memory the GPU reads directly, so decode steps stay
+                                captured: auto (the default) when the host has the room, on whatever it has, off to
+                                read its rows from the container each step (slow). A table that fits on the GPU, or
+                                any table on a unified-memory GPU (DGX Spark), is loaded there once (AMQL_NGRAM_PIN)
+                  --ngram-format stored|q8|nvfp4  n-gram table rows as the container holds them (the default),
+                                or quantised while loading: q8 (half BF16's size) or nvfp4 (~0.3x) (AMQL_NGRAM_FORMAT)
                   --kv-exact-prefix auto|N|0  with --kv-format nvfp4, keep each conversation's first positions
                                 out of the 4-bit rounding: auto (the default) through its first user message (system
                                 prompt, tools, the first instruction), N tokens, or 0 for none

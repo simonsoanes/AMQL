@@ -72,6 +72,8 @@ public static class ServerLaunch
         if (p.GpuMemoryGb is { } vram && p.Device != "cpu") { a.Add("--gpu-memory"); a.Add(Num(vram)); }
         if (p.GpuFormat is { Length: > 0 } f) { a.Add("--gpu-format"); a.Add(f); }
         if (p.KvFormat is { Length: > 0 } kv) { a.Add("--kv-format"); a.Add(kv); }
+        if (p.NgramPin is { Length: > 0 } pin) { a.Add("--ngram-pin"); a.Add(pin); }
+        if (p.NgramFormat is { Length: > 0 } ngf) { a.Add("--ngram-format"); a.Add(ngf); }
         if (p.Think) a.Add("--think");
         if (p.ThinkingBudget is { } budget && budget > 0) { a.Add("--thinking-budget"); a.Add(budget.ToString(CultureInfo.InvariantCulture)); }
         if (p.MaxTokens is { } mt) { a.Add("--max-tokens"); a.Add(mt.ToString(CultureInfo.InvariantCulture)); }

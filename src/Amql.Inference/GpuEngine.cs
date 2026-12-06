@@ -279,6 +279,7 @@ public sealed partial class GpuEngine : IDisposable
                 }
             }
             FinishDeferredReads();
+            PlaceNgramTables();
             if (_mtp?.Layer is { } mtpLayer)
             {
                 _projWidth = Math.Max(_projWidth, mtpLayer.Qkv?.Rows ?? 0);
@@ -627,6 +628,10 @@ public sealed partial class GpuEngine : IDisposable
             bool timed = Timing || Environment.GetEnvironmentVariable("AMQL_LOAD_TIMING") is "1";
             double since = timed ? (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds : 0;
             var engine = new GpuEngine(plan, weights);
+            foreach (var placed in engine.NgramPlacements)
+            {
+                Console.Error.WriteLine($"gpu: n-gram table in {placed}");
+            }
             if (timed)
             {
                 Console.Error.WriteLine($"gpu-load: weights on the device in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F2} s" +
@@ -4651,6 +4656,7 @@ public sealed partial class GpuEngine : IDisposable
             Native.amqe_host_free(_hostToken);
         }
         FreeKeptHidden();
+        FreeNgramPinned();
         if (_hostPrefillLogits != IntPtr.Zero)
         {
             Native.amqe_host_free(_hostPrefillLogits);

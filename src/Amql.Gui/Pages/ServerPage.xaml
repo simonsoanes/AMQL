@@ -166,6 +166,8 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
                             <TextBlock Grid.ColumnSpan="2" Text="Defaults for chat requests" Style="{StaticResource SectionTitle}"/>
                             <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Style="{StaticResource Caption}" Margin="0,0,0,8"
@@ -196,6 +198,22 @@
                                 <ComboBoxItem Content="Server default (FP16)" Tag=""/>
                                 <ComboBoxItem Content="NVFP4 (4-bit, long contexts)" Tag="nvfp4"/>
                                 <ComboBoxItem Content="F32" Tag="f32"/>
+                            </ComboBox>
+                            <TextBlock Grid.Row="11" Text="Pin N-Gram tables" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox Grid.Row="11" Grid.Column="1" x:Name="NgramPinBox" SelectionChanged="OnSettingChanged" MinWidth="220"
+                                      HorizontalAlignment="Left" Margin="0,2"
+                                      ToolTip="An n-gram table (Qwen4's engram) too big for the GPU goes to pinned RAM the GPU reads directly, keeping decode fast. On a unified-memory GPU it is loaded once.">
+                                <ComboBoxItem Content="Auto (when there is room)" Tag=""/>
+                                <ComboBoxItem Content="Always" Tag="on"/>
+                                <ComboBoxItem Content="Never (read from disk each step)" Tag="off"/>
+                            </ComboBox>
+                            <TextBlock Grid.Row="12" Text="N-Gram table format" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox Grid.Row="12" Grid.Column="1" x:Name="NgramFormatBox" SelectionChanged="OnSettingChanged" MinWidth="220"
+                                      HorizontalAlignment="Left" Margin="0,2"
+                                      ToolTip="Quantise the n-gram table while loading: Q8 halves it, NVFP4 takes about a third.">
+                                <ComboBoxItem Content="As stored" Tag=""/>
+                                <ComboBoxItem Content="Q8 (half the size)" Tag="q8"/>
+                                <ComboBoxItem Content="NVFP4 (4-bit)" Tag="nvfp4"/>
                             </ComboBox>
                             <TextBlock Grid.Row="9" Text="Vote: answers" Style="{StaticResource FieldLabel}"/>
                             <TextBox Grid.Row="9" Grid.Column="1" x:Name="VoteBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged" Margin="0,2"

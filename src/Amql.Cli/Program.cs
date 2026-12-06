@@ -104,6 +104,25 @@ internal static partial class Program
                 i++;
                 continue;
             }
+            if (a is "--ngram-pin" or "--ngram-format")
+            {
+                string? value = i + 1 < args.Length ? args[i + 1].ToLowerInvariant() : null;
+                if (a == "--ngram-pin" && value is "auto" or "on" or "off")
+                {
+                    GpuEngine.NgramPin = value;
+                }
+                else if (a == "--ngram-format" && value is "stored" or "q8" or "nvfp4")
+                {
+                    GpuEngine.NgramFormat = value;
+                }
+                else
+                {
+                    Console.Error.WriteLine(a == "--ngram-pin" ? "error: --ngram-pin needs auto, on or off" : "error: --ngram-format needs stored, q8 or nvfp4");
+                    return ExitUsage;
+                }
+                i++;
+                continue;
+            }
             if (a == "--gpu-device")
             {
                 string? value = i + 1 < args.Length ? args[i + 1] : null;
