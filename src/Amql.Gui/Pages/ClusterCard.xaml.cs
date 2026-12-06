@@ -26,6 +26,8 @@ public partial class ClusterCard : UserControl
     private string? _distributedPlaceholder;
     private bool _loading;
     private bool _wasServing;
+    private int _ticks;
+    private const int ProbeEveryTicks = 10;
 
     private sealed record DistributedRow(FrameworkElement Root, System.Windows.Shapes.Ellipse Dot, TextBlock State, StackPanel Nodes, Button Retry, Button Unload);
 
@@ -66,7 +68,16 @@ public partial class ClusterCard : UserControl
         }
 
         _cluster.Changed += Render;
-        _timer.Tick += async (_, _) => await _cluster.RefreshAsync();
+        _timer.Tick += async (_, _) =>
+        {
+            await _cluster.RefreshAsync();
+            // A remote server's partners are probed through that server (never from here), so keep it current:
+            // the GUI may have no route to the nodes at all. This machine's own card is probed on demand only.
+            if (!_cluster.ProbeFromHere && _serving() && ++_ticks % ProbeEveryTicks == 0)
+            {
+                await _cluster.ProbeAsync();
+            }
+        };
         IsVisibleChanged += (_, _) => UpdatePolling();
         Unloaded += (_, _) => _timer.Stop();
         Loaded += (_, _) => UpdatePolling();
