@@ -11,11 +11,11 @@
 #
 # Where it fetches from and uploads to (any user can override either):
 #   AMQL_CACHE_SOURCE  fetch root: an http(s) URL, a file:// URL or a plain path,
-#                      e.g. /mnt/cluster/AMQL. Default https://static.nullify.net/AMQL
-#   AMQL_CACHE_DEST    upload root: any writable path, e.g. /mnt/cluster/AMQL or a
+#                      e.g. a shared mount. Default https://static.nullify.net/AMQL
+#   AMQL_CACHE_DEST    upload root: any writable path, e.g. a shared mount or a
 #                      mount of \\hel-web1.nullify.net\Sites\static.nullify.net\AMQL.
 #                      No default on Linux (unset or "none": no upload).
-# A cluster sharing /mnt/cluster/AMQL sets both to that path.
+# A cluster sharing one folder sets both to that path.
 # AMQL_CACHE=0 turns the cache off.
 
 set -uo pipefail

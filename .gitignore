@@ -49,3 +49,6 @@ export/
 
 ## Release artefacts (scripts/publish-exe.cmd, scripts/release/package.ps1)
 dist/
+
+# Local cluster settings (addresses, paths, key file)
+scripts/cluster-update.local.env

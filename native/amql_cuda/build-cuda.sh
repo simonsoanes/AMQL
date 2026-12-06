@@ -14,7 +14,7 @@
 #
 # A prebuilt engine is fetched from / shared to the binary cache (binary-cache.sh)
 # before compiling: AMQL_CACHE_SOURCE (fetch root) and AMQL_CACHE_DEST (upload root),
-# e.g. both /mnt/cluster/AMQL-cache on the cluster mount. AMQL_CACHE=0 always builds.
+# e.g. both a folder on the cluster's shared mount. AMQL_CACHE=0 always builds.
 
 set -euo pipefail
 cd "$(dirname "$0")"

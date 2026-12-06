@@ -135,7 +135,10 @@ Watch it:
 curl -s http://<coordinator>:8010/amql/update -H "Authorization: Bearer $KEY" | python3 -m json.tool
 ```
 
-`scripts/cluster-update.sh` wraps this (it reads the key and the node list). After the run
+`scripts/cluster-update.sh` wraps this. It reads the coordinator, nodes, stage, key file and
+build cache from a local settings file that is not committed: copy
+`scripts/cluster-update.env.example` to `scripts/cluster-update.local.env` (gitignored) or
+`~/.config/amql/cluster-update.env` on the coordinator and fill it in. After the run
 reports `done`, both nodes are on the new build with their models restored. The canonical
 `<shared>/amql` still holds the previous build until you promote the stage over it
 (`rsync -a <shared>/amql-new/ <shared>/amql/`) — do that once both nodes are verified,
