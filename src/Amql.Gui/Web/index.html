@@ -43,6 +43,8 @@ pre { background:var(--code); padding:10px; border-radius:6px; overflow:auto; ma
   <button class="page" data-p="server">Server</button>
   <button class="page" data-p="chat">Playground</button>
   <button class="page" data-p="tools">Tools</button>
+  <button class="page" data-p="remote">Remote servers</button>
+  <button class="page" data-p="clusters">Clusters</button>
   <button class="page" data-p="monitor">Monitor</button>
   <div class="serverbox"><div><span class="dot" id="dot"></span><b id="stateText">…</b></div>
     <div class="muted" id="stateDetail" style="font-size:12px;margin:4px 0 8px"></div>
@@ -235,6 +237,165 @@ const pages = {
     });
     every(3000, runs); list();
   },
+  async remote(m) {
+    const params = new URLSearchParams(location.hash.split('?')[1] || '');
+    let sel = params.get('id');
+    m.innerHTML = `<h2>Remote servers</h2>
+      <div class="card"><div class="row"><b>Servers</b><span style="flex:1"></span><button class="b" id="addbtn">Connect to a server…</button></div>
+        <table id="rlist" style="margin-top:6px"></table>
+        <div id="editor" hidden style="margin-top:12px"><div class="form">
+          <label>Name</label><input id="rname" placeholder="Spark 1">
+          <label>Address</label><input id="rurl" placeholder="http://10.0.0.2:8000">
+          <label>API key</label><input id="rkey" type="password" autocomplete="off" placeholder="its --api-key; empty keeps the saved one">
+          <label></label><label><input type="checkbox" id="rclear"> Forget the saved key</label></div>
+          <div class="row" style="margin-top:8px"><button class="b" id="rtest">Test</button><button class="b primary" id="rsave">Save</button><button class="b" id="rcancel">Cancel</button><span id="rmsg"></span></div></div></div>
+      <div id="detail"></div>`;
+    let editing = null;
+    const msg = (el, text, ok) => { el.className = ok === false ? 'err' : 'muted'; el.textContent = text; };
+    function edit(r) {
+      editing = r; $('#editor', m).hidden = false;
+      $('#rname', m).value = r?.name ?? ''; $('#rurl', m).value = r?.url ?? ''; $('#rkey', m).value = ''; $('#rclear', m).checked = false;
+      $('#rclear', m).parentElement.hidden = !r?.hasKey; $('#rmsg', m).textContent = '';
+    }
+    $('#addbtn', m).onclick = () => edit(null);
+    $('#rcancel', m).onclick = () => { $('#editor', m).hidden = true; };
+    const form = () => ({ id: editing?.id, name: $('#rname', m).value, url: $('#rurl', m).value, key: $('#rkey', m).value, clearKey: $('#rclear', m).checked });
+    $('#rtest', m).onclick = async () => { msg($('#rmsg', m), 'Checking…'); try { const c = await api('remotes/check', form()); msg($('#rmsg', m), c.message, c.reachable && c.manageable); } catch (e) { msg($('#rmsg', m), e.message, false); } };
+    $('#rsave', m).onclick = async () => { try { const r = await api('remotes/save', form()); $('#editor', m).hidden = true; sel = r.id; await list(); open(sel); } catch (e) { msg($('#rmsg', m), e.message, false); } };
+    let remotes = [];
+    async function list() {
+      remotes = await api('remotes');
+      $('#rlist', m).innerHTML = remotes.length ? '<tr><th>Name</th><th>Address</th><th>Key</th><th></th></tr>' + remotes.map(r => `<tr><td><a href="#" data-open="${r.id}">${esc(r.label)}</a>${r.id === sel ? ' ◂' : ''}</td><td class="muted">${esc(r.url)}</td><td>${r.hasKey ? 'saved' : 'none'}</td><td style="text-align:right"><button class="b" data-edit="${r.id}">Edit</button> <button class="b" data-rm="${r.id}">Forget</button></td></tr>`).join('')
+        : '<tr><td class="muted">No remote servers yet. Connect to an amql-server on another machine to watch it, manage its models and store, and run models across servers.</td></tr>';
+      m.querySelectorAll('[data-open]').forEach(a => a.onclick = e => { e.preventDefault(); open(a.dataset.open); });
+      m.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => edit(remotes.find(r => r.id === b.dataset.edit)));
+      m.querySelectorAll('[data-rm]').forEach(b => b.onclick = async () => { const r = remotes.find(x => x.id === b.dataset.rm); if (!confirm(`Forget ${r.label}? Nothing on it changes.`)) return; await api(`remotes/${r.id}/remove`, {}); if (sel === r.id) { sel = null; $('#detail', m).innerHTML = ''; } list(); });
+    }
+    async function open(id) {
+      sel = id; history.replaceState(null, '', '#remote?id=' + id); list();
+      const r = remotes.find(x => x.id === id); if (!r) return;
+      $('#detail', m).innerHTML = `<div class="card"><div class="row"><b>${esc(r.label)}</b><span class="muted">${esc(r.url)}</span><span style="flex:1"></span><a href="#clusters?target=${id}">Clusters on this server →</a></div><div class="grid" id="sys" style="margin-top:10px"></div></div>
+        <div class="card"><b>Models</b><span class="muted" id="mmsg" style="margin-left:8px"></span><table id="rmodels" style="margin-top:6px"></table></div>
+        <div class="card"><b>Model store</b> <span class="muted" id="storepath"></span><table id="store" style="margin-top:6px"></table>
+          <h3>Send a container here</h3><div class="form">
+          <label>Container</label><select id="spath"></select>
+          <label>Name in the store</label><input id="sname" placeholder="the folder's name">
+          <label>Add as model id</label><input id="smodel" placeholder="empty: only store it">
+          <label></label><div class="row"><label><input type="checkbox" id="sload"> Load it</label><label><input type="checkbox" id="sreplace"> Replace one of the same name</label></div></div>
+          <div class="row" style="margin-top:8px"><button class="b primary" id="send">Send</button><span id="smsg"></span></div>
+          <table id="transfers" style="margin-top:8px"></table></div>`;
+      const lib = await api('models');
+      $('#spath', m).innerHTML = lib.models.filter(x => !x.problem).map(x => `<option value="${esc(x.path)}">${esc(x.name)} · ${esc(x.size)}</option>`).join('');
+      $('#send', m).onclick = async () => { try { await api(`remotes/${id}/send`, { path: $('#spath', m).value, name: $('#sname', m).value, modelId: $('#smodel', m).value, load: $('#sload', m).checked, replace: $('#sreplace', m).checked }); msg($('#smsg', m), 'Sending…'); } catch (e) { msg($('#smsg', m), e.message, false); } };
+    }
+    async function poll() {
+      if (!sel || !$('#sys', m)) return; const id = sel;
+      let d; try { d = await api(`remotes/${id}/overview`); } catch (e) { $('#sys', m).innerHTML = `<span class="err">${esc(e.message)}</span>`; return; }
+      if (sel !== id) return;
+      const s = d.system.value;
+      $('#sys', m).innerHTML = s ? stat('Host', esc(s.host)) + stat('OS', esc(s.os)) + stat('CPU', (s.cpuPercent?.toFixed(0) ?? '–') + '% of ' + s.processors) + stat('Memory free', bytes(s.memoryAvailableBytes) + ' / ' + bytes(s.memoryTotalBytes)) +
+        s.gpus.map(g => stat('GPU ' + g.index, esc(g.name) + `<div class="muted" style="font-size:12px">${bytes(g.usedBytes)} / ${bytes(g.totalBytes)} · ${g.utilisationPercent ?? '–'}%${g.temperatureC != null ? ' · ' + g.temperatureC + '°C' : ''}</div>`)).join('') +
+        (s.uptimeSeconds != null ? stat('Server up', (s.uptimeSeconds / 3600).toFixed(1) + ' h') : '')
+        : `<span class="${d.system.code ? 'muted' : 'err'}">${esc(d.system.error)}</span>`;
+      const ms = d.models.value;
+      $('#rmodels', m).innerHTML = ms ? '<tr><th>Model</th><th>State</th><th>In flight</th><th>Cluster</th><th></th></tr>' + ms.map(x => `<tr><td>${esc(x.id)}<div class="muted">${esc(x.capabilities.join(' · '))}</div></td><td>${esc(x.state)}${x.error ? '<div class="err">' + esc(x.error) + '</div>' : ''}</td><td>${x.inFlight}</td><td class="muted">${esc(x.cluster ?? '')}</td><td style="text-align:right;white-space:nowrap">
+          <button class="b" data-ma="${x.state === 'loaded' ? 'unload' : 'load'}" data-m="${esc(x.id)}">${x.state === 'loaded' ? 'Unload' : 'Load'}</button>
+          <a class="b" href="#clusters?target=${id}&model=${encodeURIComponent(x.id)}" style="text-decoration:none;display:inline-block">Run across servers…</a>
+          <button class="b" data-ma="remove" data-m="${esc(x.id)}">Remove</button></td></tr>`).join('') : `<tr><td class="err">${esc(d.models.error)}</td></tr>`;
+      m.querySelectorAll('[data-ma]').forEach(b => b.onclick = async () => {
+        if (b.dataset.ma === 'remove' && !confirm(`Remove ${b.dataset.m} from ${d.label}'s list? Its container stays in the store.`)) return;
+        msg($('#mmsg', m), b.textContent + '…'); try { await api(`remotes/${id}/models/${encodeURIComponent(b.dataset.m)}/${b.dataset.ma}`, {}); msg($('#mmsg', m), 'Done.'); } catch (e) { msg($('#mmsg', m), e.message, false); } });
+      const st = d.store.value;
+      $('#storepath', m).textContent = st ? `${st.store} · ${bytes(st.freeBytes)} free` : '';
+      $('#store', m).innerHTML = st ? '<tr><th>Container</th><th>Size</th><th>Files</th><th>Used by</th><th></th></tr>' + st.containers.map(c => `<tr><td>${esc(c.name)}</td><td>${bytes(c.bytes)}</td><td>${c.files}</td><td class="muted">${esc(c.models.join(', '))}</td><td style="text-align:right"><button class="b" data-del="${esc(c.name)}">Delete</button></td></tr>`).join('') +
+          st.incoming.map(u => `<tr><td>${esc(u.name)} <span class="muted">(arriving)</span></td><td colspan="4">${bytes(u.received)} of ${bytes(u.bytes)}</td></tr>`).join('')
+        : `<tr><td class="${d.store.code === 'no_model_store' ? 'muted' : 'err'}">${esc(d.store.error)}</td></tr>`;
+      m.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => { if (!confirm(`Delete ${b.dataset.del} from ${d.label}'s store? This cannot be undone.`)) return; try { await api(`remotes/${id}/store/delete`, { name: b.dataset.del }); } catch (e) { alert(e.message); } });
+      const ts = (await api('transfers')).filter(t => t.target === d.label);
+      $('#transfers', m).innerHTML = ts.map(t => `<tr><td>${esc(t.container)}</td><td style="width:40%">${t.finished ? `<span class="${t.ok ? '' : 'err'}">${esc(t.message)}</span>` : `<div class="bar"><div style="width:${t.total ? 100 * t.done / t.total : 0}%"></div></div><span class="muted">${esc(t.phase)} ${bytes(t.done)} / ${bytes(t.total)}</span>`}</td><td>${t.finished ? '' : `<button class="b" data-tc="${t.id}">Cancel</button>`}</td></tr>`).join('');
+      m.querySelectorAll('[data-tc]').forEach(b => b.onclick = () => api(`transfers/${b.dataset.tc}/cancel`, {}));
+    }
+    await list(); if (sel) open(sel);
+    every(2500, poll);
+  },
+  async clusters(m) {
+    const params = new URLSearchParams(location.hash.split('?')[1] || '');
+    let target = params.get('target') || 'local'; const wantModel = params.get('model');
+    const remotes = await api('remotes');
+    m.innerHTML = `<h2>Clusters</h2><div class="card row"><label>Server</label><select id="target"><option value="local">This computer</option>${remotes.map(r => `<option value="${r.id}">${esc(r.label)}</option>`).join('')}</select>
+      <span class="muted">Models run across the servers listed here, coordinated by the chosen one.</span></div>
+      <div id="cbody"></div>`;
+    $('#target', m).value = target;
+    $('#target', m).onchange = () => { target = $('#target', m).value; history.replaceState(null, '', '#clusters?target=' + target); build(); };
+    let d = null;
+    const out = (el, o) => { el.className = o.ok ? 'muted' : 'err'; el.textContent = o.message; };
+    async function build() {
+      const b = $('#cbody', m);
+      b.innerHTML = `<div class="card" id="ownpart"></div>
+        <div class="card"><div class="row"><b>Servers to run across</b><span style="flex:1"></span><button class="b" id="probe">Probe</button></div>
+          <table id="servers" style="margin-top:6px"></table>
+          <div class="row" style="margin-top:8px"><input id="sname" placeholder="Name"><input id="saddr" placeholder="host:port of its node endpoint"><input id="skey" type="password" autocomplete="off" placeholder="its own cluster key (optional)"><button class="b" id="sadd">Add</button><span id="smsg"></span></div></div>
+        <div class="card"><b>Models</b><span id="mmsg" style="margin-left:8px"></span><table id="cmodels" style="margin-top:6px"></table></div>
+        <div class="card"><b>Run a model across servers</b><div class="form" style="margin-top:10px">
+          <label>Model</label><select id="rmodel"></select>
+          <label>Servers</label><div id="rnodes"></div>
+          <label>This server holds layers</label><input type="checkbox" id="rthis" checked style="justify-self:start">
+          <div class="help">Unticked it still coordinates (requests come to it; it keeps the embedding, head and norms) but the layers go to the ticked servers.</div>
+          <label>This server gives</label><input id="rcap" placeholder="GB; empty: its default">
+          <label>Context</label><input id="rctx" placeholder="tokens (32K, 1M); empty: the model's"></div>
+          <div class="row" style="margin-top:10px"><button class="b" id="preview">Preview</button><button class="b primary" id="apply">Apply and load</button><span id="rmsg"></span></div>
+          <div id="plan" style="margin-top:10px"></div></div>`;
+      $('#probe', b).onclick = () => refresh(true);
+      $('#sadd', b).onclick = async () => { try { await api(`clusters/${target}/servers`, { name: $('#sname', b).value, address: $('#saddr', b).value, key: $('#skey', b).value }); $('#sname', b).value = $('#saddr', b).value = $('#skey', b).value = ''; $('#smsg', b).textContent = ''; refresh(true); } catch (e) { $('#smsg', b).className = 'err'; $('#smsg', b).textContent = e.message; } };
+      // Models a run can use: here, any container found on this machine; on a remote server, the ones it lists.
+      let choices;
+      if (target === 'local') { const lib = await api('models'); choices = lib.models.filter(x => !x.problem && x.kind !== 'Tokenizer').map(x => ({ label: x.name, model: x.id || x.name, path: x.path })); }
+      else { const o = await api(`remotes/${target}/overview`); choices = (o.models.value || []).map(x => ({ label: x.id, model: x.id })); }
+      $('#rmodel', b).innerHTML = choices.map((c, i) => `<option value="${i}" ${c.model === wantModel ? 'selected' : ''}>${esc(c.label)}</option>`).join('');
+      const run = () => { const c = choices[+$('#rmodel', b).value] || {}; const nodes = [], capacities = {};
+        b.querySelectorAll('[data-node]').forEach(cb => { if (cb.checked) { nodes.push(cb.dataset.node); const v = b.querySelector(`[data-cap="${CSS.escape(cb.dataset.node)}"]`).value; if (v) capacities[cb.dataset.node] = v; } });
+        return { model: c.model, path: c.path, nodes, capacities, thisServer: $('#rthis', b).checked, coordinatorCapacity: $('#rcap', b).value, context: $('#rctx', b).value }; };
+      $('#preview', b).onclick = async () => {
+        $('#plan', b).innerHTML = '<span class="muted">Planning…</span>';
+        try { const p = await api(`clusters/${target}/preview`, run());
+          $('#plan', b).innerHTML = (p.error ? `<div class="err">${esc(p.error)}</div>` : '') + (p.note ? `<div class="muted">${esc(p.note)}</div>` : '') +
+            (p.nodes.length ? '<table><tr><th>Server</th><th>Share</th><th>Problem</th></tr>' + p.nodes.map(n => `<tr><td>${esc(n.label)} <span class="muted">${esc(n.address)}</span></td><td>${esc(n.share)}</td><td class="err">${esc(n.problem ?? '')}</td></tr>`).join('') + '</table>' : '') +
+            (p.divisions ? `<p>${esc(p.divisions)}</p>` : '') + (p.planText ? `<pre>${esc(p.planText)}</pre>` : '');
+        } catch (e) { $('#plan', b).innerHTML = `<span class="err">${esc(e.message)}</span>`; } };
+      $('#apply', b).onclick = async () => { $('#rmsg', b).className = 'muted'; $('#rmsg', b).textContent = 'Applying…'; try { out($('#rmsg', b), await api(`clusters/${target}/apply`, run())); refresh(); } catch (e) { out($('#rmsg', b), { ok: false, message: e.message }); } };
+      refresh(true);
+    }
+    async function refresh(probe) {
+      const b = $('#cbody', m); const t = target;
+      try { d = await api(`clusters/${t}` + (probe ? '?probe=true' : '')); } catch (e) { return; }
+      if (t !== target || !$('#servers', b)) return;
+      const s = d.settings, info = d.info;
+      $('#ownpart', b).innerHTML = (d.unavailable ? `<div class="muted" style="margin-bottom:8px">${esc(d.unavailable)}</div>` : '') + (d.refreshError ? `<div class="err">${esc(d.refreshError)}</div>` : '') +
+        (d.local ? `<b>This server's part</b><div class="form" style="margin-top:10px">
+          <label>Accept joins</label><input type="checkbox" id="cjoin" ${s.acceptJoins ? 'checked' : ''} style="justify-self:start"><div class="help">Open the node endpoint (--cluster-listen) when the server starts, so other servers' coordinators can give it layers.</div>
+          <label>Listen on</label><div class="row"><input id="caddr" value="${esc(s.listenAddress)}" size="16"> : <input id="cport" type="number" value="${s.listenPort}" style="width:90px"></div>
+          <label>Gives a cluster (GB)</label><input id="ccap" type="number" step="0.5" value="${s.capacityGb ?? ''}" placeholder="its free device memory, less a reserve"></div>
+          <div class="row" style="margin-top:8px"><button class="b" id="csave">Save</button><span id="cmsg"></span></div>` : '<b>Its own part</b><div class="muted">Whether it accepts joins and where is set on its own machine.</div>') +
+        `<h3>Cluster key</h3><div class="row">${d.local ? `<span class="muted">${s.hasKey ? 'A key is saved.' : 'No key saved.'}</span>` : ''}<input id="ckey" type="password" autocomplete="off" placeholder="new key"><button class="b" id="ckset">Set</button>${d.local && s.hasKey || info?.keys?.length ? '<button class="b" id="ckclear">Clear</button>' : ''}<span id="ckmsg"></span></div>` +
+        (info ? `<h3>Now</h3><div class="muted">${info.listening ? 'Listening on ' + esc(info.listening) : 'Not accepting joins'}${info.keys.length ? ' · keys: ' + info.keys.map(esc).join(', ') : ''}</div>` +
+          (info.memberships.length ? '<table style="margin-top:6px"><tr><th>Holds for</th><th>Model</th><th>Held</th><th>Since</th></tr>' + info.memberships.map(x => `<tr><td>${esc(x.coordinator ?? '')}</td><td>${esc(x.model)}</td><td>${bytes(x.bytesHeld)}${x.capacity ? ' of ' + bytes(x.capacity) : ''}</td><td class="muted">${x.since ? new Date(x.since).toLocaleString() : ''}</td></tr>`).join('') + '</table>' : '') : '');
+      if (d.local) $('#csave', b).onclick = async () => { const v = $('#ccap', b).value; try { const r = await api('clusters/local/settings', { acceptJoins: $('#cjoin', b).checked, listenAddress: $('#caddr', b).value, listenPort: +$('#cport', b).value, capacityGb: v === '' ? null : +v }); out($('#cmsg', b), { ok: true, message: r.message }); } catch (e) { out($('#cmsg', b), { ok: false, message: e.message }); } };
+      $('#ckset', b).onclick = async () => { out($('#ckmsg', b), await api(`clusters/${t}/key`, { key: $('#ckey', b).value })); $('#ckey', b).value = ''; };
+      if ($('#ckclear', b)) $('#ckclear', b).onclick = async () => { if (confirm('Clear the cluster key? The server then accepts no joins.')) out($('#ckmsg', b), await api(`clusters/${t}/key`, { clear: true })); };
+      $('#servers', b).innerHTML = d.servers.length ? '<tr><th>Server</th><th>Status</th><th>Build</th><th>Device</th><th>Free</th><th></th></tr>' + d.servers.map(x => `<tr><td>${esc(x.label)} <span class="muted">${esc(x.address)}${x.hasOwnKey ? ' · own key' : ''}</span></td><td class="${x.probe.good === false ? 'err' : ''}">${esc(x.probe.status)}</td><td>${esc(x.probe.build)}</td><td>${esc(x.probe.device)}</td><td>${esc(x.probe.free)}</td><td style="text-align:right"><button class="b" data-srm="${x.index}">Remove</button></td></tr>`).join('')
+        : '<tr><td class="muted">No servers yet: add the node endpoint (host:port) of each server to run across.</td></tr>';
+      if (d.probeError) $('#servers', b).insertAdjacentHTML('beforeend', `<tr><td colspan="6" class="err">${esc(d.probeError)}</td></tr>`);
+      b.querySelectorAll('[data-srm]').forEach(x => x.onclick = async () => { await api(`clusters/${t}/servers/${x.dataset.srm}/remove`, {}); refresh(); });
+      const nodes = $('#rnodes', b), ticked = new Set([...b.querySelectorAll('[data-node]:checked')].map(c => c.dataset.node)), caps = {};
+      b.querySelectorAll('[data-cap]').forEach(c => caps[c.dataset.cap] = c.value);
+      nodes.innerHTML = d.servers.map(x => `<div class="row"><label><input type="checkbox" data-node="${esc(x.address)}" ${ticked.has(x.address) ? 'checked' : ''}> ${esc(x.label)}</label><input data-cap="${esc(x.address)}" placeholder="gives GB (optional)" size="18" value="${esc(caps[x.address] ?? '')}"></div>`).join('') || '<span class="muted">Add servers above first.</span>';
+      $('#cmodels', b).innerHTML = d.models.length ? '<tr><th>Model</th><th>State</th><th>Across servers</th><th></th></tr>' + d.models.map(x => `<tr><td>${esc(x.id)}</td><td>${esc(x.state)}${x.error ? '<div class="err">' + esc(x.error) + '</div>' : ''}</td><td>${x.distributed ? esc(x.stateText) + '<div class="muted">' + (x.nodes || []).map(esc).join('<br>') + '</div>' : '<span class="muted">this server alone</span>'}</td><td style="text-align:right;white-space:nowrap">${x.distributed ? `<button class="b" data-ca="retry" data-m="${esc(x.id)}">Retry now</button> <button class="b" data-ca="local" data-m="${esc(x.id)}">Run locally</button> ` : ''}${x.state === 'loaded' ? `<button class="b" data-ca="unload" data-m="${esc(x.id)}">Unload</button>` : ''}</td></tr>`).join('')
+        : '<tr><td class="muted">No models listed.</td></tr>';
+      b.querySelectorAll('[data-ca]').forEach(x => x.onclick = async () => { $('#mmsg', b).textContent = x.textContent + '…'; out($('#mmsg', b), await api(`clusters/${t}/models/${encodeURIComponent(x.dataset.m)}/${x.dataset.ca}`, {})); refresh(); });
+    }
+    await build();
+    every(4000, () => refresh(false));
+  },
   async monitor(m) {
     m.innerHTML = `<h2>Monitor</h2><div id="mon"><span class="muted">…</span></div>`;
     every(1000, async () => {
@@ -256,12 +417,13 @@ function show(p) {
   if (!pages[p]) p = 'home';
   timers.forEach(clearInterval); timers = []; page = p;
   document.querySelectorAll('nav .page').forEach(b => b.classList.toggle('on', b.dataset.p === p));
-  if (location.hash !== '#' + p) history.replaceState(null, '', '#' + p);
+  if (location.hash.split('?')[0] !== '#' + p) history.replaceState(null, '', '#' + p);
   pages[p]($('#main')).catch(e => $('#main').insertAdjacentHTML('beforeend', `<div class="card err">${esc(e.message)}</div>`));
 }
-document.querySelectorAll('nav .page').forEach(b => b.onclick = () => show(b.dataset.p));
-window.addEventListener('hashchange', () => { if (location.hash.slice(1) !== page) show(location.hash.slice(1)); });
-show(location.hash.slice(1) || 'home');
+document.querySelectorAll('nav .page').forEach(b => b.onclick = () => { history.replaceState(null, '', '#' + b.dataset.p); show(b.dataset.p); });
+const hashPage = () => location.hash.slice(1).split('?')[0];
+window.addEventListener('hashchange', () => show(hashPage()));
+show(hashPage() || 'home');
 </script>
 </body>
 </html>

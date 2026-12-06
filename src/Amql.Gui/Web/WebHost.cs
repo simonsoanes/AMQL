@@ -26,7 +26,7 @@ namespace Amql.Gui.Web;
 /// and with <c>--tui</c> or the window it runs beside them, sharing the server
 /// they control.
 /// </summary>
-public static class WebHost
+public static partial class WebHost
 {
     public sealed record Options(string Bind, int Port, string? Key);
 
@@ -147,6 +147,8 @@ public static class WebHost
         });
 
         Map(app);
+        MapRemote(app);
+        MapClusters(app);
         return app;
     }
 
