@@ -535,26 +535,11 @@ if (containers.GroupBy(c => c.Id).FirstOrDefault(g => g.Count() > 1) is { } dup)
     return 2;
 }
 
-// The models are a registry the API can change at run time; those given at start are listed and loaded
-// now, in order, as they always were. The cluster backend is picked in ClusterBackends.Create.
-var keys = new ClusterKeyRing();
-if (!string.IsNullOrEmpty(clusterKey))
-{
-    keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, clusterKey));
-}
-var backend = ClusterBackends.Create();
-if ((clusterListen is not null || containers.Any(c => c.Distribution is not null)) && !backend.Available)
-{
-    Console.Error.WriteLine($"{(clusterListen is not null ? "--cluster-listen" : "a model's \"cluster\" in --config")}: {NoClusterBackend.ReasonOf(backend)} (cluster_not_available)");
-    return 2;
-}
-var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, warm), backend, keys)
-{
-    Lineage = clusterName ?? $"{Environment.MachineName}|{urls}",
-};
-
-// A self-update successor waits for its predecessor to exit fully — releasing the cluster node
-// port and the HTTP port — before binding anything, so it never races the old process for a port.
+// A self-update successor waits for its predecessor to exit fully BEFORE probing the GPU or
+// loading models. The predecessor holds the CUDA context until it exits, and a probe in that
+// window reports "no GPU" (ClusterBackends.Create → CudaShim.Enabled) — which with --cluster-listen
+// is fatal (return 2). Waiting here also releases the cluster node and HTTP ports before anything
+// binds, so the successor never races the old process for the device or a port.
 if (int.TryParse(Environment.GetEnvironmentVariable("AMQL_PREDECESSOR_PID"), out int predecessorPid) && predecessorPid > 0)
 {
     var predecessorDeadline = DateTime.UtcNow.AddSeconds(60);
@@ -574,6 +559,24 @@ if (int.TryParse(Environment.GetEnvironmentVariable("AMQL_PREDECESSOR_PID"), out
         await Task.Delay(250);
     }
 }
+
+// The models are a registry the API can change at run time; those given at start are listed and loaded
+// now, in order, as they always were. The cluster backend is picked in ClusterBackends.Create.
+var keys = new ClusterKeyRing();
+if (!string.IsNullOrEmpty(clusterKey))
+{
+    keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, clusterKey));
+}
+var backend = ClusterBackends.Create();
+if ((clusterListen is not null || containers.Any(c => c.Distribution is not null)) && !backend.Available)
+{
+    Console.Error.WriteLine($"{(clusterListen is not null ? "--cluster-listen" : "a model's \"cluster\" in --config")}: {NoClusterBackend.ReasonOf(backend)} (cluster_not_available)");
+    return 2;
+}
+var registry = new ModelRegistry(new LocalModelLoader(gpuFormat, adapterSpecs, warm), backend, keys)
+{
+    Lineage = clusterName ?? $"{Environment.MachineName}|{urls}",
+};
 
 // The node endpoint opens first, so a coordinator waiting for this host forms as soon as it can, whatever
 // this host's own models are doing.
