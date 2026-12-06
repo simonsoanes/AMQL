@@ -440,6 +440,30 @@ the unpadded path — which is a testable invariant (§10.3).
 
 ---
 
+### 6.5 Serving: the dedicated nomic-bert encoder
+
+`amql-server` serves a nomic-bert container through `NomicBertEncoder`
+(`src/Amql.Inference/NomicBertEncoder.cs`), its own kernels rather than the planner's:
+WordPiece tokenisation, word and token-type embeddings, an embedding LayerNorm, then per
+layer RoPE bidirectional attention, residual and LayerNorm, SwiGLU, residual and LayerNorm.
+The hidden states are mean-pooled and L2-normalised and returned from `POST /v1/embeddings`.
+
+With the CUDA backend, the whole stack runs as one fused device forward
+(`amql_nomic_forward`): the weights are uploaded once as F32, and the activation stays on
+the GPU across every projection, with one round trip a request (ids in, hidden states out).
+Without a GPU, or if the call fails, the managed path runs; its GEMMs use the persistent
+kernel pool, so the first request after an idle spell does not wait for the .NET thread
+pool to grow.
+
+| | Before | Now |
+|---|---|---|
+| Warm embedding | ~50 ms (CPU) | 5-14 ms |
+| Long input | ~450 ms | ~31 ms |
+| First request after idle | ~7 s | ~28 ms |
+
+The vectors match the official ONNX export (cosine 1.0), and repeated runs are identical.
+Embedding containers also load on cluster nodes.
+
 ## 7. Export: an embedding model from a VIndex3 container
 
 The user asked for export "from a VIndex3 — potentially any VIndex3". The honest answer has two

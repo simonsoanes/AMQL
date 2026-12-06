@@ -44,6 +44,36 @@ an **8MB context length** for specific tasks, with no post-training overhead, or
 support for calculator quality maths support.  We provide a set of pre-created scripts 
 that can be grafted to any model to add various capabilities.
 
+## What it runs today
+
+All of this runs on one AMD Threadripper and NVIDIA RTX 5090 workstation, and on a
+two-node DGX Spark cluster.
+
+- **Qwen4-35B-A3B in production.** The released Qwen4 (256 routed experts, block-sparse
+  attention, a four-stream gated residual and a 38 GiB hashed n-gram table) is served by
+  `amql-server` from an NVFP4 GPTQ container on a single RTX 5090: ~155 tok/s decode,
+  8,272 tok/s prefill at 4K tokens, its MTP drafter batched across concurrent replies
+  (155 to 222 tok/s for three), and a prompt-prefix cache that starts the next turn of an
+  8K conversation in 54 ms ([docs](docs/gpu-performance.md#qwen4-35b-a3b)).
+- **Looped models.** Inkling-2-Mini (`inkling2_loop`): 12 of its 24 layers run three
+  times, experts kept as shipped in NVFP4 and MXFP8, 81-110 tok/s on the GPU and 1M
+  positions of context. Any looped or depth-mixed stack is described by generic
+  structure, and a loop can run more or fewer passes than trained, or exit per token
+  ([Inkling 2](docs/inkling-2.md), [depth ops](docs/depth-ops.md)).
+- **Gemma 4 26B A4B** with its drafter, images, tool calls and the whole 256K context in
+  24 GB ([docs](docs/gemma-4.md)), and the Qwen 3.5 family on the device engine.
+- **Embeddings and decisions.** nomic-embed-text-v1.5 on a fused GPU encoder (5-14 ms an
+  embedding, [docs](docs/embedding-models-nomic-embed-text.md)); Tev1 generative decision
+  models from their GGUF, answering exactly as Ollama's `/v1/systemone` does
+  ([docs](docs/decision-models-tev1.md)); and Von option-marker models
+  ([docs](docs/decision-models-von.md)).
+- **Clusters.** One model split across GPUs and machines (tensor parallelism, inference
+  and training), servers that place shards on one another, and rolling updates that
+  never drop more than one holder of a model ([cluster](docs/cluster.md),
+  [tensor parallelism](docs/tensor-parallel.md), [updates](docs/cluster-update.md)).
+- **NVIDIA and AMD GPUs**, Windows and Linux (x64 and arm64), and a container image for
+  `amql-server`.
+
 ## Quick Start
 
 ```bash
@@ -142,12 +172,15 @@ Import and export these checkpoint formats:
 | Family | `model_type` | Notes |
 |--------|-------------|-------|
 | Qwen 3.5–3.8 | `qwen3_5_text` | Hybrid: GDN (linear attention) + softmax, MoE, vision |
-| Qwen Flash-Next | `qwen4_exp_text` | `--arch qwen4-next` export with HC placeholders |
+| Qwen4 (released) | `qwen4_moe` | Qwen4-35B-A3B: gated residual (hyper-connections), hashed n-gram embedding, block-sparse attention, shared expert, MTP drafter; on the device engine and across nodes ([docs](docs/qwen4-device-tp.md)) |
+| Qwen Flash-Next | `qwen4_exp_text` | Qwen3.8-Flash-Next preview; NVFP4/MXFP8/FP8 weights kept as stored; `--arch qwen4-next` export ([docs](docs/export-qwen3.8-flash-next.md)) |
+| Inkling 2 (looped) | `inkling2_loop` | Inkling-2-Mini: a loop of 12 layers run three times, 128 experts in NVFP4/MXFP8 as stored, sinks, relative bias, short convs; GPU path and 1M context ([docs](docs/inkling-2.md)) |
 | Gemma 4 | `gemma4_text` | Dense and MoE (26B A4B) models on the GPU engine, with images, drafter and tool calls ([docs](docs/gemma-4.md)); E2B and E4B are refused by name |
 | LFM 2.5 | `lfm2` | Short-convolution layers + GQA, SwiGLU MLP |
 | LFM3 / LFM3-VL | `lfm3` | Gated short conv (width 7) + full and sliding-window GQA, per-head output gate, sandwich norms, zero-tail partial rope; `to-gguf` writes llama.cpp's `lfm3` arch |
 | Masked diffusion (dLLM A2D) | `a2d-qwen3` | Qwen3 with bidirectional attention, MDLM objective; `generate` runs the block-wise low-confidence unmasking sampler; `to-gguf` writes llama.cpp's `rnd1` arch (dense FFN as one expert) for `llama-diffusion-cli` |
-| Nomic Embed | `nomic_bert` | Bidirectional encoder, mean pooling |
+| Nomic Embed | `nomic_bert` | nomic-embed-text-v1.5: bidirectional encoder, mean pooling; fused GPU forward in the server ([docs](docs/embedding-models-nomic-embed-text.md)) |
+| Tev1 decisions | Qwen 3.5 GGUF | `from-gguf` imports it; served on the TypeSafe decision endpoints as Ollama's `/v1/systemone` does ([docs](docs/decision-models-tev1.md)) |
 | ModernBERT / Von | `modernbert` | Global + sliding bidirectional encoder, GeGLU; Von's `option_marker.pt` scoring head read and written natively, and run in-process by `decide` |
 | Jev Classifier | `*ForSequenceClassification` | Score head on decoder backbone |
 | Binary/Ternary | any decoder | Via `--quant mxfp4`, `--quant ptq1`, or `--quant pq2` |
@@ -170,8 +203,9 @@ CUDA graph. On Qwen 3.5 0.8B (RTX 5090) it decodes at ~655 tok/s against llama.c
 on the same weights in F16, and prefills 512 tokens at ~64k tok/s against ~21k. Prompts round
 their activations to BF16 for the tensor cores, so logits agree with the managed path to ~0.3%;
 `AMQL_GPU_PREFILL=f32` (or `DecodeSession.ExactGpuPrefill`) keeps them at f32, agreeing to
-rounding, at about half the prompt speed. Decode steps are f32 either way. Routed experts, short convs, traces and patches stay
-on the managed path; see [docs/gpu-performance.md](docs/gpu-performance.md).
+rounding, at about half the prompt speed. Decode steps are f32 either way. The engine also runs routed experts (BF16 or 4-bit as
+stored), looped stacks, Qwen4's gated residual and n-gram embedding, drafters and images;
+short convs, traces and patches stay on the managed path; see [docs/gpu-performance.md](docs/gpu-performance.md).
 
 When `AMQL_GPU=1` and the CUDA backend is built (`native/amql_cuda/build-cuda.cmd`),
 MXFP4 packs are dequantised to FP16 on-device and GEMMs run on tensor cores with FP32
@@ -407,11 +441,18 @@ decoder stack, final norm, output head, vision tower, MTP drafter). Tensors open
 ### Server
 
 `amql-server --model <container> [--model …]` serves containers over HTTP: TypeSafe `/v1/decisions` for Von
-decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/completions`, `/v1/responses`
+and Tev1 decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/completions`, `/v1/responses`
 (streaming included, with the model's own chat template, tools, reasoning and `previous_response_id`), and
 `/v1/classify` for classifier containers — each endpoint only where the container can serve it.
 `--adapter` runs Entail adapters beside a chat model, so an agent harness can use the model with, for
 example, `stop-circling`. See [Server](docs/server.md).
+
+For serving under load: continuous batching, prompt-prefix reuse with a cache that grows into free
+GPU memory, MTP and drafter speculation batched across replies, KV paging to disk and NVFP4 KV, and
+models added, loaded and unloaded at run time. Servers form clusters (`--cluster-listen`) that place a
+model's shards on one another, update themselves in turn (`POST /amql/update`), and run from a container
+image (`Dockerfile`, published to GHCR). [AMQL Studio](docs/amql-studio.md) manages local and remote
+servers and compares them on one dashboard.
 
 For agent loops and answers it also has, each off by default and described in the server doc:
 
@@ -510,6 +551,11 @@ multi-million-element matrix is too small to measure downstream. See
 - [Classifier Models](docs/classifier-models-jev.md) — Jev/NLI classification design
 - [Embedding Models](docs/embedding-models-nomic-embed-text.md) — nomic-bert encoder
 - [Decision Models](docs/decision-models-von.md) — Von (ModernBERT option-marker) import/export
+- [Tev1 Decisions](docs/decision-models-tev1.md) — generative decision models served as Ollama serves them
+- [Inkling 2](docs/inkling-2.md) — the looped Inkling-2-Mini, on the CPU and GPU
+- [Qwen4](docs/qwen4-device-tp.md) — Qwen4 on the device engine and across nodes; [NVFP4 MoE performance](docs/nvfp4-moe-perf.md)
+- [Cluster](docs/cluster.md), [Tensor Parallelism](docs/tensor-parallel.md) and [Cluster Updates](docs/cluster-update.md) — transport, splitting a model across machines, rolling updates
+- [AMD GPUs](docs/hip.md) — the HIP (ROCm) build
 - [AMQL Studio](docs/amql-studio.md) — the desktop app: serving models, the monitor, playground and tools
 - [Inference Visualiser](docs/inference-visualiser.md) — operator trace format and the map UI
 - [Entail](docs/entail.md) — compiling statements into weights: design and results
@@ -522,7 +568,7 @@ multi-million-element matrix is too small to measure downstream. See
 - [Distillation](docs/distillation.md) — edits by calculation: directions, probes, facts, checks and protection
 - [An Entail program as teacher](docs/entail-oracle.md) — a program's decisions fitted into the model it ran beside
 - [Server](docs/server.md) — endpoints, tool calls, agent rules, decoding options, packs
-- [GPU Performance](docs/gpu-performance.md) — the engine, speculative decoding, drafters, 4-bit weights
+- [GPU Performance](docs/gpu-performance.md) — the engine, every served model's speed, speculative decoding, drafters, 4-bit weights, MoE
 - [KV Cache](docs/kv-cache.md) and [Context Extension](docs/context-extension.md) — paging, formats, long contexts
 - [Long-Context Editing](docs/long-context-editing.md) — attention sharpness at long context
 - [Depth Ops](docs/depth-ops.md) — looped models and loop depth

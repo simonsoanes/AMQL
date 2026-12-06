@@ -5,7 +5,16 @@ Deeper technical reference for the VIndex3 model container format and AMQL's arc
 ## Contents
 
 - [VIndex3 Container Format](vindex3-overview.md) — The VINDEX3 specification: directory structure, `index.json` schema, `system_graph.json` semantic IR, segment file binary format, integrity model, and encoding support.
-- [GPU Inference Performance](gpu-performance.md) — The device-resident engine: single-request prefill and decode against llama.cpp's CUDA backend, what it covers, and the graph, GEMV, launch and recurrence techniques behind it.
+- [GPU Inference Performance](gpu-performance.md) — The device-resident engine: what it covers (dense, MoE, looped, Qwen4), speeds for every model AMQL serves on an RTX 5090, prefill and decode against llama.cpp, and the graph, GEMV, expert, sparse-attention and speculation techniques behind it.
+- [NVFP4 MoE performance](nvfp4-moe-perf.md) — Qwen4-35B-A3B's prompt and decode work on one GPU: fused FP4 expert GEMMs, shared prompt passes, the dense FP4 cache and the n-gram table's placement.
+- [Batched speculative decoding](batched-speculation.md) — MTP drafts for replies running together, verified as one pass, and the precision cap that keeps it lossless.
+- [AMD GPUs (HIP / ROCm)](hip.md) — The same GPU backend built for RDNA GPUs, and choosing which GPU a run uses.
+- [Qwen4 on the device engine and across nodes](qwen4-device-tp.md) — The multi-stream gated residual, final mixer, shared expert and hashed n-gram embedding on the GPU and under tensor parallelism; where the 38 GiB n-gram table lives.
+- [Inkling 2 looped](inkling-2.md) — Inkling-2-Mini: experts kept as stored (NVFP4, MXFP8), its loop of 12 layers run three times, the GPU path and 1M context.
+- [Kaja-Ink](kaja-ink.md) and [Kaja-gem](kaja-gem.md) — Inkling 2 Mini and Gemma 4 26B with Entail adapters carried inside the container, and their results ([model cards](model-cards/)).
+- [Tensor parallelism](tensor-parallel.md) — One model across several GPUs and machines: the shard planner, what divides how, the wire protocol, server clusters and distributed training.
+- [Amql.Cluster](cluster.md) — The transport under clusters: RDMA (verbs, NetworkDirect), TCP, unbuffered NVMe and GPU DMA, loading straight to the device, and what runs on it.
+- [Updating a running cluster](cluster-update.md) — `POST /amql/update`: build, drain and replace each node in turn without dropping a spread model.
 - [The KV cache](kv-cache.md) — How big prompt state is and how far it compresses, the NVFP4 KV format and what it costs, and which rows a conversation's later questions actually read.
 - [Running a model past its trained context](context-extension.md) — `--max-context`: what it does to a model, the 8K to 1M measurements on Qwen 3.5 4B, what it costs in memory and time, and how to choose a method for another model.
 - [Long contexts without training](long-context-editing.md) — Finding what to edit when a model reads a long context but cannot answer from it: finer measures, found-or-read, precision restored a group at a time, and the attention edit that took Gemma 4 26B from 14 to 38 of 48 facts at 256K.
@@ -26,6 +35,7 @@ Deeper technical reference for the VIndex3 model container format and AMQL's arc
 - [Memory packs](memory-packs.md) — Knowledge added with no training: the model's own hidden states over a corpus and what came next, looked up by its state as it decodes (kNN-LM): the pack format, the int8 cell index and its timing, how λ is set, `KeepHidden` in the engine, serving, and what is still to be measured on a model.
 - [Depth and conditioning ops](depth-ops.md) — Stacks that loop their layers or mix their residual over depth: the ops, the visit schedule, and loop depth (a fixed count of passes, a per-token exit, and how to measure either)
 - [Entail for reasoning](entail-reasoning.md) — Programs that run beside a model while it reasons: stop-circling, checkpoints, the thinking budget, and the reasoning bench
+- [Decision Models — Tev1](decision-models-tev1.md) — Generative decision models from a GGUF: `from-gguf`, Ollama's `/v1/systemone` rendering and answer arithmetic reproduced, and how close the margins are.
 - [Decision Models — Von](decision-models-von.md) — Importing, exporting and running the Von option-marker decision model (ModernBERT backbone + `option_marker.pt` scoring head): the PyTorch checkpoint reader/writer, the in-process encoder, `amql-cli decide` for TypeSafe `/v1/decisions` requests, and how each was verified against the real weights.
 - [Classifier Models — Jev sequence-classification](classifier-models-jev.md) — Ingesting classifier/sequence-classification checkpoints (Qwen3_5ForSequenceClassification, openjev-style) into VIndex3, the `score` head + label table + last-non-pad pooling contract, and the `classify` / inspect / export paths.
 
@@ -36,5 +46,6 @@ Deeper technical reference for the VIndex3 model container format and AMQL's arc
 | [vindex3-overview.md](vindex3-overview.md) | Understanding the container format, segment layout, schema versions, and encoding (FP32/BF16/Q4_0/FP4) |
 | [architecture.md](architecture.md) | How AMQL's components fit together, the planner, and the model-agnostic inference model |
 | [embedding-models-nomic-embed-text.md](embedding-models-nomic-embed-text.md) | Embedding-model support: the nomic-embed-text-v1.5 contract, schema additions (encoder stack, bidirectional attention, pooling), the `embed` command, and the two export tiers |
+| [decision-models-tev1.md](decision-models-tev1.md) | Tev1: the decision prompt, the letter softmax, confidence/score/noul, limits and fidelity against Ollama |
 | [decision-models-von.md](decision-models-von.md) | Von / ModernBERT: the checkpoint layout, `encoder` and `option_marker` surface facts, `TorchCheckpoint`, and what is (not) served |
 | [classifier-models-jev.md](classifier-models-jev.md) | Classifier-model support: the Jev/openjev `score`-head contract, `ClassifierSurface` and last-non-pad pooling schema additions, the `classify` command, and classifier create/inspect/export |

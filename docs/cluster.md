@@ -20,6 +20,34 @@ took (`ClusterCapabilities.Describe()`).
 | I/O rings | `KernelBase.dll` (Windows 11 / Server 2022) | Windows NVMe queue, `FILE_FLAG_NO_BUFFERING` |
 | GPUDirect Storage | `libcufile.so.0` (Linux, optional) | NVMe → GPU DMA through nvidia-fs |
 
+## What runs on it
+
+- **Tensor-parallel inference and training.** One model split across several GPUs, in
+  one machine or several: `amql-cli generate|bench --tp`, `tp-worker`, and
+  `amql-cli train` across nodes ([tensor-parallel.md](tensor-parallel.md)). Dense FFNs,
+  attention by KV-head group, linear attention by key head, routed experts by expert,
+  the head and embedding by vocabulary, block-sparse attention by head, and Qwen4's
+  gated residual and n-gram embedding on the coordinator
+  ([qwen4-device-tp.md](qwen4-device-tp.md)). KV paging and speculative decoding work
+  on a distributed model.
+- **Server clusters.** `amql-server --cluster-listen` makes a server a node other
+  servers can place shards on. A model's `cluster` setting (or AMQL Studio's "Run
+  across servers") forms its cluster at load, behind an HMAC challenge on a shared key,
+  and reforms it when a node returns. The coordinator may hold only the fixed pieces
+  (embedding, head, norms) and give every layer to the other servers
+  ([server.md, Clusters](server.md#clusters)). Tev1 decisions and nomic embeddings are
+  served on cluster nodes as well.
+- **Rolling updates.** `POST /amql/update` pulls, builds, drains and replaces each node
+  in turn, peers first and the coordinator last, so a spread model loses at most one
+  holder at a time ([cluster-update.md](cluster-update.md)).
+- **Managing remote servers.** AMQL Studio connects to remote servers, uploads models
+  to their stores (hashing as it sends), compares every server on one dashboard and
+  re-probes their cluster nodes on a timer ([amql-studio.md](amql-studio.md)).
+
+The same build runs on Windows and on Linux (x64 and arm64, DGX Spark / GB10
+included), and as a container image ([server.md](server.md)). A two-node DGX Spark
+cluster on a 100 Gb fabric runs it with rolling updates.
+
 NCCL is not used. cuFile is the one NVIDIA library involved, and it is
 optional: the nvidia-fs kernel driver only talks to cuFile, so there is no
 other way to reach it.
@@ -268,7 +296,7 @@ Unbuffered reads skip the page cache, so a load that the old path served
 from RAM (a model loaded a moment ago) now comes from the drive again: warm
 and cold loads take about the same time.
 
-Measured 2026-12-02 on HYDRA2 (RTX 5090; the containers are on a Lexar
+Measured 2026-12-02 on the Threadripper workstation (RTX 5090; the containers are on a Lexar
 NQ790 4 TB NVMe that reads these files at 3.5–4.6 GB/s when cool and drops
 to about 1 GB/s after a few minutes of sustained reads, so runs were spaced
 20–30 s apart). `amql-cli generate <container> --prompt Hi --steps 1`; *load*
@@ -293,7 +321,7 @@ path). The case that comes out slower is the warm BF16 4B: 2.8–3.0 s against
 from the drive at whatever rate it has left (a single 4B load right after a
 4.3 GB/s probe of the drive took 2.47 s; earlier runs 2.15–2.54 s).
 
-## Measured (2026-12-01, HYDRA2: RTX 5090, NVMe, Windows 11)
+## Measured (2026-12-01, Threadripper workstation: RTX 5090, NVMe, Windows 11)
 
 `.research/ClusterTest` (`cluster-test caps | loopback | serve | connect | disk | rawtcp`)
 verifies every transfer against a position-dependent pattern.
@@ -362,5 +390,6 @@ Then repeat `disk` there.
 - **TCP small-write latency** (~100–350 µs round trip). Each write takes
   several thread hops. RDMA is the low-latency path. Posting small TCP writes
   inline on the caller's thread is the next step if TCP latency matters.
-- **Collectives** (all-reduce, all-gather) on top of write + notify, and
-  multi-node membership. These belong here next.
+- **General collectives** (all-reduce, all-gather) as a library on top of write +
+  notify. Tensor parallelism sums partial outputs on the coordinator in node order
+  over its own exchanges; nothing else needs a collective yet.

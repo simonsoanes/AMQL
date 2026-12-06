@@ -50,15 +50,26 @@ The engine covers:
 - RMSNorm and LayerNorm in every placement (pre, post, sandwich, parallel)
 - residual scaling, embedding scale, logit multipliers and softcaps, tied or untied
   heads
+- routed experts (MoE), alone or beside a dense FFN or a sigmoid-gated shared expert,
+  in BF16, NVFP4, MXFP4 or MXFP8 as stored ([Routed experts](#routed-experts-on-the-device-engine))
+- the multi-stream gated residual (hyper-connections), its final mixer and the hashed
+  n-gram embedding that Qwen4 uses ([qwen4-device-tp.md](qwen4-device-tp.md))
+- MXFP8 projections held as stored, a byte an element
+- looped stacks: each visit of a shared layer with its own cache slot
+  ([depth-ops.md](depth-ops.md), [inkling-2.md](inkling-2.md#gpu-path))
+- MTP drafters, including Qwen4's multi-stream drafter, and batched speculative
+  decoding ([batched-speculation.md](batched-speculation.md))
+- images through a vision tower, with multi-axis rotary positions
 
 These stay on the managed path:
 
-- routed experts (MoE)
 - the LFM short conv
 - masked diffusion
 - length-dependent rope (dynamic, longrope)
 - an embedding norm
 - any runtime with a trace, capture or residual patch set
+
+The same sources build for AMD GPUs with HIP ([hip.md](hip.md)).
 
 The engine is also not used with the `mxfp4` or `disk` working sets, under `--cpu`,
 or with `AMQL_GPU_ENGINE=0`. The session's `Backend` and `GpuRefusal` properties say
@@ -95,6 +106,48 @@ build) on the same model exported with `amql-cli to-gguf` (F16 weights). It used
 `timings` from requests with `cache_prompt: false`, best of three.
 
 ## Results
+
+All measurements are on one workstation: an AMD Threadripper with an NVIDIA RTX 5090
+(32 GB, 170 SMs, ~1.79 TB/s), Windows 11.
+
+### Across the models AMQL serves
+
+Single request, one RTX 5090, best of three, after the model has loaded. The rows come
+from the pages linked; see each for how they were measured and what was compared.
+
+| Model | Weights on the GPU | Decode | Prompt | Page |
+|---|---|---|---|---|
+| Qwen 3.5 0.8B | BF16 | 679 tok/s | 64,310 tok/s (512 tokens) | below |
+| Qwen 3.5 4B | BF16 | 275 tok/s | | [gemma-4.md](gemma-4.md) |
+| Gemma 4 26B A4B | NVFP4 GPTQ, 14.5 GB | 266 tok/s; 331-391 with its drafter | | [gemma-4.md](gemma-4.md) |
+| Inkling-2-Mini (looped, 48 layer visits) | NVFP4 + MXFP8 experts as stored, 17.6 GiB | 81-110 tok/s | 1,800-2,000 tok/s from 4K to 64K | [inkling-2.md](inkling-2.md) |
+| Qwen4-35B-A3B | NVFP4 GPTQ, n-gram table pinned in host memory | 154-156 tok/s | 8,272 tok/s (4,096 tokens), 4,695 (32,000) | [Qwen4](#qwen4-35b-a3b) |
+| nomic-embed-text-v1.5 | F32 | 5-14 ms an embedding, ~31 ms for a long input | | [embedding-models-nomic-embed-text.md](embedding-models-nomic-embed-text.md) |
+
+### Qwen4-35B-A3B
+
+The released Qwen4 (`qwen4_moe`): 40 layers (30 Gated DeltaNet, 10 block-sparse
+attention), 256 routed experts (top 8) and a shared expert, a four-stream gated
+residual, and a hashed n-gram embedding whose BF16 table alone is 38 GiB. AMQL runs it
+as a production service on one RTX 5090 from an NVFP4 GPTQ container
+([nvfp4-moe-perf.md](nvfp4-moe-perf.md), [qwen4-device-tp.md](qwen4-device-tp.md)).
+
+- **The n-gram table does not fit beside the model**, so it is pinned in host memory
+  mapped into the device's address space and gathered inside the captured step
+  (`--ngram-pin auto`). Decode went from 95 tok/s (the host reading the rows each pass)
+  to 155. `--ngram-format q8|nvfp4` shrinks the pinned copy to 21.5 or 11.9 GiB at the
+  same speed.
+- **Routed experts are read at 4 bits** by a fused FP4 tensor-core GEMM that decodes
+  each weight tile into shared memory: a 512-row chunk's experts take 34 ms instead of 84.
+- **Block-sparse prompt attention** runs through cuBLAS with each row masked to its
+  blocks: 3,158 to 8,272 tok/s at 4,096 tokens.
+- **Its MTP drafter** runs on the device, and replies running together speculate as one
+  verify: three concurrent replies 155 to 222 tok/s, lossless
+  ([batched-speculation.md](batched-speculation.md)).
+- **The prompt-prefix cache** keeps conversations on a card with ~2 GB free: the next turn
+  after an 8K history starts in 54 ms instead of 1,163 ([server.md](server.md)).
+
+### Qwen 3.5 0.8B against llama.cpp
 
 Qwen 3.5 0.8B (24 layers: 18 Gated DeltaNet + 6 gated softmax attention, a 248k
 vocabulary, tied head). RTX 5090 (170 SMs, ~1.79 TB/s), Windows 11, driver 617, CUDA
@@ -261,7 +314,7 @@ Qwen 3.5 4B, RTX 5090, greedy code generation (300 tokens, `GpuEngine` alone):
 
 Served (3 drafts, thinking on, idle GPU), the replies are identical to those without
 speculation, greedy and seeded sampling alike. A 400-token essay runs 1.38–1.41×
-faster and a 600-token sampled reply to a real 23k-token Hydra request 1.65×. Prose
+faster and a 600-token sampled reply to a real 23k-token agent request 1.65×. Prose
 under sampling keeps about half the drafts.
 
 Since then verifies are captured as graphs and the number of drafts follows the reply, for this drafter and for
@@ -448,10 +501,22 @@ The 4-bit kernels move fewer bytes per second than BF16: the decode is work BF16
 does not do. A 4-bit row also finishes in a quarter of the time, so its fixed
 costs show.
 
-## Routed experts: grouped launches
+## Routed experts on the device engine
 
 The device engine runs routed (MoE) layers itself where every expert fits the GPU
-([gemma-4.md](gemma-4.md)). What follows is the managed path, which runs the rest, with every expert held on the GPU done in one call
+([gemma-4.md](gemma-4.md)): the router on the device, prompts gathering each expert's
+rows for tensor-core GEMMs, and the step captured in one graph. Packed NVFP4 and MXFP4
+experts go through `moe_fp4_gemm_kernel`, which decodes each 64-column tile into shared
+memory as BF16 and multiplies it on the tensor cores, so the weights are read once at
+4 bits (`AMQE_MOE_FP4_GEMM=0` keeps the older decode-then-cuBLAS path). A run of an
+expert's 32-row blocks shares one decoded tile, and a dense FP4 projection's BF16 copy is
+kept in a budgeted cache (`AMQE_DENSE_CACHE_MB`). Prompt chunks for routed models are
+4,096 rows on devices of 64 GB or more, else 1,024 (`AMQL_PROMPT_CHUNK`), and the server
+reads waiting prompts together in shared passes so each expert sees more rows.
+
+### Grouped launches on the managed path
+
+What follows is the managed path, which runs the rest, with every expert held on the GPU done in one call
 (`amql_cuda_ffn`). That call used to run expert by expert: six launches each
 (gather, gate, up, SiLU, down, scatter), so a decode token on Flash-Next's
 geometry (10 experts routed of 512, 48 layers) took ~2,900 launches, each too
@@ -541,9 +606,8 @@ an indexer to 2.2e-6 (f32), 1.2e-5 (FP16), 1.5e-6 (NVFP4); NVFP4 prompt at once 
 stepped 1.5e-6. FP16 KV is 1.2e-3 from the managed path's f32; NVFP4 KV moves this tiny
 fixture's logits by 0.85 of the largest (0.25 without the indexer: fewer keys, each weighs more).
 
-**The planner** accepts block-sparse attention without a multi-stream gated residual; Qwen4's
-checkpoints still have that residual and the n-gram embedding, which the engine refuses, so
-they still run on the managed path.
+**The planner** accepts block-sparse attention with or without a multi-stream gated
+residual; Qwen4 runs it on the device with the rest of its layers.
 
 **Speed** (RTX 5090; Qwen3.5-0.8B with a random indexer of 4 heads × 128 on its six
 full-attention layers, 64-token blocks, a budget of 2,048 tokens; the same container without
@@ -558,25 +622,15 @@ the indexer declared for comparison; `bench --steps 128 --repeat 3`, best):
 Decode on the device is 3-18% slower than the dense model at these lengths (the indexer's
 projection, prep, scoring and selection are five more launches a layer, and 16K positions are
 not yet long enough for reading 2,112 keys instead of every one to pay), and 15x the managed
-path on the CPU (and 56x on a 512-token prompt). Prompts are 1.6-4x slower than dense: the prompt attention runs the decode-style split
-kernel over row groups (each head reads its keys element by element, partials through global
-memory) where dense prompts use cuBLAS, and that has not been tuned. A tiled prompt kernel
-(the rows of a group sharing the tail and most blocks) is the obvious next step.
+path on the CPU (and 56x on a 512-token prompt). The prompt rows in this table were taken
+with the decode-style block kernel; prompt chunks now go through the masked cuBLAS
+attention described above, which more than doubled Qwen4's prefill.
 
 ## What would go further
 
-- **Routed experts on the device engine.** Bringing MoE layers into `GpuEngine`
-  would remove that fixed cost, as the post's own gains did:
-  - a fused router on the device (softmax, top-k, and the per-expert slot lists
-    built there);
-  - the grouped launches above reading device-side counts, so no host round trip
-    and no copy of expert sizes back to the host;
-  - the whole step captured in a CUDA graph, which a host-sized expert loop rules
-    out.
-
-  The same grouping extends to MXFP8 and FP16 experts and, for prefill, to a
-  grouped tensor-core GEMM (cuBLASLt grouped, or one W4A4 launch over a
-  ragged batch) in place of a GEMM per expert.
+- **A W4A4 expert GEMM.** The fused FP4 expert kernel widens its tiles to BF16;
+  one W4A4 launch over a ragged batch on the FP4 tensor cores would read and
+  multiply less.
 
 - **Faster 4-bit GEMVs.** They reach 0.9–1.0 TB/s against 1.66 for BF16, and
   each extra activation row costs ~0.6 ms a token, where BF16 hides it under
