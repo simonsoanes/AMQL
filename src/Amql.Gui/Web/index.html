@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMQL Studio</title>
+<style>
+:root { --bg:#f6f7f9; --panel:#fff; --text:#1b1f24; --muted:#5f6b7a; --line:#dde2e8; --accent:#2563eb; --ok:#16a34a; --warn:#d97706; --bad:#dc2626; --code:#f1f3f6; }
+@media (prefers-color-scheme: dark) { :root { --bg:#111418; --panel:#1a1e24; --text:#e6e9ee; --muted:#93a0b0; --line:#2b313a; --accent:#60a5fa; --code:#0d1014; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; display:flex; min-height:100vh; }
+nav { width:220px; flex:none; border-right:1px solid var(--line); padding:16px 10px; display:flex; flex-direction:column; gap:2px; background:var(--panel); }
+nav h1 { font-size:16px; margin:0 8px 2px; } nav .sub { color:var(--muted); font-size:12px; margin:0 8px 14px; }
+nav button.page { text-align:left; background:none; border:0; color:var(--text); padding:8px 10px; border-radius:6px; cursor:pointer; font:inherit; }
+nav button.page.on { background:var(--code); font-weight:600; }
+.serverbox { margin-top:auto; border:1px solid var(--line); border-radius:8px; padding:10px; }
+.dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--muted); margin-right:6px; }
+.dot.Running,.dot.External { background:var(--ok); } .dot.Starting,.dot.Stopping { background:var(--warn); } .dot.Failed { background:var(--bad); }
+main { flex:1; padding:20px 24px; min-width:0; }
+h2 { margin:0 0 14px; font-size:20px; } h3 { font-size:15px; margin:18px 0 8px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; margin-bottom:14px; }
+button.b { font:inherit; padding:6px 12px; border-radius:6px; border:1px solid var(--line); background:var(--panel); color:var(--text); cursor:pointer; }
+button.b.primary { background:var(--accent); border-color:var(--accent); color:#fff; } button.b:disabled { opacity:.5; cursor:default; }
+input,select,textarea { font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+textarea { width:100%; resize:vertical; }
+table { border-collapse:collapse; width:100%; } td,th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; } th { color:var(--muted); font-weight:500; font-size:12px; }
+pre { background:var(--code); padding:10px; border-radius:6px; overflow:auto; max-height:420px; margin:0; font:12px/1.4 ui-monospace, Consolas, monospace; white-space:pre-wrap; word-break:break-all; }
+.muted { color:var(--muted); } .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:10px; }
+.stat .v { font-size:20px; font-weight:600; } .stat .k { color:var(--muted); font-size:12px; }
+.form { display:grid; grid-template-columns:200px 1fr; gap:8px 12px; align-items:start; } .form label { padding-top:6px; } .form .help { grid-column:2; color:var(--muted); font-size:12px; margin-top:-4px; }
+.tools { display:grid; grid-template-columns:260px 1fr; gap:14px; } .cmdlist { max-height:75vh; overflow:auto; } .cmdlist button { display:block; width:100%; text-align:left; border:0; background:none; color:var(--text); padding:4px 8px; border-radius:4px; cursor:pointer; font:inherit; } .cmdlist button.on { background:var(--code); } .cmdlist .cat { color:var(--muted); font-size:12px; margin:10px 8px 2px; }
+.chat .msg { margin:8px 0; padding:8px 10px; border-radius:8px; white-space:pre-wrap; } .chat .user { background:var(--code); } .chat .think { color:var(--muted); font-style:italic; }
+.bar { height:6px; background:var(--code); border-radius:3px; overflow:hidden; } .bar > div { height:100%; background:var(--accent); }
+.err { color:var(--bad); }
+@media (max-width:760px) { body { flex-direction:column; } nav { width:auto; } .tools,.form { grid-template-columns:1fr; } .form .help { grid-column:1; } }
+</style>
+</head>
+<body>
+<nav>
+  <h1>AMQL Studio</h1><div class="sub" id="machine">Local inference and model tools</div>
+  <button class="page" data-p="home">Home</button>
+  <button class="page" data-p="server">Server</button>
+  <button class="page" data-p="chat">Playground</button>
+  <button class="page" data-p="tools">Tools</button>
+  <button class="page" data-p="monitor">Monitor</button>
+  <div class="serverbox"><div><span class="dot" id="dot"></span><b id="stateText">…</b></div>
+    <div class="muted" id="stateDetail" style="font-size:12px;margin:4px 0 8px"></div>
+    <button class="b" id="toggle">Start</button></div>
+</nav>
+<main id="main"></main>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const bytes = b => b == null ? '–' : b >= 1<<30 ? (b/(1<<30)).toFixed(1)+' GB' : (b/(1<<20)).toFixed(0)+' MB';
+async function api(path, body) {
+  const r = await fetch('/api/' + path, body === undefined ? {} : { method:'POST', headers:{'Content-Type':'application/json','X-Amql-Studio':'1'}, body:JSON.stringify(body) });
+  const t = await r.text(); let j = null; try { j = t ? JSON.parse(t) : null; } catch {}
+  if (!r.ok) throw new Error(j?.error || t || r.statusText);
+  return j;
+}
+let state = {}, page = '', timers = [];
+function every(ms, f) { f(); timers.push(setInterval(f, ms)); }
+
+async function refreshState() {
+  try { state = await api('state'); } catch { return; }
+  $('#dot').className = 'dot ' + state.state;
+  $('#stateText').textContent = state.state;
+  $('#stateDetail').textContent = state.detail || (state.isRunning ? state.baseUrl : '');
+  $('#machine').textContent = state.machine + (state.version ? ' · ' + state.version : '');
+  const t = $('#toggle'); t.textContent = state.canStop ? 'Stop' : 'Start'; t.disabled = !(state.canStart || state.canStop);
+}
+$('#toggle').onclick = async () => { try { await api(state.canStop ? 'server/stop' : 'server/start', {}); } catch (e) { alert(e.message); } refreshState(); };
+setInterval(refreshState, 1500); refreshState();
+
+const pages = {
+  async home(m) {
+    m.innerHTML = `<h2>Home</h2><div class="card"><p>AMQL Studio in a browser: start and watch the inference server, chat with its models, run any <code>amql-cli</code> command from a form, and follow the server's requests.</p>
+      <p class="muted">The container explorer, the inference visualiser and training are in the desktop window and the text UI (<code>amql-gui --tui</code>).</p></div>
+      <div class="card"><h3 style="margin-top:0">This machine</h3><div class="grid" id="sys"></div></div>`;
+    every(4000, async () => {
+      const s = await api('system'); const g = s.gpu;
+      $('#sys', m).innerHTML = stat('RAM', bytes(s.totalRam)) + stat('RAM free', bytes(s.availableRam)) +
+        (g ? stat('GPU', esc(g.name)) + stat('GPU memory', bytes(g.usedBytes) + ' / ' + bytes(g.totalBytes)) + stat('GPU load', g.utilisationPercent + '%') : stat('GPU', 'none found')) +
+        stat('Project', esc(state.project));
+    });
+  },
+  async server(m) {
+    m.innerHTML = `<h2>Server</h2>
+      <div class="card"><div class="row"><b>Models</b><span class="muted" id="sel"></span><span style="flex:1"></span>
+        <input id="folder" placeholder="Add a model folder…" size="34"><button class="b" id="addf">Add</button><button class="b" id="rescan">Rescan</button></div>
+        <div id="folders" class="muted" style="margin:6px 0"></div><table id="models"></table></div>
+      <div class="card"><b>Settings</b><div class="form" id="prof" style="margin-top:10px"></div>
+        <div class="row" style="margin-top:10px"><button class="b primary" id="save">Save settings</button><span class="muted" id="saved"></span></div>
+        <h3>Command line</h3><pre id="cl"></pre></div>
+      <div class="card"><b>Output</b><pre id="console" style="margin-top:8px"></pre></div>`;
+    async function loadModels(rescan) {
+      const d = await api('models' + (rescan ? '?rescan=true' : ''));
+      $('#sel', m).textContent = d.summary;
+      $('#folders', m).innerHTML = d.folders.map(f => `${esc(f)} <a href="#" data-f="${esc(f)}">remove</a>`).join(' · ') || 'No model folders yet.';
+      $('#models', m).innerHTML = '<tr><th>Serve</th><th>Model</th><th>Kind</th><th>Size</th><th>Context</th><th>Path</th></tr>' + d.models.map(x =>
+        `<tr><td><input type="checkbox" data-path="${esc(x.path)}" ${x.enabled ? 'checked' : ''} ${x.problem ? 'disabled' : ''}></td><td>${esc(x.name)}${x.id && x.id !== x.name ? ' <span class="muted">as ' + esc(x.id) + '</span>' : ''}${x.problem ? '<div class="err">' + esc(x.problem) + '</div>' : ''}</td><td>${esc(x.kind)}${x.inputs ? '<div class="muted">' + esc(x.inputs) + '</div>' : ''}</td><td>${esc(x.size)}</td><td>${x.contextLength ?? ''}</td><td class="muted">${esc(x.path)}</td></tr>`).join('');
+      m.querySelectorAll('#models input').forEach(cb => cb.onchange = async () => { await api('models/enable', { path: cb.dataset.path, enabled: cb.checked }); loadModels(); loadProfile(); });
+      m.querySelectorAll('#folders a').forEach(a => a.onclick = async e => { e.preventDefault(); await api('models/folders', { folder: a.dataset.f, remove: true }); loadModels(true); });
+    }
+    $('#addf', m).onclick = async () => { const f = $('#folder', m).value.trim(); if (!f) return; await api('models/folders', { folder: f }); $('#folder', m).value = ''; loadModels(true); };
+    $('#rescan', m).onclick = () => loadModels(true);
+    async function loadProfile() {
+      const p = await api('server/profile');
+      const opts = (list, v) => list.map(o => `<option value="${esc(o.value)}" ${o.value === v ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+      $('#prof', m).innerHTML = `
+        <label>Port</label><input id="port" type="number" value="${p.port}">
+        <label>Device</label><select id="device">${opts([{label:'GPU',value:'gpu'},{label:'CPU',value:'cpu'}], p.device)}</select>
+        <label>RAM limit (GB)</label><input id="ram" type="number" step="0.5" value="${p.maxRamGb ?? ''}" placeholder="automatic">
+        <label>GPU memory (GB)</label><input id="vram" type="number" step="0.5" value="${p.gpuMemoryGb ?? ''}" placeholder="automatic">
+        <label>GPU format</label><select id="gf">${opts(p.gpuFormats, p.gpuFormat)}</select>
+        <label>KV format</label><select id="kf">${opts(p.kvFormats, p.kvFormat)}</select>
+        <label>Thinking by default</label><input id="think" type="checkbox" ${p.think ? 'checked' : ''} style="justify-self:start">
+        <label>Listen on the network</label><input id="net" type="checkbox" ${p.listenOnNetwork ? 'checked' : ''} style="justify-self:start">
+        ${p.behaviours.map((b, i) => `<label>${esc(b.label)}</label><input type="checkbox" data-b="${esc(b.label)}" ${b.on ? 'checked' : ''} style="justify-self:start"><div class="help">${esc(b.help)}</div>`).join('')}
+        <label>Extra arguments</label><input id="extra" value="${esc(p.extraArguments)}">`;
+      $('#cl', m).textContent = p.commandLine;
+    }
+    $('#save', m).onclick = async () => {
+      const num = id => { const v = $(id, m).value; return v === '' ? null : Number(v); };
+      const behaviours = {}; m.querySelectorAll('[data-b]').forEach(c => behaviours[c.dataset.b] = c.checked);
+      await api('server/profile', { port: Number($('#port', m).value), device: $('#device', m).value, maxRamGb: num('#ram'), gpuMemoryGb: num('#vram'),
+        gpuFormat: $('#gf', m).value, kvFormat: $('#kf', m).value, think: $('#think', m).checked, listenOnNetwork: $('#net', m).checked, extraArguments: $('#extra', m).value, behaviours });
+      $('#saved', m).textContent = 'Saved; used at the next start.'; loadProfile();
+    };
+    loadModels(); loadProfile();
+    every(1500, async () => { const c = await api('server/console'); const pre = $('#console', m); const end = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4; pre.textContent = c.lines.join('\n') || 'The server has not printed anything yet.'; if (end) pre.scrollTop = pre.scrollHeight; });
+  },
+  async chat(m) {
+    const ps = await api('playground');
+    m.innerHTML = `<h2>Playground</h2><div class="card"><div class="row"><label>Model</label><select id="model"></select>
+      <label><input type="checkbox" id="think" ${ps.think ? 'checked' : ''}> Thinking</label>
+      <label>Temperature <input id="temp" type="number" step="0.1" style="width:70px" value="${ps.temperature ?? ''}"></label>
+      <label>Max tokens <input id="max" type="number" style="width:90px" value="${ps.maxTokens ?? ''}"></label>
+      <span style="flex:1"></span><button class="b" id="clear">New chat</button></div>
+      <textarea id="system" rows="2" placeholder="System prompt" style="margin-top:8px">${esc(ps.systemPrompt)}</textarea></div>
+      <div class="card chat" id="log"><span class="muted">Start the server, pick a model and say something.</span></div>
+      <div class="row"><textarea id="input" rows="3" placeholder="Message (Ctrl+Enter sends)" style="flex:1"></textarea><button class="b primary" id="send">Send</button></div>
+      <div class="muted" id="usage" style="margin-top:6px"></div>`;
+    const models = await api('chat/models');
+    $('#model', m).innerHTML = models.map(x => `<option ${x.id === ps.model ? 'selected' : ''}>${esc(x.id)}</option>`).join('') || '<option value="">(server not running)</option>';
+    let messages = [], abort = null;
+    $('#clear', m).onclick = () => { messages = []; $('#log', m).innerHTML = ''; };
+    const add = (cls, text) => { const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text; $('#log', m).append(d); return d; };
+    async function send() {
+      if (abort) { abort.abort(); return; }
+      const text = $('#input', m).value.trim(); if (!text) return;
+      if (!messages.length) $('#log', m).innerHTML = '';
+      $('#input', m).value = ''; messages.push({ role:'user', content:text }); add('user', text);
+      const think = $('#think', m).checked, sys = $('#system', m).value.trim();
+      const body = { model: $('#model', m).value, messages: (sys ? [{ role:'system', content:sys }] : []).concat(messages), chat_template_kwargs: { enable_thinking: think } };
+      if ($('#temp', m).value !== '') body.temperature = Number($('#temp', m).value);
+      if ($('#max', m).value !== '') body.max_tokens = Number($('#max', m).value); else if (think) body.max_tokens = 4096;
+      let thinkEl = null, replyEl = null, reply = '';
+      abort = new AbortController(); $('#send', m).textContent = 'Stop';
+      try {
+        const r = await fetch('/api/chat', { method:'POST', headers:{'Content-Type':'application/json','X-Amql-Studio':'1'}, body:JSON.stringify(body), signal:abort.signal });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+        const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+        for (;;) {
+          const { value, done } = await reader.read(); if (done) break;
+          buf += dec.decode(value, { stream:true }); let i;
+          while ((i = buf.indexOf('\n\n')) >= 0) {
+            const ev = JSON.parse(buf.slice(0, i).replace(/^data: /, '')); buf = buf.slice(i + 2);
+            if (ev.error) { add('err', ev.error); continue; }
+            if (ev.done) { const u = ev.usage; if (u) $('#usage', m).textContent = `${u.promptTokens} prompt + ${u.completionTokens} completion tokens` + (u.finishReason ? ' · ' + u.finishReason : ''); continue; }
+            if (ev.reasoning) { thinkEl ??= add('think', ''); thinkEl.textContent += ev.text; }
+            else { replyEl ??= add('', ''); reply += ev.text; replyEl.textContent = reply; }
+          }
+        }
+      } catch (e) { if (e.name !== 'AbortError') add('err', e.message); }
+      if (reply) messages.push({ role:'assistant', content:reply });
+      abort = null; $('#send', m).textContent = 'Send';
+    }
+    $('#send', m).onclick = send;
+    $('#input', m).onkeydown = e => { if (e.key === 'Enter' && e.ctrlKey) send(); };
+  },
+  async tools(m) {
+    const cats = await api('commands');
+    m.innerHTML = `<h2>Tools</h2><div class="tools"><div class="card cmdlist"><input id="filter" placeholder="Filter" style="width:100%"><div id="list"></div></div>
+      <div><div class="card" id="form"><span class="muted">Choose a command.</span></div>
+      <div class="card"><div class="row"><b>Runs</b></div><table id="runs" style="margin-top:6px"></table></div>
+      <div class="card" id="runcard" hidden><div class="row"><b id="runtitle"></b><span style="flex:1"></span><button class="b" id="cancel">Cancel</button></div>
+        <div class="bar" style="margin:8px 0"><div id="prog" style="width:0"></div></div><pre id="runcl" class="muted" style="margin-bottom:8px"></pre><pre id="out"></pre></div></div></div>`;
+    let current = null, watching = null;
+    function list() {
+      const f = $('#filter', m).value.toLowerCase();
+      $('#list', m).innerHTML = cats.map(g => { const cs = g.commands.filter(c => !f || c.name.includes(f) || c.summary.toLowerCase().includes(f)); return cs.length ? `<div class="cat">${esc(g.category)}</div>` + cs.map(c => `<button data-c="${esc(c.name)}" class="${current?.name === c.name ? 'on' : ''}">${esc(c.name)}</button>`).join('') : ''; }).join('');
+      m.querySelectorAll('#list button').forEach(b => b.onclick = () => { current = cats.flatMap(g => g.commands).find(c => c.name === b.dataset.c); form(); list(); });
+    }
+    $('#filter', m).oninput = list;
+    function editor(p, v) {
+      const id = 'p_' + p.key;
+      if (p.kind === 'Switch') return `<input type="checkbox" id="${id}" ${['true','1','on'].includes(v) ? 'checked' : ''} style="justify-self:start">`;
+      if (p.choices?.length) return `<select id="${id}"><option value=""></option>${p.choices.map(c => `<option ${c === v ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`;
+      if (p.editor === 'MultiLineText') return `<textarea id="${id}" rows="3">${esc(v)}</textarea>`;
+      return `<input id="${id}" value="${esc(v)}" placeholder="${esc(p.defaultValue || (p.editor === 'Directory' ? 'folder path' : p.editor === 'File' ? 'file path' : ''))}">`;
+    }
+    const field = p => `<label>${esc(p.label)}${p.required ? ' *' : ''}</label>${editor(p, current.values[p.key] ?? '')}${p.help ? `<div class="help">${esc(p.help)}</div>` : ''}`;
+    function values() {
+      const v = {}; for (const p of current.params) { const el = $('#p_' + CSS.escape(p.key), m); if (!el) continue; const x = el.type === 'checkbox' ? (el.checked ? 'true' : '') : el.value; if (x !== '') v[p.key] = x; } return v;
+    }
+    async function preview() { try { const r = await api('commands/preview', { command: current.name, values: values() }); $('#cmdline', m).textContent = r.commandLine; $('#missing', m).textContent = r.missing.length ? 'Missing: ' + r.missing.join(', ') : ''; } catch {} }
+    function form() {
+      const basic = current.params.filter(p => p.basic), adv = current.params.filter(p => !p.basic);
+      $('#form', m).innerHTML = `<h3 style="margin-top:0">${esc(current.name)}</h3><p class="muted">${esc(current.summary)}</p>
+        <div class="form">${basic.map(field).join('')}</div>
+        ${adv.length ? `<details style="margin-top:10px"><summary>Advanced (${adv.length})</summary><div class="form" style="margin-top:8px">${adv.map(field).join('')}</div></details>` : ''}
+        <pre id="cmdline" style="margin-top:12px"></pre><div class="row" style="margin-top:10px"><button class="b primary" id="run">Run</button><span class="err" id="missing"></span></div>`;
+      $('#form', m).oninput = preview; $('#form', m).onchange = preview; preview();
+      $('#run', m).onclick = async () => { try { const r = await api('commands/run', { command: current.name, values: values() }); current.values = values(); watch(r.id); runs(); } catch (e) { $('#missing', m).textContent = e.message; } };
+    }
+    async function runs() {
+      const rs = await api('runs');
+      $('#runs', m).innerHTML = '<tr><th>#</th><th>Command</th><th>Status</th><th>Started</th></tr>' + rs.map(r => `<tr><td>${r.id}</td><td><a href="#" data-r="${r.id}">${esc(r.command)}</a></td><td>${esc(r.status)}${r.exitCode != null ? ' (' + r.exitCode + ')' : ''}${r.status === 'Running' && r.progressPercent != null ? ' ' + r.progressPercent.toFixed(0) + '%' : ''}</td><td class="muted">${new Date(r.started).toLocaleString()}</td></tr>`).join('');
+      m.querySelectorAll('#runs a').forEach(a => a.onclick = e => { e.preventDefault(); watch(+a.dataset.r); });
+    }
+    function watch(id) {
+      watching = { id, next: 0 }; $('#runcard', m).hidden = false; $('#out', m).textContent = '';
+      $('#cancel', m).onclick = () => api(`runs/${id}/cancel`, {});
+    }
+    every(800, async () => {
+      if (!watching) return; const w = watching;
+      const r = await api(`runs/${w.id}?from=${w.next}`); if (watching !== w) return;
+      w.next = r.next; const out = $('#out', m); const end = out.scrollTop + out.clientHeight >= out.scrollHeight - 4;
+      out.textContent += (r.lines.length ? r.lines.join('\n') + '\n' : ''); if (end) out.scrollTop = out.scrollHeight;
+      $('#runtitle', m).textContent = `#${r.id} ${r.command} — ${r.status}` + (r.exitCode != null ? ` (exit ${r.exitCode})` : '') + (r.error ? ' · ' + r.error : '');
+      $('#runcl', m).textContent = r.commandLine; $('#prog', m).style.width = (r.progressPercent ?? (r.status === 'Running' ? 0 : 100)) + '%';
+      $('#cancel', m).disabled = r.status !== 'Running';
+    });
+    every(3000, runs); list();
+  },
+  async monitor(m) {
+    m.innerHTML = `<h2>Monitor</h2><div id="mon"><span class="muted">…</span></div>`;
+    every(1000, async () => {
+      const d = await api('status'); const el = $('#mon', m);
+      if (!d.running) { el.innerHTML = '<div class="card muted">The server is not running.</div>'; return; }
+      if (!d.status) { el.innerHTML = `<div class="card err">${esc(d.error)}</div>`; return; }
+      const s = d.status, p = s.process, t = s.totals;
+      const req = r => `<tr><td>${r.id}</td><td>${esc(r.model ?? '')}</td><td>${esc(r.path)}</td><td>${r.seconds.toFixed(1)} s</td><td>${r.promptTokens} / ${r.completionTokens}${r.cachedTokens ? ' <span class="muted">(' + r.cachedTokens + ' cached)</span>' : ''}</td><td>${r.ttftSeconds != null ? r.ttftSeconds.toFixed(2) + ' s' : ''}</td><td>${r.decodeTps != null ? r.decodeTps.toFixed(1) : ''}</td><td>${r.status ?? ''} ${esc(r.finishReason ?? '')}</td></tr>`;
+      const head = '<tr><th>#</th><th>Model</th><th>Path</th><th>Time</th><th>Prompt / reply</th><th>TTFT</th><th>tok/s</th><th>Status</th></tr>';
+      el.innerHTML = `<div class="card grid">${stat('Uptime', (s.uptimeSeconds/60).toFixed(0) + ' min')}${stat('Requests', t.requests + (t.failures ? ` (${t.failures} failed)` : ''))}${stat('Last minute', t.requestsLastMinute + ' req · ' + t.completionTokensLastMinute + ' tok')}${stat('Working set', bytes(p.workingSetBytes))}${stat('Private', bytes(p.privateBytes))}${stat('Threads', p.threads)}</div>
+        <div class="card"><b>Models</b><table style="margin-top:6px"><tr><th>Model</th><th>Requests</th><th>Tokens in / out</th><th>Decode</th><th>Prefill</th><th>Cache</th><th>Context</th></tr>${s.models.map(x => `<tr><td>${esc(x.id)}${x.active ? ' <b>(' + x.active + ' active)</b>' : ''}${x.notes.length ? '<div class="muted">' + x.notes.map(esc).join('<br>') + '</div>' : ''}</td><td>${x.requests}${x.errors ? ' (' + x.errors + ' errors)' : ''}</td><td>${x.promptTokens} / ${x.completionTokens}</td><td>${x.meanDecodeTps != null ? x.meanDecodeTps.toFixed(1) + ' tok/s' : ''}</td><td>${x.meanPrefillTps != null ? x.meanPrefillTps.toFixed(0) + ' tok/s' : ''}</td><td>${x.cachePromptTokens ? (100 * x.cachedTokens / x.cachePromptTokens).toFixed(0) + '%' : ''}</td><td>${x.contextLength ?? ''}</td></tr>`).join('')}</table></div>
+        <div class="card"><b>Active</b><table style="margin-top:6px">${head}${s.active.map(req).join('') || '<tr><td colspan="8" class="muted">none</td></tr>'}</table></div>
+        <div class="card"><b>Recent</b><table style="margin-top:6px">${head}${s.recent.slice().reverse().map(req).join('')}</table></div>`;
+    });
+  },
+};
+function stat(k, v) { return `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`; }
+function show(p) {
+  if (!pages[p]) p = 'home';
+  timers.forEach(clearInterval); timers = []; page = p;
+  document.querySelectorAll('nav .page').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+  if (location.hash !== '#' + p) history.replaceState(null, '', '#' + p);
+  pages[p]($('#main')).catch(e => $('#main').insertAdjacentHTML('beforeend', `<div class="card err">${esc(e.message)}</div>`));
+}
+document.querySelectorAll('nav .page').forEach(b => b.onclick = () => show(b.dataset.p));
+window.addEventListener('hashchange', () => { if (location.hash.slice(1) !== page) show(location.hash.slice(1)); });
+show(location.hash.slice(1) || 'home');
+</script>
+</body>
+</html>

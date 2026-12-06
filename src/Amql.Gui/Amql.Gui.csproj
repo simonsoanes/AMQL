@@ -50,6 +50,10 @@
 
   <ItemGroup>
     <PackageReference Include="Terminal.Gui" Version="2.6.0" />
+    <!-- The optional web UI (amql-gui with two dashes and web), in both builds. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <EmbeddedResource Include="Web/index.html" LogicalName="Amql.Gui.Web.index.html" />
+    <None Remove="Web/index.html" />
   </ItemGroup>
 
   <!-- The text-UI build leaves out everything that is WPF. -->
