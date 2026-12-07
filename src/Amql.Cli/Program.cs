@@ -3287,9 +3287,14 @@ internal static partial class Program
               amql-cli bench <container-dir>
                               [--prompt-tokens 32] [--steps 64] [--repeat 3]
                               [--weights f32|bf16|mxfp4|disk] [--profile] [--batch N] [--page] [--text <file>]
+                              [--profile-at N,N...] [--compare-dense] [--exact]
                             single-request prefill and decode tokens/s after a warm-up,
                             with a checksum of the logits' bit patterns; --page times saving
-                            and restoring the prompt's mark (KV paging) and checks the restore
+                            and restoring the prompt's mark (KV paging) and checks the restore;
+                            --profile-at times one prompt chunk after N tokens, call by call;
+                            --compare-dense holds block-sparse prompt chunks past
+                            AMQE_BLOCK_LISTED_FROM to the dense masked attention (greedy steps);
+                            --exact reads prompts in f32 throughout (no BF16, no TF32)
                             generate and bench across several GPUs (tensor parallelism):
                               [--tp host:port[,…]] [--tp-local <device>[,…]] [--tp-key K]
                               [--tp-capacity GB[,GB…]] [--tp-context N] [--tp-plan]

@@ -9,7 +9,7 @@ namespace Amql.Cli;
 internal static partial class Program
 {
     /// <summary>
-    /// <c>bench &lt;container&gt; [--prompt-tokens N] [--steps M] [--repeat R] [--weights mode] [--profile] [--compare] [--batch N] [--draft N [--chat text]] [--text file]</c>.
+    /// <c>bench &lt;container&gt; [--prompt-tokens N] [--steps M] [--repeat R] [--weights mode] [--profile] [--profile-at N,...] [--compare] [--compare-dense] [--exact] [--batch N] [--draft N [--chat text]] [--text file]</c>.
     /// Loads the model, runs one untimed warm-up request (so weights are
     /// resident and the kernels compiled — "once loaded"), then R timed
     /// requests of an N-token prefill followed by M greedy decode steps.
@@ -46,7 +46,8 @@ internal static partial class Program
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
         var load = Stopwatch.StartNew();
-        using var session = new DecodeSession(plan, store, null, workingSet);
+        // --exact: prompts in f32 throughout (no BF16 activations, no TF32), as the parity tests read them.
+        using var session = new DecodeSession(plan, store, null, workingSet) { ExactGpuPrefill = HasOption(args, "--exact") };
         if (DistributedEngine is { } distributed)
         {
             session.UseDeviceEngine(distributed, owns: false);   // --tp: the cluster owns it
@@ -76,7 +77,9 @@ internal static partial class Program
         }
 
         // Warm-up: loads the weights and compiles the kernels.
-        RunOnce(session, prompt, Math.Min(steps, 4), out _, out _);
+        // --profile-at reads its own sequences: a short warm-up keeps the main sequence's cache small.
+        RunOnce(session, HasOption(args, "--profile-at") || HasOption(args, "--compare-dense") ? prompt[..Math.Min(prompt.Length, 2048)] : prompt,
+            Math.Min(steps, 4), out _, out _);
         Console.WriteLine($"bench:     {plan.Layers.Count} layers, hidden {plan.HiddenSize}, " +
                           $"{ComputeBudget.Describe()}, load + warm-up {load.Elapsed.TotalSeconds:F1}s");
         Console.WriteLine(session.GpuRefusal is { } refusal
@@ -91,6 +94,16 @@ internal static partial class Program
         if (HasOption(args, "--profile"))
         {
             Profile(session, prompt, steps, IntOption(args, "--profile-rows", 1));
+        }
+        if (OptionValue(args, "--profile-at") is { } atList)
+        {
+            ProfileAt(session, prompt, atList);
+            return 0;
+        }
+        if (HasOption(args, "--compare-dense"))
+        {
+            CompareDense(session, prompt, steps);
+            return 0;
         }
 
         if (OptionValue(args, "--draft") is { } draftText)
@@ -337,6 +350,35 @@ internal static partial class Program
         }
     }
 
+    /// <summary>
+    /// <c>--profile-at N[,N...]</c>: one prompt chunk read after N tokens of the prompt, call by
+    /// call (each waited for), and its time without the waits: how a chunk's cost grows with
+    /// the context before it. The prompt must be at least N plus a chunk long.
+    /// </summary>
+    private static void ProfileAt(DecodeSession session, int[] prompt, string atList)
+    {
+        var engine = session.DeviceEngine() ?? throw new CliException($"--profile-at needs the GPU engine ({session.GpuRefusal})");
+        int chunk = engine.PromptChunkRows;
+        foreach (var part in atList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int at = int.Parse(part);
+            if (at < 0 || at + chunk > prompt.Length)
+            {
+                throw new CliException($"--profile-at {at} needs --prompt-tokens of at least {at + chunk}");
+            }
+            var (calls, ms) = engine.ProfileAt(prompt.AsSpan(0, at), prompt.AsSpan(at, chunk), 3);
+            string free = CudaShim.TryMemoryInfo(out long freeBytes, out long totalBytes)
+                ? $"; device {freeBytes / (double)(1L << 30):F2} of {totalBytes / (double)(1L << 30):F2} GiB free after" : "";
+            Console.WriteLine($"chunk of {chunk} rows at {at}: {ms:F2} ms ({chunk / ms * 1000:F0} tok/s), " +
+                              $"calls waited for {calls.Sum(t => t.Microseconds) / 1000:F2} ms{free}:");
+            foreach (var (op, us) in calls)
+            {
+                Console.WriteLine($"  {op,-20} {us / 1000,9:F3} ms");
+            }
+        }
+        Console.WriteLine($"memory:    {ProcessMemoryLine()}");
+    }
+
     /// <summary>The same greedy request on this session and on a managed-path
     /// session: where the two first choose different tokens, and how far apart
     /// their logits are while they agree. Checks the device engine, whose
@@ -375,6 +417,59 @@ internal static partial class Program
             b = reference.Step(tb).FirstRow().ToArray();
         }
         Console.WriteLine($"compare:   {session.Backend} vs {reference.Backend}: {agreed} greedy tokens agree, " +
+                          $"max logit diff {worst:G3} ({worstRel:P3} of the largest logit)");
+    }
+
+    /// <summary>
+    /// <c>--compare-dense</c>: the prompt and greedy steps with block-sparse prompt chunks as
+    /// configured (each row over its listed keys past <see cref="GpuEngine.BlockListedFrom"/>),
+    /// then again through the dense masked attention fed the same tokens: the greedy tokens
+    /// that agree and the largest logit difference. Both on the device, for prompts too long
+    /// for the managed path's <c>--compare</c>.
+    /// </summary>
+    private static void CompareDense(DecodeSession session, int[] prompt, int steps)
+    {
+        List<float[]> Run(IReadOnlyList<int>? forced)
+        {
+            session.Reset();
+            var rows = new List<float[]> { session.Prefill(prompt).FirstRow().ToArray() };
+            for (int i = 0; i < steps; i++)
+            {
+                rows.Add(session.Step(forced?[i] ?? ArgMax(rows[^1])).FirstRow().ToArray());
+            }
+            session.Reset();
+            return rows;
+        }
+        int saved = GpuEngine.BlockListedFrom;
+        var listed = Run(null);
+        var tokens = listed.Take(steps).Select(row => ArgMax(row)).ToArray();
+        List<float[]> dense;
+        try
+        {
+            GpuEngine.BlockListedFrom = -1;
+            dense = Run(tokens);
+        }
+        finally
+        {
+            GpuEngine.BlockListedFrom = saved;
+        }
+        double worst = 0, worstRel = 0;
+        int agreed = 0;
+        bool together = true;
+        for (int i = 0; i < listed.Count; i++)
+        {
+            double maxAbs = 0, scale = 0;
+            for (int j = 0; j < listed[i].Length; j++)
+            {
+                maxAbs = Math.Max(maxAbs, Math.Abs(listed[i][j] - dense[i][j]));
+                scale = Math.Max(scale, Math.Abs(dense[i][j]));
+            }
+            worst = Math.Max(worst, maxAbs);
+            worstRel = Math.Max(worstRel, maxAbs / Math.Max(scale, 1e-9));
+            together &= ArgMax(listed[i]) == ArgMax(dense[i]);
+            agreed += together ? 1 : 0;
+        }
+        Console.WriteLine($"compare:   listed from {saved} vs dense mask, {prompt.Length}-token prompt: {agreed} of {listed.Count} greedy tokens agree, " +
                           $"max logit diff {worst:G3} ({worstRel:P3} of the largest logit)");
     }
 

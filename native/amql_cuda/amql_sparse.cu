@@ -20,6 +20,7 @@
 // the position.
 
 #include "amql_engine.h"
+#include <stdio.h>
 
 // The cache readers, as amql_engine.cu lays NVFP4 and exact rows out (kv4_row_at, kv_at).
 static __host__ __device__ __forceinline__ int sx_head_off(int kvDim) { return ((kvDim / 2 + kvDim / 16) + 3) & ~3; }
@@ -235,7 +236,19 @@ struct IxSelArgs
     int ratio, topK; float scale;
     float* scores; long long ldScores;            // [rows, ldScores]
     int* sel;                                     // [rows, topK]
+    int aggregate = 1;                            // the histogram's adds through warp leaders (AMQE_SELECT_AGGREGATE=0: each its own)
 };
+
+static int sx_aggregate()
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char* v = getenv("AMQE_SELECT_AGGREGATE");
+        on = v && v[0] == '0' ? 0 : 1;
+    }
+    return on;
+}
 
 constexpr int IX_SCORE_WARPS = 8;
 constexpr int IX_SCORE_PER_WARP = 8;
@@ -301,6 +314,26 @@ __device__ __forceinline__ void sx_count(bool flag, int* warpTotals, int& before
     total = all;
 }
 
+// Counts one into hist[bin] for each thread with `in` (every thread of the warp calls it).
+// Scores close together share their high bits, so most of a pass's adds land on a few bins:
+// lanes with the same bin add once, through their leader (the counts are the same either way).
+__device__ __forceinline__ void sx_hist_add(unsigned int* hist, unsigned int bin, bool in, int aggregate)
+{
+#if defined(AMQL_HIP)
+    if (in) atomicAdd(&hist[bin], 1u);
+#else
+    if (!aggregate)
+    {
+        if (in) atomicAdd(&hist[bin], 1u);
+        return;
+    }
+    unsigned int active = __ballot_sync(0xffffffffu, in);
+    if (!in) return;
+    unsigned int same = __match_any_sync(active, bin);
+    if ((__ffs(same) - 1) == (int)(threadIdx.x & 31)) atomicAdd(&hist[bin], (unsigned int)__popc(same));
+#endif
+}
+
 constexpr int IX_SELECT_THREADS = 512;
 
 // One block per row: the topK blocks by score (ties to the lower block), written
@@ -329,10 +362,12 @@ __global__ void __launch_bounds__(IX_SELECT_THREADS) index_select_kernel(IxSelAr
     {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
         __syncthreads();
-        for (int j = threadIdx.x; j < nb; j += blockDim.x)
+        for (int base = 0; base < nb; base += blockDim.x)
         {
-            unsigned int u = sx_key(sc[j]);
-            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+            int j = base + (int)threadIdx.x;
+            unsigned int u = j < nb ? sx_key(sc[j]) : 0u;
+            bool in = j < nb && (u & mask) == prefix;
+            sx_hist_add(hist, (u >> shift) & 255u, in, a.aggregate);
         }
         __syncthreads();
         if (threadIdx.x == 0)
@@ -382,6 +417,7 @@ AMQE_EXPORT int amqe_index_select(Engine* e, const float* q, int heads, int d,
 { AMQL_BIND_DEVICE();
     if (rows < 1 || ratio < 1 || topK < 1 || heads < 1 || d < 1 || ldScores < 1) return -100;
     IxSelArgs a{ q, heads, d, blocks, blockTab, pos, poss, row0, ratio, topK, scale, scores, ldScores, sel };
+    a.aggregate = sx_aggregate();
     unsigned runs = (unsigned)((ldScores + IX_SCORE_BLOCKS - 1) / IX_SCORE_BLOCKS);
     size_t smem = (size_t)heads * d * sizeof(float);
     static size_t configured = 48 * 1024;
@@ -581,4 +617,680 @@ AMQE_EXPORT int amqe_block_attention(Engine* e, const float* q, const float* kCa
 #undef SX_CASE
         default: return -100;
     }
+}
+
+// ── prompt chunks: the indexer's scores as one GEMM ────────────────────────
+//
+// For a prompt chunk (positions known on the host) the block scores of every row are
+// products of its queries with every block key: S = Q·Kᵀ over the rows' heads at once
+// (FP32, never TF32: the scores choose the blocks), then each row's sum over its heads of
+// relu(S) times the scale, summed in the order index_score_kernel sums them.
+
+// scores[r][j] = scale · Σ_h relu(tmp[r·heads + h][j]) for j below row r's complete blocks.
+__global__ void index_relu_sum_kernel(const float* tmp, long long ldTmp, float* scores, long long ldScores,
+    int heads, int rows, int pos0, int ratio, int nbMost, float scale)
+{
+    pdl_enter();
+    int r = blockIdx.y;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int nb = (pos0 + r + 1) / ratio;
+    if (r >= rows || j >= nb || j >= nbMost) return;
+    float total = 0.f;
+    for (int h = 0; h < heads; h++) total += fmaxf(tmp[((long long)r * heads + h) * ldTmp + j], 0.f);
+    scores[(long long)r * ldScores + j] = total * scale;
+}
+
+/// amqe_index_select for one sequence's prompt rows whose first position the host knows
+/// (pos0, of row 0; the device counter pos still marks where the sequence stands): the
+/// scores through cuBLAS in groups of rows that fit tmp (tmpFloats floats), then the
+/// same top k. Returns -200 when tmp cannot hold even one row's scores.
+AMQE_EXPORT int amqe_index_select_rows(Engine* e, const float* q, int heads, int d, const float* blocks,
+    const int* pos, int pos0, int row0, int rows, int ratio, int topK, float scale,
+    float* scores, long long ldScores, int* sel, float* tmp, long long tmpFloats)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || ratio < 1 || topK < 1 || heads < 1 || d < 1 || ldScores < 1) return -100;
+    int first = pos0 + row0;                    // row 0's position
+    int nbMost = (first + rows) / ratio;        // the complete blocks the last row sees
+    if (nbMost > ldScores) return -100;
+    if (nbMost > topK)
+    {
+        long long ld = nbMost;
+        long long per = tmpFloats / (ld * heads);
+        if (per < 1) return -200;
+        const float one = 1.f, zero = 0.f;
+        for (int r0 = 0; r0 < rows; r0 += (int)per)
+        {
+            int n = (int)(per < rows - r0 ? per : rows - r0);
+            int nbHere = (first + r0 + n) / ratio;
+            if (nbHere <= topK) continue;   // these rows keep every block
+            // Column-major tmp[nbHere x n·heads] = Kbᵀ · Q: row (r, h) of the scores is column r·heads + h.
+            auto st = cublasGemmEx(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, nbHere, n * heads, d,
+                &one, blocks, CUDA_R_32F, d, q + (long long)r0 * heads * d, CUDA_R_32F, d,
+                &zero, tmp, CUDA_R_32F, (int)ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
+            dim3 grid((unsigned)((nbHere + 255) / 256), (unsigned)n);
+            launch(index_relu_sum_kernel, grid, 256, 0, e->stream, (const float*)tmp, ld,
+                scores + (long long)r0 * ldScores, ldScores, heads, n, first + r0, ratio, nbHere, scale);
+        }
+    }
+    IxSelArgs a{ q, heads, d, blocks, nullptr, pos, nullptr, row0, ratio, topK, scale, scores, ldScores, sel };
+    a.aggregate = sx_aggregate();
+    launch(index_select_kernel, dim3(rows), IX_SELECT_THREADS, 0, e->stream, a);
+    return ok(cudaGetLastError());
+}
+
+// ── prompt chunks: each row over its own listed keys ───────────────────────
+//
+// One block per (row, KV head): the row's keys (its listed blocks, then its tail), LR_KEYS at a
+// time, one a thread. A thread scores its key against every query head the KV head serves (the
+// queries in shared memory, so each key is read once for the group), the block takes each head's
+// maximum and sum for an online softmax, and each thread then accumulates one dimension of every
+// head's output over the pass's keys. A row's work is its budget, whatever its position; f32
+// throughout, like the exact prompt path.
+
+constexpr int LR_THREADS = 256;
+constexpr int LR_GMAX = 8;             // query heads a KV head may serve
+constexpr int LR_KEYS = LR_THREADS;    // keys a pass takes
+
+// Eight values of a cache row from column c (a multiple of 8, inside one head).
+template <bool FP4>
+static __device__ __forceinline__ void lr_load8(const float* cache, long long key, int c, int kvDim, int d, int exact, float* o)
+{
+    if constexpr (FP4)
+    {
+        if (key >= sx_ex_rows(exact))
+        {
+            const unsigned char* row = reinterpret_cast<const unsigned char*>(cache) + sx_row_at(key, exact, kvDim, kvDim / d);
+            unsigned int w = *reinterpret_cast<const unsigned int*>(row + (c >> 1));
+            float s = e4m3_value(row[kvDim / 2 + (c >> 4)]) * reinterpret_cast<const float*>(row + sx_head_off(kvDim))[c / d];
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+            {
+                float2 f = e2m1x2_value((unsigned char)(w >> (8 * i)));   // low nibble first, as sx_kv_at reads
+                o[2 * i] = f.x * s;
+                o[2 * i + 1] = f.y * s;
+            }
+            return;
+        }
+        if (sx_ex_f16(exact))
+        {
+            uint4 w = *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(cache) + key * kvDim + c);
+            const __half2* h = reinterpret_cast<const __half2*>(&w);
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+            {
+                float2 f = __half22float2(h[i]);
+                o[2 * i] = f.x;
+                o[2 * i + 1] = f.y;
+            }
+            return;
+        }
+    }
+    const float4* p = reinterpret_cast<const float4*>(cache + key * kvDim + c);
+    float4 x = p[0], y = p[1];
+    o[0] = x.x; o[1] = x.y; o[2] = x.z; o[3] = x.w;
+    o[4] = y.x; o[5] = y.y; o[6] = y.z; o[7] = y.w;
+}
+
+struct ListedArgs
+{
+    const float* q; const float* k; const float* v; const float* gate; float* out;
+    int pos0, hq, hkv, d, exact;
+    float scale, softcap;
+    const int* sel; int topK, ratio;
+};
+
+template <bool FP4>
+__global__ void __launch_bounds__(LR_THREADS) rows_listed_kernel(ListedArgs a)
+{
+    pdl_enter();
+    extern __shared__ float lsm[];          // queries [d][LR_GMAX], then the pass's weights [LR_KEYS][LR_GMAX]
+    __shared__ int keyOf[LR_KEYS];
+    // NVFP4: a key's row (bytes from the cache; -1 for an exact row), its head's block scales
+    // (each the e4m3 scale times the head's), and the e2m1 values: the per-value conversions
+    // otherwise outnumber the multiplies.
+    __shared__ long long rowOf[FP4 ? LR_KEYS : 1];
+    __shared__ float vScale[FP4 ? LR_KEYS * (LR_THREADS / 16) : 1];
+    __shared__ float e2m1[16];
+    __shared__ float red[LR_THREADS / 32][LR_GMAX];
+    __shared__ float mRun[LR_GMAX], lRun[LR_GMAX], corr[LR_GMAX];
+    int r = blockIdx.x, kvh = blockIdx.y;
+    int g = a.hq / a.hkv, D = a.d, kvDim = a.hkv * D;
+    float* qs = lsm;
+    float* ps = lsm + D * LR_GMAX;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int qPos = a.pos0 + r;
+    int nb = (qPos + 1) / a.ratio;
+    int listed = min(nb, a.topK) * a.ratio;
+    int count = listed + (qPos + 1 - nb * a.ratio);
+    for (int i = threadIdx.x; i < D * LR_GMAX; i += blockDim.x)
+    {
+        int c = i / LR_GMAX, h = i - c * LR_GMAX;
+        qs[i] = h < g ? a.q[((long long)r * a.hq + kvh * g + h) * D + c] : 0.f;
+    }
+    if (threadIdx.x < LR_GMAX)
+    {
+        mRun[threadIdx.x] = -INFINITY;
+        lRun[threadIdx.x] = 0.f;
+    }
+    if (FP4 && threadIdx.x < 16) e2m1[threadIdx.x] = sx_e2m1(threadIdx.x);
+    const int* sel = a.sel + (long long)r * a.topK;
+    float acc[LR_GMAX];
+    #pragma unroll
+    for (int h = 0; h < LR_GMAX; h++) acc[h] = 0.f;
+    __syncthreads();
+    for (int j0 = 0; j0 < count; j0 += LR_KEYS)
+    {
+        int j = j0 + (int)threadIdx.x;
+        bool live = j < count;
+        long long key = 0;
+        if (live) key = j < listed ? (long long)sel[j / a.ratio] * a.ratio + j % a.ratio : (long long)nb * a.ratio + (j - listed);
+        keyOf[threadIdx.x] = (int)key;
+        if constexpr (FP4)
+        {
+            bool packed = live && key >= sx_ex_rows(a.exact);
+            long long off = packed ? sx_row_at(key, a.exact, kvDim, a.hkv) : -1;
+            rowOf[threadIdx.x] = off;
+            if (packed)
+            {
+                const unsigned char* row = reinterpret_cast<const unsigned char*>(a.v) + off;
+                float hs = reinterpret_cast<const float*>(row + sx_head_off(kvDim))[kvh];
+                const unsigned char* sc = row + kvDim / 2 + kvh * (D / 16);
+                for (int b = 0; b < D / 16; b++) vScale[threadIdx.x * (LR_THREADS / 16) + b] = e4m3_value(sc[b]) * hs;
+            }
+        }
+        float s[LR_GMAX];
+        #pragma unroll
+        for (int h = 0; h < LR_GMAX; h++) s[h] = 0.f;
+        if (live)
+        {
+            const unsigned char* krow = nullptr;
+            float khs = 0.f;
+            if constexpr (FP4)
+            {
+                if (key >= sx_ex_rows(a.exact))
+                {
+                    krow = reinterpret_cast<const unsigned char*>(a.k) + sx_row_at(key, a.exact, kvDim, a.hkv);
+                    khs = reinterpret_cast<const float*>(krow + sx_head_off(kvDim))[kvh];
+                }
+            }
+            uint4 codes = make_uint4(0, 0, 0, 0);
+            float sc0 = 0.f, sc1 = 0.f;
+            for (int c = 0; c < D; c += 8)
+            {
+                float kv[8];
+                if (FP4 && krow)
+                {
+                    // Heads of a multiple of 32: 32 values a 16-byte load, each 16 under one e4m3 scale.
+                    int col = kvh * D + c;
+                    unsigned int w;
+                    float sc;
+                    if ((D & 31) == 0)
+                    {
+                        if ((c & 31) == 0)
+                        {
+                            codes = *reinterpret_cast<const uint4*>(krow + (col >> 1));
+                            sc0 = e4m3_value(krow[kvDim / 2 + (col >> 4)]) * khs;
+                            sc1 = e4m3_value(krow[kvDim / 2 + (col >> 4) + 1]) * khs;
+                        }
+                        int part = (c >> 3) & 3;
+                        w = part == 0 ? codes.x : part == 1 ? codes.y : part == 2 ? codes.z : codes.w;
+                        sc = part < 2 ? sc0 : sc1;
+                    }
+                    else
+                    {
+                        w = *reinterpret_cast<const unsigned int*>(krow + (col >> 1));
+                        sc = e4m3_value(krow[kvDim / 2 + (col >> 4)]) * khs;
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++) kv[i] = e2m1[(w >> (4 * i)) & 15u] * sc;
+                }
+                else
+                {
+                    lr_load8<FP4>(a.k, key, kvh * D + c, kvDim, D, a.exact, kv);
+                }
+                #pragma unroll
+                for (int i = 0; i < 8; i++)
+                {
+                    const float4* qq = reinterpret_cast<const float4*>(qs + (c + i) * LR_GMAX);
+                    float4 q0 = qq[0], q1 = qq[1];
+                    s[0] = fmaf(q0.x, kv[i], s[0]); s[1] = fmaf(q0.y, kv[i], s[1]);
+                    s[2] = fmaf(q0.z, kv[i], s[2]); s[3] = fmaf(q0.w, kv[i], s[3]);
+                    s[4] = fmaf(q1.x, kv[i], s[4]); s[5] = fmaf(q1.y, kv[i], s[5]);
+                    s[6] = fmaf(q1.z, kv[i], s[6]); s[7] = fmaf(q1.w, kv[i], s[7]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int h = 0; h < LR_GMAX; h++)
+        {
+            s[h] = live ? sx_softcapped(s[h] * a.scale, a.softcap) : -INFINITY;
+            float m = warp_max(s[h]);
+            if (lane == 0) red[warp][h] = m;
+        }
+        __syncthreads();
+        if (threadIdx.x < LR_GMAX)
+        {
+            int h = threadIdx.x;
+            float m = -INFINITY;
+            for (int w = 0; w < LR_THREADS / 32; w++) m = fmaxf(m, red[w][h]);
+            float mNew = fmaxf(mRun[h], m);   // finite: every pass holds a key the row sees
+            corr[h] = mRun[h] == -INFINITY ? 0.f : __expf(mRun[h] - mNew);
+            mRun[h] = mNew;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < LR_GMAX; h++)
+        {
+            float p = live ? __expf(s[h] - mRun[h]) : 0.f;
+            ps[threadIdx.x * LR_GMAX + h] = p;
+            float t = warp_sum(p);
+            if (lane == 0) red[warp][h] = t;
+        }
+        __syncthreads();
+        if (threadIdx.x < LR_GMAX)
+        {
+            int h = threadIdx.x;
+            float t = 0.f;
+            for (int w = 0; w < LR_THREADS / 32; w++) t += red[w][h];
+            lRun[h] = lRun[h] * corr[h] + t;
+        }
+        int n = min(LR_KEYS, count - j0);
+        for (int c = threadIdx.x; c < D; c += blockDim.x)   // D <= LR_THREADS: one dimension a thread
+        {
+            #pragma unroll
+            for (int h = 0; h < LR_GMAX; h++) acc[h] *= corr[h];
+            for (int jj = 0; jj < n; jj++)
+            {
+                float vv;
+                if constexpr (FP4)
+                {
+                    long long off = rowOf[jj];
+                    if (off >= 0)
+                    {
+                        int col = kvh * D + c;
+                        unsigned int code = (reinterpret_cast<const unsigned char*>(a.v)[off + (col >> 1)] >> ((col & 1) << 2)) & 15u;
+                        vv = e2m1[code] * vScale[jj * (LR_THREADS / 16) + (c >> 4)];
+                    }
+                    else
+                    {
+                        vv = sx_kv_at<FP4>(a.v, keyOf[jj], kvh * D + c, kvDim, D, a.exact);
+                    }
+                }
+                else
+                {
+                    vv = sx_kv_at<FP4>(a.v, keyOf[jj], kvh * D + c, kvDim, D, a.exact);
+                }
+                const float4* pp = reinterpret_cast<const float4*>(ps + jj * LR_GMAX);
+                float4 p0 = pp[0], p1 = pp[1];
+                acc[0] = fmaf(p0.x, vv, acc[0]); acc[1] = fmaf(p0.y, vv, acc[1]);
+                acc[2] = fmaf(p0.z, vv, acc[2]); acc[3] = fmaf(p0.w, vv, acc[3]);
+                acc[4] = fmaf(p1.x, vv, acc[4]); acc[5] = fmaf(p1.y, vv, acc[5]);
+                acc[6] = fmaf(p1.z, vv, acc[6]); acc[7] = fmaf(p1.w, vv, acc[7]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int c = threadIdx.x; c < D; c += blockDim.x)
+    {
+        #pragma unroll
+        for (int h = 0; h < LR_GMAX; h++)
+        {
+            if (h >= g) break;
+            long long o = ((long long)r * a.hq + kvh * g + h) * D + c;
+            float v = acc[h] / lRun[h];
+            if (a.gate) v *= sigmoidf_(a.gate[o]);
+            a.out[o] = v;
+        }
+    }
+}
+
+/// Prompt attention of one sequence's chunk under block lists (sel [rows x topK] as
+/// amqe_index_select writes it), rows at pos0..: each row over its own listed keys and tail
+/// (see above). No scratch and no wait. Returns -200 for a geometry it does not take (more
+/// than LR_GMAX query heads a KV head, heads wider than LR_THREADS or not a multiple of 8 (16 for
+/// an NVFP4 or FP16 cache), or
+/// rows that see the rows after them): the caller then takes another path.
+AMQE_EXPORT int amqe_block_rows_listed(Engine* e, const float* q, const float* kCache, const float* vCache,
+    const float* gate, float* out, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
+    const int* sel, int topK, int ratio)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || hkv < 1 || hq % hkv != 0 || d < 1 || topK < 1 || ratio < 1) return -100;
+    if (e->reach || hq / hkv > LR_GMAX || d > LR_THREADS || d % (e->kvFp4 ? 16 : 8) != 0) return -200;
+    ListedArgs a{ q, kCache, vCache, gate, out, pos0, hq, hkv, d, exact, scale, softcap, sel, topK, ratio };
+    size_t smem = (size_t)(d + LR_KEYS) * LR_GMAX * sizeof(float);
+    if (e->kvFp4)
+        launch(rows_listed_kernel<true>, dim3(rows, hkv), LR_THREADS, smem, e->stream, a);
+    else
+        launch(rows_listed_kernel<false>, dim3(rows, hkv), LR_THREADS, smem, e->stream, a);
+    return ok(cudaGetLastError());
+}
+
+// ── prompt chunks: each tile of rows over the union of its rows' blocks ────
+//
+// A chunk's rows run in tiles of `tile` rows. A tile's keys are the blocks any of its rows
+// lists, and every block from its first row's tail to its last row (the tails, and the blocks
+// that complete inside the tile), ascending. They are gathered (widened to f32 from an FP16 or
+// NVFP4 cache) into a compact K and V per KV head, then per tile and KV head: S = Q·Kᵀ over
+// the tile's rows × the group's query heads (one GEMM), a softmax with each row masked to its
+// own blocks, its tail and its position, and O = P·V (one GEMM). The keys and the softmax are
+// what amqe_attention_rows computes under a block list; a row's work is bounded by its tile's
+// union instead of the whole span before it.
+
+constexpr int GR_UNION_THREADS = 1024;
+
+struct RowsGeo
+{
+    int pos0, rows, tile, ratio, topK;
+    int ubLd;    // blocks a tile's union may hold: every block up to the chunk's last row
+    int visLd;   // words of a row's visibility bits over its tile's union
+};
+
+// One block per tile: its union, ascending, into ub[t], and the count into counts[t].
+__global__ void __launch_bounds__(GR_UNION_THREADS) rows_union_kernel(const int* sel, RowsGeo g, int* ub, int* counts)
+{
+    pdl_enter();
+    extern __shared__ unsigned bits[];
+    __shared__ int scan[GR_UNION_THREADS];
+    int t = blockIdx.x;
+    int r0 = t * g.tile, r1 = min(g.rows, r0 + g.tile);
+    int pLast = g.pos0 + r1 - 1;
+    int lastBlock = pLast / g.ratio;
+    int words = (lastBlock + 1 + 31) >> 5;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) bits[w] = 0u;
+    __syncthreads();
+    const int* s = sel + (long long)r0 * g.topK;
+    for (int i = threadIdx.x; i < (r1 - r0) * g.topK; i += blockDim.x)
+    {
+        int b = s[i];
+        if (b >= 0) atomicOr(&bits[b >> 5], 1u << (b & 31));
+    }
+    for (int b = (g.pos0 + r0 + 1) / g.ratio + (int)threadIdx.x; b <= lastBlock; b += blockDim.x)
+        atomicOr(&bits[b >> 5], 1u << (b & 31));
+    __syncthreads();
+    // Each thread a run of words: its count, an inclusive scan over the threads, then its blocks in order.
+    int per = (words + blockDim.x - 1) / blockDim.x;
+    int w0 = threadIdx.x * per, w1 = min(words, w0 + per);
+    int mine = 0;
+    for (int w = w0; w < w1; w++) mine += __popc(bits[w]);
+    scan[threadIdx.x] = mine;
+    __syncthreads();
+    for (int off = 1; off < (int)blockDim.x; off <<= 1)
+    {
+        int v = (int)threadIdx.x >= off ? scan[threadIdx.x - off] : 0;
+        __syncthreads();
+        scan[threadIdx.x] += v;
+        __syncthreads();
+    }
+    int at = scan[threadIdx.x] - mine;
+    int* out = ub + (long long)t * g.ubLd;
+    for (int w = w0; w < w1; w++)
+    {
+        unsigned v = bits[w];
+        for (int k = 0; v != 0u && k < 32; k++, v >>= 1)
+            if (v & 1u) out[at++] = (w << 5) + k;
+    }
+    if (threadIdx.x == blockDim.x - 1) counts[t] = scan[threadIdx.x];
+}
+
+// The first index in u[0..n) whose block is at least b.
+__device__ __forceinline__ int gr_lower_bound(const int* u, int n, int b)
+{
+    int lo = 0, hi = n;
+    while (lo < hi)
+    {
+        int mid = (lo + hi) >> 1;
+        if (u[mid] < b) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+// x: a tile's rows; y: tiles. A row's bit u is set when its tile's union block u is one the row
+// lists or lies in its tail (the softmax also masks keys past the row's position).
+__global__ void rows_visible_kernel(const int* sel, RowsGeo g, const int* ub, const int* counts, unsigned* vis)
+{
+    pdl_enter();
+    int t = blockIdx.y, rl = blockIdx.x, r = t * g.tile + rl;
+    unsigned* bits = vis + ((long long)t * g.tile + rl) * g.visLd;
+    for (int w = threadIdx.x; w < g.visLd; w += blockDim.x) bits[w] = 0u;
+    __syncthreads();
+    if (r >= g.rows) return;
+    int n = counts[t];
+    const int* u = ub + (long long)t * g.ubLd;
+    int nb = (g.pos0 + r + 1) / g.ratio;
+    const int* s = sel + (long long)r * g.topK;
+    for (int j = threadIdx.x; j < g.topK; j += blockDim.x)
+    {
+        int b = s[j];
+        if (b < 0) continue;
+        int at = gr_lower_bound(u, n, b);
+        atomicOr(&bits[at >> 5], 1u << (at & 31));
+    }
+    for (int at = gr_lower_bound(u, n, nb) + (int)threadIdx.x; at < n; at += blockDim.x)
+        atomicOr(&bits[at >> 5], 1u << (at & 31));
+}
+
+struct RowsGatherArgs
+{
+    const float* k; const float* v; int exact, hkv, d;
+    const int* ub; const int* counts; RowsGeo g;
+    int t0, umax;            // the group's first tile, and keys a tile's K and V hold
+    float* kg; float* vg;    // [tiles of the group, hkv, umax, d]
+};
+
+// x: a key of the tile's union (padding and keys past its last row are zeros); y: the group's tiles.
+template <bool FP4>
+__global__ void rows_gather_kernel(RowsGatherArgs a)
+{
+    pdl_enter();
+    int j = blockIdx.x, tl = blockIdx.y, t = a.t0 + tl;
+    int ratio = a.g.ratio;
+    int r1 = min(a.g.rows, (t + 1) * a.g.tile);
+    long long pLast = (long long)a.g.pos0 + r1 - 1;
+    long long key = -1;
+    if (j < a.counts[t] * ratio)
+    {
+        long long k2 = (long long)a.ub[(long long)t * a.g.ubLd + j / ratio] * ratio + j % ratio;
+        if (k2 <= pLast) key = k2;
+    }
+    int kvDim = a.hkv * a.d;
+    for (int c = threadIdx.x; c < kvDim; c += blockDim.x)
+    {
+        int kh = c / a.d, cc = c - kh * a.d;
+        long long o = (((long long)tl * a.hkv + kh) * a.umax + j) * a.d + cc;
+        float kv = 0.f, vv = 0.f;
+        if (key >= 0)
+        {
+            kv = sx_kv_at<FP4>(a.k, key, c, kvDim, a.d, a.exact);
+            vv = sx_kv_at<FP4>(a.v, key, c, kvDim, a.d, a.exact);
+        }
+        a.kg[o] = kv;
+        a.vg[o] = vv;
+    }
+}
+
+// x: (row of the tile, query head); y: the group's tiles. qc[tile, kvHead, row·g + head in group, d];
+// rows past the chunk are zeros.
+__global__ void rows_q_gather_kernel(const float* q, float* qc, RowsGeo g, int t0, int hq, int hkv, int d)
+{
+    pdl_enter();
+    int x = blockIdx.x, tl = blockIdx.y;
+    int rl = x / hq, h = x - rl * hq, grp = hq / hkv;
+    int kh = h / grp, hh = h - kh * grp;
+    int r = (t0 + tl) * g.tile + rl;
+    float* dst = qc + ((((long long)tl * hkv + kh) * g.tile + rl) * grp + hh) * d;
+    const float* src = q + ((long long)r * hq + h) * d;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) dst[c] = r < g.rows ? src[c] : 0.f;
+}
+
+// x: (row of the tile, head in group); y: (tile of the group, KV head). The scores row masked
+// (union padding, keys past the row's position, blocks it does not see), scaled, softcapped
+// and softmaxed in place, as attn_softmax_rows_kernel does over the whole span.
+__global__ void rows_softmax_kernel(float* s, RowsGeo g, const int* ub, const int* counts, const unsigned* vis,
+    int t0, int hkv, int grp, int umax, float scale, float softcap)
+{
+    pdl_enter();
+    __shared__ float red[32];
+    int c = blockIdx.x, y = blockIdx.y;
+    int tl = y / hkv, t = t0 + tl;
+    int rl = c / grp, r = t * g.tile + rl;
+    float* row = s + ((long long)y * g.tile * grp + c) * umax;
+    if (r >= g.rows)
+    {
+        for (int j = threadIdx.x; j < umax; j += blockDim.x) row[j] = 0.f;
+        return;
+    }
+    int ratio = g.ratio;
+    int qPos = g.pos0 + r;
+    int nk = counts[t] * ratio;
+    const int* u = ub + (long long)t * g.ubLd;
+    const unsigned* bits = vis + ((long long)t * g.tile + rl) * g.visLd;
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < umax; j += blockDim.x)
+    {
+        bool masked = j >= nk;
+        if (!masked)
+        {
+            int ui = j / ratio;
+            long long key = (long long)u[ui] * ratio + (j - ui * ratio);
+            masked = key > qPos || !((bits[ui >> 5] >> (ui & 31)) & 1u);
+        }
+        float v = masked ? -INFINITY : sx_softcapped(row[j] * scale, softcap);
+        row[j] = v;
+        m = fmaxf(m, v);
+    }
+    m = block_max(m, red);
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < umax; j += blockDim.x)
+    {
+        float v = row[j];
+        float ev = v == -INFINITY ? 0.f : __expf(v - m);
+        row[j] = ev;
+        sum += ev;
+    }
+    float inv = 1.f / block_sum(sum, red);
+    for (int j = threadIdx.x; j < umax; j += blockDim.x) row[j] *= inv;
+}
+
+// x: (row of the tile, query head); y: the group's tiles. The context back to [rows, hq, d], gated.
+__global__ void rows_scatter_kernel(const float* oc, const float* gate, float* out, RowsGeo g, int t0, int hq, int hkv, int d)
+{
+    pdl_enter();
+    int x = blockIdx.x, tl = blockIdx.y;
+    int rl = x / hq, h = x - rl * hq, grp = hq / hkv;
+    int kh = h / grp, hh = h - kh * grp;
+    int r = (t0 + tl) * g.tile + rl;
+    if (r >= g.rows) return;
+    const float* src = oc + ((((long long)tl * hkv + kh) * g.tile + rl) * grp + hh) * d;
+    long long o = ((long long)r * hq + h) * d;
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float v = src[c];
+        if (gate) v *= sigmoidf_(gate[o + c]);
+        out[o + c] = v;
+    }
+}
+
+static long long gr_align(long long n) { return (n + 63) & ~63LL; }
+
+/// Prompt attention of one sequence's chunk under block lists (sel [rows x topK] as
+/// amqe_index_select writes it), rows at pos0.., each tile of `tile` rows over the union of
+/// its rows' blocks (see above). scratch holds scratchFloats floats: the unions, then per
+/// tile of a group 2·hkv·U·d (K, V) + tile·hq·d (Q, then the context) + tile·hq·U (scores),
+/// U the most keys a tile's union holds. Waits for the device once (the unions' sizes set the
+/// GEMMs'). Returns -200 when the scratch cannot hold one tile, or a row would see the rows
+/// after it (amqe_set_reach): the caller then takes another path.
+AMQE_EXPORT int amqe_block_rows_attention(Engine* e, const float* q, const float* kCache, const float* vCache,
+    const float* gate, float* out, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
+    const int* sel, int topK, int ratio, int tile, float* scratch, long long scratchFloats)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || hkv < 1 || hq % hkv != 0 || d < 1 || topK < 1 || ratio < 1 || tile < 1) return -100;
+    if (e->reach) return -200;
+    int grp = hq / hkv;
+    int tiles = (rows + tile - 1) / tile;
+    RowsGeo g{ pos0, rows, tile, ratio, topK, 0, 0 };
+    g.ubLd = (pos0 + rows - 1) / ratio + 1;
+    size_t unionSmem = (size_t)((g.ubLd + 31) >> 5) * 4;
+    if (unionSmem > 48 * 1024) return -200;
+    // The fixed part: counts and unions; the rows' bits follow once the unions' sizes are known.
+    long long fixedFloats = gr_align(tiles) + gr_align((long long)tiles * g.ubLd);
+    if (fixedFloats > scratchFloats) return -200;
+    int* counts = reinterpret_cast<int*>(scratch);
+    int* ub = counts + gr_align(tiles);
+    launch(rows_union_kernel, dim3(tiles), GR_UNION_THREADS, unionSmem, e->stream, sel, g, ub, counts);
+    int rc = ok(cudaGetLastError());
+    if (rc != 0) return rc;
+    static thread_local int* host = nullptr;
+    static thread_local int hostCap = 0;
+    if (tiles > hostCap)
+    {
+        if (host) cudaFreeHost(host);
+        host = nullptr;
+        hostCap = 0;
+        if (cudaMallocHost(&host, (size_t)tiles * sizeof(int)) != cudaSuccess) return -2;
+        hostCap = tiles;
+    }
+    cudaMemcpyAsync(host, counts, (size_t)tiles * sizeof(int), cudaMemcpyDeviceToHost, e->stream);
+    rc = ok(cudaStreamSynchronize(e->stream));
+    if (rc != 0) return rc;
+    int most = 0;
+    long long all = 0;
+    for (int t = 0; t < tiles; t++)
+    {
+        most = host[t] > most ? host[t] : most;
+        all += host[t];
+    }
+    static int stats = -1;
+    if (stats < 0) stats = getenv("AMQE_BLOCK_ROWS_STATS") != nullptr ? 1 : 0;
+    if (stats)
+        fprintf(stderr, "block rows: at %d, %d rows, %d tiles of %d: union %d blocks at most, %.0f on average (%d complete before the chunk)\n",
+            pos0, rows, tiles, tile, most, (double)all / tiles, pos0 / ratio);
+    int umax = (int)gr_align((long long)most * ratio);   // keys a tile's K and V hold, a multiple of 64
+    g.visLd = (most + 31) >> 5;
+    long long visFloats = gr_align((long long)tiles * tile * g.visLd);
+    unsigned* vis = reinterpret_cast<unsigned*>(ub + gr_align((long long)tiles * g.ubLd));
+    float* work = reinterpret_cast<float*>(vis) + visFloats;
+    long long left = scratchFloats - fixedFloats - visFloats;
+    long long qFloats = gr_align((long long)hkv * tile * grp * d);           // Q, then the context
+    long long kvFloats = gr_align((long long)hkv * umax * d);                // K, and V
+    long long sFloats = gr_align((long long)hkv * tile * grp * umax);        // the scores
+    long long perTile = qFloats + 2 * kvFloats + sFloats;
+    long long fit = left > 0 ? left / perTile : 0;
+    int group = (int)(fit < tiles ? fit : tiles);
+    if (group < 1) return -200;
+    launch(rows_visible_kernel, dim3(tile, tiles), 128, 0, e->stream, sel, g, (const int*)ub, (const int*)counts, vis);
+    float* qc = work;
+    float* kg = qc + group * qFloats;
+    float* vg = kg + group * kvFloats;
+    float* sc = vg + group * kvFloats;
+    cublasComputeType_t ct = e->prefillF32 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
+    const float one = 1.f, zero = 0.f;
+    int gatherThreads = hkv * d >= 256 ? 256 : 128;
+    int qThreads = d >= 128 ? 128 : 64;
+    int qRows = tile * grp;
+    for (int t0 = 0; t0 < tiles; t0 += group)
+    {
+        int nt = tiles - t0 < group ? tiles - t0 : group;
+        RowsGatherArgs ga{ kCache, vCache, exact, hkv, d, ub, counts, g, t0, umax, kg, vg };
+        if (e->kvFp4)
+            launch(rows_gather_kernel<true>, dim3(umax, nt), gatherThreads, 0, e->stream, ga);
+        else
+            launch(rows_gather_kernel<false>, dim3(umax, nt), gatherThreads, 0, e->stream, ga);
+        launch(rows_q_gather_kernel, dim3(tile * hq, nt), qThreads, 0, e->stream, q, qc, g, t0, hq, hkv, d);
+        int batch = nt * hkv;
+        // Column-major S[umax x qRows] = Kᵀ · Q per (tile, KV head): row-major scores [qRows][umax].
+        auto st = cublasGemmStridedBatchedEx(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, umax, qRows, d,
+            &one, kg, CUDA_R_32F, d, (long long)umax * d, qc, CUDA_R_32F, d, (long long)qRows * d,
+            &zero, sc, CUDA_R_32F, umax, (long long)qRows * umax, batch, ct, CUBLAS_GEMM_DEFAULT);
+        if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
+        launch(rows_softmax_kernel, dim3(qRows, batch), 256, 0, e->stream, sc, g, (const int*)ub, (const int*)counts,
+            (const unsigned*)vis, t0, hkv, grp, umax, scale, softcap);
+        // O[d x qRows] = V · P, over Q's place.
+        st = cublasGemmStridedBatchedEx(e->blas, CUBLAS_OP_N, CUBLAS_OP_N, d, qRows, umax,
+            &one, vg, CUDA_R_32F, d, (long long)umax * d, sc, CUDA_R_32F, umax, (long long)qRows * umax,
+            &zero, qc, CUDA_R_32F, d, (long long)qRows * d, batch, ct, CUBLAS_GEMM_DEFAULT);
+        if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
+        launch(rows_scatter_kernel, dim3(tile * hq, nt), qThreads, 0, e->stream, (const float*)qc, gate, out, g, t0, hq, hkv, d);
+    }
+    return ok(cudaGetLastError());
 }

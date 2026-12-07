@@ -63,7 +63,7 @@ what makes larger chunks pay**, roughly halving per-token expert traffic.
 | 6b | Inject dot kernel for prompt rows | opt-in (`AMQL_HYPER_INJECT=1`): diverges at width 8192, under investigation |
 | 7 | PLE gather overlap: hash at pass start + event mark, host read overlaps layers 0–1 | **shipped on** |
 | 8 | Chunk-size sweep with the weight-stationary kernel (`AMQL_PROMPT_CHUNK`) | measuring |
-| 9 | Indexed attention at long context, graph capture of the steady chunk — profile-gated, only if still worth it | graph capture measured not worth it (below) |
+| 9 | Indexed attention at long context: per-row listed attention past 8K positions, the indexer's scores as one GEMM ([gpu-performance.md](gpu-performance.md#block-sparse-attention)); graph capture of the steady chunk measured not worth it (below) | listed attention built |
 | 10 | Expert blocks planned on the device: no host sync in a routed layer (`AMQE_MOE_DEVICE_PLAN`) | **shipped on** |
 
 ## Baseline (2026-12-05, RTX 5090, working tree before this effort's changes)
