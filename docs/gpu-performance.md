@@ -140,7 +140,10 @@ here are for one RTX 5090 and an NVFP4 GPTQ container
 - **Routed experts are read at 4 bits** by a fused FP4 tensor-core GEMM that decodes
   each weight tile into shared memory: a 512-row chunk's experts take 34 ms instead of 84.
 - **Block-sparse prompt attention** runs through cuBLAS with each row masked to its
-  blocks: 3,158 to 8,272 tok/s at 4,096 tokens.
+  blocks: 3,158 to 8,272 tok/s at 4,096 tokens. Past 8K positions each row attends over its
+  own listed keys, so a chunk's cost stops growing: 4,152 to 4,493 tok/s for a 32K prompt
+  (NVFP4 KV), and a 48K prompt fits at 4,655
+  ([Block-sparse attention](#block-sparse-attention)).
 - **Its MTP drafter** runs on the device, and replies running together speculate as one
   verify: three concurrent replies 155 to 222 tok/s, lossless
   ([batched-speculation.md](batched-speculation.md)).
@@ -585,6 +588,34 @@ prompts) where the block kernel re-reads every key per row and head. On
 Qwen4-35B-A3B (NVFP4 GPTQ, RTX 5090) prefill went from 3,158 to 8,272 tok/s at 4,096
 tokens and from 2,185 to 4,695 at 32,000. `AMQE_BLOCK_ROWS=0` keeps the block kernel;
 `AMQE_BLOCK_ROWS_KEYS` lowers the span limit.
+
+**Long context** (`GpuEngine.LongContext.cs`). The masked attention's scores cover the
+whole span, so its cost grows with the position though each row reads a fixed budget; so did
+the indexer's scoring kernel, which read every block key again for each row. Past
+`AMQE_BLOCK_LISTED_FROM` positions (8,192) a chunk attends row by row over each row's own
+listed keys (`amqe_block_rows_listed`: one CTA a row and KV head, 256 keys a pass, the group's
+query heads scored together with an online softmax, f32; NVFP4 values through a 16-entry
+table and block scales worked out once a key). Its work is the budget, whatever the position.
+The indexer's block scores for a chunk are one FP32 GEMM (`amqe_index_select_rows`,
+`AMQE_INDEX_GEMM=0` keeps the kernel), and the top k's histogram adds are warp-aggregated
+(`AMQE_SELECT_AGGREGATE=0`). The same block lists and keys, summed in another order. A
+1,024-row chunk on Qwen4-35B-A3B (NVFP4 GPTQ, RTX 5090, `bench --profile-at`, ms):
+
+| Chunk after | Before: chunk / block attention / index select | After |
+|---|---|---|
+| 4,096 (NVFP4 KV) | 209 / 16.2 / 3.8 | 200 / 16.1 / 1.3 (the masked path still) |
+| 16,384 (FP16 KV) | 245 / 51.1 / 12.5 | 210 / 25.7 / 2.9 |
+| 16,384 (NVFP4 KV) | 247 / 51.8 / 12.4 | 224 / 39.2 / 3.1 |
+| 32,768 (NVFP4 KV) | 304 / 97.8 / 27.5 | 228 / 39.9 / 6.1 |
+| 49,152 (NVFP4 KV) | did not fit (the masked path's scratch) | 225 / 39.7 / 8.8 |
+
+Below 8K the masked path is faster (every row sees most of the span). The rest of a chunk
+(the projections, experts and hyper-connections, ~185 ms here with a 256 MB dense decode
+cache) does not grow with the position. A tiled variant over each tile's union of blocks
+(`amqe_block_rows_attention`, opt-in with `AMQE_BLOCK_UNION_FROM`) gathers 60-90% of the
+span at 64-row tiles and measured no faster than the mask. `AMQE_BLOCK_LISTED_CHECK=1`
+runs each listed chunk through the mask as well and prints the difference by layer (at 32K,
+NVFP4 KV, exact prompts: at most 4e-5 of outputs up to 9).
 
 Selection and attention are separate launches with the list between them, so a node can
 attend under a list another node chose (tensor parallelism divides this attention by head that
