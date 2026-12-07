@@ -1099,6 +1099,7 @@ struct MoePrompt   // scratch of the prompt path, grown as needed, and the side 
             if (buf[i]) cudaFree(buf[i]);
             buf[i] = nullptr;
             bytes[i] = 0;
+            amql_cache_yield(need);
             if (cudaMalloc(&buf[i], need) != cudaSuccess) return nullptr;
             bytes[i] = need;
         }

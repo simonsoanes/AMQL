@@ -20,11 +20,13 @@
 
 #include "amql_engine.h"
 
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 static void dense_cache_free(Engine* e);
+static void dense_cache_yield(size_t need);
 static void stream_marks_free(Engine* e);
 
 int gPdlWanted = 1;
@@ -67,8 +69,15 @@ AMQE_EXPORT void amqe_destroy(Engine* e)
 AMQE_EXPORT int amqe_alloc(void** ptr, size_t bytes)
 { AMQL_BIND_DEVICE();
     *ptr = nullptr;
+    // Decoded dense weights are a cache: they give way to anything the engine must hold.
+    dense_cache_yield(bytes);
+    if (cudaMalloc(ptr, bytes == 0 ? 16 : bytes) == cudaSuccess) return 0;
+    cudaGetLastError();
+    dense_cache_yield((size_t)-1);
     return ok(cudaMalloc(ptr, bytes == 0 ? 16 : bytes));
 }
+
+void amql_cache_yield(size_t need) { dense_cache_yield(need); }
 
 AMQE_EXPORT int amqe_free(void* ptr) { AMQL_BIND_DEVICE(); return ptr ? ok(cudaFree(ptr)) : 0; }
 
@@ -839,6 +848,7 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
             if (e->xb) cudaFree(e->xb);
             e->xb = nullptr;
             e->xbElems = 0;
+            dense_cache_yield(need * sizeof(__nv_bfloat16));
             if (cudaMalloc(&e->xb, need * sizeof(__nv_bfloat16)) != cudaSuccess) return -2;
             e->xbElems = need;
         }
@@ -867,6 +877,7 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
             if (e->widen) cudaFree(e->widen);
             e->widen = nullptr;
             e->widenElems = 0;
+            dense_cache_yield(need * sizeof(float));
             if (cudaMalloc(&e->widen, need * sizeof(float)) != cudaSuccess) return -2;
             e->widenElems = need;
         }
@@ -901,9 +912,13 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
 // The copy is exact and the weights never change, so it is kept: a long prompt
 // decodes each dense matrix once, not once a chunk. The cache has a byte budget
 // (AMQE_DENSE_CACHE_MB, default 4096; 0 disables) and keeps the device's free
-// memory above a reserve, evicting at random — a prompt cycles through every
-// layer, which LRU would thrash. A matrix over the budget, or an allocation
-// that fails, decodes into scratch as before.
+// memory above a reserve (an eighth of the device up to 3584 MB), evicting at
+// random — a prompt cycles through every layer, which LRU would thrash. The
+// reserve holds after the copy is made too: every later allocation of the
+// engine (a growing KV cache, a chunk's scratch) first takes back what it needs
+// from the cache (dense_cache_yield), so the cache only ever uses memory nothing
+// else wants. A matrix over the budget, or an allocation that fails, decodes
+// into scratch as before.
 
 struct DenseCache
 {
@@ -914,7 +929,40 @@ struct DenseCache
 };
 static std::mutex gDenseMutex;
 static std::unordered_map<Engine*, DenseCache*> gDense;
-static const size_t kDenseReserve = (size_t)2560 << 20;   // device bytes left free
+static std::atomic<size_t> gDenseHeld{0};                  // bytes in every engine's cache
+
+// Device bytes left free while the cache holds anything: an eighth of the device, at most
+// 3584 MB (0.5 GB of a 4 GB card, 1 GB of 8, 3.5 GB from 28 GB up), or AMQE_DENSE_RESERVE_MB
+// (0 on a device nothing else draws on).
+static size_t dense_reserve()
+{
+    static long long bytes = -1;
+    if (bytes < 0)
+    {
+        const char* v = getenv("AMQE_DENSE_RESERVE_MB");
+        if (v && atoll(v) >= 0) bytes = atoll(v) << 20;
+        else
+        {
+            size_t freeB = 0, totalB = 0;
+            if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) { cudaGetLastError(); totalB = 0; }
+            const long long cap = 3584LL << 20;
+            bytes = totalB > 0 && (long long)(totalB / 8) < cap ? (long long)(totalB / 8) : cap;
+        }
+    }
+    return (size_t)bytes;
+}
+
+static void dense_cache_evict(DenseCache* c, size_t pick)
+{
+    const void* key = c->order[pick];
+    auto it = c->byWeight.find(key);
+    cudaFree(it->second.bf16);
+    c->total -= it->second.bytes;
+    gDenseHeld -= it->second.bytes;
+    c->byWeight.erase(it);
+    c->order[pick] = c->order.back();
+    c->order.pop_back();
+}
 
 static DenseCache* dense_cache(Engine* e)
 {
@@ -935,20 +983,36 @@ static bool dense_cache_room(DenseCache* c, size_t need)
 {
     size_t freeB = 0, totalB = 0;
     cudaMemGetInfo(&freeB, &totalB);
-    while (c->total + need > c->budget || freeB < kDenseReserve)
+    while (c->total + need > c->budget || freeB < dense_reserve() + need)
     {
         if (c->order.empty()) break;
-        const size_t pick = (size_t)rand() % c->order.size();
-        const void* key = c->order[pick];
-        auto it = c->byWeight.find(key);
-        cudaFree(it->second.bf16);
-        c->total -= it->second.bytes;
-        c->byWeight.erase(it);
-        c->order[pick] = c->order.back();
-        c->order.pop_back();
+        dense_cache_evict(c, (size_t)rand() % c->order.size());
         cudaMemGetInfo(&freeB, &totalB);
     }
-    return c->total + need <= c->budget;
+    return c->total + need <= c->budget && freeB >= dense_reserve() + need;
+}
+
+// Before the engine allocates `need` bytes: cached copies go until the device would
+// keep its reserve after it ((size_t)-1: all of them). Nothing to do, and no query of
+// the device, while no cache holds anything.
+static void dense_cache_yield(size_t need)
+{
+    if (gDenseHeld.load() == 0) return;
+    std::lock_guard<std::mutex> lock(gDenseMutex);
+    size_t freeB = 0, totalB = 0;
+    cudaMemGetInfo(&freeB, &totalB);
+    bool waited = false;
+    for (auto& kv : gDense)
+    {
+        DenseCache* c = kv.second;
+        while (!c->order.empty() && (need == (size_t)-1 || freeB < dense_reserve() + need))
+        {
+            // A queued kernel may still read the copy: let the device finish first.
+            if (!waited) { cudaDeviceSynchronize(); waited = true; }
+            dense_cache_evict(c, (size_t)rand() % c->order.size());
+            cudaMemGetInfo(&freeB, &totalB);
+        }
+    }
 }
 
 static void dense_cache_free(Engine* e)
@@ -957,6 +1021,7 @@ static void dense_cache_free(Engine* e)
     auto it = gDense.find(e);
     if (it == gDense.end()) return;
     for (auto& kv : it->second->byWeight) cudaFree(kv.second.bf16);
+    gDenseHeld -= it->second->total;
     delete it->second;
     gDense.erase(it);
 }
@@ -982,6 +1047,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
             if (e->widen) cudaFree(e->widen);
             e->widen = nullptr;
             e->widenElems = 0;
+            dense_cache_yield(need * sizeof(float));
             if (cudaMalloc(&e->widen, need * sizeof(float)) != cudaSuccess) return -2;
             e->widenElems = need;
         }
@@ -1004,6 +1070,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
                     cache->byWeight[w] = { w, buf, need * 2 };
                     cache->order.push_back(w);
                     cache->total += need * 2;
+                    gDenseHeld += need * 2;
                     wb = buf;
                 }
                 else
@@ -1024,6 +1091,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
             if (e->xb) cudaFree(e->xb);
             e->xb = nullptr;
             e->xbElems = 0;
+            // No yield here: wb may be a cached copy this call is about to read.
             if (cudaMalloc(&e->xb, needX * sizeof(__nv_bfloat16)) != cudaSuccess) return -2;
             e->xbElems = needX;
         }
@@ -1044,6 +1112,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
         if (e->widen) cudaFree(e->widen);
         e->widen = nullptr;
         e->widenElems = 0;
+        dense_cache_yield(need * sizeof(float));
         if (cudaMalloc(&e->widen, need * sizeof(float)) != cudaSuccess) return -2;
         e->widenElems = need;
     }

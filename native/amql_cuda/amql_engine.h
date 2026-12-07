@@ -76,6 +76,7 @@ static int ok(cudaError_t e) { return e == cudaSuccess ? 0 : -(int)e; }
 // on Qwen 3.5 0.8B and 4B, RTX 5090): the engine says which it holds
 // (amqe_set_pdl), and AMQE_PDL=0 or 1 settles it.
 extern int gPdlWanted;   // amql_engine.cu
+void amql_cache_yield(size_t need);   // amql_engine.cu: cached decoded weights give way to an allocation of `need` bytes
 
 static bool pdl_enabled()
 {
