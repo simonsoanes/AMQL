@@ -411,7 +411,8 @@ public class HyperEngineTests
     /// <summary>The two-launch read of a step's few rows (amql_hyper.cu) against the
     /// seven-launch path and the managed path: prompts of 1 to 8 rows (the GEMV rows),
     /// single steps (the second captured), a batch step of three sequences and a
-    /// verify of four rows, on the full fixture (n-gram layer included).</summary>
+    /// verify of four rows, on the full fixture (n-gram layer included); with the mixer's
+    /// write fused in, bit for bit the same.</summary>
     [Fact]
     public void Engine_Few_Rows_Hyper_Read_Matches_Seven_Launches()
     {
@@ -428,10 +429,11 @@ public class HyperEngineTests
         var plan = Planner.Plan(container, "target", store);
         var (ids, _) = ArchZooTests.Golden("qwen4_exp-gdn-tiny");
 
-        List<float[]> Run(bool fused)
+        List<float[]> Run(bool fused, bool write = false)
         {
-            bool was = GpuEngine.HyperFusedRead;
+            bool was = GpuEngine.HyperFusedRead, wasWrite = GpuEngine.HyperFusedWrite;
             GpuEngine.HyperFusedRead = fused;
+            GpuEngine.HyperFusedWrite = write;
             try
             {
                 using var session = new DecodeSession(plan, store) { ExactGpuPrefill = true };
@@ -462,15 +464,18 @@ public class HyperEngineTests
             finally
             {
                 GpuEngine.HyperFusedRead = was;
+                GpuEngine.HyperFusedWrite = wasWrite;
             }
         }
 
         var fusedOuts = Run(true);
+        var writeOuts = Run(true, write: true);
         var sevenOuts = Run(false);
         Assert.Equal(sevenOuts.Count, fusedOuts.Count);
         for (int i = 0; i < sevenOuts.Count; i++)
         {
             AssertClose(fusedOuts[i], sevenOuts[i], $"output {i}: two-launch vs seven-launch read", 2e-5);
+            Assert.Equal(fusedOuts[i], writeOuts[i]);   // the fused write changes no bit
         }
         // And both held to the managed path: prompts of 1 to 8 rows, then two steps.
         for (int length = 1; length <= 8; length++)

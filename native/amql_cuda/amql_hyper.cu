@@ -106,6 +106,12 @@ AMQE_EXPORT int amqe_hyper_mix(Engine* e, const float* normed, const float* gate
 //     S up rows s·h + i, so the S gates of column i meet in one warp; the mean
 //     Σ_s sigmoid(gate)·normed / S is its epilogue.
 //
+// The gated write that comes just before a read (the mixer's, before the FFN's
+// read) can ride along: launch 1 reads x_s + branch · inject_s in place of x
+// and copies the old gates, and launch 2, whose warps own a column of every
+// stream, forms the same sums and stores them into x. No launch both reads and
+// writes x across blocks.
+//
 // Each output's sum is the same for any row count (the split and order depend
 // on the shape alone), so a verify's rows match one-row decode. The products
 // are the managed path's in another order: equal to rounding.
@@ -120,7 +126,10 @@ struct HyperReadArgs
     const void* down; const unsigned char* downScales; const float* downRowScale;
     const void* up; const unsigned char* upScales; const float* upRowScale;
     const void* inject; const unsigned char* injectScales; const float* injectRowScale;
-    float* part;       // [rows, outs, streams] partial dots, then [rows, streams] Σx²
+    const float* branch;   // with the gated write fused in: x_s + branch · inject_s is read, and launch 2 stores it
+    float* xw;             // x, written back by launch 2 (with branch)
+    float* injectIn;       // the write gates the fused write uses (launch 1 copies them for launch 2)
+    float* part;       // [rows, outs, streams] partial dots, [rows, streams] Σx², [rows, streams] old gates
     float* read;       // [rows, hidden]
     float* injectOut;  // [rows, streams]
 };
@@ -191,7 +200,17 @@ __global__ void __launch_bounds__(256) hyper_down_kernel(HyperReadArgs a)
         {
             const float4* xp = reinterpret_cast<const float4*>(a.x + (long long)r * a.ldx + c);
             const float4 x0 = xp[0], x1 = xp[1];
-            const float xv[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+            float xv[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+            if (a.branch)
+            {
+                // The gated write before this read: x_s + branch · inject_s.
+                const float4* bp = reinterpret_cast<const float4*>(a.branch + (long long)r * h + (c - s * h));
+                const float4 b0 = bp[0], b1 = bp[1];
+                const float bv[8] = { b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w };
+                const float gi = a.injectIn[(long long)r * S + s];
+                #pragma unroll
+                for (int i = 0; i < 8; i++) xv[i] = fmaf(bv[i], gi, xv[i]);
+            }
             float t = ssq[r];
             #pragma unroll
             for (int i = 0; i < 8; i++) t = fmaf(xv[i], xv[i], t);
@@ -240,6 +259,8 @@ __global__ void __launch_bounds__(256) hyper_down_kernel(HyperReadArgs a)
             float ss = 0.f;
             for (int w = 0; w < HR_WARPS; w++) ss += partSs[w][r];
             a.part[(long long)R * outs * S + r * S + s] = ss;
+            // The old write gates, for launch 2: block 0 there overwrites them.
+            if (a.branch) a.part[(long long)R * (outs + 1) * S + r * S + s] = a.injectIn[(long long)r * S + s];
         }
     }
 }
@@ -296,6 +317,7 @@ __global__ void __launch_bounds__(256) hyper_up_kernel(HyperReadArgs a)
     float dot[R];
     #pragma unroll
     for (int r = 0; r < R; r++) dot[r] = 0.f;
+    #pragma unroll 4
     for (int l = li * 8; l < L; l += 8 * lps)
     {
         float wv[8];
@@ -318,7 +340,14 @@ __global__ void __launch_bounds__(256) hyper_up_kernel(HyperReadArgs a)
     {
         float d = dot[r];
         for (int o = lps >> 1; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-        const float normed = a.x[(long long)r * a.ldx + row] * invS[r * S + s] * nw;
+        float xv = a.x[(long long)r * a.ldx + row];
+        if (a.branch)
+        {
+            // The fused write, as launch 1 read it; this warp owns column i of every stream.
+            xv = fmaf(a.branch[(long long)r * h + i], a.part[(long long)R * (outs + 1) * S + r * S + s], xv);
+            if (li == 0) a.xw[(long long)r * a.ldx + row] = xv;
+        }
+        const float normed = xv * invS[r * S + s] * nw;
         float v = li == 0 ? sigmoidf_(d * rs) * normed : 0.f;
         for (int o = lps; o < 32; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
         if (lane == 0) a.read[(long long)r * h + i] = v / S;
@@ -382,7 +411,7 @@ AMQE_EXPORT int amqe_hyper_read(Engine* e, const float* x, long long ldx, int ro
     const void* down, int downType, const unsigned char* downScales, const float* downRowScale,
     const void* up, int upType, const unsigned char* upScales, const float* upRowScale,
     const void* inject, int injectType, const unsigned char* injectScales, const float* injectRowScale,
-    float* read, float* injectOut, float* scratch, long long scratchFloats)
+    float* read, float* injectOut, const float* branch, float* scratch, long long scratchFloats)
 { AMQL_BIND_DEVICE();
     if (rows < 1 || rows > 8 || !(streams == 1 || streams == 2 || streams == 4 || streams == 8)) return -100;
     if (hidden < 8 || hidden % 8 != 0 || lowrank < 8 || lowrank % 8 != 0 || ldx % 4 != 0) return -100;
@@ -392,13 +421,14 @@ AMQE_EXPORT int amqe_hyper_read(Engine* e, const float* x, long long ldx, int ro
     if (downType >= 2 && (!downScales || (inject && !injectScales))) return -100;
     if (upType >= 2 && !upScales) return -100;
     const int outs = lowrank + (inject ? streams : 0);
-    if ((long long)rows * (outs + 1) * streams > scratchFloats) return -100;
+    if ((long long)rows * (outs + 2) * streams > scratchFloats) return -100;
+    if (branch && !injectOut) return -100;
     if ((size_t)rows * (lowrank + streams) * sizeof(float) > 48 * 1024) return -100;
     static int rwEnv = -1;   // AMQL_HYPER_RW=1|2|4|8: down outputs a block at one or two rows (default 2)
     if (rwEnv < 0) { const char* v = getenv("AMQL_HYPER_RW"); rwEnv = v ? atoi(v) : 2; }
     HyperReadArgs a{ x, ldx, streams, hidden, lowrank, outs, normW, normOff, normEps,
                      down, downScales, downRowScale, up, upScales, upRowScale,
-                     inject, injectScales, injectRowScale, scratch, read, injectOut };
+                     inject, injectScales, injectRowScale, branch, const_cast<float*>(x), injectOut, scratch, read, injectOut };
     switch (downType)
     {
         case 0: launch_hyper_down_rows<__nv_bfloat16>(e, a, rows, rwEnv); break;
