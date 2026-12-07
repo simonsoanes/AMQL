@@ -87,6 +87,88 @@ would have chosen it.
   reply hash as plain, with a throughput gain under batch.
 - The existing lone-reply `DraftBench` and shared-prefill suites still pass.
 
+## Copy drafts and draft branches (2026-12-07)
+
+A reply that repeats text from its context (a code edit, a tool call's arguments, a quoted
+passage) is drafted from that context, and a reply may verify up to three drafts side by side.
+
+**Copy drafts** (`CopyDraftIndex`, `src/Amql.Inference/CopyDraftIndex.cs`). Each reply keeps an
+index of its prompt and every token run since: per position the hash of the `K` tokens ending
+there, chained to the previous position with the same hash. Adding a token is O(K); the drafts
+for the latest token walk the chain (at most 16 earlier occurrences, most recent first), measure
+each match backwards (up to 32 tokens), and draft what followed the longest one, the most recent
+of equally long ones. Taking tokens back pops the chains, so the index is always exactly its
+tokens' index (a suffix automaton finds the longest match as cheaply but cannot take tokens back).
+It replaces the earlier `SuffixDraft`, which scanned the whole context every step. The draft
+length follows `CopyPace`: 4 to start, +2 while drafts are kept whole, cut to one past what was
+kept when one breaks. Copy drafts are tried before the drafter, in the lone-reply and the batched
+paths alike, and now on models without a drafter too (a step with no copy draft and no drafter is
+a plain step). `--copy-draft K` / `AMQL_COPY_DRAFT` (default 8, 0 off; `AMQL_SUFFIX_DRAFT` is still read).
+
+**Draft branches** (`DraftBranches`, `src/Amql.Inference/DraftBranches.cs`;
+`src/Amql.Server/BatchScheduler.Drafts.cs`). With `--draft-branches 2` (or 3, the hard cap;
+`AMQL_DRAFT_BRANCHES`, default 1 = one draft as before) a reply whose copy draft has a rival (the
+drafter's draft when it is not a prefix of the copy, or another occurrence that went on
+differently) verifies both in one segmented pass: the copy on the reply's own sequence (the lead),
+the rival on a twin. The twin is a `GpuEngine.Fork` made once per reply and kept; before it runs
+again `GpuEngine.Follow` brings it level with the lead, copying only what can differ (KV and index
+rows from the position where they last agreed, the recurrent, conv and n-gram state whole, the
+drafter's rows and pending hidden state), into buffers it already holds. Every branch starts with
+the chosen token; the reply reads, row by row, the rows of a branch that still agrees with what it
+chooses (`DraftBranches.Walk`), so every row it reads is the row plain decode gives there and the
+reply is unchanged, greedy or sampled. The winning branch is accepted; when it was the twin's, the
+lead follows the twin, so the lead keeps the reply's mark for prefix reuse.
+
+Accounting. All branches' rows count against the precision cap: lead and twin rows together stay
+within `MaxBatch` (8) rows (`Allot`: each rival keeps up to 2 drafts, the copy draft the rest).
+Under load a twin gets only rows that no reply's own draft wanted (`room − Σ drafts`). A twin
+costs a sequence's memory (its KV at the context's length, its recurrent state, a verify's
+snapshots); none is made unless 4 GiB (`AMQL_DRAFT_BRANCH_RESERVE_GB`) of device memory stay free
+beyond it. The drafter is asked for a rival only while the copy pace is below its top, so a reply
+copying whole drafts does not pay a drafter pass every step. Branching needs a
+single engine without windowed layers (`CanFollow`) and a pass that verifies sequences together
+(no probes or hidden-state taps), and a reply without adapters or contrast. `BranchGate` switches
+it off when it does not pay: over each window of 32 branched steps, the tokens the twins won
+beyond what the lead alone kept, per extra verify row, must reach `AMQL_DRAFT_BRANCH_MIN_GAIN`
+(0.25), or branching pauses for 64 chances, doubling to 4096, then tries again.
+`GET /v1/models/{id}` reports the counts under `speculative_steps`.
+
+Verification: `CopyDraftIndexTests` (the index against a brute-force reference through 4,000
+random additions and rewinds at keys 2, 4 and 8; longest and most recent choice; branches; images;
+the pace, the walk, the gate, the row allotment); `CopyDraftBranchTests` (llama, qwen3_5-gdn,
+qwen4_exp-gdn-tiny and qwen4_exp-mtp-tiny, one reply and two in one pass, rivals planted so that
+both the lead and the twin win: tokens equal to plain batched steps); `ServerCopyDraftTests` (the
+scheduler on a chat fixture with and without a drafter, alone and four replies at once: replies
+equal to plain steps).
+
+Measured 2026-12-07 on the RTX 5090, Qwen4-35B-A3B nvfp4-gptq container with its drafter,
+`amql-server --ngram-format nvfp4 --max-context 8192 --kv-gpu-budget 0.25`,
+`AMQL_PROMPT_CHUNK=512`, one streamed reply at a time, greedy, best of 3 decode tok/s, nothing
+else running on the GPU. Two tasks: *copy* (an edit of a 110-line C# file that renames two
+identifiers, up to 900 tokens) and *prose* (a 400-word essay, up to 450 tokens). Every
+configuration gave byte-identical output for each task (same hash as plain decode).
+
+| config | copy tok/s | tokens/verify | prose tok/s | tokens/verify |
+|---|---|---|---|---|
+| plain (no speculation) | 140.0 | 1 | 147.9 | 1 |
+| drafter only (`--copy-draft 0`, today's default before this) | 217.6 | 2.73 | 169.0 | 1.54 |
+| copy only (`AMQL_MTP_DRAFTS=0`) | 293.9 | 8.33 | 148.4 | 1 |
+| copy + drafter (new default) | 292.5 | 6.77 | 169.2 | 1.54 |
+| copy (key 4) + drafter | 288.4 | 6.72 | 170.5 | 1.54 |
+| copy + drafter, `--draft-branches 2`, reserve 3 GiB | 284.5 | 6.77 | 168.6 | 1.54 |
+
+Copy drafts take the copy task from 217.6 to 292.5 tok/s (1.34x over the drafter, 2.1x over plain;
+726 of 744 copy-drafted tokens kept) and cost nothing on prose, where they never fire (169.2 vs
+169.0). They ship on. Between server loads the same configuration varies by up to about 5%
+(an earlier run: drafter only 207.1 / 163.2, copy + drafter 295.1 / 157.7 on a pure-copy task).
+
+Draft branches never branched on this model (`branched_steps` 0 in every run): the drafter's
+draft was a prefix of the copy draft whenever one was asked for, and on a 24 GiB card with this
+model loaded only about 3 GiB stay free, so a twin could not be made even with the reserve
+lowered to 3 GiB. With branches on and
+nothing branched, the copy task ran 284.5 vs 292.5 (about 3%, near noise). Branches stay opt-in
+(default 1); their gain on a real model is unmeasured. They are lossless on the fixtures above.
+
 ## Risks / limits
 
 - Segmented verify with snapshots is a new combination; the n-gram snapshot fix and

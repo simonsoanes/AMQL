@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **server:** copy drafts from an indexed context (`--copy-draft`, on by default) for lone and batched replies, with or without a drafter: a copy-heavy edit on Qwen4-35B-A3B runs at 293 tok/s against 218 with the drafter alone, prose unchanged; opt-in draft branches (`--draft-branches 2`) verify a rival draft on a twin sequence ([docs](docs/batched-speculation.md#copy-drafts-and-draft-branches-2026-12-07)).
 - **server:** Tev1 generative decision models on `/v1/decisions`, `/v1/systemone` and `/api/v1/decisions`, answering as Ollama's `/v1/systemone` does; `from-gguf` imports Qwen 3.5 GGUFs and marks a decision model with `decision.json` ([docs](docs/decision-models-tev1.md)). Tev1 and nomic embeddings load on cluster nodes.
 - **encoder:** nomic-embed-text-v1.5 runs as one fused GPU forward with the activation kept on the device: 5-14 ms an embedding (was ~50 ms), ~31 ms for a long input (was ~450 ms), ~28 ms after an idle spell (was ~7 s); matches the official ONNX export ([docs](docs/embedding-models-nomic-embed-text.md#65-serving-the-dedicated-nomic-bert-encoder)).
 - **gpu:** a hashed n-gram table too large for the device is pinned in host memory mapped into the device and gathered inside the captured step (`--ngram-pin`, `--ngram-format stored|q8|nvfp4`): Qwen4-35B-A3B decode 95 to 155 tok/s ([docs](docs/qwen4-device-tp.md)).
