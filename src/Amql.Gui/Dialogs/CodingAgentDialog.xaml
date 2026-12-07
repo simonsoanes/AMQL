@@ -1,0 +1,38 @@
+<Window x:Class="Amql.Gui.Dialogs.CodingAgentDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Start coding agent" SizeToContent="Height" Width="560"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize">
+    <Grid Margin="16">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="80"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.ColumnSpan="3" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,10"
+                   Text="Runs the Ariadne coding agent on this computer against a model this server has loaded. Ariadne is a separate, closed-source app: it is downloaded the first time you start it, after you agree."/>
+
+        <TextBlock Grid.Row="1" Text="Model" Style="{StaticResource FieldLabel}" Margin="0,6,12,6"/>
+        <ComboBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" x:Name="ModelBox" Margin="0,3"/>
+
+        <TextBlock Grid.Row="2" Text="Folder" Style="{StaticResource FieldLabel}" Margin="0,6,12,6"/>
+        <TextBox Grid.Row="2" Grid.Column="1" x:Name="FolderBox" Margin="0,3" ToolTip="The folder the agent works in (optional)"/>
+        <Button Grid.Row="2" Grid.Column="2" Content="Browse…" Click="OnBrowse" Margin="8,3,0,3"/>
+
+        <TextBlock Grid.Row="3" Grid.ColumnSpan="3" x:Name="StatusText" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,8,0,0"/>
+
+        <StackPanel Grid.Row="4" Grid.ColumnSpan="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="StartButton" Content="Start" Width="100" IsDefault="True" Click="OnStart"
+                    Style="{DynamicResource AccentButtonStyle}" Margin="0,0,8,0"/>
+            <Button x:Name="CancelButton" Content="Cancel" Width="100" Click="OnCancel"/>
+        </StackPanel>
+    </Grid>
+</Window>

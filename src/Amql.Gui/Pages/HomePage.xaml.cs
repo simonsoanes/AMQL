@@ -205,6 +205,9 @@ public partial class HomePage : UserControl
             _ => "Start server",
         };
         StartButton.IsEnabled = server.State != ServerState.Stopping;
+        if (IsLoaded)
+        {
+            }
     }
 
     private void OnChooseModels(object sender, RoutedEventArgs e) => _shell.Navigate("server");
@@ -212,6 +215,9 @@ public partial class HomePage : UserControl
     private async void OnStart(object sender, RoutedEventArgs e) => await _shell.ToggleServerAsync();
 
     private void OnChat(object sender, RoutedEventArgs e) => _shell.Navigate("chat");
+
+    private void OnCodingAgent(object sender, RoutedEventArgs e) =>
+        new Dialogs.CodingAgentDialog { Owner = Window.GetWindow(this) }.ShowDialog();
 
     private void OnMonitor(object sender, RoutedEventArgs e) => _shell.OpenMonitor();
 }

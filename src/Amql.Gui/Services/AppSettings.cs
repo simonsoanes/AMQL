@@ -47,6 +47,9 @@ public sealed class AppSettings
     /// <summary>The Train page: its form as last left, and where runs are kept.</summary>
     public TrainingPageSettings Training { get; set; } = new();
 
+    /// <summary>The local Ariadne coding agent: consent to download it, and the model and folder last used.</summary>
+    public AriadneSettings Ariadne { get; set; } = new();
+
     /// <summary>Page shown when the app last closed.</summary>
     public string? LastPage { get; set; }
 
@@ -105,4 +108,18 @@ public sealed class PlaygroundSettings
     public bool Think { get; set; }
     public double? Temperature { get; set; }
     public int? MaxTokens { get; set; }
+}
+
+public sealed class AriadneSettings
+{
+    /// <summary>True once the person agreed to download and run Ariadne.Desktop.</summary>
+    public bool DownloadAccepted { get; set; }
+
+    /// <summary>Where the Windows bundle comes from.</summary>
+    public string DownloadUrl { get; set; } = AriadneAgent.DefaultDownloadUrl;
+
+    public string? Model { get; set; }
+
+    /// <summary>The folder the agent works in.</summary>
+    public string? Folder { get; set; }
 }
