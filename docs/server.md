@@ -696,6 +696,62 @@ carries on bit for bit as the one saved, drafter included (`KvPagingTests`).
 
 The log (stderr) names each page-out, restore, expiry and release.
 
+**Frequent prefixes on disk** (on by default). The cache above forgets everything at a restart or a model
+reload, and a new conversation reuses a kept sequence only when it agrees with that sequence up to its mark, so
+the system prompt and tools that open every conversation are read again. The server now keeps a few such
+blocks on disk as engine state:
+
+- **What is kept:** a prompt's system block, everything before its first user turn (the first place the
+  template's turn opener is followed by the user role, `PrefixBoundary.At`), when it is at least 1,024 tokens
+  (`--prefix-min-tokens`). Shorter ones prefill faster than they are managed.
+- **Only after sightings:** each block's hash is counted when a request arrives, in a table of at most 256
+  blocks whose counts halve for each idle day and are forgotten after a week unseen (kept in `index.json` beside
+  the files, so the counts survive a restart). Nothing is written before the third sighting (`--prefix-sightings`).
+  Then the next prompt that reads through the block, or rewinds to a mark right at it, saves the state there
+  (`GpuEngine.SaveMark`: the KV rows in the cache's own format, the Gated DeltaNet state and conv history, the
+  n-gram histories, the drafter's side), and a background thread writes it at low I/O priority to a temporary
+  file that is then moved into place. A block counted only on later turns of one conversation (rewound past it,
+  so its state is not at hand) is saved by the next conversation that opens with it.
+- **Restore:** a request whose block is stored, and that nothing kept in GPU memory or paged out covers, has the
+  file read and checked on its own thread, then `GpuEngine.RestoreMark` builds its sequence at the block's end
+  (with the new prompt's own exact rows, for an NVFP4 cache) and only the rest is prefilled.
+- **A small set:** at most 8 blocks and 4 GiB per model (`--prefix-disk-count`, `--prefix-disk-budget`); past
+  either, the least recently used goes first, each restore counting as an hour of recency (up to 24). A block
+  unused for a week is deleted at the next start.
+- **Identity:** the files are named by a hash of the block's tokens and record a key made of the model's
+  fingerprint (its container's files and the engine geometry: KV format, prefill precision, rotary tables, as
+  for `--kv-disk`), the adapters, the exact-prefix settings and the format version. A file under another key, one
+  whose header does not match its SHA-256, a payload whose checksum does not match, or a truncated file is deleted
+  and ignored; none of these stops the server or fails a request.
+- **Where:** `<--prefix-dir>/<model id>`; by default `_prefixes` under `--kv-dir`, else `prefixes` beside the
+  `--state` file, else `amql/prefixes` in the user's local application data. Never inside a container. The files
+  hold the prompts in a recoverable form, as `--kv-disk`'s do: keep the folder where only the server's account
+  can read it. `GET /amql/prefixes` lists each model's stored blocks (tokens, bytes, hits, last use) and
+  `DELETE /amql/prefixes` deletes them and the counts; both follow the management rule (the API key, or this
+  machine when none is set). `--prefix-disk off` or `AMQL_PREFIX_DISK=0` turns the feature off.
+- **Not covered:** a block that holds an image is not kept; a distributed model keeps none (its state is on its
+  nodes); with `--no-prefix-reuse` nothing is counted. A host built in-process (tests, embedding) has no folder
+  unless `PrefixDisk.Defaults.Root` is set.
+
+Measured on Qwen4-35B-A3B (NVFP4 GPTQ, `--gpu-memory 22 --ngram-format nvfp4`, FP16 KV) on an RTX 5090, a
+system block from `corpus.txt` and a short user question, streaming, time to first token; "after reload" is
+`POST /v1/models/q4/unload` then `load`, three rounds (the files were in the OS page cache):
+
+| System block | Cold, first request after start | Cold after a reload | In GPU memory | Restored from disk after a reload |
+|---|---|---|---|---|
+| 1,793 tokens | 869 ms | 315-347 ms | 81-123 ms | 146-183 ms |
+| 7,148 tokens | 1,519 ms | 1,023-1,474 ms | 71-129 ms | 236-292 ms |
+
+- A stored block is 113 MiB at 1,793 tokens and 260 MiB at 7,148: about 28 KiB a token on top of ~64 MiB of
+  fixed recurrent state. Saving it on the batch thread took 47 and 66 ms (the request that saved it: 169 and
+  206 ms to its first token against 123 and 129 from memory), writing it 77 and 171 ms in the background.
+  Uploading it to the device took 36 and 56-61 ms; the rest of the restored figure is reading the file and
+  checking it on the request's thread.
+- `PrefixRestoreTests` hold a restored block, continued, to a fresh prefill of the whole prompt (softmax
+  attention, a Gated DeltaNet hybrid, the gated-residual model with its n-gram histories; FP16 and NVFP4 caches,
+  the latter with the later prompt's own exact rows), and the whole server flow across a reload;
+  `PrefixStoreTests` the counts, the threshold, the caps and damaged files.
+
 **Device memory.** Keep the GPU's memory clear of other models. With three other models loaded beside the 4B
 (and LM Studio and a game on the same card, 28.5 of 32.6 GB in use), the same 18k-token prefill took 32.6 s
 instead of 2.9 s: its scratch buffers no longer fit, and the driver paged device memory to the host.
