@@ -27,7 +27,7 @@ public enum Capability
 /// need. The runtimes keep per-sequence state (KV cache, recurrent state), so
 /// every request takes <see cref="Gate"/> — one request per model at a time.
 /// </summary>
-public sealed class ModelHost : IDisposable
+public sealed partial class ModelHost : IDisposable
 {
     private readonly Vindex3Container _container;
     private readonly OperandStore? _store;
@@ -164,6 +164,10 @@ public sealed class ModelHost : IDisposable
             {
                 notes.Add($"prompt state pages out to {store.Folder} after {paging.IdleSeconds:F0} s idle " +
                                $"(up to {paging.DiskBudgetBytes / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
+            }
+            if (OpenPrefixStore(id, path, batch, adapters, paging, distributed, Log) is { } prefixNote && host.Notes is List<string> prefixNotes)
+            {
+                prefixNotes.Add(prefixNote);
             }
         }
         return new ModelHost(host, GenerationDefaults.Fill(defaults ?? new ModelDefaults(), path),
@@ -2377,6 +2381,7 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             job.Paged = store.Take(run.Prompt);
         }
+        PrefixArrived(job);   // BatchScheduler.Prefixes.cs
         _waiting.Add(job);
         return job.Done.Task.GetAwaiter().GetResult();
     }
@@ -2903,6 +2908,7 @@ internal sealed partial class BatchScheduler : IDisposable
         try
         {
             var seqNow = job.Seq!;
+            CaptureBefore(a, active);   // a frequent system block's state, wanted on disk
             // Up to the mark, save the state there, then the rest of the prompt.
             if (PrefixReuse && a.Mark > a.Reused)
             {
@@ -2913,6 +2919,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     return 0;
                 });
             }
+            CaptureAt(a);
             var logits = Read(job, seqNow, a.Prompt, a.Prompt.Length, active);
             Begin(a, logits, active);
         }
@@ -2936,7 +2943,7 @@ internal sealed partial class BatchScheduler : IDisposable
         var alone = new List<Job>();
         foreach (var job in jobs)
         {
-            if (job.Run.Images.Count > 0 || job.Run.WantsHidden)
+            if (job.Run.Images.Count > 0 || job.Run.WantsHidden || job.Prefix is { Capture: true })
             {
                 alone.Add(job);
             }
@@ -3140,10 +3147,17 @@ internal sealed partial class BatchScheduler : IDisposable
                         }
                     }
                 }
+                if (!fromDisk && RestorePrefix(job, prompt, plannedLength, seq) is { } stored)
+                {
+                    seq = stored;   // a stored system block that goes further than any kept sequence
+                    reused = seq.Position;
+                    fromDisk = true;
+                }
                 if (!fromDisk && seq is not null)
                 {
                     _free.Remove(seq);
                     _usedAt.Remove(seq);
+                    PublishKept();
                     _engine.Rewind(seq);
                     reused = seq.Position;
                 }
@@ -3360,6 +3374,7 @@ internal sealed partial class BatchScheduler : IDisposable
             _free.Add(seq);
             _usedAt[seq] = DateTime.UtcNow;
             TrimToBudget();
+            PublishKept();
         }
         else
         {
@@ -3431,6 +3446,7 @@ internal sealed partial class BatchScheduler : IDisposable
         _free.Remove(seq);
         var usedAt = _usedAt.Remove(seq, out var t) ? t : DateTime.UtcNow;
         _held.Remove(seq, out var held);
+        PublishKept();
         long bytes = _engine.DeviceBytes(seq);
         string where = "released";
         try
@@ -3501,6 +3517,7 @@ internal sealed partial class BatchScheduler : IDisposable
             }
         }
         _store?.Dispose();
+        _prefixes?.Dispose();
     }
 }
 

@@ -174,6 +174,34 @@ internal static class ManagementRoutes
             return Results.Json(ProbeAnswer(probes), Json);
         });
 
+        // ── frequent prefixes on disk (BatchScheduler.Prefixes.cs) ──────
+        app.MapGet("/amql/prefixes", (HttpContext ctx) =>
+        {
+            Manager(ctx, settings);   // the list names what is held from prompts
+            var data = new JsonArray();
+            foreach (var m in registry.Models)
+            {
+                if (m.Host?.Generator?.Batch?.Prefixes is { } store)
+                {
+                    var o = store.Describe();
+                    o["model"] = m.Id;
+                    data.Add(o);
+                }
+            }
+            return Results.Json(new JsonObject { ["data"] = data }, Json);
+        });
+
+        app.MapDelete("/amql/prefixes", (HttpContext ctx) =>
+        {
+            Manager(ctx, settings);
+            int cleared = 0;
+            foreach (var m in registry.Models)
+            {
+                cleared += m.Host?.Generator?.Batch?.Prefixes?.Clear() ?? 0;
+            }
+            return Results.Json(new JsonObject { ["deleted"] = cleared }, Json);
+        });
+
         // ── a model's distribution ──────────────────────────────────────
         app.MapGet("/v1/models/{id}/cluster", (string id) =>
         {
