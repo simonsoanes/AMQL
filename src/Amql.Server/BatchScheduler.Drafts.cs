@@ -38,8 +38,9 @@ internal sealed partial class BatchScheduler
     internal static double BranchMinGain =
         double.TryParse(Environment.GetEnvironmentVariable("AMQL_DRAFT_BRANCH_MIN_GAIN"), NumberStyles.Float, CultureInfo.InvariantCulture, out double g) ? g : 0.25;
 
-    /// <summary>Device memory a twin must leave free.</summary>
-    internal static long BranchReserveBytes = 4L << 30;
+    /// <summary>Device memory a twin must leave free (<c>AMQL_DRAFT_BRANCH_RESERVE_GB</c>, default 4).</summary>
+    internal static long BranchReserveBytes =
+        (long)((double.TryParse(Environment.GetEnvironmentVariable("AMQL_DRAFT_BRANCH_RESERVE_GB"), NumberStyles.Float, CultureInfo.InvariantCulture, out double gb) ? gb : 4) * (1L << 30));
 
     private BranchGate? _gate;
     private BranchGate Gate => _gate ??= new BranchGate(BranchMinGain);
@@ -126,7 +127,9 @@ internal sealed partial class BatchScheduler
         {
             return rivals;
         }
-        if (Drafts > 0 && _engine.HasDrafter)
+        // The drafter costs a pass a draft: it is asked only while the copy is unsure (its pace
+        // has not grown back since a copy draft broke), where a copied reply departs from its source.
+        if (Drafts > 0 && _engine.HasDrafter && job.CopyPace is { } pace && pace.Next < pace.Most)
         {
             job.Pace ??= new DraftPace(Drafts);
             var mtp = _engine.Draft(job.Seq!, token, Math.Min(job.Pace.Next, GpuEngine.MaxDrafts));
