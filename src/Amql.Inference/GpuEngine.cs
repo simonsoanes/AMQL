@@ -1680,16 +1680,24 @@ public sealed partial class GpuEngine : IDisposable
     /// <para>On a distributed engine <paramref name="from"/> is the record SaveMark wrote: every
     /// node is asked for its part first, and the restore is refused, naming the node, before any
     /// node has changed when one lacks it (see GpuEngine.Paging.cs).</para>
-    public GpuSequence RestoreMark(Stream from)
+    /// <para><paramref name="exactRows"/>: the exact rows the new sequence keeps in an NVFP4 cache, in place of
+    /// the saved sequence's, for a later prompt that shares only the saved rows (its first message differs). The
+    /// saved rows must lie in the same format under both (both counts at or past the mark, or equal), or it is
+    /// refused (<see cref="InvalidDataException"/>). Not on a distributed engine.</para>
+    public GpuSequence RestoreMark(Stream from, int? exactRows = null)
     {
         if (_shard is not null)
         {
+            if (exactRows is not null)
+            {
+                throw new InvalidOperationException("a distributed engine restores a mark with its saved exact rows");
+            }
             return ShardRestoreMark(from);
         }
-        return RestoreMarkCore(from);
+        return RestoreMarkCore(from, exactRows);
     }
 
-    private GpuSequence RestoreMarkCore(Stream from)
+    private GpuSequence RestoreMarkCore(Stream from, int? exactRows = null)
     {
         if (_visits is not null)
         {
@@ -1702,10 +1710,21 @@ public sealed partial class GpuEngine : IDisposable
         {
             throw new InvalidDataException("a saved mark at position 0");
         }
+        int rows = BitConverter.ToInt32(head, 8);
+        if (exactRows is { } want && _kvFp4 && !_kvAllF16)
+        {
+            // The saved rows' bytes are laid out by the exact count: the same under both only when
+            // the mark falls inside (or past) the exact rows of each alike.
+            if (Math.Min(at, Math.Clamp(want, 0, AllRows)) != Math.Min(at, rows))
+            {
+                throw new InvalidDataException($"a mark saved with {rows} exact rows cannot be restored with {want} at position {at}");
+            }
+            rows = want;
+        }
         var seq = NewSequence();
         try
         {
-            SetExactRows(seq, BitConverter.ToInt32(head, 8), head[5] != 0);
+            SetExactRows(seq, rows, head[5] != 0);
             seq.Extended = head[6] != 0;
             seq.RopeChosen = true;
             EnsureKv(seq, at + 1);

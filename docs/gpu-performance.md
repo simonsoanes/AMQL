@@ -145,7 +145,9 @@ here are for one RTX 5090 and an NVFP4 GPTQ container
   verify: three concurrent replies 155 to 222 tok/s, lossless
   ([batched-speculation.md](batched-speculation.md)).
 - **The prompt-prefix cache** keeps conversations on a card with ~2 GB free: the next turn
-  after an 8K history starts in 54 ms instead of 1,163 ([server.md](server.md)).
+  after an 8K history starts in 54 ms instead of 1,163 ([server.md](server.md)). A frequent
+  system prompt is kept on disk too: after a model reload a new conversation with a 7K-token
+  system prompt starts in 236-292 ms instead of 1,023-1,474.
 
 ### Qwen 3.5 0.8B against llama.cpp
 

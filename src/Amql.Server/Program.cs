@@ -224,6 +224,35 @@ for (int i = 0; i < args.Length; i++)
         case "--max-context": maxContext = Next(); break;
         case "--rope-extend": ropeExtend = Next(); break;
         case "--kv-dir": KvPaging.DiskRoot = Next(); KvPaging.DiskEnabled = true; break;
+        case "--prefix-disk":
+        {
+            string v = Next().ToLowerInvariant();
+            if (v is not ("on" or "off"))
+            {
+                Console.Error.WriteLine("--prefix-disk needs on or off");
+                return 2;
+            }
+            PrefixDisk.Defaults = PrefixDisk.Defaults with { Enabled = v == "on" };
+            break;
+        }
+        case "--prefix-dir": PrefixDisk.Defaults = PrefixDisk.Defaults with { Root = Path.GetFullPath(Next()) }; break;
+        case "--prefix-disk-budget" or "--prefix-disk-count" or "--prefix-sightings" or "--prefix-min-tokens":
+        {
+            string flag = args[i];
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || v < (flag == "--prefix-sightings" ? 2 : 0))
+            {
+                Console.Error.WriteLine($"{flag} needs {(flag == "--prefix-disk-budget" ? "a size in GiB" : flag == "--prefix-sightings" ? "a count of 2 or more" : "a count")}");
+                return 2;
+            }
+            PrefixDisk.Defaults = flag switch
+            {
+                "--prefix-disk-budget" => PrefixDisk.Defaults with { BudgetBytes = (long)(v * (1L << 30)) },
+                "--prefix-disk-count" => PrefixDisk.Defaults with { MaxCount = (int)v },
+                "--prefix-sightings" => PrefixDisk.Defaults with { Threshold = (int)v },
+                _ => PrefixDisk.Defaults with { MinTokens = (int)v },
+            };
+            break;
+        }
         case "--no-loop-guard": TextGenerator.LoopGuardEnabled = false; break;
         case "--free-tool-calls": TextGenerator.ToolGrammarEnabled = false; break;
         case "--no-mention-rule": TextGenerator.MentionRuleEnabled = false; break;
@@ -430,6 +459,15 @@ for (int i = 0; i < args.Length; i++)
                                 in --config names a model's own folder)
                   --kv-disk-budget GB  disk each model's paged-out state may take (default 1); oldest deleted first
                   --kv-expire S seconds after its last use paged-out state is deleted (default 1800; 0 never)
+                  --prefix-disk on|off  keep a few frequent system blocks (system prompt and tools, 1,024+ tokens)
+                                on disk as engine state, written only once the same block has come 3 times, and
+                                restored instead of prefilled after a restart, a reload or eviction (default on;
+                                AMQL_PREFIX_DISK=0 turns it off). GET /amql/prefixes lists them, DELETE clears them
+                  --prefix-dir DIR  where (DIR/<model id>; default: under --kv-dir, else beside --state, else
+                                the user's local application data, amql/prefixes); never inside a container
+                  --prefix-disk-count N, --prefix-disk-budget GB  the most kept per model (default 8, 4 GiB)
+                  --prefix-sightings N  sightings before a block is written (default 3)
+                  --prefix-min-tokens N  shorter blocks are not kept (default 1024)
                   --free-tool-calls  do not hold calls to the request's tools (by default a call names a
                                 declared tool and its parameters, gives the required ones, and typed values parse)
                   --no-mention-rule  do not open an optional parameter the reply's thinking or the newest
@@ -495,6 +533,16 @@ for (int i = 0; i < args.Length; i++)
             Console.Error.WriteLine($"unknown argument '{args[i]}' (see --help)");
             return 2;
     }
+}
+if (PrefixDisk.Defaults is { Enabled: true, Root: null })
+{
+    // Beside the server's other state: the KV folder, else the state file's folder, else the user's local data.
+    PrefixDisk.Defaults = PrefixDisk.Defaults with
+    {
+        Root = KvPaging.DiskRoot is { } kvRoot ? Path.Combine(Path.GetFullPath(kvRoot), "_prefixes")
+            : statePath is not null ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(statePath))!, "prefixes")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", "prefixes"),
+    };
 }
 if (ropeExtend is not null && maxContext is null)
 {
