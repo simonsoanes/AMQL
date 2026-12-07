@@ -76,7 +76,8 @@ internal static partial class Program
         }
 
         // Warm-up: loads the weights and compiles the kernels.
-        RunOnce(session, prompt, Math.Min(steps, 4), out _, out _);
+        // --profile-at reads its own sequences: a short warm-up keeps the main sequence's cache small.
+        RunOnce(session, HasOption(args, "--profile-at") ? prompt[..Math.Min(prompt.Length, 2048)] : prompt, Math.Min(steps, 4), out _, out _);
         Console.WriteLine($"bench:     {plan.Layers.Count} layers, hidden {plan.HiddenSize}, " +
                           $"{ComputeBudget.Describe()}, load + warm-up {load.Elapsed.TotalSeconds:F1}s");
         Console.WriteLine(session.GpuRefusal is { } refusal
@@ -91,6 +92,11 @@ internal static partial class Program
         if (HasOption(args, "--profile"))
         {
             Profile(session, prompt, steps, IntOption(args, "--profile-rows", 1));
+        }
+        if (OptionValue(args, "--profile-at") is { } atList)
+        {
+            ProfileAt(session, prompt, atList);
+            return 0;
         }
 
         if (OptionValue(args, "--draft") is { } draftText)
@@ -335,6 +341,35 @@ internal static partial class Program
             session.Runtime.OpTrace = null;
             KernelPool.Profiling = false;
         }
+    }
+
+    /// <summary>
+    /// <c>--profile-at N[,N...]</c>: one prompt chunk read after N tokens of the prompt, call by
+    /// call (each waited for), and its time without the waits: how a chunk's cost grows with
+    /// the context before it. The prompt must be at least N plus a chunk long.
+    /// </summary>
+    private static void ProfileAt(DecodeSession session, int[] prompt, string atList)
+    {
+        var engine = session.DeviceEngine() ?? throw new CliException($"--profile-at needs the GPU engine ({session.GpuRefusal})");
+        int chunk = engine.PromptChunkRows;
+        foreach (var part in atList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            int at = int.Parse(part);
+            if (at < 0 || at + chunk > prompt.Length)
+            {
+                throw new CliException($"--profile-at {at} needs --prompt-tokens of at least {at + chunk}");
+            }
+            var (calls, ms) = engine.ProfileAt(prompt.AsSpan(0, at), prompt.AsSpan(at, chunk), 3);
+            string free = CudaShim.TryMemoryInfo(out long freeBytes, out long totalBytes)
+                ? $"; device {freeBytes / (double)(1L << 30):F2} of {totalBytes / (double)(1L << 30):F2} GiB free after" : "";
+            Console.WriteLine($"chunk of {chunk} rows at {at}: {ms:F2} ms ({chunk / ms * 1000:F0} tok/s), " +
+                              $"calls waited for {calls.Sum(t => t.Microseconds) / 1000:F2} ms{free}:");
+            foreach (var (op, us) in calls)
+            {
+                Console.WriteLine($"  {op,-20} {us / 1000,9:F3} ms");
+            }
+        }
+        Console.WriteLine($"memory:    {ProcessMemoryLine()}");
     }
 
     /// <summary>The same greedy request on this session and on a managed-path

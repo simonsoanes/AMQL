@@ -42,7 +42,7 @@ public sealed partial class GpuEngine
     // Scratch, allocated only when a layer has an indexer: the indexer's projection and queries,
     // the block lists, the block scores (grown with the caches), the attention's partial softmaxes,
     // and a batch's pointers (index keys, block keys, rotary) by layer.
-    private IntPtr _ixProj, _ixQ, _ixSel, _ixScores, _ixPart, _ixTable;
+    private IntPtr _ixProj, _ixQ, _ixSel, _ixScores, _ixPart, _ixTable, _ixScoreTmp;
     private long _ixLd;              // scores per row the scratch holds
     private int _ixScoreRows;        // rows one selection launch takes
     private int _ixAttnRows;         // rows one attention launch takes
@@ -142,6 +142,10 @@ public sealed partial class GpuEngine
         _ixProj = Alloc(rows * width * 4);
         _ixQ = Alloc(rows * queries * 4);
         _ixTable = Alloc((long)_layers.Length * IxTableKinds * MaxBatch * 8);
+        if (IndexGemm)
+        {
+            _ixScoreTmp = Alloc(IxScoreBudget * 4);
+        }
         EnsureIndexScores(1024);
     }
 
@@ -475,6 +479,18 @@ public sealed partial class GpuEngine
             for (int r0 = 0; r0 < segRows; r0 += _ixScoreRows)
             {
                 int n = Math.Min(_ixScoreRows, segRows - r0);
+                if (segRows > 8 && _ixScoreTmp != IntPtr.Zero)
+                {
+                    // A prompt chunk: the scores through one GEMM (GpuEngine.LongContext.cs).
+                    int rc = IndexNative.amqe_index_select_rows(_engine, ixQ + (nint)((long)r0 * op.Heads * hd * 4), op.Heads, hd,
+                        kv?.IxBlocks ?? seq.IxBlocks![i], kv?.Pos ?? seq.Pos, kv?.HostPos ?? seq.Position, r0, n, ix.Ratio, ix.TopK, scale,
+                        _ixScores, _ixLd, ixSel + (nint)((long)r0 * ix.TopK * 4), _ixScoreTmp, IxScoreBudget);
+                    if (rc != -200)
+                    {
+                        Check(rc, "index select");
+                        continue;
+                    }
+                }
                 Check(IndexNative.amqe_index_select(_engine, ixQ + (nint)((long)r0 * op.Heads * hd * 4), op.Heads, hd,
                     kv?.IxBlocks ?? seq.IxBlocks![i], IntPtr.Zero, kv?.Pos ?? seq.Pos, IntPtr.Zero, r0, n, ix.Ratio, ix.TopK, scale,
                     _ixScores, _ixLd, ixSel + (nint)((long)r0 * ix.TopK * 4)), "index select");
@@ -531,6 +547,10 @@ public sealed partial class GpuEngine
                 // and tail in the softmax. The same keys as the block kernel, on tensor cores, and
                 // far faster while the span is short enough for every key's score to be cheap.
                 int pos0 = kv?.HostPos ?? RowOf(seq, i);
+                if (BoundedBlockAttention(l, i, seq, first, segRows, pos0, sel, ctx, kv))
+                {
+                    continue;   // each row over its own listed keys (GpuEngine.LongContext.cs)
+                }
                 if (pos0 + segRows <= Math.Min(IndexNative.amqe_block_list_keys(ratio), BlockRowsMaxKeys))
                 {
                     nint at = (nint)(first * qRow);
@@ -578,6 +598,21 @@ public sealed partial class GpuEngine
         public static extern int amqe_index_select(IntPtr e, IntPtr q, int heads, int d,
             IntPtr blocks, IntPtr blockTab, IntPtr pos, IntPtr poss, int row0, int rows,
             int ratio, int topK, float scale, IntPtr scores, long ldScores, IntPtr sel);
+
+        [DllImport(Lib)]
+        public static extern int amqe_index_select_rows(IntPtr e, IntPtr q, int heads, int d, IntPtr blocks,
+            IntPtr pos, int pos0, int row0, int rows, int ratio, int topK, float scale,
+            IntPtr scores, long ldScores, IntPtr sel, IntPtr tmp, long tmpFloats);
+
+        [DllImport(Lib)]
+        public static extern int amqe_block_rows_attention(IntPtr e, IntPtr q, IntPtr kCache, IntPtr vCache,
+            IntPtr gate, IntPtr output, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
+            IntPtr sel, int topK, int ratio, int tile, IntPtr scratch, long scratchFloats);
+
+        [DllImport(Lib)]
+        public static extern int amqe_block_rows_listed(IntPtr e, IntPtr q, IntPtr kCache, IntPtr vCache,
+            IntPtr gate, IntPtr output, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
+            IntPtr sel, int topK, int ratio);
 
         [DllImport(Lib)] public static extern int amqe_set_block_list(IntPtr e, IntPtr sel, int topK, int ratio);
         [DllImport(Lib)] public static extern int amqe_block_list_keys(int ratio);
