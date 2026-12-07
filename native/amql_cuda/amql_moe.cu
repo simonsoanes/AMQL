@@ -751,6 +751,7 @@ __global__ void moe_gather_kernel(const float* x, long long ldx, int xDiv, const
     pdl_enter();
     const int b = blockIdx.x, r = blockIdx.y;
     const int start = blocks[3 * b + 1], live = blocks[3 * b + 2];
+    if (live == 0) return;   // past the last block of a plan made on the device
     __nv_bfloat16* o = out + ((long long)b * MOE_BLOCK + r) * k;
     const float* xr = r < live ? x + (long long)(order[start + r] / xDiv) * ldx : nullptr;
     for (int c = threadIdx.x; c < k; c += blockDim.x) o[c] = __float2bfloat16_rn(xr ? xr[c] : 0.f);
@@ -761,6 +762,7 @@ __global__ void moe_glu_kernel(const float* raw, int n, const int* blocks, const
 {
     pdl_enter();
     const int b = blockIdx.x, r = blockIdx.y;
+    if (blocks[3 * b + 2] == 0) return;
     const float* in = raw + ((long long)b * MOE_BLOCK + r) * 2 * n;
     __nv_bfloat16* o = out + ((long long)b * MOE_BLOCK + r) * n;
     const float* rs = rowScale ? rowScale + (long long)blocks[3 * b] * rowsPerExpert : nullptr;
@@ -779,6 +781,7 @@ __global__ void moe_glu_pairs_kernel(const float* raw, int n, const int* blocks,
 {
     pdl_enter();
     const int b = blockIdx.x, r = blockIdx.y;
+    if (blocks[3 * b + 2] == 0) return;
     const float* in = raw + ((long long)b * MOE_BLOCK + r) * 2 * n;
     __nv_bfloat16* o = out + ((long long)b * MOE_BLOCK + r) * n;
     const float* rs = rowScale ? rowScale + (long long)blocks[3 * b] * rowsPerExpert : nullptr;
@@ -892,6 +895,7 @@ __global__ void __launch_bounds__(128) moe_fp4_gemm_kernel(const unsigned char* 
     __shared__ __align__(32) __nv_bfloat16 xs[MOE_BLOCK][FG_K + FG_PAD];
     __shared__ __align__(32) __nv_bfloat16 ws[FG_N][FG_K + FG_PAD];
     const int b = blockIdx.y, n0 = blockIdx.x * FG_N, tid = threadIdx.x, warp = tid >> 5;
+    if (blocks[3 * b + 2] == 0) return;   // past the last block of a plan made on the device
     const long long expertBase = (long long)blocks[3 * b] * n * k;
     const __nv_bfloat16* xrow = xb + (long long)b * MOE_BLOCK * k;
     // This thread's weight piece: 32 elements of one row.
@@ -962,6 +966,7 @@ __global__ void __launch_bounds__(128) moe_fp4_gemm_ws_kernel(const unsigned cha
     __shared__ __align__(32) __nv_bfloat16 ws[FG_N][FG_K + FG_PAD];
     const int run = blockIdx.y, n0 = blockIdx.x * FG_N, tid = threadIdx.x, warp = tid >> 5;
     const int b0 = runs[2 * run], cnt = runs[2 * run + 1];
+    if (cnt == 0) return;   // past the last run of a plan made on the device
     const long long expertBase = (long long)blocks[3 * b0] * n * k;
     const int wr = tid >> 1, wc = (tid & 1) * 32;
     const long long wRow = expertBase + (long long)(n0 + wr) * k + wc;
@@ -1037,12 +1042,25 @@ __global__ void __launch_bounds__(128) moe_fp4_gemm_ws_kernel(const unsigned cha
 
 // 0: done; -100: not a form or shape this kernel takes. runs/runCount/R describe
 // the weight-stationary grouping (R 1: a CTA per block, the original kernel).
-static int moe_fp4_gemm(Engine* e, const void* w, int type, const unsigned char* scales, const int* blocks, int count,
-                        const int* runs, int runCount, int R, const __nv_bfloat16* xb, int n, int k, float* raw)
+static bool moe_fp4_gemm_takes(int type, int n, int k)
 {
     static int off = -1;   // AMQE_MOE_FP4_GEMM=0: the decode-then-cuBLAS path
     if (off < 0) { const char* v = getenv("AMQE_MOE_FP4_GEMM"); off = v && v[0] == '0' ? 1 : 0; }
-    if (off || (type != 2 && type != 3) || n % FG_N != 0 || k % FG_K != 0 || count < 1) return -100;
+    return !off && (type == 2 || type == 3) && n % FG_N == 0 && k % FG_K == 0;
+}
+
+// AMQE_MOE_WS=0: a CTA per block, not runs of an expert's blocks.
+static bool moe_ws_off()
+{
+    static int off = -1;
+    if (off < 0) { const char* v = getenv("AMQE_MOE_WS"); off = v && v[0] == '0' ? 1 : 0; }
+    return off == 1;
+}
+
+static int moe_fp4_gemm(Engine* e, const void* w, int type, const unsigned char* scales, const int* blocks, int count,
+                        const int* runs, int runCount, int R, const __nv_bfloat16* xb, int n, int k, float* raw)
+{
+    if (!moe_fp4_gemm_takes(type, n, k) || count < 1) return -100;
     if (R > 1 && runCount > 0)
     {
         const dim3 grid(n / FG_N, runCount);
@@ -1105,6 +1123,163 @@ void moe_prompt_free(Engine* e)
 #define MOE_DECODE_EXPERTS 8   // decoded at once
 #endif
 
+// ── the prompt's blocks planned on the device ─────────────────────────────
+//
+// The host path below downloads each expert's pair count and lays out the
+// blocks and runs itself, which stops the stream once a layer. When both of an
+// expert's products take the fused FP4 GEMM, the same layout is made here from
+// the counts in device memory: a counting sort (moe_group_kernel's per-expert
+// counts, an exclusive scan of pairs, blocks and runs, each expert's entries
+// written at its offset). The kernels after it launch over the most blocks and
+// runs the pairs can make and stop at the first empty one. The blocks, their
+// order and the pairs in each are the host path's, so the results are too.
+
+// Exclusive prefix of v over the block (blockDim a multiple of 32); *total, the sum.
+__device__ __forceinline__ int block_scan_int(int v, int* sm, int* total)
+{
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+    int inc = v;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1)
+    {
+        const int t = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += t;
+    }
+    __syncthreads();
+    if (lane == 31) sm[warp] = inc;
+    __syncthreads();
+    if (warp == 0)
+    {
+        int s = lane < warps ? sm[lane] : 0;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1)
+        {
+            const int t = __shfl_up_sync(0xffffffffu, s, o);
+            if (lane >= o) s += t;
+        }
+        if (lane < warps) sm[lane] = s;
+        if (lane == 31) sm[32] = s;
+    }
+    __syncthreads();
+    *total = sm[32];
+    return (warp ? sm[warp - 1] : 0) + inc - v;
+}
+
+// blocks[3b] = expert, first entry of order, pairs (0 from the last block to maxBlocks);
+// runs[2r] = first block, blocks (0 from the last run to maxRuns), runs of up to R
+// blocks of one expert, R as the host path picks it but at most rCap.
+__global__ void __launch_bounds__(1024) moe_plan_kernel(const int* counts, int experts, int rCap, int maxBlocks, int maxRuns,
+    int* blocks, int* runs)
+{
+    pdl_enter();
+    __shared__ int sm[33];
+    const int per = (experts + blockDim.x - 1) / blockDim.x;
+    const int e0 = min(experts, (int)threadIdx.x * per), e1 = min(experts, e0 + per);
+    int pairs = 0, nb = 0, used = 0;
+    for (int x = e0; x < e1; x++)
+    {
+        const int c = counts[x];
+        pairs += c;
+        nb += (c + MOE_BLOCK - 1) / MOE_BLOCK;
+        used += c > 0;
+    }
+    int allPairs, allBlocks, allUsed, allRuns;
+    int at = block_scan_int(pairs, sm, &allPairs);
+    int b = block_scan_int(nb, sm, &allBlocks);
+    block_scan_int(used, sm, &allUsed);
+    int R = 1;
+    if (rCap > 1 && allUsed > 0)
+    {
+        const int avg = (allBlocks + allUsed - 1) / allUsed;
+        R = avg <= 1 ? 1 : avg <= 2 ? 2 : 4;
+        if (R > rCap) R = rCap;
+    }
+    int nr = 0;
+    for (int x = e0; x < e1; x++) nr += ((counts[x] + MOE_BLOCK - 1) / MOE_BLOCK + R - 1) / R;
+    int r = block_scan_int(nr, sm, &allRuns);
+    for (int x = e0; x < e1; x++)
+    {
+        const int c = counts[x];
+        if (c == 0) continue;
+        const int first = b, nbx = (c + MOE_BLOCK - 1) / MOE_BLOCK;
+        for (int j = 0; j < c; j += MOE_BLOCK, b++)
+        {
+            blocks[3 * b] = x;
+            blocks[3 * b + 1] = at + j;
+            blocks[3 * b + 2] = c - j < MOE_BLOCK ? c - j : MOE_BLOCK;
+        }
+        for (int j = 0; j < nbx; j += R, r++)
+        {
+            runs[2 * r] = first + j;
+            runs[2 * r + 1] = nbx - j < R ? nbx - j : R;
+        }
+        at += c;
+    }
+    for (int i = allBlocks + threadIdx.x; i < maxBlocks; i += blockDim.x)
+    {
+        blocks[3 * i] = 0; blocks[3 * i + 1] = 0; blocks[3 * i + 2] = 0;
+    }
+    for (int i = allRuns + threadIdx.x; i < maxRuns; i += blockDim.x)
+    {
+        runs[2 * i] = 0; runs[2 * i + 1] = 0;
+    }
+}
+
+// AMQE_MOE_DEVICE_PLAN=0: the prompt's blocks laid out on the host (a stream sync a layer).
+static int gMoeDevicePlan = -1;
+static bool moe_device_plan_on()
+{
+    if (gMoeDevicePlan < 0) { const char* v = getenv("AMQE_MOE_DEVICE_PLAN"); gMoeDevicePlan = v && v[0] == '0' ? 0 : 1; }
+    return gMoeDevicePlan == 1;
+}
+
+/// Sets whether routed prompts lay out their blocks on the device (1) or the host (0),
+/// for every engine of the process; -1 leaves it. Returns what it was. For A/B tests.
+AMQE_EXPORT int amqe_moe_device_plan(int on)
+{
+    const int was = moe_device_plan_on() ? 1 : 0;
+    if (on == 0 || on == 1) gMoeDevicePlan = on;
+    return was;
+}
+
+// The device-planned prompt path: both products on the fused FP4 GEMM. 1: not taken
+// (the caller runs the host path).
+static int moe_experts_prompt_device(Engine* e, MoePrompt& m,
+    const void* gateUp, int guType, const unsigned char* guScales, const float* guRowScale,
+    const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
+    int experts, int hidden, int inter, int act,
+    const float* x, int ldx, int topK, int pairs, const int* order, const int* counts, float* slots,
+    int paired, float gateCap, float upCap)
+{
+    if (!moe_device_plan_on() || !moe_fp4_gemm_takes(guType, 2 * inter, hidden) || !moe_fp4_gemm_takes(dType, hidden, inter)) return 1;
+    // The most blocks: Σ ceil(c / 32) over the experts in use is at most (pairs + 31 · used) / 32.
+    const long long usedMost = experts < pairs ? experts : pairs;
+    const int maxBlocks = (int)(((long long)pairs + (MOE_BLOCK - 1) * usedMost) / MOE_BLOCK), maxRuns = maxBlocks;
+    if (maxBlocks < 1) return 1;
+    // The run kernel's R is fixed at launch: the most rows per expert can ask for
+    // (pairs per expert past two blocks' worth: 4). The plan's runs are never longer.
+    const int rCap = moe_ws_off() ? 1 : (long long)pairs > 2LL * MOE_BLOCK * experts ? 4 : 2;
+    const size_t rowsAll = (size_t)maxBlocks * MOE_BLOCK;
+    const size_t inCols = hidden > inter ? hidden : inter, outCols = hidden > 2 * inter ? hidden : 2 * inter;
+    auto* xb = (__nv_bfloat16*)m.get(0, rowsAll * inCols * sizeof(__nv_bfloat16));
+    auto* raw = (float*)m.get(1, rowsAll * outCols * sizeof(float));
+    auto* plan = (int*)m.get(3, (size_t)(3 * maxBlocks + 2 * maxRuns) * sizeof(int));
+    if (!xb || !raw || !plan) return -2;
+    int* blk = plan;
+    int* runs = plan + 3 * maxBlocks;
+    launch(moe_plan_kernel, 1, 1024, 0, e->stream, counts, experts, rCap, maxBlocks, maxRuns, blk, runs);
+    const dim3 grid(maxBlocks, MOE_BLOCK);
+    launch(moe_gather_kernel, grid, 256, 0, e->stream, x, (long long)ldx, topK, order, (const int*)blk, hidden, xb);
+    int rc = moe_fp4_gemm(e, gateUp, guType, guScales, blk, maxBlocks, runs, rCap > 1 ? maxRuns : 0, rCap, xb, 2 * inter, hidden, raw);
+    if (rc) return rc;
+    if (paired) launch(moe_glu_pairs_kernel, grid, 256, 0, e->stream, (const float*)raw, inter, (const int*)blk, guRowScale, 2 * inter, gateCap, upCap, xb);
+    else launch(moe_glu_kernel, grid, 256, 0, e->stream, (const float*)raw, inter, (const int*)blk, guRowScale, 2 * inter, act, xb);
+    rc = moe_fp4_gemm(e, down, dType, dScales, blk, maxBlocks, runs, rCap > 1 ? maxRuns : 0, rCap, xb, hidden, inter, raw);
+    if (rc) return rc;
+    launch(moe_scatter_kernel, grid, 256, 0, e->stream, (const float*)raw, hidden, order, (const int*)blk, dRowScale, slots);
+    return ok(cudaGetLastError());
+}
+
 static int moe_experts_prompt(Engine* e,
     const void* gateUp, int guType, const unsigned char* guScales, const float* guRowScale,
     const void* down, int dType, const unsigned char* dScales, const float* dRowScale,
@@ -1114,6 +1289,9 @@ static int moe_experts_prompt(Engine* e,
 {
     if (!e->moe) e->moe = new MoePrompt();
     MoePrompt& m = *e->moe;
+    const int onDevice = moe_experts_prompt_device(e, m, gateUp, guType, guScales, guRowScale, down, dType, dScales, dRowScale,
+        experts, hidden, inter, act, x, ldx, topK, pairs, order, groups, slots, paired, gateCap, upCap);
+    if (onDevice != 1) return onDevice;
     if (!m.counts && cudaMallocHost(&m.counts, 4096 * sizeof(int)) != cudaSuccess) return -2;
     // How many pairs each expert has is the host's to know: it shapes the GEMMs.
     if (cudaMemcpyAsync(m.counts, groups, experts * sizeof(int), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return -3;
@@ -1127,10 +1305,8 @@ static int moe_experts_prompt(Engine* e,
     // Runs of up to R blocks of one expert: the weight-stationary GEMM decodes
     // a weight tile once and serves every block of its run. R follows the
     // average blocks an expert holds (AMQE_MOE_WS=0: a CTA per block, as before).
-    static int wsOff = -1;
-    if (wsOff < 0) { const char* v = getenv("AMQE_MOE_WS"); wsOff = v && v[0] == '0' ? 1 : 0; }
     int R = 1, runCount = blocks;
-    if (!wsOff && used > 0)
+    if (!moe_ws_off() && used > 0)
     {
         const int avg = (blocks + used - 1) / used;
         R = avg <= 1 ? 1 : avg <= 2 ? 2 : 4;
