@@ -408,6 +408,166 @@ public class HyperEngineTests
         }
     }
 
+    /// <summary>The two-launch read of a step's few rows (amql_hyper.cu) against the
+    /// seven-launch path and the managed path: prompts of 1 to 8 rows (the GEMV rows),
+    /// single steps (the second captured), a batch step of three sequences and a
+    /// verify of four rows, on the full fixture (n-gram layer included).</summary>
+    [Fact]
+    public void Engine_Few_Rows_Hyper_Read_Matches_Seven_Launches()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, "qwen4_exp-gdn-tiny"), containerDir, "qwen4_exp-gdn-tiny",
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var (ids, _) = ArchZooTests.Golden("qwen4_exp-gdn-tiny");
+
+        List<float[]> Run(bool fused)
+        {
+            bool was = GpuEngine.HyperFusedRead;
+            GpuEngine.HyperFusedRead = fused;
+            try
+            {
+                using var session = new DecodeSession(plan, store) { ExactGpuPrefill = true };
+                var engine = session.DeviceEngine()!;
+                var outs = new List<float[]>();
+                for (int length = 1; length <= 8; length++)
+                {
+                    var seq = engine.NewSequence();
+                    outs.Add(engine.Prefill(seq, ids.Take(length).ToArray()));
+                    outs.Add(engine.Step(new[] { seq }, new[] { ids[length] })[0]);
+                    outs.Add(engine.Step(new[] { seq }, new[] { ids[length + 1] })[0]);
+                    engine.Release(seq);
+                }
+                var seqs = new[] { 5, 9, 13 }.Select(n =>
+                {
+                    var s = engine.NewSequence();
+                    engine.Prefill(s, ids.Take(n).ToArray());
+                    return s;
+                }).ToArray();
+                outs.AddRange(engine.Step(seqs, new[] { ids[5], ids[9], ids[13] }));
+                engine.Verify(seqs[0], ids.Skip(6).Take(4).ToArray());
+                for (int r = 0; r < 4; r++)
+                {
+                    outs.Add(engine.HostLogits(r).ToArray());
+                }
+                return outs;
+            }
+            finally
+            {
+                GpuEngine.HyperFusedRead = was;
+            }
+        }
+
+        var fusedOuts = Run(true);
+        var sevenOuts = Run(false);
+        Assert.Equal(sevenOuts.Count, fusedOuts.Count);
+        for (int i = 0; i < sevenOuts.Count; i++)
+        {
+            AssertClose(fusedOuts[i], sevenOuts[i], $"output {i}: two-launch vs seven-launch read", 2e-5);
+        }
+        // And both held to the managed path: prompts of 1 to 8 rows, then two steps.
+        for (int length = 1; length <= 8; length++)
+        {
+            using var cpu = new DecodeSession(plan, store) { AllowGpuEngine = false };
+            var expected = new List<float[]>
+            {
+                cpu.Prefill(ids.Take(length).ToArray()).FirstRow().ToArray(),
+                cpu.Step(ids[length]).FirstRow().ToArray(),
+                cpu.Step(ids[length + 1]).FirstRow().ToArray(),
+            };
+            for (int k = 0; k < 3; k++)
+            {
+                AssertClose(fusedOuts[(length - 1) * 3 + k], expected[k], $"{length}-row prompt, output {k}: two-launch vs managed");
+            }
+        }
+    }
+
+    /// <summary>On a real container named by <c>AMQL_HYPER_READ_CONTAINER</c> (skipped
+    /// without it): greedy decode with the two-launch read gives the seven-launch path's
+    /// tokens, step for step. The prompt is <c>AMQL_HYPER_READ_TEXT</c>'s first 512 tokens
+    /// (random ids without it); <c>AMQL_HYPER_READ_STEPS</c> steps (default 128). Steps run
+    /// uncaptured so both paths share one engine. Load nothing else on the GPU meanwhile.</summary>
+    [Fact]
+    public void Few_Rows_Hyper_Read_Decodes_The_Same_Tokens_On_A_Real_Container()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_HYPER_READ_CONTAINER") is not { Length: > 0 } path)
+        {
+            return;
+        }
+        CudaShim.Reset();
+        Assert.True(CudaShim.Enabled);
+        int steps = int.TryParse(Environment.GetEnvironmentVariable("AMQL_HYPER_READ_STEPS"), out int st) ? st : 128;
+        using var container = Vindex3Container.Open(path);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        int[] prompt;
+        if (Environment.GetEnvironmentVariable("AMQL_HYPER_READ_TEXT") is { Length: > 0 } text)
+        {
+            var tokenizer = HfTokenizer.FromTokenizerFile(Path.Combine(path, "tokenizer.json"));
+            prompt = tokenizer.EncodeToIds(File.ReadAllText(text)).Take(512).ToArray();
+        }
+        else
+        {
+            var rng = new Random(11);
+            prompt = Enumerable.Range(0, 512).Select(_ => rng.Next(1000, 30000)).ToArray();
+        }
+        using var session = new DecodeSession(plan, store);
+        session.Prefill(new[] { 1000 });
+        var engine = session.DeviceEngine()!;
+        bool was = GpuEngine.HyperFusedRead;
+        (List<int> Tokens, List<float[]> Logits) Run(bool fused)
+        {
+            GpuEngine.HyperFusedRead = fused;
+            var seq = engine.NewSequence();
+            try
+            {
+                var tokens = new List<int>();
+                var logits = new List<float[]>();
+                var l = engine.Prefill(seq, prompt);
+                for (int s = 0; s < steps; s++)
+                {
+                    tokens.Add(Sampler.ArgMax(l));
+                    l = engine.Prefill(seq, new[] { tokens[^1] });   // one row, uncaptured
+                    if (s % 16 == 0)
+                    {
+                        logits.Add(l);
+                    }
+                }
+                return (tokens, logits);
+            }
+            finally
+            {
+                engine.Release(seq);
+                GpuEngine.HyperFusedRead = was;
+            }
+        }
+        var seven = Run(false);
+        var two = Run(true);
+        int firstDiff = Enumerable.Range(0, steps).FirstOrDefault(i => seven.Tokens[i] != two.Tokens[i], -1);
+        double worst = 0;
+        for (int k = 0; k < seven.Logits.Count; k++)
+        {
+            double peak = seven.Logits[k].Max(Math.Abs);
+            for (int i = 0; i < seven.Logits[k].Length; i++)
+            {
+                worst = Math.Max(worst, Math.Abs(two.Logits[k][i] - seven.Logits[k][i]) / peak);
+            }
+        }
+        if (Environment.GetEnvironmentVariable("AMQL_HYPER_READ_REPORT") is { Length: > 0 } report)
+        {
+            File.AppendAllText(report, $"{steps} steps, first differing token {firstDiff}, worst logit drift {worst:E3} of the peak{Environment.NewLine}");
+        }
+        Assert.True(firstDiff < 0, $"tokens differ from step {firstDiff}; worst logit drift {worst:P4} of the peak");
+        Assert.True(worst < 0.01, $"worst logit drift {worst:P4} of the peak");
+    }
+
     private static void AssertClose(float[] actual, float[] expected, string where, double tolerance = 1e-3)
     {
         Assert.Equal(expected.Length, actual.Length);
