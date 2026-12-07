@@ -325,6 +325,20 @@ public static class ServerApp
             {
                 o["batching"] = why;
             }
+            if (g.Batch is { } batch)
+            {
+                // Speculative steps since the model loaded: verifies, the drafts they checked and kept,
+                // those from the context, and branched steps with the extra rows and the tokens they won.
+                var (steps, drafted, kept) = batch.SpeculationCounts;
+                var (copySteps, copyDrafted, copyKept) = batch.CopyCounts;
+                var (branched, rows, gained, _) = batch.BranchCounts;
+                o["speculative_steps"] = new JsonObject
+                {
+                    ["steps"] = steps, ["drafted"] = drafted, ["kept"] = kept,
+                    ["copy_steps"] = copySteps, ["copy_drafted"] = copyDrafted, ["copy_kept"] = copyKept,
+                    ["branched_steps"] = branched, ["branch_rows"] = rows, ["branch_gained"] = gained,
+                };
+            }
             if (m.Distributed)
             {
                 // What a model across a cluster does not do (docs/server.md, "What a distributed model does not do").
