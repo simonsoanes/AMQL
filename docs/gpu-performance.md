@@ -510,7 +510,10 @@ experts go through `moe_fp4_gemm_kernel`, which decodes each 64-column tile into
 memory as BF16 and multiplies it on the tensor cores, so the weights are read once at
 4 bits (`AMQE_MOE_FP4_GEMM=0` keeps the older decode-then-cuBLAS path). A run of an
 expert's 32-row blocks shares one decoded tile, and a dense FP4 projection's BF16 copy is
-kept in a budgeted cache (`AMQE_DENSE_CACHE_MB`). Prompt chunks for routed models are
+kept in a budgeted cache (`AMQE_DENSE_CACHE_MB`). On that path the blocks and runs are
+laid out on the device from the per-expert counts, so a routed layer no longer stops the
+stream to download them (`AMQE_MOE_DEVICE_PLAN=0` keeps the host layout; bit-identical,
++1-3% prefill on Qwen4-35B-A3B, [nvfp4-moe-perf.md](nvfp4-moe-perf.md#expert-blocks-planned-on-the-device-2026-12-07)). Prompt chunks for routed models are
 4,096 rows on devices of 64 GB or more, else 1,024 (`AMQL_PROMPT_CHUNK`), and the server
 reads waiting prompts together in shared passes so each expert sees more rows.
 

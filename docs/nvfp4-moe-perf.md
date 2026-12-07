@@ -63,7 +63,8 @@ what makes larger chunks pay**, roughly halving per-token expert traffic.
 | 6b | Inject dot kernel for prompt rows | opt-in (`AMQL_HYPER_INJECT=1`): diverges at width 8192, under investigation |
 | 7 | PLE gather overlap: hash at pass start + event mark, host read overlaps layers 0–1 | **shipped on** |
 | 8 | Chunk-size sweep with the weight-stationary kernel (`AMQL_PROMPT_CHUNK`) | measuring |
-| 9 | Indexed attention at long context, graph capture of the steady chunk — profile-gated, only if still worth it | not started (next) |
+| 9 | Indexed attention at long context, graph capture of the steady chunk — profile-gated, only if still worth it | graph capture measured not worth it (below) |
+| 10 | Expert blocks planned on the device: no host sync in a routed layer (`AMQE_MOE_DEVICE_PLAN`) | **shipped on** |
 
 ## Baseline (2026-12-05, RTX 5090, working tree before this effort's changes)
 
@@ -228,3 +229,87 @@ indexed attention and a *multi-block* hyper read, not bigger chunks.
   bit-identical and zoo-validated for `gemma4-moe`. Worth a separate look. Note
   the managed reference for a 26B model took ~47 GiB of managed heap (67 GiB
   process) — do not run `--compare` on large models unattended on a shared box.
+
+## Expert blocks planned on the device (2026-12-07)
+
+**Where a chunk waited.** A routed layer's prompt rows (64 or more) grouped
+their (row, slot) pairs by expert on the device (`moe_group_kernel`), then
+`moe_experts_prompt` downloaded the per-expert counts and **synchronised the
+stream** to lay out the expert GEMM's 32-row blocks, the weight-stationary runs
+and (for the cuBLAS fallback) the pointer tables on the host, and uploaded them.
+One sync per routed layer per grouping piece: 40 a 1,024-row chunk on this
+model, 160 for a 4,096-token prompt. Measured on the host plan (pp4096, chunk
+1024, timing events around the sync): the GPU sat idle **~65 µs a sync** (from
+the count download's end to the next upload), while the CPU had been **~2.5 ms
+ahead** when it blocked. An nsys trace of one pp4096 pass: GPU idle 42.0 ms of
+488 ms, of which 21.0 ms in 280 gaps over 20 µs, mostly count download → table
+upload → gather.
+
+**What replaced it.** When both expert products take the fused FP4 GEMM
+(NVFP4/MXFP4, `%64` shapes), `moe_plan_kernel` (one CTA) builds the same
+layout from the counts in device memory: block scans of pairs, blocks and runs,
+each expert's blocks and runs written at its offset, the tails zeroed. The
+gather, GEMM (plain or weight-stationary), GLU and scatter kernels launch over
+the most blocks the pairs can make (`(pairs + 31·min(experts, pairs)) / 32`) and
+stop at the first empty one. The run length R is picked on the device as the
+host did (from the mean blocks per expert used), capped by the template the
+host launches (2, or 4 when the pairs exceed two blocks an expert). The blocks,
+their order and the pairs in each are the host's, so every pair's output is the
+same bits. `AMQE_MOE_DEVICE_PLAN=0` keeps the host layout. BF16 and MXFP8
+experts, shapes off the `%64` gate and `AMQE_MOE_FP4_GEMM=0` still take the host
+plan (the batched cuBLAS GEMM needs the counts on the host). Decode steps did
+not sync before and are unchanged: up to 8 rows run a pair a group, and 9-63
+rows group on the device with a fixed upper bound of groups.
+
+nsys, same pp4096 pass with the device plan: GPU idle 28.1 ms of 470 ms, 7.7 ms
+in 71 gaps over 20 µs; the remaining idle is ~20 ms of sub-5 µs kernel
+boundaries (~9,800 kernels a 4,096-token pass, ~2 µs each).
+
+**Checksums: unchanged.** pp512 `878eed699125e9cd`, pp4096 `e9e4f7dc168edef6`,
+pp32000 `7af44eeedd057ec8`, before and after, in every run.
+
+**Prefill, best of 3, `bench --text corpus.txt --steps 8`**, base and new DLL
+in one lock session on a quiet machine:
+
+| Prompt | Before | After | Δ |
+|---|---|---|---|
+| 512 | 7,495 tok/s | 7,578 tok/s | +1.1% |
+| 4,096 | 8,613 tok/s | 8,841 tok/s | +2.6% |
+| 32,000 | 4,407 tok/s | 4,533 tok/s | +2.9% |
+
+The same new DLL with `AMQE_MOE_DEVICE_PLAN=0` (host plan, same session):
+7,278 and 8,444 tok/s. Later sessions ran beside other work (CPU load 25-40%)
+and swung ±10-20% run to run, more than the effect: base against device,
+interleaved three times at best of 5, gave pp512 6,647/7,172/7,150 against
+7,016/6,243/7,481 and pp4096 7,205/6,797/6,595 against 8,654/6,988/7,059. The
+best of every session is the device plan's; no session shows it slower beyond
+that noise. A busy CPU costs both paths far more than the sync did (pp4096 at
+6,600-7,200 against 8,600 idle), so the busy-CPU sensitivity left after this
+change is elsewhere (the PLE host gather, launch pacing), not in the experts.
+
+**`MoeDevicePlanTests`** holds the device plan bit-for-bit to the host plan
+(NVFP4 and MXFP4; spread and skewed routing, so runs of 2 and of 4 blocks; a
+1,700-row chunk past one grouping; row scales; the softcapped GLU; a node's
+range of experts) and one case to an f32 host reference. The arch-zoo fixtures
+are too small for the fused GEMM's `%64` gate, so they do not reach this path.
+
+**Graph capture of the prompt chunk: not built.** With the sync gone the CPU
+stays ahead of the GPU (it was ~2.5 ms ahead even with the sync), so launch cost
+is already hidden; what is left is ~2 µs a kernel boundary that a graph would
+shrink only in part (PDL already overlaps launches on FP4 prompts). A chunk's
+kernels also take its position and lengths as launch arguments and the PLE layer
+reads the host mid-pass, so a graph would need re-capturing or updating every
+chunk and splitting at the n-gram layer. At most ~4% of a pass is in play
+against that cost; not worth it now.
+
+**Chunk size on a 32 GB card: keep 1,024.** With the default dense cache the
+model at chunk 1,024 already peaks at ~29.3 GB of device memory (~31.6 GB with
+the desktop's share of the 32.6 GB card, ~1 GB free) at pp4096 and pp32000,
+before and after this change; larger chunks add ~0.3 MB a row of scratch and
+would leave less than the 3-4 GB headroom rule, so they were not run at the
+default. Chunk 512 (default cache): pp4096 7,072 and pp32000 3,617 tok/s, ~20%
+slower than 1,024. With the dense cache cut to 1 GB to make room
+(`AMQE_DENSE_CACHE_MB=1024`), pp4096 gave 3,952 / 5,545 / 6,444 tok/s at chunks
+512 / 1,024 / 2,048 (4,096 and every pp32000 run from 1,024 up passed a
+29.6 GB guard and were stopped): the dense cache is worth far more than a larger
+chunk here, so trading it for chunk size loses.
