@@ -2218,7 +2218,7 @@ internal sealed partial class BatchScheduler : IDisposable
         public int Row;     // its row in the last step
         public DraftPace? Pace;   // how many drafts its next step asks for
         public int? Pending;   // a token already chosen (a verify's first miss), run next
-        public List<int>? Context;   // the prompt and every token run since, for suffix drafts
+        public CopyDraftIndex? Context;   // the prompt and every token run since, for copy drafts
         public (int Mark, ChunkedBuffer State)? Paged;   // a state taken from disk for its prompt
     }
 
@@ -2323,14 +2323,7 @@ internal sealed partial class BatchScheduler : IDisposable
     internal (long Steps, long Drafted, long Kept) SpeculationCounts => (Interlocked.Read(ref _specStepsTotal), Interlocked.Read(ref _specDraftedTotal), Interlocked.Read(ref _specKeptTotal));
 
     private long _specStepsTotal, _specDraftedTotal, _specKeptTotal;
-    /// <summary>Suffix drafts: when the last <c>AMQL_SUFFIX_DRAFT</c> tokens
-    /// (default 8; 0 turns it off) appeared earlier in the prompt or the reply,
-    /// what followed them there is drafted instead of asking the drafter. An
-    /// agent's replies repeat paths, names and code from its context. Shorter
-    /// matches fire on prose's common phrases, where a quarter of such drafts
-    /// held and the longer verify cost more than they saved.</summary>
-    internal static int SuffixMatch =
-        int.TryParse(Environment.GetEnvironmentVariable("AMQL_SUFFIX_DRAFT"), out int m) ? Math.Max(0, m) : 8;
+    // Copy drafts (CopyDraftKey) and draft branches: BatchScheduler.Drafts.cs.
     private long _specCycles, _specDrafted, _specKept, _specTokens, _suffixCycles, _suffixDrafted, _suffixKept;
     private long _tDraft, _tVerify, _tSpecFeed;
 
@@ -2430,7 +2423,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     AdmitTogether(joining, active);
                 }
 
-                if (active.Count == 1 && !active[0].Run.WantsContrast && Drafts > 0 && _engine.HasDrafter && !Waiting)
+                if (active.Count == 1 && !active[0].Run.WantsContrast && (Drafts > 0 && _engine.HasDrafter || CopyDraftKey > 0 && _engine.CanVerify && !_engine.IsDistributed) && !Waiting)
                 {
                     if (!Speculate(active[0]))
                     {
@@ -2441,7 +2434,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     continue;
                 }
                 // Replies running together speculate as one batched verify (AMQL_BATCH_SPEC=0 off).
-                if (active.Count > 1 && Drafts > 0 && _engine.HasDrafter && BatchSpeculation && SpeculateAll(active))
+                if (active.Count > 1 && (Drafts > 0 && _engine.HasDrafter || CopyDraftKey > 0 && _engine.CanVerify && !_engine.IsDistributed) && BatchSpeculation && SpeculateAll(active))
                 {
                     continue;
                 }
@@ -2602,150 +2595,6 @@ internal sealed partial class BatchScheduler : IDisposable
     }
 
     /// <summary>
-    /// Speculative steps for replies running TOGETHER: each drafts tokens to follow the one
-    /// chosen, all their rows verify in one pass (<see cref="GpuEngine.VerifyMany"/> — the
-    /// weights read once for the whole batch), and each reply takes the prefix it would have
-    /// chosen anyway, its first other choice becoming the next step's token. Exactly what
-    /// plain batched steps give, sampled or greedy. Returns false (the caller runs
-    /// <see cref="StepAll"/>) for a contrasted reply or an adapter, which the lone-reply
-    /// <see cref="Speculate"/> handles; finished replies are completed here.
-    /// </summary>
-    private bool SpeculateAll(List<Job> active)
-    {
-        if (active.Any(j => j.Run.WantsContrast || j.Adapters.Length > 0))
-        {
-            return false;
-        }
-        // The verify scores every draft row in one pass; keep it within MaxBatch rows so it
-        // runs in the same f32 GEMV regime as plain batched steps (a larger pass crosses into
-        // the bf16 GEMM, whose rounding moves a near-tie token). A full batch has no draft room.
-        int room = GpuEngine.MaxBatch - active.Count;
-        if (room <= 0)
-        {
-            return false;
-        }
-        int perSeq = room / active.Count, extra = room % active.Count;
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var next = new int?[active.Count];
-        for (int i = 0; i < active.Count; i++)
-        {
-            var pending = active[i].Pending;
-            active[i].Pending = null;
-            next[i] = pending ?? active[i].Run.Next();
-        }
-        var joining = new List<Job>();
-        for (int i = active.Count - 1; i >= 0; i--)
-        {
-            if (next[i] is { } token)
-            {
-                active[i].Token = token;
-            }
-            else
-            {
-                var job = active[i];
-                active.RemoveAt(i);
-                Finished(job, joining, active.Count);
-            }
-        }
-        if (active.Count == 0)
-        {
-            active.AddRange(joining);
-            return true;
-        }
-        try
-        {
-            var seqs = active.Select(j => j.Seq!).ToList();
-            var proposals = new int[active.Count][];
-            var rows = new int[active.Count][];
-            var start = new int[active.Count];
-            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            Device(() =>
-            {
-                int at = 0;
-                for (int i = 0; i < active.Count; i++)
-                {
-                    var job = active[i];
-                    job.Pace ??= new DraftPace(Drafts);
-                    job.Context ??= new List<int>(job.Run.Prompt);
-                    job.Context.Add(job.Token);
-                    int cap = perSeq + (i < extra ? 1 : 0);
-                    var proposal = _engine.Draft(job.Seq!, job.Token, Math.Min(job.Pace.Next, cap));
-                    proposals[i] = proposal[..Math.Min(proposal.Length, _engine.WorthVerifying(DraftPace.Floor))];
-                    rows[i] = new[] { job.Token }.Concat(proposals[i]).ToArray();
-                    start[i] = at;
-                    at += rows[i].Length;
-                }
-                _engine.VerifyMany(seqs, rows);
-                return 0;
-            });
-            long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            _tDraft += t1 - t0;
-            _tVerify += t2 - t1;
-            var done = new List<Job>();
-            for (int i = 0; i < active.Count; i++)
-            {
-                var job = active[i];
-                int kept = 0;
-                bool going = true;
-                while (true)
-                {
-                    job.Row = start[i] + kept;
-                    job.Run.Fed(() => _engine.HostLogits(job.Row), EntailVerdict.Merge([]));
-                    kept++;
-                    if (job.Run.Next() is not { } choice)
-                    {
-                        going = false;
-                        break;
-                    }
-                    if (kept == rows[i].Length || choice != rows[i][kept])
-                    {
-                        job.Pending = choice;
-                        break;
-                    }
-                    job.Context!.Add(choice);
-                }
-                Device(() =>
-                {
-                    _engine.Accept(job.Seq!, kept);
-                    return 0;
-                });
-                job.Pace!.Saw(proposals[i].Length, kept - 1);
-                _specCycles++;
-                _specDrafted += proposals[i].Length;
-                _specKept += kept - 1;
-                _specTokens += kept;
-                Interlocked.Increment(ref _specStepsTotal);
-                Interlocked.Add(ref _specDraftedTotal, proposals[i].Length);
-                Interlocked.Add(ref _specKeptTotal, kept - 1);
-                if (!going)
-                {
-                    done.Add(job);
-                }
-            }
-            _tSpecFeed += System.Diagnostics.Stopwatch.GetTimestamp() - t2;
-            foreach (var job in done)
-            {
-                active.Remove(job);
-                Finished(job, joining, active.Count);
-            }
-            if (Timing && _specCycles % 200 == 0)
-            {
-                double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency / _specCycles;
-                Console.Error.WriteLine($"batched speculative: {_specCycles} steps, {(double)_specTokens / _specCycles:F2} tokens/step, " +
-                    $"{100.0 * _specKept / Math.Max(1, _specDrafted):F0}% of drafts kept; per step draft {ms(_tDraft):F2} ms, " +
-                    $"verify {ms(_tVerify):F2} ms, choose {ms(_tSpecFeed):F2} ms");
-                _specCycles = _specDrafted = _specKept = _specTokens = 0;
-                _tDraft = _tVerify = _tSpecFeed = 0;
-            }
-        }
-        finally
-        {
-            active.AddRange(joining);
-        }
-        return true;
-    }
-
-    /// <summary>
     /// One speculative step for a reply running alone: the drafter proposes
     /// tokens to follow the one chosen, the model runs them all as rows of one
     /// pass, and the reply takes each row as a plain step would (adapters, the
@@ -2766,9 +2615,23 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         var seq = job.Seq!;
         job.Pace ??= new DraftPace(Drafts);
-        job.Context ??= new List<int>(job.Run.Prompt);
-        job.Context.Add(token);
-        var suffix = SuffixDraft.Find(job.Context, SuffixMatch, GpuEngine.MaxDrafts) ?? job.Run.MemoryDraft(token, GpuEngine.MaxDrafts);
+        job.Context ??= NewContext(job);
+        job.Context?.Add(token);
+        var copies = CopyDrafts(job, GpuEngine.MaxDrafts, MayBranch(job) ? DraftBranchCount : 1);
+        if (SpeculateBranched(job, token, copies, t0) is { } branched)
+        {
+            return branched;
+        }
+        bool fromCopy = copies.Count > 0;
+        var suffix = (fromCopy ? copies[0] : null) ?? job.Run.MemoryDraft(token, GpuEngine.MaxDrafts);
+        if (suffix is null && !(Drafts > 0 && _engine.HasDrafter))
+        {
+            // Nothing to verify and no drafter to ask: a plain step.
+            job.Context?.Truncate(job.Context.Count - 1);   // the step adds it
+            job.Token = token;
+            StepRunning(new List<Job> { job }, t0);
+            return true;
+        }
         int[] rows = Device(() =>
         {
             var drafts = suffix ?? _engine.Draft(seq, token, DraftsSet ?? job.Pace!.Next);
@@ -2841,7 +2704,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 job.Pending = choice;
                 break;
             }
-            job.Context.Add(choice);
+            job.Context?.Add(choice);
         }
         if (ruled is not null && kept < rows.Length)
         {
@@ -2872,6 +2735,11 @@ internal sealed partial class BatchScheduler : IDisposable
             _suffixCycles++;
             _suffixDrafted += rows.Length - 1;
             _suffixKept += kept - 1;
+            if (fromCopy)
+            {
+                job.CopyPace!.Saw(rows.Length - 1, kept - 1);
+                CountCopy(rows.Length - 1, kept - 1);
+            }
         }
         if (Timing && _specCycles % 200 == 0)
         {
@@ -3351,6 +3219,14 @@ internal sealed partial class BatchScheduler : IDisposable
             a.Dispose();
         }
         job.Adapters = Array.Empty<IEntailAdapter>();
+        if (job.Branches is { Count: > 0 } branches)
+        {
+            Device(() =>
+            {
+                branches.Release(_engine);
+                return 0;
+            });
+        }
         if (job.Seq is { } seq)
         {
             job.Seq = null;

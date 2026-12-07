@@ -92,4 +92,140 @@ public sealed partial class GpuEngine
             throw;
         }
     }
+
+    /// <summary>Whether <see cref="Follow"/> can bring one sequence up to another here: not on
+    /// looped or distributed models, nor with windowed layers (whose caches slide by rows run).</summary>
+    public bool CanFollow => _visits is null && _shard is null && _window == 0;
+
+    /// <summary>Whether <see cref="Verify"/> runs here (not on looped models, run by visits).</summary>
+    public bool CanVerify => _visits is null;
+
+    /// <summary>Whether <see cref="VerifyMany"/> verifies several sequences in one pass now (rather than
+    /// one at a time, leaving only the last one's rows): the same conditions it checks.</summary>
+    public bool VerifiesTogether => _visits is null && _shard is null && SelectionProbe is null && QueryProbe is null &&
+        BlockListProbe is null && ResidualTap is null && MixerInputTap is null && _massOut == IntPtr.Zero &&
+        !_keepHidden && _allHidden is null && _gramLayer < 0;
+
+    /// <summary>
+    /// Brings <paramref name="seq"/> (a <see cref="Fork"/> of <paramref name="source"/>, or a
+    /// sequence it was forked from) to where the source stands, given that the two agree on every
+    /// position before <paramref name="from"/>: the KV and index rows from there on, the recurrent
+    /// state, conv history and n-gram history whole, and the drafter's cache and pending row. It
+    /// is a fork that copies only what may differ, into buffers the sequence already holds; a
+    /// verify's rows still to accept on <paramref name="seq"/> are dropped. Its mark, if it has
+    /// one, is kept. Two draft branches of one reply verify side by side this way, and the one
+    /// that held is copied into the other after.
+    /// </summary>
+    public void Follow(GpuSequence seq, GpuSequence source, int from)
+    {
+        if (!CanFollow)
+        {
+            throw new InvalidOperationException("following a sequence needs a single engine without windowed layers or visits");
+        }
+        Live(seq);
+        Live(source);
+        if (source.VerifyRows != 0)
+        {
+            throw new InvalidOperationException("a sequence is followed between steps, not with a verify's rows still to accept");
+        }
+        if (seq.ExactRows != source.ExactRows || seq.ExactF16 != source.ExactF16)
+        {
+            throw new InvalidOperationException("a sequence follows only one with the same exact rows (its fork)");
+        }
+        int at = source.Position;
+        from = Math.Clamp(from, 0, Math.Min(at, seq.Position));
+        seq.Extended = source.Extended;
+        seq.RopeChosen = source.RopeChosen;
+        if (EnsureKv(seq, at + 1))
+        {
+            _graphReady = false;
+        }
+        void Range(IntPtr dst, IntPtr src, long a, long b, string what)
+        {
+            if (b > a)
+            {
+                Check(Native.amqe_copy_async(_engine, dst + (nint)a, src + (nint)a, (nuint)(b - a), 3), what);
+            }
+        }
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (_layers[i].Plan.Attention is not null)
+            {
+                long a = KvBytes(i, from, source), b = KvBytes(i, at, source);
+                Range(seq.K[i], source.K[i], a, b, "follow");
+                Range(seq.V[i], source.V[i], a, b, "follow");
+            }
+            if (source.State[i] != IntPtr.Zero)
+            {
+                Check(Native.amqe_copy_async(_engine, seq.State[i], source.State[i], (nuint)_layers[i].StateBytes, 3), "follow");
+                if (source.Conv[i] != IntPtr.Zero)
+                {
+                    Check(Native.amqe_copy_async(_engine, seq.Conv[i], source.Conv[i], (nuint)_layers[i].ConvHistoryBytes, 3), "follow");
+                }
+            }
+            if (source.NgramTok[i] != IntPtr.Zero)
+            {
+                var ng = _layers[i].Ngram!;
+                Check(Native.amqe_copy_async(_engine, seq.NgramTok[i], source.NgramTok[i], (nuint)ng.TokBytes, 3), "follow");
+                Check(Native.amqe_copy_async(_engine, seq.NgramConv[i], source.NgramConv[i], (nuint)ng.ConvBytes, 3), "follow");
+            }
+        }
+        FollowIndex(source, seq, from, at);
+        if (HasDrafter && source.MtpValid && source.MtpPending != IntPtr.Zero && seq.MtpPending != IntPtr.Zero)
+        {
+            // The drafter's rows run one position behind the model's; a sequence it had passed by needs all of them.
+            if (_mtp is not null && source.MtpK != IntPtr.Zero)
+            {
+                long a = seq.MtpValid ? MtpKvBytes(Math.Max(0, from - 1), source) : 0, b = MtpKvBytes(at, source);
+                Range(seq.MtpK, source.MtpK, a, b, "follow");
+                Range(seq.MtpV, source.MtpV, a, b, "follow");
+            }
+            Check(Native.amqe_copy_async(_engine, seq.MtpPending, source.MtpPending, (nuint)(MtpWidth * 4), 3), "follow");
+            seq.MtpValid = true;
+        }
+        else
+        {
+            seq.MtpValid = false;
+        }
+        seq.RopeDelta = source.RopeDelta;
+        UploadPos(seq.Pos, at, ExactSpec(seq), ropeDelta: seq.RopeDelta);
+        Check(Native.amqe_sync(_engine), "follow");
+        seq.Position = at;
+        seq.VerifyRows = 0;
+    }
+
+    // A block-sparse indexer's rows for Follow: keys from `from` on, and the blocks from the one
+    // `from` falls in (a block is written once it is whole). Nothing without an indexer.
+    private void FollowIndex(GpuSequence source, GpuSequence seq, int from, int at)
+    {
+        if (!HasIndex)
+        {
+            return;
+        }
+        void Rows(IntPtr dstKeys, IntPtr srcKeys, IntPtr dstBlocks, IntPtr srcBlocks, IndexDevice ix, int start)
+        {
+            long a = IndexKeyBytes(ix, start), b = IndexKeyBytes(ix, at);
+            if (b > a)
+            {
+                Check(Native.amqe_copy_async(_engine, dstKeys + (nint)a, srcKeys + (nint)a, (nuint)(b - a), 3), "follow");
+            }
+            long block = ix.Op.HeadDim * 4L;
+            long c = Math.Max(0, IndexBlockBytes(ix, start) - block), d = IndexBlockBytes(ix, at);
+            if (d > c)
+            {
+                Check(Native.amqe_copy_async(_engine, dstBlocks + (nint)c, srcBlocks + (nint)c, (nuint)(d - c), 3), "follow");
+            }
+        }
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            if (_layers[i].Index is { } ix)
+            {
+                Rows(seq.IxKeys![i], source.IxKeys![i], seq.IxBlocks![i], source.IxBlocks![i], ix, from);
+            }
+        }
+        if (_mtp?.Layer?.Index is { } mix && source.MtpIxKeys != IntPtr.Zero && seq.MtpIxKeys != IntPtr.Zero && source.MtpValid)
+        {
+            Rows(seq.MtpIxKeys, source.MtpIxKeys, seq.MtpIxBlocks, source.MtpIxBlocks, mix, seq.MtpValid ? Math.Max(0, from - 1) : 0);
+        }
+    }
 }

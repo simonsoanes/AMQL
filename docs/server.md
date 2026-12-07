@@ -571,8 +571,12 @@ takes its place at once. Up to 64 requests per model are accepted; past 8 they w
   as have been holding, or the context does when the reply's last 8 tokens appeared in it before. The model runs them as rows of one pass, and the reply takes each row exactly as a plain step would:
   adapters, constraints and the sampler, in order, for as long as it chooses the next draft. The replies are
   the same token for token, greedy or sampled with a seed; on Qwen 3.5 4B they come 1.4–1.65x faster.
-  `AMQL_MTP_DRAFTS=0` turns it off, `AMQL_SUFFIX_DRAFT=0` the context's drafts, and `AMQL_SERVER_TIMING=1` logs
-  drafts kept and where a step's time goes. See [GPU inference performance](gpu-performance.md#speculative-decoding).
+  `AMQL_MTP_DRAFTS=0` turns the drafter off, `--copy-draft 0` (`AMQL_COPY_DRAFT=0`) the context's drafts, and
+  `AMQL_SERVER_TIMING=1` logs drafts kept and where a step's time goes. Context drafts also run on models without
+  a drafter and for every reply in a batch; on Qwen4-35B-A3B they take a copy-heavy edit from 218 to 293 tok/s
+  and cost nothing on prose. `--draft-branches 2` (or 3; `AMQL_DRAFT_BRANCHES`, default 1) verifies a rival
+  draft beside the context's on a twin sequence, off by default ([details](batched-speculation.md#copy-drafts-and-draft-branches-2026-12-07)).
+  `GET /v1/models/{id}` reports the counts under `speculative_steps`. See [GPU inference performance](gpu-performance.md#speculative-decoding).
   A [distributed model](#clusters) speculates the same way, its drafter on the coordinator.
 - **4-bit weights.** Point a model's `path` at a container compiled with `amql-cli quantise --format nvfp4` (or
   `mxfp4`) and the GPU engine runs its projections at 4 bits. On Qwen 3.5 4B decode is ~1.6x faster, and perplexity

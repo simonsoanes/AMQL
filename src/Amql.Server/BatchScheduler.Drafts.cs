@@ -1,0 +1,543 @@
+using System.Globalization;
+using Amql.Entail;
+using Amql.Inference;
+
+namespace Amql.Server;
+
+// Copy drafts and draft branches, the scheduler's side (docs/batched-speculation.md, "Copy drafts
+// and branches"). A reply's context (prompt and every token run since) is indexed as it grows
+// (CopyDraftIndex); when its latest tokens occurred before, what followed them there is drafted,
+// on any model, with or without an MTP drafter. With more than one branch, a reply whose copy draft
+// has a rival (the drafter's draft, or another occurrence that went on differently) verifies both
+// in the same pass, the rival on a twin of its sequence (DraftBranches), and keeps whichever held
+// longer. Every token is still the one plain decode gives: a draft only saves a pass.
+internal sealed partial class BatchScheduler
+{
+    private sealed partial class Job
+    {
+        public CopyPace? CopyPace;          // how long its next copy draft is
+        public DraftBranches? Branches;     // its twins, once it has branched
+    }
+
+    private static int? EnvInt(string name) =>
+        int.TryParse(Environment.GetEnvironmentVariable(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : null;
+
+    /// <summary>Copy drafts: when the reply's latest <c>CopyDraftKey</c> tokens (default 8; 0 turns
+    /// copy drafts off) occurred earlier in the prompt or the reply, what followed them there is drafted
+    /// before the drafter is asked (<c>--copy-draft N</c>, <c>AMQL_COPY_DRAFT</c>; the older
+    /// <c>AMQL_SUFFIX_DRAFT</c> is read too). Shorter keys fire on prose's common phrases.</summary>
+    internal static int CopyDraftKey = Math.Clamp(EnvInt("AMQL_COPY_DRAFT") ?? EnvInt("AMQL_SUFFIX_DRAFT") ?? 8, 0, CopyDraftIndex.LongestMatch);
+
+    /// <summary>Drafts a reply verifies side by side in one pass (<c>--draft-branches N</c>,
+    /// <c>AMQL_DRAFT_BRANCHES</c>): 1 (the default) verifies one draft, as before; 2 or 3 verify the
+    /// copy draft beside its rivals, each extra branch on a twin of the reply's sequence.</summary>
+    internal static int DraftBranchCount = Math.Clamp(EnvInt("AMQL_DRAFT_BRANCHES") ?? 1, 1, DraftBranches.HardCap);
+
+    /// <summary>Tokens an extra branch must win per verify row it takes, over a window of branched
+    /// steps, for branching to go on (<c>AMQL_DRAFT_BRANCH_MIN_GAIN</c>, default 0.25).</summary>
+    internal static double BranchMinGain =
+        double.TryParse(Environment.GetEnvironmentVariable("AMQL_DRAFT_BRANCH_MIN_GAIN"), NumberStyles.Float, CultureInfo.InvariantCulture, out double g) ? g : 0.25;
+
+    /// <summary>Device memory a twin must leave free (<c>AMQL_DRAFT_BRANCH_RESERVE_GB</c>, default 4).</summary>
+    internal static long BranchReserveBytes =
+        (long)((double.TryParse(Environment.GetEnvironmentVariable("AMQL_DRAFT_BRANCH_RESERVE_GB"), NumberStyles.Float, CultureInfo.InvariantCulture, out double gb) ? gb : 4) * (1L << 30));
+
+    private BranchGate? _gate;
+    private BranchGate Gate => _gate ??= new BranchGate(BranchMinGain);
+
+    /// <summary>Branched steps, the extra rows they verified, the tokens they won and the pauses, since the start.</summary>
+    internal (long Steps, long Rows, long Gained, long Pauses) BranchCounts => Gate.Totals;
+
+    /// <summary>Steps that verified a copy draft, its tokens drafted and kept, since the start.</summary>
+    internal (long Steps, long Drafted, long Kept) CopyCounts => (Interlocked.Read(ref _copyStepsTotal), Interlocked.Read(ref _copyDraftedTotal), Interlocked.Read(ref _copyKeptTotal));
+    private long _copyStepsTotal, _copyDraftedTotal, _copyKeptTotal;
+
+    private void CountCopy(int drafted, int kept)
+    {
+        Interlocked.Increment(ref _copyStepsTotal);
+        Interlocked.Add(ref _copyDraftedTotal, drafted);
+        Interlocked.Add(ref _copyKeptTotal, kept);
+    }
+
+    /// <summary>The reply's context index, made the first time it is wanted: the prompt and every
+    /// token run since, but for the one just chosen (the caller adds it).</summary>
+    private static CopyDraftIndex? NewContext(Job job) => CopyDraftKey > 0
+        ? new CopyDraftIndex(CopyDraftKey, job.Run.Prompt.Concat(job.Run.Generated.Take(Math.Max(0, job.Run.Generated.Count - 1))))
+        : null;
+
+    /// <summary>Copy drafts after the reply's latest token (already in its context), best first:
+    /// up to <paramref name="branches"/>, each at most <paramref name="max"/> and its pace.</summary>
+    private static IReadOnlyList<int[]> CopyDrafts(Job job, int max, int branches)
+    {
+        if (job.Context is not { } index || max < 1)
+        {
+            return [];
+        }
+        job.CopyPace ??= new CopyPace(GpuEngine.MaxDrafts);
+        var found = index.Find(Math.Min(max, job.CopyPace.Next), branches);
+        return found.Count == 0 ? [] : found.Select(m => m.Continuation).ToArray();
+    }
+
+    /// <summary>
+    /// Draft lengths for branches sharing <paramref name="rows"/> verify rows, each also running the
+    /// chosen token: the first branch (<paramref name="wants"/>[0], possibly 0) as much as it wants
+    /// once each other branch has up to 2 drafts, then the others in order. A branch other than the
+    /// first that gets no draft is dropped (the result is shorter).
+    /// </summary>
+    internal static int[] Allot(IReadOnlyList<int> wants, int rows)
+    {
+        int n = wants.Count;
+        while (n > 1 && rows - n < (wants[0] > 0 ? 1 : 0) + (n - 1))
+        {
+            n--;   // no room for another branch with a draft
+        }
+        var len = new int[n];
+        int left = rows - n;
+        int reserved = 0;
+        for (int b = 1; b < n; b++)
+        {
+            reserved += Math.Min(wants[b], 2);
+        }
+        len[0] = Math.Max(0, Math.Min(wants[0], left - reserved));
+        left -= len[0];
+        for (int b = 1; b < n; b++)
+        {
+            len[b] = Math.Min(wants[b], left);
+            left -= len[b];
+        }
+        int kept = n;
+        while (kept > 1 && len[kept - 1] == 0)
+        {
+            kept--;
+        }
+        return len[..kept];
+    }
+
+    /// <summary>Whether a drafter's draft adds anything to the copy draft: it is not a prefix of it.</summary>
+    private static bool Rival(int[] copy, int[] other) =>
+        other.Length > 0 && (other.Length > copy.Length || !other.AsSpan().SequenceEqual(copy.AsSpan(0, other.Length)));
+
+    /// <summary>The rivals of a reply's copy draft worth a branch: the drafter's own draft (when it
+    /// differs) and the copy drafts that went on differently, in that order. Runs the drafter, so on
+    /// the device thread. Empty when the reply may not branch.</summary>
+    private List<int[]> Rivals(Job job, int token, int[] copy, IReadOnlyList<int[]> otherCopies, int most)
+    {
+        var rivals = new List<int[]>();
+        if (most < 1)
+        {
+            return rivals;
+        }
+        // The drafter costs a pass a draft: it is asked only while the copy is unsure (its pace
+        // has not grown back since a copy draft broke), where a copied reply departs from its source.
+        if (Drafts > 0 && _engine.HasDrafter && job.CopyPace is { } pace && pace.Next < pace.Most)
+        {
+            job.Pace ??= new DraftPace(Drafts);
+            var mtp = _engine.Draft(job.Seq!, token, Math.Min(job.Pace.Next, GpuEngine.MaxDrafts));
+            if (DraftsSet is null && mtp.Length > 0)
+            {
+                mtp = mtp[..Math.Min(mtp.Length, _engine.WorthVerifying(DraftPace.Floor))];
+            }
+            if (Rival(copy, mtp))
+            {
+                rivals.Add(mtp);
+            }
+        }
+        rivals.AddRange(otherCopies.Where(c => Rival(copy, c)));
+        return rivals.Take(most).ToList();
+    }
+
+    /// <summary>Whether a reply may verify more than one branch now: branching is on and paying,
+    /// the reply has no adapters and no contrast, and its sequence can be followed.</summary>
+    private bool MayBranch(Job job) =>
+        DraftBranchCount > 1 && job.Adapters.Length == 0 && job.Without is null && !job.Run.WantsContrast && _engine.CanFollow &&
+        _engine.VerifiesTogether;
+
+    /// <summary>Twins for the reply's rivals, made and brought level with its sequence; how many it has (0: none could be made).</summary>
+    private int ReadyTwins(Job job, int wanted)
+    {
+        job.Branches ??= new DraftBranches();
+        int have = wanted;
+        try
+        {
+            if (!job.Branches.Ensure(_engine, job.Seq!, wanted, BranchReserveBytes))
+            {
+                have = job.Branches.Count;
+            }
+        }
+        catch (InvalidOperationException e)
+        {
+            _log?.Invoke($"draft branches: no twin for a reply ({e.Message})");
+            have = job.Branches.Count;
+        }
+        have = Math.Min(have, wanted);
+        if (have > 0)
+        {
+            job.Branches.Ready(_engine, job.Seq!, have);
+        }
+        return have;
+    }
+
+    /// <summary>
+    /// A lone reply's step with draft branches: its copy draft on its own sequence and the rivals
+    /// on twins, all in one verify (<see cref="GpuEngine.VerifyMany"/>); the reply reads the rows of
+    /// whichever branch agrees with what it chooses. Null when the step does not branch (no rival,
+    /// branching paused or not allowed, no twin): the caller runs it unbranched. Otherwise whether
+    /// the reply goes on.
+    /// </summary>
+    private bool? SpeculateBranched(Job job, int token, IReadOnlyList<int[]> copies, long t0)
+    {
+        if (copies.Count == 0 || !MayBranch(job) || !(_engine.HasDrafter && Drafts > 0 || copies.Count > 1) || !Gate.Open())
+        {
+            return null;
+        }
+        var seq = job.Seq!;
+        var plan = Device(() =>
+        {
+            var rivals = Rivals(job, token, copies[0], copies.Skip(1).ToList(), DraftBranchCount - 1);
+            if (rivals.Count == 0)
+            {
+                return null;
+            }
+            var len = Allot([copies[0].Length, .. rivals.Select(r => r.Length)], GpuEngine.MaxBatch);
+            int twins = ReadyTwins(job, len.Length - 1);
+            if (twins == 0)
+            {
+                return null;
+            }
+            var branches = new int[twins + 1][];
+            branches[0] = [token, .. copies[0][..len[0]]];
+            for (int b = 1; b <= twins; b++)
+            {
+                branches[b] = [token, .. rivals[b - 1][..len[b]]];
+            }
+            var seqs = new List<GpuSequence> { seq };
+            for (int b = 0; b < twins; b++)
+            {
+                seqs.Add(job.Branches![b]);
+            }
+            _engine.VerifyMany(seqs, branches);
+            return branches;
+        });
+        if (plan is null)
+        {
+            return null;
+        }
+        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        _tDraft += t1 - t0;
+        var at = new int[plan.Length];
+        for (int b = 1; b < plan.Length; b++)
+        {
+            at[b] = at[b - 1] + plan[b - 1].Length;
+        }
+        int from = seq.Position - plan[0].Length;
+        var walked = DraftBranches.Walk(plan, at, row =>
+        {
+            job.Row = row;
+            job.Run.Fed(() => _engine.HostLogits(job.Row), EntailVerdict.Merge([]));
+            bool contrasted = ContrastBegins(job);
+            return (job.Run.Next(), contrasted);
+        });
+        var won = plan[walked.Winner];
+        for (int r = 1; r < walked.Kept; r++)
+        {
+            job.Context!.Add(won[r]);
+        }
+        Device(() =>
+        {
+            job.Branches!.Settle(_engine, seq, plan.Length - 1, walked.Winner, walked.Kept, from);
+            return 0;
+        });
+        job.Pending = walked.Pending;
+        _tVerify += System.Diagnostics.Stopwatch.GetTimestamp() - t1;
+        SawBranches(job, plan, walked);
+        return walked.Pending is not null;
+    }
+
+    /// <summary>The paces and counts after a branched step.</summary>
+    private void SawBranches(Job job, int[][] plan, DraftBranches.Walked walked)
+    {
+        var won = plan[walked.Winner];
+        int lead = DraftBranches.Agreeing(plan[0], won, walked.Kept);
+        job.CopyPace!.Saw(plan[0].Length - 1, lead - 1);
+        CountCopy(plan[0].Length - 1, lead - 1);
+        int extraRows = plan.Skip(1).Sum(p => p.Length);
+        Gate.Saw(extraRows, walked.Kept - lead);
+        _specCycles++;
+        _specDrafted += plan.Sum(p => p.Length - 1);
+        _specKept += walked.Kept - 1;
+        _specTokens += walked.Kept;
+        Interlocked.Increment(ref _specStepsTotal);
+        Interlocked.Add(ref _specDraftedTotal, plan.Sum(p => p.Length - 1));
+        Interlocked.Add(ref _specKeptTotal, walked.Kept - 1);
+        if (Timing && Gate.Totals.Steps % 100 == 0)
+        {
+            var t = Gate.Totals;
+            Console.Error.WriteLine($"draft branches: {t.Steps} branched steps, {t.Rows} extra rows won {t.Gained} tokens " +
+                $"({(double)t.Gained / Math.Max(1, t.Rows):F2} a row); paused {t.Pauses} times");
+        }
+    }
+
+    /// <summary>
+    /// Speculative steps for replies running TOGETHER: each drafts tokens to follow the one chosen
+    /// (its copy draft, else the drafter's), all their rows verify in one pass
+    /// (<see cref="GpuEngine.VerifyMany"/>: the weights read once for the whole batch), and each
+    /// reply takes the prefix it would have chosen anyway, its first other choice becoming the next
+    /// step's token. Rows no reply's own draft took may go to draft branches. Exactly what plain
+    /// batched steps give, sampled or greedy. Returns false (the caller runs <see cref="StepAll"/>)
+    /// for a contrasted reply or an adapter, which the lone-reply <see cref="Speculate"/> handles,
+    /// and when no reply has a draft on a model without a drafter; finished replies are completed here.
+    /// </summary>
+    private bool SpeculateAll(List<Job> active)
+    {
+        if (active.Any(j => j.Run.WantsContrast || j.Adapters.Length > 0))
+        {
+            return false;
+        }
+        bool drafter = Drafts > 0 && _engine.HasDrafter;
+        if (!drafter && CopyDraftKey <= 0)
+        {
+            return false;
+        }
+        // The verify scores every draft row in one pass; keep it within MaxBatch rows so it
+        // runs in the same f32 GEMV regime as plain batched steps (a larger pass crosses into
+        // the bf16 GEMM, whose rounding moves a near-tie token). A full batch has no draft room.
+        int room = GpuEngine.MaxBatch - active.Count;
+        if (room <= 0)
+        {
+            return false;
+        }
+        int perSeq = room / active.Count, extra = room % active.Count;
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        var next = new int?[active.Count];
+        for (int i = 0; i < active.Count; i++)
+        {
+            var pending = active[i].Pending;
+            active[i].Pending = null;
+            next[i] = pending ?? active[i].Run.Next();
+        }
+        var joining = new List<Job>();
+        for (int i = active.Count - 1; i >= 0; i--)
+        {
+            if (next[i] is { } token)
+            {
+                active[i].Token = token;
+            }
+            else
+            {
+                var job = active[i];
+                active.RemoveAt(i);
+                Finished(job, joining, active.Count);
+            }
+        }
+        if (active.Count == 0)
+        {
+            active.AddRange(joining);
+            return true;
+        }
+        try
+        {
+            int n = active.Count;
+            // Copy drafts first, on the host: what the context says comes next.
+            var copies = new IReadOnlyList<int[]>[n];
+            for (int i = 0; i < n; i++)
+            {
+                var job = active[i];
+                job.Context ??= NewContext(job);
+                job.Context?.Add(job.Token);
+                int cap = perSeq + (i < extra ? 1 : 0);
+                copies[i] = CopyDrafts(job, GpuEngine.MaxDrafts, MayBranch(job) ? DraftBranchCount : 1);
+                if (copies[i].Count > 0 && copies[i][0].Length > cap)
+                {
+                    copies[i] = [copies[i][0][..cap], .. copies[i].Skip(1)];
+                }
+            }
+            if (!drafter && copies.All(c => c.Count == 0 || c[0].Length == 0))
+            {
+                // Nothing to verify: plain batched steps, with the tokens already chosen.
+                foreach (var job in active)
+                {
+                    job.Context?.Truncate(job.Context.Count - 1);
+                    job.Pending = job.Token;
+                }
+                return false;
+            }
+            var proposals = new int[n][];
+            var plans = new int[n][][];
+            var starts = new int[n][];
+            var seqs = new List<GpuSequence>();
+            var rows = new List<int[]>();
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            Device(() =>
+            {
+                int used = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    var job = active[i];
+                    int cap = perSeq + (i < extra ? 1 : 0);
+                    if (copies[i].Count > 0)
+                    {
+                        proposals[i] = copies[i][0];
+                    }
+                    else if (drafter)
+                    {
+                        job.Pace ??= new DraftPace(Drafts);
+                        var proposal = _engine.Draft(job.Seq!, job.Token, Math.Min(job.Pace.Next, cap));
+                        proposals[i] = proposal[..Math.Min(proposal.Length, _engine.WorthVerifying(DraftPace.Floor))];
+                    }
+                    else
+                    {
+                        proposals[i] = [];
+                    }
+                    used += 1 + proposals[i].Length;
+                }
+                // Rows left over: draft branches for replies whose copy draft has a rival.
+                int left = GpuEngine.MaxBatch - used;
+                var twins = new List<(int Job, GpuSequence Seq, int[] Rows)>();
+                for (int i = 0; i < n; i++)
+                {
+                    var job = active[i];
+                    plans[i] = [[job.Token, .. proposals[i]]];
+                    if (left < 2 || copies[i].Count == 0 || !MayBranch(job) || !(drafter || copies[i].Count > 1) || !Gate.Open())
+                    {
+                        continue;
+                    }
+                    var rivals = Rivals(job, job.Token, copies[i][0], copies[i].Skip(1).ToList(), DraftBranchCount - 1);
+                    var len = new List<int>();
+                    foreach (var r in rivals)
+                    {
+                        int l = Math.Min(r.Length, left - 1);
+                        if (l < 1)
+                        {
+                            break;
+                        }
+                        len.Add(l);
+                        left -= 1 + l;
+                    }
+                    int made = len.Count == 0 ? 0 : ReadyTwins(job, len.Count);
+                    for (int b = len.Count - 1; b >= made; b--)
+                    {
+                        left += 1 + len[b];   // no twin for it: the rows go back
+                    }
+                    for (int b = 0; b < made; b++)
+                    {
+                        int[] branch = [job.Token, .. rivals[b][..len[b]]];
+                        plans[i] = [.. plans[i], branch];
+                        twins.Add((i, job.Branches![b], branch));
+                    }
+                }
+                // Each reply's own rows first, in order, then the twins' (a reply's branches need not be adjacent).
+                for (int i = 0; i < n; i++)
+                {
+                    seqs.Add(active[i].Seq!);
+                    rows.Add(plans[i][0]);
+                }
+                foreach (var (_, seq, branch) in twins)
+                {
+                    seqs.Add(seq);
+                    rows.Add(branch);
+                }
+                int at = 0;
+                var rowAt = new int[rows.Count];
+                for (int s = 0; s < rows.Count; s++)
+                {
+                    rowAt[s] = at;
+                    at += rows[s].Length;
+                }
+                int t = n;
+                for (int i = 0; i < n; i++)
+                {
+                    starts[i] = new int[plans[i].Length];
+                    starts[i][0] = rowAt[i];
+                    for (int b = 1; b < plans[i].Length; b++)
+                    {
+                        starts[i][b] = rowAt[t++];
+                    }
+                }
+                _engine.VerifyMany(seqs, rows);
+                return 0;
+            });
+            long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _tDraft += t1 - t0;
+            _tVerify += t2 - t1;
+            var done = new List<Job>();
+            for (int i = 0; i < n; i++)
+            {
+                var job = active[i];
+                var plan = plans[i];
+                int from = job.Seq!.Position - plan[0].Length;
+                var walked = DraftBranches.Walk(plan, starts[i], row =>
+                {
+                    job.Row = row;
+                    job.Run.Fed(() => _engine.HostLogits(job.Row), EntailVerdict.Merge([]));
+                    return (job.Run.Next(), false);
+                });
+                var won = plan[walked.Winner];
+                for (int r = 1; r < walked.Kept; r++)
+                {
+                    job.Context?.Add(won[r]);
+                }
+                job.Pending = walked.Pending;
+                Device(() =>
+                {
+                    if (plan.Length > 1)
+                    {
+                        job.Branches!.Settle(_engine, job.Seq!, plan.Length - 1, walked.Winner, walked.Kept, from);
+                    }
+                    else
+                    {
+                        _engine.Accept(job.Seq!, walked.Kept);
+                    }
+                    return 0;
+                });
+                if (plan.Length > 1)
+                {
+                    SawBranches(job, plan, walked);
+                }
+                else
+                {
+                    int kept = walked.Kept;
+                    if (copies[i].Count > 0)
+                    {
+                        job.CopyPace!.Saw(proposals[i].Length, kept - 1);
+                        CountCopy(proposals[i].Length, kept - 1);
+                    }
+                    else if (proposals[i].Length > 0)
+                    {
+                        job.Pace!.Saw(proposals[i].Length, kept - 1);
+                    }
+                    _specCycles++;
+                    _specDrafted += proposals[i].Length;
+                    _specKept += kept - 1;
+                    _specTokens += kept;
+                    Interlocked.Increment(ref _specStepsTotal);
+                    Interlocked.Add(ref _specDraftedTotal, proposals[i].Length);
+                    Interlocked.Add(ref _specKeptTotal, kept - 1);
+                }
+                if (walked.Pending is null)
+                {
+                    done.Add(job);
+                }
+            }
+            _tSpecFeed += System.Diagnostics.Stopwatch.GetTimestamp() - t2;
+            foreach (var job in done)
+            {
+                active.Remove(job);
+                Finished(job, joining, active.Count);
+            }
+            if (Timing && _specCycles % 200 == 0)
+            {
+                double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency / _specCycles;
+                Console.Error.WriteLine($"batched speculative: {_specCycles} steps, {(double)_specTokens / _specCycles:F2} tokens/step, " +
+                    $"{100.0 * _specKept / Math.Max(1, _specDrafted):F0}% of drafts kept; per step draft {ms(_tDraft):F2} ms, " +
+                    $"verify {ms(_tVerify):F2} ms, choose {ms(_tSpecFeed):F2} ms");
+                _specCycles = _specDrafted = _specKept = _specTokens = 0;
+                _tDraft = _tVerify = _tSpecFeed = 0;
+            }
+        }
+        finally
+        {
+            active.AddRange(joining);
+        }
+        return true;
+    }
+}

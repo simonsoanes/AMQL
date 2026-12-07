@@ -146,6 +146,25 @@ for (int i = 0; i < args.Length; i++)
         case "--no-warm": warm = false; break;
         case "--no-batch": TextGenerator.BatchingEnabled = false; break;
         case "--no-prefix-reuse": BatchScheduler.PrefixReuse = false; break;
+        case "--copy-draft" or "--draft-branches":
+        {
+            string flag = args[i];
+            int most = flag == "--copy-draft" ? Amql.Inference.CopyDraftIndex.LongestMatch : Amql.Inference.DraftBranches.HardCap;
+            if (!int.TryParse(Next(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) || v < (flag == "--copy-draft" ? 0 : 1) || v > most)
+            {
+                Console.Error.WriteLine(flag == "--copy-draft" ? $"--copy-draft needs 0 (off) to {most} tokens" : $"--draft-branches needs 1 to {most}");
+                return 2;
+            }
+            if (flag == "--copy-draft")
+            {
+                BatchScheduler.CopyDraftKey = v;
+            }
+            else
+            {
+                BatchScheduler.DraftBranchCount = v;
+            }
+            break;
+        }
         case "--kv-idle" or "--kv-expire" or "--kv-gpu-budget" or "--kv-gpu-reserve" or "--kv-disk-budget":
         {
             string flag = args[i];
@@ -432,6 +451,13 @@ for (int i = 0; i < args.Length; i++)
                                 trained), yarn, ntk or linear ("rope_extend" per model in --config)
                   --no-prefix-reuse  prefill every prompt whole (by default a prompt that starts like an
                                 earlier one, up to that one's last turn, picks up from the state saved there)
+                  --copy-draft N  draft from the context: when a reply's last N tokens (default 8) occurred
+                                earlier in its prompt or reply, what followed them there is verified as a draft,
+                                on any model, with or without a drafter; 0 turns it off (AMQL_COPY_DRAFT)
+                  --draft-branches N  drafts a reply verifies side by side in one pass: 1 (the default) one;
+                                2 or 3 also the copy draft's rivals (the drafter's draft, another occurrence),
+                                each on a copy of the reply's state; pauses itself when the extra rows do not
+                                win tokens (AMQL_DRAFT_BRANCHES)
                   --kv-format F fp16 (the default) stores the GPU engine's KV cache as FP16: half f32's memory, a
                                 little faster decode at long contexts, and no measurable difference on Qwen 3.5 4B.
                                 f32 keeps the values as computed. nvfp4 (E2M1 values, an E4M3 scale per 16, an f32

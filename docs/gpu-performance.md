@@ -323,7 +323,8 @@ Since then verifies are captured as graphs and the number of drafts follows the 
 those that read the model's caches ([gemma-4.md](gemma-4.md#the-drafter)): 365 tok/s on prose and 380 on code
 at NVFP4, against 332 and 339 with three drafts every step. `bench --draft N` measures it.
 
-`AMQL_MTP_DRAFTS` (a fixed number, 0 off), `AMQL_SUFFIX_DRAFT` (default 8, 0 off),
+`AMQL_MTP_DRAFTS` (a fixed number, 0 off), `AMQL_COPY_DRAFT` (context drafts keyed on the last N tokens, default 8, 0 off; `AMQL_SUFFIX_DRAFT` is
+still read), `AMQL_DRAFT_BRANCHES` (drafts verified side by side, default 1, at most 3),
 `AMQL_MTP=0` (no drafter, and no row invariance). Speculation runs while one reply
 runs alone. A batch step passes the drafter by, and that sequence drafts again only
 after a reset or a rewind.
