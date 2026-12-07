@@ -33,7 +33,7 @@ public sealed partial class GpuEngine
     /// row by row over each row's own listed keys (<c>AMQE_BLOCK_LISTED_FROM</c>; a negative value
     /// never). Below it the dense masked attention is faster: every row sees most of the span
     /// (Qwen4, 1,024-row chunks: 16.6 ms dense against 24.6 listed at 4K, 51.1 against 25.7 at 16K).</summary>
-    internal static int BlockListedFrom { get; set; } =
+    public static int BlockListedFrom { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("AMQE_BLOCK_LISTED_FROM"), out int listedFrom) ? listedFrom : 8192;
 
     /// <summary>Rows a tile of the union attention takes (<c>AMQE_BLOCK_UNION_TILE</c>).</summary>
@@ -64,6 +64,10 @@ public sealed partial class GpuEngine
             if (listed != -200)
             {
                 Check(listed, "block attention");
+                if (ListedCheck)
+                {
+                    CheckListed(attn, i, seq, first, rows, pos0, sel, ctx, kv);
+                }
                 return true;
             }
         }
@@ -87,6 +91,65 @@ public sealed partial class GpuEngine
         }
         Check(rc, "block attention");
         return true;
+    }
+
+    /// <summary>Research: each listed chunk also through the dense masked attention, the largest
+    /// difference of their outputs printed by layer (<c>AMQE_BLOCK_LISTED_CHECK=1</c>; waits on the device).</summary>
+    private static readonly bool ListedCheck = Environment.GetEnvironmentVariable("AMQE_BLOCK_LISTED_CHECK") is "1";
+
+    private IntPtr _ixCheck;
+    private long _ixCheckBytes;
+
+    private void CheckListed(AttentionOp attn, int i, GpuSequence seq, long first, int rows, int pos0, IntPtr sel, IntPtr ctx, KvTarget? kv)
+    {
+        var ix = attn.Indexer!;
+        if (pos0 + rows > IndexNative.amqe_block_list_keys(ix.CompressRatio))
+        {
+            return;
+        }
+        long qRow = (long)attn.NumQHeads * attn.HeadDim * 4;
+        long bytes = rows * qRow;
+        if (bytes > _ixCheckBytes)
+        {
+            if (_ixCheck != IntPtr.Zero)
+            {
+                Native.amqe_free(_ixCheck);
+            }
+            _ixCheck = Alloc(bytes);
+            _ixCheckBytes = bytes;
+        }
+        nint at = (nint)(first * qRow);
+        Check(IndexNative.amqe_set_block_list(_engine, sel + (nint)(first * ix.BlockTopK * 4), ix.BlockTopK, ix.CompressRatio), "listed check");
+        int rc = Native.amqe_attention_rows(_engine, _q + at, kv?.K ?? seq.K[i], kv?.V ?? seq.V[i],
+            attn.OutputGate ? _gate + at : IntPtr.Zero, _ixCheck, pos0, rows,
+            attn.NumQHeads, attn.NumKvHeads, attn.HeadDim, (float)attn.ScoreScale, attn.LogitSoftcapping ?? 0f, 0, LayerExact(seq, i));
+        Check(IndexNative.amqe_set_block_list(_engine, IntPtr.Zero, 0, 0), "listed check");
+        Check(rc, "listed check");
+        var a = new float[bytes / 4];
+        var b = new float[bytes / 4];
+        foreach (var (host, device) in new[] { (a, ctx + at), (b, _ixCheck) })
+        {
+            var handle = System.Runtime.InteropServices.GCHandle.Alloc(host, System.Runtime.InteropServices.GCHandleType.Pinned);
+            try
+            {
+                Check(Native.amqe_download(_engine, handle.AddrOfPinnedObject(), device, (nuint)bytes), "listed check");
+                Check(Native.amqe_sync(_engine), "listed check");
+            }
+            finally
+            {
+                handle.Free();
+            }
+        }
+        double worst = 0, largest = 0, sum = 0;
+        for (long j = 0; j < a.LongLength; j++)
+        {
+            double d = Math.Abs(a[j] - b[j]);
+            worst = Math.Max(worst, d);
+            sum += d;
+            largest = Math.Max(largest, Math.Abs(b[j]));
+        }
+        Console.WriteLine($"listed check: layer {i} at {pos0}, {rows} rows: largest difference {worst:G3} " +
+                          $"(mean {sum / a.LongLength:G3}) of outputs up to {largest:G3}");
     }
 
     /// <summary>

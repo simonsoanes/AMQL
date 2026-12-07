@@ -130,7 +130,10 @@ public sealed class GpuBlockUnionTests : IDisposable
     [InlineData("qwen3", "f32", 64)]
     [InlineData("qwen3_5-gdn", "fp16", 64)]
     [InlineData("qwen3_5-gdn", "nvfp4", 64)]
-    public void Long_Prompts_Match_The_Managed_Path_And_The_Dense_Mask(string family, string format, int tile)
+    [InlineData("qwen3_5-gdn", "f32", 0, 1024)]
+    [InlineData("qwen3_5-gdn", "fp16", 0, 1024)]
+    [InlineData("qwen3_5-gdn", "nvfp4", 0, 1024)]
+    public void Long_Prompts_Match_The_Managed_Path_And_The_Dense_Mask(string family, string format, int tile, int budget = 64)
     {
         if (!GpuAvailable())
         {
@@ -138,10 +141,10 @@ public sealed class GpuBlockUnionTests : IDisposable
         }
         GpuEngine.RequestedKvFormat = format;
         using var dir = new TempDir();
-        using var container = Vindex3Container.Open(IndexedFixture.Encode(dir, budget: 64, family: family));
+        using var container = Vindex3Container.Open(IndexedFixture.Encode(dir, budget: budget, family: family));
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
-        var prompt = IndexedFixture.Prompt(2600, family: family);
+        var prompt = IndexedFixture.Prompt(2600, family: family);   // a budget of 1,024 keys: several passes of the listed path
 
         float[][] Run(bool bounded)
         {
@@ -181,7 +184,7 @@ public sealed class GpuBlockUnionTests : IDisposable
                 againstManaged = Math.Max(againstManaged, IndexedFixture.Diff(union[step + 1], b));
             }
         }
-        _out.WriteLine($"{family}, {format} KV, tiles of {tile}, 2,600 tokens: bounded path against the dense mask {againstDense:G3}, " +
+        _out.WriteLine($"{family}, {format} KV, tiles of {tile}, budget {budget}, 2,600 tokens: bounded path against the dense mask {againstDense:G3}, " +
                        $"against the managed path {againstManaged:G3}");
         Assert.True(againstDense <= 1e-4, $"against the dense mask: {againstDense:G4}");
         Assert.True(format != "f32" || againstManaged <= 1e-3, $"against the managed path: {againstManaged:G4}");
