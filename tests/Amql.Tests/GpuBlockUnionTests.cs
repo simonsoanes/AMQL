@@ -1,3 +1,4 @@
+using Amql.Hf;
 using Amql.Inference;
 using Amql.Vindex3;
 using Xunit;
@@ -233,6 +234,68 @@ public sealed class GpuBlockUnionTests : IDisposable
             _out.WriteLine($"{format}, tile {tile}: bounded against the dense mask, worst {worst:G3} (prompt {worstAt})");
             Assert.True(worst <= 1e-4, $"{format}, tile {tile}: worst {worst:G4} at {worstAt}");
         }
+    }
+
+    /// <summary>The Qwen4-shaped fixture with heads of 32 (the NVFP4 cache's 16-byte key loads take
+    /// heads of a multiple of 32), its text alone: the listed path against the dense mask in
+    /// each KV format, and in f32 against the managed path, over a prompt that drops blocks.</summary>
+    [Theory]
+    [InlineData("f32")]
+    [InlineData("fp16")]
+    [InlineData("nvfp4")]
+    public void Wide_Heads_Match_The_Dense_Mask(string format)
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        GpuEngine.RequestedKvFormat = format;
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        string family = "qwen4_exp-vl-tiny";
+        ModelToContainer.Encode(Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", family), containerDir, family,
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        string? refusal = GpuEngine.Unsupported(plan);
+        Assert.True(refusal is null, refusal);
+        var (ids, _) = ArchZooTests.Golden(family);
+        var prompt = Enumerable.Range(0, 700).Select(i => ids[(i * 7 + i / ids.Length) % ids.Length]).ToArray();
+        float[][] Run(bool listed)
+        {
+            if (listed)
+            {
+                Union(0);
+            }
+            else
+            {
+                Dense();
+            }
+            using var gpu = new DecodeSession(plan, store) { ExactGpuPrefill = true };
+            var rows = new List<float[]> { gpu.Prefill(prompt).FirstRow().ToArray() };
+            for (int step = 0; step < 4; step++)
+            {
+                rows.Add(gpu.Step(Sampler.ArgMax(rows[^1])).FirstRow().ToArray());
+            }
+            return rows.ToArray();
+        }
+        var a = Run(listed: true);
+        var d = Run(listed: false);
+        double againstDense = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            againstDense = Math.Max(againstDense, IndexedFixture.Diff(a[i], d[i]));
+        }
+        double againstManaged = double.NaN;
+        if (format == "f32")
+        {
+            using var cpu = new DecodeSession(plan, store) { AllowGpuEngine = false };
+            againstManaged = IndexedFixture.Diff(a[0], cpu.Prefill(prompt).FirstRow().ToArray());
+        }
+        _out.WriteLine($"{family}, {format} KV, 700 tokens: listed against the dense mask {againstDense:G3}, against the managed path {againstManaged:G3}");
+        Assert.True(againstDense <= 1e-4, $"against the dense mask: {againstDense:G4}");
+        Assert.True(format != "f32" || againstManaged <= 1e-3, $"against the managed path: {againstManaged:G4}");
     }
 
     /// <summary>A mark after two chunks, a third chunk and steps, a rewind, and another chunk and

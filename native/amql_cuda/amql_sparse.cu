@@ -746,8 +746,12 @@ __global__ void __launch_bounds__(LR_THREADS) rows_listed_kernel(ListedArgs a)
     pdl_enter();
     extern __shared__ float lsm[];          // queries [d][LR_GMAX], then the pass's weights [LR_KEYS][LR_GMAX]
     __shared__ int keyOf[LR_KEYS];
-    __shared__ long long rowOf[FP4 ? LR_KEYS : 1];   // NVFP4: a key's row, bytes from the cache; -1 for an exact row
-    __shared__ float headOf[FP4 ? LR_KEYS : 1];      // and its head's scale
+    // NVFP4: a key's row (bytes from the cache; -1 for an exact row), its head's block scales
+    // (each the e4m3 scale times the head's), and the e2m1 values: the per-value conversions
+    // otherwise outnumber the multiplies.
+    __shared__ long long rowOf[FP4 ? LR_KEYS : 1];
+    __shared__ float vScale[FP4 ? LR_KEYS * (LR_THREADS / 16) : 1];
+    __shared__ float e2m1[16];
     __shared__ float red[LR_THREADS / 32][LR_GMAX];
     __shared__ float mRun[LR_GMAX], lRun[LR_GMAX], corr[LR_GMAX];
     int r = blockIdx.x, kvh = blockIdx.y;
@@ -769,6 +773,7 @@ __global__ void __launch_bounds__(LR_THREADS) rows_listed_kernel(ListedArgs a)
         mRun[threadIdx.x] = -INFINITY;
         lRun[threadIdx.x] = 0.f;
     }
+    if (FP4 && threadIdx.x < 16) e2m1[threadIdx.x] = sx_e2m1(threadIdx.x);
     const int* sel = a.sel + (long long)r * a.topK;
     float acc[LR_GMAX];
     #pragma unroll
@@ -786,17 +791,64 @@ __global__ void __launch_bounds__(LR_THREADS) rows_listed_kernel(ListedArgs a)
             bool packed = live && key >= sx_ex_rows(a.exact);
             long long off = packed ? sx_row_at(key, a.exact, kvDim, a.hkv) : -1;
             rowOf[threadIdx.x] = off;
-            headOf[threadIdx.x] = packed ? reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(a.v) + off + sx_head_off(kvDim))[kvh] : 0.f;
+            if (packed)
+            {
+                const unsigned char* row = reinterpret_cast<const unsigned char*>(a.v) + off;
+                float hs = reinterpret_cast<const float*>(row + sx_head_off(kvDim))[kvh];
+                const unsigned char* sc = row + kvDim / 2 + kvh * (D / 16);
+                for (int b = 0; b < D / 16; b++) vScale[threadIdx.x * (LR_THREADS / 16) + b] = e4m3_value(sc[b]) * hs;
+            }
         }
         float s[LR_GMAX];
         #pragma unroll
         for (int h = 0; h < LR_GMAX; h++) s[h] = 0.f;
         if (live)
         {
+            const unsigned char* krow = nullptr;
+            float khs = 0.f;
+            if constexpr (FP4)
+            {
+                if (key >= sx_ex_rows(a.exact))
+                {
+                    krow = reinterpret_cast<const unsigned char*>(a.k) + sx_row_at(key, a.exact, kvDim, a.hkv);
+                    khs = reinterpret_cast<const float*>(krow + sx_head_off(kvDim))[kvh];
+                }
+            }
+            uint4 codes = make_uint4(0, 0, 0, 0);
+            float sc0 = 0.f, sc1 = 0.f;
             for (int c = 0; c < D; c += 8)
             {
                 float kv[8];
-                lr_load8<FP4>(a.k, key, kvh * D + c, kvDim, D, a.exact, kv);
+                if (FP4 && krow)
+                {
+                    // Heads of a multiple of 32: 32 values a 16-byte load, each 16 under one e4m3 scale.
+                    int col = kvh * D + c;
+                    unsigned int w;
+                    float sc;
+                    if ((D & 31) == 0)
+                    {
+                        if ((c & 31) == 0)
+                        {
+                            codes = *reinterpret_cast<const uint4*>(krow + (col >> 1));
+                            sc0 = e4m3_value(krow[kvDim / 2 + (col >> 4)]) * khs;
+                            sc1 = e4m3_value(krow[kvDim / 2 + (col >> 4) + 1]) * khs;
+                        }
+                        int part = (c >> 3) & 3;
+                        w = part == 0 ? codes.x : part == 1 ? codes.y : part == 2 ? codes.z : codes.w;
+                        sc = part < 2 ? sc0 : sc1;
+                    }
+                    else
+                    {
+                        w = *reinterpret_cast<const unsigned int*>(krow + (col >> 1));
+                        sc = e4m3_value(krow[kvDim / 2 + (col >> 4)]) * khs;
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++) kv[i] = e2m1[(w >> (4 * i)) & 15u] * sc;
+                }
+                else
+                {
+                    lr_load8<FP4>(a.k, key, kvh * D + c, kvDim, D, a.exact, kv);
+                }
                 #pragma unroll
                 for (int i = 0; i < 8; i++)
                 {
@@ -856,10 +908,9 @@ __global__ void __launch_bounds__(LR_THREADS) rows_listed_kernel(ListedArgs a)
                     long long off = rowOf[jj];
                     if (off >= 0)
                     {
-                        const unsigned char* row = reinterpret_cast<const unsigned char*>(a.v) + off;
                         int col = kvh * D + c;
-                        float2 f = e2m1x2_value(row[col >> 1]);
-                        vv = ((col & 1) ? f.y : f.x) * (e4m3_value(row[kvDim / 2 + (col >> 4)]) * headOf[jj]);
+                        unsigned int code = (reinterpret_cast<const unsigned char*>(a.v)[off + (col >> 1)] >> ((col & 1) << 2)) & 15u;
+                        vv = e2m1[code] * vScale[jj * (LR_THREADS / 16) + (c >> 4)];
                     }
                     else
                     {
@@ -897,14 +948,15 @@ __global__ void __launch_bounds__(LR_THREADS) rows_listed_kernel(ListedArgs a)
 /// Prompt attention of one sequence's chunk under block lists (sel [rows x topK] as
 /// amqe_index_select writes it), rows at pos0..: each row over its own listed keys and tail
 /// (see above). No scratch and no wait. Returns -200 for a geometry it does not take (more
-/// than LR_GMAX query heads a KV head, heads wider than LR_THREADS or not a multiple of 8, or
+/// than LR_GMAX query heads a KV head, heads wider than LR_THREADS or not a multiple of 8 (16 for
+/// an NVFP4 or FP16 cache), or
 /// rows that see the rows after them): the caller then takes another path.
 AMQE_EXPORT int amqe_block_rows_listed(Engine* e, const float* q, const float* kCache, const float* vCache,
     const float* gate, float* out, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int exact,
     const int* sel, int topK, int ratio)
 { AMQL_BIND_DEVICE();
     if (rows < 1 || hkv < 1 || hq % hkv != 0 || d < 1 || topK < 1 || ratio < 1) return -100;
-    if (e->reach || hq / hkv > LR_GMAX || d > LR_THREADS || d % 8 != 0) return -200;
+    if (e->reach || hq / hkv > LR_GMAX || d > LR_THREADS || d % (e->kvFp4 ? 16 : 8) != 0) return -200;
     ListedArgs a{ q, kCache, vCache, gate, out, pos0, hq, hkv, d, exact, scale, softcap, sel, topK, ratio };
     size_t smem = (size_t)(d + LR_KEYS) * LR_GMAX * sizeof(float);
     if (e->kvFp4)
