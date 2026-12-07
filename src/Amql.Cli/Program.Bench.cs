@@ -78,7 +78,7 @@ internal static partial class Program
 
         // Warm-up: loads the weights and compiles the kernels.
         // --profile-at reads its own sequences: a short warm-up keeps the main sequence's cache small.
-        RunOnce(session, HasOption(args, "--profile-at") || HasOption(args, "--compare-dense") ? prompt[..Math.Min(prompt.Length, 2048)] : prompt,
+        RunOnce(session, HasOption(args, "--profile-at") || HasOption(args, "--compare-dense") || HasOption(args, "--logits-out") ? prompt[..Math.Min(prompt.Length, 2048)] : prompt,
             Math.Min(steps, 4), out _, out _);
         Console.WriteLine($"bench:     {plan.Layers.Count} layers, hidden {plan.HiddenSize}, " +
                           $"{ComputeBudget.Describe()}, load + warm-up {load.Elapsed.TotalSeconds:F1}s");
@@ -103,6 +103,11 @@ internal static partial class Program
         if (HasOption(args, "--compare-dense"))
         {
             CompareDense(session, prompt, steps);
+            return 0;
+        }
+        if (OptionValue(args, "--logits-out") is { } logitsOut)
+        {
+            DumpLogits(session, prompt, steps, logitsOut, OptionValue(args, "--forced"));
             return 0;
         }
 
@@ -471,6 +476,31 @@ internal static partial class Program
         }
         Console.WriteLine($"compare:   listed from {saved} vs dense mask, {prompt.Length}-token prompt: {agreed} of {listed.Count} greedy tokens agree, " +
                           $"max logit diff {worst:G3} ({worstRel:P3} of the largest logit)");
+    }
+
+    /// <summary>
+    /// <c>--logits-out file [--forced tokens-file]</c>: the prompt's last row of logits and each
+    /// step's, as raw f32 rows, and the tokens fed (<c>file.tokens</c>, one a line). With
+    /// <c>--forced</c> the steps feed that file's tokens, so two runs under different settings
+    /// (a prompt chunk size, an attention path) can be compared row by row.
+    /// </summary>
+    private static void DumpLogits(DecodeSession session, int[] prompt, int steps, string path, string? forcedPath)
+    {
+        int[]? forced = forcedPath is null ? null : File.ReadAllLines(forcedPath).Where(l => l.Length > 0).Select(int.Parse).ToArray();
+        session.Reset();
+        using var output = File.Create(path);
+        var fed = new List<int>();
+        var row = session.Prefill(prompt).FirstRow().ToArray();
+        output.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(row.AsSpan()));
+        for (int i = 0; i < steps; i++)
+        {
+            int next = forced is not null && i < forced.Length ? forced[i] : ArgMax(row);
+            fed.Add(next);
+            row = session.Step(next).FirstRow().ToArray();
+            output.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(row.AsSpan()));
+        }
+        File.WriteAllLines(path + ".tokens", fed.Select(t => t.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        Console.WriteLine($"logits:    {steps + 1} rows of {row.Length} to {path}");
     }
 
     /// <summary>One request: prefill, then greedy steps. Returns FNV-1a over
