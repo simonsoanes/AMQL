@@ -58,7 +58,7 @@ what makes larger chunks pay**, roughly halving per-token expert traffic.
 | 2 | Dense FP4 decode cache, budgeted with a device reserve (`AMQE_DENSE_CACHE_MB`) | **shipped on** |
 | 3 | PDL on FP4 prompt passes only (decode keeps it off — measured loss there) | **shipped on** |
 | 4 | Shared passes: head + logits download only when a prompt completes in the pass | **shipped on** |
-| 5 | Fused one-launch hyper read for ≤8 rows | opt-in (`AMQL_HYPER_FUSED=1`): correct but slower at scale (1 SM) |
+| 5 | Hyper read for ≤8 rows in two multi-block launches (was: one block a row, slower) | **shipped on** (`AMQL_HYPER_FUSED=0` off); see "Decode: the gated read in two launches" |
 | 6a | Router top-k by argmax rounds (was O(E²)) | **shipped on** |
 | 6b | Inject dot kernel for prompt rows | opt-in (`AMQL_HYPER_INJECT=1`): diverges at width 8192, under investigation |
 | 7 | PLE gather overlap: hash at pass start + event mark, host read overlaps layers 0–1 | **shipped on** |
@@ -180,12 +180,11 @@ alone ≈ +2.6 tok/s). Prefill gain is the dense cache + prefill PDL at chunk
 
 **Two experiments kept opt-in, not shipped on:**
 
-- *Fused one-launch decode read* (`AMQL_HYPER_FUSED=1`): correct — greedy decode
+- *Fused one-launch decode read* (then `AMQL_HYPER_FUSED=1`): correct — greedy decode
   matches the seven-launch path token for token on the real 35B — but **slower**
   there (tg64 ≈ 30 vs 87 tok/s). One block a row puts the down/up GEMVs on a
-  single SM; the seven-launch path spreads them over many. The launch-count
-  saving does not pay for the lost parallelism on a 170-SM GPU. It needs a
-  multi-block, grid-synced design to win.
+  single SM; the seven-launch path spreads them over many. **Replaced** (2026-12-07)
+  by the two-launch multi-block read below, which ships on.
 - *Inject dot kernel* (`AMQL_HYPER_INJECT=1`): matches the tiny fixtures but
   diverges from the cuBLAS GEMM on the real 35B at width 8192 (the
   real-container shared-prefill test catches a ~5% logit drift on long prompts).
@@ -228,3 +227,95 @@ indexed attention and a *multi-block* hyper read, not bigger chunks.
   bit-identical and zoo-validated for `gemma4-moe`. Worth a separate look. Note
   the managed reference for a 26B model took ~47 GiB of managed heap (67 GiB
   process) — do not run `--compare` on large models unattended on a shared box.
+## Decode: the gated read in two launches (2026-12-07)
+
+### Where a decode step's time goes
+
+Measured with Nsight Systems on the captured step (`nsys profile -t cuda
+--cuda-graph-trace=node`, `bench --prompt-tokens 512 --steps 64 --text corpus.txt`,
+`AMQL_NGRAM_FORMAT=q8`), per step over the last 60 steps. Tracing slows the step
+(~7.2 ms against 6.8 ms untraced).
+
+| | Seven-launch read | Two-launch read |
+|---|---|---|
+| step, first kernel to last | 7.19 ms | 6.40 ms |
+| kernels | 1,199 | 796 |
+| kernel time, summed | 6.29 ms | 5.62 ms |
+| gaps between kernels | 0.91 ms | 0.79 ms |
+
+**The step is not launch-bound**: kernels run for ~88% of it, the gaps between them
+are ~0.8 µs each. The weights a token reads (~2.5–2.8 GB: the BF16 head ~1 GB, the
+BF16 hyper weights ~0.65 GB, dense FP4 ~0.8 GB, eight experts and the shared expert a
+layer ~0.3 GB) would take ~1.6 ms at the GEMV's 1.65 TB/s, so the time is in kernels
+that run well below bandwidth, not in launches. The largest, by summed time on the
+seven-launch path:
+
+| Kernel | per step | count | each |
+|---|---|---|---|
+| dense GEMV (`gemv_kernel`, all shapes; 242 of the 415 were the hyper read's) | 2.91 ms | 415 | 7.0 µs |
+| **router** (`moe_route_kernel`) | **1.14 ms** | 40 | 28.6 µs |
+| expert mix + GEMV | 0.92 ms | 80 | |
+| hyper read's other kernels (grouped norm, act, gated mean) | 0.39 ms | 326 | |
+| block attention | 0.27 ms | 10 | 26.7 µs |
+| GDN scan | 0.21 ms | 30 | 7.0 µs |
+
+The hyper read was ~1.5 ms of kernel time a step (its three GEMVs and four small
+kernels at 81 sites: 40 layers × 2 and the final mixer). The **router is the next
+target outside the hyper path**: it runs one block a row, so at decode one SM streams
+the whole 256 × 2048 BF16 router (1 MB) — 29 µs where a multi-block GEMV would take
+~1–2 µs, ~1.1 ms a step (`amql_moe.cu`, not changed here).
+
+### The two-launch read
+
+`amqe_hyper_read` (`amql_hyper.cu`), for 1–8 rows (decode, batch decode, verify):
+
+1. **down + inject, split by stream.** A block takes RW output rows (default 2,
+   `AMQL_HYPER_RW`) and one stream's `h` columns; the grouped RMS norm is fused into the
+   dot loop as the engine fuses an RMS norm (each warp sums x² and w·x·(g+off)), and the
+   block writes one partial per (row, output, stream) plus each stream's Σx² to scratch.
+   The four inject rows ride along as extra outputs. 520 blocks at one row.
+2. **up + gated mean.** Each block first finishes the down projection from the partials
+   (Σ_s rsqrt(ss_s/h+eps)·dot_s, silu(/S)) into shared memory, block 0 writing the
+   write gates; then a warp a hidden column, its lanes split by stream, so the S gates of
+   a column meet in one warp and the gated mean is the epilogue.
+
+Opt-in (`AMQL_HYPER_FUSED_WRITE=1`): the mixer's gated write, which comes just before
+the FFN's read, rides in it — launch 1 reads x + branch·inject for its sums and launch 2
+(whose warps own a column of every stream) stores the same values into x. Bit-identical
+to the separate write (the bench checksum does not move), but it saves one 0.75 µs
+launch at 40 sites and measured no faster: tg128 163.1 tok/s apart against 163.0 fused,
+alternated twice on a busier machine (each best of 3). Left off.
+
+Each output's sum order depends on the shape only, never on the row count, so verify
+rows equal one-row decode. Against the seven-launch path the products are the same in
+another order.
+
+Traced, the hyper read is now 4.6 µs (down) + 4.2 µs (up) a site, ~0.71 ms a step,
+against ~1.5 ms; both kernels run at ~0.9–1 TB/s on 4 MB of BF16 each.
+
+### Results (RTX 5090, idle, under the machine's heavy-job lock, best of 3)
+
+`bench Qwen4-35B-A3B-nvfp4-gptq --prompt-tokens 512 --steps 128 --text corpus.txt`,
+`AMQL_NGRAM_FORMAT=q8` (pinned Q8 table; the table's form does not change decode speed):
+
+| | `AMQL_HYPER_FUSED=0` (seven launches) | two launches |
+|---|---|---|
+| tg128 | 148.4 tok/s (6.74 ms) | 166.4 tok/s (6.01 ms) |
+| batch 1 / 2 / 4 / 8 (tok/s total) | 148.7 / 246.6 / 373.5 / 397.8 | 166.9 / 274.6 / 394.1 / 451.7 |
+| verify, MTP drafts 1 / 3 / 7 (ms a verify) | 8.10 / 10.97 / 20.66 | 7.43 / 10.34 / 18.59 |
+| MTP, drafts paced (`draft auto`) | 153.5 tok/s | 162.0 tok/s |
+| checksum | `9e9de576dbd38cfb` (unchanged from before this work) | `fbf6212a7efddd33` |
+
+Correctness: greedy decode over 128 steps after the 512-token corpus prompt gives the
+seven-launch path's tokens exactly (worst logit drift 5.1e-5 of the peak logit;
+`Few_Rows_Hyper_Read_Decodes_The_Same_Tokens_On_A_Real_Container`, run with
+`AMQL_HYPER_READ_CONTAINER`); the draft bench's replies are the same hash on both paths
+and every draft count gives plain decode's 128 tokens. Parity suites (`HyperEngineTests`
+incl. the new `Engine_Few_Rows_Hyper_Read_Matches_Seven_Launches` over 1–8 prompt rows,
+steps, a batch and a 4-row verify; `BatchedSpeculationTests`, `GpuEngineTests`,
+`SharedPrefillTests`, `QuantisedCheckpointTests`, `Qwen4MtpTests`, `Fp4EngineTests`,
+`TensorParallelHyperTests`): 96/96. Prompts (more than 8 rows) keep the seven-launch
+path and its numerics.
+
+The inject dot kernel (`AMQL_HYPER_INJECT=1`, prompt rows) is not used by this work and
+stays opt-in; its divergence at width 8192 is still not found.
