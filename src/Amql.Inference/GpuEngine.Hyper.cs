@@ -17,12 +17,16 @@ public sealed partial class GpuEngine
     /// <summary>The residual's stream count (1 without a gated residual) and width.</summary>
     private int _streams = 1, _resWidth;
 
-    // The fused one-launch decode read is opt-in (AMQL_HYPER_FUSED=1). It is correct
-    // (greedy decode matches the seven-launch path on the real 35B) but SLOWER there:
-    // one block a row puts the down/up GEMVs on a single SM, where the seven-launch
-    // path spreads them over many. tg64 30 tok/s fused vs 87 seven-launch on a 5090.
-    // It needs a multi-block (grid-synced) design to win; kept for that work.
-    private static readonly bool HyperFusedRead = Environment.GetEnvironmentVariable("AMQL_HYPER_FUSED") == "1";
+    // A step's few rows (decode, batch decode, a verify's drafts) read in two
+    // multi-block launches instead of seven (amql_hyper.cu): the norm fused into the
+    // down projection, the inject rows riding along, the gated mean in the up
+    // projection's epilogue. AMQL_HYPER_FUSED=0 runs the seven-launch path.
+    internal static bool HyperFusedRead { get; set; } = Environment.GetEnvironmentVariable("AMQL_HYPER_FUSED") != "0";
+
+    // The mixer's gated write riding in the FFN's two-launch read is opt-in
+    // (AMQL_HYPER_FUSED_WRITE=1): bit-identical, but no measurable gain on the real
+    // 35B (163.1 vs 163.0 tok/s, a launch of 0.75 µs at 40 sites a step).
+    internal static bool HyperFusedWrite { get; set; } = Environment.GetEnvironmentVariable("AMQL_HYPER_FUSED_WRITE") == "1";
 
     // The write-gate dot kernel is opt-in (AMQL_HYPER_INJECT=1): it matches the tiny
     // fixtures but diverges from the cuBLAS GEMM on the real 35B at width 8192 (the
@@ -33,6 +37,7 @@ public sealed partial class GpuEngine
     // The hyper read's scratch: the grouped-normed streams, the up-projection's
     // gates, the low-rank mix and the per-stream write gates.
     private IntPtr _hyNormed, _hyGates, _hyMix, _hyInj;
+    private long _hyGatesFloats;   // _hyGates' size: the two-launch read's scratch
     private int _maxLowrank;
 
     /// <summary>The final read in place of the final norm, or null.</summary>
@@ -71,12 +76,19 @@ public sealed partial class GpuEngine
     /// The gated read: normalise each stream, gate it with a low-rank mix of all
     /// of them, and average into one hidden-wide row in <paramref name="read"/>.
     /// With an inject weight, also the per-stream write gates in <paramref name="inject"/>.
+    /// With <paramref name="branch"/>, the gated write before it first
+    /// (<c>x_s += branch · inject_s</c>, the old gates), fused into the read where it can be.
     /// </summary>
-    private void HyperRead(HyperDevice h, IntPtr x, int rows, IntPtr read, IntPtr inject)
+    private void HyperRead(HyperDevice h, IntPtr x, int rows, IntPtr read, IntPtr inject, IntPtr branch = default)
     {
         int streams = h.Streams, hidden = _hidden, width = streams * hidden;
-        // A step's few rows: the whole read in one launch (amql_hyper.cu), the
-        // seven below as one kernel. A shape it does not take falls through.
+        // A step's few rows: the whole read in two launches (amql_hyper.cu), the
+        // seven below as two GEMVs. A shape they do not take falls through.
+        if (branch != IntPtr.Zero && !HyperFusedWrite)
+        {
+            HyperWrite(x, branch, inject, rows);
+            branch = IntPtr.Zero;
+        }
         if (rows <= 8 && HyperFusedRead)
         {
             int rc = Native.amqe_hyper_read(_engine, x, width, rows, streams, hidden, h.Lowrank,
@@ -84,7 +96,7 @@ public sealed partial class GpuEngine
                 h.Down.Ptr, h.Down.Type, h.Down.Scales, h.Down.RowScale,
                 h.Up.Ptr, h.Up.Type, h.Up.Scales, h.Up.RowScale,
                 h.Inject?.Ptr ?? IntPtr.Zero, h.Inject?.Type ?? -1, h.Inject?.Scales ?? IntPtr.Zero, h.Inject?.RowScale ?? IntPtr.Zero,
-                read, inject);
+                read, inject, branch, _hyGates, _hyGatesFloats);
             if (rc == 0)
             {
                 return;
@@ -93,6 +105,10 @@ public sealed partial class GpuEngine
             {
                 Check(rc, "hyper read");
             }
+        }
+        if (branch != IntPtr.Zero)
+        {
+            HyperWrite(x, branch, inject, rows);
         }
         Check(Native.amqe_norm_grouped(_engine, x, width, _hyNormed, width, rows, width, hidden,
             h.NormW, h.NormOff, h.NormEps), "hyper norm");

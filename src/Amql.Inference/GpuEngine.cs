@@ -314,6 +314,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 _hyNormed = Alloc(rows * _resWidth * 4);
                 _hyGates = Alloc(rows * _resWidth * 4);
+                _hyGatesFloats = (long)rows * _resWidth;
                 _hyMix = Alloc(rows * Math.Max(1, _maxLowrank) * 4);
                 _hyInj = Alloc(rows * _streams * 4);
             }
@@ -3554,12 +3555,12 @@ public sealed partial class GpuEngine : IDisposable
 
         if (l.MixerHc is not null)
         {
-            HyperWrite(_x, _branch, _hyInj, rows);
             if (l.FfnHc is null)
             {
+                HyperWrite(_x, _branch, _hyInj, rows);
                 return;
             }
-            HyperRead(l.FfnHc, _x, rows, _hn, _hyInj);
+            HyperRead(l.FfnHc, _x, rows, _hn, _hyInj, branch: _branch);   // the mixer's write, then the FFN's read
         }
         else if (!mixerDirect)
         {
@@ -4901,7 +4902,7 @@ public sealed partial class GpuEngine : IDisposable
             IntPtr down, int downType, IntPtr downScales, IntPtr downRowScale,
             IntPtr up, int upType, IntPtr upScales, IntPtr upRowScale,
             IntPtr inject, int injectType, IntPtr injectScales, IntPtr injectRowScale,
-            IntPtr read, IntPtr injectOut);
+            IntPtr read, IntPtr injectOut, IntPtr branch, IntPtr scratch, long scratchFloats);
         [DllImport(Lib)]
         public static extern int amqe_hyper_inject(IntPtr e, IntPtr normed, long ldn, int rows, int streams, int hidden,
             IntPtr w, int wType, IntPtr scales, IntPtr rowScale, IntPtr output);

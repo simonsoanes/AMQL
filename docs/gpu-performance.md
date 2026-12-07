@@ -137,6 +137,11 @@ here are for one RTX 5090 and an NVFP4 GPTQ container
   (`--ngram-pin auto`). Decode went from 95 tok/s (the host reading the rows each pass)
   to 155. `--ngram-format q8|nvfp4` shrinks the pinned copy to 21.5 or 11.9 GiB at the
   same speed.
+- **The gated residual's read runs as two multi-block launches** for a step's few rows,
+  where it took seven: decode 148 to 166 tok/s (`--ngram-format q8`, tg128 after pp512;
+  [nvfp4-moe-perf.md](nvfp4-moe-perf.md#decode-the-gated-read-in-two-launches-2026-12-07)).
+  A traced step is ~88% kernel time: what is left is kernels below bandwidth (the
+  one-block router is the largest), not launches.
 - **Routed experts are read at 4 bits** by a fused FP4 tensor-core GEMM that decodes
   each weight tile into shared memory: a 512-row chunk's experts take 34 ms instead of 84.
 - **Block-sparse prompt attention** runs through cuBLAS with each row masked to its

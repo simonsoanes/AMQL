@@ -85,164 +85,368 @@ AMQE_EXPORT int amqe_hyper_mix(Engine* e, const float* normed, const float* gate
     return ok(cudaGetLastError());
 }
 
-// ── the whole gated read, one launch, for a step's few rows ────────────────
+// ── the whole gated read for a step's few rows: two multi-block launches ───
 //
 // norm → down → silu(/S) → up → (inject → 2·sigmoid(/S)) → gated mean, the
-// seven launches above as one kernel: a block a row, 1024 threads. The normed
-// streams and the gates sit in shared memory (2·width·4 bytes, over the static
-// limit: opted in), the low-rank mix beside them. Decode and verify rows take
-// this; a prompt's many rows keep the cuBLAS path. The sums are the same
-// products in a different order, to rounding.
+// seven launches above as two GEMVs spread over the whole device:
+//
+//  1. down (+ inject), split by stream: a block takes RW output rows and one
+//     stream's h columns, its eight warps striding over them. The grouped norm
+//     is fused the way the engine fuses an RMS norm: each warp sums x² and the
+//     weight·x·(normW + off) products over its own columns, and the block
+//     leaves one partial dot per (row, output, stream) and each stream's Σx² in
+//     scratch. Nothing is staged and nothing waits on a norm pass; a block
+//     reads only its stream's slice of x and of the norm weight. The inject
+//     projection's S rows read the same normed row, so they ride along as the
+//     last outputs.
+//  2. up + gated mean: every block first finishes the down projection from
+//     the partials (Σ_s rsqrt(ss_s/h + eps)·dot_s, then silu(·/S)) into shared
+//     memory — block 0 also writes the write gates, 2·sigmoid(·/S). Then a warp
+//     a hidden column i, its lanes split by stream (32/S lanes each) over the
+//     S up rows s·h + i, so the S gates of column i meet in one warp; the mean
+//     Σ_s sigmoid(gate)·normed / S is its epilogue.
+//
+// The gated write that comes just before a read (the mixer's, before the FFN's
+// read) can ride along: launch 1 reads x_s + branch · inject_s in place of x
+// and copies the old gates, and launch 2, whose warps own a column of every
+// stream, forms the same sums and stores them into x. No launch both reads and
+// writes x across blocks.
+//
+// Each output's sum is the same for any row count (the split and order depend
+// on the shape alone), so a verify's rows match one-row decode. The products
+// are the managed path's in another order: equal to rounding.
 
-template <typename WT>
-__global__ void __launch_bounds__(1024) hyper_read_kernel(const float* x, long long ldx,
-    int streams, int hidden, int lowrank, const float* normW, float normOff, float normEps,
-    const WT* down, const unsigned char* downScales, const float* downRowScale,
-    const WT* up, const unsigned char* upScales, const float* upRowScale,
-    const WT* inject, const unsigned char* injectScales, const float* injectRowScale,
-    float* read, float* injectOut)
+constexpr int HR_WARPS = 8;
+
+struct HyperReadArgs
 {
-    pdl_enter();
-    extern __shared__ float sm[];
-    float* normed = sm;                       // [streams·hidden]
-    float* gates = normed + streams * hidden; // [streams·hidden]
-    float* mix = gates + streams * hidden;    // [lowrank]
-    float* ss = mix + lowrank;                // [streams]
-    float* injRaw = ss + streams;             // [streams]
-    float* inv = injRaw + streams;            // [streams]
-    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int width = streams * hidden;
-    const float* xr = x + (long long)r * ldx;
-    const int S = streams;
-    if (tid < S) { ss[tid] = 0.f; injRaw[tid] = 0.f; }
-    __syncthreads();
-    // Per-stream sum of squares: a warp reduces its lanes' share, one atomic a warp.
-    for (int s = 0; s < S; s++)
+    const float* x; long long ldx;
+    int streams, hidden, lowrank, outs;
+    const float* normW; float normOff, normEps;
+    const void* down; const unsigned char* downScales; const float* downRowScale;
+    const void* up; const unsigned char* upScales; const float* upRowScale;
+    const void* inject; const unsigned char* injectScales; const float* injectRowScale;
+    const float* branch;   // with the gated write fused in: x_s + branch · inject_s is read, and launch 2 stores it
+    float* xw;             // x, written back by launch 2 (with branch)
+    float* injectIn;       // the write gates the fused write uses (launch 1 copies them for launch 2)
+    float* part;       // [rows, outs, streams] partial dots, [rows, streams] Σx², [rows, streams] old gates
+    float* read;       // [rows, hidden]
+    float* injectOut;  // [rows, streams]
+};
+
+template <typename WT, int R, int RW>
+__global__ void __launch_bounds__(256) hyper_down_kernel(HyperReadArgs a)
+{
+    __shared__ float part[HR_WARPS][RW][R];
+    __shared__ float partSs[HR_WARPS][R];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int S = a.streams, h = a.hidden, L = a.lowrank, width = S * h, outs = a.outs;
+    const int s = blockIdx.x % S, jb = (blockIdx.x / S) * RW;
+    const long long rowBytes = WTraits<WT>::rowBytes(width);
+    bool live[RW];
+    #pragma unroll
+    for (int q = 0; q < RW; q++) live[q] = jb + q < outs;
+    pdl_trigger();
+    // The weights are never written: pull this block's slice of its rows into
+    // L2 while the kernel before is still finishing.
+    #pragma unroll
+    for (int q = 0; q < RW; q++)
     {
-        float part = 0.f;
-        for (int c = s * hidden + tid; c < (s + 1) * hidden; c += blockDim.x)
-        {
-            const float v = xr[c];
-            part += v * v;
-        }
-        part = warp_sum(part);
-        if (lane == 0) atomicAdd(&ss[s], part);
+        if (!live[q]) continue;
+        const int j = jb + q;
+        const char* base = (j < L ? reinterpret_cast<const char*>(a.down) + (long long)j * rowBytes
+                                  : reinterpret_cast<const char*>(a.inject) + (long long)(j - L) * rowBytes)
+                         + WTraits<WT>::rowBytes(s * h);
+        const long long sliceBytes = WTraits<WT>::rowBytes(h);
+        for (long long off = (long long)threadIdx.x * 128; off < sliceBytes; off += 128LL * blockDim.x)
+            AMQL_PREFETCH_L2(base + off);
     }
-    __syncthreads();
-    if (tid < S) inv[tid] = rsqrtf(ss[tid] / hidden + normEps);
-    __syncthreads();
-    for (int c = tid; c < width; c += blockDim.x)
-        normed[c] = xr[c] * inv[c / hidden] * (normW[c] + normOff);
-    __syncthreads();
-    // down: a warp an output, the dot over the normed row in shared memory.
-    for (int l = warp; l < lowrank; l += blockDim.x >> 5)
+    pdl_wait();
+
+    float acc[RW][R], ssq[R];
+    #pragma unroll
+    for (int r = 0; r < R; r++)
     {
-        float dot = 0.f;
-        for (int c = lane * 8; c < width; c += 256)
+        ssq[r] = 0.f;
+        #pragma unroll
+        for (int q = 0; q < RW; q++) acc[q][r] = 0.f;
+    }
+    const int c1 = (s + 1) * h;
+    #pragma unroll 2
+    for (int c = s * h + (warp * 32 + lane) * 8; c < c1; c += 32 * 8 * HR_WARPS)
+    {
+        float wv[RW][8];
+        #pragma unroll
+        for (int q = 0; q < RW; q++)
         {
-            float wv[8];
-            loadw(down, downScales, (long long)l * width + c, wv);
+            const int j = jb + q;
+            if (live[q])
+            {
+                if (j < L) loadw(static_cast<const WT*>(a.down), a.downScales, (long long)j * width + c, wv[q]);
+                else loadw(static_cast<const WT*>(a.inject), a.injectScales, (long long)(j - L) * width + c, wv[q]);
+            }
+            else
+            {
+                #pragma unroll
+                for (int i = 0; i < 8; i++) wv[q][i] = 0.f;
+            }
+        }
+        const float4 n0 = *reinterpret_cast<const float4*>(a.normW + c);
+        const float4 n1 = *reinterpret_cast<const float4*>(a.normW + c + 4);
+        const float g[8] = { n0.x + a.normOff, n0.y + a.normOff, n0.z + a.normOff, n0.w + a.normOff,
+                             n1.x + a.normOff, n1.y + a.normOff, n1.z + a.normOff, n1.w + a.normOff };
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+        {
+            const float4* xp = reinterpret_cast<const float4*>(a.x + (long long)r * a.ldx + c);
+            const float4 x0 = xp[0], x1 = xp[1];
+            float xv[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+            if (a.branch)
+            {
+                // The gated write before this read: x_s + branch · inject_s.
+                const float4* bp = reinterpret_cast<const float4*>(a.branch + (long long)r * h + (c - s * h));
+                const float4 b0 = bp[0], b1 = bp[1];
+                const float bv[8] = { b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w };
+                const float gi = a.injectIn[(long long)r * S + s];
+                #pragma unroll
+                for (int i = 0; i < 8; i++) xv[i] = fmaf(bv[i], gi, xv[i]);
+            }
+            float t = ssq[r];
             #pragma unroll
-            for (int i = 0; i < 8; i++) dot = fmaf(wv[i], normed[c + i], dot);
-        }
-        dot = warp_sum(dot);
-        if (lane == 0)
-        {
-            const float rs = downRowScale ? downRowScale[l] : 1.f;
-            mix[l] = silu(dot * rs / S);
-        }
-    }
-    __syncthreads();
-    // up: a thread its columns' gates, the dot over the mix in shared memory.
-    for (int c = tid; c < width; c += blockDim.x)
-    {
-        float dot = 0.f;
-        for (int l = 0; l < lowrank; l += 8)
-        {
-            float wv[8];
-            loadw(up, upScales, (long long)c * lowrank + l, wv);
+            for (int i = 0; i < 8; i++) t = fmaf(xv[i], xv[i], t);
+            ssq[r] = t;
             #pragma unroll
-            for (int i = 0; i < 8; i++) dot = fmaf(wv[i], mix[l + i], dot);
+            for (int q = 0; q < RW; q++)
+            {
+                float d = acc[q][r];
+                #pragma unroll
+                for (int i = 0; i < 8; i++) d = fmaf(wv[q][i], xv[i] * g[i], d);
+                acc[q][r] = d;
+            }
         }
-        const float rs = upRowScale ? upRowScale[c] : 1.f;
-        gates[c] = dot * rs;
+    }
+    #pragma unroll
+    for (int r = 0; r < R; r++)
+    {
+        ssq[r] = warp_sum(ssq[r]);
+        #pragma unroll
+        for (int q = 0; q < RW; q++) acc[q][r] = warp_sum(acc[q][r]);
+    }
+    if (lane == 0)
+    {
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+        {
+            partSs[warp][r] = ssq[r];
+            #pragma unroll
+            for (int q = 0; q < RW; q++) part[warp][q][r] = acc[q][r];
+        }
     }
     __syncthreads();
-    // inject: the write gates, a warp-reduced dot per stream over the WHOLE
-    // width-wide normed row (Inject_s is width-wide, not hidden-wide).
-    if (inject)
+    // The block's partials, its warps added in order: a thread an (output, row).
+    for (int t = threadIdx.x; t < RW * R; t += blockDim.x)
     {
-        for (int s = 0; s < S; s++)
-        {
-            float part = 0.f;
-            for (int c = tid; c < width; c += blockDim.x)
-                part = fmaf(loadw1(inject, injectScales, (long long)s * width + c), normed[c], part);
-            part = warp_sum(part);
-            if (lane == 0) atomicAdd(&injRaw[s], part);
-        }
-        __syncthreads();
-        if (tid < S)
-        {
-            const float rs = injectRowScale ? injectRowScale[tid] : 1.f;
-            injectOut[(long long)r * S + tid] = 2.f * sigmoidf_(injRaw[tid] * rs / S);
-        }
+        const int q = t / R, r = t % R, j = jb + q;
+        if (j >= outs) continue;
+        float d = 0.f;
+        for (int w = 0; w < HR_WARPS; w++) d += part[w][q][r];
+        a.part[((long long)r * outs + j) * S + s] = d;
     }
-    // The gated mean: sigmoid(gate) · normed, summed over the streams.
-    for (int i = tid; i < hidden; i += blockDim.x)
+    if (jb == 0)
     {
-        float acc = 0.f;
-        for (int s = 0; s < S; s++)
-            acc += sigmoidf_(gates[(long long)s * hidden + i]) * normed[(long long)s * hidden + i];
-        read[(long long)r * hidden + i] = acc / S;
+        for (int r = threadIdx.x; r < R; r += blockDim.x)
+        {
+            float ss = 0.f;
+            for (int w = 0; w < HR_WARPS; w++) ss += partSs[w][r];
+            a.part[(long long)R * outs * S + r * S + s] = ss;
+            // The old write gates, for launch 2: block 0 there overwrites them.
+            if (a.branch) a.part[(long long)R * (outs + 1) * S + r * S + s] = a.injectIn[(long long)r * S + s];
+        }
     }
 }
 
-// 0: done; -100: a shape or form this kernel does not take (the caller runs the
-// seven-launch path). inject may be absent (injectType -1).
+template <typename WT, int R>
+__global__ void __launch_bounds__(256) hyper_up_kernel(HyperReadArgs a)
+{
+    extern __shared__ float sm[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int S = a.streams, h = a.hidden, L = a.lowrank, outs = a.outs;
+    float* mixS = sm;                              // [R, lowrank]
+    float* invS = sm + R * L;                      // [R, streams]
+    const int lps = 32 / S;                        // lanes a stream
+    const int s = lane / lps, li = lane % lps;
+    const int i = blockIdx.x * HR_WARPS + warp;    // this warp's hidden column
+    const long long row = (long long)s * h + i;    // its up row in stream s
+    const WT* up = static_cast<const WT*>(a.up);
+    pdl_trigger();
+    if (i < h)
+    {
+        const long long rowBytes = WTraits<WT>::rowBytes(L);
+        const char* base = reinterpret_cast<const char*>(a.up) + row * rowBytes;
+        for (long long off = (long long)li * 128; off < rowBytes; off += 128LL * lps)
+            AMQL_PREFETCH_L2(base + off);
+    }
+    pdl_wait();
+    // The down projection finished: each stream's 1/rms, then the mix.
+    const float* ss = a.part + (long long)R * outs * S;
+    for (int t = threadIdx.x; t < R * S; t += blockDim.x) invS[t] = rsqrtf(ss[t] / h + a.normEps);
+    __syncthreads();
+    for (int t = threadIdx.x; t < R * L; t += blockDim.x)
+    {
+        const int r = t / L, l = t % L;
+        const float* p = a.part + ((long long)r * outs + l) * S;
+        float total = 0.f;
+        for (int st = 0; st < S; st++) total = fmaf(invS[r * S + st], p[st], total);
+        const float rs = a.downRowScale ? a.downRowScale[l] : 1.f;
+        mixS[t] = silu(total * rs / S);
+    }
+    if (blockIdx.x == 0 && a.inject)
+    {
+        for (int t = threadIdx.x; t < R * S; t += blockDim.x)
+        {
+            const int r = t / S, k = t % S;
+            const float* p = a.part + ((long long)r * outs + L + k) * S;
+            float total = 0.f;
+            for (int st = 0; st < S; st++) total = fmaf(invS[r * S + st], p[st], total);
+            const float rs = a.injectRowScale ? a.injectRowScale[k] : 1.f;
+            a.injectOut[(long long)r * S + k] = 2.f * sigmoidf_(total * rs / S);
+        }
+    }
+    __syncthreads();
+    if (i >= h) return;
+    float dot[R];
+    #pragma unroll
+    for (int r = 0; r < R; r++) dot[r] = 0.f;
+    #pragma unroll 4
+    for (int l = li * 8; l < L; l += 8 * lps)
+    {
+        float wv[8];
+        loadw(up, a.upScales, row * L + l, wv);
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+        {
+            const float* m = mixS + r * L + l;
+            float d = dot[r];
+            #pragma unroll
+            for (int k = 0; k < 8; k++) d = fmaf(wv[k], m[k], d);
+            dot[r] = d;
+        }
+    }
+    // Within a stream's lanes: its gate. Across the streams: the mean.
+    const float rs = a.upRowScale ? a.upRowScale[row] : 1.f;
+    const float nw = a.normW[row] + a.normOff;
+    #pragma unroll
+    for (int r = 0; r < R; r++)
+    {
+        float d = dot[r];
+        for (int o = lps >> 1; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        float xv = a.x[(long long)r * a.ldx + row];
+        if (a.branch)
+        {
+            // The fused write, as launch 1 read it; this warp owns column i of every stream.
+            xv = fmaf(a.branch[(long long)r * h + i], a.part[(long long)R * (outs + 1) * S + r * S + s], xv);
+            if (li == 0) a.xw[(long long)r * a.ldx + row] = xv;
+        }
+        const float normed = xv * invS[r * S + s] * nw;
+        float v = li == 0 ? sigmoidf_(d * rs) * normed : 0.f;
+        for (int o = lps; o < 32; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) a.read[(long long)r * h + i] = v / S;
+    }
+}
+
+// Down outputs a block (RW): rw at one or two rows, fewer as the rows'
+// accumulators grow. Each output's sum does not depend on it.
+template <typename WT, int R>
+static void launch_hyper_down(Engine* e, const HyperReadArgs& a, int rw)
+{
+    const int S = a.streams;
+    auto grid = [&](int per) { return (unsigned)(((a.outs + per - 1) / per) * S); };
+    constexpr int RW8 = R <= 2 ? 8 : 2, RW4 = R <= 4 ? 4 : 2;
+    if (rw >= 8 && R <= 2) launch(hyper_down_kernel<WT, R, RW8>, grid(RW8), 256, 0, e->stream, a);
+    else if (rw >= 4 && R <= 4) launch(hyper_down_kernel<WT, R, RW4>, grid(RW4), 256, 0, e->stream, a);
+    else if (rw >= 2) launch(hyper_down_kernel<WT, R, 2>, grid(2), 256, 0, e->stream, a);
+    else launch(hyper_down_kernel<WT, R, 1>, grid(1), 256, 0, e->stream, a);
+}
+
+template <typename WT>
+static void launch_hyper_down_rows(Engine* e, const HyperReadArgs& a, int rows, int rw)
+{
+    switch (rows)
+    {
+        case 1: launch_hyper_down<WT, 1>(e, a, rw); break;
+        case 2: launch_hyper_down<WT, 2>(e, a, rw); break;
+        case 3: launch_hyper_down<WT, 3>(e, a, rw); break;
+        case 4: launch_hyper_down<WT, 4>(e, a, rw); break;
+        case 5: launch_hyper_down<WT, 5>(e, a, rw); break;
+        case 6: launch_hyper_down<WT, 6>(e, a, rw); break;
+        case 7: launch_hyper_down<WT, 7>(e, a, rw); break;
+        default: launch_hyper_down<WT, 8>(e, a, rw); break;
+    }
+}
+
+template <typename WT>
+static void launch_hyper_up_rows(Engine* e, const HyperReadArgs& a, int rows)
+{
+    const unsigned grid = (unsigned)((a.hidden + HR_WARPS - 1) / HR_WARPS);
+    const size_t smem = (size_t)rows * (a.lowrank + a.streams) * sizeof(float);
+    switch (rows)
+    {
+        case 1: launch(hyper_up_kernel<WT, 1>, grid, 256, smem, e->stream, a); break;
+        case 2: launch(hyper_up_kernel<WT, 2>, grid, 256, smem, e->stream, a); break;
+        case 3: launch(hyper_up_kernel<WT, 3>, grid, 256, smem, e->stream, a); break;
+        case 4: launch(hyper_up_kernel<WT, 4>, grid, 256, smem, e->stream, a); break;
+        case 5: launch(hyper_up_kernel<WT, 5>, grid, 256, smem, e->stream, a); break;
+        case 6: launch(hyper_up_kernel<WT, 6>, grid, 256, smem, e->stream, a); break;
+        case 7: launch(hyper_up_kernel<WT, 7>, grid, 256, smem, e->stream, a); break;
+        default: launch(hyper_up_kernel<WT, 8>, grid, 256, smem, e->stream, a); break;
+    }
+}
+
+// 0: done; -100: a shape or form these kernels do not take (the caller runs
+// the seven-launch path). inject may be absent (injectType -1). scratch holds
+// scratchFloats floats, of which rows·(outs + 1)·streams pass between the two
+// launches (outs = lowrank, + streams with inject).
 AMQE_EXPORT int amqe_hyper_read(Engine* e, const float* x, long long ldx, int rows, int streams, int hidden, int lowrank,
     const float* normW, float normOff, float normEps,
     const void* down, int downType, const unsigned char* downScales, const float* downRowScale,
     const void* up, int upType, const unsigned char* upScales, const float* upRowScale,
     const void* inject, int injectType, const unsigned char* injectScales, const float* injectRowScale,
-    float* read, float* injectOut)
+    float* read, float* injectOut, const float* branch, float* scratch, long long scratchFloats)
 { AMQL_BIND_DEVICE();
-    if (rows < 1 || rows > 8 || streams < 1 || streams > 16 || hidden < 32 || hidden % 32 != 0 ||
-        (hidden > 1024 && hidden % 1024 != 0) ||
-        lowrank < 8 || lowrank % 8 != 0 || (streams * hidden) % 8 != 0) return -100;
-    const int threads = hidden < 1024 ? hidden : 1024;
-    if (downType != upType || (inject && injectType != downType)) return -100;
-    if (downType < 0 || downType > 3) return -100;
-    if ((downType >= 2 && (!downScales || !upScales || (inject && !injectScales)))) return -100;
-    const size_t smem = (size_t)(2 * streams * hidden + lowrank + 3 * streams) * sizeof(float);
-    static int most = 0;
-    if (most == 0)
-    {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || most <= 0) most = 48 * 1024;
-        cudaGetLastError();
-    }
-    if (smem > (size_t)most) return -100;
-    static bool attrSet[4] = {};
-    const dim3 grid(rows);
-    #define HYPER_READ_LAUNCH(WT) \
-        do { \
-            if (!attrSet[downType]) { \
-                if (cudaFuncSetAttribute(hyper_read_kernel<WT>, cudaFuncAttributeMaxDynamicSharedMemorySize, most) != cudaSuccess) return ok(cudaGetLastError()); \
-                attrSet[downType] = true; \
-            } \
-            launch(hyper_read_kernel<WT>, grid, threads, smem, e->stream, x, ldx, streams, hidden, lowrank, normW, normOff, normEps, \
-                (const WT*)down, downScales, downRowScale, (const WT*)up, upScales, upRowScale, \
-                (const WT*)inject, injectScales, injectRowScale, read, injectOut); \
-        } while (0)
+    if (rows < 1 || rows > 8 || !(streams == 1 || streams == 2 || streams == 4 || streams == 8)) return -100;
+    if (hidden < 8 || hidden % 8 != 0 || lowrank < 8 || lowrank % 8 != 0 || ldx % 4 != 0) return -100;
+    if (inject && injectType != downType) return -100;
+    if (downType < 0 || downType > 4 || upType < 0 || upType > 4) return -100;
+    // 4-bit and 8-bit rows need their block scales (eight elements never straddle a block).
+    if (downType >= 2 && (!downScales || (inject && !injectScales))) return -100;
+    if (upType >= 2 && !upScales) return -100;
+    const int outs = lowrank + (inject ? streams : 0);
+    if ((long long)rows * (outs + 2) * streams > scratchFloats) return -100;
+    if (branch && !injectOut) return -100;
+    if ((size_t)rows * (lowrank + streams) * sizeof(float) > 48 * 1024) return -100;
+    static int rwEnv = -1;   // AMQL_HYPER_RW=1|2|4|8: down outputs a block at one or two rows (default 2)
+    if (rwEnv < 0) { const char* v = getenv("AMQL_HYPER_RW"); rwEnv = v ? atoi(v) : 2; }
+    HyperReadArgs a{ x, ldx, streams, hidden, lowrank, outs, normW, normOff, normEps,
+                     down, downScales, downRowScale, up, upScales, upRowScale,
+                     inject, injectScales, injectRowScale, branch, const_cast<float*>(x), injectOut, scratch, read, injectOut };
     switch (downType)
     {
-        case 0: HYPER_READ_LAUNCH(__nv_bfloat16); break;
-        case 1: HYPER_READ_LAUNCH(float); break;
-        case 2: HYPER_READ_LAUNCH(Fp4Nv); break;
-        default: HYPER_READ_LAUNCH(Fp4Mx); break;
+        case 0: launch_hyper_down_rows<__nv_bfloat16>(e, a, rows, rwEnv); break;
+        case 1: launch_hyper_down_rows<float>(e, a, rows, rwEnv); break;
+        case 2: launch_hyper_down_rows<Fp4Nv>(e, a, rows, rwEnv); break;
+        case 3: launch_hyper_down_rows<Fp4Mx>(e, a, rows, rwEnv); break;
+        default: launch_hyper_down_rows<Fp8Mx>(e, a, rows, rwEnv); break;
     }
-    #undef HYPER_READ_LAUNCH
+    int rc = ok(cudaGetLastError());
+    if (rc != 0) return rc;
+    switch (upType)
+    {
+        case 0: launch_hyper_up_rows<__nv_bfloat16>(e, a, rows); break;
+        case 1: launch_hyper_up_rows<float>(e, a, rows); break;
+        case 2: launch_hyper_up_rows<Fp4Nv>(e, a, rows); break;
+        case 3: launch_hyper_up_rows<Fp4Mx>(e, a, rows); break;
+        default: launch_hyper_up_rows<Fp8Mx>(e, a, rows); break;
+    }
     return ok(cudaGetLastError());
 }
 
