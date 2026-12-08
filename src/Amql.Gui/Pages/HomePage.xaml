@@ -21,8 +21,10 @@
                 </Border>
                 <Border Style="{StaticResource Card}" Margin="0,0,12,12">
                     <DockPanel>
-                        <Button DockPanel.Dock="Bottom" x:Name="StartButton" Click="OnStart" Style="{DynamicResource AccentButtonStyle}"
-                                HorizontalAlignment="Left" Margin="0,12,0,0" Content="Start server"/>
+                        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,12,0,0">
+                            <Button x:Name="StartButton" Click="OnStart" Style="{DynamicResource AccentButtonStyle}" Content="Start server"/>
+                            <Button Content="Monitor" Click="OnMonitor" Margin="8,0,0,0"/>
+                        </StackPanel>
                         <StackPanel>
                             <TextBlock Text="2  Start the server" FontSize="16" FontWeight="SemiBold"/>
                             <TextBlock x:Name="ServerText" Style="{StaticResource Caption}" Margin="0,6,0,0"/>
@@ -33,7 +35,6 @@
                     <DockPanel>
                         <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,12,0,0">
                             <Button Content="Open playground" Click="OnChat"/>
-                            <Button Content="Monitor" Click="OnMonitor" Margin="8,0,0,0"/>
                             <Button Content="Coding agent" Click="OnCodingAgent" Margin="8,0,0,0"
                                     ToolTip="Run the Ariadne coding agent against one of the server's models"/>
                         </StackPanel>

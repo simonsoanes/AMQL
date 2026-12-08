@@ -5,41 +5,74 @@ using Amql.Gui.Services;
 
 namespace Amql.Gui.Dialogs;
 
-/// <summary>Picks a chat model of this machine's server and a folder, then starts the Ariadne coding agent on them,
+/// <summary>Picks a chat model of this machine's server or a remote one, and a folder, then starts the Ariadne coding agent on them,
 /// downloading Ariadne first (after asking, the first time) when it is not installed.</summary>
 public partial class CodingAgentDialog : Window
 {
     private CancellationTokenSource? _download;
+
+    /// <summary>A server the agent can use: this computer's, or a remote one (Remote is null for local).</summary>
+    private sealed record Target(string Label, RemoteServer? Remote)
+    {
+        public string? Id => Remote?.Settings.Id;
+        public bool Available => Remote is not null || ServerController.Instance.IsRunning;
+        public string BaseUrl => Remote?.Settings.Url ?? ServerController.Instance.BaseUrl;
+        public string ApiKey => Remote is null ? ServerController.Instance.ApiKey : Remote.Key ?? "";
+    }
 
     public CodingAgentDialog()
     {
         InitializeComponent();
         FolderBox.Text = AppSettings.Current.Ariadne.Folder ?? "";
         StartButton.IsEnabled = false;
-        Loaded += async (_, _) => await LoadModelsAsync();
+        var targets = new List<Target> { new("This computer", null) };
+        targets.AddRange(RemoteServers.All.Select(r => new Target(r.Label, r)));
+        ServerLabel.Visibility = ServerBox.Visibility = targets.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        ServerBox.ItemsSource = targets;
+        var lastId = AppSettings.Current.Ariadne.ServerId;
+        // choosing the server loads its models, once the window is up
+        Loaded += (_, _) => ServerBox.SelectedItem = targets.FirstOrDefault(t => t.Id == lastId) ?? targets[0];
         Closing += (_, _) => _download?.Cancel();
     }
 
-    private async Task LoadModelsAsync()
+    private Target? Selected => ServerBox.SelectedItem as Target;
+
+    private async void OnServerChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        var server = ServerController.Instance;
-        if (!server.IsRunning)
+        if (Selected is { } target)
+        {
+            await LoadModelsAsync(target);
+        }
+    }
+
+    private async Task LoadModelsAsync(Target target)
+    {
+        ModelBox.ItemsSource = null;
+        StartButton.IsEnabled = false;
+        if (!target.Available)
         {
             StatusText.Text = "Start the server first: the agent uses one of its chat models.";
             return;
         }
-        StatusText.Text = "Asking the server for its models…";
+        StatusText.Text = $"Asking {(target.Remote is null ? "the server" : target.Label)} for its models…";
         List<string> chat;
         try
         {
-            var models = await new ServerClient(server.BaseUrl, server.ApiKey).GetModelsAsync();
+            var models = await new ServerClient(target.BaseUrl, target.ApiKey).GetModelsAsync();
             chat = models.Where(m => m.Capabilities.Length == 0 || m.Capabilities.Any(c => c.Contains("chat", StringComparison.OrdinalIgnoreCase)))
                 .Select(m => m.Id).ToList();
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
         {
-            StatusText.Text = $"The server did not answer: {e.Message}";
+            if (Selected == target)
+            {
+                StatusText.Text = $"{target.Label} did not answer: {e.Message}";
+            }
             return;
+        }
+        if (Selected != target)
+        {
+            return; // another server was picked while this one was answering
         }
         var last = AppSettings.Current.Ariadne.Model;
         ModelBox.ItemsSource = chat;
@@ -71,7 +104,7 @@ public partial class CodingAgentDialog : Window
 
     private async void OnStart(object sender, RoutedEventArgs e)
     {
-        if (ModelBox.SelectedItem is not string model || _download is not null)
+        if (ModelBox.SelectedItem is not string model || Selected is not { } target || _download is not null)
         {
             return;
         }
@@ -84,6 +117,7 @@ public partial class CodingAgentDialog : Window
         }
         settings.Model = model;
         settings.Folder = folder;
+        settings.ServerId = target.Id;
         AppSettings.Current.Save();
 
         var exe = AriadneAgent.FindInstalled();
@@ -104,7 +138,7 @@ public partial class CodingAgentDialog : Window
                 AppSettings.Current.Save();
             }
             _download = new CancellationTokenSource();
-            StartButton.IsEnabled = ModelBox.IsEnabled = FolderBox.IsEnabled = false;
+            StartButton.IsEnabled = ModelBox.IsEnabled = FolderBox.IsEnabled = ServerBox.IsEnabled = false;
             try
             {
                 var progress = new Progress<(long Done, long? Total)>(p => StatusText.Text = p.Total is { } t && t > 0
@@ -126,14 +160,13 @@ public partial class CodingAgentDialog : Window
             {
                 _download.Dispose();
                 _download = null;
-                StartButton.IsEnabled = ModelBox.IsEnabled = FolderBox.IsEnabled = true;
+                StartButton.IsEnabled = ModelBox.IsEnabled = FolderBox.IsEnabled = ServerBox.IsEnabled = true;
             }
         }
 
         try
         {
-            var server = ServerController.Instance;
-            AriadneAgent.Launch(exe, server.BaseUrl, server.ApiKey, model, folder);
+            AriadneAgent.Launch(exe, target.BaseUrl, target.ApiKey, model, folder);
             DialogResult = true;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)

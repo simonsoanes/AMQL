@@ -120,6 +120,9 @@ public sealed class AriadneSettings
 
     public string? Model { get; set; }
 
+    /// <summary>The remote server last used (its id), or null for this computer's server.</summary>
+    public string? ServerId { get; set; }
+
     /// <summary>The folder the agent works in.</summary>
     public string? Folder { get; set; }
 }
