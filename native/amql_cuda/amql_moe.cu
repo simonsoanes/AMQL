@@ -2,6 +2,8 @@
 
 #include "amql_engine.h"
 #include <mma.h>
+#include <mutex>
+#include <unordered_map>
 
 // ── MXFP8 weights ──────────────────────────────────────────────────────────
 //
@@ -78,6 +80,69 @@ struct MoeRouteArgs
     const float* inNormW; float inNormOff; float inNormEps; float* normed;
 };
 
+// A row's topK experts and weights from its scores p[experts] (shared, published to the
+// block): softmax, then the picks. The scratch arrays are the kernel's shared memory.
+__device__ __forceinline__ void moe_route_pick(const MoeRouteArgs& a, int r, float* p, float* red, int* pick, float* pickP, float* bv, int* bi)
+{
+    const int E = a.experts;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int WARPS = blockDim.x >> 5;
+    float m = -INFINITY;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) m = fmaxf(m, p[e]);
+    m = block_max(m, red);
+    float sum = 0.f;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) { p[e] = __expf(p[e] - m); sum += p[e]; }
+    sum = block_sum(sum, red);   // its barriers also publish p
+    // Highest first, an earlier expert first among equals: topK rounds of block
+    // argmax over the probabilities, the chosen one masked each round (its value
+    // kept for the weights). The same choice and order as ranking every expert
+    // against every other, at topK·E rather than E·E.
+    for (int k = 0; k < a.topK; k++)
+    {
+        float best = -INFINITY;
+        int bestE = E;
+        for (int e = threadIdx.x; e < E; e += blockDim.x)
+        {
+            const float v = p[e];
+            if (v > best || (v == best && e < bestE)) { best = v; bestE = e; }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oe = __shfl_xor_sync(0xffffffffu, bestE, o);
+            if (ov > best || (ov == best && oe < bestE)) { best = ov; bestE = oe; }
+        }
+        if (lane == 0) { bv[warp] = best; bi[warp] = bestE; }
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            float v = bv[0];
+            int e = bi[0];
+            for (int w = 1; w < WARPS; w++)
+            {
+                if (bv[w] > v || (bv[w] == v && bi[w] < e)) { v = bv[w]; e = bi[w]; }
+            }
+            pick[k] = e;
+            pickP[k] = v;
+            p[e] = -INFINITY;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        float total = 0.f;
+        for (int k = 0; k < a.topK; k++) total += pickP[k];
+        float scale = a.normaliseSelected ? (total > 0.f ? 1.f / total : 0.f) : 1.f / sum;
+        for (int k = 0; k < a.topK; k++)
+        {
+            int e = pick[k];
+            a.idx[(long long)r * a.topK + k] = e;
+            a.wt[(long long)r * a.topK + k] = pickP[k] * scale * (a.expertScale ? a.expertScale[e] : 1.f);
+        }
+    }
+}
+
 template <typename WT>
 __global__ void __launch_bounds__(1024) moe_route_kernel(MoeRouteArgs a)
 {
@@ -150,62 +215,136 @@ __global__ void __launch_bounds__(1024) moe_route_kernel(MoeRouteArgs a)
         }
     }
     __syncthreads();
-    float m = -INFINITY;
-    for (int e = threadIdx.x; e < E; e += blockDim.x) m = fmaxf(m, p[e]);
-    m = block_max(m, red);
-    float sum = 0.f;
-    for (int e = threadIdx.x; e < E; e += blockDim.x) { p[e] = __expf(p[e] - m); sum += p[e]; }
-    sum = block_sum(sum, red);   // its barriers also publish p
-    // Highest first, an earlier expert first among equals: topK rounds of block
-    // argmax over the probabilities, the chosen one masked each round (its value
-    // kept for the weights). The same choice and order as ranking every expert
-    // against every other, at topK·E rather than E·E.
     __shared__ float bv[32], pickP[64];
     __shared__ int bi[32];
-    for (int k = 0; k < a.topK; k++)
+    moe_route_pick(a, r, p, red, pick, pickP, bv, bi);
+}
+
+// A step's few rows, split: one block a row leaves one SM streaming the whole router
+// (256 experts x 2048 BF16 is 1 MB: ~29 us) while the rest of the device idles. Here a
+// block takes a row and a run of `per` experts and writes their scores; a second launch,
+// a block a row, makes the picks from them. Each score and each pick is the sum the
+// one-block kernel forms, in the same order (the blocks have its thread count, which
+// fixes the order of the norm's sum of squares; a score's order depends on the lane
+// alone), so the routing and its weights are the same bits.
+template <typename WT>
+__global__ void __launch_bounds__(1024) moe_route_scores_kernel(MoeRouteArgs a, int per, int nb, float* scores)
+{
+    pdl_trigger();
+    const int r = blockIdx.x / nb, H = a.hidden, E = a.experts;
+    const int eFirst = (blockIdx.x % nb) * per, eEnd = min(E, eFirst + per);
     {
-        float best = -INFINITY;
-        int bestE = E;
-        for (int e = threadIdx.x; e < E; e += blockDim.x)
+        const char* w = static_cast<const char*>(a.w) + (long long)eFirst * H * sizeof(WT);
+        const long long bytes = (long long)(eEnd - eFirst) * H * sizeof(WT);
+        for (long long off = (long long)threadIdx.x * 128; r == 0 && off < bytes; off += 128LL * blockDim.x)
+            AMQL_PREFETCH_L2(w + off);
+    }
+    pdl_wait();
+    extern __shared__ float xs[];         // hidden floats
+    __shared__ float red[32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int WARPS = blockDim.x >> 5;
+    constexpr int RW = 4;
+    const float* xr = a.x + (long long)r * a.ldx;
+    float inv = 1.f;
+    if (a.normEps > 0.f || a.inNormW)
+    {
+        float ss = 0.f;
+        for (int c = threadIdx.x; c < H; c += blockDim.x) ss += xr[c] * xr[c];
+        const float mean = block_sum(ss, red) / H;
+        if (a.normEps > 0.f) inv = rsqrtf(mean + a.normEps);
+        if (a.inNormW && eFirst == 0)
         {
-            const float v = p[e];
-            if (v > best || (v == best && e < bestE)) { best = v; bestE = e; }
+            const float ninv = rsqrtf(mean + a.inNormEps);
+            float* out = a.normed + (long long)r * H;
+            for (int c = threadIdx.x; c < H; c += blockDim.x) out[c] = xr[c] * ninv * (a.inNormW[c] + a.inNormOff);
         }
+    }
+    const float root = a.inScale ? rsqrtf((float)H) : 1.f;
+    for (int c = threadIdx.x; c < H; c += blockDim.x)
+        xs[c] = xr[c] * inv * (a.inScale ? a.inScale[c] * root : 1.f);
+    __syncthreads();
+    const WT* W = static_cast<const WT*>(a.w);
+    const int kv = H & ~7;
+    float* out = scores + (long long)r * E;
+    for (int e0 = eFirst + warp * RW; e0 < eEnd; e0 += WARPS * RW)
+    {
+        float t[RW];
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1)
+        for (int q = 0; q < RW; q++) t[q] = 0.f;
+        #pragma unroll 4
+        for (int c = lane * 8; c < kv; c += 256)
         {
-            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
-            const int oe = __shfl_xor_sync(0xffffffffu, bestE, o);
-            if (ov > best || (ov == best && oe < bestE)) { best = ov; bestE = oe; }
-        }
-        if (lane == 0) { bv[warp] = best; bi[warp] = bestE; }
-        __syncthreads();
-        if (threadIdx.x == 0)
-        {
-            float v = bv[0];
-            int e = bi[0];
-            for (int w = 1; w < WARPS; w++)
+            float wv[RW][8];
+            #pragma unroll
+            for (int q = 0; q < RW; q++) load8(W, (long long)min(e0 + q, eEnd - 1) * H + c, wv[q]);
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
             {
-                if (bv[w] > v || (bv[w] == v && bi[w] < e)) { v = bv[w]; e = bi[w]; }
+                const float v = xs[c + i];
+                #pragma unroll
+                for (int q = 0; q < RW; q++) t[q] = fmaf(wv[q][i], v, t[q]);
             }
-            pick[k] = e;
-            pickP[k] = v;
-            p[e] = -INFINITY;
         }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0)
-    {
-        float total = 0.f;
-        for (int k = 0; k < a.topK; k++) total += pickP[k];
-        float scale = a.normaliseSelected ? (total > 0.f ? 1.f / total : 0.f) : 1.f / sum;
-        for (int k = 0; k < a.topK; k++)
+        for (int c = kv + lane; c < H; c += 32)
+            #pragma unroll
+            for (int q = 0; q < RW; q++) t[q] = fmaf(load1(W, (long long)min(e0 + q, eEnd - 1) * H + c), xs[c], t[q]);
+        #pragma unroll
+        for (int q = 0; q < RW; q++)
         {
-            int e = pick[k];
-            a.idx[(long long)r * a.topK + k] = e;
-            a.wt[(long long)r * a.topK + k] = pickP[k] * scale * (a.expertScale ? a.expertScale[e] : 1.f);
+            const float v = warp_sum(t[q]);
+            if (lane == 0 && e0 + q < eEnd) out[e0 + q] = v;
         }
     }
+}
+
+__global__ void __launch_bounds__(1024) moe_route_pick_kernel(MoeRouteArgs a, const float* scores)
+{
+    pdl_trigger();
+    pdl_wait();
+    extern __shared__ float p[];          // experts floats
+    __shared__ float red[32];
+    __shared__ int pick[64];
+    __shared__ float bv[32], pickP[64];
+    __shared__ int bi[32];
+    const int r = blockIdx.x;
+    for (int e = threadIdx.x; e < a.experts; e += blockDim.x) p[e] = scores[(long long)r * a.experts + e];
+    __syncthreads();
+    moe_route_pick(a, r, p, red, pick, pickP, bv, bi);
+}
+
+// The split router's scores: [kRouteRows x kRouteExperts] floats an engine, made once and
+// never moved (a captured step holds the address), freed with the engine.
+static const int kRouteRows = 8, kRouteExperts = 4096;
+static std::mutex gRouteMutex;
+static std::unordered_map<Engine*, float*> gRouteScores;
+
+static float* route_scores(Engine* e)
+{
+    std::lock_guard<std::mutex> lock(gRouteMutex);
+    auto it = gRouteScores.find(e);
+    if (it != gRouteScores.end()) return it->second;
+    float* buf = nullptr;
+    if (cudaMalloc(&buf, (size_t)kRouteRows * kRouteExperts * sizeof(float)) != cudaSuccess) { cudaGetLastError(); buf = nullptr; }
+    gRouteScores[e] = buf;
+    return buf;
+}
+
+static void route_scores_free(Engine* e)
+{
+    std::lock_guard<std::mutex> lock(gRouteMutex);
+    auto it = gRouteScores.find(e);
+    if (it == gRouteScores.end()) return;
+    if (it->second) cudaFree(it->second);
+    gRouteScores.erase(it);
+}
+
+// Experts a block of the split router takes (AMQE_ROUTE_SPLIT; 0 keeps one block a row).
+static int route_split()
+{
+    static int per = -1;
+    if (per < 0) { const char* v = getenv("AMQE_ROUTE_SPLIT"); per = v ? atoi(v) : 16; if (per < 0) per = 0; }
+    return per;
 }
 
 /// Each row's topK experts and their weights. With inNormW, normed[r] = x[r]
@@ -220,6 +359,18 @@ AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts,
     size_t smem = (size_t)(hidden + experts) * sizeof(float);
     if (smem > 44 * 1024) return -101;
     const int threads = experts > 64 ? 1024 : experts > 32 ? 512 : 256;
+    const int per = route_split();
+    if (per > 0 && rows <= kRouteRows && experts > per && experts <= kRouteExperts && (wType == 0 || wType == 1))
+    {
+        if (float* scores = route_scores(e))
+        {
+            const int nb = (experts + per - 1) / per;
+            if (wType == 0) launch(moe_route_scores_kernel<__nv_bfloat16>, rows * nb, threads, (size_t)hidden * sizeof(float), e->stream, a, per, nb, scores);
+            else launch(moe_route_scores_kernel<float>, rows * nb, threads, (size_t)hidden * sizeof(float), e->stream, a, per, nb, scores);
+            launch(moe_route_pick_kernel, rows, threads, (size_t)experts * sizeof(float), e->stream, a, (const float*)scores);
+            return ok(cudaGetLastError());
+        }
+    }
     if (wType == 0) launch(moe_route_kernel<__nv_bfloat16>, rows, threads, smem, e->stream, a);
     else if (wType == 1) launch(moe_route_kernel<float>, rows, threads, smem, e->stream, a);
     else return -100;
@@ -1109,6 +1260,7 @@ struct MoePrompt   // scratch of the prompt path, grown as needed, and the side 
 
 void moe_prompt_free(Engine* e)
 {
+    route_scores_free(e);
     if (!e->moe) return;
     for (int i = 0; i < 5; i++) if (e->moe->buf[i]) cudaFree(e->moe->buf[i]);
     if (e->moe->counts) cudaFreeHost(e->moe->counts);
