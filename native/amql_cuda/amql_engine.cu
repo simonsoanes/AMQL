@@ -912,7 +912,7 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
 // The copy is exact and the weights never change, so it is kept: a long prompt
 // decodes each dense matrix once, not once a chunk. The cache has a byte budget
 // (AMQE_DENSE_CACHE_MB, default 4096; 0 disables) and keeps the device's free
-// memory above a reserve (an eighth of the device up to 3584 MB), evicting at
+// memory above a reserve (an eighth of the device up to 2560 MB), evicting at
 // random — a prompt cycles through every layer, which LRU would thrash. The
 // reserve holds after the copy is made too: every later allocation of the
 // engine (a growing KV cache, a chunk's scratch) first takes back what it needs
@@ -932,7 +932,7 @@ static std::unordered_map<Engine*, DenseCache*> gDense;
 static std::atomic<size_t> gDenseHeld{0};                  // bytes in every engine's cache
 
 // Device bytes left free while the cache holds anything: an eighth of the device, at most
-// 3584 MB (0.5 GB of a 4 GB card, 1 GB of 8, 3.5 GB from 28 GB up), or AMQE_DENSE_RESERVE_MB
+// 2560 MB (0.5 GB of a 4 GB card, 1 GB of 8, 2.5 GB from 20 GB up), or AMQE_DENSE_RESERVE_MB
 // (0 on a device nothing else draws on).
 static size_t dense_reserve()
 {
@@ -945,7 +945,7 @@ static size_t dense_reserve()
         {
             size_t freeB = 0, totalB = 0;
             if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) { cudaGetLastError(); totalB = 0; }
-            const long long cap = 3584LL << 20;
+            const long long cap = 2560LL << 20;
             bytes = totalB > 0 && (long long)(totalB / 8) < cap ? (long long)(totalB / 8) : cap;
         }
     }
