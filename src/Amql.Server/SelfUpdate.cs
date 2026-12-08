@@ -267,14 +267,21 @@ internal static class SelfUpdate
         }
         await File.WriteAllTextAsync(Path.Combine(req.Stage, "build-info.json"),
             JsonSerializer.Serialize(new { commit, @ref = req.Ref, built = DateTimeOffset.UtcNow.ToString("O") }));
-        // Point the native build at the shared cluster cache so an unchanged native tree is
-        // fetched, not recompiled (binary-cache.sh). Honour an existing override, else the mount.
-        var buildEnv = new Dictionary<string, string>
+        // The CUDA build cache is deployment configuration, not a source default: pass through
+        // AMQL_CACHE_SOURCE/DEST from the server's environment (the launcher and the cluster-update
+        // settings export them) so an unchanged native tree is fetched, not recompiled (binary-cache.sh).
+        // With neither set, binary-cache.sh uses its public fetch root and does not upload — no
+        // deployment path is baked into the server.
+        var buildEnv = new Dictionary<string, string>();
+        if (Environment.GetEnvironmentVariable("AMQL_CACHE_SOURCE") is { Length: > 0 } cacheSource)
         {
-            ["AMQL_CACHE_SOURCE"] = Environment.GetEnvironmentVariable("AMQL_CACHE_SOURCE") ?? "/mnt/cluster/AMQL-cache",
-            ["AMQL_CACHE_DEST"] = Environment.GetEnvironmentVariable("AMQL_CACHE_DEST") ?? "/mnt/cluster/AMQL-cache",
-        };
-        Directory.CreateDirectory(buildEnv["AMQL_CACHE_DEST"]);
+            buildEnv["AMQL_CACHE_SOURCE"] = cacheSource;
+        }
+        if (Environment.GetEnvironmentVariable("AMQL_CACHE_DEST") is { Length: > 0 } cacheDest)
+        {
+            buildEnv["AMQL_CACHE_DEST"] = cacheDest;
+            Directory.CreateDirectory(cacheDest);
+        }
         await Run(run, log, "bash", $"\"{Path.Combine(req.Repo, "native/amql_cuda/build-cuda.sh")}\"", req.Repo, buildEnv);
         string dotnet = req.Dotnet;
         foreach (var proj in new[] { "Amql.Cli", "Amql.Server" })
