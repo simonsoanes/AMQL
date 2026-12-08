@@ -281,6 +281,7 @@ public static class CommandCatalog
         {
             ContainerParam,
             Opt("drafter", "--drafter checkpoint", EditorKind.Directory, "", "A drafter's checkpoint (Gemma 4's assistant), or its Hugging Face name."),
+            Opt("mtp", "--mtp checkpoint", EditorKind.Directory, "", "A later revision of the model's own checkpoint (or only its shards that hold mtp.*): the drafter the model ships with takes its weights, rounded as the container's were. No other segment is touched."),
             Opt("vision", "--vision checkpoint", EditorKind.Directory, "", "The model's own checkpoint, for the vision tower a --no-vision encode left out."),
             Opt("adapter", "--adapter dir,…", EditorKind.Text, "", "Entail adapters built for this model ('entail adapter --tokenizer <container>'), copied in. A server runs them beside the model, in this order, unless its config names others."),
             Opt("format", "--format", EditorKind.Choice, "", "How the drafter's weights are held. Empty = as the container's.",

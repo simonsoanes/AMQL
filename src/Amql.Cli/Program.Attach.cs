@@ -17,9 +17,19 @@ internal static partial class Program
         var containerDir = Arg(args, 0) ?? throw new CliException(
             "attach requires a container directory, e.g. 'amql-cli attach <container> --drafter <checkpoint>'");
         string? drafter = OptionValue(args, "--drafter"), vision = OptionValue(args, "--vision"), adapters = OptionValue(args, "--adapter");
-        if (drafter is null && vision is null && adapters is null)
+        string? mtp = OptionValue(args, "--mtp");
+        if (drafter is null && vision is null && adapters is null && mtp is null)
         {
-            throw new CliException("attach requires '--drafter <checkpoint>', '--vision <checkpoint>' or '--adapter <dir>,…'");
+            throw new CliException("attach requires '--drafter <checkpoint>', '--mtp <checkpoint>', '--vision <checkpoint>' or '--adapter <dir>,…'");
+        }
+        if (mtp is not null)
+        {
+            // The drafter the model ships with, from a later revision of its checkpoint.
+            Report(Attach.Mtp(containerDir, CheckpointDir(mtp, args)));
+            if (drafter is null && vision is null && adapters is null)
+            {
+                return 0;
+            }
         }
         if (adapters is not null)
         {

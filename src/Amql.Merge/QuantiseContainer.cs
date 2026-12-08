@@ -550,6 +550,27 @@ public static class QuantiseContainer
                 new() { Name = name + "_scale", Dtype = Dtype.U8, Shape = [rows, cols / Mxfp4.BlockElements], Data = scales },
             ];
 
+    /// <summary>A weight rounded on the GPU: each block's scale searched, against
+    /// <paramref name="gram"/> (GPTQ) when there is one. A drafter's weights, which no
+    /// calibration reaches, are rounded with none.</summary>
+    internal static List<NamedTensorData> Searched(GpuEngine engine, string name, float[] values, int rows, int cols,
+        Fp4Format format, float[]? gram = null, double damp = 0.01, string? gramKey = null)
+    {
+        bool mx = format == Fp4Format.Mxfp4;
+        float global = 1f;
+        if (!mx)
+        {
+            float amax = 0f;
+            foreach (var v in values)
+            {
+                amax = MathF.Max(amax, MathF.Abs(v));
+            }
+            global = amax > 0 ? amax / (BitPattern.Fp4MaxValue * 448f) : 1f;
+        }
+        var (codes, scales) = engine.QuantiseFp4(values, rows, cols, gram, mx, global, damp, gramKey);
+        return Written(name, rows, cols, format, codes, scales, global);
+    }
+
     /// <summary>
     /// The source model on the GPU, for searched scales and GPTQ. For GPTQ it
     /// reads the calibration text one layer at a time, collecting the Grams of
@@ -661,19 +682,7 @@ public static class QuantiseContainer
                     throw new MergeException($"{name} reads {cols} columns, its layer's input has {Math.Sqrt(h.LongLength)}");
                 }
             }
-            bool mx = _options.Format == Fp4Format.Mxfp4;
-            float global = 1f;
-            if (!mx)
-            {
-                float amax = 0f;
-                foreach (var v in values)
-                {
-                    amax = MathF.Max(amax, MathF.Abs(v));
-                }
-                global = amax > 0 ? amax / (BitPattern.Fp4MaxValue * 448f) : 1f;
-            }
-            var (codes, scales) = _engine.QuantiseFp4(values, rows, cols, h, mx, global, _options.Damp, key);
-            return Written(name, rows, cols, _options.Format, codes, scales, global);
+            return Searched(_engine, name, values, rows, cols, _options.Format, h, _options.Damp, key);
         }
 
         private float[]?[] Grams(int layer)

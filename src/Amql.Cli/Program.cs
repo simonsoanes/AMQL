@@ -3210,9 +3210,12 @@ internal static partial class Program
                               [--dtype Q4_0|Q8_0|FP4|BF16|FP32]   single-encoding slim import
                               [--revision main] [--download-dir <dir>] [--all-files]
                               a Hugging Face URL or owner/name is downloaded first (HF_TOKEN for gated models)
-              amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…] [--format nvfp4|mxfp4|none]
+              amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--mtp <checkpoint>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…] [--format nvfp4|mxfp4|none]
                               adds a drafter (Gemma 4's assistant), a checkpoint's vision tower, or Entail adapters
                               built for the model (a server runs them unless its config names others)
+                              --mtp replaces the weights of the drafter the model ships with by a later revision's
+                              (the checkpoint, or only its shards that hold mtp.*), rounded as the container's were;
+                              no other segment is touched
               amql-cli bootstrap <model-dir> --source <transformers-src-dir> [--endpoint http://127.0.0.1:8080/v1]
                               [--model <id>] [--out <definition.json>] [--encode <container-dir>] [--no-verify]
                               [--max-source-chars 120000] [--max-tokens 2048] [--retries 2] [--effort <level>]

@@ -194,6 +194,124 @@ public static class Attach
         }
     }
 
+    /// <summary>
+    /// Replaces the weights of the drafter a model ships with (its checkpoint's <c>mtp.*</c>
+    /// tensors) by those of <paramref name="checkpointDir"/>, a later revision of the same
+    /// checkpoint or only the shards of it that hold them. The new segment mirrors the one in
+    /// place: the same tensors in the same order, and what is held there at 4 bits is rounded
+    /// again the way the container's quantising rounded it (a drafter's weights read no
+    /// calibration). Nothing else in the container is read or written.
+    /// </summary>
+    public static AttachReport Mtp(string containerDir, string checkpointDir)
+    {
+        const string prefix = "mtp.";
+        var index = JsonNode.Parse(File.ReadAllText(Path.Combine(containerDir, "index.json")))!.AsObject();
+        var reps = index["representations"]!.AsObject();
+        var (repId, rep) = reps.FirstOrDefault(r => r.Value?["object"]?.GetValue<string>() == MtpStack);
+        if (rep is null)
+        {
+            throw new MergeException($"'{containerDir}' holds no drafter of its own ({MtpStack}) to replace");
+        }
+        var quantisation = index["quantisation"] as JsonObject;
+        Fp4Format? format = quantisation?["format"]?.GetValue<string>() switch
+        {
+            "nvfp4" => Fp4Format.Nvfp4,
+            "mxfp4" => Fp4Format.Mxfp4,
+            _ => null,
+        };
+        bool nearest = quantisation?["rounding"]?.GetValue<string>() == "nearest";
+        string final = Path.Combine(containerDir, rep["segment"]!.GetValue<string>());
+
+        using var inventory = HfInventory.Open(checkpointDir);
+        var offered = inventory.TensorNames.Where(n => n.StartsWith(prefix, StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
+        if (offered.Count == 0)
+        {
+            throw new MergeException($"'{checkpointDir}' holds no '{prefix}*' tensors");
+        }
+        GpuEngine? engine = null;
+        SegmentWriteResult result;
+        int count, weights = 0, rounded = 0, changed = 0;
+        try
+        {
+            using var old = SegmentFile.Open(final);
+            bool Companion(string name) =>
+                (name.EndsWith("_scale", StringComparison.Ordinal) && old.Contains(name[..^"_scale".Length])) ||
+                (name.EndsWith("_scale_2", StringComparison.Ordinal) && old.Contains(name[..^"_scale_2".Length]));
+            var tensors = new List<NamedTensorData>();
+            foreach (var t in old.Header.Tensors)
+            {
+                if (Companion(t.Name))
+                {
+                    continue;
+                }
+                string full = prefix + t.Name;
+                weights++;
+                if (!offered.Remove(full))
+                {
+                    throw new MergeException($"the checkpoint has no '{full}': its drafter is not the one this container holds");
+                }
+                var info = inventory.Get(full);
+                if (!info.Shape.SequenceEqual(t.Shape))
+                {
+                    throw new MergeException($"'{full}' is [{string.Join(", ", info.Shape)}] in the checkpoint, [{string.Join(", ", t.Shape)}] in the container");
+                }
+                if (old.Contains(t.Name + "_scale"))
+                {
+                    if (format is not { } fp4)
+                    {
+                        throw new MergeException($"'{t.Name}' is held with block scales, but the container records no 4-bit format");
+                    }
+                    int rows = checked((int)t.Shape[0]), cols = checked((int)t.Shape[1]);
+                    var values = BitPattern.WidenToF32(info.Dtype, inventory.ReadBytes(full));
+                    if (!nearest)
+                    {
+                        engine ??= GpuEngine.ForRounding()
+                            ?? throw new MergeException("the container's weights were rounded on the GPU, which is not available");
+                    }
+                    var written = nearest
+                        ? QuantiseContainer.Quantise(t.Name, values, rows, cols, fp4)
+                        : QuantiseContainer.Searched(engine!, t.Name, values, rows, cols, fp4, damp: quantisation?["damp"]?.GetValue<double>() ?? 0.01);
+                    if (written.Any(w => !old.Contains(w.Name) || !w.Data!.AsSpan().SequenceEqual(old.ReadBytes(w.Name))))
+                    {
+                        changed++;
+                    }
+                    tensors.AddRange(written);
+                    rounded++;
+                    continue;
+                }
+                if (info.Dtype != DtypeExtensions.FromLabel(t.Dtype))
+                {
+                    throw new MergeException($"'{full}' is {info.Dtype} in the checkpoint, {t.Dtype} in the container");
+                }
+                var bytes = inventory.ReadBytes(full);
+                if (!bytes.AsSpan().SequenceEqual(old.ReadBytes(t.Name)))
+                {
+                    changed++;
+                }
+                tensors.Add(new NamedTensorData { Name = t.Name, Dtype = info.Dtype, Shape = info.Shape, Data = bytes });
+            }
+            if (offered.Count > 0)
+            {
+                throw new MergeException($"the checkpoint's drafter has tensors this container's does not ({offered.Order(StringComparer.Ordinal).First()}, …): encode it again");
+            }
+            count = tensors.Count;
+            result = SegmentWriter.Write(final + ".new", old.Header.Representation, tensors);
+        }
+        finally
+        {
+            engine?.Dispose();
+        }
+        File.Move(final + ".new", final, overwrite: true);
+        rep["tensor_count"] = count;
+        rep["payload_bytes"] = result.PayloadBytes;
+        rep["payload_sha256"] = result.PayloadSha256Hex;
+        rep["segment_sha256"] = result.SegmentSha256Hex;
+        Replace(Path.Combine(containerDir, "index.json"), index.ToJsonString());
+        return new AttachReport(containerDir, [MtpStack], count, result.PayloadBytes,
+            [$"the model's own drafter: {changed} of {weights} weights differ from those in place" +
+             (rounded > 0 ? $", {rounded} rounded to {format} ({(nearest ? "nearest" : "searched scales")})" : "")]);
+    }
+
     /// <summary>Adds a checkpoint's vision tower and projector, as encoding it with them would have.</summary>
     public static AttachReport Vision(string containerDir, string checkpointDir)
     {
