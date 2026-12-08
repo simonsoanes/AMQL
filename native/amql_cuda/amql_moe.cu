@@ -319,11 +319,16 @@ static const int kRouteRows = 8, kRouteExperts = 4096;
 static std::mutex gRouteMutex;
 static std::unordered_map<Engine*, float*> gRouteScores;
 
+// Null while the stream is being captured and nothing was made before: an allocation
+// there invalidates the capture, so that pass routes with one block a row.
 static float* route_scores(Engine* e)
 {
     std::lock_guard<std::mutex> lock(gRouteMutex);
     auto it = gRouteScores.find(e);
     if (it != gRouteScores.end()) return it->second;
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(e->stream, &capturing) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+    if (capturing != cudaStreamCaptureStatusNone) return nullptr;
     float* buf = nullptr;
     if (cudaMalloc(&buf, (size_t)kRouteRows * kRouteExperts * sizeof(float)) != cudaSuccess) { cudaGetLastError(); buf = nullptr; }
     gRouteScores[e] = buf;
@@ -360,6 +365,8 @@ AMQE_EXPORT int amqe_moe_route(Engine* e, const void* w, int wType, int experts,
     if (smem > 44 * 1024) return -101;
     const int threads = experts > 64 ? 1024 : experts > 32 ? 512 : 256;
     const int per = route_split();
+    // Made on the first routed pass of any size (a prompt, before any step is captured).
+    if (per > 0 && experts > per && experts <= kRouteExperts) route_scores(e);
     if (per > 0 && rows <= kRouteRows && experts > per && experts <= kRouteExperts && (wType == 0 || wType == 1))
     {
         if (float* scores = route_scores(e))
