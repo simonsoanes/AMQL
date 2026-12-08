@@ -281,12 +281,12 @@ const pages = {
           <label>Container</label><select id="spath"></select>
           <label>Name in the store</label><input id="sname" placeholder="the folder's name">
           <label>Add as model id</label><input id="smodel" placeholder="empty: only store it">
-          <label></label><div class="row"><label><input type="checkbox" id="sload"> Load it</label><label><input type="checkbox" id="sreplace"> Replace one of the same name</label></div></div>
+          <label></label><div class="row"><label><input type="checkbox" id="sload"> Load it</label><label><input type="checkbox" id="sreplace"> Replace one of the same name</label><label title="Send only the changed blocks while it keeps serving, then reload the models using it (put back on the old files if the new ones do not load)"><input type="checkbox" id="supdate"> Update it in place, even while served</label></div></div>
           <div class="row" style="margin-top:8px"><button class="b primary" id="send">Send</button><span id="smsg"></span></div>
           <table id="transfers" style="margin-top:8px"></table></div>`;
       const lib = await api('models');
       $('#spath', m).innerHTML = lib.models.filter(x => !x.problem).map(x => `<option value="${esc(x.path)}">${esc(x.name)} · ${esc(x.size)}</option>`).join('');
-      $('#send', m).onclick = async () => { try { await api(`remotes/${id}/send`, { path: $('#spath', m).value, name: $('#sname', m).value, modelId: $('#smodel', m).value, load: $('#sload', m).checked, replace: $('#sreplace', m).checked }); msg($('#smsg', m), 'Sending…'); } catch (e) { msg($('#smsg', m), e.message, false); } };
+      $('#send', m).onclick = async () => { try { await api(`remotes/${id}/send`, { path: $('#spath', m).value, name: $('#sname', m).value, modelId: $('#smodel', m).value, load: $('#sload', m).checked, replace: $('#sreplace', m).checked, update: $('#supdate', m).checked }); msg($('#smsg', m), 'Sending…'); } catch (e) { msg($('#smsg', m), e.message, false); } };
     }
     async function poll() {
       if (!sel || !$('#sys', m)) return; const id = sel;

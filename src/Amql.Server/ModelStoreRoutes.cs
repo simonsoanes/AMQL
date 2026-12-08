@@ -25,6 +25,15 @@ internal static class ModelStoreRoutes
 
     private const string ManifestFile = ".manifest.json";
 
+    /// <summary>Beside a file of an update seeded from the store's container: its blocks are the base's, not received.</summary>
+    private const string SeededSuffix = ".amql-seeded";
+
+    /// <summary>The folder in the store that holds a container's previous files while an update swaps them.</summary>
+    public const string PreviousFolder = ".previous";
+
+    /// <summary>The block an update is compared in: a block whose SHA-256 differs from the base's is sent.</summary>
+    public const int BaseBlock = 16 << 20;
+
     /// <summary>Room left on the store's disk beyond what an upload needs.</summary>
     private const long DiskMargin = 1L << 30;
 
@@ -97,7 +106,8 @@ internal static class ModelStoreRoutes
             using var doc = await ManagementRoutes.Body(ctx, required: true);
             var body = doc!.RootElement;
             var manifest = ParseManifest(body);
-            bool replace = ManagementRoutes.Flag(body, "replace");
+            bool update = ManagementRoutes.Flag(body, "update");
+            bool replace = update || ManagementRoutes.Flag(body, "replace");
             var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             await gate.WaitAsync(ctx.RequestAborted);
             try
@@ -122,7 +132,16 @@ internal static class ModelStoreRoutes
                         "server_error", "insufficient_storage");
                 }
                 WriteManifest(dir, manifest);
-                return Results.Json(UploadJson(name, dir, manifest), Json);
+                var answer = UploadJson(name, dir, manifest);
+                if (update && Directory.Exists(final))
+                {
+                    // Each file the store's current container also has can be sent as the blocks that differ from it.
+                    foreach (var f in answer["files"]!.AsArray().OfType<JsonObject>())
+                    {
+                        f["base"] = File.Exists(FileIn(final, (string)f["path"]!));
+                    }
+                }
+                return Results.Json(answer, Json);
             }
             finally
             {
@@ -170,11 +189,23 @@ internal static class ModelStoreRoutes
             }
             await using (file)
             {
-                if (offset > file.Length)
+                bool patch = ctx.Request.Query["patch"].FirstOrDefault() is "1" or "true";
+                if (patch)
                 {
-                    throw new ApiException(409, $"'{relative}' holds {file.Length} bytes; a piece cannot start at {offset}", code: "upload_gap", param: "offset");
+                    // A block that differs from the base the file was seeded with: written over it, nothing cut.
+                    if (file.Length != entry.Bytes)
+                    {
+                        throw new ApiException(409, $"'{relative}' is not seeded from the store's container (POST …/files/base first)", code: "upload_not_seeded", param: "path");
+                    }
                 }
-                file.SetLength(offset);
+                else
+                {
+                    if (offset > file.Length)
+                    {
+                        throw new ApiException(409, $"'{relative}' holds {file.Length} bytes; a piece cannot start at {offset}", code: "upload_gap", param: "offset");
+                    }
+                    file.SetLength(offset);
+                }
                 file.Position = offset;
                 // The network hands the body over in small reads; they are gathered into one block and
                 // written at once, so storage (a NAS over SMB above all) sees few large writes.
@@ -211,8 +242,74 @@ internal static class ModelStoreRoutes
                     }
                 }
                 await file.FlushAsync(ctx.RequestAborted);
-                return Results.Json(new JsonObject { ["path"] = relative, ["bytes"] = entry.Bytes, ["received"] = written }, Json);
+                return Results.Json(new JsonObject { ["path"] = relative, ["bytes"] = entry.Bytes, ["received"] = patch ? file.Length : written, ["written"] = written - offset }, Json);
             }
+        });
+
+        // Seeds an update's file from the same file of the container the store holds now (copied, then cut or grown to
+        // the manifest's size) and answers the SHA-256 of each block, so the sender sends only the blocks that differ.
+        // A file already seeded (its full size) is only hashed. Nothing is changed in the container being served.
+        app.MapPost("/amql/containers/{name}/files/base", async (HttpContext ctx, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            string store = Store(settings);
+            CheckName(name);
+            string dir = IncomingDir(store, name);
+            var manifest = ReadManifest(dir) ?? throw NoUpload(name);
+            string relative = ctx.Request.Query["path"].FirstOrDefault() ?? throw new ApiException(400, "'path' (the file's path in the container) is required", param: "path");
+            var entry = manifest.FirstOrDefault(f => f.Path == relative)
+                        ?? throw new ApiException(400, $"'{relative}' is not in the upload's manifest", param: "path");
+            string target = FileIn(dir, entry.Path);
+            string source = FileIn(Path.Combine(store, name), entry.Path);
+            bool seeded = File.Exists(target) && new FileInfo(target).Length == entry.Bytes && File.Exists(target + SeededSuffix);
+            if (!seeded)
+            {
+                if (!File.Exists(source))
+                {
+                    return Results.Json(new JsonObject { ["path"] = relative, ["seeded"] = false }, Json);
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                await using (var from = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, useAsync: true))
+                await using (var to = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20, useAsync: true))
+                {
+                    var buffer = GC.AllocateUninitializedArray<byte>(BaseBlock);
+                    long copied = 0;
+                    while (copied < entry.Bytes)
+                    {
+                        int read = await from.ReadAsync(buffer.AsMemory(0, (int)Math.Min(BaseBlock, entry.Bytes - copied)), ctx.RequestAborted);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+                        await to.WriteAsync(buffer.AsMemory(0, read), ctx.RequestAborted);
+                        copied += read;
+                    }
+                    to.SetLength(entry.Bytes);   // the rest of a file that grew is sent as differing blocks
+                }
+                File.WriteAllText(target + SeededSuffix, "");
+            }
+            var blocks = new JsonArray();
+            await using (var file = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, useAsync: true))
+            {
+                var buffer = GC.AllocateUninitializedArray<byte>(BaseBlock);
+                while (true)
+                {
+                    int filled = 0, read;
+                    while (filled < BaseBlock && (read = await file.ReadAsync(buffer.AsMemory(filled, BaseBlock - filled), ctx.RequestAborted)) > 0)
+                    {
+                        filled += read;
+                    }
+                    if (filled == 0)
+                    {
+                        break;
+                    }
+                    blocks.Add(Convert.ToHexStringLower(SHA256.HashData(buffer.AsSpan(0, filled))));
+                }
+            }
+            return Results.Json(new JsonObject
+            {
+                ["path"] = relative, ["seeded"] = true, ["bytes"] = entry.Bytes, ["block_bytes"] = BaseBlock, ["blocks"] = blocks,
+            }, Json);
         });
 
         // Check every file (size and SHA-256) and move the container into the store under its name.
@@ -234,7 +331,8 @@ internal static class ModelStoreRoutes
                     }
                 }
             }
-            bool replace = ManagementRoutes.Flag(doc.RootElement, "replace");
+            bool update = ManagementRoutes.Flag(doc.RootElement, "update");
+            bool replace = update || ManagementRoutes.Flag(doc.RootElement, "replace");
             var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             await gate.WaitAsync(ctx.RequestAborted);
             try
@@ -266,24 +364,101 @@ internal static class ModelStoreRoutes
                     throw new ApiException(400, "the upload has no index.json: it is not a container", code: "not_a_container");
                 }
                 string final = Path.Combine(store, name);
+                foreach (var marker in Directory.EnumerateFiles(dir, "*" + SeededSuffix, SearchOption.AllDirectories).ToList())
+                {
+                    File.Delete(marker);
+                }
+                File.Delete(Path.Combine(dir, ManifestFile));
+                var reloaded = new JsonArray();
+                double? outageMs = null;
                 if (Directory.Exists(final))
                 {
                     if (!replace)
                     {
+                        File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
                         throw new ApiException(409, $"the store already holds a container named '{name}'", code: "container_exists", param: "name");
                     }
-                    if (ModelsUsing(registry, final).ToList() is { Count: > 0 } users)
+                    var users = ModelsUsing(registry, final).Select(registry.Find).OfType<ServedModel>().ToList();
+                    if (users.Count > 0 && !update)
                     {
-                        throw new ApiException(409, $"'{name}' is served as {string.Join(", ", users)}: remove those models before replacing it",
+                        File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+                        throw new ApiException(409, $"'{name}' is served as {string.Join(", ", users.Select(u => u.Id))}: send it as an update to reload them on the new files, or remove them first",
                             code: "container_in_use");
                     }
-                    Directory.Delete(final, recursive: true);
+                    string previous = Path.Combine(store, PreviousFolder, name);
+                    if (Directory.Exists(previous))
+                    {
+                        Directory.Delete(previous, recursive: true);
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
+                    if (users.Count == 0)
+                    {
+                        await MoveAsync(final, previous);
+                        await MoveAsync(dir, final);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var outage = await registry.UpdateFilesAsync(users,
+                                async () =>
+                                {
+                                    await MoveAsync(final, previous);
+                                    try
+                                    {
+                                        await MoveAsync(dir, final);
+                                    }
+                                    catch
+                                    {
+                                        await MoveAsync(previous, final);
+                                        File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+                                        throw;
+                                    }
+                                },
+                                async () =>
+                                {
+                                    // The new files stay in the upload, so the update can be committed again once mended.
+                                    await MoveAsync(final, dir);
+                                    await MoveAsync(previous, final);
+                                    File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+                                },
+                                ctx.RequestAborted);
+                            outageMs = Math.Round(outage.TotalMilliseconds);
+                            foreach (var u in users)
+                            {
+                                reloaded.Add(u.Id);
+                            }
+                        }
+                        catch (ApiException e) when (e.Code == "model_updating")
+                        {
+                            // Failed before the swap (an update already running): the upload stays as it was.
+                            File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+                            throw;
+                        }
+                    }
+                    try
+                    {
+                        Directory.Delete(previous, recursive: true);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        ServerApp.Log($"store: the previous '{name}' stays in {previous} for now ({e.Message})");
+                    }
                 }
-                File.Delete(Path.Combine(dir, ManifestFile));
-                Directory.Move(dir, final);
-                ServerApp.Log($"store: received container '{name}' ({Gb(manifest.Sum(f => f.Bytes))}, {manifest.Count} files)");
+                else
+                {
+                    Directory.Move(dir, final);
+                }
+                ServerApp.Log($"store: received container '{name}' ({Gb(manifest.Sum(f => f.Bytes))}, {manifest.Count} files)" +
+                              (reloaded.Count > 0 ? $"; {string.Join(", ", reloaded.Select(r => (string)r!))} reloaded on it, {outageMs:0} ms held" : ""));
                 var (bytes, count) = Measure(final);
-                return Results.Json(new JsonObject { ["name"] = name, ["path"] = final, ["bytes"] = bytes, ["files"] = count }, Json, statusCode: 201);
+                var result = new JsonObject { ["name"] = name, ["path"] = final, ["bytes"] = bytes, ["files"] = count };
+                if (update)
+                {
+                    result["reloaded"] = reloaded;
+                    result["outage_ms"] = outageMs;
+                }
+                return Results.Json(result, Json, statusCode: 201);
             }
             finally
             {
@@ -362,7 +537,7 @@ internal static class ModelStoreRoutes
     internal static bool ValidRelative(string path) =>
         path.Length is > 0 and < 1024 && !path.Contains('\\') && !path.Contains(':') && !path.StartsWith('/') &&
         path.Split('/').All(part => part.Length > 0 && part != "." && part != ".." && part.IndexOfAny(Path.GetInvalidFileNameChars()) < 0) &&
-        path != ManifestFile;
+        path != ManifestFile && !path.EndsWith(SeededSuffix, StringComparison.OrdinalIgnoreCase);
 
     private static string IncomingDir(string store, string name) => Path.Combine(store, IncomingFolder, name);
 
@@ -510,6 +685,28 @@ internal static class ModelStoreRoutes
     {
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
         return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, cancel));
+    }
+
+    // A folder just released by an engine may stay open for a moment (mapped views closing): tried a few times.
+    private static async Task MoveAsync(string from, string to)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(from, to);
+                return;
+            }
+            catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && attempt < 20)
+            {
+                if (attempt == 2)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                }
+                await Task.Delay(250);
+            }
+        }
     }
 
     private static string Gb(long bytes) => $"{bytes / (double)(1L << 30):0.##} GiB";

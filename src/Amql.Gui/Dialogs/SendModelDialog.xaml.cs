@@ -172,7 +172,8 @@ public partial class SendModelDialog : Window
 
         _cts = new CancellationTokenSource();
         SetBusy(true);
-        bool replace = ReplaceCheck.IsChecked == true;
+        bool update = UpdateCheck.IsChecked == true;
+        bool replace = update || ReplaceCheck.IsChecked == true;
         var outcomes = new List<TransferOutcome>();
         try
         {
@@ -195,20 +196,21 @@ public partial class SendModelDialog : Window
                     {
                         "sending" => $"Sending {Format.Bytes(p.Done)} of {Format.Bytes(p.Total)}{rate}",
                         "hashing" => $"Reading what {t.Server.Label} already holds of {p.File}, to check it arrives whole…",
-                        "checking" => "The server is checking every file…",
+                        "comparing" => $"Comparing {p.File} with {t.Server.Label}'s copy…",
+                        "checking" => update ? "The server is checking every file, then swapping them under its models…" : "The server is checking every file…",
                         "done" => "Arrived",
                         _ => t.Text.Text,
                     };
                 });
                 Status($"Sending to {t.Server.Label}…");
                 var outcome = await Task.Run(() => ContainerTransfer.SendAsync(files, hashes, name,
-                    new TransferTarget(t.Server.Label, t.Server.Client), replace, progress, _cts.Token));
+                    new TransferTarget(t.Server.Label, t.Server.Client), replace, progress, _cts.Token, update));
                 outcomes.Add(outcome);
                 t.Text.Text = outcome.Message;
                 t.Text.Foreground = (Brush)FindResource(outcome.Ok ? "GoodBrush" : "BadBrush");
             }
 
-            if (register is not null && outcomes.FirstOrDefault(o => o.Target == register.Label) is { Ok: true, Stored: { } stored })
+            if (register is not null && !update && outcomes.FirstOrDefault(o => o.Target == register.Label) is { Ok: true, Stored: { } stored })
             {
                 Status($"Adding {modelId} on {register.Label}{(LoadCheck.IsChecked == true ? " and loading it" : "")}…");
                 var put = await register.Client.PutModelAsync(modelId, ContainerTransfer.RemoteEntry(_localEntry, stored.Path, LoadCheck.IsChecked == true), _cts.Token);
@@ -242,7 +244,7 @@ public partial class SendModelDialog : Window
     {
         SendButton.Content = busy ? "Stop" : "Send";
         SendButton.IsDefault = !busy;
-        ModelBox.IsEnabled = NameBox.IsEnabled = ReplaceCheck.IsEnabled = RegisterBox.IsEnabled = IdBox.IsEnabled = LoadCheck.IsEnabled = !busy;
+        ModelBox.IsEnabled = NameBox.IsEnabled = ReplaceCheck.IsEnabled = UpdateCheck.IsEnabled = RegisterBox.IsEnabled = IdBox.IsEnabled = LoadCheck.IsEnabled = !busy;
         foreach (var t in _targets)
         {
             t.Check.IsEnabled = !busy;

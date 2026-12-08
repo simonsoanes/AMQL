@@ -143,13 +143,40 @@ callers on this machine only (403 `management_needs_api_key`).
 | `POST /amql/containers/{name}/upload` | `{"files": [{"path", "bytes"}, …], "replace"?: false}` | begins an upload, or resumes the same one (the same manifest); answers each file's `received` bytes. 409 `container_exists` without `replace`; 507 `insufficient_storage` when the disk lacks the room left to send plus 1 GiB |
 | `PUT /amql/containers/{name}/files?path=&offset=` | the bytes | writes a piece of a file from `offset` (the file is cut there first, so a piece sent again replaces itself); 409 `upload_gap` past the file's end; answers `received` |
 | `POST /amql/containers/{name}/commit` | `{"files": [{"path", "sha256"}, …], "replace"?: false}` | checks each file's size and SHA-256 (reading every byte), then moves the folder into the store: 201 `{name, path, bytes, files}`. A file that differs is discarded (422 `upload_corrupt`) and the upload resumes without it |
+| `POST /amql/containers/{name}/files/base?path=` | | an update's file: seeded from the store's current copy, answers each block's SHA-256 (see below) |
 | `DELETE /amql/containers/{name}/upload` | | drops an upload in progress |
 | `DELETE /amql/containers/{name}` | | deletes a container; 409 `container_in_use` while a model's path is it |
 
 A name is one folder name (letters, digits, `.`, `_`, `-`, `+`, not starting with `.`); a file's path is
 relative and `/`-separated, with no `..`, drive or root (400 otherwise). Uploads in progress are kept under
 `.incoming` in the store, so one broken off by a dropped connection or a restart resumes where it stopped.
-Replacing a container that a model serves is refused; remove the model first.
+Replacing a container that a model serves is refused (409 `container_in_use`) unless it is sent as an update.
+
+### Updating a container in place, even while it is served
+
+An upload begun with `"update": true` (it implies `replace`) is a new version of the container the store holds
+under that name. Its answer marks each file the current container also has with `"base": true`; for each,
+`POST /amql/containers/{name}/files/base?path=` copies the current file into the upload (cut or grown to the
+manifest's size) and answers `{seeded, bytes, block_bytes, blocks}`, the SHA-256 of each 16 MiB block. The sender
+compares those with its own blocks and sends only the ones that differ, as `PUT …/files?path=&offset=&patch=1`
+(written over the seeded copy, nothing cut). Files the current container lacks are sent whole as usual. All of
+this happens beside the served files: the models keep serving.
+
+The commit with `"update": true` checks every file's SHA-256 as any commit does, then, when models are served
+from the container:
+
+1. each model stops taking new requests; they **wait**, they are not refused, and those in flight finish;
+2. the models are unloaded, the current files move to `.previous/{name}` and the new ones into place;
+3. the models that were loaded are loaded and warmed again on the new files, and the held requests go on;
+4. if a model does not load, every model is unloaded, the old files are put back, the models are loaded from
+   them again and the commit answers 422 `update_failed` (the new files stay in the upload, to be mended and
+   committed again).
+
+The answer adds `reloaded` (the model ids) and `outage_ms` (how long requests were held: draining plus the
+reload). A container nothing serves is simply swapped. The weights are not yet replaced on the device while the
+engine runs: the outage is the drain plus one load and warm. A cluster partner's copy of a distributed model is
+not swapped under its live part: update the partners' stores while the cluster is down, or update the
+coordinator, whose reload forms the cluster again.
 
 As a cluster node, a server with a store looks for a coordinator's container there by its folder name when the
 coordinator's path does not exist on this host. A container sent to every node of a cluster under one name is

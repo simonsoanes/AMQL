@@ -54,7 +54,11 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
 
         public ServerClient Client(string key = "") => new(Url, key);
 
-        public async ValueTask DisposeAsync() => await App.DisposeAsync();
+        public async ValueTask DisposeAsync()
+        {
+            await App.DisposeAsync();
+            await Registry.DisposeAsync();   // a model still loaded lets go of its files
+        }
     }
 
     private async Task<Server> Start(bool store = true, string? apiKey = null)
@@ -328,6 +332,96 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
         Assert.True((await client.RemoveModelAsync("tiny-remote")).Ok);
         Assert.True((await client.DeleteContainerAsync("tiny")).Ok);
         Assert.False(Directory.Exists(Path.Combine(s.Store!, "tiny")));
+    }
+
+    [Fact]
+    public async Task An_update_sends_only_the_blocks_that_changed()
+    {
+        await using var s = await Start();
+        var client = s.Client();
+        int block = ModelStoreRoutes.BaseBlock;
+        string dir = MakeContainer("upd", bigBytes: 2 * block + 1000);
+        Assert.True((await Send(dir, "upd", client)).Ok);
+
+        string weights = Path.Combine(dir, "tensors", "weights.bin");
+        var bytes = File.ReadAllBytes(weights);
+        bytes[block + 5] ^= 0xff;                     // one byte of the middle block
+        File.WriteAllBytes(weights, bytes.Concat(new byte[300]).ToArray());   // and the file grows into a new tail
+        File.WriteAllText(Path.Combine(dir, "added.txt"), "new file");
+
+        var files = ContainerTransfer.Files(dir);
+        var outcome = await ContainerTransfer.SendAsync(files, new TransferHashes(), "upd", new TransferTarget("test", client), false, null,
+            CancellationToken.None, update: true);
+        Assert.True(outcome.Ok, outcome.Message);
+        Assert.Contains($"({(block + 1300) / 1048576.0:0.0} MiB of changed blocks sent)", outcome.Message);
+        string stored = Path.Combine(s.Store!, "upd");
+        Assert.Equal(File.ReadAllBytes(weights), File.ReadAllBytes(Path.Combine(stored, "tensors", "weights.bin")));
+        Assert.Equal("new file", File.ReadAllText(Path.Combine(stored, "added.txt")));
+        Assert.Empty(Directory.EnumerateFiles(stored, "*.amql-seeded", SearchOption.AllDirectories));
+        Assert.False(Directory.Exists(Path.Combine(s.Store!, ModelStoreRoutes.PreviousFolder, "upd")));
+    }
+
+    private static async Task<HttpStatusCode> Chat(Server s, string model)
+    {
+        using var http = new HttpClient { BaseAddress = new Uri(s.Url) };
+        using var r = await http.PostAsync("/v1/chat/completions", new StringContent(
+            $$"""{"model":"{{model}}","messages":[{"role":"user","content":"hi"}],"max_tokens":2}""", Encoding.UTF8, "application/json"));
+        return r.StatusCode;
+    }
+
+    private async Task<(Server S, string Copy)> ServeTiny()
+    {
+        var s = await Start();
+        Assert.True((await Send(_f.Lm, "tiny", s.Client())).Ok);
+        var put = await s.Client().PutModelAsync("tiny-remote",
+            ContainerTransfer.RemoteEntry(null, Path.Combine(s.Store!, "tiny"), load: true));
+        Assert.True(put.Ok, put.Error);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "tiny-remote"));
+        string copy = Path.Combine(_work.Path, "tiny-" + Guid.NewGuid().ToString("N")[..6]);
+        foreach (var f in ContainerTransfer.Files(_f.Lm))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(copy, f.Path))!);
+            File.Copy(f.FullPath, Path.Combine(copy, f.Path));
+        }
+        return (s, copy);
+    }
+
+    [Fact]
+    public async Task A_served_model_is_updated_and_reloaded_on_the_new_files()
+    {
+        var (s, copy) = await ServeTiny();
+        await using var _ = s;
+        File.AppendAllText(Path.Combine(copy, "index.json"), " ");   // a changed container that still loads
+
+        var plain = await Send(copy, "tiny", s.Client(), replace: true);
+        Assert.False(plain.Ok);
+        Assert.Contains("send it as an update", plain.Message);
+
+        var outcome = await ContainerTransfer.SendAsync(ContainerTransfer.Files(copy), new TransferHashes(), "tiny",
+            new TransferTarget("test", s.Client()), false, null, CancellationToken.None, update: true);
+        Assert.True(outcome.Ok, outcome.Message);
+        Assert.Equal(new[] { "tiny-remote" }, outcome.Stored!.Reloaded);
+        Assert.NotNull(outcome.Stored.OutageMs);
+        Assert.Equal(File.ReadAllText(Path.Combine(copy, "index.json")), File.ReadAllText(Path.Combine(s.Store!, "tiny", "index.json")));
+        Assert.Equal(ModelState.Loaded, s.Registry.Find("tiny-remote")!.State);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "tiny-remote"));
+    }
+
+    [Fact]
+    public async Task An_update_that_does_not_load_puts_the_old_files_back()
+    {
+        var (s, copy) = await ServeTiny();
+        await using var _ = s;
+        string before = File.ReadAllText(Path.Combine(s.Store!, "tiny", "index.json"));
+        File.WriteAllText(Path.Combine(copy, "index.json"), "{}");   // not a container any longer
+
+        var outcome = await ContainerTransfer.SendAsync(ContainerTransfer.Files(copy), new TransferHashes(), "tiny",
+            new TransferTarget("test", s.Client()), false, null, CancellationToken.None, update: true);
+        Assert.False(outcome.Ok);
+        Assert.Contains("previous files were put back", outcome.Message);
+        Assert.Equal(before, File.ReadAllText(Path.Combine(s.Store!, "tiny", "index.json")));
+        Assert.Equal(ModelState.Loaded, s.Registry.Find("tiny-remote")!.State);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "tiny-remote"));
     }
 
     [Fact]

@@ -95,14 +95,18 @@ public static class ContainerTransfer
 
     /// <summary>Sends the container to one server's store as <paramref name="name"/>. Never throws for what the server or
     /// the network says (the outcome carries it); cancelling throws, and leaves what arrived for a later send to resume.</summary>
+    /// <param name="update">An update of the container the server already holds under <paramref name="name"/>, even one
+    /// it serves: each file it also has is compared block by block (the server seeds it from its copy) and only the
+    /// blocks that differ are sent; the commit then swaps the files under the models served from them, which are held,
+    /// reloaded and, if the new files do not load, put back on the old ones.</param>
     public static async Task<TransferOutcome> SendAsync(IReadOnlyList<ContainerFile> files, TransferHashes hashes, string name,
-        TransferTarget target, bool replace, IProgress<TransferProgress>? progress, CancellationToken cancel)
+        TransferTarget target, bool replace, IProgress<TransferProgress>? progress, CancellationToken cancel, bool update = false)
     {
         long total = files.Sum(f => f.Bytes);
         // A file the server finds damaged is discarded there; the upload then runs again for it.
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            var begun = await WithRetries(() => target.Client.BeginUploadAsync(name, files.Select(f => (f.Path, f.Bytes)), replace, cancel), cancel);
+            var begun = await WithRetries(() => target.Client.BeginUploadAsync(name, files.Select(f => (f.Path, f.Bytes)), replace, cancel, update), cancel);
             if (!begun.Ok)
             {
                 return Failed(target, total, progress, begun.Code == "container_exists"
@@ -113,12 +117,29 @@ public static class ContainerTransfer
             }
             long pieceBytes = PieceBytes;
             var received = begun.Value!.Files.ToDictionary(f => f.Path, f => f.Received, StringComparer.Ordinal);
-            long done = received.Values.Sum();
+            var based = begun.Value.Files.Where(f => f.Base).Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
+            long done = received.Where(r => !based.Contains(r.Key)).Sum(r => r.Value);
+            long patched = 0;
             progress?.Report(new TransferProgress(target.Label, "sending", done, total, null));
             foreach (var f in files)
             {
-                long offset = received.GetValueOrDefault(f.Path);
                 var hash = hashes.For(f);
+                if (based.Contains(f.Path) && f.Bytes > 0)
+                {
+                    var diff = await PatchAsync(f, hash, name, target, progress, total, done, cancel);
+                    if (diff.Error is not null)
+                    {
+                        return Failed(target, total, progress, $"{target.Label}: {f.Path} could not be updated: {diff.Error}");
+                    }
+                    if (diff.Sent is { } sent)
+                    {
+                        patched += sent;
+                        done += f.Bytes;
+                        continue;
+                    }
+                    received[f.Path] = 0;   // nothing to seed from after all: sent whole
+                }
+                long offset = received.GetValueOrDefault(f.Path);
                 if (offset == f.Bytes && f.Bytes > 0)
                 {
                     await hash.FinishAsync(f, target.Label, progress, total, done, cancel);   // held already: read it once, to hash
@@ -167,11 +188,15 @@ public static class ContainerTransfer
             }
 
             progress?.Report(new TransferProgress(target.Label, "checking", total, total, null));
-            var commit = await target.Client.CommitUploadAsync(name, files.Select(f => (f.Path, hashes.For(f).Hex!)), replace, cancel);
+            var commit = await target.Client.CommitUploadAsync(name, files.Select(f => (f.Path, hashes.For(f).Hex!)), replace, cancel, update);
             if (commit.Ok)
             {
                 progress?.Report(new TransferProgress(target.Label, "done", total, total, null));
-                return new TransferOutcome(target.Label, true, $"{target.Label}: received as {commit.Value!.Path}", commit.Value);
+                var stored = commit.Value!;
+                string message = !update ? $"{target.Label}: received as {stored.Path}"
+                    : $"{target.Label}: updated {stored.Path}" + (based.Count > 0 ? $" ({patched / 1048576.0:0.0} MiB of changed blocks sent)" : "") +
+                      (stored.Reloaded.Count > 0 ? $"; {string.Join(", ", stored.Reloaded)} reloaded on it, requests held {stored.OutageMs / 1000:0.0} s" : "");
+                return new TransferOutcome(target.Label, true, message, stored);
             }
             if (commit.Code != "upload_corrupt" || attempt == 1)
             {
@@ -180,6 +205,58 @@ public static class ContainerTransfer
             hashes.Forget();   // read again with the files sent again: a file that changed here shows as changed
         }
         return Failed(target, total, progress, $"{target.Label}: the container kept arriving damaged");
+    }
+
+    /// <summary>One file of an update: the server seeds it from its current copy and answers each block's hash; the
+    /// file here is read once, block by block (also finishing its whole-file hash), and each block that differs is
+    /// written over the seeded copy. <c>Sent</c> is the bytes sent; null when the server had nothing to seed from.</summary>
+    private static async Task<(long? Sent, string? Error)> PatchAsync(ContainerFile f, FileHash hash, string name, TransferTarget target,
+        IProgress<TransferProgress>? progress, long total, long done, CancellationToken cancel)
+    {
+        progress?.Report(new TransferProgress(target.Label, "comparing", done, total, f.Path));
+        var seed = await WithRetries(() => target.Client.SeedFileAsync(name, f.Path, cancel), cancel);
+        if (!seed.Ok)
+        {
+            return (null, seed.Error);
+        }
+        if (!seed.Value!.Seeded || seed.Value.BlockBytes <= 0)
+        {
+            return (null, null);
+        }
+        int block = (int)seed.Value.BlockBytes;
+        var buffer = new byte[block];
+        long sent = 0;
+        await using var file = new FileStream(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
+        for (long at = 0, index = 0; at < f.Bytes; at += block, index++)
+        {
+            int length = (int)Math.Min(block, f.Bytes - at);
+            int filled = 0;
+            while (filled < length)
+            {
+                int read = await file.ReadAsync(buffer.AsMemory(filled, length - filled), cancel);
+                if (read == 0)
+                {
+                    throw new IOException($"{f.Path} is shorter here than when the send began");
+                }
+                filled += read;
+            }
+            hash.Saw(at, buffer.AsSpan(0, length));
+            string mine = Convert.ToHexStringLower(SHA256.HashData(buffer.AsSpan(0, length)));
+            if (index < seed.Value.Blocks.Count && seed.Value.Blocks[(int)index] == mine)
+            {
+                continue;
+            }
+            long start = at;
+            var put = await WithRetries(() => target.Client.PutPieceAsync(name, f.Path, start, new MemoryStream(buffer, 0, length, writable: false), length, cancel, patch: true), cancel);
+            if (!put.Ok)
+            {
+                return (null, put.Error);
+            }
+            sent += length;
+            progress?.Report(new TransferProgress(target.Label, "sending", done + at + length, total, f.Path));
+        }
+        await hash.FinishAsync(f, target.Label, progress, total, done + f.Bytes, cancel);
+        return (sent, null);
     }
 
     private static TransferOutcome Failed(TransferTarget target, long total, IProgress<TransferProgress>? progress, string message)

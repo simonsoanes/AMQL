@@ -156,6 +156,10 @@ public sealed class ServedModel
     /// <summary>Completed when the last request in flight ends while unloading.</summary>
     internal TaskCompletionSource? Drained;
 
+    /// <summary>Set while the model's container is being updated in place (<see cref="ModelRegistry.UpdateFilesAsync"/>):
+    /// requests wait on it instead of loading the files being replaced.</summary>
+    internal TaskCompletionSource? Held;
+
     /// <summary>Deleted: no new request reaches it; it goes once unloaded.</summary>
     internal bool Removed;
 }
@@ -424,6 +428,13 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 {
                     throw NotFound(m.Id);
                 }
+                if (m.Held is { } held && m.State != ModelState.Loaded)
+                {
+                    // Its container is being updated: wait for the update to reload it, then serve.
+                    wait = held.Task;
+                    loading = false;
+                    goto Wait;
+                }
                 switch (m.State)
                 {
                     case ModelState.Loaded:
@@ -440,6 +451,7 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 wait = m.Transition!;
                 loading = m.State == ModelState.Loading;
             }
+            Wait:
             if (started)
             {
                 SaveState();
@@ -577,6 +589,121 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// Replaces the files of a container that <paramref name="models"/> are served from, with as short an outage as
+    /// the engines allow: each model stops taking new requests (they wait, they are not refused), finishes those in
+    /// flight and is unloaded; <paramref name="replace"/> swaps the files; the models that were loaded (or loading)
+    /// are loaded again from the new files and warmed. When a load fails, every model is unloaded,
+    /// <paramref name="rollback"/> puts the old files back, those models are loaded again from them and the failure
+    /// is thrown (422 <c>update_failed</c>). Answers how long requests were held, the outage.
+    /// </summary>
+    public async Task<TimeSpan> UpdateFilesAsync(IReadOnlyList<ServedModel> models, Func<Task> replace, Func<Task> rollback,
+        CancellationToken cancel)
+    {
+        var loaded = new List<ServedModel>();
+        foreach (var m in models)
+        {
+            lock (m.Sync)
+            {
+                if (m.Held is not null)
+                {
+                    throw new ApiException(409, $"the model '{m.Id}' is already being updated", code: "model_updating");
+                }
+                m.Held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (m.State is ModelState.Loaded or ModelState.Loading || (m.State == ModelState.Waiting && m.Wanted))
+                {
+                    loaded.Add(m);
+                }
+            }
+        }
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            foreach (var m in models)
+            {
+                await UnloadAsync(m, ifIdle: false, CancellationToken.None);
+            }
+            Log($"update: {string.Join(", ", models.Select(m => m.Id))} drained and unloaded in {started.ElapsedMilliseconds} ms");
+            try
+            {
+                await replace();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // The files could not be swapped (the replace put the old ones back): serve those again.
+                string? again = await ReloadAsync(loaded);
+                throw new ApiException(500, $"the container's files could not be swapped ({e.Message}); the models " +
+                    (again is null ? "are serving the previous files again" : $"could not be reloaded: {again}"), "server_error", "update_swap_failed");
+            }
+            if (await ReloadAsync(loaded) is { } failure)
+            {
+                foreach (var m in models)
+                {
+                    await UnloadAsync(m, ifIdle: false, CancellationToken.None);
+                }
+                await rollback();
+                string? again = await ReloadAsync(loaded);
+                throw new ApiException(422, $"the updated container did not load ({failure}); the previous files were put back" +
+                    (again is null ? " and the models reloaded from them" : $", but reloading them failed too: {again}"),
+                    code: "update_failed");
+            }
+            Log($"update: {string.Join(", ", models.Select(m => m.Id))} serving the new files after {started.ElapsedMilliseconds} ms");
+            return started.Elapsed;
+        }
+        finally
+        {
+            foreach (var m in models)
+            {
+                TaskCompletionSource? held;
+                lock (m.Sync)
+                {
+                    held = m.Held;
+                    m.Held = null;
+                }
+                held?.TrySetResult();
+            }
+            SaveState();
+        }
+    }
+
+    // Loads each model, bypassing the hold that keeps requests off it; the first failure, or null.
+    private async Task<string?> ReloadAsync(IReadOnlyList<ServedModel> models)
+    {
+        string? failure = null;
+        foreach (var m in models)
+        {
+            Task wait;
+            lock (m.Sync)
+            {
+                if (m.Removed)
+                {
+                    continue;
+                }
+                if (m.State is ModelState.Unloaded or ModelState.Failed)
+                {
+                    StartLoad(m);
+                }
+                wait = m.Transition ?? Task.CompletedTask;
+            }
+            try
+            {
+                await wait;
+            }
+            catch (Exception e)
+            {
+                failure ??= $"{m.Id}: {e.Message}";
+            }
+            lock (m.Sync)
+            {
+                if (m.State == ModelState.Failed)
+                {
+                    failure ??= $"{m.Id}: {m.Error}";
+                }
+            }
+        }
+        return failure;
     }
 
     /// <summary>Unloads the least recently used local model with no request in flight; its id, or null.</summary>

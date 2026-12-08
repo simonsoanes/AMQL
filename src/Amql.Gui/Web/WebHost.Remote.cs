@@ -114,7 +114,8 @@ public static partial class WebHost
             if (!File.Exists(Path.Combine(path, "index.json"))) return Results.BadRequest(new { error = "that folder is not a container" });
             string name = Str(b, "name") is { Length: > 0 } n ? n : ContainerTransfer.StoreName(path);
             if (ContainerTransfer.ValidateName(name) is { } bad) return Results.BadRequest(new { error = bad });
-            bool replace = b?["replace"]?.GetValue<bool>() == true;
+            bool update = b?["update"]?.GetValue<bool>() == true;
+            bool replace = update || b?["replace"]?.GetValue<bool>() == true;
             string? modelId = Str(b, "modelId") is { Length: > 0 } m ? m : null;
             bool load = b?["load"]?.GetValue<bool>() == true;
 
@@ -126,10 +127,10 @@ public static partial class WebHost
                 {
                     var files = ContainerTransfer.Files(path);
                     var progress = new Progress<TransferProgress>(p => { t.Phase = p.Phase; t.Done = p.Done; t.Total = p.Total; t.File = p.File; });
-                    var outcome = await ContainerTransfer.SendAsync(files, new TransferHashes(), name, new TransferTarget(r.Label, r.Client), replace, progress, t.Cancel.Token);
+                    var outcome = await ContainerTransfer.SendAsync(files, new TransferHashes(), name, new TransferTarget(r.Label, r.Client), replace, progress, t.Cancel.Token, update);
                     t.Message = outcome.Message;
                     t.Ok = outcome.Ok;
-                    if (outcome is { Ok: true, Stored: { } stored } && modelId is not null)
+                    if (outcome is { Ok: true, Stored: { } stored } && modelId is not null && !update)
                     {
                         var local = Clusters.NewRun(ModelLibrary.Describe(path)).Entry;
                         var put = await r.Client.PutModelAsync(modelId, ContainerTransfer.RemoteEntry(local, stored.Path, load), t.Cancel.Token);

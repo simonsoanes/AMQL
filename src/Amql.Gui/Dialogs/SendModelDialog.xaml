@@ -29,6 +29,10 @@
                        Text="Tick every server that needs it. A model run across servers needs the container on each of them: tick the server that coordinates it and each of its partners."/>
             <StackPanel x:Name="TargetRows"/>
             <CheckBox x:Name="ReplaceCheck" Content="Replace a container of the same name already on a server" Margin="0,8,0,0"/>
+            <CheckBox x:Name="UpdateCheck" Margin="0,6,0,0"
+                      ToolTip="Each server compares its copy block by block and only the changed blocks are sent while its models keep serving; then the models using it are held for a few seconds, reloaded on the new files, and put back on the old ones if the new files do not load.">
+                <TextBlock TextWrapping="Wrap" Text="Update the container a server already holds, even one it is serving: send only what changed, then reload its models on the new files"/>
+            </CheckBox>
 
             <TextBlock Text="When it has arrived" FontWeight="SemiBold" Margin="0,12,0,4"/>
             <Grid>
