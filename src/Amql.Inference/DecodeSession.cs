@@ -241,6 +241,9 @@ public sealed class DecodeSession : IDisposable
     /// same uploaded weights, and can step together in one batch.</summary>
     public GpuEngine? DeviceEngine() => Gpu();
 
+    /// <summary>The weights the session reads (and its device engine was built from).</summary>
+    public WeightLoader Weights => _runtime.Weights;
+
     /// <summary>Which path the current sequence runs on: <c>gpu</c> for the
     /// device engine, <c>cpu</c> otherwise.</summary>
     public string Backend => _onGpu ? "gpu" : "cpu";

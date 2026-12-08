@@ -189,12 +189,23 @@ public sealed partial class GpuEngine : IDisposable
     /// <param name="shard">A node of a distributed model (GpuEngine.Shard.cs): <paramref name="plan"/>
     /// is then its sliced plan and <paramref name="weights"/> serves the slices; null for a local engine.</param>
     private GpuEngine(ComponentOpPlan plan, WeightLoader weights, ShardRole? shard)
+        : this(plan, weights, shard, WeightBuild.Serving, null)
+    {
+    }
+
+    /// <param name="build">How much to build: a serving engine, or only the weights (GpuEngine.Refresh.cs).</param>
+    /// <param name="adopt">With <see cref="WeightBuild.Adopt"/>: the device memory the weights are written into,
+    /// in the order the build allocates it, instead of allocating its own.</param>
+    private GpuEngine(ComponentOpPlan plan, WeightLoader weights, ShardRole? shard, WeightBuild build,
+        IReadOnlyList<(IntPtr Ptr, long Bytes)>? adopt)
     {
         _plan = plan;
         _shard = shard;
         _hidden = plan.HiddenSize;
         Check(Native.amqe_create(out _engine), "create");
         WeightsVersion = weights.Version;
+        _adopt = adopt is null ? null : new Queue<(IntPtr, long)>(adopt);
+        _recordingWeights = true;
         try
         {
             BeginDeferredReads();
@@ -206,6 +217,12 @@ public sealed partial class GpuEngine : IDisposable
                 _embed = _head = null!;   // the visit path's own (VisitDevice)
                 BuildVisitDevice(plan, weights);
                 FinishDeferredReads();
+                _recordingWeights = false;
+                if (build != WeightBuild.Serving)
+                {
+                    EndAdopt();
+                    return;
+                }
                 Check(Native.amqe_host_alloc(out _hostLogits, (nuint)((long)_vocab * 4)), "host alloc");
                 _main = NewSequence();
                 return;
@@ -280,6 +297,12 @@ public sealed partial class GpuEngine : IDisposable
             }
             FinishDeferredReads();
             PlaceNgramTables();
+            _recordingWeights = false;
+            if (build != WeightBuild.Serving)
+            {
+                EndAdopt();
+                return;
+            }
             if (_mtp?.Layer is { } mtpLayer)
             {
                 _projWidth = Math.Max(_projWidth, mtpLayer.Qkv?.Rows ?? 0);
@@ -4524,8 +4547,24 @@ public sealed partial class GpuEngine : IDisposable
 
     private IntPtr Alloc(long bytes)
     {
+        if (_recordingWeights && _adopt is { } adopt)
+        {
+            // Writing new weights over a serving engine's: its memory, in the order it was allocated.
+            if (!adopt.TryDequeue(out var given) || given.Bytes != bytes)
+            {
+                throw new WeightLayoutException(given.Ptr == IntPtr.Zero
+                    ? "the new weights need more device buffers than the engine holds"
+                    : $"a weight buffer of {bytes} bytes where the engine holds {given.Bytes}");
+            }
+            _weightAllocations.Add(given);
+            return given.Ptr;
+        }
         Check(Native.amqe_alloc(out var ptr, (nuint)Math.Max(16, bytes)), $"allocate {bytes} bytes");
         _allocations.Add(ptr);
+        if (_recordingWeights)
+        {
+            _weightAllocations.Add((ptr, bytes));
+        }
         return ptr;
     }
 
@@ -4545,7 +4584,18 @@ public sealed partial class GpuEngine : IDisposable
 
     private void Free(IntPtr ptr)
     {
-        _allocations.Remove(ptr);
+        if (_recordingWeights)
+        {
+            int at = _weightAllocations.FindIndex(a => a.Ptr == ptr);
+            if (at >= 0)
+            {
+                _weightAllocations.RemoveAt(at);
+            }
+        }
+        if (!_allocations.Remove(ptr))
+        {
+            return;   // adopted memory: the serving engine's, never freed here
+        }
         Native.amqe_free(ptr);
     }
 

@@ -195,6 +195,7 @@ public static class ContainerTransfer
                 var stored = commit.Value!;
                 string message = !update ? $"{target.Label}: received as {stored.Path}"
                     : $"{target.Label}: updated {stored.Path}" + (based.Count > 0 ? $" ({patched / 1048576.0:0.0} MiB of changed blocks sent)" : "") +
+                      (stored.Swapped.Count > 0 ? $"; weights swapped in place for {string.Join(", ", stored.Swapped.Select(w => $"{w.Model} ({w.HeldMs:0.#} ms held)"))}" : "") +
                       (stored.Reloaded.Count > 0 ? $"; {string.Join(", ", stored.Reloaded)} reloaded on it, requests held {stored.OutageMs / 1000:0.0} s" : "");
                 return new TransferOutcome(target.Label, true, message, stored);
             }

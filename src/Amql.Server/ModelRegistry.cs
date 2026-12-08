@@ -308,6 +308,20 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         }
     }
 
+    /// <summary>Points a model at another folder of the same container (a new version of it) without touching
+    /// what is loaded: the next load reads the new folder.</summary>
+    public void Repath(ServedModel m, string path)
+    {
+        lock (m.Sync)
+        {
+            m.Spec = m.Spec with { Path = path };
+        }
+        SaveState();
+    }
+
+    /// <summary>The folder a model's settings are loaded from (a 4-bit copy built beside the container the first time).</summary>
+    public string ResolvePath(ConfiguredModel spec) => _loader.ResolvePath(spec);
+
     /// <summary>The settings an already-loaded host was loaded with, so it can be loaded again.</summary>
     public static ConfiguredModel SpecOf(ModelHost host) => new(host.Id, host.Path, host.AdapterDirs, host.Defaults)
     {

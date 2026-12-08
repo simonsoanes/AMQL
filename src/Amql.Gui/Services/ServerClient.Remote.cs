@@ -181,9 +181,16 @@ public sealed record StoredContainer(string Name, string Path, long Bytes, int F
     /// <summary>After an update: the models the server loaded again on the new files.</summary>
     public IReadOnlyList<string> Reloaded { get; init; } = [];
 
-    /// <summary>After an update that reloaded models: how long their requests were held.</summary>
+    /// <summary>After an update that reloaded or swapped models: the longest their requests were held.</summary>
     public double? OutageMs { get; init; }
+
+    /// <summary>After an update: the models whose weights were replaced in place while they served.</summary>
+    public IReadOnlyList<SwappedModel> Swapped { get; init; } = [];
 }
+
+/// <summary>A model whose weights an update replaced in place: <c>staged</c> (built beside, then copied over) or
+/// <c>overwritten</c>; how long the device was held.</summary>
+public sealed record SwappedModel(string Model, string Mode, double HeldMs, double BuiltMs);
 
 /// <summary>An update's file as the server seeded it from its current container: each block's SHA-256.</summary>
 public sealed record BaseBlocks(bool Seeded, long BlockBytes, IReadOnlyList<string> Blocks);
@@ -231,6 +238,8 @@ public static class RemoteJson
     {
         Reloaded = (ClusterJson.Get(c, "reloaded") as JsonArray ?? []).Select(m => m?.GetValue<string>() ?? "").Where(m => m.Length > 0).ToList(),
         OutageMs = ClusterJson.Double(c, "outage_ms"),
+        Swapped = ClusterJson.Objects(c, "swapped").Select(w => new SwappedModel(S(w, "model"), S(w, "mode"),
+            ClusterJson.Double(w, "held_ms") ?? 0, ClusterJson.Double(w, "built_ms") ?? 0)).ToList(),
     };
 
     public static StoreListing Store(JsonNode? n)

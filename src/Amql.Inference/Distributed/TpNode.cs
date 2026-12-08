@@ -632,6 +632,18 @@ public sealed partial class TpNode : IAsyncDisposable
         {
             candidates.Add(coordinatorPath);
             candidates.AddRange(_options.ContainerRoots.Select(r => Path.Combine(r, name)));
+            // A store keeps a container updated while served as versions (name, name@2, …), numbered on each
+            // host alone: every version of the name, newest first; the identity picks the coordinator's.
+            int at = name.LastIndexOf('@');
+            string stem = at > 0 && int.TryParse(name.AsSpan(at + 1), out _) ? name[..at] : name;
+            foreach (var root in _options.ContainerRoots.Where(Directory.Exists))
+            {
+                candidates.AddRange(Directory.EnumerateDirectories(root)
+                    .Where(d => Path.GetFileName(d) is var f && (string.Equals(f, stem, StringComparison.OrdinalIgnoreCase) ||
+                        (f.StartsWith(stem + "@", StringComparison.OrdinalIgnoreCase) && int.TryParse(f.AsSpan(stem.Length + 1), out _))))
+                    .OrderByDescending(d => File.GetLastWriteTimeUtc(Path.Combine(d, "index.json"))));
+            }
+            candidates = candidates.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
         string? mismatch = null;
         foreach (var c in candidates)

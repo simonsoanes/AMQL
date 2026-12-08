@@ -162,25 +162,40 @@ compares those with its own blocks and sends only the ones that differ, as `PUT 
 (written over the seeded copy, nothing cut). Files the current container lacks are sent whole as usual. All of
 this happens beside the served files: the models keep serving.
 
-The commit with `"update": true` checks every file's SHA-256 as any commit does, then, when models are served
-from the container:
+The commit with `"update": true` checks every file's SHA-256 as any commit does. A container nothing serves is
+simply swapped. When models are served from it, the new files become a **new version folder** beside the served
+one (`{name}@2`, `{name}@3`, …; the store lists the container once, as its newest version), so nothing is moved
+under files an engine has open, and each model is updated one of two ways:
+
+**Weights swapped in place (no reload).** When the only files that differ are weight segments (`index.json`
+compared without the segments' hashes; tokenizer, template and config the same) and the model is loaded and
+served by the batch scheduler on one GPU, the new weights replace the old under the running engine:
+
+1. the engine's own plan is built again over the new files into a *staging* engine (its own device memory,
+   stream and caches) while the model goes on serving; each device buffer must match the serving engine's in
+   size and order (when they do not, the model is reloaded instead);
+2. between two steps, the staged buffers are copied over the serving ones device to device, and the device is
+   held only for that copy (milliseconds); the pointers do not change, so captured graphs stay valid;
+3. when the device lacks room for a second copy of the weights, they are built straight over the serving ones
+   instead, the device held for the whole build (seconds), with no reload or warm-up.
+
+Requests in flight are not stopped: their next token reads the new weights (their keys and values so far were
+computed with the old ones). Prompt states kept for reuse, and the disk tiers of paged and frequent prefixes, are
+dropped until the model is next loaded. The model's path now names the new version; the old version is deleted
+once nothing has it open (on Windows, when the model is next unloaded; a sweep runs at each listing).
+
+**Reloaded.** Otherwise (more than the weights changed, a distributed model, an embedder, a model not loaded
+yet, or a swap that failed):
 
 1. each model stops taking new requests; they **wait**, they are not refused, and those in flight finish;
-2. the models are unloaded, the current files move to `.previous/{name}` and the new ones into place;
-3. the models that were loaded are loaded and warmed again on the new files, and the held requests go on;
-4. if a model does not load, every model is unloaded, the old files are put back, the models are loaded from
-   them again and the commit answers 422 `update_failed` (the new files stay in the upload, to be mended and
-   committed again).
+2. the models are unloaded, pointed at the new version, and loaded and warmed again;
+3. if a model does not load, every model is unloaded, pointed back at the old version and loaded again, and the
+   commit answers 422 `update_failed` (the new files go back to the upload, to be mended and committed again).
 
-The answer adds `reloaded` (the model ids) and `outage_ms` (how long requests were held: draining plus the
-reload). A container nothing serves is simply swapped. The weights are not yet replaced on the device while the
-engine runs: the outage is the drain plus one load and warm. A cluster partner's copy of a distributed model is
-not swapped under its live part: update the partners' stores while the cluster is down, or update the
-coordinator, whose reload forms the cluster again.
-
-As a cluster node, a server with a store looks for a coordinator's container there by its folder name when the
-coordinator's path does not exist on this host. A container sent to every node of a cluster under one name is
-therefore found by each (the join still checks that each node's copy is the coordinator's).
+The answer adds `swapped` (`[{model, mode: staged|overwritten, built_ms, held_ms, not_staged}]`), `reloaded`
+(model ids) and `outage_ms` (the longest any model's requests were held). A cluster node looking for a
+coordinator's container by folder name also tries every version of that name, the identity check picking the
+coordinator's.
 
 ## Models at run time
 

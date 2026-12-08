@@ -398,6 +398,50 @@ public sealed partial class ModelHost : IDisposable
     /// <summary>Whether <see cref="Dispose"/> has run: the engines are gone.</summary>
     public bool Disposed { get; private set; }
 
+    // Containers whose weights replaced the loaded ones in place: held open while the model serves.
+    private readonly List<(Vindex3Container Container, OperandStore Store)> _swapped = new();
+
+    /// <summary>Why this model's weights cannot be replaced while it serves, or null when they can.</summary>
+    public string? WeightSwapRefusal =>
+        Distributed ? "it runs across nodes"
+        : Generator?.Batch is not { } batch ? "only a model served by the batch scheduler swaps its weights in place"
+        : batch.WeightSwapRefusal;
+
+    /// <summary>
+    /// Puts the weights of the container at <paramref name="path"/> (this model's container with new weights and
+    /// nothing else changed) in place of the loaded ones while the model serves (docs/server.md, "Updating a
+    /// container in place"). The new weights are built on the device beside the old ones when it has room, and
+    /// copied over between two steps; else built over the old ones, holding the device meanwhile. Requests in
+    /// flight go on, from their next token with the new weights; kept prompt states are dropped. Throws when the
+    /// weights could not be put in place; after <see cref="WeightLayoutException"/> or a failure staging them the
+    /// old weights still serve, after any other the model must be loaded again.
+    /// </summary>
+    public WeightSwap SwapWeights(string path)
+    {
+        if (WeightSwapRefusal is { } refusal)
+        {
+            throw new InvalidOperationException(refusal);
+        }
+        var container = Vindex3Container.Open(path, Context);
+        OperandStore? store = null;
+        try
+        {
+            store = container.CreateOperandStore();
+            var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store), store);
+            lock (_swapped)
+            {
+                _swapped.Add((container, store));
+            }
+            return swap;
+        }
+        catch
+        {
+            store?.Dispose();
+            container.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Frees everything the model holds: its batch thread is stopped first, then its sessions
     /// (and their device engines), its adapters, its operand store and its container. Safe to call twice.</summary>
     public void Dispose()
@@ -431,6 +475,11 @@ public sealed partial class ModelHost : IDisposable
         }
         Free(() => _store?.Dispose());
         Free(_container.Dispose);
+        foreach (var (container, store) in _swapped)
+        {
+            Free(store.Dispose);
+            Free(container.Dispose);
+        }
         if (!SharesDevice)
         {
             Free(Gate.Dispose);
@@ -1026,6 +1075,9 @@ public sealed class TextGenerator : IDisposable
 
     /// <summary>The batch scheduler, when requests are batched on the GPU engine.</summary>
     internal BatchScheduler? Batch => _batch;
+
+    /// <summary>The weights the device engine was built from.</summary>
+    internal WeightLoader Weights => _partner.Weights;
 
     /// <summary>Whether a reply running alone speculates (a drafter, drafting on; batched replies step).</summary>
     public bool Speculates => _batch?.Speculates == true;
@@ -2342,6 +2394,82 @@ internal sealed partial class BatchScheduler : IDisposable
 
     private VisionPlan? _visionPlan;
 
+    // Set (in the device turn) when the weights were replaced: the batch thread then drops what it kept.
+    private volatile bool _weightsChanged;
+    private readonly List<IDisposable> _retired = new();
+
+    /// <summary>Why the engine's weights cannot be swapped in place, or null.</summary>
+    public string? WeightSwapRefusal => _engine.WeightRefreshRefusal;
+
+    /// <summary>Puts <paramref name="weights"/> in place of the engine's (see <see cref="ModelHost.SwapWeights"/>).</summary>
+    public WeightSwap SwapWeights(WeightLoader weights, OperandStore store)
+    {
+        GpuEngine.StagedWeights? staged = null;
+        string? why = null;
+        long need = _engine.WeightBytes, free = GpuEngine.DeviceMemory().Free;
+        // Room for a second copy beside what active work needs: built beside, put in place in one short turn.
+        if (free - need > Math.Max(512L << 20, _paging.ReserveFor(_freeAfterLoad)))
+        {
+            try
+            {
+                staged = _engine.StageWeights(weights);
+            }
+            catch (WeightLayoutException)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                why = $"staging beside the old weights failed ({e.Message})";
+            }
+        }
+        else
+        {
+            why = $"the device has {free >> 20} MiB free and a second copy needs {need >> 20} MiB";
+        }
+        try
+        {
+            var held = Device(() =>
+            {
+                var took = staged is not null ? _engine.ApplyWeights(staged) : _engine.OverwriteWeights(weights);
+                _engine.RefreshVision(store);
+                _weightsChanged = true;
+                return took;
+            });
+            return new WeightSwap(staged is not null ? "staged" : "overwritten", staged?.Built ?? held, held, why);
+        }
+        finally
+        {
+            staged?.Dispose();
+        }
+    }
+
+    // On the batch thread: kept states were computed with the old weights.
+    private void DropAfterWeightSwap()
+    {
+        if (!_weightsChanged)
+        {
+            return;
+        }
+        _weightsChanged = false;
+        foreach (var seq in _free.ToList())
+        {
+            Evict(seq, "the weights changed", page: false);
+        }
+        // The disk tiers hold states of the old weights under the old container's key: off until the model is loaded again.
+        if (_store is { } pages)
+        {
+            _store = null;
+            _retired.Add(pages);
+        }
+        if (_prefixes is { } prefixes)
+        {
+            _prefixes = null;
+            _retired.Add(prefixes);
+        }
+        _log?.Invoke("weights replaced in place: kept prompt states dropped");
+    }
+
     /// <summary>Gives the engine the container's vision tower.</summary>
     public void UseVision(VisionPlan plan, OperandStore store) => Device(() =>
     {
@@ -2390,6 +2518,7 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             try
             {
+                DropAfterWeightSwap();
                 Housekeep();
                 ForkWaiting(active);
                 // Idle with state kept: wake now and then to release what has sat too long.
@@ -3394,8 +3523,17 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         _store?.Dispose();
         _prefixes?.Dispose();
+        foreach (var r in _retired)
+        {
+            r.Dispose();
+        }
     }
 }
+
+/// <summary>How a model's weights were replaced in place: <c>staged</c> (built beside the old ones, then copied
+/// over) or <c>overwritten</c> (built over them, the device held throughout); how long building took, how long
+/// the device was held (the outage), and why staging was not used.</summary>
+public sealed record WeightSwap(string Mode, TimeSpan Built, TimeSpan Held, string? NotStaged);
 
 /// <summary>How an embedding container turns hidden states into one vector,
 /// from its recorded <c>embedding.pooling</c> facts.</summary>

@@ -53,13 +53,18 @@ internal static class ModelStoreRoutes
             string store = Store(settings);
             Directory.CreateDirectory(store);
             var containers = new JsonArray();
-            foreach (var dir in Directory.EnumerateDirectories(store).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+            var names = Directory.EnumerateDirectories(store).Select(Path.GetFileName).OfType<string>()
+                .Where(n => !n.StartsWith('.')).Select(n => VersionOf(n).Name).Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase);
+            foreach (var name in names)
             {
-                string name = Path.GetFileName(dir);
-                if (name.StartsWith('.') || !File.Exists(Path.Combine(dir, "index.json")))
+                // A container updated while served has versions (name@2, …): it is listed once, as its newest.
+                string dir = CurrentDir(store, name);
+                if (!File.Exists(Path.Combine(dir, "index.json")))
                 {
                     continue;
                 }
+                Sweep(registry, store, name, keep: dir);
                 var (bytes, files) = Measure(dir);
                 containers.Add(new JsonObject
                 {
@@ -67,7 +72,7 @@ internal static class ModelStoreRoutes
                     ["path"] = dir,
                     ["bytes"] = bytes,
                     ["files"] = files,
-                    ["models"] = new JsonArray(ModelsUsing(registry, dir).Select(id => (JsonNode?)id).ToArray()),
+                    ["models"] = new JsonArray(UsersOf(registry, store, name).Select(m => (JsonNode?)m.Id).ToArray()),
                 });
             }
             var incoming = new JsonArray();
@@ -112,7 +117,7 @@ internal static class ModelStoreRoutes
             await gate.WaitAsync(ctx.RequestAborted);
             try
             {
-                string final = Path.Combine(store, name);
+                string final = CurrentDir(store, name);
                 if (Directory.Exists(final) && !replace)
                 {
                     throw new ApiException(409, $"the store already holds a container named '{name}'; send it with \"replace\": true to overwrite it",
@@ -260,7 +265,7 @@ internal static class ModelStoreRoutes
             var entry = manifest.FirstOrDefault(f => f.Path == relative)
                         ?? throw new ApiException(400, $"'{relative}' is not in the upload's manifest", param: "path");
             string target = FileIn(dir, entry.Path);
-            string source = FileIn(Path.Combine(store, name), entry.Path);
+            string source = FileIn(CurrentDir(store, name), entry.Path);
             bool seeded = File.Exists(target) && new FileInfo(target).Length == entry.Bytes && File.Exists(target + SeededSuffix);
             if (!seeded)
             {
@@ -363,98 +368,146 @@ internal static class ModelStoreRoutes
                 {
                     throw new ApiException(400, "the upload has no index.json: it is not a container", code: "not_a_container");
                 }
-                string final = Path.Combine(store, name);
+                string current = CurrentDir(store, name);
+                string final = current;
                 foreach (var marker in Directory.EnumerateFiles(dir, "*" + SeededSuffix, SearchOption.AllDirectories).ToList())
                 {
                     File.Delete(marker);
                 }
                 File.Delete(Path.Combine(dir, ManifestFile));
+                void KeepUpload() => File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
                 var reloaded = new JsonArray();
+                var swapped = new JsonArray();
                 double? outageMs = null;
-                if (Directory.Exists(final))
+                if (Directory.Exists(current))
                 {
                     if (!replace)
                     {
-                        File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+                        KeepUpload();
                         throw new ApiException(409, $"the store already holds a container named '{name}'", code: "container_exists", param: "name");
                     }
-                    var users = ModelsUsing(registry, final).Select(registry.Find).OfType<ServedModel>().ToList();
+                    var users = UsersOf(registry, store, name);
                     if (users.Count > 0 && !update)
                     {
-                        File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
+                        KeepUpload();
                         throw new ApiException(409, $"'{name}' is served as {string.Join(", ", users.Select(u => u.Id))}: send it as an update to reload them on the new files, or remove them first",
                             code: "container_in_use");
                     }
-                    string previous = Path.Combine(store, PreviousFolder, name);
-                    if (Directory.Exists(previous))
-                    {
-                        Directory.Delete(previous, recursive: true);
-                    }
-                    Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
                     if (users.Count == 0)
                     {
-                        await MoveAsync(final, previous);
+                        Sweep(registry, store, name, keep: null);
+                        final = Directory.Exists(Path.Combine(store, name)) ? NextVersionDir(store, name) : Path.Combine(store, name);
                         await MoveAsync(dir, final);
                     }
                     else
                     {
-                        try
+                        // A version beside the served one: nothing is moved under files an engine has open.
+                        final = NextVersionDir(store, name);
+                        await MoveAsync(dir, final);
+                        bool weightsOnly = OnlyWeightsDiffer(current, final);
+                        var reload = new List<ServedModel>();
+                        double heldMs = 0;
+                        foreach (var u in users)
                         {
-                            var outage = await registry.UpdateFilesAsync(users,
-                                async () =>
-                                {
-                                    await MoveAsync(final, previous);
-                                    try
-                                    {
-                                        await MoveAsync(dir, final);
-                                    }
-                                    catch
-                                    {
-                                        await MoveAsync(previous, final);
-                                        File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
-                                        throw;
-                                    }
-                                },
-                                async () =>
-                                {
-                                    // The new files stay in the upload, so the update can be committed again once mended.
-                                    await MoveAsync(final, dir);
-                                    await MoveAsync(previous, final);
-                                    File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
-                                },
-                                ctx.RequestAborted);
-                            outageMs = Math.Round(outage.TotalMilliseconds);
-                            foreach (var u in users)
+                            ModelState state;
+                            lock (u.Sync)
                             {
-                                reloaded.Add(u.Id);
+                                state = u.State;
+                            }
+                            if (state != ModelState.Loaded)
+                            {
+                                if (state is ModelState.Loading or ModelState.Waiting or ModelState.Unloading)
+                                {
+                                    reload.Add(u);
+                                }
+                                else
+                                {
+                                    registry.Repath(u, final);   // the next load reads the new files
+                                }
+                                continue;
+                            }
+                            string? notHot = !weightsOnly ? "more than the weights changed" : u.Host?.WeightSwapRefusal;
+                            if (notHot is null)
+                            {
+                                try
+                                {
+                                    using var lease = await registry.AcquireAsync(u, ctx.RequestAborted);
+                                    string path = registry.ResolvePath(u.Spec with { Path = final });
+                                    var swap = await Task.Run(() => lease.Host.SwapWeights(path));
+                                    registry.Repath(u, final);
+                                    heldMs = Math.Max(heldMs, swap.Held.TotalMilliseconds);
+                                    swapped.Add(new JsonObject
+                                    {
+                                        ["model"] = u.Id,
+                                        ["mode"] = swap.Mode,
+                                        ["built_ms"] = Math.Round(swap.Built.TotalMilliseconds),
+                                        ["held_ms"] = Math.Round(swap.Held.TotalMilliseconds, 1),
+                                        ["not_staged"] = swap.NotStaged,
+                                    });
+                                    ServerApp.Log($"store: {u.Id}: weights of '{name}' swapped in place ({swap.Mode}; built in {swap.Built.TotalSeconds:0.0} s, " +
+                                                  $"device held {swap.Held.TotalMilliseconds:0.0} ms{(swap.NotStaged is { } ns ? $"; {ns}" : "")})");
+                                    continue;
+                                }
+                                catch (Exception e) when (e is not OperationCanceledException)
+                                {
+                                    notHot = e.Message;
+                                }
+                            }
+                            ServerApp.Log($"store: {u.Id}: reloading on the new '{name}' ({notHot})");
+                            reload.Add(u);
+                        }
+                        if (reload.Count > 0)
+                        {
+                            try
+                            {
+                                var outage = await registry.UpdateFilesAsync(reload,
+                                    () =>
+                                    {
+                                        foreach (var u in reload)
+                                        {
+                                            registry.Repath(u, final);
+                                        }
+                                        return Task.CompletedTask;
+                                    },
+                                    () =>
+                                    {
+                                        foreach (var u in reload)
+                                        {
+                                            registry.Repath(u, current);
+                                        }
+                                        return Task.CompletedTask;
+                                    },
+                                    ctx.RequestAborted);
+                                heldMs = Math.Max(heldMs, outage.TotalMilliseconds);
+                                foreach (var u in reload)
+                                {
+                                    reloaded.Add(u.Id);
+                                }
+                            }
+                            catch (ApiException) when (swapped.Count == 0)
+                            {
+                                // Nothing serves the new files: they go back to the upload, to be mended and committed again.
+                                await MoveAsync(final, dir);
+                                KeepUpload();
+                                throw;
                             }
                         }
-                        catch (ApiException e) when (e.Code == "model_updating")
-                        {
-                            // Failed before the swap (an update already running): the upload stays as it was.
-                            File.WriteAllText(Path.Combine(dir, ManifestFile), JsonSerializer.Serialize(manifest));
-                            throw;
-                        }
-                    }
-                    try
-                    {
-                        Directory.Delete(previous, recursive: true);
-                    }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                    {
-                        ServerApp.Log($"store: the previous '{name}' stays in {previous} for now ({e.Message})");
+                        outageMs = Math.Round(heldMs, 1);
+                        Sweep(registry, store, name, keep: final);
                     }
                 }
                 else
                 {
                     Directory.Move(dir, final);
                 }
-                ServerApp.Log($"store: received container '{name}' ({Gb(manifest.Sum(f => f.Bytes))}, {manifest.Count} files)" +
-                              (reloaded.Count > 0 ? $"; {string.Join(", ", reloaded.Select(r => (string)r!))} reloaded on it, {outageMs:0} ms held" : ""));
+                ServerApp.Log($"store: received container '{name}' ({Gb(manifest.Sum(f => f.Bytes))}, {manifest.Count} files) as {final}" +
+                              (reloaded.Count > 0 ? $"; {string.Join(", ", reloaded.Select(r => (string)r!))} reloaded on it" : "") +
+                              (outageMs is { } held ? $", requests held up to {held:0.#} ms" : ""));
                 var (bytes, count) = Measure(final);
                 var result = new JsonObject { ["name"] = name, ["path"] = final, ["bytes"] = bytes, ["files"] = count };
                 if (update)
                 {
+                    result["swapped"] = swapped;
                     result["reloaded"] = reloaded;
                     result["outage_ms"] = outageMs;
                 }
@@ -496,16 +549,19 @@ internal static class ModelStoreRoutes
             await gate.WaitAsync(ctx.RequestAborted);
             try
             {
-                string dir = Path.Combine(Store(settings), name);
-                if (!File.Exists(Path.Combine(dir, "index.json")))
+                string store = Store(settings);
+                if (!File.Exists(Path.Combine(CurrentDir(store, name), "index.json")))
                 {
                     throw new ApiException(404, $"the store holds no container named '{name}'", code: "container_not_found", param: "name");
                 }
-                if (ModelsUsing(registry, dir).ToList() is { Count: > 0 } users)
+                if (UsersOf(registry, store, name) is { Count: > 0 } users)
                 {
-                    throw new ApiException(409, $"'{name}' is served as {string.Join(", ", users)}: remove those models first", code: "container_in_use");
+                    throw new ApiException(409, $"'{name}' is served as {string.Join(", ", users.Select(u => u.Id))}: remove those models first", code: "container_in_use");
                 }
-                Directory.Delete(dir, recursive: true);
+                foreach (var (version, _) in Versions(store, name))
+                {
+                    Directory.Delete(version, recursive: true);
+                }
                 ServerApp.Log($"store: deleted container '{name}'");
                 return Results.Json(new JsonObject { ["name"] = name, ["object"] = "container", ["deleted"] = true }, Json);
             }
@@ -642,6 +698,147 @@ internal static class ModelStoreRoutes
             }
         }
     }
+
+    /// <summary>A store folder's container name and version: <c>name</c> is version 1, <c>name@n</c> version n
+    /// (made by an update while the container was served; '@' is not in a container's name).</summary>
+    internal static (string Name, int Version) VersionOf(string folder)
+    {
+        int at = folder.LastIndexOf('@');
+        return at > 0 && int.TryParse(folder.AsSpan(at + 1), out int v) && v > 1 ? (folder[..at], v) : (folder, 1);
+    }
+
+    /// <summary>Every version folder of a container in the store, oldest first.</summary>
+    internal static List<(string Dir, int Version)> Versions(string store, string name)
+    {
+        var list = new List<(string, int)>();
+        if (!Directory.Exists(store))
+        {
+            return list;
+        }
+        foreach (var dir in Directory.EnumerateDirectories(store))
+        {
+            var (n, v) = VersionOf(Path.GetFileName(dir));
+            if (string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add((dir, v));
+            }
+        }
+        return list.OrderBy(x => x.Item2).ToList();
+    }
+
+    /// <summary>The folder a container's newest version is in (its plain name when it has none).</summary>
+    internal static string CurrentDir(string store, string name) =>
+        Versions(store, name).Where(v => File.Exists(Path.Combine(v.Dir, "index.json"))).Select(v => v.Dir).LastOrDefault()
+        ?? Path.Combine(store, name);
+
+    private static string NextVersionDir(string store, string name) =>
+        Path.Combine(store, $"{name}@{Math.Max(1, Versions(store, name).Select(v => v.Version).DefaultIfEmpty(1).Max()) + 1}");
+
+    /// <summary>The models served from any version of a container.</summary>
+    private static List<ServedModel> UsersOf(ModelRegistry registry, string store, string name) =>
+        Versions(store, name).SelectMany(v => ModelsUsing(registry, v.Dir)).Distinct().Select(registry.Find).OfType<ServedModel>().ToList();
+
+    /// <summary>Deletes a container's versions other than <paramref name="keep"/> that no model is served from. One
+    /// whose files an engine still has open (a model whose weights were swapped from it, until it is unloaded) stays
+    /// on Windows, and goes at a later sweep.</summary>
+    private static void Sweep(ModelRegistry registry, string store, string name, string? keep)
+    {
+        foreach (var (dir, _) in Versions(store, name))
+        {
+            if ((keep is not null && string.Equals(Path.GetFullPath(dir), Path.GetFullPath(keep), StringComparison.OrdinalIgnoreCase)) ||
+                ModelsUsing(registry, dir).Any())
+            {
+                continue;
+            }
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+                ServerApp.Log($"store: deleted {dir}, superseded");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Still open: the next sweep.
+            }
+        }
+    }
+
+    /// <summary>True when the only files that differ between two versions are weight segments (the files the
+    /// container's index names as segments): the plan, tokenizer and template are the same, so the weights can be
+    /// put in place under the model as it was planned.</summary>
+    private static bool OnlyWeightsDiffer(string before, string after)
+    {
+        try
+        {
+            using var container = Amql.Vindex3.Vindex3Container.Open(after);
+            var segments = container.Index.Representations.Values.Select(r => Path.GetFullPath(Path.Combine(after, r.Segment)))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var a = ContainerFiles(before);
+            var b = ContainerFiles(after);
+            if (!a.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(b.Keys))
+            {
+                return false;
+            }
+            foreach (var (relative, file) in b)
+            {
+                if (segments.Contains(Path.GetFullPath(file)))
+                {
+                    continue;
+                }
+                var other = a[relative];
+                if (relative == "index.json")
+                {
+                    // The index records each segment's hashes, which change with the weights: compared without them.
+                    if (!JsonNode.DeepEquals(WithoutHashes(JsonNode.Parse(File.ReadAllText(other))), WithoutHashes(JsonNode.Parse(File.ReadAllText(file)))))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                if (new FileInfo(other).Length != new FileInfo(file).Length || !File.ReadAllBytes(other).AsSpan().SequenceEqual(File.ReadAllBytes(file)))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Amql.Vindex3.ContainerException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static JsonNode? WithoutHashes(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject o:
+                foreach (var key in o.Select(p => p.Key).ToList())
+                {
+                    if (key.Replace("_", "").ToLowerInvariant() is "payloadsha256" or "segmentsha256")
+                    {
+                        o.Remove(key);
+                    }
+                    else
+                    {
+                        WithoutHashes(o[key]);
+                    }
+                }
+                break;
+            case JsonArray a:
+                foreach (var item in a)
+                {
+                    WithoutHashes(item);
+                }
+                break;
+        }
+        return node;
+    }
+
+    private static Dictionary<string, string> ContainerFiles(string dir) =>
+        new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories)
+            .Select(f => (Relative: Path.GetRelativePath(dir, f.FullName).Replace('\\', '/'), f.FullName))
+            .Where(f => !f.Relative.StartsWith("kv-cache/", StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(f => f.Relative, f => f.FullName, StringComparer.Ordinal);
 
     private static (long Bytes, int Files) Measure(string dir)
     {

@@ -74,6 +74,10 @@ public sealed partial class WeightLoader
 
     public WeightWorkingSet WorkingSet => _workingSet;
 
+    /// <summary>A loader over another store with this one's patch and working set: the same model's new weights
+    /// (an update of its container), for <see cref="GpuEngine.StageWeights"/>.</summary>
+    public WeightLoader Over(OperandStore store) => new(store, _patch, _workingSet);
+
     /// <summary>The store the weights are read from (the device engine reads
     /// packed expert stacks from it as stored).</summary>
     internal OperandStore Store => _store;

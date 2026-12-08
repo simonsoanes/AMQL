@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Amql.Gui.Services;
 using Amql.Hf;
+using Amql.Inference;
 using Amql.Server;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -402,7 +403,11 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
         Assert.True(outcome.Ok, outcome.Message);
         Assert.Equal(new[] { "tiny-remote" }, outcome.Stored!.Reloaded);
         Assert.NotNull(outcome.Stored.OutageMs);
-        Assert.Equal(File.ReadAllText(Path.Combine(copy, "index.json")), File.ReadAllText(Path.Combine(s.Store!, "tiny", "index.json")));
+        Assert.Equal(File.ReadAllText(Path.Combine(copy, "index.json")), File.ReadAllText(Path.Combine(outcome.Stored.Path, "index.json")));
+        Assert.Equal(outcome.Stored.Path, s.Registry.Find("tiny-remote")!.Spec.Path);
+        var listed = Assert.Single((await s.Client().GetStoreAsync()).Value!.Containers);
+        Assert.Equal(("tiny", outcome.Stored.Path), (listed.Name, listed.Path));
+        Assert.False(Directory.Exists(Path.Combine(s.Store!, "tiny")));   // the version it replaced, unloaded and swept
         Assert.Equal(ModelState.Loaded, s.Registry.Find("tiny-remote")!.State);
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "tiny-remote"));
     }
@@ -422,6 +427,38 @@ public sealed class StudioRemoteServerTests : IClassFixture<StudioRemoteServerTe
         Assert.Equal(before, File.ReadAllText(Path.Combine(s.Store!, "tiny", "index.json")));
         Assert.Equal(ModelState.Loaded, s.Registry.Find("tiny-remote")!.State);
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "tiny-remote"));
+    }
+
+    /// <summary>On the GPU: a model the batch scheduler serves keeps serving while new weights of the same shapes
+    /// are put in place under it; nothing is reloaded.</summary>
+    [Fact]
+    public async Task A_served_models_weights_are_swapped_in_place_on_the_gpu()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        await using var s = await Start();
+        string lm = Path.Combine(_work.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        Assert.True((await Send(lm, "eng", s.Client())).Ok);
+        var put = await s.Client().PutModelAsync("eng-remote", ContainerTransfer.RemoteEntry(null, Path.Combine(s.Store!, "eng"), load: true));
+        Assert.True(put.Ok, put.Error);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng-remote"));
+        var host = s.Registry.Find("eng-remote")!.Host!;
+        Assert.Null(host.WeightSwapRefusal);
+
+        WeightSwapTests.Perturb(lm);
+        var outcome = await ContainerTransfer.SendAsync(ContainerTransfer.Files(lm), new TransferHashes(), "eng",
+            new TransferTarget("test", s.Client()), false, null, CancellationToken.None, update: true);
+        Assert.True(outcome.Ok, outcome.Message);
+        var swapped = Assert.Single(outcome.Stored!.Swapped);
+        Assert.Equal("eng-remote", swapped.Model);
+        Assert.Empty(outcome.Stored.Reloaded);
+        Assert.Same(host, s.Registry.Find("eng-remote")!.Host);   // the same engine, not a reload
+        Assert.EndsWith("eng@2", outcome.Stored.Path);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng-remote"));
     }
 
     [Fact]
