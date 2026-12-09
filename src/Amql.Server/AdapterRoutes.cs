@@ -19,7 +19,8 @@ namespace Amql.Server;
 /// <item><c>DELETE /v1/models/{id}/adapters/{name}</c>: takes it away (<c>?kind=</c> when both kinds have that name).</item>
 /// </list>
 /// <para><c>kind</c> is <c>entail</c> or <c>lora</c>; left out, a folder with <c>adapter_config.json</c> and
-/// <c>adapter_model.safetensors</c> is a LoRA and any other an Entail adapter. A LoRA's <c>weight</c> scales its
+/// <c>adapter_model.safetensors</c> is a LoRA and any other an Entail adapter. A Hugging Face PEFT LoRA is converted
+/// to amql-lora-v1 for the model's weights (<see cref="PeftLora"/>) before it is added. A LoRA's <c>weight</c> scales its
 /// update (1 by default). The model is loaded if it is not; nothing is unloaded. The change is recorded in the
 /// model's settings, so loading it again (or a restart) runs the same adapters. These routes are managed as the
 /// model routes are: the API key when one is set, else callers on this machine only.</para>
@@ -59,13 +60,24 @@ internal static class AdapterRoutes
             await gate.WaitAsync(ctx.RequestAborted);
             try
             {
-                var (dir, kind, weight) = await Source(ctx, settings, id, name);
+                var (dir, kind, weight, uploaded) = await Source(ctx, settings, id, name);
                 using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
                 var host = lease.Host;
                 kind ??= LoraAdapter.IsLora(dir) ? "lora" : "entail";
                 AdapterChange change;
                 try
                 {
+                    if (kind == "lora" && PeftLora.IsPeft(dir))
+                    {
+                        // A Hugging Face PEFT LoRA: written as amql-lora-v1 for this model's weights, in the upload's
+                        // own folder, or in a new one of the model store when it was named by a folder.
+                        string to = uploaded ? dir : settings.ModelStore is { } store ? UploadDir(store, id, name)
+                            : throw new ApiException(400, $"'{dir}' is a PEFT LoRA; this server has no model store to write it converted into: " +
+                                "send it as a zip, or convert it first with 'amql-cli peft-lora'", code: "invalid_adapter");
+                        var converted = await Task.Run(() => host.ConvertPeft(dir, to));
+                        ServerApp.Log($"adapters: {id}: PEFT LoRA '{name}' converted, {converted.Targets.Count} targets, into {to}");
+                        dir = to;
+                    }
                     change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
                 }
                 catch (InvalidOperationException e)
@@ -144,7 +156,15 @@ internal static class AdapterRoutes
     }
 
     /// <summary>The adapter's folder, kind and weight, from the request: a zip kept in the store, or a folder named.</summary>
-    private static async Task<(string Dir, string? Kind, double Weight)> Source(HttpContext ctx, ServerSettings settings, string id, string name)
+    private static string UploadDir(string store, string id, string name)
+    {
+        string root = Path.Combine(store, AdaptersFolder, Safe(id));
+        Directory.CreateDirectory(root);
+        // Each upload a folder of its own: the one it replaces is still open while replies run it.
+        return Path.Combine(root, $"{name}@{DateTime.UtcNow:yyyyMMddHHmmssfff}");
+    }
+
+    private static async Task<(string Dir, string? Kind, double Weight, bool Uploaded)> Source(HttpContext ctx, ServerSettings settings, string id, string name)
     {
         var query = ctx.Request.Query;
         if (ctx.Request.ContentType?.StartsWith("application/zip", StringComparison.OrdinalIgnoreCase) == true)
@@ -156,10 +176,7 @@ internal static class AdapterRoutes
             {
                 limit.MaxRequestBodySize = null;   // an Entail adapter is a container of its own
             }
-            string root = Path.Combine(store, AdaptersFolder, Safe(id));
-            Directory.CreateDirectory(root);
-            // Each upload a folder of its own: the one it replaces is still open while replies run it.
-            string dir = Path.Combine(root, $"{name}@{DateTime.UtcNow:yyyyMMddHHmmssfff}");
+            string dir = UploadDir(store, id, name);
             string zip = dir + ".zip", unpacked = dir + ".unpacked";
             try
             {
@@ -187,7 +204,7 @@ internal static class AdapterRoutes
                     Directory.Delete(unpacked, recursive: true);
                 }
             }
-            return (dir, Kind(query["kind"].FirstOrDefault()), Weight(query["weight"].FirstOrDefault()));
+            return (dir, Kind(query["kind"].FirstOrDefault()), Weight(query["weight"].FirstOrDefault()), true);
         }
 
         using var doc = await ManagementRoutes.Body(ctx, required: true);
@@ -224,7 +241,7 @@ internal static class AdapterRoutes
             throw new ApiException(400, $"an adapter named by its folder is called as the folder is: '{TextGenerator.LiveAdapterName(folder)}', not '{name}'",
                 code: "invalid_adapter", param: "name");
         }
-        return (folder, kind, weight);
+        return (folder, kind, weight, false);
     }
 
     private static string? Kind(string? kind) => kind?.ToLowerInvariant() switch

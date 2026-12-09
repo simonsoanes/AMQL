@@ -589,6 +589,13 @@ public static class CommandCatalog
                 DefaultFrom: "container", Help: "Validate the patch against this container before writing."),
         }),
 
+        new("peft-lora", CatPatching, "Convert a Hugging Face PEFT LoRA to amql-lora-v1 for a container.", new[]
+        {
+            new ParamDef("peftDir", "PEFT adapter dir", ParamKind.Positional, EditorKind.Directory, Required: true),
+            ContainerParam,
+            OutDirParam with { Label = "--out lora dir" },
+        }),
+
         // ── 8. Fine-Tuning ──────────────────────────────────────────────────
         new("fine-tune", CatTraining, "Teacher-forced output-head adaptation → weight patch.", new[]
         {

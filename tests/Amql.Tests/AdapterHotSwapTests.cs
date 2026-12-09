@@ -183,6 +183,104 @@ public sealed class AdapterHotSwapTests : IDisposable
 
     private static float[] Logits(GpuEngine engine) => engine.Prefill(engine.NewSequence(), Prompt);
 
+    /// <summary>A Hugging Face PEFT LoRA folder for the given stored tensors: module names as a checkpoint would
+    /// spell them (<c>base_model.model.model.layers.{tensor}</c>), BF16 pairs, <c>lora_alpha</c> and an
+    /// <c>alpha_pattern</c> for the first module.</summary>
+    internal static string WritePeft(string dir, IReadOnlyList<(string ObjectId, string Tensor, long Rows, long Cols)> targets, int seed,
+        JsonObject? extra = null, string? stray = null)
+    {
+        Directory.CreateDirectory(dir);
+        var random = new Random(seed);
+        const int rank = 4;
+        var tensors = new List<TensorPayload>();
+        var modules = new List<string>();
+        foreach (var (_, tensor, rows, cols) in targets)
+        {
+            string module = "model.layers." + tensor[..^".weight".Length];
+            modules.Add(module);
+            byte[] Bf16(long n) => Enumerable.Range(0, (int)n)
+                .SelectMany(_ => BitConverter.GetBytes((ushort)(BitConverter.SingleToUInt32Bits((float)(random.NextDouble() - 0.5) * 0.2f) >> 16))).ToArray();
+            tensors.Add(new TensorPayload { Name = $"base_model.model.{module}.lora_A.weight", Dtype = Dtype.BF16, Shape = [rank, cols], Data = Bf16(rank * cols) });
+            tensors.Add(new TensorPayload { Name = $"base_model.model.{module}.lora_B.weight", Dtype = Dtype.BF16, Shape = [rows, rank], Data = Bf16(rows * rank) });
+        }
+        if (stray is not null)
+        {
+            tensors.Add(new TensorPayload { Name = stray, Dtype = Dtype.F32, Shape = [2], Data = new byte[8] });
+        }
+        SafetensorsWriter.Write(Path.Combine(dir, LoraAdapter.TensorsFile), tensors);
+        var config = new JsonObject
+        {
+            ["peft_type"] = "LORA",
+            ["r"] = rank,
+            ["lora_alpha"] = 8,
+            ["alpha_pattern"] = new JsonObject { [modules[0]] = 16 },
+            ["target_modules"] = new JsonArray("down_proj"),
+        };
+        foreach (var (k, v) in extra ?? [])
+        {
+            config[k] = v?.DeepClone();
+        }
+        File.WriteAllText(Path.Combine(dir, LoraAdapter.ConfigFile), config.ToJsonString());
+        return dir;
+    }
+
+    [Fact]
+    public void A_peft_lora_converts_to_the_stored_tensors_it_updates_with_peft_scales()
+    {
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        using var container = Vindex3Container.Open(lm);
+        using var store = container.CreateOperandStore();
+        var targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        Assert.True(targets.Count >= 2);
+        string peft = WritePeft(Path.Combine(_dir.Path, "peft"), targets, 7);
+        Assert.True(PeftLora.IsPeft(peft));
+        Assert.True(LoraAdapter.IsLora(peft));
+        Assert.Contains("peft-lora", Assert.Throws<InvalidDataException>(() => LoraAdapter.Load(peft)).Message);
+
+        var report = PeftLora.Convert(peft, Path.Combine(_dir.Path, "amql"), store);
+        Assert.Equal(targets.Count, report.Targets.Count);
+        var lora = LoraAdapter.Load(report.OutDir);
+        lora.ValidateAgainst(store);
+        Assert.False(PeftLora.IsPeft(report.OutDir));
+        // Matched to the same tensors, scale alpha/r (16/4 for the patterned first module, 8/4 for the rest).
+        Assert.Equal(targets.Select(t => (t.Item1, t.Item2)).OrderBy(x => x), lora.Targets.Select(t => (t.ObjectId, t.TensorName)).OrderBy(x => x));
+        var first = lora.Targets.Single(t => t.TensorName == targets[0].Item2);
+        Assert.Equal(4.0, first.Scale);
+        Assert.All(lora.Targets.Where(t => t != first), t => Assert.Equal(2.0, t.Scale));
+
+        // The values are PEFT's (BF16 widened exactly).
+        using var src = SafetensorsFile.Open(Path.Combine(peft, LoraAdapter.TensorsFile));
+        string module = "model.layers." + first.TensorName[..^".weight".Length];
+        Assert.Equal(src.DecodeF32($"base_model.model.{module}.lora_A.weight"), first.A);
+        Assert.Equal(src.DecodeF32($"base_model.model.{module}.lora_B.weight"), first.B);
+
+        // rsLoRA: alpha / sqrt(r).
+        string rs = WritePeft(Path.Combine(_dir.Path, "rs"), targets, 7, new JsonObject { ["use_rslora"] = true, ["alpha_pattern"] = new JsonObject() });
+        Assert.All(PeftLora.Convert(rs, rs, store).Targets, t => Assert.Equal(4.0, t.Scale, 9));
+        Assert.False(PeftLora.IsPeft(rs));   // converted in place
+    }
+
+    [Fact]
+    public void A_peft_lora_that_is_not_a_plain_update_of_this_models_weights_is_refused()
+    {
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        using var container = Vindex3Container.Open(lm);
+        using var store = container.CreateOperandStore();
+        var targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        string Out() => Path.Combine(_dir.Path, "out" + Guid.NewGuid().ToString("N"));
+        var dora = WritePeft(Path.Combine(_dir.Path, "dora"), targets, 1, new JsonObject { ["use_dora"] = true });
+        Assert.Contains("DoRA", Assert.Throws<InvalidDataException>(() => PeftLora.Convert(dora, Out(), store)).Message);
+        var saved = WritePeft(Path.Combine(_dir.Path, "saved"), targets, 1, stray: "base_model.model.lm_head.modules_to_save.default.weight");
+        Assert.Contains("modules_to_save", Assert.Throws<InvalidDataException>(() => PeftLora.Convert(saved, Out(), store)).Message);
+        var wrong = WritePeft(Path.Combine(_dir.Path, "wrong"), [("o", "0.mlp.nothing_here.weight", 3, 4)], 1);
+        Assert.Contains("not a weight of this model", Assert.Throws<InvalidDataException>(() => PeftLora.Convert(wrong, Out(), store)).Message);
+        var (o, t, rows, cols) = targets[0];
+        var shape = WritePeft(Path.Combine(_dir.Path, "shape"), [(o, t, cols, rows + 1)], 1);
+        Assert.Contains("another shape", Assert.Throws<InvalidDataException>(() => PeftLora.Convert(shape, Out(), store)).Message);
+    }
+
     /// <summary>Every dense FFN down-projection and the first layer's attention output projection, if there is one.</summary>
     private static List<(string, string, long, long)> Targets(ComponentOpPlan plan, OperandStore store)
     {
@@ -338,6 +436,22 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.Equal("facts", (string?)Assert.Single(listed["lora"]!.AsArray())!["name"]);
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
         Assert.True(s.Registry.Find("eng")!.Spec.ExactAdapters);
+
+        // A Hugging Face PEFT LoRA named by its folder: converted into the model store, then added.
+        string peftDir = WritePeft(Path.Combine(_dir.Path, "src", "peft"), targets, 9);
+        using (var put = await s.Http.PutAsync("/v1/models/eng/adapters/peft", Json(new JsonObject { ["path"] = peftDir })))
+        {
+            Assert.True(put.StatusCode == HttpStatusCode.Created, await put.Content.ReadAsStringAsync());
+        }
+        var peftLora = host.Loras.Single(l => l.Name == "peft");
+        Assert.StartsWith(Path.Combine(_dir.Path, "store", AdapterRoutes.AdaptersFolder, "eng"), peftLora.Dir);
+        Assert.False(PeftLora.IsPeft(peftLora.Dir));
+        Assert.True(PeftLora.IsPeft(peftDir));   // the source is left as it was
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+        using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/peft"))
+        {
+            Assert.Equal(HttpStatusCode.OK, del.StatusCode);
+        }
 
         // Named by a folder that is not called so: refused.
         using (var put = await s.Http.PutAsync("/v1/models/eng/adapters/other", Json(new JsonObject { ["path"] = entail })))

@@ -289,6 +289,7 @@ internal static partial class Program
                 "change-tensor" => ChangeTensor(args[1..]),
                 "edit-tensor" => EditTensor(args[1..]),
                 "save-lora" => SaveLora(args[1..]),
+                "peft-lora" => PeftLoraConvert(args[1..]),
                 "export" => Export(args[1..]),
                 "to-gguf" => ToGguf(args[1..]),
                 "from-gguf" => FromGguf(args[1..]),
@@ -1718,6 +1719,38 @@ internal static partial class Program
             Console.WriteLine($"  skipped: {note}");
         }
         Console.WriteLine("apply to the base container: for each target, add scale · lora_B · lora_A to the tensor.");
+        return 0;
+    }
+
+    // ── peft-lora: a Hugging Face PEFT LoRA as amql-lora-v1 for one container ──
+
+    private static int PeftLoraConvert(string[] args)
+    {
+        var positional = Positionals(args, "--out");
+        string peftDir = positional.ElementAtOrDefault(0) ?? throw new CliException(
+            "peft-lora requires a PEFT adapter folder and a container, e.g. 'amql-cli peft-lora my-lora <container-dir> --out my-lora-amql'");
+        string containerDir = positional.ElementAtOrDefault(1) ?? throw new CliException("peft-lora requires the container the LoRA is for");
+        string outDir = OptionValue(args, "--out") ?? throw new CliException("peft-lora requires '--out <lora-dir>'");
+        if (!PeftLora.IsPeft(peftDir))
+        {
+            throw new CliException($"'{peftDir}' is not a PEFT LoRA (adapter_config.json with peft_type)");
+        }
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        PeftConversion report;
+        try
+        {
+            report = PeftLora.Convert(peftDir, outDir, store, Path.GetFileName(Path.GetFullPath(containerDir).TrimEnd('/', '\\')));
+        }
+        catch (InvalidDataException e)
+        {
+            throw new CliException(e.Message);
+        }
+        Console.WriteLine($"LoRA: {report.OutDir}   {report.Targets.Count} targets (amql-lora-v1)");
+        foreach (var t in report.Targets)
+        {
+            Console.WriteLine($"  {t.Module} → {t.ObjectId}/{t.TensorName} [{t.Rows}x{t.Cols}] r={t.Rank} scale {t.Scale:0.###}");
+        }
         return 0;
     }
 
@@ -3322,6 +3355,7 @@ internal static partial class Program
                               --out <patch.safetensors>
               amql-cli save-lora <patch.safetensors> --out <lora-dir>
                               [--rank 8] [--alpha 16] [--container <container-dir>]
+              amql-cli peft-lora <peft-dir> <container-dir> --out <lora-dir>
               amql-cli export <container-dir> --out <checkpoint-dir|file.gguf|file.onnx>
                               [--format hf|gguf|onnx]   hf (default): safetensors + the
                               checkpoint's own config with judged facts written over it;
@@ -3537,6 +3571,11 @@ internal static partial class Program
             delta in a patch file ("--add"/"--scale" compose across runs);
             save-lora factors a patch's 2-D deltas into lora_A/lora_B with
             alpha/r scaling for the ORIGINAL (unpatched) model weights.
+            peft-lora writes a Hugging Face PEFT LoRA (adapter_config.json +
+            adapter_model.safetensors) as amql-lora-v1 for one container:
+            each module is matched to the stored tensor its weight name ends
+            with, at the update's shape; PEFT's alpha/r (or rsLoRA) scale is
+            kept. DoRA, embedding/conv LoRAs and modules_to_save are refused.
             export materialises an HF checkpoint directory (config.json +
             model.safetensors + tokenizer.json, plus whatever ancillary
             config the container carries — chat template, processor and

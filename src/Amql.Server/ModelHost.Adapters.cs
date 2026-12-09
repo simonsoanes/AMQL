@@ -82,6 +82,17 @@ public sealed partial class ModelHost
     public bool RemoveEntail(string name) =>
         EntailChangeRefusal is { } refusal ? throw new InvalidOperationException(refusal) : Generator!.Live!.Remove(name);
 
+    /// <summary>Writes the Hugging Face PEFT LoRA in <paramref name="from"/> as an amql-lora-v1 adapter for this
+    /// model's weights in <paramref name="to"/>.</summary>
+    public PeftConversion ConvertPeft(string from, string to)
+    {
+        lock (_loraLock)
+        {
+            var store = _weightStore ?? _store ?? throw new InvalidOperationException(LoraChangeRefusal ?? "this model has no stored weights");
+            return PeftLora.Convert(from, to, store, Id);
+        }
+    }
+
     /// <summary>Adds the LoRA in <paramref name="dir"/> to the weights at <paramref name="weight"/> (in place of
     /// one of the same name) while the model serves.</summary>
     public AdapterChange AddLora(string name, string dir, double weight)

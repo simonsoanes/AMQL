@@ -1373,6 +1373,17 @@ stored weights come back exactly, not by subtraction. Each updated tensor's delt
 the LoRA is in (rows × cols × 4 bytes). A container update keeps the LoRAs over the new weights. LoRAs need the
 batch scheduler and a model on this host (not one across a cluster's nodes).
 
+**Hugging Face PEFT LoRAs** (`adapter_config.json` with `"peft_type": "LORA"` and `adapter_model.safetensors`)
+are converted to `amql-lora-v1` for the model's weights before they are added: a zip upload in its own folder, a
+folder named by `path` or `store` into a new folder under the model store's `.adapters/{id}/` (the source is left
+as it was; without a model store it is refused, convert it first). Each module's weight name
+(`model.layers.3.self_attn.q_proj.weight`) is matched to the stored tensor whose name is its longest dotted suffix
+(`3.self_attn.q_proj.weight`) at B's rows × A's columns; a module that matches none, or several objects equally,
+is refused with 400 `invalid_adapter` rather than guessed. The scale is PEFT's: `lora_alpha / r`, or
+`lora_alpha / √r` with `use_rslora`, with `rank_pattern` and `alpha_pattern`. DoRA, embedding and convolution
+LoRAs, `fan_in_fan_out`, and `modules_to_save` or bias tensors are refused; so is a module whose stored weight is
+fused or transposed. `amql-cli peft-lora <peft-dir> <container> --out <dir>` does the same conversion offline.
+
 A change is recorded in the model's settings and its state file: its `adapters` become the exact list it runs
 (`"adapters_exact": true`, so `--adapter`'s are not added again) and its LoRAs `"loras"` (paths, or
 `{"path", "weight"}`), so loading it again, or a restart, runs the same adapters. A `--config` entry or

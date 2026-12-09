@@ -74,7 +74,8 @@ public sealed class LoraAdapter
             ?? throw new InvalidDataException($"LoRA '{name}': {ConfigFile} is empty");
         if (config["targets"] is not JsonArray targets || targets.Count == 0)
         {
-            throw new InvalidDataException($"LoRA '{name}': {ConfigFile} lists no targets (an amql-lora-v1 adapter is expected)");
+            throw new InvalidDataException($"LoRA '{name}': {ConfigFile} lists no targets (an amql-lora-v1 adapter is expected" +
+                (config["peft_type"] is not null ? "; this is a Hugging Face PEFT LoRA: convert it with 'amql-cli peft-lora', or send it to the server's adapters route" : "") + ")");
         }
         using var file = SafetensorsFile.Open(tensorsPath);
         var read = new List<LoraTargetWeights>();

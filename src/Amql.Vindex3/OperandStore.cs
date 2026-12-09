@@ -152,6 +152,11 @@ public sealed class OperandStore : IDisposable
         return (DtypeExtensions.FromLabel(t.Dtype), t.Shape, t.Len);
     }
 
+    /// <summary>The graph's objects that carry stored tensors.</summary>
+    public IReadOnlyList<string> ObjectIds =>
+        (_container.Graph?.Objects ?? []).Where(o => o.Representations.Count > 0).Select(o => o.Id)
+            .Where(id => SegmentPathFor(id) is not null).ToList();
+
     /// <summary>Every tensor name the object's segment carries (header only).</summary>
     public IReadOnlyList<string> TensorNames(string objectId)
     {
