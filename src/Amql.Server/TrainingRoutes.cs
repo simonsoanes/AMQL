@@ -28,7 +28,7 @@ internal static class TrainingRoutes
     {
         "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--device",
         "--warmup", "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep",
-        "--seed", "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component",
+        "--seed", "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
     };
 
     private const string LogFile = "train.log.jsonl";
@@ -98,6 +98,16 @@ internal static class TrainingRoutes
             {
                 throw new ApiException(400, "'ext' is jsonl or txt", code: "invalid_argument", param: "ext");
             }
+            // Several training files: ?index=N (0-based, in training order); the held-out file is one.
+            string indexText = ctx.Request.Query["index"].ToString();
+            int index = indexText.Length == 0 ? 0
+                : int.TryParse(indexText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int i) && i < 1000 ? i
+                : throw new ApiException(400, "'index' is a whole number below 1000", code: "invalid_argument", param: "index");
+            if (which == "eval" && index != 0)
+            {
+                throw new ApiException(400, "there is one held-out file: 'index' is 0 for eval", code: "invalid_argument", param: "index");
+            }
+            string stem = DataStem(which, index);
             if (trainer.IsGoing(name))
             {
                 throw new ApiException(409, $"run '{name}' is going; its files cannot change", code: "training_busy");
@@ -108,7 +118,7 @@ internal static class TrainingRoutes
             }
             string input = Path.Combine(dir, InputFolder);
             Directory.CreateDirectory(input);
-            string final = Path.Combine(input, $"{which}.{ext}");
+            string final = Path.Combine(input, $"{stem}.{ext}");
             string partial = final + ".partial";
             long bytes = 0;
             string sha;
@@ -128,7 +138,7 @@ internal static class TrainingRoutes
                 sha = Convert.ToHexStringLower(hash.GetHashAndReset());
             }
             // One file of each kind: a .txt replacing a .jsonl leaves no stale one for --data to pick.
-            foreach (var other in Directory.EnumerateFiles(input, which + ".*").Where(f => !f.EndsWith(".partial", StringComparison.Ordinal)))
+            foreach (var other in Directory.EnumerateFiles(input, stem + ".*").Where(f => !f.EndsWith(".partial", StringComparison.Ordinal)))
             {
                 File.Delete(other);
             }
@@ -152,9 +162,16 @@ internal static class TrainingRoutes
                 throw new ApiException(409, $"run '{name}' has already trained: resume it, or delete it first", code: "run_exists");
             }
             string input = Path.Combine(dir, InputFolder);
-            string data = InputFile(input, "data") ?? throw new ApiException(400, $"run '{name}' has no data: PUT it to /amql/training/runs/{name}/data/data first",
-                code: "no_data");
-            var args = new List<string> { "train", container, "--data", data };
+            var data = DataFiles(input);
+            if (data.Count == 0)
+            {
+                throw new ApiException(400, $"run '{name}' has no data: PUT it to /amql/training/runs/{name}/data/data first", code: "no_data");
+            }
+            var args = new List<string> { "train", container };
+            foreach (string file in data)
+            {
+                args.AddRange(["--data", file]);
+            }
             if (InputFile(input, "eval") is { } eval)
             {
                 args.AddRange(["--eval", eval]);
@@ -333,6 +350,20 @@ internal static class TrainingRoutes
         string dir = ModelStoreRoutes.CurrentDir(store, name);
         return File.Exists(Path.Combine(dir, "index.json")) ? dir
             : throw new ApiException(404, $"the model store has no container '{name}'", code: "container_not_found", param: "container");
+    }
+
+    /// <summary>The stored name of a training file: <c>data</c> for the first (and for eval), <c>data-N</c> after.</summary>
+    internal static string DataStem(string which, int index) => index == 0 ? which : $"{which}-{index}";
+
+    /// <summary>The run's training files in order: data, data-1, data-2, … up to the first missing one.</summary>
+    private static List<string> DataFiles(string input)
+    {
+        var files = new List<string>();
+        for (int i = 0; InputFile(input, DataStem("data", i)) is { } file; i++)
+        {
+            files.Add(file);
+        }
+        return files;
     }
 
     private static string? InputFile(string input, string which) =>

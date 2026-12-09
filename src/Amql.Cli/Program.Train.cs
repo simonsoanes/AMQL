@@ -218,7 +218,9 @@ internal static partial class Program
     {
         string containerDir = Arg(args, 0) ?? throw new CliException("train requires a container directory (or: train export | status | check)");
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
-        string? dataPath = OptionValue(args, "--data");
+        // Repeated, not comma-separated: a path may hold a comma.
+        var dataPaths = args.SkipLast(1).Select((a, i) => (a, i)).Where(p => p.a == "--data").Select(p => args[p.i + 1]).ToList();
+        bool dataMix = HasOption(args, "--data-mix");
         bool resume = HasOption(args, "--resume");
         string? latest = Trainer.LatestCheckpoint(outDir);
         if (latest is not null && !resume)
@@ -237,7 +239,18 @@ internal static partial class Program
             state.Options = TrainOptionsFrom(args, state.Options);
             state.StoppedBecause = null;
             state.Finished = false;
-            dataPath ??= JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["data"]?.GetValue<string>();
+            var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!;
+            if (dataPaths.Count == 0)
+            {
+                // "data" is one path (runs before several files) or the list of them, in order.
+                dataPaths = saved["data"] switch
+                {
+                    JsonArray list => list.Select(n => n!.GetValue<string>()).ToList(),
+                    JsonValue one => [one.GetValue<string>()],
+                    _ => [],
+                };
+                dataMix = saved["dataMix"]?.GetValue<bool>() == true;
+            }
         }
         else
         {
@@ -247,9 +260,9 @@ internal static partial class Program
                 throw new CliException("train requires --steps <n> or --epochs <n>");
             }
         }
-        if (dataPath is null)
+        if (dataPaths.Count == 0)
         {
-            throw new CliException("train requires '--data <file>': JSONL of {\"prompt\",\"completion\"} or {\"text\"}, or a .txt file");
+            throw new CliException("train requires '--data <file>' (repeat it for several files, trained in that order): JSONL of {\"prompt\",\"completion\"} or {\"text\"}, or a .txt file");
         }
         var o = state.Options;
         string tokenizerDir = ResolveTokenizerDir(containerDir, args);
@@ -258,14 +271,26 @@ internal static partial class Program
                    JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eos"]?.GetValue<bool>() == true)
             ? EosToken(tokenizerDir) ?? throw new CliException("--eos: generation_config.json names no eos_token_id")
             : null;
-        var train = ReadTrainSequences(dataPath, tokenizer, o.SeqLen, eos, out string trainSummary);
+        var train = new List<TrainSequence>();
+        var groups = new List<int>();
+        var summaries = new List<string>();
+        foreach (string path in dataPaths)
+        {
+            var part = ReadTrainSequences(path, tokenizer, o.SeqLen, eos, out string partSummary);
+            train.AddRange(part);
+            groups.Add(part.Count);
+            summaries.Add(dataPaths.Count == 1 ? partSummary : $"{Path.GetFileName(path)}: {partSummary}");
+        }
+        string trainSummary = string.Join("; ", summaries) +
+                              (dataPaths.Count > 1 ? dataMix ? " (all files shuffled together)" : " (files in this order, each shuffled within itself)" : "");
         string? evalPath = OptionValue(args, "--eval");
         if (resume && evalPath is null)
         {
             evalPath = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"]?.GetValue<string>();
         }
         var eval = evalPath is null ? new List<TrainSequence>() : ReadTrainSequences(evalPath, tokenizer, o.SeqLen, eos, out _);
-        string dataHash = HashOf(dataPath) + "-" + o.SeqLen;
+        // One file hashes as it always did; several also record how they are ordered.
+        string dataHash = HashOf([.. dataPaths]) + "-" + o.SeqLen + (dataPaths.Count > 1 && !dataMix ? "-seq" : "");
         if (resume && state.DataHash != dataHash && !HasOption(args, "--force"))
         {
             throw new CliException($"the training data changed since the run started ({state.DataHash} → {dataHash}); --force continues anyway (the data order will differ)");
@@ -305,7 +330,8 @@ internal static partial class Program
             {
                 ["container"] = Path.GetFullPath(containerDir),
                 ["model"] = container.Index.Model,
-                ["data"] = Path.GetFullPath(dataPath),
+                ["data"] = dataPaths.Count == 1 ? Path.GetFullPath(dataPaths[0]) : new JsonArray(dataPaths.Select(d => (JsonNode)Path.GetFullPath(d)).ToArray()),
+                ["dataMix"] = dataPaths.Count > 1 ? dataMix : null,
                 ["eval"] = evalPath is null ? null : Path.GetFullPath(evalPath),
                 ["eos"] = eos is not null,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
@@ -392,7 +418,7 @@ internal static partial class Program
 
         try
         {
-            var trainer = new Trainer(model, state, train, eval, outDir, Log);
+            var trainer = new Trainer(model, state, train, eval, outDir, Log) { DataGroups = dataMix ? null : groups };
             CudaBackend.Profile = HasOption(args, "--profile") && model.Backend is CudaBackend;
             TrainState final;
             try

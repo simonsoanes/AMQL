@@ -28,6 +28,14 @@ One file, chosen by its extension:
 learns to stop. `--eval` takes a file of the same kind, scored every `--eval-every` steps; the best
 weights are kept in `<out>/best`.
 
+### Several files
+
+`--data` may be repeated: `--data basics.jsonl --data advanced.jsonl`. Each epoch then trains the
+files in the order given, shuffling the sequences within each file only, so a curriculum stays in
+order; `--data-mix` shuffles all of them together instead. `--epochs` counts every file's sequences.
+One file behaves exactly as before (same order, same data hash, so older runs resume). A resumed run
+keeps its files and ordering from `run.json`.
+
 ## What is trained
 
 The model is built from the same operation plan (`ComponentOpPlan`) that the inference runtime

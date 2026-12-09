@@ -24,7 +24,7 @@ All routes need the server's API key like the other `/amql` management routes. R
 | Route | Does |
 |---|---|
 | `GET /amql/training` | `{ enabled, cli, runs: [RunInfo] }` |
-| `PUT /amql/training/runs/{name}/data/{data\|eval}` | streams the body to `<run>/input/<data\|eval>.<ext>` (`?ext=jsonl\|txt`, default jsonl); answers `{bytes, sha256}` |
+| `PUT /amql/training/runs/{name}/data/{data\|eval}` | streams the body to `<run>/input/<data\|eval>.<ext>` (`?ext=jsonl\|txt`, default jsonl; several training files: `?index=N`, 0-based in training order, stored as `data`, `data-1`, …, all passed as repeated `--data`); answers `{bytes, sha256}` |
 | `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments` |
 | `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp block, optional) |
 | `POST /amql/training/runs/{name}/pause` | writes `<run>/PAUSE` |
@@ -39,7 +39,7 @@ All routes need the server's API key like the other `/amql` management routes. R
 `arguments` is checked against an allow-list of the options the Train page writes
 (`--epochs --steps --lr --seq-len --batch --accumulate --eos --freeze --train-only --device --warmup
 --schedule --min-lr --weight-decay --clip --eval-every --save-every --save-minutes --keep --seed
---tf32 --no-recompute --threads --max-minutes --component`); anything else, or anything naming a
+--tf32 --no-recompute --threads --max-minutes --component --data-mix`); anything else, or anything naming a
 path (`--data --eval --out --patch --tp*`), is 400 `invalid_argument` naming it.
 
 RunInfo: `{ name, state: new|starting|running|pausing|paused|finished|failed|stopped|interrupted,

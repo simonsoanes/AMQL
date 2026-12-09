@@ -225,6 +225,43 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Several_data_files_are_passed_in_index_order()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using (var put = await _http.PutAsync("/amql/training/runs/m1/data/data?index=2&ext=txt", new StringContent("third")))
+        {
+            Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        }
+        await Upload("m1");
+        using (var put = await _http.PutAsync("/amql/training/runs/m1/data/data?index=1", new StringContent("{\"text\":\"b\"}\n")))
+        {
+            Assert.Equal(HttpStatusCode.OK, put.StatusCode);
+        }
+        using (var bad = await _http.PutAsync("/amql/training/runs/m1/data/eval?index=1", new StringContent("x")))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        }
+        using (var bad = await _http.PutAsync("/amql/training/runs/m1/data/data?index=-1", new StringContent("x")))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+        }
+        var (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/m1", """{ "container": "tiny", "arguments": ["--steps", "2", "--data-mix"] }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        string dir = Path.Combine(Runs, "m1");
+        await WaitFor("m1", i => State(i) == "running" && i["checkpointStep"]?.GetValue<int>() == 1);
+        File.WriteAllText(Path.Combine(dir, "GO"), "");
+        await WaitFor("m1", i => State(i) == "finished");
+        string args = File.ReadAllText(Path.Combine(dir, "args.txt")).Trim();
+        string input = Path.Combine(dir, "input");
+        Assert.StartsWith($"train {Path.Combine(Store, "tiny")} --data {Path.Combine(input, "data.jsonl")} --data {Path.Combine(input, "data-1.jsonl")} " +
+                          $"--data {Path.Combine(input, "data-2.txt")} --out {dir}", args);
+        Assert.EndsWith("--steps 2 --data-mix", args);
+    }
+
+    [Fact]
     public async Task Pause_writes_the_file_and_resume_and_stop_follow()
     {
         if (!OperatingSystem.IsWindows())

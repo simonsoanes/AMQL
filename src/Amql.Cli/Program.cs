@@ -3396,6 +3396,7 @@ internal static partial class Program
                               [--min-intermediate 1]
               amql-cli lora-train <container-dir> --data <train.jsonl> --out <lora-dir> [--eval <jsonl>] [--anchors <jsonl>] [--layers 23] [--rank 8] [--alpha 16] [--lr 2e-3] [--steps 60] [--grad-checks 2] [--no-decode] [--batch 0] [--keep-best]
               amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
+                              [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
