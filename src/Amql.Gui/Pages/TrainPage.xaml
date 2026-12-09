@@ -53,6 +53,11 @@
                         <TextBlock x:Name="StatusText" Text="No run yet" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"
                                    TextTrimming="CharacterEllipsis"/>
                     </DockPanel>
+                    <DockPanel x:Name="RemotePanel" Margin="22,6,0,0" Visibility="Collapsed">
+                        <Button x:Name="FetchButton" DockPanel.Dock="Right" Click="OnFetchResults" Margin="12,0,0,0" Content="Fetch results"
+                                ToolTip="Download the run's log, latest checkpoint and best weights from the server into the run's folder here (it carries on where an earlier fetch stopped), so a model can be made from it on this computer"/>
+                        <TextBlock x:Name="RemoteText" Style="{StaticResource Caption}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                    </DockPanel>
                     <ProgressBar x:Name="RunProgress" Height="4" Margin="0,10,0,0" Minimum="0" Maximum="1" Visibility="Collapsed"/>
                     <TextBlock x:Name="IdleHint" Style="{StaticResource Caption}" Margin="0,8,0,0"
                                Text="Choose a model and a training data file below, then press Start training. To carry on with an earlier run, use Resume in the list of runs at the bottom."/>
@@ -128,6 +133,20 @@
             </Border>
 
             <StackPanel x:Name="SettingsPanel">
+                <!-- Where it trains: this computer unless a remote server is chosen -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Run on" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <Button x:Name="SendModelButton" DockPanel.Dock="Right" Click="OnSendModel" Margin="6,0,0,0" Content="Send model…" Visibility="Collapsed"
+                                    ToolTip="Copy the chosen model into this server's model store, where a run on it trains from"/>
+                            <ComboBox x:Name="RunOnBox" SelectionChanged="OnRunOnChanged" MinWidth="320" HorizontalAlignment="Left"/>
+                        </DockPanel>
+                        <TextBlock x:Name="RunOnInfo" Style="{StaticResource HelpText}" Margin="200,0,0,0"
+                                   Text="This computer trains the run, as amql-cli train. For a larger run, choose a remote server (one added with Connect to remote server): it trains there, across its GPUs and cluster partners if you choose, and the run is followed and its results fetched here."/>
+                    </StackPanel>
+                </Border>
+
                 <!-- Model and data -->
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
@@ -149,10 +168,17 @@
                                  FontFamily="{StaticResource MonoFont}" FontSize="11.5" MaxHeight="220" VerticalScrollBarVisibility="Auto"/>
 
                         <DockPanel Margin="0,2">
-                            <TextBlock Text="Training data" Style="{StaticResource FieldLabel}" Width="188"/>
-                            <Button DockPanel.Dock="Right" Click="OnBrowseData" Margin="6,0,0,0" Content="Browse…"/>
-                            <TextBox x:Name="DataBox" TextChanged="OnDataChanged"/>
+                            <TextBlock Text="Training data" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
+                            <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
+                                <Button Click="OnBrowseData" Content="Add…" Margin="0,0,0,4" ToolTip="Add one or more data files at the end of the list"/>
+                                <Button Click="OnRemoveData" Content="Remove" Margin="0,0,0,4"/>
+                                <Button Click="OnDataUp" Content="Up" Margin="0,0,0,4" ToolTip="Train this file earlier in each epoch"/>
+                                <Button Click="OnDataDown" Content="Down" ToolTip="Train this file later in each epoch"/>
+                            </StackPanel>
+                            <ListBox x:Name="DataList" MinHeight="60" MaxHeight="160" SelectionChanged="OnDataSelected"/>
                         </DockPanel>
+                        <CheckBox x:Name="MixCheck" Margin="200,4,0,4" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                                  Content="Mix the files: shuffle all their examples together, instead of training the files in this order each epoch"/>
                         <TextBlock x:Name="DataHelp" Style="{StaticResource HelpText}" Margin="200,0,0,6"/>
                         <TextBlock x:Name="DataInfo" Margin="200,0,0,8" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"/>
 
@@ -242,6 +268,36 @@
                         </DockPanel>
                         <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,0"
                                    Text="Each step learns from batch × accumulation sequences. How that number is split changes only the memory used (a larger batch needs more), not what is learned: if the GPU runs out of memory, lower the batch and raise the accumulation by the same factor."/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Nodes: one device unless more are named -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Nodes" Style="{StaticResource SectionTitle}"/>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Devices" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <TextBox x:Name="TpLocalBox" Width="200" HorizontalAlignment="Left" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
+                                     ToolTip="--tp-local: GPU numbers (and cpu), separated by commas, such as 0,1. Empty: one device, as usual."/>
+                        </DockPanel>
+                        <TextBlock x:Name="DevicesHelp" Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="Empty trains on one device, as usual. GPU numbers separated by commas (0,1, or 0,cpu) spread the model across them (--tp-local), for a model too large for one."/>
+                        <StackPanel x:Name="PartnersPanel" Visibility="Collapsed">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Cluster partners" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="TpNodesBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
+                                         ToolTip="--tp: host:port of each partner, separated by commas"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                       Text="Other machines that train with the server: host:port of each (an amql-cli tp-worker, or another server's cluster endpoint), separated by commas. The server uses its own cluster key to reach them."/>
+                        </StackPanel>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Capacities (GB)" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <TextBox x:Name="TpCapacitiesBox" Width="200" HorizontalAlignment="Left" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
+                                     ToolTip="--tp-capacity: GB for each node, the trainer's own first, separated by commas. Empty: each node says what it has."/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,0"
+                                   Text="Optional: how much memory each node may use, in GB, the training machine's own first. Empty lets each node say what it has."/>
                     </StackPanel>
                 </Border>
 

@@ -44,11 +44,12 @@ public partial class TrainPage : UserControl
         _loading = false;
         ReadForm();         // the run name may have been suggested afresh: its folder follows
         UpdateDerived();
-        DescribeData(DataBox, DataInfo);
+        DescribeSelectedData();
         DescribeData(EvalBox, EvalInfo);
 
         Session.Changed += OnSessionChanged;
         Session.OutputLine += AppendOutput;
+        RemoteServers.Changed += OnServersChanged;
         OutputBox.Text = string.Join(Environment.NewLine, Session.Output);
         RefreshRun();
         Loaded += async (_, _) =>
@@ -59,6 +60,7 @@ public partial class TrainPage : UserControl
                 await RescanModelsAsync();
             }
             await RefreshRunsAsync();
+            _ = DescribeTargetAsync();
         };
     }
 
@@ -71,8 +73,13 @@ public partial class TrainPage : UserControl
     private void LoadForm()
     {
         var f = Form;
+        FillRunOn();
+        TpLocalBox.Text = f.TpLocal;
+        TpNodesBox.Text = f.TpNodes;
+        TpCapacitiesBox.Text = f.TpCapacities;
         SelectModel(f.Container);
-        DataBox.Text = f.DataFile;
+        FillDataList(f.DataList, 0);
+        MixCheck.IsChecked = f.MixData;
         EvalBox.Text = f.EvalFile;
         EosCheck.IsChecked = f.Eos;
         string runs = TrainingTools.RunsFolder;
@@ -147,7 +154,8 @@ public partial class TrainPage : UserControl
         }
 
         f.Container = TagOf(ModelBox, "");
-        f.DataFile = DataBox.Text.Trim();
+        f.DataFiles = DataList.Items.Cast<ListBoxItem>().Select(i => (string)i.Tag).ToList();
+        f.MixData = MixCheck.IsChecked == true;
         f.EvalFile = EvalBox.Text.Trim();
         f.Eos = EosCheck.IsChecked == true;
         string name = RunNameBox.Text.Trim();
@@ -187,6 +195,10 @@ public partial class TrainPage : UserControl
         f.Tf32 = Tf32Check.IsChecked == true;
         f.NoRecompute = NoRecomputeCheck.IsChecked == true;
         f.ExtraArguments = ExtraArgsBox.Text.Trim();
+        f.Target = TagOf(RunOnBox, "");
+        f.TpLocal = TpLocalBox.Text.Trim();
+        f.TpNodes = TpNodesBox.Text.Trim();
+        f.TpCapacities = TpCapacitiesBox.Text.Trim();
     }
 
     private void OnSettingChanged(object sender, RoutedEventArgs e)
@@ -217,9 +229,123 @@ public partial class TrainPage : UserControl
         // Shown with what is still to be chosen named, not as empty quotes.
         var shown = f.Clone();
         if (shown.Container.Length == 0) shown.Container = "<model>";
-        if (shown.DataFile.Length == 0) shown.DataFile = "<training data>";
+        if (shown.DataList.Count == 0) shown.DataFile = "<training data>";
         if (shown.RunDirectory.Length == 0) shown.RunDirectory = "<run folder>";
-        CommandLineText.Text = TrainingArguments.CommandLine(TrainingArguments.Start(shown));
+        bool remote = !f.IsLocal;
+        PartnersPanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        SendModelButton.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        CommandLineText.Text = remote && RemoteServers.Find(f.Target) is { } server
+            ? TrainingSession.RemoteCommandLine(server.Label, Path.GetFileName(shown.Container.TrimEnd('/', '\\')),
+                TrainingArguments.RemoteArguments(shown), TrainingArguments.RemoteTp(shown))
+            : TrainingArguments.CommandLine(TrainingArguments.Start(shown));
+    }
+
+    // ── where it trains ─────────────────────────────────────────────────────
+
+    private const string LocalInfo =
+        "This computer trains the run, as amql-cli train. For a larger run, choose a remote server (one added with Connect to remote server): " +
+        "it trains there, across its GPUs and cluster partners if you choose, and the run is followed and its results fetched here.";
+
+    private const string LocalDevicesHelp =
+        "Empty trains on one device, as usual. GPU numbers separated by commas (0,1, or 0,cpu) spread the model across them (--tp-local), for a model too large for one.";
+
+    /// <summary>The Run on list: this computer first, then each remote server.</summary>
+    private void FillRunOn()
+    {
+        bool was = _loading;
+        _loading = true;
+        RunOnBox.Items.Clear();
+        RunOnBox.Items.Add(new ComboBoxItem { Content = "This computer", Tag = "" });
+        foreach (var server in RemoteServers.All)
+        {
+            RunOnBox.Items.Add(new ComboBoxItem { Content = $"{server.Label}  ·  {server.Settings.Url}", Tag = server.Settings.Id });
+        }
+        // A server that has been removed since leaves the choice on this computer.
+        Select(RunOnBox, Form.Target);
+        _loading = was;
+    }
+
+    private void OnServersChanged()
+    {
+        FillRunOn();
+        ReadForm();
+        UpdateDerived();
+        _ = DescribeTargetAsync();
+    }
+
+    private void OnRunOnChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+        _ = DescribeTargetAsync();
+    }
+
+    private int _describing;
+
+    /// <summary>Says what the chosen server has: whether it trains, whether the model is in its store, its GPUs.</summary>
+    private async Task DescribeTargetAsync()
+    {
+        int ticket = ++_describing;
+        if (Form.IsLocal || RemoteServers.Find(Form.Target) is not { } server)
+        {
+            RunOnInfo.Text = LocalInfo;
+            DevicesHelp.Text = LocalDevicesHelp;
+            return;
+        }
+        RunOnInfo.Text = $"Asking {server.Label} what it has…";
+        var client = server.Client;
+        var training = await client.GetTrainingAsync();
+        var store = await client.GetStoreAsync();
+        var system = await client.GetSystemAsync();
+        if (ticket != _describing)
+        {
+            return;
+        }
+        var lines = new List<string>();
+        if (!training.Ok)
+        {
+            lines.Add(training.Code == "no_training"
+                ? $"{server.Label} does not train: start it with --train-runs <folder> to let it."
+                : training.RouteMissing ? $"{server.Label}'s version cannot train runs: update it."
+                : $"{server.Label}: {training.Error}");
+        }
+        else
+        {
+            lines.Add($"{server.Label} trains the run (amql-cli train there); its log, output and progress are followed here, and its results are fetched into the run's folder when it pauses or finishes.");
+        }
+        string name = Path.GetFileName(Form.Container.TrimEnd('/', '\\'));
+        if (name.Length > 0 && store.Ok)
+        {
+            lines.Add(store.Value!.Containers.Any(c => string.Equals(c.Name, name, StringComparison.Ordinal))
+                ? $"{name} is in its model store."
+                : $"{name} is not in its model store: send it first (Send model…).");
+        }
+        RunOnInfo.Text = string.Join(" ", lines);
+        if (system.Ok)
+        {
+            var gpus = system.Value!.Gpus;
+            string list = gpus.Count == 0 ? "no GPU" : string.Join(", ", gpus.Select(g =>
+                $"{g.Index}: {g.Name}" + (g.TotalBytes is { } total ? $" ({Format.Bytes(g.UsedBytes ?? 0)} of {Format.Bytes(total)} in use)" : "")));
+            DevicesHelp.Text = $"{server.Label}'s devices: {list}; and cpu. Empty trains on one device, as usual; numbers separated by commas spread the model across them (--tp-local)." +
+                               (gpus.Any(g => g.UsedBytes > 1L << 30) ? " A served model shares the GPU with the run: the server does not refuse it, but both need room." : "");
+        }
+        else
+        {
+            DevicesHelp.Text = LocalDevicesHelp;
+        }
+    }
+
+    private void OnSendModel(object sender, RoutedEventArgs e)
+    {
+        ReadForm();
+        var server = RemoteServers.Find(Form.Target);
+        ModelEntry? model = Form.Container.Length == 0 ? null
+            : new ModelEntry { Path = Form.Container, Name = Path.GetFileName(Form.Container.TrimEnd('/', '\\')) };
+        new Dialogs.SendModelDialog(model, null, server) { Owner = Window.GetWindow(this) }.ShowDialog();
+        _ = DescribeTargetAsync();
     }
 
     private void OnCopyCommandLine(object sender, RoutedEventArgs e) => Clipboard.SetText(CommandLineText.Text);
@@ -334,14 +460,91 @@ public partial class TrainPage : UserControl
         }
     }
 
-    private void OnBrowseData(object sender, RoutedEventArgs e) => Browse(DataBox, "Training data", DataFilter);
+    private void FillDataList(IReadOnlyList<string> files, int select)
+    {
+        DataList.Items.Clear();
+        foreach (var file in files)
+        {
+            DataList.Items.Add(new ListBoxItem { Content = Path.GetFileName(file), Tag = file, ToolTip = file });
+        }
+        if (DataList.Items.Count > 0)
+        {
+            DataList.SelectedIndex = Math.Clamp(select, 0, DataList.Items.Count - 1);
+        }
+    }
+
+    private List<string> DataFiles() => DataList.Items.Cast<ListBoxItem>().Select(i => (string)i.Tag).ToList();
+
+    /// <summary>The list changed: the settings, the run name and the description follow.</summary>
+    private void SetData(List<string> files, int select)
+    {
+        FillDataList(files, select);
+        OnDataChanged(this, null!);
+    }
+
+    private void OnBrowseData(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog { Title = "Training data", Filter = DataFilter, Multiselect = true };
+        if (dlg.ShowDialog(Window.GetWindow(this)) == true)
+        {
+            var files = DataFiles();
+            files.AddRange(dlg.FileNames);
+            SetData(files, files.Count - 1);
+        }
+    }
+
+    private void OnRemoveData(object sender, RoutedEventArgs e)
+    {
+        int i = DataList.SelectedIndex;
+        if (i >= 0)
+        {
+            var files = DataFiles();
+            files.RemoveAt(i);
+            SetData(files, i);
+        }
+    }
+
+    private void OnDataUp(object sender, RoutedEventArgs e) => MoveData(-1);
+
+    private void OnDataDown(object sender, RoutedEventArgs e) => MoveData(+1);
+
+    private void MoveData(int by)
+    {
+        int i = DataList.SelectedIndex, j = i + by;
+        var files = DataFiles();
+        if (i < 0 || j < 0 || j >= files.Count)
+        {
+            return;
+        }
+        (files[i], files[j]) = (files[j], files[i]);
+        SetData(files, j);
+    }
+
+    private void OnDataSelected(object sender, SelectionChangedEventArgs e) => DescribeSelectedData();
+
+    /// <summary>Says what the selected data file holds.</summary>
+    private async void DescribeSelectedData()
+    {
+        string path = (DataList.SelectedItem as ListBoxItem)?.Tag as string ?? "";
+        if (path.Length == 0)
+        {
+            DataInfo.Visibility = Visibility.Collapsed;
+            return;
+        }
+        string text = await Task.Run(() => TrainingData.Describe(path));
+        if (((DataList.SelectedItem as ListBoxItem)?.Tag as string) == path)
+        {
+            DataInfo.Text = (DataList.Items.Count > 1 ? Path.GetFileName(path) + ": " : "") + text;
+            DataInfo.Visibility = Visibility.Visible;
+        }
+    }
 
     private void OnBrowseEval(object sender, RoutedEventArgs e) => Browse(EvalBox, "Held-out data", DataFilter);
 
     private void OnBrowsePatch(object sender, RoutedEventArgs e) =>
         Browse(StartPatchBox, "A weight patch to start from", "Weight patch (*.safetensors)|*.safetensors|All files (*.*)|*.*");
 
-    private void OnDataChanged(object sender, TextChangedEventArgs e)
+    private void OnDataChanged(object sender, RoutedEventArgs? e)
     {
         if (_loading)
         {
@@ -351,7 +554,7 @@ public partial class TrainPage : UserControl
         SuggestRunName();
         UpdateDerived();
         AppSettings.Current.Save();
-        DescribeData(DataBox, DataInfo);
+        DescribeSelectedData();
     }
 
     private void OnEvalChanged(object sender, TextChangedEventArgs e)
@@ -433,9 +636,66 @@ public partial class TrainPage : UserControl
             Tell(string.Join(Environment.NewLine, problems.Distinct()));
             return;
         }
+        if (!Form.IsLocal)
+        {
+            StartRemote();
+            return;
+        }
         OutputBox.Clear();
         Do(() => Session.Start(Form.Clone()));
         PageScroll.ScrollToTop();
+    }
+
+    /// <summary>Starts the run on the chosen server, once its store is known to hold the model (else offers to send it).</summary>
+    private async void StartRemote()
+    {
+        var settings = Form.Clone();
+        var problems = TrainingArguments.RemoteProblems(settings);
+        if (problems.Count > 0)
+        {
+            Tell(string.Join(Environment.NewLine, problems.Distinct()));
+            return;
+        }
+        if (RemoteServers.Find(settings.Target) is not { } server)
+        {
+            Tell("The server chosen under Run on is no longer in the list of remote servers. Choose where to train again.");
+            return;
+        }
+        string name = Path.GetFileName(settings.Container.TrimEnd('/', '\\'));
+        StartButton.IsEnabled = false;
+        try
+        {
+            var store = await server.Client.GetStoreAsync();
+            if (!store.Ok)
+            {
+                Tell($"{server.Label} did not list its model store: {store.Error}", MessageBoxImage.Warning);
+                return;
+            }
+            if (!store.Value!.Containers.Any(c => string.Equals(c.Name, name, StringComparison.Ordinal)))
+            {
+                var answer = MessageBox.Show(Window.GetWindow(this),
+                    $"{name} is not in {server.Label}'s model store, and the run trains from there.{Environment.NewLine}{Environment.NewLine}Send it now? Start the run again once it is there.",
+                    "Train", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes);
+                if (answer == MessageBoxResult.Yes)
+                {
+                    OnSendModel(this, new RoutedEventArgs());
+                }
+                return;
+            }
+        }
+        finally
+        {
+            StartButton.IsEnabled = true;
+        }
+        OutputBox.Clear();
+        Do(() => Session.StartRemote(settings));
+        PageScroll.ScrollToTop();
+    }
+
+    private async void OnFetchResults(object sender, RoutedEventArgs e)
+    {
+        await Session.FetchResultsAsync();
+        await RefreshRunsAsync();
     }
 
     private void OnPause(object sender, RoutedEventArgs e) => Do(Session.Pause);
@@ -512,6 +772,10 @@ public partial class TrainPage : UserControl
             _ => "IdleBrush",
         });
         RunFolderText.Text = s.RunDirectory ?? "";
+        RemotePanel.Visibility = s.Remote is null ? Visibility.Collapsed : Visibility.Visible;
+        RemoteText.Text = s.Remote is null ? "" : $"Trains on {s.RemoteServerName}, as the run named {s.Remote.Run} there; this folder mirrors it." +
+                                                (s.FetchStatus is { } fetch ? " " + fetch : "");
+        FetchButton.IsEnabled = s.Remote is not null && !s.Fetching;
         RunFolderText.ToolTip = s.RunDirectory;
         IdleHint.Visibility = shown ? Visibility.Collapsed : Visibility.Visible;
         RunPanel.Visibility = shown && (p.Started || active) ? Visibility.Visible : Visibility.Collapsed;
@@ -564,7 +828,7 @@ public partial class TrainPage : UserControl
         }
 
         // What can be done with a run that is not going is read from its folder, once per change of state.
-        string key = $"{s.RunDirectory}|{s.State}";
+        string key = $"{s.RunDirectory}|{s.State}|{s.Fetching}";
         if (key != _shownKey)
         {
             string? before = _shown?.Directory;
@@ -701,7 +965,27 @@ public partial class TrainPage : UserControl
         Add("Open folder", run.Directory, () => OpenInShell(run.Directory));
         if (!(onScreen && Session.IsActive))
         {
-            if (run.State == TrainingRunState.Running)
+            if (run.Remote is { } remote)
+            {
+                Add("Fetch results", $"Download this run's results from {remote.ServerName ?? remote.Server} into its folder here",
+                    async () =>
+                    {
+                        var (_, status) = await TrainingSession.FetchAsync(run.Directory, remote);
+                        Tell(status);
+                        await RefreshRunsAsync();
+                    });
+                if (run.State != TrainingRunState.Finished || !onScreen)
+                {
+                    Add(run.State == TrainingRunState.Finished ? "Show" : "Follow",
+                        $"Ask {remote.ServerName ?? remote.Server} how this run stands, and follow it above if it is going",
+                        () => ShowRun(() => Session.Show(run.Directory)));
+                }
+                if (run.CanResume)
+                {
+                    Add("Resume", $"Continue on {remote.ServerName ?? remote.Server} from its latest checkpoint", () => ResumeRun(run.Directory), accent: true);
+                }
+            }
+            else if (run.State == TrainingRunState.Running)
             {
                 Add("Follow", "Another process is training this run: show its progress here", () => ShowRun(() => Session.Attach(run.Directory)));
             }
@@ -740,7 +1024,7 @@ public partial class TrainPage : UserControl
         text.Children.Add(title);
         var facts = new List<string>();
         if (run.Container is { Length: > 0 } container) facts.Add(Path.GetFileName(container.TrimEnd('/', '\\')));
-        if (run.DataFile is { Length: > 0 } data) facts.Add(Path.GetFileName(data));
+        if (run.DataFile is { Length: > 0 } data) facts.Add(Path.GetFileName(data) + (run.DataFiles.Count > 1 ? $" and {run.DataFiles.Count - 1} more" : ""));
         if (run.Started is { } started) facts.Add("started " + started.ToLocalTime().ToString("yyyy-MM-dd HH:mm"));
         text.Children.Add(new TextBlock
         {

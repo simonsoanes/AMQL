@@ -74,9 +74,10 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         var resume = TuiKit.Button("Resume", ResumeSelected, 0, 0);
         var show = TuiKit.Button("Show / follow", ShowSelected, Pos.Right(resume) + 1, 0);
         var make = TuiKit.Button("Make a model", () => TuiKit.GuardAsync(MakeModelAsync), Pos.Right(show) + 1, 0);
-        var folder = TuiKit.Button("Runs folder", ChangeRunsFolder, Pos.Right(make) + 1, 0);
+        var fetch = TuiKit.Button("Fetch results", () => TuiKit.GuardAsync(FetchSelectedAsync), Pos.Right(make) + 1, 0);
+        var folder = TuiKit.Button("Runs folder", ChangeRunsFolder, Pos.Right(fetch) + 1, 0);
         var refresh = TuiKit.Button("Refresh", () => TuiKit.GuardAsync(RefreshRunsAsync), Pos.Right(folder) + 1, 0);
-        buttons.Add(resume, show, make, folder, refresh);
+        buttons.Add(resume, show, make, fetch, folder, refresh);
         runs.Add(_runsFolder, _runList, buttons);
 
         _outputTab = new View { Title = "_Output", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
@@ -148,8 +149,20 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private void BuildFields()
     {
         var f = Form;
+        var targets = new[] { ("This computer", "") }
+            .Concat(RemoteServers.All.Select(r => ($"{r.Label}  ·  {r.Settings.Url}", r.Settings.Id))).ToArray();
+        if (!targets.Any(t => t.Item2 == f.Target))
+        {
+            f.Target = "";      // a server removed since
+        }
         _fields.SetFields(new Field[]
         {
+            new HeaderField("Where it trains"),
+            new ChoiceField<string>("Run on", targets, () => f.Target, v => f.Target = v,
+                "This computer trains the run, as amql-cli train. For a larger run, choose a remote server (one added with Connect to remote server in the desktop window): " +
+                "it trains there, across its GPUs and cluster partners if you choose, and the run is followed and its results fetched here. " +
+                "The model must be in the server's model store (the desktop window's Send model… puts it there).") { IsEnabled = Idle },
+
             new HeaderField("Model and data"),
             new ActionField("Model", ChooseModel,
                 "The model to train. Training does not change it: the result is a new model.",
@@ -157,8 +170,17 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new ActionField("Check model", () => TuiKit.GuardAsync(CheckModelAsync),
                 "Runs 'amql-cli train check': says whether every part of this model can be trained, before a long run finds out. It loads the model, so give it a moment.")
                 { IsEnabled = Idle },
-            new PathField("Training data", directory: false, () => f.DataFile, v => { f.DataFile = v; Rename(); DescribeData(); })
-                { MustExist = true, IsEnabled = Idle, HelpText = () => (_dataInfo.Length > 0 ? _dataInfo + " " : "") + TrainingData.FormatHelp },
+            new ActionField("Training data", EditDataFiles,
+                "The files to train on, in order: each epoch takes them in this order, each shuffled within itself. Enter adds, removes or moves them.",
+                () => f.DataList.Count switch
+                {
+                    0 => "(choose)  ▸",
+                    1 => Path.GetFileName(f.DataList[0]) + "  ▸",
+                    int n => $"{Path.GetFileName(f.DataList[0])} and {n - 1} more  ▸",
+                }) { IsEnabled = Idle, HelpText = () => (_dataInfo.Length > 0 ? _dataInfo + " " : "") + TrainingData.FormatHelp },
+            new BoolField("Mix the files", () => f.MixData, v => f.MixData = v,
+                "--data-mix: shuffle the examples of all the files together, instead of training the files in order each epoch.")
+                { IsEnabled = Idle, IsVisible = () => f.DataList.Count > 1 },
             new PathField("Held-out data (optional)", directory: false, () => f.EvalFile, v => { f.EvalFile = v; DescribeData(); })
             {
                 MustExist = true, IsEnabled = Idle,
@@ -217,6 +239,17 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 "Forward passes that make one step. If the GPU runs out of memory, lower the batch and raise this by the same factor: the result is the same.")
                 { IsEnabled = Idle, Validate = Whole(1) },
 
+            new HeaderField("Nodes", "Empty trains on one device, as usual."),
+            new TextValueField("Devices", () => f.TpLocal, v => f.TpLocal = v.Trim(),
+                "--tp-local: GPU numbers (and cpu) of the training machine, separated by commas (0,1, or 0,cpu), to spread the model across them, for a model too large for one.")
+                { IsEnabled = Idle, Placeholder = "one device", Validate = v => TrainingArguments.NodeProblems(new TrainingSettings { TpLocal = v }).FirstOrDefault() },
+            new TextValueField("Cluster partners", () => f.TpNodes, v => f.TpNodes = v.Trim(),
+                "--tp: other machines that train with the server, host:port of each (an amql-cli tp-worker, or another server's cluster endpoint), separated by commas. The server uses its own cluster key to reach them.")
+                { IsEnabled = Idle, IsVisible = () => !f.IsLocal, Placeholder = "none" },
+            new TextValueField("Capacities (GB)", () => f.TpCapacities, v => f.TpCapacities = v.Trim(),
+                "--tp-capacity: how much memory each node may use, in GB, the training machine's own first, separated by commas. Empty lets each node say what it has.")
+                { IsEnabled = Idle, Placeholder = "as each node says", Validate = v => TrainingArguments.NodeProblems(new TrainingSettings { TpCapacities = v }).FirstOrDefault() },
+
             new HeaderField("Advanced", "Everything here starts at amql-cli's own default; a setting left at its default adds nothing to the command line."),
             new ChoiceField<string>("Device", new[] { ("The GPU when there is one, else the CPU", "auto"), ("GPU only", "cuda"), ("CPU", "cpu") },
                 () => f.Device, v => f.Device = v) { IsEnabled = Idle },
@@ -251,10 +284,17 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 "--no-recompute: about a third faster; needs much more memory.") { IsEnabled = Idle },
             new TextValueField("Extra arguments", () => f.ExtraArguments, v => f.ExtraArguments = v.Trim(),
                 "Passed to amql-cli train as typed, after everything else (e.g. --beta2 0.99 --pause-grace 60).") { IsEnabled = Idle, Placeholder = "none" },
-            new ActionField("Command line", () => TuiKit.ShowText("Command line", TrainingArguments.CommandLine(TrainingArguments.Start(f)), wrap: true),
-                "What Start runs. Enter shows it whole, to read or copy.", () => TuiKit.Shorten(TrainingArguments.CommandLine(TrainingArguments.Start(f)), 70)),
+            new ActionField("Command line", () => TuiKit.ShowText("Command line", CommandLine(f), wrap: true),
+                "What Start runs. Enter shows it whole, to read or copy.", () => TuiKit.Shorten(CommandLine(f), 70)),
         });
     }
+
+    /// <summary>What Start runs: amql-cli train here, or the same on the chosen server.</summary>
+    private static string CommandLine(TrainingSettings f) =>
+        !f.IsLocal && RemoteServers.Find(f.Target) is { } server
+            ? TrainingSession.RemoteCommandLine(server.Label, Path.GetFileName(f.Container.TrimEnd('/', '\\')),
+                TrainingArguments.RemoteArguments(f), TrainingArguments.RemoteTp(f))
+            : TrainingArguments.CommandLine(TrainingArguments.Start(f));
 
     private void Changed()
     {
@@ -294,6 +334,54 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             Form.Container = path;
         }
         Rename();
+    }
+
+    /// <summary>The list of data files: add one, or choose one to move up or down or remove.</summary>
+    private void EditDataFiles()
+    {
+        var f = Form;
+        int selected = 0;
+        while (true)
+        {
+            var files = f.DataList;
+            var items = files.Select((d, i) => $"{i + 1}. {d}").Append("Add a file…").ToList();
+            if (TuiKit.Choose("Training data", items, Math.Min(selected, items.Count - 1),
+                    "Trained in this order each epoch. Choose a file to move or remove it.") is not { } index)
+            {
+                break;
+            }
+            if (index == files.Count)
+            {
+                if (TuiKit.PickPath("A training data file", directory: false, files.LastOrDefault() ?? "") is { Length: > 0 } path)
+                {
+                    if (!File.Exists(path))
+                    {
+                        TuiKit.Info("Training data", $"The file does not exist: {path}");
+                        continue;
+                    }
+                    files.Add(path);
+                    selected = files.Count - 1;
+                }
+            }
+            else if (TuiKit.Choose(Path.GetFileName(files[index]), new[] { "Move up", "Move down", "Remove" }) is { } action)
+            {
+                int j = action == 0 ? index - 1 : index + 1;
+                if (action == 2)
+                {
+                    files.RemoveAt(index);
+                    selected = index;
+                }
+                else if (j >= 0 && j < files.Count)
+                {
+                    (files[index], files[j]) = (files[j], files[index]);
+                    selected = j;
+                }
+            }
+            f.DataFiles = files;
+        }
+        Rename();
+        DescribeData();
+        Changed();
     }
 
     private async void DescribeData()
@@ -337,8 +425,69 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             TuiKit.Info("Train", string.Join("\n", problems));
             return;
         }
+        if (!Form.IsLocal)
+        {
+            TuiKit.GuardAsync(StartRemoteAsync);
+            return;
+        }
         _output.Text = "";
         Session.Start(Form.Clone());
+    }
+
+    private async Task StartRemoteAsync()
+    {
+        var settings = Form.Clone();
+        var problems = TrainingArguments.RemoteProblems(settings);
+        if (problems.Count > 0)
+        {
+            TuiKit.Info("Train", string.Join("\n", problems.Distinct()));
+            return;
+        }
+        if (RemoteServers.Find(settings.Target) is not { } server)
+        {
+            TuiKit.Info("Train", "The server chosen under Run on is no longer in the list of remote servers. Choose where to train again.");
+            return;
+        }
+        string name = Path.GetFileName(settings.Container.TrimEnd('/', '\\'));
+        var store = await server.Client.GetStoreAsync();
+        if (!store.Ok)
+        {
+            TuiKit.Info("Train", $"{server.Label} did not list its model store: {store.Error}");
+            return;
+        }
+        if (!store.Value!.Containers.Any(c => string.Equals(c.Name, name, StringComparison.Ordinal)))
+        {
+            TuiKit.Info("Train", $"{name} is not in {server.Label}'s model store, and the run trains from there. " +
+                                 "Send it with Send model… in the desktop window (the remote server's page), then Start again.");
+            return;
+        }
+        _output.Text = "";
+        Session.StartRemote(settings);
+    }
+
+    private async Task FetchSelectedAsync()
+    {
+        if (SelectedRun is not { } run)
+        {
+            return;
+        }
+        if (run.Remote is not { } remote)
+        {
+            TuiKit.Info("Fetch results", $"{run.Name} trained on this computer: its results are here already.");
+            return;
+        }
+        if (Session.Remote is not null && Session.RunDirectory is { } shown && ServerOptions.SamePath(shown, run.Directory))
+        {
+            await Session.FetchResultsAsync();
+            TuiKit.Info("Fetch results", Session.FetchStatus ?? "");
+        }
+        else
+        {
+            TuiKit.Say($"Fetching {run.Name}'s results from {remote.ServerName ?? remote.Server}…");
+            var (_, status) = await TrainingSession.FetchAsync(run.Directory, remote, line => TuiKit.Say(line));
+            TuiKit.Info("Fetch results", status);
+        }
+        await RefreshRunsAsync();
     }
 
     private void ResumeShown()
@@ -416,7 +565,8 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             _ => TuiKit.Idle,
         };
         _dot.SetNeedsDraw();
-        _folder.Text = s.RunDirectory ?? "Choose a model and a data file under Settings, then Start. Earlier runs are under Runs.";
+        _folder.Text = (s.RunDirectory ?? "Choose a model and a data file under Settings, then Start. Earlier runs are under Runs.") +
+                       (s.Remote is null ? "" : $"  (mirrors {s.Remote.Run} on {s.RemoteServerName}" + (s.FetchStatus is { } fetch ? $"; {fetch}" : "") + ")");
         _start.Enabled = !s.IsActive;
         _pause.Enabled = s.CanPause;
         _pause.Text = s.State == TrainingState.Pausing ? "Pausing…" : "Pause";

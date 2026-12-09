@@ -40,7 +40,7 @@ public enum TrainingState
 /// <para>Everything here is called on the UI thread, and <see cref="Changed"/>
 /// and <see cref="OutputLine"/> are raised on it (through <see cref="UiThread"/>).</para>
 /// </summary>
-public sealed class TrainingSession
+public sealed partial class TrainingSession
 {
     private const int MaxOutputLines = 600;
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(400);
@@ -81,9 +81,21 @@ public sealed class TrainingSession
 
     public bool CanStop => IsActive && OwnsProcess;
 
-    /// <summary>The run on screen stopped short of its last step and has a checkpoint to continue from.</summary>
+    /// <summary>The run on screen stopped short of its last step and has a checkpoint to continue from (on its server, for a remote run).</summary>
     public bool CanResume => !IsActive && RunDirectory is { } dir && State is TrainingState.Paused or TrainingState.Stopped or TrainingState.Failed
-                             && TrainingRuns.Describe(dir, _ => false) is { CanResume: true };
+                             && (_link is not null ? _remoteCheckpoint is not null : TrainingRuns.Describe(dir, _ => false) is { CanResume: true });
+
+    /// <summary>The run on screen trains on a remote server; null for a run on this computer.</summary>
+    public RemoteRunLink? Remote => _link;
+
+    /// <summary>The remote server's name, for the run on screen; null for a run on this computer.</summary>
+    public string? RemoteServerName => _link is null ? null : _server?.Label ?? _link.ServerName ?? _link.Server;
+
+    /// <summary>What the last fetch of a remote run's results did, or is doing; null before one.</summary>
+    public string? FetchStatus { get; private set; }
+
+    /// <summary>A fetch of the results is going.</summary>
+    public bool Fetching { get; private set; }
 
     /// <summary>State, progress or message changed.</summary>
     public event Action? Changed;
@@ -111,6 +123,11 @@ public sealed class TrainingSession
     public void Resume(string runDirectory)
     {
         RequireIdle();
+        if (TrainingRuns.ReadRemote(runDirectory) is { } link)
+        {
+            ResumeRemote(Path.GetFullPath(runDirectory), link);
+            return;
+        }
         var info = TrainingRuns.Describe(runDirectory);
         if (info.State == TrainingRunState.Running)
         {
@@ -131,6 +148,11 @@ public sealed class TrainingSession
     public void Attach(string runDirectory)
     {
         RequireIdle();
+        if (TrainingRuns.ReadRemote(runDirectory) is { } link)
+        {
+            AttachRemote(Path.GetFullPath(runDirectory), link);
+            return;
+        }
         var info = TrainingRuns.Describe(runDirectory);
         int generation = Begin(info.Directory, info.Container, owns: false);
         var reader = new TrainLogReader(Path.Combine(info.Directory, TrainLog.FileName));
@@ -144,6 +166,11 @@ public sealed class TrainingSession
     public void Show(string runDirectory)
     {
         RequireIdle();
+        if (TrainingRuns.ReadRemote(runDirectory) is { } link)
+        {
+            AttachRemote(Path.GetFullPath(runDirectory), link);     // only its server knows how it stands
+            return;
+        }
         var info = TrainingRuns.Describe(runDirectory);
         if (info.State == TrainingRunState.Running)
         {
@@ -182,6 +209,11 @@ public sealed class TrainingSession
         CommandLine = null;
         _output.Clear();
         _stopRequested = false;
+        _link = null;
+        _server = null;
+        _remoteCheckpoint = null;
+        _remoteStarted = false;
+        FetchStatus = null;
         return generation;
     }
 
@@ -397,6 +429,11 @@ public sealed class TrainingSession
         {
             return;
         }
+        if (_link is not null)
+        {
+            PauseRemote();
+            return;
+        }
         TrainingRuns.RequestPause(RunDirectory);
         State = TrainingState.Pausing;
         Raise();
@@ -413,6 +450,11 @@ public sealed class TrainingSession
             return;
         }
         _stopRequested = true;
+        if (_link is not null && _remoteStarted)
+        {
+            StopRemote();
+            return;
+        }
         try
         {
             _kill?.Cancel();
@@ -430,6 +472,10 @@ public sealed class TrainingSession
     /// </summary>
     public void PauseOnExit()
     {
+        if (_link is not null)
+        {
+            return;     // its server trains it, with or without this app
+        }
         if (State == TrainingState.Running)
         {
             Pause();
@@ -464,8 +510,10 @@ public sealed class TrainingSession
     {
         var p = Progress;
         string of = p.TotalSteps > 0 ? $"step {p.Step} of {p.TotalSteps}" : $"step {p.Step}";
+        string on = _link is not null && _remoteStarted ? $" · on {RemoteServerName}" : "";
         return State switch
         {
+            TrainingState.Starting when _link is not null && !_remoteStarted => $"Starting on {RemoteServerName}: sending the data…",
             TrainingState.Starting => "Starting: loading the model and reading the data…",
             TrainingState.Running => $"Training · {of}",
             TrainingState.Pausing => $"Pausing at the end of this step · {of}",
@@ -474,7 +522,7 @@ public sealed class TrainingSession
             TrainingState.Failed => "Failed",
             TrainingState.Stopped => $"Stopped at {of}",
             _ => "No run yet",
-        };
+        } + (State == TrainingState.Idle ? "" : on);
     }
 }
 

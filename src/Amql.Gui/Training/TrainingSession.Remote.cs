@@ -1,0 +1,502 @@
+using System.IO;
+using System.Text.Json.Nodes;
+using Amql.Gui.Commands;
+using Amql.Gui.Services;
+
+namespace Amql.Gui.Training;
+
+// A run on a remote server (docs/remote-training.md): the server runs amql-cli train; this side uploads the data,
+// starts, pauses, resumes and stops it through /amql/training, and mirrors it into the local run folder, so the
+// numbers, the chart and the runs list come from the same train.log.jsonl as a run here. A run on this computer
+// never comes through this file.
+public sealed partial class TrainingSession
+{
+    private static readonly TimeSpan RemotePoll = TimeSpan.FromSeconds(1);
+
+    private RemoteRunLink? _link;
+    private RemoteServer? _server;
+    private int? _remoteCheckpoint;
+
+    /// <summary>The server has the run (its start was accepted, or it was found there): Stop goes to the server.</summary>
+    private bool _remoteStarted;
+
+    /// <summary>
+    /// Starts a new run on the remote server <see cref="TrainingSettings.Target"/> names: the data files are sent, the
+    /// run is started from the server's store copy of the container (same folder name), and its folder here mirrors it.
+    /// Throws <see cref="InvalidOperationException"/> with what to fix when it cannot start.
+    /// </summary>
+    public void StartRemote(TrainingSettings settings)
+    {
+        RequireIdle();
+        var server = RemoteServers.Find(settings.Target.Trim())
+                     ?? throw new InvalidOperationException("The server chosen under Run on is no longer in the list of remote servers. Choose where to train again.");
+        var problems = TrainingArguments.Problems(settings);
+        problems.AddRange(TrainingArguments.RemoteProblems(settings));
+        if (problems.Count > 0)
+        {
+            throw new InvalidOperationException(string.Join(Environment.NewLine, problems.Distinct()));
+        }
+        string run = Path.GetFullPath(settings.RunDirectory.Trim());
+        string name = Path.GetFileName(run);
+        string container = settings.Container.Trim();
+        string containerName = RemoteTraining.ContainerName(container);
+        var arguments = TrainingArguments.RemoteArguments(settings);
+        var tp = TrainingArguments.RemoteTp(settings);
+        var link = new RemoteRunLink(server.Settings.Id, name) { ServerName = server.Label, Container = containerName, Tp = tp };
+        TrainingRuns.WriteRemote(run, link);
+
+        int generation = Begin(run, container, owns: true);
+        _server = server;
+        _link = link;
+        var reader = new TrainLogReader(Path.Combine(run, TrainLog.FileName));
+        reader.ReadNew();
+        CommandLine = RemoteCommandLine(server.Label, containerName, arguments, tp);
+        State = TrainingState.Starting;
+        var kill = _kill = new CancellationTokenSource();
+        Raise();
+        var data = settings.DataList;
+        string eval = settings.EvalFile.Trim();
+        _ = Task.Run(async () =>
+        {
+            var client = server.Client;
+            try
+            {
+                for (int i = 0; i < data.Count; i++)
+                {
+                    Say(generation, $"Sending {Path.GetFileName(data[i])} to {server.Label}…");
+                    var sent = await client.PutTrainingDataAsync(name, "data", data[i], kill.Token, index: i);
+                    if (!sent.Ok)
+                    {
+                        Fail(generation, $"{server.Label} did not take the training data {Path.GetFileName(data[i])}: {sent.Error}" + Hint(sent));
+                        return;
+                    }
+                    Say(generation, $"{Path.GetFileName(data[i])}: {sent.Value!.Bytes:N0} bytes, SHA-256 {sent.Value.Sha256}");
+                }
+                if (eval.Length > 0)
+                {
+                    Say(generation, $"Sending {Path.GetFileName(eval)} to {server.Label}…");
+                    var held = await client.PutTrainingDataAsync(name, "eval", eval, kill.Token);
+                    if (!held.Ok)
+                    {
+                        Fail(generation, $"{server.Label} did not take the held-out data: {held.Error}" + Hint(held));
+                        return;
+                    }
+                }
+                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token);
+                if (!started.Ok)
+                {
+                    Fail(generation, $"{server.Label} did not start the run: {started.Error}" + Hint(started));
+                    return;
+                }
+                UiThread.Run(() =>
+                {
+                    if (Current(generation))
+                    {
+                        _remoteStarted = true;
+                        Raise();
+                    }
+                });
+                await FollowRemoteAsync(generation, client, link, run, reader, sawGoing: true, kill.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                UiThread.Run(() =>
+                {
+                    if (Current(generation))
+                    {
+                        State = TrainingState.Stopped;
+                        Message = $"Stopped before {server.Label} started the run: nothing of it is kept.";
+                        Raise();
+                    }
+                });
+            }
+        });
+    }
+
+    /// <summary>Follows a remote run: from its server, its state, log and output (once, for a run that is not going).</summary>
+    private void AttachRemote(string directory, RemoteRunLink link)
+    {
+        var server = FindServer(directory, link);
+        var info = TrainingRuns.Describe(directory, _ => false);
+        int generation = Begin(directory, info.Container ?? link.Container, owns: true);
+        _server = server;
+        _link = link;
+        _remoteStarted = true;
+        var reader = new TrainLogReader(Path.Combine(directory, TrainLog.FileName));
+        Progress.Apply(reader.ReadNew());
+        State = Progress.Started ? TrainingState.Running : TrainingState.Starting;
+        var kill = _kill = new CancellationTokenSource();
+        Raise();
+        bool fetched = File.Exists(Path.Combine(directory, TrainingRuns.LatestFile));
+        _ = Task.Run(() => FollowRemoteAsync(generation, server.Client, link, directory, reader, sawGoing: !fetched, kill.Token));
+    }
+
+    /// <summary>Continues a remote run from its latest checkpoint on its server, with the nodes it was started with.</summary>
+    private void ResumeRemote(string directory, RemoteRunLink link)
+    {
+        var server = FindServer(directory, link);
+        var info = TrainingRuns.Describe(directory, _ => false);
+        int generation = Begin(directory, info.Container ?? link.Container, owns: true);
+        _server = server;
+        _link = link;
+        var reader = new TrainLogReader(Path.Combine(directory, TrainLog.FileName));
+        Progress.Apply(reader.ReadNew());
+        CommandLine = $"On {server.Label}: amql-cli train {link.Container ?? "<container>"} --out {link.Run} --resume" + TpText(link.Tp);
+        State = TrainingState.Starting;
+        var kill = _kill = new CancellationTokenSource();
+        Raise();
+        _ = Task.Run(async () =>
+        {
+            var client = server.Client;
+            try
+            {
+                var resumed = await client.ResumeTrainingAsync(link.Run, link.Tp, kill.Token);
+                if (!resumed.Ok)
+                {
+                    Fail(generation, $"{server.Label} did not resume the run: {resumed.Error}" + Hint(resumed));
+                    return;
+                }
+                UiThread.Run(() =>
+                {
+                    if (Current(generation))
+                    {
+                        _remoteStarted = true;
+                        Raise();
+                    }
+                });
+                await FollowRemoteAsync(generation, client, link, directory, reader, sawGoing: true, kill.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+    }
+
+    private static RemoteServer FindServer(string directory, RemoteRunLink link) =>
+        RemoteServers.Find(link.Server)
+        ?? throw new InvalidOperationException(
+            $"{Path.GetFileName(directory)} trains on {link.ServerName ?? link.Server}, which is no longer in the list of remote servers. " +
+            "Connect to it again (Connect to remote server, with the same address), then follow the run.");
+
+    private async Task FollowRemoteAsync(int generation, ServerClient client, RemoteRunLink link, string directory, TrainLogReader reader,
+        bool sawGoing, CancellationToken cancel)
+    {
+        long next = 0;
+        bool lost = false;
+        while (Current(generation) && !cancel.IsCancellationRequested)
+        {
+            var info = await client.GetTrainingRunAsync(link.Run, cancel);
+            // Read after the state, so a run that has ended has all of its log here when its end is shown.
+            var appended = await RemoteTraining.AppendLogAsync(client, link.Run, directory, cancel);
+            var events = reader.ReadNew();
+            if (events.Count > 0)
+            {
+                UiThread.Run(() => OnEvents(generation, events));
+            }
+            var output = await client.GetTrainingOutputAsync(link.Run, next, cancel);
+            if (output.Ok)
+            {
+                next = output.Value!.Next;
+                foreach (var line in output.Value.Lines)
+                {
+                    UiThread.Run(() => OnLine(generation, line));
+                }
+            }
+            if (!info.Ok)
+            {
+                if (info.Status == 404 && !info.RouteMissing)
+                {
+                    Fail(generation, $"{RemoteServerName} has no run named {link.Run}: {info.Error}");
+                    return;
+                }
+                if (!lost)
+                {
+                    lost = true;
+                    string why = info.Error + Hint(info);
+                    UiThread.Run(() =>
+                    {
+                        if (Current(generation))
+                        {
+                            Message = $"{RemoteServerName} does not answer ({why}). The run goes on there; this keeps asking.";
+                            Raise();
+                        }
+                    });
+                }
+            }
+            else
+            {
+                var run = info.Value!;
+                if (lost || !appended.Ok)
+                {
+                    lost = false;
+                    UiThread.Run(() =>
+                    {
+                        if (Current(generation) && IsActive)
+                        {
+                            Message = null;
+                            Raise();
+                        }
+                    });
+                }
+                if (run.Going)
+                {
+                    sawGoing = true;
+                    UiThread.Run(() => OnRemoteState(generation, run));
+                }
+                else
+                {
+                    bool fetch = sawGoing && run.CheckpointStep is not null;
+                    UiThread.Run(() =>
+                    {
+                        if (Current(generation))
+                        {
+                            _kill?.Dispose();
+                            _kill = null;
+                            OnRemoteEnd(run);
+                            if (fetch)
+                            {
+                                _ = FetchResultsAsync();
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
+            await Task.Delay(RemotePoll, cancel).ConfigureAwait(false);
+        }
+    }
+
+    private void OnRemoteState(int generation, RemoteTrainingRun run)
+    {
+        if (!Current(generation))
+        {
+            return;
+        }
+        _remoteCheckpoint = run.CheckpointStep;
+        var state = run.State switch
+        {
+            "pausing" => TrainingState.Pausing,
+            _ when Progress.Started || run.Step > 0 => State == TrainingState.Pausing ? TrainingState.Pausing : TrainingState.Running,
+            _ => TrainingState.Starting,
+        };
+        if (state != State)
+        {
+            State = state;
+            Raise();
+        }
+    }
+
+    private void OnRemoteEnd(RemoteTrainingRun run)
+    {
+        _remoteCheckpoint = run.CheckpointStep;
+        string server = RemoteServerName ?? "the server";
+        int step = Math.Max(Progress.Step, run.Step);
+        int total = Math.Max(Progress.TotalSteps, run.TotalSteps);
+        switch (run.State)
+        {
+            case "finished":
+                State = TrainingState.Finished;
+                Message = null;
+                break;
+            case "paused":
+                State = TrainingState.Paused;
+                Message = $"Paused at step {step} of {total} and saved on {server} ({Progress.EndReason ?? "pause asked for"}). Resume continues from exactly here.";
+                break;
+            case "new":
+                State = TrainingState.Stopped;
+                Message = $"{server} has this run's data but it was never started: start it again from the form.";
+                break;
+            case "stopped":
+            case "interrupted":
+                State = TrainingState.Stopped;
+                string what = run.State == "stopped" || _stopRequested
+                    ? "Stopped without saving"
+                    : $"The run ended without finishing ({server} was stopped, or the process went away)";
+                Message = run.CheckpointStep is { } saved
+                    ? $"{what} at step {step}. The last checkpoint on {server} is step {saved}: Resume continues from there" +
+                      (step > saved ? $", and the {step - saved} step{(step - saved == 1 ? "" : "s")} after it are run again." : ".")
+                    : $"{what} at step {step}, before the first checkpoint was saved: nothing of this run is kept.";
+                break;
+            default:
+                State = TrainingState.Failed;
+                Message = (run.Message is { Length: > 0 } said ? $"The run failed on {server}: {said}" + Environment.NewLine : "") +
+                          FailureMessage(run.ExitCode);
+                break;
+        }
+        Raise();
+    }
+
+    private void PauseRemote()
+    {
+        if (_server is not { } server || _link is not { } link)
+        {
+            return;
+        }
+        State = TrainingState.Pausing;
+        Raise();
+        int generation = _generation;
+        _ = Task.Run(async () =>
+        {
+            var r = await server.Client.PauseTrainingAsync(link.Run);
+            if (!r.Ok)
+            {
+                UiThread.Run(() =>
+                {
+                    if (Current(generation))
+                    {
+                        if (State == TrainingState.Pausing)
+                        {
+                            State = TrainingState.Running;
+                        }
+                        Message = $"{server.Label} did not take the pause: {r.Error}{Hint(r)}";
+                        Raise();
+                    }
+                });
+            }
+        });
+    }
+
+    private void StopRemote()
+    {
+        if (_server is not { } server || _link is not { } link)
+        {
+            return;
+        }
+        int generation = _generation;
+        _ = Task.Run(async () =>
+        {
+            var r = await server.Client.StopTrainingAsync(link.Run);
+            if (!r.Ok)
+            {
+                UiThread.Run(() =>
+                {
+                    if (Current(generation))
+                    {
+                        _stopRequested = false;
+                        Message = $"{server.Label} did not stop the run: {r.Error}{Hint(r)}";
+                        Raise();
+                    }
+                });
+            }
+        });
+    }
+
+    /// <summary>
+    /// Downloads the remote run's results into its folder here (resumable), and points its run.json at the local
+    /// container of the same name, so a model can be made from it on this computer. Says what it did in
+    /// <see cref="FetchStatus"/>; answers false when it could not.
+    /// </summary>
+    public async Task<bool> FetchResultsAsync()
+    {
+        if (_link is not { } link || RunDirectory is not { } directory || Fetching)
+        {
+            return false;
+        }
+        Fetching = true;
+        FetchStatus = "Fetching the results…";
+        Raise();
+        int generation = _generation;
+        var (ok, status) = await FetchAsync(directory, link, line => UiThread.Run(() =>
+        {
+            if (Current(generation))
+            {
+                FetchStatus = line;
+                Raise();
+            }
+        }));
+        UiThread.Run(() =>
+        {
+            Fetching = false;
+            if (Current(generation))
+            {
+                FetchStatus = status;
+                Raise();
+            }
+        });
+        return ok;
+    }
+
+    /// <summary>Fetches a remote run's results into <paramref name="directory"/>; the runs list uses it for a run not on screen. Never throws.</summary>
+    public static async Task<(bool Ok, string Status)> FetchAsync(string directory, RemoteRunLink link, Action<string>? say = null)
+    {
+        if (RemoteServers.Find(link.Server) is not { } server)
+        {
+            return (false, $"{link.ServerName ?? link.Server} is no longer in the list of remote servers: connect to it again to fetch the results.");
+        }
+        try
+        {
+            var r = await Task.Run(() => RemoteTraining.FetchResultsAsync(server.Client, link.Run, directory, LocalContainerNamed, say));
+            if (!r.Ok)
+            {
+                return (false, $"The results could not be fetched from {server.Label}: {r.Error}{Hint(r)}");
+            }
+            var o = r.Value!;
+            string files = o.Fetched == 0 ? "everything was here already" : $"{o.Fetched} file{(o.Fetched == 1 ? "" : "s")}, {o.Bytes / 1048576.0:N1} MB";
+            string container = o.ContainerRewritten ? $" run.json now names {o.Container} on this computer."
+                : o.Container is { } c && !Directory.Exists(c) ? $" There is no container named {RemoteTraining.ContainerName(c)} here, so a model cannot be made from it on this computer until there is."
+                : "";
+            return (true, $"Results fetched from {server.Label} ({files}).{container}");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return (false, $"The results could not be fetched from {server.Label}: {e.Message}");
+        }
+    }
+
+    /// <summary>The container here with a store container's folder name: in the containers folder, the model folders,
+    /// or beside the model the form has chosen.</summary>
+    internal static string? LocalContainerNamed(string name)
+    {
+        var folders = new List<string> { CommandForms.ContainersFolder() };
+        folders.AddRange(AppSettings.Current.ModelFolders);
+        if (AppSettings.Current.Training.Form.Container is { Length: > 0 } chosen && Path.GetDirectoryName(chosen.TrimEnd('/', '\\')) is { } parent)
+        {
+            folders.Add(parent);
+        }
+        return RemoteTraining.LocalContainer(name, folders);
+    }
+
+    private void Say(int generation, string line) => UiThread.Run(() => OnLine(generation, line));
+
+    private void Fail(int generation, string message) => UiThread.Run(() =>
+    {
+        if (Current(generation))
+        {
+            _kill?.Dispose();
+            _kill = null;
+            State = TrainingState.Failed;
+            Message = message;
+            Raise();
+        }
+    });
+
+    /// <summary>What to do about a refusal the server's code names.</summary>
+    private static string Hint<T>(ApiResult<T> r) => r.Code switch
+    {
+        "no_training" => " The server trains only when started with --train-runs <folder>.",
+        "training_busy" => " The server trains one run at a time: wait for its run, or pause it.",
+        "run_exists" => " The server already holds a run of that name: give this one another name.",
+        "no_checkpoint" => " The run has no checkpoint on the server to continue from.",
+        "no_cluster_key" => " Cluster partners need the server's cluster key: set it on the server's page (Cluster).",
+        _ when r.RouteMissing => " The server's version has no training routes: update it.",
+        _ => "",
+    };
+
+    /// <summary>A remote run's command as the server will run it, for showing.</summary>
+    internal static string RemoteCommandLine(string server, string container, IEnumerable<string> arguments, JsonObject? tp) =>
+        $"On {server}: " + TrainingArguments.CommandLine(new[] { container, "--data", "<sent>", "--out", "<run>" }.Concat(arguments)) + TpText(tp);
+
+    private static string TpText(JsonObject? tp)
+    {
+        if (tp is null)
+        {
+            return "";
+        }
+        string Join(string name) => string.Join(',', (tp[name] as JsonArray ?? []).Select(n => n?.ToString() ?? ""));
+        string text = "";
+        if (Join("local") is { Length: > 0 } local) text += " --tp-local " + local;
+        if (Join("nodes") is { Length: > 0 } nodes) text += " --tp " + nodes;
+        if (Join("capacities") is { Length: > 0 } capacities) text += " --tp-capacity " + capacities;
+        return text;
+    }
+}

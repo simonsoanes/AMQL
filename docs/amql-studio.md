@@ -272,7 +272,9 @@ line. Choose three things and press **Start training**:
 - **Model**: any container the app knows. Training never changes it; the result is a new model.
   **Check model** runs `train check` first, so a model with a part that cannot be trained yet is reported
   before a run is started, in the CLI's own words.
-- **Training data**: one file. JSONL of `{"prompt", "completion"}` (only the completion is learned; render the
+- **Training data**: one file or several (**Add…**, **Remove**, **Up**, **Down**). Each epoch trains the files in
+  the list's order, each shuffled within itself; **Mix the files** (`--data-mix`) shuffles them all together
+  instead. One file gives exactly the command line it always did. Each file is JSONL of `{"prompt", "completion"}` (only the completion is learned; render the
   prompt with the model's chat template first), JSONL of `{"text"}`, or anything else as plain text. Once
   chosen, the page says which kind it is and how many examples it holds.
 - **Held-out data** (optional): a second file of the same kind that the model is not trained on. Its loss is
@@ -289,6 +291,24 @@ sequences however that number is split; the split changes the memory used, not t
 a patch to start from, TF32, extra arguments) is under **Advanced**, with the command line the page will run.
 Every setting starts at `amql-cli train`'s own default, and one left there adds nothing to the command line.
 The length is the exception: the CLI has no default for it, and the page starts at 3 epochs.
+
+**Run on**, at the top, is *This computer* unless changed: the run is `amql-cli train` here, exactly as
+before, and no server is needed. For a larger run, choose a remote server (one added with *Connect to remote
+server*; it must be started with `--train-runs <folder>`). Then the model must be in that server's model store
+(**Send model…** puts it there; the page says whether it is), the data files are uploaded, and the server runs
+`amql-cli train` from its store copy ([remote-training.md](remote-training.md)). **Nodes** lists that server's
+GPUs (from its `/amql/system`, with the memory in use: a served model shares the GPU with the run) and takes
+**Devices** (`--tp-local`, such as `0,1`), **Cluster partners** (`host:port`, reached with the server's own
+cluster key) and optional **Capacities** in GB. **Devices** and **Capacities** apply to a run on this
+computer too; left empty, a run uses one device as always.
+
+A remote run is mirrored into `<runs>/<name>/` with `remote.json` (`{ server, run }`): its log is appended
+from the server's, its output shown as it comes, so the numbers, the chart and the list of runs work as for a
+local run, and it can be followed again after Studio restarts (**Follow** in the list). Pause, Resume and
+Stop go to the server; closing Studio leaves the run going there. **Fetch results** (automatic when the run
+pauses or finishes) downloads its log, latest checkpoint and best weights (never the optimiser moments, which
+stay on the server for a resume), carrying on where an interrupted fetch stopped, and points `run.json` at the
+local container of the same name, so **Make a model from this** runs here.
 
 While a run goes the page shows the step, the training loss, the held-out loss, the speed and the time
 remaining, and a chart of both losses over the steps (hover for the values at a step).

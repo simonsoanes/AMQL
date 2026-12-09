@@ -55,8 +55,25 @@ public sealed class TrainingSettings
     /// <summary>The container to train.</summary>
     public string Container { get; set; } = string.Empty;
 
-    /// <summary>--data: JSONL of prompt and completion, JSONL of text, or plain text.</summary>
-    public string DataFile { get; set; } = string.Empty;
+    /// <summary>
+    /// The first training data file; setting it makes it the only one. Kept so settings saved before the list
+    /// existed load (it is written before <see cref="DataFiles"/>, which then replaces it).
+    /// </summary>
+    public string DataFile
+    {
+        get => DataFiles.FirstOrDefault() ?? string.Empty;
+        set => DataFiles = value.Trim().Length == 0 ? new List<string>() : new List<string> { value };
+    }
+
+    /// <summary>--data, once per file, in order: JSONL of prompt and completion, JSONL of text, or plain text. Each
+    /// epoch trains them in this order, each shuffled within itself, unless <see cref="MixData"/>.</summary>
+    public List<string> DataFiles { get; set; } = new();
+
+    /// <summary>--data-mix: shuffle the examples of all the files together instead of taking the files in order.</summary>
+    public bool MixData { get; set; }
+
+    /// <summary>The data files named, trimmed, empty entries left out.</summary>
+    public List<string> DataList => DataFiles.Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
 
     /// <summary>--eval: held-out examples of the same kind; empty for none.</summary>
     public string EvalFile { get; set; } = string.Empty;
@@ -125,7 +142,31 @@ public sealed class TrainingSettings
     /// <summary>Anything else, as typed (split on spaces, quotes respected), after everything else.</summary>
     public string ExtraArguments { get; set; } = string.Empty;
 
-    public TrainingSettings Clone() => (TrainingSettings)MemberwiseClone();
+    // ── where it trains ─────────────────────────────────────────────────────
+
+    /// <summary>Where the run trains: empty for this computer (the default, the same command line as always), else the
+    /// id of a remote server (<c>RemoteServerSettings.Id</c>) that runs <c>amql-cli train</c> itself (docs/remote-training.md).</summary>
+    public string Target { get; set; } = string.Empty;
+
+    /// <summary>--tp-local: the training machine's devices to spread the model over, comma-separated ("0,1" or "0,cpu");
+    /// empty for one device, as without it.</summary>
+    public string TpLocal { get; set; } = string.Empty;
+
+    /// <summary>A remote run's cluster partners (--tp): host:port of each, comma-separated; empty for none.</summary>
+    public string TpNodes { get; set; } = string.Empty;
+
+    /// <summary>--tp-capacity: GB for each node, comma-separated, the coordinator's first; empty to let them say.</summary>
+    public string TpCapacities { get; set; } = string.Empty;
+
+    /// <summary>True when the run trains on this computer.</summary>
+    public bool IsLocal => Target.Trim().Length == 0;
+
+    public TrainingSettings Clone()
+    {
+        var copy = (TrainingSettings)MemberwiseClone();
+        copy.DataFiles = new List<string>(DataFiles);
+        return copy;
+    }
 }
 
 /// <summary>The amql-cli arguments of each thing the Train page does (after the command name <c>train</c>).</summary>
@@ -146,12 +187,21 @@ public static class TrainingArguments
     /// </summary>
     public static List<string> Start(TrainingSettings s)
     {
-        var a = new List<string> { s.Container.Trim(), "--data", s.DataFile.Trim(), "--out", s.RunDirectory.Trim() };
+        var a = new List<string> { s.Container.Trim() };
+        var data = s.DataList;
+        foreach (var file in data.Count == 0 ? new List<string> { "" } : data)
+        {
+            a.Add("--data");
+            a.Add(file);
+        }
+        a.Add("--out");
+        a.Add(s.RunDirectory.Trim());
         void Add(string flag, string value)
         {
             a.Add(flag);
             a.Add(value);
         }
+        if (s.MixData && data.Count > 1) a.Add("--data-mix");
         if (s.EvalFile.Trim().Length > 0) Add("--eval", s.EvalFile.Trim());
         if (s.Length == TrainingLength.Epochs) Add("--epochs", Num(s.Epochs));
         else Add("--steps", s.Steps.ToString(CultureInfo.InvariantCulture));
@@ -186,8 +236,132 @@ public static class TrainingArguments
         if (s.Threads is { } threads) Add("--threads", threads.ToString(CultureInfo.InvariantCulture));
         if (s.MaxMinutes is > 0) Add("--max-minutes", Num(s.MaxMinutes.Value));
         if (s.StartPatch.Trim().Length > 0) Add("--patch", s.StartPatch.Trim());
+        if (List(s.TpLocal) is { Count: > 0 } devices)
+        {
+            Add("--tp-local", string.Join(',', devices));
+            if (List(s.TpCapacities) is { Count: > 0 } capacities) Add("--tp-capacity", string.Join(',', capacities));
+        }
         a.AddRange(SplitArguments(s.ExtraArguments));
         return a;
+    }
+
+    /// <summary>A comma-separated setting as its items, trimmed, empty ones left out.</summary>
+    public static List<string> List(string? text) =>
+        (text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
+    /// <summary>The options a remote server accepts in a run's <c>arguments</c> (docs/remote-training.md); it builds the
+    /// container, data, eval and output paths itself.</summary>
+    public static readonly IReadOnlySet<string> RemoteOptions = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--device", "--warmup",
+        "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep", "--seed",
+        "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
+    };
+
+    private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal) { "--data", "--eval", "--out", "--patch" };
+
+    /// <summary>
+    /// The <c>arguments</c> of a remote run: what <see cref="Start"/> writes after the container, without the paths
+    /// (<c>--data --eval --out --patch</c>) and the nodes (the <c>tp</c> block, <see cref="RemoteTp"/>), which the server fills in.
+    /// </summary>
+    public static List<string> RemoteArguments(TrainingSettings s)
+    {
+        var local = s.Clone();
+        local.TpLocal = local.TpCapacities = "";
+        var all = Start(local);
+        var a = new List<string>();
+        for (int i = 1; i < all.Count; i++)
+        {
+            if (PathOptions.Contains(all[i]))
+            {
+                i++;        // and its value
+                continue;
+            }
+            a.Add(all[i]);
+        }
+        return a;
+    }
+
+    /// <summary>A remote run's <c>tp</c> block, or null when it trains on the server's own device alone.</summary>
+    public static System.Text.Json.Nodes.JsonObject? RemoteTp(TrainingSettings s)
+    {
+        var local = List(s.TpLocal);
+        var nodes = List(s.TpNodes);
+        if (local.Count == 0 && nodes.Count == 0)
+        {
+            return null;
+        }
+        var tp = new System.Text.Json.Nodes.JsonObject
+        {
+            ["local"] = new System.Text.Json.Nodes.JsonArray(local.Select(d => (System.Text.Json.Nodes.JsonNode?)d).ToArray()),
+            ["nodes"] = new System.Text.Json.Nodes.JsonArray(nodes.Select(n => (System.Text.Json.Nodes.JsonNode?)n).ToArray()),
+        };
+        var capacities = List(s.TpCapacities);
+        if (capacities.Count > 0)
+        {
+            tp["capacities"] = new System.Text.Json.Nodes.JsonArray(capacities
+                .Select(c => (System.Text.Json.Nodes.JsonNode?)double.Parse(c, NumberStyles.Float, CultureInfo.InvariantCulture)).ToArray());
+        }
+        return tp;
+    }
+
+    /// <summary>A name a remote server takes for a run: [A-Za-z0-9._-]{1,64}, not "..".</summary>
+    public static bool IsRemoteRunName(string name) =>
+        Regex.IsMatch(name, "^[A-Za-z0-9._-]{1,64}$") && !name.Contains("..", StringComparison.Ordinal);
+
+    /// <summary>
+    /// What stops a run from starting on a remote server, beyond <see cref="Problems"/> (empty when it can start).
+    /// Whether the model is in the server's store is asked of the server.
+    /// </summary>
+    public static List<string> RemoteProblems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        string name = Path.GetFileName(s.RunDirectory.Trim().TrimEnd('/', '\\'));
+        if (name.Length > 0 && !IsRemoteRunName(name))
+        {
+            problems.Add($"A run on a server is named with letters, digits, '.', '_' and '-' only (64 at most): '{name}' is not.");
+        }
+        if (s.StartPatch.Trim().Length > 0)
+        {
+            problems.Add("Starting from a patch is for runs on this computer: a server does not take a patch file.");
+        }
+        foreach (var option in SplitArguments(s.ExtraArguments).Where(a => a.StartsWith("--", StringComparison.Ordinal)))
+        {
+            if (!RemoteOptions.Contains(option))
+            {
+                problems.Add($"Extra arguments: a server does not take {option} (it takes {string.Join(" ", RemoteOptions)}).");
+            }
+        }
+        foreach (var node in List(s.TpNodes))
+        {
+            int colon = node.LastIndexOf(':');
+            if (colon <= 0 || !int.TryParse(node[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int port) || port is < 1 or > 65535)
+            {
+                problems.Add($"Cluster partners are written host:port: '{node}' is not.");
+            }
+        }
+        return problems;
+    }
+
+    /// <summary>What is wrong with the Nodes settings, for a run here or on a server.</summary>
+    public static List<string> NodeProblems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        foreach (var device in List(s.TpLocal))
+        {
+            if (device != "cpu" && !(int.TryParse(device, NumberStyles.Integer, CultureInfo.InvariantCulture, out int d) && d >= 0))
+            {
+                problems.Add($"Devices are GPU numbers or cpu, separated by commas: '{device}' is neither.");
+            }
+        }
+        foreach (var capacity in List(s.TpCapacities))
+        {
+            if (!(double.TryParse(capacity, NumberStyles.Float, CultureInfo.InvariantCulture, out double gb) && gb > 0))
+            {
+                problems.Add($"Capacities are GB, more than 0: '{capacity}' is not.");
+            }
+        }
+        return problems;
     }
 
     /// <summary><c>train &lt;container&gt; --out &lt;run&gt; --resume</c>: the run's own saved options continue.</summary>
@@ -240,13 +414,13 @@ public static class TrainingArguments
         {
             problems.Add($"{s.Container.Trim()} is not a container (it has no index.json).");
         }
-        if (s.DataFile.Trim().Length == 0)
+        if (s.DataList.Count == 0)
         {
             problems.Add("Choose the training data file.");
         }
-        else if (!File.Exists(s.DataFile.Trim()))
+        foreach (var file in s.DataList.Where(f => !File.Exists(f)))
         {
-            problems.Add($"The training data file does not exist: {s.DataFile.Trim()}");
+            problems.Add($"The training data file does not exist: {file}");
         }
         if (s.EvalFile.Trim().Length > 0 && !File.Exists(s.EvalFile.Trim()))
         {
@@ -305,6 +479,7 @@ public static class TrainingArguments
         {
             problems.Add("The schedule is cosine, linear or constant.");
         }
+        problems.AddRange(NodeProblems(s));
         return problems;
     }
 
@@ -727,6 +902,9 @@ public sealed class TrainingRunInfo
     public string? Container { get; init; }
     public string? Model { get; init; }
     public string? DataFile { get; init; }
+
+    /// <summary>Every training data file run.json names, in order (one for a run from before lists of files).</summary>
+    public IReadOnlyList<string> DataFiles { get; init; } = [];
     public string? EvalFile { get; init; }
     public DateTime? Started { get; init; }
     public double? Loss { get; init; }
@@ -735,6 +913,9 @@ public sealed class TrainingRunInfo
 
     /// <summary>The run kept its best held-out weights (<c>best/</c>), so an export can use them.</summary>
     public bool HasBest { get; init; }
+
+    /// <summary>The run trains on a remote server and this folder mirrors it (<c>remote.json</c>); null for a run here.</summary>
+    public RemoteRunLink? Remote { get; init; }
 
     public bool CanResume => CheckpointStep is not null && State is TrainingRunState.Paused or TrainingRunState.Interrupted;
 
@@ -757,7 +938,13 @@ public sealed class TrainingRunInfo
                 TrainingRunState.Interrupted => $"Interrupted at step {Step}{of} · last saved at step {CheckpointStep}",
                 _ => "Did not start",
             };
+            if (Remote is not null && State is TrainingRunState.Interrupted or TrainingRunState.NotStarted)
+            {
+                // The mirror cannot tell a run still going on its server from one that stopped: the server can.
+                head = Step > 0 ? $"Step {Step}{of} when last followed" : "Not followed yet";
+            }
             return head +
+                   (Remote is { } remote ? $" · on {remote.ServerName ?? remote.Server}" : "") +
                    (Loss is { } loss ? $" · loss {TrainingRuns.Loss(loss)}" : "") +
                    (BestEvalLoss is { } best ? $" · best held-out {TrainingRuns.Loss(best)} at step {BestEvalStep}" : "");
         }
@@ -814,7 +1001,8 @@ public static class TrainingRuns
 
     /// <summary>True when the folder is a run's (it has run.json or a log).</summary>
     public static bool IsRun(string directory) =>
-        File.Exists(Path.Combine(directory, RunFile)) || File.Exists(Path.Combine(directory, TrainLog.FileName));
+        File.Exists(Path.Combine(directory, RunFile)) || File.Exists(Path.Combine(directory, TrainLog.FileName)) ||
+        File.Exists(Path.Combine(directory, RemoteFile));
 
     /// <summary>The runs directly inside <paramref name="folder"/>, newest first.</summary>
     public static List<TrainingRunInfo> List(string folder, Func<string, bool>? isBeingWritten = null)
@@ -849,6 +1037,7 @@ public static class TrainingRuns
     public static TrainingRunInfo Describe(string directory, Func<string, bool>? isBeingWritten = null)
     {
         string? container = null, model = null, data = null, eval = null;
+        List<string> dataFiles = [];
         DateTime? started = null;
         if (ReadJson(Path.Combine(directory, RunFile)) is { } run)
         {
@@ -858,6 +1047,15 @@ public static class TrainingRuns
                 container = Text(o, "container");
                 model = Text(o, "model");
                 data = Text(o, "data");
+                if (o.TryGetProperty("data", out var list) && list.ValueKind == JsonValueKind.Array)
+                {
+                    dataFiles = list.EnumerateArray().Where(d => d.ValueKind == JsonValueKind.String).Select(d => d.GetString()!).ToList();
+                    data = dataFiles.FirstOrDefault();
+                }
+                else if (data is not null)
+                {
+                    dataFiles = [data];
+                }
                 eval = Text(o, "eval");
                 if (Text(o, "started") is { } s && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at))
                 {
@@ -924,12 +1122,14 @@ public static class TrainingRuns
             Container = container,
             Model = model,
             DataFile = data,
+            DataFiles = dataFiles,
             EvalFile = eval,
             Started = started,
             Loss = loss,
             BestEvalLoss = progress.BestEvalLoss,
             BestEvalStep = progress.BestEvalStep,
             HasBest = Directory.Exists(Path.Combine(directory, BestFolder)),
+            Remote = ReadRemote(directory),
         };
     }
 
@@ -966,6 +1166,43 @@ public static class TrainingRuns
         return new string(name.Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) ? '_' : c).ToArray()).Trim('.', '_');
     }
 
+    /// <summary>The file that marks a run folder as the mirror of a run on a remote server.</summary>
+    public const string RemoteFile = "remote.json";
+
+    /// <summary>The remote run a folder mirrors, or null for a run trained here (or a damaged file).</summary>
+    public static RemoteRunLink? ReadRemote(string directory)
+    {
+        if (ReadJson(Path.Combine(directory, RemoteFile)) is not { } doc)
+        {
+            return null;
+        }
+        using (doc)
+        {
+            var o = doc.RootElement;
+            if (Text(o, "server") is not { Length: > 0 } server || Text(o, "run") is not { Length: > 0 } run)
+            {
+                return null;
+            }
+            System.Text.Json.Nodes.JsonObject? tp = null;
+            if (o.TryGetProperty("tp", out var t) && t.ValueKind == JsonValueKind.Object)
+            {
+                tp = System.Text.Json.Nodes.JsonNode.Parse(t.GetRawText()) as System.Text.Json.Nodes.JsonObject;
+            }
+            return new RemoteRunLink(server, run) { ServerName = Text(o, "serverName"), Container = Text(o, "container"), Tp = tp };
+        }
+    }
+
+    /// <summary>Writes <c>remote.json</c>: <c>{ server, run }</c>, with the server's name, the container and the nodes beside.</summary>
+    public static void WriteRemote(string directory, RemoteRunLink link)
+    {
+        Directory.CreateDirectory(directory);
+        var o = new System.Text.Json.Nodes.JsonObject { ["server"] = link.Server, ["run"] = link.Run };
+        if (link.ServerName is { } name) o["serverName"] = name;
+        if (link.Container is { } container) o["container"] = container;
+        if (link.Tp is { } tp) o["tp"] = tp.DeepClone();
+        File.WriteAllText(Path.Combine(directory, RemoteFile), o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    }
+
     /// <summary>Asks a running trainer to stop at the end of its step and save: an empty file named PAUSE in the run folder.</summary>
     public static void RequestPause(string runDirectory) =>
         File.WriteAllBytes(Path.Combine(runDirectory, PauseFile), Array.Empty<byte>());
@@ -984,6 +1221,21 @@ public static class TrainingRuns
 
     private static string? Text(JsonElement o, string name) =>
         o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+}
+
+/// <summary>A run on a remote server that a local run folder mirrors (<c>remote.json</c>).</summary>
+/// <param name="Server">The remote server's id in Studio's settings.</param>
+/// <param name="Run">The run's name on that server.</param>
+public sealed record RemoteRunLink(string Server, string Run)
+{
+    /// <summary>The server's name when the run started, for the runs list when the server is no longer known.</summary>
+    public string? ServerName { get; init; }
+
+    /// <summary>The container's name in the server's model store.</summary>
+    public string? Container { get; init; }
+
+    /// <summary>The run's <c>tp</c> block, sent again on a resume; null for one device.</summary>
+    public System.Text.Json.Nodes.JsonObject? Tp { get; init; }
 }
 
 /// <summary>A quick look at a training data file: its kind and how many examples it holds.</summary>

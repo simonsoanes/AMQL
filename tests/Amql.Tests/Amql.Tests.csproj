@@ -86,6 +86,8 @@
     <Compile Include="..\..\src\Amql.Gui\Services\RemoteServer.cs" Link="Studio\RemoteServer.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ModelInputs.cs" Link="Studio\ModelInputs.cs" />
     <Compile Include="..\..\src\Amql.Gui\Services\ContainerTransfer.cs" Link="Studio\ContainerTransfer.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\ServerClient.Training.cs" Link="Studio\ServerClient.Training.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Training\RemoteTraining.cs" Link="Studio\RemoteTraining.cs" />
   </ItemGroup>
 
   <!-- The locally built CUDA backend (native/amql_cuda, gitignored), so the

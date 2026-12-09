@@ -177,7 +177,12 @@ step, both losses, the speed and the time remaining, with a chart of the losses.
 runs `train export <run> [--best] --bake <folder>` and adds the result to the model list. Its settings start
 at the defaults given here, and it shows the command line it runs. A run started in a terminal with `--out`
 inside the app's runs folder appears in its list of runs and can be followed, paused and resumed from there,
-because the app reads `train.log.jsonl` rather than the process. See
+because the app reads `train.log.jsonl` rather than the process. Several data files can be listed (each
+becomes a `--data`, in order; **Mix the files** adds `--data-mix`). **Run on** is this computer unless a
+remote server is chosen: then the server runs `amql-cli train` (`/amql/training`, see
+[remote-training.md](remote-training.md)), optionally across its GPUs (`--tp-local`) and cluster partners
+(`--tp`), and the app mirrors the run's log into its runs folder and fetches the results (latest checkpoint,
+best weights; not the moments) so the export runs locally. See
 [AMQL Studio ▸ Train](amql-studio.md#train).
 
 ## Checking a model
