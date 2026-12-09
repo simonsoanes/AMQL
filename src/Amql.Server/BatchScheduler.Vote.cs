@@ -107,7 +107,9 @@ internal sealed partial class BatchScheduler
                 var reasoning = run.Generated.Take(run.ForkAt).ToArray();
                 Parallel.ForEach(group.Forks, fork =>
                 {
-                    fork.Adapters = _adapters.Select(a => a.Sibling()).ToArray();
+                    // The reply's own adapters, even when the live set has changed since it began.
+                    fork.Held = LiveAdapters.Again(job.Held);
+                    fork.Adapters = fork.Held.Select(a => a.Root.Sibling()).ToArray();
                     var verdict = EntailVerdict.Merge(fork.Adapters.Select(a =>
                     {
                         a.Reset();

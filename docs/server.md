@@ -206,9 +206,10 @@ distributed one, which waits for its nodes: see [Clusters](#clusters)); the rout
 
 | Route | Body | Answer |
 |---|---|---|
-| `PUT /v1/models/{id}` | a `--config` model entry (`path` required, `id` optional and equal to the route's; `adapters`, `kv_dir`, `max_context`, `format`, defaults, `cluster`), and `"load": true` to load it at once | the model as `GET /v1/models/{id}` gives it; 201 added, 200 replaced |
+| `PUT /v1/models/{id}` | a `--config` model entry (`path` required, `id` optional and equal to the route's; `adapters`, `loras`, `kv_dir`, `max_context`, `format`, defaults, `cluster`), and `"load": true` to load it at once | the model as `GET /v1/models/{id}` gives it; 201 added, 200 replaced |
 | `DELETE /v1/models/{id}` | | `{"id", "object": "model", "deleted": true}` |
 | `POST /v1/models/{id}/load` | | the model, loaded; 503 `model_load_failed` with the reason |
+| `GET`, `PUT`, `DELETE /v1/models/{id}/adapters[/{name}]` | see [Adapters at run time](#adapters-at-run-time) | |
 | `POST /v1/models/{id}/unload` | optional `{"if_idle": true}` | the model, unloaded; 409 `model_busy` with `if_idle` while requests are in flight. A distributed model is no longer wanted (no more attempts to form it) |
 
 Relative paths in a `PUT` body are taken from the server's working directory. `PUT` on a listed id replaces its
@@ -1329,6 +1330,53 @@ images and adapters run together.
 dotnet bin/win-x64/Release/amql-server.dll --model qwen=<qwen3.5-0.8b container> --think \
     --adapter qwen=<adapters>/stop-circling
 ```
+
+### Adapters at run time
+
+A model's Entail adapters and its LoRA adapters can be added, replaced and taken away while it serves, without
+unloading it, so what it knows can be adjusted as it is learned. The routes are managed as the model routes are
+(the API key when one is set, else callers on this machine only); the model is loaded first if it is not.
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /v1/models/{id}/adapters` | — | `entail` and `lora` (name, path, a LoRA's weight); `entail_fixed` / `lora_fixed` say why a kind cannot change while it serves (null when it can) |
+| `PUT /v1/models/{id}/adapters/{name}` | a zip of the adapter's folder (`Content-Type: application/zip`, `?kind=` and `?weight=` in the query), or JSON `{"path"}` (a folder on the server's host) or `{"store"}` (a folder of the model store), with `"kind"` and `"weight"` | the list, with `changed` (kind, name, `added` or `replaced`, and for a LoRA how the weights were put in place); 201 added, 200 replaced |
+| `DELETE /v1/models/{id}/adapters/{name}` | `?kind=` when both kinds have that name | the list, with `changed`; 404 when there is none |
+
+`kind` is `entail` or `lora`; left out, a folder with `adapter_config.json` and `adapter_model.safetensors` is a
+LoRA and any other an Entail adapter. A name means one adapter: putting a LoRA under the name of an Entail adapter
+takes that one away, and the other way round. A zip is kept in the model store (`--model-store`) under
+`.adapters/{id}/{name}@{time}`, a folder per upload, so the adapter it replaces is never overwritten under a reply
+still running it; uploads the model no longer runs are deleted. A folder named by `path` or `store` must be called
+as the adapter is, since its folder's name is all a later load has to go by.
+
+```bash
+curl -X PUT localhost:8000/v1/models/qwen/adapters/facts?weight=0.5 \
+     -H 'Content-Type: application/zip' --data-binary @facts.zip
+curl -X PUT localhost:8000/v1/models/qwen/adapters/stop-circling -d '{"path": "D:/adapters/stop-circling"}'
+curl -X DELETE localhost:8000/v1/models/qwen/adapters/facts
+```
+
+**Entail adapters** are read and put in the model's live set; every reply admitted after that runs the new set,
+and replies already running keep the set they began with (a vote's answers keep their reply's). An adapter taken
+out is freed when the last reply running it ends. This needs the batch scheduler: a model served a request at a
+time (`--no-batch`, no CUDA device) has its adapters fixed at load and answers 409 `adapters_fixed`.
+
+**LoRA adapters** are `amql-lora-v1` folders, as `amql-cli lora-train` and `save-lora` write them: for each target,
+its `object_id`, `tensor_name`, `shape`, `rank`, `scale` and the `lora_A` (rank × cols) / `lora_B` (rows × rank)
+pair. The model's weights are rebuilt as the stored ones plus the sum of every LoRA's `weight · scale · B · A` (a
+weight patch over the container, which is never rewritten) and put in place between two steps, as a container
+update's weights are ([Updating a container in place](#updating-a-container-in-place-even-while-it-is-served)):
+staged beside the old weights when the device has room, else built over them. Requests in flight go on with the
+new weights from their next token; kept prompt states are dropped. Taking a LoRA out rebuilds without it, so the
+stored weights come back exactly, not by subtraction. Each updated tensor's delta is held in f32 on the host while
+the LoRA is in (rows × cols × 4 bytes). A container update keeps the LoRAs over the new weights. LoRAs need the
+batch scheduler and a model on this host (not one across a cluster's nodes).
+
+A change is recorded in the model's settings and its state file: its `adapters` become the exact list it runs
+(`"adapters_exact": true`, so `--adapter`'s are not added again) and its LoRAs `"loras"` (paths, or
+`{"path", "weight"}`), so loading it again, or a restart, runs the same adapters. A `--config` entry or
+`PUT /v1/models/{id}` can give `"loras"` itself; they are added to the weights as the model loads.
 
 ## Verification
 

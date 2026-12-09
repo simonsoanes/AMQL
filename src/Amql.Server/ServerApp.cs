@@ -247,6 +247,7 @@ public static class ServerApp
             : throw ModelRegistry.NotFound(id));
         ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
         ModelStoreRoutes.Map(app, models, settings);
+        AdapterRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
 
         // The machine itself, for a monitor on another one: CPU, memory, GPUs, the store's disk.

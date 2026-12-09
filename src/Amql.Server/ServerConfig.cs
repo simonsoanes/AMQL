@@ -24,6 +24,13 @@ public sealed record ConfiguredModel(string Id, string Path, IReadOnlyList<strin
 
     /// <summary>The nodes the model is spread over (<c>"cluster"</c>); null loads it on this host alone.</summary>
     public ClusterSpec? Distribution { get; init; }
+
+    /// <summary>LoRA adapters added to its weights (<c>"loras"</c>: paths, or <c>{"path", "weight"}</c>).</summary>
+    public IReadOnlyList<LoraSpec>? Loras { get; init; }
+
+    /// <summary><see cref="Adapters"/> is the whole list (<c>"adapters_exact"</c>, written once adapters were changed
+    /// while it served): <c>--adapter</c>'s are not added to it.</summary>
+    public bool ExactAdapters { get; init; }
 }
 
 /// <summary>A model's distribution: the other nodes, what each gives it, the context to plan for, and the
@@ -192,7 +199,7 @@ public static class ServerConfig
     private static readonly HashSet<string> Known = new()
     {
         "id", "path", "adapters", "think", "max_tokens", "temperature", "top_p", "top_k", "ngram_packs", "format", "kv_dir",
-        "max_context", "rope_extend", "thinking_budget", "cluster",
+        "max_context", "rope_extend", "thinking_budget", "cluster", "loras", "adapters_exact",
     };
 
     /// <summary>A model's settings as a <c>--config</c> entry (absolute paths), which <see cref="ParseModel"/> reads
@@ -203,6 +210,16 @@ public static class ServerConfig
         if (spec.Adapters is { } adapters)
         {
             o["adapters"] = new JsonArray(adapters.Select(a => (JsonNode?)Path.GetFullPath(a)).ToArray());
+        }
+        if (spec.ExactAdapters)
+        {
+            o["adapters_exact"] = true;
+        }
+        if (spec.Loras is { Count: > 0 } loras)
+        {
+            o["loras"] = new JsonArray(loras.Select(l => (JsonNode?)(l.Weight == 1.0
+                ? JsonValue.Create(Path.GetFullPath(l.Path))
+                : new JsonObject { ["path"] = Path.GetFullPath(l.Path), ["weight"] = l.Weight })).ToArray());
         }
         var d = spec.Defaults;
         if (d.Think is { } think) o["think"] = think;
@@ -304,6 +321,20 @@ public static class ServerConfig
         {
             throw new InvalidDataException($"{where}: rope_extend needs max_context");
         }
+        var loras = m.TryGetProperty("loras", out var lv) && lv.ValueKind == JsonValueKind.Array
+            ? lv.EnumerateArray().Select(l => l.ValueKind switch
+            {
+                JsonValueKind.String => new LoraSpec(Resolve(l.GetString()!)),
+                JsonValueKind.Object when l.TryGetProperty("path", out var lp) && lp.ValueKind == JsonValueKind.String =>
+                    new LoraSpec(Resolve(lp.GetString()!), l.TryGetProperty("weight", out var lw) && lw.ValueKind == JsonValueKind.Number ? lw.GetDouble() : 1.0),
+                _ => throw new InvalidDataException($"{where}: a LoRA is a path or {{\"path\", \"weight\"}}"),
+            }).ToList()
+            : null;
+        bool exact = m.TryGetProperty("adapters_exact", out var ev) && ev.ValueKind == JsonValueKind.True;
+        if (exact && adapters is null)
+        {
+            throw new InvalidDataException($"{where}: adapters_exact needs adapters");
+        }
         var distribution = m.TryGetProperty("cluster", out var cv) && cv.ValueKind != JsonValueKind.Null
             ? ClusterSpec.Parse(cv, $"{where}.cluster", id)
             : null;
@@ -317,6 +348,8 @@ public static class ServerConfig
             Context = context,
             KvDir = m.TryGetProperty("kv_dir", out var kv) && kv.ValueKind == JsonValueKind.String ? Resolve(kv.GetString()!) : null,
             Distribution = distribution,
+            Loras = loras,
+            ExactAdapters = exact,
         };
     }
 }

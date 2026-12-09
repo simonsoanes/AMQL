@@ -57,9 +57,10 @@ public sealed class LocalModelLoader(string? gpuFormat = null, IReadOnlyList<(st
     {
         Console.WriteLine($"loading {spec.Id} from {path} …");
         // A model given no adapters runs the ones its container carries; "adapters": [] runs none.
+        // Adapters changed while it served are its whole list: --adapter's are not added again.
         var adapters = (spec.Adapters ?? Amql.Entail.ShippedAdapters.List(path).ToList())
-            .Concat((extraAdapters ?? []).Where(a => a.Id is null || a.Id == spec.Id).SelectMany(a => a.Dirs)).ToList();
-        var host = ModelHost.Load(spec.Id, path, adapters, spec.Defaults, spec.KvDir, spec.Context, sessions);
+            .Concat(spec.ExactAdapters ? [] : (extraAdapters ?? []).Where(a => a.Id is null || a.Id == spec.Id).SelectMany(a => a.Dirs)).ToList();
+        var host = ModelHost.Load(spec.Id, path, adapters, spec.Defaults, spec.KvDir, spec.Context, sessions, spec.Loras);
         if (warm)
         {
             try
@@ -319,6 +320,17 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         SaveState();
     }
 
+    /// <summary>Records the adapters a loaded model runs now (changed while it serves), so loading it again,
+    /// here or after a restart, runs the same ones and no others.</summary>
+    public void Readapt(ServedModel m, ModelHost host)
+    {
+        lock (m.Sync)
+        {
+            m.Spec = m.Spec with { Adapters = host.AdapterDirs.ToList(), ExactAdapters = true, Loras = host.LoraSpecs };
+        }
+        SaveState();
+    }
+
     /// <summary>The folder a model's settings are loaded from (a 4-bit copy built beside the container the first time).</summary>
     public string ResolvePath(ConfiguredModel spec) => _loader.ResolvePath(spec);
 
@@ -327,6 +339,8 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
     {
         KvDir = host.KvDir,
         Context = host.Context,
+        ExactAdapters = true,
+        Loras = host.LoraSpecs,
     };
 
     /// <summary>Adds a model, or replaces the settings of a listed one; a loaded one is unloaded (after its

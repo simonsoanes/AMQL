@@ -78,6 +78,14 @@ public sealed partial class WeightLoader
     /// (an update of its container), for <see cref="GpuEngine.StageWeights"/>.</summary>
     public WeightLoader Over(OperandStore store) => new(store, _patch, _workingSet);
 
+    /// <summary>A loader over another store with <paramref name="patch"/> in place of this one's (null: the
+    /// stored weights alone), for <see cref="GpuEngine.StageWeights"/>: the base weights with LoRA adapters
+    /// added or taken away.</summary>
+    public WeightLoader Over(OperandStore store, WeightPatch? patch) => new(store, patch, _workingSet);
+
+    /// <summary>The deltas added to the stored weights, when there are any.</summary>
+    public WeightPatch? Patch => _patch;
+
     /// <summary>The store the weights are read from (the device engine reads
     /// packed expert stacks from it as stored).</summary>
     internal OperandStore Store => _store;

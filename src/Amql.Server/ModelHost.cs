@@ -70,8 +70,10 @@ public sealed partial class ModelHost : IDisposable
     /// out; what it leaves unset falls back to the server's.</summary>
     public ModelDefaults Defaults { get; init; } = new();
 
-    /// <summary>The names of the Entail adapters running beside the model.</summary>
-    public IReadOnlyList<string> AdapterNames { get; private init; } = Array.Empty<string>();
+    /// <summary>The names of the Entail adapters running beside the model (for a batching model, the live set).</summary>
+    public IReadOnlyList<string> AdapterNames => Generator?.Live is { } live ? live.Current.Select(a => a.Name).ToArray() : _loadedAdapterNames;
+
+    private IReadOnlyList<string> _loadedAdapterNames = Array.Empty<string>();
 
     /// <summary>The n-gram packs in the container's <c>ngram/</c> folder, kept current while the
     /// server runs (null for a model that does not generate).</summary>
@@ -131,11 +133,17 @@ public sealed partial class ModelHost : IDisposable
     /// <param name="sessions">Opens the session a planned component runs on; null opens the local one
     /// (<c>new DecodeSession(plan, store)</c>). A distributed model passes its cluster's
     /// (<see cref="IDistributedModel.CreateSession"/>).</param>
+    /// <param name="loras">LoRA adapters added to the weights as they are built (<see cref="LoraAdapter"/>).</param>
     public static ModelHost Load(string id, string path, IReadOnlyList<string>? adapters = null, ModelDefaults? defaults = null, string? kvDir = null,
-        ContextExtension? context = null, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions = null)
+        ContextExtension? context = null, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions = null,
+        IReadOnlyList<LoraSpec>? loras = null)
     {
         bool distributed = sessions is not null;
-        var host = LoadEngines(id, path, adapters, context, sessions);
+        if (distributed && loras is { Count: > 0 })
+        {
+            throw new InvalidOperationException("LoRA adapters are not added to a model that runs across nodes");
+        }
+        var host = LoadEngines(id, path, adapters, context, sessions, loras);
         void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {id}: {line}");
         var library = host.Generator is { } g
             ? new NGramLibrary(path, TokenizerFingerprint(g.Tokenizer), Log)
@@ -174,7 +182,7 @@ public sealed partial class ModelHost : IDisposable
             (adapters ?? Array.Empty<string>()).Select(d => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(d).TrimEnd('/', '\\'))).ToList())
         {
             NGram = library,
-            AdapterDirs = adapters?.ToList() ?? new List<string>(),
+            _adapterDirs = adapters?.ToList() ?? new List<string>(),
             KvDir = kvDir,
             Context = context,
             Distributed = distributed,
@@ -183,7 +191,9 @@ public sealed partial class ModelHost : IDisposable
 
     /// <summary>The adapter directories it was loaded with, the kv folder and the context it was given:
     /// what loading it again needs.</summary>
-    public IReadOnlyList<string> AdapterDirs { get; private init; } = Array.Empty<string>();
+    public IReadOnlyList<string> AdapterDirs => Generator?.Live is { } live ? live.Current.Select(a => a.Dir).ToArray() : _adapterDirs;
+
+    private IReadOnlyList<string> _adapterDirs = Array.Empty<string>();
 
     public string? KvDir { get; private init; }
 
@@ -194,17 +204,32 @@ public sealed partial class ModelHost : IDisposable
             loaded.Classifier, loaded.Notes.ToList())
     {
         Defaults = defaults;
-        AdapterNames = loaded.Generator is null ? Array.Empty<string>() : adapterNames;
+        _loadedAdapterNames = loaded.Generator is null ? Array.Empty<string>() : adapterNames;
+        _loras = loaded._loras;
     }
 
     private static ModelHost LoadEngines(string id, string path, IReadOnlyList<string>? adapters, ContextExtension? context,
-        Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions)
+        Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions, IReadOnlyList<LoraSpec>? loraSpecs)
     {
-        DecodeSession Session(ComponentOpPlan plan, OperandStore store) => sessions?.Invoke(plan, store) ?? new DecodeSession(plan, store);
+        var loras = (loraSpecs ?? []).Select(l => (LoraAdapter.Load(l.Path, TextGenerator.LiveAdapterName(l.Path)), l.Weight)).ToList();
+        WeightPatch? patch = null;
+        DecodeSession Session(ComponentOpPlan plan, OperandStore store) => sessions?.Invoke(plan, store) ?? new DecodeSession(plan, store, patch);
         var container = Vindex3Container.Open(path, context);
         var notes = new List<string>(container.ContextNotes);
         try
         {
+            if (loras.Count > 0)
+            {
+                using (var check = container.CreateOperandStore())
+                {
+                    foreach (var (lora, _) in loras)
+                    {
+                        lora.ValidateAgainst(check);
+                    }
+                }
+                patch = LoraAdapter.Compose(loras);
+                notes.AddRange(loras.Select(l => $"LoRA {l.Item1.Name} added to the weights" + (l.Weight == 1 ? "" : $" at {l.Weight:0.###}")));
+            }
             var component = container.Graph?.Components.FirstOrDefault(c => c.Role == ComponentRole.PrimaryText)
                 ?? throw new ContainerException("container records no primary text component");
             var surface = component.Execution;
@@ -341,10 +366,12 @@ public sealed partial class ModelHost : IDisposable
                 return new ModelHost(id, path, container, store, decisions, null, null, null, notes);
             }
             var loaded = new List<IEntailAdapter>();
+            var loadedDirs = new List<string>();
             foreach (string named in adapters ?? Array.Empty<string>())
             {
                 string dir = Amql.Entail.ShippedAdapters.Resolve(named, path);
                 loaded.Add(EntailAdapterRunner.Load(dir, path));
+                loadedDirs.Add(dir);
                 notes.Add($"entail adapter {System.IO.Path.GetFileName(System.IO.Path.GetFullPath(dir).TrimEnd('/', '\\'))} runs beside the model");
             }
             var prior = tokenizer.AddedTokenId("<|im_start|>") is { } start && tokenizer.AddedTokenId("<|im_end|>") is { } end
@@ -352,7 +379,7 @@ public sealed partial class ModelHost : IDisposable
                 : null;
             var session = Session(plan, store);
             var generator = new TextGenerator(session, loaded, prior, tokenizer, template,
-                StopTokens.Resolve(path, tokenizer, template), (int)(surface?.ContextLength ?? int.MaxValue));
+                StopTokens.Resolve(path, tokenizer, template), (int)(surface?.ContextLength ?? int.MaxValue), loadedDirs);
             if (sessions is not null)
             {
                 if (container.Graph?.Components.Any(c => c.Role == ComponentRole.Perception) == true)
@@ -378,7 +405,7 @@ public sealed partial class ModelHost : IDisposable
             notes.Add(generator.BatchRefusal is null
                 ? $"continuous batching: up to {generator.Concurrency} requests generate together on the GPU"
                 : $"one request at a time: {generator.BatchRefusal}");
-            return new ModelHost(id, path, container, store, null, generator, null, null, notes);
+            return new ModelHost(id, path, container, store, null, generator, null, null, notes) { _loras = loras };
         }
         catch
         {
@@ -427,7 +454,13 @@ public sealed partial class ModelHost : IDisposable
         try
         {
             store = container.CreateOperandStore();
-            var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store), store);
+            WeightSwap swap;
+            lock (_loraLock)
+            {
+                // The LoRAs added so far go on over the new weights (the same model, so the same shapes).
+                swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(_loras)), store);
+                _weightStore = store;
+            }
             lock (_swapped)
             {
                 _swapped.Add((container, store));
@@ -469,9 +502,17 @@ public sealed partial class ModelHost : IDisposable
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());
         Free(() => (Decisions as IDisposable)?.Dispose());
-        foreach (var adapter in Generator?.Adapters ?? Array.Empty<IEntailAdapter>())
+        if (Generator?.Live is { } live)
         {
-            Free(adapter.Dispose);
+            // Replies have ended with the batch thread: the set's references are the last.
+            Free(live.Clear);
+        }
+        else
+        {
+            foreach (var adapter in Generator?.Adapters ?? Array.Empty<IEntailAdapter>())
+            {
+                Free(adapter.Dispose);
+            }
         }
         Free(() => _store?.Dispose());
         Free(_container.Dispose);
@@ -1061,8 +1102,14 @@ public sealed class TextGenerator : IDisposable
         return texts[id] = text;
     }
 
-    /// <summary>The adapters running beside the model.</summary>
-    public IReadOnlyList<IEntailAdapter> Adapters { get; }
+    /// <summary>The adapters running beside the model: for a batching model, the live set new replies take.</summary>
+    public IReadOnlyList<IEntailAdapter> Adapters => Live is { } live ? live.Current.Select(a => a.Root).ToArray() : _fixedAdapters;
+
+    private readonly IReadOnlyList<IEntailAdapter> _fixedAdapters;
+
+    /// <summary>The adapters a batching model runs, which can be changed while it serves; null when requests
+    /// run one at a time, whose adapters are fixed at load.</summary>
+    internal LiveAdapters? Live { get; }
 
     /// <summary>Whether the template renders tools, calls and tool results.</summary>
     public bool RendersTools => Dialect is { WritesTools: true, WritesCalls: true, WritesResults: true } && Calls is not null;
@@ -1149,13 +1196,16 @@ public sealed class TextGenerator : IDisposable
     {
     }
 
+    /// <param name="adapterDirs">The directory each of <paramref name="adapters"/> was read from, in order
+    /// (named by them in the API); null names them by position.</param>
     public TextGenerator(DecodeSession partner, IReadOnlyList<IEntailAdapter> adapters, Func<int[], int[]?>? priorPrompt,
-        HfTokenizer tokenizer, ChatTemplate template, IReadOnlySet<int> stopTokens, int contextLength)
+        HfTokenizer tokenizer, ChatTemplate template, IReadOnlySet<int> stopTokens, int contextLength,
+        IReadOnlyList<string>? adapterDirs = null)
     {
         _session = new SideBySideSession(partner, adapters) { PriorPrompt = priorPrompt };
         _partner = partner;
         MemoryKey = ServerMemory.KeyOf(partner);
-        Adapters = adapters;
+        _fixedAdapters = adapters;
         Tokenizer = tokenizer;
         Template = template;
         _stopTokens = stopTokens;
@@ -1222,7 +1272,13 @@ public sealed class TextGenerator : IDisposable
                 {
                     adapter.Sibling().Dispose();
                 }
-                _batch = new BatchScheduler(engine, this, adapters, priorPrompt);
+                var live = new LiveAdapters(adapters.Select((a, i) =>
+                {
+                    string dir = adapterDirs is { } dirs && i < dirs.Count ? dirs[i] : $"adapter-{i}";
+                    return new SharedAdapter(LiveAdapterName(dir), dir, a);
+                }));
+                _batch = new BatchScheduler(engine, this, live, priorPrompt);
+                Live = live;
             }
             catch (InvalidOperationException e)
             {
@@ -1230,6 +1286,10 @@ public sealed class TextGenerator : IDisposable
             }
         }
     }
+
+    /// <summary>An adapter's name in the API: its directory's own name, without the <c>@version</c> an upload's folder has.</summary>
+    internal static string LiveAdapterName(string dir) => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(dir).TrimEnd('/', '\\')) is var n &&
+        n.IndexOf('@') is > 0 and var at ? n[..at] : n;
 
     /// <summary>The prompt as token ids. The rendered template already carries
     /// every special token it needs, so no post-processor template is added —
@@ -2266,6 +2326,7 @@ internal sealed partial class BatchScheduler : IDisposable
         public readonly TaskCompletionSource<GenerationResult> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public GpuSequence? Seq;
         public IEntailAdapter[] Adapters = Array.Empty<IEntailAdapter>();
+        public SharedAdapter[] Held = Array.Empty<SharedAdapter>();   // the live adapters its own copies read through
         public int Token;
         public int Row;     // its row in the last step
         public DraftPace? Pace;   // how many drafts its next step asks for
@@ -2276,7 +2337,7 @@ internal sealed partial class BatchScheduler : IDisposable
 
     private readonly GpuEngine _engine;
     private readonly TextGenerator _g;
-    private readonly IReadOnlyList<IEntailAdapter> _adapters;
+    private readonly LiveAdapters _adapters;
     private readonly Func<int[], int[]?>? _priorPrompt;
     private readonly System.Collections.Concurrent.BlockingCollection<Job> _waiting = new();
     // Finished sequences kept for the next requests, least recently used first,
@@ -2379,7 +2440,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private long _specCycles, _specDrafted, _specKept, _specTokens, _suffixCycles, _suffixDrafted, _suffixKept;
     private long _tDraft, _tVerify, _tSpecFeed;
 
-    public BatchScheduler(GpuEngine engine, TextGenerator g, IReadOnlyList<IEntailAdapter> adapters, Func<int[], int[]?>? priorPrompt)
+    public BatchScheduler(GpuEngine engine, TextGenerator g, LiveAdapters adapters, Func<int[], int[]?>? priorPrompt)
     {
         _engine = engine;
         _freeAfterLoad = CudaShim.Enabled ? GpuEngine.DeviceMemory().Free : long.MaxValue;
@@ -2673,7 +2734,8 @@ internal sealed partial class BatchScheduler : IDisposable
         var tokens = rowTokens.ToArray();
         // The adapters read the token the device is about to run, and need nothing of its
         // logits: their verdicts on it are worked out while it runs.
-        var ruling = active[0].Adapters.Length == 0 ? null : active.Select(j =>
+        bool adapted = active.Any(j => j.Adapters.Length > 0);
+        var ruling = !adapted ? null : active.Select(j =>
         {
             int token = j.Token;
             var adapters = j.Adapters;
@@ -2696,7 +2758,7 @@ internal sealed partial class BatchScheduler : IDisposable
             job.Run.Fed(() => _engine.HostLogits(job.Row), verdict);
             FeedWithout(job);
         }
-        if (active.Count > 1 && active[0].Adapters.Length > 0)
+        if (active.Count > 1 && adapted)
         {
             Parallel.For(0, active.Count, Feed);
         }
@@ -3174,7 +3236,8 @@ internal sealed partial class BatchScheduler : IDisposable
                     DropPages(unused.State);
                 }
             }
-            job.Adapters = _adapters.Select(a => a.Sibling()).ToArray();
+            job.Held = _adapters.Take();
+            job.Adapters = job.Held.Select(a => a.Root.Sibling()).ToArray();
             double[]? prior = null;
             if (job.Adapters.Any(a => a.Manifest.NeedsPrior) && _priorPrompt?.Invoke(prompt) is { } blank)
             {
@@ -3348,6 +3411,8 @@ internal sealed partial class BatchScheduler : IDisposable
             a.Dispose();
         }
         job.Adapters = Array.Empty<IEntailAdapter>();
+        LiveAdapters.Release(job.Held);
+        job.Held = Array.Empty<SharedAdapter>();
         if (job.Branches is { Count: > 0 } branches)
         {
             Device(() =>

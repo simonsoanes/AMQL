@@ -1,0 +1,328 @@
+using System.IO.Compression;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Inference;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+
+namespace Amql.Server;
+
+/// <summary>
+/// A model's adapters, changed while it serves (docs/server.md, "Adapters at run time"):
+/// <list type="bullet">
+/// <item><c>GET /v1/models/{id}/adapters</c>: the Entail adapters beside it and the LoRAs in its weights.</item>
+/// <item><c>PUT /v1/models/{id}/adapters/{name}</c>: adds one, or replaces one of that name. The body is a zip of
+/// the adapter's folder (<c>Content-Type: application/zip</c>; <c>?kind=</c> and <c>?weight=</c> in the query),
+/// kept in the model store under <c>.adapters/{id}/</c>; or JSON <c>{"path"}</c> (a folder on this host) or
+/// <c>{"store"}</c> (a folder of the model store), with <c>"kind"</c> and <c>"weight"</c>.</item>
+/// <item><c>DELETE /v1/models/{id}/adapters/{name}</c>: takes it away (<c>?kind=</c> when both kinds have that name).</item>
+/// </list>
+/// <para><c>kind</c> is <c>entail</c> or <c>lora</c>; left out, a folder with <c>adapter_config.json</c> and
+/// <c>adapter_model.safetensors</c> is a LoRA and any other an Entail adapter. A LoRA's <c>weight</c> scales its
+/// update (1 by default). The model is loaded if it is not; nothing is unloaded. The change is recorded in the
+/// model's settings, so loading it again (or a restart) runs the same adapters. These routes are managed as the
+/// model routes are: the API key when one is set, else callers on this machine only.</para>
+/// </summary>
+internal static class AdapterRoutes
+{
+    /// <summary>The model store's folder that holds adapters sent to the server, one folder per model.</summary>
+    public const string AdaptersFolder = ".adapters";
+
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    // One change at a time per model: a LoRA change rebuilds the weights.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Locks = new(StringComparer.Ordinal);
+
+    public static void Map(WebApplication app, ModelRegistry registry, ServerSettings settings)
+    {
+        app.MapGet("/v1/models/{id}/adapters", (HttpContext ctx, string id) =>
+        {
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            ModelHost? host;
+            lock (model.Sync)
+            {
+                host = model.State == ModelState.Loaded ? model.Host : null;
+            }
+            return Results.Json(host is null ? Listed(model) : Listed(host), Json);
+        });
+
+        app.MapPut("/v1/models/{id}/adapters/{name}", async (HttpContext ctx, string id, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            ModelStoreRoutes.CheckName(name);
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            var gate = Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                var (dir, kind, weight) = await Source(ctx, settings, id, name);
+                using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+                var host = lease.Host;
+                kind ??= LoraAdapter.IsLora(dir) ? "lora" : "entail";
+                AdapterChange change;
+                try
+                {
+                    change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
+                }
+                catch (InvalidOperationException e)
+                {
+                    throw new ApiException(409, $"{id}: {kind} adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
+                }
+                catch (Exception e) when (e is InvalidDataException or IOException or Amql.Vindex3.ContainerException or Amql.Entail.EntailException)
+                {
+                    throw new ApiException(400, $"{id}: the {kind} adapter '{name}' was not added: {e.Message}", code: "invalid_adapter");
+                }
+                // A name in the other kind's list goes, so a name means one adapter.
+                if (kind == "lora" ? host.AdapterNames.Contains(name) && host.EntailChangeRefusal is null && host.RemoveEntail(name)
+                                   : host.Loras.Any(l => l.Name == name) && host.RemoveLora(name) is not null)
+                {
+                    ServerApp.Log($"adapters: {id}: '{name}' was the other kind; that one is taken away");
+                }
+                registry.Readapt(model, host);
+                Sweep(settings, id, name, host);
+                ServerApp.Log($"adapters: {id}: {kind} '{name}' {(change.Replaced ? "replaced" : "added")} from {dir}" + Swapped(change.Swap));
+                var answer = Listed(host);
+                answer["changed"] = Changed(change, "added");
+                return Results.Json(answer, Json, statusCode: change.Replaced ? 200 : 201);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+
+        app.MapDelete("/v1/models/{id}/adapters/{name}", async (HttpContext ctx, string id, string name) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            string? kind = Kind(ctx.Request.Query["kind"].FirstOrDefault());
+            var gate = Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+                var host = lease.Host;
+                AdapterChange? change = null;
+                try
+                {
+                    if (kind != "lora" && host.AdapterNames.Contains(name))
+                    {
+                        if (host.RemoveEntail(name))
+                        {
+                            change = new AdapterChange("entail", name, false, null);
+                        }
+                    }
+                    else if (kind != "entail")
+                    {
+                        change = await Task.Run(() => host.RemoveLora(name));
+                    }
+                }
+                catch (InvalidOperationException e)
+                {
+                    throw new ApiException(409, $"{id}: adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
+                }
+                if (change is null)
+                {
+                    throw new ApiException(404, $"{id} runs no {(kind is null ? "" : kind + " ")}adapter named '{name}'", code: "adapter_not_found", param: "name");
+                }
+                registry.Readapt(model, host);
+                Sweep(settings, id, name, host);
+                ServerApp.Log($"adapters: {id}: {change.Kind} '{name}' taken away" + Swapped(change.Swap));
+                var answer = Listed(host);
+                answer["changed"] = Changed(change, "removed");
+                return Results.Json(answer, Json);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+    }
+
+    /// <summary>The adapter's folder, kind and weight, from the request: a zip kept in the store, or a folder named.</summary>
+    private static async Task<(string Dir, string? Kind, double Weight)> Source(HttpContext ctx, ServerSettings settings, string id, string name)
+    {
+        var query = ctx.Request.Query;
+        if (ctx.Request.ContentType?.StartsWith("application/zip", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            string store = settings.ModelStore ?? throw new ApiException(501,
+                "adapters are sent as a zip only to a server with a model store (--model-store <folder>); else name a folder on this host with {\"path\"}",
+                "not_implemented", "no_model_store");
+            if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+            {
+                limit.MaxRequestBodySize = null;   // an Entail adapter is a container of its own
+            }
+            string root = Path.Combine(store, AdaptersFolder, Safe(id));
+            Directory.CreateDirectory(root);
+            // Each upload a folder of its own: the one it replaces is still open while replies run it.
+            string dir = Path.Combine(root, $"{name}@{DateTime.UtcNow:yyyyMMddHHmmssfff}");
+            string zip = dir + ".zip", unpacked = dir + ".unpacked";
+            try
+            {
+                await using (var file = File.Create(zip))
+                {
+                    await ctx.Request.Body.CopyToAsync(file, ctx.RequestAborted);
+                }
+                try
+                {
+                    // Entries that would land outside the folder are refused by the extractor.
+                    ZipFile.ExtractToDirectory(zip, unpacked);
+                }
+                catch (InvalidDataException e)
+                {
+                    throw new ApiException(400, $"the body is not a zip archive: {e.Message}", code: "invalid_adapter");
+                }
+                // A zip of the folder itself holds one folder: the adapter is in it.
+                Directory.Move(Directory.GetFiles(unpacked).Length == 0 && Directory.GetDirectories(unpacked) is [var only] ? only : unpacked, dir);
+            }
+            finally
+            {
+                File.Delete(zip);
+                if (Directory.Exists(unpacked))
+                {
+                    Directory.Delete(unpacked, recursive: true);
+                }
+            }
+            return (dir, Kind(query["kind"].FirstOrDefault()), Weight(query["weight"].FirstOrDefault()));
+        }
+
+        using var doc = await ManagementRoutes.Body(ctx, required: true);
+        var body = doc!.RootElement;
+        string? Text(string key) => body.TryGetProperty(key, out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString()
+            : throw new ApiException(400, $"'{key}' is a string", param: key) : null;
+        string? kind = Kind(Text("kind"));
+        double weight = body.TryGetProperty("weight", out var w) ? w.ValueKind == JsonValueKind.Number ? w.GetDouble()
+            : throw new ApiException(400, "'weight' is a number", param: "weight") : 1.0;
+        string folder;
+        if (Text("path") is { } path)
+        {
+            // A folder of this host: named only by a caller on this machine, or one holding the API key.
+            folder = Path.GetFullPath(path);
+        }
+        else if (Text("store") is { } stored)
+        {
+            ModelStoreRoutes.CheckName(stored);
+            string store = settings.ModelStore ?? throw new ApiException(501, "this server has no model store: start it with --model-store <folder>",
+                "not_implemented", "no_model_store");
+            folder = ModelStoreRoutes.CurrentDir(store, stored);
+        }
+        else
+        {
+            throw new ApiException(400, "send the adapter as a zip (Content-Type: application/zip), or name it with {\"path\"} or {\"store\"}");
+        }
+        if (!Directory.Exists(folder))
+        {
+            throw new ApiException(400, $"there is no folder {folder}", code: "invalid_adapter", param: "path");
+        }
+        // An adapter is known by its folder's name (loaded again, that is all there is to go by).
+        if (TextGenerator.LiveAdapterName(folder) != name)
+        {
+            throw new ApiException(400, $"an adapter named by its folder is called as the folder is: '{TextGenerator.LiveAdapterName(folder)}', not '{name}'",
+                code: "invalid_adapter", param: "name");
+        }
+        return (folder, kind, weight);
+    }
+
+    private static string? Kind(string? kind) => kind?.ToLowerInvariant() switch
+    {
+        null or "" => null,
+        "entail" => "entail",
+        "lora" => "lora",
+        _ => throw new ApiException(400, $"kind is entail or lora, not '{kind}'", param: "kind"),
+    };
+
+    private static double Weight(string? text) =>
+        text is null ? 1.0
+        : double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double w) && double.IsFinite(w) ? w
+        : throw new ApiException(400, $"weight is a number, not '{text}'", param: "weight");
+
+    private static string Safe(string id) => string.Concat(id.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' ? c : '_'));
+
+    /// <summary>Deletes the uploads of <paramref name="name"/> the model no longer runs (as far as the disk lets it:
+    /// one whose adapter is still read by a reply in flight stays, for a later sweep).</summary>
+    private static void Sweep(ServerSettings settings, string id, string name, ModelHost host)
+    {
+        if (settings.ModelStore is not { } store)
+        {
+            return;
+        }
+        string root = Path.Combine(store, AdaptersFolder, Safe(id));
+        if (!Directory.Exists(root))
+        {
+            return;
+        }
+        var used = host.AdapterDirs.Concat(host.Loras.Select(l => l.Dir)).Select(d => Path.GetFullPath(d).TrimEnd('/', '\\')).ToList();
+        foreach (var dir in Directory.EnumerateDirectories(root, name + "@*"))
+        {
+            string full = Path.GetFullPath(dir);
+            if (used.Any(u => u.Equals(full, StringComparison.OrdinalIgnoreCase) || u.StartsWith(full + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    private static string Swapped(WeightSwap? swap) => swap is null ? ""
+        : $" (weights rebuilt, {swap.Mode}; built in {swap.Built.TotalSeconds:0.0} s, device held {swap.Held.TotalMilliseconds:0.0} ms" +
+          (swap.NotStaged is { } ns ? $"; {ns}" : "") + ")";
+
+    private static JsonObject Changed(AdapterChange change, string verb)
+    {
+        var o = new JsonObject
+        {
+            ["kind"] = change.Kind,
+            ["name"] = change.Name,
+            ["action"] = change.Replaced ? "replaced" : verb,
+        };
+        if (change.Swap is { } swap)
+        {
+            o["weights"] = new JsonObject
+            {
+                ["mode"] = swap.Mode,
+                ["built_ms"] = Math.Round(swap.Built.TotalMilliseconds),
+                ["held_ms"] = Math.Round(swap.Held.TotalMilliseconds, 1),
+                ["not_staged"] = swap.NotStaged,
+            };
+        }
+        return o;
+    }
+
+    private static JsonObject Listed(ModelHost host) => new()
+    {
+        ["object"] = "list",
+        ["model"] = host.Id,
+        ["loaded"] = true,
+        ["entail"] = new JsonArray(host.AdapterNames.Zip(host.AdapterDirs, (n, d) => (JsonNode?)new JsonObject { ["name"] = n, ["path"] = d }).ToArray()),
+        ["lora"] = new JsonArray(host.Loras.Select(l => (JsonNode?)new JsonObject { ["name"] = l.Name, ["path"] = l.Dir, ["weight"] = l.Weight }).ToArray()),
+        ["entail_fixed"] = host.EntailChangeRefusal,
+        ["lora_fixed"] = host.LoraChangeRefusal,
+    };
+
+    // Not loaded: what its settings will load.
+    private static JsonObject Listed(ServedModel model)
+    {
+        var spec = model.Spec;
+        return new JsonObject
+        {
+            ["object"] = "list",
+            ["model"] = model.Id,
+            ["loaded"] = false,
+            ["entail"] = spec.Adapters is { } a
+                ? new JsonArray(a.Select(d => (JsonNode?)new JsonObject { ["name"] = TextGenerator.LiveAdapterName(d), ["path"] = d }).ToArray())
+                : null,   // the container's own, read at load
+            ["lora"] = new JsonArray((spec.Loras ?? []).Select(l => (JsonNode?)new JsonObject
+                { ["name"] = TextGenerator.LiveAdapterName(l.Path), ["path"] = l.Path, ["weight"] = l.Weight }).ToArray()),
+        };
+    }
+}

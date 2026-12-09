@@ -1,0 +1,394 @@
+using System.IO.Compression;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Entail;
+using Amql.Hf;
+using Amql.Inference;
+using Amql.Safetensors;
+using Amql.Server;
+using Amql.Vindex3;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// Adapters added and removed while a model serves (docs/server.md, "Adapters at run time"): the live Entail set
+/// and its counting, a LoRA's update and the patch of several, LoRAs in a model's settings, a LoRA put into and
+/// taken out of a serving engine's weights (exactly the stored weights again), and the routes end to end. The
+/// engine and route tests run on the GPU with the engine fixture and are skipped without one; the rest run anywhere.
+/// </summary>
+public sealed class AdapterHotSwapTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+
+    public void Dispose() => _dir.Dispose();
+
+    private static bool Gpu()
+    {
+        CudaShim.Reset();
+        return CudaShim.Enabled;
+    }
+
+    // ── the live Entail set ───────────────────────────────────────────
+
+    private sealed class Counted : IEntailAdapter
+    {
+        public int Disposed;
+        public EntailAdapterManifest Manifest => throw new NotSupportedException();
+        public IEntailAdapter Sibling() => throw new NotSupportedException();
+        public void Reset() { }
+        public EntailVerdict Prefill(int[] partnerTokens) => throw new NotSupportedException();
+        public EntailVerdict Step(int partnerToken) => throw new NotSupportedException();
+        public void Dispose() => Disposed++;
+    }
+
+    [Fact]
+    public void A_removed_adapter_is_freed_only_when_the_last_reply_running_it_ends()
+    {
+        var a = new Counted();
+        var b = new Counted();
+        var live = new LiveAdapters([new SharedAdapter("a", "/a", a)]);
+        var reply = live.Take();                       // a reply admitted with {a}
+        Assert.False(live.Put(new SharedAdapter("b", "/b", b)));
+        Assert.Equal(new[] { "a", "b" }, live.Current.Select(x => x.Name));
+        Assert.True(live.Remove("a"));
+        Assert.Equal(new[] { "b" }, live.Current.Select(x => x.Name));
+        Assert.Equal(0, a.Disposed);                   // the reply still runs it
+        Assert.Single(reply);
+        var fork = LiveAdapters.Again(reply);          // a vote's answer runs the reply's set, not the new one
+        LiveAdapters.Release(reply);
+        Assert.Equal(0, a.Disposed);
+        LiveAdapters.Release(fork);
+        Assert.Equal(1, a.Disposed);
+        Assert.False(live.Remove("a"));
+        live.Clear();
+        Assert.Equal(1, b.Disposed);
+    }
+
+    [Fact]
+    public void An_adapter_put_under_a_name_in_the_set_replaces_it()
+    {
+        var old = new Counted();
+        var live = new LiveAdapters([new SharedAdapter("x", "/x@1", old), new SharedAdapter("y", "/y", new Counted())]);
+        Assert.True(live.Put(new SharedAdapter("x", "/x@2", new Counted())));
+        Assert.Equal(new[] { "/x@2", "/y" }, live.Current.Select(x => x.Dir));   // its place in the order kept
+        Assert.Equal(1, old.Disposed);
+    }
+
+    [Theory]
+    [InlineData("/store/.adapters/m/facts@20261209101500123", "facts")]
+    [InlineData("/models/stop-circling", "stop-circling")]
+    [InlineData("/models/stop-circling/", "stop-circling")]
+    public void An_adapter_is_named_by_its_folder_without_an_uploads_version(string dir, string name) =>
+        Assert.Equal(name, TextGenerator.LiveAdapterName(dir));
+
+    // ── LoRA ──────────────────────────────────────────────────────────
+
+    /// <summary>An amql-lora-v1 folder updating <paramref name="targets"/> (object, tensor, rows, cols) at rank 2.</summary>
+    internal static string WriteLora(string dir, IReadOnlyList<(string ObjectId, string Tensor, long Rows, long Cols)> targets, double scale, int seed)
+    {
+        Directory.CreateDirectory(dir);
+        var random = new Random(seed);
+        const int rank = 2;
+        var tensors = new List<TensorPayload>();
+        var listed = new JsonArray();
+        for (int i = 0; i < targets.Count; i++)
+        {
+            var (objectId, tensor, rows, cols) = targets[i];
+            float[] Values(long n) => Enumerable.Range(0, (int)n).Select(_ => (float)(random.NextDouble() - 0.5) * 0.2f).ToArray();
+            tensors.Add(new TensorPayload { Name = $"lora_A.{i}", Dtype = Dtype.F32, Shape = [rank, cols], Data = Bytes(Values(rank * cols)) });
+            tensors.Add(new TensorPayload { Name = $"lora_B.{i}", Dtype = Dtype.F32, Shape = [rows, rank], Data = Bytes(Values(rows * rank)) });
+            listed.Add(new JsonObject
+            {
+                ["object_id"] = objectId,
+                ["tensor_name"] = tensor,
+                ["shape"] = new JsonArray(rows, cols),
+                ["rank"] = rank,
+                ["scale"] = scale,
+                ["lora_a"] = $"lora_A.{i}",
+                ["lora_b"] = $"lora_B.{i}",
+            });
+        }
+        SafetensorsWriter.Write(Path.Combine(dir, LoraAdapter.TensorsFile), tensors, new Dictionary<string, string> { ["format"] = "amql-lora-v1" });
+        File.WriteAllText(Path.Combine(dir, LoraAdapter.ConfigFile), new JsonObject { ["format"] = "amql-lora-v1", ["targets"] = listed }.ToJsonString());
+        return dir;
+    }
+
+    private static byte[] Bytes(float[] values)
+    {
+        var bytes = new byte[values.Length * 4];
+        Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    [Fact]
+    public void Loras_compose_into_the_sum_of_their_weighted_updates()
+    {
+        string one = WriteLora(Path.Combine(_dir.Path, "one"), [("o", "w", 3, 4), ("o", "v", 2, 2)], 0.5, 1);
+        string two = WriteLora(Path.Combine(_dir.Path, "two"), [("o", "w", 3, 4)], 2.0, 2);
+        var a = LoraAdapter.Load(one);
+        var b = LoraAdapter.Load(two);
+        Assert.Equal("one", a.Name);
+        var patch = LoraAdapter.Compose([(a, 1.0), (b, -0.25)])!;
+        Assert.True(patch.TryGet("o", "w", out var w));
+        Assert.Equal(new long[] { 3, 4 }, w.Shape);
+        static double Update(LoraTargetWeights t, int r, int c) =>
+            t.Scale * Enumerable.Range(0, t.Rank).Sum(k => (double)t.B[r * t.Rank + k] * t.A[k * t.Cols + c]);
+        for (int r = 0; r < 3; r++)
+        {
+            for (int c = 0; c < 4; c++)
+            {
+                double expected = Update(a.Targets[0], r, c) - 0.25 * Update(b.Targets[0], r, c);
+                Assert.Equal(expected, w.Delta[r * 4 + c], 5);
+            }
+        }
+        Assert.True(patch.TryGet("o", "v", out _));
+        Assert.Null(LoraAdapter.Compose([]));
+    }
+
+    [Fact]
+    public void A_lora_whose_shapes_are_not_the_models_is_refused()
+    {
+        string bad = WriteLora(Path.Combine(_dir.Path, "bad"), [("o", "w", 3, 4)], 1, 1);
+        File.WriteAllText(Path.Combine(bad, LoraAdapter.ConfigFile),
+            File.ReadAllText(Path.Combine(bad, LoraAdapter.ConfigFile)).Replace("\"rank\":2", "\"rank\":3"));
+        Assert.Throws<InvalidDataException>(() => LoraAdapter.Load(bad));
+    }
+
+    [Fact]
+    public void Loras_and_an_exact_adapter_list_go_through_a_models_settings()
+    {
+        var spec = new ConfiguredModel("m", "/models/m", ["/a/facts"], new ModelDefaults())
+        {
+            Loras = [new LoraSpec("/l/one"), new LoraSpec("/l/two", 0.5)],
+            ExactAdapters = true,
+        };
+        var json = ServerConfig.ToJson(spec, out _);
+        using var doc = JsonDocument.Parse(json.ToJsonString());
+        var back = ServerConfig.ParseModel(doc.RootElement, "test", "/", null);
+        Assert.True(back.ExactAdapters);
+        Assert.Equal(spec.Loras.Select(l => (Path.GetFullPath(l.Path), l.Weight)), back.Loras!.Select(l => (l.Path, l.Weight)));
+    }
+
+    // ── on the GPU ────────────────────────────────────────────────────
+
+    private static readonly int[] Prompt = [1, 5, 9, 2, 7, 3, 11, 4];
+
+    private static float MaxDiff(float[] a, float[] b) => a.Zip(b, (x, y) => Math.Abs(x - y)).Max();
+
+    private static float[] Logits(GpuEngine engine) => engine.Prefill(engine.NewSequence(), Prompt);
+
+    /// <summary>Every dense FFN down-projection and the first layer's attention output projection, if there is one.</summary>
+    private static List<(string, string, long, long)> Targets(ComponentOpPlan plan, OperandStore store)
+    {
+        var refs = plan.Layers.Select(l => l.Ffn?.Dense?.Down).OfType<OperandRef>().ToList();
+        return refs.Select(r => (r.ObjectId, r.TensorName, store.TensorInfo(r.ObjectId, r.TensorName).Shape))
+            .Where(t => t.Shape.Length == 2)
+            .Select(t => (t.ObjectId, t.TensorName, t.Shape[0], t.Shape[1])).ToList();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_lora_put_into_a_serving_engine_serves_as_a_fresh_patched_load_and_taking_it_out_restores_the_base(bool staged)
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        using var container = Vindex3Container.Open(lm);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store);
+        var targets = Targets(plan, store);
+        Assert.NotEmpty(targets);
+        var lora = LoraAdapter.Load(WriteLora(Path.Combine(_dir.Path, "lora"), targets, 4.0, 3));
+        lora.ValidateAgainst(store);
+        var patch = LoraAdapter.Compose([(lora, 1.0)]);
+
+        float[] expected;
+        using (var fresh = GpuEngine.TryCreate(plan, new WeightLoader(store, patch), out var why) ?? throw new InvalidOperationException(why))
+        {
+            fresh.ExactPrefill = true;
+            expected = Logits(fresh);
+        }
+        var base_ = new WeightLoader(store);
+        using var live = GpuEngine.TryCreate(plan, base_, out var reason) ?? throw new InvalidOperationException(reason);
+        live.ExactPrefill = true;
+        float[] before = Logits(live);
+        Assert.True(MaxDiff(before, expected) > 1e-4, "the LoRA should change the logits");
+
+        void Put(WeightLoader weights)
+        {
+            if (staged)
+            {
+                using var stage = live.StageWeights(weights);
+                live.ApplyWeights(stage);
+            }
+            else
+            {
+                live.OverwriteWeights(weights);
+            }
+        }
+        Put(base_.Over(store, patch));
+        float[] with = Logits(live);
+        Assert.True(MaxDiff(with, expected) < 1e-5, $"with the LoRA the logits differ from a fresh patched load by {MaxDiff(with, expected)}");
+        Put(base_.Over(store, null));
+        float[] without = Logits(live);
+        Assert.True(MaxDiff(without, before) < 1e-6, $"without the LoRA the logits differ from the base by {MaxDiff(without, before)}");
+    }
+
+    // ── the routes ────────────────────────────────────────────────────
+
+    private sealed class Served : IAsyncDisposable
+    {
+        public required WebApplication App { get; init; }
+        public required HttpClient Http { get; init; }
+        public required ModelRegistry Registry { get; init; }
+
+        public async ValueTask DisposeAsync()
+        {
+            Http.Dispose();
+            await App.DisposeAsync();
+            await Registry.DisposeAsync();
+        }
+    }
+
+    private async Task<Served> Start(string model, string path)
+    {
+        var registry = new ModelRegistry(new LocalModelLoader(warm: false));
+        var app = ServerApp.Build(registry, new ServerSettings(DefaultMaxTokens: 2) { ModelStore = Path.Combine(_dir.Path, "store") });
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        string url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        var http = new HttpClient { BaseAddress = new Uri(url) };
+        using var put = await http.PutAsync($"/v1/models/{model}", Json(new JsonObject { ["path"] = path, ["adapters"] = new JsonArray(), ["load"] = true }));
+        Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+        return new Served { App = app, Http = http, Registry = registry };
+    }
+
+    private static StringContent Json(JsonObject o) => new(o.ToJsonString(), Encoding.UTF8, "application/json");
+
+    private static async Task<HttpStatusCode> Chat(Served s, string model)
+    {
+        using var r = await s.Http.PostAsync("/v1/chat/completions", new StringContent(
+            $$"""{"model":"{{model}}","messages":[{"role":"user","content":"12+34="}],"max_tokens":2}""", Encoding.UTF8, "application/json"));
+        return r.StatusCode;
+    }
+
+    private static async Task<JsonObject> Listed(Served s, string model) =>
+        JsonNode.Parse(await s.Http.GetStringAsync($"/v1/models/{model}/adapters"))!.AsObject();
+
+    [Fact]
+    public async Task Adapters_are_added_and_taken_away_over_http_while_the_model_serves_on_the_gpu()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        await using var s = await Start("eng", lm);
+        var host = s.Registry.Find("eng")!.Host!;
+        Assert.Null(host.EntailChangeRefusal);
+        Assert.Null(host.LoraChangeRefusal);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+
+        // A LoRA, sent as a zip of its folder.
+        List<(string, string, long, long)> targets;
+        using (var container = Vindex3Container.Open(lm))
+        using (var store = container.CreateOperandStore())
+        {
+            targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string loraDir = WriteLora(Path.Combine(_dir.Path, "src", "facts"), targets, 1.0, 5);
+        string zip = Path.Combine(_dir.Path, "facts.zip");
+        ZipFile.CreateFromDirectory(loraDir, zip, CompressionLevel.Fastest, includeBaseDirectory: true);
+        using (var body = new ByteArrayContent(File.ReadAllBytes(zip)))
+        {
+            body.Headers.ContentType = new("application/zip");
+            using var put = await s.Http.PutAsync("/v1/models/eng/adapters/facts?weight=0.5", body);
+            string text = await put.Content.ReadAsStringAsync();
+            Assert.True(put.StatusCode == HttpStatusCode.Created, text);
+            var changed = JsonNode.Parse(text)!["changed"]!;
+            Assert.Equal("lora", (string?)changed["kind"]);
+            Assert.NotNull(changed["weights"]);
+        }
+        Assert.Same(host, s.Registry.Find("eng")!.Host);   // not reloaded
+        var lora = Assert.Single(host.Loras);
+        Assert.Equal(("facts", 0.5), (lora.Name, lora.Weight));
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+        Assert.Equal(lora.Dir, Assert.Single(s.Registry.Find("eng")!.Spec.Loras!).Path);   // a reload adds it again
+
+        // An Entail adapter, named by its folder on this host.
+        string entail = Path.Combine(_dir.Path, "src", "maths");
+        EntailSparseAdapter.Write(File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "mathematics.entail.txt")), lm, entail);
+        using (var put = await s.Http.PutAsync("/v1/models/eng/adapters/maths", Json(new JsonObject { ["path"] = entail })))
+        {
+            Assert.True(put.StatusCode == HttpStatusCode.Created, await put.Content.ReadAsStringAsync());
+        }
+        var listed = await Listed(s, "eng");
+        Assert.Equal("maths", (string?)Assert.Single(listed["entail"]!.AsArray())!["name"]);
+        Assert.Equal("facts", (string?)Assert.Single(listed["lora"]!.AsArray())!["name"]);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+        Assert.True(s.Registry.Find("eng")!.Spec.ExactAdapters);
+
+        // Named by a folder that is not called so: refused.
+        using (var put = await s.Http.PutAsync("/v1/models/eng/adapters/other", Json(new JsonObject { ["path"] = entail })))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, put.StatusCode);
+        }
+
+        // Taken away: the LoRA's upload is swept, the weights are the stored ones again.
+        using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/facts"))
+        {
+            Assert.Equal(HttpStatusCode.OK, del.StatusCode);
+        }
+        Assert.Empty(host.Loras);
+        Assert.Empty(Directory.EnumerateDirectories(Path.Combine(_dir.Path, "store", AdapterRoutes.AdaptersFolder, "eng")));
+        using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/maths?kind=entail"))
+        {
+            Assert.Equal(HttpStatusCode.OK, del.StatusCode);
+        }
+        Assert.Empty(host.AdapterNames);
+        using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/maths"))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, del.StatusCode);
+        }
+        Assert.Same(host, s.Registry.Find("eng")!.Host);
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+    }
+
+    /// <summary>A model whose requests run one at a time (here, on the CPU) has its adapters fixed at load: a
+    /// change is refused and says why.</summary>
+    [Fact]
+    public async Task A_model_that_cannot_change_its_adapters_while_serving_refuses()
+    {
+        bool before = TextGenerator.BatchingEnabled;
+        TextGenerator.BatchingEnabled = false;
+        try
+        {
+            string lm = Path.Combine(_dir.Path, "tiny");
+            ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+            await using var s = await Start("tiny", lm);
+            string entail = Path.Combine(_dir.Path, "src", "maths");
+            EntailSparseAdapter.Write(File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "mathematics.entail.txt")), lm, entail);
+            using var put = await s.Http.PutAsync("/v1/models/tiny/adapters/maths", Json(new JsonObject { ["path"] = entail, ["kind"] = "entail" }));
+            Assert.Equal(HttpStatusCode.Conflict, put.StatusCode);
+            Assert.Contains("adapters_fixed", await put.Content.ReadAsStringAsync());
+            var listed = await Listed(s, "tiny");
+            Assert.NotNull((string?)listed["entail_fixed"]);
+            Assert.NotNull((string?)listed["lora_fixed"]);
+        }
+        finally
+        {
+            TextGenerator.BatchingEnabled = before;
+        }
+    }
+}
