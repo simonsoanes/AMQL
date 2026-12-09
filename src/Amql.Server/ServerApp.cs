@@ -59,6 +59,10 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <c>/amql/containers</c>, and where this host, as a cluster node, looks for a coordinator's container by name.
     /// Null: no store (those routes answer 501).</summary>
     public string? ModelStore { get; init; }
+
+    /// <summary>The folder training runs live in (<c>--train-runs</c>), one folder each, launched over
+    /// <c>/amql/training</c>. Null: those routes answer 501.</summary>
+    public string? TrainRuns { get; init; }
 }
 
 /// <summary>Responses kept for <c>previous_response_id</c>: each response's
@@ -249,6 +253,7 @@ public static class ServerApp
         ModelStoreRoutes.Map(app, models, settings);
         AdapterRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
+        TrainingRoutes.Map(app, models, settings);
 
         // The machine itself, for a monitor on another one: CPU, memory, GPUs, the store's disk.
         app.MapGet("/amql/system", (Delegate)(async (HttpContext ctx) => Results.Json(await HostSampler.SampleAsync(settings, ctx.RequestAborted), Json)));

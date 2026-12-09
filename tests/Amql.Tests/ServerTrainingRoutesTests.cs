@@ -1,0 +1,370 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json.Nodes;
+using Amql.Inference;
+using Amql.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// Training runs for a remote client (docs/remote-training.md): <c>/amql/training</c> against an in-process server
+/// whose amql-cli is a fake (a batch file, through <c>AMQL_CLI</c>) that writes a log and a checkpoint, waits for a
+/// GO file or pauses on PAUSE. Windows only (the fake is a .cmd); no GPU, no real training.
+/// </summary>
+[Collection("AMQL_CLI")]
+public sealed class ServerTrainingRoutesTests : IAsyncLifetime
+{
+    private const string Fake = """
+        @echo off
+        >args.txt echo %*
+        >key.txt echo key=%AMQL_CLUSTER_KEY%
+        echo fake trainer starting
+        echo {"kind":"start","step":0,"steps":2}>> train.log.jsonl
+        echo {"kind":"step","step":1,"loss":2.5}>> train.log.jsonl
+        echo {"kind":"checkpoint","step":1}>> train.log.jsonl
+        mkdir checkpoints\step-1 2>nul
+        echo {"step":1}> checkpoints\step-1\state.json
+        echo weights> checkpoints\step-1\weights.safetensors
+        echo moments> checkpoints\step-1\optimizer.safetensors
+        mkdir best 2>nul
+        echo best> best\weights.safetensors
+        echo {"checkpoint":"checkpoints/step-1","step":1}> latest.json
+        if exist FAIL (
+          echo it went wrong
+          exit /b 3
+        )
+        :wait
+        if exist PAUSE (
+          echo {"kind":"paused","step":1,"reason":"PAUSE file"}>> train.log.jsonl
+          exit /b 0
+        )
+        if exist GO goto done
+        ping -n 2 127.0.0.1 >nul
+        goto wait
+        :done
+        echo {"kind":"step","step":2,"loss":2.0}>> train.log.jsonl
+        echo {"kind":"finished","step":2}>> train.log.jsonl
+        echo fake trainer done
+        exit /b 0
+        """;
+
+    private readonly TempDir _dir = new();
+    private WebApplication _app = null!;
+    private ModelRegistry _registry = null!;
+    private HttpClient _http = null!;
+    private string? _cliBefore;
+
+    private string Runs => Path.Combine(_dir.Path, "runs");
+    private string Store => Path.Combine(_dir.Path, "store");
+
+    public async Task InitializeAsync()
+    {
+        string cli = Path.Combine(_dir.Path, "fake-cli.cmd");
+        File.WriteAllText(cli, Fake.Replace("\n", "\r\n"));
+        _cliBefore = Environment.GetEnvironmentVariable("AMQL_CLI");
+        Environment.SetEnvironmentVariable("AMQL_CLI", cli);
+        Directory.CreateDirectory(Path.Combine(Store, "tiny"));
+        File.WriteAllText(Path.Combine(Store, "tiny", "index.json"), "{}");
+        _registry = new ModelRegistry(new LocalModelLoader(warm: false));
+        _app = ServerApp.Build(_registry, new ServerSettings(ApiKey: "k") { ModelStore = Store, TrainRuns = Runs });
+        _app.Urls.Add("http://127.0.0.1:0");
+        await _app.StartAsync();
+        string url = _app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        _http = new HttpClient { BaseAddress = new Uri(url) };
+        _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "k");
+    }
+
+    public async Task DisposeAsync()
+    {
+        _http.Dispose();
+        await _app.StopAsync();   // kills a run still going
+        await _app.DisposeAsync();
+        await _registry.DisposeAsync();
+        Environment.SetEnvironmentVariable("AMQL_CLI", _cliBefore);
+        _dir.Dispose();
+    }
+
+    private async Task<(HttpStatusCode Status, JsonNode? Body)> Send(HttpMethod method, string path, string? json = null)
+    {
+        using var request = new HttpRequestMessage(method, path);
+        if (json is not null)
+        {
+            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        }
+        using var response = await _http.SendAsync(request);
+        string text = await response.Content.ReadAsStringAsync();
+        return (response.StatusCode, text.Length > 0 ? JsonNode.Parse(text) : null);
+    }
+
+    private async Task Upload(string run, string which = "data", string text = "{\"text\":\"hello\"}\n")
+    {
+        using var response = await _http.PutAsync($"/amql/training/runs/{run}/data/{which}", new StringContent(text));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    private async Task<JsonNode> WaitFor(string run, Func<JsonNode, bool> done)
+    {
+        for (int i = 0; i < 300; i++)
+        {
+            var (_, info) = await Send(HttpMethod.Get, $"/amql/training/runs/{run}");
+            if (done(info!))
+            {
+                return info!;
+            }
+            await Task.Delay(100);
+        }
+        throw new TimeoutException($"run {run} did not get there");
+    }
+
+    private static string State(JsonNode info) => info["state"]!.GetValue<string>();
+
+    [Fact]
+    public async Task Run_finishes_and_serves_its_results()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        var (status, list) = await Send(HttpMethod.Get, "/amql/training");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.True(list!["enabled"]!.GetValue<bool>());
+        Assert.EndsWith("fake-cli.cmd", list["cli"]!.GetValue<string>());
+
+        using (var put = await _http.PutAsync("/amql/training/runs/r1/data/data?ext=jsonl", new StringContent("{\"text\":\"hi\"}\n")))
+        {
+            var body = JsonNode.Parse(await put.Content.ReadAsStringAsync())!;
+            Assert.Equal(14, body["bytes"]!.GetValue<long>());
+            Assert.Equal(64, body["sha256"]!.GetValue<string>().Length);
+        }
+        await Upload("r1", "eval");
+        Assert.Equal("new", State((await Send(HttpMethod.Get, "/amql/training/runs/r1")).Body!));
+
+        (status, var started) = await Send(HttpMethod.Post, "/amql/training/runs/r1",
+            """{ "container": "tiny", "arguments": ["--steps", "2", "--lr", "1e-4", "--tf32"] }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Contains(State(started!), new[] { "starting", "running" });
+        Assert.Equal("tiny", started!["container"]!.GetValue<string>());
+
+        // A second run while the first goes: refused.
+        await Upload("r2");
+        (status, var busy) = await Send(HttpMethod.Post, "/amql/training/runs/r2", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("training_busy", busy!["error"]!["code"]!.GetValue<string>());
+
+        await WaitFor("r1", i => State(i) == "running" && i["checkpointStep"]?.GetValue<int>() == 1);
+        string dir = Path.Combine(Runs, "r1");
+        File.WriteAllText(Path.Combine(dir, "GO"), "");
+        var info = await WaitFor("r1", i => State(i) == "finished");
+        Assert.Equal(2, info["step"]!.GetValue<int>());
+        Assert.Equal(2, info["totalSteps"]!.GetValue<int>());
+        Assert.Equal(0, info["exitCode"]!.GetValue<int>());
+
+        // The command line the server built: its own paths, the client's options after them.
+        string args = File.ReadAllText(Path.Combine(dir, "args.txt")).Trim();
+        Assert.StartsWith($"train {Path.Combine(Store, "tiny")} --data {Path.Combine(dir, "input", "data.jsonl")} --eval {Path.Combine(dir, "input", "eval.jsonl")} --out {dir}", args);
+        Assert.EndsWith("--steps 2 --lr 1e-4 --tf32", args);
+        Assert.Equal("key=", File.ReadAllText(Path.Combine(dir, "key.txt")).Trim());
+
+        // Output lines, by line number.
+        (_, var output) = await Send(HttpMethod.Get, "/amql/training/runs/r1/output?from=0");
+        var lines = output!["lines"]!.AsArray().Select(l => l!.GetValue<string>()).ToList();
+        Assert.Contains("fake trainer starting", lines);
+        Assert.Contains("fake trainer done", lines);
+        long next = output["next"]!.GetValue<long>();
+        (_, output) = await Send(HttpMethod.Get, $"/amql/training/runs/r1/output?from={next}");
+        Assert.Empty(output!["lines"]!.AsArray());
+
+        // The log from a byte offset, with its length.
+        byte[] whole = File.ReadAllBytes(Path.Combine(dir, "train.log.jsonl"));
+        using (var log = await _http.GetAsync("/amql/training/runs/r1/log?from=10"))
+        {
+            Assert.Equal(whole.Length.ToString(), log.Headers.GetValues("X-Log-Length").Single());
+            Assert.Equal(whole[10..], await log.Content.ReadAsByteArrayAsync());
+        }
+
+        // Results: the checkpoint and best without the moments.
+        (_, var files) = await Send(HttpMethod.Get, "/amql/training/runs/r1/files");
+        var paths = files!.AsArray().Select(f => f!["path"]!.GetValue<string>()).ToList();
+        Assert.Contains("train.log.jsonl", paths);
+        Assert.Contains("latest.json", paths);
+        Assert.Contains("checkpoints/step-1/state.json", paths);
+        Assert.Contains("checkpoints/step-1/weights.safetensors", paths);
+        Assert.Contains("best/weights.safetensors", paths);
+        Assert.DoesNotContain(paths, p => p.Contains("optimizer"));
+        using (var moments = await _http.GetAsync("/amql/training/runs/r1/files/checkpoints/step-1/optimizer.safetensors"))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, moments.StatusCode);
+        }
+        using (var outside = await _http.GetAsync("/amql/training/runs/r1/files/input/data.jsonl"))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, outside.StatusCode);
+        }
+
+        // Range on a result file.
+        byte[] weights = File.ReadAllBytes(Path.Combine(dir, "checkpoints", "step-1", "weights.safetensors"));
+        using (var request = new HttpRequestMessage(HttpMethod.Get, "/amql/training/runs/r1/files/checkpoints/step-1/weights.safetensors"))
+        {
+            request.Headers.Range = new RangeHeaderValue(2, null);
+            using var part = await _http.SendAsync(request);
+            Assert.Equal(HttpStatusCode.PartialContent, part.StatusCode);
+            Assert.Equal(weights[2..], await part.Content.ReadAsByteArrayAsync());
+        }
+
+        // Started again over its own results: refused; deleted, it is gone.
+        (status, var again) = await Send(HttpMethod.Post, "/amql/training/runs/r1", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("run_exists", again!["error"]!["code"]!.GetValue<string>());
+        (status, _) = await Send(HttpMethod.Delete, "/amql/training/runs/r1");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.False(Directory.Exists(dir));
+    }
+
+    [Fact]
+    public async Task Pause_writes_the_file_and_resume_and_stop_follow()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await Upload("p");
+        var (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/p", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        await WaitFor("p", i => State(i) == "running");
+        (status, var pausing) = await Send(HttpMethod.Post, "/amql/training/runs/p/pause");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.True(File.Exists(Path.Combine(Runs, "p", "PAUSE")));
+        Assert.Contains(State(pausing!), new[] { "pausing", "paused" });
+        await WaitFor("p", i => State(i) == "paused");
+
+        // Resume (the fake writes no run.json, so the container is named); a stop then kills it.
+        File.Delete(Path.Combine(Runs, "p", "args.txt"));
+        File.Delete(Path.Combine(Runs, "p", "key.txt"));   // written after args.txt: there, args.txt is whole
+        (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/p/resume", """{ "container": "tiny", "arguments": ["--save-minutes", "5"] }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.False(File.Exists(Path.Combine(Runs, "p", "PAUSE")));
+        await WaitFor("p", i => State(i) == "running" && File.Exists(Path.Combine(Runs, "p", "key.txt")) && File.Exists(Path.Combine(Runs, "p", "args.txt")));
+        Assert.StartsWith($"train {Path.Combine(Store, "tiny")} --out {Path.Combine(Runs, "p")} --resume --save-minutes 5",
+            File.ReadAllText(Path.Combine(Runs, "p", "args.txt")).Trim());
+        (status, _) = await Send(HttpMethod.Delete, "/amql/training/runs/p");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        (status, var stopped) = await Send(HttpMethod.Post, "/amql/training/runs/p/stop");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("stopped", State(stopped!));
+        (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/p/stop");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+    }
+
+    [Fact]
+    public async Task A_failing_cli_shows_failed_with_its_last_line()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await Upload("f");
+        File.WriteAllText(Path.Combine(Runs, "f", "FAIL"), "");
+        await Send(HttpMethod.Post, "/amql/training/runs/f", """{ "container": "tiny" }""");
+        var info = await WaitFor("f", i => State(i) == "failed");
+        Assert.Equal(3, info["exitCode"]!.GetValue<int>());
+        Assert.Equal("it went wrong", info["message"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Cluster_key_goes_by_the_environment_only()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await Upload("tp");
+        string body = """{ "container": "tiny", "tp": { "local": ["0","cpu"], "nodes": ["10.0.0.2:7000"], "capacities": [12, 8.5] } }""";
+        var (status, refused) = await Send(HttpMethod.Post, "/amql/training/runs/tp", body);
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("no_cluster_key", refused!["error"]!["code"]!.GetValue<string>());
+
+        _registry.Keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, "s3cret"));
+        (status, var started) = await Send(HttpMethod.Post, "/amql/training/runs/tp", body);
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.DoesNotContain("s3cret", started!.ToJsonString());
+        Assert.Equal(["local:0", "local:cpu", "10.0.0.2:7000"], started["nodes"]!.AsArray().Select(n => n!.GetValue<string>()));
+        await WaitFor("tp", i => State(i) == "running");
+        string dir = Path.Combine(Runs, "tp");
+        string args = File.ReadAllText(Path.Combine(dir, "args.txt")).Trim();
+        Assert.EndsWith("--tp-local 0,cpu --tp 10.0.0.2:7000 --tp-capacity 12,8.5", args);
+        Assert.DoesNotContain("s3cret", args);
+        Assert.Equal("key=s3cret", File.ReadAllText(Path.Combine(dir, "key.txt")).Trim());
+        await Send(HttpMethod.Post, "/amql/training/runs/tp/stop");
+    }
+
+    [Theory]
+    [InlineData("""["--data", "x.jsonl"]""", "--data")]
+    [InlineData("""["--out", "elsewhere"]""", "--out")]
+    [InlineData("""["--patch=p.safetensors"]""", "--patch")]
+    [InlineData("""["--tp", "h:1"]""", "--tp")]
+    [InlineData("""["--tp-key", "k"]""", "--tp-key")]
+    [InlineData("""["stray"]""", "stray")]
+    [InlineData("""["--rm"]""", "--rm")]
+    public async Task Arguments_outside_the_allow_list_are_refused(string arguments, string named)
+    {
+        await Upload("a");
+        var (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/a", $$"""{ "container": "tiny", "arguments": {{arguments}} }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("invalid_argument", body!["error"]!["code"]!.GetValue<string>());
+        Assert.Contains(named, body["error"]!["message"]!.GetValue<string>());
+        Assert.False(File.Exists(Path.Combine(Runs, "a", "args.txt")));
+    }
+
+    [Theory]
+    [InlineData("..")]
+    [InlineData("a..b")]
+    [InlineData("has space")]
+    [InlineData("x%2F..%2Fy")]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    public async Task Run_names_are_checked(string name)
+    {
+        using var response = await _http.PutAsync($"/amql/training/runs/{name}/data/data", new StringContent("x"));
+        Assert.True(response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound, response.StatusCode.ToString());
+        Assert.False(Directory.Exists(Path.Combine(_dir.Path, "y")));
+        Assert.Empty(Directory.Exists(Runs) ? Directory.GetDirectories(Runs) : []);
+    }
+
+    [Fact]
+    public async Task Containers_come_from_the_store_by_name_only()
+    {
+        await Upload("c");
+        var (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/c", """{ "container": "..\\tiny" }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/c", """{ "container": "missing" }""");
+        Assert.Equal(HttpStatusCode.NotFound, status);
+        Assert.Equal("container_not_found", body!["error"]!["code"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Without_train_runs_every_route_answers_501()
+    {
+        await using var app = ServerApp.Build(_registry, new ServerSettings { ModelStore = Store });
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        string url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        var list = JsonNode.Parse(await http.GetStringAsync("/amql/training"))!;
+        Assert.False(list["enabled"]!.GetValue<bool>());
+        using var response = await http.GetAsync("/amql/training/runs/x");
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+        Assert.Contains("no_training", await response.Content.ReadAsStringAsync());
+        await app.StopAsync();
+    }
+
+    [Fact]
+    public async Task The_api_key_is_needed()
+    {
+        using var http = new HttpClient { BaseAddress = _http.BaseAddress };
+        using var response = await http.GetAsync("/amql/training");
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+}

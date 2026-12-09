@@ -1,0 +1,1072 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+
+namespace Amql.Server;
+
+/// <summary>
+/// Training runs for a remote client (<c>--train-runs DIR</c>; docs/remote-training.md, docs/server.md "Training runs"):
+/// the server launches and supervises <c>amql-cli train</c> on a container of its model store, one run at a time, in
+/// <c>DIR/&lt;name&gt;/</c>, and serves the run's log, output and result files. No training happens in this process.
+/// <para>The child runs at below-normal priority and is killed with the server (a job object on Windows, and the
+/// host's stopping event everywhere); the run then reads as <c>interrupted</c> and resumes from its checkpoint.</para>
+/// </summary>
+internal static class TrainingRoutes
+{
+    /// <summary>The options a client may pass through; everything naming a path is the server's to choose.</summary>
+    internal static readonly HashSet<string> AllowedOptions = new(StringComparer.Ordinal)
+    {
+        "--epochs", "--steps", "--lr", "--seq-len", "--batch", "--accumulate", "--eos", "--freeze", "--train-only", "--device",
+        "--warmup", "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep",
+        "--seed", "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component",
+    };
+
+    private const string LogFile = "train.log.jsonl";
+    private const string RunFile = "run.json";
+    private const string LatestFile = "latest.json";
+    private const string PauseFile = "PAUSE";
+    private const string InputFolder = "input";
+    private const int OutputLines = 2000;
+
+    /// <summary>Of a checkpoint (and of best/): the files a client fetches. Never the optimizer's moments.</summary>
+    private static readonly string[] CheckpointFiles = ["state.json", "shard-plan.json", "weights.safetensors"];
+
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    public static void Map(WebApplication app, ModelRegistry registry, ServerSettings settings)
+    {
+        var trainer = new RunSupervisor();
+        app.Lifetime.ApplicationStopping.Register(trainer.KillAll);
+
+        string Root(HttpContext ctx)
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            string root = settings.TrainRuns ?? throw new ApiException(501,
+                "this server does not run training: start it with --train-runs <folder>", "not_implemented", "no_training");
+            Directory.CreateDirectory(root);
+            return root;
+        }
+
+        app.MapGet("/amql/training", (Delegate)((HttpContext ctx) =>
+        {
+            if (settings.TrainRuns is null)
+            {
+                ManagementRoutes.Manager(ctx, settings);
+                return Results.Json(new JsonObject { ["enabled"] = false, ["cli"] = null, ["runs"] = new JsonArray() }, Json);
+            }
+            string root = Root(ctx);
+            var runs = new JsonArray();
+            foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+            {
+                string name = Path.GetFileName(dir);
+                if (ValidName(name))
+                {
+                    runs.Add(trainer.Info(name, dir));
+                }
+            }
+            return Results.Json(new JsonObject { ["enabled"] = true, ["cli"] = FindCli(), ["runs"] = runs }, Json);
+        }));
+
+        app.MapGet("/amql/training/runs/{name}", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            return Results.Json(trainer.Info(name, dir), Json);
+        }));
+
+        app.MapPut("/amql/training/runs/{name}/data/{which}", async (HttpContext ctx, string name, string which) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: false);
+            if (which is not ("data" or "eval"))
+            {
+                throw new ApiException(400, "the file is 'data' or 'eval'", code: "invalid_argument", param: "which");
+            }
+            string ext = ctx.Request.Query["ext"].ToString() is { Length: > 0 } e ? e : "jsonl";
+            if (ext is not ("jsonl" or "txt"))
+            {
+                throw new ApiException(400, "'ext' is jsonl or txt", code: "invalid_argument", param: "ext");
+            }
+            if (trainer.IsGoing(name))
+            {
+                throw new ApiException(409, $"run '{name}' is going; its files cannot change", code: "training_busy");
+            }
+            if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+            {
+                limit.MaxRequestBodySize = null;
+            }
+            string input = Path.Combine(dir, InputFolder);
+            Directory.CreateDirectory(input);
+            string final = Path.Combine(input, $"{which}.{ext}");
+            string partial = final + ".partial";
+            long bytes = 0;
+            string sha;
+            using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            {
+                await using (var file = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, useAsync: true))
+                {
+                    var buffer = new byte[1 << 20];
+                    int n;
+                    while ((n = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted)) > 0)
+                    {
+                        hash.AppendData(buffer, 0, n);
+                        await file.WriteAsync(buffer.AsMemory(0, n), ctx.RequestAborted);
+                        bytes += n;
+                    }
+                }
+                sha = Convert.ToHexStringLower(hash.GetHashAndReset());
+            }
+            // One file of each kind: a .txt replacing a .jsonl leaves no stale one for --data to pick.
+            foreach (var other in Directory.EnumerateFiles(input, which + ".*").Where(f => !f.EndsWith(".partial", StringComparison.Ordinal)))
+            {
+                File.Delete(other);
+            }
+            File.Move(partial, final, overwrite: true);
+            return Results.Json(new JsonObject { ["bytes"] = bytes, ["sha256"] = sha }, Json);
+        });
+
+        app.MapPost("/amql/training/runs/{name}", async (HttpContext ctx, string name) =>
+        {
+            string root = Root(ctx);
+            string dir = RunDir(root, name, mustExist: true);
+            using var doc = await ManagementRoutes.Body(ctx, required: true);
+            var body = doc!.RootElement;
+            string containerName = Text(body, "container") ?? throw new ApiException(400, "'container' names a container in the model store",
+                code: "invalid_argument", param: "container");
+            string container = ContainerPath(settings, containerName);
+            var extra = CheckArguments(body);
+            var (tp, key, nodes) = TpArguments(body, registry);
+            if (File.Exists(Path.Combine(dir, LogFile)) || File.Exists(Path.Combine(dir, LatestFile)))
+            {
+                throw new ApiException(409, $"run '{name}' has already trained: resume it, or delete it first", code: "run_exists");
+            }
+            string input = Path.Combine(dir, InputFolder);
+            string data = InputFile(input, "data") ?? throw new ApiException(400, $"run '{name}' has no data: PUT it to /amql/training/runs/{name}/data/data first",
+                code: "no_data");
+            var args = new List<string> { "train", container, "--data", data };
+            if (InputFile(input, "eval") is { } eval)
+            {
+                args.AddRange(["--eval", eval]);
+            }
+            args.AddRange(["--out", dir]);
+            args.AddRange(extra);
+            args.AddRange(tp);
+            trainer.Start(name, dir, containerName, args, key, nodes);
+            return Results.Json(trainer.Info(name, dir), Json);
+        });
+
+        app.MapPost("/amql/training/runs/{name}/resume", async (HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            using var doc = await ManagementRoutes.Body(ctx, required: false);
+            JsonElement body = doc?.RootElement ?? default;
+            string? containerName = doc is null ? null : Text(body, "container");
+            string container;
+            if (containerName is not null)
+            {
+                container = ContainerPath(settings, containerName);
+            }
+            else
+            {
+                // The container the run was started on, as long as it is still one of the store's.
+                string? recorded = ReadRun(dir)?.Container;
+                string store = settings.ModelStore ?? throw new ApiException(501, "this server has no model store: start it with --model-store <folder>",
+                    "not_implemented", "no_model_store");
+                if (recorded is null || !Path.GetFullPath(recorded).StartsWith(Path.GetFullPath(store).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ApiException(400, "the run does not name a container of this store: give 'container'", code: "invalid_argument", param: "container");
+                }
+                container = recorded;
+                containerName = Path.GetFileName(recorded.TrimEnd('/', '\\'));
+            }
+            List<string> extra = doc is null ? new() : CheckArguments(body);
+            (List<string> tp, string? key, List<string>? nodes) = doc is null ? (new List<string>(), null, null) : TpArguments(body, registry);
+            if (!File.Exists(Path.Combine(dir, LatestFile)))
+            {
+                throw new ApiException(409, $"run '{name}' has no checkpoint to resume from", code: "no_checkpoint");
+            }
+            var args = new List<string> { "train", container, "--out", dir, "--resume" };
+            args.AddRange(extra);
+            args.AddRange(tp);
+            trainer.Start(name, dir, containerName, args, key, nodes);
+            return Results.Json(trainer.Info(name, dir), Json);
+        });
+
+        app.MapPost("/amql/training/runs/{name}/pause", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            if (!trainer.IsGoing(name))
+            {
+                throw new ApiException(409, $"run '{name}' is not going", code: "not_running");
+            }
+            File.WriteAllText(Path.Combine(dir, PauseFile), "");
+            return Results.Json(trainer.Info(name, dir), Json);
+        }));
+
+        app.MapPost("/amql/training/runs/{name}/stop", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            if (!trainer.Stop(name))
+            {
+                throw new ApiException(409, $"run '{name}' is not going", code: "not_running");
+            }
+            return Results.Json(trainer.Info(name, dir), Json);
+        }));
+
+        app.MapGet("/amql/training/runs/{name}/log", async (HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            long from = Offset(ctx, "from");
+            string path = Path.Combine(dir, LogFile);
+            ctx.Response.ContentType = "text/plain; charset=utf-8";
+            if (!File.Exists(path))
+            {
+                ctx.Response.Headers["X-Log-Length"] = "0";
+                return;
+            }
+            await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long length = file.Length;
+            ctx.Response.Headers["X-Log-Length"] = length.ToString(CultureInfo.InvariantCulture);
+            if (from >= length)
+            {
+                return;
+            }
+            file.Position = from;
+            ctx.Response.ContentLength = length - from;
+            var buffer = new byte[81920];
+            long left = length - from;
+            while (left > 0)
+            {
+                int n = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), ctx.RequestAborted);
+                if (n == 0)
+                {
+                    break;
+                }
+                await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, n), ctx.RequestAborted);
+                left -= n;
+            }
+        });
+
+        app.MapGet("/amql/training/runs/{name}/output", (Delegate)((HttpContext ctx, string name) =>
+        {
+            RunDir(Root(ctx), name, mustExist: true);
+            long from = Offset(ctx, "from");
+            var (next, lines) = trainer.Output(name, from);
+            return Results.Json(new JsonObject
+            {
+                ["next"] = next,
+                ["lines"] = new JsonArray(lines.Select(l => (JsonNode?)l).ToArray()),
+            }, Json);
+        }));
+
+        app.MapGet("/amql/training/runs/{name}/files", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            return Results.Json(new JsonArray(ResultFiles(dir).Select(f => (JsonNode?)new JsonObject
+            {
+                ["path"] = f.Path,
+                ["bytes"] = f.Bytes,
+            }).ToArray()), Json);
+        }));
+
+        app.MapGet("/amql/training/runs/{name}/files/{**path}", (Delegate)((HttpContext ctx, string name, string path) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            // Only what the listing offers: no other file of the run (moments, inputs) and nothing outside it.
+            var match = ResultFiles(dir).FirstOrDefault(f => string.Equals(f.Path, path, StringComparison.Ordinal))
+                ?? throw new ApiException(404, $"run '{name}' has no result file '{path}'", code: "file_not_found", param: "path");
+            string full = Path.Combine(dir, match.Path.Replace('/', Path.DirectorySeparatorChar));
+            var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, useAsync: true);
+            return Results.File(stream, "application/octet-stream", enableRangeProcessing: true);
+        }));
+
+        app.MapDelete("/amql/training/runs/{name}", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            if (trainer.IsGoing(name))
+            {
+                throw new ApiException(409, $"run '{name}' is going: stop it first", code: "training_busy");
+            }
+            trainer.Forget(name);
+            Directory.Delete(dir, recursive: true);
+            return Results.Json(new JsonObject { ["name"] = name, ["deleted"] = true }, Json);
+        }));
+    }
+
+    // ── names, paths and arguments ──────────────────────────────────────────
+
+    internal static bool ValidName(string name) =>
+        name.Length is > 0 and <= 64 && !name.Contains("..") && name is not "." &&
+        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+
+    private static string RunDir(string root, string name, bool mustExist)
+    {
+        if (!ValidName(name))
+        {
+            throw new ApiException(400, "a run's name is 1 to 64 of letters, digits, '.', '_' and '-', without '..'", code: "invalid_run_name", param: "name");
+        }
+        string dir = Path.Combine(root, name);
+        if (mustExist && !Directory.Exists(dir))
+        {
+            throw new ApiException(404, $"there is no run '{name}'", code: "run_not_found", param: "name");
+        }
+        return dir;
+    }
+
+    private static string ContainerPath(ServerSettings settings, string name)
+    {
+        string store = settings.ModelStore ?? throw new ApiException(501, "this server has no model store: start it with --model-store <folder>",
+            "not_implemented", "no_model_store");
+        ModelStoreRoutes.CheckName(name);
+        string dir = ModelStoreRoutes.CurrentDir(store, name);
+        return File.Exists(Path.Combine(dir, "index.json")) ? dir
+            : throw new ApiException(404, $"the model store has no container '{name}'", code: "container_not_found", param: "container");
+    }
+
+    private static string? InputFile(string input, string which) =>
+        Directory.Exists(input) ? Directory.EnumerateFiles(input, which + ".*").FirstOrDefault(f => f.EndsWith(".jsonl", StringComparison.Ordinal) || f.EndsWith(".txt", StringComparison.Ordinal)) : null;
+
+    /// <summary>The client's <c>arguments</c>: every option on the allow-list, every other token a value after one.</summary>
+    internal static List<string> CheckArguments(JsonElement body)
+    {
+        var list = new List<string>();
+        if (!body.TryGetProperty("arguments", out var args) || args.ValueKind == JsonValueKind.Null)
+        {
+            return list;
+        }
+        if (args.ValueKind != JsonValueKind.Array)
+        {
+            throw new ApiException(400, "'arguments' is a list of strings", code: "invalid_argument", param: "arguments");
+        }
+        bool afterOption = false;
+        foreach (var a in args.EnumerateArray())
+        {
+            string token = a.ValueKind == JsonValueKind.String ? a.GetString()! : a.ValueKind == JsonValueKind.Number ? a.GetRawText()
+                : throw new ApiException(400, "'arguments' is a list of strings", code: "invalid_argument", param: "arguments");
+            if (token.StartsWith("--", StringComparison.Ordinal))
+            {
+                string option = token.Split('=', 2)[0];
+                if (!AllowedOptions.Contains(option))
+                {
+                    throw new ApiException(400, $"'{option}' is not an option a client may pass", code: "invalid_argument", param: option);
+                }
+                afterOption = true;
+            }
+            else if (!afterOption)
+            {
+                throw new ApiException(400, $"'{token}' is not after an option", code: "invalid_argument", param: token);
+            }
+            if (token.IndexOfAny(['\0', '\r', '\n']) >= 0)
+            {
+                throw new ApiException(400, "an argument holds a control character", code: "invalid_argument", param: "arguments");
+            }
+            list.Add(token);
+        }
+        return list;
+    }
+
+    /// <summary>The <c>tp</c> block as <c>--tp-local</c>, <c>--tp</c> and <c>--tp-capacity</c>, with the cluster key it needs.</summary>
+    private static (List<string> Args, string? Key, List<string>? Nodes) TpArguments(JsonElement body, ModelRegistry registry)
+    {
+        var args = new List<string>();
+        if (!body.TryGetProperty("tp", out var tp) || tp.ValueKind == JsonValueKind.Null)
+        {
+            return (args, null, null);
+        }
+        if (tp.ValueKind != JsonValueKind.Object)
+        {
+            throw new ApiException(400, "'tp' is an object", code: "invalid_argument", param: "tp");
+        }
+        var local = Strings(tp, "local");
+        var nodes = Strings(tp, "nodes");
+        if (local.Any(d => d.Length is 0 or > 16 || !d.All(char.IsAsciiLetterOrDigit)))
+        {
+            throw new ApiException(400, "'tp.local' lists device ordinals or 'cpu'", code: "invalid_argument", param: "tp.local");
+        }
+        if (nodes.Any(n => n.Length is 0 or > 255 || n.LastIndexOf(':') <= 0 ||
+                           !n.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or ':' or '[' or ']' or '_')))
+        {
+            throw new ApiException(400, "'tp.nodes' lists host:port addresses", code: "invalid_argument", param: "tp.nodes");
+        }
+        var capacities = new List<string>();
+        if (tp.TryGetProperty("capacities", out var caps) && caps.ValueKind != JsonValueKind.Null)
+        {
+            if (caps.ValueKind != JsonValueKind.Array)
+            {
+                throw new ApiException(400, "'tp.capacities' is a list of GB", code: "invalid_argument", param: "tp.capacities");
+            }
+            foreach (var c in caps.EnumerateArray())
+            {
+                if (c.ValueKind != JsonValueKind.Number || !c.TryGetDouble(out double gb) || gb <= 0)
+                {
+                    throw new ApiException(400, "'tp.capacities' is a list of positive GB", code: "invalid_argument", param: "tp.capacities");
+                }
+                capacities.Add(gb.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+        if (local.Count > 0)
+        {
+            args.AddRange(["--tp-local", string.Join(',', local)]);
+        }
+        string? key = null;
+        if (nodes.Count > 0)
+        {
+            var ring = registry.Keys;
+            var found = ring.Get(ClusterKeyRing.DefaultName) ?? ring.Keys.FirstOrDefault()
+                ?? throw new ApiException(409, "this server has no cluster key to join other nodes with: PUT /v1/cluster/key first", code: "no_cluster_key");
+            key = Encoding.UTF8.GetString(found.Secret);
+            args.AddRange(["--tp", string.Join(',', nodes)]);
+        }
+        if (capacities.Count > 0)
+        {
+            args.AddRange(["--tp-capacity", string.Join(',', capacities)]);
+        }
+        if (Text(tp, "component") is { } component)
+        {
+            if (component.Length is 0 or > 64 || !component.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
+            {
+                throw new ApiException(400, "'tp.component' is a component's name", code: "invalid_argument", param: "tp.component");
+            }
+            args.AddRange(["--component", component]);
+        }
+        var all = local.Select(d => "local:" + d).Concat(nodes).ToList();
+        return (args, key, all.Count > 0 ? all : null);
+    }
+
+    private static List<string> Strings(JsonElement o, string name)
+    {
+        if (!o.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null)
+        {
+            return [];
+        }
+        if (v.ValueKind != JsonValueKind.Array || v.EnumerateArray().Any(x => x.ValueKind != JsonValueKind.String))
+        {
+            throw new ApiException(400, $"'tp.{name}' is a list of strings", code: "invalid_argument", param: "tp." + name);
+        }
+        return v.EnumerateArray().Select(x => x.GetString()!.Trim()).ToList();
+    }
+
+    private static string? Text(JsonElement o, string name) =>
+        o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static long Offset(HttpContext ctx, string name)
+    {
+        string s = ctx.Request.Query[name].ToString();
+        if (s.Length == 0)
+        {
+            return 0;
+        }
+        return long.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out long v) ? v
+            : throw new ApiException(400, $"'{name}' is a whole number", code: "invalid_argument", param: name);
+    }
+
+    /// <summary>amql-cli: <c>AMQL_CLI</c>, else beside this server, else on PATH; null when none is found.</summary>
+    internal static string? FindCli()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_CLI") is { Length: > 0 } set)
+        {
+            return File.Exists(set) ? Path.GetFullPath(set) : null;
+        }
+        string exe = OperatingSystem.IsWindows() ? "amql-cli.exe" : "amql-cli";
+        string beside = Path.Combine(AppContext.BaseDirectory, exe);
+        if (File.Exists(beside))
+        {
+            return beside;
+        }
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                string candidate = Path.Combine(dir.Trim('"'), exe);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+            catch (ArgumentException)
+            {
+                // a malformed PATH entry
+            }
+        }
+        return null;
+    }
+
+    // ── run folder ──────────────────────────────────────────────────────────
+
+    internal sealed record ResultFile(string Path, long Bytes);
+
+    /// <summary>The files a client fetches (docs/remote-training.md, "Results"): never <c>optimizer.safetensors</c>.</summary>
+    internal static List<ResultFile> ResultFiles(string dir)
+    {
+        var list = new List<ResultFile>();
+        void Add(string relative)
+        {
+            var info = new FileInfo(Path.Combine(dir, relative.Replace('/', Path.DirectorySeparatorChar)));
+            if (info.Exists)
+            {
+                list.Add(new ResultFile(relative, info.Length));
+            }
+        }
+        foreach (var f in new[] { RunFile, LogFile, LatestFile, "patch.safetensors" })
+        {
+            Add(f);
+        }
+        if (LatestCheckpoint(dir) is { } checkpoint)
+        {
+            foreach (var f in CheckpointFiles)
+            {
+                Add(checkpoint + "/" + f);
+            }
+        }
+        foreach (var f in CheckpointFiles)
+        {
+            Add("best/" + f);
+        }
+        return list;
+    }
+
+    /// <summary>The latest complete checkpoint, as latest.json names it (relative, '/'-separated), and its step.</summary>
+    private static string? LatestCheckpoint(string dir) => ReadLatest(dir).Path;
+
+    private static (string? Path, int? Step) ReadLatest(string dir)
+    {
+        using var doc = ReadJson(Path.Combine(dir, LatestFile));
+        if (doc is null || Text(doc.RootElement, "checkpoint") is not { } relative)
+        {
+            return (null, null);
+        }
+        string normal = relative.Replace('\\', '/').Trim('/');
+        if (normal.Split('/').Any(p => p is "" or "." or "..") || normal.Contains(':') || !Directory.Exists(Path.Combine(dir, normal)))
+        {
+            return (null, null);
+        }
+        int? step = doc.RootElement.TryGetProperty("step", out var s) && s.TryGetInt32(out int n) ? n : null;
+        return (normal, step);
+    }
+
+    private sealed record RunRecord(string? Container, DateTime? Started);
+
+    private static RunRecord? ReadRun(string dir)
+    {
+        using var doc = ReadJson(Path.Combine(dir, RunFile));
+        if (doc is null)
+        {
+            return null;
+        }
+        DateTime? started = Text(doc.RootElement, "started") is { } s &&
+                            DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? at : null;
+        return new RunRecord(Text(doc.RootElement, "container"), started);
+    }
+
+    private static JsonDocument? ReadJson(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return JsonDocument.Parse(stream);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>What a run folder says (as Studio's TrainingRuns.Describe reads it): the log's progress and end,
+    /// else the latest checkpoint's state.</summary>
+    internal sealed record FolderState(bool Started, string? End, int Step, int TotalSteps, int? CheckpointStep, string? Message);
+
+    internal static FolderState ReadFolder(string dir)
+    {
+        bool started = false;
+        string? end = null, message = null;
+        int step = 0, total = 0;
+        string log = Path.Combine(dir, LogFile);
+        if (File.Exists(log))
+        {
+            try
+            {
+                using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                while (reader.ReadLine() is { } line)
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(line);
+                        var o = doc.RootElement;
+                        string? kind = Text(o, "kind");
+                        int s = o.ValueKind == JsonValueKind.Object && o.TryGetProperty("step", out var st) && st.TryGetInt32(out int n) ? n : step;
+                        switch (kind)
+                        {
+                            case "start":
+                                started = true;
+                                end = null;
+                                message = null;
+                                step = s;
+                                if (o.TryGetProperty("steps", out var t) && t.TryGetInt32(out int tt))
+                                {
+                                    total = tt;
+                                }
+                                break;
+                            case "step" or "skip":
+                                step = s;
+                                break;
+                            case "paused" or "finished":
+                                step = s;
+                                end = kind;
+                                message = Text(o, "reason");
+                                break;
+                        }
+                    }
+                    catch (JsonException)
+                    {
+                        // a line cut short by a write in progress
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        var (checkpoint, checkpointStep) = ReadLatest(dir);
+        if (!started && checkpoint is not null)
+        {
+            using var state = ReadJson(Path.Combine(dir, checkpoint, "state.json"));
+            if (state is not null && state.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                var o = state.RootElement;
+                step = o.TryGetProperty("step", out var st) && st.TryGetInt32(out int n) ? n : checkpointStep ?? 0;
+                if (o.TryGetProperty("options", out var options) && options.ValueKind == JsonValueKind.Object &&
+                    options.TryGetProperty("steps", out var steps) && steps.TryGetInt32(out int t))
+                {
+                    total = t;
+                }
+                bool finished = o.TryGetProperty("finished", out var f) && f.ValueKind == JsonValueKind.True;
+                end = finished ? "finished" : Text(o, "stoppedBecause") is not null ? "paused" : null;
+            }
+        }
+        if (checkpoint is not null)
+        {
+            checkpointStep ??= step;
+        }
+        return new FolderState(started || checkpoint is not null, end, step, total, checkpointStep, message);
+    }
+
+    private static bool IsBeingWritten(string path)
+    {
+        try
+        {
+            using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            return false;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    // ── the child process ───────────────────────────────────────────────────
+
+    /// <summary>The run this server launched (one at a time) and what earlier launches ended as.</summary>
+    private sealed class RunSupervisor
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<string, Launched> _launched = new(StringComparer.OrdinalIgnoreCase);
+        private Launched? _current;
+
+        public bool IsGoing(string name)
+        {
+            lock (_gate)
+            {
+                return _current is { Exited: false } c && string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public void Start(string name, string dir, string container, List<string> args, string? clusterKey, List<string>? nodes)
+        {
+            string cli = FindCli() ?? throw new ApiException(501, "amql-cli was not found beside the server, in AMQL_CLI or on PATH",
+                "not_implemented", "no_cli");
+            lock (_gate)
+            {
+                if (_current is { Exited: false } busy)
+                {
+                    throw new ApiException(409, $"run '{busy.Name}' is going; this server trains one run at a time", code: "training_busy");
+                }
+                var info = new ProcessStartInfo
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    RedirectStandardInput = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = dir,
+                };
+                if (cli.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    info.FileName = "dotnet";
+                    info.ArgumentList.Add(cli);
+                }
+                else
+                {
+                    info.FileName = cli;
+                }
+                foreach (var a in args)
+                {
+                    info.ArgumentList.Add(a);
+                }
+                // The key reaches the child by its environment only, never its command line; and no other key leaks in.
+                info.Environment.Remove("AMQL_CLUSTER_KEY");
+                if (clusterKey is not null)
+                {
+                    info.Environment["AMQL_CLUSTER_KEY"] = clusterKey;
+                }
+                File.Delete(Path.Combine(dir, PauseFile));
+                var run = new Launched(name, container, nodes);
+                var process = new Process { StartInfo = info, EnableRaisingEvents = true };
+                process.OutputDataReceived += (_, e) => run.AddLine(e.Data);
+                process.ErrorDataReceived += (_, e) => run.AddLine(e.Data);
+                process.Exited += (_, _) => run.MarkExited(process);
+                if (!process.Start())
+                {
+                    throw new ApiException(500, "amql-cli did not start", "server_error");
+                }
+                run.Process = process;
+                ChildJob.Add(process);
+                try
+                {
+                    process.PriorityClass = ProcessPriorityClass.BelowNormal;
+                }
+                catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or PlatformNotSupportedException)
+                {
+                    // exited already, or a platform that refuses: it still runs
+                }
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                if (process.HasExited)
+                {
+                    run.MarkExited(process);
+                }
+                _launched[name] = run;
+                _current = run;
+            }
+        }
+
+        public bool Stop(string name)
+        {
+            Launched? run;
+            lock (_gate)
+            {
+                run = _current is { Exited: false } c && string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase) ? c : null;
+            }
+            if (run?.Process is not { } p)
+            {
+                return false;
+            }
+            run.StopRequested = true;
+            try
+            {
+                p.Kill(entireProcessTree: true);
+                p.WaitForExit(10_000);
+            }
+            catch (InvalidOperationException)
+            {
+                // exited on its own meanwhile
+            }
+            run.MarkExited(p);
+            return true;
+        }
+
+        public void KillAll()
+        {
+            Launched? run;
+            lock (_gate)
+            {
+                run = _current;
+            }
+            if (run is { Exited: false, Process: { } p })
+            {
+                try
+                {
+                    p.Kill(entireProcessTree: true);
+                    p.WaitForExit(5_000);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+
+        public void Forget(string name)
+        {
+            lock (_gate)
+            {
+                _launched.Remove(name);
+            }
+        }
+
+        public (long Next, List<string> Lines) Output(string name, long from)
+        {
+            Launched? run;
+            lock (_gate)
+            {
+                run = _launched.GetValueOrDefault(name);
+            }
+            return run is null ? (0, []) : run.Lines(from);
+        }
+
+        public JsonObject Info(string name, string dir)
+        {
+            Launched? run;
+            lock (_gate)
+            {
+                run = _launched.GetValueOrDefault(name);
+            }
+            var folder = ReadFolder(dir);
+            var record = ReadRun(dir);
+            string state;
+            string? message = folder.Message;
+            int? exitCode = null;
+            if (run is not null && !run.Exited)
+            {
+                state = File.Exists(Path.Combine(dir, PauseFile)) ? "pausing" : folder.Started ? "running" : "starting";
+            }
+            else if (run is not null)
+            {
+                exitCode = run.ExitCode;
+                if (run.StopRequested)
+                {
+                    state = "stopped";
+                }
+                else if (run.ExitCode != 0)
+                {
+                    state = "failed";
+                    message = run.LastLine ?? $"amql-cli exited with code {run.ExitCode}";
+                }
+                else
+                {
+                    state = folder.End ?? (folder.Started ? "interrupted" : "failed");
+                }
+            }
+            else
+            {
+                state = IsBeingWritten(Path.Combine(dir, LogFile)) ? "running"
+                    : folder.End ?? (folder.Started ? "interrupted" : "new");
+            }
+            var o = new JsonObject
+            {
+                ["name"] = name,
+                ["state"] = state,
+                ["container"] = run?.Container ?? (record?.Container is { } c ? Path.GetFileName(c.TrimEnd('/', '\\')) : null),
+                ["step"] = folder.Step,
+                ["totalSteps"] = folder.TotalSteps,
+                ["checkpointStep"] = folder.CheckpointStep,
+                ["started"] = (record?.Started ?? run?.Started)?.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture),
+            };
+            if (exitCode is not null)
+            {
+                o["exitCode"] = exitCode;
+            }
+            if (message is not null)
+            {
+                o["message"] = message;
+            }
+            if (run?.Nodes is { } nodes)
+            {
+                o["nodes"] = new JsonArray(nodes.Select(n => (JsonNode?)n).ToArray());
+            }
+            return o;
+        }
+    }
+
+    private sealed class Launched(string name, string container, List<string>? nodes)
+    {
+        private readonly object _gate = new();
+        private readonly Queue<string> _lines = new();
+        private long _count;
+        private volatile bool _exited;
+
+        public string Name { get; } = name;
+        public string Container { get; } = container;
+        public List<string>? Nodes { get; } = nodes;
+        public DateTime Started { get; } = DateTime.UtcNow;
+        public Process? Process { get; set; }
+        public volatile bool StopRequested;
+        public bool Exited => _exited;
+        public int? ExitCode { get; private set; }
+        public string? LastLine { get; private set; }
+
+        public void AddLine(string? line)
+        {
+            if (line is null)
+            {
+                return;
+            }
+            lock (_gate)
+            {
+                _lines.Enqueue(line);
+                _count++;
+                if (line.Trim().Length > 0)
+                {
+                    LastLine = line;
+                }
+                while (_lines.Count > OutputLines)
+                {
+                    _lines.Dequeue();
+                }
+            }
+        }
+
+        public (long Next, List<string> Lines) Lines(long from)
+        {
+            lock (_gate)
+            {
+                long first = _count - _lines.Count;
+                return (_count, _lines.Skip((int)Math.Max(0, from - first)).ToList());
+            }
+        }
+
+        public void MarkExited(Process p)
+        {
+            if (_exited)
+            {
+                return;
+            }
+            try
+            {
+                if (!p.HasExited)
+                {
+                    return;
+                }
+                // Drains the redirected output before the exit is seen, so the last line is in.
+                p.WaitForExit();
+                ExitCode = p.ExitCode;
+            }
+            catch (InvalidOperationException)
+            {
+                ExitCode ??= -1;
+            }
+            _exited = true;
+        }
+    }
+
+    /// <summary>On Windows, a job object that kills every child when this process goes, however it goes.</summary>
+    private static class ChildJob
+    {
+        private static readonly Lazy<IntPtr> Job = new(Create);
+
+        public static void Add(Process p)
+        {
+            if (!OperatingSystem.IsWindows() || Job.Value == IntPtr.Zero)
+            {
+                return;
+            }
+            try
+            {
+                AssignProcessToJobObject(Job.Value, p.Handle);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        private static IntPtr Create()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return IntPtr.Zero;
+            }
+            IntPtr job = CreateJobObject(IntPtr.Zero, null);
+            if (job == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            {
+                BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags = 0x2000 },   // KILL_ON_JOB_CLOSE
+            };
+            int size = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+            IntPtr ptr = Marshal.AllocHGlobal(size);
+            try
+            {
+                Marshal.StructureToPtr(info, ptr, false);
+                if (!SetInformationJobObject(job, 9, ptr, (uint)size))   // JobObjectExtendedLimitInformation
+                {
+                    return IntPtr.Zero;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+            return job;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, uint length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    }
+}

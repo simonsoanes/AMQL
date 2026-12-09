@@ -197,6 +197,19 @@ The answer adds `swapped` (`[{model, mode: staged|overwritten, built_ms, held_ms
 coordinator's container by folder name also tries every version of that name, the identity check picking the
 coordinator's.
 
+## Training runs
+
+`--train-runs DIR` lets a remote client (AMQL Studio's Train page, *Run on* a server) run `amql-cli train`
+here, over `/amql/training` (routes, shapes and checks in [remote-training.md](remote-training.md)). Each run
+lives in `DIR/<name>/`; containers are named by their `--model-store` folder, never by path; the client's
+options pass an allow-list and the server alone chooses `--data/--eval/--out`. One run at a time (409
+`training_busy`). The child is amql-cli (`AMQL_CLI`, else beside the server, else PATH) at below-normal
+priority, killed with the server (a job object on Windows), so an interrupted run resumes from its
+checkpoint. With `tp.nodes`, the server's cluster key goes to the child as `AMQL_CLUSTER_KEY` only. The
+results (`/files`, Range supported) are the log, `latest.json`, `patch.safetensors` and the latest
+checkpoint's and `best/`'s weights, state and shard plan; `optimizer.safetensors` stays on the server.
+Without `--train-runs` every route answers 501 `no_training`.
+
 ## Models at run time
 
 The models a server lists can change while it runs. `--model` and `--config` fill the list at start and load

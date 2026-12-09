@@ -12,6 +12,7 @@ string? clusterListen = null;
 string? clusterName = null;
 string? statePath = null;
 string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
+string? trainRuns = null;
 long? clusterCapacity = null;
 string? clusterKey = Environment.GetEnvironmentVariable("AMQL_CLUSTER_KEY");
 string? maxContext = null, ropeExtend = null;
@@ -77,6 +78,7 @@ for (int i = 0; i < args.Length; i++)
         case "--cluster-name": clusterName = Next(); break;
         case "--state": statePath = Next(); break;
         case "--model-store": modelStore = Path.GetFullPath(Next()); break;
+        case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
         case "--cluster-key": clusterKey = Next(); break;
         case "--cluster-capacity":
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capacityGb) || capacityGb <= 0)
@@ -409,6 +411,8 @@ for (int i = 0; i < args.Length; i++)
                   --model-store DIR         a folder of containers other machines can list, send and delete over
                                             /amql/containers (also AMQL_MODEL_STORE); as a cluster node, a
                                             coordinator's container is looked for here by its folder name
+                  --train-runs DIR          run amql-cli train for a remote client over /amql/training, one run at a
+                                            time, each in DIR/<name>/ (containers from --model-store)
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
                                             start, after --model/--config. An unreadable file is reported and ignored
@@ -815,6 +819,7 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     ThinkingBudget = thinkingBudget,
     Vote = vote,
     ModelStore = modelStore,
+    TrainRuns = trainRuns,
 });
 if (modelStore is not null)
 {
