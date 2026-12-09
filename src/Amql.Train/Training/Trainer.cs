@@ -98,12 +98,48 @@ public sealed class Trainer
 
     /// <summary>The order of the sequences in an epoch: a function of the seed and the epoch alone,
     /// so a resumed run sees the same order.</summary>
-    private int[] Order(int epoch)
+    private int[] Order(int epoch) => EpochOrder(_train.Count, O.Seed, epoch, DataGroups);
+
+    /// <summary>The order of <paramref name="count"/> sequences in an epoch. One group (or none): all
+    /// shuffled together, as before groups existed. Several: each group (one training file) in the
+    /// order given, shuffled within itself.</summary>
+    internal static int[] EpochOrder(int count, int seed, int epoch, IReadOnlyList<int>? groups)
     {
-        var order = Enumerable.Range(0, _train.Count).ToArray();
-        new Random(unchecked(O.Seed * 7919 + epoch)).Shuffle(order);
+        var order = Enumerable.Range(0, count).ToArray();
+        var random = new Random(unchecked(seed * 7919 + epoch));
+        if (groups is not { Count: > 1 })
+        {
+            random.Shuffle(order);
+            return order;
+        }
+        int start = 0;
+        foreach (int length in groups)
+        {
+            random.Shuffle(order.AsSpan(start, length));
+            start += length;
+        }
         return order;
     }
+
+    /// <summary>
+    /// The training sequences as consecutive groups (one per data file, their lengths, summing to the
+    /// number of sequences), each epoch taking the groups in order and shuffling only within each.
+    /// Null or one group: the whole set is shuffled together, as before groups existed.
+    /// </summary>
+    public IReadOnlyList<int>? DataGroups
+    {
+        get => _dataGroups;
+        init
+        {
+            if (value is not null && (value.Any(n => n < 0) || value.Sum() != _train.Count))
+            {
+                throw new ArgumentException($"data groups must be non-negative and sum to the {_train.Count} training sequences");
+            }
+            _dataGroups = value;
+        }
+    }
+
+    private readonly IReadOnlyList<int>? _dataGroups;
 
     private int[]? _orderCache;
     private int _orderEpoch = -1;
