@@ -62,13 +62,18 @@ public sealed class WeightPatch
     /// patch is hand-built without one).</summary>
     public string? Model { get; }
 
+    /// <summary>A patched matrix stored as BF16 stays BF16 on the device, rounded after the delta is added (as a
+    /// PEFT merge in BF16 is), so the device's weight layout is the unpatched one and the patch can be put in and
+    /// taken out in place. Off by default: a small edit is kept exactly in f32.</summary>
+    public bool KeepStoredPrecision { get; init; }
+
     public bool TryGet(string objectId, string tensorName, out WeightPatchEntry entry) =>
         _byKey.TryGetValue(objectId + "/" + tensorName, out entry!);
 
     /// <summary>Builds an in-memory patch (no file round trip) — the
     /// composer path for code that already holds entry lists.</summary>
-    public static WeightPatch FromEntries(IReadOnlyList<WeightPatchEntry> entries, string? model = null) =>
-        new(entries, model);
+    public static WeightPatch FromEntries(IReadOnlyList<WeightPatchEntry> entries, string? model = null, bool keepStoredPrecision = false) =>
+        new(entries, model) { KeepStoredPrecision = keepStoredPrecision };
 
     // ── file I/O ───────────────────────────────────────────────────────────
 

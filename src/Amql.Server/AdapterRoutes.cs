@@ -80,6 +80,11 @@ internal static class AdapterRoutes
                     }
                     change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
                 }
+                catch (WeightLayoutException e)
+                {
+                    throw new ApiException(409, $"{id}: the {kind} adapter '{name}' would change how its weights are laid out on the device, " +
+                        $"so it cannot go in while it serves (load the model with it instead): {e.Message}", code: "adapters_fixed");
+                }
                 catch (InvalidOperationException e)
                 {
                     throw new ApiException(409, $"{id}: {kind} adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");

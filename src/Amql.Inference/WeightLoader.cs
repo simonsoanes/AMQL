@@ -1278,7 +1278,7 @@ public sealed partial class WeightLoader
             return SlicedDeviceSource(operand, rows, cols, slice);
         }
         var key = (operand.ObjectId, operand.TensorName);
-        if (_matrices.TryGetValue(key, out var cached) && cached.Bf16Bits is null)
+        if (_matrices.TryGetValue(key, out var cached) && cached.Bf16Bits is null && !PatchKeepsBf16(operand))
         {
             return (null, cached.Data);
         }
@@ -1302,8 +1302,29 @@ public sealed partial class WeightLoader
         }
         var data = resolution.Values;
         ApplyPatch(operand, data);
+        if (PatchKeepsBf16(operand))
+        {
+            // Rounded back, so the device holds it as the unpatched matrix is held (WeightPatch.KeepStoredPrecision).
+            var bits = new ushort[data.Length];
+            Parallel.For(0, (data.Length + 65535) / 65536, block =>
+            {
+                int end = Math.Min(data.Length, (block + 1) * 65536);
+                for (int i = block * 65536; i < end; i++)
+                {
+                    bits[i] = BitPattern.EncodeBf16(data[i]);
+                }
+            });
+            return (bits, null);
+        }
         return (null, data);
     }
+
+    /// <summary>A BF16-stored matrix that only a keep-precision patch touches: held as BF16 on the device, as it would be unpatched.</summary>
+    private bool PatchKeepsBf16(OperandRef operand) =>
+        ResidentBf16Enabled && _patch is { KeepStoredPrecision: true } patch &&
+        patch.TryGet(operand.ObjectId, operand.TensorName, out _) &&
+        !_added.ContainsKey((operand.ObjectId, operand.TensorName)) &&
+        _store.DtypeOf(operand.ObjectId, operand.TensorName) == Dtype.BF16;
 
     /// <summary>
     /// The byte length of a matrix that can go to the device exactly as stored

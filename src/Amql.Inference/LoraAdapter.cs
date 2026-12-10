@@ -143,6 +143,6 @@ public sealed class LoraAdapter
         }
         return deltas.Count == 0 ? null : WeightPatch.FromEntries(deltas.Values
             .Select(d => new WeightPatchEntry(d.First.ObjectId, d.First.TensorName, [d.First.Rows, d.First.Cols], d.Delta))
-            .ToList());
+            .ToList(), keepStoredPrecision: true);
     }
 }

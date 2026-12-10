@@ -1382,7 +1382,9 @@ weight patch over the container, which is never rewritten) and put in place betw
 update's weights are ([Updating a container in place](#updating-a-container-in-place-even-while-it-is-served)):
 staged beside the old weights when the device has room, else built over them. Requests in flight go on with the
 new weights from their next token; kept prompt states are dropped. Taking a LoRA out rebuilds without it, so the
-stored weights come back exactly, not by subtraction. Each updated tensor's delta is held in f32 on the host while
+stored weights come back exactly, not by subtraction. A weight stored as BF16 keeps BF16 on the device with the update added and rounded, as a PEFT merge in
+BF16 does, so the device's weight layout never changes; a LoRA on a weight the device would then have to hold
+differently is refused with 409 `adapters_fixed` (load the model with it instead). Each updated tensor's delta is held in f32 on the host while
 the LoRA is in (rows × cols × 4 bytes). A container update keeps the LoRAs over the new weights. LoRAs need the
 batch scheduler and a model on this host (not one across a cluster's nodes).
 
