@@ -89,15 +89,21 @@ amql-cli route demo-container France Paris --tokenizer demo-model --top 5
 
 ## Architecture
 
-AMQL is nine projects with a CLI front-end and a WPF desktop GUI:
+AMQL is fifteen projects: a CLI, an HTTP server, a desktop/terminal/web GUI, a headless manager, and the
+libraries behind them:
 
 | Project | Purpose |
 |---------|---------|
-| `Amql.Cli` | CLI (`amql-cli`) — encode, infer, patch, merge, inspect |
-| `Amql.Gui` | WPF GUI — container browser, command launcher, parameter editor, tensor explorer |
+| `Amql.Cli` | CLI (`amql-cli`) — encode, infer, patch, merge, train, inspect |
+| `Amql.Server` | `amql-server` — OpenAI-compatible and TypeSafe endpoints, batching, model store, clusters |
+| `Amql.Gui` | AMQL Studio (`amql-gui`) — WPF app, a terminal UI (`--tui`) and a web UI (`--web`) |
+| `Amql.Manager` | `amql-manager` — headless model and job management, Windows service / systemd, updates |
+| `Amql.Train` | Full-parameter training: autograd in C# and CUDA, AdamW, checkpoints, across nodes |
+| `Amql.Cluster` | Links between nodes: RDMA (verbs, NetworkDirect), TCP, NVMe/GPU DMA |
+| `Amql.Bench` | `swe-bench` — C# coding tasks in an in-memory sandbox |
 | `Amql.Vindex3` | Container graph, schema, token-index management |
 | `Amql.Safetensors` | Safetensors I/O, MXFP4, ternary, and NVFP4 codecs |
-| `Amql.Inference` | Inference engine, tracing, LoRA adapter execution |
+| `Amql.Inference` | Inference engine (CPU and GPU), tracing, weight patches and LoRA adapters |
 | `Amql.Hf` | HuggingFace checkpoint loading, config parsing, architecture mapping |
 | `Amql.Merge` | Model merging, MoE-ification, fine-tuning, pruning, model conversion |
 | `Amql.Entail` | The Entail language: statements compiled into model weights |
@@ -107,11 +113,12 @@ AMQL is nine projects with a CLI front-end and a WPF desktop GUI:
 ```
 AMQL/
 ├── src/
-│   ├── Amql.Cli/        Amql.Gui/       Amql.Safetensors/
-│   ├── Amql.Vindex3/    Amql.Inference/ Amql.Hf/
-│   ├── Amql.Merge/      Amql.Onnx/      Amql.Gguf/
-├── native/amql_cuda/    # CUDA backend (GEMM, dequant, elementwise, attention, cuSOLVER)
-├── tests/Amql.Tests/    # 293 unit & integration tests
+│   ├── Amql.Cli/        Amql.Server/    Amql.Gui/       Amql.Manager/   Amql.Bench/
+│   ├── Amql.Vindex3/    Amql.Inference/ Amql.Hf/        Amql.Safetensors/
+│   ├── Amql.Merge/      Amql.Entail/    Amql.Train/     Amql.Cluster/
+│   ├── Amql.Onnx/       Amql.Gguf/
+├── native/amql_cuda/    # GPU backend, CUDA and HIP (device engine, GEMM, attention, cuSOLVER)
+├── tests/Amql.Tests/    # 1,100+ unit & integration tests (GPU ones skip without a device)
 └── docs/                # Design docs and architecture reference
 ```
 
@@ -121,20 +128,31 @@ AMQL/
 amql-cli encode <model-dir | https://huggingface.co/owner/name | owner/name> --out <container-dir> [--revision R]
 amql-cli bootstrap <model-dir> --source <transformers-src> [--endpoint <url>] [--encode <container-dir>]
 amql-cli download <https://huggingface.co/owner/name | owner/name> [--out <dir>]
+amql-cli upload <dir> <owner/name> [--public]          (publish a container, its adapters and card to the Hub)
 amql-cli verify <container-dir>
+amql-cli weights <container-dir> [list | stats|show|dump <object> <tensor>]
+amql-cli quantise <container-dir> --out <dir> [--format nvfp4|mxfp4]   (GPTQ 4-bit copy; quantise compare … to measure it)
 amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--mtp <checkpoint>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…]
                      (--mtp: the model's own drafter from a later revision of its checkpoint; only that segment is rewritten)
 amql-cli generate <container> --prompt "text" --tokenizer <dir> [--steps N (default: until an end token)] [--patch <file>]
                      [--trace] [--trace-tensors] [--weights f32|bf16|mxfp4]
+amql-cli bench <container> [--prompt-tokens 32] [--steps 64] [--batch N] [--profile]
+amql-cli gpus
+amql-cli tp-worker --listen ip:port --cluster-key K       (generate/bench/train take --tp / --tp-local)
 amql-cli route <container> <A> <B> --tokenizer <dir> [--top N] [--patch <file>]
 amql-cli path <container> <A> <B> [--topk N] [--max-nodes N]
 amql-cli inspect-token <container> <token> [--neighbors N] [--tokenizer <dir>]
 amql-cli change-tensor <container> <object> <tensor> <cell> (--set V|--add V) --out <patch>
+amql-cli edit-tensor <container> <object> <tensor> (--set V|--add V|--scale F|--zero) --out <patch>
 amql-cli save-lora <patch> --out <dir> [--rank 8] [--alpha 16]
+amql-cli peft-lora <peft-dir> <container> --out <dir>     (a Hugging Face PEFT LoRA as amql-lora-v1)
+amql-cli lora-train <container> --data <train.jsonl> --out <lora-dir> [--layers 23] [--rank 8]
+amql-cli train <container> --data <file> [--data <more>…] [--data-mix] --out <run-dir> (--steps N | --epochs N)
+amql-cli train status|export|check …                     (--resume continues a run exactly)
 amql-cli export <container> --out <dir> [--patch <file>] [--quant mxfp4|ptq1|pq2] [--arch qwen4-next]
-amql-cli import <container> <model> --out <dir> [--container]
-amql-cli merge <containerA> <containerB> --out <dir>
+amql-cli import <container> <model> --out <merged-dir> [--container] [--blend 0.5]   (merge a second model in)
 amql-cli moe-ify <container> --out <dir> --text <corpus> [--experts 8] [--top-k 2]
+amql-cli moe-merge <container> --experts name=<lora-dir>,… --router <router> --out <dir>   (moe-router trains the router, moe-eval scores it)
 amql-cli prune <container> --out <dir> --target-bytes <size> [--approach provenance|corpus|random|star-elastic] [--text <corpus.txt>]
 amql-cli strip <container> --keep Q4_0|BF16|FP4|Q8_0|FP32 [--out <slim-dir>]
 amql-cli fine-tune <container> --data <pairs.tsv> --out <patch> [--lr 1e-4]
@@ -149,6 +167,7 @@ amql-cli entail compile <program> --out <dir>
 amql-cli entail graft <program> --host <dir> --out <dir>
 amql-cli entail adapter <program> --tokenizer <partner-dir> --out <dir>
 amql-cli entail side <container> --adapter <dir>[,<dir>] --prompt <text>
+amql-cli decide <von-container> --request @request.json
 amql-cli create-model --hidden 768 --layers 12 --vocab 32000 --out <dir>
 amql-cli convert-to-classifier <container> --num-labels N --out <dir>
 amql-cli convert-to-embedding <container> --out <dir>
@@ -158,7 +177,12 @@ amql-cli layers <container>
 amql-cli to-gguf <checkpoint-dir> --out <file.gguf>
 amql-cli from-gguf <file.gguf> --out <container-dir>
 amql-cli export --list-architectures
+amql-cli export-mtp | generate-mtp | collect-mtp | fit-mtp …   (drafters: take a model's own out, or fit one)
+amql-cli graph upgrade <container>  |  amql-cli context bench <container> --text <file>
 ```
+
+This is the common subset: `amql-cli --help` lists every command and option, and `amql-cli <command> --help`
+one command's.
 
 Two directory types appear throughout: **containers** (`<container-dir>`, encode output,
 weights only) and **checkpoints** (`--tokenizer`, the original HF model directory whose
@@ -208,8 +232,8 @@ rounding, at about half the prompt speed. Decode steps are f32 either way. The e
 stored), looped stacks, Qwen4's gated residual and n-gram embedding, drafters and images;
 short convs, traces and patches stay on the managed path; see [docs/gpu-performance.md](docs/gpu-performance.md).
 
-When `AMQL_GPU=1` and the CUDA backend is built (`native/amql_cuda/build-cuda.cmd`),
-MXFP4 packs are dequantised to FP16 on-device and GEMMs run on tensor cores with FP32
+When the GPU backend is built (`native/amql_cuda/build-cuda.cmd`) and a GPU is present (unless
+`AMQL_GPU=0` or `--cpu`), MXFP4 packs are dequantised to FP16 on-device and GEMMs run on tensor cores with FP32
 accumulate. Elementwise ops — RMSNorm (auto-dispatched), SiLU, RoPE — and fused
 GQA attention (QKᵀ + causal mask + softmax + PV) also run on-device. KV caches can
 be allocated and appended on-device with zero host round-trips. Embeddings, norms,
@@ -252,7 +276,10 @@ best-first search over the next-token graph.
 `change-tensor` edits a single weight cell and records the delta as a patch. Every
 command (`generate`, `route`, `path`, `inspect-token`, `export`) accepts `--patch` to
 apply deltas at load time. `save-lora` factors a patch's 2-D deltas into a LoRA adapter
-(`lora_A` / `lora_B`) via truncated SVD.
+(`lora_A` / `lora_B`) via truncated SVD, `lora-train` trains one by gradient descent, and `peft-lora`
+converts a Hugging Face PEFT LoRA into the same `amql-lora-v1` form for a given container: each module is
+matched to the stored weight its name ends with, at its shape, with PEFT's `alpha / r` (or rsLoRA) scale.
+DoRA, embedding and convolution LoRAs and `modules_to_save` are refused rather than guessed.
 
 `fine-tune` performs supervised output-head adaptation: for each (prompt, completion)
 pair, the model forward-passes the prompt, teacher-forces each completion token, and
@@ -266,7 +293,11 @@ operation has an exact backward on the CPU and on the GPU, checked against finit
 AdamW, gradient accumulation and clipping, warm-up and cosine schedules, and layer recomputation
 are built in. Checkpoints are written only between optimiser steps, atomically; Ctrl+C, a `PAUSE`
 file or `--max-minutes` stop the run at the next such point, and `--resume` continues it exactly.
-The result is a weight patch for `--patch`, or a baked container. See [Training](docs/training.md).
+The result is a weight patch for `--patch`, or a baked container. `--data` can be given several times: each
+epoch trains the files in that order, each shuffled within itself (`--data-mix` shuffles them together).
+With `--tp`/`--tp-local` the run is split across GPUs and machines, and an `amql-server` started with
+`--train-runs` runs it for a remote client, which AMQL Studio's Train page uses. See
+[Training](docs/training.md) and [remote training](docs/remote-training.md).
 
 `bake-predicate` writes a rule into the weights — "always reply in French", "you are
 a pirate", a fact the model should take as given. The model reads the predicate in
@@ -413,6 +444,9 @@ press **Start**. The app starts `amql-server` with them behind one OpenAI-compat
 state on every page. It finds `amql-cli` and `amql-server` by itself, so there is nothing to configure first.
 Advanced settings stay out of the way until needed. See [AMQL Studio](docs/amql-studio.md).
 
+`amql-manager` is the headless counterpart: models each in their own server behind one endpoint, CLI
+jobs, a Windows service or systemd unit, and updates from releases ([manager](docs/manager.md)).
+
 ![AMQL Studio — the server page](screenshots/AMQL%20Studio%20-%20Server.png)
 
 *The Server page: the containers found on disk, each with its kind read from its system graph, two chat
@@ -429,9 +463,20 @@ model's URL (or `owner/name`), and it is downloaded (resumable, SHA-256 checked)
 ready to serve.
 
 The **Playground** streams a chat with any loaded model, showing speed and token counts under each reply. It
-can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (98, subcommands included)
+can also send raw requests to any endpoint. **Tools** puts every `amql-cli` command (99, subcommands included)
 behind a searchable form, with required fields first, the rest under Advanced, memory sliders for the CLI's
 `--max-ram` / `--gpu-memory`, and a run history.
+
+The **Train** page fine-tunes a model on one or more files of examples with `amql-cli train`, on this
+machine or on a remote server or cluster, and fetches the result back. **Remote servers** (*Connect to remote
+server*) are managed like the local one: send them models from the store, watch them on one dashboard, and run
+a model across several. **Coding agent** on Home starts the Ariadne coding agent against a local or remote
+chat model (it is downloaded on first use, after asking).
+
+The same app runs without a window: `amql-gui --tui` is a terminal UI for Linux machines such as a DGX
+Spark, and `amql-gui --web` serves Home, Server, Playground, Tools and Monitor to a browser on
+`http://127.0.0.1:8090/` (`--web-port`, `--web-bind`; bound beyond loopback it always needs a key, `--web-key` or one it generates
+and prints).
 
 ![Container Explorer](screenshots/Model%20Explorer.png)
 
@@ -448,9 +493,21 @@ and Tev1 decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/comp
 `--adapter` runs Entail adapters beside a chat model, so an agent harness can use the model with, for
 example, `stop-circling`. See [Server](docs/server.md).
 
+Knowledge can be changed while a model serves, without unloading it. `PUT` and `DELETE
+/v1/models/{id}/adapters/{name}` add, replace and remove Entail adapters and LoRAs (a zip of the folder,
+or a folder on the server); a Hugging Face PEFT LoRA is converted on the way in. Replies already running
+keep the adapters they started with; a LoRA's weights are rebuilt beside the old ones and swapped in
+between two steps, and taking it out restores the stored weights exactly. A container in the model store
+can likewise be updated in place (an upload with `"update": true` sends only the 16 MiB blocks that
+changed), and a served model whose weights alone changed takes them without a reload ([adapters at run
+time](docs/server.md#adapters-at-run-time), [updating a container in
+place](docs/server.md#updating-a-container-in-place-even-while-it-is-served)).
+
 For serving under load: continuous batching, prompt-prefix reuse with a cache that grows into free
-GPU memory, MTP and drafter speculation batched across replies, KV paging to disk and NVFP4 KV, and
-models added, loaded and unloaded at run time. Servers form clusters (`--cluster-listen`) that place a
+GPU memory (cached prompt tokens reported in `usage`), frequent system blocks kept on disk across
+restarts (`--prefix-disk`), MTP and drafter speculation batched across replies, drafts copied from the
+context (`--copy-draft`) and verified side by side (`--draft-branches`), KV paging to disk and NVFP4 KV,
+and models added, loaded and unloaded at run time. Servers form clusters (`--cluster-listen`) that place a
 model's shards on one another, update themselves in turn (`POST /amql/update`), and run from a container
 image (`Dockerfile`, published to GHCR). [AMQL Studio](docs/amql-studio.md) manages local and remote
 servers and compares them on one dashboard.
@@ -535,7 +592,8 @@ multi-million-element matrix is too small to measure downstream. See
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `AMQL_WEIGHTS` | `f32` | Weight working-set: `f32`, `bf16`, `mxfp4`, or `disk` |
-| `AMQL_GPU` | `0` | Enable CUDA GPU acceleration |
+| `AMQL_GPU` | auto | `0` keeps everything on the CPU; otherwise a GPU is used when one is found (`--cpu` / `--gpu` override it) |
+| `AMQL_GPU_DEVICE` | best found | Which GPU, as `amql-cli gpus` lists them (e.g. `amd:1`); also `--gpu-device` |
 | `AMQL_MEMORY_GB` | auto | Total memory budget for LRU cache |
 | `AMQL_F32_CACHE_GB` | ¼ of budget (½ for `disk`) | F32 cache cap |
 | `AMQL_CORES` | auto | CPU core budget for parallel work |
@@ -557,7 +615,9 @@ multi-million-element matrix is too small to measure downstream. See
 - [Qwen4](docs/qwen4-device-tp.md) — Qwen4 on the device engine and across nodes; [NVFP4 MoE performance](docs/nvfp4-moe-perf.md)
 - [Cluster](docs/cluster.md), [Tensor Parallelism](docs/tensor-parallel.md) and [Cluster Updates](docs/cluster-update.md) — transport, splitting a model across machines, rolling updates
 - [AMD GPUs](docs/hip.md) — the HIP (ROCm) build
-- [AMQL Studio](docs/amql-studio.md) — the desktop app: serving models, the monitor, playground and tools
+- [AMQL Studio](docs/amql-studio.md) — the desktop app: serving models, the monitor, playground, training and tools
+- [amql-manager](docs/manager.md) — headless management, a service, and updates
+- [Training](docs/training.md) and [Remote Training](docs/remote-training.md) — full-parameter training, and running it on a server or cluster
 - [Inference Visualiser](docs/inference-visualiser.md) — operator trace format and the map UI
 - [Entail](docs/entail.md) — compiling statements into weights: design and results
 - [The Entail Language](docs/entail-language.md) — language reference
