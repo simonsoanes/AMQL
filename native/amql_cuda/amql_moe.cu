@@ -641,8 +641,12 @@ static void moe_shape(int rows, int k, int glu, int* R, int* RW)
 }
 
 template <typename WT>
+static bool launch_moe_gemv_sx(Engine* e, const MoeGemvArgs& a, int R, int RW, int groups, bool skip);
+
+template <typename WT>
 static int launch_moe_gemv(Engine* e, const MoeGemvArgs& a, int R, int RW, int groups, bool skip = false)
 {
+    if (launch_moe_gemv_sx<WT>(e, a, R, RW, groups, skip)) return ok(cudaGetLastError());
     const dim3 grid((a.n + 8 * RW - 1) / (8 * RW), groups);
     if (skip && !a.order)
     {
@@ -811,9 +815,264 @@ __global__ void __launch_bounds__(256) moe_mix_kernel(MoeMixArgs a)
     }
 }
 
+// ── a step's experts with x in shared memory ───────────────────────────────
+//
+// moe_gemv_kernel and moe_mix_kernel give a lane 32 elements (16 bytes) of a
+// 4-bit row, so the lanes of a warp read x 128 bytes apart: 32 cache lines for
+// every float4, which costs more than the weights. Here x is copied into shared
+// memory first, swizzled (float4 u of a row at u ^ ((u >> 3) & 7)) so the
+// lanes' float4s fall in distinct banks. Each output is summed exactly as the
+// kernels above sum it. AMQE_MOE_SHARED_X=0 keeps them.
+
+__device__ __forceinline__ int moe_swz(int u) { return u ^ ((u >> 3) & 7); }
+
+// The gate and up products of one pair a group (a step's few rows), 4-bit
+// weights, as moe_gemv_kernel<WT, 1, RW, GLU> computes them.
+template <typename WT, int RW, bool GLU>
+__global__ void __launch_bounds__(256) moe_gemv_sx_kernel(MoeGemvArgs a)
+{
+    static_assert(WTraits<WT>::fp4, "4-bit weights");
+    extern __shared__ float4 mxs[];   // the pair's x row, swizzled
+    constexpr int WARPS = 8;
+    constexpr int S = GLU ? 2 : 1;
+    constexpr int E = 32;
+    const int g = blockIdx.y;
+    const int expert = a.idx[g];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int k = a.k, k4 = k >> 2;
+    const WT* W = static_cast<const WT*>(a.w);
+    const int jb = (blockIdx.x * WARPS + warp) * RW;
+    const long long rowBase0 = (long long)expert * a.rowsPerExpert;
+    long long base[S][RW];
+    #pragma unroll
+    for (int s = 0; s < S; s++)
+        #pragma unroll
+        for (int q = 0; q < RW; q++)
+        {
+            const int jj = jb + q < a.n ? jb + q : jb;
+            base[s][q] = (rowBase0 + jj + (s ? a.n : 0)) * k;
+        }
+    pdl_trigger();
+    pdl_wait();
+    const float* xr = a.x + (long long)(g / a.xDiv) * a.ldx;
+    for (int i = threadIdx.x; i < k4; i += blockDim.x) mxs[moe_swz(i)] = reinterpret_cast<const float4*>(xr)[i];
+    __syncthreads();
+    if (jb >= a.n) return;
+    float acc[S][RW];
+    #pragma unroll
+    for (int s = 0; s < S; s++)
+        #pragma unroll
+        for (int q = 0; q < RW; q++) acc[s][q] = 0.f;
+    #pragma unroll 2
+    for (int c0 = lane * E; c0 < k; c0 += 32 * E)
+    {
+        uint4 packs[S][RW];
+        #pragma unroll
+        for (int s = 0; s < S; s++)
+            #pragma unroll
+            for (int q = 0; q < RW; q++)
+                packs[s][q] = __ldg(reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(a.w) + ((base[s][q] + c0) >> 1)));
+        #pragma unroll
+        for (int t = 0; t < E / 8; t++)
+        {
+            const int c = c0 + 8 * t, u = c >> 2;
+            const float4 x0 = mxs[moe_swz(u)], x1 = mxs[moe_swz(u + 1)];
+            #pragma unroll
+            for (int s = 0; s < S; s++)
+                #pragma unroll
+                for (int q = 0; q < RW; q++)
+                {
+                    float wv[8];
+                    const uint4 p = packs[s][q];
+                    decode8_e2m1(t == 0 ? p.x : t == 1 ? p.y : t == 2 ? p.z : p.w, wv);
+                    const float gsc = fp4_block_scale(W, a.wScales, base[s][q] + c);
+                    float v = wv[0] * x0.x;
+                    v = fmaf(wv[1], x0.y, v);
+                    v = fmaf(wv[2], x0.z, v); v = fmaf(wv[3], x0.w, v);
+                    v = fmaf(wv[4], x1.x, v); v = fmaf(wv[5], x1.y, v);
+                    v = fmaf(wv[6], x1.z, v); v = fmaf(wv[7], x1.w, v);
+                    acc[s][q] = fmaf(gsc, v, acc[s][q]);
+                }
+        }
+    }
+    float* y = a.y + (long long)g * a.n;
+    #pragma unroll
+    for (int q = 0; q < RW; q++)
+    {
+        float v[S];
+        #pragma unroll
+        for (int s = 0; s < S; s++) v[s] = warp_sum(acc[s][q]);
+        const int j = jb + q;
+        if (lane != 0 || j >= a.n) continue;
+        if (a.rowScale)
+            #pragma unroll
+            for (int s = 0; s < S; s++) v[s] *= a.rowScale[rowBase0 + (s ? a.n : 0) + j];
+        y[j] = GLU ? activate(v[0], a.act) * v[S - 1] : activate(v[0], a.act);
+    }
+}
+
+// The down projection of a step's few rows, 4-bit weights, as moe_mix_kernel
+// computes it, spread wider: a block takes OB outputs of one row, and its lane
+// groups (P lanes, as many as moe_mix_kernel's warp has columns for) take one
+// (slot, output) product each into shared memory; then a group an output adds
+// its slots in their order and reduces as warp_sum does (lanes past P held
+// +0, so those butterfly levels add +0).
+template <typename WT, int OB, int P>
+__global__ void __launch_bounds__(256) moe_mix_sx_kernel(MoeMixArgs a)
+{
+    static_assert(WTraits<WT>::fp4, "4-bit weights");
+    static_assert(P >= 1 && P <= 32 && (P & (P - 1)) == 0, "P a power of two");
+    constexpr int THREADS = 256, GROUPS = THREADS / P, E = 32;
+    extern __shared__ float4 mxs[];                        // [topK][k / 4] swizzled, then [topK][OB][P] partials
+    const int lane = threadIdx.x & 31, gi = threadIdx.x / P, li = threadIdx.x % P;
+    const int r = blockIdx.y, k = a.k, k4 = k >> 2, topK = a.topK, n = a.n;
+    const int jb = blockIdx.x * OB;
+    float* accS = reinterpret_cast<float*>(mxs + (long long)topK * k4);
+    const WT* W = static_cast<const WT*>(a.w);
+    pdl_trigger();
+    pdl_wait();
+    const float4* x4 = reinterpret_cast<const float4*>(a.glu + (long long)r * topK * k);
+    for (int i = threadIdx.x; i < topK * k4; i += THREADS)
+    {
+        const int t = i / k4, u = i - t * k4;
+        mxs[t * k4 + moe_swz(u)] = x4[i];
+    }
+    __syncthreads();
+    // Phase 1: item (t, q) = it, it + GROUPS, ...; four in flight at a time.
+    const int items = topK * OB;
+    for (int it0 = gi; it0 < items; it0 += 4 * GROUPS)
+    {
+        long long rowAt[4];
+        float acc[4];
+        #pragma unroll
+        for (int v = 0; v < 4; v++)
+        {
+            const int it = min(it0 + v * GROUPS, items - 1);
+            const int t = it / OB, q = it % OB;
+            rowAt[v] = ((long long)a.idx[(long long)r * topK + t] * n + min(jb + q, n - 1)) * k;
+            acc[v] = 0.f;
+        }
+        for (int c0 = li * E; c0 < k; c0 += 32 * E)
+        {
+            uint4 packs[4];
+            #pragma unroll
+            for (int v = 0; v < 4; v++)
+                packs[v] = __ldg(reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(a.w) + ((rowAt[v] + c0) >> 1)));
+            #pragma unroll
+            for (int v = 0; v < 4; v++)
+            {
+                const int it = min(it0 + v * GROUPS, items - 1);
+                const int t = it / OB;
+                #pragma unroll
+                for (int uu = 0; uu < E / 8; uu++)
+                {
+                    const int c = c0 + 8 * uu, u = c >> 2;
+                    const float4 x0 = mxs[t * k4 + moe_swz(u)], x1 = mxs[t * k4 + moe_swz(u + 1)];
+                    float wv[8];
+                    const uint4 p = packs[v];
+                    decode8_e2m1(uu == 0 ? p.x : uu == 1 ? p.y : uu == 2 ? p.z : p.w, wv);
+                    const float gsc = fp4_block_scale(W, a.wScales, rowAt[v] + c);
+                    float s = wv[0] * x0.x;
+                    s = fmaf(wv[1], x0.y, s);
+                    s = fmaf(wv[2], x0.z, s); s = fmaf(wv[3], x0.w, s);
+                    s = fmaf(wv[4], x1.x, s); s = fmaf(wv[5], x1.y, s);
+                    s = fmaf(wv[6], x1.z, s); s = fmaf(wv[7], x1.w, s);
+                    acc[v] = fmaf(gsc, s, acc[v]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int v = 0; v < 4; v++)
+            if (it0 + v * GROUPS < items) accS[(it0 + v * GROUPS) * P + li] = acc[v];
+    }
+    __syncthreads();
+    // Phase 2: a group an output.
+    for (int q0 = 0; q0 < OB; q0 += GROUPS)   // every lane takes the same turns: the shuffles are warp-wide
+    {
+        const int q = q0 + gi, j = jb + q;
+        const bool on = q < OB;
+        float out = 0.f;
+        if (on)
+            for (int t = 0; t < topK; t++)
+            {
+                const float wt = a.wt[(long long)r * topK + t];
+                const long long rowT = (long long)a.idx[(long long)r * topK + t] * n;
+                out = fmaf(wt * (a.rowScale ? a.rowScale[rowT + min(j, n - 1)] : 1.f), accS[(t * OB + q) * P + li], out);
+            }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+            out = o >= P ? __fadd_rn(out, 0.f) : out + __shfl_xor_sync(0xffffffffu, out, o);
+        if (on && li == 0 && j < n) a.out[(long long)r * n + j] = out;
+    }
+}
+
+extern int gGemvSharedX;       // amql_engine.cu
+static int gMoeSharedX = -1;   // -1: AMQE_MOE_SHARED_X decides (0 turns it off)
+
+static bool moe_shared_x()
+{
+    if (gMoeSharedX < 0) { const char* v = getenv("AMQE_MOE_SHARED_X"); gMoeSharedX = v && v[0] == '0' ? 0 : 1; }
+    return gMoeSharedX == 1;
+}
+
+/// The x-in-shared-memory paths on (1) or off (0), or as their switches say (-1):
+/// gemv the 4-bit GEMV's (amql_engine.cu), moe the experts'. For parity tests.
+AMQE_EXPORT void amqe_set_shared_x(int gemv, int moe)
+{ AMQL_BIND_DEVICE();
+    gGemvSharedX = gemv < 0 ? -1 : (gemv ? 1 : 0);
+    gMoeSharedX = moe < 0 ? -1 : (moe ? 1 : 0);
+}
+
+// One pair a group over 4-bit weights with x in shared memory: true when launched.
+template <typename WT>
+static bool launch_moe_gemv_sx(Engine* e, const MoeGemvArgs& a, int R, int RW, int groups, bool skip)
+{
+    if constexpr (!WTraits<WT>::fp4) return false;
+    else
+    {
+        if (!moe_shared_x() || skip || a.order || R != 1 || (RW != 1 && RW != 4)) return false;
+        if ((a.k & 31) != 0 || (a.ldx & 3) != 0 || (size_t)a.k * sizeof(float) > 48 * 1024 ||
+            (reinterpret_cast<uintptr_t>(a.x) & 15) != 0) return false;
+        const dim3 grid((a.n + 8 * RW - 1) / (8 * RW), groups);
+        const size_t smem = (size_t)a.k * sizeof(float);
+        if (a.glu) { if (RW == 1) launch(moe_gemv_sx_kernel<WT, 1, true>, grid, 256, smem, e->stream, a); else launch(moe_gemv_sx_kernel<WT, 4, true>, grid, 256, smem, e->stream, a); }
+        else { if (RW == 1) launch(moe_gemv_sx_kernel<WT, 1, false>, grid, 256, smem, e->stream, a); else launch(moe_gemv_sx_kernel<WT, 4, false>, grid, 256, smem, e->stream, a); }
+        return true;
+    }
+}
+
+// The down projection's mix over 4-bit weights with x in shared memory: true when launched.
+// OB outputs a block: 8 up to four rows, 16 past them (measured on an RTX 5090, k = 512).
+template <typename WT, int OB>
+static bool launch_moe_mix_sx_ob(Engine* e, const MoeMixArgs& a, int rows)
+{
+    const int lanes = a.k / 32 < 32 ? a.k / 32 : 32;   // the lanes moe_mix_kernel's warp has columns for
+    const size_t smem = ((size_t)a.topK * a.k + (size_t)a.topK * OB * 32) * sizeof(float);
+    if (smem > 48 * 1024) return false;
+    const dim3 grid((a.n + OB - 1) / OB, rows);
+    if (lanes > 16) launch(moe_mix_sx_kernel<WT, OB, 32>, grid, 256, smem, e->stream, a);
+    else if (lanes > 8) launch(moe_mix_sx_kernel<WT, OB, 16>, grid, 256, smem, e->stream, a);
+    else if (lanes > 4) launch(moe_mix_sx_kernel<WT, OB, 8>, grid, 256, smem, e->stream, a);
+    else return false;
+    return true;
+}
+
+template <typename WT>
+static bool launch_moe_mix_sx(Engine* e, const MoeMixArgs& a, int rows, bool skip)
+{
+    if constexpr (!WTraits<WT>::fp4) return false;
+    else
+    {
+        if (!moe_shared_x() || skip || (a.k & 31) != 0 || a.topK < 1 ||
+            (reinterpret_cast<uintptr_t>(a.glu) & 15) != 0) return false;
+        return rows <= 4 ? launch_moe_mix_sx_ob<WT, 8>(e, a, rows) : launch_moe_mix_sx_ob<WT, 16>(e, a, rows);
+    }
+}
+
 template <typename WT>
 static void launch_moe_mix(Engine* e, const MoeMixArgs& a, int rows, bool skip = false)
 {
+    if (launch_moe_mix_sx<WT>(e, a, rows, skip)) return;
     if (skip) launch(moe_mix_kernel<WT, 2, true>, dim3((a.n + 15) / 16, rows), 256, 0, e->stream, a);
     else launch(moe_mix_kernel<WT, 2>, dim3((a.n + 15) / 16, rows), 256, 0, e->stream, a);
 }

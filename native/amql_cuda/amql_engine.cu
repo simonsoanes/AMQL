@@ -632,6 +632,370 @@ static void launch_gemv_kernel(Engine* e, const GemvArgs& a, int rows, int split
     }
 }
 
+// ── 4-bit GEMV with x in shared memory, for 1-8 rows ───────────────────────
+//
+// A lane of gemv_kernel takes 32 elements (16 bytes) of a 4-bit row, so it
+// reads 128 bytes of each x row a step, and the 32 lanes of a warp read 32
+// cache lines for every float4 of x: the x loads, not the weights, set the
+// pace, and each row more costs as much again. Here a block first copies its
+// rows of x into shared memory, swizzled so the lanes' float4s fall in
+// distinct banks; the next weight run is in flight while one is used; the
+// warp's partial sums are reduced together; and each lane writes its own
+// outputs. Every output is summed exactly as gemv_kernel sums it at the same
+// split (the same columns a lane, the same group-of-8 dot and block-scale FMA,
+// the same butterfly pairs, the same split combine), so the values do not
+// change, and with the row-invariant split neither do they with the row count.
+// AMQE_GEMV_SHARED_X=0 keeps gemv_kernel.
+
+// N partial sums (a power of two up to 32) across the warp, with warp_sum's
+// pairs: a butterfly level halves the values a lane holds, so N sums take N - 1
+// + 5 shuffles instead of 5N. Lane l ends with value l >> (5 - log2 N).
+template <int N>
+__device__ __forceinline__ float multi_warp_sum(float (&v)[N], int lane)
+{
+    static_assert(N >= 1 && N <= 32 && (N & (N - 1)) == 0, "a power of two up to 32");
+    #pragma unroll
+    for (int o = 16, cnt = N; o > 0; o >>= 1)
+    {
+        if (cnt > 1)
+        {
+            const int half = cnt / 2;
+            const bool upper = (lane & o) != 0;
+            #pragma unroll
+            for (int i = 0; i < half; i++)
+            {
+                const float send = upper ? v[i] : v[i + half];
+                const float keep = upper ? v[i + half] : v[i];
+                v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            }
+            cnt = half;
+        }
+        else
+        {
+            v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+        }
+    }
+    return v[0];
+}
+
+__host__ __device__ constexpr int pow2_at_least(int x) { return x <= 1 ? 1 : x <= 2 ? 2 : x <= 4 ? 4 : x <= 8 ? 8 : x <= 16 ? 16 : 32; }
+__host__ __device__ constexpr int log2_of(int x) { return x <= 1 ? 0 : 1 + log2_of(x / 2); }
+// Warps a block and output rows a warp (measured on an RTX 5090 over k = 512-4096).
+__host__ __device__ constexpr int gemv_sx_warps(int R, int split, bool glu) { return !glu && (R >= 5 || (R == 4 && split > 1)) ? 16 : 8; }
+__host__ __device__ constexpr int gemv_sx_rw(int R, int split, bool glu) { return split > 1 && R >= 2 && R <= 4 && !glu ? 4 : 2; }
+constexpr int kGemvSxSmem = 96 * 1024;   // x of R rows, R·k f32s; past it gemv_kernel runs
+int gGemvSharedX = -1;   // -1: AMQE_GEMV_SHARED_X decides (0 turns it off); amqe_set_shared_x sets it
+
+template <typename WT, int R, int SPLIT, bool RMS, bool GLU>
+__global__ void __launch_bounds__(gemv_sx_warps(R, SPLIT, GLU) * 32) gemv_sx_kernel(GemvArgs a)
+{
+    static_assert(WTraits<WT>::fp4, "4-bit weights");
+    constexpr int WARPS = gemv_sx_warps(R, SPLIT, GLU);
+    constexpr int RW = gemv_sx_rw(R, SPLIT, GLU);
+    constexpr int GROUP = WARPS / SPLIT * RW;
+    constexpr int S = GLU ? 2 : 1;
+    constexpr int RP = pow2_at_least(R);
+    constexpr int NV = RW * S * RP;          // the partial sums a warp reduces: (s, q, r) at (s·RW + q)·RP + r
+    static_assert(NV <= 32, "at most a value a lane");
+    constexpr int LOGN = log2_of(NV);
+    constexpr int E = 32;                    // elements a lane takes a step (16 bytes)
+    constexpr int STEP = 32 * E * SPLIT;
+    constexpr int BLOCK = WTraits<WT>::block;
+    extern __shared__ float4 xs4[];          // [R][k / 4], each row's float4s swizzled
+    __shared__ float part[SPLIT > 1 ? WARPS : 1][NV];
+    __shared__ float partSs[SPLIT > 1 ? WARPS : 1][RP];
+    const unsigned char* Wb = static_cast<const unsigned char*>(a.w);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int sub = warp % SPLIT, slot = warp / SPLIT;
+    const int k = a.k, k4 = k >> 2;
+    const int groups = (a.n + GROUP - 1) / GROUP;
+    pdl_trigger();
+    if (a.prefetch)
+    {
+        // The weights are never written: pull this block's first rows into L2
+        // while the kernel before is still finishing.
+        const long long rowBytes = WTraits<WT>::rowBytes(k);
+        const int jb0 = blockIdx.x * GROUP + slot * RW;
+        for (int q = 0; q < RW; q++)
+        {
+            const int j = jb0 + q;
+            if (j >= a.n) break;
+            for (int s0 = 0; s0 < S; s0++)
+            {
+                const char* row = static_cast<const char*>(a.w) + (long long)(s0 == 0 ? j : a.n + j) * rowBytes;
+                for (long long off = (long long)(sub * 32 + lane) * 128; off < rowBytes; off += 128LL * 32 * SPLIT)
+                    AMQL_PREFETCH_L2(row + off);
+            }
+        }
+    }
+    long long rowBase[RW][S];
+    bool live[RW];
+    uint4 pk[RW][S];
+    unsigned int sb[RW][S];   // the run's block-scale bytes: two (NVFP4, 16 elements each) or one (MXFP4)
+    auto rowsAt = [&](int jb)
+    {
+        #pragma unroll
+        for (int q = 0; q < RW; q++)
+        {
+            live[q] = jb + q < a.n;
+            #pragma unroll
+            for (int s = 0; s < S; s++) rowBase[q][s] = (long long)(s == 0 ? jb + q : a.n + jb + q) * k;
+        }
+    };
+    auto fetch = [&](int c, uint4 (&p)[RW][S], unsigned int (&b)[RW][S])
+    {
+        #pragma unroll
+        for (int q = 0; q < RW; q++)
+            #pragma unroll
+            for (int s = 0; s < S; s++)
+            {
+                if (live[q] && c < k)
+                {
+                    const long long idx = rowBase[q][s] + c;
+                    p[q][s] = __ldg(reinterpret_cast<const uint4*>(Wb + (idx >> 1)));
+                    if (BLOCK == 16) b[q][s] = (unsigned int)__ldg(a.wScales + (idx >> 4)) | ((unsigned int)__ldg(a.wScales + (idx >> 4) + 1) << 8);
+                    else b[q][s] = __ldg(a.wScales + (idx >> 5));
+                }
+                else
+                {
+                    p[q][s] = make_uint4(0, 0, 0, 0);
+                    b[q][s] = 0;
+                }
+            }
+    };
+    const int cFirst = (sub * 32 + lane) * E;
+    if (blockIdx.x < groups)
+    {
+        rowsAt(blockIdx.x * GROUP + slot * RW);
+        fetch(cFirst, pk, sb);
+    }
+    pdl_wait();
+    // x into shared memory: float4 u of a row at u ^ ((u >> 3) & 7), so the
+    // lanes of a warp (eight float4s apart) read eight distinct bank quads.
+    for (int i = threadIdx.x; i < R * k4; i += blockDim.x)
+    {
+        const int r = i / k4, u = i - r * k4;
+        xs4[r * k4 + (u ^ ((u >> 3) & 7))] = *reinterpret_cast<const float4*>(a.x + (long long)r * a.ldx + 4 * u);
+    }
+    __syncthreads();
+    const float* gw = a.normW;
+    const float off = a.normOff;
+    for (int grp = blockIdx.x; grp < groups; grp += gridDim.x)
+    {
+        const int jb = grp * GROUP + slot * RW;
+        if (grp != blockIdx.x)
+        {
+            rowsAt(jb);
+            fetch(cFirst, pk, sb);
+        }
+        float acc[RW][S][R];
+        float ssq[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) ssq[r] = 0.f;
+        #pragma unroll
+        for (int q = 0; q < RW; q++)
+            #pragma unroll
+            for (int s = 0; s < S; s++)
+                #pragma unroll
+                for (int r = 0; r < R; r++) acc[q][s][r] = 0.f;
+        for (int c0 = cFirst; c0 < k; c0 += STEP)
+        {
+            uint4 nk[RW][S];
+            unsigned int nb[RW][S];
+            fetch(c0 + STEP, nk, nb);
+            #pragma unroll
+            for (int g = 0; g < E / 8; g++)
+            {
+                const int c = c0 + 8 * g;
+                float4 g0 = make_float4(1.f, 1.f, 1.f, 1.f), g1 = g0;
+                if (RMS)
+                {
+                    g0 = *reinterpret_cast<const float4*>(gw + c);
+                    g1 = *reinterpret_cast<const float4*>(gw + c + 4);
+                    g0.x += off; g0.y += off; g0.z += off; g0.w += off;
+                    g1.x += off; g1.y += off; g1.z += off; g1.w += off;
+                }
+                const int u0 = c >> 2, u1 = u0 + 1;
+                float4 xr0[R], xr1[R];
+                #pragma unroll
+                for (int r = 0; r < R; r++)
+                {
+                    float4 x0 = xs4[r * k4 + (u0 ^ ((u0 >> 3) & 7))];
+                    float4 x1 = xs4[r * k4 + (u1 ^ ((u1 >> 3) & 7))];
+                    if (RMS)
+                    {
+                        float t = ssq[r];
+                        t = fmaf(x0.x, x0.x, t); t = fmaf(x0.y, x0.y, t); t = fmaf(x0.z, x0.z, t); t = fmaf(x0.w, x0.w, t);
+                        t = fmaf(x1.x, x1.x, t); t = fmaf(x1.y, x1.y, t); t = fmaf(x1.z, x1.z, t); t = fmaf(x1.w, x1.w, t);
+                        ssq[r] = t;
+                        x0.x *= g0.x; x0.y *= g0.y; x0.z *= g0.z; x0.w *= g0.w;
+                        x1.x *= g1.x; x1.y *= g1.y; x1.z *= g1.z; x1.w *= g1.w;
+                    }
+                    xr0[r] = x0; xr1[r] = x1;
+                }
+                #pragma unroll
+                for (int q = 0; q < RW; q++)
+                    #pragma unroll
+                    for (int s = 0; s < S; s++)
+                    {
+                        const unsigned int word = g == 0 ? pk[q][s].x : g == 1 ? pk[q][s].y : g == 2 ? pk[q][s].z : pk[q][s].w;
+                        float wv[8];
+                        decode8_e2m1(word, wv);
+                        const unsigned char sbyte = BLOCK == 16 ? (unsigned char)(sb[q][s] >> (g < 2 ? 0 : 8)) : (unsigned char)sb[q][s];
+                        const float gsc = live[q] ? (BLOCK == 16 ? e4m3_value(sbyte) : e8m0_value(sbyte)) : 0.f;
+                        #pragma unroll
+                        for (int r = 0; r < R; r++)
+                        {
+                            const float4 x0 = xr0[r], x1 = xr1[r];
+                            float t = wv[0] * x0.x;
+                            t = fmaf(wv[1], x0.y, t);
+                            t = fmaf(wv[2], x0.z, t); t = fmaf(wv[3], x0.w, t);
+                            t = fmaf(wv[4], x1.x, t); t = fmaf(wv[5], x1.y, t);
+                            t = fmaf(wv[6], x1.z, t); t = fmaf(wv[7], x1.w, t);
+                            acc[q][s][r] = fmaf(gsc, t, acc[q][s][r]);
+                        }
+                    }
+            }
+            #pragma unroll
+            for (int q = 0; q < RW; q++)
+                #pragma unroll
+                for (int s = 0; s < S; s++) { pk[q][s] = nk[q][s]; sb[q][s] = nb[q][s]; }
+        }
+        float v[NV];
+        #pragma unroll
+        for (int s = 0; s < S; s++)
+            #pragma unroll
+            for (int q = 0; q < RW; q++)
+                #pragma unroll
+                for (int r = 0; r < RP; r++) v[(s * RW + q) * RP + r] = r < R ? acc[q][s][r] : 0.f;
+        float mine = multi_warp_sum<NV>(v, lane);
+        const int idx = lane >> (5 - LOGN);
+        const bool holder = (lane & ((32 >> LOGN) - 1)) == 0;
+        if (RMS)
+            #pragma unroll
+            for (int r = 0; r < R; r++) ssq[r] = warp_sum(ssq[r]);
+        if (SPLIT > 1)
+        {
+            if (holder) part[warp][idx] = mine;
+            if (RMS && lane == 0)
+                #pragma unroll
+                for (int r = 0; r < R; r++) partSs[warp][r] = ssq[r];
+            __syncthreads();
+            if (sub == 0)
+            {
+                #pragma unroll
+                for (int t = 1; t < SPLIT; t++)
+                {
+                    mine += part[warp + t][idx];
+                    if (RMS)
+                        #pragma unroll
+                        for (int r = 0; r < R; r++) ssq[r] += partSs[warp + t][r];
+                }
+            }
+            __syncthreads();
+        }
+        // A gated output's up sum is NV / 2 values on: 16 lanes on.
+        const float up = GLU ? __shfl_down_sync(0xffffffffu, mine, 16) : 0.f;
+        if (sub == 0 && holder && idx < RW * RP)
+        {
+            const int q = idx / RP, r = idx % RP;
+            const int j = jb + q;
+            if (r < R && j < a.n)
+            {
+                float inv = 1.f;
+                if (RMS)
+                {
+                    float sr = 0.f;
+                    #pragma unroll
+                    for (int rr = 0; rr < R; rr++) if (rr == r) sr = ssq[rr];
+                    inv = rsqrtf(sr / k + a.normEps);
+                }
+                float g = mine * inv, u = up * inv;
+                if (a.rowScale) { g *= a.rowScale[j]; if (GLU) u *= a.rowScale[a.n + j]; }
+                float val;
+                if (GLU)
+                {
+                    if (a.bias) { g += a.bias[j]; u += a.bias[a.n + j]; }
+                    val = activate(g, a.act) * u;
+                }
+                else
+                {
+                    val = g;
+                    if (a.bias) val += a.bias[j];
+                    val = activate(val, a.act);
+                }
+                if (a.residual) val = a.residual[(long long)r * a.ldr + j] + a.resScale * val;
+                a.y[(long long)r * a.ldy + j] = val;
+            }
+        }
+    }
+}
+
+template <typename WT, int R, int SPLIT, bool RMS, bool GLU>
+static void launch_gemv_sx_kernel(Engine* e, const GemvArgs& a, size_t smem)
+{
+    auto kernel = gemv_sx_kernel<WT, R, SPLIT, RMS, GLU>;
+    static bool sized = false;
+    if (!sized)
+    {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kGemvSxSmem);
+        sized = true;
+    }
+    constexpr int warps = gemv_sx_warps(R, SPLIT, GLU);
+    constexpr int group = warps / SPLIT * gemv_sx_rw(R, SPLIT, GLU);
+    const long long groups = ((long long)a.n + group - 1) / group;
+    // A wide matrix (a head) loops its blocks over rows rather than staging x for each.
+    const long long cap = (long long)sm_count() * (warps == 16 ? 4 : 8);
+    launch(kernel, (int)(groups < cap ? groups : cap), warps * 32, smem, e->stream, a);
+}
+
+template <typename WT, int SPLIT, bool RMS, bool GLU>
+static void launch_gemv_sx_rows(Engine* e, const GemvArgs& a, int rows, size_t smem)
+{
+    switch (rows)
+    {
+        case 1: launch_gemv_sx_kernel<WT, 1, SPLIT, RMS, GLU>(e, a, smem); break;
+        case 2: launch_gemv_sx_kernel<WT, 2, SPLIT, RMS, GLU>(e, a, smem); break;
+        case 3: launch_gemv_sx_kernel<WT, 3, SPLIT, RMS, GLU>(e, a, smem); break;
+        case 4: launch_gemv_sx_kernel<WT, 4, SPLIT, RMS, GLU>(e, a, smem); break;
+        case 5: launch_gemv_sx_kernel<WT, 5, SPLIT, RMS, GLU>(e, a, smem); break;
+        case 6: launch_gemv_sx_kernel<WT, 6, SPLIT, RMS, GLU>(e, a, smem); break;
+        case 7: launch_gemv_sx_kernel<WT, 7, SPLIT, RMS, GLU>(e, a, smem); break;
+        default: launch_gemv_sx_kernel<WT, 8, SPLIT, RMS, GLU>(e, a, smem); break;
+    }
+}
+
+/// The shared-x 4-bit GEMV when it takes this product (NVFP4 weights; split 1, 2
+/// or 4; an RMS norm without a bias or none; x of the rows within the shared
+/// memory it may have): true when launched.
+template <typename WT>
+static bool launch_gemv_sx(Engine* e, const GemvArgs& a, int rows, int split, bool rmsNorm)
+{
+    if constexpr (!std::is_same<WT, Fp4Nv>::value) return false;
+    else
+    {
+        if (gGemvSharedX < 0) { const char* v = getenv("AMQE_GEMV_SHARED_X"); gGemvSharedX = v && v[0] == '0' ? 0 : 1; }
+        if (gGemvSharedX != 1 || rows < 1 || rows > 8) return false;
+        if (a.normW && !rmsNorm) return false;
+        if ((a.k & 31) != 0 || (a.ldx & 3) != 0 || (reinterpret_cast<uintptr_t>(a.x) & 15) != 0) return false;
+        const size_t smem = (size_t)rows * a.k * sizeof(float);
+        if (smem > (size_t)kGemvSxSmem) return false;
+        const bool glu = a.glu != 0;
+#define GEMV_SX(SP) \
+        if (rmsNorm) { if (glu) launch_gemv_sx_rows<WT, SP, true, true>(e, a, rows, smem); else launch_gemv_sx_rows<WT, SP, true, false>(e, a, rows, smem); } \
+        else { if (glu) launch_gemv_sx_rows<WT, SP, false, true>(e, a, rows, smem); else launch_gemv_sx_rows<WT, SP, false, false>(e, a, rows, smem); }
+        switch (split)
+        {
+            case 1: GEMV_SX(1) break;
+            case 2: GEMV_SX(2) break;
+            case 4: GEMV_SX(4) break;
+            default: return false;
+        }
+#undef GEMV_SX
+        return true;
+    }
+}
+
 // Output rows per warp for 3+ activation rows: 2, or 4 from 6 rows (measured on
 // Qwen3.5 0.8B, RTX 5090); AMQE_GEMV_RW=1, 2 or 4 fixes it. Each output keeps
 // its own accumulation order, so the values do not depend on it.
@@ -703,6 +1067,7 @@ static int launch_gemv(Engine* e, const GemvArgs& a, int rows)
     // over rows instead. The RMS path is bounded too, more loosely, so the
     // head's ~60k row groups do not each re-read x and the norm weights.
     bool rmsNorm = a.normW && a.normKind == 0 && !a.normBias;
+    if (launch_gemv_sx<WT>(e, a, rows, split, rmsNorm)) return ok(cudaGetLastError());
     bool staged = a.normW && !rmsNorm;
     long long cap = staged ? (long long)gSms * perSm : (rmsNorm ? (long long)gSms * 8 : groups);
     int blocks = (int)(groups < cap ? groups : cap);
