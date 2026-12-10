@@ -200,7 +200,24 @@ and the cache-reading drafter use, so a draft call is one graph launch once reco
   identical drafts, draft shares to the bit and accepted rows, on a single-stream MTP layer and
   the multi-stream drafter.
 
-Timings on the real model: to be measured.
+Timings on the real model (Qwen4-35B-A3B NVFP4, RTX 5090, `bench --prompt-tokens 512 --text
+corpus.txt --draft N`, `AMQL_NGRAM_FORMAT=q8`, one session, `AMQL_DRAFT_GRAPHS=0` against on, the
+shared-x kernels on in both):
+
+| | recorded off | recorded on |
+|---|---|---|
+| a draft call, 1 / 2 drafts (128 steps) | 0.57 / 0.93 ms | 0.53 / 0.81 ms |
+| draft 1, 128 steps | 220.4 tok/s | 231.4 tok/s |
+| draft 2, 128 steps | 195.6 tok/s | 176.5 tok/s |
+| draft auto, 128 steps | 217.0 tok/s | 227.8 tok/s |
+| draft 1 / 2 / auto, 640 steps | 249.8 / 251.2 / 255.9 tok/s | 259.2 / 251.1 / 267.5 tok/s |
+
+Every run gave plain decode's tokens. Recording costs a one-off per sequence and key (a capture
+of the drafter's layer, tens of ms in all): the two-draft run pays ~70 ms of it, which a
+128-token reply does not earn back and a 640-token one only just does. Paced drafting, which
+is what the server runs, gains 4-5% at both lengths. A reply too short to repay the recording
+is the case `AMQL_DRAFT_GRAPHS=0` is for; why the two-draft run pays more than the one- and
+three-draft runs was not found.
 
 ## Risks / limits
 
