@@ -138,7 +138,15 @@ public sealed partial class GpuEngine : IDisposable
     public int DraftVocab
     {
         get => _draftVocab;
-        set => _draftVocab = Math.Clamp(value, 1, _vocab);
+        set
+        {
+            int rows = Math.Clamp(value, 1, _vocab);
+            if (rows != _draftVocab)
+            {
+                _draftVocab = rows;
+                DropPasses();   // a recorded draft run holds the head's row count
+            }
+        }
     }
 
     private int _draftVocab = int.TryParse(Environment.GetEnvironmentVariable("AMQL_MTP_VOCAB"), out int dv) && dv > 0 ? dv : 32768;
@@ -815,7 +823,7 @@ public sealed partial class GpuEngine : IDisposable
         if (seq.Extended != extended)
         {
             seq.Extended = extended;
-            if (_graphFor is not null && _graphFor.Contains(seq))
+            if ((_graphFor is not null && _graphFor.Contains(seq)) || ReferenceEquals(_passesFor, seq))
             {
                 _graphReady = false;   // a captured graph holds the frequencies' address
             }
@@ -1290,7 +1298,7 @@ public sealed partial class GpuEngine : IDisposable
             Free(seq.MtpV);
             seq.MtpK = seq.MtpV = IntPtr.Zero;
         }
-        if (_graphFor is not null && _graphFor.Contains(seq))
+        if ((_graphFor is not null && _graphFor.Contains(seq)) || ReferenceEquals(_passesFor, seq))
         {
             _graphReady = false;
         }
@@ -2050,7 +2058,12 @@ public sealed partial class GpuEngine : IDisposable
             }
             seq.Position = seq.VerifyFrom + rows;
         }
-        if (_drafter is not null || (_mtp is not null && seq.MtpValid))
+        if (_drafter is null && _mtp is not null && seq.MtpValid && ReplaysMtp && seq.VerifySegStart == 0 && seq.VerifyFrom > 0)
+        {
+            // A lone verify's rows (or a segmented verify's first sequence's, at the same offsets).
+            Pass(seq, rows + MtpCatchUpKeys, () => MtpCatchUpRun(seq, rows), onRepeat: true);
+        }
+        else if (_drafter is not null || (_mtp is not null && seq.MtpValid))
         {
             CatchUp(seq, seq.VerifyFrom, rows);
         }
@@ -2187,6 +2200,11 @@ public sealed partial class GpuEngine : IDisposable
                 Pass(seq, count + 32, () => DraftShared(seq, count));
             }
         }
+        else if (ReplaysMtp)
+        {
+            Marshal.WriteInt32(_hostDrafts, DraftTokenAt, token);   // copied in by the pass
+            Pass(seq, count + MtpDraftKeys, () => MtpDraftRun(seq, count), onRepeat: true);
+        }
         else
         {
             Check(Native.amqe_set_int(_engine, _mtpTok, token), "draft");
@@ -2243,6 +2261,76 @@ public sealed partial class GpuEngine : IDisposable
         Check(Native.amqe_copy_async(_engine, seq.MtpPending, hfin + (nint)((long)(rows - 1) * MtpWidth * 4), (nuint)(MtpWidth * 4), 3), "mtp");
     }
 
+    /// <summary>Whether the MTP drafter's draft runs and its catch-ups after an <see cref="Accept"/>
+    /// are recorded once per sequence and count and replayed as one launch
+    /// (<c>AMQL_DRAFT_GRAPHS=0</c> launches every kernel of them each time, as before).</summary>
+    public bool DraftGraphs
+    {
+        get;
+        set
+        {
+            if (field != value)
+            {
+                field = value;
+                DropPasses();
+            }
+        }
+    } = Environment.GetEnvironmentVariable("AMQL_DRAFT_GRAPHS")?.Trim() is not "0";
+
+    /// <summary>Whether the MTP drafter's runs go through <see cref="Pass"/>: not where the host
+    /// takes part mid-run (a distributed coordinator's lookups and links, an n-gram table read
+    /// on the host), nor under a probe or tap that reads the device as the pass runs.</summary>
+    private bool ReplaysMtp => DraftGraphs && _mtp is not null && _embed is not null && _shard is null && !NgramOnHost &&
+        SelectionProbe is null && QueryProbe is null && BlockListProbe is null && ResidualTap is null && MixerInputTap is null &&
+        _massOut == IntPtr.Zero && _gramLayer < 0;
+
+    /// <summary>The drafter's position block from the sequence's, on the device: its position
+    /// <paramref name="by"/> from the sequence's, and (the multi-stream drafter) its rotary offset.
+    /// What <see cref="MtpPass"/> otherwise writes from the host, so a recorded run reads the
+    /// position the sequence stands at when it is replayed.</summary>
+    private void MtpPositionFromSequence(GpuSequence seq, int by)
+    {
+        Check(Native.amqe_copy_async(_engine, seq.MtpPos, seq.Pos, 4, 3), "mtp position");
+        Check(Native.amqe_advance(_engine, seq.MtpPos, by), "mtp position");
+        if (_mtp!.Streams)
+        {
+            Check(Native.amqe_copy_async(_engine, seq.MtpPos + 12, seq.Pos + 12, 4, 3), "mtp rope offset");
+        }
+    }
+
+    /// <summary><paramref name="count"/> drafts after the token staged at <c>_hostDrafts</c>, with
+    /// every value that changes between calls read on the device: the token copied in from the
+    /// pinned stage, the positions from the sequence's own (see <see cref="Pass"/>).</summary>
+    private void MtpDraftRun(GpuSequence seq, int count)
+    {
+        Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);   // as a decode-sized pass sets it, whatever ran last
+        Check(Native.amqe_copy_async(_engine, _mtpTok, _hostDrafts + DraftTokenAt, 4, 1), "draft");
+        MtpPositionFromSequence(seq, -1);   // the first draft pairs at the sequence's last position
+        for (int i = 0; i < count; i++)
+        {
+            if (i > 0)
+            {
+                Check(Native.amqe_advance(_engine, seq.MtpPos, 1), "mtp position");
+            }
+            MtpPass(seq, 1, _mtpTok + i * 4, i == 0 ? seq.MtpPending : _mtpH, IntPtr.Zero, seq.Position - 1 + i,
+                draftTo: _drafts + i * 4, nextToken: _mtpTok + (i + 1) * 4, posOnDevice: true);
+        }
+    }
+
+    /// <summary><see cref="CatchUp"/> after <see cref="Accept"/> kept <paramref name="rows"/> rows
+    /// of a verify whose rows start at <c>_tokens</c> and <c>_hfin</c>: the sequence's position on
+    /// the device already stands after them, so the drafter's first pair sits rows + 1 before it.</summary>
+    private void MtpCatchUpRun(GpuSequence seq, int rows)
+    {
+        Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
+        if (_mtp!.Layer is not null)
+        {
+            MtpPositionFromSequence(seq, -(rows + 1));
+            MtpPass(seq, rows, _tokens, seq.MtpPending, _hfin, seq.VerifyFrom - 1, posOnDevice: true);
+        }
+        Check(Native.amqe_copy_async(_engine, seq.MtpPending, _hfin + (nint)((long)(rows - 1) * MtpWidth * 4), (nuint)(MtpWidth * 4), 3), "mtp");
+    }
+
     /// <summary>One drafter pass over <paramref name="rows"/> pairs at
     /// positions <paramref name="pos"/>..: row r pairs the token at
     /// <paramref name="tokens"/>[r] with a hidden state, <paramref name="hidden0"/>
@@ -2252,13 +2340,20 @@ public sealed partial class GpuEngine : IDisposable
     /// its normed hidden state to <c>_mtpH</c>.</summary>
     /// <param name="hostTokens">The tokens on the host, for a distributed coordinator that looks
     /// the embedding up there (zero: read back from <paramref name="tokens"/> when needed).</param>
+    /// <param name="posOnDevice">The drafter's position block already holds <paramref name="pos"/>
+    /// (<see cref="MtpPositionFromSequence"/>): nothing is written from the host, and <paramref name="pos"/>
+    /// is only the host's note of it, which passes of up to 8 rows do not read.</param>
     private void MtpPass(GpuSequence seq, int rows, IntPtr tokens, IntPtr hidden0, IntPtr hiddenRest, int pos,
-        IntPtr draftTo = default, IntPtr nextToken = default, IntPtr hostTokens = default)
+        IntPtr draftTo = default, IntPtr nextToken = default, IntPtr hostTokens = default, bool posOnDevice = false)
     {
         var m = _mtp!;
+        if (posOnDevice && rows > MaxDrafts + 1)
+        {
+            throw new InvalidOperationException($"a drafter pass of {rows} rows reads its position on the host");
+        }
         if (m.Streams)
         {
-            MtpStreamsPass(m, seq, rows, tokens, hidden0, hiddenRest, pos, draftTo, nextToken, hostTokens);
+            MtpStreamsPass(m, seq, rows, tokens, hidden0, hiddenRest, pos, draftTo, nextToken, hostTokens, posOnDevice);
             return;
         }
         int h = _hidden;
@@ -2274,7 +2369,10 @@ public sealed partial class GpuEngine : IDisposable
         Linear(m.Fc!, _cat, (int)ld, rows, _x, h, IntPtr.Zero);
         if (m.Layer is not null)
         {
-            Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
+            if (!posOnDevice)
+            {
+                Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
+            }
             Layer(m.Layer, -1, new[] { seq }, rows, new KvTarget(seq.MtpK, seq.MtpV, seq.MtpPos, pos), snap: false);
         }
         if (draftTo != IntPtr.Zero)
@@ -2292,7 +2390,7 @@ public sealed partial class GpuEngine : IDisposable
     /// A draft keeps the last row's streams in <c>_mtpH</c> for the next and reads them through the
     /// drafter's mixer into <c>_mtpRead</c> for the head.</summary>
     private void MtpStreamsPass(MtpDevice m, GpuSequence seq, int rows, IntPtr tokens, IntPtr hidden0, IntPtr hiddenRest, int pos,
-        IntPtr draftTo, IntPtr nextToken, IntPtr hostTokens)
+        IntPtr draftTo, IntPtr nextToken, IntPtr hostTokens, bool posOnDevice)
     {
         int h = _hidden, w = _resWidth;
         IntPtr normedEmbed = _cat, normedStreams = _cat + (nint)((long)rows * h * 4), embed = normedStreams + (nint)((long)rows * w * 4);
@@ -2308,8 +2406,11 @@ public sealed partial class GpuEngine : IDisposable
         // Every stream of every row through the same projection: [rows x streams] rows of hidden.
         Linear(m.FcHidden!, normedStreams, h, rows * _streams, _x, h, IntPtr.Zero, what: "mtp hidden");
         Check(Native.amqe_hyper_write(_engine, _x, w, embed, _mtpOnes, rows, _streams, h), "mtp streams");
-        Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
-        Check(Native.amqe_set_int(_engine, seq.MtpPos + 12, seq.RopeDelta), "mtp rope offset");
+        if (!posOnDevice)
+        {
+            Check(Native.amqe_set_int(_engine, seq.MtpPos, pos), "mtp position");
+            Check(Native.amqe_set_int(_engine, seq.MtpPos + 12, seq.RopeDelta), "mtp rope offset");
+        }
         Layer(m.Layer!, -1, new[] { seq }, rows, new KvTarget(seq.MtpK, seq.MtpV, seq.MtpPos, pos, seq.MtpIxKeys, seq.MtpIxBlocks), snap: false);
         if (draftTo != IntPtr.Zero)
         {

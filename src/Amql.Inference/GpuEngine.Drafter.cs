@@ -97,13 +97,26 @@ public sealed partial class GpuEngine
     /// <summary>The most drafts a step that pay with the drafter there is.</summary>
     public int DraftsThatPay => _drafter is not null ? 4 : 3;
 
-    // Passes captured for one sequence, by what they do: verifies of n rows, runs of n drafts.
+    // Passes captured for one sequence, by what they do (the key): verifies of n rows (n, and
+    // n + 16 with the drafter's hidden states), runs of n drafts from the drafter that reads the
+    // caches (n + 32), runs of n drafts from the MTP drafter (n + MtpDraftKeys) and its catch-up
+    // over n accepted rows (n + MtpCatchUpKeys).
     private readonly Dictionary<int, IntPtr> _passes = new();
+    // Keys run once, uncaptured, since the passes were last dropped (see Pass's onRepeat).
+    private readonly HashSet<int> _passesSeen = new();
     private GpuSequence? _passesFor;
 
+    private const int MtpDraftKeys = 40, MtpCatchUpKeys = 48;
+
+    /// <summary>For tests: how many of the MTP drafter's passes are recorded for the present sequence.</summary>
+    internal int RecordedMtpPasses => _passes.Keys.Count(k => k >= MtpDraftKeys);
+
     /// <summary>Runs a pass whose launches depend on nothing but the sequence and the key:
-    /// captured the first time, replayed after.</summary>
-    private void Pass(GpuSequence seq, int key, Action launch)
+    /// captured the first time, replayed after. With <paramref name="onRepeat"/> the first run
+    /// since the passes were last dropped goes uncaptured and the second is captured: a pass that
+    /// is dropped before it comes round again (a batch of sequences drafting in turn, whose
+    /// segmented verify drops the passes every step) never pays for a capture.</summary>
+    private void Pass(GpuSequence seq, int key, Action launch, bool onRepeat = false)
     {
         if (NgramOnHost)
         {
@@ -117,6 +130,11 @@ public sealed partial class GpuEngine
         }
         if (!_passes.TryGetValue(key, out var pass))
         {
+            if (onRepeat && _passesSeen.Add(key))
+            {
+                launch();
+                return;
+            }
             Check(Native.amqe_pass_begin(_engine), "capture");
             try
             {
@@ -137,6 +155,7 @@ public sealed partial class GpuEngine
     private void DropPasses()
     {
         _passesFor = null;
+        _passesSeen?.Clear();
         if (_passes is not { Count: > 0 })
         {
             return;
