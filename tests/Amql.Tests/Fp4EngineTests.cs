@@ -260,6 +260,92 @@ public class Fp4EngineTests : IDisposable
         Assert.Equal(logits[6], engine.Step(new[] { spec }, new[] { tokens[5] })[0]);
     }
 
+    /// <summary>The 4-bit kernels that stage x in shared memory (AMQE_GEMV_SHARED_X,
+    /// AMQE_MOE_SHARED_X), the shared expert beside the routed ones (AMQE_SIDE_SHARED) and
+    /// the dense branch added in the experts' join (AMQE_JOIN_DENSE) change no bit: prompts
+    /// of 1 to 8 rows, steps, and verifies of 1 to 8 rows, each against the paths they
+    /// replace; and every verify row is the step it stands for, with them on.</summary>
+    [Theory]
+    [InlineData("qwen4_exp-gdn-tiny")]
+    [InlineData("qwen2_moe")]
+    [InlineData("qwen3_5-gdn")]
+    public void Shared_X_Kernels_And_The_Shared_Expert_Beside_Change_No_Bit(string family)
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string quantised = Path.Combine(dir.Path, "q");
+        QuantiseContainer.Transform(Encode(dir, family), quantised, Nearest(Fp4Format.Nvfp4));
+        using var container = Vindex3Container.Open(quantised);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var (ids, _) = ArchZooTests.Golden(family);
+        var prompt = Enumerable.Range(0, 19).Select(i => ids[i % ids.Length]).ToArray();
+
+        List<float[]> Run(bool on)
+        {
+            bool beside = GpuEngine.SharedBeside, join = GpuEngine.JoinDense;
+            GpuEngine.SetSharedX(on ? 1 : 0, on ? 1 : 0);
+            GpuEngine.SharedBeside = on;
+            GpuEngine.JoinDense = on;
+            try
+            {
+                using var host = new DecodeSession(plan, store);
+                host.Prefill(new[] { ids[0] });
+                var engine = host.DeviceEngine()!;
+                engine.RowInvariant = true;
+                var outs = new List<float[]>();
+                for (int length = 1; length <= 8; length++)
+                {
+                    var seq = engine.NewSequence();
+                    outs.Add(engine.Prefill(seq, prompt.Take(length).ToArray()));
+                    outs.Add(engine.Step(new[] { seq }, new[] { prompt[length] })[0]);
+                    engine.Release(seq);
+                }
+                var plain = engine.NewSequence();
+                var steps = new List<float[]> { engine.Prefill(plain, prompt) };
+                var tokens = new List<int>();
+                for (int i = 0; i < 8; i++)
+                {
+                    tokens.Add(Sampler.ArgMax(steps[^1]));
+                    steps.Add(engine.Step(new[] { plain }, new[] { tokens[^1] })[0]);
+                }
+                outs.AddRange(steps);
+                for (int rows = 1; rows <= 8; rows++)
+                {
+                    var spec = engine.NewSequence();
+                    engine.Prefill(spec, prompt);
+                    engine.Verify(spec, tokens.Take(rows).ToArray());
+                    for (int r = 0; r < rows; r++)
+                    {
+                        var row = engine.HostLogits(r).ToArray();
+                        Assert.Equal(steps[r + 1], row);   // a verify row is its step
+                        outs.Add(row);
+                    }
+                    engine.Release(spec);
+                }
+                return outs;
+            }
+            finally
+            {
+                GpuEngine.SetSharedX(-1, -1);
+                GpuEngine.SharedBeside = beside;
+                GpuEngine.JoinDense = join;
+            }
+        }
+
+        var off = Run(false);
+        var on = Run(true);
+        Assert.Equal(off.Count, on.Count);
+        for (int i = 0; i < off.Count; i++)
+        {
+            Assert.Equal(off[i], on[i]);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

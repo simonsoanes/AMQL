@@ -3787,6 +3787,17 @@ public sealed partial class GpuEngine : IDisposable
             }
             dense = _branch2;
         }
+        // A decode step's shared expert runs beside the router and the routed experts: it
+        // reads only their input, which nothing on the main stream writes until the join,
+        // and writes only its own scratch (_ffn, _branch2), which they do not touch.
+        bool sharedBeside = moe.SharedGateUp is not null && SharedBeside && rows <= 8 && op.Hybrid is null &&
+                            !gram && _markOn == IntPtr.Zero;
+        if (sharedBeside)
+        {
+            Check(Native.amqe_side_begin(_engine), "side stream");
+            dense = SharedExpert(moe, op, expertsIn, rows);
+            Check(Native.amqe_side_end(_engine), "side stream");
+        }
         var nm = inNorm ?? default;
         Check(Native.amqe_moe_route(_engine, moe.Router.Ptr, moe.Router.Type, op.NumExperts, hidden, op.TopK, routerIn, hidden, rows,
             (float)(op.RouterInputNormEps ?? 0), moe.RouterScale, moe.ExpertScale,
@@ -3807,7 +3818,7 @@ public sealed partial class GpuEngine : IDisposable
             op.NumExperts, hidden, op.ExpertIntermediateSize, op.TopK, moe.Act,
             expertsIn, hidden, rows, _routeIdx, _routeW, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out int mixed), "experts");
         int slots = mixed != 0 ? 0 : op.TopK;
-        if (beside)
+        if (beside || sharedBeside)
         {
             Check(Native.amqe_side_join(_engine), "side stream");
         }
@@ -3817,20 +3828,9 @@ public sealed partial class GpuEngine : IDisposable
             ExpertGrams(moe, expertsIn, rows);
         }
 
-        if (moe.SharedGateUp is not null)
+        if (moe.SharedGateUp is not null && !sharedBeside)
         {
-            // Every token also passes through the shared expert, scaled by
-            // sigmoid(gate·x) where the layer carries that gate; it joins the
-            // mixture as the dense FFN beside the experts does.
-            int sInter = op.SharedExpert!.IntermediateSize;
-            Linear(moe.SharedGateUp, expertsIn, hidden, rows, _ffn, sInter, moe.SharedUpBias,
-                act: moe.SharedAct, glu: moe.SharedGated, n: sInter, what: "shared up");
-            Linear(moe.SharedDown!, _ffn, sInter, rows, _branch2, hidden, moe.SharedDownBias, what: "shared down");
-            if (moe.SharedGateW != IntPtr.Zero)
-            {
-                Check(Native.amqe_gate_rows(_engine, _branch2, moe.SharedGateW, expertsIn, rows, hidden), "shared gate");
-            }
-            dense = _branch2;
+            dense = SharedExpert(moe, op, expertsIn, rows);
         }
 
         // The mixture, the norms around it and the residual, in one pass where every
@@ -3847,14 +3847,17 @@ public sealed partial class GpuEngine : IDisposable
                 _x, residualScale, l.OutScale, 0), "experts join");
             return;
         }
-        // Any other norm: the mixture alone, and the norms as they are.
-        Check(Native.amqe_moe_finish(_engine, _moeSlots, _routeW, slots, hidden, rows, IntPtr.Zero,
+        // Any other norm: the mixture alone, and the norms as they are. With neither the
+        // mixture nor the dense branch normed, the join adds the dense branch itself (the
+        // same single rounding as the add after it).
+        bool joinDense = dense != IntPtr.Zero && moe.RoutedOut is null && moe.DenseOut is null && JoinDense;
+        Check(Native.amqe_moe_finish(_engine, _moeSlots, _routeW, slots, hidden, rows, joinDense ? dense : IntPtr.Zero,
             IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, _branch, 1f, 1f, 1), "experts join");
         if (moe.RoutedOut is { } routedNorm)
         {
             ApplyNorm(routedNorm, _branch, _branch, rows);
         }
-        if (dense != IntPtr.Zero)
+        if (dense != IntPtr.Zero && !joinDense)
         {
             if (moe.DenseOut is { } denseNorm)
             {
@@ -3871,6 +3874,33 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
         JoinResidual(l, _branch, residualScale, rows);
+    }
+
+    /// <summary>AMQE_SIDE_SHARED=0: a decode step's shared expert runs after the routed experts,
+    /// not beside them on the side stream. Settable for the parity tests.</summary>
+    internal static bool SharedBeside { get; set; } = Environment.GetEnvironmentVariable("AMQE_SIDE_SHARED") is not "0";
+    /// <summary>AMQE_JOIN_DENSE=0: the dense branch is added to the mixture by its own launch,
+    /// not by the experts' join. Settable for the parity tests.</summary>
+    internal static bool JoinDense { get; set; } = Environment.GetEnvironmentVariable("AMQE_JOIN_DENSE") is not "0";
+
+    /// <summary>The x-in-shared-memory 4-bit kernels on (1) or off (0), or as AMQE_GEMV_SHARED_X
+    /// and AMQE_MOE_SHARED_X say (-1): gemv the dense GEMV's, moe the experts'. For the parity tests.</summary>
+    internal static void SetSharedX(int gemv, int moe) => Native.amqe_set_shared_x(gemv, moe);
+
+    /// <summary>The shared expert over <paramref name="input"/> into <c>_branch2</c> (through
+    /// <c>_ffn</c>), scaled by sigmoid(gate·x) where the layer carries that gate; it joins the
+    /// mixture as the dense FFN beside the experts does.</summary>
+    private IntPtr SharedExpert(MoeDevice moe, RoutedFfnOp op, IntPtr input, int rows)
+    {
+        int hidden = _hidden, sInter = op.SharedExpert!.IntermediateSize;
+        Linear(moe.SharedGateUp!, input, hidden, rows, _ffn, sInter, moe.SharedUpBias,
+            act: moe.SharedAct, glu: moe.SharedGated, n: sInter, what: "shared up");
+        Linear(moe.SharedDown!, _ffn, sInter, rows, _branch2, hidden, moe.SharedDownBias, what: "shared down");
+        if (moe.SharedGateW != IntPtr.Zero)
+        {
+            Check(Native.amqe_gate_rows(_engine, _branch2, moe.SharedGateW, input, rows, hidden), "shared gate");
+        }
+        return _branch2;
     }
 
     /// <summary>y = epilogue(x · Wᵀ); with <paramref name="norm"/> the rows of
@@ -4884,6 +4914,7 @@ public sealed partial class GpuEngine : IDisposable
             IntPtr order, IntPtr groups, IntPtr glu, IntPtr slots, out int mixed);
 
         [DllImport(Lib)] public static extern void amqe_set_pdl(int on);
+        [DllImport(Lib)] public static extern void amqe_set_shared_x(int gemv, int moe);
         [DllImport(Lib)] public static extern int amqe_marks_begin(IntPtr e);
         [DllImport(Lib)] public static extern int amqe_mark(IntPtr e);
         [DllImport(Lib)] public static extern int amqe_marks_end(IntPtr e, float[] milliseconds, int most);

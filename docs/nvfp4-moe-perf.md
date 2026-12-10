@@ -406,3 +406,106 @@ slower than 1,024. With the dense cache cut to 1 GB to make room
 512 / 1,024 / 2,048 (4,096 and every pp32000 run from 1,024 up passed a
 29.6 GB guard and were stopped): the dense cache is worth far more than a larger
 chunk here, so trading it for chunk size loses.
+
+## Decode: what a verify row costs, and x in shared memory (2026-12-10)
+
+**Where a verify row's time goes.** An nsys trace (`--cuda-graph-trace=node`) of
+`bench --steps 64 --draft 3`, kernels summed per captured pass (836 kernels each):
+a plain step 5.14 ms, verifies of 1 / 2 / 3 / 4 rows 5.16 / 6.35 / 7.43 / 9.23 ms.
+Per kernel, a 1-row verify against a 4-row one (µs a pass):
+
+| Kernel | 1 row | 4 rows | Growth |
+|---|---|---|---|
+| FP4 dense GEMV (`gemv_kernel`) | 831 | 2,234 | +1,403 |
+| expert gate/up (`moe_gemv`) | 416 | 1,067 | +651 |
+| block attention | 274 | 763 | +489 |
+| expert down + mix (`moe_mix`) | 514 | 861 | +347 |
+| gated DeltaNet scan | 188 | 525 | +337 |
+| gated read, down | 454 | 747 | +293 |
+| gated read, up | 337 | 617 | +280 |
+| BF16 non-head GEMVs | | | +162 |
+| GDN conv prep | 71 | 140 | +69 |
+
+The BF16 head (~669 µs) and the router stay flat. The largest grower, the FP4
+GEMV, was bound on reading x, not the weights: a lane takes 32 elements (16 bytes
+of weights), so the lanes of a warp read x 128 bytes apart and every float4 load
+of x touched 32 cache lines. Its cost grew with the rows; at 4 rows the GDN input
+projection (12,352 × 2,048) took 40 µs a call against 15 at one row.
+Changing `AMQE_GEMV_RW` did not help (2: verify 6.49 / 7.71 / 9.27 ms against
+6.65 / 7.67 / 9.13; 1: worse, 10.33 ms at 3 drafts), which pointed at x rather
+than the weights.
+
+**What changed.**
+
+- `gemv_sx_kernel` (amql_engine.cu, NVFP4 only, 1 to 8 rows): the activation
+  rows are staged in shared memory, each row's float4 `u` stored at
+  `u ^ ((u >> 3) & 7)` so the lanes hit distinct banks; the first weight fetch is
+  issued before the PDL wait and the next run's weights are fetched while the
+  current one is summed. Every output keeps the old summation order (the same
+  lane columns, the same group-of-8 dot, the same butterfly through a transposed
+  `multi_warp_sum` with the same xor pairs, the same split combine), so the bits
+  are the old kernel's at every row count and the split rule (row invariance
+  included) is unchanged. It declines for other norms, x over 96 KB, odd strides
+  or alignments. `AMQE_GEMV_SHARED_X=0` keeps `gemv_kernel`.
+- `moe_gemv_sx_kernel` and `moe_mix_sx_kernel` (amql_moe.cu, 4-bit experts,
+  decode: one pair a group, no ordering): the pair's x row (gate/up) or the topK
+  GLU rows (down) staged the same way. The mix computes each (slot, output)
+  partial on its lanes as before, then sums the slots in order and reduces the
+  lanes with the same xor tree as `warp_sum`. Bit-exact against the old kernels
+  at the real sizes (256 experts, hidden 2,048, inter 512, top 8) in a
+  microbench at rows 1, 2, 4, 8; mix 12.5 / 13.8 / 19.8 / 31.7 µs to 6.9 / 7.6 /
+  12.5 / 21.1 µs, gate/up 8.9 / 15.5 / 24.6 / 45.6 to 8.0 / 11.5 / 20.2 / 36.9 µs.
+  `AMQE_MOE_SHARED_X=0` keeps the old kernels.
+- The shared expert of a decode step (up to 8 rows, no dense FFN beside the
+  experts) runs on the side stream beside the router and the routed experts and
+  joins before the finish: it reads only the experts' input, written before the
+  fork, and writes only its own scratch. `AMQE_SIDE_SHARED=0` runs it after them.
+  Where neither the mixture nor the dense branch is normed and the finish cannot
+  fuse the norms, the join adds the dense branch itself (the same single add);
+  `AMQE_JOIN_DENSE=0` keeps the separate add. This model takes the fused finish,
+  so that one does not run here.
+
+**The FFN tail fold (task: six launches after the experts): not done.** At one
+row the tail after the routed experts is shared up 5.2 µs, shared down 3.2,
+`gate_rows` 2.0, `moe_finish` 1.3 (the add and the gated write are already
+inside it on this model); ~4.6 µs of small kernels a layer, ~0.18 ms a step.
+Running the shared expert beside the experts hides most of that instead, with
+no change to any kernel or sum (measured below); a fused shared-expert kernel
+would win little more.
+
+**Results, one session, RTX 5090, `bench --prompt-tokens 512 --steps 128 --text
+corpus.txt`, `AMQL_NGRAM_FORMAT=q8`**, the new DLL against the same DLL with all
+three switches off (the old kernels and order), alternated, best of the runs:
+
+| | Off | On |
+|---|---|---|
+| plain tg128 | 190.7 tok/s (5.24 ms) | 209.9 tok/s (4.76 ms) |
+| draft 0, verify | 5.26 ms | 4.78 ms |
+| draft 1: tok/s, draft / verify | 199.4, 0.61 / 6.44 ms | 222.1, 0.59 / 5.67 ms |
+| draft 2 | 177.2, 0.98 / 7.40 ms | 197.3, 0.98 / 6.49 ms |
+| draft 3 | 148.7, 1.38 / 9.11 ms | 170.8, 1.37 / 7.68 ms |
+| `--batch 4` | 444.4 tok/s (9.00 ms) | 529.9 tok/s (7.55 ms) |
+| batch 2 | 314.3 tok/s | 359.1 tok/s |
+| pp512 | 8,074 tok/s | 8,062 tok/s |
+| pp4096 | 9,456 tok/s | 9,438 tok/s |
+
+A verify row past the first now costs ~0.85-1.2 ms against 0.95-1.7 ms. Every
+draft run decoded 128 of 128 tokens as plain decode; the bench checksums are
+unchanged (pp512 `fbf6212a7efddd33`, pp4096 `149561a8552ce5a6`). Prefill does not
+take these kernels. Single runs per switch, same session: the GEMV alone took
+the 3-draft verify 9.16 to 8.37 ms; the experts' kernels on top, 8.13 to 7.68 ms
+(plain 199.7 to 207.2); the shared expert beside, 7.88 to 7.68 ms (plain 201.1
+to 207.2).
+
+**Tests.** `Fp4EngineTests.Shared_X_Kernels_And_The_Shared_Expert_Beside_Change_No_Bit`
+(qwen3_5-gdn, qwen2_moe, qwen4_exp-gdn-tiny at NVFP4): prompts of 1 to 8 rows,
+steps and verifies of 1 to 8 rows, all switches on against all off bit for bit,
+each verify row equal to its step. The fixtures' expert width (32) is below what
+`moe_mix_sx_kernel` takes, so that kernel is held only by the microbench and by
+the real container's tokens and checksum.
+
+**Not done.** Block attention (+0.49 ms over 3 extra rows) is latency-bound,
+one block a (head, row, split) with a serial pass over the keys, and wants a
+rewrite; the GDN scan's growth is mostly its per-row state snapshots for the
+rewind; the gated read's down and up kernels (+0.57 ms together) are the next
+candidates, untried here (`AMQL_HYPER_RW` not swept).
