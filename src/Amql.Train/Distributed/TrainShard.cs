@@ -53,9 +53,9 @@ public static class TrainShard
     /// <summary>
     /// The planner's settings for training: a weight costs its f32 value, and when it is
     /// trained also its gradient and both AdamW moments (16 bytes an element, 4 when frozen);
-    /// no KV cache. Norms and biases the planner counts at its own fixed 4 bytes an element
-    /// (ShardPlanner.NormBytes and the bias terms), which under-counts a trained one by 12;
-    /// activations are not planned.
+    /// no KV cache. Norms and biases go through the same count (ElementBytesOf): a trained one
+    /// costs its gradient and both moments beside its value, a frozen one its f32 alone.
+    /// Activations are not planned.
     /// </summary>
     public static ShardOptions PlanOptions(OperandStore store, TrainSelection selection) => new()
     {
@@ -77,6 +77,10 @@ public static class TrainShard
             }
             return elements * (selection.Trains(operand.ObjectId + "/" + operand.TensorName) ? 16 : 4);
         },
+        // Norms and biases (and any other small tensor the planner counts at its fixed 4): the
+        // trainer loads and trains every operand the engine reads, so a trained one carries its
+        // gradient and both moments on the device like any weight does.
+        ElementBytesOf = operand => selection.Trains(operand.ObjectId + "/" + operand.TensorName) ? 16 : 4,
     };
 
     /// <summary>The training shard plan over <paramref name="capacities"/> (node 0 the coordinator).</summary>

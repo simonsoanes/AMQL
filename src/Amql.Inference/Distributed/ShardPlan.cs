@@ -141,6 +141,13 @@ public sealed class ShardOptions
     [JsonIgnore]
     public Func<OperandRef, long>? BytesOf { get; init; }
 
+    /// <summary>Bytes an element of a small tensor costs: a norm's weight or bias, a projection's
+    /// bias, a router's scale or the experts' selection bias, which the planner otherwise counts at
+    /// its own fixed 4 (f32). Training supplies one that counts a trained tensor's gradient and both
+    /// AdamW moments beside its value (16 an element); null counts 4, as inference does.</summary>
+    [JsonIgnore]
+    public Func<OperandRef, int>? ElementBytesOf { get; init; }
+
     /// <summary>Device bytes of the drafter the coordinator runs beside the model (an MTP layer's
     /// weights and its own KV cache at the planned context, or a drafter's weights, and their
     /// scratch): a fixed piece of node 0 (docs/tensor-parallel.md, "Built: speculative decoding").</summary>
