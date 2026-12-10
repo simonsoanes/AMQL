@@ -122,6 +122,8 @@ amql-cli encode <model-dir | https://huggingface.co/owner/name | owner/name> --o
 amql-cli bootstrap <model-dir> --source <transformers-src> [--endpoint <url>] [--encode <container-dir>]
 amql-cli download <https://huggingface.co/owner/name | owner/name> [--out <dir>]
 amql-cli verify <container-dir>
+amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--mtp <checkpoint>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…]
+                     (--mtp: the model's own drafter from a later revision of its checkpoint; only that segment is rewritten)
 amql-cli generate <container> --prompt "text" --tokenizer <dir> [--steps N (default: until an end token)] [--patch <file>]
                      [--trace] [--trace-tensors] [--weights f32|bf16|mxfp4]
 amql-cli route <container> <A> <B> --tokenizer <dir> [--top N] [--patch <file>]
