@@ -2690,6 +2690,52 @@ constexpr int SEG_KEYS_DEFAULT = 8192;   // measured: reading 60K-190K on Qwen 3
 static int SEG_KEYS = SEG_KEYS_DEFAULT;   // amqe_set_attention_segments, for tests
 static size_t ROWS_BUDGET = (size_t)1 << 28;   // 1 << 30 read 128K tokens on Qwen 3.5 4B 1.7x slower, and held 1.5 GB more
 
+// The keys and values a prompt's cuBLAS products read, as f32 in the engine's
+// scratch: K, then V, then g - 1 spans of room. The g heads of a group share
+// one K (and one V), passed as a batch at stride 0, and cuBLAS documents a
+// batch's A as lda x m x batchCount. It reads past the one span it is given:
+// measured with cuBLAS 13.3, Kᵀ·Q for g = 2 and 512 keys read between 60 and
+// 64 KB past a 64 KB span (V·P, the queries and the output were not seen to).
+// Read from an f32 cache itself, that ran past the end of a cache whose rows
+// end near its allocation's (a windowed layer's, a full one) and failed with an
+// illegal address wherever nothing was mapped behind it. Here what is read past
+// K is V and the room, and past V the room. An NVFP4 or FP16 cache is widened
+// into the scratch, as before; an f32 one is now copied.
+static int attention_span(Engine* e, const float* kCache, const float* vCache, int from, int n, int kvDim, int d, int g, int exact,
+    const float** kSpan, const float** vSpan)
+{
+    size_t span = (size_t)n * kvDim;
+    size_t need = span * (g + 1);
+    if (need > e->kvWidenElems)
+    {
+        if (e->kvWiden)
+        {
+            cudaStreamSynchronize(e->stream);   // the product before may still read it
+            cudaFree(e->kvWiden);
+        }
+        e->kvWiden = nullptr;
+        e->kvWidenElems = 0;
+        if (cudaMalloc(&e->kvWiden, need * sizeof(float)) != cudaSuccess) return -2;
+        e->kvWidenElems = need;
+    }
+    float* kTo = e->kvWiden;
+    float* vTo = kTo + span;
+    if (e->kvFp4)
+    {
+        int threads = kvDim >= 256 ? 256 : 128;
+        launch(kv4_widen_kernel, n, threads, 0, e->stream, kCache, kTo, from, n, kvDim, d, exact);
+        launch(kv4_widen_kernel, n, threads, 0, e->stream, vCache, vTo, from, n, kvDim, d, exact);
+    }
+    else
+    {
+        cudaMemcpyAsync(kTo, kCache + (long long)from * kvDim, span * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+        cudaMemcpyAsync(vTo, vCache + (long long)from * kvDim, span * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+    }
+    *kSpan = kTo;
+    *vSpan = vTo;
+    return 0;
+}
+
 // amqe_attention_rows for a span of keys too long to hold its scores at once:
 // SEG_KEYS keys at a time, each segment softmaxed against its own maximum and
 // merged into the running output. The scratch is the same size at any context.
@@ -2709,15 +2755,6 @@ static int attention_rows_segmented(Engine* e, const float* q, const float* kCac
         if (cudaMalloc(&e->scores, need * sizeof(float)) != cudaSuccess) return -200;
         e->scoresElems = need;
     }
-    size_t span = (size_t)2 * SEG_KEYS * kvDim;
-    if (e->kvFp4 && span > e->kvWidenElems)
-    {
-        if (e->kvWiden) cudaFree(e->kvWiden);
-        e->kvWiden = nullptr;
-        e->kvWidenElems = 0;
-        if (cudaMalloc(&e->kvWiden, span * sizeof(float)) != cudaSuccess) return -200;
-        e->kvWidenElems = span;
-    }
     float* tmp = e->scores + segScores;
     float* runM = tmp + state * d;
     float* runS = runM + state;
@@ -2729,16 +2766,9 @@ static int attention_rows_segmented(Engine* e, const float* q, const float* kCac
     {
         int n = min(SEG_KEYS, keys - s0);
         int from = kStart + s0;
-        const float* kSpan = kCache + (long long)from * kvDim;
-        const float* vSpan = vCache + (long long)from * kvDim;
-        if (e->kvFp4)
-        {
-            int threads = kvDim >= 256 ? 256 : 128;
-            launch(kv4_widen_kernel, n, threads, 0, e->stream, kCache, e->kvWiden, from, n, kvDim, d, exact);
-            launch(kv4_widen_kernel, n, threads, 0, e->stream, vCache, e->kvWiden + (size_t)n * kvDim, from, n, kvDim, d, exact);
-            kSpan = e->kvWiden;
-            vSpan = e->kvWiden + (size_t)n * kvDim;
-        }
+        const float* kSpan = nullptr;
+        const float* vSpan = nullptr;
+        if (attention_span(e, kCache, vCache, from, n, kvDim, d, g, exact, &kSpan, &vSpan) != 0) return -200;
         long long strideS = (long long)rows * n;
         for (int kh = 0; kh < hkv; kh++)
         {
@@ -2798,26 +2828,10 @@ AMQE_EXPORT int amqe_attention_rows(Engine* e, const float* q, const float* kCac
         if (cudaMalloc(&e->scores, need * sizeof(float)) != cudaSuccess) return -2;
         e->scoresElems = need;
     }
-    // NVFP4 caches: the span is widened to f32 once, then the same GEMMs run over it.
-    const float* kSpan = kCache + (long long)kStart * kvDim;
-    const float* vSpan = vCache + (long long)kStart * kvDim;
-    if (e->kvFp4)
-    {
-        size_t span = (size_t)2 * keys * kvDim;
-        if (span > e->kvWidenElems)
-        {
-            if (e->kvWiden) cudaFree(e->kvWiden);
-            e->kvWiden = nullptr;
-            e->kvWidenElems = 0;
-            if (cudaMalloc(&e->kvWiden, span * sizeof(float)) != cudaSuccess) return -2;
-            e->kvWidenElems = span;
-        }
-        int threads = kvDim >= 256 ? 256 : 128;
-        launch(kv4_widen_kernel, keys, threads, 0, e->stream, kCache, e->kvWiden, kStart, keys, kvDim, d, exact);
-        launch(kv4_widen_kernel, keys, threads, 0, e->stream, vCache, e->kvWiden + (size_t)keys * kvDim, kStart, keys, kvDim, d, exact);
-        kSpan = e->kvWiden;
-        vSpan = e->kvWiden + (size_t)keys * kvDim;
-    }
+    // The span as f32 in the scratch (attention_span), then the GEMMs over it.
+    const float* kSpan = nullptr;
+    const float* vSpan = nullptr;
+    if (attention_span(e, kCache, vCache, kStart, keys, kvDim, d, g, exact, &kSpan, &vSpan) != 0) return -2;
     cublasComputeType_t ct = e->prefillF32 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_FAST_TF32;
     const float one = 1.f, zero = 0.f;
     long long strideS = (long long)rows * keys;

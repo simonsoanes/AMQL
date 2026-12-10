@@ -43,7 +43,7 @@ struct Engine
     const int* ropeAxes = nullptr;
     const signed char* ropePairAxis = nullptr;
     int ropeAxesFirst = 0, ropeAxesCount = 0;
-    float* kvWiden = nullptr;    // prompt attention's f32 copy of an NVFP4 key/value span
+    float* kvWiden = nullptr;    // prompt attention's f32 copy of a key/value span, with room after it (attention_span)
     size_t kvWidenElems = 0;
     // Where one-row attention lands: when set, each decode-path attention adds the
     // share every SPLIT_KEYS-key window takes, summed over heads (amqe_set_attention_mass).
