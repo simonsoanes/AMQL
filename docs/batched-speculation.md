@@ -169,6 +169,39 @@ lowered to 3 GiB. With branches on and
 nothing branched, the copy task ran 284.5 vs 292.5 (about 3%, near noise). Branches stay opt-in
 (default 1); their gain on a real model is unmeasured. They are lossless on the fixtures above.
 
+## Recorded MTP draft and catch-up passes (2026-12-10)
+
+The MTP drafter's draft run (`Draft`, 1 to 7 drafts) and its catch-up after `Accept` (1 to 8
+rows) went through every kernel eagerly: a whole drafter layer per draft, plus the restricted
+head and the device argmax. Both now run through the same `Pass(seq, key, launch)` the verify
+and the cache-reading drafter use, so a draft call is one graph launch once recorded.
+
+- Nothing that changes between calls is baked into a launch. The first draft's token is
+  staged in the pinned `_hostDrafts` and copied in inside the pass; the drafter's position
+  block is copied from the sequence's own (`seq.Pos`, which the verify graph advances and
+  `Accept` resets) and moved with `amqe_advance`: one before it for the first draft, one more
+  per draft, rows + 1 before it for a catch-up. The multi-stream drafter's rotary offset is
+  copied from the sequence's block too. The host position still passed along is read only by
+  prompt-sized (> 8 row) paths, which these passes never take.
+- Keys: drafts `count + 40`, catch-ups `rows + 48` (verifies use n and n + 16, the
+  cache-reading drafter count + 32). They are dropped with every other pass: on a sequence
+  switch, on anything that clears the step's graph (KV growth, snapshots, `Slim`, row
+  invariance), and now also when `DraftVocab` changes, when a sequence's rotary tables switch
+  or its exact rows are laid out again while its passes are recorded.
+- A pass is recorded the second time its key comes round, not the first: batched speculation
+  drafts each sequence in turn and its segmented verify drops the passes every step, so it
+  keeps running eagerly rather than paying for a capture it never replays.
+- Uncaptured as before: prompt catch-ups, a segmented verify's later sequences (their rows sit
+  at other offsets), a distributed coordinator, an n-gram table read on the host, and runs
+  under a probe or tap. `AMQL_DRAFT_GRAPHS=0` (or `GpuEngine.DraftGraphs = false`) turns the
+  recording off.
+- `DraftReplayTests` holds recorded against eager over partial accepts, a mark and rewind, a
+  switch to another sequence and back, and the caches growing after passes were recorded:
+  identical drafts, draft shares to the bit and accepted rows, on a single-stream MTP layer and
+  the multi-stream drafter.
+
+Timings on the real model: to be measured.
+
 ## Risks / limits
 
 - Segmented verify with snapshots is a new combination; the n-gram snapshot fix and
