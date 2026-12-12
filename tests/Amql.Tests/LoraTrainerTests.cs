@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Amql.Cli;
 using Amql.Hf;
 using Amql.Inference;
 using Amql.Merge;
@@ -190,5 +191,112 @@ public class LoraTrainerTests
             Assert.Equal(before.Layers[i].A, empty.Layers[i].A);
             Assert.Equal(before.Layers[i].B, empty.Layers[i].B);
         }
+    }
+
+    /// <summary>The acceptance of docs/ariadne-self-improvement.md S5: train B over A, serve the container with
+    /// A and B as the server composes them, and the losses are the ones the run reported.</summary>
+    [Fact]
+    public void A_Lora_Trained_Over_Another_Served_Beside_It_Gives_The_Reported_Losses()
+    {
+        using var dir = new TempDir();
+        using var container = Vindex3Container.Open(WriteContainer(dir));
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        string aDir = WriteOver(Path.Combine(dir.Path, "a"), plan, store, 13);
+        string bDir = Path.Combine(dir.Path, "b");
+        Directory.CreateDirectory(bDir);
+        var over = TrainedLora.ReadOver(aDir, bDir);
+        var trainedOver = TrainedLora.OverJson(over);
+        var frozen = Factors(over[0]);
+        var train = Examples("t", 4, 0);
+        var eval = Examples("e", 3, 2);
+        var log = new List<JsonElement>();
+        var report = LoraTrainer.Train(container, "target", train, eval,
+            new LoraTrainOptions { Steps = 30, Rank = 4, Layers = new[] { 2, 3 }, LearningRate = 1e-2, GradChecks = 0, EvalEvery = 10, TargetLoss = 0 },
+            entry => log.Add(JsonSerializer.SerializeToElement(entry)), null, over);
+        Assert.Equal(new[] { 2, 3 }, report.Layers.Select(l => l.Layer));
+        Assert.Contains(log, e => e.GetProperty("kind").GetString() == "over");
+        TrainedLora.Save(bDir, report.Layers, container.Index.Model, trainedOver);
+
+        // As a model's settings load them (ModelHost): each folder read under its name, checked, composed at weight 1.
+        var a = LoraAdapter.Load(aDir, "a");
+        var b = LoraAdapter.Load(bDir, "b");
+        a.ValidateAgainst(store);
+        b.ValidateAgainst(store);
+        // No update reached A: its factors as training held them, and as its folder holds them, are as they were read.
+        Assert.Equal(frozen, Factors(over[0]));
+        Assert.Equal(frozen, Factors(a));
+
+        double Served(WeightPatch? patch, IReadOnlyList<LoraExample> examples)
+        {
+            using var session = new DecodeSession(plan, store, patch) { AllowGpuEngine = false };
+            double mean = 0;
+            foreach (var e in examples)
+            {
+                session.Reset();
+                var logits = session.Prefill(e.Prompt);
+                double loss = 0;
+                for (int t = 0; t < e.Completion.Length; t++)
+                {
+                    if (t > 0)
+                        logits = session.Step(e.Completion[t - 1]);
+                    var row = logits.Row(0);
+                    float max = float.NegativeInfinity;
+                    foreach (var v in row)
+                        max = Math.Max(max, v);
+                    double sum = 0;
+                    foreach (var v in row)
+                        sum += Math.Exp(v - max);
+                    loss += max + Math.Log(sum) - row[e.Completion[t]];
+                }
+                mean += loss / e.Completion.Length / examples.Count;
+            }
+            return mean;
+        }
+        var both = LoraAdapter.Compose([(a, 1.0), (b, 1.0)]);
+        double servedTrain = Served(both, train), servedEval = Served(both, eval);
+        double reportedEval = report.EvalAfter.Average(c => c.Loss);
+        // f32 sums in another order (one merged delta, decode step by step): far below what training moves.
+        Assert.True(Math.Abs(servedTrain - report.FinalLoss) <= 1e-5, $"served train loss {servedTrain}, reported final {report.FinalLoss}");
+        Assert.True(Math.Abs(servedEval - reportedEval) <= 1e-5, $"served held-out loss {servedEval}, reported {reportedEval}");
+        Assert.True(report.FinalLoss < report.InitialLoss / 2, $"loss {report.InitialLoss} -> {report.FinalLoss}");
+        // Not vacuous: B served without A gives other losses.
+        double withoutA = Served(LoraAdapter.Compose([(b, 1.0)]), train);
+        Assert.True(Math.Abs(withoutA - report.FinalLoss) > 1e-2, $"B alone {withoutA}, with A {report.FinalLoss}");
+
+        var config = JsonNode.Parse(File.ReadAllText(Path.Combine(bDir, LoraAdapter.ConfigFile)))!.AsObject();
+        var recorded = Assert.Single(config["trained_over"]!.AsArray())!.AsObject();
+        Assert.Equal("a", (string?)recorded["name"]);
+        Assert.Equal(Path.GetFullPath(aDir), (string?)recorded["path"]);
+        Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(Path.Combine(aDir, LoraAdapter.TensorsFile)))),
+            (string?)recorded["sha256"]![LoraAdapter.TensorsFile]);
+    }
+
+    /// <summary>Every A and B of a LoRA, copied out in order.</summary>
+    private static float[] Factors(LoraAdapter lora) => lora.Targets.SelectMany(t => t.A.Concat(t.B)).ToArray();
+
+    [Fact]
+    public void Over_Loras_That_Cannot_Be_Served_Beside_The_Trained_One_Are_Refused()
+    {
+        using var dir = new TempDir();
+        using var container = Vindex3Container.Open(WriteContainer(dir));
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        string a = WriteOver(Path.Combine(dir.Path, "a"), plan, store, 1);
+        string again = WriteOver(Path.Combine(dir.Path, "x", "a"), plan, store, 2);
+        string Refusal(string list, string outDir) => Assert.ThrowsAny<Exception>(() => TrainedLora.ReadOver(list, outDir)).Message;
+
+        Assert.Contains("--over " + Path.Combine(dir.Path, "none"), Refusal(Path.Combine(dir.Path, "none"), Path.Combine(dir.Path, "b")));
+        Assert.Contains("empty entry", Refusal(a + ",", Path.Combine(dir.Path, "b")));
+        Assert.Contains("twice", Refusal(a + "," + again, Path.Combine(dir.Path, "b")));
+        Assert.Contains("also --out", Refusal(a, a));
+        Assert.Contains("folder name 'a'", Refusal(a, Path.Combine(dir.Path, "y", "a")));
+        Assert.Equal(2, TrainedLora.ReadOver(a + "," + WriteOver(Path.Combine(dir.Path, "c"), plan, store, 3), Path.Combine(dir.Path, "b")).Count);
+
+        // A target the model does not have at that shape: the trainer refuses it, naming the LoRA.
+        string wrong = AdapterHotSwapTests.WriteLora(Path.Combine(dir.Path, "wrong"), [("nope", "w", 3, 4)], 1, 1);
+        var e = Assert.Throws<MergeException>(() => LoraTrainer.Train(container, "target", Examples("t", 1, 0), [],
+            new LoraTrainOptions { Steps = 1 }, _ => { }, null, [LoraAdapter.Load(wrong)]));
+        Assert.Contains("--over " + wrong, e.Message);
     }
 }

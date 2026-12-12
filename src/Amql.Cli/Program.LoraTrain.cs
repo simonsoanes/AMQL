@@ -30,6 +30,9 @@ internal static partial class Program
         var tokenizer = Tokenizer(tokenizerDir);
         var train = ReadLoraExamples(dataPath!, tokenizer);
         var eval = OptionValue(args, "--eval") is { } evalPath ? ReadLoraExamples(evalPath, tokenizer) : new List<LoraExample>();
+        // Frozen LoRAs under the one trained; hashed now, as training reads them.
+        var over = OptionValue(args, "--over") is { } overList ? TrainedLora.ReadOver(overList, outDir!) : null;
+        var trainedOver = over is null ? null : TrainedLora.OverJson(over);
         Directory.CreateDirectory(outDir!);
 
         var options = new LoraTrainOptions
@@ -57,6 +60,8 @@ internal static partial class Program
         Console.WriteLine($"train:     {train.Count} examples, {train.Sum(e => e.Completion.Length)} supervised tokens");
         Console.WriteLine($"eval:      {eval.Count} examples");
         Console.WriteLine($"lora:      rank {options.Rank}, alpha {options.Alpha}, lr {options.LearningRate}, up to {options.Steps} steps");
+        if (over is not null)
+            Console.WriteLine($"over:      {string.Join(", ", over.Select(o => o.Name))} (frozen, weight 1)");
 
         string logPath = Path.Combine(outDir!, "train.log.jsonl");
         using var logWriter = new StreamWriter(logPath) { AutoFlush = true };
@@ -91,9 +96,9 @@ internal static partial class Program
                 return new LoraExample((string?)o["id"] ?? $"a{i}", tokenizer.EncodeToIds((string)o["prompt"]!).ToArray(), Array.Empty<int>());
             }).ToList()
             : null;
-        var report = LoraTrainer.Train(container, component, train, eval, options, Log, anchors);
+        var report = LoraTrainer.Train(container, component, train, eval, options, Log, anchors, over);
 
-        SaveTrainedLora(outDir!, report.Layers, container.Index.Model);
+        TrainedLora.Save(outDir!, report.Layers, container.Index.Model, trainedOver);
         var patchEntries = report.Layers.Select(l => new WeightPatchEntry(l.Down.ObjectId, l.Down.TensorName,
             new long[] { l.Hidden, l.Inter }, l.Delta())).ToList();
         if (report.StepsRun > 0)
@@ -107,6 +112,8 @@ internal static partial class Program
             ["initialLoss"] = double.IsFinite(report.InitialLoss) ? report.InitialLoss : null,
             ["finalLoss"] = report.FinalLoss,
         };
+        if (trainedOver is not null)
+            summary["over"] = trainedOver.DeepClone();
         void Cases(string name, IReadOnlyList<LoraEvalCase> before, IReadOnlyList<LoraEvalCase> after, List<LoraExample> examples)
         {
             var array = new JsonArray();
@@ -138,6 +145,8 @@ internal static partial class Program
                               OneLine(tokenizer.DecodeText(report.EvalAfter[i].Output)));
         }
         Console.WriteLine($"adapter:   {outDir}  (adapter_model.safetensors, adapter_config.json, patch.safetensors, train.log.jsonl, report.json)");
+        if (over is not null)
+            Console.WriteLine($"           a further delta: serve it beside {string.Join(", ", over.Select(o => o.Name))} (patch.safetensors holds its update alone)");
         return 0;
     }
 
@@ -155,10 +164,48 @@ internal static partial class Program
                 return new LoraExample(id, prompt, completion);
             })
             .ToList();
+}
 
-    /// <summary>Writes the trained factors in the amql-lora-v1 layout that
-    /// <c>save-lora</c> also writes, with each target's layer recorded.</summary>
-    private static void SaveTrainedLora(string outDir, IReadOnlyList<LoraLayer> layers, string? model)
+/// <summary>What <c>lora-train</c> reads and writes beside the trainer: the LoRAs it trains over
+/// (<c>--over</c>) and the trained adapter's folder.</summary>
+public static class TrainedLora
+{
+    /// <summary>The LoRAs named by <c>--over &lt;dir&gt;[,&lt;dir&gt;…]</c>, refused unless they can all be served
+    /// beside each other and beside the one written to <paramref name="outDir"/>.</summary>
+    public static List<LoraAdapter> ReadOver(string list, string outDir)
+    {
+        var dirs = list.Split(',', StringSplitOptions.TrimEntries);
+        if (dirs.Any(d => d.Length == 0))
+            throw new CliException($"--over '{list}' has an empty entry");
+        string outFull = FullDir(outDir), outName = Path.GetFileName(outFull);
+        var over = new List<LoraAdapter>();
+        foreach (var dir in dirs)
+        {
+            LoraAdapter lora;
+            try
+            {
+                lora = LoraAdapter.Load(dir);
+            }
+            catch (Exception e) when (e is InvalidDataException or IOException or System.Text.Json.JsonException or SafetensorsException)
+            {
+                throw new CliException($"--over {dir}: {e.Message}");
+            }
+            string full = FullDir(dir);
+            if (string.Equals(full, outFull, StringComparison.OrdinalIgnoreCase))
+                throw new CliException($"--over {dir} is also --out: training would overwrite a LoRA it trains over");
+            // The server keys a model's LoRAs by folder name, so two of one name cannot be served side by side.
+            if (over.FirstOrDefault(o => string.Equals(o.Name, lora.Name, StringComparison.OrdinalIgnoreCase)) is { } same)
+                throw new CliException($"--over lists '{lora.Name}' twice ({same.Dir} and {dir}): a model serves one LoRA of a name");
+            if (string.Equals(lora.Name, outName, StringComparison.OrdinalIgnoreCase))
+                throw new CliException($"--out's folder name '{outName}' is also --over {dir}'s: served side by side, one would replace the other");
+            over.Add(lora);
+        }
+        return over;
+    }
+
+    /// <summary>Writes the trained factors in the amql-lora-v1 layout that <c>save-lora</c> also writes, with
+    /// each target's layer recorded, and the LoRAs it was trained over (<see cref="OverJson"/>) when there were any.</summary>
+    public static void Save(string outDir, IReadOnlyList<LoraLayer> layers, string? model, JsonArray? trainedOver = null)
     {
         var tensors = new List<TensorPayload>();
         var targets = new JsonArray();
@@ -190,6 +237,8 @@ internal static partial class Program
             ["trained_by"] = "amql-cli lora-train",
             ["targets"] = targets,
         };
+        if (trainedOver is { Count: > 0 })
+            config["trained_over"] = trainedOver.DeepClone();
         File.WriteAllText(Path.Combine(outDir, "adapter_config.json"),
             config.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
@@ -200,4 +249,27 @@ internal static partial class Program
             return bytes;
         }
     }
+
+    /// <summary>The LoRAs a run trained over, in order, each at weight 1: its name (folder), full path, and the
+    /// SHA-256 of the two files the server reads it from. Taken when the LoRAs are read, before training.</summary>
+    public static JsonArray OverJson(IReadOnlyList<LoraAdapter> over) =>
+        new(over.Select(o => (JsonNode)new JsonObject
+        {
+            ["name"] = o.Name,
+            ["path"] = FullDir(o.Dir),
+            ["weight"] = 1.0,
+            ["sha256"] = new JsonObject
+            {
+                [LoraAdapter.ConfigFile] = Sha256(Path.Combine(o.Dir, LoraAdapter.ConfigFile)),
+                [LoraAdapter.TensorsFile] = Sha256(Path.Combine(o.Dir, LoraAdapter.TensorsFile)),
+            },
+        }).ToArray());
+
+    private static string Sha256(string path)
+    {
+        using var file = File.OpenRead(path);
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(file));
+    }
+
+    private static string FullDir(string dir) => Path.GetFullPath(dir).TrimEnd('/', '\\');
 }
