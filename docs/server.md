@@ -321,8 +321,9 @@ files, `spec.Path`), its Entail adapters' folders in order and its LoRAs' folder
 has them, and the inputs already rendered with the model's own chat template. The child reads the container's
 files itself, on the CPU's managed path, with the weights widened to **f32 in host memory**: a second copy of the
 model's weights, in RAM, not on the device. The server refuses up front (507 `insufficient_memory`) a run whose f32
-weights exceed this host's memory budget (as `entail` and `lora-train` themselves judge it); an Entail run over a
-quantised container reads the weights as stored instead and is not refused. A model served from a copy converted
+weights exceed this host's memory budget (as `entail` and `lora-train` themselves judge it), of either kind: a
+quantised container is widened too, since only the device engine reads it as stored and the child has none. A
+model served from a copy converted
 at load (`--gpu-format`) is run from its stored container, so its numbers are the stored weights', not the
 converted copy's. Speed is the CPU's: fine for small models, slow (minutes and more per case) for large ones.
 

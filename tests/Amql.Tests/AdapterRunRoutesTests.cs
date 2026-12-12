@@ -260,6 +260,33 @@ public sealed class AdapterRunRoutesTests : IAsyncLifetime
     }
 
     [Fact]
+    public void A_Run_Whose_F32_Weights_Exceed_The_Budget_Is_Refused_Even_Over_A_Quantised_Container()
+    {
+        // The child runs on the CPU, where a quantised container is widened like any other: no kind is exempt.
+        string quantised = Path.Combine(_dir.Path, "quantised");
+        foreach (var file in Directory.GetFiles(Container, "*", SearchOption.AllDirectories))
+        {
+            string to = Path.Combine(quantised, Path.GetRelativePath(Container, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            File.Copy(file, to);
+        }
+        string indexPath = Path.Combine(quantised, "index.json");
+        var index = JsonNode.Parse(File.ReadAllText(indexPath))!.AsObject();
+        index["quantisation"] = new JsonObject { ["format"] = "nvfp4", ["objects"] = new JsonArray() };
+        File.WriteAllText(indexPath, index.ToJsonString());
+
+        long need;
+        using (var c = Vindex3Container.Open(quantised))
+        {
+            need = c.WidenedF32Bytes();
+        }
+        var refused = Assert.Throws<ApiException>(() => AdapterRunRoutes.CheckMemory(quantised, need - 1));
+        Assert.Equal(507, refused.Status);
+        Assert.Equal("insufficient_memory", refused.Code);
+        AdapterRunRoutes.CheckMemory(quantised, need);
+    }
+
+    [Fact]
     public async Task A_Lora_Run_Trains_Over_The_Models_Loras_From_Chat_Data_And_Reports_The_Anchors()
     {
         List<(string, string, long, long)> targets;

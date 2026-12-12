@@ -235,7 +235,7 @@ internal static class AdapterRunRoutes
             throw new ApiException(409, $"'{over}' runs the LoRA '{weighted.Name}' at weight {weighted.Weight}: a LoRA is trained over others at weight 1 " +
                 "only (lora-train --over), so this run would not train over what it serves", code: "over_unsupported", param: "over");
         }
-        CheckMemory(container, kind);
+        CheckMemory(container, ComputeBudget.MemoryBudgetBytes);
 
         string rendered = Path.Combine(dir, RenderedFolder);
         Directory.CreateDirectory(rendered);
@@ -358,23 +358,20 @@ internal static class AdapterRunRoutes
         return spec;
     }
 
-    /// <summary>The run's child holds the model's weights widened to f32 in host memory on the CPU (an Entail run over a
-    /// quantised container reads them as stored): refused up front when they would not fit the memory budget.</summary>
-    private static void CheckMemory(string container, string kind)
+    /// <summary>The run's child holds the model's weights widened to f32 in host memory on the CPU, whatever the run's
+    /// kind: it runs with <c>--cpu</c>, so even a quantised container (which <c>entail</c> reads "as stored" only through
+    /// the device engine) is widened, by the default working set. Refused up front when they would not fit
+    /// <paramref name="budget"/>; the loader's own guard would stop the child only once it held the budget's worth.</summary>
+    internal static void CheckMemory(string container, long budget)
     {
         try
         {
             using var c = Amql.Vindex3.Vindex3Container.Open(container);
-            bool quantised = JsonNode.Parse(File.ReadAllText(Path.Combine(container, "index.json")))?["quantisation"] is JsonObject;
-            if (kind == "entail" && quantised)
-            {
-                return;
-            }
             long need = c.WidenedF32Bytes();
-            if (need > ComputeBudget.MemoryBudgetBytes)
+            if (need > budget)
             {
                 throw new ApiException(507, $"the run would hold the model's weights in f32 on the CPU: {need / (double)(1L << 30):0.0} GiB, over this " +
-                    $"host's {ComputeBudget.MemoryBudgetBytes / (double)(1L << 30):0.0} GiB budget", "insufficient_storage", "insufficient_memory");
+                    $"host's {budget / (double)(1L << 30):0.0} GiB budget", "insufficient_storage", "insufficient_memory");
             }
         }
         catch (Exception e) when (e is IOException or Amql.Vindex3.ContainerException or JsonException)
