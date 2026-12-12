@@ -139,12 +139,14 @@ callers on this machine only (403 `management_needs_api_key`).
 
 | Route | Body | Does |
 |---|---|---|
-| `GET /amql/containers` | | `{store, free_bytes, data: [{name, path, bytes, files, models}], incoming: [{name, bytes, received}]}`; `models` are the ids that serve each container |
+| `GET /amql/containers` | | `{store, free_bytes, data: [{name, path, bytes, files, models, versions}], incoming: [{name, bytes, received}]}`; `models` are the ids that serve each container; `versions: [{version, path, retained_until, models}]` its version folders, oldest first |
 | `POST /amql/containers/{name}/upload` | `{"files": [{"path", "bytes"}, …], "replace"?: false}` | begins an upload, or resumes the same one (the same manifest); answers each file's `received` bytes. 409 `container_exists` without `replace`; 507 `insufficient_storage` when the disk lacks the room left to send plus 1 GiB |
 | `PUT /amql/containers/{name}/files?path=&offset=` | the bytes | writes a piece of a file from `offset` (the file is cut there first, so a piece sent again replaces itself); 409 `upload_gap` past the file's end; answers `received` |
 | `POST /amql/containers/{name}/commit` | `{"files": [{"path", "sha256"}, …], "replace"?: false}` | checks each file's size and SHA-256 (reading every byte), then moves the folder into the store: 201 `{name, path, bytes, files}`. A file that differs is discarded (422 `upload_corrupt`) and the upload resumes without it |
 | `POST /amql/containers/{name}/files/base?path=` | | an update's file: seeded from the store's current copy, answers each block's SHA-256 (see below) |
 | `POST /amql/containers/{name}/fold` | `{"model", "adapters": [names], "as"?}` | writes the container with some of the model's adapters folded in (see *Folding adapters into the container*): staged as an update of `{name}`, or a new container `as` |
+| `POST /amql/containers/{name}/versions/{n}/retain` | `{"until": "<ISO 8601 time>"}` | keeps version `n` from being swept until then (see *Keeping an old version*) |
+| `DELETE /amql/containers/{name}/versions/{n}/retain` | | keeps it no longer; it goes at once unless it is the newest or served (`deleted`) |
 | `DELETE /amql/containers/{name}/upload` | | drops an upload in progress |
 | `DELETE /amql/containers/{name}` | | deletes a container; 409 `container_in_use` while a model's path is it |
 
@@ -233,7 +235,8 @@ named) and writes the container the model is served from (a version of `{name}`)
 live merge, each Entail adapter attached under `adapters/` after those carried, every other file and tensor byte for
 byte, and an entry appended to `index.json` `"folded"` (LoRA names, weights, `adapter_sha256` (the adapter
 identity the adapters list gives) and the SHA-256 of each of their files; Entail names and `adapter_sha256`; each
-tensor changed and its stored format). With `as` another name the result is a new container in the
+tensor changed and its stored format; each adapter's `path` is the folder it was folded from, which a revert can
+name). With `as` another name the result is a new container in the
 store (409 `container_exists` when the name is taken). Without it, or with `{name}` itself, it is staged as an
 update of `{name}` (409 `upload_exists` when one is in progress): a complete upload, ready to commit with
 `{"update": true, "files": <the answer's files>, "drop_adapters": <the adapters folded>}`, which swaps the weights in
@@ -245,6 +248,39 @@ refuses (400 `fold_refused`: a target stored in another format, a matrix of an o
 representation, an Entail name the container already carries). A BF16-stored target is rounded once after the
 update is added, as on the device; the managed path holds a live merge unrounded, so there the folded weights
 differ by that rounding, a near tie can flip, and the answer's `notes` say so.
+
+### Keeping an old version
+
+A version folder no model is served from is swept (deleted) at the next listing, commit or revert, unless it is
+the newest. `POST /amql/containers/{name}/versions/{n}/retain {"until": "<time>"}` keeps version `n` (the plain
+folder is version 1, `{name}@n` version n) until that time: it answers `{version, path, retained_until, models}`,
+400 for a time that has passed, 404 `version_not_found`. Retention is kept in the store's `.retained.json`
+(`{"<folder>": "<until>"}`, beside `.incoming`), read at each sweep, so it survives a restart. When `until`
+passes the version is simply no longer kept: it goes at the next sweep if nothing serves it (an entry whose time
+has passed is dropped from the file when it is next written). `DELETE …/versions/{n}/retain` ends it at once and
+sweeps. A version is also kept while a model's settings name an adapter folder inside it (an Entail adapter it
+carries that a model runs after a revert). Deleting the container deletes every version, kept or not.
+
+**Going back.** A commit with `{"update": true, "revert_to": n}` and no upload puts every model served from the
+container onto version `n`, by the same steps as an update (`files` is not needed): a weight swap in place where
+only weights differ from the version a model serves and its adapters change at most by LoRAs leaving, else a
+reload of all the rest, which on failure puts every model back on its old version **with its old adapter lists**
+(422 `update_failed`): both change or neither. The answer is `{name, path, version, swapped, reloaded, outage_ms,
+dropped_adapters, effective_weights, effective_weights_unchanged}` (200), the flag meaning what it does for an
+update. The adapters after the revert:
+
+- with neither list, each model keeps its own; an Entail adapter of a list of its own is taken from version `n`
+  when it carries one of that name, else stays where it is;
+- `"drop_adapters": [names]` as for an update;
+- `"adapters": [names]` is each model's whole list after the revert, in order (not with `drop_adapters`). Each
+  name is, in turn: a LoRA the model runs now (at its weight), an Entail adapter version `n` carries, one the model
+  runs now, one another version of the container carries (newest first), or a LoRA folded into a version (the
+  `path` and `weight` its `"folded"` record gives, while that folder is there); else 400 `adapter_not_found`,
+  before anything moves. So a fold committed with its adapters dropped is undone by reverting to the version
+  before it with the adapters it folded.
+
+The version reverted from is swept like any other unless it is retained or still holds an adapter a model runs;
+retain it first if it may be wanted again. 409 `container_not_served` when no model is served from the container.
 
 ## Training runs
 

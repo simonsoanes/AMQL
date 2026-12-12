@@ -238,4 +238,124 @@ public sealed class ContainerFoldRouteTests : IDisposable
         Assert.True(File.Exists(Path.Combine(Store, ".incoming", "base", ".manifest.json")) ||
                     Directory.EnumerateFiles(Path.Combine(Store, ".incoming", "base"), "*manifest*").Any());
     }
+
+    // ── S9: keeping a version and going back to it ──
+
+    private static async Task<(HttpStatusCode Status, JsonObject Body)> Retain(Served s, int version, DateTimeOffset until) =>
+        await Post(s, $"/amql/containers/base/versions/{version}/retain", new JsonObject { ["until"] = until.ToString("O") });
+
+    private static async Task<JsonArray> ListedVersions(Served s) =>
+        JsonNode.Parse(await s.Http.GetStringAsync("/amql/containers"))!["data"]!.AsArray().Single(c => (string)c!["name"]! == "base")!["versions"]!.AsArray();
+
+    /// <summary>Folds both adapters into base@2 and commits with them dropped.</summary>
+    private static async Task FoldAndCommit(Served s)
+    {
+        var (status, fold) = await Post(s, "/amql/containers/base/fold", new JsonObject { ["model"] = "m", ["adapters"] = new JsonArray("facts", "maths") });
+        Assert.True(status == HttpStatusCode.Created, fold.ToJsonString());
+        var (committed, answer) = await Post(s, "/amql/containers/base/commit", Commit(fold, "facts", "maths"));
+        Assert.True(committed == HttpStatusCode.Created, answer.ToJsonString());
+    }
+
+    [Fact]
+    public async Task A_Retained_Version_Is_Kept_And_A_Revert_Brings_The_Model_Back_To_It()
+    {
+        var (s, lora, _) = await Start();
+        await using var _s = s;
+        var before = await Replies(s);
+        string fingerprint = await Fingerprint(s);
+        var (st, retained) = await Retain(s, 1, DateTimeOffset.UtcNow.AddHours(1));
+        Assert.True(st == HttpStatusCode.OK, retained.ToJsonString());
+        Assert.NotNull(retained["retained_until"]);
+        Assert.True(File.Exists(Path.Combine(Store, ModelStoreRoutesRetainedFile)));
+
+        await FoldAndCommit(s);
+        Assert.True(Directory.Exists(Path.Combine(Store, "base")), "the retained version was swept");
+        var versions = await ListedVersions(s);
+        Assert.Equal([1, 2], versions.Select(v => (int)v!["version"]!));
+        Assert.NotNull(versions[0]!["retained_until"]);
+        Assert.Empty(versions[0]!["models"]!.AsArray());
+        Assert.Null(versions[1]!["retained_until"]);
+        Assert.Equal("m", (string?)versions[1]!["models"]![0]);
+        Assert.Equal("maths;", await Adapters(s));
+
+        // Back to version 1 with the adapters that were folded into version 2, by name, in one step.
+        var (reverted, answer) = await Post(s, "/amql/containers/base/commit", new JsonObject
+        {
+            ["update"] = true, ["revert_to"] = 1, ["adapters"] = new JsonArray("maths", "facts"),
+        });
+        Assert.True(reverted == HttpStatusCode.OK, answer.ToJsonString());
+        Assert.Equal(["m"], answer["reloaded"]!.AsArray().Select(a => (string)a!));
+        Assert.True((bool?)answer["effective_weights_unchanged"], answer.ToJsonString());
+        Assert.Equal("maths;facts@1", await Adapters(s));
+        var spec = s.Registry.Find("m")!.Spec;
+        Assert.Equal(Path.Combine(Store, "base"), spec.Path);
+        Assert.Equal([Path.GetFullPath(lora)], spec.Loras!.Select(l => Path.GetFullPath(l.Path)));
+        Assert.Equal(before, await Replies(s));
+        Assert.Equal(fingerprint, await Fingerprint(s));   // the same container and adapters as at first
+        // Version 2 stays while the model reads the Entail adapter it carries.
+        Assert.True(Directory.Exists(Path.Combine(Store, "base@2")));
+
+        // No longer retained, but served: kept.
+        using (var r = await s.Http.DeleteAsync("/amql/containers/base/versions/1/retain"))
+        {
+            var o = JsonNode.Parse(await r.Content.ReadAsStringAsync())!;
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+            Assert.False((bool)o["deleted"]!);
+            Assert.Null(o["retained_until"]);
+        }
+        Assert.True(Directory.Exists(Path.Combine(Store, "base")));
+    }
+
+    [Fact]
+    public async Task An_Unretained_Or_Expired_Version_Is_Swept_And_Bad_Retentions_Are_Refused()
+    {
+        var (s, _, _) = await Start();
+        await using var _s = s;
+        Assert.Equal(HttpStatusCode.BadRequest, (await Retain(s, 1, DateTimeOffset.UtcNow.AddMinutes(-1))).Status);
+        Assert.Equal(HttpStatusCode.NotFound, (await Retain(s, 7, DateTimeOffset.UtcNow.AddHours(1))).Status);
+        // A retention whose time has passed (as the store's file holds it after a restart) keeps nothing.
+        File.WriteAllText(Path.Combine(Store, ModelStoreRoutesRetainedFile),
+            new JsonObject { ["base"] = DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O") }.ToJsonString());
+        await FoldAndCommit(s);
+        Assert.False(Directory.Exists(Path.Combine(Store, "base")));
+        Assert.Equal([2], (await ListedVersions(s)).Select(v => (int)v!["version"]!));
+        var (st, answer) = await Post(s, "/amql/containers/base/commit", new JsonObject { ["update"] = true, ["revert_to"] = 1 });
+        Assert.Equal(HttpStatusCode.NotFound, st);
+        Assert.Equal("version_not_found", (string?)answer["error"]!["code"]);
+    }
+
+    [Fact]
+    public async Task A_Revert_That_Does_Not_Load_Leaves_The_Model_As_It_Was()
+    {
+        var (s, _, _) = await Start();
+        await using var _s = s;
+        Assert.Equal(HttpStatusCode.OK, (await Retain(s, 1, DateTimeOffset.UtcNow.AddHours(1))).Status);
+        await FoldAndCommit(s);
+        var before = await Replies(s);
+        string fingerprint = await Fingerprint(s);
+        var spec = s.Registry.Find("m")!.Spec;
+
+        string tokenizer = Path.Combine(Store, "base", "tokenizer.json");
+        File.WriteAllBytes(tokenizer, Enumerable.Repeat((byte)'x', (int)new FileInfo(tokenizer).Length).ToArray());
+        var (st, answer) = await Post(s, "/amql/containers/base/commit", new JsonObject
+        {
+            ["update"] = true, ["revert_to"] = 1, ["adapters"] = new JsonArray("maths", "facts"),
+        });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, st);
+        Assert.Contains("did not load", (string?)answer["error"]!["message"]);
+        Assert.Equal(spec, s.Registry.Find("m")!.Spec);
+        Assert.Equal("maths;", await Adapters(s));
+        Assert.Equal(fingerprint, await Fingerprint(s));
+        Assert.Equal(before, await Replies(s));
+
+        // A name that is nowhere is refused before anything moves.
+        (st, answer) = await Post(s, "/amql/containers/base/commit", new JsonObject
+        {
+            ["update"] = true, ["revert_to"] = 1, ["adapters"] = new JsonArray("nope"),
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, st);
+        Assert.Equal("adapter_not_found", (string?)answer["error"]!["code"]);
+    }
+
+    private const string ModelStoreRoutesRetainedFile = ".retained.json";
 }

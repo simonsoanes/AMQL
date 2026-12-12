@@ -208,9 +208,10 @@ internal static partial class ModelStoreRoutes
         return spec with { Path = final, Adapters = adapters, Loras = loras };
     }
 
-    /// <summary>Whether a model's effective weights are the same on the new files with its LoRAs less those dropped
-    /// (<see cref="EffectiveWeights"/>), compared before anything is swapped; null fields when it could not be told.</summary>
-    private static JsonObject Effective(ModelRegistry registry, ServedModel model, string final, List<string> drop)
+    /// <summary>Whether a model's effective weights are the same on the new files with the LoRAs its new settings
+    /// <paramref name="target"/> name (<see cref="EffectiveWeights"/>), compared before anything is swapped; null
+    /// fields when it could not be told.</summary>
+    private static JsonObject Effective(ModelRegistry registry, ServedModel model, string final, ConfiguredModel target)
     {
         ModelHost? host;
         ConfiguredModel spec;
@@ -223,7 +224,7 @@ internal static partial class ModelStoreRoutes
         var before = host is not null
             ? host.Loras.Select(l => (l.Name, l.Dir, l.Weight)).ToList()
             : (spec.Loras ?? []).Select(l => (Name: TextGenerator.LiveAdapterName(l.Path), Dir: l.Path, l.Weight)).ToList();
-        var after = before.Where(l => !drop.Contains(l.Name)).ToList();
+        var after = (target.Loras ?? []).Select(l => (Dir: l.Path, l.Weight)).ToList();
         try
         {
             if (!string.Equals(Path.GetFullPath(registry.ResolvePath(spec)), Path.GetFullPath(spec.Path), StringComparison.OrdinalIgnoreCase))
@@ -231,7 +232,7 @@ internal static partial class ModelStoreRoutes
                 o["not_compared"] = "the model is served from a copy converted at load, not the stored weights";
                 return o;
             }
-            var c = EffectiveWeights.Compare(spec.Path, before.Select(l => (l.Dir, l.Weight)).ToList(), final, after.Select(l => (l.Dir, l.Weight)).ToList());
+            var c = EffectiveWeights.Compare(spec.Path, before.Select(l => (l.Dir, l.Weight)).ToList(), final, after);
             o["unchanged"] = c.Unchanged;
             o["device"] = c.Device;
             o["managed"] = c.Managed;

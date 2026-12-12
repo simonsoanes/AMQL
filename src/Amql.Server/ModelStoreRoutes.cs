@@ -73,6 +73,7 @@ internal static partial class ModelStoreRoutes
                     ["bytes"] = bytes,
                     ["files"] = files,
                     ["models"] = new JsonArray(UsersOf(registry, store, name).Select(m => (JsonNode?)m.Id).ToArray()),
+                    ["versions"] = VersionsJson(registry, store, name),
                 });
             }
             var incoming = new JsonArray();
@@ -339,6 +340,11 @@ internal static partial class ModelStoreRoutes
             bool update = ManagementRoutes.Flag(doc.RootElement, "update");
             bool replace = update || ManagementRoutes.Flag(doc.RootElement, "replace");
             var drop = DropList(doc.RootElement);
+            if (doc.RootElement.TryGetProperty("revert_to", out var revertTo))
+            {
+                // Back to a version the store keeps: no upload, the same steps as an update (docs/server.md).
+                return await RevertAsync(ctx, registry, store, name, update, revertTo, drop, doc.RootElement);
+            }
             var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             await gate.WaitAsync(ctx.RequestAborted);
             try
@@ -415,105 +421,16 @@ internal static partial class ModelStoreRoutes
                         // A version beside the served one: nothing is moved under files an engine has open.
                         final = NextVersionDir(store, name);
                         await MoveAsync(dir, final);
-                        bool weightsOnly = OnlyWeightsDiffer(current, final);
-                        foreach (var u in users)
+                        var applied = await ApplyAsync(ctx, registry, name, final, users, u => Dropped(u.Spec, drop, final), async () =>
                         {
-                            effective.Add(await Task.Run(() => Effective(registry, u, final, drop), ctx.RequestAborted));
-                        }
-                        var reload = new List<ServedModel>();
-                        double heldMs = 0;
-                        foreach (var u in users)
-                        {
-                            ModelState state;
-                            lock (u.Sync)
-                            {
-                                state = u.State;
-                            }
-                            if (state != ModelState.Loaded)
-                            {
-                                if (state is ModelState.Loading or ModelState.Waiting or ModelState.Unloading)
-                                {
-                                    reload.Add(u);
-                                }
-                                else
-                                {
-                                    registry.Rewrite(u, Dropped(u.Spec, drop, final));   // the next load reads the new files
-                                }
-                                continue;
-                            }
-                            string? notHot = !weightsOnly ? "more than the weights changed" : u.Host?.WeightSwapRefusal;
-                            if (notHot is null && u.Host is { } running && drop.Any(running.AdapterNames.Contains))
-                            {
-                                notHot = "an Entail adapter it runs is dropped, which a reload does with the swap";
-                            }
-                            if (notHot is null)
-                            {
-                                try
-                                {
-                                    using var lease = await registry.AcquireAsync(u, ctx.RequestAborted);
-                                    string path = registry.ResolvePath(u.Spec with { Path = final });
-                                    var swap = await Task.Run(() => lease.Host.SwapWeights(path, drop));
-                                    registry.Rewrite(u, Dropped(u.Spec, drop, final));
-                                    heldMs = Math.Max(heldMs, swap.Held.TotalMilliseconds);
-                                    swapped.Add(new JsonObject
-                                    {
-                                        ["model"] = u.Id,
-                                        ["mode"] = swap.Mode,
-                                        ["built_ms"] = Math.Round(swap.Built.TotalMilliseconds),
-                                        ["held_ms"] = Math.Round(swap.Held.TotalMilliseconds, 1),
-                                        ["not_staged"] = swap.NotStaged,
-                                    });
-                                    ServerApp.Log($"store: {u.Id}: weights of '{name}' swapped in place ({swap.Mode}; built in {swap.Built.TotalSeconds:0.0} s, " +
-                                                  $"device held {swap.Held.TotalMilliseconds:0.0} ms{(swap.NotStaged is { } ns ? $"; {ns}" : "")})");
-                                    continue;
-                                }
-                                catch (Exception e) when (e is not OperationCanceledException)
-                                {
-                                    notHot = e.Message;
-                                }
-                            }
-                            ServerApp.Log($"store: {u.Id}: reloading on the new '{name}' ({notHot})");
-                            reload.Add(u);
-                        }
-                        if (reload.Count > 0)
-                        {
-                            // The adapters dropped leave each model's settings with the files, and come back with them.
-                            var before = reload.ToDictionary(u => u, u => u.Spec);
-                            var after = reload.ToDictionary(u => u, u => Dropped(u.Spec, drop, final));
-                            try
-                            {
-                                var outage = await registry.UpdateFilesAsync(reload,
-                                    () =>
-                                    {
-                                        foreach (var u in reload)
-                                        {
-                                            registry.Rewrite(u, after[u]);
-                                        }
-                                        return Task.CompletedTask;
-                                    },
-                                    () =>
-                                    {
-                                        foreach (var u in reload)
-                                        {
-                                            registry.Rewrite(u, before[u]);
-                                        }
-                                        return Task.CompletedTask;
-                                    },
-                                    ctx.RequestAborted);
-                                heldMs = Math.Max(heldMs, outage.TotalMilliseconds);
-                                foreach (var u in reload)
-                                {
-                                    reloaded.Add(u.Id);
-                                }
-                            }
-                            catch (ApiException) when (swapped.Count == 0)
-                            {
-                                // Nothing serves the new files: they go back to the upload, to be mended and committed again.
-                                await MoveAsync(final, dir);
-                                KeepUpload();
-                                throw;
-                            }
-                        }
+                            // Nothing serves the new files: they go back to the upload, to be mended and committed again.
+                            await MoveAsync(final, dir);
+                            KeepUpload();
+                        });
+                        swapped = applied.Swapped;
+                        reloaded = applied.Reloaded;
+                        effective = applied.Effective;
+                        double heldMs = applied.HeldMs;
                         outageMs = Math.Round(heldMs, 1);
                         Sweep(registry, store, name, keep: final);
                     }
@@ -545,6 +462,7 @@ internal static partial class ModelStoreRoutes
         });
 
         MapFold(app, registry, settings);
+        MapVersions(app, registry, settings);
 
         app.MapDelete("/amql/containers/{name}/upload", async (HttpContext ctx, string name) =>
         {
@@ -773,7 +691,7 @@ internal static partial class ModelStoreRoutes
         foreach (var (dir, _) in Versions(store, name))
         {
             if ((keep is not null && string.Equals(Path.GetFullPath(dir), Path.GetFullPath(keep), StringComparison.OrdinalIgnoreCase)) ||
-                ModelsUsing(registry, dir).Any())
+                ModelsUsing(registry, dir).Any() || Spared(registry, store, dir))
             {
                 continue;
             }
