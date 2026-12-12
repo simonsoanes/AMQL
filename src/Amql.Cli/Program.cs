@@ -3411,10 +3411,15 @@ internal static partial class Program
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
-                              [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile] [--bake <new-container>]
-              amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …]
+                              [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile]
+                              [--in-place | --bake <new-container> | --patch-only]
+                              (the finished weights: by default baked into <container-dir> itself, the weights they
+                              replace kept in the run folder; --bake writes a copy with them; --patch-only keeps the
+                              patch alone)
+              amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …] [--in-place | --bake <dir> | --patch-only]
               amql-cli train status <run-dir>
-              amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--bake <new-container>]
+              amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--in-place | --bake <new-container>]
+                              (the patch alone unless --in-place or --bake)
               amql-cli train check <container-dir> [text] [--tokens 24] [--device cpu|cuda]
               amql-cli tool-trace <container-dir> --cases <jsonl> --out <report.json>
               amql-cli fine-tune <container-dir> --data <pairs.tsv>

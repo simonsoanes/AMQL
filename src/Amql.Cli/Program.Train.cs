@@ -218,6 +218,40 @@ internal static partial class Program
     {
         string containerDir = Arg(args, 0) ?? throw new CliException("train requires a container directory (or: train export | status | check)");
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
+        // Where the finished weights go: into this container (the default), a new one (--bake), or only the patch.
+        // Across machines (--tp) each node trains from its own copy, which an in-place bake here would leave behind:
+        // there the default is the patch alone.
+        bool remoteNodes = args.Skip(1).Contains("--tp");
+        var (result, bakeDir) = TrainResultOf(args, defaultInPlace: !remoteNodes);
+        // A resumed run ends as it was started to, unless this command says otherwise.
+        string runFile = Path.Combine(outDir, "run.json");
+        if (HasOption(args, "--resume") && !HasOption(args, "--in-place") && !HasOption(args, "--bake") && !HasOption(args, "--patch-only") &&
+            File.Exists(runFile) && JsonNode.Parse(File.ReadAllText(runFile))?["result"] is JsonObject saved)
+        {
+            (result, bakeDir) = saved["kind"]?.GetValue<string>() switch
+            {
+                "in-place" => (TrainResult.InPlace, (string?)null),
+                "bake" => (TrainResult.NewContainer, saved["bake"]?.GetValue<string>()),
+                _ => (TrainResult.PatchOnly, null),
+            };
+        }
+        if (result == TrainResult.InPlace)
+        {
+            CheckWritable(containerDir);
+        }
+        var record = new JsonObject
+        {
+            ["kind"] = result switch { TrainResult.InPlace => "in-place", TrainResult.NewContainer => "bake", _ => "patch-only" },
+            ["bake"] = bakeDir is null ? null : Path.GetFullPath(bakeDir),
+        };
+        // The run holds the container open while it trains; its result is written once it has let go.
+        int rc = TrainCore(args, containerDir, outDir, record, out string? patchPath);
+        return rc != 0 || patchPath is null ? rc : FinishTrained(result, containerDir, patchPath, bakeDir, outDir);
+    }
+
+    private static int TrainCore(string[] args, string containerDir, string outDir, JsonObject resultRecord, out string? finishedPatch)
+    {
+        finishedPatch = null;
         // Repeated, not comma-separated: a path may hold a comma.
         var dataPaths = args.SkipLast(1).Select((a, i) => (a, i)).Where(p => p.a == "--data").Select(p => args[p.i + 1]).ToList();
         bool dataMix = HasOption(args, "--data-mix");
@@ -336,6 +370,8 @@ internal static partial class Program
                 ["eos"] = eos is not null,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
                 ["tensorParallel"] = TensorParallelRequested(args),
+                // What becomes of the finished weights (in-place, bake, patch-only): a resume keeps it.
+                ["result"] = resultRecord,
                 ["started"] = DateTime.UtcNow.ToString("o"),
             }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         }
@@ -458,17 +494,112 @@ internal static partial class Program
             Console.WriteLine();
             Console.WriteLine($"finished: {final.Step} steps, last loss {final.LastLoss:F4}" +
                               (final.BestEval is { } best ? $", best eval {best:F4} at step {final.BestStep}" : ""));
-            Console.WriteLine($"patch:    {patchPath} ({n} tensors) — use with --patch, or bake it: amql-cli train export {outDir} --bake <new-container>");
-            if (OptionValue(args, "--bake") is { } bakeDir)
-            {
-                BakeTrained(containerDir, patchPath, bakeDir);
-            }
+            Console.WriteLine($"patch:    {patchPath} ({n} tensors)");
+            finishedPatch = patchPath;
             return 0;
         }
         finally
         {
             Console.CancelKeyPress -= onCancel;
         }
+    }
+
+    private enum TrainResult { InPlace, NewContainer, PatchOnly }
+
+    /// <summary>What becomes of a finished run's weights: <c>--in-place</c> (into the container trained), <c>--bake
+    /// &lt;new-container&gt;</c> (a copy with them baked in) or <c>--patch-only</c>; at most one of them.</summary>
+    private static (TrainResult Result, string? BakeDir) TrainResultOf(string[] args, bool defaultInPlace)
+    {
+        string? bake = OptionValue(args, "--bake");
+        bool inPlace = HasOption(args, "--in-place"), patchOnly = HasOption(args, "--patch-only");
+        if ((bake is not null ? 1 : 0) + (inPlace ? 1 : 0) + (patchOnly ? 1 : 0) > 1)
+        {
+            throw new CliException("--in-place, --bake <new-container> and --patch-only are three different results: give one of them");
+        }
+        return bake is not null ? (TrainResult.NewContainer, bake)
+            : inPlace ? (TrainResult.InPlace, null)
+            : patchOnly ? (TrainResult.PatchOnly, null)
+            : (defaultInPlace ? TrainResult.InPlace : TrainResult.PatchOnly, null);
+    }
+
+    private static int FinishTrained(TrainResult result, string containerDir, string patchPath, string? bakeDir, string outDir)
+    {
+        switch (result)
+        {
+            case TrainResult.NewContainer:
+                BakeTrained(containerDir, patchPath, bakeDir!);
+                return 0;
+            case TrainResult.InPlace:
+                return BakeInPlace(containerDir, patchPath, outDir);
+            default:
+                Console.WriteLine($"          use it with --patch, or bake it: amql-cli train export {outDir} --in-place | --bake <new-container>");
+                return 0;
+        }
+    }
+
+    /// <summary>Refuses an in-place result before any training when the container's weight files cannot be written
+    /// (read-only, or open in a server that serves them): hours of training should not end there.</summary>
+    private static void CheckWritable(string containerDir)
+    {
+        foreach (string segment in SegmentFiles(containerDir))
+        {
+            try
+            {
+                using var _ = new FileStream(segment, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                throw new CliException($"the training cannot go into {containerDir}: {Path.GetFileName(segment)} cannot be written ({e.Message}). " +
+                                       "Stop what has it open (a server serving it), or choose --bake <new-container> or --patch-only");
+            }
+        }
+    }
+
+    private static IEnumerable<string> SegmentFiles(string containerDir)
+    {
+        var index = JsonNode.Parse(File.ReadAllText(Path.Combine(containerDir, "index.json")))!;
+        return index["representations"]!.AsObject().Select(r => Path.Combine(containerDir, r.Value!["segment"]!.GetValue<string>()))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The patch baked into the container trained, so it is the trained model from now on. Checked whole
+    /// first (a dry run), so a tensor it cannot write leaves every file as it was; the weights it replaces are kept in
+    /// the run folder, and <c>bake-patch &lt;container&gt; --restore &lt;file&gt;</c> puts them back.</summary>
+    private static int BakeInPlace(string containerDir, string patchPath, string outDir)
+    {
+        try
+        {
+            using var quiet = new StringWriter();
+            var stdout = Console.Out;
+            Console.SetOut(quiet);
+            try
+            {
+                BakePatch(new[] { containerDir, patchPath, "--dry-run" });
+            }
+            finally
+            {
+                Console.SetOut(stdout);
+            }
+        }
+        catch (CliException e)
+        {
+            Console.WriteLine($"in place: not done, {containerDir} is unchanged: {e.Message}");
+            Console.WriteLine($"          the patch is kept; amql-cli train export {outDir} --bake <new-container> writes a copy, or use it with --patch");
+            return ExitNegativeResult;
+        }
+        CheckWritable(containerDir);
+        // A run resumed and finished again bakes again: the weights the first bake replaced are not overwritten.
+        string originals = Path.ChangeExtension(patchPath, ".originals.bin");
+        if (File.Exists(originals))
+        {
+            File.Move(originals, Path.ChangeExtension(patchPath, $".originals-{File.GetLastWriteTimeUtc(originals):yyyyMMdd-HHmmss}.bin"));
+        }
+        if (BakePatch(new[] { containerDir, patchPath }) != 0)
+        {
+            throw new CliException($"baking into {containerDir} failed");
+        }
+        Console.WriteLine($"in place: {containerDir} now holds the trained weights");
+        return 0;
     }
 
     /// <summary>A copy of the container with the patch baked into its weights.</summary>
@@ -515,15 +646,19 @@ internal static partial class Program
         var run = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!;
         string containerDir = OptionValue(args, "--container") ?? run["container"]!.GetValue<string>();
         string patchPath = OptionValue(args, "--patch-out") ?? Path.Combine(outDir, $"patch-{Path.GetFileName(ckpt)}.safetensors");
-        using var container = Vindex3Container.Open(containerDir);
-        using var store = container.CreateOperandStore();
-        int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
-        Console.WriteLine($"patch:    {patchPath} ({n} tensors, from {ckpt})");
-        if (OptionValue(args, "--bake") is { } bakeDir)
+        // An export keeps only the patch unless asked: --in-place or --bake <new-container>.
+        var (result, bakeDir) = TrainResultOf(args, defaultInPlace: false);
+        if (result == TrainResult.InPlace)
         {
-            BakeTrained(containerDir, patchPath, bakeDir);
+            CheckWritable(containerDir);
         }
-        return 0;
+        using (var container = Vindex3Container.Open(containerDir))
+        using (var store = container.CreateOperandStore())
+        {
+            int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
+            Console.WriteLine($"patch:    {patchPath} ({n} tensors, from {ckpt})");
+        }
+        return FinishTrained(result, containerDir, patchPath, bakeDir, outDir);
     }
 
     private static int TrainStatus(string[] args)

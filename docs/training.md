@@ -9,9 +9,24 @@ otherwise.
 amql-cli train containers/qwen3.5-0.8b --data train.jsonl --eval eval.jsonl --out runs/docs --steps 200 --lr 1e-5 --batch 4 --accumulate 2 --seq-len 512
 ```
 
-The result is `runs/docs/patch.safetensors`, an ordinary weight patch: every command takes it with
-`--patch`, and `--bake <dir>` (or `train export <run> --bake <dir>`) writes a copy of the container with
-it applied.
+When the run finishes, its weights go into the container it trained: `containers/qwen3.5-0.8b` is the
+trained model from then on. One of three options chooses otherwise:
+
+- `--in-place` (the default): the training is baked into the container itself. The weights it replaces
+  are kept in the run folder (`patch.originals.bin`), and `amql-cli bake-patch <container> --restore
+  <run>/patch.originals.bin` puts them back. Before any training the container's weight files are checked
+  to be writable, so a container a server has open is refused at the start, not hours later. The bake is
+  checked whole first (a dry run): a tensor it cannot write in place (only BF16 is) leaves every file
+  as it was, keeps the patch and exits 1. Across machines (`--tp`), where each node trains from its own
+  copy, the default is `--patch-only` instead.
+- `--bake <dir>`: a copy of the container with the training baked in, written to `dir`; the container
+  trained is unchanged.
+- `--patch-only`: only `runs/docs/patch.safetensors`, an ordinary weight patch every command takes with
+  `--patch`.
+
+The choice is recorded in `run.json`, so a resumed run ends as it was started to, unless the resume
+names another. `train export <run>` writes a patch from any checkpoint and, with `--in-place` or
+`--bake <dir>`, bakes it in the same ways (an export keeps the patch alone unless asked).
 
 ## Data
 
@@ -135,6 +150,7 @@ Each is written into `checkpoints/step-N.partial/`, renamed when complete, and o
 amql-cli train containers/qwen3.5-0.8b --out runs/docs --resume
 amql-cli train status runs/docs
 amql-cli train export runs/docs --best --bake containers/qwen3.5-0.8b-docs
+amql-cli train export runs/docs --best --in-place
 ```
 
 A checkpoint holds `weights.safetensors` (the trained weights, f32), `optimizer.safetensors` (both
@@ -173,8 +189,11 @@ nodes with one node's. The reviewer's guide, with what is and is not verified, i
 The desktop app has a **Train** page (and the text UI the same page, Alt+4) that runs these commands for
 you: pick the model, the data file and an optional held-out file, press **Start training**, and watch the
 step, both losses, the speed and the time remaining, with a chart of the losses. **Pause** writes the
-`PAUSE` file, **Resume** runs `--resume`, **Check model** runs `train check`, and **Make a model from this**
-runs `train export <run> [--best] --bake <folder>` and adds the result to the model list. Its settings start
+`PAUSE` file, **Resume** runs `--resume`, and **Check model** runs `train check`. **When it finishes** chooses
+what becomes of the weights: the model trained is updated (the default), a new model is made in a folder
+(`--bake`), or only the patch is kept (`--patch-only`). For a run that has stopped, **Update the trained model**
+runs `train export <run> [--best] --in-place`, and **Make a new model** runs `train export <run> [--best] --bake
+<folder>` and adds the result to the model list. Its settings start
 at the defaults given here, and it shows the command line it runs. A run started in a terminal with `--out`
 inside the app's runs folder appears in its list of runs and can be followed, paused and resumed from there,
 because the app reads `train.log.jsonl` rather than the process. Several data files can be listed (each
