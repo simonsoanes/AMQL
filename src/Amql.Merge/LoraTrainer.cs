@@ -10,8 +10,9 @@ public sealed record LoraExample(string Id, int[] Prompt, int[] Completion);
 
 public sealed record LoraTrainOptions
 {
-    /// <summary>Decoder layers whose FFN down-projection gets a LoRA. Null
-    /// means the last layer only, whose gradient is exact.</summary>
+    /// <summary>Decoder layers whose FFN down-projection gets a LoRA (a dense FFN's, or a
+    /// routed FFN's shared expert's: <see cref="LoraTrainer.SiteOf"/>). Null means the last
+    /// layer only, whose gradient is exact.</summary>
     public IReadOnlyList<int>? Layers { get; init; }
     public int Rank { get; init; } = 8;
     public double Alpha { get; init; } = 16;
@@ -106,11 +107,14 @@ public sealed record LoraTrainReport(
     IReadOnlyList<string> Notes);
 
 /// <summary>
-/// LoRA training on FFN down-projections, without an autograd engine.
+/// LoRA training on FFN down-projections, without an autograd engine: a dense
+/// FFN's, or a routed FFN's shared expert's (<see cref="SiteOf"/>).
 /// <para>
 /// The forward pass is the runtime's own and exact. The backward pass runs
-/// through the output head and the final norm exactly, giving the loss
-/// gradient on the last residual. For the LAST layer's down-projection that is
+/// through the output head and the final norm (or a multi-stream residual's
+/// final read) exactly, giving the loss gradient on the last residual, and from
+/// it the gradient on the layer's FFN output: through a multi-stream residual's
+/// write gates, and times the shared expert's gate where the LoRA sits on one. For the LAST layer's down-projection that is
 /// the whole chain, so its gradient is exact. For an earlier layer it is the
 /// direct residual path: the update's effect on the layers above is ignored.
 /// The trainer measures how good that is (a directional finite-difference
@@ -130,7 +134,7 @@ public sealed record LoraTrainReport(
 /// over those weights, and nothing is ever written back to them.
 /// </para>
 /// </summary>
-public static class LoraTrainer
+public static partial class LoraTrainer
 {
     public static LoraTrainReport Train(
         Vindex3Container container,
@@ -152,7 +156,7 @@ public static class LoraTrainer
             throw new MergeException($"component '{componentId}' has no output head");
         if (output.LogitSoftcapping is not null)
             throw new MergeException("logit softcapping is not supported by the LoRA trainer's backward pass");
-        if (plan.RequireFinalNorm("LoRA training").Kind != NormType.RmsNorm)
+        if (plan.FinalMixer is null && plan.RequireFinalNorm("LoRA training").Kind != NormType.RmsNorm)
             throw new MergeException("the LoRA trainer's backward pass needs an RMSNorm final norm");
 
         int n = plan.Layers.Count;
@@ -161,14 +165,20 @@ public static class LoraTrainer
         {
             if (l < 0 || l >= n)
                 throw new MergeException($"layer {l} is outside [0, {n})");
-            if (!PredicateBaker.IsEligible(plan.Layers[l]))
-                throw new MergeException($"layer {l} has no dense FFN reaching the residual directly");
+            if (SiteOf(plan, l, out var why) is null)
+                throw new MergeException($"layer {l} has no dense FFN or shared expert reaching the residual directly: {why}");
         }
+        // The layers from the first LoRA layer up run again on each step from the cached residual, without the
+        // token ids an n-gram embedding reads.
+        for (int l = layerIds[0]; l < n; l++)
+            if (plan.Layers[l].Ngram is not null)
+                throw new MergeException($"layer {l} reads token ids (an n-gram embedding), which the trainer does not give the " +
+                    $"layers it runs again from layer {layerIds[0]}: put every LoRA above layer {l}");
         int hidden = plan.HiddenSize;
         var rng = new Random(options.Seed);
         var loras = layerIds.Select(l =>
         {
-            var dense = plan.Layers[l].Ffn!.Dense!;
+            var dense = Site(plan, l).Ffn;
             int inter = dense.IntermediateSize;
             var a = new float[options.Rank * inter];
             // Kaiming-uniform A, zero B: the adapter starts as the identity.
@@ -413,7 +423,7 @@ public static class LoraTrainer
         var rt = session.Runtime;
         var byLayer = loras.ToDictionary(l => l.Layer);
         rt.FfnAdapter = (layer, hf) =>
-            byLayer.TryGetValue(layer, out var l) ? LoraPath(rt, plan.Layers[layer].Ffn!.Dense!, l, hf) : null;
+            byLayer.TryGetValue(layer, out var l) ? LoraPath(rt, Site(plan, layer), l, hf) : null;
         return session;
     }
 
@@ -444,19 +454,26 @@ public static class LoraTrainer
 
     internal static int[] Tokens(LoraExample e) => e.Prompt.Concat(e.Completion.Take(e.Completion.Length - 1)).ToArray();
 
-    internal sealed record Upper(Tensor2D Final, Dictionary<int, Tensor2D> FfnInputs);
+    internal sealed record Upper(Tensor2D Final, Dictionary<int, Tensor2D> FfnInputs, Dictionary<int, Tensor2D> WriteGates);
 
     /// <summary>Runs the layers from <paramref name="first"/> up and keeps, for
-    /// the completion rows, the final residual and each LoRA layer's FFN input.</summary>
+    /// the completion rows, the final residual and each LoRA layer's FFN input
+    /// (and, in a multi-stream residual, its FFN's write gates).</summary>
     internal static Upper RunUpper(GenericRuntime rt, LoraExample e, Tensor2D prefix, int first, ISet<int> capture)
     {
         int rowStart = e.Prompt.Length - 1, rows = e.Completion.Length;
         var inputs = new Dictionary<int, Tensor2D>();
+        var gates = new Dictionary<int, Tensor2D>();
         rt.ResetKvCache();
         rt.FfnInputCapture = (layer, hf) =>
         {
             if (capture.Contains(layer))
                 inputs[layer] = Slice(hf, rowStart, rows);
+        };
+        rt.FfnWriteGateCapture = (layer, g) =>
+        {
+            if (capture.Contains(layer))
+                gates[layer] = Slice(g, rowStart, rows);
         };
         try
         {
@@ -465,11 +482,12 @@ public static class LoraTrainer
             var positions = Enumerable.Range(0, t).ToArray();
             for (int l = first; l < rt.Plan.Layers.Count; l++)
                 x = rt.RunLayerInternal(x, l, positions, positions, appendKv: true);
-            return new Upper(Slice(x, rowStart, rows), inputs);
+            return new Upper(Slice(x, rowStart, rows), inputs, gates);
         }
         finally
         {
             rt.FfnInputCapture = null;
+            rt.FfnWriteGateCapture = null;
             rt.ResetKvCache();
         }
     }
@@ -481,7 +499,7 @@ public static class LoraTrainer
     {
         var upper = RunUpper(rt, e, prefix, first, loras.Select(l => l.Layer).ToHashSet());
         var (loss, dx) = HeadLossGrad(rt, plan, upper.Final, e.Completion, weight, grads is not null);
-        int rows = upper.Final.Rows, hidden = upper.Final.Cols;
+        int rows = upper.Final.Rows, hidden = plan.HiddenSize;
         if (dx is null)
             return (loss, rows);
         LoraGrads(rt, plan, upper, dx, rows, hidden, loras, grads!);
@@ -490,11 +508,12 @@ public static class LoraTrainer
 
     /// <summary>Summed cross-entropy of <paramref name="targets"/> given the final
     /// pre-norm residual rows, and (when <paramref name="wantGrad"/>) its gradient
-    /// on those rows, back through the head and the final RMSNorm exactly.</summary>
+    /// on those rows, back through the head and the final RMSNorm (or a
+    /// multi-stream residual's final read) exactly.</summary>
     internal static (double Loss, float[]? Dx) HeadLossGrad(GenericRuntime rt, ComponentOpPlan plan, Tensor2D x,
         int[] targets, double weight, bool wantGrad)
     {
-        int rows = x.Rows, hidden = x.Cols;
+        int rows = x.Rows, hidden = plan.FinalMixer?.HiddenSize ?? x.Cols;
         var normed = x.Clone();
         var logits = rt.FinalNormAndHead(normed);
         int vocab = logits.Cols;
@@ -532,6 +551,8 @@ public static class LoraTrainer
         }
         if (!wantGrad)
             return (loss, null);
+        if (plan.FinalMixer is { } mixer)
+            return (loss, MixerReadBackward(rt, mixer, x, dNormed));
 
         // Back through the final RMSNorm: y = x·inv·w', inv = (mean x² + eps)^-½.
         var norm = plan.RequireFinalNorm("LoRA training");
@@ -562,17 +583,23 @@ public static class LoraTrainer
     {
         // Each LoRA layer reads the gradient on the residual it writes to: exact
         // for the last layer, the direct path for the rest.
+        int width = dx.Length / rows;
         for (int i = 0; i < loras.Count; i++)
         {
             var l = loras[i];
-            var dense = plan.Layers[l.Layer].Ffn!.Dense!;
-            var act = Intermediate(rt, dense, upper.FfnInputs[l.Layer], hidden); // rows × inter
+            var site = Site(plan, l.Layer);
+            var input = upper.FfnInputs[l.Layer];
+            var act = Intermediate(rt, site.Ffn, input, hidden); // rows × inter
+            var writeGates = upper.WriteGates.GetValueOrDefault(l.Layer);
+            float[]? gate = site.Gate is { } gateRef ? rt.Weights.Vector(gateRef, hidden) : null;
             var (gA, gB) = grads[i];
             int rank = l.Rank, inter = l.Inter;
             for (int r = 0; r < rows; r++)
             {
                 var a = act.Row(r);
-                var g = dx.AsSpan(r * hidden, hidden);
+                var residualGrad = dx.AsSpan(r * width, width);
+                ReadOnlySpan<float> g = OutputGrad(residualGrad, hidden, writeGates is null ? default : writeGates.Row(r),
+                    gate is null ? 1f : GenericRuntime.SharedExpertScale(input.Row(r), gate), gate is not null) ?? residualGrad;
                 Span<double> u = stackalloc double[rank];  // A·act
                 Span<double> gu = stackalloc double[rank]; // Bᵀ·g
                 for (int k = 0; k < rank; k++)
@@ -711,26 +738,30 @@ public static class LoraTrainer
     // ── small helpers ───────────────────────────────────────────────────
 
     /// <summary>A LoRA's own contribution to its layer's FFN output: scale · B · (A · act),
-    /// with act the down-projection's input, rows × hidden.</summary>
-    private static Tensor2D? LoraPath(GenericRuntime rt, DenseFfnOp dense, LoraLayer l, Tensor2D hf)
+    /// with act the down-projection's input, rows × hidden; times the row's shared-expert
+    /// scale <c>sigmoid(gate·hf)</c> when the LoRA sits on a shared expert, as the merged
+    /// down-projection's output is scaled in the runtime.</summary>
+    private static Tensor2D? LoraPath(GenericRuntime rt, LoraSite site, LoraLayer l, Tensor2D hf)
     {
         // B starts at zero, and then the path adds nothing.
         if (Array.TrueForAll(l.B, b => b == 0f))
             return null;
         int rows = hf.Rows, rank = l.Rank, inter = l.Inter, hidden = l.Hidden;
-        var act = Intermediate(rt, dense, hf, hidden);
+        var act = Intermediate(rt, site.Ffn, hf, hidden);
+        float[]? gate = site.Gate is { } gateRef ? rt.Weights.Vector(gateRef, hidden) : null;
         var u = new double[rank];
         var output = new float[rows * hidden];
         for (int r = 0; r < rows; r++)
         {
             var a = act.Row(r);
+            double rowScale = gate is null ? 1.0 : GenericRuntime.SharedExpertScale(hf.Row(r), gate);
             for (int k = 0; k < rank; k++)
             {
                 var ak = l.A.AsSpan(k * inter, inter);
                 double s = 0;
                 for (int j = 0; j < inter; j++)
                     s += ak[j] * a[j];
-                u[k] = s * l.Scale;
+                u[k] = gate is null ? s * l.Scale : s * l.Scale * rowScale;
             }
             var o = output.AsSpan(r * hidden, hidden);
             for (int h = 0; h < hidden; h++)

@@ -55,6 +55,24 @@ For an earlier layer the gradient follows the direct residual path only, ignorin
 layers above react to the change. The same check measures how far that is off, rather than
 assuming. The loss the trainer reports and acts on always comes from the exact forward pass.
 
+**Where the LoRA sits.** On a layer's FFN down-projection: a dense FFN's, when its output
+reaches the residual without a post-FFN norm; or, in a routed (mixture-of-experts) FFN, the
+**shared expert's**, which every token passes through. The shared expert's output joins the
+routed experts' sum scaled per token by `sigmoid(gate·x)`, so the LoRA's output and its
+gradient carry that factor, computed as the runtime computes it
+(`GenericRuntime.SharedExpertScale`); the routed experts are frozen and only run forward. In a
+multi-stream gated residual (hyper-connections) the backward pass also runs through the final
+read of the streams in place of the final norm, and from the gradient on the streams to the
+FFN's output through its write gates (`x_s += out · gate_s`). Central-difference checks on the
+two smallest fixtures with a shared expert (`qwen2_moe`, single stream; `qwen4_exp-tiny`,
+four streams with a final read) agree to 0.1%, and a LoRA trained there and served as the server
+composes it gives the reported losses to 1e-5, with and without `--over`. Refused, naming the
+layer and why: a routed FFN with no shared expert (the routed experts themselves take no
+LoRA), experts beside a dense FFN under a norm, a post-FFN norm, an output scaled or joined to
+the attention's on its way to a single-stream residual, and any LoRA layer at or below an
+n-gram embedding (the layers the trainer runs again from its cached prefix do not get the
+token ids it reads).
+
 Other features of the trainer:
 
 - **Cached prefix.** Layers below the first LoRA layer never change, so they run once per
@@ -678,7 +696,8 @@ comparable with each other and not with the 72-token table above.
 - The calibrated decision costs a second prefill of the prompt, with the latest message
   blanked. It is measured for ChatML templates, at the first token of a fresh prefill only,
   and the factor of 2 was chosen on the clean set and checked on the other two.
-- The trainer handles LoRA on dense FFN down-projections. Gradients are exact for the last
+- The trainer handles LoRA on dense FFN down-projections and on a routed FFN's shared
+  expert's down-projection, not on the routed experts themselves. Gradients are exact for the last
   layer and follow the direct residual path below it. The monitoring measures that
   approximation rather than correcting it.
 - `entail from-lora` reads down-projection adapters. Its token rules see two tokens, the

@@ -920,17 +920,7 @@ public sealed partial class GenericRuntime
             float[]? gate = routed.SharedExpertGate is { } g ? _weights.Vector(g, hidden) : null;
             for (int r = 0; r < h.Rows; r++)
             {
-                float scale = 1f;
-                if (gate is not null)
-                {
-                    double dot = 0;
-                    var row = h.Row(r);
-                    for (int c = 0; c < hidden; c++)
-                    {
-                        dot += row[c] * gate[c];
-                    }
-                    scale = (float)(1 / (1 + Math.Exp(-dot)));
-                }
+                float scale = gate is null ? 1f : SharedExpertScale(h.Row(r), gate);
                 var outRow = mixture.Data.AsSpan(r * hidden, hidden);
                 var add = sharedOut.Row(r);
                 for (int c = 0; c < hidden; c++)
@@ -940,6 +930,18 @@ public sealed partial class GenericRuntime
             }
         }
         return mixture;
+    }
+
+    /// <summary>What a shared expert's output is scaled by for one row of its input:
+    /// <c>sigmoid(gate·x)</c>, the dot product summed in double.</summary>
+    public static float SharedExpertScale(ReadOnlySpan<float> row, float[] gate)
+    {
+        double dot = 0;
+        for (int c = 0; c < gate.Length; c++)
+        {
+            dot += row[c] * gate[c];
+        }
+        return (float)(1 / (1 + Math.Exp(-dot)));
     }
 
     // ── conv layer (gated short convolution) ─────────────────────────────
@@ -1119,6 +1121,10 @@ public sealed partial class GenericRuntime
     /// seam (see <c>amql-cli moe-ify</c>).</summary>
     public Action<int, Tensor2D>? FfnInputCapture { get; set; }
 
+    /// <summary>When set, a multi-stream layer's FFN write gates (rows × streams: the FFN's
+    /// output goes into stream <c>s</c> times gate <c>s</c>) are handed out per layer as it runs.</summary>
+    public Action<int, Tensor2D>? FfnWriteGateCapture { get; set; }
+
     /// <summary>When set, called with each layer's FFN input (normed, rows × hidden); a
     /// result is added to that layer's FFN output before any post-FFN norm. A LoRA trained
     /// here runs through it as its own low-rank path in f32, so the base weights, and any
@@ -1234,7 +1240,7 @@ public sealed partial class GenericRuntime
     /// the GPU and has none of these seams, so a session with any of them runs
     /// here instead.</summary>
     internal bool HasObservers =>
-        OpTrace is not null || AttentionTrace is not null || FfnInputCapture is not null || FfnAdapter is not null ||
+        OpTrace is not null || AttentionTrace is not null || FfnInputCapture is not null || FfnWriteGateCapture is not null || FfnAdapter is not null ||
         AttentionContextCapture is not null || LayerNormTrace is not null || LogitLensTrace is not null ||
         ExpertRoutingTrace is not null || SparseSelectionTrace is not null || _patches.Count > 0;
 

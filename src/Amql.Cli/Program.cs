@@ -3402,6 +3402,7 @@ internal static partial class Program
                               [--min-intermediate 1]
               amql-cli lora-train <container-dir> --data <train.jsonl> --out <lora-dir> [--eval <jsonl>] [--anchors <jsonl>] [--layers 23] [--rank 8] [--alpha 16] [--lr 2e-3] [--steps 60] [--grad-checks 2] [--no-decode] [--batch 0] [--keep-best]
                               [--over <lora-dir>[,<lora-dir>…]: train a further delta over these LoRAs, frozen at weight 1 and merged as the server merges them]
+                              (each --layers layer's dense FFN down-projection, or its routed FFN's shared expert's; default the last layer)
               amql-cli adapter-run <run-dir>   (an amql-server adapter build run, as its spec.json describes it; the server launches it)
               amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]

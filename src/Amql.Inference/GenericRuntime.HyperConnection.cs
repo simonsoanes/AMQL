@@ -71,6 +71,7 @@ public sealed partial class GenericRuntime
         t = TraceStart;
         var (hf, ffnInject) = HyperRead(x, ffnHc);
         Report(layer, "mlp_hyper_read", ffnHc.Norm, hf, t);
+        FfnWriteGateCapture?.Invoke(layer, ffnInject!);
         var ffnOut = RunFfn(hf, layer, layerPlan.Ffn!);
         HyperWrite(x, ffnOut, ffnInject!, ffnHc);
 
