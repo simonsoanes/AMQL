@@ -297,6 +297,7 @@ internal static partial class Program
                 "generate-mtp" => GenerateMtp(args[1..]),
                 "quantise" or "quantize" => Quantise(args[1..]),
                 "attach" => AttachPart(args[1..]),
+                "fold" => Fold(args[1..]),
                 "collect-mtp" => CollectMtp(args[1..]),
                 "fit-mtp" => FitMtp(args[1..]),
                 "layers" => Layers(args[1..]),
@@ -384,7 +385,7 @@ internal static partial class Program
     {
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
         "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "convert-to-classifier",
-        "convert-to-embedding", "export-onnx", "create-model", "strip", "attach", "fit-mtp", "collect-mtp",
+        "convert-to-embedding", "export-onnx", "create-model", "strip", "attach", "fold", "fit-mtp", "collect-mtp",
     };
     private static System.Threading.Timer? _watchdog;
 
@@ -3243,6 +3244,10 @@ internal static partial class Program
                               [--dtype Q4_0|Q8_0|FP4|BF16|FP32]   single-encoding slim import
                               [--revision main] [--download-dir <dir>] [--all-files]
                               a Hugging Face URL or owner/name is downloaded first (HF_TOKEN for gated models)
+              amql-cli fold <container-dir> [--lora <dir>,…] [--adapter <dir>,…] --out <new-dir>
+                              a new container with the LoRAs (weight 1) added into the stored F32/BF16 weights, rounded as the
+                              live merge holds them on the device, and the Entail adapters attached after those it carries;
+                              what was folded is recorded in index.json "folded"
               amql-cli attach <container-dir> [--drafter <checkpoint | hf-url>] [--mtp <checkpoint>] [--vision <checkpoint | hf-url>] [--adapter <dir>,…] [--format nvfp4|mxfp4|none]
                               adds a drafter (Gemma 4's assistant), a checkpoint's vision tower, or Entail adapters
                               built for the model (a server runs them unless its config names others)

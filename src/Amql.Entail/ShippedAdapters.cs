@@ -36,19 +36,19 @@ public static class ShippedAdapters
 
     /// <summary>Copies adapters into the container, after any it carries (one of the same
     /// name is replaced in its place). Each must have been built for the container's tokenizer.</summary>
-    public static IReadOnlyList<string> Attach(string containerDir, IEnumerable<string> adapterDirs)
+    public static IReadOnlyList<string> Attach(string containerDir, IEnumerable<string> adapterDirs) =>
+        Attach(containerDir, adapterDirs.Select(dir => (Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir))), dir)));
+
+    /// <summary>As <see cref="Attach(string, IEnumerable{string})"/>, each adapter under the name given (an adapter
+    /// a server holds is known by a name its folder may not have).</summary>
+    public static IReadOnlyList<string> Attach(string containerDir, IEnumerable<(string Name, string Dir)> adapters)
     {
         string indexPath = Path.Combine(containerDir, "index.json");
         var index = JsonNode.Parse(File.ReadAllText(indexPath))!.AsObject();
         var names = (index["adapters"] as JsonArray)?.Select(n => (string)n!).ToList() ?? [];
-        foreach (string dir in adapterDirs)
+        foreach (var (name, dir) in adapters)
         {
-            EntailAdapterManifest.Load(dir).RequirePartner(containerDir);
-            if (!File.Exists(Path.Combine(dir, EntailSparseAdapter.ProgramFile)))
-            {
-                throw new EntailException($"'{dir}' is a dense adapter: a container carries the program form (built without --dense)");
-            }
-            string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)));
+            Check(containerDir, dir);
             string to = Path.Combine(containerDir, Folder, name);
             if (Directory.Exists(to))
             {
@@ -67,5 +67,15 @@ public static class ShippedAdapters
         index["adapters"] = new JsonArray(names.Select(n => (JsonNode)n).ToArray());
         File.WriteAllText(indexPath, index.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));
         return names;
+    }
+
+    /// <summary>Refuses an adapter a container cannot carry: one built for another tokenizer, or a dense one.</summary>
+    public static void Check(string containerDir, string adapterDir)
+    {
+        EntailAdapterManifest.Load(adapterDir).RequirePartner(containerDir);
+        if (!File.Exists(Path.Combine(adapterDir, EntailSparseAdapter.ProgramFile)))
+        {
+            throw new EntailException($"'{adapterDir}' is a dense adapter: a container carries the program form (built without --dense)");
+        }
     }
 }

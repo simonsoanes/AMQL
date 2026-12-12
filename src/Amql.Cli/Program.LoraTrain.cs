@@ -258,18 +258,8 @@ public static class TrainedLora
             ["name"] = o.Name,
             ["path"] = FullDir(o.Dir),
             ["weight"] = 1.0,
-            ["sha256"] = new JsonObject
-            {
-                [LoraAdapter.ConfigFile] = Sha256(Path.Combine(o.Dir, LoraAdapter.ConfigFile)),
-                [LoraAdapter.TensorsFile] = Sha256(Path.Combine(o.Dir, LoraAdapter.TensorsFile)),
-            },
+            ["sha256"] = LoraFiles.Sha256(o.Dir),
         }).ToArray());
-
-    private static string Sha256(string path)
-    {
-        using var file = File.OpenRead(path);
-        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(file));
-    }
 
     private static string FullDir(string dir) => Path.GetFullPath(dir).TrimEnd('/', '\\');
 }
