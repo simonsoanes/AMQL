@@ -275,6 +275,55 @@ public class LoraTrainerTests
         Assert.Equal(AdapterFiles.Sha256Of(aDir), (string?)recorded["adapter_sha256"]);
     }
 
+    /// <summary>
+    /// Dense training is bit-for-bit what it was before the shared-expert case (S10) was added: the golden values were
+    /// captured from the trainer at 68c9721, before that change, with AMQL_GPU=0 (the managed path on the CPU). They
+    /// cover the gradient of a non-zero LoRA on two layers (LoraGrads, HeadLossGrad) and an 8-step run (forward path,
+    /// Adam, evaluation). A different CPU's float summation order is not expected to differ (the kernels are
+    /// deterministic per row), but this golden is a statement about this code on x64, not about other hardware.
+    /// </summary>
+    [Fact]
+    public void Dense_Training_Is_Bit_Identical_To_The_Pre_Shared_Expert_Trainer()
+    {
+        if (CudaShim.Enabled)
+            return; // the golden is the managed CPU path's; GEMMs on a GPU round differently
+        using var dir = new TempDir();
+        using var container = Vindex3Container.Open(WriteContainer(dir));
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var rng = new Random(17);
+        float[] Values(int n) => Enumerable.Range(0, n).Select(_ => (float)((rng.NextDouble() * 2 - 1) * 0.3)).ToArray();
+        var loras = new[] { 1, 3 }.Select(l => new LoraLayer
+        {
+            Layer = l, Down = plan.Layers[l].Ffn!.Dense!.Down, Hidden = plan.HiddenSize, Inter = plan.Layers[l].Ffn!.Dense!.IntermediateSize,
+            Rank = 4, Scale = 2, A = Values(4 * plan.Layers[l].Ffn!.Dense!.IntermediateSize), B = Values(plan.HiddenSize * 4),
+        }).ToList();
+        var examples = Examples("g", 3, 0);
+        var grads = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
+        double loss = 0;
+        using (var session = LoraTrainer.OpenSession(plan, store, null, loras))
+        {
+            foreach (var e in examples)
+                loss += LoraTrainer.LossAndGrad(session.Runtime, plan, e, LoraTrainer.Prefix(session.Runtime, e, 1), 1, loras, grads).Loss;
+        }
+        string Hash(IEnumerable<float[]> arrays) =>
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(arrays.SelectMany(a => a).SelectMany(BitConverter.GetBytes).ToArray()));
+        string grad = $"{BitConverter.DoubleToInt64Bits(loss):x16} {Hash(grads.SelectMany(g => new[] { g.A, g.B }))}";
+        Assert.True(grad == Golden.Grad, "gradient: " + grad);
+
+        var report = LoraTrainer.Train(container, "target", Examples("t", 4, 0), Examples("e", 2, 3),
+            new LoraTrainOptions { Steps = 8, Rank = 4, Layers = new[] { 1, 3 }, LearningRate = 1e-2, EvalEvery = 4 }, _ => { });
+        string run = $"{BitConverter.DoubleToInt64Bits(report.InitialLoss):x16} {BitConverter.DoubleToInt64Bits(report.FinalLoss):x16} " +
+            Hash(report.Layers.SelectMany(l => new[] { l.A, l.B }));
+        Assert.True(run == Golden.Run, "run: " + run);
+    }
+
+    private static class Golden
+    {
+        public const string Grad = "4045e6c8b466c12c ff847a9635d2dedb0bef600c39f700ac8c267f1530ba1db367a15fa2152edef4";
+        public const string Run = "4013ac7a877ac758 401752daeb6e8bda 13108b5d4f687ce5e9929cc2aae4a092cc417c7314347dec37a0d2ffbc707d28";
+    }
+
     /// <summary>Every A and B of a LoRA, copied out in order.</summary>
     private static float[] Factors(LoraAdapter lora) => lora.Targets.SelectMany(t => t.A.Concat(t.B)).ToArray();
 
