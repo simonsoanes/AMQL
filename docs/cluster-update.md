@@ -41,7 +41,10 @@ build.
 - **`stage`** — the directory the new binaries are built into and read from. **Every node
   must be able to read it** — on the DGX cluster it is a folder on the shared NAS mount.
 - **`nodes`** — the other servers' base URLs, updated **first, in order, one at a time**;
-  the server you call replaces itself **last**. Omit it to update only this server.
+  the server you call replaces itself **last**. Omit it (or give an empty list) to use the
+  server's **peers** (`--peers URL,…`, also `AMQL_PEERS`, `"peers": [...]` at the top of
+  `--config`); with no peers configured, only this server is updated. The same list carries
+  adapter changes to every peer ([Adapters on every peer](server.md#adapters-on-every-peer)).
 - **`drain_minutes`** — how long to wait for requests in flight before replacing (default 10).
 - **`dotnet`** — the SDK to publish with (or `AMQL_DOTNET`; default `dotnet` on `PATH`).
 

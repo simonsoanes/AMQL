@@ -329,6 +329,35 @@ Not measured: tokens per second with and without the LoRA (the merge changes val
 so none is expected), a staged or overwritten swap on this model, and a fold or a container update with
 `drop_adapters` on a model this size.
 
+### S11. Adapters on every peer
+
+A server-level peer list — `--peers URL,…`, `AMQL_PEERS`, `"peers": [...]` at the top of `--config`, kept in
+`ServerSettings`, empty (off) by default — names the other servers of a cluster. `GET /v1/models/{id}` and
+each entry of `GET /v1/models` gain `container`: the container identity the fingerprint rests on
+(`TpIdentity.Of`), read from the path for an unloaded model, null when it cannot be read. Two models serve
+the same container exactly when these are equal and not `none/none`.
+
+After a successful `PUT` or `DELETE /v1/models/{id}/adapters/{name}` (both kinds, `?when=idle` included),
+unless the request carries `?peers=none`, the change is repeated on every peer model of that container: the
+PUT sends the adapter's folder as a zip (the route's upload form; `revision.json` and unknown files kept, the
+name unchanged, a LoRA's weight too) with the caller's `when`/`within_s`; the DELETE is the same call on the
+peer. Every call goes with `?peers=none` (no loops) under this server's API key (the cluster shares one).
+Peers are contacted in parallel, each with a timeout of 120 s plus `within_s`; one line per peer is logged.
+The answer gains `peers: [{address, model, state, fingerprint?, detail?}]`: `changed` requires the peer's
+reported fingerprint after the change to equal this model's new one (else `failed`, `detail` saying the
+fingerprints differ); `unchanged` when the peer already ran this exact adapter or runs none of that name (a
+DELETE's 404 `adapter_not_found` there counts as the wanted state); `unreachable`; `no_model`. A peer failure
+never undoes the local change; the HTTP status stays what it was.
+
+`POST /v1/models/{id}/adapters/sync` (management auth as the adapter routes) makes every peer model of the
+same container carry exactly this model's adapters — Entail in this order, LoRAs at these weights; adds what
+is missing, removes what is extra, replaces one whose `sha256` differs — and answers the same `peers` list.
+Only on request, never at load: a restarted head must not wipe its peers. Adapters given at load (`adapters`,
+`loras`) are not propagated: only changes through the routes and sync. The peer list is also the default
+`nodes` of `POST /amql/update` when the body gives none. The peer client lives in
+`src/Amql.Server/AdapterPeers.cs`, its HTTP sending behind a handler seam (`ServerSettings.PeerHandler`) so
+tests can stand two in-process servers side by side.
+
 ## Questions Ariadne needs answered first
 
 Answered under each, with how it was checked; full detail in `docs/ariadne-self-improvement-answers.md`.
@@ -393,6 +422,7 @@ Answered under each, with how it was checked; full detail in `docs/ariadne-self-
 | S8 | built (CPU-tested) | `as` is a new container name, else a staged update; per-model atomicity with `model_states` (the commit answer keeps `models` out, as before, so older clients read it unchanged); per-model `effective_weights`; `effective_weights_unchanged` true/false/null; quantised targets refused 400 `fold_refused`. 7ff6989, 8b79a7d, c311b21 |
 | S9 | built (CPU-tested) | `.retained.json`; `retained_until` in the listing; `revert_to` with `drop_adapters` or a whole `adapters` list. 363dd53 |
 | S10 | built (checked on the GPU, production model) | Shared-expert down-projection stays BF16 through `quantise`; 409 `lora_target_format` on a quantised target; patched-buffer swap (`weights.mode`); `--weights stored`. 3acd81f, 26a534f, 036040b, 1db751e, ac798ae |
+| S11 | built (not yet tested) | `--peers`/`AMQL_PEERS`/`"peers"` in `--config`; `container` on the model listings; PUT/DELETE repeated with `?peers=none`, per-peer states in `peers`; `POST …/adapters/sync` on request only; peers as the default update `nodes`. |
 | Q2–Q4 | answered | |
 
 ## Coordination

@@ -474,10 +474,11 @@ public sealed partial class ModelHost : IDisposable
                 {
                     lora.ValidateLiveMerge(store);
                 }
-                string fingerprint = StateFingerprint.Of(IdentityOf(path), Entails.Select(a => (a.Name, a.Sha256)),
+                string identity = IdentityOf(path);
+                string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)),
                     next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
                 swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
-                    () => { _weightPath = path; _fingerprint = fingerprint; });
+                    () => { _weightPath = path; _containerIdentity = identity; _fingerprint = fingerprint; });
                 _weightStore = store;
                 _loras = next;
             }

@@ -25,6 +25,10 @@ namespace Amql.Server;
 /// update (1 by default). The model is loaded if it is not; nothing is unloaded. The change is recorded in the
 /// model's settings, so loading it again (or a restart) runs the same adapters. These routes are managed as the
 /// model routes are: the API key when one is set, else callers on this machine only.</para>
+/// <para>On a server with peers (<c>--peers</c>), a successful PUT or DELETE is repeated on every peer model of
+/// the same container (<see cref="AdapterPeers"/>), unless the request carries <c>?peers=none</c>; the answer
+/// gains a <c>peers</c> list. <c>POST /v1/models/{id}/adapters/sync</c> makes every peer model of the same
+/// container carry exactly this model's adapters (docs/server.md, "Adapters on every peer").</para>
 /// </summary>
 internal static class AdapterRoutes
 {
@@ -56,6 +60,7 @@ internal static class AdapterRoutes
         {
             ManagementRoutes.Manager(ctx, settings);
             ModelStoreRoutes.CheckName(name);
+            bool propagate = Propagate(ctx, settings);
             var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
             var gate = Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
             await gate.WaitAsync(ctx.RequestAborted);
@@ -67,8 +72,10 @@ internal static class AdapterRoutes
 
                 // The change itself, run on the host once it is held: immediately (a lease), or once idle
                 // (when=idle, the registry holds new requests off and waits for those in flight to end).
+                ModelHost? applied = null;
                 async Task<(JsonObject Answer, int Status)> Apply(ModelHost host)
                 {
+                    applied = host;
                     AdapterChange change;
                     try
                     {
@@ -127,6 +134,11 @@ internal static class AdapterRoutes
                     using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
                     (answer, status) = await Apply(lease.Host);
                 }
+                // The change stands; the peers are told under the same gate, so two changes reach them in order.
+                if (propagate && applied is { } changedHost)
+                {
+                    answer["peers"] = await AdapterPeers.PutAsync(settings, changedHost, name, dir, kind, weight, when, within);
+                }
                 return Results.Json(answer, Json, statusCode: status);
             }
             finally
@@ -138,6 +150,7 @@ internal static class AdapterRoutes
         app.MapDelete("/v1/models/{id}/adapters/{name}", async (HttpContext ctx, string id, string name) =>
         {
             ManagementRoutes.Manager(ctx, settings);
+            bool propagate = Propagate(ctx, settings);
             var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
             string? kind = Kind(ctx.Request.Query["kind"].FirstOrDefault());
             var gate = Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
@@ -146,8 +159,10 @@ internal static class AdapterRoutes
             {
                 var (when, within) = When(ctx);
 
+                ModelHost? applied = null;
                 async Task<JsonObject> Apply(ModelHost host)
                 {
+                    applied = host;
                     AdapterChange? change = null;
                     try
                     {
@@ -189,6 +204,10 @@ internal static class AdapterRoutes
                     using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
                     answer = await Apply(lease.Host);
                 }
+                if (propagate && applied is { } changedHost)
+                {
+                    answer["peers"] = await AdapterPeers.DeleteAsync(settings, changedHost, name, kind, when, within);
+                }
                 return Results.Json(answer, Json);
             }
             finally
@@ -196,6 +215,45 @@ internal static class AdapterRoutes
                 gate.Release();
             }
         });
+
+        // Reconcile: every peer model of this model's container carries exactly this model's adapters.
+        // Only on request — never at load, so a restarted head does not wipe its peers.
+        app.MapPost("/v1/models/{id}/adapters/sync", async (HttpContext ctx, string id) =>
+        {
+            ManagementRoutes.Manager(ctx, settings);
+            var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            var gate = Locks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+                var host = lease.Host;
+                var peers = await AdapterPeers.SyncAsync(settings, host);
+                ServerApp.Log($"adapters: {id}: sync to {settings.Peers.Count} peer(s), fingerprint {host.Fingerprint}");
+                return Results.Json(new JsonObject
+                {
+                    ["model"] = host.Id,
+                    ["fingerprint"] = host.Fingerprint,
+                    ["peers"] = peers,
+                }, Json);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        });
+    }
+
+    // Whether a successful change is repeated on the peers: the server has some and the request does not
+    // carry ?peers=none. Checked before the change, so a bad value is refused with nothing changed.
+    private static bool Propagate(HttpContext ctx, ServerSettings settings)
+    {
+        string? peers = ctx.Request.Query["peers"].FirstOrDefault();
+        if (peers is not (null or "" or "none"))
+        {
+            throw new ApiException(400, $"peers is none, not '{peers}'", param: "peers");
+        }
+        return settings.Peers.Count > 0 && peers != "none";
     }
 
     /// <summary>The adapter's folder, kind and weight, from the request: a zip kept in the store, or a folder named.</summary>

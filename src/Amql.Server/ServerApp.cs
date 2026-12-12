@@ -63,6 +63,15 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <summary>The folder training runs live in (<c>--train-runs</c>), one folder each, launched over
     /// <c>/amql/training</c>. Null: those routes answer 501.</summary>
     public string? TrainRuns { get; init; }
+
+    /// <summary>The other servers' base URLs (<c>--peers</c>, <c>AMQL_PEERS</c>, <c>"peers"</c> at the top of
+    /// <c>--config</c>): an adapter change is repeated on every peer model of the same container, and they are
+    /// the default <c>nodes</c> of <c>POST /amql/update</c>. Empty (the default): off, the server behaves as before.</summary>
+    public IReadOnlyList<string> Peers { get; init; } = [];
+
+    /// <summary>Creates the HTTP handler the peer calls go through; null uses the default. A test seam:
+    /// tests stand two in-process servers side by side, or record what a server sends.</summary>
+    public Func<HttpMessageHandler>? PeerHandler { get; init; }
 }
 
 /// <summary>Responses kept for <c>previous_response_id</c>: each response's
@@ -313,6 +322,9 @@ public static class ServerApp
         {
             o["cluster"] = ClusterSummary(served, distribution, cluster);
         }
+        // The container identity the fingerprint rests on: two models serve the same container exactly when
+        // these are equal and not "none/none". An unloaded one is read from its path; null when that cannot be read.
+        o["container"] = host?.ContainerIdentity ?? AdapterPeers.ContainerOf(spec.Path);
         if (host is null)
         {
             return o;

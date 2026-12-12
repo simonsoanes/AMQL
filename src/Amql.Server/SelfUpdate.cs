@@ -529,7 +529,8 @@ internal static class SelfUpdate
 /// <param name="Mode">"full" (prep + coordinate + replace), "prep" (build only), "replace" (drain + swap from a built stage).</param>
 /// <param name="Ref">The git ref to update to (full/prep).</param>
 /// <param name="Repo">The AMQL checkout to build from (full/prep; or AMQL_REPO_DIR).</param>
-/// <param name="Nodes">The other servers' base URLs to update first, in order (the coordinator goes last).</param>
+/// <param name="Nodes">The other servers' base URLs to update first, in order (the coordinator goes last);
+/// the server's peers (<c>--peers</c>) when the body gives none.</param>
 /// <param name="DrainMinutes">How long to wait for requests in flight before replacing.</param>
 internal sealed record UpdateRequest(string Mode, string Ref, string? Repo, string Dotnet,
     IReadOnlyList<string> Nodes, double DrainMinutes, string? ApiKey)
@@ -538,7 +539,7 @@ internal sealed record UpdateRequest(string Mode, string Ref, string? Repo, stri
     /// (resolved during prep), which can never collide with the running server's own dir.</summary>
     public string Stage { get; set; } = "";
 
-    public static UpdateRequest Parse(JsonElement body, string? apiKey)
+    public static UpdateRequest Parse(JsonElement body, string? apiKey, IReadOnlyList<string>? defaultNodes = null)
     {
         string Str(string name, string fallback) =>
             body.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 } s ? s : fallback;
@@ -564,6 +565,11 @@ internal sealed record UpdateRequest(string Mode, string Ref, string? Repo, stri
                     nodes.Add(a);
                 }
             }
+        }
+        // The body gives none: the server's peers (--peers) are the nodes to update first.
+        if (nodes.Count == 0 && defaultNodes is { Count: > 0 })
+        {
+            nodes.AddRange(defaultNodes);
         }
         double drain = body.TryGetProperty("drain_minutes", out var dm) && dm.ValueKind == JsonValueKind.Number ? dm.GetDouble() : 10;
         if (drain <= 0 || drain > 120)

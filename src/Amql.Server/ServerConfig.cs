@@ -246,10 +246,40 @@ public static class ServerConfig
 
     /// <summary>The models of a <c>--config</c> file: <c>{"models": [{id, path, adapters?, think?, max_tokens?,
     /// temperature?, top_p?, top_k?, cluster?}]}</c>, with paths relative to the file.</summary>
-    public static IReadOnlyList<ConfiguredModel> Read(string file)
+    public static IReadOnlyList<ConfiguredModel> Read(string file) => Read(file, out _);
+
+    /// <summary>As <see cref="Read(string)"/>, and the server's peers: <c>"peers"</c> at the top of the file,
+    /// the other servers' base URLs (an adapter change is repeated on them; the default nodes of an update).</summary>
+    public static IReadOnlyList<ConfiguredModel> Read(string file, out IReadOnlyList<string> peers)
     {
         string root = Path.GetDirectoryName(Path.GetFullPath(file))!;
         using var doc = JsonDocument.Parse(File.ReadAllText(file), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        var addresses = new List<string>();
+        if (doc.RootElement.TryGetProperty("peers", out var pv))
+        {
+            if (pv.ValueKind != JsonValueKind.Array)
+            {
+                throw new InvalidDataException($"{file}: \"peers\" is an array of the other servers' base URLs");
+            }
+            int p = 0;
+            foreach (var address in pv.EnumerateArray())
+            {
+                string where = $"{file}.peers[{p++}]";
+                if (address.ValueKind != JsonValueKind.String)
+                {
+                    throw new InvalidDataException($"{where}: a peer is a base URL as text");
+                }
+                try
+                {
+                    addresses.Add(AdapterPeers.CheckAddress(address.GetString()!, where));
+                }
+                catch (ArgumentException e)
+                {
+                    throw new InvalidDataException(e.Message);
+                }
+            }
+        }
+        peers = addresses;
         if (!doc.RootElement.TryGetProperty("models", out var models) || models.ValueKind != JsonValueKind.Array)
         {
             throw new InvalidDataException($"{file} needs a \"models\" array");

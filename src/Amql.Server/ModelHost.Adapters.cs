@@ -35,27 +35,38 @@ public sealed partial class ModelHost
     private string _weightPath = "";
 
     private volatile string _fingerprint = "";
+    private volatile string _containerIdentity = "none/none";
 
     /// <summary>The model's state fingerprint (<c>amql-&lt;24 hex&gt;</c>): its container identity plus its
     /// adapters. Read per reply chunk (a volatile read, no hashing or locking on the token path); recomputed
     /// only when the adapters or the weights change.</summary>
     public string Fingerprint => _fingerprint;
 
+    /// <summary>The container identity the fingerprint rests on (<see cref="Amql.Inference.Distributed.TpIdentity"/>):
+    /// two models serve the same container exactly when these are equal and not "none/none". Published with
+    /// the fingerprint, at load and whenever the adapters or the weights change.</summary>
+    public string ContainerIdentity => _containerIdentity;
+
     // Recomputes the fingerprint from the container identity and the adapters now. Called at load and after
     // an Entail change; takes _loraLock reentrantly (Monitor) when called inside a LoRA change. A LoRA change
     // and a container update publish it inside the weight swap's device turn instead (see SwapLoras).
-    internal void Refingerprint() => _fingerprint = FingerprintOf(_weightPath);
+    internal void Refingerprint()
+    {
+        string identity = IdentityOf(_weightPath);
+        _containerIdentity = identity;
+        _fingerprint = FingerprintOf(identity);
+    }
 
-    // The fingerprint for the adapters now over the container at weightPath. The identity is read defensively:
+    // The fingerprint for the adapters now over this container identity. The identity is read defensively:
     // a fingerprint must never fail a load, a weight swap or an adapter change.
-    private string FingerprintOf(string weightPath)
+    private string FingerprintOf(string identity)
     {
         List<(string Name, string? Sha256, double Weight)> loras;
         lock (_loraLock)
         {
             loras = _loras.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)).ToList();
         }
-        return StateFingerprint.Of(IdentityOf(weightPath), Entails.Select(a => (a.Name, a.Sha256)), loras);
+        return StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)), loras);
     }
 
     // The container identity cluster nodes compare (TpIdentity.Of). A model whose container index is gone, or
@@ -217,10 +228,11 @@ public sealed partial class ModelHost
         // returns, when the batch thread may already have stepped) means that token's chunk carries the new
         // value — "the new value from the chunk where it changed". Computed ahead from next, so the device turn
         // itself does no hashing or file reads.
-        string fingerprint = StateFingerprint.Of(IdentityOf(_weightPath), Entails.Select(a => (a.Name, a.Sha256)),
+        string identity = IdentityOf(_weightPath);
+        string fingerprint = StateFingerprint.Of(identity, Entails.Select(a => (a.Name, a.Sha256)),
             next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
         var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
-            () => _fingerprint = fingerprint);
+            () => { _containerIdentity = identity; _fingerprint = fingerprint; });
         _loras = next;
         return swap;
     }

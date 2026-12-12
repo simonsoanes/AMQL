@@ -28,7 +28,7 @@ internal static class UpdateRoutes
         {
             ManagementRoutes.Manager(ctx, settings);
             using var doc = await ManagementRoutes.Body(ctx, required: false) ?? JsonDocument.Parse("{}");
-            var request = UpdateRequest.Parse(doc.RootElement, settings.ApiKey);
+            var request = UpdateRequest.Parse(doc.RootElement, settings.ApiKey, settings.Peers);
             var status = SelfUpdate.Start(registry, app, request);
             return Results.Json(status, Json, statusCode: 202);
         }));

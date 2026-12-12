@@ -23,7 +23,7 @@ doing; everything below applies whichever way it is started.
 | Embedding container (`convert-to-embedding`, an `embedding` surface) | `POST /v1/embeddings` |
 | nomic-bert embedding model (nomic-embed-text-v1.5) | `POST /v1/embeddings`, on the GPU when there is one ([docs](embedding-models-nomic-embed-text.md#65-serving-the-dedicated-nomic-bert-encoder)) |
 | Generative decoder with a chat template | `POST /v1/chat/completions`, `POST /v1/responses`, streaming (SSE) or not, with the reasoning and tools its [template](#chat-templates) writes |
-| Every model | `GET /v1/models`, `GET /v1/models/{id}` (with `capabilities`, and for chat models `context_length`, `tools`, `thinking`, `adapters` and `defaults`), `GET /health` |
+| Every model | `GET /v1/models`, `GET /v1/models/{id}` (with `capabilities` and `container`, and for chat models `context_length`, `tools`, `thinking`, `adapters` and `defaults`), `GET /health` |
 | The server itself | `GET /amql/status`: what it is doing (see [Status](#status)) |
 | Management | `PUT`/`DELETE /v1/models/{id}`, `POST /v1/models/{id}/load`, `/unload` (see [Models at run time](#models-at-run-time)); the cluster routes (see [Clusters](#clusters)) |
 
@@ -1623,6 +1623,36 @@ time the route answers 409 `model_busy` and nothing is changed (the adapters and
 were). `when` with any value other than `idle` is 400. It applies to both adapter kinds. Absent `when`, the route
 behaves exactly as before.
 
+### Adapters on every peer
+
+`--peers URL,…` (also `AMQL_PEERS`, `"peers": [...]` at the top of `--config`) names the other servers of a
+cluster. A successful `PUT` or `DELETE /v1/models/{id}/adapters/{name}` on a server with peers is repeated on
+every model of every peer whose `container` equals this model's — the container identity the fingerprint
+rests on, reported by `GET /v1/models/{id}` and each entry of `GET /v1/models` (an unloaded model's is read
+from its path; null when that cannot be read). Two models serve the same container exactly when these are
+equal and not `none/none`. The PUT sends the adapter's folder as a zip (the upload form the route takes, so
+the peer needs `--model-store`), with the same name, kind, weight and `when`/`within_s`; the DELETE is the
+same call on the peer. Every call goes with `?peers=none`, so a peer does not propagate again, under this
+server's API key (the cluster shares one, as `/amql/update` assumes). Peers are contacted in parallel, each
+with a timeout of 120 s plus `within_s`, and one line per peer is logged.
+
+The answer gains `peers: [{address, model, state, fingerprint?, detail?}]`, one entry per peer model:
+`changed` (the peer's fingerprint after the change equals this model's new one — the same container and the
+same adapters give the same fingerprint), `unchanged` (the peer already ran this exact adapter, or runs none
+of that name; a DELETE's 404 `adapter_not_found` there is the wanted state), `failed` (the call was refused,
+or the fingerprints differ — `detail` says which), `unreachable` (no answer in time), `no_model` (the peer
+serves no model of this container). The local change is not undone when a peer fails: the caller sees it in
+`peers` and the HTTP status stays what it was. `?peers=none` on the request changes only this server (the
+answer then has no `peers` field); a server with no peers behaves exactly as before.
+
+`POST /v1/models/{id}/adapters/sync` (managed as the adapter routes) makes every peer model of the same
+container carry exactly this model's adapters: Entail in this order, LoRAs at these weights — it adds what is
+missing, removes what is extra, and replaces one whose `sha256` differs. It answers `{model, fingerprint,
+peers}` with the same list (`[]` with no peers). This is how a peer that was down, or restarted without its
+adapters, catches up. It runs only on request, never at load, so a restarted head does not wipe its peers.
+Adapters given at load (`adapters`, `loras`) are not propagated: only changes through the routes and sync.
+The peer list is also the default `nodes` of `POST /amql/update` ([Updating a running cluster](cluster-update.md)).
+
 ### State fingerprint
 
 Every loaded model has a state fingerprint, `amql-<24 hex>`: the first 24 hex digits of SHA-256 over the
@@ -1638,7 +1668,9 @@ adapters alone; computing it never fails a load, a weight swap or an adapter cha
 
 It is reported as `system_fingerprint` on `/v1/chat/completions` and `/v1/responses` — in the non-streamed body and
 in every stream chunk (for Responses, on the response object and on every SSE event) — and as `fingerprint` in
-`GET /v1/models/{id}` and the adapters list. It is cached and recomputed only when the adapters or the weights
+`GET /v1/models/{id}` and the adapters list. The container identity alone is reported as `container` in
+`GET /v1/models/{id}` and each entry of `GET /v1/models` (an unloaded model's is read from its path, null when
+that cannot be read); [adapters on every peer](#adapters-on-every-peer) match models by it. It is cached and recomputed only when the adapters or the weights
 change (a container update included); a reply that began under one state and ended under another reports the new
 value from the chunk where it changed (each chunk reads the current value, a volatile field read, no hashing or
 locking on the token path). `/v1/completions` is not served by this server. An unloaded model reports no

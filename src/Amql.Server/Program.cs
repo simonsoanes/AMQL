@@ -13,6 +13,18 @@ string? clusterName = null;
 string? statePath = null;
 string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
 string? trainRuns = null;
+// The other servers adapter changes are repeated on (--peers, AMQL_PEERS, "peers" in --config); off by default.
+IReadOnlyList<string> peers = [];
+try
+{
+    peers = AdapterPeers.ParseList(Environment.GetEnvironmentVariable("AMQL_PEERS"));
+}
+catch (ArgumentException e)
+{
+    Console.Error.WriteLine($"AMQL_PEERS: {e.Message}");
+    return 2;
+}
+bool peersGiven = peers.Count > 0;
 long? clusterCapacity = null;
 string? clusterKey = Environment.GetEnvironmentVariable("AMQL_CLUSTER_KEY");
 string? maxContext = null, ropeExtend = null;
@@ -79,6 +91,18 @@ for (int i = 0; i < args.Length; i++)
         case "--state": statePath = Next(); break;
         case "--model-store": modelStore = Path.GetFullPath(Next()); break;
         case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
+        case "--peers":
+            try
+            {
+                peers = AdapterPeers.ParseList(Next());
+                peersGiven = true;
+            }
+            catch (ArgumentException e)
+            {
+                Console.Error.WriteLine($"--peers: {e.Message}");
+                return 2;
+            }
+            break;
         case "--cluster-key": clusterKey = Next(); break;
         case "--cluster-capacity":
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double capacityGb) || capacityGb <= 0)
@@ -89,9 +113,15 @@ for (int i = 0; i < args.Length; i++)
             clusterCapacity = (long)(capacityGb * (1L << 30));
             break;
         case "--config":
+        {
             try
             {
-                containers.AddRange(ServerConfig.Read(Next()));
+                var file = Next();
+                containers.AddRange(ServerConfig.Read(file, out var configPeers));
+                if (!peersGiven && configPeers.Count > 0)
+                {
+                    peers = peers.Concat(configPeers).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                }
             }
             catch (Exception e) when (e is JsonException or InvalidDataException or IOException)
             {
@@ -99,6 +129,7 @@ for (int i = 0; i < args.Length; i++)
                 return 2;
             }
             break;
+        }
         case "--gpu-format":
         {
             string f = Next().ToLowerInvariant();
@@ -386,7 +417,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
+                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -416,6 +447,12 @@ for (int i = 0; i < args.Length; i++)
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
                                             start, after --model/--config. An unreadable file is reported and ignored
+                  --peers URL,…             the other servers' base URLs (also AMQL_PEERS, "peers" at the top of
+                                            --config): a successful adapter change is repeated on every peer model
+                                            of the same container (?peers=none changes only this server), and
+                                            POST /v1/models/{id}/adapters/sync makes them carry exactly this
+                                            model's adapters; also the default "nodes" of POST /amql/update.
+                                            Off by default: a server with no peers behaves as before
                 A distributed model never stops the start: while its nodes cannot be reached or refuse it waits
                 (state "waiting", requests get 503 model_waiting_for_cluster with Retry-After) and is tried again
                 in the background; a cluster that ends goes back to waiting and forms again by itself.
@@ -820,10 +857,15 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     Vote = vote,
     ModelStore = modelStore,
     TrainRuns = trainRuns,
+    Peers = peers,
 });
 if (modelStore is not null)
 {
     Console.WriteLine($"store:     containers are received into and listed from {modelStore} (/amql/containers)");
+}
+if (peers.Count > 0)
+{
+    Console.WriteLine($"peers:     adapter changes are repeated on {string.Join(", ", peers)} (?peers=none changes only this server)");
 }
 if (vote is not null)
 {
