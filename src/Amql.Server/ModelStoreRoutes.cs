@@ -18,7 +18,7 @@ namespace Amql.Server;
 /// <para>Every route here changes or reads the host's disk: it needs the API key when one is set and, with none,
 /// answers only callers on this machine (as the model routes do).</para>
 /// </summary>
-internal static class ModelStoreRoutes
+internal static partial class ModelStoreRoutes
 {
     /// <summary>The folder in the store that holds uploads in progress, one folder each, with their manifests.</summary>
     public const string IncomingFolder = ".incoming";
@@ -518,6 +518,8 @@ internal static class ModelStoreRoutes
                 gate.Release();
             }
         });
+
+        MapFold(app, registry, settings);
 
         app.MapDelete("/amql/containers/{name}/upload", async (HttpContext ctx, string name) =>
         {
