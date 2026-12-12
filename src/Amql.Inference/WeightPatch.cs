@@ -67,6 +67,40 @@ public sealed class WeightPatch
     /// taken out in place. Off by default: a small edit is kept exactly in f32.</summary>
     public bool KeepStoredPrecision { get; init; }
 
+    /// <summary>
+    /// The tensors whose patched values differ between <paramref name="from"/> and <paramref name="to"/> (either may
+    /// be null, no patch): an entry added or taken away, or one whose shape or delta differs (compared bit for bit).
+    /// When the two disagree on <see cref="KeepStoredPrecision"/>, every tensor either names, since the form a patched
+    /// tensor is held in follows it. Keys are <c>(objectId, tensorName)</c>.
+    /// </summary>
+    public static HashSet<(string ObjectId, string TensorName)> ChangedBetween(WeightPatch? from, WeightPatch? to)
+    {
+        var changed = new HashSet<(string, string)>();
+        var a = from?._byKey ?? new Dictionary<string, WeightPatchEntry>();
+        var b = to?._byKey ?? new Dictionary<string, WeightPatchEntry>();
+        bool keepDiffers = (from?.KeepStoredPrecision ?? false) != (to?.KeepStoredPrecision ?? false) && from is not null && to is not null;
+        foreach (var (key, entry) in a)
+        {
+            if (keepDiffers || !b.TryGetValue(key, out var other) || !SameValues(entry, other))
+            {
+                changed.Add((entry.ObjectId, entry.TensorName));
+            }
+        }
+        foreach (var (key, entry) in b)
+        {
+            if (keepDiffers || !a.ContainsKey(key))
+            {
+                changed.Add((entry.ObjectId, entry.TensorName));
+            }
+        }
+        return changed;
+    }
+
+    private static bool SameValues(WeightPatchEntry x, WeightPatchEntry y) =>
+        x.Shape.AsSpan().SequenceEqual(y.Shape) &&
+        System.Runtime.InteropServices.MemoryMarshal.AsBytes(x.Delta.AsSpan())
+            .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes(y.Delta.AsSpan()));
+
     public bool TryGet(string objectId, string tensorName, out WeightPatchEntry entry) =>
         _byKey.TryGetValue(objectId + "/" + tensorName, out entry!);
 

@@ -2487,6 +2487,34 @@ internal sealed partial class BatchScheduler : IDisposable
     /// cannot step during it), so a caller can publish the new state fingerprint atomically with the weights.</summary>
     public WeightSwap SwapWeights(WeightLoader weights, OperandStore store, Action? applied = null)
     {
+        // Over the same store (a LoRA change): only the buffers holding a tensor whose patch changes, rebuilt beside the
+        // serving weights and copied over in one short device turn (GpuEngine.Patch.cs). Anything it cannot place with
+        // certainty, and every container update, takes the full path below.
+        GpuEngine.PreparedPatch? prepared = null;
+        string? notPatched;
+        try
+        {
+            prepared = _engine.PreparePatch(weights, out notPatched);
+        }
+        catch (CudaException e)
+        {
+            notPatched = $"rebuilding the changed buffers beside the old weights failed ({e.Message})";
+        }
+        if (prepared is not null)
+        {
+            using (prepared)
+            {
+                var held = Device(() =>
+                {
+                    var took = _engine.ApplyPatch(prepared);
+                    _engine.RefreshVision(store);
+                    _weightsChanged = true;
+                    applied?.Invoke();   // as below: the fingerprint changes with the weights
+                    return took;
+                });
+                return new WeightSwap("patched", prepared.Built, held, null, prepared.Buffers, prepared.Bytes, prepared.Tensors);
+            }
+        }
         GpuEngine.StagedWeights? staged = null;
         string? why = null;
         long need = _engine.WeightBytes, free = GpuEngine.DeviceMemory().Free;
@@ -2524,7 +2552,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 applied?.Invoke();   // the new fingerprint, published before the batch thread can step with the new weights
                 return took;
             });
-            return new WeightSwap(staged is not null ? "staged" : "overwritten", staged?.Built ?? held, held, why);
+            return new WeightSwap(staged is not null ? "staged" : "overwritten", staged?.Built ?? held, held, why, NotPatched: notPatched);
         }
         finally
         {
@@ -3625,7 +3653,13 @@ internal sealed partial class BatchScheduler : IDisposable
 /// <summary>How a model's weights were replaced in place: <c>staged</c> (built beside the old ones, then copied
 /// over) or <c>overwritten</c> (built over them, the device held throughout); how long building took, how long
 /// the device was held (the outage), and why staging was not used.</summary>
-public sealed record WeightSwap(string Mode, TimeSpan Built, TimeSpan Held, string? NotStaged);
+/// <summary>How new weights were put in place: <c>patched</c> (a LoRA change: only <paramref name="Buffers"/> device
+/// buffers, <paramref name="Bytes"/> bytes, holding its <paramref name="Tensors"/> changed tensors, rebuilt and copied
+/// over), <c>staged</c> (every buffer built beside the old and copied over) or <c>overwritten</c> (every buffer built
+/// in place, holding the device for the build). <paramref name="Held"/> is how long the device was held;
+/// <paramref name="NotPatched"/> says why a full path ran.</summary>
+public sealed record WeightSwap(string Mode, TimeSpan Built, TimeSpan Held, string? NotStaged,
+    int Buffers = 0, long Bytes = 0, int Tensors = 0, string? NotPatched = null);
 
 /// <summary>How an embedding container turns hidden states into one vector,
 /// from its recorded <c>embedding.pooling</c> facts.</summary>

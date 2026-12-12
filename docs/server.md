@@ -1569,6 +1569,26 @@ differently is refused with 409 `adapters_fixed` (load the model with it instead
 the LoRA is in (rows × cols × 4 bytes). A container update keeps the LoRAs over the new weights. LoRAs need the
 batch scheduler and a model on this host (not one across a cluster's nodes).
 
+**Only the buffers a LoRA change touches.** A LoRA added, replaced, reweighted or taken away over the same
+container does not rebuild the model: only the device buffers holding a tensor whose patched values change (an
+entry added or taken away, or a delta that differs bit for bit) are rebuilt, and the rest are not touched. While the
+engine is built, every weight matrix goes through one of three builders (a matrix, a row-stacked set such as q/k/v
+or a gated FFN's gate and up, an expert stack), and each call is recorded: the tensors the loader was asked for inside
+it, the buffers it allocated, and the call itself. A change builds the calls that read a changed tensor again, with
+the new patch and the same code, into device memory of their own (the old weights go on serving meanwhile), checks
+that every rebuilt buffer has the size and form of the one it replaces, and then copies them over device to device
+in one device turn. So each buffer holds exactly what a full rebuild with the new patch would hold, and taking a
+LoRA out gives back the stored bits. The answer's `weights` says `"mode": "patched"`, with `buffers` and `bytes`
+written, the `tensors` that changed, and `held_ms` (the device turn: the copies alone); a LoRA on a shared expert's
+2,048 × 512 BF16 down-projection writes one 2 MiB buffer. The new fingerprint is published inside that turn, kept
+prompt states and the prefix store are dropped, and the vision tower is refreshed, exactly as after a full swap.
+When a changed tensor was also read outside those builders (as a norm, vector, n-gram or vocabulary table), or a
+rebuilt buffer would change size or form, or the device has no room even for the changed buffers, the change takes
+the full path (staged, else overwritten) and says why in `not_patched`. A container update always takes the full
+path. Should a copy fail inside the device turn, the engine holds a mix of old and new buffers and the model must be
+loaded again, as after a failed overwrite; everything that can fail (reading, building, allocating) happens before
+the turn, with the old weights still serving.
+
 **LoRAs on a 4-bit container.** A weight stored as NVFP4 or MXFP4 is held on the device as stored, and with a delta
 added it could only be held another way (the layout changes), so a LoRA on one cannot go in while the model serves;
 re-rounding the merged weight to 4 bits is not done, as it would lose the update (a stored value is already on the

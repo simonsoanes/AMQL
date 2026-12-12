@@ -13,6 +13,10 @@ internal enum WeightBuild
 
     /// <summary>The weights alone, written into a serving engine's memory.</summary>
     Adopt,
+
+    /// <summary>Nothing at first: chosen weight buffers are rebuilt into it, for a targeted LoRA change
+    /// (GpuEngine.Patch.cs).</summary>
+    Replay,
 }
 
 /// <summary>New weights that do not fit the engine's buffers one for one (another shape, another form,
@@ -132,6 +136,7 @@ public sealed partial class GpuEngine
         }
         Check(Native.amqe_sync(_engine), "apply weights");
         TakeHostValues(shadow);
+        TakeBuiltFrom(shadow);
         return started.Elapsed;
     }
 
@@ -149,6 +154,7 @@ public sealed partial class GpuEngine
         using var writer = new GpuEngine(_plan, weights, null, WeightBuild.Adopt, _weightAllocations);
         Check(Native.amqe_sync(writer._engine), "overwrite weights");
         TakeHostValues(writer);
+        TakeBuiltFrom(writer);
         return started.Elapsed;
     }
 

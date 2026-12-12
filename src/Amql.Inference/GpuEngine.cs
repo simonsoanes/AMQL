@@ -217,6 +217,11 @@ public sealed partial class GpuEngine : IDisposable
         try
         {
             BeginDeferredReads();
+            if (build == WeightBuild.Replay)
+            {
+                return;   // a targeted LoRA change rebuilds chosen buffers into it (GpuEngine.Patch.cs)
+            }
+            StartProbing(weights);
             if (plan.RunsByVisit)
             {
                 // The visit path (GpuEngine.Visits.cs): its own layers, scratch and sequences.
@@ -226,6 +231,7 @@ public sealed partial class GpuEngine : IDisposable
                 BuildVisitDevice(plan, weights);
                 FinishDeferredReads();
                 _recordingWeights = false;
+                StopProbing(weights);
                 if (build != WeightBuild.Serving)
                 {
                     EndAdopt();
@@ -306,6 +312,7 @@ public sealed partial class GpuEngine : IDisposable
             FinishDeferredReads();
             PlaceNgramTables();
             _recordingWeights = false;
+            StopProbing(weights);
             if (build != WeightBuild.Serving)
             {
                 EndAdopt();
@@ -412,6 +419,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         catch
         {
+            StopProbing(weights);
             Dispose();
             throw;
         }
@@ -605,7 +613,10 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>Many small matrices as one, rows end to end (a layer's experts):
     /// what <see cref="Concat"/> gives, uploaded a part at a time so the host never
     /// holds the whole. Parts that are not all 4-bit in one format go the other way.</summary>
-    private DeviceMatrix Stack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
+    private DeviceMatrix Stack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts) =>
+        Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildStack(w, cols, parts));
+
+    private DeviceMatrix BuildStack(WeightLoader weights, int cols, IReadOnlyList<(OperandRef Operand, int Rows)> parts)
     {
         if (DirectRawFp4(weights, cols, parts) is { } layouts)
         {
@@ -4470,7 +4481,10 @@ public sealed partial class GpuEngine : IDisposable
         }
     }
 
-    private DeviceMatrix Matrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project = false, bool linear = false)
+    private DeviceMatrix Matrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project = false, bool linear = false) =>
+        Leaf(weights, [operand], (e, w) => e.BuildMatrix(w, operand, rows, cols, project, linear));
+
+    private DeviceMatrix BuildMatrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project, bool linear)
     {
         if ((project || linear) && weights.StoredMxfp8(operand, rows, cols) is { } fp8)
         {
@@ -4521,7 +4535,10 @@ public sealed partial class GpuEngine : IDisposable
 
     /// <summary><see cref="Concat(WeightLoader, int, ValueTuple{OperandRef, int}[])"/>; with
     /// <paramref name="stored8"/>, parts all stored MXFP8 stay so (for the linear kernels).</summary>
-    private DeviceMatrix Concat(WeightLoader weights, int cols, bool stored8, params (OperandRef Operand, int Rows)[] parts)
+    private DeviceMatrix Concat(WeightLoader weights, int cols, bool stored8, params (OperandRef Operand, int Rows)[] parts) =>
+        Leaf(weights, parts.Select(p => p.Operand), (e, w) => e.BuildConcat(w, cols, stored8, parts));
+
+    private DeviceMatrix BuildConcat(WeightLoader weights, int cols, bool stored8, (OperandRef Operand, int Rows)[] parts)
     {
         int rows = parts.Sum(p => p.Rows);
         // 4-bit when every part is, in one format: elements and block scales
@@ -4688,6 +4705,7 @@ public sealed partial class GpuEngine : IDisposable
                     : $"a weight buffer of {bytes} bytes where the engine holds {given.Bytes}");
             }
             _weightAllocations.Add(given);
+            _openScope?.Allocs.Add(given);
             return given.Ptr;
         }
         Check(Native.amqe_alloc(out var ptr, (nuint)Math.Max(16, bytes)), $"allocate {bytes} bytes");
@@ -4695,6 +4713,7 @@ public sealed partial class GpuEngine : IDisposable
         if (_recordingWeights)
         {
             _weightAllocations.Add((ptr, bytes));
+            _openScope?.Allocs.Add((ptr, bytes));
         }
         return ptr;
     }
@@ -4722,6 +4741,7 @@ public sealed partial class GpuEngine : IDisposable
             {
                 _weightAllocations.RemoveAt(at);
             }
+            _openScope?.Allocs.RemoveAll(a => a.Ptr == ptr);
         }
         if (!_allocations.Remove(ptr))
         {

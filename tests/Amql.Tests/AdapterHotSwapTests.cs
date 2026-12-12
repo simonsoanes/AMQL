@@ -830,6 +830,68 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.Equal("facts", (string?)Assert.Single((await Listed(s, "eng"))["lora"]!.AsArray())!["name"]);
     }
 
+    /// <summary>
+    /// UNVERIFIED: not yet run on a GPU. A LoRA added and taken away over HTTP while a streamed reply is being
+    /// generated: the change takes the targeted path ("patched": only the buffers of the tensors it updates written,
+    /// each target its own buffer), the reply goes on to its end, and the fingerprint changes and comes back.
+    /// </summary>
+    [Fact]
+    public async Task A_lora_change_rewrites_only_its_buffers_while_a_reply_streams_Gpu_Unverified()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        List<(string, string, long, long)> targets;
+        using (var container = Vindex3Container.Open(lm))
+        using (var store = container.CreateOperandStore())
+        {
+            targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string loraDir = WriteLora(Path.Combine(_dir.Path, "facts"), targets, 1.0, 5);
+        await using var s = await Start("eng", lm);
+        string f0 = await Fingerprint(s, "eng");
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/chat/completions")
+        {
+            Content = new StringContent("""{"model":"eng","messages":[{"role":"user","content":"count"}],"max_tokens":64,"temperature":0,"stream":true}""",
+                Encoding.UTF8, "application/json"),
+        };
+        using var reply = await s.Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        Assert.Equal(HttpStatusCode.OK, reply.StatusCode);
+        using var reader = new StreamReader(await reply.Content.ReadAsStreamAsync());
+        while (await reader.ReadLineAsync() is { } line && !line.StartsWith("data:", StringComparison.Ordinal))
+        {
+        }   // the reply has started
+
+        JsonNode weights;
+        using (var put = await s.Http.PutAsync("/v1/models/eng/adapters/facts", Json(new JsonObject { ["path"] = loraDir, ["kind"] = "lora" })))
+        {
+            string text = await put.Content.ReadAsStringAsync();
+            Assert.True(put.StatusCode == HttpStatusCode.Created, text);
+            weights = JsonNode.Parse(text)!["changed"]!["weights"]!;
+        }
+        Assert.Equal("patched", (string?)weights["mode"]);
+        Assert.Equal(targets.Count, (int)weights["tensors"]!);
+        Assert.InRange((int)weights["buffers"]!, 1, targets.Count);   // a target stacked with others (q/k/v) shares one
+        Assert.Null((string?)weights["not_patched"]);
+
+        string rest = await reader.ReadToEndAsync();
+        Assert.Contains("[DONE]", rest);   // the reply in flight went on to its end
+        Assert.NotEqual(f0, await Fingerprint(s, "eng"));
+
+        using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/facts"))
+        {
+            string text = await del.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.OK, del.StatusCode);
+            Assert.Contains("patched", text);
+        }
+        Assert.Equal(f0, await Fingerprint(s, "eng"));
+        Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+    }
+
     // ── a LoRA the live merge cannot take is refused up front (review A) ──
 
     /// <summary>A copy of a container with every down-projection re-stored as F16 (a form the live merge refuses).</summary>

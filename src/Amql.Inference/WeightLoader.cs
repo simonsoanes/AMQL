@@ -1102,6 +1102,7 @@ public sealed partial class WeightLoader
     /// it is stored otherwise, patched, added, or a tensor-parallel slice of it.</summary>
     internal (byte[] Elements, byte[] Scales)? StoredMxfp8(OperandRef operand, int rows, int cols)
     {
+        Probe(operand);
         if ((_slices is not null && SliceOf(operand) is not null) || Patched(operand) ||
             cols % Mxfp8.BlockElements != 0 ||
             _store.DtypeOf(operand.ObjectId, operand.TensorName) != Dtype.F8_E4M3 ||
@@ -1144,6 +1145,7 @@ public sealed partial class WeightLoader
 
     public float[] Vector(OperandRef operand, int width)
     {
+        Probe(operand);
         var key = (operand.ObjectId, operand.TensorName);
         if (_vectors.TryGetValue(key, out var cached))
         {
@@ -1273,6 +1275,7 @@ public sealed partial class WeightLoader
     /// holds.</summary>
     internal (ushort[]? Bf16, float[]? F32) DeviceSource(OperandRef operand, int rows, int cols)
     {
+        Probe(operand);
         if (_slices is not null && SliceOf(operand) is { } slice)
         {
             return SlicedDeviceSource(operand, rows, cols, slice);
@@ -1336,6 +1339,7 @@ public sealed partial class WeightLoader
     /// </summary>
     internal long DeviceBf16Bytes(OperandRef operand, int rows, int cols)
     {
+        Probe(operand);
         if (_slices is not null && SliceOf(operand) is { } slice)
         {
             return SlicedBf16Bytes(operand, rows, cols, slice);
@@ -1372,6 +1376,7 @@ public sealed partial class WeightLoader
     /// (so <see cref="ReadRawFp4ToAsync"/> can fill device memory); null otherwise.</summary>
     internal RawFp4Layout? DeviceRawFp4(OperandRef operand)
     {
+        Probe(operand);
         var key = (operand.ObjectId, operand.TensorName);
         if (_added.ContainsKey(key) || (_patch is not null && _patch.TryGet(operand.ObjectId, operand.TensorName, out _)))
         {
@@ -1396,6 +1401,7 @@ public sealed partial class WeightLoader
     /// container, or a quantised checkpoint), and nothing patches it; else null.</summary>
     internal ScaledMatrix? StoredFp4(OperandRef operand)
     {
+        Probe(operand);
         var key = (operand.ObjectId, operand.TensorName);
         if (_added.ContainsKey(key) || (_patch is not null && _patch.TryGet(operand.ObjectId, operand.TensorName, out _)))
         {
@@ -1428,6 +1434,7 @@ public sealed partial class WeightLoader
     /// stored any other way or a patch covers it.</summary>
     internal (byte[] Elements, byte[] Scales, float Global, bool Mxfp4, int Rows, int Cols)? StoredRawFp4(OperandRef operand)
     {
+        Probe(operand);
         var key = (operand.ObjectId, operand.TensorName);
         if (_added.ContainsKey(key) || (_patch is not null && _patch.TryGet(operand.ObjectId, operand.TensorName, out _)))
         {
@@ -1444,6 +1451,7 @@ public sealed partial class WeightLoader
     /// patch covers it), never through a BF16-resident copy.</summary>
     internal float[] StoredValues(OperandRef operand, int rows, int cols)
     {
+        Probe(operand);
         if (_slices is not null && SliceOf(operand) is not null)
         {
             throw new UnsupportedOperatorException(

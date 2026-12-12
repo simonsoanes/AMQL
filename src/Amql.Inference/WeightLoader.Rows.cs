@@ -24,6 +24,7 @@ public sealed partial class WeightLoader
     /// whose block layout the engine converts at load (its rows are not stored as it holds them).</summary>
     internal DeviceRowForm RowForm(OperandRef operand, int cols)
     {
+        Probe(operand);
         var (_, fc) = FullShape(operand);
         if (fc != cols)
         {
@@ -51,6 +52,7 @@ public sealed partial class WeightLoader
     /// and a 4-bit row's block scales into <paramref name="scales"/>.</summary>
     internal void ReadDeviceRow(OperandRef operand, DeviceRowForm form, int row, Span<byte> data, Span<byte> scales)
     {
+        Probe(operand);
         switch (form.Type)
         {
             case 0:

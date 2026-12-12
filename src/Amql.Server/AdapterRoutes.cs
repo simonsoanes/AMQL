@@ -357,7 +357,8 @@ internal static class AdapterRoutes
 
     private static string Swapped(WeightSwap? swap) => swap is null ? ""
         : $" (weights rebuilt, {swap.Mode}; built in {swap.Built.TotalSeconds:0.0} s, device held {swap.Held.TotalMilliseconds:0.0} ms" +
-          (swap.NotStaged is { } ns ? $"; {ns}" : "") + ")";
+          (swap.Mode == "patched" ? $"; {swap.Buffers} buffers, {swap.Bytes} bytes" : "") +
+          (swap.NotStaged is { } ns ? $"; {ns}" : "") + (swap.NotPatched is { } np ? $"; not patched: {np}" : "") + ")";
 
     private static JsonObject Changed(AdapterChange change, string verb)
     {
@@ -375,6 +376,10 @@ internal static class AdapterRoutes
                 ["built_ms"] = Math.Round(swap.Built.TotalMilliseconds),
                 ["held_ms"] = Math.Round(swap.Held.TotalMilliseconds, 1),
                 ["not_staged"] = swap.NotStaged,
+                ["buffers"] = swap.Buffers,
+                ["bytes"] = swap.Bytes,
+                ["tensors"] = swap.Tensors,
+                ["not_patched"] = swap.NotPatched,
             };
         }
         return o;
