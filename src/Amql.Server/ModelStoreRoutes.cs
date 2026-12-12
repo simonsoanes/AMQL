@@ -338,6 +338,7 @@ internal static partial class ModelStoreRoutes
             }
             bool update = ManagementRoutes.Flag(doc.RootElement, "update");
             bool replace = update || ManagementRoutes.Flag(doc.RootElement, "replace");
+            var drop = DropList(doc.RootElement);
             var gate = Locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
             await gate.WaitAsync(ctx.RequestAborted);
             try
@@ -379,6 +380,16 @@ internal static partial class ModelStoreRoutes
                 var reloaded = new JsonArray();
                 var swapped = new JsonArray();
                 double? outageMs = null;
+                var effective = new JsonArray();
+                if (drop.Count > 0)
+                {
+                    // Checked before anything moves: an adapter to drop is one a model served from the container runs.
+                    if (CheckDrop(registry, update && Directory.Exists(current) ? UsersOf(registry, store, name) : [], drop) is { } refusal)
+                    {
+                        KeepUpload();
+                        throw new ApiException(400, refusal, param: "drop_adapters");
+                    }
+                }
                 if (Directory.Exists(current))
                 {
                     if (!replace)
@@ -405,6 +416,10 @@ internal static partial class ModelStoreRoutes
                         final = NextVersionDir(store, name);
                         await MoveAsync(dir, final);
                         bool weightsOnly = OnlyWeightsDiffer(current, final);
+                        foreach (var u in users)
+                        {
+                            effective.Add(await Task.Run(() => Effective(registry, u, final, drop), ctx.RequestAborted));
+                        }
                         var reload = new List<ServedModel>();
                         double heldMs = 0;
                         foreach (var u in users)
@@ -422,19 +437,23 @@ internal static partial class ModelStoreRoutes
                                 }
                                 else
                                 {
-                                    registry.Repath(u, final);   // the next load reads the new files
+                                    registry.Rewrite(u, Dropped(u.Spec, drop, final));   // the next load reads the new files
                                 }
                                 continue;
                             }
                             string? notHot = !weightsOnly ? "more than the weights changed" : u.Host?.WeightSwapRefusal;
+                            if (notHot is null && u.Host is { } running && drop.Any(running.AdapterNames.Contains))
+                            {
+                                notHot = "an Entail adapter it runs is dropped, which a reload does with the swap";
+                            }
                             if (notHot is null)
                             {
                                 try
                                 {
                                     using var lease = await registry.AcquireAsync(u, ctx.RequestAborted);
                                     string path = registry.ResolvePath(u.Spec with { Path = final });
-                                    var swap = await Task.Run(() => lease.Host.SwapWeights(path));
-                                    registry.Repath(u, final);
+                                    var swap = await Task.Run(() => lease.Host.SwapWeights(path, drop));
+                                    registry.Rewrite(u, Dropped(u.Spec, drop, final));
                                     heldMs = Math.Max(heldMs, swap.Held.TotalMilliseconds);
                                     swapped.Add(new JsonObject
                                     {
@@ -458,6 +477,9 @@ internal static partial class ModelStoreRoutes
                         }
                         if (reload.Count > 0)
                         {
+                            // The adapters dropped leave each model's settings with the files, and come back with them.
+                            var before = reload.ToDictionary(u => u, u => u.Spec);
+                            var after = reload.ToDictionary(u => u, u => Dropped(u.Spec, drop, final));
                             try
                             {
                                 var outage = await registry.UpdateFilesAsync(reload,
@@ -465,7 +487,7 @@ internal static partial class ModelStoreRoutes
                                     {
                                         foreach (var u in reload)
                                         {
-                                            registry.Repath(u, final);
+                                            registry.Rewrite(u, after[u]);
                                         }
                                         return Task.CompletedTask;
                                     },
@@ -473,7 +495,7 @@ internal static partial class ModelStoreRoutes
                                     {
                                         foreach (var u in reload)
                                         {
-                                            registry.Repath(u, current);
+                                            registry.Rewrite(u, before[u]);
                                         }
                                         return Task.CompletedTask;
                                     },
@@ -510,6 +532,9 @@ internal static partial class ModelStoreRoutes
                     result["swapped"] = swapped;
                     result["reloaded"] = reloaded;
                     result["outage_ms"] = outageMs;
+                    result["dropped_adapters"] = new JsonArray(drop.Select(d => (JsonNode?)d).ToArray());
+                    result["effective_weights"] = effective;
+                    result["effective_weights_unchanged"] = EffectiveUnchanged(effective);
                 }
                 return Results.Json(result, Json, statusCode: 201);
             }
@@ -790,7 +815,8 @@ internal static partial class ModelStoreRoutes
                 if (relative == "index.json")
                 {
                     // The index records each segment's hashes, which change with the weights: compared without them.
-                    if (!JsonNode.DeepEquals(WithoutHashes(JsonNode.Parse(File.ReadAllText(other))), WithoutHashes(JsonNode.Parse(File.ReadAllText(file)))))
+                    if (!JsonNode.DeepEquals(WithoutFoldRecord(WithoutHashes(JsonNode.Parse(File.ReadAllText(other)))),
+                            WithoutFoldRecord(WithoutHashes(JsonNode.Parse(File.ReadAllText(file))))))
                     {
                         return false;
                     }

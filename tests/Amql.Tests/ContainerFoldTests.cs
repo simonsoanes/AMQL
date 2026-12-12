@@ -238,6 +238,35 @@ public sealed class ContainerFoldTests : IDisposable
         Assert.True(worst <= 2e-2 * scale, $"logits differ by {worst} of {scale}");
     }
 
+    /// <summary>What a commit reports as <c>effective_weights_unchanged</c>: an F32 fold with its LoRA dropped is the
+    /// same on both paths; a BF16 fold is the same on the device and not on the managed path, so not unchanged; a LoRA
+    /// left on over its own fold, or a container changed, differs on both.</summary>
+    [Fact]
+    public void Effective_Weights_Are_Compared_On_Both_Paths()
+    {
+        string f32 = Encode("base"), bf16 = Encode("bf16", bf16: true);
+        string lora = Lora(f32, "facts", 8), lora16 = Lora(bf16, "facts16", 8);
+        string folded = Path.Combine(_dir.Path, "folded"), folded16 = Path.Combine(_dir.Path, "folded16");
+        ContainerFold.Fold(f32, [new FoldLora("facts", lora, 0.5)], [], folded);
+        ContainerFold.Fold(bf16, [new FoldLora("facts16", lora16)], [], folded16);
+
+        var same = EffectiveWeights.Compare(f32, [(lora, 0.5)], folded, []);
+        Assert.True(same.Unchanged, same.FirstDifference);
+        Assert.True(EffectiveWeights.Compare(f32, [], f32, []).Unchanged);
+
+        var rounded = EffectiveWeights.Compare(bf16, [(lora16, 1.0)], folded16, []);
+        Assert.True(rounded.Device);
+        Assert.False(rounded.Managed);
+        Assert.False(rounded.Unchanged);
+        Assert.Contains("managed", rounded.FirstDifference);
+
+        var twice = EffectiveWeights.Compare(f32, [(lora, 0.5)], folded, [(lora, 0.5)]);
+        Assert.False(twice.Device || twice.Managed);
+        var other = EffectiveWeights.Compare(f32, [], folded, []);
+        Assert.False(other.Device || other.Managed);
+        Assert.Contains("stored bytes", other.FirstDifference);
+    }
+
     [Fact]
     public void What_Cannot_Be_Folded_Is_Refused_And_Nothing_Is_Written()
     {

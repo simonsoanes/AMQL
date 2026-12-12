@@ -143,4 +143,119 @@ internal static partial class ModelStoreRoutes
             }
         });
     }
+
+    // ── an update's commit that drops adapters (docs/server.md, "Updating a container in place") ──
+
+    /// <summary>The commit's <c>"drop_adapters"</c>: adapter names, none when left out.</summary>
+    private static List<string> DropList(JsonElement body)
+    {
+        if (!body.TryGetProperty("drop_adapters", out var list) || list.ValueKind == JsonValueKind.Null)
+        {
+            return [];
+        }
+        if (list.ValueKind != JsonValueKind.Array || list.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String))
+        {
+            throw new ApiException(400, "'drop_adapters' lists adapter names: [\"r-…\", …]", param: "drop_adapters");
+        }
+        return list.EnumerateArray().Select(a => a.GetString()!).Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>The adapter names a model runs: as loaded, or as its settings will load them.</summary>
+    private static HashSet<string> Running(ServedModel model)
+    {
+        ModelHost? host;
+        ConfiguredModel spec;
+        lock (model.Sync)
+        {
+            host = model.State == ModelState.Loaded ? model.Host : null;
+            spec = model.Spec;
+        }
+        return host is not null
+            ? host.AdapterNames.Concat(host.Loras.Select(l => l.Name)).ToHashSet(StringComparer.Ordinal)
+            : (spec.Adapters ?? Amql.Entail.ShippedAdapters.List(spec.Path)).Concat((spec.Loras ?? []).Select(l => l.Path))
+                .Select(TextGenerator.LiveAdapterName).ToHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>Why <paramref name="drop"/> cannot be applied, or null: it needs an update of a container that models
+    /// are served from, and each name must be an adapter one of them runs.</summary>
+    private static string? CheckDrop(ModelRegistry registry, List<ServedModel> users, List<string> drop)
+    {
+        if (users.Count == 0)
+        {
+            return "'drop_adapters' takes adapters away from the models served from the container: it needs \"update\": true and a container that is served";
+        }
+        var running = users.SelectMany(Running).ToHashSet(StringComparer.Ordinal);
+        return drop.FirstOrDefault(d => !running.Contains(d)) is { } unknown
+            ? $"no model served from the container runs an adapter named '{unknown}' ({string.Join(", ", users.Select(u => u.Id))})"
+            : null;
+    }
+
+    /// <summary>A model's settings on the new files without the dropped adapters. A dropped LoRA leaves its list. A
+    /// dropped Entail adapter in a list of its own is replaced in its place by the new container's adapter of that name
+    /// when it carries one (it was folded in), and leaves otherwise; with no list of its own the model runs the
+    /// container's adapters, which now include those folded in.</summary>
+    private static ConfiguredModel Dropped(ConfiguredModel spec, List<string> drop, string final)
+    {
+        if (drop.Count == 0)
+        {
+            return spec with { Path = final };
+        }
+        var carried = Amql.Entail.ShippedAdapters.List(final).ToDictionary(d => Path.GetFileName(d), StringComparer.Ordinal);
+        var adapters = spec.Adapters?.Select(d => drop.Contains(TextGenerator.LiveAdapterName(d))
+                ? carried.TryGetValue(TextGenerator.LiveAdapterName(d), out var own) ? own : null
+                : d).OfType<string>().ToList();
+        var loras = spec.Loras?.Where(l => !drop.Contains(TextGenerator.LiveAdapterName(l.Path))).ToList();
+        return spec with { Path = final, Adapters = adapters, Loras = loras };
+    }
+
+    /// <summary>Whether a model's effective weights are the same on the new files with its LoRAs less those dropped
+    /// (<see cref="EffectiveWeights"/>), compared before anything is swapped; null fields when it could not be told.</summary>
+    private static JsonObject Effective(ModelRegistry registry, ServedModel model, string final, List<string> drop)
+    {
+        ModelHost? host;
+        ConfiguredModel spec;
+        lock (model.Sync)
+        {
+            host = model.State == ModelState.Loaded ? model.Host : null;
+            spec = model.Spec;
+        }
+        var o = new JsonObject { ["model"] = model.Id, ["unchanged"] = null, ["device"] = null, ["managed"] = null };
+        var before = host is not null
+            ? host.Loras.Select(l => (l.Name, l.Dir, l.Weight)).ToList()
+            : (spec.Loras ?? []).Select(l => (Name: TextGenerator.LiveAdapterName(l.Path), Dir: l.Path, l.Weight)).ToList();
+        var after = before.Where(l => !drop.Contains(l.Name)).ToList();
+        try
+        {
+            if (!string.Equals(Path.GetFullPath(registry.ResolvePath(spec)), Path.GetFullPath(spec.Path), StringComparison.OrdinalIgnoreCase))
+            {
+                o["not_compared"] = "the model is served from a copy converted at load, not the stored weights";
+                return o;
+            }
+            var c = EffectiveWeights.Compare(spec.Path, before.Select(l => (l.Dir, l.Weight)).ToList(), final, after.Select(l => (l.Dir, l.Weight)).ToList());
+            o["unchanged"] = c.Unchanged;
+            o["device"] = c.Device;
+            o["managed"] = c.Managed;
+            o["first_difference"] = c.FirstDifference;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            o["not_compared"] = e.Message;
+        }
+        return o;
+    }
+
+    /// <summary>True only when every model served from the container was compared and its effective weights are the
+    /// same bit for bit on both paths; false when any differ; null when none was compared or one could not be.</summary>
+    private static bool? EffectiveUnchanged(JsonArray effective)
+    {
+        var values = effective.Select(e => e?["unchanged"]?.GetValue<bool>()).ToList();
+        return values.Count == 0 ? null : values.Any(v => v == false) ? false : values.All(v => v == true) ? true : null;
+    }
+
+    /// <summary>The index without its fold record: a fold that changed only weights is still a weights-only update.</summary>
+    private static JsonNode? WithoutFoldRecord(JsonNode? index)
+    {
+        (index as JsonObject)?.Remove(ContainerFold.RecordKey);
+        return index;
+    }
 }

@@ -144,6 +144,7 @@ callers on this machine only (403 `management_needs_api_key`).
 | `PUT /amql/containers/{name}/files?path=&offset=` | the bytes | writes a piece of a file from `offset` (the file is cut there first, so a piece sent again replaces itself); 409 `upload_gap` past the file's end; answers `received` |
 | `POST /amql/containers/{name}/commit` | `{"files": [{"path", "sha256"}, …], "replace"?: false}` | checks each file's size and SHA-256 (reading every byte), then moves the folder into the store: 201 `{name, path, bytes, files}`. A file that differs is discarded (422 `upload_corrupt`) and the upload resumes without it |
 | `POST /amql/containers/{name}/files/base?path=` | | an update's file: seeded from the store's current copy, answers each block's SHA-256 (see below) |
+| `POST /amql/containers/{name}/fold` | `{"model", "adapters": [names], "as"?}` | writes the container with some of the model's adapters folded in (see *Folding adapters into the container*): staged as an update of `{name}`, or a new container `as` |
 | `DELETE /amql/containers/{name}/upload` | | drops an upload in progress |
 | `DELETE /amql/containers/{name}` | | deletes a container; 409 `container_in_use` while a model's path is it |
 
@@ -196,6 +197,53 @@ The answer adds `swapped` (`[{model, mode: staged|overwritten, built_ms, held_ms
 (model ids) and `outage_ms` (the longest any model's requests were held). A cluster node looking for a
 coordinator's container by folder name also tries every version of that name, the identity check picking the
 coordinator's.
+
+**Dropping adapters with the update.** The commit may add `"drop_adapters": ["r-…", …]`: adapters (LoRAs or
+Entail adapters, by the names `GET /v1/models/{id}/adapters` gives) that leave the models served from the
+container in the same step as their weights change, so an adapter folded into the new files (below) does not go on
+twice. Each name must be one a model served from the container runs, and the commit must be an update of a
+served container (400 otherwise, before anything moves; the upload is kept). A dropped LoRA leaves the model's
+list. A dropped Entail adapter in a list of the model's own is replaced in its place by the new container's adapter
+of that name when the container carries one, and leaves otherwise; a model with no list of its own runs the
+container's adapters, which now include the folded ones. A weight swap in place builds the new weights without the
+dropped LoRAs and the list loses them only once those weights are in place; dropping an Entail adapter makes the
+model reload instead. On a reload the changed lists go with the new path, and a failed reload puts the old path
+and the old lists back together (422 `update_failed`). Either both change or neither.
+
+**`effective_weights_unchanged`.** The answer to an update adds `dropped_adapters` and, for each model served from
+the container, `effective_weights: [{model, unchanged, device, managed, first_difference}]`, compared before
+anything is swapped: the old files with the model's LoRAs at their weights, against the new files with those LoRAs
+left after the drop. Every tensor of every weight object is compared: a segment whose recorded SHA-256 is the same
+in both indexes and that no LoRA touches is taken as the same bytes; any other tensor no LoRA touches is compared
+byte for byte; a tensor a LoRA touches on either side is built as each path holds it and compared bit for bit,
+`device` as the device engine holds a merged LoRA (a BF16-stored matrix rounded back to BF16) and `managed` as the
+managed path does (f32, unrounded). `unchanged` is true only when both are. `effective_weights_unchanged` is
+true only when every model was compared and is unchanged, false when any differs, and null when none serves the
+container, or one could not be compared (`not_compared` says why: for instance a model served from a copy
+converted at load by `--gpu-format`). It covers the weights alone, not Entail adapters, the tokenizer or the
+template. The cost is reading the segments that changed, and building the tensors LoRAs touch; it runs off the
+request thread.
+
+### Folding adapters into the container
+
+`POST /amql/containers/{name}/fold {"model": "<id>", "adapters": ["r-…", …], "as"?: "<name>"}` takes the named
+adapters of those the loaded model runs now (LoRAs at the weight they are served at, Entail adapters in the order
+named) and writes the container the model is served from (a version of `{name}`) with them made part of it, as
+`amql-cli fold` does (README): each LoRA added into the stored F32 or BF16 matrices as the device engine holds the
+live merge, each Entail adapter attached under `adapters/` after those carried, every other file and tensor byte for
+byte, and an entry appended to `index.json` `"folded"` (LoRA names, weights and SHA-256 of their files; Entail
+names; each tensor changed and its stored format). With `as` another name the result is a new container in the
+store (409 `container_exists` when the name is taken). Without it, or with `{name}` itself, it is staged as an
+update of `{name}` (409 `upload_exists` when one is in progress): a complete upload, ready to commit with
+`{"update": true, "files": <the answer's files>, "drop_adapters": <the adapters folded>}`, which swaps the weights in
+place when only weights changed (the `"folded"` record does not count as a change) and drops the adapters in the
+same step. The fold runs off the request thread and the answer (201 `{name, staged, path, loras, entail, tensors,
+adapters_carried, notes, files: [{path, bytes, sha256}]}`) comes when it is written. Refused: an adapter the model
+does not run (400 `adapter_not_found`), a model not served from `{name}` or not loaded (409), and whatever the fold
+refuses (400 `fold_refused`: a target stored in another format, a matrix of an object with more than one
+representation, an Entail name the container already carries). A BF16-stored target is rounded once after the
+update is added, as on the device; the managed path holds a live merge unrounded, so there the folded weights
+differ by that rounding, a near tie can flip, and the answer's `notes` say so.
 
 ## Training runs
 

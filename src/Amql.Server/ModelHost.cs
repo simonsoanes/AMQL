@@ -441,9 +441,11 @@ public sealed partial class ModelHost : IDisposable
     /// copied over between two steps; else built over the old ones, holding the device meanwhile. Requests in
     /// flight go on, from their next token with the new weights; kept prompt states are dropped. Throws when the
     /// weights could not be put in place; after <see cref="WeightLayoutException"/> or a failure staging them the
-    /// old weights still serve, after any other the model must be loaded again.
+    /// old weights still serve, after any other the model must be loaded again. The LoRAs named in
+    /// <paramref name="dropLoras"/> leave the model with the swap: the new weights are built without them, and the
+    /// list loses them only when those weights are in place.
     /// </summary>
-    public WeightSwap SwapWeights(string path)
+    public WeightSwap SwapWeights(string path, IReadOnlyCollection<string>? dropLoras = null)
     {
         if (WeightSwapRefusal is { } refusal)
         {
@@ -458,8 +460,10 @@ public sealed partial class ModelHost : IDisposable
             lock (_loraLock)
             {
                 // The LoRAs added so far go on over the new weights (the same model, so the same shapes).
-                swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(_loras)), store);
+                var next = dropLoras is { Count: > 0 } ? _loras.Where(l => !dropLoras.Contains(l.Adapter.Name)).ToList() : _loras;
+                swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store);
                 _weightStore = store;
+                _loras = next;
             }
             lock (_swapped)
             {

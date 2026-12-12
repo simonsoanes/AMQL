@@ -320,6 +320,16 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         SaveState();
     }
 
+    /// <summary>Replaces a model's settings as they stand (a container update that also changes its adapter lists).</summary>
+    internal void Rewrite(ServedModel m, ConfiguredModel spec)
+    {
+        lock (m.Sync)
+        {
+            m.Spec = spec;
+        }
+        SaveState();
+    }
+
     /// <summary>Records the adapters a loaded model runs now (changed while it serves), so loading it again,
     /// here or after a restart, runs the same ones and no others.</summary>
     public void Readapt(ServedModel m, ModelHost host)
