@@ -30,20 +30,51 @@ public sealed partial class ModelHost
     // The store the weights are built from now: the loaded container's, or the last update's.
     private OperandStore? _weightStore;
 
-    /// <summary>The LoRA adapters in the weights, with their weights and directories.</summary>
-    public IReadOnlyList<(string Name, string Dir, double Weight)> Loras
+    // The container the weights are read from now: the loaded one's, or the last update's (its identity
+    // changes with the weights, since index.json records the segment hashes).
+    private string _weightPath = "";
+
+    private volatile string _fingerprint = "";
+
+    /// <summary>The model's state fingerprint (<c>amql-&lt;24 hex&gt;</c>): its container identity plus its
+    /// adapters. Read per reply chunk (a volatile read, no hashing or locking on the token path); recomputed
+    /// only when the adapters or the weights change.</summary>
+    public string Fingerprint => _fingerprint;
+
+    // Recomputes the fingerprint from the container identity and the adapters now. Called at load and after
+    // every adapter or weight change; takes _loraLock reentrantly (Monitor) when called inside a LoRA change.
+    internal void Refingerprint()
+    {
+        List<(string Name, string? Sha256, double Weight)> loras;
+        lock (_loraLock)
+        {
+            loras = _loras.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)).ToList();
+        }
+        _fingerprint = StateFingerprint.Of(Amql.Inference.Distributed.TpIdentity.Of(_weightPath),
+            Entails.Select(a => (a.Name, a.Sha256)), loras);
+    }
+
+    /// <summary>The LoRA adapters in the weights, with their weights, directories and file hashes.</summary>
+    public IReadOnlyList<(string Name, string Dir, double Weight, string? Sha256)> Loras
     {
         get
         {
             lock (_loraLock)
             {
-                return _loras.Select(l => (l.Adapter.Name, l.Adapter.Dir, l.Weight)).ToList();
+                return _loras.Select(l => (l.Adapter.Name, l.Adapter.Dir, l.Weight, l.Adapter.Sha256)).ToList();
             }
         }
     }
 
     /// <summary>The LoRAs as a model's settings write them, for loading it again.</summary>
     public IReadOnlyList<LoraSpec> LoraSpecs => Loras.Select(l => new LoraSpec(l.Dir, l.Weight)).ToList();
+
+    /// <summary>The Entail adapters beside the model, in the order they rule: name, directory and the hash of
+    /// its files as loaded. A model served a request at a time has them fixed at load (no live set).</summary>
+    public IReadOnlyList<(string Name, string Dir, string? Sha256)> Entails =>
+        Generator?.Live is { } live
+            ? live.Current.Select(a => (a.Name, a.Dir, a.Sha256)).ToList()
+            : AdapterNames.Zip(AdapterDirs, (n, d) => (Name: n, Dir: d, Sha256: AdapterFiles.Sha256Of(ShippedAdapters.Resolve(d, Path)))).ToList();
 
     /// <summary>Why Entail adapters cannot be changed while the model serves, or null when they can.</summary>
     public string? EntailChangeRefusal =>
@@ -74,13 +105,25 @@ public sealed partial class ModelHost
             throw;
         }
         bool replaced = Generator!.Live!.Put(new SharedAdapter(name, dir, root));
+        Refingerprint();
         return new AdapterChange("entail", name, replaced, null);
     }
 
     /// <summary>Stops running the Entail adapter called <paramref name="name"/> for replies admitted from now;
     /// false when there is none.</summary>
-    public bool RemoveEntail(string name) =>
-        EntailChangeRefusal is { } refusal ? throw new InvalidOperationException(refusal) : Generator!.Live!.Remove(name);
+    public bool RemoveEntail(string name)
+    {
+        if (EntailChangeRefusal is { } refusal)
+        {
+            throw new InvalidOperationException(refusal);
+        }
+        bool removed = Generator!.Live!.Remove(name);
+        if (removed)
+        {
+            Refingerprint();
+        }
+        return removed;
+    }
 
     /// <summary>Writes the Hugging Face PEFT LoRA in <paramref name="from"/> as an amql-lora-v1 adapter for this
     /// model's weights in <paramref name="to"/>.</summary>
@@ -117,6 +160,7 @@ public sealed partial class ModelHost
                 next.Add((lora, weight));
             }
             var swap = SwapLoras(store, next);
+            Refingerprint();
             return new AdapterChange("lora", name, at >= 0, swap);
         }
     }
@@ -137,7 +181,9 @@ public sealed partial class ModelHost
             }
             var next = _loras.ToList();
             next.RemoveAt(at);
-            return new AdapterChange("lora", name, false, SwapLoras(_weightStore ?? _store!, next));
+            var swap = SwapLoras(_weightStore ?? _store!, next);
+            Refingerprint();
+            return new AdapterChange("lora", name, false, swap);
         }
     }
 

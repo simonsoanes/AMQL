@@ -318,6 +318,7 @@ public static class ServerApp
             return o;
         }
         var m = host;
+        o["fingerprint"] = m.Fingerprint;
         if (m.Generator is { } g)
         {
             o["context_length"] = g.ContextLength == int.MaxValue ? null : g.ContextLength;
@@ -846,6 +847,7 @@ public static class ServerApp
                 ["object"] = "chat.completion",
                 ["created"] = created,
                 ["model"] = model.Id,
+                ["system_fingerprint"] = model.Fingerprint,
                 ["choices"] = new JsonArray(new JsonObject
                 {
                     ["index"] = 0,
@@ -867,6 +869,7 @@ public static class ServerApp
             ["object"] = "chat.completion.chunk",
             ["created"] = created,
             ["model"] = model.Id,
+            ["system_fingerprint"] = model.Fingerprint,   // read fresh per chunk: a mid-reply change shows here
             ["choices"] = new JsonArray(new JsonObject
             {
                 ["index"] = 0, ["delta"] = delta, ["logprobs"] = null, ["finish_reason"] = finish,
@@ -1021,6 +1024,7 @@ public static class ServerApp
             ["created_at"] = created,
             ["status"] = status,
             ["model"] = model.Id,
+            ["system_fingerprint"] = model.Fingerprint,
             ["output"] = result is null ? new JsonArray() : output.Items(),
             ["incomplete_details"] = status == "incomplete" ? new JsonObject { ["reason"] = "max_output_tokens" } : null,
             ["instructions"] = instructions,
@@ -1071,6 +1075,7 @@ public static class ServerApp
             {
                 fields["type"] = type;
                 fields["sequence_number"] = sequence++;
+                fields["system_fingerprint"] = model.Fingerprint;   // every chunk, read fresh: a mid-reply change shows here
                 write(type, fields);
             }
             Event("response.created", new JsonObject { ["response"] = Response("in_progress", null) });

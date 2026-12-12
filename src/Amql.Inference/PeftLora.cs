@@ -178,6 +178,24 @@ public static class PeftLora
         file.Dispose();
         File.Move(tmpTensors, Path.Combine(outDir, LoraAdapter.TensorsFile), overwrite: true);
         File.Move(tmpConfig, Path.Combine(outDir, LoraAdapter.ConfigFile), overwrite: true);
+        // Files AMQL does not know (revision.json, notes) go with the adapter into its new folder. In place
+        // (the source is this folder) there is nothing to copy: they are already there.
+        string fromRoot = Path.GetFullPath(peftDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string toRoot = Path.GetFullPath(outDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (!string.Equals(fromRoot, toRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (string src in Directory.EnumerateFiles(peftDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(peftDir, src);
+                if (rel is LoraAdapter.ConfigFile or LoraAdapter.TensorsFile || rel.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string dest = Path.Combine(outDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                File.Copy(src, dest, overwrite: true);
+            }
+        }
         return new PeftConversion(outDir, matches);
     }
 

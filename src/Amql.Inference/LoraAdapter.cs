@@ -50,6 +50,7 @@ public sealed class LoraAdapter
         Name = name;
         Dir = dir;
         Targets = targets;
+        Sha256 = AdapterFiles.Sha256Of(dir);
     }
 
     public string Name { get; }
@@ -57,6 +58,9 @@ public sealed class LoraAdapter
     public string Dir { get; }
 
     public IReadOnlyList<LoraTargetWeights> Targets { get; }
+
+    /// <summary>The hash of the folder's files as loaded (<see cref="AdapterFiles"/>); null when it is gone.</summary>
+    public string? Sha256 { get; }
 
     /// <summary>Whether <paramref name="dir"/> holds a LoRA adapter.</summary>
     public static bool IsLora(string dir) =>

@@ -1400,7 +1400,7 @@ unloading it, so what it knows can be adjusted as it is learned. The routes are 
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /v1/models/{id}/adapters` | — | `entail` and `lora` (name, path, a LoRA's weight); `entail_fixed` / `lora_fixed` say why a kind cannot change while it serves (null when it can) |
+| `GET /v1/models/{id}/adapters` | — | `entail` and `lora` (name, path, a LoRA's weight, `sha256`, `revision`), the model's `fingerprint`; `entail_fixed` / `lora_fixed` say why a kind cannot change while it serves (null when it can) |
 | `PUT /v1/models/{id}/adapters/{name}` | a zip of the adapter's folder (`Content-Type: application/zip`, `?kind=` and `?weight=` in the query), or JSON `{"path"}` (a folder on the server's host) or `{"store"}` (a folder of the model store), with `"kind"` and `"weight"` | the list, with `changed` (kind, name, `added` or `replaced`, and for a LoRA how the weights were put in place); 201 added, 200 replaced |
 | `DELETE /v1/models/{id}/adapters/{name}` | `?kind=` when both kinds have that name | the list, with `changed`; 404 when there is none |
 
@@ -1410,6 +1410,14 @@ takes that one away, and the other way round. A zip is kept in the model store (
 `.adapters/{id}/{name}@{time}`, a folder per upload, so the adapter it replaces is never overwritten under a reply
 still running it; uploads the model no longer runs are deleted. A folder named by `path` or `store` must be called
 as the adapter is, since its folder's name is all a later load has to go by.
+
+Each entry carries `sha256`, the identity of the adapter's files as loaded, and `revision`, the parsed content of
+the folder's `revision.json` (null when it is absent or not valid JSON; a bad file never fails the list). The hash
+is SHA-256 (lowercase hex) over the folder's files sorted ordinal by relative path (`/` separators), each
+contributing its UTF-8 path, a single `0` byte, its length as 8-byte little endian, then its bytes; the root
+`revision.json` is left out (it is metadata a client keeps beside the adapter, not what the model runs). It is
+computed once when the adapter is loaded, not on every list call. Files AMQL does not know (`revision.json`,
+notes) are kept through a zip upload, PEFT conversion, a restart and a container update.
 
 ```bash
 curl -X PUT localhost:8000/v1/models/qwen/adapters/facts?weight=0.5 \
@@ -1452,6 +1460,25 @@ A change is recorded in the model's settings and its state file: its `adapters` 
 (`"adapters_exact": true`, so `--adapter`'s are not added again) and its LoRAs `"loras"` (paths, or
 `{"path", "weight"}`), so loading it again, or a restart, runs the same adapters. A `--config` entry or
 `PUT /v1/models/{id}` can give `"loras"` itself; they are added to the weights as the model loads.
+
+### State fingerprint
+
+Every loaded model has a state fingerprint, `amql-<24 hex>`: the first 24 hex digits of SHA-256 over the
+container's identity (the hashes of its `index.json` and system graph — what cluster nodes compare to decide two
+nodes hold the same container, `TpIdentity`) followed by each Entail adapter in order and each LoRA sorted by
+name, each as its kind, name, payload hash (the entry's `sha256` above) and, for a LoRA, its weight. The parts are
+newline-separated UTF-8; a LoRA's weight is written round-trippable (`R`, invariant culture). It changes exactly
+when what the model computes with changes: adding then removing an adapter returns it to its first value, and two
+models over the same container and adapters report the same value. A model with no adapters has one too (the
+container identity alone).
+
+It is reported as `system_fingerprint` on `/v1/chat/completions` and `/v1/responses` — in the non-streamed body and
+in every stream chunk (for Responses, on the response object and on every SSE event) — and as `fingerprint` in
+`GET /v1/models/{id}` and the adapters list. It is cached and recomputed only when the adapters or the weights
+change (a container update included); a reply that began under one state and ended under another reports the new
+value from the chunk where it changed (each chunk reads the current value, a volatile field read, no hashing or
+locking on the token path). `/v1/completions` is not served by this server. An unloaded model reports no
+fingerprint (it has no engines); its adapters list still gives each entry's `sha256` and `revision` on demand.
 
 ## Verification
 

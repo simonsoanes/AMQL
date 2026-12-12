@@ -1,4 +1,5 @@
 using Amql.Entail;
+using Amql.Inference;
 
 namespace Amql.Server;
 
@@ -19,6 +20,7 @@ internal sealed class SharedAdapter
         Name = name;
         Dir = dir;
         Root = root;
+        Sha256 = AdapterFiles.Sha256Of(dir);
     }
 
     /// <summary>What it is called in the API: its directory's name, or the name it was added under.</summary>
@@ -26,6 +28,9 @@ internal sealed class SharedAdapter
 
     /// <summary>The directory it was read from.</summary>
     public string Dir { get; }
+
+    /// <summary>The hash of the folder's files as loaded (<see cref="AdapterFiles"/>); null for a folder that is not there.</summary>
+    public string? Sha256 { get; }
 
     public IEntailAdapter Root { get; }
 

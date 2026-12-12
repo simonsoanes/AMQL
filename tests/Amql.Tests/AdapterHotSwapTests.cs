@@ -383,6 +383,10 @@ public sealed class AdapterHotSwapTests : IDisposable
     private static async Task<JsonObject> Listed(Served s, string model) =>
         JsonNode.Parse(await s.Http.GetStringAsync($"/v1/models/{model}/adapters"))!.AsObject();
 
+    private static async Task<string> Fingerprint(Served s, string model) =>
+        (string?)JsonNode.Parse(await s.Http.GetStringAsync($"/v1/models/{model}"))!["fingerprint"]
+        ?? throw new InvalidOperationException("no fingerprint on " + model);
+
     [Fact]
     public async Task Adapters_are_added_and_taken_away_over_http_while_the_model_serves_on_the_gpu()
     {
@@ -397,6 +401,7 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.Null(host.EntailChangeRefusal);
         Assert.Null(host.LoraChangeRefusal);
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+        string f0 = await Fingerprint(s, "eng");
 
         // A LoRA, sent as a zip of its folder.
         List<(string, string, long, long)> targets;
@@ -406,6 +411,7 @@ public sealed class AdapterHotSwapTests : IDisposable
             targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
         }
         string loraDir = WriteLora(Path.Combine(_dir.Path, "src", "facts"), targets, 1.0, 5);
+        File.WriteAllText(Path.Combine(loraDir, "revision.json"), """{"id":"r-facts"}""");
         string zip = Path.Combine(_dir.Path, "facts.zip");
         ZipFile.CreateFromDirectory(loraDir, zip, CompressionLevel.Fastest, includeBaseDirectory: true);
         using (var body = new ByteArrayContent(File.ReadAllBytes(zip)))
@@ -417,12 +423,19 @@ public sealed class AdapterHotSwapTests : IDisposable
             var changed = JsonNode.Parse(text)!["changed"]!;
             Assert.Equal("lora", (string?)changed["kind"]);
             Assert.NotNull(changed["weights"]);
+            // The uploaded zip's adapter hash equals the hash listed; revision.json is returned, not hashed.
+            var entry = JsonNode.Parse(text)!["lora"]![0]!;
+            Assert.Equal(AdapterFiles.Sha256Of(loraDir), (string?)entry["sha256"]);
+            Assert.Equal("r-facts", (string?)entry["revision"]!["id"]);
         }
         Assert.Same(host, s.Registry.Find("eng")!.Host);   // not reloaded
         var lora = Assert.Single(host.Loras);
         Assert.Equal(("facts", 0.5), (lora.Name, lora.Weight));
+        Assert.True(File.Exists(Path.Combine(lora.Dir, "revision.json")));   // unknown files survive the upload
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
         Assert.Equal(lora.Dir, Assert.Single(s.Registry.Find("eng")!.Spec.Loras!).Path);   // a reload adds it again
+        string f1 = await Fingerprint(s, "eng");
+        Assert.NotEqual(f0, f1);
 
         // An Entail adapter, named by its folder on this host.
         string entail = Path.Combine(_dir.Path, "src", "maths");
@@ -435,10 +448,12 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.Equal("maths", (string?)Assert.Single(listed["entail"]!.AsArray())!["name"]);
         Assert.Equal("facts", (string?)Assert.Single(listed["lora"]!.AsArray())!["name"]);
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+        Assert.NotEqual(f1, await Fingerprint(s, "eng"));
         Assert.True(s.Registry.Find("eng")!.Spec.ExactAdapters);
 
         // A Hugging Face PEFT LoRA named by its folder: converted into the model store, then added.
         string peftDir = WritePeft(Path.Combine(_dir.Path, "src", "peft"), targets, 9);
+        File.WriteAllText(Path.Combine(peftDir, "revision.json"), """{"id":"r-peft"}""");
         using (var put = await s.Http.PutAsync("/v1/models/eng/adapters/peft", Json(new JsonObject { ["path"] = peftDir })))
         {
             Assert.True(put.StatusCode == HttpStatusCode.Created, await put.Content.ReadAsStringAsync());
@@ -447,6 +462,7 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.StartsWith(Path.Combine(_dir.Path, "store", AdapterRoutes.AdaptersFolder, "eng"), peftLora.Dir);
         Assert.False(PeftLora.IsPeft(peftLora.Dir));
         Assert.True(PeftLora.IsPeft(peftDir));   // the source is left as it was
+        Assert.Equal("""{"id":"r-peft"}""", File.ReadAllText(Path.Combine(peftLora.Dir, "revision.json")));   // kept through conversion
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
         using (var del = await s.Http.DeleteAsync("/v1/models/eng/adapters/peft"))
         {
@@ -477,6 +493,7 @@ public sealed class AdapterHotSwapTests : IDisposable
         }
         Assert.Same(host, s.Registry.Find("eng")!.Host);
         Assert.Equal(HttpStatusCode.OK, await Chat(s, "eng"));
+        Assert.Equal(f0, await Fingerprint(s, "eng"));   // adding then removing returns to the first value
     }
 
     /// <summary>A model whose requests run one at a time (here, on the CPU) has its adapters fixed at load: a
@@ -504,5 +521,191 @@ public sealed class AdapterHotSwapTests : IDisposable
         {
             TextGenerator.BatchingEnabled = before;
         }
+    }
+
+    // ── adapter identity (S3) and the state fingerprint (S2), on the CPU ──
+
+    [Fact]
+    public void Adapter_files_hash_frames_sorted_paths_and_leaves_out_revision()
+    {
+        string dir = Path.Combine(_dir.Path, "hash");
+        Directory.CreateDirectory(Path.Combine(dir, "sub"));
+        File.WriteAllBytes(Path.Combine(dir, LoraAdapter.ConfigFile), [1, 2, 3]);
+        File.WriteAllBytes(Path.Combine(dir, LoraAdapter.TensorsFile), [4, 5]);
+        File.WriteAllBytes(Path.Combine(dir, "sub", "x.bin"), [6, 7, 8, 9]);
+        File.WriteAllText(Path.Combine(dir, AdapterFiles.RevisionFile), """{"id":"r-abc"}""");
+
+        // The framing by hand: one concatenated byte stream hashed once (the helper hashes incrementally).
+        static string Expected(string root)
+        {
+            var bytes = new List<byte>();
+            foreach (string rel in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+                .Select(f => Path.GetRelativePath(root, f).Replace('\\', '/'))
+                .Where(p => p != AdapterFiles.RevisionFile)
+                .OrderBy(p => p, StringComparer.Ordinal))
+            {
+                byte[] data = File.ReadAllBytes(Path.Combine(root, rel));
+                bytes.AddRange(Encoding.UTF8.GetBytes(rel));
+                bytes.Add(0);
+                byte[] len = new byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(len, data.LongLength);
+                bytes.AddRange(len);
+                bytes.AddRange(data);
+            }
+            return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes.ToArray()));
+        }
+
+        string hash = AdapterFiles.Sha256Of(dir)!;
+        Assert.Matches("^[0-9a-f]{64}$", hash);
+        Assert.Equal(Expected(dir), hash);
+        File.WriteAllText(Path.Combine(dir, AdapterFiles.RevisionFile), """{"id":"r-other","note":"changed"}""");
+        Assert.Equal(hash, AdapterFiles.Sha256Of(dir));   // revision.json is metadata, not what runs
+        File.WriteAllBytes(Path.Combine(dir, LoraAdapter.ConfigFile), [1, 2, 3, 4]);
+        Assert.NotEqual(hash, AdapterFiles.Sha256Of(dir));
+        Assert.Null(AdapterFiles.Sha256Of(Path.Combine(_dir.Path, "not-there")));
+    }
+
+    [Fact]
+    public void Peft_conversion_keeps_unknown_files()
+    {
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        using var container = Vindex3Container.Open(lm);
+        using var store = container.CreateOperandStore();
+        var targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        string peft = WritePeft(Path.Combine(_dir.Path, "peft"), targets, 7);
+        File.WriteAllText(Path.Combine(peft, "revision.json"), """{"id":"r-abc"}""");
+        File.WriteAllText(Path.Combine(peft, "notes.txt"), "kept through conversion");
+
+        string outDir = Path.Combine(_dir.Path, "converted");
+        PeftLora.Convert(peft, outDir, store);
+        Assert.True(LoraAdapter.IsLora(outDir));
+        Assert.Equal("""{"id":"r-abc"}""", File.ReadAllText(Path.Combine(outDir, "revision.json")));
+        Assert.Equal("kept through conversion", File.ReadAllText(Path.Combine(outDir, "notes.txt")));
+
+        PeftLora.Convert(peft, peft, store);   // in place: nothing to copy, the unknown files stay
+        Assert.Equal("""{"id":"r-abc"}""", File.ReadAllText(Path.Combine(peft, "revision.json")));
+        Assert.Equal("kept through conversion", File.ReadAllText(Path.Combine(peft, "notes.txt")));
+    }
+
+    [Fact]
+    public void State_fingerprint_helper_order_and_roundtrip()
+    {
+        var a = (Name: "a", Sha256: (string?)new string('a', 64));
+        var b = (Name: "b", Sha256: (string?)new string('b', 64));
+        string baseF = StateFingerprint.Of("id", [], []);
+        Assert.Matches("^amql-[0-9a-f]{24}$", baseF);
+        string withA = StateFingerprint.Of("id", [a], []);
+        Assert.NotEqual(baseF, withA);
+        Assert.Equal(baseF, StateFingerprint.Of("id", [], []));   // adding then removing returns to base
+        Assert.Equal(withA, StateFingerprint.Of("id", [a], []));   // deterministic
+        Assert.NotEqual(baseF, StateFingerprint.Of("other", [], []));
+        Assert.Equal(
+            StateFingerprint.Of("id", [], [(a.Name, a.Sha256, 1.0), (b.Name, b.Sha256, 0.5)]),
+            StateFingerprint.Of("id", [], [(b.Name, b.Sha256, 0.5), (a.Name, a.Sha256, 1.0)]));   // LoRA order irrelevant
+        Assert.NotEqual(StateFingerprint.Of("id", [a, b], []), StateFingerprint.Of("id", [b, a], []));   // Entail order matters
+        Assert.NotEqual(
+            StateFingerprint.Of("id", [], [(a.Name, a.Sha256, 1.0)]),
+            StateFingerprint.Of("id", [], [(a.Name, a.Sha256, 0.5)]));   // weight changes it
+    }
+
+    [Fact]
+    public async Task Fingerprint_is_reported_on_models_adapters_and_replies()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        await using var s = await Start("tiny", lm);
+        string f = await Fingerprint(s, "tiny");   // a model with no adapters has one too
+        Assert.Matches("^amql-[0-9a-f]{24}$", f);
+        Assert.Equal(f, (string?)(await Listed(s, "tiny"))["fingerprint"]);
+
+        using var plain = await s.Http.PostAsync("/v1/chat/completions", Json(new JsonObject
+        {
+            ["model"] = "tiny",
+            ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "12+34=" }),
+            ["max_tokens"] = 2,
+        }));
+        Assert.True(plain.IsSuccessStatusCode, await plain.Content.ReadAsStringAsync());
+        Assert.Equal(f, (string?)JsonNode.Parse(await plain.Content.ReadAsStringAsync())!["system_fingerprint"]);
+
+        using var streamed = await s.Http.PostAsync("/v1/chat/completions", Json(new JsonObject
+        {
+            ["model"] = "tiny",
+            ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = "12+34=" }),
+            ["max_tokens"] = 2,
+            ["stream"] = true,
+        }));
+        Assert.True(streamed.IsSuccessStatusCode);
+        string sse = await streamed.Content.ReadAsStringAsync();
+        var chunks = sse.Split('\n')
+            .Where(l => l.StartsWith("data: ") && !l.Contains("[DONE]"))
+            .Select(l => JsonNode.Parse(l["data: ".Length..])!.AsObject())
+            .Where(o => (string?)o["object"] == "chat.completion.chunk")
+            .ToList();
+        Assert.NotEmpty(chunks);
+        Assert.All(chunks, c => Assert.Equal(f, (string?)c["system_fingerprint"]));
+    }
+
+    [Fact]
+    public async Task Adding_then_removing_an_adapter_by_reload_returns_the_fingerprint()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        List<(string, string, long, long)> targets;
+        using (var container = Vindex3Container.Open(lm))
+        using (var store = container.CreateOperandStore())
+        {
+            targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        Assert.NotEmpty(targets);
+        string loraDir = WriteLora(Path.Combine(_dir.Path, "lora"), targets, 1.0, 5);
+        await using var s = await Start("tiny", lm);
+        string f0 = await Fingerprint(s, "tiny");
+
+        async Task<string> Put(string id, JsonArray loras)
+        {
+            using var put = await s.Http.PutAsync($"/v1/models/{id}", Json(new JsonObject { ["path"] = lm, ["loras"] = loras, ["load"] = true }));
+            Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+            return await Fingerprint(s, id);
+        }
+        JsonArray WithLora() => new(new JsonObject { ["path"] = loraDir });
+
+        string f1 = await Put("tiny", WithLora());
+        string f0b = await Put("tiny", new JsonArray());
+        string f1b = await Put("tiny", WithLora());
+        Assert.NotEqual(f0, f1);
+        Assert.Equal(f0, f0b);
+        Assert.Equal(f1, f1b);
+        Assert.Equal(f1, await Put("tiny2", WithLora()));   // same container + adapters, another id: same value
+    }
+
+    [Fact]
+    public async Task Entail_adapter_order_and_revision_in_the_list()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        string program = File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "mathematics.entail.txt"));
+        string a = Path.Combine(_dir.Path, "maths-a"), b = Path.Combine(_dir.Path, "maths-b");
+        EntailSparseAdapter.Write(program, lm, a);
+        EntailSparseAdapter.Write(program, lm, b);
+        File.WriteAllText(Path.Combine(a, "revision.json"), """{"id":"r-abc"}""");
+        await using var s = await Start("tiny", lm);
+        string f0 = await Fingerprint(s, "tiny");
+        using var put = await s.Http.PutAsync("/v1/models/tiny", Json(new JsonObject
+        {
+            ["path"] = lm,
+            ["adapters"] = new JsonArray(a, b),
+            ["load"] = true,
+        }));
+        Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+        var listed = await Listed(s, "tiny");
+        var entail = listed["entail"]!.AsArray();
+        Assert.Equal(new[] { "maths-a", "maths-b" }, entail.Select(e => (string?)e!["name"]));
+        Assert.Equal("r-abc", (string?)entail[0]!["revision"]!["id"]);
+        Assert.Null(entail[1]!["revision"]);
+        Assert.All(entail, e => Assert.Matches("^[0-9a-f]{64}$", (string?)e!["sha256"]));
+        string f1 = await Fingerprint(s, "tiny");
+        Assert.NotEqual(f0, f1);
+        Assert.Equal(f1, (string?)listed["fingerprint"]);
     }
 }

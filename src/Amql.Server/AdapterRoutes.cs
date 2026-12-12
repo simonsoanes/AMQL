@@ -325,8 +325,11 @@ internal static class AdapterRoutes
         ["object"] = "list",
         ["model"] = host.Id,
         ["loaded"] = true,
-        ["entail"] = new JsonArray(host.AdapterNames.Zip(host.AdapterDirs, (n, d) => (JsonNode?)new JsonObject { ["name"] = n, ["path"] = d }).ToArray()),
-        ["lora"] = new JsonArray(host.Loras.Select(l => (JsonNode?)new JsonObject { ["name"] = l.Name, ["path"] = l.Dir, ["weight"] = l.Weight }).ToArray()),
+        ["fingerprint"] = host.Fingerprint,
+        ["entail"] = new JsonArray(host.Entails.Select(a => (JsonNode?)new JsonObject
+            { ["name"] = a.Name, ["path"] = a.Dir, ["sha256"] = a.Sha256, ["revision"] = Revision(a.Dir) }).ToArray()),
+        ["lora"] = new JsonArray(host.Loras.Select(l => (JsonNode?)new JsonObject
+            { ["name"] = l.Name, ["path"] = l.Dir, ["weight"] = l.Weight, ["sha256"] = l.Sha256, ["revision"] = Revision(l.Dir) }).ToArray()),
         ["entail_fixed"] = host.EntailChangeRefusal,
         ["lora_fixed"] = host.LoraChangeRefusal,
     };
@@ -341,10 +344,25 @@ internal static class AdapterRoutes
             ["model"] = model.Id,
             ["loaded"] = false,
             ["entail"] = spec.Adapters is { } a
-                ? new JsonArray(a.Select(d => (JsonNode?)new JsonObject { ["name"] = TextGenerator.LiveAdapterName(d), ["path"] = d }).ToArray())
+                ? new JsonArray(a.Select(d => (JsonNode?)new JsonObject
+                    { ["name"] = TextGenerator.LiveAdapterName(d), ["path"] = d, ["sha256"] = AdapterFiles.Sha256Of(d), ["revision"] = Revision(d) }).ToArray())
                 : null,   // the container's own, read at load
             ["lora"] = new JsonArray((spec.Loras ?? []).Select(l => (JsonNode?)new JsonObject
-                { ["name"] = TextGenerator.LiveAdapterName(l.Path), ["path"] = l.Path, ["weight"] = l.Weight }).ToArray()),
+                { ["name"] = TextGenerator.LiveAdapterName(l.Path), ["path"] = l.Path, ["weight"] = l.Weight, ["sha256"] = AdapterFiles.Sha256Of(l.Path), ["revision"] = Revision(l.Path) }).ToArray()),
         };
+    }
+
+    // The folder's revision.json, parsed; null when absent, invalid or unreadable — never fails the list.
+    private static JsonNode? Revision(string dir)
+    {
+        try
+        {
+            string path = Path.Combine(dir, AdapterFiles.RevisionFile);
+            return File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path)) : null;
+        }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 }

@@ -107,6 +107,7 @@ public sealed partial class ModelHost : IDisposable
     {
         Id = id;
         Path = path;
+        _weightPath = path;
         _container = container;
         _store = store;
         Decisions = decisions;
@@ -178,7 +179,7 @@ public sealed partial class ModelHost : IDisposable
                 prefixNotes.Add(prefixNote);
             }
         }
-        return new ModelHost(host, GenerationDefaults.Fill(defaults ?? new ModelDefaults(), path),
+        var loaded = new ModelHost(host, GenerationDefaults.Fill(defaults ?? new ModelDefaults(), path),
             (adapters ?? Array.Empty<string>()).Select(d => System.IO.Path.GetFileName(System.IO.Path.GetFullPath(d).TrimEnd('/', '\\'))).ToList())
         {
             NGram = library,
@@ -187,6 +188,8 @@ public sealed partial class ModelHost : IDisposable
             Context = context,
             Distributed = distributed,
         };
+        loaded.Refingerprint();
+        return loaded;
     }
 
     /// <summary>The adapter directories it was loaded with, the kv folder and the context it was given:
@@ -464,6 +467,8 @@ public sealed partial class ModelHost : IDisposable
                 swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store);
                 _weightStore = store;
                 _loras = next;
+                _weightPath = path;
+                Refingerprint();   // the new weights (and any LoRAs dropped) change the fingerprint
             }
             lock (_swapped)
             {
