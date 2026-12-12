@@ -100,6 +100,9 @@ public sealed class ContainerFoldRouteTests : IDisposable
         return replies;
     }
 
+    private static async Task<string> Fingerprint(Served s) =>
+        (string)JsonNode.Parse(await s.Http.GetStringAsync("/v1/models/m/adapters"))!["fingerprint"]!;
+
     /// <summary>The adapters the model runs: Entail names, then LoRA names with weights.</summary>
     private static async Task<string> Adapters(Served s)
     {
@@ -122,6 +125,7 @@ public sealed class ContainerFoldRouteTests : IDisposable
         await using var _s = s;
         var before = await Replies(s);
         Assert.Equal("maths;facts@1", await Adapters(s));
+        string fingerprint = await Fingerprint(s);
 
         var (status, fold) = await Post(s, "/amql/containers/base/fold", new JsonObject { ["model"] = "m", ["adapters"] = new JsonArray("facts", "maths") });
         Assert.True(status == HttpStatusCode.Created, fold.ToJsonString());
@@ -139,6 +143,8 @@ public sealed class ContainerFoldRouteTests : IDisposable
 
         // The LoRA left; the Entail adapter runs once, now the container's own copy.
         Assert.Equal("maths;", await Adapters(s));
+        // The container and the adapter lists changed, so the fingerprint did, though the effective weights did not.
+        Assert.NotEqual(fingerprint, await Fingerprint(s));
         var spec = s.Registry.Find("m")!.Spec;
         Assert.Equal(Path.Combine(Store, "base@2"), spec.Path);
         Assert.Equal([Path.Combine(Store, "base@2", "adapters", "maths")], spec.Adapters!);
@@ -166,6 +172,7 @@ public sealed class ContainerFoldRouteTests : IDisposable
         var (s, lora, maths) = await Start();
         await using var _s = s;
         var before = await Replies(s);
+        string fingerprint = await Fingerprint(s);
         var (status, fold) = await Post(s, "/amql/containers/base/fold", new JsonObject { ["model"] = "m", ["adapters"] = new JsonArray("facts", "maths") });
         Assert.True(status == HttpStatusCode.Created, fold.ToJsonString());
 
@@ -185,6 +192,7 @@ public sealed class ContainerFoldRouteTests : IDisposable
         Assert.Equal(Path.Combine(Store, "base"), spec.Path);
         Assert.Equal([maths], spec.Adapters!);
         Assert.Equal([lora], spec.Loras!.Select(l => l.Path));
+        Assert.Equal(fingerprint, await Fingerprint(s));
         Assert.Equal(before, await Replies(s));
         Assert.True(File.Exists(Path.Combine(Store, ".incoming", "base", "index.json")));   // the upload is kept to mend
     }

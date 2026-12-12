@@ -270,6 +270,7 @@ public class LoraTrainerTests
         Assert.Equal(Path.GetFullPath(aDir), (string?)recorded["path"]);
         Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(Path.Combine(aDir, LoraAdapter.TensorsFile)))),
             (string?)recorded["sha256"]![LoraAdapter.TensorsFile]);
+        Assert.Equal(AdapterFiles.Sha256Of(aDir), (string?)recorded["adapter_sha256"]);
     }
 
     /// <summary>Every A and B of a LoRA, copied out in order.</summary>

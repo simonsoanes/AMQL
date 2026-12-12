@@ -88,7 +88,8 @@ Other features of the trainer:
   does not have at that shape, a target the forward pass never reads, two LoRAs of one
   folder name, and `--out` named like one of them (the server keys LoRAs by name). The
   LoRAs are recorded as `trained_over` in `adapter_config.json` and `over` in `report.json`:
-  name, path, weight and the SHA-256 of their two files. `patch.safetensors` holds the
+  name, path, weight, `adapter_sha256` (the identity the server's adapters list gives) and the
+  SHA-256 of their two files. `patch.safetensors` holds the
   trained update alone.
   On the device engine a merged BF16-stored matrix is rounded back to BF16 (as a PEFT merge
   is), while training sees the f32 sum, so there served logits differ from training's by

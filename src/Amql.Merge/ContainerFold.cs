@@ -110,6 +110,7 @@ public static class ContainerFold
                     {
                         ["name"] = l.Name,
                         ["weight"] = l.Weight,
+                        ["adapter_sha256"] = AdapterFiles.Sha256Of(l.Dir),
                         ["sha256"] = LoraFiles.Sha256(l.Dir),
                         ["targets"] = new JsonArray(adapter.Targets.Select(t => (JsonNode)t.Key).ToArray()),
                     });
@@ -175,7 +176,7 @@ public static class ContainerFold
                 all.Add(new JsonObject
                 {
                     ["loras"] = loraRecord,
-                    ["entail"] = new JsonArray(entail.Select(e => (JsonNode)new JsonObject { ["name"] = e.Name }).ToArray()),
+                    ["entail"] = new JsonArray(entail.Select(e => (JsonNode)new JsonObject { ["name"] = e.Name, ["adapter_sha256"] = AdapterFiles.Sha256Of(e.Dir) }).ToArray()),
                     ["tensors"] = new JsonObject(folded.Select(f => KeyValuePair.Create(f.Key, (JsonNode?)f.Stored))),
                 });
                 index[RecordKey] = all;

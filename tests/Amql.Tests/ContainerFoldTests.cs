@@ -177,6 +177,8 @@ public sealed class ContainerFoldTests : IDisposable
         Assert.Equal("facts", (string?)recorded["name"]);
         Assert.Equal(0.5, (double)recorded["weight"]!);
         Assert.Equal(LoraFiles.Sha256(lora).ToJsonString(), recorded["sha256"]!.ToJsonString());
+        Assert.Equal(AdapterFiles.Sha256Of(lora), (string?)recorded["adapter_sha256"]);
+        Assert.Equal(AdapterFiles.Sha256Of(maths), (string?)fold["entail"]![0]!["adapter_sha256"]);
         Assert.Equal("maths", (string?)Assert.Single(fold["entail"]!.AsArray())!["name"]);
         Assert.Equal(targets.Count, fold["tensors"]!.AsObject().Count);
         Assert.Equal("maths", (string?)Assert.Single(newIndex["adapters"]!.AsArray()));

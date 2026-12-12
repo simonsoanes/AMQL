@@ -231,8 +231,9 @@ adapters of those the loaded model runs now (LoRAs at the weight they are served
 named) and writes the container the model is served from (a version of `{name}`) with them made part of it, as
 `amql-cli fold` does (README): each LoRA added into the stored F32 or BF16 matrices as the device engine holds the
 live merge, each Entail adapter attached under `adapters/` after those carried, every other file and tensor byte for
-byte, and an entry appended to `index.json` `"folded"` (LoRA names, weights and SHA-256 of their files; Entail
-names; each tensor changed and its stored format). With `as` another name the result is a new container in the
+byte, and an entry appended to `index.json` `"folded"` (LoRA names, weights, `adapter_sha256` (the adapter
+identity the adapters list gives) and the SHA-256 of each of their files; Entail names and `adapter_sha256`; each
+tensor changed and its stored format). With `as` another name the result is a new container in the
 store (409 `container_exists` when the name is taken). Without it, or with `{name}` itself, it is staged as an
 update of `{name}` (409 `upload_exists` when one is in progress): a complete upload, ready to commit with
 `{"update": true, "files": <the answer's files>, "drop_adapters": <the adapters folded>}`, which swaps the weights in

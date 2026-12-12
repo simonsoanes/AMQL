@@ -258,6 +258,7 @@ public static class TrainedLora
             ["name"] = o.Name,
             ["path"] = FullDir(o.Dir),
             ["weight"] = 1.0,
+            ["adapter_sha256"] = Amql.Inference.AdapterFiles.Sha256Of(o.Dir),
             ["sha256"] = LoraFiles.Sha256(o.Dir),
         }).ToArray());
 
