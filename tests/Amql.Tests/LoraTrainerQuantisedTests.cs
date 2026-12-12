@@ -118,6 +118,60 @@ public sealed class LoraTrainerQuantisedTests : IDisposable
             $"served held-out loss {servedEval}, reported {report.EvalAfter.Average(c => c.Loss)}");
     }
 
+    /// <summary>
+    /// What a hot swap needs from the weights, checked on the host side (the device engine itself needs a GPU): a LoRA
+    /// composed as the server composes it, on a BF16 shared expert beside NVFP4 experts and attention, gives the device
+    /// the shared expert as BF16 bits of the stored size (so <c>GpuEngine.CheckLayout</c>'s buffer-by-buffer sizes are
+    /// unchanged), leaves every 4-bit tensor as stored, and with the patch taken away gives back the stored bits
+    /// exactly. A delta on a 4-bit tensor instead takes it out of the 4-bit form (a change of layout, refused in place).
+    /// <para>Unverified here: the engine's StageWeights/ApplyWeights/OverwriteWeights on a device.</para>
+    /// </summary>
+    [Fact]
+    public void A_Shared_Expert_Lora_Keeps_The_Device_Layout_And_Its_Removal_Restores_The_Stored_Bits()
+    {
+        using var container = Vindex3Container.Open(QuantisedContainer());
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        int last = plan.Layers.Count - 1;
+        var routed = plan.Layers[last].Ffn!.Routed!;
+        var down = routed.SharedExpert!.Down;
+        int hidden = plan.HiddenSize, inter = routed.SharedExpert.IntermediateSize;
+        var rng = new Random(3);
+        float[] Values(int n) => Enumerable.Range(0, n).Select(_ => (float)((rng.NextDouble() * 2 - 1) * 0.3)).ToArray();
+        string dir = Path.Combine(_dir.Path, "hot");
+        Directory.CreateDirectory(dir);
+        TrainedLora.Save(dir, [new LoraLayer { Layer = last, Down = down, Hidden = hidden, Inter = inter, Rank = 4, Scale = 2, A = Values(4 * inter), B = Values(hidden * 4) }],
+            container.Index.Model, null);
+        var patch = LoraAdapter.Compose([(LoraAdapter.Load(dir, "hot"), 1.0)]);
+        Assert.True(patch.KeepStoredPrecision);
+
+        using var session = new DecodeSession(plan, store, null, WeightWorkingSet.ResidentF32) { AllowGpuEngine = false };
+        var plain = session.Runtime.Weights.Over(store, null);
+        var patched = session.Runtime.Weights.Over(store, patch);
+        var removed = patched.Over(store, null);
+
+        var (bits0, f0) = plain.DeviceSource(down, hidden, inter);
+        var (bits1, f1) = patched.DeviceSource(down, hidden, inter);
+        var (bits2, _) = removed.DeviceSource(down, hidden, inter);
+        Assert.Null(f0);
+        Assert.Null(f1);
+        Assert.Equal(bits0!.Length, bits1!.Length);
+        Assert.NotEqual(bits0, bits1);
+        Assert.Equal(bits0, bits2);
+        var (_, stored) = store.ResolveBf16(down.ObjectId, down.TensorName, SegmentRead.Once);
+        Assert.Equal(stored, bits0);
+
+        var expert = new OperandRef(routed.Router.ObjectId, $"{routed.ExpertDownPrefix}0.{routed.ExpertDownStem}");
+        Assert.NotNull(patched.StoredFp4(expert));
+        // A delta on a 4-bit tensor: it is no longer read as stored, so the device would hold it in another form.
+        var onExpert = WeightPatch.FromEntries([new WeightPatchEntry(expert.ObjectId, expert.TensorName, [hidden, routed.ExpertIntermediateSize],
+            new float[hidden * routed.ExpertIntermediateSize])], keepStoredPrecision: true);
+        var fp4Patched = session.Runtime.Weights.Over(store, onExpert);
+        Assert.Null(fp4Patched.StoredFp4(expert));
+        Assert.Null(fp4Patched.DeviceRawFp4(expert));
+        Assert.NotNull(fp4Patched.DeviceSource(expert, hidden, routed.ExpertIntermediateSize).F32);
+    }
+
     [Fact]
     public void Lean_And_Resident_F32_Train_The_Same_Adapter()
     {

@@ -1569,6 +1569,15 @@ differently is refused with 409 `adapters_fixed` (load the model with it instead
 the LoRA is in (rows × cols × 4 bytes). A container update keeps the LoRAs over the new weights. LoRAs need the
 batch scheduler and a model on this host (not one across a cluster's nodes).
 
+**LoRAs on a 4-bit container.** A weight stored as NVFP4 or MXFP4 is held on the device as stored, and with a delta
+added it could only be held another way (the layout changes), so a LoRA on one cannot go in while the model serves;
+re-rounding the merged weight to 4 bits is not done, as it would lose the update (a stored value is already on the
+4-bit grid, and a delta smaller than half a step there rounds straight back to it). A container quantised by
+`quantise` keeps what it does not round as stored: in a routed-expert model the shared experts stay BF16, and
+`lora-train --layers` trains a LoRA on a layer's shared-expert down-projection, which goes in and out while the model
+serves as on any BF16 weight. Not with `--gpu-format nvfp4|mxfp4`, which rounds BF16 projections at load: the
+patched shared expert would be rounded too.
+
 **Hugging Face PEFT LoRAs** (`adapter_config.json` with `"peft_type": "LORA"` and `adapter_model.safetensors`)
 are converted to `amql-lora-v1` for the model's weights before they are added: a zip upload in its own folder, a
 folder named by `path` or `store` into a new folder under the model store's `.adapters/{id}/` (the source is left
