@@ -1057,6 +1057,15 @@ public sealed partial class GpuEngine
             case TpCallKind.DraftHead:
                 WorkerDraftHead(call.A);   // GpuEngine.Speculation.cs
                 break;
+            case TpCallKind.PatchPrepare:
+                _tpAnswer = WorkerPreparePatch(call.A);   // GpuEngine.ShardPatch.cs
+                break;
+            case TpCallKind.PatchApply:
+                WorkerApplyPatch();
+                break;
+            case TpCallKind.PatchDrop:
+                DropPendingPatch();
+                break;
             default:
                 throw new InvalidOperationException($"unknown tensor-parallel operation {call.Kind}");
         }

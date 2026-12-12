@@ -35,6 +35,14 @@ internal enum TpCallKind
     // sequence): the drafter's normed hidden state in, each holder's logits below A out
     // (GpuEngine.Speculation.cs). Its value is fixed so other kinds added later do not move it.
     DraftHead = 40,
+
+    // A weight patch changed while the model serves (GpuEngine.ShardPatch.cs): asked with its
+    // bytes after it (ITpCoordinatorLinks.Ask with a payload), each node builds the buffers it
+    // changes beside its serving weights and holds them; then, in the coordinator's device turn,
+    // every node copies them in (apply) before any later operation, or lets them go (drop).
+    PatchPrepare = 41,
+    PatchApply = 42,
+    PatchDrop = 43,
 }
 
 /// <summary>A worker's answer to an operation the coordinator asked (<see cref="ITpCoordinatorLinks.Ask"/>):
@@ -114,6 +122,16 @@ internal interface ITpCoordinatorLinks
     /// worker that declines (<see cref="TpDeclinedException"/>) does not.</summary>
     IReadOnlyList<TpAnswer> Ask(in TpCall call) => throw new NotSupportedException("these links take no questions");
 
+    /// <summary><see cref="Ask(in TpCall)"/> with <paramref name="payload"/> sent to every worker after the operation,
+    /// in setting-up messages (a weight patch: <see cref="TpCallKind.PatchPrepare"/>); the worker reads it with
+    /// <see cref="ITpWorkerLinks.ReceivePayload"/> before it answers.</summary>
+    IReadOnlyList<TpAnswer> Ask(in TpCall call, ReadOnlyMemory<byte> payload) => throw new NotSupportedException("these links carry no payloads");
+
+    /// <summary>Runs <paramref name="work"/> between passes: no pass is under way while it runs and none begins
+    /// (the links are held; the device lock is let go while waiting for a pass to end). What it sends to the workers
+    /// reaches each before any later operation.</summary>
+    T Between<T>(Func<T> work) => work();
+
     /// <summary>A worker as messages name it ("node 1 (host:port)").</summary>
     string Describe(int node) => $"node {node}";
 }
@@ -142,6 +160,10 @@ internal interface ITpWorkerLinks
 
     /// <summary>Sends <paramref name="dataBytes"/> of <see cref="ReplyData"/> (a divided head's logits).</summary>
     void ReplyBytes(int layer, bool ffn, int rows, long dataBytes);
+
+    /// <summary>The <paramref name="bytes"/> the coordinator sends after the operation being run
+    /// (<see cref="ITpCoordinatorLinks.Ask(in TpCall, ReadOnlyMemory{byte})"/>), whole.</summary>
+    byte[] ReceivePayload(long bytes) => throw new NotSupportedException("these links carry no payloads");
 }
 
 /// <summary>What a distributed engine is: which node of which shard plan, over which full plan.</summary>

@@ -459,7 +459,7 @@ public sealed partial class ModelHost : IDisposable
 
     /// <summary>Why this model's weights cannot be replaced while it serves, or null when they can.</summary>
     public string? WeightSwapRefusal =>
-        Distributed ? "it runs across nodes"
+        Distributed ? "it runs across nodes (a container update is not sent to its nodes; a LoRA change is)"
         : Generator?.Batch is not { } batch ? "only a model served by the batch scheduler swaps its weights in place"
         : batch.WeightSwapRefusal;
 
@@ -2509,11 +2509,19 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Why the engine's weights cannot be swapped in place, or null.</summary>
     public string? WeightSwapRefusal => _engine.WeightRefreshRefusal;
 
+    /// <summary>Why a LoRA cannot be put into or taken out of the weights in place, or null: a local engine's as
+    /// <see cref="WeightSwapRefusal"/>; a distributed one's patch changes on every node (GpuEngine.ShardPatch.cs).</summary>
+    public string? LoraSwapRefusal => _engine.IsDistributed ? _engine.ClusterPatchRefusal : _engine.WeightRefreshRefusal;
+
     /// <summary>Puts <paramref name="weights"/> in place of the engine's (see <see cref="ModelHost.SwapWeights"/>).
     /// <paramref name="applied"/> runs inside the device turn at the instant the weights apply (the batch thread
     /// cannot step during it), so a caller can publish the new state fingerprint atomically with the weights.</summary>
     public WeightSwap SwapWeights(WeightLoader weights, OperandStore store, Action? applied = null)
     {
+        if (_engine.IsDistributed)
+        {
+            return SwapAcrossNodes(weights, applied);
+        }
         // Over the same store (a LoRA change): only the buffers holding a tensor whose patch changes, rebuilt beside the
         // serving weights and copied over in one short device turn (GpuEngine.Patch.cs). Anything it cannot place with
         // certainty, and every container update, takes the full path below.
@@ -2585,6 +2593,23 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             staged?.Dispose();
         }
+    }
+
+    // A distributed model's LoRA change (only its patch changes; a container update is refused before here): every node
+    // builds its changed buffers beside its serving weights, then in one device turn, between passes, every node puts
+    // them in place before the next pass (GpuEngine.ShardPatch.cs). A node that cannot take it leaves every node's
+    // weights as they were.
+    private WeightSwap SwapAcrossNodes(WeightLoader weights, Action? applied)
+    {
+        using var prepared = _engine.PrepareClusterPatch(weights);
+        var held = Device(() =>
+        {
+            var took = _engine.ApplyClusterPatch(prepared);
+            _weightsChanged = true;
+            applied?.Invoke();   // the fingerprint changes with the weights, before the batch thread steps on them
+            return took;
+        });
+        return new WeightSwap(prepared.Mode, prepared.Built, held, null, prepared.Buffers, prepared.Bytes, prepared.Tensors, prepared.NotPatched);
     }
 
     // On the batch thread: kept states were computed with the old weights.

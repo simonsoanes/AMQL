@@ -46,6 +46,9 @@ public sealed partial class GpuEngine
     private WeightPatch? _builtPatch;
     private bool _builtWithAddedDeltas;
 
+    // A shard's slices (GpuEngine.ShardPatch.cs): a changed patch is read through them as the build's was.
+    private IReadOnlyDictionary<(string ObjectId, string Tensor), Distributed.TensorSlice>? _builtSlices;
+
     /// <summary>The leaf calls of the weight build, in order (for tests and diagnostics).</summary>
     internal IReadOnlyList<(IReadOnlySet<OperandRef> Reads, IReadOnlyList<(IntPtr Ptr, long Bytes)> Allocs)> WeightScopes =>
         _scopes.Select(s => ((IReadOnlySet<OperandRef>)s.Reads, (IReadOnlyList<(IntPtr, long)>)s.Allocs)).ToList();
@@ -80,6 +83,7 @@ public sealed partial class GpuEngine
         _builtStore = weights.Store;
         _builtPatch = weights.Patch;
         _builtWithAddedDeltas = weights.HasAddedDeltas;
+        _builtSlices = weights.SliceTable;
         _buildThread = Environment.CurrentManagedThreadId;
         _probe = operand =>
         {
@@ -146,7 +150,15 @@ public sealed partial class GpuEngine
     /// </summary>
     public PreparedPatch? PreparePatch(WeightLoader weights, out string? why)
     {
-        why = WeightRefreshRefusal ?? (_visits is not null ? "the engine runs by visits" : null)
+        why = WeightRefreshRefusal;
+        return why is null ? PrepareTargeted(weights, out why) : null;
+    }
+
+    // PreparePatch past the engine's refusal: a shard's own part of a cluster's change (GpuEngine.ShardPatch.cs) comes
+    // here too, its weights read through its slices. The Replay engine is given the shard's role, as its build had.
+    private PreparedPatch? PrepareTargeted(WeightLoader weights, out string? why)
+    {
+        why = (_disposed ? "the engine is disposed" : null) ?? (_visits is not null ? "the engine runs by visits" : null)
             ?? (_builtStore is null ? "the engine did not record what its weights were built from" : null)
             ?? (!ReferenceEquals(weights.Store, _builtStore) ? "the weights are read from another store (a container update)" : null)
             ?? (_builtWithAddedDeltas || weights.HasAddedDeltas ? "deltas were added beside the patch" : null);
@@ -181,7 +193,7 @@ public sealed partial class GpuEngine
         {
             return new PreparedPatch { Copies = [], Patch = weights.Patch, Tensors = changed.Count, Built = started.Elapsed };
         }
-        var shadow = new GpuEngine(_plan, weights, null, WeightBuild.Replay, null);
+        var shadow = new GpuEngine(_plan, weights, _shard, WeightBuild.Replay, null);
         try
         {
             var copies = new List<(IntPtr, IntPtr, long)>();

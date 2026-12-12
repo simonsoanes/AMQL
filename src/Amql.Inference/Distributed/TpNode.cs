@@ -308,6 +308,7 @@ public sealed partial class TpNode : IAsyncDisposable
                     var slice = ShardSlicer.Slice(full, plan, join.Node);
                     links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate,
                         join.SideBytes, TpWire.ReplyBeyondBytes(plan, full, join.ChunkRows, join.Node));
+                    links.Control = control;   // a weight patch changed while the model serves comes on it
                     var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                     // Its saved marks' pages: a folder of its own; those of this lineage's earlier
@@ -508,26 +509,7 @@ public sealed partial class TpNode : IAsyncDisposable
           "every node of a cluster must run the same build";
 
     /// <summary>The patch that follows a join, in pieces, whole.</summary>
-    private static byte[] ReceivePatch(TpControl control, long bytes, CancellationToken ct)
-    {
-        if (bytes > int.MaxValue)
-        {
-            throw new TpException($"a weight patch of {bytes:N0} bytes is larger than a join takes");
-        }
-        var patch = new byte[bytes];
-        int at = 0;
-        while (at < patch.Length)
-        {
-            var (kind, piece) = control.ReceiveAsync(ct).GetAwaiter().GetResult();
-            if (kind != TpMessage.PatchChunk || piece.Length == 0 || piece.Length > patch.Length - at)
-            {
-                throw new TpException($"message {kind} of {piece.Length:N0} bytes where the weight patch's next piece was due");
-            }
-            piece.CopyTo(patch, at);
-            at += piece.Length;
-        }
-        return patch;
-    }
+    private static byte[] ReceivePatch(TpControl control, long bytes, CancellationToken ct) => control.ReceiveChunks(bytes, ct);
 
     /// <summary>The weight patch the coordinator sent, checked against its hash; null for none.</summary>
     private static WeightPatch? LoadPatch(byte[]? bytes, string? hash)

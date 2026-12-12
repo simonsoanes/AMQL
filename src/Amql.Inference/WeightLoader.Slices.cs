@@ -74,6 +74,14 @@ public sealed partial class WeightLoader
     public WeightLoader WithSlices(IReadOnlyDictionary<OperandRef, TensorSlice> slices) =>
         new(this, slices.ToDictionary(kv => (kv.Key.ObjectId, kv.Key.TensorName), kv => kv.Value));
 
+    /// <summary>The slices this loader serves (null: none), for a loader over another patch that serves the same
+    /// ones (<see cref="WithSliceTable"/>: a shard's weights rebuilt under a changed LoRA).</summary>
+    internal IReadOnlyDictionary<(string ObjectId, string Tensor), TensorSlice>? SliceTable => _slices;
+
+    /// <summary>This loader serving <paramref name="slices"/> (as <see cref="SliceTable"/> gave them); itself for none.</summary>
+    internal WeightLoader WithSliceTable(IReadOnlyDictionary<(string ObjectId, string Tensor), TensorSlice>? slices) =>
+        slices is null ? this : new(this, slices);
+
     /// <summary>The slice this loader serves the operand as, or null for all of it.</summary>
     public TensorSlice? SliceOf(OperandRef operand) =>
         _slices is not null && _slices.TryGetValue((operand.ObjectId, operand.TensorName), out var s) ? s : null;

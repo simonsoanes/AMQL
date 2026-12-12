@@ -148,22 +148,49 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
 
     private TpPeerLink Peer(int node) => _peers[node - 1];
 
-    public void Call(in TpCall call) => CallCore(call, null);
+    public void Call(in TpCall call) => CallCore(call, null, default);
 
-    public IReadOnlyList<TpAnswer> Ask(in TpCall call)
+    public IReadOnlyList<TpAnswer> Ask(in TpCall call) => Ask(call, ReadOnlyMemory<byte>.Empty);
+
+    public IReadOnlyList<TpAnswer> Ask(in TpCall call, ReadOnlyMemory<byte> payload)
     {
         if (call.RunsLayers)
         {
             throw new ArgumentException("a pass is not asked", nameof(call));
         }
         var answers = new TpAnswer[_peers.Length];
-        CallCore(call, answers);
+        CallCore(call, answers, payload);
         return answers;
+    }
+
+    // A payload after an operation: to every worker at once, in setting-up messages (each waits for the worker's
+    // receive, TpWorkerLinks.ReceivePayload), within the reply timeout.
+    private void SendPayload(ReadOnlyMemory<byte> payload)
+    {
+        using var timeout = new CancellationTokenSource(_replyTimeout);
+        var sends = _peers.Select(p => Task.Run(async () =>
+        {
+            for (int at = 0; at < payload.Length; at += TpWire.PatchChunkBytes)
+            {
+                await p.Control.SendAsync(TpMessage.PatchChunk, payload.Slice(at, Math.Min(TpWire.PatchChunkBytes, payload.Length - at)), timeout.Token)
+                    .ConfigureAwait(false);
+            }
+        })).ToArray();
+        try
+        {
+            Task.WaitAll(sends);
+        }
+        catch (AggregateException e)
+        {
+            int failed = Array.FindIndex(sends, t => t.IsFaulted || t.IsCanceled);
+            var p = _peers[Math.Max(0, failed)];
+            throw new TpException($"node {p.Node} ({p.Address}): sending {payload.Length:N0} bytes failed: {e.InnerException?.Message ?? e.Message}", e);
+        }
     }
 
     public string Describe(int node) => node == 0 ? "node 0 (the coordinator)" : $"node {node} ({Peer(node).Address})";
 
-    private void CallCore(in TpCall call, TpAnswer[]? answers)
+    private void CallCore(in TpCall call, TpAnswer[]? answers, ReadOnlyMemory<byte> payload)
     {
         ThrowIfFaulted();
         if (!Monitor.TryEnter(_gate))
@@ -184,6 +211,10 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
             }
             using var waiting = _device?.Yield() ?? default;
             Task.WaitAll(writes);
+            if (!payload.IsEmpty)
+            {
+                SendPayload(payload);
+            }
             foreach (var p in _peers)
             {
                 // Every operation is acknowledged but a pass, whose replies say how it went;
@@ -216,6 +247,26 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
             {
                 Monitor.Exit(_gate);
             }
+        }
+    }
+
+    public T Between<T>(Func<T> work)
+    {
+        ThrowIfFaulted();
+        if (!Monitor.TryEnter(_gate))
+        {
+            // A pass holds the links (or the heartbeat): wait for its end without the device lock, which it needs.
+            using var yielded = _device?.Yield() ?? default;
+            Monitor.Enter(_gate);
+        }
+        try
+        {
+            ThrowIfFaulted();
+            return work();
+        }
+        finally
+        {
+            Monitor.Exit(_gate);
         }
     }
 
@@ -557,6 +608,19 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
 
     public int Rows { get; }
     public int Hidden { get; }
+
+    /// <summary>The membership's setting-up channel (the join's): what a payload after an operation comes on
+    /// (<see cref="ReceivePayload"/>). Null: the operations that carry one fail.</summary>
+    public TpControl? Control { get; set; }
+
+    public byte[] ReceivePayload(long bytes)
+    {
+        var control = Control ?? throw new InvalidOperationException("this member has no setting-up channel to take a payload on");
+        using var yielded = _device?.Yield() ?? default;   // waiting on the coordinator: not with the device
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop);
+        timeout.CancelAfter(_timeout);
+        return control.ReceiveChunks(bytes, timeout.Token);
+    }
 
     /// <summary>Learns the coordinator's inbox for this node (both sides exchange once, in step).</summary>
     public async Task ExchangeAsync(CancellationToken ct) => _remote = await _link.ExchangeAsync(_inboxRegion, ct).ConfigureAwait(false);

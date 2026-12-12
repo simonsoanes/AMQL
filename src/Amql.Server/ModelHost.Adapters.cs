@@ -114,7 +114,11 @@ public sealed partial class ModelHost
         : null;
 
     /// <summary>Why LoRA adapters cannot be changed while the model serves, or null when they can.</summary>
-    public string? LoraChangeRefusal => Generator is null ? "only a chat model takes LoRA adapters while it serves" : WeightSwapRefusal;
+    public string? LoraChangeRefusal =>
+        Generator is null ? "only a chat model takes LoRA adapters while it serves"
+        : !Distributed ? WeightSwapRefusal
+        : Generator.Batch is not { } batch ? "only a model served by the batch scheduler swaps its weights in place"
+        : batch.LoraSwapRefusal;   // a distributed model's LoRA change goes to every node (GpuEngine.ShardPatch.cs)
 
     /// <summary>Reads the Entail adapter in <paramref name="dir"/> and runs it beside the model from the next
     /// reply admitted, in place of one of the same name.</summary>

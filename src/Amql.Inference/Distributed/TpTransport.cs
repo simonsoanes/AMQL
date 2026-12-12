@@ -320,6 +320,29 @@ internal sealed class TpControl : IDisposable
         return (span[0], span[1..].ToArray());
     }
 
+    /// <summary><paramref name="bytes"/> sent in <see cref="TpMessage.PatchChunk"/> messages (a weight patch: after a
+    /// join, or after an operation that carries one), whole.</summary>
+    public byte[] ReceiveChunks(long bytes, CancellationToken ct)
+    {
+        if (bytes > int.MaxValue)
+        {
+            throw new TpException($"a weight patch of {bytes:N0} bytes is larger than a node takes (at most {int.MaxValue:N0})");
+        }
+        var whole = new byte[bytes];
+        int at = 0;
+        while (at < whole.Length)
+        {
+            var (kind, piece) = ReceiveAsync(ct).GetAwaiter().GetResult();
+            if (kind != TpMessage.PatchChunk || piece.Length == 0 || piece.Length > whole.Length - at)
+            {
+                throw new TpException($"message {kind} of {piece.Length:N0} bytes where the weight patch's next piece was due");
+            }
+            piece.CopyTo(whole, at);
+            at += piece.Length;
+        }
+        return whole;
+    }
+
     public void Dispose()
     {
         _link.Unregister(_sendRegion);

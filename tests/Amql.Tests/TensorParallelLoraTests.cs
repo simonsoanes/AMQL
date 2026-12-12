@@ -60,7 +60,8 @@ public sealed class TensorParallelLoraWireTests : IDisposable
 
 /// <summary>
 /// A LoRA on a model spread over two in-process nodes (loopback TCP), held to the single engine under the same LoRA:
-/// formed with it (each node's shard built under the patch, sent at the join). The logits are
+/// formed with it (each node's shard built under the patch, sent at the join), and put in and taken out while the
+/// cluster serves (every node prepares its buffers, then all put them in place between two passes). The logits are
 /// compared as the other distributed tests compare them (<see cref="TensorParallelGpuTests"/>: within 2e-3 of the
 /// largest logit, or of 1). Skips without a CUDA device.
 /// </summary>
@@ -188,5 +189,124 @@ public sealed class TensorParallelLoraGpuTests : IDisposable
         Assert.Same(m.Lora, cluster.Patch);
         cluster.Engine.ExactPrefill = true;
         AssertClose(Prefill(cluster.Engine), expected, "formed with the LoRA, two nodes");
+    }
+
+    [Fact]
+    public async Task A_Lora_Put_In_And_Taken_Out_While_The_Cluster_Serves_Changes_Every_Node_And_Returns_The_Base_Exactly()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var m = Open();
+        var expected = Local(m, m.Lora);
+        var unpatched = Local(m, null);
+
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0), new TpNodeOptions { Key = "sesame", Link = Tcp });
+        using var cluster = await TpCluster.FormAsync(m.Dir,
+            new TpClusterOptions { CoordinatorCapacityBytes = 1L << 28, Link = Tcp, KvFormat = "f32" },
+            [new TpPeer { EndPoint = node.EndPoint, CapacityBytes = 1L << 28 }], "sesame", 512);
+        var tp = cluster.Engine;
+        tp.ExactPrefill = true;
+        Assert.Null(tp.ClusterPatchRefusal);
+        var before = Prefill(tp);
+        AssertClose(before, unpatched, "the base, two nodes");
+        var held = tp.NewSequence();   // a sequence that lives through the change
+        var first = tp.Prefill(held, Prompt);
+
+        using (var change = tp.PrepareClusterPatch(new WeightLoader(m.Store, m.Lora)))
+        {
+            // Only prepared: every node still serves the old weights.
+            Assert.Equal(before, Prefill(tp));
+            Assert.Equal(2, change.Nodes.Count);
+            Assert.Equal("patched", change.Mode);   // only the buffers the LoRA touches, on both nodes
+            Assert.All(change.Nodes, n => Assert.True(n.Buffers > 0, $"node {n.Node} rewrites no buffer"));
+            tp.ApplyClusterPatch(change);
+        }
+        AssertClose(Prefill(tp), expected, "the LoRA put in while serving, two nodes");
+        var stepped = tp.Step(new[] { held }, [Sampler.ArgMax(first)])[0];
+        Assert.All(stepped, v => Assert.True(float.IsFinite(v)));
+
+        // Prepared and let go: nothing changes on any node.
+        using (tp.PrepareClusterPatch(new WeightLoader(m.Store, null)))
+        {
+        }
+        AssertClose(Prefill(tp), expected, "a change let go");
+
+        using (var change = tp.PrepareClusterPatch(new WeightLoader(m.Store, null)))
+        {
+            tp.ApplyClusterPatch(change);
+        }
+        Assert.Equal(before, Prefill(tp));   // the stored weights again, bit for bit
+        tp.Release(held);
+    }
+
+    /// <summary>Passes run on one thread while another puts the LoRA in and takes it out (both under one device lock,
+    /// as amql-server runs them): every pass's logits are those of the base or of the LoRA, never a mix of a node on
+    /// the old weights and a node on the new.</summary>
+    [Fact]
+    public async Task No_Pass_Mixes_Old_And_New_Weights_Across_The_Nodes()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var m = Open();
+        var gate = new TpDeviceGate(new SemaphoreSlim(1, 1));
+        await using var node = TpNode.Start(new IPEndPoint(IPAddress.Loopback, 0),
+            new TpNodeOptions { Key = "sesame", Link = Tcp, DeviceGate = gate });
+        using var cluster = await TpCluster.FormAsync(m.Dir,
+            new TpClusterOptions { CoordinatorCapacityBytes = 1L << 28, Link = Tcp, KvFormat = "f32", DeviceGate = gate },
+            [new TpPeer { EndPoint = node.EndPoint, CapacityBytes = 1L << 28 }], "sesame", 512);
+        var tp = cluster.Engine;
+        gate.Run(() => tp.ExactPrefill = true);
+        var plain = gate.Run(() => Prefill(tp));
+        float[] lora;
+        using (var change = tp.PrepareClusterPatch(new WeightLoader(m.Store, m.Lora)))
+        {
+            gate.Run(() => tp.ApplyClusterPatch(change));
+        }
+        lora = gate.Run(() => Prefill(tp));
+        Assert.False(Close(plain, lora));
+
+        using var stop = new CancellationTokenSource();
+        var seen = new List<float[]>();
+        var passes = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                var logits = gate.Run(() => Prefill(tp));
+                lock (seen)
+                {
+                    seen.Add(logits);
+                }
+            }
+        });
+        for (int i = 0; i < 6; i++)
+        {
+            using var change = tp.PrepareClusterPatch(new WeightLoader(m.Store, i % 2 == 0 ? null : m.Lora));
+            gate.Run(() => tp.ApplyClusterPatch(change));
+            await Task.Delay(20);
+        }
+        stop.Cancel();
+        await passes;
+        Assert.True(seen.Count > 6, $"only {seen.Count} passes ran");
+        int old = 0, @new = 0;
+        foreach (var logits in seen)
+        {
+            if (Close(logits, plain))
+            {
+                old++;
+            }
+            else if (Close(logits, lora))
+            {
+                @new++;
+            }
+            else
+            {
+                Assert.Fail($"a pass's logits are neither the base's ({Worst(logits, plain, out _):G3} off) nor the LoRA's ({Worst(logits, lora, out _):G3} off)");
+            }
+        }
+        Assert.True(old > 0 && @new > 0, $"{old} passes on the base and {@new} on the LoRA");
     }
 }

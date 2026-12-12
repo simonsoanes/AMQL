@@ -253,6 +253,105 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
         Assert.True(member["bytes_held"]!.GetValue<long>() > 0);
     }
 
+    private async Task<string> Fingerprint(Server s, string model) =>
+        (await s.Send(HttpMethod.Get, $"/v1/models/{model}")).Body["fingerprint"]!.GetValue<string>();
+
+    private async Task<string[]> Replies(Server s, string model, string[] prompts)
+    {
+        var replies = new string[prompts.Length];
+        for (int i = 0; i < prompts.Length; i++)
+        {
+            replies[i] = await s.Chat(model, prompts[i]);
+        }
+        return replies;
+    }
+
+    /// <summary>
+    /// Adapters on a model spread across two servers, held to a local server running the same adapters: a LoRA given
+    /// at load (every node's shard built under it), a LoRA put in and taken out while it serves (every node changed
+    /// between two passes, in place), and an Entail adapter put in and taken out while it serves (run on the
+    /// coordinator). Greedy replies equal the local server's, and the state fingerprint follows the adapters and
+    /// comes back to its first value.
+    /// </summary>
+    [Fact]
+    public async Task A_Distributed_Model_Takes_Loras_At_Load_And_While_It_Serves_And_Entail_Adapters_While_It_Serves()
+    {
+        if (!GpuAvailable())
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        List<(string, string, long, long)> targets;
+        using (var container = Amql.Vindex3.Vindex3Container.Open(_c.Lm))
+        using (var store = container.CreateOperandStore())
+        {
+            var plan = Planner.Plan(container, container.Graph!.Components.First(x => x.Role == Amql.Vindex3.ComponentRole.PrimaryText).Id, store);
+            targets = plan.Layers.SelectMany(l => new[] { l.Attention!.QProj, l.Ffn!.Dense!.Down })
+                .Select(r => (r.ObjectId, r.TensorName, store.ShapeOf(r.ObjectId, r.TensorName)))
+                .Select(t => (t.ObjectId, t.TensorName, t.Item3[0], t.Item3[1])).ToList();
+        }
+        string lora = AdapterHotSwapTests.WriteLora(Path.Combine(dir.Path, "facts"), targets, 4.0, 5);
+        string entail = Path.Combine(dir.Path, "maths");
+        Amql.Entail.EntailSparseAdapter.Write(File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "mathematics.entail.txt")), _c.Lm, entail);
+        string loras = $$""", "loras": [{{JsonSerializer.Serialize(lora)}}]""";
+        string[] prompts = [.. Prompts.Take(2), "12+34="];
+
+        // What a local server replies: the model alone, with the LoRA, with the Entail adapter.
+        await using var reference = await Start(null, listen: false);
+        await reference.Send(HttpMethod.Put, "/v1/models/base", Put(_c.Lm, """, "adapters": [] """));
+        await reference.Send(HttpMethod.Put, "/v1/models/lora", Put(_c.Lm, """, "adapters": [] """ + loras));
+        await reference.Send(HttpMethod.Put, "/v1/models/maths", Put(_c.Lm, $$""", "adapters": [{{JsonSerializer.Serialize(entail)}}] """));
+        var plain = await Replies(reference, "base", prompts);
+        var withLora = await Replies(reference, "lora", prompts);
+        var withEntail = await Replies(reference, "maths", prompts);
+        Assert.NotEqual(plain, withLora);   // the LoRA changes what the model says
+
+        await using var a = await Start("shared-secret");
+        await using var b = await Start("shared-secret");
+
+        // Given at load: formed under it.
+        Assert.Equal(HttpStatusCode.Created, (await a.Send(HttpMethod.Put, "/v1/models/x",
+            Put(_c.Lm, """, "adapters": [] """ + loras + $$""", "cluster": {{Spread(b.Node)}}"""))).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Post, "/v1/models/x/load")).Status);
+        Assert.Equal(withLora, await Replies(a, "x", prompts));
+        Assert.Equal(await Fingerprint(reference, "lora"), await Fingerprint(a, "x"));
+        Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Post, "/v1/models/x/unload")).Status);
+
+        // Put in and taken out while it serves.
+        Assert.Equal(HttpStatusCode.Created, (await a.Send(HttpMethod.Put, "/v1/models/y",
+            Put(_c.Lm, $$""", "adapters": [], "cluster": {{Spread(b.Node)}}"""))).Status);
+        Assert.Equal(HttpStatusCode.OK, (await a.Send(HttpMethod.Post, "/v1/models/y/load")).Status);
+        string first = await Fingerprint(a, "y");
+        Assert.Equal(await Fingerprint(reference, "base"), first);
+        Assert.Equal(plain, await Replies(a, "y", prompts));
+        var listed = (await a.Send(HttpMethod.Get, "/v1/models/y/adapters")).Body;
+        Assert.Null(listed["lora_fixed"]);
+        Assert.Null(listed["entail_fixed"]);
+        var host = a.Registry.Find("y")!.Host!;
+
+        var (status, body) = await a.Send(HttpMethod.Put, "/v1/models/y/adapters/facts", Put(lora));
+        Assert.True(status == HttpStatusCode.Created, body.ToJsonString());
+        Assert.Equal("patched", body["changed"]!["weights"]!["mode"]!.GetValue<string>());
+        Assert.Same(host, a.Registry.Find("y")!.Host);   // not reloaded
+        Assert.Equal(withLora, await Replies(a, "y", prompts));
+        Assert.Equal(await Fingerprint(reference, "lora"), await Fingerprint(a, "y"));
+        (status, body) = await a.Send(HttpMethod.Delete, "/v1/models/y/adapters/facts");
+        Assert.True(status == HttpStatusCode.OK, body.ToJsonString());
+        Assert.Equal(plain, await Replies(a, "y", prompts));
+        Assert.Equal(first, await Fingerprint(a, "y"));
+
+        (status, body) = await a.Send(HttpMethod.Put, "/v1/models/y/adapters/maths", Put(entail));
+        Assert.True(status == HttpStatusCode.Created, body.ToJsonString());
+        Assert.Equal(withEntail, await Replies(a, "y", prompts));
+        Assert.Equal(await Fingerprint(reference, "maths"), await Fingerprint(a, "y"));
+        Assert.NotEqual(first, await Fingerprint(a, "y"));
+        (status, body) = await a.Send(HttpMethod.Delete, "/v1/models/y/adapters/maths");
+        Assert.True(status == HttpStatusCode.OK, body.ToJsonString());
+        Assert.Equal(plain, await Replies(a, "y", prompts));
+        Assert.Equal(first, await Fingerprint(a, "y"));
+        Assert.Same(host, a.Registry.Find("y")!.Host);
+    }
+
     [Fact]
     public async Task Keys_Leaving_And_Removing_A_Distribution()
     {

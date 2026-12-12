@@ -4867,6 +4867,7 @@ public sealed partial class GpuEngine : IDisposable
             return;
         }
         _disposed = true;
+        DropPendingPatch();   // a worker's prepared weight change not yet applied (GpuEngine.ShardPatch.cs)
         FinishDeferredReads(quiet: true);   // nothing is freed under a read still landing
         if (Timing && _timedSteps > 0)
         {
