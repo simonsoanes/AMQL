@@ -291,8 +291,8 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
                 .Select(t => (t.ObjectId, t.TensorName, t.Item3[0], t.Item3[1])).ToList();
         }
         string lora = AdapterHotSwapTests.WriteLora(Path.Combine(dir.Path, "facts"), targets, 4.0, 5);
-        string entail = Path.Combine(dir.Path, "maths");
-        Amql.Entail.EntailSparseAdapter.Write(File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "mathematics.entail.txt")), _c.Lm, entail);
+        string entail = Path.Combine(dir.Path, "no-repeat");   // rules out a token said three times running
+        Amql.Entail.EntailSparseAdapter.Write("state again\nrepeat again over 3 times 1\nforbid repeat 3 when again", _c.Lm, entail);
         string loras = $$""", "loras": [{{JsonSerializer.Serialize(lora)}}]""";
         string[] prompts = [.. Prompts.Take(2), "12+34="];
 
@@ -300,11 +300,12 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
         await using var reference = await Start(null, listen: false);
         await reference.Send(HttpMethod.Put, "/v1/models/base", Put(_c.Lm, """, "adapters": [] """));
         await reference.Send(HttpMethod.Put, "/v1/models/lora", Put(_c.Lm, """, "adapters": [] """ + loras));
-        await reference.Send(HttpMethod.Put, "/v1/models/maths", Put(_c.Lm, $$""", "adapters": [{{JsonSerializer.Serialize(entail)}}] """));
+        await reference.Send(HttpMethod.Put, "/v1/models/no-repeat", Put(_c.Lm, $$""", "adapters": [{{JsonSerializer.Serialize(entail)}}] """));
         var plain = await Replies(reference, "base", prompts);
         var withLora = await Replies(reference, "lora", prompts);
-        var withEntail = await Replies(reference, "maths", prompts);
+        var withEntail = await Replies(reference, "no-repeat", prompts);
         Assert.NotEqual(plain, withLora);   // the LoRA changes what the model says
+        Assert.NotEqual(plain, withEntail);   // and so does the Entail adapter
 
         await using var a = await Start("shared-secret");
         await using var b = await Start("shared-secret");
@@ -340,12 +341,12 @@ public sealed class ServerClusterTests : IClassFixture<ServerClusterTests.ChatMo
         Assert.Equal(plain, await Replies(a, "y", prompts));
         Assert.Equal(first, await Fingerprint(a, "y"));
 
-        (status, body) = await a.Send(HttpMethod.Put, "/v1/models/y/adapters/maths", Put(entail));
+        (status, body) = await a.Send(HttpMethod.Put, "/v1/models/y/adapters/no-repeat", Put(entail));
         Assert.True(status == HttpStatusCode.Created, body.ToJsonString());
         Assert.Equal(withEntail, await Replies(a, "y", prompts));
-        Assert.Equal(await Fingerprint(reference, "maths"), await Fingerprint(a, "y"));
+        Assert.Equal(await Fingerprint(reference, "no-repeat"), await Fingerprint(a, "y"));
         Assert.NotEqual(first, await Fingerprint(a, "y"));
-        (status, body) = await a.Send(HttpMethod.Delete, "/v1/models/y/adapters/maths");
+        (status, body) = await a.Send(HttpMethod.Delete, "/v1/models/y/adapters/no-repeat");
         Assert.True(status == HttpStatusCode.OK, body.ToJsonString());
         Assert.Equal(plain, await Replies(a, "y", prompts));
         Assert.Equal(first, await Fingerprint(a, "y"));
