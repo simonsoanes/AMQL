@@ -150,6 +150,41 @@ public static class RemoteTraining
         return (true, local);
     }
 
+    /// <summary>
+    /// A remote run's weights into its server's model store (<c>POST …/bake</c>): <see cref="TrainingResult.UpdateModel"/>
+    /// stages an update of the container it trained and commits it as an update, so models served from it are given the
+    /// new weights; <see cref="TrainingResult.NewModel"/> writes a new container named <see cref="RemoteRunLink.NewModel"/>.
+    /// Answers whether it worked and what to tell the person. Never throws for the server's refusals.
+    /// </summary>
+    public static async Task<(bool Ok, string Text)> BakeAsync(ServerClient client, RemoteRunLink link, TrainingResult result, bool best,
+        string serverLabel, CancellationToken cancel = default)
+    {
+        string? @as = result == TrainingResult.NewModel ? link.NewModel : null;
+        if (result == TrainingResult.NewModel && string.IsNullOrWhiteSpace(@as))
+        {
+            return (false, "The new model has no name for the server's store.");
+        }
+        var baked = await client.BakeTrainingAsync(link.Run, link.Container, @as, best, cancel);
+        if (!baked.Ok)
+        {
+            return (false, $"{serverLabel} did not bake the run: {baked.Error}");
+        }
+        var b = baked.Value!;
+        if (!b.Staged)
+        {
+            return (true, $"{serverLabel} has a new model in its store, {b.Name}, made from the trained weights; {link.Container} is unchanged.");
+        }
+        var commit = await client.CommitUploadAsync(b.Name, b.Files, replace: true, cancel, update: true);
+        if (!commit.Ok)
+        {
+            return (false, $"{serverLabel} wrote the trained weights as an update of {b.Name} but did not put it in place: {commit.Error}. " +
+                           $"The update stays staged on the server (commit it, or delete it with DELETE /amql/containers/{b.Name}/upload).");
+        }
+        var c = commit.Value!;
+        return (true, $"{b.Name} on {serverLabel} now holds the trained weights" +
+                      (c.Reloaded.Count > 0 ? $"; {string.Join(", ", c.Reloaded)} serve them now." : "."));
+    }
+
     /// <summary>A container path's folder name, whichever kind of separator the server's machine uses.</summary>
     public static string ContainerName(string path)
     {

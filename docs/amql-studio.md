@@ -328,10 +328,18 @@ it training. A run left going, or one started in a terminal, shows as running: t
 it opens, and **Follow** does the same from the list.
 The app follows a run from its `train.log.jsonl`, not from the process, which is why this works.
 
-When a run has finished (or is paused), **Make a model from this** writes a copy of the model with the
-training baked in: the best held-out weights when the run had held-out data, else the latest checkpoint
-(`train export <run> [--best] --bake <folder>`). The page says where it is, and it appears in the model list
-on the Server page.
+**When it finishes**, beside the run name, says what becomes of the weights: *Update this model with what it
+learned* (the default: they go into the model trained, whose replaced weights are kept in the run folder), *Make a
+new model* (a copy in the folder given, `--bake`), or *Keep only the weight patch* (`--patch-only`). For a run on
+a server, *update* has the server update its store's copy (staged, then committed, so models it serves from it
+are given the weights) and *new model* names a new container in its store; Studio asks for it when it sees the
+run finish.
+
+When a run has finished (or is paused), **Update the trained model** bakes the best held-out weights (when the
+run had held-out data, else the latest checkpoint) into the model trained (`train export <run> [--best]
+--in-place`; for a server's run, its store's container, as above). **Make a new model** writes a copy with them
+instead (`train export <run> [--best] --bake <folder>`); the page says where it is, and it appears in the model
+list on the Server page.
 
 The Tools page still has `train` as a form with every flag.
 

@@ -116,6 +116,8 @@ public partial class TrainPage : UserControl
         Tf32Check.IsChecked = f.Tf32;
         NoRecomputeCheck.IsChecked = f.NoRecompute;
         ExtraArgsBox.Text = f.ExtraArguments;
+        Select(ResultBox, f.Result.ToString());
+        NewModelFormBox.Text = f.NewModel;
     }
 
     private static void Select(ComboBox box, string tag) =>
@@ -195,6 +197,8 @@ public partial class TrainPage : UserControl
         f.Tf32 = Tf32Check.IsChecked == true;
         f.NoRecompute = NoRecomputeCheck.IsChecked == true;
         f.ExtraArguments = ExtraArgsBox.Text.Trim();
+        f.Result = Enum.TryParse<TrainingResult>(TagOf(ResultBox, "UpdateModel"), out var result) ? result : TrainingResult.UpdateModel;
+        f.NewModel = NewModelFormBox.Text.Trim();
         f.Target = TagOf(RunOnBox, "");
         f.TpLocal = TpLocalBox.Text.Trim();
         f.TpNodes = TpNodesBox.Text.Trim();
@@ -217,6 +221,19 @@ public partial class TrainPage : UserControl
     {
         var f = Form;
         CustomScopePanel.Visibility = f.Scope == TrainingScope.Custom ? Visibility.Visible : Visibility.Collapsed;
+        NewModelFormPanel.Visibility = f.Result == TrainingResult.NewModel ? Visibility.Visible : Visibility.Collapsed;
+        NewModelFormLabel.Text = f.IsLocal ? "New model's folder" : "New model's name";
+        NewModelFormBrowse.Visibility = f.IsLocal ? Visibility.Visible : Visibility.Collapsed;
+        ResultHelp.Text = f.Result switch
+        {
+            TrainingResult.NewModel => f.IsLocal
+                ? "The finished weights are baked into a copy of the model in this folder, which must be empty or not exist yet; the copy takes as much disk as the model."
+                : "The server writes a new model of this name into its store from the finished weights; the model trained stays as it is.",
+            TrainingResult.PatchOnly => "The finished weights stay a patch in the run's folder; Make a model turns it into a model later.",
+            _ => f.IsLocal
+                ? "The finished weights are written into the model trained (it must not be open in a server), and the weights they replace are kept in the run's folder to put back."
+                : "The server updates its store's copy of the model with the finished weights; models it serves from it are given them.",
+        };
         EpochsBox.IsEnabled = f.Length == TrainingLength.Epochs;
         StepsBox.IsEnabled = f.Length == TrainingLength.Steps;
         long perStep = (long)Math.Max(1, f.Batch) * Math.Max(1, f.Accumulate);
@@ -842,8 +859,10 @@ public partial class TrainPage : UserControl
                     (run.HasBest
                         ? $"Writes a copy of the model with the weights that scored the best held-out loss{(run.BestEvalStep is { } step ? $" (step {step:N0})" : "")} baked in."
                         : $"Writes a copy of the model with the run's latest checkpoint (step {run.CheckpointStep:N0}) baked in.") +
-                    (run.State == TrainingRunState.Finished ? "" : " The run is not finished: this makes a model from where it stands.") +
-                    " The model that was trained is not changed. The copy takes as much disk as the model.";
+                    (run.State == TrainingRunState.Finished ? "" : " The run is not finished: this makes a model from where it stands.");
+                UpdateModelHelp.Text = run.Remote is { } link
+                    ? $"Into {link.Container ?? "the model"} in {link.ServerName ?? "the server"}'s store, where models served from it are given the weights."
+                    : $"Into {run.Container ?? "the model trained"} itself (not open in a server); the weights replaced are kept in the run's folder.";
                 if (before != run.Directory || NewModelBox.Text.Trim().Length == 0)
                 {
                     NewModelBox.Text = TrainingTools.SuggestModelFolder(run.Name);
@@ -855,12 +874,46 @@ public partial class TrainPage : UserControl
 
     // ── a model from the run ────────────────────────────────────────────────
 
+    private void OnBrowseNewModelForm(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "An empty folder for the new model" };
+        if (dlg.ShowDialog(Window.GetWindow(this)) == true)
+        {
+            NewModelFormBox.Text = dlg.FolderName;
+        }
+    }
+
     private void OnBrowseNewModel(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog { Title = "An empty folder for the new model" };
         if (dlg.ShowDialog(Window.GetWindow(this)) == true)
         {
             NewModelBox.Text = dlg.FolderName;
+        }
+    }
+
+    private async void OnUpdateModel(object sender, RoutedEventArgs e)
+    {
+        if (_shown is not { CanExport: true } run)
+        {
+            return;
+        }
+        if (Session.IsActive)
+        {
+            Tell("A run is training. Update the model once it has finished or been paused.");
+            return;
+        }
+        UpdateModelButton.IsEnabled = MakeModelButton.IsEnabled = false;
+        MakeModelResult.Visibility = Visibility.Visible;
+        MakeModelResult.Text = "Writing the trained weights into the model…";
+        try
+        {
+            var (_, summary) = await TrainingTools.UpdateModelAsync(run, AppendOutput);
+            MakeModelResult.Text = summary;
+        }
+        finally
+        {
+            UpdateModelButton.IsEnabled = MakeModelButton.IsEnabled = true;
         }
     }
 

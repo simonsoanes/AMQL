@@ -111,9 +111,14 @@
                     <StackPanel x:Name="MakeModelPanel" Visibility="Collapsed" Margin="0,16,0,0">
                         <TextBlock Text="Make a model from this run" Style="{StaticResource SectionTitle}" Margin="0,0,0,4"/>
                         <TextBlock x:Name="MakeModelHelp" Style="{StaticResource Caption}" Margin="0,0,0,8"/>
+                        <DockPanel Margin="0,0,0,6">
+                            <Button x:Name="UpdateModelButton" DockPanel.Dock="Right" Click="OnUpdateModel" Style="{DynamicResource AccentButtonStyle}"
+                                    Margin="6,0,0,0" Padding="14,5" Content="Update the trained model"/>
+                            <TextBlock x:Name="UpdateModelHelp" Style="{StaticResource Caption}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                        </DockPanel>
                         <DockPanel>
-                            <Button x:Name="MakeModelButton" DockPanel.Dock="Right" Click="OnMakeModel" Style="{DynamicResource AccentButtonStyle}"
-                                    Margin="6,0,0,0" Padding="14,5" Content="Make a model from this"/>
+                            <Button x:Name="MakeModelButton" DockPanel.Dock="Right" Click="OnMakeModel"
+                                    Margin="6,0,0,0" Padding="14,5" Content="Make a new model"/>
                             <Button DockPanel.Dock="Right" Click="OnBrowseNewModel" Margin="6,0,0,0" Content="Browse…"/>
                             <TextBox x:Name="NewModelBox" ToolTip="The folder the new model is written to. It must be empty or not exist yet."/>
                         </DockPanel>
@@ -198,7 +203,22 @@
                             <TextBlock Text="Run name" Style="{StaticResource FieldLabel}" Width="188"/>
                             <TextBox x:Name="RunNameBox" TextChanged="OnRunNameChanged"/>
                         </DockPanel>
-                        <TextBlock x:Name="RunPathText" Style="{StaticResource HelpText}" Margin="200,0,0,0"/>
+                        <TextBlock x:Name="RunPathText" Style="{StaticResource HelpText}" Margin="200,0,0,8"/>
+
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="When it finishes" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <ComboBox x:Name="ResultBox" SelectionChanged="OnSettingChanged" MinWidth="320" HorizontalAlignment="Left">
+                                <ComboBoxItem Content="Update this model with what it learned" Tag="UpdateModel"/>
+                                <ComboBoxItem Content="Make a new model, leaving this one as it is" Tag="NewModel"/>
+                                <ComboBoxItem Content="Keep only the weight patch" Tag="PatchOnly"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <DockPanel x:Name="NewModelFormPanel" Margin="0,2" Visibility="Collapsed">
+                            <TextBlock x:Name="NewModelFormLabel" Text="New model" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <Button x:Name="NewModelFormBrowse" DockPanel.Dock="Right" Click="OnBrowseNewModelForm" Margin="6,0,0,0" Content="Browse…"/>
+                            <TextBox x:Name="NewModelFormBox" TextChanged="OnSettingChanged"/>
+                        </DockPanel>
+                        <TextBlock x:Name="ResultHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"/>
                     </StackPanel>
                 </Border>
 

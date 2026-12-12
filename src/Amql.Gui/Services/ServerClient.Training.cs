@@ -92,6 +92,24 @@ public sealed partial class ServerClient
         return r.Map(n => TrainingJson.Run(n as JsonObject ?? new JsonObject()));
     }
 
+    /// <summary><c>POST …/bake</c>: the run's weights into the store: with <paramref name="as"/> null an update of the
+    /// container trained, staged (commit it with <see cref="CommitUploadAsync"/> and <c>update</c>), else a new container
+    /// of that name. No time limit: the server copies the container.</summary>
+    public async Task<ApiResult<TrainingBake>> BakeTrainingAsync(string run, string? container, string? @as, bool best, CancellationToken cancel = default)
+    {
+        var body = new JsonObject { ["best"] = best };
+        if (container is not null) body["container"] = container;
+        if (@as is not null) body["as"] = @as;
+        var r = await SendJsonAsync(HttpMethod.Post, RunPath(run) + "/bake", body, null, cancel);
+        return r.Map(n =>
+        {
+            var o = n as JsonObject ?? new JsonObject();
+            var files = (o["files"] as JsonArray ?? []).OfType<JsonObject>()
+                .Select(f => (Path: f["path"]?.GetValue<string>() ?? "", Sha256: f["sha256"]?.GetValue<string>() ?? "")).ToList();
+            return new TrainingBake(o["name"]?.GetValue<string>() ?? "", o["staged"]?.GetValue<bool>() == true, files);
+        });
+    }
+
     /// <summary><c>POST …/pause</c>: the trainer stops at the end of its step and saves.</summary>
     public async Task<ApiResult<bool>> PauseTrainingAsync(string run, CancellationToken cancel = default) =>
         (await SendJsonAsync(HttpMethod.Post, RunPath(run) + "/pause", new JsonObject(), ProbeTimeout, cancel)).Map(_ => true);
@@ -278,3 +296,7 @@ public static class TrainingJson
         return new ApiResult<JsonNode?>(node, status, message, code, missing);
     }
 }
+
+/// <summary>What <c>POST /amql/training/runs/{name}/bake</c> wrote: the container's name, whether it is a staged update
+/// of it (to commit) or a new container, and its files with their SHA-256.</summary>
+public sealed record TrainingBake(string Name, bool Staged, IReadOnlyList<(string Path, string Sha256)> Files);

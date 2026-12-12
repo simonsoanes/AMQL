@@ -137,6 +137,59 @@ public sealed class StudioTrainingTests : IDisposable
     }
 
     [Fact]
+    public void Result_UpdatesTheModelByDefault_OrBakesANewOne_OrKeepsThePatch()
+    {
+        var s = new TrainingSettings { Container = Container(), DataFile = File_("d.txt", "hello"), RunDirectory = Path.Combine(_dir, "runs", "r") };
+        Assert.Equal(TrainingResult.UpdateModel, s.Result);
+        // Into the model trained is the CLI's default: nothing on the command line.
+        var start = TrainingArguments.Start(s);
+        Assert.DoesNotContain("--bake", start);
+        Assert.DoesNotContain("--patch-only", start);
+        Assert.DoesNotContain("--in-place", start);
+
+        s.Result = TrainingResult.PatchOnly;
+        Assert.Contains("--patch-only", TrainingArguments.Start(s));
+
+        s.Result = TrainingResult.NewModel;
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("Give the new model a folder"));
+        s.NewModel = s.Container;
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("is the model being trained"));
+        string fresh = Path.Combine(_dir, "model-b");
+        s.NewModel = fresh;
+        Assert.Empty(TrainingArguments.Problems(s));
+        start = TrainingArguments.Start(s);
+        Assert.Equal(fresh, start[start.IndexOf("--bake") + 1]);
+
+        // A server is given none of them: it keeps the patch, and Studio asks it for the rest at the end.
+        Assert.DoesNotContain("--bake", TrainingArguments.RemoteArguments(s));
+        Assert.DoesNotContain(fresh, TrainingArguments.RemoteArguments(s));
+        s.Result = TrainingResult.PatchOnly;
+        Assert.DoesNotContain("--patch-only", TrainingArguments.RemoteArguments(s));
+
+        Assert.Equal(new[] { "export", "runs/x", "--best", "--in-place" }, TrainingArguments.ExportInPlace("runs/x", best: true));
+    }
+
+    [Fact]
+    public void Result_OnAServer_IsAStoreName_AndTheLinkKeepsIt()
+    {
+        var s = new TrainingSettings { Container = Container(), DataFile = File_("d.txt", "hello"), RunDirectory = Path.Combine(_dir, "runs", "r"), Target = "srv" };
+        s.Result = TrainingResult.NewModel;
+        s.NewModel = "a/b";
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("letters, digits"));
+        s.NewModel = "model-trained";
+        Assert.DoesNotContain(TrainingArguments.Problems(s), p => p.Contains("new model"));
+
+        string run = Path.Combine(_dir, "mirror");
+        TrainingRuns.WriteRemote(run, new RemoteRunLink("srv", "r") { Container = "qwen", Result = TrainingResult.NewModel, NewModel = "model-trained" });
+        var back = TrainingRuns.ReadRemote(run)!;
+        Assert.Equal(TrainingResult.NewModel, back.Result);
+        Assert.Equal("model-trained", back.NewModel);
+        // A link written before there was a choice updates the model, as a run here does.
+        File.WriteAllText(Path.Combine(run, TrainingRuns.RemoteFile), """{ "server": "srv", "run": "r" }""");
+        Assert.Equal(TrainingResult.UpdateModel, TrainingRuns.ReadRemote(run)!.Result);
+    }
+
+    [Fact]
     public void SplitArguments_KeepsQuotedStretchesWhole()
     {
         Assert.Equal(new[] { "--a", "b c", "", "--d" }, TrainingArguments.SplitArguments("  --a \"b c\"  \"\" --d "));

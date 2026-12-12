@@ -202,6 +202,20 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                     : "Checkpoints, the log and the finished weight patch go in " + f.RunDirectory,
                 Validate = s => s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ? "A run name is a folder name: it cannot hold \\ / : * ? \" < > |." : null,
             },
+            new ChoiceField<TrainingResult>("When it finishes", new[]
+                {
+                    ("Update this model with what it learned", TrainingResult.UpdateModel),
+                    ("Make a new model, leaving this one as it is", TrainingResult.NewModel),
+                    ("Keep only the weight patch", TrainingResult.PatchOnly),
+                },
+                () => f.Result, v => f.Result = v,
+                "Update: the finished weights go into the model trained (on this computer it must not be open in a server, and the weights replaced are kept in the run's folder; " +
+                "on a server, its store's copy is updated and the models it serves from it are given them). New model: a copy with them, the model trained unchanged. " +
+                "Patch: the weights stay a patch in the run's folder, for Make a model later.")
+                { IsEnabled = Idle },
+            new TextValueField("New model", () => f.NewModel, v => f.NewModel = v.Trim(),
+                "On this computer, an empty folder for the new model; on a server, its name in the server's model store.")
+                { IsEnabled = Idle, IsVisible = () => f.Result == TrainingResult.NewModel, Placeholder = "a folder, or a store name for a server" },
 
             new HeaderField("How to train"),
             new ChoiceField<TrainingLength>("How long", new[] { ("Passes over the data (epochs)", TrainingLength.Epochs), ("Steps", TrainingLength.Steps) },
@@ -698,6 +712,18 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             return;
         }
         string from = run.HasBest ? "the weights that scored the best held-out loss" : $"the latest checkpoint (step {run.CheckpointStep})";
+        string into = run.Remote is { } link ? $"{link.Container ?? "the model"} on {link.ServerName ?? "the server"}" : run.Container ?? "the model trained";
+        if (TuiKit.Choose("Make a model", new[] { $"Update {into}", "Make a new model" }, help: $"From {from}.") is not { } choice)
+        {
+            return;
+        }
+        if (choice == 0)
+        {
+            TuiKit.Say("Writing the trained weights into the model…");
+            var (_, updated) = await TrainingTools.UpdateModelAsync(run, OnOutputLine);
+            TuiKit.ShowText("Make a model", updated, wrap: true);
+            return;
+        }
         if (TuiKit.PickPath($"A new, empty folder for the model made from {from}", directory: true,
                 TrainingTools.SuggestModelFolder(run.Name), mustExist: false) is not { Length: > 0 } target)
         {

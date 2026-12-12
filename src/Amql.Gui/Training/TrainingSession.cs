@@ -596,6 +596,36 @@ public static class TrainingTools
                         "It is in the model list now: tick it on the Server page to serve it, or choose it here to train it further.");
     }
 
+    /// <summary>
+    /// The run's weights into the model it trained (the best held-out ones when the run kept them, else the latest):
+    /// <c>train export &lt;run&gt; [--best] --in-place</c> for a run here, which keeps the weights it replaces in the run
+    /// folder; for a run on a server, the server bakes them into its store's container and the update is committed, so
+    /// models it serves from it get them.
+    /// </summary>
+    public static async Task<(bool Ok, string Summary)> UpdateModelAsync(TrainingRunInfo run, Action<string>? onLine)
+    {
+        string from = run.HasBest
+            ? $"the weights with the best held-out loss{(run.BestEvalStep is { } s ? $" (step {s})" : "")}"
+            : $"the latest checkpoint (step {run.CheckpointStep})";
+        if (run.Remote is { } link)
+        {
+            var server = RemoteServers.Find(link.Server);
+            if (server is null)
+            {
+                return (false, $"{link.ServerName ?? link.Server} is no longer in the list of remote servers.");
+            }
+            var (ok, text) = await RemoteTraining.BakeAsync(server.Client, link, TrainingResult.UpdateModel, run.HasBest, server.Label);
+            return (ok, ok ? $"{text} Made from {from}." : text);
+        }
+        var result = await RunAsync(TrainingArguments.ExportInPlace(run.Directory, run.HasBest), onLine);
+        if (!result.Ok)
+        {
+            return (false, $"amql-cli train export ended with exit code {result.ExitCode?.ToString() ?? "?"}:" + Environment.NewLine + result.Text);
+        }
+        return (true, $"{run.Container ?? "The model"} now holds {from}. The weights it replaced are kept in the run folder " +
+                      "(amql-cli bake-patch <model> --restore <run>/patch-….originals.bin puts them back).");
+    }
+
     /// <summary>Where runs go when the settings do not say: the repository's runs folder, or Documents/AMQL/runs.</summary>
     public static string DefaultRunsFolder() =>
         ToolLocator.RepoRoot is { } repo ? Path.Combine(repo, "runs")

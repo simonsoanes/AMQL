@@ -28,6 +28,7 @@ All routes need the server's API key like the other `/amql` management routes. R
 | `PUT /amql/training/runs/{name}/data/{data\|eval}` | streams the body to `<run>/input/<data\|eval>.<ext>` (`?ext=jsonl\|txt`, default jsonl; several training files: `?index=N`, 0-based in training order, stored as `data`, `data-1`, …, all passed as repeated `--data`); answers `{bytes, sha256}` |
 | `POST /amql/training/runs/{name}` | starts a run. Body `{ container, arguments: [..], tp?: {...} }` (below). Server builds `train <store>/<container> --data <run>/input/data.* [--eval …] --out <run> …arguments` |
 | `POST /amql/training/runs/{name}/resume` | `train <container> --out <run> --resume` (+ the same tp block, optional) |
+| `POST /amql/training/runs/{name}/bake` | the run's weights into the store (below, "Bake"). Body `{ as?, best?, container? }`; answers `{ name, staged, path?, files: [{path, bytes, sha256}] }` |
 | `POST /amql/training/runs/{name}/pause` | writes `<run>/PAUSE` |
 | `POST /amql/training/runs/{name}/stop` | kills the process tree (no save) |
 | `GET /amql/training/runs/{name}` | RunInfo |
@@ -58,6 +59,26 @@ The process is a child of amql-server at below-normal priority; stopping the ser
 run then shows *interrupted* and resumes from its checkpoint). A served model and a run share the GPU:
 the server does not refuse it, the page warns (GPU memory from `/amql/system`).
 
+A run here always ends with its patch alone: the server adds `--patch-only` to the command lines above, so
+a container of the store changes only by a commit, never under a model served from it.
+
+## Bake
+
+`POST …/bake` makes the run's weights (its latest checkpoint, or `best/` with `"best": true`) part of a
+container of the store, by `amql-cli train export <run> [--best] --container <newest version> --bake
+<target>`, at below-normal priority, while the request waits. The container is the one the run trained
+(from its `run.json`, or `container` by store name), at its newest version.
+
+- `as` left out (or the container's own name): an update of the container is staged, as fold stages one: an
+  upload every byte of which has arrived. `POST /amql/containers/{name}/commit` with `"update": true` and the
+  files answered puts it in place, and models served from the container are given the weights (swapped
+  when only weights differ). 409 `upload_exists` while another upload of it waits.
+- `as` another name: a new container under it; the one trained is unchanged. 409 `container_exists` when
+  the store has one of that name.
+
+409 `training_busy` while the run goes, `no_checkpoint` / `no_best` when it has nothing to bake;
+500 `bake_failed` with amql-cli's last lines when the export fails, and nothing is left staged.
+
 ## Results (fetched to the head node)
 
 The files listed by `/files`: `run.json`, `train.log.jsonl`, `latest.json`, `patch.safetensors`
@@ -82,6 +103,10 @@ The files listed by `/files`: `run.json`, `train.log.jsonl`, `latest.json`, `pat
 - **Fetch results** (automatic when the run finishes or pauses, and a button) downloads the result
   files into the mirror, resumable by Range, and rewrites `run.json`'s container to the local
   container folder of the same name (if Studio has it) so `train export … --bake` runs locally.
+- **When it finishes** (`remote.json`'s `result`, `newModel`): when Studio sees the run finish it asks for
+  `…/bake`; for *update* (the default, also for links written before there was a choice) it then commits
+  the staged update with `"update": true`; for *new model* it passes `as`; for *patch* it asks for
+  nothing. **Update the trained model** on a stopped run does the same with the best weights.
 - Errors from the server are shown as its `error.message`, as the remote server page does.
 
 ## Tests

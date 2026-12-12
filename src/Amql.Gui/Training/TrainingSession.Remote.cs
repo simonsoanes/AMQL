@@ -42,7 +42,11 @@ public sealed partial class TrainingSession
         string containerName = RemoteTraining.ContainerName(container);
         var arguments = TrainingArguments.RemoteArguments(settings);
         var tp = TrainingArguments.RemoteTp(settings);
-        var link = new RemoteRunLink(server.Settings.Id, name) { ServerName = server.Label, Container = containerName, Tp = tp };
+        var link = new RemoteRunLink(server.Settings.Id, name)
+        {
+            ServerName = server.Label, Container = containerName, Tp = tp, Result = settings.Result,
+            NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
+        };
         TrainingRuns.WriteRemote(run, link);
 
         int generation = Begin(run, container, owns: true);
@@ -246,6 +250,8 @@ public sealed partial class TrainingSession
                 else
                 {
                     bool fetch = sawGoing && run.CheckpointStep is not null;
+                    // A run seen to finish here ends as it was started to: the server bakes it into its store.
+                    bool bake = sawGoing && run.State == "finished" && link.Result != TrainingResult.PatchOnly;
                     UiThread.Run(() =>
                     {
                         if (Current(generation))
@@ -256,6 +262,10 @@ public sealed partial class TrainingSession
                             if (fetch)
                             {
                                 _ = FetchResultsAsync();
+                            }
+                            if (bake)
+                            {
+                                _ = BakeRemoteAsync(generation, client, link);
                             }
                         }
                     });
@@ -386,6 +396,26 @@ public sealed partial class TrainingSession
     /// container of the same name, so a model can be made from it on this computer. Says what it did in
     /// <see cref="FetchStatus"/>; answers false when it could not.
     /// </summary>
+    /// <summary>The finished run's weights into the server's store as the run was started to ask: the trained
+    /// container updated (staged and committed, so models served from it get them) or a new container.</summary>
+    private async Task BakeRemoteAsync(int generation, ServerClient client, RemoteRunLink link)
+    {
+        string server = RemoteServerName ?? "the server";
+        void Show(string text) => UiThread.Run(() =>
+        {
+            if (Current(generation))
+            {
+                Message = text;
+                Raise();
+            }
+        });
+        Show(link.Result == TrainingResult.NewModel
+            ? $"Writing {link.NewModel} into {server}'s model store from the trained weights…"
+            : $"Putting the trained weights into {link.Container} on {server}…");
+        var (_, text) = await Task.Run(() => RemoteTraining.BakeAsync(client, link, link.Result, best: false, server));
+        Show(text);
+    }
+
     public async Task<bool> FetchResultsAsync()
     {
         if (_link is not { } link || RunDirectory is not { } directory || Fetching)

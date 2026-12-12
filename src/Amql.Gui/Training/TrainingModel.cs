@@ -33,6 +33,21 @@ public enum TrainingScope
     Custom,
 }
 
+/// <summary>What becomes of a run's weights when it finishes.</summary>
+public enum TrainingResult
+{
+    /// <summary>Baked into the model that was trained, which is the trained model from then on (the CLI's default;
+    /// on a server, an update of its store's container, committed as any update is).</summary>
+    UpdateModel,
+
+    /// <summary>A copy of the model with them baked in (<c>--bake &lt;folder&gt;</c>; on a server, a new container
+    /// in its store), the model trained unchanged.</summary>
+    NewModel,
+
+    /// <summary>Only the weight patch, in the run folder (<c>--patch-only</c>).</summary>
+    PatchOnly,
+}
+
 /// <summary>
 /// The choices a run is started with. Every default is amql-cli's own, so a
 /// setting left alone adds nothing to the command line; the two exceptions are
@@ -136,6 +151,13 @@ public sealed class TrainingSettings
     /// <summary>--max-minutes: pause and save after this long; null for no limit.</summary>
     public double? MaxMinutes { get; set; }
 
+    /// <summary>What becomes of the weights when the run finishes; by default they go into the model trained.</summary>
+    public TrainingResult Result { get; set; } = TrainingResult.UpdateModel;
+
+    /// <summary>For <see cref="TrainingResult.NewModel"/>: the new model's folder (a run on this computer) or its name
+    /// in the server's model store (a run on a server).</summary>
+    public string NewModel { get; set; } = string.Empty;
+
     /// <summary>--patch: a weight patch to start from; empty for the container's own weights.</summary>
     public string StartPatch { get; set; } = string.Empty;
 
@@ -236,6 +258,9 @@ public static class TrainingArguments
         if (s.Threads is { } threads) Add("--threads", threads.ToString(CultureInfo.InvariantCulture));
         if (s.MaxMinutes is > 0) Add("--max-minutes", Num(s.MaxMinutes.Value));
         if (s.StartPatch.Trim().Length > 0) Add("--patch", s.StartPatch.Trim());
+        // Into the model trained is the CLI's default, so it adds nothing.
+        if (s.Result == TrainingResult.NewModel) Add("--bake", s.NewModel.Trim());
+        else if (s.Result == TrainingResult.PatchOnly) a.Add("--patch-only");
         if (List(s.TpLocal) is { Count: > 0 } devices)
         {
             Add("--tp-local", string.Join(',', devices));
@@ -258,7 +283,11 @@ public static class TrainingArguments
         "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
     };
 
-    private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal) { "--data", "--eval", "--out", "--patch" };
+    private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal) { "--data", "--eval", "--out", "--patch", "--bake" };
+
+    /// <summary>The result options: a server's run keeps its patch alone, and the client asks for the rest when it ends
+    /// (<c>POST …/bake</c>, then a commit).</summary>
+    private static readonly HashSet<string> ResultFlags = new(StringComparer.Ordinal) { "--patch-only", "--in-place" };
 
     /// <summary>
     /// The <c>arguments</c> of a remote run: what <see cref="Start"/> writes after the container, without the paths
@@ -275,6 +304,10 @@ public static class TrainingArguments
             if (PathOptions.Contains(all[i]))
             {
                 i++;        // and its value
+                continue;
+            }
+            if (ResultFlags.Contains(all[i]))
+            {
                 continue;
             }
             a.Add(all[i]);
@@ -381,6 +414,15 @@ public static class TrainingArguments
     }
 
     /// <summary><c>train export &lt;run&gt; [--best] --bake &lt;dir&gt;</c>: a new container with the training in its weights.</summary>
+    /// <summary><c>train export &lt;run&gt; [--best] --in-place</c>: the run's weights baked into the model it trained.</summary>
+    public static List<string> ExportInPlace(string runDirectory, bool best)
+    {
+        var a = new List<string> { "export", runDirectory };
+        if (best) a.Add("--best");
+        a.Add("--in-place");
+        return a;
+    }
+
     public static List<string> Export(string runDirectory, bool best, string? bakeDirectory)
     {
         var a = new List<string> { "export", runDirectory };
@@ -433,6 +475,27 @@ public static class TrainingArguments
         else if (File.Exists(Path.Combine(s.RunDirectory.Trim(), TrainingRuns.LatestFile)))
         {
             problems.Add($"{s.RunDirectory.Trim()} already holds a run. Resume it from the list of runs, or give this one another name.");
+        }
+        if (s.Result == TrainingResult.NewModel)
+        {
+            string target = s.NewModel.Trim();
+            if (target.Length == 0)
+            {
+                problems.Add(s.IsLocal ? "Give the new model a folder." : "Give the new model a name for the server's model store.");
+            }
+            else if (!s.IsLocal && !IsRemoteRunName(target))
+            {
+                problems.Add($"A model in a server's store is named with letters, digits, '.', '_' and '-' only: '{target}' is not.");
+            }
+            else if (s.IsLocal && s.Container.Trim().Length > 0 &&
+                     string.Equals(Path.GetFullPath(target), Path.GetFullPath(s.Container.Trim()), StringComparison.OrdinalIgnoreCase))
+            {
+                problems.Add("The new model's folder is the model being trained: choose \"Update this model\" for that.");
+            }
+            else if (s.IsLocal && Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any())
+            {
+                problems.Add($"The new model's folder is not empty: {target}");
+            }
         }
         if (s.Length == TrainingLength.Epochs && !(s.Epochs > 0))
         {
@@ -1188,7 +1251,16 @@ public static class TrainingRuns
             {
                 tp = System.Text.Json.Nodes.JsonNode.Parse(t.GetRawText()) as System.Text.Json.Nodes.JsonObject;
             }
-            return new RemoteRunLink(server, run) { ServerName = Text(o, "serverName"), Container = Text(o, "container"), Tp = tp };
+            var result = Text(o, "result") switch
+            {
+                "new" => TrainingResult.NewModel,
+                "patch" => TrainingResult.PatchOnly,
+                _ => TrainingResult.UpdateModel,
+            };
+            return new RemoteRunLink(server, run)
+            {
+                ServerName = Text(o, "serverName"), Container = Text(o, "container"), Tp = tp, Result = result, NewModel = Text(o, "newModel"),
+            };
         }
     }
 
@@ -1200,6 +1272,8 @@ public static class TrainingRuns
         if (link.ServerName is { } name) o["serverName"] = name;
         if (link.Container is { } container) o["container"] = container;
         if (link.Tp is { } tp) o["tp"] = tp.DeepClone();
+        o["result"] = link.Result switch { TrainingResult.NewModel => "new", TrainingResult.PatchOnly => "patch", _ => "update" };
+        if (link.NewModel is { } newModel) o["newModel"] = newModel;
         File.WriteAllText(Path.Combine(directory, RemoteFile), o.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -1236,6 +1310,13 @@ public sealed record RemoteRunLink(string Server, string Run)
 
     /// <summary>The run's <c>tp</c> block, sent again on a resume; null for one device.</summary>
     public System.Text.Json.Nodes.JsonObject? Tp { get; init; }
+
+    /// <summary>What Studio asks the server for when the run finishes: the trained container updated (the default,
+    /// also for links written before there was a choice), a new container named <see cref="NewModel"/>, or nothing.</summary>
+    public TrainingResult Result { get; init; } = TrainingResult.UpdateModel;
+
+    /// <summary>The new container's name in the server's store, for <see cref="TrainingResult.NewModel"/>.</summary>
+    public string? NewModel { get; init; }
 }
 
 /// <summary>A quick look at a training data file: its kind and how many examples it holds.</summary>
