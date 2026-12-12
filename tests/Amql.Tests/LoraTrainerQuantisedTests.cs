@@ -29,10 +29,14 @@ public sealed class LoraTrainerQuantisedTests : IDisposable
         Enumerable.Range(0, count).Select(i => new LoraExample($"{prefix}{i}",
             new[] { 5, 17, 33 + (i + offset) % 7, 60 }, new[] { 90, 101 - (i + offset) % 3, 90 })).ToList();
 
-    private string QuantisedContainer()
+    private string QuantisedContainer() => QuantisedContainer(_dir.Path);
+
+    /// <summary>qwen4_exp-tiny as the production model is laid out: experts and attention NVFP4 (nearest rounding),
+    /// the shared experts BF16. Written under <paramref name="root"/>.</summary>
+    internal static string QuantisedContainer(string root)
     {
         string source = Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", "qwen4_exp-tiny");
-        string copy = Path.Combine(_dir.Path, "bf16-checkpoint");
+        string copy = Path.Combine(root, "bf16-checkpoint");
         Directory.CreateDirectory(copy);
         foreach (var file in Directory.EnumerateFiles(source).Where(f => Path.GetFileName(f) != "model.safetensors"))
             File.Copy(file, Path.Combine(copy, Path.GetFileName(file)));
@@ -51,9 +55,9 @@ public sealed class LoraTrainerQuantisedTests : IDisposable
             }).ToList();
             SafetensorsWriter.Write(Path.Combine(copy, "model.safetensors"), tensors);
         }
-        string bf16 = Path.Combine(_dir.Path, "bf16");
+        string bf16 = Path.Combine(root, "bf16");
         ModelToContainer.Encode(copy, bf16, "qwen4-tiny", new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
-        string quantised = Path.Combine(_dir.Path, "nvfp4");
+        string quantised = Path.Combine(root, "nvfp4");
         QuantiseContainer.Transform(bf16, quantised, new QuantiseOptions(Fp4Format.Nvfp4)
         {
             Rounding = Fp4Rounding.Nearest,
@@ -170,6 +174,42 @@ public sealed class LoraTrainerQuantisedTests : IDisposable
         Assert.Null(fp4Patched.StoredFp4(expert));
         Assert.Null(fp4Patched.DeviceRawFp4(expert));
         Assert.NotNull(fp4Patched.DeviceSource(expert, hidden, routed.ExpertIntermediateSize).F32);
+    }
+
+    /// <summary>The head under the lean working set stays as its stored BF16 bits through a training step: the
+    /// loader hands it back as bits (WeightLoader.LeanFromStore, HoldAsBf16Always) and the head's backward reads it a
+    /// row at a time (Tensor2D.CopyRowTo), so nothing widens it whole. On the CPU; with CUDA the lean set may hold it
+    /// on the device, where CopyRowTo reads the host bits back once (kept as bits beside the device copy).</summary>
+    [Fact]
+    public void The_Head_Stays_Bf16_Bits_Through_A_Lean_Training_Step()
+    {
+        if (CudaShim.Enabled)
+        {
+            return;
+        }
+        using var container = Vindex3Container.Open(QuantisedContainer());
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var head = plan.Output!.Projection;
+        Assert.Equal(Dtype.BF16, store.DtypeOf(head.ObjectId, head.TensorName));
+        int last = plan.Layers.Count - 1;
+        var site = LoraTrainer.SiteOf(plan, last, out _)!;
+        var rng = new Random(5);
+        float[] Values(int n) => Enumerable.Range(0, n).Select(_ => (float)((rng.NextDouble() * 2 - 1) * 0.3)).ToArray();
+        var loras = new List<LoraLayer>
+        {
+            new() { Layer = last, Down = site.Ffn.Down, Hidden = plan.HiddenSize, Inter = site.Ffn.IntermediateSize, Rank = 4, Scale = 2,
+                    A = Values(4 * site.Ffn.IntermediateSize), B = Values(plan.HiddenSize * 4) },
+        };
+        using var session = LoraTrainer.OpenSession(plan, store, null, loras, WeightWorkingSet.Lean);
+        var rt = session.Runtime;
+        var example = Examples("h", 1, 0)[0];
+        var prefix = LoraTrainer.Prefix(rt, example, last);
+        var grads = new List<(float[] A, float[] B)> { (new float[loras[0].A.Length], new float[loras[0].B.Length]) };
+        LoraTrainer.LossAndGrad(rt, plan, example, prefix, last, loras, grads);
+        var held = rt.Weights.Matrix(head, plan.Output.VocabSize, plan.Output.HiddenSize);
+        Assert.NotNull(held.Bf16Bits);   // null once Data has widened it
+        Assert.True(LoraTrainer.SumSq(grads[0].B) > 0);
     }
 
     [Fact]
