@@ -285,10 +285,10 @@ public static class ShardPlanner
         long staging)
     {
         // The drafter and the staging buffers are fixed pieces too: the embedding goes to the device only beside them.
-        long norms = NormBytes(plan.FinalNorm) + o.DrafterBytes + staging;
+        long norms = NormBytes(o, plan.FinalNorm) + o.DrafterBytes + staging;
         foreach (var l in plan.Layers)
         {
-            norms += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);
+            norms += NormBytes(o, l.PreAttentionNorm) + NormBytes(o, l.PostAttentionNorm) + NormBytes(o, l.PreFfnNorm) + NormBytes(o, l.PostFfnNorm);
             if (l.Ffn?.Routed is { } r && SeparateExperts(o))
             {
                 norms += RouterBytes(o, r);   // routers beside divided experts, as FixedBytes counts them
@@ -449,7 +449,11 @@ public static class ShardPlanner
     private static long Bytes(ShardOptions o, OperandRef? operand, long rows, long cols) =>
         operand is null ? 0 : o.BytesOf?.Invoke(operand) ?? rows * cols * 2;
 
-    private static long NormBytes(NormOp? n) => n is null ? 0 : n.Width * 4L * (n.Bias is null ? 1 : 2);
+    private static long SmallBytes(ShardOptions o, OperandRef? operand, long elements) =>
+        operand is null ? 0 : elements * (o.ElementBytesOf?.Invoke(operand) ?? 4L);
+
+    private static long NormBytes(ShardOptions o, NormOp? n) => n is null ? 0
+        : SmallBytes(o, n.Weight, n.Width) + SmallBytes(o, n.Bias, n.Width);
 
     private static long KvPerHeadPosition(string format, int headDim) => format switch
     {
@@ -476,10 +480,10 @@ public static class ShardPlanner
         {
             bytes += Bytes(o, head.Projection, head.StoredRows, head.HiddenSize);
         }
-        bytes += NormBytes(plan.FinalNorm) + HyperBytes(o, plan.FinalMixer);
+        bytes += NormBytes(o, plan.FinalNorm) + HyperBytes(o, plan.FinalMixer);
         foreach (var l in plan.Layers)
         {
-            bytes += NormBytes(l.PreAttentionNorm) + NormBytes(l.PostAttentionNorm) + NormBytes(l.PreFfnNorm) + NormBytes(l.PostFfnNorm);
+            bytes += NormBytes(o, l.PreAttentionNorm) + NormBytes(o, l.PostAttentionNorm) + NormBytes(o, l.PreFfnNorm) + NormBytes(o, l.PostFfnNorm);
             bytes += HyperBytes(o, l.MixerHyperConnection) + HyperBytes(o, l.FfnHyperConnection);
             if (l.Ngram is { } ng)
             {
@@ -549,9 +553,9 @@ public static class ShardPlanner
     /// scale, the experts' scale and selection bias, the norms around the experts.</summary>
     private static long RouterBytes(ShardOptions o, RoutedFfnOp r) =>
         Bytes(o, r.Router, r.NumExperts, r.HiddenSize)
-        + (r.RouterScale is null ? 0 : r.HiddenSize * 4L) + (r.ExpertScale is null ? 0 : r.NumExperts * 4L)
-        + (r.SelectionBias is null ? 0 : r.NumExperts * 4L)
-        + (r.Hybrid is { } h ? NormBytes(h.DenseOut) + NormBytes(h.RoutedIn) + NormBytes(h.RoutedOut) : 0);
+        + SmallBytes(o, r.RouterScale, r.HiddenSize) + SmallBytes(o, r.ExpertScale, r.NumExperts)
+        + SmallBytes(o, r.SelectionBias, r.NumExperts)
+        + (r.Hybrid is { } h ? NormBytes(o, h.DenseOut) + NormBytes(o, h.RoutedIn) + NormBytes(o, h.RoutedOut) : 0);
 
     /// <summary>What the coordinator holds of an attention divided under its block-sparse indexer:
     /// the indexer's projection and norms, and its raw keys (one row a position) and block keys
@@ -559,7 +563,8 @@ public static class ShardPlanner
     private static long IndexerBytes(ShardOptions o, SparseIndexerOp ix, int hidden)
     {
         long positions = o.PlannedContext * Math.Max(1, o.PlannedSequences);
-        return Bytes(o, ix.QkProj, (long)(ix.Heads + 1) * ix.HeadDim, hidden) + 2L * ix.HeadDim * 4
+        return Bytes(o, ix.QkProj, (long)(ix.Heads + 1) * ix.HeadDim, hidden)
+            + SmallBytes(o, ix.QNorm, ix.HeadDim) + SmallBytes(o, ix.KNorm, ix.HeadDim)
             + (positions + positions / ix.CompressRatio) * ix.HeadDim * 4L;
     }
 
@@ -593,8 +598,8 @@ public static class ShardPlanner
             {
                 long weights = Bytes(o, a.QProj, a.QProjWidth, hidden) + Bytes(o, a.KProj, a.KvDim, hidden) + Bytes(o, a.VProj, a.KvDim, hidden)
                     + Bytes(o, a.OProj, hidden, a.QDim)
-                    + (a.QBias is null ? 0 : a.QProjWidth * 4L) + (a.KBias is null ? 0 : a.KvDim * 4L) + (a.VBias is null ? 0 : a.KvDim * 4L)
-                    + (a.OBias is null ? 0 : hidden * 4L) + NormBytes(a.QNorm) + NormBytes(a.KNorm);
+                    + SmallBytes(o, a.QBias, a.QProjWidth) + SmallBytes(o, a.KBias, a.KvDim) + SmallBytes(o, a.VBias, a.KvDim)
+                    + SmallBytes(o, a.OBias, hidden) + NormBytes(o, a.QNorm) + NormBytes(o, a.KNorm);
                 long kvPerHead = KvPerHeadPosition(o.KvFormat, a.HeadDim) * KvPositions(a, o) * seqs;
                 long total = weights + kvPerHead * a.NumKvHeads;
                 if (WholeAttentionReason(a, o) is { } why)
@@ -667,7 +672,7 @@ public static class ShardPlanner
                             + Bytes(o, new OperandRef(stack, $"{r.ExpertDownPrefix}{e}.{r.ExpertDownStem}"), hidden, r.ExpertIntermediateSize);
                     }
                 }
-                long dense = r.Hybrid is { } h ? DenseBytes(o, h.Dense) + NormBytes(h.DenseOut) + NormBytes(h.RoutedIn) + NormBytes(h.RoutedOut) : 0;
+                long dense = r.Hybrid is { } h ? DenseBytes(o, h.Dense) + NormBytes(o, h.DenseOut) + NormBytes(o, h.RoutedIn) + NormBytes(o, h.RoutedOut) : 0;
                 long shared = r.SharedExpert is { } s ? DenseBytes(o, s) : 0;
                 long total = Bytes(o, r.Router, r.NumExperts, hidden) + experts + dense + shared;
                 ops.Add(new ShardOperator(l, true, $"routed experts ({r.NumExperts}, top {r.TopK}{(r.Hybrid is null ? "" : ", beside a dense FFN")})",
@@ -723,5 +728,5 @@ public static class ShardPlanner
     private static long DenseBytes(ShardOptions o, DenseFfnOp d) =>
         Bytes(o, d.Up, d.IntermediateSize, d.HiddenSize) + Bytes(o, d.Gate, d.IntermediateSize, d.HiddenSize)
         + Bytes(o, d.Down, d.HiddenSize, d.IntermediateSize)
-        + (d.UpBias is null ? 0 : d.IntermediateSize * 4L) + (d.GateBias is null ? 0 : d.IntermediateSize * 4L) + (d.DownBias is null ? 0 : d.HiddenSize * 4L);
+        + SmallBytes(o, d.UpBias, d.IntermediateSize) + SmallBytes(o, d.GateBias, d.IntermediateSize) + SmallBytes(o, d.DownBias, d.HiddenSize);
 }

@@ -527,4 +527,25 @@ public class TrainTensorParallelTests
             Assert.Contains("key", e.Message);
         }
     }
+
+    /// <summary>
+    /// Training counts a norm like any other trained weight: its f32 value beside its gradient
+    /// and both AdamW moments (16 bytes an element); a frozen one counts its value alone (4).
+    /// Inference supplies no ElementBytesOf and still counts 4.
+    /// </summary>
+    [Fact]
+    public async Task A_Trained_Norm_Is_Counted_At_Its_Gradient_And_Moments()
+    {
+        await using var rig = new Rig("qwen3");
+        var norm = rig.Plan.FinalNorm;
+        Assert.NotNull(norm);
+        var trained = TrainShard.PlanOptions(rig.Store, new TrainSelection());
+        var frozen = TrainShard.PlanOptions(rig.Store, TrainSelection.From([], [".*"]));
+        Assert.Equal(16, trained.ElementBytesOf!(norm.Weight));
+        Assert.Equal(4, frozen.ElementBytesOf!(norm.Weight));
+        // And the plan counts it: with every weight trained the coordinator's fixed pieces grow.
+        var allTrained = TrainShard.Plan(rig.Plan, rig.Store, new TrainSelection(), [long.MaxValue / 4]);
+        var noneTrained = TrainShard.Plan(rig.Plan, rig.Store, TrainSelection.From([], [".*"]), [long.MaxValue / 4]);
+        Assert.True(allTrained.FixedBytes > noneTrained.FixedBytes);
+    }
 }
