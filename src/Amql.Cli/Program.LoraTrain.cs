@@ -135,6 +135,28 @@ internal static partial class Program
         }
         Cases("train", report.TrainBefore, report.TrainAfter, train);
         Cases("eval", report.EvalBefore, report.EvalAfter, eval);
+        if (anchors is { Count: > 0 })
+        {
+            // The anchors' drift: does the model still write its own reply to each, after training? (The train-side
+            // view holds the first 64 examples when minibatching, so an anchor past it is not measured.)
+            var drift = new JsonArray();
+            int drifted = 0;
+            for (int i = 0; i < report.TrainBefore.Count && i < report.TrainAfter.Count; i++)
+            {
+                if (!report.TrainBefore[i].Id.StartsWith("anchor:", StringComparison.Ordinal))
+                    continue;
+                drifted += report.TrainAfter[i].Exact ? 0 : 1;
+                drift.Add(new JsonObject
+                {
+                    ["id"] = report.TrainBefore[i].Id["anchor:".Length..],
+                    ["lossBefore"] = report.TrainBefore[i].Loss,
+                    ["lossAfter"] = report.TrainAfter[i].Loss,
+                    ["kept"] = report.TrainAfter[i].Exact,
+                    ["after"] = tokenizer.DecodeText(report.TrainAfter[i].Output),
+                });
+            }
+            summary["anchors"] = new JsonObject { ["of"] = anchors.Count, ["measured"] = drift.Count, ["drifted"] = drifted, ["cases"] = drift };
+        }
         File.WriteAllText(Path.Combine(outDir!, "report.json"), summary.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
         Console.WriteLine();

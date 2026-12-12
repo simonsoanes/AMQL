@@ -102,7 +102,8 @@ amql-cli --cpu lora-train <container> --tokenizer <dir> --data train.jsonl --eva
 
 The output is an `amql-lora-v1` adapter, the format `save-lora` writes, plus a
 `patch.safetensors` for `--patch`, the log and a `report.json` with every reply before
-and after.
+and after; with `--anchors`, its `anchors` says for each whether the model still writes
+its own reply after training (`kept`), and how many `drifted`.
 
 ## The cases
 
