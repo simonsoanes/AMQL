@@ -16,9 +16,17 @@ trained model from then on. One of three options chooses otherwise:
   are kept in the run folder (`patch.originals.bin`), and `amql-cli bake-patch <container> --restore
   <run>/patch.originals.bin` puts them back. Before any training the container's weight files are checked
   to be writable, so a container a server has open is refused at the start, not hours later. The bake is
-  checked whole first (a dry run): a tensor it cannot write in place (only BF16 is) leaves every file
-  as it was, keeps the patch and exits 1. Across machines (`--tp`), where each node trains from its own
-  copy, the default is `--patch-only` instead.
+  checked whole first (a dry run): a tensor it cannot write in place (BF16 and NVFP4 can; MXFP4, FP8
+  and F32 cannot) leaves every file as it was, keeps the patch and exits 1. Across machines (`--tp`),
+  where each node trains from its own copy, the default is `--patch-only` instead.
+
+  An NVFP4 weight is written as FP4 codes again: each element is rounded to the nearest code of its
+  block of 16, and the tensor scale is kept. A block keeps its E4M3 scale unless a larger one holds the
+  new values with less error. Elements the training did not change keep their codes. NVFP4's step is
+  about a quarter of each value, so a delta much smaller than half a step is rounded away. On the Qwen
+  3.5 4B NVFP4 container, a delta of 2% of a matrix's size everywhere kept 0.2% of itself, while large
+  deltas on 1% of the elements kept 85%. The bake prints how much of each delta it kept, and says so
+  when it kept less than half. The patch always keeps all of it.
 - `--bake <dir>`: a copy of the container with the training baked in, written to `dir`; the container
   trained is unchanged.
 - `--patch-only`: only `runs/docs/patch.safetensors`, an ordinary weight patch every command takes with

@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using Amql.Hf;
 using Amql.Inference;
 using Amql.Merge;
+using Amql.Safetensors;
 using Amql.Vindex3;
 
 namespace Amql.Cli;
@@ -570,9 +571,11 @@ internal static partial class Program
 
     // bake-patch <container> <patch.safetensors> [--dry-run]
     // bake-patch <container> --restore <originals.bin>
-    //   writes each patched BF16 tensor as (weight + delta), rounded to nearest
-    //   even, in place; keeps the original bytes beside the patch
-    //   (<patch>.originals.bin) and rewrites the index's segment hashes.
+    //   writes each patched tensor as (weight + delta) in place: BF16 rounded to
+    //   nearest even; NVFP4 (FP4 codes with an E4M3 {name}_scale) rounded to the
+    //   nearest code of each block, its tensor scale kept (Nvfp4.AddInPlace).
+    //   Keeps the original bytes beside the patch (<patch>.originals.bin) and
+    //   rewrites the index's segment hashes.
     private static int BakePatch(string[] args)
     {
         string root = Arg(args, 0) ?? throw new CliException("bake-patch requires a container directory");
@@ -636,9 +639,57 @@ internal static partial class Program
                         bytes = originalsIn[key];
                         Console.WriteLine($"{key}: restored");
                     }
+                    else if (dtype == "FP4")
+                    {
+                        patch!.TryGet(objectId, tensorName, out var entry);
+                        string scaleName = tensorName + "_scale";
+                        if (!tensors.TryGetValue(scaleName, out var st) || st.GetProperty("dtype").GetString() != "F8_E4M3")
+                            throw new CliException($"{key} is FP4 without an E4M3 {scaleName} beside it; only NVFP4 is written in place, not MXFP4");
+                        var shape = t.GetProperty("shape").EnumerateArray().Select(x => x.GetInt64()).ToArray();
+                        if (shape.Length != 2 || shape[0] * shape[1] != entry!.Delta.LongLength)
+                            throw new CliException($"{key}: [{string.Join(", ", shape)}] for {entry!.Delta.Length} deltas");
+                        int rows = checked((int)shape[0]), cols = checked((int)shape[1]);
+                        long scaleOffset = st.GetProperty("offset").GetInt64(), scaleLen = st.GetProperty("len").GetInt64();
+                        var scales = new byte[scaleLen];
+                        file.Position = payloadStart + scaleOffset;
+                        file.ReadExactly(scales);
+                        float global = 1f;
+                        if (tensors.TryGetValue(tensorName + "_scale_2", out var gt))
+                        {
+                            var gb = new byte[gt.GetProperty("len").GetInt64()];
+                            file.Position = payloadStart + gt.GetProperty("offset").GetInt64();
+                            file.ReadExactly(gb);
+                            var gdt = DtypeExtensions.FromLabel(gt.GetProperty("dtype").GetString()!);
+                            var gv = BitPattern.WidenToF32(gdt, gb);
+                            if (gv.Length != 1) throw new CliException($"{key}: {tensorName}_scale_2 holds {gv.Length} values, not one");
+                            global = gv[0];
+                        }
+                        originals.Add((key, (byte[])bytes.Clone()));
+                        originals.Add((objectId + "/" + scaleName, (byte[])scales.Clone()));
+                        Nvfp4.AddResult r;
+                        try
+                        {
+                            r = Nvfp4.AddInPlace(bytes, scales, global, rows, cols, entry.Delta);
+                        }
+                        catch (SafetensorsException e)
+                        {
+                            throw new CliException($"{key}: {e.Message}");
+                        }
+                        Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                            $"{key}: |delta| {Math.Sqrt(r.Wanted):F3} ({Math.Sqrt(r.Wanted / Math.Max(r.Weight, 1e-30)):P1} of |W|); NVFP4 rounding loses {Math.Sqrt(r.Missed / Math.Max(r.Wanted, 1e-30)):P1} of it ({r.Changed} codes changed, {r.Rescaled} block scales raised, {r.Clamped} values held at their block's largest)"));
+                        if (r.Missed > 0.25 * r.Wanted)
+                        {
+                            Console.WriteLine($"  most of this delta is smaller than half an NVFP4 step, so rounding to the nearest code drops it; the patch keeps all of it");
+                        }
+                        if (!dryRun)
+                        {
+                            file.Position = payloadStart + scaleOffset;
+                            file.Write(scales);
+                        }
+                    }
                     else
                     {
-                        if (dtype != "BF16") throw new CliException($"{key} is {dtype}; only BF16 is written in place");
+                        if (dtype != "BF16") throw new CliException($"{key} is {dtype}; only BF16 and NVFP4 are written in place");
                         patch!.TryGet(objectId, tensorName, out var entry);
                         if (len != entry!.Delta.LongLength * 2) throw new CliException($"{key}: {len} bytes for {entry.Delta.Length} deltas");
                         originals.Add((key, (byte[])bytes.Clone()));

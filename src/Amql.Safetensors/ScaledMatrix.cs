@@ -261,6 +261,119 @@ public static class Nvfp4
         }
         return new ScaledMatrix(Dtype.FP4, packed, rows, cols, scales, rows, blocksPerRow, global);
     }
+
+    /// <summary>What <see cref="AddInPlace"/> did to one matrix: the squared size of the
+    /// delta asked for, of what rounding missed of it, and of the weight; how many codes
+    /// changed, how many blocks took a larger scale, and how many sums were clamped.</summary>
+    public readonly record struct AddResult(double Wanted, double Missed, double Weight, long Changed, long Rescaled, long Clamped);
+
+    /// <summary>
+    /// Adds <paramref name="delta"/> (row-major, one value per element) to a stored NVFP4
+    /// matrix in place, keeping its layout and its tensor scale. Each sum is rounded to
+    /// the nearest FP4 code of its block. A block keeps its E4M3 scale unless the
+    /// smallest scale that holds every sum of the block rounds them with less error, in
+    /// which case it takes that one (448 at most; beyond it sums clamp). Where a block
+    /// keeps its scale, an element whose delta is zero keeps its code, so a sparse delta
+    /// leaves the rest of the matrix exactly as it was. Values are decoded as
+    /// <see cref="ScaledMatrix.DequantRowOf"/> decodes them, the form training saw.
+    /// </summary>
+    public static AddResult AddInPlace(Span<byte> elements, Span<byte> scales, float global, int rows, int cols, ReadOnlySpan<float> delta)
+    {
+        if (cols % BlockElements != 0 || elements.Length != (long)rows * cols / 2 || scales.Length != (long)rows * cols / BlockElements ||
+            delta.Length != (long)rows * cols)
+        {
+            throw new SafetensorsException(
+                $"NVFP4 add: [{rows}, {cols}] does not match {elements.Length} element bytes, {scales.Length} scales and {delta.Length} deltas");
+        }
+        if (!(global > 0) || float.IsInfinity(global))
+        {
+            throw new SafetensorsException($"NVFP4 add: the tensor scale is {global}");
+        }
+        double wanted = 0, missed = 0, weight = 0;
+        long changed = 0, rescaled = 0, clamped = 0;
+        Span<float> w = stackalloc float[BlockElements], sum = stackalloc float[BlockElements];
+        Span<byte> keep = stackalloc byte[BlockElements], raised = stackalloc byte[BlockElements];
+        int blocks = rows * (cols / BlockElements);
+        for (int block = 0; block < blocks; block++)
+        {
+            int first = block * BlockElements;
+            float scale = BitPattern.DecodeF8E4M3(scales[block]);
+            bool any = false;
+            float peak = 0f;
+            for (int i = 0; i < BlockElements; i++)
+            {
+                byte b = elements[(first + i) / 2];
+                int nibble = ((first + i) & 1) == 0 ? b & 0x0F : b >> 4;
+                w[i] = BitPattern.DecodeFp4((byte)nibble) * scale * global;
+                float d = delta[first + i];
+                any |= d != 0;
+                sum[i] = w[i] + d;
+                peak = MathF.Max(peak, MathF.Abs(sum[i]));
+                weight += (double)w[i] * w[i];
+                wanted += (double)d * d;
+            }
+            if (!any)
+            {
+                continue;
+            }
+            // Rounded under the block's own scale: untouched elements keep their codes.
+            double keepError = Round(sum, delta.Slice(first, BlockElements), elements, first, scale * global, keep, keepUntouched: true);
+            byte chosenScale = scales[block];
+            var codes = keep;
+            float chosen = scale, step = scale * global;
+            if (peak > BitPattern.Fp4MaxValue * step)
+            {
+                byte code = BitPattern.EncodeF8E4M3(peak / BitPattern.Fp4MaxValue / global);
+                while (code < 0x7E && BitPattern.DecodeF8E4M3(code) * global * BitPattern.Fp4MaxValue < peak)
+                {
+                    code++;
+                }
+                float larger = BitPattern.DecodeF8E4M3(code);
+                if (larger > scale &&
+                    Round(sum, delta.Slice(first, BlockElements), elements, first, larger * global, raised, keepUntouched: false) < keepError)
+                {
+                    chosenScale = code;
+                    codes = raised;
+                    chosen = larger;
+                    step = larger * global;
+                    rescaled++;
+                }
+            }
+            scales[block] = chosenScale;
+            for (int i = 0; i < BlockElements; i++)
+            {
+                int at = first + i;
+                ref byte b = ref elements[at / 2];
+                int old = (at & 1) == 0 ? b & 0x0F : b >> 4;
+                changed += codes[i] != old ? 1 : 0;
+                b = (at & 1) == 0 ? (byte)((b & 0xF0) | codes[i]) : (byte)((b & 0x0F) | (codes[i] << 4));
+                float got = BitPattern.DecodeFp4(codes[i]) * chosen * global - w[i];
+                double miss = got - delta[at];
+                missed += miss * miss;
+                clamped += MathF.Abs(sum[i]) > BitPattern.Fp4MaxValue * step ? 1 : 0;
+            }
+        }
+        return new AddResult(wanted, missed, weight, changed, rescaled, clamped);
+
+        static double Round(ReadOnlySpan<float> sum, ReadOnlySpan<float> delta, ReadOnlySpan<byte> elements, int first, float step,
+            Span<byte> codes, bool keepUntouched)
+        {
+            double error = 0;
+            for (int i = 0; i < BlockElements; i++)
+            {
+                if (keepUntouched && delta[i] == 0)
+                {
+                    byte b = elements[(first + i) / 2];
+                    codes[i] = (byte)(((first + i) & 1) == 0 ? b & 0x0F : b >> 4);
+                    continue; // exactly the stored value: no error
+                }
+                codes[i] = step > 0 ? BitPattern.EncodeFp4(sum[i] / step) : (byte)0;
+                double e = BitPattern.DecodeFp4(codes[i]) * step - sum[i];
+                error += e * e;
+            }
+            return error;
+        }
+    }
 }
 
 /// <summary>
