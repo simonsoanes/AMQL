@@ -308,7 +308,7 @@ public partial class TrainPage : UserControl
         if (!training.Ok)
         {
             lines.Add(training.Code == "no_training"
-                ? $"{server.Label} does not train: start it with --train-runs <folder> to let it."
+                ? $"{server.Label} does not train: it was started with --no-train."
                 : training.RouteMissing ? $"{server.Label}'s version cannot train runs: update it."
                 : $"{server.Label}: {training.Error}");
         }

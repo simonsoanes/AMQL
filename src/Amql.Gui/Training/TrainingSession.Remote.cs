@@ -473,7 +473,7 @@ public sealed partial class TrainingSession
     /// <summary>What to do about a refusal the server's code names.</summary>
     private static string Hint<T>(ApiResult<T> r) => r.Code switch
     {
-        "no_training" => " The server trains only when started with --train-runs <folder>.",
+        "no_training" => " The server was started with --no-train.",
         "training_busy" => " The server trains one run at a time: wait for its run, or pause it.",
         "run_exists" => " The server already holds a run of that name: give this one another name.",
         "no_checkpoint" => " The run has no checkpoint on the server to continue from.",

@@ -13,6 +13,8 @@ string? clusterName = null;
 string? statePath = null;
 string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
 string? trainRuns = null;
+// Training runs are on by default (a folder chosen below when --train-runs is not given); --no-train turns them off.
+bool trainEnabled = true;
 // The other servers adapter changes are repeated on (--peers, AMQL_PEERS, "peers" in --config); off by default.
 IReadOnlyList<string> peers = [];
 try
@@ -91,6 +93,7 @@ for (int i = 0; i < args.Length; i++)
         case "--state": statePath = Next(); break;
         case "--model-store": modelStore = Path.GetFullPath(Next()); break;
         case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
+        case "--no-train": trainEnabled = false; break;
         case "--peers":
             try
             {
@@ -443,7 +446,10 @@ for (int i = 0; i < args.Length; i++)
                                             /amql/containers (also AMQL_MODEL_STORE); as a cluster node, a
                                             coordinator's container is looked for here by its folder name
                   --train-runs DIR          run amql-cli train for a remote client over /amql/training, one run at a
-                                            time, each in DIR/<name>/ (containers from --model-store)
+                                            time, each in DIR/<name>/ (containers from --model-store). On by
+                                            default: DIR is train-runs beside --state, else
+                                            %LOCALAPPDATA%/amql/train-runs
+                  --no-train                do not run training: every /amql/training route answers 501
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
                                             start, after --model/--config. An unreadable file is reported and ignored
@@ -610,6 +616,16 @@ if (PrefixDisk.Defaults is { Enabled: true, Root: null })
             : statePath is not null ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(statePath))!, "prefixes")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", "prefixes"),
     };
+}
+if (!trainEnabled)
+{
+    trainRuns = null;
+}
+else if (trainRuns is null)
+{
+    // Beside the server's other state: the state file's folder, else the user's local data.
+    trainRuns = statePath is not null ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(statePath))!, "train-runs")
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", "train-runs");
 }
 if (ropeExtend is not null && maxContext is null)
 {
@@ -862,6 +878,10 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
 if (modelStore is not null)
 {
     Console.WriteLine($"store:     containers are received into and listed from {modelStore} (/amql/containers)");
+}
+if (trainRuns is not null)
+{
+    Console.WriteLine($"training:  runs go in {trainRuns} (/amql/training; --no-train turns this off)");
 }
 if (peers.Count > 0)
 {

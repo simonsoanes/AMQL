@@ -266,7 +266,7 @@ internal static partial class TrainingRoutes
     {
         ManagementRoutes.Manager(ctx, settings);
         string root = settings.TrainRuns ?? throw new ApiException(501,
-            "this server does not run training: start it with --train-runs <folder>", "not_implemented", "no_training");
+            "this server does not run training: it was started with --no-train", "not_implemented", "no_training");
         Directory.CreateDirectory(root);
         return root;
     }

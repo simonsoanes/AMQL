@@ -102,7 +102,7 @@ Accept: the hash of an uploaded zip's adapter equals the hash listed after the u
 
 `/amql/training` runs full `train` only, and the job API takes host paths. Adapter runs live beside it, under
 `--train-runs` in `DIR/.adapter-runs/<name>/`, same naming, auth, log/output paging and supervisor: one run of
-either kind at a time (409 `training_busy` both ways). Without `--train-runs` every route answers 501
+either kind at a time (409 `training_busy` both ways). With `--no-train` every route answers 501
 `no_training`. The run executes in a child `amql-cli --cpu adapter-run <run-dir>`, never in the server process
 and with no device memory: the server writes `spec.json` (the model's container, its Entail adapters in order,
 its LoRAs and weights, the inputs already rendered with its chat template) and the child reads the container

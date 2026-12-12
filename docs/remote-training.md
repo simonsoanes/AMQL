@@ -14,7 +14,8 @@ nothing here touches src/Amql.Train or the native kernels.
 
 ## Server: `/amql/training` (src/Amql.Server/TrainingRoutes.cs)
 
-Enabled with `--train-runs <folder>` (runs live in `<folder>/<name>/`); without it every route answers
+On by default (runs live in `<folder>/<name>/`, the folder being `--train-runs <folder>`, else
+`train-runs` beside `--state`, else `%LOCALAPPDATA%/amql/train-runs`); with `--no-train` every route answers
 501 `no_training`. Containers are named by model-store folder name (`--model-store`, the same name
 SendModelDialog uploads under), never by a path the client chooses. amql-cli is `AMQL_CLI` when set, else
 the one next to the server executable, else PATH; one run at a time per server (409 `training_busy`).

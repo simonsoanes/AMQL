@@ -298,16 +298,17 @@ retain it first if it may be wanted again. 409 `container_not_served` when no mo
 
 ## Training runs
 
-`--train-runs DIR` lets a remote client (AMQL Studio's Train page, *Run on* a server) run `amql-cli train`
-here, over `/amql/training` (routes, shapes and checks in [remote-training.md](remote-training.md)). Each run
-lives in `DIR/<name>/`; containers are named by their `--model-store` folder, never by path; the client's
+Training runs are on by default: a remote client (AMQL Studio's Train page, *Run on* a server) may run
+`amql-cli train` here, over `/amql/training` (routes, shapes and checks in [remote-training.md](remote-training.md)). Each run
+lives in `DIR/<name>/`, where `DIR` is `--train-runs DIR`, else `train-runs` beside the `--state` file, else
+`%LOCALAPPDATA%/amql/train-runs` (made at the first run); containers are named by their `--model-store` folder, never by path; the client's
 options pass an allow-list and the server alone chooses `--data/--eval/--out`. One run at a time (409
 `training_busy`). The child is amql-cli (`AMQL_CLI`, else beside the server, else PATH) at below-normal
 priority, killed with the server (a job object on Windows), so an interrupted run resumes from its
 checkpoint. With `tp.nodes`, the server's cluster key goes to the child as `AMQL_CLUSTER_KEY` only. The
 results (`/files`, Range supported) are the log, `latest.json`, `patch.safetensors` and the latest
 checkpoint's and `best/`'s weights, state and shard plan; `optimizer.safetensors` stays on the server.
-Without `--train-runs` every route answers 501 `no_training`. The folder name `.adapter-runs` is the adapter runs'
+With `--no-train` every route answers 501 `no_training`. The folder name `.adapter-runs` is the adapter runs'
 (below), not a training run's.
 
 ## Adapter build runs

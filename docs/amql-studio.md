@@ -294,7 +294,7 @@ The length is the exception: the CLI has no default for it, and the page starts 
 
 **Run on**, at the top, is *This computer* unless changed: the run is `amql-cli train` here, exactly as
 before, and no server is needed. For a larger run, choose a remote server (one added with *Connect to remote
-server*; it must be started with `--train-runs <folder>`). Then the model must be in that server's model store
+server*; its training must not be turned off with `--no-train`). Then the model must be in that server's model store
 (**Send model…** puts it there; the page says whether it is), the data files are uploaded, and the server runs
 `amql-cli train` from its store copy ([remote-training.md](remote-training.md)). **Nodes** lists that server's
 GPUs (from its `/amql/system`, with the memory in use: a served model shares the GPU with the run) and takes
