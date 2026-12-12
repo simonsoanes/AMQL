@@ -205,10 +205,11 @@ public static class ContainerFold
         if (obj.Representations.Count != 1)
             throw new MergeException($"fold: {entry.Key} is held in {obj.Representations.Count} representations " +
                 $"({string.Join(", ", obj.Representations.Select(r => r.Encoding))}); folding one would leave the others stale");
+        // The same rule the live merge uses (one place decides): a fold writes back into the stored form, so it takes
+        // exactly the matrices a live keep-precision merge keeps in the device's form.
+        if (!WeightLoader.CanMergeLive(store, entry.ObjectId, entry.TensorName, out string why))
+            throw new MergeException($"fold: {why}");
         var (dtype, shape, _) = store.TensorInfo(entry.ObjectId, entry.TensorName);
-        if (dtype is not (Dtype.F32 or Dtype.BF16) || store.IsScaled(entry.ObjectId, entry.TensorName, SegmentRead.Once))
-            throw new MergeException($"fold: {entry.Key} is stored as {dtype}{(dtype is Dtype.F32 or Dtype.BF16 ? " with block scales" : "")}: " +
-                "a LoRA folds only into a matrix stored plainly as F32 or BF16");
         int rows = checked((int)shape[0]), cols = checked((int)shape[1]);
         var (bf16, f32) = weights.DeviceValues(new OperandRef(entry.ObjectId, entry.TensorName), rows, cols);
         if (dtype == Dtype.BF16)

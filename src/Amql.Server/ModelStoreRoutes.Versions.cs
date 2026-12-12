@@ -18,14 +18,21 @@ internal static partial class ModelStoreRoutes
 
     private static readonly object RetainedLock = new();
 
-    private sealed record Applied(JsonArray Swapped, JsonArray Reloaded, JsonArray Effective, double HeldMs);
+    private sealed record Applied(JsonArray Swapped, JsonArray Reloaded, JsonArray Effective, JsonArray States, double HeldMs);
 
     /// <summary>
     /// Puts the models served from a container on the files in <paramref name="final"/> with the settings
     /// <paramref name="next"/> gives each: a weight swap in place where only weights differ and the adapter lists
-    /// change at most by LoRAs leaving, else a reload of all the rest together (a failed reload puts every model's old
-    /// settings back with its old files, and calls <paramref name="giveBack"/> when no model was swapped). Each
-    /// model's effective weights are compared first.
+    /// change at most by LoRAs leaving, else a reload. Each model's effective weights are compared first.
+    /// <para>
+    /// The guarantee is <b>per model</b>, and the ordering makes the common failure all-or-nothing: a reload can be
+    /// rolled back but an in-place swap cannot, so the models that need a reload go <b>first</b> (together, atomic;
+    /// a failure puts every one's old settings back with its old files and calls <paramref name="giveBack"/>, nothing
+    /// having been swapped), and the in-place swaps go <b>last</b>. A swap that fails leaves that model on its old
+    /// weights and tries a reload of it alone; if that too fails the model is reported <c>failed</c> (still on its old
+    /// files) while the models already swapped stay <c>changed</c>. <see cref="Applied.States"/> says, per model,
+    /// <c>changed</c> / <c>reverted</c> / <c>failed</c>, so a partial result is truthful rather than a bare error.
+    /// </para>
     /// </summary>
     private static async Task<Applied> ApplyAsync(HttpContext ctx, ModelRegistry registry, string name, string final,
         List<ServedModel> users, Func<ServedModel, ConfiguredModel> next, Func<Task> giveBack)
@@ -33,13 +40,25 @@ internal static partial class ModelStoreRoutes
         var swapped = new JsonArray();
         var reloaded = new JsonArray();
         var effective = new JsonArray();
+        var states = new JsonArray();
+        void State(ServedModel u, string state, string? detail = null)
+        {
+            var o = new JsonObject { ["model"] = u.Id, ["state"] = state };
+            if (detail is not null)
+            {
+                o["detail"] = detail;
+            }
+            states.Add(o);
+        }
         foreach (var u in users)
         {
-            var target = next(u);
-            effective.Add(await Task.Run(() => Effective(registry, u, final, target), ctx.RequestAborted));
+            effective.Add(await Task.Run(() => Effective(registry, u, final, next(u)), ctx.RequestAborted));
         }
+
+        // Classify every model before changing any: reloads (rollback-able) first, in-place swaps last.
         var reload = new List<ServedModel>();
-        double heldMs = 0;
+        var pending = new List<ServedModel>();   // not loaded: only their settings change, once the reloads have succeeded
+        var hot = new List<(ServedModel U, ConfiguredModel Target, List<string> Drop)>();
         foreach (var u in users)
         {
             ModelState state;
@@ -55,7 +74,7 @@ internal static partial class ModelStoreRoutes
                 }
                 else
                 {
-                    registry.Rewrite(u, next(u));   // the next load reads the new files
+                    pending.Add(u);
                 }
                 continue;
             }
@@ -68,36 +87,19 @@ internal static partial class ModelStoreRoutes
             }
             if (notHot is null)
             {
-                try
-                {
-                    using var lease = await registry.AcquireAsync(u, ctx.RequestAborted);
-                    string path = registry.ResolvePath(target);
-                    var swap = await Task.Run(() => lease.Host.SwapWeights(path, dropLoras));
-                    registry.Rewrite(u, target);
-                    heldMs = Math.Max(heldMs, swap.Held.TotalMilliseconds);
-                    swapped.Add(new JsonObject
-                    {
-                        ["model"] = u.Id,
-                        ["mode"] = swap.Mode,
-                        ["built_ms"] = Math.Round(swap.Built.TotalMilliseconds),
-                        ["held_ms"] = Math.Round(swap.Held.TotalMilliseconds, 1),
-                        ["not_staged"] = swap.NotStaged,
-                    });
-                    ServerApp.Log($"store: {u.Id}: weights of '{name}' swapped in place ({swap.Mode}; built in {swap.Built.TotalSeconds:0.0} s, " +
-                                  $"device held {swap.Held.TotalMilliseconds:0.0} ms{(swap.NotStaged is { } ns ? $"; {ns}" : "")})");
-                    continue;
-                }
-                catch (Exception e) when (e is not OperationCanceledException)
-                {
-                    notHot = e.Message;
-                }
+                hot.Add((u, target, dropLoras!));
             }
-            ServerApp.Log($"store: {u.Id}: reloading on '{final}' ({notHot})");
-            reload.Add(u);
+            else
+            {
+                ServerApp.Log($"store: {u.Id}: reloading on '{final}' ({notHot})");
+                reload.Add(u);
+            }
         }
+
+        double heldMs = 0;
+        // Reloads first, together: a failure rolls every one back and (nothing swapped yet) gives the files back.
         if (reload.Count > 0)
         {
-            // The settings change with the files, and come back with them: both or neither.
             var before = reload.ToDictionary(u => u, u => u.Spec);
             var after = reload.ToDictionary(u => u, u => next(u));
             try
@@ -124,15 +126,71 @@ internal static partial class ModelStoreRoutes
                 foreach (var u in reload)
                 {
                     reloaded.Add(u.Id);
+                    State(u, "changed", "reloaded");
                 }
             }
             catch (ApiException) when (swapped.Count == 0)
             {
+                foreach (var u in reload)
+                {
+                    State(u, "reverted");
+                }
                 await giveBack();
                 throw;
             }
         }
-        return new Applied(swapped, reloaded, effective, heldMs);
+
+        // The reloads succeeded (or there were none): the models that are not loaded only need their settings moved.
+        foreach (var u in pending)
+        {
+            registry.Rewrite(u, next(u));
+            State(u, "changed", "not loaded; its settings now name the new files");
+        }
+
+        // In-place swaps last: a failure leaves the old weights serving; try a reload of this model alone, else it failed.
+        foreach (var (u, target, dropLoras) in hot)
+        {
+            try
+            {
+                using var lease = await registry.AcquireAsync(u, ctx.RequestAborted);
+                string path = registry.ResolvePath(target);
+                var swap = await Task.Run(() => lease.Host.SwapWeights(path, dropLoras));
+                registry.Rewrite(u, target);
+                heldMs = Math.Max(heldMs, swap.Held.TotalMilliseconds);
+                swapped.Add(new JsonObject
+                {
+                    ["model"] = u.Id,
+                    ["mode"] = swap.Mode,
+                    ["built_ms"] = Math.Round(swap.Built.TotalMilliseconds),
+                    ["held_ms"] = Math.Round(swap.Held.TotalMilliseconds, 1),
+                    ["not_staged"] = swap.NotStaged,
+                });
+                State(u, "changed", $"swapped in place ({swap.Mode})");
+                ServerApp.Log($"store: {u.Id}: weights of '{name}' swapped in place ({swap.Mode}; built in {swap.Built.TotalSeconds:0.0} s, " +
+                              $"device held {swap.Held.TotalMilliseconds:0.0} ms{(swap.NotStaged is { } ns ? $"; {ns}" : "")})");
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                var before = u.Spec;
+                try
+                {
+                    var outage = await registry.UpdateFilesAsync(new List<ServedModel> { u },
+                        () => { registry.Rewrite(u, target); return Task.CompletedTask; },
+                        () => { registry.Rewrite(u, before); return Task.CompletedTask; },
+                        ctx.RequestAborted);
+                    heldMs = Math.Max(heldMs, outage.TotalMilliseconds);
+                    reloaded.Add(u.Id);
+                    State(u, "changed", $"reloaded after the swap failed ({e.Message})");
+                    ServerApp.Log($"store: {u.Id}: reloaded on '{final}' after the swap failed ({e.Message})");
+                }
+                catch (Exception again) when (again is not OperationCanceledException)
+                {
+                    State(u, "failed", $"swap: {e.Message}; reload: {again.Message}");
+                    ServerApp.Log($"store: {u.Id}: left on its old files — swap failed ({e.Message}) and reload failed ({again.Message})");
+                }
+            }
+        }
+        return new Applied(swapped, reloaded, effective, states, heldMs);
     }
 
     /// <summary>The names of the LoRAs a weight swap drops to reach <paramref name="target"/>, or null when the change
@@ -373,6 +431,7 @@ internal static partial class ModelStoreRoutes
                 ["dropped_adapters"] = new JsonArray(drop.Select(d => (JsonNode?)d).ToArray()),
                 ["effective_weights"] = applied.Effective,
                 ["effective_weights_unchanged"] = EffectiveUnchanged(applied.Effective),
+                ["models"] = applied.States,   // per model: changed / reverted / failed (the guarantee is per model)
             }, Json, statusCode: 200);
         }
         finally

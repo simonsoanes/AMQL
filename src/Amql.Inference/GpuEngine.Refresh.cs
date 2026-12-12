@@ -19,6 +19,12 @@ internal enum WeightBuild
 /// more or fewer tensors): they cannot be put in place, the model must be loaded again.</summary>
 public sealed class WeightLayoutException(string message) : Exception(message);
 
+/// <summary>A device call failed (a CUDA status): the device could not allocate or run what was asked. An
+/// <see cref="InvalidOperationException"/> as before, so existing catches still hold; distinct so a weight swap can
+/// tell "the device has no room for a second copy" (fall back to an in-place overwrite) from a failure to BUILD the
+/// new weights (a <see cref="Amql.Vindex3.ContainerException"/> and the like), which must leave the old weights serving.</summary>
+public sealed class CudaException(string message) : InvalidOperationException(message);
+
 /// <summary>
 /// Replacing a serving engine's weights in place (docs/server.md, "Updating a container in place"). Every weight
 /// reaches the device through <see cref="Alloc"/> while the constructor builds them, in an order set by the plan

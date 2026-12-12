@@ -387,6 +387,7 @@ internal static partial class ModelStoreRoutes
                 var swapped = new JsonArray();
                 double? outageMs = null;
                 var effective = new JsonArray();
+                var appliedStates = new JsonArray();
                 if (drop.Count > 0)
                 {
                     // Checked before anything moves: an adapter to drop is one a model served from the container runs.
@@ -430,6 +431,7 @@ internal static partial class ModelStoreRoutes
                         swapped = applied.Swapped;
                         reloaded = applied.Reloaded;
                         effective = applied.Effective;
+                        appliedStates = applied.States;
                         double heldMs = applied.HeldMs;
                         outageMs = Math.Round(heldMs, 1);
                         Sweep(registry, store, name, keep: final);
@@ -452,6 +454,7 @@ internal static partial class ModelStoreRoutes
                     result["dropped_adapters"] = new JsonArray(drop.Select(d => (JsonNode?)d).ToArray());
                     result["effective_weights"] = effective;
                     result["effective_weights_unchanged"] = EffectiveUnchanged(effective);
+                    result["models"] = appliedStates;   // per model: changed / reverted / failed (the guarantee is per model)
                 }
                 return Results.Json(result, Json, statusCode: 201);
             }

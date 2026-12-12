@@ -195,7 +195,7 @@ public static class LoraTrainer
             notes.Add($"trained over {string.Join(", ", over.Select(o => o.Name))}, each at weight 1, merged into the weights as serving merges them");
         }
         // Every tensor an over-LoRA updates must be one the forward pass reads; one it never
-        // reads would be left out of training without a word. Checked on the first evaluation.
+        // reads would be left out of training without a word. Decided at the end over the whole run.
         var read = new HashSet<string>(StringComparer.Ordinal);
         if (overPatch is not null)
             rt.Weights.LoadTrace = (objectId, tensor, _, _) =>
@@ -232,15 +232,8 @@ public static class LoraTrainer
             int viewCount = options.BatchSize > 0 ? Math.Min(64, train.Count) : train.Count;
             var trainBefore = Evaluate(session, train.Take(viewCount).ToList(), trainCache.Take(viewCount).ToList(), first, options);
             var evalBefore = Evaluate(session, eval, evalCache, first, options);
-            if (overPatch is not null)
-            {
-                // The prefix ran the layers below the first LoRA layer, the evaluation the rest and the head.
-                rt.Weights.LoadTrace = null;
-                var unread = overPatch.Entries.Select(e => e.Key).Where(k => !read.Contains(k)).ToList();
-                if (unread.Count > 0)
-                    throw new MergeException("--over: the forward pass never reads " + string.Join(", ", unread) +
-                        ", so training cannot include that update (" + string.Join(", ", over!.Where(o => o.Targets.Any(t => unread.Contains(t.Key))).Select(o => o.Name)) + ")");
-            }
+            // LoadTrace stays on across the whole run: an over-LoRA's target may be read only by some steps (a routed
+            // expert, say), so the "never reads" decision is made at the end over everything training read, not here.
             LogEval(log, 0, "train", trainBefore);
             LogEval(log, 0, "eval", evalBefore);
 
@@ -369,11 +362,21 @@ public static class LoraTrainer
                 log(new { kind = "best", step = kept.Step, evalLoss = bestEval, note = "the adapter is returned as it was at this step" });
             }
             double finalLoss = trainAfter.Average(c => c.Loss);
+            if (overPatch is not null)
+            {
+                // Over everything the run read (prefix, every step, every evaluation): an over-LoRA target the forward
+                // pass never reads is refused, never silently left out.
+                var unread = overPatch.Entries.Select(e => e.Key).Where(k => !read.Contains(k)).ToList();
+                if (unread.Count > 0)
+                    throw new MergeException("--over: the forward pass never reads " + string.Join(", ", unread) +
+                        ", so training cannot include that update (" + string.Join(", ", over!.Where(o => o.Targets.Any(t => unread.Contains(t.Key))).Select(o => o.Name)) + ")");
+            }
             return new LoraTrainReport(loras, stepsRun, initialLoss, finalLoss, trainBefore, trainAfter, evalBefore, evalAfter, notes);
         }
         finally
         {
             rt.FfnAdapter = null;
+            rt.Weights.LoadTrace = null;
             session.Dispose();
         }
     }

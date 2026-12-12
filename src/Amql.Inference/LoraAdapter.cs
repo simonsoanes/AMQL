@@ -4,6 +4,11 @@ using Amql.Vindex3;
 
 namespace Amql.Inference;
 
+/// <summary>A LoRA whose target the live merge cannot take without changing the device's weight layout (a quantised
+/// tensor): refused before any weights are built, so the old weights go on serving. The adapters route answers 409
+/// <c>lora_target_format</c>.</summary>
+public sealed class LoraMergeException(string message) : Exception(message);
+
 /// <summary>One low-rank update of a LoRA adapter: <c>scale · B · A</c> added to one stored weight.</summary>
 public sealed record LoraTargetWeights(string ObjectId, string TensorName, long Rows, long Cols, int Rank, double Scale, float[] A, float[] B)
 {
@@ -125,6 +130,21 @@ public sealed class LoraAdapter
             if (shape.Length != 2 || shape[0] != t.Rows || shape[1] != t.Cols)
             {
                 throw new InvalidDataException($"LoRA '{Name}': {t.Key} is {t.Rows}×{t.Cols}, the model's [{string.Join("x", shape)}]");
+            }
+        }
+    }
+
+    /// <summary>Refuses a LoRA that cannot be merged into the weights while the model serves: every target must be a
+    /// matrix the live merge keeps in the device's form (<see cref="WeightLoader.CanMergeLive"/>). Checked before any
+    /// weights are built, so a quantised target is refused up front rather than part-way through a swap. The managed
+    /// (training) path does not call this: it widens every form to f32, so a LoRA over a quantised tensor trains fine.</summary>
+    public void ValidateLiveMerge(OperandStore store)
+    {
+        foreach (var t in Targets)
+        {
+            if (!WeightLoader.CanMergeLive(store, t.ObjectId, t.TensorName, out string why))
+            {
+                throw new LoraMergeException($"LoRA '{Name}': {why}");
             }
         }
     }

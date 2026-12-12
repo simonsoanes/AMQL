@@ -82,8 +82,16 @@ internal static partial class ModelStoreRoutes
             }
 
             string target = staged ? IncomingDir(store, name) : Path.Combine(store, @as!);
-            var gate = Locks.GetOrAdd(staged ? name : @as!, _ => new SemaphoreSlim(1, 1));
-            await gate.WaitAsync(ctx.RequestAborted);
+            // Hold the source container's lock as well as the target's: a commit on the source could sweep the very
+            // version this fold reads. Take them in a fixed ordinal order so two folds (or a fold and a commit) cannot
+            // deadlock. Staged, the target is the source's upload, so one lock suffices.
+            var lockNames = (staged ? new[] { name } : new[] { name, @as! })
+                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+            var gates = lockNames.Select(n => Locks.GetOrAdd(n, _ => new SemaphoreSlim(1, 1))).ToArray();
+            foreach (var g in gates)
+            {
+                await g.WaitAsync(ctx.RequestAborted);
+            }
             try
             {
                 if (staged && Directory.Exists(target))
@@ -139,7 +147,10 @@ internal static partial class ModelStoreRoutes
             }
             finally
             {
-                gate.Release();
+                for (int i = gates.Length - 1; i >= 0; i--)
+                {
+                    gates[i].Release();
+                }
             }
         });
     }

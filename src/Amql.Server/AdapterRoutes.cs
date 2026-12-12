@@ -85,6 +85,10 @@ internal static class AdapterRoutes
                         }
                         change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
                     }
+                    catch (LoraMergeException e)
+                    {
+                        throw new ApiException(409, $"{id}: {e.Message}", code: "lora_target_format");
+                    }
                     catch (WeightLayoutException e)
                     {
                         throw new ApiException(409, $"{id}: the {kind} adapter '{name}' would change how its weights are laid out on the device, " +

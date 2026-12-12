@@ -468,6 +468,12 @@ public sealed partial class ModelHost : IDisposable
                 // so the first token computed with them carries the new value (computed ahead, so the turn does
                 // no hashing or file reads).
                 var next = dropLoras is { Count: > 0 } ? _loras.Where(l => !dropLoras.Contains(l.Adapter.Name)).ToList() : _loras;
+                // The new files may store a kept LoRA's target in another form; refuse before building if the live
+                // merge cannot take it (the old weights go on serving).
+                foreach (var (lora, _) in next)
+                {
+                    lora.ValidateLiveMerge(store);
+                }
                 string fingerprint = StateFingerprint.Of(IdentityOf(path), Entails.Select(a => (a.Name, a.Sha256)),
                     next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
                 swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
@@ -2495,8 +2501,12 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 throw;
             }
-            catch (Exception e)
+            catch (CudaException e)
             {
+                // The device could not hold a second copy (no room): fall back to building in place. Only a device
+                // failure falls back — a failure to BUILD the new weights (a ContainerException from the expert
+                // stack, etc.) propagates below, leaving the old weights serving, never starting an overwrite that
+                // would throw part-way through and leave the engine mixed.
                 why = $"staging beside the old weights failed ({e.Message})";
             }
         }

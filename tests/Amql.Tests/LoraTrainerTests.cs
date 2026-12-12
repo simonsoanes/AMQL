@@ -174,8 +174,10 @@ public class LoraTrainerTests
         }
     }
 
+    // Proves null and empty --over are equivalent (both compose to no patch), NOT that training is unchanged from
+    // before --over existed: both arms run the same trainer. The golden "as before" check is a separate test.
     [Fact]
-    public void Training_Over_No_Lora_Is_Training_As_Before()
+    public void Null_And_Empty_Over_Give_The_Same_Training()
     {
         using var dir = new TempDir();
         using var container = Vindex3Container.Open(WriteContainer(dir));

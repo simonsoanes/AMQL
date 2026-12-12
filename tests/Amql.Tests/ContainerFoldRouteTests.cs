@@ -198,6 +198,48 @@ public sealed class ContainerFoldRouteTests : IDisposable
     }
 
     [Fact]
+    public async Task A_commit_reports_per_model_state()
+    {
+        var (s, _, _) = await Start();
+        await using var _s = s;
+        var (status, fold) = await Post(s, "/amql/containers/base/fold", new JsonObject { ["model"] = "m", ["adapters"] = new JsonArray("facts", "maths") });
+        Assert.True(status == HttpStatusCode.Created, fold.ToJsonString());
+        var (committed, answer) = await Post(s, "/amql/containers/base/commit", Commit(fold, "facts", "maths"));
+        Assert.True(committed == HttpStatusCode.Created, answer.ToJsonString());
+        var state = Assert.Single(answer["models"]!.AsArray())!.AsObject();
+        Assert.Equal("m", (string?)state["model"]);
+        Assert.Equal("changed", (string?)state["state"]);
+    }
+
+    [Fact]
+    public async Task A_failed_reload_leaves_an_unloaded_model_unchanged()
+    {
+        var (s, _, _) = await Start();
+        await using var _s = s;
+        string container = Path.Combine(Store, "base");
+        using (var put = await s.Http.PutAsync("/v1/models/m2", Json(new JsonObject { ["path"] = container })))   // listed, not loaded
+        {
+            Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+        }
+        Assert.Equal(container, s.Registry.Find("m2")!.Spec.Path);
+        var (status, fold) = await Post(s, "/amql/containers/base/fold", new JsonObject { ["model"] = "m", ["adapters"] = new JsonArray("facts", "maths") });
+        Assert.True(status == HttpStatusCode.Created, fold.ToJsonString());
+        string tokenizer = Path.Combine(Store, ".incoming", "base", "tokenizer.json");
+        var spoiled = Enumerable.Repeat((byte)'x', (int)new FileInfo(tokenizer).Length).ToArray();
+        File.WriteAllBytes(tokenizer, spoiled);
+        var commit = Commit(fold, "facts", "maths");
+        foreach (var f in commit["files"]!.AsArray().Where(f => (string)f!["path"]! == "tokenizer.json"))
+        {
+            f!["sha256"] = Convert.ToHexStringLower(SHA256.HashData(spoiled));
+        }
+        var (committed, _) = await Post(s, "/amql/containers/base/commit", commit);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, committed);
+        // The reloads go first and failed before any swap or settings change: neither model moved to the new files.
+        Assert.Equal(container, s.Registry.Find("m")!.Spec.Path);
+        Assert.Equal(container, s.Registry.Find("m2")!.Spec.Path);
+    }
+
+    [Fact]
     public async Task What_Cannot_Be_Folded_Or_Dropped_Is_Refused()
     {
         var (s, _, _) = await Start();

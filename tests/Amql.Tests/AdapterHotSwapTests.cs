@@ -829,4 +829,127 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.Equal(HttpStatusCode.Created, done.StatusCode);
         Assert.Equal("facts", (string?)Assert.Single((await Listed(s, "eng"))["lora"]!.AsArray())!["name"]);
     }
+
+    // ── a LoRA the live merge cannot take is refused up front (review A) ──
+
+    /// <summary>A copy of a container with every down-projection re-stored as F16 (a form the live merge refuses).</summary>
+    private static void CopyDownProjAsF16(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            string target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+        var index = JsonNode.Parse(File.ReadAllText(Path.Combine(to, "index.json")))!.AsObject();
+        foreach (var (_, rep) in index["representations"]!.AsObject())
+        {
+            string path = Path.Combine(to, (string)rep!["segment"]!);
+            SegmentWriteResult result;
+            using (var old = SegmentFile.Open(path))
+            {
+                var tensors = old.Header.Tensors.Select(t =>
+                {
+                    var stored = DtypeExtensions.FromLabel(t.Dtype);
+                    if (!t.Name.EndsWith("down_proj.weight", StringComparison.Ordinal))
+                        return new NamedTensorData { Name = t.Name, Dtype = stored, Shape = t.Shape, Data = old.ReadBytes(t.Name) };
+                    var values = BitPattern.WidenToF32(stored, old.ReadBytes(t.Name));
+                    var bytes = new byte[values.Length * 2];
+                    for (int i = 0; i < values.Length; i++)
+                        BitConverter.TryWriteBytes(bytes.AsSpan(i * 2), (Half)values[i]);
+                    return new NamedTensorData { Name = t.Name, Dtype = Dtype.F16, Shape = t.Shape, Data = bytes };
+                }).ToList();
+                result = SegmentWriter.Write(path + ".new", old.Header.Representation, tensors);
+            }
+            File.Move(path + ".new", path, overwrite: true);
+            rep["payload_bytes"] = result.PayloadBytes;
+            rep["payload_sha256"] = result.PayloadSha256Hex;
+            rep["segment_sha256"] = result.SegmentSha256Hex;
+        }
+        File.WriteAllText(Path.Combine(to, "index.json"), index.ToJsonString());
+    }
+
+    private static (string Object, string Tensor) FirstDown(ComponentOpPlan plan, OperandStore store)
+    {
+        var t = Targets(plan, store)[0];
+        return (t.Item1, t.Item2);
+    }
+
+    [Fact]
+    public void CanMergeLive_accepts_plain_f32_and_bf16_matrices_only()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        using var c = Vindex3Container.Open(lm);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, c.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store);
+        var (obj, tensor) = FirstDown(plan, store);
+        Assert.True(WeightLoader.CanMergeLive(store, obj, tensor, out _));   // the fixture stores it F32
+
+        var norm = store.ObjectIds.SelectMany(o => store.TensorNames(o).Select(t => (o, t, store.TensorInfo(o, t).Shape)))
+            .First(x => x.Item3.Length == 1);
+        Assert.False(WeightLoader.CanMergeLive(store, norm.o, norm.t, out string why1));
+        Assert.Contains("2-D", why1);
+        Assert.False(WeightLoader.CanMergeLive(store, "nope", "w", out _));
+
+        string f16 = Path.Combine(_dir.Path, "f16");
+        CopyDownProjAsF16(lm, f16);
+        using var c16 = Vindex3Container.Open(f16);
+        using var s16 = c16.CreateOperandStore();
+        Assert.False(WeightLoader.CanMergeLive(s16, obj, tensor, out string why3));
+        Assert.Contains("F16", why3);
+        Assert.Contains(tensor, why3);
+    }
+
+    [Fact]
+    public void ValidateLiveMerge_refuses_a_quantised_target()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        List<(string, string, long, long)> targets;
+        using (var c = Vindex3Container.Open(lm))
+        using (var store = c.CreateOperandStore())
+        {
+            targets = Targets(Planner.Plan(c, c.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string loraDir = WriteLora(Path.Combine(_dir.Path, "facts"), targets, 1.0, 5);
+        var lora = LoraAdapter.Load(loraDir);
+        using (var c = Vindex3Container.Open(lm))
+        using (var store = c.CreateOperandStore())
+        {
+            lora.ValidateLiveMerge(store);   // F32: the live merge takes it
+        }
+        string f16 = Path.Combine(_dir.Path, "f16");
+        CopyDownProjAsF16(lm, f16);
+        using var c16 = Vindex3Container.Open(f16);
+        using var s16 = c16.CreateOperandStore();
+        var e = Assert.Throws<LoraMergeException>(() => lora.ValidateLiveMerge(s16));
+        Assert.Contains("F16", e.Message);
+    }
+
+    /// <summary>The hot add path answers 409 lora_target_format for a quantised target. Needs the batch scheduler
+    /// (a CPU model refuses any live LoRA with adapters_fixed first), so it runs only on a CUDA build.</summary>
+    [Fact]
+    public async Task A_lora_on_a_quantised_target_is_refused_while_serving_on_the_gpu()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        List<(string, string, long, long)> targets;
+        using (var c = Vindex3Container.Open(lm))
+        using (var store = c.CreateOperandStore())
+        {
+            targets = Targets(Planner.Plan(c, c.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string f16 = Path.Combine(_dir.Path, "f16");
+        CopyDownProjAsF16(lm, f16);
+        string loraDir = WriteLora(Path.Combine(_dir.Path, "facts"), targets, 1.0, 5);
+        await using var s = await Start("eng", f16);
+        using var put = await s.Http.PutAsync("/v1/models/eng/adapters/facts", Json(new JsonObject { ["path"] = loraDir }));
+        Assert.Equal(HttpStatusCode.Conflict, put.StatusCode);
+        Assert.Contains("lora_target_format", await put.Content.ReadAsStringAsync());
+    }
 }

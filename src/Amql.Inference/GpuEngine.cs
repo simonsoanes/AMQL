@@ -4734,7 +4734,7 @@ public sealed partial class GpuEngine : IDisposable
     {
         if (status != 0)
         {
-            throw new InvalidOperationException($"GPU engine: {what} failed (status {status})");
+            throw new CudaException($"GPU engine: {what} failed (status {status})");
         }
         if (_marks is not null && _markOn != IntPtr.Zero)
         {

@@ -169,6 +169,7 @@ public sealed partial class ModelHost
             }
             var store = _weightStore ?? _store!;
             lora.ValidateAgainst(store);
+            lora.ValidateLiveMerge(store);   // refuse a quantised target before any weights are built
             var next = _loras.ToList();
             int at = next.FindIndex(l => l.Adapter.Name == name);
             if (at >= 0)

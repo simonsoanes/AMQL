@@ -85,7 +85,9 @@ Other features of the trainer:
   is the same formula over the merged weights. Served beside them, the trained LoRA gives
   the losses the run reported (a test checks this to 1e-5 on the synthetic model, on the
   managed path). Refused: a folder that is not an `amql-lora-v1` LoRA, a target the model
-  does not have at that shape, a target the forward pass never reads, two LoRAs of one
+  does not have at that shape, a target the forward pass never reads across the whole run
+  (decided at the end over everything training read, so a tensor only some steps read — a
+  routed expert, say — is not refused on the first evaluation alone), two LoRAs of one
   folder name, and `--out` named like one of them (the server keys LoRAs by name). The
   LoRAs are recorded as `trained_over` in `adapter_config.json` and `over` in `report.json`:
   name, path, weight, `adapter_sha256` (the identity the server's adapters list gives) and the

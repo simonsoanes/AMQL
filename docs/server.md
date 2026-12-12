@@ -210,7 +210,15 @@ of that name when the container carries one, and leaves otherwise; a model with 
 container's adapters, which now include the folded ones. A weight swap in place builds the new weights without the
 dropped LoRAs and the list loses them only once those weights are in place; dropping an Entail adapter makes the
 model reload instead. On a reload the changed lists go with the new path, and a failed reload puts the old path
-and the old lists back together (422 `update_failed`). Either both change or neither.
+and the old lists back together (422 `update_failed`).
+
+The guarantee is **per model**: a model's weights and its adapter lists change together or not at all. Across the
+models of one commit it is not all-or-nothing — an in-place swap cannot be rolled back once it has happened. The
+models that need a reload go first (together, and a failure rolls every one back before any swap, so that common
+case is all-or-nothing); the in-place swaps go last. A swap that fails leaves that model on its old weights and tries
+a reload of it alone; if that too fails the model stays on its old files. The answer's `models: [{model, state,
+detail?}]` says, per model, `changed` / `reverted` / `failed`, so a partial result is reported truthfully rather than
+as a bare error (`revert_to` reports the same).
 
 **`effective_weights_unchanged`.** The answer to an update adds `dropped_adapters` and, for each model served from
 the container, `effective_weights: [{model, unchanged, device, managed, first_difference}]`, compared before
@@ -248,6 +256,12 @@ refuses (400 `fold_refused`: a target stored in another format, a matrix of an o
 representation, an Entail name the container already carries). A BF16-stored target is rounded once after the
 update is added, as on the device; the managed path holds a live merge unrounded, so there the folded weights
 differ by that rounding, a near tie can flip, and the answer's `notes` say so.
+
+A fold reproduces the **default** device merge (weights held fp16/bf16). A model served from a copy converted at
+load by `--gpu-format` holds its weights in that format instead, so a fold of its adapters is outside what it
+computes: the commit's `effective_weights` marks such a model `not_compared` (it will not claim
+`effective_weights_unchanged` for it), and `amql-cli fold` — which has no serving context — likewise writes the
+default form. Fold for a model served as stored, or re-encode after folding.
 
 ### Keeping an old version
 
