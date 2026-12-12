@@ -26,11 +26,35 @@ public sealed class InstanceSpec
     public Dictionary<string, string> Environment { get; set; } = new();
     public string? Image { get; set; }
     public string? ApiKey { get; set; }
+
+    /// <summary>Adapters the instance comes up with, in order (<c>"adapters": [{name, store}]</c>): the name the
+    /// model answers to it by and where its folder is. Empty or absent: the container's own.</summary>
+    public List<InstanceAdapter>? Adapters { get; set; }
+
+    /// <summary>LoRA adapters the instance comes up with (<c>"loras": [{name, store, weight?}]</c>).</summary>
+    public List<InstanceLora>? Loras { get; set; }
 }
 
 public sealed class DesiredRequest
 {
     public List<InstanceSpec> Instances { get; set; } = new();
+}
+
+/// <summary>An adapter an instance comes up with: the name it answers to (<c>"name"</c>) and where its
+/// folder is (<c>"store"</c>). Entail adapters and LoRAs share this shape; the kind is how the server
+/// takes the folder (its files).</summary>
+public sealed class InstanceAdapter
+{
+    public string Name { get; set; } = "";
+    public string Store { get; set; } = "";
+}
+
+/// <summary>A LoRA an instance comes up with: its folder and the weight its update is added at.</summary>
+public sealed class InstanceLora
+{
+    public string Name { get; set; } = "";
+    public string Store { get; set; } = "";
+    public double? Weight { get; set; }
 }
 
 public static class ModelHostApi
@@ -145,6 +169,8 @@ public static class ModelHostApi
                     Path = path,
                     ServedName = string.IsNullOrWhiteSpace(spec.ServedModelName) ? spec.Name : spec.ServedModelName,
                     Args = args,
+                    Adapters = spec.Adapters?.Select(a => config.Resolve(a.Store)).ToList() ?? [],
+                    Loras = spec.Loras?.Select(l => new ModelLora { Path = config.Resolve(l.Store), Weight = l.Weight ?? 1.0 }).ToList() ?? [],
                     StartOnDemand = true,
                 },
                 Desired = true,

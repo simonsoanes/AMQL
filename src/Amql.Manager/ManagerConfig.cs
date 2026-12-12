@@ -181,7 +181,13 @@ public sealed class ModelEntry
     /// <summary>Arguments added after the shared server arguments.</summary>
     public List<string> Args { get; set; } = new();
 
-    /// <summary>Started with the manager.</summary>
+    /// <summary>Adapter directories the server comes up with (<c>adapters</c> of a desired-state instance):
+    /// the model's adapters in order. Empty or null leaves the container's own.</summary>
+    public List<string> Adapters { get; set; } = new();
+
+    /// <summary>LoRA adapters the server comes up with (<c>loras</c> of a desired-state instance):
+    /// where each one is and the weight its update is added at. Empty or null: none.</summary>
+    public List<ModelLora> Loras { get; set; } = new();
     public bool Autostart { get; set; }
 
     /// <summary>A request for this model starts it if it is stopped.</summary>
@@ -203,6 +209,15 @@ public sealed class ModelEntry
     /// <summary>This model's server takes the host's cluster port (<c>cluster.listen</c>), so other hosts'
     /// coordinators join it and it makes room for them by unloading its idle models. At most one.</summary>
     public bool ClusterNode { get; set; }
+}
+
+/// <summary>One LoRA a model comes up with: where its folder is and the weight its update is added at.</summary>
+public sealed class ModelLora
+{
+    public string Path { get; set; } = "";
+
+    /// <summary>The weight its update is added at (1 by default, as amql-server takes it).</summary>
+    public double Weight { get; set; } = 1.0;
 }
 
 /// <summary>This host's cluster settings (manager.json's <c>cluster</c>).</summary>
