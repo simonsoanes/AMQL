@@ -260,7 +260,7 @@ public sealed class AdapterRunRoutesTests : IAsyncLifetime
     }
 
     [Fact]
-    public void A_Run_Whose_F32_Weights_Exceed_The_Budget_Is_Refused_Even_Over_A_Quantised_Container()
+    public void A_Run_Is_Refused_When_What_Its_Child_Holds_Exceeds_The_Budget_Even_Over_A_Quantised_Container()
     {
         // The child runs on the CPU, where a quantised container is widened like any other: no kind is exempt.
         string quantised = Path.Combine(_dir.Path, "quantised");
@@ -280,10 +280,18 @@ public sealed class AdapterRunRoutesTests : IAsyncLifetime
         {
             need = c.WidenedF32Bytes();
         }
-        var refused = Assert.Throws<ApiException>(() => AdapterRunRoutes.CheckMemory(quantised, need - 1));
+        var refused = Assert.Throws<ApiException>(() => AdapterRunRoutes.CheckMemory(quantised, "entail", need - 1));
         Assert.Equal(507, refused.Status);
         Assert.Equal("insufficient_memory", refused.Code);
-        AdapterRunRoutes.CheckMemory(quantised, need);
+        AdapterRunRoutes.CheckMemory(quantised, "entail", need);
+
+        // A LoRA run holds the weights in f32 when that fits, else as stored (lean, its RAM target): refused only when
+        // neither fits. Its examples' prefixes are the child's to check, before it reads a weight.
+        AdapterRunRoutes.CheckMemory(quantised, "lora", Math.Max(need, ComputeBudget.LeanRamBytes));
+        AdapterRunRoutes.CheckMemory(quantised, "lora", ComputeBudget.LeanRamBytes);
+        refused = Assert.Throws<ApiException>(() => AdapterRunRoutes.CheckMemory(quantised, "lora", Math.Min(need, ComputeBudget.LeanRamBytes) - 1));
+        Assert.Equal(507, refused.Status);
+        Assert.Contains("LoRA training would hold the weights in f32", refused.Message);
     }
 
     [Fact]

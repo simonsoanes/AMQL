@@ -333,11 +333,14 @@ runs are, never in the server process: stopping is killing it, a crash takes not
 memory at all. The server writes the run's `spec.json` when it starts: the served model's container (its stored
 files, `spec.Path`), its Entail adapters' folders in order and its LoRAs' folders and weights as the loaded model
 has them, and the inputs already rendered with the model's own chat template. The child reads the container's
-files itself, on the CPU's managed path, with the weights widened to **f32 in host memory**: a second copy of the
-model's weights, in RAM, not on the device. The server refuses up front (507 `insufficient_memory`) a run whose f32
-weights exceed this host's memory budget (as `entail` and `lora-train` themselves judge it), of either kind: a
-quantised container is widened too, since only the device engine reads it as stored and the child has none. A
-model served from a copy converted
+files itself, on the CPU's managed path: a second copy of the model's weights, in RAM, not on the device. An
+**Entail** run widens them to **f32**, a quantised container too (only the device engine reads it as stored, and the
+child has none): the server refuses up front (507 `insufficient_memory`) one whose f32 weights exceed this host's
+memory budget. A **LoRA** run holds them in f32 when they fit and otherwise **as stored** (lora-train's lean working
+set: BF16 bits and 4-bit packs, experts and large tables read from the container as used, what is kept bounded by
+`AMQL_MAX_RAM_GB`, 10 GiB by default); the server refuses it only when neither fits, and the child refuses, before it
+reads a weight, when its examples' cached prefixes would not fit beside them (`report.json` is not written then; the
+run fails with that message). A model served from a copy converted
 at load (`--gpu-format`) is run from its stored container, so its numbers are the stored weights', not the
 converted copy's. Speed is the CPU's: fine for small models, slow (minutes and more per case) for large ones.
 

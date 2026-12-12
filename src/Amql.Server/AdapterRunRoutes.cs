@@ -235,7 +235,7 @@ internal static class AdapterRunRoutes
             throw new ApiException(409, $"'{over}' runs the LoRA '{weighted.Name}' at weight {weighted.Weight}: a LoRA is trained over others at weight 1 " +
                 "only (lora-train --over), so this run would not train over what it serves", code: "over_unsupported", param: "over");
         }
-        CheckMemory(container, ComputeBudget.MemoryBudgetBytes);
+        CheckMemory(container, kind, ComputeBudget.MemoryBudgetBytes);
 
         string rendered = Path.Combine(dir, RenderedFolder);
         Directory.CreateDirectory(rendered);
@@ -358,15 +358,25 @@ internal static class AdapterRunRoutes
         return spec;
     }
 
-    /// <summary>The run's child holds the model's weights widened to f32 in host memory on the CPU, whatever the run's
-    /// kind: it runs with <c>--cpu</c>, so even a quantised container (which <c>entail</c> reads "as stored" only through
-    /// the device engine) is widened, by the default working set. Refused up front when they would not fit
-    /// <paramref name="budget"/>; the loader's own guard would stop the child only once it held the budget's worth.</summary>
-    internal static void CheckMemory(string container, long budget)
+    /// <summary>What the run's child holds in host memory on the CPU (it runs with <c>--cpu</c>), refused up front when
+    /// it would not fit <paramref name="budget"/>. An Entail run widens the model's weights to f32, whatever the
+    /// container (even a quantised one, which <c>entail</c> reads "as stored" only through the device engine). A LoRA
+    /// run holds them in f32 when that fits and otherwise as stored (lora-train's lean working set,
+    /// <see cref="Amql.Merge.LoraTrainer.ChooseWorkingSet"/>); the child itself refuses, before reading a weight, when
+    /// its examples' cached prefixes would not fit beside them.</summary>
+    internal static void CheckMemory(string container, string kind, long budget)
     {
         try
         {
             using var c = Amql.Vindex3.Vindex3Container.Open(container);
+            if (kind == "lora")
+            {
+                if (Amql.Merge.LoraTrainer.WeightsRefusal(c, budget) is { } refusal)
+                {
+                    throw new ApiException(507, refusal, "insufficient_storage", "insufficient_memory");
+                }
+                return;
+            }
             long need = c.WidenedF32Bytes();
             if (need > budget)
             {

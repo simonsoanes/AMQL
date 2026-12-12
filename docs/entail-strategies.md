@@ -95,6 +95,16 @@ Other features of the trainer:
   head backward still run on the CPU. Making it faster needs the device engine to take the
   same seam: hand out the FFN input at the LoRA layers and add the LoRA's output, keeping
   the final residual for the backward pass.
+- **Memory.** Before it reads a weight the trainer chooses how to hold them, and refuses when nothing fits the memory
+  budget (`AMQL_MEMORY_GB`, else 70% of RAM): **resident in f32** (the reference path) when the container's f32 size
+  plus the cached prefixes fits, otherwise the **lean** working set, the weights **as stored** (BF16 bits, 4-bit packs
+  multiplied as they are, routed experts and large tables read from the container's memory map as the router picks
+  them, what is kept bounded by `AMQL_MAX_RAM_GB`). Only A and B take gradients, so nothing has to be widened whole;
+  the head's backward reads it a row at a time. The cached prefixes are one residual row (streams × hidden f32) per
+  position of every example: 32 KiB a position for a 4 × 2,048 residual. `--weights f32|stored` asks for one, refused
+  when it does not fit. On a tiny NVFP4 container laid out as the production model is (experts and attention at 4
+  bits, the shared expert BF16), lean and f32 training agree to 1e-5 and the adapter served gives the reported
+  losses; a large model in the lean set has not been trained.
 - **Over other LoRAs.** `--over <lora-dir>[,<lora-dir>…]` trains a further delta on top of
   LoRAs a model already serves. They are frozen, at weight 1, and enter the forward pass as
   the server puts them in: composed into one weight patch (`LoraAdapter.Compose`) and added

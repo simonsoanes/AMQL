@@ -57,6 +57,11 @@ public sealed record LoraTrainOptions
 
     /// <summary>Weight of an anchor row against a training row in the loss.</summary>
     public double AnchorWeight { get; init; } = 1.0;
+
+    /// <summary>How the frozen weights are held (<see cref="LoraTrainer.ChooseWorkingSet"/>): null chooses
+    /// resident f32 when it fits the memory budget, else the lean set (weights as stored); a value asks for one,
+    /// refused when it does not fit.</summary>
+    public WeightWorkingSet? WorkingSet { get; init; }
 }
 
 /// <summary>A rank-r update ΔW = scale · B · A on one down-projection.</summary>
@@ -174,6 +179,7 @@ public static partial class LoraTrainer
             if (plan.Layers[l].Ngram is not null)
                 throw new MergeException($"layer {l} reads token ids (an n-gram embedding), which the trainer does not give the " +
                     $"layers it runs again from layer {layerIds[0]}: put every LoRA above layer {l}");
+        var workingSet = ChooseWorkingSet(container, plan, train.Concat(eval), anchors, options, ComputeBudget.MemoryBudgetBytes, log);
         int hidden = plan.HiddenSize;
         var rng = new Random(options.Seed);
         var loras = layerIds.Select(l =>
@@ -192,7 +198,7 @@ public static partial class LoraTrainer
             };
         }).ToList();
 
-        var session = OpenSession(plan, store, overPatch, loras);
+        var session = OpenSession(plan, store, overPatch, loras, workingSet);
         var rt = session.Runtime;
         var notes = new List<string>();
         int first = layerIds[0];
@@ -413,13 +419,14 @@ public static partial class LoraTrainer
 
     /// <summary>The managed session the trainer runs: the stored weights with <paramref name="over"/> added as
     /// the runtime loads them, and each trained LoRA as its own f32 path beside its down-projection.</summary>
-    internal static DecodeSession OpenSession(ComponentOpPlan plan, OperandStore store, WeightPatch? over, IReadOnlyList<LoraLayer> loras)
+    internal static DecodeSession OpenSession(ComponentOpPlan plan, OperandStore store, WeightPatch? over, IReadOnlyList<LoraLayer> loras,
+        WeightWorkingSet workingSet = WeightWorkingSet.ResidentF32)
     {
         // The device engine has no seams to add a LoRA through, so the session runs the
         // managed path. That path's GEMMs go to the GPU whenever CUDA is on (no --cpu):
         // the base weights stay frozen and the LoRA runs beside them as its own f32
         // low-rank path, so their device copies, f16 or not, never go stale.
-        var session = new DecodeSession(plan, store, over, WeightWorkingSet.ResidentF32) { AllowGpuEngine = false };
+        var session = new DecodeSession(plan, store, over, workingSet) { AllowGpuEngine = false };
         var rt = session.Runtime;
         var byLayer = loras.ToDictionary(l => l.Layer);
         rt.FfnAdapter = (layer, hf) =>
@@ -521,6 +528,8 @@ public static partial class LoraTrainer
         double loss = 0;
         var dNormed = new float[rows * hidden];
         var head = rt.Weights.Matrix(plan.Output.Projection, plan.Output.VocabSize, plan.Output.HiddenSize);
+        // A row at a time, as stored (BF16 or block-scaled): a large head is never widened whole.
+        var headRow = new float[hidden];
         for (int r = 0; r < rows; r++)
         {
             var row = logits.Row(r);
@@ -544,7 +553,8 @@ public static partial class LoraTrainer
                 if (Math.Abs(p) < 1e-9)
                     continue;
                 float g = (float)(p * mult * weight);
-                var w = head.Data.AsSpan(v * hidden, hidden);
+                head.CopyRowTo(v, headRow);
+                var w = headRow.AsSpan();
                 for (int h = 0; h < hidden; h++)
                     d[h] += g * w[h];
             }

@@ -53,6 +53,13 @@ internal static partial class Program
             Decode = !HasOption(args, "--no-decode"),
             BatchSize = IntOption(args, "--batch", 0),
             KeepBest = HasOption(args, "--keep-best"),
+            WorkingSet = OptionValue(args, "--weights") switch
+            {
+                null => null,
+                "f32" or "fp32" => WeightWorkingSet.ResidentF32,
+                "stored" or "lean" => WeightWorkingSet.Lean,
+                var other => throw new CliException($"unknown --weights '{other}' for lora-train: f32 (resident, exact) or stored (lean, as stored)"),
+            },
             StopTokens = ResolveStopTokens(tokenizerDir, tokenizer),
         };
 
