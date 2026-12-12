@@ -239,9 +239,15 @@ program only helps with a sentence it can read.
   Its state is small and shares the compiled statements.
 - **Apply the verdict before sampling.** `Choose` here is greedy. A sampling
   server should apply `Say`, `Allowed` and `Banned` to the distribution instead.
-- **Roll back with speculative decoding.** Not built. A drafted token an adapter
-  has read must be undone when rejected, and an adapter can only `Reset` today.
-  The ring would need a saved position for it.
+- **Roll back with speculative decoding.** Built. The adapters read the chosen
+  token and every draft while the GPU verifies them, and take back the drafts not
+  kept: `IEntailAdapter.Rewind(tokens)` un-reads the latest tokens as if never read
+  (`CanRewind(drafts)` says whether it can rewind that far). The sparse adapter's
+  ring keeps `MaxRewind = 16` positions past the current one for this
+  (`EntailSparseAdapter.cs`); an adapter that cannot rewind far enough is stepped
+  row by row after the verify instead (`ModelHost.cs`, the speculative feed). The
+  changelog records it measured: Gemma 4 26B with five adapters, one reply,
+  163–218 to 254–411 tok/s against 274–433 with none, the same replies.
 
 ## Limits
 
