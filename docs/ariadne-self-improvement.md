@@ -1,6 +1,6 @@
 # Changes for Ariadne's model self-improvement (definition, 2026-12-12)
 
-Status: **built on local main except S1 (manager forwarding, in progress); CPU-tested throughout; S2, S7 and
+Status: **built on local main; CPU-tested throughout; S1 against a fake server only; S2, S7 and
 S10 also checked on the GPU with the production model (see S10).** Written from the Ariadne side after reading this repository's docs and source at
 commit `5248734`; the shapes below are now what the code does, checked against it. Where a shape differs from
 the original proposal it is noted in the status table, because Ariadne builds its client from this file.
@@ -45,16 +45,26 @@ Each is separately useful and separately testable. S1 to S4 unblock Ariadne's En
 | Manager route | Forwards to the instance's server |
 |---|---|
 | `GET/PUT/DELETE /v1/manage/models/{id}/adapters[/{name}]` | `/v1/models/{served}/adapters[/{name}]` |
-| `PUT /v1/manage/models/{id}`, `POST …/load`, `POST …/unload` | the model routes, for the shadow id (S6) |
-| `/v1/manage/containers/…` | `/amql/containers/…` |
-| `/v1/manage/adapter-runs/…` | S4 |
+| `/v1/manage/models/{id}/served/{served}`, `POST …/served/{served}/load`, `…/unload` | `/v1/models/{served}`, `…/load`, `…/unload`: a second (shadow) model id on that instance's server (S6) |
+| `/v1/manage/models/{id}/containers/…` | `/amql/containers/…` |
+| `/v1/manage/models/{id}/adapter-runs/…` | `/amql/adapter-runs/…` (S4) |
 
-Bodies and answers pass through unchanged (zip uploads streamed, not buffered). The ModelHost v2 instance
-(`PUT /api/v2/desired`) gains optional `adapters` and `loras` (`[{name, store, weight?}]`): a new or restarted
-instance comes up with exactly that list.
+As built, every route names the instance (`{id}`, the manager's model id), because a manager runs several; the
+shadow-model routes sit under `served/{served}` to keep clear of the manager's own `start`, `stop`, `restart`
+and `log`. GET, HEAD, PUT, POST, PATCH and DELETE are forwarded with the query string (so `?when=idle` works).
+Bodies and answers pass through unchanged, streamed both ways. The manager's key is not passed on: the server
+listens on loopback and takes these routes from this machine. An unknown id is 404 `not_found`; an instance
+that is not running is started on demand, or answers 503 `model_not_running` (`model_failed` when it does not
+start).
+
+The ModelHost v2 instance (`PUT /api/v2/desired`) takes optional `adapters` (`[{name, store}]`) and `loras`
+(`[{name, store, weight?}]`): a new or restarted instance comes up with that list. `store` is the adapter's
+folder, resolved against the manager's config; `name` is not used, since the server names an adapter given by
+its folder as the folder is, so name the folder `r-<12 hex>`.
 
 Accept: with a manager key, an adapter can be added to and removed from a running instance through the manager
-alone; with an instance key the same calls answer 401.
+alone; with an instance key the same calls answer 401. Tested against a fake server only: the forwarding and
+the generated server config have not yet run against a real `amql-server`.
 
 ### S2. A state fingerprint on every reply
 
@@ -373,7 +383,7 @@ Answered under each, with how it was checked; full detail in `docs/ariadne-self-
 
 | | State | Notes (shape changes, commit) |
 |---|---|---|
-| S1 | in progress | |
+| S1 | built (tested against a fake server, not a real one) | Routes carry `{id}`; shadow model under `served/{served}`; manager key not passed on; desired-state `name` unused. 06b39f5, dcf9e07, 34a4132 |
 | S2 | built (CPU-tested; fingerprint checked on the GPU, production model) | No `/v1/completions` route; fingerprint on chat completions and responses (every chunk/event), `GET /v1/models/{id}` (loaded) and the adapters list; exact hash framing given. 60874e0 |
 | S3 | built (CPU-tested) | Exact framing: UTF-8 path, `0` byte, 8-byte LE length, bytes; `revision` null when absent, invalid or unreadable. 60874e0 |
 | S4 | built (CPU-tested) | Child `amql-cli --cpu adapter-run`; `GET /amql/adapter-runs` list; states `new/running/finished/failed/stopped/interrupted`; `max_tokens`; 507 `insufficient_memory`, 409 `over_unsupported`/`training_busy`/`run_exists`; compile error `{message, line}`; real report fields. 8ec4384, fbf5923 |
