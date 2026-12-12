@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Inference;
@@ -61,50 +62,68 @@ internal static class AdapterRoutes
             try
             {
                 var (dir, kind, weight, uploaded) = await Source(ctx, settings, id, name);
-                using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
-                var host = lease.Host;
+                var (when, within) = When(ctx);
                 kind ??= LoraAdapter.IsLora(dir) ? "lora" : "entail";
-                AdapterChange change;
-                try
+
+                // The change itself, run on the host once it is held: immediately (a lease), or once idle
+                // (when=idle, the registry holds new requests off and waits for those in flight to end).
+                async Task<(JsonObject Answer, int Status)> Apply(ModelHost host)
                 {
-                    if (kind == "lora" && PeftLora.IsPeft(dir))
+                    AdapterChange change;
+                    try
                     {
-                        // A Hugging Face PEFT LoRA: written as amql-lora-v1 for this model's weights, in the upload's
-                        // own folder, or in a new one of the model store when it was named by a folder.
-                        string to = uploaded ? dir : settings.ModelStore is { } store ? UploadDir(store, id, name)
-                            : throw new ApiException(400, $"'{dir}' is a PEFT LoRA; this server has no model store to write it converted into: " +
-                                "send it as a zip, or convert it first with 'amql-cli peft-lora'", code: "invalid_adapter");
-                        var converted = await Task.Run(() => host.ConvertPeft(dir, to));
-                        ServerApp.Log($"adapters: {id}: PEFT LoRA '{name}' converted, {converted.Targets.Count} targets, into {to}");
-                        dir = to;
+                        if (kind == "lora" && PeftLora.IsPeft(dir))
+                        {
+                            // A Hugging Face PEFT LoRA: written as amql-lora-v1 for this model's weights, in the upload's
+                            // own folder, or in a new one of the model store when it was named by a folder.
+                            string to = uploaded ? dir : settings.ModelStore is { } store ? UploadDir(store, id, name)
+                                : throw new ApiException(400, $"'{dir}' is a PEFT LoRA; this server has no model store to write it converted into: " +
+                                    "send it as a zip, or convert it first with 'amql-cli peft-lora'", code: "invalid_adapter");
+                            var converted = await Task.Run(() => host.ConvertPeft(dir, to));
+                            ServerApp.Log($"adapters: {id}: PEFT LoRA '{name}' converted, {converted.Targets.Count} targets, into {to}");
+                            dir = to;
+                        }
+                        change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
                     }
-                    change = await Task.Run(() => kind == "lora" ? host.AddLora(name, dir, weight) : host.AddEntail(name, dir));
+                    catch (WeightLayoutException e)
+                    {
+                        throw new ApiException(409, $"{id}: the {kind} adapter '{name}' would change how its weights are laid out on the device, " +
+                            $"so it cannot go in while it serves (load the model with it instead): {e.Message}", code: "adapters_fixed");
+                    }
+                    catch (InvalidOperationException e)
+                    {
+                        throw new ApiException(409, $"{id}: {kind} adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
+                    }
+                    catch (Exception e) when (e is InvalidDataException or IOException or Amql.Vindex3.ContainerException or Amql.Entail.EntailException)
+                    {
+                        throw new ApiException(400, $"{id}: the {kind} adapter '{name}' was not added: {e.Message}", code: "invalid_adapter");
+                    }
+                    // A name in the other kind's list goes, so a name means one adapter.
+                    if (kind == "lora" ? host.AdapterNames.Contains(name) && host.EntailChangeRefusal is null && host.RemoveEntail(name)
+                                       : host.Loras.Any(l => l.Name == name) && host.RemoveLora(name) is not null)
+                    {
+                        ServerApp.Log($"adapters: {id}: '{name}' was the other kind; that one is taken away");
+                    }
+                    registry.Readapt(model, host);
+                    Sweep(settings, id, name, host);
+                    ServerApp.Log($"adapters: {id}: {kind} '{name}' {(change.Replaced ? "replaced" : "added")} from {dir}" + Swapped(change.Swap));
+                    var answer = Listed(host);
+                    answer["changed"] = Changed(change, "added");
+                    return (answer, change.Replaced ? 200 : 201);
                 }
-                catch (WeightLayoutException e)
+
+                JsonObject answer;
+                int status;
+                if (when == "idle")
                 {
-                    throw new ApiException(409, $"{id}: the {kind} adapter '{name}' would change how its weights are laid out on the device, " +
-                        $"so it cannot go in while it serves (load the model with it instead): {e.Message}", code: "adapters_fixed");
+                    (answer, status) = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
                 }
-                catch (InvalidOperationException e)
+                else
                 {
-                    throw new ApiException(409, $"{id}: {kind} adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
+                    using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+                    (answer, status) = await Apply(lease.Host);
                 }
-                catch (Exception e) when (e is InvalidDataException or IOException or Amql.Vindex3.ContainerException or Amql.Entail.EntailException)
-                {
-                    throw new ApiException(400, $"{id}: the {kind} adapter '{name}' was not added: {e.Message}", code: "invalid_adapter");
-                }
-                // A name in the other kind's list goes, so a name means one adapter.
-                if (kind == "lora" ? host.AdapterNames.Contains(name) && host.EntailChangeRefusal is null && host.RemoveEntail(name)
-                                   : host.Loras.Any(l => l.Name == name) && host.RemoveLora(name) is not null)
-                {
-                    ServerApp.Log($"adapters: {id}: '{name}' was the other kind; that one is taken away");
-                }
-                registry.Readapt(model, host);
-                Sweep(settings, id, name, host);
-                ServerApp.Log($"adapters: {id}: {kind} '{name}' {(change.Replaced ? "replaced" : "added")} from {dir}" + Swapped(change.Swap));
-                var answer = Listed(host);
-                answer["changed"] = Changed(change, "added");
-                return Results.Json(answer, Json, statusCode: change.Replaced ? 200 : 201);
+                return Results.Json(answer, Json, statusCode: status);
             }
             finally
             {
@@ -121,36 +140,51 @@ internal static class AdapterRoutes
             await gate.WaitAsync(ctx.RequestAborted);
             try
             {
-                using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
-                var host = lease.Host;
-                AdapterChange? change = null;
-                try
+                var (when, within) = When(ctx);
+
+                async Task<JsonObject> Apply(ModelHost host)
                 {
-                    if (kind != "lora" && host.AdapterNames.Contains(name))
+                    AdapterChange? change = null;
+                    try
                     {
-                        if (host.RemoveEntail(name))
+                        if (kind != "lora" && host.AdapterNames.Contains(name))
                         {
-                            change = new AdapterChange("entail", name, false, null);
+                            if (host.RemoveEntail(name))
+                            {
+                                change = new AdapterChange("entail", name, false, null);
+                            }
+                        }
+                        else if (kind != "entail")
+                        {
+                            change = await Task.Run(() => host.RemoveLora(name));
                         }
                     }
-                    else if (kind != "entail")
+                    catch (InvalidOperationException e)
                     {
-                        change = await Task.Run(() => host.RemoveLora(name));
+                        throw new ApiException(409, $"{id}: adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
                     }
+                    if (change is null)
+                    {
+                        throw new ApiException(404, $"{id} runs no {(kind is null ? "" : kind + " ")}adapter named '{name}'", code: "adapter_not_found", param: "name");
+                    }
+                    registry.Readapt(model, host);
+                    Sweep(settings, id, name, host);
+                    ServerApp.Log($"adapters: {id}: {change.Kind} '{name}' taken away" + Swapped(change.Swap));
+                    var answer = Listed(host);
+                    answer["changed"] = Changed(change, "removed");
+                    return answer;
                 }
-                catch (InvalidOperationException e)
+
+                JsonObject answer;
+                if (when == "idle")
                 {
-                    throw new ApiException(409, $"{id}: adapters cannot be changed while it serves: {e.Message}", code: "adapters_fixed");
+                    answer = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
                 }
-                if (change is null)
+                else
                 {
-                    throw new ApiException(404, $"{id} runs no {(kind is null ? "" : kind + " ")}adapter named '{name}'", code: "adapter_not_found", param: "name");
+                    using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+                    answer = await Apply(lease.Host);
                 }
-                registry.Readapt(model, host);
-                Sweep(settings, id, name, host);
-                ServerApp.Log($"adapters: {id}: {change.Kind} '{name}' taken away" + Swapped(change.Swap));
-                var answer = Listed(host);
-                answer["changed"] = Changed(change, "removed");
                 return Results.Json(answer, Json);
             }
             finally
@@ -261,6 +295,28 @@ internal static class AdapterRoutes
         text is null ? 1.0
         : double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double w) && double.IsFinite(w) ? w
         : throw new ApiException(400, $"weight is a number, not '{text}'", param: "weight");
+
+    // when=idle waits for the replies in flight to end before changing the adapters (within_s seconds, 30 by
+    // default, at most 300). Absent when, the change is immediate as before; within_s without when is ignored.
+    private const double WithinDefault = 30, WithinMax = 300;
+
+    private static (string? When, TimeSpan Within) When(HttpContext ctx)
+    {
+        string? when = ctx.Request.Query["when"].FirstOrDefault();
+        if (when is null or "")
+        {
+            return (null, TimeSpan.Zero);
+        }
+        if (when != "idle")
+        {
+            throw new ApiException(400, $"when is idle, not '{when}'", param: "when");
+        }
+        string? text = ctx.Request.Query["within_s"].FirstOrDefault();
+        double seconds = text is null or "" ? WithinDefault
+            : double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double s) && double.IsFinite(s) && s > 0 ? Math.Min(s, WithinMax)
+            : throw new ApiException(400, $"within_s is a positive number of seconds, not '{text}'", param: "within_s");
+        return ("idle", TimeSpan.FromSeconds(seconds));
+    }
 
     private static string Safe(string id) => string.Concat(id.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' ? c : '_'));
 

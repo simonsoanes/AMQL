@@ -708,4 +708,125 @@ public sealed class AdapterHotSwapTests : IDisposable
         Assert.NotEqual(f0, f1);
         Assert.Equal(f1, (string?)listed["fingerprint"]);
     }
+
+    // ── a change between replies (S7, when=idle), on the CPU ──
+    // A reply in flight is a held lease (what a request holds for its whole generation); the idle change waits
+    // for it to end. The change itself is faked here, since a real adapter change needs the batch scheduler
+    // (GPU); the wait, the hold on new requests and the timeout are the registry mechanism the route uses.
+
+    [Fact]
+    public async Task When_other_than_idle_is_refused()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        await using var s = await Start("tiny", lm);
+        using var del = await s.Http.DeleteAsync("/v1/models/tiny/adapters/anything?when=soon");
+        Assert.Equal(HttpStatusCode.BadRequest, del.StatusCode);
+        Assert.Contains("when is idle", await del.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task An_idle_change_waits_for_the_reply_in_flight_and_holds_new_ones()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        await using var s = await Start("tiny", lm);
+        var model = s.Registry.Find("tiny")!;
+        var first = await s.Registry.AcquireAsync(model, CancellationToken.None);   // a reply in flight
+        var ran = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var change = s.Registry.ChangeWhenIdleAsync(model, TimeSpan.FromSeconds(10),
+            _ => { ran.SetResult(); return Task.FromResult(0); }, CancellationToken.None);
+        await Task.Delay(50);
+        Assert.False(ran.Task.IsCompleted);   // the change waits for the reply to end
+        var second = s.Registry.AcquireAsync(model, CancellationToken.None);   // a request arriving meanwhile
+        await Task.Delay(50);
+        Assert.False(second.IsCompleted);     // held behind the change
+        Assert.False(ran.Task.IsCompleted);
+        first.Dispose();                      // the reply ends
+        await change;                         // the change then runs
+        Assert.True(ran.Task.IsCompleted);
+        var lease = await second;             // the held request is answered after the change
+        lease.Dispose();
+    }
+
+    [Fact]
+    public async Task An_idle_change_that_catches_no_idle_window_is_model_busy_and_changes_nothing()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny"), lm, "qwen-lm-tiny");
+        List<(string, string, long, long)> targets;
+        using (var container = Vindex3Container.Open(lm))
+        using (var store = container.CreateOperandStore())
+        {
+            targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string loraDir = WriteLora(Path.Combine(_dir.Path, "facts"), targets, 1.0, 5);
+        await using var s = await Start("tiny", lm);
+        var model = s.Registry.Find("tiny")!;
+        string f0 = await Fingerprint(s, "tiny");
+        using var lease = await s.Registry.AcquireAsync(model, CancellationToken.None);   // a reply in flight throughout
+        using var put = await s.Http.PutAsync("/v1/models/tiny/adapters/facts?when=idle&within_s=0.2",
+            Json(new JsonObject { ["path"] = loraDir }));
+        Assert.Equal(HttpStatusCode.Conflict, put.StatusCode);
+        Assert.Contains("model_busy", await put.Content.ReadAsStringAsync());
+        Assert.Equal(f0, await Fingerprint(s, "tiny"));   // the change never ran: state as it was
+        Assert.Empty((await Listed(s, "tiny"))["lora"]!.AsArray());
+    }
+
+    /// <summary>A container update swaps the weights in place and the fingerprint follows the new index. Needs
+    /// the batch scheduler (an in-place weight swap is refused on the CPU), so it runs only on a CUDA build.</summary>
+    [Fact]
+    public async Task A_container_update_changes_the_fingerprint_on_the_gpu()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        await using var s = await Start("eng", lm);
+        var host = s.Registry.Find("eng")!.Host!;
+        Assert.Null(host.WeightSwapRefusal);
+        string f0 = await Fingerprint(s, "eng");
+        string copy = Path.Combine(_dir.Path, "engine-copy");
+        foreach (string f in Directory.GetFiles(lm, "*", SearchOption.AllDirectories))
+        {
+            string dest = Path.Combine(copy, Path.GetRelativePath(lm, f));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(f, dest);
+        }
+        File.AppendAllText(Path.Combine(copy, "index.json"), " ");   // a new identity, the same weights, still loads
+        host.SwapWeights(copy);
+        Assert.NotEqual(f0, await Fingerprint(s, "eng"));
+    }
+
+    /// <summary>On the GPU a real LoRA change with when=idle waits for the reply in flight, then applies.</summary>
+    [Fact]
+    public async Task An_idle_adapter_change_waits_for_the_reply_in_flight_on_the_gpu()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        string lm = Path.Combine(_dir.Path, "engine");
+        ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
+        List<(string, string, long, long)> targets;
+        using (var container = Vindex3Container.Open(lm))
+        using (var store = container.CreateOperandStore())
+        {
+            targets = Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string loraDir = WriteLora(Path.Combine(_dir.Path, "facts"), targets, 1.0, 5);
+        await using var s = await Start("eng", lm);
+        var model = s.Registry.Find("eng")!;
+        var lease = await s.Registry.AcquireAsync(model, CancellationToken.None);   // a reply in flight
+        var put = s.Http.PutAsync("/v1/models/eng/adapters/facts?when=idle&within_s=30",
+            Json(new JsonObject { ["path"] = loraDir }));
+        await Task.Delay(100);
+        Assert.Empty((await Listed(s, "eng"))["lora"]!.AsArray());   // the change waits
+        lease.Dispose();                                            // the reply ends
+        using var done = await put;
+        Assert.Equal(HttpStatusCode.Created, done.StatusCode);
+        Assert.Equal("facts", (string?)Assert.Single((await Listed(s, "eng"))["lora"]!.AsArray())!["name"]);
+    }
 }

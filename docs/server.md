@@ -1507,8 +1507,8 @@ unloading it, so what it knows can be adjusted as it is learned. The routes are 
 | Route | Body | Answer |
 |---|---|---|
 | `GET /v1/models/{id}/adapters` | — | `entail` and `lora` (name, path, a LoRA's weight, `sha256`, `revision`), the model's `fingerprint`; `entail_fixed` / `lora_fixed` say why a kind cannot change while it serves (null when it can) |
-| `PUT /v1/models/{id}/adapters/{name}` | a zip of the adapter's folder (`Content-Type: application/zip`, `?kind=` and `?weight=` in the query), or JSON `{"path"}` (a folder on the server's host) or `{"store"}` (a folder of the model store), with `"kind"` and `"weight"` | the list, with `changed` (kind, name, `added` or `replaced`, and for a LoRA how the weights were put in place); 201 added, 200 replaced |
-| `DELETE /v1/models/{id}/adapters/{name}` | `?kind=` when both kinds have that name | the list, with `changed`; 404 when there is none |
+| `PUT /v1/models/{id}/adapters/{name}` | a zip of the adapter's folder (`Content-Type: application/zip`, `?kind=` and `?weight=` in the query), or JSON `{"path"}` (a folder on the server's host) or `{"store"}` (a folder of the model store), with `"kind"` and `"weight"`; `?when=idle&within_s=N` to change between replies | the list, with `changed` (kind, name, `added` or `replaced`, and for a LoRA how the weights were put in place); 201 added, 200 replaced; 409 `model_busy` when `when=idle` could not catch an idle window in time |
+| `DELETE /v1/models/{id}/adapters/{name}` | `?kind=` when both kinds have that name; `?when=idle&within_s=N` to change between replies | the list, with `changed`; 404 when there is none; 409 `model_busy` as for PUT |
 
 `kind` is `entail` or `lora`; left out, a folder with `adapter_config.json` and `adapter_model.safetensors` is a
 LoRA and any other an Entail adapter. A name means one adapter: putting a LoRA under the name of an Entail adapter
@@ -1567,6 +1567,15 @@ A change is recorded in the model's settings and its state file: its `adapters` 
 `{"path", "weight"}`), so loading it again, or a restart, runs the same adapters. A `--config` entry or
 `PUT /v1/models/{id}` can give `"loras"` itself; they are added to the weights as the model loads.
 
+**A change between replies (`when=idle`).** By default a PUT or DELETE applies at once, between two steps, and
+requests in flight go on with the new weights from their next token. With `?when=idle` the change waits until no
+reply is in flight for the model: new requests are held meanwhile (the same hold a container update uses, so they
+wait rather than race in), the change runs once the model is idle, then they are released — so a reply never
+straddles the change. `within_s` bounds the wait (30 seconds by default, at most 300); if the model is not idle in
+time the route answers 409 `model_busy` and nothing is changed (the adapters and the fingerprint stay as they
+were). `when` with any value other than `idle` is 400. It applies to both adapter kinds. Absent `when`, the route
+behaves exactly as before.
+
 ### State fingerprint
 
 Every loaded model has a state fingerprint, `amql-<24 hex>`: the first 24 hex digits of SHA-256 over the
@@ -1576,7 +1585,9 @@ name, each as its kind, name, payload hash (the entry's `sha256` above) and, for
 newline-separated UTF-8; a LoRA's weight is written round-trippable (`R`, invariant culture). It changes exactly
 when what the model computes with changes: adding then removing an adapter returns it to its first value, and two
 models over the same container and adapters report the same value. A model with no adapters has one too (the
-container identity alone).
+container identity alone). A model whose container index is gone, or that was never read from a container folder,
+has identity `none/none` (the placeholder `TpIdentity` gives a missing file), so its fingerprint rests on its
+adapters alone; computing it never fails a load, a weight swap or an adapter change.
 
 It is reported as `system_fingerprint` on `/v1/chat/completions` and `/v1/responses` — in the non-streamed body and
 in every stream chunk (for Responses, on the response object and on every SSE event) — and as `fingerprint` in

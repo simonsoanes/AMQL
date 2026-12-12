@@ -466,9 +466,10 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 {
                     throw NotFound(m.Id);
                 }
-                if (m.Held is { } held && m.State != ModelState.Loaded)
+                if (m.Held is { } held)
                 {
-                    // Its container is being updated: wait for the update to reload it, then serve.
+                    // Its container is being updated, or an idle adapter change (when=idle) is waiting for the
+                    // replies in flight to end: wait for it, then serve. The model stays loaded for the change.
                     wait = held.Task;
                     loading = false;
                     goto Wait;
@@ -506,6 +507,69 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                     }
                 }
             }
+        }
+    }
+
+    /// <summary>Runs an adapter change once the model is idle (<c>when=idle</c>, docs/server.md): new requests
+    /// wait as during a reload (the same <see cref="ServedModel.Held"/> hold), the change runs when no reply is
+    /// in flight, then they are released. The model stays loaded throughout. 409 <c>model_busy</c> when it is
+    /// not idle within <paramref name="within"/> — the change is not run then, so the adapters and the
+    /// fingerprint are left as they were. The caller holds the per-model adapter gate, so no other adapter
+    /// change races it; the requests it waits for are generations, which take no such gate.</summary>
+    public async Task<T> ChangeWhenIdleAsync<T>(ServedModel m, TimeSpan within, Func<ModelHost, Task<T>> change, CancellationToken cancel)
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource? drained = null;
+        ModelHost host;
+        lock (m.Sync)
+        {
+            if (m.Removed)
+            {
+                throw NotFound(m.Id);
+            }
+            if (m.State != ModelState.Loaded || m.Host is null)
+            {
+                throw new ApiException(409, $"the model '{m.Id}' is not loaded: load it first", code: "model_not_loaded");
+            }
+            if (m.Held is not null)
+            {
+                throw new ApiException(409, $"the model '{m.Id}' is already being updated", code: "model_updating");
+            }
+            host = m.Host;
+            m.Held = held;   // new requests wait on this until the change is done
+            if (m.InFlight > 0)
+            {
+                drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                m.Drained = drained;   // Release signals it when the last reply in flight ends
+            }
+        }
+        try
+        {
+            if (drained is not null)
+            {
+                var done = await Task.WhenAny(drained.Task, Task.Delay(within, cancel));
+                if (done != drained.Task)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    throw new ApiException(409, $"the model '{m.Id}' still had a reply in flight after {within.TotalSeconds:0.#} s", code: "model_busy");
+                }
+            }
+            return await change(host);
+        }
+        finally
+        {
+            lock (m.Sync)
+            {
+                if (ReferenceEquals(m.Held, held))
+                {
+                    m.Held = null;
+                }
+                if (drained is not null && ReferenceEquals(m.Drained, drained))
+                {
+                    m.Drained = null;
+                }
+            }
+            held.TrySetResult();   // release the requests that waited
         }
     }
 
