@@ -546,8 +546,21 @@ patch's hash. The planner counts the bytes a tensor takes on the device (an FP8 
 
 **Adapters.** A model's Entail adapters run beside it on the coordinator, over its tokens and logits, as for a
 local model; nothing of them goes to the nodes. A distributed model supports them, batched per request as
-usual. (They are not weight patches: amql-server applies none. A weight patch on a distributed model is
-`amql-cli generate --tp … --patch`, sent to every node at the join; see [Tensor parallelism](tensor-parallel.md).)
+usual, and they are added and taken away while it serves as a local model's are
+([Adapters at run time](#adapters-at-run-time)).
+
+Its **LoRA adapters** are distributed to the nodes. Given at load (`"loras"`), the coordinator reads them, checks
+them against the container (a target held quantised is refused here, before any node is asked; the model waits,
+refused) and composes them into one weight patch; the cluster is formed under it: every node's shard is built under
+the patch, which the coordinator sends at the join as the LoRAs' low-rank factors (each node composes the same patch
+from them, bit for bit, and slices it with its shard). Added, replaced or taken away while the model serves
+(`PUT`/`DELETE …/adapters/{name}`), the change reaches every node in place, without a reload: each node builds the
+buffers it changes beside its serving weights, then all of them put them in place between the same two passes, so no
+pass runs some nodes on the old weights and some on the new (see [Tensor parallelism](tensor-parallel.md#weight-patches)).
+While the workers build, the model's passes wait (a local model's build runs beside its replies). A node that cannot
+take the change (its buffers would change form, no room to build them) declines and every node keeps the old
+weights (409 `adapters_fixed`, as for a local model). A container update of a distributed model is not sent to the
+nodes: it reloads.
 
 ### This host as a node
 
@@ -1567,7 +1580,8 @@ stored weights come back exactly, not by subtraction. A weight stored as BF16 ke
 BF16 does, so the device's weight layout never changes; a LoRA on a weight the device would then have to hold
 differently is refused with 409 `adapters_fixed` (load the model with it instead). Each updated tensor's delta is held in f32 on the host while
 the LoRA is in (rows × cols × 4 bytes). A container update keeps the LoRAs over the new weights. LoRAs need the
-batch scheduler and a model on this host (not one across a cluster's nodes).
+batch scheduler. A model spread across a cluster's nodes takes them too, at load and while it serves: every node's
+shard changes with them ([Clusters](#clusters), "Adapters").
 
 **Only the buffers a LoRA change touches.** A LoRA added, replaced, reweighted or taken away over the same
 container does not rebuild the model: only the device buffers holding a tensor whose patched values change (an
@@ -1588,6 +1602,13 @@ the full path (staged, else overwritten) and says why in `not_patched`. A contai
 path. Should a copy fail inside the device turn, the engine holds a mix of old and new buffers and the model must be
 loaded again, as after a failed overwrite; everything that can fail (reading, building, allocating) happens before
 the turn, with the old weights still serving.
+
+On a distributed model each node does this for its own shard (a shard's buffers hold its slices; the same scopes are
+recorded, the rebuild reads the new patch through the node's slices), and a node that cannot place the change with
+certainty stages its whole shard beside its serving weights instead; `mode` is `patched` when every node patched, else
+`staged`, with `buffers` and `bytes` summed over the nodes and `not_patched` naming each node that staged and why. The
+copies on every node happen in the coordinator's device turn, between two passes: the coordinator's first, then each
+worker's before any later operation, and the turn ends when every node has answered.
 
 **LoRAs on a 4-bit container.** A weight stored as NVFP4 or MXFP4 is held on the device as stored, and with a delta
 added it could only be held another way (the layout changes), so a LoRA on one cannot go in while the model serves;

@@ -434,8 +434,41 @@ patched tensor as f32 too. `StoredBytes` stays for what the file holds.
 file, runs its own shard under it, and sends it to every node right after the join, in setting-up
 messages of up to 1 MiB (`TpMessage.PatchChunk`); the node reads it whole, checks its SHA-256, loads
 it and slices it with its shard (`WeightLoader(store, patch).WithSlices`, as patched tensors already
-were). amql-server has no weight patches: a model's adapters are Entail programs that run on the
-coordinator over tokens and logits, so a distributed model runs them as a local one does.
+were). `TpClusterOptions.Patch` is the same with a patch held in memory: amql-server's LoRA adapters,
+composed (`ModelHost.DistributedLoraPatch`, decided on the coordinator before the cluster forms: a
+target the live merge cannot hold, a quantised one, is refused before any node is asked).
+
+**On the wire** (`TpPatchWire`) a patch composed from LoRAs (`WeightPatch.Factors`) goes as their
+low-rank factors, `amql-lora-set-v1` (each update's A and B, scale and weight, in the order they were
+added), not as its dense deltas (rows × cols f32 per target, most of a model's bytes for a LoRA over
+every projection); the node composes the same patch from them (`LoraAdapter.ComposeUpdates` sums
+each tensor in the same order, so bit for bit). Any other patch goes as an `amql-patch-v1` file, which
+now records `keep_stored_precision`: a LoRA's patch keeps a BF16 matrix BF16 on the device (rounded
+after the delta, as a PEFT merge in BF16), and a slice of one is now held so too (it was widened to
+f32), element for element the single engine's bits; the planner counts it at its stored bytes.
+
+**Changed while the model serves** (amql-server's `PUT`/`DELETE …/adapters/{name}` of a LoRA;
+`GpuEngine.ShardPatch.cs`). Two steps, so no pass mixes old and new weights across nodes:
+
+1. *Prepare* (`PrepareClusterPatch`, outside the device turn). The coordinator builds the buffers its
+   change touches beside its serving weights (the targeted path of a local LoRA change, now open to a
+   shard: the build's recorded scopes are rebuilt with the new patch read through the shard's slices),
+   or, when that cannot be placed with certainty, its whole shard staged beside. It then asks every
+   worker (`TpCallKind.PatchPrepare`, a question like a page's: answered or declined) with the patch's
+   bytes after the operation in `PatchChunk` messages; each worker builds its own part the same way
+   from its own container and holds it. A node that cannot (a buffer would change form, no room)
+   declines without changing anything; the coordinator then has every node let its part go
+   (`PatchDrop`) and the old weights serve on.
+2. *Apply* (`ApplyClusterPatch`, in the coordinator's device turn). Between passes: the links are held
+   (`ITpCoordinatorLinks.Between`: a pass under way is waited for, the device lock let go meanwhile,
+   and none begins), the coordinator copies its buffers in, then sends `PatchApply`, which every
+   worker runs before any later operation, and waits for every acknowledgement. Only device-to-device
+   copies run here; a node whose copy fails fails the cluster (it holds a mix), as a failed in-place
+   copy fails a local model, and the model is formed again.
+
+A worker runs one operation at a time, so the model's passes wait while the workers build (the
+coordinator holds the links for the question; the reply timeout bounds it). A container update of a
+distributed model is still not sent to the nodes: amql-server reloads it.
 
 ### Captured segments
 

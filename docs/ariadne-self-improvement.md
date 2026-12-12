@@ -357,6 +357,52 @@ Only on request, never at load: a restarted head must not wipe its peers. Adapte
 `nodes` of `POST /amql/update` when the body gives none. The peer client lives in
 `src/Amql.Server/AdapterPeers.cs`, its HTTP sending behind a handler seam (`ServerSettings.PeerHandler`) so
 tests can stand two in-process servers side by side.
+### S12. A LoRA on a model spread across nodes
+
+A distributed model takes LoRAs as a local one does, at load and while it serves; each node's shard computes
+with the LoRA merged in.
+
+**At load** (`"loras"`): the coordinator reads the LoRAs, checks them against the container and composes them
+into one weight patch before the cluster forms (`ModelHost.DistributedLoraPatch`). A target held quantised is
+refused there, as for a hot LoRA (S10), before any node is asked: the model waits, refused, with the reason in
+its `cluster.last_error`. The cluster is formed under the patch: the coordinator's shard is built under it and
+the patch goes to every node at the join, as the LoRAs' low-rank factors (`amql-lora-set-v1`); each node
+composes the same patch from them, bit for bit, and slices it with its shard. A BF16 slice stays BF16 with the
+update added and rounded, as on one engine. The fingerprint includes the LoRAs as for a local model.
+
+**While it serves** (`PUT`/`DELETE …/adapters/{name}` of a LoRA): in place, no reload; `lora_fixed` is null.
+Two steps: every node builds the buffers it changes beside its serving weights (only the touched buffers, else
+its whole shard staged; a node that cannot declines and every node keeps the old weights, 409
+`adapters_fixed`), then all of them copy their buffers in between the same two passes, in the coordinator's
+device turn, so no pass runs some nodes on the old weights and some on the new. `weights.mode` is `patched` or
+`staged` (summed over the nodes; `not_patched` names a node that staged and why). The fingerprint is published
+in that device turn. While the workers build, the model's passes wait. A container update of a distributed model
+is still not sent to the nodes: it reloads (`WeightSwapRefusal` says so).
+
+**Entail adapters** on a distributed model run on the coordinator over tokens and logits; nothing goes to the
+nodes. `entail_fixed` is null for a batched distributed model, and `PUT`/`DELETE` work as for a local one.
+
+**Checked** (RTX 5090, two in-process nodes over loopback TCP on the one GPU, tiny fixtures, 2026-12-12):
+
+- Formed with a LoRA over q, o, up and down of every layer: the logits equal the single engine's under the same
+  LoRA (within 2e-3 of the largest logit, the distributed tests' tolerance).
+- Put in while serving: both nodes `patched`; the logits are the single engine's under the LoRA. Taken out: the
+  base logits bit for bit. A prepared change let go changes nothing.
+- Passes run on one thread while another puts the LoRA in and takes it out six times: every pass's logits are
+  the base's or the LoRA's, never a mix.
+- Over HTTP, two servers spreading one model: a LoRA at load, and a LoRA put in and taken out while it serves,
+  give a local server's greedy replies with that LoRA, and its fingerprint; after the removal, the plain replies
+  and the first fingerprint. An Entail adapter (one that rules out a token said three times running) put in and
+  taken out: the replies change and equal a local server's with that adapter, the fingerprint changes, and both
+  return after the removal.
+- On the CPU: the factors on the wire compose the same patch bit for bit; a distributed model given a LoRA on an
+  F16-held target is refused before the backend is asked.
+
+Not checked: two real machines (RDMA or TCP between hosts: the change's setting-up messages run on the join's
+channel while the model serves, only tried over loopback); a staged change on a distributed model; Entail
+adapters with a drafter on a distributed model (the fixture has none: speculation and the adapters' rewind run
+on the coordinator in the same code as a local model's, so this rests on that); paged-out states across a LoRA
+change on a distributed model; a production-size model.
 
 ## Questions Ariadne needs answered first
 
@@ -386,11 +432,14 @@ Answered under each, with how it was checked; full detail in `docs/ariadne-self-
 2. **A model spread across nodes** takes no LoRA today. Is that model one? Entail adapters run on the
    coordinator, so they are unaffected: confirm.
 
-   Answer: a distributed model takes no LoRA — refused at load and while serving (`lora_fixed` non-null).
-   Whether the production model is distributed is a live check, not observable from this worktree:
-   `GET /v1/models/{id}` (its `cluster` field) or the manager's instance configuration. Entail adapters run on
-   the coordinator beside the model, over its tokens and logits, loaded regardless of distribution —
-   confirmed. See the answers file, Q2.
+   Answer: a distributed model now takes LoRAs, at load and while it serves (S12): the coordinator composes
+   them and every node's shard is built or changed under them, in place, all nodes switching between the same
+   two passes; `lora_fixed` is null. A quantised target is refused before the cluster forms. Whether the
+   production model is distributed is a live check, not observable from this worktree: `GET /v1/models/{id}`
+   (its `cluster` field) or the manager's instance configuration. Entail adapters run on the coordinator
+   beside the model, over its tokens and logits; added and taken out while a distributed model serves, they
+   change its replies as on a local server and the fingerprint changes and returns (tested on two servers on
+   one GPU; with a drafter, untested). See S12 and the answers file, Q2.
 3. **Entail with the drafter.** `entail-adapter.md` lists roll-back under speculative decoding as not built;
    the changelog says adapters now rewind drafts. Which is current?
 
@@ -422,7 +471,8 @@ Answered under each, with how it was checked; full detail in `docs/ariadne-self-
 | S8 | built (CPU-tested) | `as` is a new container name, else a staged update; per-model atomicity with `model_states` (the commit answer keeps `models` out, as before, so older clients read it unchanged); per-model `effective_weights`; `effective_weights_unchanged` true/false/null; quantised targets refused 400 `fold_refused`. 7ff6989, 8b79a7d, c311b21 |
 | S9 | built (CPU-tested) | `.retained.json`; `retained_until` in the listing; `revert_to` with `drop_adapters` or a whole `adapters` list. 363dd53 |
 | S10 | built (checked on the GPU, production model) | Shared-expert down-projection stays BF16 through `quantise`; 409 `lora_target_format` on a quantised target; patched-buffer swap (`weights.mode`); `--weights stored`. 3acd81f, 26a534f, 036040b, 1db751e, ac798ae |
-| S11 | built (not yet tested) | `--peers`/`AMQL_PEERS`/`"peers"` in `--config`; `container` on the model listings; PUT/DELETE repeated with `?peers=none`, per-peer states in `peers`; `POST …/adapters/sync` on request only; peers as the default update `nodes`. |
+| S11 | built (CPU-tested against a fake peer; two-server tests not yet run) | `--peers`/`AMQL_PEERS`/`"peers"` in `--config`; `container` on the model listings; PUT/DELETE repeated with `?peers=none`, per-peer states in `peers`; `POST …/adapters/sync` on request only; peers as the default update `nodes`. |
+| S12 | built (GPU-tested on loopback, tiny fixtures; not on two machines) | LoRAs on a distributed model at load (composed on the coordinator, sent as factors) and while serving (prepare on every node, apply between two passes); `lora_fixed` null; container update still reloads; Entail adapters tested on a distributed model. 1cda54e, 65201e5, a20c008 |
 | Q2–Q4 | answered | |
 
 ## Coordination

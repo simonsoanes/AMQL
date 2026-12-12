@@ -155,13 +155,15 @@ S10, gap named)
   change. Memory cost had it been chosen: only the A/B factors plus per-token low-rank compute, no full
   `rows×cols` delta tensor and no BF16 upgrade of the base. (read; updated for S10)
 
-### Q2. A model spread across nodes takes no LoRA — is the production model one?
+### Q2. A model spread across nodes takes no LoRA — is the production model one? (it takes them now: S12)
 
-**Where the refusal is.** At load: `ModelHost.Load` throws "LoRA adapters are not added to a model that runs
-across nodes" when `distributed && loras.Count > 0` (`ModelHost.cs:142-145`). While serving:
-`WeightSwapRefusal` = "it runs across nodes" when `Distributed` (`ModelHost.cs:436`), and the engine's
-`WeightRefreshRefusal` = "a node of a distributed model (its slices are the cluster's)" when `_shard is not null`
-(`GpuEngine.Refresh.cs:46`). So `lora_fixed` is non-null for any distributed model. (read)
+**Superseded by S12 (2026-12-12): a distributed model now takes LoRAs.** At load the coordinator composes them
+(`ModelHost.DistributedLoraPatch`, a quantised target refused before the cluster forms) and every node's shard is
+built under the patch; while serving, `lora_fixed` is null and a change goes to every node in place, all of them
+switching between the same two passes (`GpuEngine.ShardPatch.cs`). A container update of a distributed model
+still reloads. What follows was the state when this was first answered: `ModelHost.Load` refused LoRAs on a
+distributed model, and `WeightSwapRefusal` ("it runs across nodes") and the engine's `WeightRefreshRefusal` (a
+shard) made `lora_fixed` non-null. (tested: see S12)
 
 **Is production distributed? Cannot see production — here is what decides it and what to check.** A model is
 distributed iff it has a cluster spec: `ConfiguredModel.Distribution` / `ClusterSpec` (`ServerConfig.cs:24-25`),
@@ -175,7 +177,9 @@ it on the coordinator, over its tokens and logits, as for a local model; nothing
 distributed model supports them, batched per request as usual" (`docs/server.md:375-378`). They are loaded in
 `LoadEngines` regardless of `distributed` (`ModelHost.cs:375-381`), and `EntailChangeRefusal` is null whenever
 the generator has a live set (`ModelHost.Adapters.cs:100-104`), which a batched coordinator does. They are not
-weight patches, so the distributed weight-swap refusal does not touch them. (read)
+weight patches, so the distributed weight-swap refusal does not touch them. (read) Since tested (S12): an Entail adapter put into and
+taken out of a model spread over two servers changes its replies as on a local server with that adapter, and the
+fingerprint changes and returns; with a drafter, not tested.
 
 ### Q3. Entail with the drafter — which is current?
 
