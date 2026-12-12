@@ -206,7 +206,7 @@ public sealed class ContainerFoldRouteTests : IDisposable
         Assert.True(status == HttpStatusCode.Created, fold.ToJsonString());
         var (committed, answer) = await Post(s, "/amql/containers/base/commit", Commit(fold, "facts", "maths"));
         Assert.True(committed == HttpStatusCode.Created, answer.ToJsonString());
-        var state = Assert.Single(answer["models"]!.AsArray())!.AsObject();
+        var state = Assert.Single(answer["model_states"]!.AsArray())!.AsObject();
         Assert.Equal("m", (string?)state["model"]);
         Assert.Equal("changed", (string?)state["state"]);
     }

@@ -243,7 +243,7 @@ baked container plus the still-loaded adapter applies the change twice. The upda
 their weights change. Each name must be one a served model runs, and the commit must be an update of a served
 container (400 otherwise, before anything moves). The guarantee is **per model**: its weights and adapter lists
 change together or not at all; across models it is not all-or-nothing (reloads go first, together and
-rollback-able; in-place swaps last). The answer's `models: [{model, state, detail?}]` says, per model,
+rollback-able; in-place swaps last). The answer's `model_states: [{model, state, detail?}]` says, per model,
 `changed` / `reverted` / `failed`.
 
 The answer also gives `effective_weights: [{model, unchanged, device, managed, first_difference}]` per model
@@ -273,7 +273,7 @@ after the revert, in order (not both): each name is, in turn, a LoRA the model r
 Entail adapter version `n` carries, one the model runs now, one another version carries (newest first), or a
 LoRA folded into a version (its `"folded"` record's path and weight, while that folder is there); else 400
 `adapter_not_found`, before anything moves. The answer (200) is `{name, path, version, bytes, files, swapped,
-reloaded, outage_ms, dropped_adapters, effective_weights, effective_weights_unchanged, models}` — the same
+reloaded, outage_ms, dropped_adapters, effective_weights, effective_weights_unchanged, model_states}` — the same
 fields as an update's commit, plus the `version` gone back to.
 
 ### S10. A hot LoRA on a 4-bit container
@@ -390,7 +390,7 @@ Answered under each, with how it was checked; full detail in `docs/ariadne-self-
 | S5 | built (CPU-tested) | Weight 1 only; `trained_over` in `adapter_config.json`; `--weights f32\|stored`. 10e6c65, 681794d, 5d440ea |
 | S6 | answered, no code | Second id is a full independent load; sharing not built; see the answers file. |
 | S7 | built (CPU-tested; checked on the GPU, production model) | A change of an adapter given by its folder must be named as the folder is (400 `invalid_adapter` otherwise). `within_s` default 30 s, capped at 300 s (clamped); other `when` values 400; timeout changes nothing. 0aa2160 |
-| S8 | built (CPU-tested) | `as` is a new container name, else a staged update; per-model atomicity with `models` states; per-model `effective_weights`; `effective_weights_unchanged` true/false/null; quantised targets refused 400 `fold_refused`. 7ff6989, 8b79a7d, c311b21 |
+| S8 | built (CPU-tested) | `as` is a new container name, else a staged update; per-model atomicity with `model_states` (the commit answer keeps `models` out, as before, so older clients read it unchanged); per-model `effective_weights`; `effective_weights_unchanged` true/false/null; quantised targets refused 400 `fold_refused`. 7ff6989, 8b79a7d, c311b21 |
 | S9 | built (CPU-tested) | `.retained.json`; `retained_until` in the listing; `revert_to` with `drop_adapters` or a whole `adapters` list. 363dd53 |
 | S10 | built (checked on the GPU, production model) | Shared-expert down-projection stays BF16 through `quantise`; 409 `lora_target_format` on a quantised target; patched-buffer swap (`weights.mode`); `--weights stored`. 3acd81f, 26a534f, 036040b, 1db751e, ac798ae |
 | Q2–Q4 | answered | |

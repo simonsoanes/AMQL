@@ -431,7 +431,7 @@ internal static partial class ModelStoreRoutes
                 ["dropped_adapters"] = new JsonArray(drop.Select(d => (JsonNode?)d).ToArray()),
                 ["effective_weights"] = applied.Effective,
                 ["effective_weights_unchanged"] = EffectiveUnchanged(applied.Effective),
-                ["models"] = applied.States,   // per model: changed / reverted / failed (the guarantee is per model)
+                ["model_states"] = applied.States,   // per model: changed / reverted / failed (the guarantee is per model)
             }, Json, statusCode: 200);
         }
         finally

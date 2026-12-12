@@ -216,7 +216,7 @@ The guarantee is **per model**: a model's weights and its adapter lists change t
 models of one commit it is not all-or-nothing — an in-place swap cannot be rolled back once it has happened. The
 models that need a reload go first (together, and a failure rolls every one back before any swap, so that common
 case is all-or-nothing); the in-place swaps go last. A swap that fails leaves that model on its old weights and tries
-a reload of it alone; if that too fails the model stays on its old files. The answer's `models: [{model, state,
+a reload of it alone; if that too fails the model stays on its old files. The answer's `model_states: [{model, state,
 detail?}]` says, per model, `changed` / `reverted` / `failed`, so a partial result is reported truthfully rather than
 as a bare error (`revert_to` reports the same).
 
