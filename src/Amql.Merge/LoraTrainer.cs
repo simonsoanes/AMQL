@@ -122,6 +122,13 @@ public sealed record LoraTrainReport(
 /// once per example and cached; each step runs only the layers from there up,
 /// and the head only on the rows that predict the completion.
 /// </para>
+/// <para>
+/// LoRAs to train over (<c>over</c>) are frozen and enter the forward pass as
+/// serving puts them in: <see cref="LoraAdapter.Compose"/> at weight 1, added
+/// to the stored weights as the runtime loads them. Every weight the trainer
+/// reads comes from that runtime, so the backward pass is the same formula
+/// over those weights, and nothing is ever written back to them.
+/// </para>
 /// </summary>
 public static class LoraTrainer
 {
@@ -132,12 +139,14 @@ public static class LoraTrainer
         IReadOnlyList<LoraExample> eval,
         LoraTrainOptions options,
         Action<object> log,
-        IReadOnlyList<LoraExample>? anchors = null)
+        IReadOnlyList<LoraExample>? anchors = null,
+        IReadOnlyList<LoraAdapter>? over = null)
     {
         if (train.Count == 0)
             throw new MergeException("LoRA training needs at least one example");
 
         using var store = container.CreateOperandStore();
+        var overPatch = OverPatch(over, store);
         var plan = Planner.Plan(container, componentId, store);
         if (plan.Output is not { } output)
             throw new MergeException($"component '{componentId}' has no output head");
@@ -173,20 +182,27 @@ public static class LoraTrainer
             };
         }).ToList();
 
-        // The device engine has no seams to add a LoRA through, so the session runs the
-        // managed path. That path's GEMMs go to the GPU whenever CUDA is on (no --cpu):
-        // the base weights stay frozen and the LoRA runs beside them as its own f32
-        // low-rank path, so their device copies, f16 or not, never go stale.
-        var session = new DecodeSession(plan, store, workingSet: WeightWorkingSet.ResidentF32) { AllowGpuEngine = false };
+        var session = OpenSession(plan, store, overPatch, loras);
         var rt = session.Runtime;
         var notes = new List<string>();
         int first = layerIds[0];
-        var byLayer = loras.ToDictionary(l => l.Layer);
-        rt.FfnAdapter = (layer, hf) =>
-            byLayer.TryGetValue(layer, out var l) ? LoraPath(rt, plan.Layers[layer].Ffn!.Dense!, l, hf) : null;
         log(new { kind = "device", gpu = CudaShim.Enabled, note = CudaShim.Enabled
             ? "managed path, GEMMs on the GPU; the LoRA path in f32"
             : "managed path on the CPU" });
+        if (over is { Count: > 0 })
+        {
+            log(new { kind = "over", loras = over.Select(o => new { o.Name, o.Dir, targets = o.Targets.Select(t => t.Key).ToArray() }).ToArray() });
+            notes.Add($"trained over {string.Join(", ", over.Select(o => o.Name))}, each at weight 1, merged into the weights as serving merges them");
+        }
+        // Every tensor an over-LoRA updates must be one the forward pass reads; one it never
+        // reads would be left out of training without a word. Checked on the first evaluation.
+        var read = new HashSet<string>(StringComparer.Ordinal);
+        if (overPatch is not null)
+            rt.Weights.LoadTrace = (objectId, tensor, _, _) =>
+            {
+                lock (read)
+                    read.Add(objectId + "/" + tensor);
+            };
 
         // The LoRA path reads A and B as they are, so there is nothing to apply.
         static void Apply()
@@ -216,6 +232,15 @@ public static class LoraTrainer
             int viewCount = options.BatchSize > 0 ? Math.Min(64, train.Count) : train.Count;
             var trainBefore = Evaluate(session, train.Take(viewCount).ToList(), trainCache.Take(viewCount).ToList(), first, options);
             var evalBefore = Evaluate(session, eval, evalCache, first, options);
+            if (overPatch is not null)
+            {
+                // The prefix ran the layers below the first LoRA layer, the evaluation the rest and the head.
+                rt.Weights.LoadTrace = null;
+                var unread = overPatch.Entries.Select(e => e.Key).Where(k => !read.Contains(k)).ToList();
+                if (unread.Count > 0)
+                    throw new MergeException("--over: the forward pass never reads " + string.Join(", ", unread) +
+                        ", so training cannot include that update (" + string.Join(", ", over!.Where(o => o.Targets.Any(t => unread.Contains(t.Key))).Select(o => o.Name)) + ")");
+            }
             LogEval(log, 0, "train", trainBefore);
             LogEval(log, 0, "eval", evalBefore);
 
@@ -353,6 +378,42 @@ public static class LoraTrainer
         }
     }
 
+    /// <summary>The frozen LoRAs as serving composes them (<see cref="LoraAdapter.Compose"/>, each at weight 1,
+    /// summed where they update the same tensor); null when there are none.</summary>
+    internal static WeightPatch? OverPatch(IReadOnlyList<LoraAdapter>? over, OperandStore store)
+    {
+        if (over is not { Count: > 0 })
+            return null;
+        foreach (var o in over)
+        {
+            try
+            {
+                o.ValidateAgainst(store);
+            }
+            catch (InvalidDataException e)
+            {
+                throw new MergeException($"--over {o.Dir}: {e.Message}");
+            }
+        }
+        return LoraAdapter.Compose(over.Select(o => (o, 1.0)).ToList());
+    }
+
+    /// <summary>The managed session the trainer runs: the stored weights with <paramref name="over"/> added as
+    /// the runtime loads them, and each trained LoRA as its own f32 path beside its down-projection.</summary>
+    internal static DecodeSession OpenSession(ComponentOpPlan plan, OperandStore store, WeightPatch? over, IReadOnlyList<LoraLayer> loras)
+    {
+        // The device engine has no seams to add a LoRA through, so the session runs the
+        // managed path. That path's GEMMs go to the GPU whenever CUDA is on (no --cpu):
+        // the base weights stay frozen and the LoRA runs beside them as its own f32
+        // low-rank path, so their device copies, f16 or not, never go stale.
+        var session = new DecodeSession(plan, store, over, WeightWorkingSet.ResidentF32) { AllowGpuEngine = false };
+        var rt = session.Runtime;
+        var byLayer = loras.ToDictionary(l => l.Layer);
+        rt.FfnAdapter = (layer, hf) =>
+            byLayer.TryGetValue(layer, out var l) ? LoraPath(rt, plan.Layers[layer].Ffn!.Dense!, l, hf) : null;
+        return session;
+    }
+
     private static void LogEval(Action<object> log, int step, string set, List<LoraEvalCase> cases) =>
         log(new
         {
@@ -412,7 +473,7 @@ public static class LoraTrainer
 
     /// <summary>Summed cross-entropy over the completion, and (when
     /// <paramref name="grads"/> is given) the LoRA gradients added into it.</summary>
-    private static (double Loss, int Rows) LossAndGrad(GenericRuntime rt, ComponentOpPlan plan, LoraExample e, Tensor2D prefix,
+    internal static (double Loss, int Rows) LossAndGrad(GenericRuntime rt, ComponentOpPlan plan, LoraExample e, Tensor2D prefix,
         int first, List<LoraLayer> loras, List<(float[] A, float[] B)>? grads, double weight = 1.0)
     {
         var upper = RunUpper(rt, e, prefix, first, loras.Select(l => l.Layer).ToHashSet());
