@@ -146,7 +146,7 @@ amql-cli change-tensor <container> <object> <tensor> <cell> (--set V|--add V) --
 amql-cli edit-tensor <container> <object> <tensor> (--set V|--add V|--scale F|--zero) --out <patch>
 amql-cli save-lora <patch> --out <dir> [--rank 8] [--alpha 16]
 amql-cli peft-lora <peft-dir> <container> --out <dir>     (a Hugging Face PEFT LoRA as amql-lora-v1)
-amql-cli lora-train <container> --data <train.jsonl> --out <lora-dir> [--layers 23] [--rank 8]
+amql-cli lora-train <container> --data <train.jsonl> --out <lora-dir> [--layers 23] [--rank 8] [--over <lora-dir>,…]
 amql-cli train <container> --data <file> [--data <more>…] [--data-mix] --out <run-dir> (--steps N | --epochs N)
 amql-cli train status|export|check …                     (--resume continues a run exactly)
 amql-cli export <container> --out <dir> [--patch <file>] [--quant mxfp4|ptq1|pq2] [--arch qwen4-next]

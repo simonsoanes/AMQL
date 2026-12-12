@@ -77,6 +77,22 @@ Other features of the trainer:
   head backward still run on the CPU. Making it faster needs the device engine to take the
   same seam: hand out the FFN input at the LoRA layers and add the LoRA's output, keeping
   the final residual for the backward pass.
+- **Over other LoRAs.** `--over <lora-dir>[,<lora-dir>…]` trains a further delta on top of
+  LoRAs a model already serves. They are frozen, at weight 1, and enter the forward pass as
+  the server puts them in: composed into one weight patch (`LoraAdapter.Compose`) and added
+  to the stored weights as the runtime loads them. They may update any tensor, the trained
+  down-projection included; nothing flows back into them, and the trained LoRA's gradient
+  is the same formula over the merged weights. Served beside them, the trained LoRA gives
+  the losses the run reported (a test checks this to 1e-5 on the synthetic model, on the
+  managed path). Refused: a folder that is not an `amql-lora-v1` LoRA, a target the model
+  does not have at that shape, a target the forward pass never reads, two LoRAs of one
+  folder name, and `--out` named like one of them (the server keys LoRAs by name). The
+  LoRAs are recorded as `trained_over` in `adapter_config.json` and `over` in `report.json`:
+  name, path, weight and the SHA-256 of their two files. `patch.safetensors` holds the
+  trained update alone.
+  On the device engine a merged BF16-stored matrix is rounded back to BF16 (as a PEFT merge
+  is), while training sees the f32 sum, so there served logits differ from training's by
+  that one rounding of the merged weight, as for a LoRA trained without `--over`.
 
 ```bash
 amql-cli --cpu lora-train <container> --tokenizer <dir> --data train.jsonl --eval eval.jsonl \

@@ -1375,7 +1375,8 @@ and replies already running keep the set they began with (a vote's answers keep 
 out is freed when the last reply running it ends. This needs the batch scheduler: a model served a request at a
 time (`--no-batch`, no CUDA device) has its adapters fixed at load and answers 409 `adapters_fixed`.
 
-**LoRA adapters** are `amql-lora-v1` folders, as `amql-cli lora-train` and `save-lora` write them: for each target,
+**LoRA adapters** are `amql-lora-v1` folders, as `amql-cli lora-train` (also `--over` LoRAs already served, see
+[entail-strategies.md](entail-strategies.md#training-without-autograd)) and `save-lora` write them: for each target,
 its `object_id`, `tensor_name`, `shape`, `rank`, `scale` and the `lora_A` (rank × cols) / `lora_B` (rows × rank)
 pair. The model's weights are rebuilt as the stored ones plus the sum of every LoRA's `weight · scale · B · A` (a
 weight patch over the container, which is never rewritten) and put in place between two steps, as a container
