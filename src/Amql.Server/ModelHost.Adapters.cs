@@ -42,16 +42,36 @@ public sealed partial class ModelHost
     public string Fingerprint => _fingerprint;
 
     // Recomputes the fingerprint from the container identity and the adapters now. Called at load and after
-    // every adapter or weight change; takes _loraLock reentrantly (Monitor) when called inside a LoRA change.
-    internal void Refingerprint()
+    // an Entail change; takes _loraLock reentrantly (Monitor) when called inside a LoRA change. A LoRA change
+    // and a container update publish it inside the weight swap's device turn instead (see SwapLoras).
+    internal void Refingerprint() => _fingerprint = FingerprintOf(_weightPath);
+
+    // The fingerprint for the adapters now over the container at weightPath. The identity is read defensively:
+    // a fingerprint must never fail a load, a weight swap or an adapter change.
+    private string FingerprintOf(string weightPath)
     {
         List<(string Name, string? Sha256, double Weight)> loras;
         lock (_loraLock)
         {
             loras = _loras.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)).ToList();
         }
-        _fingerprint = StateFingerprint.Of(Amql.Inference.Distributed.TpIdentity.Of(_weightPath),
-            Entails.Select(a => (a.Name, a.Sha256)), loras);
+        return StateFingerprint.Of(IdentityOf(weightPath), Entails.Select(a => (a.Name, a.Sha256)), loras);
+    }
+
+    // The container identity cluster nodes compare (TpIdentity.Of). A model whose container index is gone, or
+    // that was never read from a container folder, has identity "none/none" — the same "none" placeholder
+    // TpIdentity gives a missing file — so its fingerprint rests on its adapters alone. TpIdentity.Of throws
+    // (FileNotFound/DirectoryNotFound) reading a missing index for its graph; its existing callers keep that.
+    private static string IdentityOf(string path)
+    {
+        try
+        {
+            return Amql.Inference.Distributed.TpIdentity.Of(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return "none/none";
+        }
     }
 
     /// <summary>The LoRA adapters in the weights, with their weights, directories and file hashes.</summary>
@@ -159,8 +179,7 @@ public sealed partial class ModelHost
             {
                 next.Add((lora, weight));
             }
-            var swap = SwapLoras(store, next);
-            Refingerprint();
+            var swap = SwapLoras(store, next);   // publishes the new fingerprint as the weights apply
             return new AdapterChange("lora", name, at >= 0, swap);
         }
     }
@@ -181,8 +200,7 @@ public sealed partial class ModelHost
             }
             var next = _loras.ToList();
             next.RemoveAt(at);
-            var swap = SwapLoras(_weightStore ?? _store!, next);
-            Refingerprint();
+            var swap = SwapLoras(_weightStore ?? _store!, next);   // publishes the new fingerprint as the weights apply
             return new AdapterChange("lora", name, false, swap);
         }
     }
@@ -191,7 +209,17 @@ public sealed partial class ModelHost
     // kept only when they are (a failure leaves the old weights and the old list, or throws past a reload).
     private WeightSwap SwapLoras(OperandStore store, List<(LoraAdapter Adapter, double Weight)> next)
     {
-        var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store);
+        // The new fingerprint is published inside the swap's device turn, at the instant the weights apply.
+        // The staged swap builds the new weights beside the old (replies still run the old ones), then applies
+        // them in one device turn that holds the device gate, so the batch thread cannot step during it. The
+        // first token computed with the new weights is after that turn; publishing here (not after SwapWeights
+        // returns, when the batch thread may already have stepped) means that token's chunk carries the new
+        // value — "the new value from the chunk where it changed". Computed ahead from next, so the device turn
+        // itself does no hashing or file reads.
+        string fingerprint = StateFingerprint.Of(IdentityOf(_weightPath), Entails.Select(a => (a.Name, a.Sha256)),
+            next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
+        var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
+            () => _fingerprint = fingerprint);
         _loras = next;
         return swap;
     }

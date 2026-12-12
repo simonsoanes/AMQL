@@ -462,13 +462,18 @@ public sealed partial class ModelHost : IDisposable
             WeightSwap swap;
             lock (_loraLock)
             {
-                // The LoRAs added so far go on over the new weights (the same model, so the same shapes).
+                // The LoRAs kept go on over the new weights (the same model, so the same shapes); those named in
+                // dropLoras leave with the swap. The new container's identity and the LoRAs dropped change the
+                // fingerprint: it is published inside the swap's device turn, at the instant the weights apply,
+                // so the first token computed with them carries the new value (computed ahead, so the turn does
+                // no hashing or file reads).
                 var next = dropLoras is { Count: > 0 } ? _loras.Where(l => !dropLoras.Contains(l.Adapter.Name)).ToList() : _loras;
-                swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store);
+                string fingerprint = StateFingerprint.Of(IdentityOf(path), Entails.Select(a => (a.Name, a.Sha256)),
+                    next.Select(l => (l.Adapter.Name, l.Adapter.Sha256, l.Weight)));
+                swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
+                    () => { _weightPath = path; _fingerprint = fingerprint; });
                 _weightStore = store;
                 _loras = next;
-                _weightPath = path;
-                Refingerprint();   // the new weights (and any LoRAs dropped) change the fingerprint
             }
             lock (_swapped)
             {
@@ -2471,8 +2476,10 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Why the engine's weights cannot be swapped in place, or null.</summary>
     public string? WeightSwapRefusal => _engine.WeightRefreshRefusal;
 
-    /// <summary>Puts <paramref name="weights"/> in place of the engine's (see <see cref="ModelHost.SwapWeights"/>).</summary>
-    public WeightSwap SwapWeights(WeightLoader weights, OperandStore store)
+    /// <summary>Puts <paramref name="weights"/> in place of the engine's (see <see cref="ModelHost.SwapWeights"/>).
+    /// <paramref name="applied"/> runs inside the device turn at the instant the weights apply (the batch thread
+    /// cannot step during it), so a caller can publish the new state fingerprint atomically with the weights.</summary>
+    public WeightSwap SwapWeights(WeightLoader weights, OperandStore store, Action? applied = null)
     {
         GpuEngine.StagedWeights? staged = null;
         string? why = null;
@@ -2504,6 +2511,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 var took = staged is not null ? _engine.ApplyWeights(staged) : _engine.OverwriteWeights(weights);
                 _engine.RefreshVision(store);
                 _weightsChanged = true;
+                applied?.Invoke();   // the new fingerprint, published before the batch thread can step with the new weights
                 return took;
             });
             return new WeightSwap(staged is not null ? "staged" : "overwritten", staged?.Built ?? held, held, why);

@@ -29,15 +29,29 @@ public static class AdapterFiles
             .OrderBy(f => f.Rel, StringComparer.Ordinal)
             .ToList();
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var (rel, full) in files)
+        // A LoRA's safetensors can be hundreds of MB: stream each file through a pooled 1 MiB buffer rather
+        // than reading it whole. The framing (and so the hash) is the same: path, 0, length, then the bytes.
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(1 << 20);
+        try
         {
-            sha.AppendData(Encoding.UTF8.GetBytes(rel));
-            sha.AppendData(new byte[] { 0 });
-            byte[] data = File.ReadAllBytes(full);
-            byte[] len = new byte[8];
-            BinaryPrimitives.WriteInt64LittleEndian(len, data.LongLength);
-            sha.AppendData(len);
-            sha.AppendData(data);
+            foreach (var (rel, full) in files)
+            {
+                sha.AppendData(Encoding.UTF8.GetBytes(rel));
+                sha.AppendData(new byte[] { 0 });
+                using var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+                byte[] len = new byte[8];
+                BinaryPrimitives.WriteInt64LittleEndian(len, stream.Length);
+                sha.AppendData(len);
+                int read;
+                while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    sha.AppendData(buffer, 0, read);
+                }
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
