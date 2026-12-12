@@ -540,23 +540,7 @@ public sealed partial class TpNode : IAsyncDisposable
         {
             throw new TpException("the weight patch arrived damaged (its hash differs from the coordinator's)");
         }
-        string file = Path.Combine(Path.GetTempPath(), $"amql-tp-patch-{Guid.NewGuid():N}.safetensors");
-        try
-        {
-            File.WriteAllBytes(file, bytes);
-            return WeightPatch.Load(file);   // read whole: nothing maps the file after
-        }
-        finally
-        {
-            try
-            {
-                File.Delete(file);
-            }
-            catch (IOException)
-            {
-                // Left in the temp folder.
-            }
-        }
+        return TpPatchWire.Decode(bytes);
     }
 
     /// <summary>The keys a coordinator may prove now, by name.</summary>

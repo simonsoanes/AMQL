@@ -59,6 +59,11 @@ public sealed class TpClusterOptions
     /// by its hash, and each node slices it with its shard.</summary>
     public string? PatchPath { get; init; }
 
+    /// <summary>A weight patch held in memory to run the model under, in place of <see cref="PatchPath"/> (amql-server:
+    /// its LoRA adapters, composed). Sent as <see cref="PatchPath"/>'s file is, in the form <see cref="TpPatchWire"/>
+    /// gives it (a patch composed from LoRAs goes as their low-rank factors).</summary>
+    public WeightPatch? Patch { get; init; }
+
     /// <summary>The host's device lock (amql-server's): given up around every wait on a link.
     /// Null on the command line, where nothing else shares the device.</summary>
     public TpDeviceGate? DeviceGate { get; init; }
@@ -193,7 +198,8 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// The bytes a tensor takes on the device, as the planner counts them: raw 4-bit tensors
-    /// as stored (elements and block scales); BF16 as stored, unless a patch widens it; every
+    /// as stored (elements and block scales); BF16 as stored, unless a patch widens it (one that keeps the
+    /// stored precision, a LoRA's, does not); every
     /// other form (f32, F16, FP8, a patched tensor) as f32, which is how the engine uploads it
     /// (an FP8 matrix of N elements takes 4N bytes there, not N).
     /// </summary>
@@ -216,7 +222,9 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             {
                 elements *= d;
             }
-            return dtype == Amql.Safetensors.Dtype.BF16 && !patched && ResidentBf16 ? elements * 2 : elements * 4;
+            // A keep-precision patch (a LoRA's) leaves a BF16 matrix BF16 on the device (WeightPatch.KeepStoredPrecision).
+            bool widened = patched && !patch!.KeepStoredPrecision;
+            return dtype == Amql.Safetensors.Dtype.BF16 && !widened && ResidentBf16 ? elements * 2 : elements * 4;
         }
         catch (ContainerException)
         {
@@ -263,7 +271,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
     {
         using var container = Vindex3Container.Open(containerPath, EffectiveContext(options) ?? ContextExtension.AsTrained);
         using var store = container.CreateOperandStore();
-        var patch = options.PatchPath is { } p ? WeightPatch.Load(p) : null;
+        var patch = options.Patch ?? (options.PatchPath is { } p ? WeightPatch.Load(p) : null);
         var full = Planner.Plan(container, options.Component, store);
         var connected = await ConnectAllAsync(containerPath, options, peers, key, ct).ConfigureAwait(false);
         try
@@ -302,8 +310,13 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         try
         {
             store = container.CreateOperandStore();
-            byte[]? patchBytes = options.PatchPath is { } patchPath ? await File.ReadAllBytesAsync(patchPath, ct).ConfigureAwait(false) : null;
-            var patch = options.PatchPath is { } path ? WeightPatch.Load(path) : null;
+            if (options.Patch is not null && options.PatchPath is not null)
+            {
+                throw new ArgumentException("a cluster runs under one weight patch: a file or one in memory, not both", nameof(options));
+            }
+            byte[]? patchBytes = options.Patch is { } held ? TpPatchWire.Encode(held)
+                : options.PatchPath is { } patchPath ? await File.ReadAllBytesAsync(patchPath, ct).ConfigureAwait(false) : null;
+            var patch = options.Patch ?? (options.PatchPath is { } path ? WeightPatch.Load(path) : null);
             var full = Planner.Plan(container, options.Component, store);
             if (GpuEngine.Unsupported(full) is { } why)
             {

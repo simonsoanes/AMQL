@@ -453,6 +453,56 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         Assert.Single(backend.Formed);
     }
 
+    /// <summary>A distributed model's LoRAs are composed and checked on this host before its cluster forms, and the
+    /// cluster is formed under their patch; a LoRA whose target is held quantised is refused before any node is asked.</summary>
+    [Fact]
+    public async Task A_Distributed_Model_Is_Formed_Under_Its_Loras_And_A_Quantised_Target_Is_Refused_Before_Any_Node_Is_Asked()
+    {
+        using var dir = new TempDir();
+        List<(string, string, long, long)> targets;
+        using (var container = Vindex3Container.Open(_c.Lm))
+        using (var store = container.CreateOperandStore())
+        {
+            targets = AdapterHotSwapTests.Targets(Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, store), store);
+        }
+        string loraDir = AdapterHotSwapTests.WriteLora(Path.Combine(dir.Path, "facts"), targets, 1.0, 5);
+        var backend = new FakeBackend();
+        var keys = new ClusterKeyRing();
+        keys.Set(new ClusterKey(ClusterKeyRing.DefaultName, "secret"));
+        await using var s = await Start(new ModelRegistry(new CountingLoader(), backend, keys));
+        string loras = $$""", "loras": [{{JsonSerializer.Serialize(loraDir)}}]""";
+
+        var (status, _) = await s.Send(HttpMethod.Put, "/v1/models/lm",
+            Put(_c.Lm, $$"""{{loras}}, "cluster": {"nodes": ["10.0.0.2:7100"]}, "load": true"""));
+        Assert.Equal(HttpStatusCode.Created, status);
+        Assert.Equal("loaded", await s.State("lm"));
+        var formed = Assert.Single(backend.Formed);
+        var patch = formed.Request.Patch;
+        Assert.NotNull(patch);
+        Assert.True(patch!.KeepStoredPrecision);
+        Assert.Empty(WeightPatch.ChangedBetween(patch, LoraAdapter.Compose([(LoraAdapter.Load(loraDir), 1.0)])));
+        var host = s.Registry.Find("lm")!.Host!;
+        Assert.Equal("facts", Assert.Single(host.Loras).Name);
+
+        // The same model without the LoRA: another fingerprint, and no patch.
+        await s.Send(HttpMethod.Put, "/v1/models/bare", Put(_c.Lm, """, "cluster": {"nodes": ["10.0.0.2:7100"]}, "load": true"""));
+        Assert.Null(backend.Formed[1].Request.Patch);
+        Assert.NotEqual(s.Registry.Find("bare")!.Host!.Fingerprint, host.Fingerprint);
+
+        // Its down projections held as F16: the LoRA cannot go in, and no node is asked.
+        string f16 = Path.Combine(dir.Path, "f16");
+        AdapterHotSwapTests.CopyDownProjAsF16(_c.Lm, f16);
+        int attempts = backend.Attempts;
+        await s.Send(HttpMethod.Put, "/v1/models/q", Put(f16, $$"""{{loras}}, "cluster": {"nodes": ["10.0.0.2:7100"]}, "load": true"""));
+        var model = s.Registry.Find("q")!;
+        await Until(() => model.State == ModelState.Waiting, "waiting");
+        Assert.True(model.ClusterRefused);
+        var body = (await s.Send(HttpMethod.Get, "/v1/models/q")).Body;
+        Assert.Contains("F16", body["cluster"]!["last_error"]!.GetValue<string>());
+        Assert.Equal(attempts, backend.Attempts);
+        Assert.Equal(2, backend.Formed.Count);
+    }
+
     private static async Task Until(Func<bool> done, string what, int ms = 10_000)
     {
         for (int waited = 0; !done(); waited += 20)

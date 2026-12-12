@@ -140,6 +140,7 @@ public sealed class TpClusterBackend : IClusterBackend
             Lineage = request.Lineage,
             Log = line => Log($"{request.ModelId}: {line.TrimEnd()}"),
             PageRoot = PageRoot,
+            Patch = request.Patch,
         };
         long planned = request.PlannedContext ?? ModelContext(request.ContainerPath, request.Context);
         TpCluster cluster;
@@ -327,7 +328,9 @@ internal sealed class TpDistributedModel : IDistributedModel
 
     public DecodeSession CreateSession(ComponentOpPlan plan, OperandStore store)
     {
-        var session = new DecodeSession(plan, store);
+        // Under the cluster's patch (its LoRAs), as a local model's session is under its own: what the session reads
+        // itself goes through it, and a LoRA change builds its loader from this one's.
+        var session = new DecodeSession(plan, store, _cluster.Patch);
         session.UseDeviceEngine(_cluster.Engine, owns: false);   // the cluster owns it, and frees it at release
         return session;
     }

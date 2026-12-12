@@ -134,16 +134,14 @@ public sealed partial class ModelHost : IDisposable
     /// <param name="sessions">Opens the session a planned component runs on; null opens the local one
     /// (<c>new DecodeSession(plan, store)</c>). A distributed model passes its cluster's
     /// (<see cref="IDistributedModel.CreateSession"/>).</param>
-    /// <param name="loras">LoRA adapters added to the weights as they are built (<see cref="LoraAdapter"/>).</param>
+    /// <param name="loras">LoRA adapters added to the weights as they are built (<see cref="LoraAdapter"/>). A distributed
+    /// model's cluster was formed with them already (<see cref="DistributedLoraPatch"/>): every node's shard is built
+    /// under their patch; here they are read again for the model's list and its fingerprint.</param>
     public static ModelHost Load(string id, string path, IReadOnlyList<string>? adapters = null, ModelDefaults? defaults = null, string? kvDir = null,
         ContextExtension? context = null, Func<ComponentOpPlan, OperandStore, DecodeSession>? sessions = null,
         IReadOnlyList<LoraSpec>? loras = null)
     {
         bool distributed = sessions is not null;
-        if (distributed && loras is { Count: > 0 })
-        {
-            throw new InvalidOperationException("LoRA adapters are not added to a model that runs across nodes");
-        }
         var host = LoadEngines(id, path, adapters, context, sessions, loras);
         void Log(string line) => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {id}: {line}");
         var library = host.Generator is { } g
@@ -192,6 +190,30 @@ public sealed partial class ModelHost : IDisposable
         return loaded;
     }
 
+    /// <summary>
+    /// The patch a model spread across nodes is formed under for its LoRA adapters (null for none): each read, checked
+    /// against the container (its targets at their shapes) and composed as a local model's are. Decided on the
+    /// coordinator before the cluster forms, so a LoRA that cannot go in is refused before any node loads a shard: a
+    /// target held quantised (<see cref="WeightLoader.CanMergeLive"/>) is refused here as it is for a LoRA added while a
+    /// model serves (<see cref="LoraMergeException"/>), since a distributed model's later changes go in the same way.
+    /// </summary>
+    public static WeightPatch? DistributedLoraPatch(string path, ContextExtension? context, IReadOnlyList<LoraSpec>? loraSpecs)
+    {
+        if (loraSpecs is not { Count: > 0 })
+        {
+            return null;
+        }
+        var loras = loraSpecs.Select(l => (LoraAdapter.Load(l.Path, TextGenerator.LiveAdapterName(l.Path)), l.Weight)).ToList();
+        using var container = Vindex3Container.Open(path, context);
+        using var store = container.CreateOperandStore();
+        foreach (var (lora, _) in loras)
+        {
+            lora.ValidateAgainst(store);
+            lora.ValidateLiveMerge(store);
+        }
+        return LoraAdapter.Compose(loras);
+    }
+
     /// <summary>The adapter directories it was loaded with, the kv folder and the context it was given:
     /// what loading it again needs.</summary>
     public IReadOnlyList<string> AdapterDirs => Generator?.Live is { } live ? live.Current.Select(a => a.Dir).ToArray() : _adapterDirs;
@@ -228,6 +250,10 @@ public sealed partial class ModelHost : IDisposable
                     foreach (var (lora, _) in loras)
                     {
                         lora.ValidateAgainst(check);
+                        if (sessions is not null)
+                        {
+                            lora.ValidateLiveMerge(check);   // as DistributedLoraPatch decided before the cluster formed
+                        }
                     }
                 }
                 patch = LoraAdapter.Compose(loras);

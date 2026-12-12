@@ -282,7 +282,7 @@ public sealed class AdapterHotSwapTests : IDisposable
     }
 
     /// <summary>Every dense FFN down-projection and the first layer's attention output projection, if there is one.</summary>
-    private static List<(string, string, long, long)> Targets(ComponentOpPlan plan, OperandStore store)
+    internal static List<(string, string, long, long)> Targets(ComponentOpPlan plan, OperandStore store)
     {
         var refs = plan.Layers.Select(l => l.Ffn?.Dense?.Down).OfType<OperandRef>().ToList();
         return refs.Select(r => (r.ObjectId, r.TensorName, store.TensorInfo(r.ObjectId, r.TensorName).Shape))
@@ -895,7 +895,7 @@ public sealed class AdapterHotSwapTests : IDisposable
     // ── a LoRA the live merge cannot take is refused up front (review A) ──
 
     /// <summary>A copy of a container with every down-projection re-stored as F16 (a form the live merge refuses).</summary>
-    private static void CopyDownProjAsF16(string from, string to)
+    internal static void CopyDownProjAsF16(string from, string to)
     {
         foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
         {

@@ -366,6 +366,17 @@ public sealed partial class WeightLoader
             }
         }
         ApplySlicedPatch(operand, values, fr, fc, slice);
+        if (PatchKeepsBf16(operand))
+        {
+            // Rounded back as the whole matrix is (DeviceSource): a LoRA keeps a BF16 slice BF16, element for element
+            // the bits the single engine holds, so the shard's layout is the unpatched one and a LoRA change fits it.
+            var bits = new ushort[values.LongLength];
+            for (long i = 0; i < values.LongLength; i++)
+            {
+                bits[i] = BitPattern.EncodeBf16(values[i]);
+            }
+            return (bits, null);
+        }
         return (null, values);
     }
 

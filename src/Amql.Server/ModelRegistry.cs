@@ -991,6 +991,16 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                 {
                     throw new ClusterException(NoClusterBackend.ReasonOf(Backend), lasting: true);
                 }
+                // Its LoRAs, composed and checked here before any node is asked: one that cannot go in never forms a cluster.
+                WeightPatch? loras;
+                try
+                {
+                    loras = ModelHost.DistributedLoraPatch(path, spec.Context, spec.Loras);
+                }
+                catch (Exception e) when (e is LoraMergeException or InvalidDataException or IOException or ContainerException)
+                {
+                    throw new ClusterException($"its LoRA adapters cannot be added: {e.Message}", lasting: true);
+                }
                 var key = d.ResolveKey(Keys);
                 await ProbeFirstAsync(m, d, key, path);
                 if (!background)
@@ -998,7 +1008,7 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
                     Log($"{spec.Id}: forming its cluster over {string.Join(", ", d.Nodes.Select(n => n.Address))}");
                 }
                 cluster = await Backend.FormAsync(new ClusterFormRequest(spec.Id, path, spec.Context, d.Context, d.Nodes, d.Capacity, key,
-                    ModelHost.DeviceGate) { Lineage = Lineage }, CancellationToken.None);
+                    ModelHost.DeviceGate) { Lineage = Lineage, Patch = loras }, CancellationToken.None);
                 var formed = cluster;
                 cluster.Ended += reason =>
                 {

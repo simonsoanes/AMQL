@@ -151,22 +151,32 @@ public sealed class LoraAdapter
 
     /// <summary>The weight patch that applies every adapter at its weight (dense f32 deltas, one per updated
     /// tensor, summed where adapters update the same one); null when there are none.</summary>
-    public static WeightPatch? Compose(IReadOnlyList<(LoraAdapter Adapter, double Weight)> adapters)
+    public static WeightPatch? Compose(IReadOnlyList<(LoraAdapter Adapter, double Weight)> adapters) =>
+        ComposeUpdates(adapters.SelectMany(a => a.Adapter.Targets.Select(t => (t, a.Weight))).ToList());
+
+    /// <summary>The weight patch that applies every low-rank update at its weight, in order (summed where several
+    /// update the same tensor); null when there are none. The same updates in the same order give the same patch bit
+    /// for bit (each tensor's sum is taken in that order), which is what lets a cluster's nodes compose it from the
+    /// factors alone (<see cref="WeightPatch.Factors"/>).</summary>
+    public static WeightPatch? ComposeUpdates(IReadOnlyList<(LoraTargetWeights Target, double Weight)> updates)
     {
         var deltas = new Dictionary<string, (LoraTargetWeights First, float[] Delta)>(StringComparer.Ordinal);
-        foreach (var (adapter, weight) in adapters)
+        foreach (var (t, weight) in updates)
         {
-            foreach (var t in adapter.Targets)
+            if (!deltas.TryGetValue(t.Key, out var d))
             {
-                if (!deltas.TryGetValue(t.Key, out var d))
-                {
-                    deltas[t.Key] = d = (t, new float[checked(t.Rows * t.Cols)]);
-                }
-                t.AddTo(d.Delta, weight);
+                deltas[t.Key] = d = (t, new float[checked(t.Rows * t.Cols)]);
             }
+            t.AddTo(d.Delta, weight);
         }
-        return deltas.Count == 0 ? null : WeightPatch.FromEntries(deltas.Values
+        if (deltas.Count == 0)
+        {
+            return null;
+        }
+        var patch = WeightPatch.FromEntries(deltas.Values
             .Select(d => new WeightPatchEntry(d.First.ObjectId, d.First.TensorName, [d.First.Rows, d.First.Cols], d.Delta))
             .ToList(), keepStoredPrecision: true);
+        patch.Factors = updates.ToList();
+        return patch;
     }
 }

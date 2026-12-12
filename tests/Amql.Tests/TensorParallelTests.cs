@@ -942,11 +942,17 @@ public class TensorParallelTests
         var storedRawFp4 = typeof(WeightLoader).GetMethod("StoredRawFp4",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         int compared = 0, direct = 0;
-        foreach (var (name, patched) in new[] { ("tp.bf16", false), ("tp.f32", false), ("tp.nvfp4", false), ("tp.mxfp4", false), ("tp.bf16", true), ("tp.f32", true) })
+        // A LoRA's patch keeps a BF16 matrix BF16 (rounded after the delta): a slice of it is held so too.
+        var keep = WeightPatch.FromEntries(patch.Entries, keepStoredPrecision: true);
+        foreach (var (name, under) in new[] { ("tp.bf16", 0), ("tp.f32", 0), ("tp.nvfp4", 0), ("tp.mxfp4", 0), ("tp.bf16", 1), ("tp.f32", 1), ("tp.bf16", 2) })
         {
             var op = Op(name);
-            var loader = new WeightLoader(store, patched ? patch : null);
+            var loader = new WeightLoader(store, under switch { 1 => patch, 2 => keep, _ => null });
             var whole = loader.ReadAsDevice(op, rows, cols);
+            if (under == 2)
+            {
+                Assert.NotNull(loader.DeviceValues(op, rows, cols).Bf16);
+            }
             foreach (var slice in new[] { rowRanges, colRanges })
             {
                 var cut = loader.WithSlices(new Dictionary<OperandRef, TensorSlice> { [op] = slice });
@@ -954,6 +960,10 @@ public class TensorParallelTests
                 int sr = slice.Columns ? rows : slice.Count, sc = slice.Columns ? slice.Count : cols;
                 var reads = cut.ReadAsDevice(op, sr, sc);
                 Assert.Equal(Bits(Cut(whole.Values, rows, cols, slice)), Bits(reads.Values));
+                if (under == 2)
+                {
+                    Assert.NotNull(cut.DeviceValues(op, sr, sc).Bf16);   // held as BF16, as the whole matrix is
+                }
                 if (whole.StoredBf16 is { } bits)
                 {
                     // The bytes read straight to the device: the stored bits of those rows or columns.
@@ -980,7 +990,7 @@ public class TensorParallelTests
                 compared++;
             }
         }
-        Assert.Equal(12, compared);
+        Assert.Equal(14, compared);
         Assert.True(direct > 0 || !SegmentIo.Direct, "no direct read was exercised");
 
         // Vectors: elements of the vector; a conv weight [channels, 1, taps] by its channels' taps.
@@ -1312,6 +1322,9 @@ public class TensorParallelTests
         var shape = bf16Store.ShapeOf(o.ObjectId, o.TensorName);
         var patch = WeightPatch.FromEntries([new WeightPatchEntry(o.ObjectId, o.TensorName, shape, new float[count])]);
         Assert.Equal(4 * count, TpCluster.DeviceBytes(bf16Store, patch)(o));
+        // A LoRA's patch keeps the stored precision: no wider than unpatched.
+        var keep = WeightPatch.FromEntries(patch.Entries, keepStoredPrecision: true);
+        Assert.Equal(bytesEach * count, TpCluster.DeviceBytes(bf16Store, keep)(o));
         var options = new ShardOptions { PlannedContext = 256, BytesOf = TpCluster.DeviceBytes(bf16Store) };
         var patchedOptions = new ShardOptions { PlannedContext = 256, BytesOf = TpCluster.DeviceBytes(bf16Store, patch) };
         long plain = ShardPlanner.Build(full, [long.MaxValue / 4], options).Bytes[0];

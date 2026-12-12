@@ -149,6 +149,10 @@ public sealed record ClusterFormRequest(string ModelId, string ContainerPath, Co
     /// <summary>This server's name for itself that stays the same across its restarts (<see cref="ModelRegistry.Lineage"/>):
     /// a node still holding this model's shard from the server's previous life frees it at the next join.</summary>
     public string? Lineage { get; init; }
+
+    /// <summary>The weight patch every node's shard is built under (the model's LoRA adapters, composed:
+    /// <see cref="ModelHost.DistributedLoraPatch"/>); null for none. The backend sends it to the nodes.</summary>
+    public WeightPatch? Patch { get; init; }
 }
 
 /// <summary>What a probe of one node found, without joining it (<c>POST /v1/cluster/probe</c>, and each

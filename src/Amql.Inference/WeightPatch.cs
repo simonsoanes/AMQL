@@ -38,6 +38,7 @@ public sealed class WeightPatch
     public const string PatchFormat = "amql-patch-v1";
     private const string MetadataFormat = "format";
     private const string MetadataModel = "model";
+    private const string MetadataKeep = "keep_stored_precision";
 
     private readonly Dictionary<string, WeightPatchEntry> _byKey = new(StringComparer.Ordinal);
     private static long s_nextId;
@@ -66,6 +67,13 @@ public sealed class WeightPatch
     /// PEFT merge in BF16 is), so the device's weight layout is the unpatched one and the patch can be put in and
     /// taken out in place. Off by default: a small edit is kept exactly in f32.</summary>
     public bool KeepStoredPrecision { get; init; }
+
+    /// <summary>The low-rank updates this patch is the sum of, in the order they were added (each target with the
+    /// weight its adapter was added at), when it was composed from LoRA adapters (<see cref="LoraAdapter.Compose"/>);
+    /// null otherwise. A cluster sends these to its nodes instead of the dense deltas (a LoRA's factors are a small
+    /// part of the matrices they update), and each node composes the same patch from them
+    /// (<see cref="Distributed.TpPatchWire"/>).</summary>
+    public IReadOnlyList<(LoraTargetWeights Target, double Weight)>? Factors { get; internal set; }
 
     /// <summary>
     /// The tensors whose patched values differ between <paramref name="from"/> and <paramref name="to"/> (either may
@@ -138,12 +146,14 @@ public sealed class WeightPatch
         }
 
         file.Metadata.TryGetValue(MetadataModel, out var model);
-        return new WeightPatch(entries, model);
+        return new WeightPatch(entries, model) { KeepStoredPrecision = file.Metadata.TryGetValue(MetadataKeep, out var keep) && keep == "true" };
     }
 
     /// <summary>Writes a patch file: one F32 tensor per entry, shaped like
     /// the base tensor, plus format/model metadata.</summary>
-    public static void Save(string path, IEnumerable<WeightPatchEntry> entries, string? model = null)
+    /// <param name="keepStoredPrecision">Recorded in the file (<see cref="KeepStoredPrecision"/>), so loading it gives
+    /// a patch held on the device as this one is.</param>
+    public static void Save(string path, IEnumerable<WeightPatchEntry> entries, string? model = null, bool keepStoredPrecision = false)
     {
         var list = entries.Where(e => HasNonZero(e.Delta)).ToList();
         if (list.Count == 0)
@@ -158,6 +168,10 @@ public sealed class WeightPatch
         if (model is not null)
         {
             metadata[MetadataModel] = model;
+        }
+        if (keepStoredPrecision)
+        {
+            metadata[MetadataKeep] = "true";
         }
 
         SafetensorsWriter.Write(path, list.Select(e => new TensorPayload
