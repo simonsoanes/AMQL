@@ -831,12 +831,12 @@ public sealed class AdapterHotSwapTests : IDisposable
     }
 
     /// <summary>
-    /// UNVERIFIED: not yet run on a GPU. A LoRA added and taken away over HTTP while a streamed reply is being
+    /// A LoRA added and taken away over HTTP while a streamed reply is being
     /// generated: the change takes the targeted path ("patched": only the buffers of the tensors it updates written,
     /// each target its own buffer), the reply goes on to its end, and the fingerprint changes and comes back.
     /// </summary>
     [Fact]
-    public async Task A_lora_change_rewrites_only_its_buffers_while_a_reply_streams_Gpu_Unverified()
+    public async Task A_lora_change_rewrites_only_its_buffers_while_a_reply_streams_on_the_gpu()
     {
         if (!Gpu())
         {

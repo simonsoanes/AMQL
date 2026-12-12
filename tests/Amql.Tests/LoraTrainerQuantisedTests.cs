@@ -31,11 +31,13 @@ public sealed class LoraTrainerQuantisedTests : IDisposable
 
     private string QuantisedContainer() => QuantisedContainer(_dir.Path);
 
-    /// <summary>qwen4_exp-tiny as the production model is laid out: experts and attention NVFP4 (nearest rounding),
-    /// the shared experts BF16. Written under <paramref name="root"/>.</summary>
-    internal static string QuantisedContainer(string root)
+    /// <summary>A Qwen4 fixture as the production model is laid out: experts and attention NVFP4 (nearest rounding),
+    /// the shared experts BF16. Written under <paramref name="root"/>. qwen4_exp-tiny by default; the device engine
+    /// needs <c>qwen4_exp-gdn-tiny</c>, the same model with linear-attention heads of 64 (the engine's kernels take
+    /// key heads of 64 or 128).</summary>
+    internal static string QuantisedContainer(string root, string fixture = "qwen4_exp-tiny")
     {
-        string source = Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", "qwen4_exp-tiny");
+        string source = Path.Combine(AppContext.BaseDirectory, "fixtures", "arch-zoo", fixture);
         string copy = Path.Combine(root, "bf16-checkpoint");
         Directory.CreateDirectory(copy);
         foreach (var file in Directory.EnumerateFiles(source).Where(f => Path.GetFileName(f) != "model.safetensors"))

@@ -10,7 +10,7 @@ namespace Amql.Tests;
 /// A LoRA change that rewrites only the device buffers it changes (GpuEngine.Patch.cs; docs/server.md, "LoRA
 /// adapters"). What can be shown without a device runs everywhere: which tensors two patches differ in, and that the
 /// loader tells the engine's build of every operand it is asked for. The engine tests need a GPU and are skipped
-/// without one; they are named <c>_Gpu_Unverified</c> because they have not yet run on one.
+/// without one. They build the engine over qwen4_exp-gdn-tiny, whose linear-attention heads the device kernels take.
 /// </summary>
 [Collection("gpu")]
 public sealed class LoraPatchSwapTests : IDisposable
@@ -84,7 +84,7 @@ public sealed class LoraPatchSwapTests : IDisposable
         }
     }
 
-    // ── on the GPU (not yet run) ──────────────────────────────────────
+    // ── on the GPU ────────────────────────────────────────────────────
 
     private static bool Gpu()
     {
@@ -118,19 +118,19 @@ public sealed class LoraPatchSwapTests : IDisposable
     }
 
     /// <summary>
-    /// UNVERIFIED: not yet run on a GPU. On the NVFP4 fixture with BF16 shared experts, a shared-expert LoRA put into
+    /// On the NVFP4 fixture with BF16 shared experts, a shared-expert LoRA put into
     /// a serving engine by the targeted path writes only the shared expert's down-projection buffer; afterwards every
     /// weight buffer holds exactly the bytes a fresh load with the LoRA holds and the logits are those of that load bit
     /// for bit; taking it out gives back the first engine's buffers and logits bit for bit.
     /// </summary>
     [Fact]
-    public void A_Shared_Expert_Lora_Patched_In_And_Out_Matches_A_Fresh_Load_Bit_For_Bit_Gpu_Unverified()
+    public void A_Shared_Expert_Lora_Patched_In_And_Out_Matches_A_Fresh_Load_Bit_For_Bit_On_The_Gpu()
     {
         if (!Gpu())
         {
             return;
         }
-        using var container = Vindex3Container.Open(LoraTrainerQuantisedTests.QuantisedContainer(_dir.Path));
+        using var container = Vindex3Container.Open(LoraTrainerQuantisedTests.QuantisedContainer(_dir.Path, "qwen4_exp-gdn-tiny"));
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
         var patch = SharedExpertLora(container, plan, out var down);
@@ -182,17 +182,17 @@ public sealed class LoraPatchSwapTests : IDisposable
         Assert.Contains("another store", other);
     }
 
-    /// <summary>UNVERIFIED: not yet run on a GPU. A sequence being decoded when the change lands goes on decoding
+    /// <summary>A sequence being decoded when the change lands goes on decoding
     /// (its keys and values, computed with the old weights, are kept by the engine; the server drops kept prompt
     /// states as after any swap).</summary>
     [Fact]
-    public void A_Sequence_Mid_Decode_Goes_On_After_A_Patch_Gpu_Unverified()
+    public void A_Sequence_Mid_Decode_Goes_On_After_A_Patch_On_The_Gpu()
     {
         if (!Gpu())
         {
             return;
         }
-        using var container = Vindex3Container.Open(LoraTrainerQuantisedTests.QuantisedContainer(_dir.Path));
+        using var container = Vindex3Container.Open(LoraTrainerQuantisedTests.QuantisedContainer(_dir.Path, "qwen4_exp-gdn-tiny"));
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, "target", store);
         var patch = SharedExpertLora(container, plan, out _);
