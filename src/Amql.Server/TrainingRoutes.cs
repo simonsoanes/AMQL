@@ -153,7 +153,8 @@ internal static partial class TrainingRoutes
             {
                 args.AddRange(["--eval", eval]);
             }
-            args.AddRange(["--out", dir]);
+            // The run ends with its patch alone: the store's containers change only by a commit (…/bake, then commit).
+            args.AddRange(["--out", dir, "--patch-only"]);
             args.AddRange(extra);
             args.AddRange(tp);
             trainer.Start(name, dir, containerName, args, key, nodes);
@@ -191,11 +192,19 @@ internal static partial class TrainingRoutes
             {
                 throw new ApiException(409, $"run '{name}' has no checkpoint to resume from", code: "no_checkpoint");
             }
-            var args = new List<string> { "train", container, "--out", dir, "--resume" };
+            var args = new List<string> { "train", container, "--out", dir, "--resume", "--patch-only" };
             args.AddRange(extra);
             args.AddRange(tp);
             trainer.Start(name, dir, containerName, args, key, nodes);
             return Results.Json(trainer.Info(name, dir), Json);
+        });
+
+        app.MapPost("/amql/training/runs/{name}/bake", async (HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            using var doc = await ManagementRoutes.Body(ctx, required: false);
+            JsonElement body = doc?.RootElement ?? default;
+            return Results.Json(await BakeAsync(settings, trainer, name, dir, body, ctx.RequestAborted), Json, statusCode: 201);
         });
 
         app.MapPost("/amql/training/runs/{name}/pause", (Delegate)((HttpContext ctx, string name) =>

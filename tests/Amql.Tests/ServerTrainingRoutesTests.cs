@@ -21,6 +21,7 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
 {
     private const string Fake = """
         @echo off
+        if "%2"=="export" goto export
         >args.txt echo %*
         >key.txt echo key=%AMQL_CLUSTER_KEY%
         echo fake trainer starting
@@ -50,6 +51,22 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
         echo {"kind":"step","step":2,"loss":2.0}>> train.log.jsonl
         echo {"kind":"finished","step":2}>> train.log.jsonl
         echo fake trainer done
+        exit /b 0
+        :export
+        >bake-args.txt echo %*
+        if exist BAKEFAIL (
+          echo the bake went wrong
+          exit /b 4
+        )
+        :last
+        if "%~2"=="" goto gotlast
+        shift
+        goto last
+        :gotlast
+        mkdir "%~1"
+        echo {"baked":true}> "%~1\index.json"
+        echo trained> "%~1\weights.bin"
+        echo baked into %~1
         exit /b 0
         """;
 
@@ -166,7 +183,8 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
 
         // The command line the server built: its own paths, the client's options after them.
         string args = File.ReadAllText(Path.Combine(dir, "args.txt")).Trim();
-        Assert.StartsWith($"train {Path.Combine(Store, "tiny")} --data {Path.Combine(dir, "input", "data.jsonl")} --eval {Path.Combine(dir, "input", "eval.jsonl")} --out {dir}", args);
+        // The run ends with its patch alone: the store changes only by a bake and a commit.
+        Assert.StartsWith($"train {Path.Combine(Store, "tiny")} --data {Path.Combine(dir, "input", "data.jsonl")} --eval {Path.Combine(dir, "input", "eval.jsonl")} --out {dir} --patch-only", args);
         Assert.EndsWith("--steps 2 --lr 1e-4 --tf32", args);
         Assert.Equal("key=", File.ReadAllText(Path.Combine(dir, "key.txt")).Trim());
 
@@ -222,6 +240,113 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
         (status, _) = await Send(HttpMethod.Delete, "/amql/training/runs/r1");
         Assert.Equal(HttpStatusCode.OK, status);
         Assert.False(Directory.Exists(dir));
+    }
+
+    /// <summary>A finished run, its checkpoint written by the fake.</summary>
+    private async Task<string> FinishedRun(string run)
+    {
+        await Upload(run);
+        var (status, _) = await Send(HttpMethod.Post, $"/amql/training/runs/{run}", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        await WaitFor(run, i => State(i) == "running" && i["checkpointStep"]?.GetValue<int>() == 1);
+        string dir = Path.Combine(Runs, run);
+        File.WriteAllText(Path.Combine(dir, "GO"), "");
+        await WaitFor(run, i => State(i) == "finished");
+        return dir;
+    }
+
+    [Fact]
+    public async Task Bake_by_default_stages_an_update_of_the_container_trained_and_the_commit_puts_it_in_place()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        string dir = await FinishedRun("b1");
+        var (status, baked) = await Send(HttpMethod.Post, "/amql/training/runs/b1/bake", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+        Assert.Equal("tiny", baked!["name"]!.GetValue<string>());
+        Assert.True(baked["staged"]!.GetValue<bool>());
+        string bakeArgs = File.ReadAllText(Path.Combine(dir, "bake-args.txt")).Trim();
+        Assert.StartsWith($"train export {dir} --container {Path.Combine(Store, "tiny")} --patch-out", bakeArgs);
+        Assert.DoesNotContain("--best", bakeArgs);
+        // Nothing in the store has changed yet.
+        Assert.False(File.Exists(Path.Combine(Store, "tiny", "weights.bin")));
+
+        var files = baked["files"]!.AsArray();
+        Assert.Contains(files, f => f!["path"]!.GetValue<string>() == "weights.bin");
+        var commit = new JsonObject
+        {
+            ["update"] = true,
+            ["files"] = new JsonArray(files.Select(f => (JsonNode?)new JsonObject { ["path"] = f!["path"]!.GetValue<string>(), ["sha256"] = f["sha256"]!.GetValue<string>() }).ToArray()),
+        };
+        (status, var committed) = await Send(HttpMethod.Post, "/amql/containers/tiny/commit", commit.ToJsonString());
+        Assert.Equal(HttpStatusCode.Created, status);
+        string current = committed!["path"]!.GetValue<string>();
+        Assert.Equal("trained", File.ReadAllText(Path.Combine(current, "weights.bin")).Trim());
+
+        // Baked again with nothing committed in between: one staged update at a time.
+        (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/b1/bake", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+        (status, var twice) = await Send(HttpMethod.Post, "/amql/training/runs/b1/bake", """{ "container": "tiny", "best": true }""");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("upload_exists", twice!["error"]!["code"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Bake_as_another_name_writes_a_new_container_and_leaves_the_trained_one()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        string dir = await FinishedRun("b2");
+        var (status, baked) = await Send(HttpMethod.Post, "/amql/training/runs/b2/bake", """{ "container": "tiny", "as": "tiny-trained", "best": true }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+        Assert.False(baked!["staged"]!.GetValue<bool>());
+        Assert.Equal("tiny-trained", baked["name"]!.GetValue<string>());
+        Assert.Contains("--best", File.ReadAllText(Path.Combine(dir, "bake-args.txt")));
+        Assert.Equal("trained", File.ReadAllText(Path.Combine(Store, "tiny-trained", "weights.bin")).Trim());
+        Assert.False(File.Exists(Path.Combine(Store, "tiny", "weights.bin")));
+
+        (status, var exists) = await Send(HttpMethod.Post, "/amql/training/runs/b2/bake", """{ "container": "tiny", "as": "tiny-trained" }""");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("container_exists", exists!["error"]!["code"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_failed_bake_leaves_nothing_staged()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        string dir = await FinishedRun("b3");
+        File.WriteAllText(Path.Combine(dir, "BAKEFAIL"), "");
+        var (status, failed) = await Send(HttpMethod.Post, "/amql/training/runs/b3/bake", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.InternalServerError, status);
+        Assert.Equal("bake_failed", failed!["error"]!["code"]!.GetValue<string>());
+        Assert.Contains("the bake went wrong", failed["error"]!["message"]!.GetValue<string>());
+        File.Delete(Path.Combine(dir, "BAKEFAIL"));
+        // Nothing was left staged: a bake goes through now.
+        (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/b3/bake", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+    }
+
+    [Fact]
+    public async Task A_run_still_going_is_not_baked()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await Upload("b4");
+        var (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/b4", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        await WaitFor("b4", i => State(i) == "running");
+        (status, var busy) = await Send(HttpMethod.Post, "/amql/training/runs/b4/bake", """{ "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Conflict, status);
+        Assert.Equal("training_busy", busy!["error"]!["code"]!.GetValue<string>());
     }
 
     [Fact]
@@ -285,7 +410,7 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, status);
         Assert.False(File.Exists(Path.Combine(Runs, "p", "PAUSE")));
         await WaitFor("p", i => State(i) == "running" && File.Exists(Path.Combine(Runs, "p", "key.txt")) && File.Exists(Path.Combine(Runs, "p", "args.txt")));
-        Assert.StartsWith($"train {Path.Combine(Store, "tiny")} --out {Path.Combine(Runs, "p")} --resume --save-minutes 5",
+        Assert.StartsWith($"train {Path.Combine(Store, "tiny")} --out {Path.Combine(Runs, "p")} --resume --patch-only --save-minutes 5",
             File.ReadAllText(Path.Combine(Runs, "p", "args.txt")).Trim());
         (status, _) = await Send(HttpMethod.Delete, "/amql/training/runs/p");
         Assert.Equal(HttpStatusCode.Conflict, status);

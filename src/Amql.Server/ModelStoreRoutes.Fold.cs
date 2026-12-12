@@ -81,78 +81,120 @@ internal static partial class ModelStoreRoutes
                 }
             }
 
-            string target = staged ? IncomingDir(store, name) : Path.Combine(store, @as!);
-            // Hold the source container's lock as well as the target's: a commit on the source could sweep the very
-            // version this fold reads. Take them in a fixed ordinal order so two folds (or a fold and a commit) cannot
-            // deadlock. Staged, the target is the source's upload, so one lock suffices.
-            var lockNames = (staged ? new[] { name } : new[] { name, @as! })
-                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, StringComparer.Ordinal).ToArray();
-            var gates = lockNames.Select(n => Locks.GetOrAdd(n, _ => new SemaphoreSlim(1, 1))).ToArray();
-            foreach (var g in gates)
+            FoldReport report = null!;
+            var written = await WriteStagedAsync(store, name, @as, async (target, cancel) =>
             {
-                await g.WaitAsync(ctx.RequestAborted);
-            }
-            try
-            {
-                if (staged && Directory.Exists(target))
-                {
-                    throw new ApiException(409, $"an upload of '{name}' is in progress; commit or delete it (DELETE /amql/containers/{name}/upload) first",
-                        code: "upload_exists", param: "name");
-                }
-                if (!staged && Versions(store, @as!).Count > 0)
-                {
-                    throw new ApiException(409, $"the store already holds a container named '{@as}'", code: "container_exists", param: "as");
-                }
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                FoldReport report;
                 try
                 {
-                    report = await Task.Run(() => ContainerFold.Fold(served, loras, entail, target, ctx.RequestAborted), ctx.RequestAborted);
+                    report = await Task.Run(() => ContainerFold.Fold(served, loras, entail, target, cancel), cancel);
                 }
                 catch (MergeException e)
                 {
                     throw new ApiException(400, e.Message, code: "fold_refused", param: "adapters");
                 }
-                var files = new JsonArray();
-                var manifest = new List<ManifestEntry>();
-                foreach (var (relative, path) in ContainerFiles(target).OrderBy(f => f.Key, StringComparer.Ordinal))
-                {
-                    long bytes = new FileInfo(path).Length;
-                    manifest.Add(new ManifestEntry(relative, bytes));
-                    files.Add(new JsonObject { ["path"] = relative, ["bytes"] = bytes, ["sha256"] = await HashAsync(path, ctx.RequestAborted) });
-                }
-                if (staged)
-                {
-                    // An upload every byte of which has arrived: committed as any update is.
-                    WriteManifest(target, manifest);
-                }
-                ServerApp.Log($"store: folded {string.Join(", ", names)} of {id} into {(staged ? $"an update of '{name}', staged" : $"'{@as}'")} " +
-                              $"({report.Tensors.Count} tensors, {report.Segments.Count} segments rewritten)");
-                var answer = new JsonObject
-                {
-                    ["object"] = "container.fold",
-                    ["name"] = staged ? name : @as,
-                    ["model"] = id,
-                    ["from"] = served,
-                    ["staged"] = staged,
-                    ["path"] = staged ? null : target,
-                    ["loras"] = new JsonArray(loras.Select(l => (JsonNode?)new JsonObject { ["name"] = l.Name, ["weight"] = l.Weight }).ToArray()),
-                    ["entail"] = new JsonArray(entail.Select(e => (JsonNode?)e.Name).ToArray()),
-                    ["tensors"] = new JsonObject(report.Tensors.Select(t => KeyValuePair.Create(t.Key, (JsonNode?)t.Stored))),
-                    ["adapters_carried"] = new JsonArray(report.Adapters.Select(x => (JsonNode?)x).ToArray()),
-                    ["notes"] = new JsonArray(report.Notes.Select(x => (JsonNode?)x).ToArray()),
-                    ["files"] = files,
-                };
-                return Results.Json(answer, Json, statusCode: 201);
-            }
-            finally
+            }, ctx.RequestAborted);
+            ServerApp.Log($"store: folded {string.Join(", ", names)} of {id} into {(written.Staged ? $"an update of '{name}', staged" : $"'{@as}'")} " +
+                          $"({report.Tensors.Count} tensors, {report.Segments.Count} segments rewritten)");
+            var answer = new JsonObject
             {
-                for (int i = gates.Length - 1; i >= 0; i--)
-                {
-                    gates[i].Release();
-                }
-            }
+                ["object"] = "container.fold",
+                ["name"] = written.Name,
+                ["model"] = id,
+                ["from"] = served,
+                ["staged"] = written.Staged,
+                ["path"] = written.Staged ? null : written.Path,
+                ["loras"] = new JsonArray(loras.Select(l => (JsonNode?)new JsonObject { ["name"] = l.Name, ["weight"] = l.Weight }).ToArray()),
+                ["entail"] = new JsonArray(entail.Select(e => (JsonNode?)e.Name).ToArray()),
+                ["tensors"] = new JsonObject(report.Tensors.Select(t => KeyValuePair.Create(t.Key, (JsonNode?)t.Stored))),
+                ["adapters_carried"] = new JsonArray(report.Adapters.Select(x => (JsonNode?)x).ToArray()),
+                ["notes"] = new JsonArray(report.Notes.Select(x => (JsonNode?)x).ToArray()),
+                ["files"] = written.Files,
+            };
+            return Results.Json(answer, Json, statusCode: 201);
         });
+    }
+
+    /// <summary>What <see cref="WriteStagedAsync"/> wrote: the container's name, whether it is a staged update of it
+    /// (else a new container in the store), where, and its files with their sizes and SHA-256 for the commit.</summary>
+    internal sealed record StagedWrite(string Name, bool Staged, string Path, JsonArray Files);
+
+    /// <summary>
+    /// Writes a container made from the store's <paramref name="name"/> with <paramref name="write"/>, which is given an
+    /// empty folder: with <paramref name="as"/> another name, a new container in the store under it; left out (or
+    /// <paramref name="name"/> itself), an update of <paramref name="name"/> staged as an upload every byte of which has
+    /// arrived, committed (<c>POST …/commit</c> with <c>"update": true</c> and the files answered) as any update is, so
+    /// models served from it get the new weights. Holds the source's lock and the target's while it writes: a commit
+    /// on the source could sweep the very version being read. Used by fold and by a training run's bake.
+    /// </summary>
+    internal static async Task<StagedWrite> WriteStagedAsync(string store, string name, string? @as,
+        Func<string, CancellationToken, Task> write, CancellationToken cancel)
+    {
+        bool staged = @as is null || string.Equals(@as, name, StringComparison.OrdinalIgnoreCase);
+        if (!staged)
+        {
+            CheckName(@as!);
+        }
+        string target = staged ? IncomingDir(store, name) : Path.Combine(store, @as!);
+        // Locks in a fixed ordinal order, so two writers (or a writer and a commit) cannot deadlock. Staged, the target
+        // is the source's upload, so one lock suffices.
+        var lockNames = (staged ? new[] { name } : new[] { name, @as! })
+            .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        var gates = lockNames.Select(n => Locks.GetOrAdd(n, _ => new SemaphoreSlim(1, 1))).ToArray();
+        int held = 0;
+        try
+        {
+            foreach (var g in gates)
+            {
+                await g.WaitAsync(cancel);
+                held++;
+            }
+            if (staged && Directory.Exists(target))
+            {
+                throw new ApiException(409, $"an upload of '{name}' is in progress; commit or delete it (DELETE /amql/containers/{name}/upload) first",
+                    code: "upload_exists", param: "name");
+            }
+            if (!staged && Versions(store, @as!).Count > 0)
+            {
+                throw new ApiException(409, $"the store already holds a container named '{@as}'", code: "container_exists", param: "as");
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            try
+            {
+                await write(target, cancel);
+            }
+            catch
+            {
+                // Nothing half-written is left to be committed or listed.
+                try
+                {
+                    if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                }
+                throw;
+            }
+            var files = new JsonArray();
+            var manifest = new List<ManifestEntry>();
+            foreach (var (relative, path) in ContainerFiles(target).OrderBy(f => f.Key, StringComparer.Ordinal))
+            {
+                long bytes = new FileInfo(path).Length;
+                manifest.Add(new ManifestEntry(relative, bytes));
+                files.Add(new JsonObject { ["path"] = relative, ["bytes"] = bytes, ["sha256"] = await HashAsync(path, cancel) });
+            }
+            if (staged)
+            {
+                WriteManifest(target, manifest);
+            }
+            return new StagedWrite(staged ? name : @as!, staged, target, files);
+        }
+        finally
+        {
+            for (int i = held - 1; i >= 0; i--)
+            {
+                gates[i].Release();
+            }
+        }
     }
 
     // ── an update's commit that drops adapters (docs/server.md, "Updating a container in place") ──

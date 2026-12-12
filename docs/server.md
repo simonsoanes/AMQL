@@ -308,6 +308,9 @@ priority, killed with the server (a job object on Windows), so an interrupted ru
 checkpoint. With `tp.nodes`, the server's cluster key goes to the child as `AMQL_CLUSTER_KEY` only. The
 results (`/files`, Range supported) are the log, `latest.json`, `patch.safetensors` and the latest
 checkpoint's and `best/`'s weights, state and shard plan; `optimizer.safetensors` stays on the server.
+A run here ends with its patch alone (`--patch-only`); `POST /amql/training/runs/{name}/bake` puts it into the
+store: by default an update of the container it trained, staged for a commit with `"update": true` (as a fold
+is), or with `"as"` a new container ([remote-training.md](remote-training.md), "Bake").
 With `--no-train` every route answers 501 `no_training`. The folder name `.adapter-runs` is the adapter runs'
 (below), not a training run's.
 
