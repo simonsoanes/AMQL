@@ -3650,9 +3650,6 @@ internal sealed partial class BatchScheduler : IDisposable
     }
 }
 
-/// <summary>How a model's weights were replaced in place: <c>staged</c> (built beside the old ones, then copied
-/// over) or <c>overwritten</c> (built over them, the device held throughout); how long building took, how long
-/// the device was held (the outage), and why staging was not used.</summary>
 /// <summary>How new weights were put in place: <c>patched</c> (a LoRA change: only <paramref name="Buffers"/> device
 /// buffers, <paramref name="Bytes"/> bytes, holding its <paramref name="Tensors"/> changed tensors, rebuilt and copied
 /// over), <c>staged</c> (every buffer built beside the old and copied over) or <c>overwritten</c> (every buffer built
