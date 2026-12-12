@@ -46,8 +46,8 @@ internal static class ManagementForwarding
 
     /// <summary>The name the instance's server serves its model under (what requests name it).</summary>
     private static string Served(string id, ModelPool pool) =>
-        (pool.Get(id) ?? throw new ManagementNotFoundException($"no model '{id}' is configured")).Entry.ServedName
-            ?? pool.Get(id)!.Entry.Id;
+        "/v1/models/" + Uri.EscapeDataString((pool.Get(id) ?? throw new ManagementNotFoundException($"no model '{id}' is configured"))
+            .Entry.ServedName ?? id);
 
     private static async Task ServeAsync(HttpContext ctx, ModelPool pool, HttpClient http, string serverPath)
     {

@@ -31,7 +31,7 @@ public sealed record ServerLaunch(IReadOnlyList<string> Arguments, IReadOnlyDict
             {
                 args.AddRange(["--config", path]);
             }
-            else if (entry.Cluster is not null || entry.Adapters.Count > 0 || entry.Loras.Count > 0)
+            else if (entry.Cluster is not null || entry.Loras.Count > 0)
             {
                 // amql-server takes a distribution, the adapters a model comes up with and its LoRAs in a
                 // --config entry: the manager writes one for the model.
@@ -47,13 +47,13 @@ public sealed record ServerLaunch(IReadOnlyList<string> Arguments, IReadOnlyDict
                 }
                 if (entry.Adapters is { Count: > 0 } adapters)
                 {
-                    model["adapters"] = new JsonArray(adapters.Select(a => (JsonNode?)Path.GetFullPath(a)).ToArray());
+                    model["adapters"] = new JsonArray(adapters.Select(a => (JsonNode?)Path.GetFullPath(config.Resolve(a))).ToArray());
                 }
                 if (entry.Loras is { Count: > 0 } loras)
                 {
                     model["loras"] = new JsonArray(loras.Select(l => (JsonNode?)(l.Weight == 1.0
-                        ? Path.GetFullPath(l.Path)
-                        : new JsonObject { ["path"] = Path.GetFullPath(l.Path), ["weight"] = l.Weight })).ToArray());
+                        ? Path.GetFullPath(config.Resolve(l.Path))
+                        : new JsonObject { ["path"] = Path.GetFullPath(config.Resolve(l.Path)), ["weight"] = l.Weight })).ToArray());
                 }
                 configText = new JsonObject { ["models"] = new JsonArray(model) }
                     .ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
@@ -65,7 +65,7 @@ public sealed record ServerLaunch(IReadOnlyList<string> Arguments, IReadOnlyDict
                 // A bare --adapter list goes to every chat model, this server's one included.
                 if (entry.Adapters is { Count: > 0 } adapters)
                 {
-                    args.AddRange(["--adapter", string.Join(',', adapters)]);
+                    args.AddRange(["--adapter", string.Join(',', adapters.Select(config.Resolve))]);
                 }
             }
         }
