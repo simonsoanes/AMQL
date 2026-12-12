@@ -220,12 +220,20 @@ internal static partial class Program
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
         // Where the finished weights go: into this container (the default), a new one (--bake), or only the patch.
         // Across machines (--tp) each node trains from its own copy, which an in-place bake here would leave behind:
-        // there the default is the patch alone.
+        // there the default is the patch alone. So it is for a container of NVFP4 weights: written back as FP4
+        // codes, a delta much smaller than half a step rounds away (bake-patch reports how much).
         bool remoteNodes = args.Skip(1).Contains("--tp");
-        var (result, bakeDir) = TrainResultOf(args, defaultInPlace: !remoteNodes);
+        bool chosen = HasOption(args, "--in-place") || HasOption(args, "--bake") || HasOption(args, "--patch-only");
+        bool nvfp4 = !chosen && !remoteNodes && ContainerWeights.HoldsNvfp4(containerDir);
+        var (result, bakeDir) = TrainResultOf(args, defaultInPlace: !remoteNodes && !nvfp4);
+        if (nvfp4 && !HasOption(args, "--resume"))
+        {
+            Console.WriteLine("result:    the patch only: this container stores NVFP4 weights, where small changes round away " +
+                "(--in-place writes them in anyway, --bake <dir> into a copy)");
+        }
         // A resumed run ends as it was started to, unless this command says otherwise.
         string runFile = Path.Combine(outDir, "run.json");
-        if (HasOption(args, "--resume") && !HasOption(args, "--in-place") && !HasOption(args, "--bake") && !HasOption(args, "--patch-only") &&
+        if (HasOption(args, "--resume") && !chosen &&
             File.Exists(runFile) && JsonNode.Parse(File.ReadAllText(runFile))?["result"] is JsonObject saved)
         {
             (result, bakeDir) = saved["kind"]?.GetValue<string>() switch

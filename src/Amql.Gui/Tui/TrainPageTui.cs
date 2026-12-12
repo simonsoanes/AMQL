@@ -211,7 +211,8 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 () => f.Result, v => f.Result = v,
                 "Update: the finished weights go into the model trained (on this computer it must not be open in a server, and the weights replaced are kept in the run's folder; " +
                 "on a server, its store's copy is updated and the models it serves from it are given them). New model: a copy with them, the model trained unchanged. " +
-                "Patch: the weights stay a patch in the run's folder, for Make a model later.")
+                "Patch: the weights stay a patch in the run's folder, for Make a model later; the default for a model of NVFP4 weights, " +
+                "where changes smaller than half a 4-bit step are lost when written back in.")
                 { IsEnabled = Idle },
             new TextValueField("New model", () => f.NewModel, v => f.NewModel = v.Trim(),
                 "On this computer, an empty folder for the new model; on a server, its name in the server's model store.")
@@ -336,7 +337,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         }
         if (index < _models.Count)
         {
-            Form.Container = _models[index].Path;
+            Form.ChooseModel(_models[index].Path);
         }
         else if (TuiKit.PickPath("A container folder (it holds index.json)", directory: true, Form.Container) is { } path)
         {
@@ -345,7 +346,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 TuiKit.Info("Train", "That folder is not a container (it has no index.json). Make one with Tools ▸ encode or from-gguf.");
                 return;
             }
-            Form.Container = path;
+            Form.ChooseModel(path);
         }
         Rename();
     }

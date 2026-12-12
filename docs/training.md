@@ -18,7 +18,8 @@ trained model from then on. One of three options chooses otherwise:
   to be writable, so a container a server has open is refused at the start, not hours later. The bake is
   checked whole first (a dry run): a tensor it cannot write in place (BF16 and NVFP4 can; MXFP4, FP8
   and F32 cannot) leaves every file as it was, keeps the patch and exits 1. Across machines (`--tp`),
-  where each node trains from its own copy, the default is `--patch-only` instead.
+  where each node trains from its own copy, the default is `--patch-only` instead, and so it is for a
+  container of NVFP4 weights (below); `--in-place` still writes into one when asked.
 
   An NVFP4 weight is written as FP4 codes again: each element is rounded to the nearest code of its
   block of 16, and the tensor scale is kept. A block keeps its E4M3 scale unless a larger one holds the
@@ -26,7 +27,8 @@ trained model from then on. One of three options chooses otherwise:
   about a quarter of each value, so a delta much smaller than half a step is rounded away. On the Qwen
   3.5 4B NVFP4 container, a delta of 2% of a matrix's size everywhere kept 0.2% of itself, while large
   deltas on 1% of the elements kept 85%. The bake prints how much of each delta it kept, and says so
-  when it kept less than half. The patch always keeps all of it.
+  when it kept less than half. The patch always keeps all of it. That is why a container holding NVFP4
+  weights (an FP4 tensor with an E4M3 `_scale`, read from its segment headers) defaults to the patch alone.
 - `--bake <dir>`: a copy of the container with the training baked in, written to `dir`; the container
   trained is unchanged.
 - `--patch-only`: only `runs/docs/patch.safetensors`, an ordinary weight patch every command takes with

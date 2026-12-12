@@ -333,7 +333,10 @@ learned* (the default: they go into the model trained, whose replaced weights ar
 new model* (a copy in the folder given, `--bake`), or *Keep only the weight patch* (`--patch-only`). For a run on
 a server, *update* has the server update its store's copy (staged, then committed, so models it serves from it
 are given the weights) and *new model* names a new container in its store; Studio asks for it when it sees the
-run finish.
+run finish. For a model of NVFP4 weights the default is *Keep only the weight patch*, as on the command line:
+written back as 4-bit codes, changes smaller than half a step are lost. Choosing such a model moves the choice
+there when it was at the previous model's default; a choice made by hand stays, and *update* on an NVFP4 model
+passes `--in-place`.
 
 When a run has finished (or is paused), **Update the trained model** bakes the best held-out weights (when the
 run had held-out data, else the latest checkpoint) into the model trained (`train export <run> [--best]

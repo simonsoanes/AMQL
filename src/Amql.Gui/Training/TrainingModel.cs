@@ -151,8 +151,62 @@ public sealed class TrainingSettings
     /// <summary>--max-minutes: pause and save after this long; null for no limit.</summary>
     public double? MaxMinutes { get; set; }
 
-    /// <summary>What becomes of the weights when the run finishes; by default they go into the model trained.</summary>
+    /// <summary>What becomes of the weights when the run finishes; by default they go into the model trained
+    /// (see <see cref="DefaultResult"/>).</summary>
     public TrainingResult Result { get; set; } = TrainingResult.UpdateModel;
+
+    /// <summary>What a run on <paramref name="container"/> ends with unless chosen otherwise: the patch alone for a
+    /// model of NVFP4 weights, where small changes round away when written back as FP4 codes, as the command line
+    /// does; otherwise the model trained is updated.</summary>
+    public static TrainingResult DefaultResult(string container) =>
+        StoresNvfp4(container) ? TrainingResult.PatchOnly : TrainingResult.UpdateModel;
+
+    /// <summary>Whether the model in <paramref name="container"/> stores NVFP4 weights (from its headers, kept per
+    /// folder until its index changes).</summary>
+    public static bool StoresNvfp4(string container)
+    {
+        if (container.Trim().Length == 0)
+        {
+            return false;
+        }
+        var index = Path.Combine(container.Trim(), "index.json");
+        var stamp = File.Exists(index) ? File.GetLastWriteTimeUtc(index) : DateTime.MinValue;
+        lock (s_nvfp4)
+        {
+            if (s_nvfp4.TryGetValue(index, out var known) && known.Stamp == stamp)
+            {
+                return known.Nvfp4;
+            }
+        }
+        bool nvfp4;
+        try
+        {
+            nvfp4 = Amql.Vindex3.ContainerWeights.HoldsNvfp4(container.Trim());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            nvfp4 = false;
+        }
+        lock (s_nvfp4)
+        {
+            s_nvfp4[index] = (stamp, nvfp4);
+        }
+        return nvfp4;
+    }
+
+    private static readonly Dictionary<string, (DateTime Stamp, bool Nvfp4)> s_nvfp4 = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Sets the model to train. A result left at the old model's default moves to the new model's;
+    /// one chosen otherwise stays.</summary>
+    public void ChooseModel(string container)
+    {
+        bool wasDefault = Result != TrainingResult.NewModel && Result == DefaultResult(Container);
+        Container = container;
+        if (wasDefault)
+        {
+            Result = DefaultResult(container);
+        }
+    }
 
     /// <summary>For <see cref="TrainingResult.NewModel"/>: the new model's folder (a run on this computer) or its name
     /// in the server's model store (a run on a server).</summary>
@@ -258,9 +312,9 @@ public static class TrainingArguments
         if (s.Threads is { } threads) Add("--threads", threads.ToString(CultureInfo.InvariantCulture));
         if (s.MaxMinutes is > 0) Add("--max-minutes", Num(s.MaxMinutes.Value));
         if (s.StartPatch.Trim().Length > 0) Add("--patch", s.StartPatch.Trim());
-        // Into the model trained is the CLI's default, so it adds nothing.
+        // Only what differs from the command line's default, which is the model's (see DefaultResult).
         if (s.Result == TrainingResult.NewModel) Add("--bake", s.NewModel.Trim());
-        else if (s.Result == TrainingResult.PatchOnly) a.Add("--patch-only");
+        else if (s.Result != TrainingSettings.DefaultResult(s.Container)) a.Add(s.Result == TrainingResult.PatchOnly ? "--patch-only" : "--in-place");
         if (List(s.TpLocal) is { Count: > 0 } devices)
         {
             Add("--tp-local", string.Join(',', devices));

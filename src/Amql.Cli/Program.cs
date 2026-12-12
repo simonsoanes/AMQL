@@ -3415,7 +3415,7 @@ internal static partial class Program
                               [--in-place | --bake <new-container> | --patch-only]
                               (the finished weights: by default baked into <container-dir> itself, the weights they
                               replace kept in the run folder; --bake writes a copy with them; --patch-only keeps the
-                              patch alone)
+                              patch alone, the default for a container of NVFP4 weights and with --tp)
               amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …] [--in-place | --bake <dir> | --patch-only]
               amql-cli train status <run-dir>
               amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--in-place | --bake <new-container>]
