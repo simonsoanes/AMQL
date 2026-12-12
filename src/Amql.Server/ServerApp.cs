@@ -2126,7 +2126,7 @@ public static class ServerApp
     /// <c>data:</c> URLs), which it then keeps in its parts. An assistant turn keeps its
     /// <c>tool_calls</c> and its <c>reasoning_content</c>; a <c>tool</c> turn is a call's
     /// result. Anything else is refused, not dropped.</summary>
-    private static ChatMessage ChatMessageFrom(JsonElement m, string where)
+    internal static ChatMessage ChatMessageFrom(JsonElement m, string where)
     {
         if (m.ValueKind != JsonValueKind.Object || !m.TryGetProperty("role", out var role) || role.ValueKind != JsonValueKind.String)
         {

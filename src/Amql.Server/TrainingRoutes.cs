@@ -21,7 +21,7 @@ namespace Amql.Server;
 /// <para>The child runs at below-normal priority and is killed with the server (a job object on Windows, and the
 /// host's stopping event everywhere); the run then reads as <c>interrupted</c> and resumes from its checkpoint.</para>
 /// </summary>
-internal static class TrainingRoutes
+internal static partial class TrainingRoutes
 {
     /// <summary>The options a client may pass through; everything naming a path is the server's to choose.</summary>
     internal static readonly HashSet<string> AllowedOptions = new(StringComparer.Ordinal)
@@ -51,14 +51,7 @@ internal static class TrainingRoutes
         var trainer = new RunSupervisor();
         app.Lifetime.ApplicationStopping.Register(trainer.KillAll);
 
-        string Root(HttpContext ctx)
-        {
-            ManagementRoutes.Manager(ctx, settings);
-            string root = settings.TrainRuns ?? throw new ApiException(501,
-                "this server does not run training: start it with --train-runs <folder>", "not_implemented", "no_training");
-            Directory.CreateDirectory(root);
-            return root;
-        }
+        string Root(HttpContext ctx) => RunsRoot(ctx, settings);
 
         app.MapGet("/amql/training", (Delegate)((HttpContext ctx) =>
         {
@@ -72,7 +65,7 @@ internal static class TrainingRoutes
             foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
             {
                 string name = Path.GetFileName(dir);
-                if (ValidName(name))
+                if (ValidName(name) && name != AdapterRunRoutes.Folder)
                 {
                     runs.Add(trainer.Info(name, dir));
                 }
@@ -120,23 +113,7 @@ internal static class TrainingRoutes
             Directory.CreateDirectory(input);
             string final = Path.Combine(input, $"{stem}.{ext}");
             string partial = final + ".partial";
-            long bytes = 0;
-            string sha;
-            using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
-            {
-                await using (var file = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, useAsync: true))
-                {
-                    var buffer = new byte[1 << 20];
-                    int n;
-                    while ((n = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted)) > 0)
-                    {
-                        hash.AppendData(buffer, 0, n);
-                        await file.WriteAsync(buffer.AsMemory(0, n), ctx.RequestAborted);
-                        bytes += n;
-                    }
-                }
-                sha = Convert.ToHexStringLower(hash.GetHashAndReset());
-            }
+            var (bytes, sha) = await ReceiveFile(ctx, partial);
             // One file of each kind: a .txt replacing a .jsonl leaves no stale one for --data to pick.
             foreach (var other in Directory.EnumerateFiles(input, stem + ".*").Where(f => !f.EndsWith(".partial", StringComparison.Ordinal)))
             {
@@ -245,68 +222,25 @@ internal static class TrainingRoutes
         app.MapGet("/amql/training/runs/{name}/log", async (HttpContext ctx, string name) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: true);
-            long from = Offset(ctx, "from");
-            string path = Path.Combine(dir, LogFile);
-            ctx.Response.ContentType = "text/plain; charset=utf-8";
-            if (!File.Exists(path))
-            {
-                ctx.Response.Headers["X-Log-Length"] = "0";
-                return;
-            }
-            await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            long length = file.Length;
-            ctx.Response.Headers["X-Log-Length"] = length.ToString(CultureInfo.InvariantCulture);
-            if (from >= length)
-            {
-                return;
-            }
-            file.Position = from;
-            ctx.Response.ContentLength = length - from;
-            var buffer = new byte[81920];
-            long left = length - from;
-            while (left > 0)
-            {
-                int n = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), ctx.RequestAborted);
-                if (n == 0)
-                {
-                    break;
-                }
-                await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, n), ctx.RequestAborted);
-                left -= n;
-            }
+            await ServeLog(ctx, Path.Combine(dir, LogFile));
         });
 
         app.MapGet("/amql/training/runs/{name}/output", (Delegate)((HttpContext ctx, string name) =>
         {
             RunDir(Root(ctx), name, mustExist: true);
-            long from = Offset(ctx, "from");
-            var (next, lines) = trainer.Output(name, from);
-            return Results.Json(new JsonObject
-            {
-                ["next"] = next,
-                ["lines"] = new JsonArray(lines.Select(l => (JsonNode?)l).ToArray()),
-            }, Json);
+            return Results.Json(OutputJson(trainer, name, Offset(ctx, "from")), Json);
         }));
 
         app.MapGet("/amql/training/runs/{name}/files", (Delegate)((HttpContext ctx, string name) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: true);
-            return Results.Json(new JsonArray(ResultFiles(dir).Select(f => (JsonNode?)new JsonObject
-            {
-                ["path"] = f.Path,
-                ["bytes"] = f.Bytes,
-            }).ToArray()), Json);
+            return Results.Json(FilesJson(ResultFiles(dir)), Json);
         }));
 
         app.MapGet("/amql/training/runs/{name}/files/{**path}", (Delegate)((HttpContext ctx, string name, string path) =>
         {
             string dir = RunDir(Root(ctx), name, mustExist: true);
-            // Only what the listing offers: no other file of the run (moments, inputs) and nothing outside it.
-            var match = ResultFiles(dir).FirstOrDefault(f => string.Equals(f.Path, path, StringComparison.Ordinal))
-                ?? throw new ApiException(404, $"run '{name}' has no result file '{path}'", code: "file_not_found", param: "path");
-            string full = Path.Combine(dir, match.Path.Replace('/', Path.DirectorySeparatorChar));
-            var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, useAsync: true);
-            return Results.File(stream, "application/octet-stream", enableRangeProcessing: true);
+            return ServeResult(dir, ResultFiles(dir), name, path);
         }));
 
         app.MapDelete("/amql/training/runs/{name}", (Delegate)((HttpContext ctx, string name) =>
@@ -320,6 +254,96 @@ internal static class TrainingRoutes
             Directory.Delete(dir, recursive: true);
             return Results.Json(new JsonObject { ["name"] = name, ["deleted"] = true }, Json);
         }));
+
+        // Adapter build runs share the run folder, the auth and the one-run-at-a-time supervisor (docs/server.md).
+        AdapterRunRoutes.Map(app, registry, settings, trainer);
+    }
+
+    // ── shared with adapter runs ────────────────────────────────────────────
+
+    /// <summary>The run folder root (<c>--train-runs</c>), behind the management auth; 501 without one.</summary>
+    internal static string RunsRoot(HttpContext ctx, ServerSettings settings)
+    {
+        ManagementRoutes.Manager(ctx, settings);
+        string root = settings.TrainRuns ?? throw new ApiException(501,
+            "this server does not run training: start it with --train-runs <folder>", "not_implemented", "no_training");
+        Directory.CreateDirectory(root);
+        return root;
+    }
+
+    /// <summary>Streams the request body to <paramref name="partial"/>, hashing it: its length and SHA-256.</summary>
+    internal static async Task<(long Bytes, string Sha256)> ReceiveFile(HttpContext ctx, string partial)
+    {
+        long bytes = 0;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using (var file = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, useAsync: true))
+        {
+            var buffer = new byte[1 << 20];
+            int n;
+            while ((n = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted)) > 0)
+            {
+                hash.AppendData(buffer, 0, n);
+                await file.WriteAsync(buffer.AsMemory(0, n), ctx.RequestAborted);
+                bytes += n;
+            }
+        }
+        return (bytes, Convert.ToHexStringLower(hash.GetHashAndReset()));
+    }
+
+    internal static JsonObject OutputJson(RunSupervisor trainer, string key, long from)
+    {
+        var (next, lines) = trainer.Output(key, from);
+        return new JsonObject
+        {
+            ["next"] = next,
+            ["lines"] = new JsonArray(lines.Select(l => (JsonNode?)l).ToArray()),
+        };
+    }
+
+    internal static JsonArray FilesJson(IEnumerable<ResultFile> files) =>
+        new(files.Select(f => (JsonNode?)new JsonObject { ["path"] = f.Path, ["bytes"] = f.Bytes }).ToArray());
+
+    /// <summary>One of the listed result files, ranges allowed: nothing else of the run and nothing outside it.</summary>
+    internal static IResult ServeResult(string dir, IEnumerable<ResultFile> listed, string name, string path)
+    {
+        var match = listed.FirstOrDefault(f => string.Equals(f.Path, path, StringComparison.Ordinal))
+            ?? throw new ApiException(404, $"run '{name}' has no result file '{path}'", code: "file_not_found", param: "path");
+        string full = Path.Combine(dir, match.Path.Replace('/', Path.DirectorySeparatorChar));
+        var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, useAsync: true);
+        return Results.File(stream, "application/octet-stream", enableRangeProcessing: true);
+    }
+
+    /// <summary>A log file from byte <c>from</c>, its length in <c>X-Log-Length</c>.</summary>
+    internal static async Task ServeLog(HttpContext ctx, string path)
+    {
+        long from = Offset(ctx, "from");
+        ctx.Response.ContentType = "text/plain; charset=utf-8";
+        if (!File.Exists(path))
+        {
+            ctx.Response.Headers["X-Log-Length"] = "0";
+            return;
+        }
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        long length = file.Length;
+        ctx.Response.Headers["X-Log-Length"] = length.ToString(CultureInfo.InvariantCulture);
+        if (from >= length)
+        {
+            return;
+        }
+        file.Position = from;
+        ctx.Response.ContentLength = length - from;
+        var buffer = new byte[81920];
+        long left = length - from;
+        while (left > 0)
+        {
+            int n = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), ctx.RequestAborted);
+            if (n == 0)
+            {
+                break;
+            }
+            await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, n), ctx.RequestAborted);
+            left -= n;
+        }
     }
 
     // ── names, paths and arguments ──────────────────────────────────────────
@@ -330,7 +354,7 @@ internal static class TrainingRoutes
 
     private static string RunDir(string root, string name, bool mustExist)
     {
-        if (!ValidName(name))
+        if (!ValidName(name) || name == AdapterRunRoutes.Folder)
         {
             throw new ApiException(400, "a run's name is 1 to 64 of letters, digits, '.', '_' and '-', without '..'", code: "invalid_run_name", param: "name");
         }
@@ -492,7 +516,7 @@ internal static class TrainingRoutes
     private static string? Text(JsonElement o, string name) =>
         o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    private static long Offset(HttpContext ctx, string name)
+    internal static long Offset(HttpContext ctx, string name)
     {
         string s = ctx.Request.Query[name].ToString();
         if (s.Length == 0)
@@ -727,7 +751,7 @@ internal static class TrainingRoutes
     // ── the child process ───────────────────────────────────────────────────
 
     /// <summary>The run this server launched (one at a time) and what earlier launches ended as.</summary>
-    private sealed class RunSupervisor
+    internal sealed class RunSupervisor
     {
         private readonly object _gate = new();
         private readonly Dictionary<string, Launched> _launched = new(StringComparer.OrdinalIgnoreCase);
@@ -855,6 +879,15 @@ internal static class TrainingRoutes
             }
         }
 
+        /// <summary>The launch of a run by this server, or null.</summary>
+        public Launched? Find(string name)
+        {
+            lock (_gate)
+            {
+                return _launched.GetValueOrDefault(name);
+            }
+        }
+
         public void Forget(string name)
         {
             lock (_gate)
@@ -937,7 +970,7 @@ internal static class TrainingRoutes
         }
     }
 
-    private sealed class Launched(string name, string container, List<string>? nodes)
+    internal sealed class Launched(string name, string container, List<string>? nodes)
     {
         private readonly object _gate = new();
         private readonly Queue<string> _lines = new();

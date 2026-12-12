@@ -293,7 +293,76 @@ priority, killed with the server (a job object on Windows), so an interrupted ru
 checkpoint. With `tp.nodes`, the server's cluster key goes to the child as `AMQL_CLUSTER_KEY` only. The
 results (`/files`, Range supported) are the log, `latest.json`, `patch.safetensors` and the latest
 checkpoint's and `best/`'s weights, state and shard plan; `optimizer.safetensors` stays on the server.
-Without `--train-runs` every route answers 501 `no_training`.
+Without `--train-runs` every route answers 501 `no_training`. The folder name `.adapter-runs` is the adapter runs'
+(below), not a training run's.
+
+## Adapter build runs
+
+Beside training runs, under the same `--train-runs DIR` (in `DIR/.adapter-runs/<name>/`), with the same auth,
+run names, log and output paging and **the same supervisor: one run of either kind at a time** (409
+`training_busy` for an adapter run while a training run goes, and the other way round). A run builds an adapter
+over what a served model runs **now**, and records that model's state fingerprint when it started
+(`over_fingerprint`), so a client can refuse a result whose model has changed since.
+
+| Route | Does |
+|---|---|
+| `PUT /amql/adapter-runs/{name}/input/{file}` | streams an input file (a plain name); answers `{bytes, sha256}`; 409 while the run goes |
+| `POST /amql/adapter-runs/{name}` | starts it (bodies below): 201 with its state; 409 `run_exists` once it has run (delete it to run again) |
+| `GET /amql/adapter-runs[/{name}]` | `{name, kind, state, step, total_steps, message, started, finished, over, over_fingerprint}`; `state` is `running`, `finished`, `failed`, `stopped`, `interrupted` (the server restarted meanwhile) or `new` |
+| `GET /amql/adapter-runs/{name}/log?from=N`, `/output?from=N` | as training runs: the run's JSONL log from a byte, the child's console lines from a line |
+| `POST /amql/adapter-runs/{name}/stop` | kills it (`stopped`); 409 `not_running` |
+| `GET /amql/adapter-runs/{name}/files[/{path}]` | `adapter.zip`, `report.json`, the log (`run.log.jsonl`; a LoRA run's training log is `trained/train.log.jsonl`) |
+| `DELETE /amql/adapter-runs/{name}` | 409 while it goes |
+
+**Where a run executes, and what it costs.** In a child `amql-cli --cpu adapter-run <run-dir>`, as training
+runs are, never in the server process: stopping is killing it, a crash takes nothing down, and it gets no device
+memory at all. The server writes the run's `spec.json` when it starts: the served model's container (its stored
+files, `spec.Path`), its Entail adapters' folders in order and its LoRAs' folders and weights as the loaded model
+has them, and the inputs already rendered with the model's own chat template. The child reads the container's
+files itself, on the CPU's managed path, with the weights widened to **f32 in host memory**: a second copy of the
+model's weights, in RAM, not on the device. The server refuses up front (507 `insufficient_memory`) a run whose f32
+weights exceed this host's memory budget (as `entail` and `lora-train` themselves judge it); an Entail run over a
+quantised container reads the weights as stored instead and is not refused. A model served from a copy converted
+at load (`--gpu-format`) is run from its stored container, so its numbers are the stored weights', not the
+converted copy's. Speed is the CPU's: fine for small models, slow (minutes and more per case) for large ones.
+
+**Entail** body: `{"kind": "entail", "over": "<model id>", "program": "<input>", "constants"?: {"NAME": value},
+"cases"?: "<input>", "silence"?: "<input>", "chat"?: true, "think"?: <the model's default>, "max_tokens"?: 64}`.
+
+1. The program is compiled against the tokenizer of `over`'s container, as `amql-cli entail adapter` does (marks
+   filled, then each constant set). A compile error ends the run `failed`, its message as the run's `message`
+   and in `report.json` `{"compiled": false, "error": {"message", "line"}}` (the line the compiler names; it
+   gives no column).
+2. Each line of `cases` (`{"id", "prompt" | "messages", "expect", "must_fire"?, "max_tokens"?}`) is answered
+   greedily beside everything `over` runs: its Entail adapters in order, this program last, its LoRAs merged into
+   the weights at their weights, as `entail bench`/`eval` run a partner beside adapters (`SideBySideSession`).
+   `messages`, or a `prompt` when `chat`, is rendered with the model's template and `think`; a `prompt` otherwise
+   is used as it is. A case is `right` when the reply, trimmed, begins with `expect`, trimmed. `fired`: this
+   program's own verdict was not silent at some position of the reply; `conflict`: two adapters demanded
+   different tokens, or the rules left nothing (the first listed wins); `provenance`: the reply as spans
+   `{text, source: model|narrowed|said, by}`, `by` naming the adapters (by folder name, this one as `this`)
+   whose verdict was not silent there.
+3. `silence` (a `.txt` is one prose text; a `.jsonl` gives one text a line, `{"text"}` as it is or
+   `{"prompt"|"messages"}` rendered as a chat prompt) is read through this program alone, token by token:
+   `positions` read, `spoke` (it said or preferred a token) and `narrowed` (it allowed or banned tokens).
+
+`report.json`: `{compiled, error?, cases: [{id, right, fired, must_fire, conflict, output, provenance}], right, of,
+fired_when_silent_expected (cases with must_fire false that fired), silence: {positions, spoke, narrowed},
+conflicts (cases with a conflict), ms_per_token}`. `adapter.zip` holds the adapter's files at its root, the folder
+`PUT /v1/models/{id}/adapters/{name}` takes as a zip.
+
+**LoRA** body: `{"kind": "lora", "over": "<model id>", "data": "<input>", "eval"?: "<input>", "anchors"?:
+"<input>", "arguments"?: [...]}`. `arguments` passes only `--layers --rank --alpha --lr --steps --eval-every --clip
+--weight-decay --target-loss --seed --anchor-tokens --anchor-weight --batch --keep-best --no-decode` (anything
+else, or an option without its value, is 400 `invalid_argument`). The run is `lora-train` over the model's
+current LoRAs (`--over`, frozen); a model serving a LoRA at a weight other than 1 is refused (409
+`over_unsupported`: lora-train trains over LoRAs at weight 1 only). Data lines may give `{"messages": […],
+"completion"}` for `{"prompt", "completion"}`; the prompt is then rendered with the model's template and `think`
+(anchors likewise). `report.json` is lora-train's (loss and exact match before and after, per case, for train and
+eval, and the LoRAs trained over with their `adapter_sha256`) plus `anchors: {of, measured, drifted, cases: [{id,
+lossBefore, lossAfter, kept, after}]}`: whether the model still writes its own reply to each anchor (with
+`--batch`, only anchors among the first 64 training examples are measured). `adapter.zip` holds
+`adapter_config.json` and `adapter_model.safetensors`.
 
 ## Models at run time
 
