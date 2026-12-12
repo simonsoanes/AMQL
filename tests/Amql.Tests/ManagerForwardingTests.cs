@@ -88,7 +88,7 @@ public class ManagerForwardingTests : IAsyncDisposable
         var sent = _server.Last!;
         Assert.Equal("PUT", sent.Method);
         Assert.Equal("/v1/models/a-chat/adapters", sent.Path);
-        Assert.Equal("Bearer " + ManagerKey, sent.Authorization);
+        Assert.Null(sent.Authorization);   // the manager's key is not passed on to the server
         Assert.Equal(zip, sent.Body);
 
         // The answer comes back unchanged: the status the server gave and its body, word for word.

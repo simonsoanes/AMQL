@@ -140,7 +140,7 @@ Jobs run one at a time by default, below normal priority, so the machine stays u
 
 ### Forwarding to an instance
 
-A manager runs several instances, so each of these routes names one. They pass to that instance's own server, with the request's body, query string and `Authorization` header unchanged and the server's status, headers and body coming back as given. Bodies are streamed both ways, never read whole into memory, so a zip or a container upload of any size is fine. They need the manager's key: an instance's own key opens only its model endpoint (401 here). An unknown id is 404; an instance that is not running is started on demand, or answers 503 when it has `start_on_demand` off.
+A manager runs several instances, so each of these routes names one. They pass to that instance's own server, with the request's body and query string unchanged (the manager's key is not passed on: the server listens on loopback and takes these routes from this machine) and the server's status, headers and body coming back as given. Bodies are streamed both ways, never read whole into memory, so a zip or a container upload of any size is fine. They need the manager's key: an instance's own key opens only its model endpoint (401 here). An unknown id is 404; an instance that is not running is started on demand, or answers 503 when it has `start_on_demand` off.
 
 | Request | Reaches the server as |
 |---|---|

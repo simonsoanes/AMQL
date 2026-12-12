@@ -7,7 +7,7 @@ namespace Amql.Manager;
 /// "Forwarding to an instance"): adapters, the model routes for a served id, the model store's
 /// containers and the adapter builds. A manager runs several instances, so every route names the
 /// instance it is for. Bodies and answers pass through unchanged: a zip or a container upload is
-/// streamed both ways, never read whole into memory. The request's key travels with it, and the
+/// streamed both ways, never read whole into memory. The manager's key is not passed on, and the
 /// answer's status and headers come back as the server gave them. A stopped instance answers as
 /// the model routes do for a stopped instance: started on demand, or 503 when it does not start.
 /// </summary>
@@ -68,11 +68,8 @@ internal static class ManagementForwarding
             }
         }
         using var request = new HttpRequestMessage(new HttpMethod(ctx.Request.Method), $"http://127.0.0.1:{instance.Port}{serverPath}{ctx.Request.QueryString}");
-        string auth = ctx.Request.Headers.Authorization.ToString();
-        if (auth.Length > 0)
-        {
-            request.Headers.TryAddWithoutValidation("Authorization", auth);
-        }
+        // The manager's key stays here: the instance's server listens on loopback without a key of its own
+        // and takes its management routes from this machine.
         request.Content = new StreamContent(ctx.Request.Body);
         if (ctx.Request.ContentType is { } type)
         {
