@@ -153,6 +153,7 @@ namespace Amql.Manager
 
             app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
             ModelHostApi.Map(app, config, pool, jobs, updater, release => ApplyAndRestart(release));
+            ManagementForwarding.Map(app, pool);
 
             // ── status ──────────────────────────────────────────────────────
             var manage = app.MapGroup("/v1/manage");
