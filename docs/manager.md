@@ -138,6 +138,22 @@ The request goes to the server of that model, which is started first if it is st
 
 Jobs run one at a time by default, below normal priority, so the machine stays usable.
 
+### Forwarding to an instance
+
+A manager runs several instances, so each of these routes names one. They pass to that instance's own server, with the request's body, query string and `Authorization` header unchanged and the server's status, headers and body coming back as given. Bodies are streamed both ways, never read whole into memory, so a zip or a container upload of any size is fine. They need the manager's key: an instance's own key opens only its model endpoint (401 here). An unknown id is 404; an instance that is not running is started on demand, or answers 503 when it has `start_on_demand` off.
+
+| Request | Reaches the server as |
+|---|---|
+| `/models/{id}/adapters`, `/models/{id}/adapters/{name}` | `/v1/models/{served}/adapters[/{name}]` |
+| `/models/{id}/served/{served}` | `/v1/models/{served}` (PUT creates a second model id, DELETE removes it) |
+| `POST /models/{id}/served/{served}/load`, `/unload` | `/v1/models/{served}/load`, `/unload` |
+| `/models/{id}/containers/{**rest}` | `/amql/containers/{rest}` |
+| `/models/{id}/adapter-runs/{**rest}` | `/amql/adapter-runs/{rest}` |
+
+GET, HEAD, PUT, POST, PATCH and DELETE are all forwarded. The `served` form keeps clear of the `start`, `stop`, `restart` and `log` routes above.
+
+A desired-state instance (`PUT /api/v2/desired`) may also carry `adapters` (stores, in order) and `loras` (`store`, optional `weight`); the server comes up with them. Adapters alone go to `--adapter`; LoRAs need a generated server config.
+
 ## Ariadne.Router: the ModelHost v2 contract
 
 The manager speaks the desired-state API that Ariadne.Router uses for Ariadne.ModelHost (camelCase JSON, `x-api-key`), so an AMQL machine is a deployment location of kind `AriadneModelHost`:
