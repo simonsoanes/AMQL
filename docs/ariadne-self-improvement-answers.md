@@ -83,6 +83,9 @@ the container and store are freed anyway (`docs/server.md:264-265`, `ModelHost.c
 
 ### Q1. Does `Qwen4-35B-A3B-nvfp4-gptq` take a hot LoRA?
 
+(Updated 2026-12-12: S10 is built. The paragraphs below were re-checked against the shipped code; the original
+reading predates `CanMergeLive`, `SiteOf`'s shared-expert site and the up-front `lora_target_format` refusal.)
+
 **When `lora_fixed` is null.** `LoraChangeRefusal` = "only a chat model…" if no generator, else
 `WeightSwapRefusal` (`ModelHost.Adapters.cs:106`). `WeightSwapRefusal` = "it runs across nodes" if distributed,
 else "only a model served by the batch scheduler…" if no batch, else `batch.WeightSwapRefusal`
@@ -91,48 +94,66 @@ engine is not a distributed shard, not disposed, and has recorded weight buffers
 So `lora_fixed` is null for a **non-distributed, batched, CUDA chat model** — the engine *can* swap weights in
 place. Whether a *particular* LoRA goes in then depends on its target tensors' stored format (below). (read)
 
-**Which stored formats can take a hot merge: BF16 only.** A keep-precision patch on a **BF16-stored** tensor
-stays BF16 on the device, rounded after the delta is added, so the layout never changes: `PatchKeepsBf16`
-requires `DtypeOf == BF16` and `KeepStoredPrecision` (`WeightLoader.cs:1323-1328`), and `Compose` sets
-`keepStoredPrecision: true` (`LoraAdapter.cs:150`). A patched **FP4/MXFP8** tensor cannot stay in its packed
-form: `StoredFp4`/`StoredRawFp4` return null when a patch covers the tensor (`WeightLoader.cs:1399-1402`,
-`1429-1432`), so `GpuEngine.Fp4Of` falls through to `DeviceSource`, which (not BF16) returns f32 and the engine
-uploads an F32 buffer (`GpuEngine.cs:4507-4511`). That buffer is a different size from the NVFP4 packs, so the
-staged swap's `CheckLayout` throws `WeightLayoutException` (`GpuEngine.Refresh.cs:104-118`), which the adapters
-route turns into **409 `adapters_fixed`** ("load the model with it instead"). The docs state the same rule
-(`docs/server.md`, "Adapters at run time", LoRA paragraph: "A weight stored as BF16 keeps BF16 … a LoRA on a
-weight the device would then have to hold differently is refused with 409 `adapters_fixed`"). (read)
+**Which stored formats can take a hot merge: plainly stored BF16 or F32.** One place decides, for the add
+path, a load, a weight swap and a fold alike: `WeightLoader.CanMergeLive` (`WeightLoader.Merged.cs`) accepts a
+2-D matrix stored plainly (no block scales) as BF16 or F32, and refuses anything else naming the tensor and
+its stored format. A keep-precision patch on a **BF16-stored** tensor stays BF16 on the device, rounded after
+the delta is added, so the layout never changes: `PatchKeepsBf16` requires `DtypeOf == BF16` and
+`KeepStoredPrecision` (`WeightLoader.cs:1326-1328`), and `Compose` sets `keepStoredPrecision: true`
+(`LoraAdapter.cs`, `Compose`). An **F32-stored** matrix is held f32 with the delta added, also keeping its
+form. A quantised target is refused **up front, before any weights are built**: `AddLora` calls
+`lora.ValidateLiveMerge(store)` (`ModelHost.Adapters.cs:172`), which throws `LoraMergeException`
+(`LoraAdapter.cs:141-149`), and the adapters route turns that into **409 `lora_target_format`**
+(`AdapterRoutes.cs:88-91`). The older mid-swap refusal still exists for other layout changes: a patched
+FP4/MXFP8 tensor cannot stay packed (`StoredFp4`/`StoredRawFp4` return null under a patch), the engine would
+upload an F32 buffer of a different size, and the staged swap's `CheckLayout` throws `WeightLayoutException`
+(`GpuEngine.Refresh.cs`), which the route turns into 409 `adapters_fixed` — but a quantised LoRA target no
+longer reaches that path. A fold applies the same rule through `CanMergeLive` and refuses with 400
+`fold_refused` (`ContainerFold.cs`, `Merged`). (read; updated for S10)
 
-**What `lora-train` targets.** The **dense FFN down-projection** of a layer whose FFN reaches the residual
-without a post-FFN norm: `IsEligible(layer) = layer.Ffn?.Dense is not null && layer.PostFfnNorm is null`
-(`PredicateBaker.cs:243-244`); the trainer takes `plan.Layers[l].Ffn!.Dense!.Down`, shaped `Hidden × Inter`
-(`LoraTrainer.cs:13`, `156`, `162-171`), default the last layer. It refuses a layer with no such dense FFN
-(`LoraTrainer.cs:156`). (read)
+**What `lora-train` targets.** The down-projection a LoRA can sit on in a layer, decided by
+`LoraTrainer.SiteOf` (`LoraTrainer.Sites.cs`): either a **dense FFN** reaching the residual without a post-FFN
+norm (`PredicateBaker.IsEligible`, as before), **or a routed FFN's shared expert**, whose output (times its
+gate, when it has one) is added to the routed experts' sum and the total to the residual — directly, or
+through a multi-stream residual's write gates. Anything else between the down-projection and the residual is
+refused by name: no FFN, a post-FFN norm, routed experts with no shared expert, a hybrid dense FFN beside the
+experts, experts on another node, a scaled or attention-joined output. The trainer takes the site's `Down`,
+shaped `Hidden × Inter`, default the last layer; the backward pass follows the shared-expert gate and the
+write gates (`LoraTrainer.Sites.cs`, `OutputGrad`). (read; updated for S10)
 
-**Are those tensors mergeable for this model? Not as stored, and possibly not targetable at all.** The model is
-"NVFP4-GPTQ routed experts **and dense projections**, BF16 PLE n-gram tables, embedding and head"
+**Are those tensors mergeable for this model? The shared expert's down-projection is — that is S10, built.**
+The model is "NVFP4-GPTQ routed experts **and dense projections**, BF16 PLE n-gram tables, embedding and head"
 (`docs/nvfp4-moe-perf.md:4-5`); 40 layers, hidden 2048, 256 experts top-8, `moe_intermediate_size` 512, shared
-expert 512 (`docs/nvfp4-moe-perf.md:34-39`). So a down-projection that *is* targetable would be FP4-stored →
-cannot take a hot merge (above). Whether the layers even expose an eligible **dense** FFN is not settled by what
-I read: the shared expert is described apart from a dense FFN ("no dense FFN beside the experts",
-`docs/nvfp4-moe-perf.md:459`), and there is no container index on disk here to inspect. **To settle it:** read
-the container's `index.json` / `system_graph.json` (which tensors are `Dtype.BF16` vs `FP4`, and whether a
-`Dense` FFN op exists per layer), or run `amql-cli lora-train --layers …` against it — it names the ineligible
-layer (`LoraTrainer.cs:156`). I did not load weights or run it. (read; gap named)
+expert 512 (`docs/nvfp4-moe-perf.md:34-39`). The routed experts and dense projections are FP4-stored → a LoRA
+naming one is refused (409 `lora_target_format`). But `quantise` — which builds the GPTQ 4-bit copy
+(`{dir}-nvfp4-gptq`, `Program.cs:3881-3885`) — rounds only the projections in its per-layer set: the dense (or
+hybrid dense) FFN, attention, and each routed expert's gate/up/down (`QuantiseContainer.cs`, the `projections`
+builder and `Quantisable`); the **shared expert is not in that set**, so it stays as stored — BF16 in the
+source container. `SiteOf` targets its down-projection (2,048 × 512, ≈2 MiB BF16 against ≈0.56 MiB at 4 bits),
+`CanMergeLive` accepts it, and it goes in and out while the model serves as on any BF16 weight; a change
+rewrites only the device buffers it touches (`GpuEngine.Patch.cs`, the answer's `weights.mode = "patched"`).
+The docs state the same rule (`docs/server.md`, "LoRAs on a 4-bit container"). **Still a gap:** no container
+index is on disk here, so the production container's actual stored dtypes were not read; that check and the
+tokens-per-second cost are part of the GPU verification in progress. Not with `--gpu-format nvfp4|mxfp4`,
+which rounds BF16 projections at load — the patched shared expert would be rounded too. (read; updated for
+S10, gap named)
 
-**The two ways out, compared.**
-- *Store those tensors as BF16.* Then `PatchKeepsBf16` keeps the BF16 device layout and the hot merge works with
-  no engine change. Code cost: a container re-encode that keeps the chosen down-projections BF16 (the GPTQ
-  import already keeps embedding/head BF16, so the mechanism exists). Memory cost: BF16 is 2 B/element vs
-  NVFP4's 0.5625 B/element (`docs/nvfp4-moe-perf.md:24`, `WeightLoader.cs:725`) — ≈3.6× the device bytes for
-  those tensors (e.g. a 2048×512 down-proj: 2 MiB BF16 vs ≈0.56 MiB NVFP4). (read; arithmetic shown)
+**The two ways out, compared — the first was chosen (S10).**
+- *Hold the targeted tensors as BF16.* **Chosen, and no re-encode was needed:** `quantise` already leaves the
+  shared experts as stored, and `SiteOf` targets the shared expert's down-projection. `PatchKeepsBf16` keeps
+  the BF16 device layout, so the hot merge works with no engine change, and a LoRA change rewrites only the
+  buffers it touches (`GpuEngine.Patch.cs`). Memory cost: BF16 is 2 B/element vs NVFP4's 0.5625 B/element
+  (`docs/nvfp4-moe-perf.md:24`) — ≈3.6× the device bytes for a tensor held BF16 rather than 4-bit (a 2048×512
+  down-proj: 2 MiB BF16 vs ≈0.56 MiB NVFP4); the shared expert is already stored BF16, so nothing was widened
+  for S10. The host holds one f32 delta per updated tensor (Q4). (read; arithmetic shown; updated for S10)
 - *A served low-rank side path* (as `GenericRuntime.FfnAdapter` in training): the LoRA runs as its own f32
   low-rank product `scale·B·(A·act)` beside the frozen base weights, no merge, so no stored-format constraint
-  (`LoraTrainer.cs:185-186`, `LoraPath` at `651`). Training uses it on the **managed** path because "the device
-  engine has no seams to add a LoRA through" (`AllowGpuEngine = false`, `LoraTrainer.cs:176-179`). Code cost:
-  add that seam to the serving device engine (a per-layer low-rank branch in the captured step) — substantially
-  more than re-encoding. Memory cost: only the A/B factors plus per-token low-rank compute, no full `rows×cols`
-  delta tensor and no BF16 upgrade of the base. (read)
+  (`LoraTrainer.cs`, `OpenSession`/`LoraPath`). Training uses it on the **managed** path because "the device
+  engine has no seams to add a LoRA through" (`AllowGpuEngine = false`, `LoraTrainer.cs`, `OpenSession`).
+  **Not chosen for serving:** it would mean adding that seam to the serving device engine (a per-layer
+  low-rank branch in the captured step) — substantially more than the BF16 path, which needed no engine
+  change. Memory cost had it been chosen: only the A/B factors plus per-token low-rank compute, no full
+  `rows×cols` delta tensor and no BF16 upgrade of the base. (read; updated for S10)
 
 ### Q2. A model spread across nodes takes no LoRA — is the production model one?
 
@@ -210,3 +231,5 @@ of re-summing on each swap. (read; arithmetic)
 - `docs/ariadne-self-improvement-answers.md` — this file (new).
 - `docs/entail-adapter.md` — corrected the stale "Roll back with speculative decoding. Not built" paragraph
   (Q3) to describe the built `Rewind` path.
+- 2026-12-12: Q1 re-checked and updated for the built S10 (`CanMergeLive`, `SiteOf`'s shared-expert site,
+  `quantise` leaving shared experts as stored, 409 `lora_target_format`, the patched-buffer swap).
