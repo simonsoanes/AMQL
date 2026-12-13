@@ -3934,13 +3934,13 @@ public sealed partial class GpuEngine : IDisposable
             // The f32 kernels leave each pair's gated activation to be read.
             Check(Native.amqe_set_prefill_f32(_engine, 1), "prefill precision");
         }
-        // A host stack (GpuEngine.HostExperts.cs) is copied to the device first when the pass touches most experts.
-        var gu = StagedStack(moe.GateUp, true, op, rows);
-        var dn = StagedStack(moe.Down, false, op, rows);
+        // A host stack (GpuEngine.HostExperts.cs) is copied to the device first: whole when the pass touches
+        // most experts, its picked experts alone otherwise.
+        var (gu, dn, expertIdx, stackExperts) = ExpertOperands(moe, op, rows, gram);
         Check(Native.amqe_moe_experts(_engine, gu.Ptr, gu.Type, gu.Scales, gu.RowScale,
             dn.Ptr, dn.Type, dn.Scales, dn.RowScale,
-            op.NumExperts, hidden, op.ExpertIntermediateSize, op.TopK, moe.Act,
-            expertsIn, hidden, rows, _routeIdx, _routeW, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out int mixed), "experts");
+            stackExperts, hidden, op.ExpertIntermediateSize, op.TopK, moe.Act,
+            expertsIn, hidden, rows, expertIdx, _routeW, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out int mixed), "experts");
         int slots = mixed != 0 ? 0 : op.TopK;
         if (beside || sharedBeside)
         {
@@ -4121,14 +4121,15 @@ public sealed partial class GpuEngine : IDisposable
             }
             return FromScaled(stored, rows);
         }
-        if (!project || WeightFormat == GpuWeightFormat.Fp16 || cols % 32 != 0)
+        var format = _stackFormat ?? WeightFormat;   // a drafter's experts may be quantised alone (GpuEngine.HostExperts.cs)
+        if (!project || format == GpuWeightFormat.Fp16 || cols % 32 != 0)
         {
             return null;
         }
         // From the stored values, not a BF16-resident copy: the same 4 bits a
         // compiled container holds.
         var values = weights.StoredValues(operand, rows, cols);
-        if (WeightFormat == GpuWeightFormat.Mxfp4)
+        if (format == GpuWeightFormat.Mxfp4)
         {
             var mx = Mxfp4.Quantize(values, rows, cols);
             return new Fp4Source(mx.Packed, mx.BlockScales, Enumerable.Repeat(1f, rows).ToArray(), MXFP4);
@@ -4397,7 +4398,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             return new MtpDevice
             {
-                Layer = engine.UploadLayer(weights, layer),
+                Layer = engine.UploadDrafterLayer(weights, layer),
                 Fc = engine.Matrix(weights, fc, hidden, 2 * hidden, project: true),
                 PreEmbed = engine.Norm(weights, Top("pre_fc_norm_embedding.weight")),
                 PreHidden = engine.Norm(weights, Top("pre_fc_norm_hidden.weight")),
@@ -4447,7 +4448,7 @@ public sealed partial class GpuEngine : IDisposable
             };
             return new MtpDevice
             {
-                Layer = engine.UploadLayer(weights, layer),
+                Layer = engine.UploadDrafterLayer(weights, layer),
                 FcEmbed = engine.Matrix(weights, new OperandRef(Stack, "fc_embedding.weight"), hidden, hidden, project: true),
                 FcHidden = engine.Matrix(weights, new OperandRef(Stack, "fc_hidden.weight"), hidden, hidden, project: true),
                 PreEmbed = engine.Norm(weights, Pre("pre_fc_norm_embedding.weight", hidden)),
@@ -5041,6 +5042,13 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)]
         public static extern int amqe_norm_join(IntPtr e, IntPtr x, IntPtr b, int rows, int hidden, IntPtr w, float off, float eps,
             float resScale, float mul);
+
+        [DllImport(Lib)]
+        public static extern int amqe_moe_slots(IntPtr e, IntPtr idx, int pairs, IntPtr local, IntPtr slotExpert);
+
+        [DllImport(Lib)]
+        public static extern int amqe_moe_gather(IntPtr e, IntPtr slotExpert, int slots, IntPtr src0, IntPtr dst0, long bytes0,
+            IntPtr src1, IntPtr dst1, long bytes1, IntPtr src2, IntPtr dst2, long bytes2);
 
         [DllImport(Lib)]
         public static extern int amqe_moe_experts(IntPtr e,

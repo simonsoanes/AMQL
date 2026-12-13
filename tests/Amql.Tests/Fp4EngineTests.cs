@@ -349,8 +349,8 @@ public class Fp4EngineTests : IDisposable
     /// <summary>Expert stacks in pinned host memory (GpuEngine.HostExperts.cs) change no bit: the
     /// same kernels read them through the mapped address. Short prompts (the decode kernels), a
     /// prompt long enough for the tensor-core path, steps and verifies, each with every stack on the
-    /// device, every stack on the host (copied to the device's staging for a long prompt, and read
-    /// through the mapped address throughout), and the stacks divided by a weight cap; the router and the
+    /// device, every stack on the host (copied whole to the device's staging for a long prompt and
+    /// its picked experts gathered there for a short pass, or read through the mapped address), and the stacks divided by a weight cap; the router and the
     /// shared expert stay on the device throughout.</summary>
     [Theory]
     [InlineData("qwen4_exp-gdn-tiny")]
@@ -371,12 +371,13 @@ public class Fp4EngineTests : IDisposable
         var (ids, _) = ArchZooTests.Golden(family);
         var prompt = Enumerable.Range(0, 100).Select(i => ids[(i * 7 + i / 3) % ids.Length]).ToArray();
 
-        (List<float[]> Outs, (int DeviceStacks, long DeviceBytes, int HostStacks, long HostBytes) Counts, long WeightBytes, string? Refusal, long Staging)
-            Run(string placement, long? cap, bool stage = true)
+        (List<float[]> Outs, (int DeviceStacks, long DeviceBytes, int HostStacks, long HostBytes) Counts, long WeightBytes, string? Refusal, long Staging, long Gathered)
+            Run(string placement, long? cap, bool stage = true, bool gather = true)
         {
             string was = GpuEngine.ExpertPlacement;
-            bool wasStage = GpuEngine.StageExperts;
+            bool wasStage = GpuEngine.StageExperts, wasGather = GpuEngine.GatherExperts;
             GpuEngine.StageExperts = stage;
+            GpuEngine.GatherExperts = gather;
             long? wasCap = ComputeBudget.GpuMemoryBytes;
             GpuEngine.ExpertPlacement = placement;
             ComputeBudget.GpuMemoryBytes = cap;
@@ -410,12 +411,13 @@ public class Fp4EngineTests : IDisposable
                 {
                     outs.Add(engine.HostLogits(r).ToArray());
                 }
-                return (outs, engine.ExpertPlacementCounts, engine.WeightBytes, engine.WeightRefreshRefusal, engine.StagingBytes);
+                return (outs, engine.ExpertPlacementCounts, engine.WeightBytes, engine.WeightRefreshRefusal, engine.StagingBytes, engine.GatheredPasses);
             }
             finally
             {
                 GpuEngine.ExpertPlacement = was;
                 GpuEngine.StageExperts = wasStage;
+                GpuEngine.GatherExperts = wasGather;
                 ComputeBudget.GpuMemoryBytes = wasCap;
             }
         }
@@ -427,6 +429,9 @@ public class Fp4EngineTests : IDisposable
         Assert.Equal(0, onHost.Counts.DeviceStacks);
         Assert.True(onHost.Counts.HostStacks >= 2);
         Assert.True(onHost.Staging > 0);
+        Assert.True(onHost.Gathered > 0);   // the short passes ran on gathered experts
+        var whole = Run("host", null, gather: false);   // short passes read the mapped stacks
+        Assert.Equal(0, whole.Gathered);
         Assert.Equal(device.WeightBytes - onHost.Counts.HostBytes + onHost.Staging, onHost.WeightBytes);   // only the stacks left the device
         var mapped = Run("host", null, stage: false);   // every pass reads the host stacks through their mapped address
         Assert.Equal(0, mapped.Staging);
@@ -436,7 +441,7 @@ public class Fp4EngineTests : IDisposable
         var divided = Run("auto", cap);
         Assert.True(divided.Counts.DeviceStacks > 0 && divided.Counts.HostStacks > 0);
         Assert.True(divided.WeightBytes <= cap, $"{divided.WeightBytes} > {cap}; device {device.WeightBytes}, host stacks {onHost.Counts.HostBytes}, divided {divided.Counts}");
-        foreach (var other in new[] { onHost.Outs, mapped.Outs, divided.Outs })
+        foreach (var other in new[] { onHost.Outs, whole.Outs, mapped.Outs, divided.Outs })
         {
             Assert.Equal(device.Outs.Count, other.Count);
             for (int i = 0; i < device.Outs.Count; i++)

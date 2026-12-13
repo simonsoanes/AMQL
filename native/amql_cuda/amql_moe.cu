@@ -2177,3 +2177,100 @@ AMQE_EXPORT int amqe_norm_join(Engine* e, float* x, const float* b, int rows, in
     launch(norm_join_kernel, rows, hidden >= 1024 ? 1024 : 256, 0, e->stream, x, b, hidden, w, off, eps, resScale, mul);
     return ok(cudaGetLastError());
 }
+
+// ── a pass's picked experts gathered from host memory ──────────────────────
+// A layer whose expert stack lives in pinned host memory mapped into the device
+// (GpuEngine.HostExperts.cs) reads its picked experts over the bus. The expert
+// kernels read them with too few loads in flight to fill the bus; these two
+// kernels copy them first into a device buffer, at the bus's rate, and the expert
+// kernels then run on that buffer as a stack of `pairs` experts.
+
+// The distinct experts of the pass in order of first appearance: slotExpert[s] is
+// the expert slot s holds (-1 past the last), local[p] the slot of pair p. One block;
+// pairs is a decode step's or a short verify's (rows x topK, well under 1024).
+__global__ void moe_slots_kernel(const int* idx, int pairs, int* local, int* slotExpert)
+{
+    pdl_enter();
+    if (threadIdx.x != 0) return;
+    int count = 0;
+    for (int p = 0; p < pairs; p++)
+    {
+        const int e = idx[p];
+        int s = -1;
+        for (int q = 0; q < count; q++)
+        {
+            if (slotExpert[q] == e) { s = q; break; }
+        }
+        if (s < 0) { s = count++; slotExpert[s] = e; }
+        local[p] = s;
+    }
+    for (int q = count; q < pairs; q++) slotExpert[q] = -1;
+}
+
+// Copies each slot's expert: part k (packed elements, block scales, row scales) is
+// bytes[k] per expert, at src[k] + e * bytes[k] into dst[k] + slot * bytes[k].
+// blockIdx.y is the slot; blocks along x stride its bytes. Each thread keeps four
+// 16-byte loads in flight before it stores, the loads that fill the bus.
+struct MoeGatherParts { const unsigned char* src[3]; unsigned char* dst[3]; long long bytes[3]; };
+
+__global__ void __launch_bounds__(256) moe_expert_gather_kernel(MoeGatherParts parts, const int* slotExpert)
+{
+    pdl_enter();
+    const int e = slotExpert[blockIdx.y];
+    if (e < 0) return;
+    for (int k = 0; k < 3; k++)
+    {
+        const long long n = parts.bytes[k];
+        if (n == 0) continue;
+        const unsigned char* s = parts.src[k] + (long long)e * n;
+        unsigned char* d = parts.dst[k] + (long long)blockIdx.y * n;
+        if (n % 16 != 0)
+        {
+            // An expert not a whole number of 16-byte vectors: its later experts are not aligned to them.
+            for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) d[i] = s[i];
+            continue;
+        }
+        const long long vecs = n / 16;
+        const uint4* s4 = (const uint4*)s;
+        uint4* d4 = (uint4*)d;
+        const long long stride = (long long)gridDim.x * blockDim.x;
+        long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        for (; i + 3 * stride < vecs; i += 4 * stride)
+        {
+            uint4 a = s4[i], b = s4[i + stride], c = s4[i + 2 * stride], f = s4[i + 3 * stride];
+            d4[i] = a; d4[i + stride] = b; d4[i + 2 * stride] = c; d4[i + 3 * stride] = f;
+        }
+        for (; i < vecs; i += stride) d4[i] = s4[i];
+    }
+}
+
+/// The distinct experts of a pass's pairs into slots (see moe_slots_kernel):
+/// local [pairs] and slotExpert [pairs] ints of device scratch.
+AMQE_EXPORT int amqe_moe_slots(Engine* e, const int* idx, int pairs, int* local, int* slotExpert)
+{ AMQL_BIND_DEVICE();
+    if (pairs < 1) return -100;
+    launch(moe_slots_kernel, 1, 32, 0, e->stream, idx, pairs, local, slotExpert);
+    return ok(cudaGetLastError());
+}
+
+/// Copies the experts slotExpert names (up to `slots` of them) from a stack's three
+/// parts — src0 packed elements, src1 block scales, src2 row scales, each bytesK per
+/// expert, a part of 0 bytes skipped — into dst0..2 slot by slot. Every pointer may be
+/// mapped host memory or device memory. Captured in a graph like any launch.
+AMQE_EXPORT int amqe_moe_gather(Engine* e, const int* slotExpert, int slots,
+    const void* src0, void* dst0, long long bytes0, const void* src1, void* dst1, long long bytes1,
+    const void* src2, void* dst2, long long bytes2)
+{ AMQL_BIND_DEVICE();
+    if (slots < 1) return -100;
+    if ((bytes0 | bytes1 | bytes2) < 0) return -100;
+    MoeGatherParts p{ { (const unsigned char*)src0, (const unsigned char*)src1, (const unsigned char*)src2 },
+                      { (unsigned char*)dst0, (unsigned char*)dst1, (unsigned char*)dst2 }, { bytes0, bytes1, bytes2 } };
+    // Enough blocks per slot that a slot's largest part takes about four loads a thread.
+    long long most = bytes0 > bytes1 ? bytes0 : bytes1;
+    if (bytes2 > most) most = bytes2;
+    int bx = (int)((most / 16 + 4 * 256 - 1) / (4 * 256));
+    if (bx < 1) bx = 1;
+    if (bx > 256) bx = 256;
+    launch(moe_expert_gather_kernel, dim3(bx, slots), 256, 0, e->stream, p, slotExpert);
+    return ok(cudaGetLastError());
+}

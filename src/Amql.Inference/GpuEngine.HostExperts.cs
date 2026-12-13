@@ -45,7 +45,28 @@ public sealed partial class GpuEngine
 
     /// <summary>A layer's expert stack waiting for its place: built once every other weight is.</summary>
     private sealed record PendingStack(Func<MoeDevice> Moe, bool GateUp, WeightLoader Weights, int Cols,
-        IReadOnlyList<(OperandRef Operand, int Rows)> Parts);
+        IReadOnlyList<(OperandRef Operand, int Rows)> Parts, bool Drafter);
+
+    // Set while the model's own drafter layer uploads: its stacks are marked as the drafter's.
+    private bool _uploadingDrafter;
+
+    // While set, the format a stack stored at 16 bits is quantised to as it builds, in place of WeightFormat.
+    private GpuWeightFormat? _stackFormat;
+
+    /// <summary>The drafter's layer (its multi-token prediction block), its expert stacks marked so
+    /// that <see cref="PlaceExpertStacks"/> places them first and, when the device is short, at four bits.</summary>
+    private LayerDevice UploadDrafterLayer(WeightLoader weights, LayerPlan layer)
+    {
+        _uploadingDrafter = true;
+        try
+        {
+            return UploadLayer(weights, layer);
+        }
+        finally
+        {
+            _uploadingDrafter = false;
+        }
+    }
 
     private List<PendingStack>? _pendingStacks;
 
@@ -89,7 +110,7 @@ public sealed partial class GpuEngine
         {
             return Stack(weights, cols, parts);
         }
-        _pendingStacks!.Add(new PendingStack(moe, gateUp, weights, cols, parts));
+        _pendingStacks!.Add(new PendingStack(moe, gateUp, weights, cols, parts, _uploadingDrafter));
         return new DeviceMatrix { Ptr = IntPtr.Zero, Type = 0, Rows = parts.Sum(p => p.Rows), Cols = cols };
     }
 
@@ -114,13 +135,32 @@ public sealed partial class GpuEngine
         int devStacks = 0, hostStacks = 0;
         long devBytes = 0, hostBytes = 0;
         bool hostFull = false;
+        // The drafter's stacks first: every draft step reads them, where a verify reads each trunk layer once.
+        pending = pending.Where(p => p.Drafter).Concat(pending.Where(p => !p.Drafter)).ToList();
         // When some stacks will be on the host, room for one layer's pair of them on the device too:
         // the staging a prompt chunk copies them into (StagedStack).
         var needs = pending.Select(EstimateStackBytes).ToArray();
         long sum = needs.Sum();
         bool allFit = ExpertPlacement == "device" || unified ||
                       (ExpertPlacement != "host" && sum <= DeviceMemory().Free - reserve && (cap is not { } c0 || WeightBytes + sum <= c0));
-        long staging = allFit || !StageExperts ? 0 : StagingCap(needs, pending, true) + StagingCap(needs, pending, false);
+        // Short of room, a drafter's stacks stored at 16 bits beside a trunk stored at 4 bits are
+        // quantised to NVFP4 as they load (to nearest): a quarter of the memory and of the bus, and
+        // what the drafter proposes is still checked by the trunk, so no output changes.
+        bool quantiseDrafter = !allFit && QuantiseDrafter &&
+                               pending.Any(p => !p.Drafter && FourBitStored(p)) && pending.Any(p => p.Drafter && !FourBitStored(p));
+        if (quantiseDrafter)
+        {
+            for (int i = 0; i < pending.Count; i++)
+            {
+                if (pending[i].Drafter && !FourBitStored(pending[i]))
+                {
+                    needs[i] = FourBitBytes(pending[i]);
+                }
+            }
+        }
+        long staging = allFit || !StageExperts ? 0
+            : StagingCap(needs, pending, true) + StagingCap(needs, pending, false) +
+              2 * Math.Max(16, pending.Max(p => p.Moe().Op.NumExperts) * 4L);   // and the gather's slot maps
         for (int i = 0; i < pending.Count; i++)
         {
             var p = pending[i];
@@ -145,6 +185,7 @@ public sealed partial class GpuEngine
             }
             DeviceMatrix built;
             long before = _builtBytes;
+            _stackFormat = quantiseDrafter && p.Drafter && !FourBitStored(p) ? GpuWeightFormat.Nvfp4 : null;
             if (onDevice)
             {
                 built = Stack(p.Weights, p.Cols, p.Parts);
@@ -170,6 +211,7 @@ public sealed partial class GpuEngine
                     _allocHost = false;
                 }
             }
+            _stackFormat = null;
             if (p.GateUp)
             {
                 p.Moe().GateUp = built;
@@ -193,7 +235,7 @@ public sealed partial class GpuEngine
         ExpertPlacementCounts = (devStacks, devBytes, hostStacks, hostBytes);
         if (hostStacks > 0 && StageExperts)
         {
-            AllocStaging(pending);
+            AllocStaging(pending, needs);
         }
         if (ExpertPlacementReport is { } report)
         {
@@ -205,13 +247,22 @@ public sealed partial class GpuEngine
     /// <summary>The bytes a stack takes once built, from its stored type alone (reading its form
     /// through the loader would count as a read outside the stack's own build): four bits and a
     /// scale per 16 for weights stored packed or converted to four bits at load, else two bytes.</summary>
-    private long EstimateStackBytes(PendingStack p)
+    private long EstimateStackBytes(PendingStack p) =>
+        ComputeBudget.GpuWeightFormat is GpuWeightFormat.Nvfp4 or GpuWeightFormat.Mxfp4 || FourBitStored(p)
+            ? FourBitBytes(p)
+            : p.Parts.Sum(x => (long)x.Rows) * p.Cols * 2;
+
+    private static long FourBitBytes(PendingStack p)
     {
         long rows = p.Parts.Sum(x => x.Rows), elements = rows * p.Cols;
-        bool fourBit = ComputeBudget.GpuWeightFormat is GpuWeightFormat.Nvfp4 or GpuWeightFormat.Mxfp4 ||
-                       p.Weights.DtypeOf(p.Parts[0].Operand) is Dtype.U8 or Dtype.FP4;
-        return fourBit ? elements / 2 + elements / 16 + rows * 4 : elements * 2;
+        return elements / 2 + elements / 16 + rows * 4;
     }
+
+    private static bool FourBitStored(PendingStack p) => p.Weights.DtypeOf(p.Parts[0].Operand) is Dtype.U8 or Dtype.FP4;
+
+    /// <summary>Whether a drafter's 16-bit experts are quantised to four bits when the device is
+    /// short (on unless <c>AMQL_DRAFTER_FP4=0</c>).</summary>
+    internal static bool QuantiseDrafter { get; set; } = Environment.GetEnvironmentVariable("AMQL_DRAFTER_FP4") is not "0";
 
     /// <summary>Pinned host memory mapped into the device's address space, as a weight allocation:
     /// the mapped address, which kernels and copies take as they take device memory.</summary>
@@ -261,9 +312,8 @@ public sealed partial class GpuEngine
         return sizes.Where(x => x <= 2 * median).Max();
     }
 
-    private void AllocStaging(List<PendingStack> pending)
+    private void AllocStaging(List<PendingStack> pending, long[] needs)
     {
-        var needs = pending.Select(EstimateStackBytes).ToArray();
         Stage For(bool gateUp)
         {
             long limit = StagingCap(needs, pending, gateUp);
@@ -279,6 +329,76 @@ public sealed partial class GpuEngine
         }
         _stageGateUp = For(true);
         _stageDown = For(false);
+        if (_stageGateUp.Ptr != IntPtr.Zero || _stageDown.Ptr != IntPtr.Zero)
+        {
+            int most = pending.Max(p => p.Moe().Op.NumExperts);
+            _gatherLocal = Alloc(most * 4L);
+            _gatherSlots = Alloc(most * 4L);
+            StagingBytes += 2 * Math.Max(16, most * 4L);
+        }
+    }
+
+    /// <summary>Layer passes that ran on gathered experts (for tests).</summary>
+    internal long GatheredPasses { get; private set; }
+
+    // A gathered pass's pair-to-slot map and the expert each slot holds (amqe_moe_slots).
+    private IntPtr _gatherLocal, _gatherSlots;
+
+    /// <summary>Whether a short pass (a decode step, a verify) copies its picked experts from a host
+    /// stack into the staging before they run (on unless <c>AMQL_EXPERT_GATHER=0</c>): the expert
+    /// kernels then read device memory, where reading the mapped stack keeps too few loads in flight
+    /// to fill the bus.</summary>
+    internal static bool GatherExperts { get; set; } = Environment.GetEnvironmentVariable("AMQL_EXPERT_GATHER") is not "0";
+
+    /// <summary>The stacks, routing and expert count a layer's experts run with for a pass of
+    /// <paramref name="rows"/> rows: as placed when both stacks are on the device; a host stack
+    /// copied whole to the staging when the pass picks at least as many pairs as there are experts;
+    /// otherwise, with gathering on, both stacks' picked experts copied into the staging as a stack of
+    /// one slot per pair, run with the pairs' slots in place of their experts.</summary>
+    private (DeviceMatrix GateUp, DeviceMatrix Down, IntPtr Idx, int Experts) ExpertOperands(MoeDevice moe, RoutedFfnOp op, int rows, bool gram)
+    {
+        bool hostGu = HostWeightAddress(moe.GateUp.Ptr) != IntPtr.Zero, hostDn = HostWeightAddress(moe.Down.Ptr) != IntPtr.Zero;
+        if (!hostGu && !hostDn)
+        {
+            return (moe.GateUp, moe.Down, _routeIdx, op.NumExperts);
+        }
+        int pairs = rows * op.TopK;
+        if (pairs >= op.NumExperts || gram || !GatherExperts || _gatherLocal == IntPtr.Zero ||
+            !FitsStage(moe.GateUp, _stageGateUp, op, pairs) || !FitsStage(moe.Down, _stageDown, op, pairs))
+        {
+            return (StagedStack(moe.GateUp, true, op, rows), StagedStack(moe.Down, false, op, rows), _routeIdx, op.NumExperts);
+        }
+        Check(Native.amqe_moe_slots(_engine, _routeIdx, pairs, _gatherLocal, _gatherSlots), "expert slots");
+        GatheredPasses++;
+        return (Gather(moe.GateUp, _stageGateUp, op, pairs), Gather(moe.Down, _stageDown, op, pairs), _gatherLocal, pairs);
+    }
+
+    /// <summary>The bytes one expert takes in each of a stack's parts: packed elements, block scales, row scales.</summary>
+    private static (long Packed, long Scales, long RowScale) PerExpert(DeviceMatrix m, int experts)
+    {
+        long rows = m.Rows / experts, elements = rows * m.Cols;
+        long packed = m.Type switch { BF16 => elements * 2, F32 => elements * 4, NVFP4 or MXFP4 => elements / 2, _ => elements };
+        long scales = m.Scales == IntPtr.Zero ? 0 : m.Type == NVFP4 ? elements / 16 : elements / 32;
+        return (packed, scales, m.RowScale == IntPtr.Zero ? 0 : rows * 4);
+    }
+
+    private static bool FitsStage(DeviceMatrix m, Stage stage, RoutedFfnOp op, int pairs)
+    {
+        var (a, b, c) = PerExpert(m, op.NumExperts);
+        return stage.Ptr != IntPtr.Zero && a * pairs <= stage.PtrBytes && b * pairs <= stage.ScaleBytes && c * pairs <= stage.RowScaleBytes &&
+               (b == 0 || stage.Scales != IntPtr.Zero) && (c == 0 || stage.RowScale != IntPtr.Zero);
+    }
+
+    private DeviceMatrix Gather(DeviceMatrix m, Stage stage, RoutedFfnOp op, int pairs)
+    {
+        var (a, b, c) = PerExpert(m, op.NumExperts);
+        Check(Native.amqe_moe_gather(_engine, _gatherSlots, pairs, m.Ptr, stage.Ptr, a, m.Scales, stage.Scales, b,
+            m.RowScale, stage.RowScale, c), "gather experts");
+        return new DeviceMatrix
+        {
+            Ptr = stage.Ptr, Type = m.Type, Rows = (int)(m.Rows / op.NumExperts * pairs), Cols = m.Cols,
+            Scales = b == 0 ? IntPtr.Zero : stage.Scales, RowScale = c == 0 ? IntPtr.Zero : stage.RowScale,
+        };
     }
 
     /// <summary>The stack the experts read for a pass of <paramref name="rows"/> rows: a host stack
