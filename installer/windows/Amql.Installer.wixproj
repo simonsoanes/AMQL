@@ -1,0 +1,29 @@
+<Project Sdk="WixToolset.Sdk/6.0.2">
+
+  <!--
+    The Windows installer: one MSI holding AMQL Studio, amql-server, amql-cli and
+    amql-manager (self-contained, so no .NET install is needed) and, as an optional
+    feature, the NVIDIA libraries amql_cuda.dll needs.
+
+    Build it with scripts/release/build-msi.ps1, which publishes the stage and gathers
+    the CUDA libraries first. The properties it passes:
+      AmqlStage      the self-contained publish folder (package.ps1 -KeepStage)
+      CudaDir        a folder holding only the redistributable CUDA DLLs
+      LicenseRtf     LICENSE converted to RTF for the licence page
+      ProductVersion major.minor.patch (MSI versions are numeric)
+  -->
+  <PropertyGroup>
+    <OutputName>amql</OutputName>
+    <Platform>x64</Platform>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <DefineConstants>AmqlStage=$(AmqlStage);CudaDir=$(CudaDir);LicenseRtf=$(LicenseRtf);ProductVersion=$(ProductVersion)</DefineConstants>
+    <!-- ICE61 warns about AllowSameVersionUpgrades, which is deliberate: dev builds share
+         a numeric version and each must replace the last. -->
+    <SuppressIces>ICE61</SuppressIces>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="WixToolset.UI.wixext" Version="6.0.2" />
+  </ItemGroup>
+
+</Project>

@@ -20,7 +20,9 @@
 param(
     [Parameter(Mandatory)] [string] $Version,
     [string[]] $Runtimes = @('win-x64', 'linux-x64', 'linux-arm64'),
-    [string] $Out = 'dist'
+    [string] $Out = 'dist',
+    # Leave each runtime's publish in <Out>/stage-<rid>/amql for build-msi.ps1.
+    [switch] $KeepStage
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '../..')
@@ -68,7 +70,7 @@ foreach ($rid in $Runtimes) {
         tar -czf $archive -C (Split-Path $stage) amql
         if ($LASTEXITCODE -ne 0) { throw "tar failed for $rid" }
     }
-    Remove-Item -Recurse -Force (Split-Path $stage)
+    if (-not $KeepStage) { Remove-Item -Recurse -Force (Split-Path $stage) }
     Write-Host "[package] $archive"
 }
 

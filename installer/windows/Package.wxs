@@ -1,0 +1,79 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <!--
+    UpgradeCode never changes: it is how a new MSI finds and replaces the installed one.
+    Every build is a major upgrade, so installing any version removes the previous one.
+  -->
+  <Package Name="AMQL"
+           Manufacturer="Fizl Ltd"
+           Version="$(ProductVersion)"
+           UpgradeCode="29999fb6-aac3-437d-9fdc-9dd14002a831"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <SummaryInformation Description="AMQL: AMQL Studio, inference server, CLI and manager" />
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of AMQL is already installed." />
+
+    <!-- One file: the cabinet is embedded in the MSI. -->
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/simonsoanes/AMQL" />
+    <Property Id="ARPNOMODIFY" Value="0" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="AMQL" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main"
+             Title="AMQL"
+             Description="AMQL Studio, amql-server, amql-cli and amql-manager. They carry their own .NET runtime, so nothing else needs installing."
+             AllowAbsent="no"
+             ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StudioShortcut" />
+      <ComponentRef Id="PathEntry" />
+
+      <Feature Id="Cuda"
+               Title="NVIDIA GPU libraries"
+               Description="cuBLAS, cuSOLVER and cuSPARSE from CUDA 13 (about 800 MB), for running models on an NVIDIA GPU. Needs an RTX 50-series card and driver R580 or newer. Without them AMQL runs on the CPU, unless a CUDA 13 toolkit is on PATH.">
+        <ComponentGroupRef Id="CudaFiles" />
+      </Feature>
+    </Feature>
+
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(LicenseRtf)" />
+  </Package>
+
+  <Fragment>
+    <!-- Everything the self-contained publish produced, subfolders included. -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(AmqlStage)\**" />
+    </ComponentGroup>
+
+    <!-- Beside amql_cuda.dll, where Windows looks for its dependencies first. -->
+    <ComponentGroup Id="CudaFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(CudaDir)\*.dll" />
+    </ComponentGroup>
+
+    <Component Id="StudioShortcut" Directory="ProgramMenuFolder">
+      <Shortcut Id="StudioStartMenu"
+                Name="AMQL Studio"
+                Description="Start and watch the inference server, chat with models and run every amql-cli command"
+                Target="[INSTALLFOLDER]amql-gui.exe"
+                WorkingDirectory="INSTALLFOLDER" />
+      <!-- HKCU, as ICE38/43/57 require of a shortcut's key path even in a per-machine install. -->
+      <RegistryValue Root="HKCU" Key="Software\Fizl\AMQL" Name="StudioShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- amql-cli, amql-server and amql-manager from any terminal. -->
+    <Component Id="PathEntry" Directory="INSTALLFOLDER">
+      <Environment Id="AmqlOnPath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" Permanent="no" />
+      <RegistryValue Root="HKLM" Key="Software\Fizl\AMQL" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+    </Component>
+  </Fragment>
+
+</Wix>

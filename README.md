@@ -87,6 +87,14 @@ amql-cli route demo-container France Paris --tokenizer demo-model --top 5
 
 **Prerequisites:** [.NET 11.0 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) and Git.
 
+**Installing on Windows without building:** `scripts/release/build-msi.ps1 -Version <x.y.z>` makes
+`dist/amql-<version>-win-x64.msi`. It installs Studio, the server, the CLI and the manager to
+Program Files\AMQL, adds a Start menu entry and the folder to PATH, and needs no .NET
+install: everything is self-contained. The NVIDIA libraries (cuBLAS, cuSOLVER, cuSPARSE,
+taken from the local CUDA 13 toolkit) are an optional feature, so the GPU works without
+installing CUDA. A copied `bin/` folder, by contrast, is framework-dependent and needs the
+.NET 11 Desktop and ASP.NET Core runtimes.
+
 ## Architecture
 
 AMQL is fifteen projects: a CLI, an HTTP server, a desktop/terminal/web GUI, a headless manager, and the
