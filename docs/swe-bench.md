@@ -101,7 +101,7 @@ grade comes only from the hidden tests.
   when every `fail_to_pass` test passes and every `pass_to_pass` test still does; a workspace that no longer
   builds resolves nothing.
 
-The eleven tasks in `benchmarks/swe` are seven easy single-file fixes and four harder multi-file ones:
+The first eleven tasks in `benchmarks/swe` are seven easy single-file fixes and four harder multi-file ones (five expert tasks, meant to defeat current models, are listed in [its README](../benchmarks/swe/README.md)):
 
 - `inventory-reservations`: split allocations, idempotent release, rollback on a failed order;
 - `expression-parser`: unary operators, a right-associative power operator, error positions threaded from the
@@ -135,9 +135,8 @@ The loop ends when every task passes in one round (exit 0) or after `--rounds` (
     rule can fix exactly (a loop, a malformed call). It gets [the language reference](entail-language.md)
     (`--entail-reference`). The program is compiled by the server as an [adapter run](server.md#adapter-build-runs)
     over the model; one that compiles is loaded beside it (`PUT …/adapters/{name}?kind=entail&when=idle`), and
-    a compile error is shown to the improver in the next round. An Entail adapter run holds the model's weights
-    in f32 on the server's CPU, so it is refused (507) for a model whose f32 weights do not fit that host's
-    memory (a 35B is about 140 GB): Entail improvements suit small models until a run can compile without them.
+    a compile error is shown to the improver in the next round. The run has no cases, so it needs only the model's
+    tokenizer and works for a model of any size.
   - **`lora`**: after each round, a LoRA is trained by the server (an adapter run) on the model's own replies in
     the attempts that passed: one example per reply that made calls, the conversation before it as the prompt
     and the reply as the model's template writes it (calls in its own syntax) as the completion. It replaces

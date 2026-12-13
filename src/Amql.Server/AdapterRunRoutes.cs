@@ -235,7 +235,11 @@ internal static class AdapterRunRoutes
             throw new ApiException(409, $"'{over}' runs the LoRA '{weighted.Name}' at weight {weighted.Weight}: a LoRA is trained over others at weight 1 " +
                 "only (lora-train --over), so this run would not train over what it serves", code: "over_unsupported", param: "over");
         }
-        CheckMemory(container, kind, ComputeBudget.MemoryBudgetBytes);
+        // An Entail run reads the model's weights only to run cases: compiling, and reading the silence texts, need its tokenizer alone.
+        if (kind == "lora" || Input(dir, body, "cases", required: false) is not null)
+        {
+            CheckMemory(container, kind, ComputeBudget.MemoryBudgetBytes);
+        }
 
         string rendered = Path.Combine(dir, RenderedFolder);
         Directory.CreateDirectory(rendered);
