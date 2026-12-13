@@ -37,7 +37,10 @@ public static class SweImprove
     public sealed record Improvement(string? Analysis, string? Playbook, string? EntailProgram, string? Error);
 
     /// <summary>A failed attempt as the improver is shown it.</summary>
-    public sealed record FailedAttempt(string Task, string Problem, string Grade, string? Error, string? Completion, string Steps, string LastReply);
+    /// <param name="Evidence">What the agent could see of its own result: the state of the workspace's tests when it ended,
+    /// and its work plan with each item's outcome when the attempt was staged.</param>
+    public sealed record FailedAttempt(string Task, string Problem, string Grade, string? Error, string? Completion, string Steps, string LastReply,
+        string? Evidence = null);
 
     private const string ImproverSystem = """
         You improve a coding agent: a language model that fixes issues in small C# repositories through tools (read_file, edit_file,
@@ -47,6 +50,8 @@ public static class SweImprove
 
         Rules for the playbook:
         - General lessons that help on any task of this kind: how to explore, edit, build, test and verify; mistakes to avoid.
+        - Every lesson answers something shown below: a step that went wrong, a test of its own the agent left failing, a part of
+          the work it never reached. Say what to do in that situation, exactly. Advice the agent already follows changes nothing.
         - Never name a task, a file, a class or a fix from these tasks: the playbook must help on tasks it has not seen.
         - Short imperative lines, at most 40 lines. Keep the lessons that still apply, drop the ones that did not help.
 
@@ -88,6 +93,11 @@ public static class SweImprove
                 b.AppendLine($"Error: {SweBench.Clip(e, 600)}");
             }
             b.AppendLine($"Completion reported: {f.Completion ?? "none"}");
+            if (f.Evidence is { Length: > 0 } evidence)
+            {
+                b.AppendLine("How it ended, as the agent could have seen for itself:");
+                b.AppendLine(SweBench.Clip(evidence, 2400));
+            }
             b.AppendLine("Steps (tool calls and the start of each result):");
             b.AppendLine(f.Steps);
             if (f.LastReply.Length > 0)
@@ -172,6 +182,36 @@ public static class SweImprove
         return new Improvement(null, null, null, "the improver's reply holds no JSON object with a \"playbook\"");
     }
 
+    /// <summary>Every JSON object a model's reply holds (fenced or bare, after any thinking), outermost first in reading order.</summary>
+    internal static IEnumerable<JsonObject> JsonObjects(string reply)
+    {
+        string text = reply;
+        int think = text.LastIndexOf("</think>", StringComparison.Ordinal);
+        if (think >= 0)
+        {
+            text = text[(think + 8)..];
+        }
+        for (int start = 0; start < text.Length; start++)
+        {
+            if (text[start] != '{' || Balanced(text, start) is not { } end)
+            {
+                continue;
+            }
+            JsonObject? o = null;
+            try
+            {
+                o = JsonNode.Parse(text[start..(end + 1)]) as JsonObject;
+            }
+            catch (JsonException)
+            {
+            }
+            if (o is not null)
+            {
+                yield return o;
+            }
+        }
+    }
+
     /// <summary>Where the JSON value opening at <paramref name="start"/> closes (strings and escapes respected).</summary>
     private static int? Balanced(string text, int start)
     {
@@ -235,7 +275,8 @@ public static class SweImprove
 
     // swe-bench improve --endpoint <url/v1> [--model m] [--api-key k] [--rounds 10] [--improve playbook,entail,lora]
     //   [--improver-endpoint <url/v1>] [--improver-model m] [--improver-key k] [--improver-max-tokens 8192]
-    //   [--playbook <file>] [--failing-only] [--entail-reference <file>] [--lora-arguments "--rank 8 …"]
+    //   [--playbook <file>] [--failing-only] [--continue] [--entail-reference <file>] [--lora-arguments "--rank 8 …"]
+    //   [--staged [--item-turns 30] [--max-items 12] [--candidates 1]]
     //   and every swe-bench run option (--tasks, --task, --effort/--no-think, --max-tokens, --temperature, --out, --quiet, …)
     public static int Run(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
     {
@@ -259,6 +300,8 @@ public static class SweImprove
         int improverTokens = int.Parse(option(args, "--improver-max-tokens") ?? "8192", CultureInfo.InvariantCulture);
         string playbook = option(args, "--playbook") is { } pb ? File.ReadAllText(pb) : "";
         bool failingOnly = has(args, "--failing-only");
+        bool resume = has(args, "--continue");
+        var attemptOptions = SweBench.Options(args, option, has);
         bool quiet = has(args, "--quiet");
         string outDir = option(args, "--out") ?? Path.Combine("runs", "swe-improve-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
         Directory.CreateDirectory(outDir);
@@ -278,11 +321,14 @@ public static class SweImprove
         var server = kinds.Overlaps(["entail", "lora"]) ? new AdapterServer(subject, endpoint, model, Console.WriteLine) : null;
         string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
 
-        Console.WriteLine($"swe-bench improve: {tasks.Count} tasks, up to {rounds} rounds, improving {string.Join(", ", kinds)}; " +
+        Console.WriteLine($"swe-bench improve: {tasks.Count} tasks, up to {rounds} rounds, improving {string.Join(", ", kinds)}" +
+                          $"{(attemptOptions.Staged ? ", staged attempts" : "")}{(resume ? ", each round going on from the last" : "")}; " +
                           $"improver {improverModel}{(external ? $" at {improverEndpoint}" : " (the model itself)")}");
         var report = new JsonArray();
         var passed = new Dictionary<string, SweBench.TaskResult>(StringComparer.Ordinal);
-        var successes = new Dictionary<string, (JsonArray Messages, JsonArray Tools)>(StringComparer.Ordinal);
+        var successes = new Dictionary<string, List<(JsonArray Messages, JsonArray Tools)>>(StringComparer.Ordinal);
+        // --continue: what each unresolved task's last attempt left, for the next round to go on from.
+        var workspaces = new Dictionary<string, (VirtualFileSystem Files, bool Built)>(StringComparer.Ordinal);
         var adapters = new List<(string Name, string Kind, int Round)>();
         var notes = new List<string>();
         (int Resolved, string Playbook, int Round) best = (-1, playbook, 0);
@@ -297,18 +343,32 @@ public static class SweImprove
             foreach (var task in toRun)
             {
                 Console.WriteLine($"{task.Id}{(task.Difficulty is null ? "" : $" ({task.Difficulty})")}");
-                JsonArray? messages = null, tools = null;
-                var r = SweBench.Attempt(subject, endpoint, model, task, sampling, roundDir, quiet ? _ => { } : Console.WriteLine, playbook,
-                    (m, t) => (messages, tools) = (m, t));
+                var contexts = new List<(JsonArray Messages, JsonArray Tools)>();
+                string? evidence = null;
+                var r = SweBench.Attempt(subject, endpoint, model, task, sampling, roundDir, quiet ? _ => { } : Console.WriteLine, attemptOptions with
+                {
+                    Playbook = playbook,
+                    Resume = resume && workspaces.TryGetValue(task.Id, out var left) ? left.Files : null,
+                    Transcript = (m, t) => contexts.Add((m, t)),
+                    Ended = (files, visible, text) =>
+                    {
+                        evidence = text;
+                        // Work that no longer builds does not replace work that did.
+                        if (resume && (visible.Built || !workspaces.TryGetValue(task.Id, out var old) || !old.Built))
+                        {
+                            workspaces[task.Id] = (files.Clone(), visible.Built);
+                        }
+                    },
+                });
                 results.Add(r);
                 Console.WriteLine($"  {(r.Resolved ? "RESOLVED" : "unresolved")}  fail_to_pass {r.FailToPassPassed}/{r.FailToPass}, " +
                                   $"pass_to_pass {r.PassToPassPassed}/{r.PassToPass}, {r.Turns} turns{(r.Error is null ? "" : $"; {r.Error}")}");
                 if (r.Resolved)
                 {
                     passed[task.Id] = r;
-                    if (messages is not null)
+                    if (contexts.Count > 0)
                     {
-                        successes[task.Id] = (messages, tools ?? []);
+                        successes[task.Id] = contexts;
                     }
                 }
                 else
@@ -317,10 +377,12 @@ public static class SweImprove
                     {
                         passed.Remove(task.Id);
                     }
-                    var (steps, last) = messages is null ? ("", "") : Summarise(messages);
+                    // A staged attempt is several conversations: the steps of each, the budget shared between them.
+                    var summaries = contexts.Select(c => Summarise(c.Messages, Math.Max(8, 40 / Math.Max(1, contexts.Count)))).ToList();
                     failed.Add(new FailedAttempt(task.Id, task.Problem,
                         $"fail_to_pass {r.FailToPassPassed}/{r.FailToPass}, pass_to_pass {r.PassToPassPassed}/{r.PassToPass}",
-                        r.Error, r.Completion, steps, last));
+                        r.Error, r.Completion, string.Join("\n- (a new conversation)\n", summaries.Select(s => s.Steps)),
+                        summaries.LastOrDefault().LastReply ?? "", evidence));
                 }
             }
             int resolved = failingOnly ? passed.Count : results.Count(r => r.Resolved);
@@ -416,7 +478,7 @@ public static class SweImprove
             }
             if (server is not null && kinds.Contains("lora") && successes.Count > 0)
             {
-                var lines = successes.SelectMany(s => TrainingLines(s.Key, s.Value.Messages, s.Value.Tools)).ToList();
+                var lines = successes.SelectMany(s => s.Value.SelectMany((c, i) => TrainingLines($"{s.Key}-{i}", c.Messages, c.Tools))).ToList();
                 string name = $"swe-improve-{stamp}-r{round}-lora";
                 if (server.Lora(name, lines, loraArguments))
                 {

@@ -182,6 +182,21 @@ public sealed class VirtualFileSystem
         return copy;
     }
 
+    /// <summary>Makes this tree the same as another: its files and directories, and nothing else.</summary>
+    public void ReplaceWith(VirtualFileSystem other)
+    {
+        _files.Clear();
+        _directories.Clear();
+        foreach (var (path, text) in other._files)
+        {
+            _files[path] = text;
+        }
+        foreach (string d in other._directories)
+        {
+            _directories.Add(d);
+        }
+    }
+
     /// <summary>Lays another tree's files over this one (a task's hidden tests, a solution).</summary>
     public void Overlay(VirtualFileSystem other)
     {

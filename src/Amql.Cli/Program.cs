@@ -3566,11 +3566,12 @@ internal static partial class Program
                               [--task a,b] [--attempts 1] [--effort low | --no-think]
                               [--max-tokens 4096] [--temperature 0] [--out <dir>] [--quiet]
                               [--check-before-finish] [--seen-values] [--playbook <file>]
+                              [--staged [--item-turns 30] [--max-items 12] [--candidates 1]]
               amql-cli swe-bench improve --endpoint <url/v1> [--model <id>] [--api-key <key>]
                               [--rounds 10] [--improve playbook[,entail][,lora]]
                               [--improver-endpoint <url/v1>] [--improver-model <id>]
                               [--improver-key <key>] [--improver-max-tokens 8192]
-                              [--playbook <file>] [--failing-only]
+                              [--playbook <file>] [--failing-only] [--continue]
                               [--entail-reference docs/entail-language.md]
                               [--lora-arguments "--rank 8 --steps 40 --keep-best"]
                               and the run options above

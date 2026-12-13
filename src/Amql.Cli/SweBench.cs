@@ -138,43 +138,80 @@ internal static class SweBench
         return o.ToJsonString();
     }
 
-    /// <param name="playbook">Guidance added to the system prompt (swe-bench improve); null for none.</param>
-    /// <param name="transcript">Gets the conversation as it ended and the tools it was offered.</param>
-    internal static TaskResult Attempt(HttpClient http, string endpoint, string model, SweTask task, JsonObject sampling, string? keepDir,
-        Action<string> log, string? playbook = null, Action<JsonArray, JsonArray>? transcript = null)
+    /// <summary>What an attempt runs with beyond the model and the task.</summary>
+    /// <param name="Playbook">Guidance added to the system prompt (swe-bench improve); null for none.</param>
+    /// <param name="Staged">Survey, plan, then one conversation an item, each judged by the workspace's own tests (<see cref="SweStaged"/>).</param>
+    /// <param name="ItemTurns">The most turns one item of a staged attempt, or its survey, gets.</param>
+    /// <param name="MaxItems">The most items a plan may have.</param>
+    /// <param name="Candidates">How many times each item is worked, the best kept.</param>
+    /// <param name="Resume">The workspace an earlier attempt at this task left, to go on from; null to start from the repository.</param>
+    /// <param name="Transcript">Gets each conversation as it ended and the tools it was offered (a staged attempt's kept ones, one call each).</param>
+    /// <param name="Ended">Gets the workspace as the attempt left it and the state of its own tests, as the harness ran them.</param>
+    internal sealed record AttemptOptions(string? Playbook = null, bool Staged = false, int ItemTurns = 30, int MaxItems = 12, int Candidates = 1,
+        VirtualFileSystem? Resume = null, Action<JsonArray, JsonArray>? Transcript = null, Action<VirtualFileSystem, SweStaged.Judgement, string>? Ended = null);
+
+    /// <summary>What an attempt's conversations add up to.</summary>
+    internal sealed class Tally
     {
-        string basePrompt = playbook is { Length: > 0 } ? SystemPrompt + "\n\n" + PlaybookHeading + "\n" + playbook.Trim() : SystemPrompt;
-        var clock = Stopwatch.StartNew();
-        var start = task.Repo();
-        var toolset = new CodingToolset(start.Clone(), task.Id);
-        var system = new JsonObject { ["role"] = "system", ["content"] = basePrompt };
-        var messages = new JsonArray { system, new JsonObject { ["role"] = "user", ["content"] = task.Problem } };
-        var tools = toolset.Definitions();
-        var usage = new Dictionary<string, int>(StringComparer.Ordinal);
-        int turns = 0, calls = 0, failed = 0, idle = 0;
-        long prompt = 0, completion = 0;
-        string? error = null;
+        public int Turns, Calls, Failed;
+        public long Prompt, Completion;
+        public string? Error;
+        public Dictionary<string, int> Usage { get; } = new(StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// One conversation over a toolset: the system prompt, a user message, then turns until the toolset is finished
+    /// (report_completion), three replies in a row call nothing, or <paramref name="maxTurns"/> run out. With
+    /// <paramref name="answerEnds"/> the first reply that calls nothing ends it, and is returned.
+    /// </summary>
+    /// <param name="tools">The tools offered; none when empty.</param>
+    /// <param name="messages">A conversation to go on with (the user message is added to it); null for a new one.</param>
+    internal static (JsonArray Messages, string Answer) Converse(HttpClient http, string endpoint, string model, CodingToolset toolset, JsonArray tools,
+        string basePrompt, string user, JsonObject sampling, int maxTurns, Action<string> log, Tally tally, bool answerEnds = false, JsonArray? messages = null)
+    {
+        JsonObject system;
+        if (messages is null)
+        {
+            system = new JsonObject { ["role"] = "system", ["content"] = basePrompt };
+            messages = [system];
+        }
+        else
+        {
+            system = messages[0]!.AsObject();
+        }
+        messages.Add(new JsonObject { ["role"] = "user", ["content"] = user });
+        int turns = 0, idle = 0;
+        string answer = "";
         try
         {
-            while (turns < task.MaxTurns && !toolset.Finished && idle < 3)
+            while (turns < maxTurns && !toolset.Finished && idle < 3)
             {
                 turns++;
+                tally.Turns++;
                 system["content"] = toolset.TaskListReminder() is { } tasks ? basePrompt + "\n" + tasks : basePrompt;
                 var body = sampling.DeepClone().AsObject();
                 body["model"] = model;
                 body["messages"] = messages.DeepClone();
-                body["tools"] = tools.DeepClone();
+                if (tools.Count > 0)
+                {
+                    body["tools"] = tools.DeepClone();
+                }
                 var reply = Complete(http, endpoint, body, out long p, out long c);
-                prompt += p;
-                completion += c;
+                tally.Prompt += p;
+                tally.Completion += c;
                 var (found, _) = ToolEval.ExtractCalls(reply);
                 string content = reply["content"]?.GetValue<string>() ?? "";
                 var assistant = new JsonObject { ["role"] = "assistant", ["content"] = content };
-                if (found.Count == 0)
+                if (found.Count == 0 || tools.Count == 0)
                 {
                     idle++;
                     messages.Add(assistant);
-                    log($"    turn {turns}: no tool call: {Clip(content.Replace('\n', ' '), 160)}");
+                    log($"    turn {tally.Turns}: no tool call: {Clip(content.Replace('\n', ' '), 160)}");
+                    if (answerEnds)
+                    {
+                        answer = content;
+                        break;
+                    }
                     messages.Add(new JsonObject
                     {
                         ["role"] = "user",
@@ -183,7 +220,7 @@ internal static class SweBench
                     continue;
                 }
                 idle = 0;
-                var ids = found.Select((f, i) => f.Id ?? $"call_{turns}_{i}").ToList();
+                var ids = found.Select((f, i) => f.Id ?? $"call_{tally.Turns}_{i}").ToList();
                 assistant["tool_calls"] = new JsonArray(found.Select((f, i) => (JsonNode)new JsonObject
                 {
                     ["id"] = ids[i],
@@ -194,11 +231,14 @@ internal static class SweBench
                 for (int i = 0; i < found.Count; i++)
                 {
                     var call = found[i];
-                    calls++;
-                    usage[call.Name] = usage.GetValueOrDefault(call.Name) + 1;
-                    var result = toolset.Invoke(call.Name, call.Args, ids[i]);
-                    if (!result.Ok) failed++;
-                    log($"    turn {turns}: {call.Name}({Clip(string.Join(", ", call.Args.Select(a => $"{a.Key}={a.Value.Replace('\n', ' ')}")), 140)})" +
+                    tally.Calls++;
+                    tally.Usage[call.Name] = tally.Usage.GetValueOrDefault(call.Name) + 1;
+                    // A tool that was not offered (a survey changes nothing) is refused, whatever the toolset could do.
+                    bool offered = tools.Any(t => (string?)t?["function"]?["name"] == call.Name);
+                    var result = offered ? toolset.Invoke(call.Name, call.Args, ids[i])
+                        : new ToolResult($"{{\"error\":\"The tool '{call.Name}' is not available in this step.\"}}", false);
+                    if (!result.Ok) tally.Failed++;
+                    log($"    turn {tally.Turns}: {call.Name}({Clip(string.Join(", ", call.Args.Select(a => $"{a.Key}={a.Value.Replace('\n', ' ')}")), 140)})" +
                         $" -> {(result.Ok ? "" : "FAILED ")}{Clip(result.Content.Replace('\n', ' '), 110)}");
                     messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = ids[i], ["content"] = result.Content });
                 }
@@ -206,36 +246,95 @@ internal static class SweBench
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
         {
-            error = e.Message;
+            tally.Error = e.Message;
             log($"    request failed: {e.Message}");
         }
+        return (messages, answer);
+    }
 
-        transcript?.Invoke(messages, tools);
-        var (changed, deleted) = toolset.Files.Diff(start);
+    internal static TaskResult Attempt(HttpClient http, string endpoint, string model, SweTask task, JsonObject sampling, string? keepDir,
+        Action<string> log, AttemptOptions? options = null)
+    {
+        options ??= new AttemptOptions();
+        string basePrompt = options.Playbook is { Length: > 0 } ? SystemPrompt + "\n\n" + PlaybookHeading + "\n" + options.Playbook.Trim() : SystemPrompt;
+        var clock = Stopwatch.StartNew();
+        var start = task.Repo();
+        var workspace = options.Resume?.Clone() ?? start.Clone();
+        var tally = new Tally();
+        string? completion;
+        string? plan = null;
+        if (options.Staged)
+        {
+            var items = SweStaged.Run(http, endpoint, model, task, sampling, workspace, basePrompt, options, log, tally, keepDir);
+            completion = $"Staged {items.Count(i => i.State == "done")}/{items.Count}";
+            plan = SweStaged.Outcome(items);
+        }
+        else
+        {
+            var toolset = new CodingToolset(workspace, task.Id);
+            var tools = toolset.Definitions();
+            string user = options.Resume is null ? task.Problem : task.Problem.Trim() + "\n\n" + ResumeNote + "\n" + SweStaged.Judge(workspace).Describe();
+            var (messages, _) = Converse(http, endpoint, model, toolset, tools, basePrompt, user, sampling, task.MaxTurns, log, tally);
+            completion = toolset.Completion?["status"]?.ToString();
+            options.Transcript?.Invoke(messages, tools);
+            if (keepDir is not null)
+            {
+                string trajectory = Path.Combine(keepDir, task.Id);
+                Directory.CreateDirectory(trajectory);
+                File.WriteAllText(Path.Combine(trajectory, "messages.json"), messages.ToJsonString(new JsonSerializerOptions
+                {
+                    WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                }));
+            }
+        }
+
+        var (changed, deleted) = workspace.Diff(start);
         if (keepDir is not null)
         {
-            string trajectory = Path.Combine(keepDir, task.Id);
-            Directory.CreateDirectory(trajectory);
-            File.WriteAllText(Path.Combine(trajectory, "messages.json"), messages.ToJsonString(new JsonSerializerOptions
-            {
-                WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            }));
-            string root = Path.GetFullPath(Path.Combine(trajectory, "changed"));
+            string root = Path.GetFullPath(Path.Combine(keepDir, task.Id, "changed"));
             foreach (string r in changed)
             {
                 // Virtual paths never leave their root, but check before writing a real file from one.
                 string target = Path.GetFullPath(Path.Combine(root, r));
                 if (!target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.WriteAllText(target, toolset.Files.Read(r));
+                File.WriteAllText(target, workspace.Read(r));
             }
         }
-        var grade = task.Score(toolset.Files);
+        if (options.Ended is { } ended)
+        {
+            // What the model could see of its own result: the workspace's tests, never the hidden ones.
+            var visible = SweStaged.Judge(workspace);
+            ended(workspace, visible, plan is null ? visible.Describe() : $"{visible.Describe()}\nIts work plan:\n{plan}");
+        }
+        var grade = task.Score(workspace);
         return new TaskResult(task.Id, grade.Resolved(task), grade.FailToPassPassed, task.FailToPass.Length, grade.PassToPassPassed,
-            task.PassToPass.Length, turns, calls, failed, toolset.Completion?["status"]?.ToString(), [.. changed], [.. deleted], usage,
-            prompt, completion, clock.Elapsed.TotalSeconds, error ?? (grade.Built ? null : $"does not build: {grade.BuildError}"));
+            task.PassToPass.Length, tally.Turns, tally.Calls, tally.Failed, completion, [.. changed], [.. deleted], tally.Usage,
+            tally.Prompt, tally.Completion, clock.Elapsed.TotalSeconds, tally.Error ?? (grade.Built ? null : $"does not build: {grade.BuildError}"));
     }
 
+    /// <summary>What a resumed attempt is told before the state of the workspace.</summary>
+    private const string ResumeNote = "Earlier work on this issue is already in the workspace: go on from it, keep what is right and fix what is not.";
+
+    /// <summary>The staged-attempt options of a command line (<c>--staged</c>, <c>--item-turns</c>, <c>--max-items</c>, <c>--candidates</c>).</summary>
+    internal static AttemptOptions Options(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
+    {
+        int Number(string name, int fallback, int least)
+        {
+            int n = int.Parse(option(args, name) ?? fallback.ToString(System.Globalization.CultureInfo.InvariantCulture), System.Globalization.CultureInfo.InvariantCulture);
+            return n >= least ? n : throw new CliException($"{name} takes a number, at least {least}");
+        }
+        bool staged = has(args, "--staged");
+        foreach (string name in new[] { "--item-turns", "--max-items", "--candidates" })
+        {
+            if (!staged && option(args, name) is not null)
+            {
+                throw new CliException($"{name} applies to a staged attempt: add --staged");
+            }
+        }
+        return new AttemptOptions(Staged: staged, ItemTurns: Number("--item-turns", 30, 1), MaxItems: Number("--max-items", 12, 1),
+            Candidates: Number("--candidates", 1, 1));
+    }
     /// <summary>The heading the playbook goes under in the system prompt.</summary>
     internal const string PlaybookHeading = "Lessons from earlier attempts at tasks like this one (follow them):";
 
@@ -245,6 +344,7 @@ internal static class SweBench
 
     // swe-bench run --endpoint <url> [--model m] [--tasks dir] [--task a,b] [--attempts 1] [--max-tokens 4096]
     //   [--no-think | --effort e] [--temperature 0] [--out <dir>] [--quiet] [--check-before-finish] [--seen-values]
+    //   [--staged [--item-turns 30] [--max-items 12] [--candidates 1]]
     private static int RunTasks(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
     {
         string endpoint = (option(args, "--endpoint") ?? "http://127.0.0.1:8080/v1").TrimEnd('/');
@@ -259,7 +359,7 @@ internal static class SweBench
             Directory.CreateDirectory(outDir);
         }
         string? playbook = option(args, "--playbook") is { } pb ? File.ReadAllText(pb) : null;
-        return RunWith(endpoint, model, tasks, attempts, outDir, quiet, sampling, playbook);
+        return RunWith(endpoint, model, tasks, attempts, outDir, quiet, sampling, Options(args, option, has) with { Playbook = playbook });
     }
 
     /// <summary>The request fields the run options set (sampling, thinking, the server's call rules).</summary>
@@ -294,7 +394,7 @@ internal static class SweBench
     }
 
     private static int RunWith(string endpoint, string model, List<SweTask> tasks, int attempts, string? outDir, bool quiet, JsonObject sampling,
-        string? playbook)
+        AttemptOptions options)
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(20) };
         var results = new List<TaskResult>();
@@ -306,7 +406,7 @@ internal static class SweBench
                 Console.WriteLine($"{task.Id}{(task.Difficulty is null ? "" : $" ({task.Difficulty})")}{(attempts > 1 ? $" attempt {a + 1}" : "")}");
                 var r = Attempt(http, endpoint, model, task, sampling,
                     outDir is null ? null : attempts > 1 ? Path.Combine(outDir, $"attempt{a + 1}") : outDir,
-                    quiet ? _ => { } : Console.WriteLine, playbook);
+                    quiet ? _ => { } : Console.WriteLine, options);
                 results.Add(r);
                 Console.WriteLine($"  {(r.Resolved ? "RESOLVED" : "unresolved")}  fail_to_pass {r.FailToPassPassed}/{r.FailToPass}, " +
                                   $"pass_to_pass {r.PassToPassPassed}/{r.PassToPass}, {r.Turns} turns, {r.ToolCalls} calls ({r.FailedCalls} failed), " +
