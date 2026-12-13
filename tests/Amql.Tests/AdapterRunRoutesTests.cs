@@ -285,6 +285,11 @@ public sealed class AdapterRunRoutesTests : IAsyncLifetime
         Assert.Equal("insufficient_memory", refused.Code);
         AdapterRunRoutes.CheckMemory(quantised, "entail", need);
 
+        // An Entail run with no cases compiles from the tokenizer alone, so it is not checked at all: a model of any size.
+        Assert.False(AdapterRunRoutes.ReadsWeights("entail", cases: false));
+        Assert.True(AdapterRunRoutes.ReadsWeights("entail", cases: true));
+        Assert.True(AdapterRunRoutes.ReadsWeights("lora", cases: false));
+
         // A LoRA run holds the weights in f32 when that fits, else as stored (lean, its RAM target): refused only when
         // neither fits. Its examples' prefixes are the child's to check, before it reads a weight.
         AdapterRunRoutes.CheckMemory(quantised, "lora", Math.Max(need, ComputeBudget.LeanRamBytes));

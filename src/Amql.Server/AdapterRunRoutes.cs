@@ -236,7 +236,7 @@ internal static class AdapterRunRoutes
                 "only (lora-train --over), so this run would not train over what it serves", code: "over_unsupported", param: "over");
         }
         // An Entail run reads the model's weights only to run cases: compiling, and reading the silence texts, need its tokenizer alone.
-        if (kind == "lora" || Input(dir, body, "cases", required: false) is not null)
+        if (ReadsWeights(kind, Input(dir, body, "cases", required: false) is not null))
         {
             CheckMemory(container, kind, ComputeBudget.MemoryBudgetBytes);
         }
@@ -408,6 +408,9 @@ internal static class AdapterRunRoutes
     /// run holds them in f32 when that fits and otherwise as stored (lora-train's lean working set,
     /// <see cref="Amql.Merge.LoraTrainer.ChooseWorkingSet"/>); the child itself refuses, before reading a weight, when
     /// its examples' cached prefixes would not fit beside them.</summary>
+    /// <summary>Whether a run's child reads the model's weights: a LoRA run always, an Entail run only to run cases.</summary>
+    internal static bool ReadsWeights(string kind, bool cases) => kind == "lora" || cases;
+
     internal static void CheckMemory(string container, string kind, long budget)
     {
         try
