@@ -3565,7 +3565,15 @@ internal static partial class Program
               amql-cli swe-bench run --endpoint <url/v1> [--model <id>] [--tasks benchmarks/swe]
                               [--task a,b] [--attempts 1] [--effort low | --no-think]
                               [--max-tokens 4096] [--temperature 0] [--out <dir>] [--quiet]
-                              [--check-before-finish] [--seen-values]
+                              [--check-before-finish] [--seen-values] [--playbook <file>]
+              amql-cli swe-bench improve --endpoint <url/v1> [--model <id>] [--api-key <key>]
+                              [--rounds 10] [--improve playbook[,entail][,lora]]
+                              [--improver-endpoint <url/v1>] [--improver-model <id>]
+                              [--improver-key <key>] [--improver-max-tokens 8192]
+                              [--playbook <file>] [--failing-only]
+                              [--entail-reference docs/entail-language.md]
+                              [--lora-arguments "--rank 8 --steps 40 --keep-best"]
+                              and the run options above
               amql-cli swe-bench check [--tasks benchmarks/swe] [--task a,b]
               amql-cli swe-bench tools
               amql-cli help
@@ -3825,6 +3833,15 @@ internal static partial class Program
             task: repo/ builds and passes its own tests, its fail_to_pass
             tests fail, and every named test passes with solution/ laid
             over it. tools prints the tool definitions the model gets.
+            improve runs the tasks, grades them and, while any fails, asks
+            an improver model (the model under test itself by default, or
+            any OpenAI-compatible model with --improver-endpoint) to change
+            what the next round runs with, until every task passes or
+            --rounds runs out: a playbook of lessons in the system prompt
+            (always), an Entail program loaded beside the model
+            (--improve entail), and a LoRA trained on the model's own
+            replies in passed attempts (--improve lora); the last two need
+            amql-server. A round worse than the best so far is undone.
             generate-mtp boots an MTP drafter for a dense model that has
             none: the trunk is a copy of the model's last full-attention
             layer, the drafter/final norms copy the final norm, the fc

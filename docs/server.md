@@ -380,7 +380,11 @@ else, or an option without its value, is 400 `invalid_argument`). The run is `lo
 current LoRAs (`--over`, frozen); a model serving a LoRA at a weight other than 1 is refused (409
 `over_unsupported`: lora-train trains over LoRAs at weight 1 only). Data lines may give `{"messages": […],
 "completion"}` for `{"prompt", "completion"}`; the prompt is then rendered with the model's template and `think`
-(anchors likewise). `report.json` is lora-train's (loss and exact match before and after, per case, for train and
+(anchors likewise). A line whose `messages` end with the assistant's reply (its `tool_calls` too) and no
+`completion` is cut there: the prompt is the conversation before the reply, with the line's `"tools"`, as a
+request renders it, and the completion is the reply as the template writes it (a call in the model's own call
+syntax); a template that does not write the conversation as that prompt followed by the reply is 400
+`invalid_argument`. `report.json` is lora-train's (loss and exact match before and after, per case, for train and
 eval, and the LoRAs trained over with their `adapter_sha256`) plus `anchors: {of, measured, drifted, cases: [{id,
 lossBefore, lossAfter, kept, after}]}`: whether the model still writes its own reply to each anchor (with
 `--batch`, only anchors among the first 64 training examples are measured). `adapter.zip` holds

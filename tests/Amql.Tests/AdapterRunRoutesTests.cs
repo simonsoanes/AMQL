@@ -294,6 +294,57 @@ public sealed class AdapterRunRoutesTests : IAsyncLifetime
         Assert.Contains("LoRA training would hold the weights in f32", refused.Message);
     }
 
+    /// <summary>A data line that ends with the assistant's reply, calls and all, with the tools it was offered: the
+    /// prompt is the conversation before the reply as a request renders it, and the completion is the reply in the
+    /// model's own call syntax (swe-bench improve trains on such lines).</summary>
+    [Fact]
+    public async Task A_Lora_Line_Ending_With_A_Reply_Is_Cut_Into_Prompt_And_Completion_In_The_Models_Own_Syntax()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await ServeModel();
+        UseFakeCli();
+        var tools = new JsonArray(JsonNode.Parse("""
+            {"type":"function","function":{"name":"read_file","description":"Reads a file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
+            """));
+        var messages = new JsonArray(
+            new JsonObject { ["role"] = "system", ["content"] = "You fix code." },
+            new JsonObject { ["role"] = "user", ["content"] = "Fix the bug." },
+            new JsonObject
+            {
+                ["role"] = "assistant", ["content"] = "",
+                ["tool_calls"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "c1", ["type"] = "function",
+                    ["function"] = new JsonObject { ["name"] = "read_file", ["arguments"] = """{"path":"src/A.cs"}""" },
+                }),
+            });
+        await Input("r1", "data.jsonl", new JsonObject { ["id"] = "x", ["messages"] = messages, ["tools"] = tools }.ToJsonString() + "\n");
+        var (status, started) = await Send(HttpMethod.Post, "/amql/adapter-runs/r1", """{ "kind": "lora", "over": "m", "data": "data.jsonl" }""");
+        var template = _registry.Find("m")!.Host!.Generator!.Template;
+        var list = messages.Select((m, i) => ServerApp.ChatMessageFrom(System.Text.Json.JsonDocument.Parse(m!.ToJsonString()).RootElement, $"m{i}")).ToList();
+        var toolList = tools.Select(t => System.Text.Json.JsonDocument.Parse(t!.ToJsonString()).RootElement).ToList();
+        if (!template.Dialect.WritesCalls)
+        {
+            // A template that cannot write calls: refused with the reason, before anything runs.
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Contains("tool calls", (string?)started!["error"]!["message"]);
+            return;
+        }
+        Assert.True(status == HttpStatusCode.Created, started?.ToJsonString());
+        var spec = JsonNode.Parse(File.ReadAllText(Path.Combine(RunDir("r1"), "spec.json")))!;
+        var line = JsonNode.Parse(File.ReadAllLines((string)spec["data"]!)[0])!;
+        string prompt = template.Apply(list[..^1], false, toolList);
+        Assert.Equal(prompt, (string)line["prompt"]!);
+        string completion = (string)line["completion"]!;
+        Assert.Equal(template.Render(list, false, toolList, generation: false), prompt + completion);
+        Assert.Contains("read_file", completion);
+        Assert.Contains("src/A.cs", completion);
+        await Send(HttpMethod.Post, "/amql/adapter-runs/r1/stop");
+    }
+
     [Fact]
     public async Task A_Lora_Run_Trains_Over_The_Models_Loras_From_Chat_Data_And_Reports_The_Anchors()
     {

@@ -338,12 +338,52 @@ internal static class AdapterRunRoutes
             spec["arguments"] = LoraArguments(body);
             JsonObject Example(JsonObject o)
             {
+                if (o["completion"] is null && o["messages"] is JsonArray { Count: > 1 } turns &&
+                    (string?)turns[^1]?["role"] == "assistant")
+                {
+                    return Reply(o, turns);
+                }
                 var e = new JsonObject { ["id"] = o["id"]?.DeepClone(), ["prompt"] = Prompt(o, false) };
                 if (o["completion"] is { } completion)
                 {
                     e["completion"] = completion.DeepClone();
                 }
                 return e;
+            }
+            // A conversation that ends with the assistant's reply (its tool calls too), with the "tools" it was offered:
+            // the prompt is everything before the reply, rendered as a request would be, and the completion is the
+            // reply as the model's own template writes it, so a call is trained in the model's own call syntax.
+            JsonObject Reply(JsonObject o, JsonArray turns)
+            {
+                using var doc = JsonDocument.Parse(turns.ToJsonString());
+                var list = doc.RootElement.EnumerateArray().Select((m, i) => ServerApp.ChatMessageFrom(m, $"messages[{i}]")).ToList();
+                List<JsonElement>? tools = null;
+                JsonDocument? toolDoc = null;
+                if (o["tools"] is JsonArray { Count: > 0 } offered)
+                {
+                    toolDoc = JsonDocument.Parse(offered.ToJsonString());
+                    tools = toolDoc.RootElement.EnumerateArray().ToList();
+                }
+                try
+                {
+                    string prompt = generator.Template.Apply(list[..^1], think, tools);
+                    string whole = generator.Template.Render(list, think, tools, generation: false);
+                    if (!whole.StartsWith(prompt, StringComparison.Ordinal))
+                    {
+                        throw new ApiException(400, $"line {(string?)o["id"] ?? "?"}: the model's template does not write the conversation as its prompt " +
+                            "followed by the reply, so the reply cannot be cut out as a completion; give \"completion\" instead",
+                            code: "invalid_argument");
+                    }
+                    return new JsonObject { ["id"] = o["id"]?.DeepClone(), ["prompt"] = prompt, ["completion"] = whole[prompt.Length..] };
+                }
+                catch (ChatTemplateException e)
+                {
+                    throw new ApiException(400, $"line {(string?)o["id"] ?? "?"}: {e.Message}", code: "invalid_argument");
+                }
+                finally
+                {
+                    toolDoc?.Dispose();
+                }
             }
             spec["data"] = Render(Input(dir, body, "data", required: true), "data.jsonl", Example);
             if (Input(dir, body, "eval", required: false) is { } eval)

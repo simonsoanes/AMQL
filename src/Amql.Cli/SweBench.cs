@@ -38,11 +38,12 @@ internal static class SweBench
             "run" => RunTasks(rest, option, has),
             "check" => Check(rest, option),
             "tools" => PrintTools(),
-            _ => throw new CliException("swe-bench takes 'run', 'check' or 'tools' (see --help)"),
+            "improve" => SweImprove.Run(rest, option, has),
+            _ => throw new CliException("swe-bench takes 'run', 'improve', 'check' or 'tools' (see --help)"),
         };
     }
 
-    private static List<SweTask> Tasks(string[] args, Func<string[], string, string?> option)
+    internal static List<SweTask> Tasks(string[] args, Func<string[], string, string?> option)
     {
         try
         {
@@ -91,7 +92,7 @@ internal static class SweBench
         return 0;
     }
 
-    private const string SystemPrompt = """
+    internal const string SystemPrompt = """
         You are a software engineer working in a C# repository at /repo, the working directory. Fix the issue the user describes.
 
         The repository is one .NET project: every .cs file in it is compiled together, with xUnit-style tests ([Fact], [Theory] with
@@ -104,7 +105,7 @@ internal static class SweBench
         citing as evidence the correlation_id of the passing test run.
         """;
 
-    private static JsonObject Complete(HttpClient http, string endpoint, JsonObject body, out long promptTokens, out long completionTokens)
+    internal static JsonObject Complete(HttpClient http, string endpoint, JsonObject body, out long promptTokens, out long completionTokens)
     {
         using var response = http.PostAsync($"{endpoint}/chat/completions",
             new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
@@ -119,7 +120,7 @@ internal static class SweBench
         return root["choices"]![0]!["message"]!.AsObject();
     }
 
-    private static string Clip(string text, int max) => text.Length <= max ? text : text[..max] + "…";
+    internal static string Clip(string text, int max) => text.Length <= max ? text : text[..max] + "…";
 
     /// <summary>The model's arguments as JSON again (arrays and objects arrive as JSON text).</summary>
     private static string ArgumentsJson(Dictionary<string, string> args)
@@ -137,13 +138,16 @@ internal static class SweBench
         return o.ToJsonString();
     }
 
-    private static TaskResult Attempt(HttpClient http, string endpoint, string model, SweTask task, JsonObject sampling, string? keepDir,
-        Action<string> log)
+    /// <param name="playbook">Guidance added to the system prompt (swe-bench improve); null for none.</param>
+    /// <param name="transcript">Gets the conversation as it ended and the tools it was offered.</param>
+    internal static TaskResult Attempt(HttpClient http, string endpoint, string model, SweTask task, JsonObject sampling, string? keepDir,
+        Action<string> log, string? playbook = null, Action<JsonArray, JsonArray>? transcript = null)
     {
+        string basePrompt = playbook is { Length: > 0 } ? SystemPrompt + "\n\n" + PlaybookHeading + "\n" + playbook.Trim() : SystemPrompt;
         var clock = Stopwatch.StartNew();
         var start = task.Repo();
         var toolset = new CodingToolset(start.Clone(), task.Id);
-        var system = new JsonObject { ["role"] = "system", ["content"] = SystemPrompt };
+        var system = new JsonObject { ["role"] = "system", ["content"] = basePrompt };
         var messages = new JsonArray { system, new JsonObject { ["role"] = "user", ["content"] = task.Problem } };
         var tools = toolset.Definitions();
         var usage = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -155,7 +159,7 @@ internal static class SweBench
             while (turns < task.MaxTurns && !toolset.Finished && idle < 3)
             {
                 turns++;
-                system["content"] = toolset.TaskListReminder() is { } tasks ? SystemPrompt + "\n" + tasks : SystemPrompt;
+                system["content"] = toolset.TaskListReminder() is { } tasks ? basePrompt + "\n" + tasks : basePrompt;
                 var body = sampling.DeepClone().AsObject();
                 body["model"] = model;
                 body["messages"] = messages.DeepClone();
@@ -206,6 +210,7 @@ internal static class SweBench
             log($"    request failed: {e.Message}");
         }
 
+        transcript?.Invoke(messages, tools);
         var (changed, deleted) = toolset.Files.Diff(start);
         if (keepDir is not null)
         {
@@ -231,6 +236,9 @@ internal static class SweBench
             prompt, completion, clock.Elapsed.TotalSeconds, error ?? (grade.Built ? null : $"does not build: {grade.BuildError}"));
     }
 
+    /// <summary>The heading the playbook goes under in the system prompt.</summary>
+    internal const string PlaybookHeading = "Lessons from earlier attempts at tasks like this one (follow them):";
+
     /// <summary>The relation <c>--check-before-finish</c> sends (amql-server's <c>check_before_finish</c>):
     /// after an edit, a build or a test run before the turn ends or reports completion.</summary>
     private const string CheckBeforeFinish = "edit_file|create_file:run_build|run_tests:report_completion";
@@ -245,6 +253,18 @@ internal static class SweBench
         int attempts = int.Parse(option(args, "--attempts") ?? "1");
         string? outDir = option(args, "--out");
         bool quiet = has(args, "--quiet");
+        var sampling = Sampling(args, option, has);
+        if (outDir is not null)
+        {
+            Directory.CreateDirectory(outDir);
+        }
+        string? playbook = option(args, "--playbook") is { } pb ? File.ReadAllText(pb) : null;
+        return RunWith(endpoint, model, tasks, attempts, outDir, quiet, sampling, playbook);
+    }
+
+    /// <summary>The request fields the run options set (sampling, thinking, the server's call rules).</summary>
+    internal static JsonObject Sampling(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
+    {
         var sampling = new JsonObject
         {
             ["temperature"] = double.Parse(option(args, "--temperature") ?? "0", System.Globalization.CultureInfo.InvariantCulture),
@@ -270,11 +290,12 @@ internal static class SweBench
             // a path made of names the conversation has shown. create_file and the rest stay free.
             sampling["seen_values"] = new JsonObject { ["read_file"] = new JsonArray("path"), ["edit_file"] = new JsonArray("path") };
         }
-        if (outDir is not null)
-        {
-            Directory.CreateDirectory(outDir);
-        }
+        return sampling;
+    }
 
+    private static int RunWith(string endpoint, string model, List<SweTask> tasks, int attempts, string? outDir, bool quiet, JsonObject sampling,
+        string? playbook)
+    {
         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(20) };
         var results = new List<TaskResult>();
         var clock = Stopwatch.StartNew();
@@ -285,7 +306,7 @@ internal static class SweBench
                 Console.WriteLine($"{task.Id}{(task.Difficulty is null ? "" : $" ({task.Difficulty})")}{(attempts > 1 ? $" attempt {a + 1}" : "")}");
                 var r = Attempt(http, endpoint, model, task, sampling,
                     outDir is null ? null : attempts > 1 ? Path.Combine(outDir, $"attempt{a + 1}") : outDir,
-                    quiet ? _ => { } : Console.WriteLine);
+                    quiet ? _ => { } : Console.WriteLine, playbook);
                 results.Add(r);
                 Console.WriteLine($"  {(r.Resolved ? "RESOLVED" : "unresolved")}  fail_to_pass {r.FailToPassPassed}/{r.FailToPass}, " +
                                   $"pass_to_pass {r.PassToPassPassed}/{r.PassToPass}, {r.Turns} turns, {r.ToolCalls} calls ({r.FailedCalls} failed), " +

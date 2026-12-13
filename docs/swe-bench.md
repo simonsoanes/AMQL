@@ -23,6 +23,8 @@ amql-cli swe-bench tools
   - `--seen-values` asks amql-server to hold the `path` of `read_file` and `edit_file` to names already in the
     conversation ([server.md](server.md#calls-held-to-the-tools), "Seen values"). `create_file` stays free.
     Other servers ignore the field.
+- **`improve`** runs the tasks again and again, improving between rounds, until every task passes
+  ([below](#improving-until-every-task-passes)).
 - **`check`** proves each task can be used:
   - its repository builds and passes its own tests;
   - its `fail_to_pass` tests fail there;
@@ -106,6 +108,53 @@ The eleven tasks in `benchmarks/swe` are seven easy single-file fixes and four h
   tokenizer through the parser;
 - `calendar-recurrence`: month-end clamping, exclusions, weekly rules on several days;
 - `ledger-transfers`: atomic transfers, exact allocation in cents, a new split operation.
+
+## Improving until every task passes
+
+```powershell
+amql-cli swe-bench improve --endpoint http://127.0.0.1:8000/v1 --model my-model --rounds 10 --out runs/improve
+amql-cli swe-bench improve --endpoint http://127.0.0.1:8000/v1 --model my-model --improve playbook,entail,lora
+amql-cli swe-bench improve --endpoint http://127.0.0.1:8000/v1 --model my-model `
+    --improver-endpoint https://api.openai.com/v1 --improver-model <model> --improver-key $env:OPENAI_API_KEY
+```
+
+Each round runs every task (`--failing-only`: only those not yet passed) and grades it on its hidden tests.
+While any task fails, an **improver** model is shown the failures and changes what the next round runs with.
+The loop ends when every task passes in one round (exit 0) or after `--rounds` (default 10; exit 1).
+
+- **The improver.** By default the model under test, on the same endpoint and key: the model improves itself.
+  `--improver-endpoint`, `--improver-model` and `--improver-key` (else `AMQL_IMPROVER_KEY`, else
+  `OPENAI_API_KEY`) name any OpenAI-compatible model instead. It gets the current playbook, the score, and per
+  failed task the issue, which hidden tests failed, any build error, the completion it reported, its last 40
+  steps (each call with the start of its result) and its last words. It answers one JSON object.
+- **What an improvement changes** (`--improve`, comma-separated):
+  - **`playbook`** (always): general lessons, put in the system prompt under *Lessons from earlier attempts*.
+    The improver is told never to name a task, a file or a fix, so the lessons carry to tasks it has not seen;
+    nothing enforces that, so read `playbook-best.md` before trusting a score.
+  - **`entail`**: the improver may also write an Entail program, for a failure that is a token-level habit a
+    rule can fix exactly (a loop, a malformed call). It gets [the language reference](entail-language.md)
+    (`--entail-reference`). The program is compiled by the server as an [adapter run](server.md#adapter-build-runs)
+    over the model; one that compiles is loaded beside it (`PUT …/adapters/{name}?kind=entail&when=idle`), and
+    a compile error is shown to the improver in the next round. An Entail adapter run holds the model's weights
+    in f32 on the server's CPU, so it is refused (507) for a model whose f32 weights do not fit that host's
+    memory (a 35B is about 140 GB): Entail improvements suit small models until a run can compile without them.
+  - **`lora`**: after each round, a LoRA is trained by the server (an adapter run) on the model's own replies in
+    the attempts that passed: one example per reply that made calls, the conversation before it as the prompt
+    and the reply as the model's template writes it (calls in its own syntax) as the completion. It replaces
+    the previous round's LoRA. `--lora-arguments` passes lora-train's options (default
+    `--rank 8 --steps 40 --keep-best`). Training runs on the server's CPU: minutes per step on a large model.
+  - Entail and LoRA need amql-server (adapter runs and live adapters), and `--api-key` when it has one.
+    Adapters added stay loaded when the run ends; the last lines say which.
+- **Keeping the best.** A round that resolves fewer tasks than the best so far is undone: the playbook goes
+  back to the best one, the adapters added since are removed, and the improver is told its last change made
+  things worse.
+- **Output** (`--out`, default `runs/swe-improve-<time>`): `round-<n>/<task>/` as `run`'s trajectories,
+  `playbook-r<n>.md` for each revision, `playbook-best.md`, and `improve.json` with each round's score,
+  playbook, adapters, results and the improver's analysis.
+
+Passing every task this way shows the loop can fit these tasks, not that the model got better at coding: the
+improver sees the tasks it is graded on, and a LoRA trains on their solutions. Hold some tasks out (`--task`)
+and run them with `run --playbook runs/improve/playbook-best.md` (and the adapters left loaded) to measure a gain.
 
 ## Kaja-Ink
 
