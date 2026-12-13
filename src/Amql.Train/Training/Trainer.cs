@@ -310,8 +310,11 @@ public sealed class Trainer
             float bias2 = (float)(1 - Math.Pow(O.Beta2, step));
             foreach (var p in trainable)
             {
-                _b.AdamW(p.Value, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
+                // NVFP4-aware: the gradient against the rounded weight moves the master (straight through),
+                // and the forward pass gets the master rounded again.
+                _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
                     (float)O.WeightDecay, bias1, bias2);
+                p.Round(_b);
             }
             // Every worker the same step with the same numbers.
             cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
@@ -421,8 +424,8 @@ public sealed class Trainer
         // same files as one node writes, and the shard plan beside them.
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
             cluster is not null ? cluster.Entries("value", "") :
-            trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Value.ToArray())).ToList(),
-            new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" });
+            trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
+            WeightsMetadata());
         TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
             cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] :
             trainable.SelectMany(p => new[]
@@ -475,8 +478,8 @@ public sealed class Trainer
         Directory.CreateDirectory(partial);
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
             _model.Cluster is { } cluster ? cluster.Entries("value", "") :
-            _model.Parameters.Trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Value.ToArray())).ToList(),
-            new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" });
+            _model.Parameters.Trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
+            WeightsMetadata());
         if (_model.Cluster is { } run)
         {
             File.WriteAllText(Path.Combine(partial, ShardPlanFile), run.Plan.ToJson());
@@ -488,6 +491,21 @@ public sealed class Trainer
         }
         Durable.MoveDirectory(partial, dir);
     }
+
+    /// <summary>A checkpoint's weights file metadata. With NVFP4-aware training the file holds the masters, and
+    /// <see cref="Nvfp4AwareKey"/> says so: a patch made from it rounds each NVFP4 weight to the container's codes,
+    /// as the forward pass did.</summary>
+    private Dictionary<string, string> WeightsMetadata()
+    {
+        var meta = new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" };
+        if (_model.Parameters.Nvfp4.Any())
+        {
+            meta[Nvfp4AwareKey] = "true";
+        }
+        return meta;
+    }
+
+    public const string Nvfp4AwareKey = "nvfp4_aware";
 
     public static TrainState ReadState(string checkpointDir) =>
         JsonSerializer.Deserialize<TrainState>(File.ReadAllText(Path.Combine(checkpointDir, StateFile)), Json)
@@ -539,7 +557,8 @@ public sealed class Trainer
                 {
                     throw new InvalidDataException($"the checkpoint has no '{p.Key}': it was trained with other weights selected");
                 }
-                b.Upload(p.Value, weights.DecodeF32(info));
+                b.Upload(p.Updated, weights.DecodeF32(info));
+                p.Round(b);
             }
         }
         string opt = Path.Combine(checkpointDir, OptimizerFile);
@@ -563,6 +582,7 @@ public sealed class Trainer
     public static int ExportPatch(string checkpointDir, OperandStore store, string path, string? modelId)
     {
         using var weights = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile));
+        bool aware = weights.Metadata is { } m && m.TryGetValue(Nvfp4AwareKey, out var a) && a == "true";
         var entries = new List<TensorFileWriter.Entry>();
         foreach (var name in weights.TensorNames.OrderBy(n => n, StringComparer.Ordinal))
         {
@@ -578,6 +598,10 @@ public sealed class Trainer
                 {
                     throw new InvalidDataException($"'{key}': the checkpoint holds {trained.LongLength} values, the container {baseValues.LongLength}");
                 }
+                if (aware && RoundedAsTrained(store, operand, trained) is { } rounded)
+                {
+                    trained = rounded;
+                }
                 for (long i = 0; i < trained.LongLength; i++)
                 {
                     trained[i] -= baseValues[i];
@@ -592,6 +616,22 @@ public sealed class Trainer
         }
         TensorFileWriter.Write(path, entries, meta);
         return entries.Count;
+    }
+
+    /// <summary>An NVFP4-aware master rounded to the container's codes, as the forward pass read it (the same
+    /// rounding, on the host); null when the container does not store this weight as NVFP4.</summary>
+    private static float[]? RoundedAsTrained(OperandStore store, OperandRef operand, float[] master)
+    {
+        if (store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is not { Mxfp4: false } layout ||
+            (long)layout.Rows * layout.Cols != master.LongLength)
+        {
+            return null;
+        }
+        var raw = store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
+        var scales = raw.Scales.Select(BitPattern.DecodeF8E4M3).ToArray();
+        var value = new float[master.Length];
+        Nvfp4.RoundMaster((float[])master.Clone(), scales, raw.Global, value);
+        return value;
     }
 
     /// <summary>

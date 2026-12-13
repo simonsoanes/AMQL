@@ -36,7 +36,7 @@ public sealed partial class TrainableModel : IDisposable
     private readonly OperandStore _store;
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
-        int maxSeq, WeightPatch? startPatch = null)
+        int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false)
     {
         var refusals = Unsupported(plan);
         if (refusals.Count > 0)
@@ -47,7 +47,7 @@ public sealed partial class TrainableModel : IDisposable
         _b = backend;
         _maxSeq = maxSeq;
         _store = store;
-        Parameters = new ParameterSet(store, backend, selection, startPatch);
+        Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware);
         LoadAll();
     }
 

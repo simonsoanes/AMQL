@@ -1076,6 +1076,34 @@ AMQT_EXPORT int amqt_adamw(i64 n, float* p, const float* g, float* m, float* v, 
     return Status();
 }
 
+// ══ NVFP4-aware training (IBackend.Nvfp4Round) ═══════════════════════════════
+// The master weight clamped to its block's range in place, and the value the
+// forward pass reads: the nearest FP4 code (ties to the smaller magnitude, the
+// grid's midpoints as thresholds, as Nvfp4.NearestMagnitude) decoded under the
+// container's fixed scales as (code * scale) * global. Blocks are 16 values.
+
+__device__ __forceinline__ float fp4_nearest(float a) {
+    return a <= 0.25f ? 0.f : a <= 0.75f ? 0.5f : a <= 1.25f ? 1.f : a <= 1.75f ? 1.5f :
+           a <= 2.5f ? 2.f : a <= 3.5f ? 3.f : a <= 5.f ? 4.f : 6.f;
+}
+
+__global__ void k_nvfp4_round(i64 n, float* master, const float* scales, float global, float* value) {
+    GRID_STRIDE(i, n) {
+        float scale = scales[i / 16];
+        float step = __fmul_rn(scale, global);
+        float top = __fmul_rn(__fmul_rn(6.f, scale), global); // the largest code decoded, in the decoder's order
+        float x = fminf(fmaxf(master[i], -top), top);
+        master[i] = x;
+        float y = step > 0.f ? __fmul_rn(__fmul_rn(fp4_nearest(__fdiv_rn(fabsf(x), step)), scale), global) : 0.f;
+        value[i] = copysignf(y, x);
+    }
+}
+
+AMQT_EXPORT int amqt_nvfp4_round(i64 n, float* master, const float* scales, float global, float* value) { AMQL_BIND_DEVICE();
+    k_nvfp4_round<<<Blocks(n), 256>>>(n, master, scales, global, value);
+    return Status();
+}
+
 // ══ extra operators (src/Amql.Train/Backend/IBackend.Extra.cs) ══════════════
 // Depth mixes and routers, the length clip, residual convolutions with
 // token-dependent taps, attention with a relative bias and sinks, and the

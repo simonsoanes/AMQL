@@ -137,6 +137,19 @@ token in all of its micro-batches (`--batch` sequences a forward pass, `--accumu
 so accumulation changes the memory, not the result. A step whose loss or gradient is not finite is
 reported and not applied.
 
+**NVFP4 weights** (`--nvfp4-aware`). A weight the container stores as NVFP4 (FP4 codes, an E4M3
+scale per 16 values and a tensor scale) is otherwise widened to f32 and trained as f32. A change much
+smaller than half a 4-bit step is then lost when the weight is written back as codes. With
+`--nvfp4-aware` each such weight keeps an f32 master, and the forward pass reads the master rounded
+to the nearest code under the container's own scales, which stay fixed. The gradient against the
+rounded weight is applied to the master unchanged (the straight-through estimator), and the master
+is held within each block's range. Small updates build up in the master until they move a code, and
+they move it when that lowers the loss of the 4-bit model. The weights written back are then exactly
+the codes the last step used, so an update in place loses nothing. Checkpoints hold the masters
+(marked `nvfp4_aware`), so a resume is exact, and a patch exported from one is rounded the same way.
+It costs one more f32 copy of each trained NVFP4 weight. Not yet across nodes (`--tp`), and the block
+scales do not train: a block that is all zero stays zero.
+
 ## Pausing and resuming
 
 The state is consistent only between optimiser steps: then the weights, both AdamW moments and the

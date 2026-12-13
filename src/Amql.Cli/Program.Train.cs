@@ -194,6 +194,7 @@ internal static partial class Program
         if (HasOption(args, "--no-recompute")) o.Recompute = false;
         if (saved is null)
         {
+            o.Nvfp4Aware = HasOption(args, "--nvfp4-aware");
             o.Batch = I("--batch", o.Batch);
             o.Accumulate = I("--accumulate", o.Accumulate);
             o.SeqLen = I("--seq-len", o.SeqLen);
@@ -394,10 +395,19 @@ internal static partial class Program
         int maxSeq = Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null);
-        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch)
+        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware)
         {
             RecomputeLayers = o.Recompute,
         };
+        if (localModel?.Parameters.Nvfp4.ToList() is { Count: > 0 } fp4)
+        {
+            Console.WriteLine($"nvfp4:     {fp4.Count} weights ({fp4.Sum(p => p.Elements):N0} values) trained against their FP4 codes; " +
+                              "the weights written back are the codes trained");
+        }
+        else if (nodes is not null && o.Nvfp4Aware)
+        {
+            Console.WriteLine("nvfp4:     not across nodes yet: NVFP4 weights train as f32 here");
+        }
         var model = nodes?.Cluster.Model ?? localModel!;
         model.RecomputeLayers = o.Recompute;
         var (trainedElements, totalElements, trainedTensors) = nodes?.Cluster.Counts()

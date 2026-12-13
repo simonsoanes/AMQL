@@ -3412,6 +3412,7 @@ internal static partial class Program
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
                               [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile]
+                              [--nvfp4-aware: train NVFP4 weights against their own FP4 codes, so they are written back as trained]
                               [--in-place | --bake <new-container> | --patch-only]
                               (the finished weights: by default baked into <container-dir> itself, the weights they
                               replace kept in the run folder; --bake writes a copy with them; --patch-only keeps the

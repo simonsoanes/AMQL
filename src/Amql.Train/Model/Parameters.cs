@@ -24,12 +24,41 @@ public sealed class Parameter : IDisposable
     /// (<see cref="Shape"/> is then the whole stored tensor's); null holds all of it.</summary>
     public TensorSlice? Slice { get; init; }
 
+    /// <summary>
+    /// NVFP4-aware training: the f32 weight the optimiser updates, while <see cref="Value"/>, which the
+    /// forward pass reads, is this rounded to the container's FP4 codes under its own block scales
+    /// (<see cref="Fp4Scales"/>, <see cref="Fp4Global"/>). Gradients against the rounded weight are applied
+    /// to the master unchanged (the straight-through estimator), and the master is kept within each block's
+    /// range. Null for a weight trained as f32.
+    /// </summary>
+    public Tensor? Master { get; init; }
+
+    /// <summary>The container's decoded E4M3 block scales, one per 16 values (with <see cref="Master"/>).</summary>
+    public Tensor? Fp4Scales { get; init; }
+
+    /// <summary>The container's tensor scale (<c>_scale_2</c>; with <see cref="Master"/>).</summary>
+    public float Fp4Global { get; init; } = 1f;
+
+    /// <summary>What the optimiser updates: the master when there is one, else the weight itself.</summary>
+    public Tensor Updated => Master ?? Var.Value;
+
+    /// <summary>Sets <see cref="Value"/> from <see cref="Master"/> (clamping the master to its blocks' range).</summary>
+    public void Round(IBackend backend)
+    {
+        if (Master is not null)
+        {
+            backend.Nvfp4Round(Master, Fp4Scales!, Fp4Global, Var.Value);
+        }
+    }
+
     public string Key => Ref.ObjectId + "/" + Ref.TensorName;
     public Tensor Value => Var.Value;
     public long Elements => Var.Value.Length;
 
     public void Dispose()
     {
+        Master?.Dispose();
+        Fp4Scales?.Dispose();
         Var.Value.Dispose();
         Grad?.Dispose();
         M?.Dispose();
@@ -64,13 +93,16 @@ public sealed class ParameterSet : IDisposable
     private readonly WeightPatch? _startPatch;
     private readonly IReadOnlyDictionary<OperandRef, TensorSlice>? _slices;
 
-    public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, WeightPatch? startPatch)
+    public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, WeightPatch? startPatch, bool nvfp4Aware = false)
     {
         _store = store;
         _backend = backend;
         _selection = selection;
         _startPatch = startPatch;
+        _nvfp4Aware = nvfp4Aware;
     }
+
+    private readonly bool _nvfp4Aware;
 
     /// <summary>A tensor-parallel node's weights: each operand in <paramref name="slices"/> is
     /// loaded as that slice of the stored tensor only (rows, columns, or elements of a
@@ -137,6 +169,24 @@ public sealed class ParameterSet : IDisposable
         _backend.Upload(value, values);
         bool trainable = _selection.Trains(key);
         Tensor? grad = trainable ? _backend.Zeros(storedRows, storedCols) : null;
+        // A trained weight the container stores as NVFP4: trained against its own codes (see Parameter.Master).
+        Tensor? master = null, scales = null;
+        float global = 1f;
+        if (_nvfp4Aware && trainable && _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is { Mxfp4: false } layout &&
+            (long)layout.Rows * layout.Cols == elements)
+        {
+            var raw = _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
+            var decoded = new float[raw.Scales.Length];
+            for (int i = 0; i < decoded.Length; i++)
+            {
+                decoded[i] = Amql.Safetensors.BitPattern.DecodeF8E4M3(raw.Scales[i]);
+            }
+            scales = _backend.Alloc(1, decoded.Length);
+            _backend.Upload(scales, decoded);
+            global = raw.Global;
+            master = value;
+            value = _backend.Alloc(storedRows, storedCols);
+        }
         var parameter = new Parameter
         {
             Ref = operand,
@@ -144,7 +194,11 @@ public sealed class ParameterSet : IDisposable
             Var = trainable ? new Var(value, true, grad) : Var.Constant(value),
             Trainable = trainable,
             Grad = grad,
+            Master = master,
+            Fp4Scales = scales,
+            Fp4Global = global,
         };
+        parameter.Round(_backend);
         _byKey[key] = parameter;
         return storedRows == rows ? parameter.Var : parameter.Var;
     }
@@ -242,6 +296,9 @@ public sealed class ParameterSet : IDisposable
             _backend.Fill(p.Grad!, 0f);
         }
     }
+
+    /// <summary>Weights trained against their NVFP4 codes (see <see cref="Parameter.Master"/>).</summary>
+    public IEnumerable<Parameter> Nvfp4 => Trainable.Where(p => p.Master is not null);
 
     public long TrainableElements => Trainable.Sum(p => p.Elements);
     public long TotalElements => All.Sum(p => p.Elements);

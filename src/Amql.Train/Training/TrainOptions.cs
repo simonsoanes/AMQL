@@ -73,6 +73,12 @@ public sealed class TrainOptions
     public double MaxMinutes { get; set; }
 
     public bool Recompute { get; set; } = true;
+
+    /// <summary>Train each weight the container stores as NVFP4 against its own FP4 codes: the forward pass reads
+    /// an f32 master rounded under the container's fixed block scales, the gradient moves the master (straight
+    /// through), and the weights written back are the codes trained (see Parameter.Master). Fixed when a run starts;
+    /// a run saved before this existed was trained without it.</summary>
+    public bool Nvfp4Aware { get; set; }
     public bool Tf32 { get; set; }
     public List<string> TrainPatterns { get; set; } = new();
     public List<string> FreezePatterns { get; set; } = new();

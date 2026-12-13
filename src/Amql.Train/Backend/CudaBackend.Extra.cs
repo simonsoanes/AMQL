@@ -26,6 +26,7 @@ internal static class TrainNativeExtra
     [DllImport(Lib)] public static extern int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int headDim, float scale, float cap,
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch,
         IntPtr dProfile, int extent, IntPtr dSinks);
+    [DllImport(Lib)] public static extern int amqt_nvfp4_round(long n, IntPtr master, IntPtr scales, float global, IntPtr value);
 }
 
 /// <summary>The device kernels of <see cref="IBackend"/>'s extra operators (IBackend.Extra.cs).</summary>
@@ -64,6 +65,15 @@ public sealed partial class CudaBackend
         Tensor dx, Tensor dw) =>
         Check(TrainNativeExtra.amqt_dilconv_bwd(batch, seq, channels, kernel, dilation, x.Device, w.Device, dy.Device, dx.Device, dw.Device),
             "dilated conv backward");
+
+    public void Nvfp4Round(Tensor master, Tensor scales, float global, Tensor value)
+    {
+        if (master.Length != value.Length || master.Length != scales.Length * Amql.Safetensors.Nvfp4.BlockElements)
+        {
+            throw new ArgumentException($"NVFP4 round: {master.Length} values, {value.Length} outputs, {scales.Length} block scales");
+        }
+        Check(TrainNativeExtra.amqt_nvfp4_round(master.Length, master.Device, scales.Device, global, value.Device), "NVFP4 round");
+    }
 
     public void SignedRoot(float floor, Tensor x, Tensor y) =>
         Check(TrainNativeExtra.amqt_sroot_fwd(x.Length, floor, x.Device, y.Device), "signed root");

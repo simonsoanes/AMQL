@@ -60,4 +60,10 @@ public partial interface IBackend
 
     void DilatedConvBackward(int batch, int seq, int channels, int kernel, int dilation, Tensor x, Tensor w, Tensor dy,
         Tensor dx, Tensor dw);
+
+    /// <summary>NVFP4-aware training: clamps each <paramref name="master"/> value to its block's range
+    /// (±6 × scale × global; a block is 16 consecutive values, <paramref name="scales"/> one per block) in place,
+    /// and sets <paramref name="value"/> to the nearest FP4 code decoded, <c>(code × scale) × global</c>
+    /// (<see cref="Amql.Safetensors.Nvfp4.RoundMaster"/>).</summary>
+    void Nvfp4Round(Tensor master, Tensor scales, float global, Tensor value);
 }

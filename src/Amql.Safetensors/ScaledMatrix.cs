@@ -262,6 +262,38 @@ public static class Nvfp4
         return new ScaledMatrix(Dtype.FP4, packed, rows, cols, scales, rows, blocksPerRow, global);
     }
 
+    /// <summary>The FP4 magnitude nearest <paramref name="a"/> (≥ 0, in steps), ties to the smaller one, as
+    /// <see cref="BitPattern.EncodeFp4"/> chooses: the grid's midpoints as thresholds. Past 6 it is 6.
+    /// The CUDA training kernel <c>k_nvfp4_round</c> uses the same thresholds.</summary>
+    public static float NearestMagnitude(float a) =>
+        a <= 0.25f ? 0f : a <= 0.75f ? 0.5f : a <= 1.25f ? 1f : a <= 1.75f ? 1.5f :
+        a <= 2.5f ? 2f : a <= 3.5f ? 3f : a <= 5f ? 4f : 6f;
+
+    /// <summary>
+    /// NVFP4-aware training's rounding, on the host: each <paramref name="master"/> value is clamped to its
+    /// block's range (±6 × scale × global, blocks of 16 consecutive values) in place, and
+    /// <paramref name="value"/> is set to the nearest FP4 code times that block's scale, decoded as
+    /// <see cref="ScaledMatrix.DequantRowOf"/> decodes it: <c>(code × scale) × global</c>. The scales stay
+    /// as the container stores them, so the values are exactly what writing the codes back gives.
+    /// </summary>
+    public static void RoundMaster(Span<float> master, ReadOnlySpan<float> scales, float global, Span<float> value)
+    {
+        if (master.Length != value.Length || master.Length != scales.Length * BlockElements)
+        {
+            throw new SafetensorsException($"NVFP4 round: {master.Length} values, {value.Length} outputs, {scales.Length} block scales");
+        }
+        for (int i = 0; i < master.Length; i++)
+        {
+            float scale = scales[i / BlockElements];
+            float step = scale * global;
+            float top = BitPattern.Fp4MaxValue * scale * global; // the largest code decoded, in the decoder's order
+            float x = Math.Clamp(master[i], -top, top);
+            master[i] = x;
+            float y = step > 0 ? NearestMagnitude(MathF.Abs(x) / step) * scale * global : 0f;
+            value[i] = MathF.CopySign(y, x); // −0 stays −0, as code 8 decodes
+        }
+    }
+
     /// <summary>What <see cref="AddInPlace"/> did to one matrix: the squared size of the
     /// delta asked for, of what rounding missed of it, and of the weight; how many codes
     /// changed, how many blocks took a larger scale, and how many sums were clamped.</summary>
@@ -321,7 +353,7 @@ public static class Nvfp4
             byte chosenScale = scales[block];
             var codes = keep;
             float chosen = scale, step = scale * global;
-            if (peak > BitPattern.Fp4MaxValue * step)
+            if (peak > BitPattern.Fp4MaxValue * scale * global) // the largest code decoded, in the decoder's order
             {
                 byte code = BitPattern.EncodeF8E4M3(peak / BitPattern.Fp4MaxValue / global);
                 while (code < 0x7E && BitPattern.DecodeF8E4M3(code) * global * BitPattern.Fp4MaxValue < peak)
@@ -350,7 +382,7 @@ public static class Nvfp4
                 float got = BitPattern.DecodeFp4(codes[i]) * chosen * global - w[i];
                 double miss = got - delta[at];
                 missed += miss * miss;
-                clamped += MathF.Abs(sum[i]) > BitPattern.Fp4MaxValue * step ? 1 : 0;
+                clamped += MathF.Abs(sum[i]) > BitPattern.Fp4MaxValue * chosen * global ? 1 : 0;
             }
         }
         return new AddResult(wanted, missed, weight, changed, rescaled, clamped);

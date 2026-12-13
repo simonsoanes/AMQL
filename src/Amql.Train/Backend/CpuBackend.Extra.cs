@@ -308,6 +308,22 @@ public sealed partial class CpuBackend
 
     // ── elementwise ──────────────────────────────────────────────────────
 
+    public void Nvfp4Round(Tensor master, Tensor scales, float global, Tensor value)
+    {
+        const int block = Amql.Safetensors.Nvfp4.BlockElements;
+        if (master.Length != value.Length || master.Length != scales.Length * block)
+        {
+            throw new ArgumentException($"NVFP4 round: {master.Length} values, {value.Length} outputs, {scales.Length} block scales");
+        }
+        var ms = H(master);
+        var ss = H(scales);
+        var vs = H(value);
+        // Whole blocks per range, so each range is the shared rounding over its own blocks.
+        Ranges(scales.Length, (s, e) =>
+            Amql.Safetensors.Nvfp4.RoundMaster(ms.AsSpan((int)(s * block), (int)((e - s) * block)), ss.AsSpan((int)s, (int)(e - s)), global,
+                vs.AsSpan((int)(s * block), (int)((e - s) * block))));
+    }
+
     public void SignedRoot(float floor, Tensor x, Tensor y)
     {
         var xs = H(x);
