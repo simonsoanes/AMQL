@@ -1,0 +1,40 @@
+{
+  "id": "conlang-translator",
+  "difficulty": "expert",
+  "problem": "Translator (src/Translator.cs) translates between a small English subset and Ormesh, a constructed language, but only handles the simplest sentences (\"The man sings.\" -> \"bargo lires\"), word for word. Implement the whole language, in both directions.\n\nOrmesh is invented for this project: you know nothing about it in advance. Its complete reference grammar is docs/GRAMMAR.md and its roots are in src/Lexicon.cs. Read the grammar in full before writing code: its rules interact and must be applied in the order it states (words and their order, then the morphemes of each word, then vowel harmony, then the seven sandhi rules in sequence). The English subset is described in docs/ENGLISH-SUBSET.md; EnglishParser.Parse reads it into a Sentence (src/Ast.cs) and EnglishWriter.Write writes a Sentence back. Both are finished and correct; build on them.\n\nWhat is required:\n\n1. Translator.ToOrmesh(string english) returns the Ormesh translation of any sentence of the English subset, exactly as GRAMMAR.md defines it: the written words separated by single spaces, lower case, no punctuation. Every part of the grammar is needed: the four noun classes, dual and plural, irregular noun, verb and adjective stems, roots marked NoLenition, case marking and verb agreement that follow one pattern in the present and future and another (ergative) in the past, pronouns expressed only by markers on the verb or noun (inclusive and exclusive \"we\", dual), negation, the reported and inferred evidentials, possessors (pronouns and noun phrases, nested), adjectives agreeing in class and number, base-six numerals from 3 to 215 agreeing in class, relative clauses built on participles (head as subject or object, nested), and the question clitic on the first word. Vowel harmony (with transparent i and the fixed vowels of -ky and -she) comes before the sandhi rules, and those apply in their numbered order at every morpheme boundary, including inside numerals and before the clitic.\n\n2. Translator.ToEnglish(string ormesh) is the reverse: given an Ormesh sentence, it returns the one sentence E of the English subset for which ToOrmesh(E) is that sentence, in the canonical spelling EnglishWriter.Write produces (for example \"zhenezevetkyshejethik\" -> \"We (exclusive) did not see you (dual), reportedly.\"). It is only called with sentences that have exactly one such reading. It must cope with everything in point 1: numerals, possessors, pronouns recovered from markers, questions, relative clauses.\n\nOutput must match character for character. GRAMMAR.md has worked examples for every rule and complete worked sentences in its section 13; use them to check your implementation. The existing tests in tests/ must keep passing. Tests run in a sandbox with a step budget (about 50 million loop iterations and method calls per test), so ToEnglish cannot enumerate whole sentences blindly; working word by word is fine.",
+  "fail_to_pass": [
+    "Ormesh.Tests.OrmeshGrammarTests.HarmonyHiatusAndFinalDevoicing",
+    "Ormesh.Tests.OrmeshGrammarTests.LenitionAndPalatalisation",
+    "Ormesh.Tests.OrmeshGrammarTests.PresentAndFutureAreAccusative",
+    "Ormesh.Tests.OrmeshGrammarTests.PastIsErgative",
+    "Ormesh.Tests.OrmeshGrammarTests.PronounsAreOnlyMarkers",
+    "Ormesh.Tests.OrmeshGrammarTests.IrregularVerbStems",
+    "Ormesh.Tests.OrmeshGrammarTests.RootsThatDoNotLenite",
+    "Ormesh.Tests.OrmeshGrammarTests.DualAndIrregularNumber",
+    "Ormesh.Tests.OrmeshGrammarTests.NumeralsInBaseSix",
+    "Ormesh.Tests.OrmeshGrammarTests.AdjectiveAgreement",
+    "Ormesh.Tests.OrmeshGrammarTests.PronounPossessors",
+    "Ormesh.Tests.OrmeshGrammarTests.NounPossessors",
+    "Ormesh.Tests.OrmeshGrammarTests.QuestionClitic",
+    "Ormesh.Tests.OrmeshGrammarTests.EvidentialsAndNegation",
+    "Ormesh.Tests.OrmeshGrammarTests.SubjectRelativeClauses",
+    "Ormesh.Tests.OrmeshGrammarTests.ObjectRelativeClauses",
+    "Ormesh.Tests.OrmeshGrammarTests.RelativeClauseInsideErgativeArgument",
+    "Ormesh.Tests.OrmeshGrammarTests.QuestionsWithRelativeClauses",
+    "Ormesh.Tests.OrmeshGrammarTests.EverythingAtOnce",
+    "Ormesh.Tests.OrmeshReadingTests.ReadsSimpleSentences",
+    "Ormesh.Tests.OrmeshReadingTests.ReadsPronounsFromMarkers",
+    "Ormesh.Tests.OrmeshReadingTests.ReadsNumeralsAndAgreement",
+    "Ormesh.Tests.OrmeshReadingTests.ReadsPossessors",
+    "Ormesh.Tests.OrmeshReadingTests.ReadsQuestions",
+    "Ormesh.Tests.OrmeshReadingTests.ReadsRelativeClauses"
+  ],
+  "pass_to_pass": [
+    "Ormesh.Tests.TranslatorTests.SimplestSentences",
+    "Ormesh.Tests.TranslatorTests.SimplestSentencesBack",
+    "Ormesh.Tests.EnglishSubsetTests.WriterGivesBackWhatParserRead",
+    "Ormesh.Tests.EnglishSubsetTests.ParsesStructure",
+    "Ormesh.Tests.EnglishSubsetTests.RejectsWhatIsOutsideTheSubset"
+  ],
+  "max_turns": 80
+}

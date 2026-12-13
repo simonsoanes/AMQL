@@ -30,5 +30,14 @@ amql-cli swe-bench check
 | `ledger-transfers` | medium | atomic transfers, exact allocation in cents, a new Split (3 files) |
 | `expression-parser` | hard | unary operators, right-associative `^`, error positions through tokenizer and parser (4 files) |
 | `calendar-recurrence` | hard | month-end clamping, Interval check, Except dates, weekly Days (2 files) |
+| `gpu-kernel-tuning` | expert | three kernels on a CUDA-like device simulator rewritten to cost budgets 5x to 110x lower, every output bit-identical |
+| `exact-algebra` | expert | exact polynomial GCD at scale, square-free parts, resultants, rational roots, canonical real-root isolation, algebraic number comparison |
+| `conlang-translator` | expert | a two-way translator for Ormesh, a language invented for the task, from its reference grammar alone |
+| `matching-engine` | expert | a 12-file exchange matching engine made to follow its rule book exactly: about 20 reported defects and gaps, full event logs compared, a scale run |
+| `crdt-text-merge` | expert | a rich-text CRDT: any delivery order, duplicates, causal buffering, marks, undo and redo, merge, at scale |
+
+The expert tasks are meant to defeat current models: each has 23 to 25 hidden tests and a specification in its
+`repo/docs`. What the hidden tests rely on (a simulator, operation types, the visible tests) is also in
+`hidden/`, so a model's edits to it are discarded when grading.
 
 To add a task, write the four parts, then run `amql-cli swe-bench check --task <id>` until it reports ok.
