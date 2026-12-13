@@ -45,6 +45,7 @@
                     <TextBlock x:Name="RestartHint" Style="{StaticResource Caption}" Margin="0,8,0,0" Visibility="Collapsed"
                                Text="You changed the setup while the server runs. The changes take effect when it restarts."/>
                     <TextBlock x:Name="ToolText" Style="{StaticResource Caption}" Margin="0,8,0,0"/>
+                    <ContentControl x:Name="VersionHost" Margin="0,8,0,0" Visibility="Collapsed"/>
                 </StackPanel>
             </Border>
 

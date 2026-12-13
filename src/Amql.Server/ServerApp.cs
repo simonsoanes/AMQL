@@ -262,6 +262,7 @@ public static class ServerApp
         ModelStoreRoutes.Map(app, models, settings);
         AdapterRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
+        VersionRoutes.Map(app, settings);
         TrainingRoutes.Map(app, models, settings);
 
         // The machine itself, for a monitor on another one: CPU, memory, GPUs, the store's disk.

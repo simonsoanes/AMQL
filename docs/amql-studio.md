@@ -190,7 +190,11 @@ amql-server --urls http://0.0.0.0:8000 --api-key <key> --model-store D:\models -
 Each remote server's page shows:
 
 - **The machine**: host, OS, CPU use and memory, every GPU (use, memory, temperature, power), the server
-  process and the store's disk, from the server's `GET /amql/system`, every two seconds.
+  process and the store's disk, from the server's `GET /amql/system`, every two seconds. **AMQL version**:
+  the build it runs (version, commit, when built) from `GET /amql/version`, with **Check for updates** (the
+  server fetches its branch and says how many commits are newer, listing them) and, on a server that can
+  update itself, **Update now…** ([Versions and update checks](cluster-update.md#versions-and-update-checks)).
+  The Server page shows the same for this computer's server while it runs.
 - **Models**: what the server lists, with Load or Unload, Run across servers (chat models) and Remove (the
   container stays on disk).
 - **Containers on the server**: its model store, with **Add as model…** (a name, and whether to load it),

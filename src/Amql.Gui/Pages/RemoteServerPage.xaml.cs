@@ -24,6 +24,7 @@ public partial class RemoteServerPage : UserControl
     private string _modelsShown = "";
     private string _storeShown = "";
     private StoreListing? _store;
+    private readonly ServerVersionPanel _version;
 
     public RemoteServerPage(MainWindow shell, RemoteServer server)
     {
@@ -31,6 +32,8 @@ public partial class RemoteServerPage : UserControl
         _server = server;
         InitializeComponent();
         WheelScrolling.Attach(PageScroll);
+        _version = new ServerVersionPanel(() => _server.Client, server.Label);
+        VersionHost.Content = _version;
         ShowTitle();
         ClusterCard.Attach(server.Cluster, () => _answers, null,
             "Run a chat model across the GPUs of several AMQL servers, coordinated by this one, with the network button beside it above. " +
@@ -93,11 +96,19 @@ public partial class RemoteServerPage : UserControl
                 ShowModels(models.Value!);
                 var system = await client.GetSystemAsync();
                 ShowSystem(system);
+                if (_tick % 5 == 0)
+                {
+                    await _version.RefreshAsync();
+                }
                 if (_tick++ % 3 == 0)
                 {
                     var store = await client.GetStoreAsync();
                     ShowStore(store);
                 }
+            }
+            else
+            {
+                _version.Clear();
             }
         }
         finally

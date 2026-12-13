@@ -26,6 +26,8 @@ public partial class ServerPage : UserControl
     private bool _changedWhileRunning;
     private double _gpuTotalGb;
     private ServerState _lastState;
+    private readonly ServerVersionPanel _version;
+    private bool _versionShown;
 
     private static AppSettings Settings => AppSettings.Current;
     private static ServerProfile Profile => Settings.Server;
@@ -47,6 +49,8 @@ public partial class ServerPage : UserControl
         LoadSettings();
         _loading = false;
         InitClusters();
+        _version = new ServerVersionPanel(() => ServerController.Instance.IsRunning ? ServerClient.ForRunningServer() : null, "this computer's server");
+        VersionHost.Content = _version;
 
         ServerController.Instance.PropertyChanged += OnServerChanged;
         ServerController.Instance.ConsoleLine += OnConsoleLine;
@@ -769,6 +773,20 @@ public partial class ServerPage : UserControl
         LoadProgress.Value = server.ModelsLoaded;
         EndpointPanel.Visibility = server.IsRunning ? Visibility.Visible : Visibility.Collapsed;
         EndpointText.Text = server.BaseUrl + "/v1";
+        // The build it runs, asked once each time it comes up.
+        if (server.IsRunning != _versionShown)
+        {
+            _versionShown = server.IsRunning;
+            VersionHost.Visibility = server.IsRunning ? Visibility.Visible : Visibility.Collapsed;
+            if (server.IsRunning)
+            {
+                _ = _version.RefreshAsync();
+            }
+            else
+            {
+                _version.Clear();
+            }
+        }
         if (!server.IsRunning && server.State != ServerState.Starting)
         {
             _changedWhileRunning = false;

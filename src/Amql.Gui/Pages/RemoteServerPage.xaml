@@ -52,6 +52,7 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
                         <TextBlock Text="Host" Style="{StaticResource FieldLabel}"/>
                         <TextBlock Grid.Column="1" x:Name="HostText" VerticalAlignment="Center" TextWrapping="Wrap" Text="–"/>
@@ -63,6 +64,8 @@
                         <TextBlock Grid.Row="3" Grid.Column="1" x:Name="ProcessText" VerticalAlignment="Center" TextWrapping="Wrap" Text="–"/>
                         <TextBlock Grid.Row="4" Text="Model store" Style="{StaticResource FieldLabel}"/>
                         <TextBlock Grid.Row="4" Grid.Column="1" x:Name="StoreDiskText" VerticalAlignment="Center" TextWrapping="Wrap" Text="–"/>
+                        <TextBlock Grid.Row="5" Text="AMQL version" Style="{StaticResource FieldLabel}" VerticalAlignment="Top" Margin="0,4,0,0"/>
+                        <ContentControl Grid.Row="5" Grid.Column="1" x:Name="VersionHost" Margin="0,2,0,0"/>
                     </Grid>
                 </StackPanel>
             </Border>

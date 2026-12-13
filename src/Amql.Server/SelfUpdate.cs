@@ -266,7 +266,7 @@ internal static class SelfUpdate
             File.Delete(bootLog);
         }
         await File.WriteAllTextAsync(Path.Combine(req.Stage, "build-info.json"),
-            JsonSerializer.Serialize(new { commit, @ref = req.Ref, built = DateTimeOffset.UtcNow.ToString("O") }));
+            JsonSerializer.Serialize(new { commit, @ref = req.Ref, repo = req.Repo, built = DateTimeOffset.UtcNow.ToString("O") }));
         // The CUDA build cache is deployment configuration, not a source default: pass through
         // AMQL_CACHE_SOURCE/DEST from the server's environment (the launcher and the cluster-update
         // settings export them) so an unchanged native tree is fetched, not recompiled (binary-cache.sh).
@@ -553,7 +553,8 @@ internal sealed record UpdateRequest(string Mode, string Ref, string? Repo, stri
         {
             stage = Path.GetFullPath(stage);
         }
-        string repo = Str("repo", Environment.GetEnvironmentVariable("AMQL_REPO_DIR") ?? "");
+        // AMQL_REPO_DIR, else the checkout this build came from (its stage's build-info.json, or the checkout it sits in).
+        string repo = Str("repo", VersionRoutes.Repo() ?? "");
         string dotnet = Str("dotnet", DefaultDotnet());
         var nodes = new List<string>();
         if (body.TryGetProperty("nodes", out var ns) && ns.ValueKind == JsonValueKind.Array)
@@ -576,7 +577,7 @@ internal sealed record UpdateRequest(string Mode, string Ref, string? Repo, stri
         {
             throw new ApiException(400, "'drain_minutes' is between 0 and 120", param: "drain_minutes");
         }
-        return new UpdateRequest(mode, Str("ref", "main"), repo.Length > 0 ? repo : null, dotnet, nodes, drain, apiKey) { Stage = stage };
+        return new UpdateRequest(mode, Str("ref", VersionRoutes.Ref()),repo.Length > 0 ? repo : null, dotnet, nodes, drain, apiKey) { Stage = stage };
     }
 
     /// <summary>The dotnet to build with: an explicit AMQL_DOTNET, else the user-local SDK

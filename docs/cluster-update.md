@@ -19,6 +19,49 @@ routes; with no key set, only a caller on the machine itself):
 commit) and `draining`, so a coordinator can tell when a node has come back on a new
 build.
 
+### Versions and update checks
+
+| Route | What it does |
+| --- | --- |
+| `GET /amql/version` | This build: `version`, `commit` (and `commit_short`), `build`, `built` (when the binaries were written), `started`, `runtime`, `os`, `architecture`, and `update`: the `repo` and `ref` it updates from, `can_check`, `can_update` (with `reason` when not), the update `phase`, and the `last_check`. Needs the API key, as every `/amql` route. |
+| `POST /amql/update/check` | Fetches `ref` from `origin` into the checkout and compares it with the running commit. Management (with no key set, only from the machine itself). Body optional: `repo`, `ref`. |
+
+The check moves only `FETCH_HEAD` and the remote-tracking ref: the checkout's branches and
+working tree stay as they are, so it is safe on a developer's checkout. It answers:
+
+```json
+{
+  "repo": "/home/amql/AMQL", "ref": "main",
+  "current": "0c53da4…", "latest": "9f2e1b7…", "latest_short": "9f2e1b7",
+  "behind": 3, "ahead": 0, "available": true,
+  "commits": [{ "commit": "9f2e1b7…", "date": "2026-12-13T09:12:00+00:00", "subject": "…" }],
+  "checked": "2026-12-13T09:20:11Z"
+}
+```
+
+`behind` counts the branch's commits the build lacks (the newest 20 are in `commits`);
+`ahead` the build's commits the branch lacks (an unpushed local build). When git fails
+(no network, no such branch) or the checkout does not hold the running commit, the answer
+is still `200` with `error` saying so (and `available` from comparing the two commits where
+it can); a checkout that does not exist is `400`, and a server that knows none is
+`409 no_repo`. A fetch that needs credentials fails instead of prompting.
+
+**Which checkout.** `AMQL_REPO_DIR`, else the `repo` recorded in `build-info.json` beside
+the running binaries (prep writes it into every stage, so a node that replaced itself still
+knows), else the git checkout the binaries sit in (a developer's `bin/…` build). The branch
+is the stage's `ref`, else `main`. `POST /amql/update` uses the same checkout and branch
+when its body gives none.
+
+**Updating itself.** `can_update` is true only on Linux arm64, which `mode: full` publishes
+for; elsewhere `reason` says to rebuild and restart by hand.
+
+AMQL Studio shows the version on the Server page (this computer's server) and in **The
+machine** on a remote server's page, with **Check for updates**. When the branch is ahead
+it lists the newer commits and, if the server can update itself, offers **Update now…**:
+after a confirmation it sends `POST /amql/update` with the server's defaults (its peers
+first, itself last) and follows `GET /amql/update` until a server started after the
+request answers.
+
 ### `POST /amql/update` body
 
 ```json
