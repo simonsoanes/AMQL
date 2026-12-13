@@ -489,7 +489,7 @@ public static class HfCheckpointFromGguf
         byte[] packed = gguf.ReadBytes(name);
         long elements = 1;
         foreach (long d in t.Dims) elements *= d;
-        return GgmlDequant.Dequant(t.Type, packed, (int)elements);
+        return GgmlDequant.Dequant(t.Type, packed, (int)elements, t.Dims.Length > 0 ? (int)t.Dims[0] : 0);
     }
 
     /// <summary>

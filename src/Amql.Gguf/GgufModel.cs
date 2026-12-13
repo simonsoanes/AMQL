@@ -48,6 +48,8 @@ public enum GgufType : uint
     Nvfp4 = 40,
     Q1_0 = 41,
     Q2_0 = 42,
+    /// <summary>OCP FP8 E4M3, one byte per element.</summary>
+    F8_E4M3 = 43,
     /// <summary>PrismML Bonsai ternary PQ2_0: 128 {-1,0,+1} weights at 2 bits
     /// per trit (32 packed bytes) plus one FP16 scale, 34 bytes per block.
     /// The id is the Bonsai fork's own numbering — stock ggml's ternary types
@@ -137,7 +139,8 @@ public static class GgufTypeSizing
     {
         GgufType.F32 or GgufType.I32 => 4,
         GgufType.F16 or GgufType.BF16 or GgufType.I16 => 2,
-        GgufType.I8 => 1,
+        GgufType.I8 or GgufType.F8_E4M3 => 1,
+        GgufType.I64 or GgufType.F64 => 8,
         _ => throw new GgufException($"gguf type {type} is not a plain dtype"),
     };
 }

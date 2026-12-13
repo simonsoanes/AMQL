@@ -708,4 +708,96 @@ public class GgufTests
         Assert.Equal(bytes, GgufTypeSizing.DataBytes(type, elements));
         Assert.Equal(3 * bytes, GgufTypeSizing.DataBytes(type, 3L * elements));
     }
+
+    // The K-quant tests pack blocks element by element from the layout in
+    // ggml-common.h (block_q4_K / block_q5_K / block_q6_K) and expect each
+    // element back from its own formula, so a wrong nibble, bit or scale
+    // index in the decoder shows up as a mismatch at a named element.
+
+    private static void PutHalf(byte[] target, int offset, float value) =>
+        BitConverter.TryWriteBytes(target.AsSpan(offset, 2), BitConverter.HalfToInt16Bits((Half)value));
+
+    /// <summary>ggml's 12-byte packing of eight 6-bit (scale, min) pairs.</summary>
+    private static void PackScalesK4(byte[] target, int offset, int[] sc, int[] mn)
+    {
+        for (int j = 0; j < 4; j++)
+        {
+            target[offset + j] = (byte)(sc[j] | ((sc[j + 4] >> 4) << 6));
+            target[offset + j + 4] = (byte)(mn[j] | ((mn[j + 4] >> 4) << 6));
+            target[offset + j + 8] = (byte)((sc[j + 4] & 0xF) | ((mn[j + 4] & 0xF) << 4));
+        }
+    }
+
+    [Theory]
+    [InlineData(GgufType.Q4_K)]
+    [InlineData(GgufType.Q5_K)]
+    public void K4_Style_Blocks_Dequantize_Per_Element(GgufType type)
+    {
+        const int blocks = 3;
+        bool five = type == GgufType.Q5_K;
+        int blockBytes = five ? 176 : 144, levels = five ? 32 : 16;
+        var rng = new Random(type.GetHashCode());
+        var packed = new byte[blocks * blockBytes];
+        var expected = new float[blocks * 256];
+        for (int b = 0; b < blocks; b++)
+        {
+            int o = b * blockBytes;
+            float d = 0.0078125f * (b + 1), dmin = 0.015625f * (b + 2);
+            PutHalf(packed, o, d);
+            PutHalf(packed, o + 2, dmin);
+            var sc = Enumerable.Range(0, 8).Select(_ => rng.Next(64)).ToArray();
+            var mn = Enumerable.Range(0, 8).Select(_ => rng.Next(64)).ToArray();
+            PackScalesK4(packed, o + 4, sc, mn);
+            int qh = o + 16, qs = five ? o + 48 : o + 16;
+            for (int i = 0; i < 256; i++)
+            {
+                int sub = i / 32, l = i % 32, q = rng.Next(levels);
+                packed[qs + (sub / 2) * 32 + l] |= (byte)((q & 0xF) << (sub % 2 * 4));
+                if (five)
+                {
+                    packed[qh + l] |= (byte)((q >> 4) << sub);
+                }
+                expected[b * 256 + i] = d * sc[sub] * q - dmin * mn[sub];
+            }
+        }
+
+        float[] actual = GgmlDequant.Dequant(type, packed, blocks * 256);
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void Q6_K_Blocks_Dequantize_Per_Element()
+    {
+        const int blocks = 3;
+        var rng = new Random(6);
+        var packed = new byte[blocks * 210];
+        var expected = new float[blocks * 256];
+        for (int b = 0; b < blocks; b++)
+        {
+            int o = b * 210;
+            float d = 0.00390625f * (b + 1);
+            PutHalf(packed, o + 208, d);
+            var sc = new sbyte[16];
+            for (int s = 0; s < 16; s++)
+            {
+                sc[s] = (sbyte)rng.Next(-128, 128);
+                packed[o + 192 + s] = (byte)sc[s];
+            }
+            for (int i = 0; i < 256; i++)
+            {
+                // Within a half of 128, run r of 32 elements: runs 0/1 use the
+                // low nibbles of ql[0..31]/ql[32..63], runs 2/3 the high ones;
+                // the top two bits sit at bit 2r of qh[l].
+                int half = i / 128, r = i % 128 / 32, l = i % 32, q = rng.Next(64);
+                packed[o + half * 64 + (r & 1) * 32 + l] |= (byte)((q & 0xF) << (r / 2 * 4));
+                packed[o + 128 + half * 32 + l] |= (byte)((q >> 4) << (2 * r));
+                expected[b * 256 + i] = d * sc[i / 16] * (q - 32);
+            }
+        }
+
+        float[] actual = GgmlDequant.Dequant(GgufType.Q6_K, packed, blocks * 256);
+
+        Assert.Equal(expected, actual);
+    }
 }
