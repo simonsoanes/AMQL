@@ -423,7 +423,7 @@ public sealed class Trainer
         // Across nodes: every weight and moment whole (assembled from the nodes' slices), the
         // same files as one node writes, and the shard plan beside them.
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
-            cluster is not null ? cluster.Entries("value", "") :
+            cluster is not null ? cluster.Entries("master", "") :
             trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
             WeightsMetadata());
         TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
@@ -477,7 +477,7 @@ public sealed class Trainer
         }
         Directory.CreateDirectory(partial);
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
-            _model.Cluster is { } cluster ? cluster.Entries("value", "") :
+            _model.Cluster is { } cluster ? cluster.Entries("master", "") :
             _model.Parameters.Trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
             WeightsMetadata());
         if (_model.Cluster is { } run)
@@ -498,7 +498,7 @@ public sealed class Trainer
     private Dictionary<string, string> WeightsMetadata()
     {
         var meta = new Dictionary<string, string> { ["format"] = "amql-train-weights-v1", ["model"] = State.Model ?? "" };
-        if (_model.Parameters.Nvfp4.Any())
+        if (_model.Cluster?.Nvfp4Counts().Weights > 0 || _model.Parameters.Nvfp4.Any())
         {
             meta[Nvfp4AwareKey] = "true";
         }

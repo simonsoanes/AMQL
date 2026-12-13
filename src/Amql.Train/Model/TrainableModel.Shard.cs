@@ -51,14 +51,15 @@ public sealed partial class TrainableModel
 
     private readonly ShardContext? _shard;
 
-    private TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection, int maxSeq, ShardContext shard)
+    private TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection, int maxSeq, ShardContext shard,
+        bool nvfp4Aware)
     {
         _plan = plan;
         _b = backend;
         _maxSeq = maxSeq;
         _store = store;
         _shard = shard;
-        Parameters = new ParameterSet(store, backend, selection, shard.Slices);
+        Parameters = new ParameterSet(store, backend, selection, shard.Slices, nvfp4Aware);
         if (shard.Node == 0)
         {
             LoadAll();
@@ -79,7 +80,7 @@ public sealed partial class TrainableModel
     public int? ShardNode => _shard?.Node;
 
     internal static TrainableModel ForNode(ComponentOpPlan full, ShardPlan plan, int node, OperandStore store, IBackend backend,
-        TrainSelection selection, int maxSeq, IShardExchange? exchange)
+        TrainSelection selection, int maxSeq, IShardExchange? exchange, bool nvfp4Aware = false)
     {
         if (TrainShard.Refusal(full) is { } why)
         {
@@ -93,7 +94,7 @@ public sealed partial class TrainableModel
         return new TrainableModel(slice.Plan, store, backend, selection, maxSeq, new ShardContext
         {
             Node = node, Full = full, Plan = plan, Slices = slice.Slices, Exchange = exchange,
-        });
+        }, nvfp4Aware);
     }
 
     internal ShardContext Shard => _shard ?? throw new InvalidOperationException("not a tensor-parallel model");

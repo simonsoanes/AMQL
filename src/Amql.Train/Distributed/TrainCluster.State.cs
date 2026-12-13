@@ -27,8 +27,23 @@ public sealed partial class TrainCluster
         return (trained, total, tensors);
     }
 
+    /// <summary>The weights trained against their NVFP4 codes, whole (on any node), and their elements.</summary>
+    public (int Weights, long Elements) Nvfp4Counts()
+    {
+        int weights = 0;
+        long elements = 0;
+        foreach (var key in Keys.Where(k => _holders[k].Any(h => h.Param.Nvfp4)))
+        {
+            var (rows, cols) = WholeShape(key);
+            weights++;
+            elements += (long)rows * cols;
+        }
+        return (weights, elements);
+    }
+
     /// <summary>Checkpoint entries for every trained weight (whole), <paramref name="prefix"/>
-    /// before the key as the single-node files have it ("" for weights, "m:" and "v:").</summary>
+    /// before the key as the single-node files have it ("" for weights, "m:" and "v:"). Weights are
+    /// <c>master</c>: an NVFP4-aware weight's f32 master, as one node's checkpoint holds it.</summary>
     internal List<TensorFileWriter.Entry> Entries(string what, string prefix) =>
         Keys.Where(k => _holders[k][0].Param.Trainable).Select(k =>
         {
@@ -47,7 +62,7 @@ public sealed partial class TrainCluster
             var v = moments?.Invoke("v:" + key);
             foreach (var (node, p) in _holders[key])
             {
-                Write(node, key, "value", Cut(w, cols, p));
+                Write(node, key, "master", Cut(w, cols, p));
                 if (m is not null)
                 {
                     Write(node, key, "m", Cut(m, cols, p));
@@ -60,7 +75,8 @@ public sealed partial class TrainCluster
     /// <summary>
     /// The trained weights as one ordinary patch (amql-patch-v1): for each trained weight, the
     /// whole of it assembled from the nodes, minus the container's stored values (as
-    /// <see cref="Trainer.ExportPatch(TrainableModel, OperandStore, WeightPatch?, string, string?)"/>).
+    /// <see cref="Trainer.ExportPatch(TrainableModel, OperandStore, WeightPatch?, string, string?)"/>). An NVFP4-aware
+    /// weight's value is its master rounded to the codes, so the patch is exactly what was trained.
     /// </summary>
     public int ExportPatch(string path, string? modelId) => Guard(() =>
     {

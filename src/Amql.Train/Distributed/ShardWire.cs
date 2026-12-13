@@ -118,6 +118,10 @@ public sealed class ShardParam
     public int Start { get; set; }
     public int Count { get; set; }
 
+    /// <summary>Trained against its NVFP4 codes: <c>master</c> is the f32 weight the optimiser updates,
+    /// <c>value</c> that rounded.</summary>
+    public bool Nvfp4 { get; set; }
+
     public TensorSlice? Slice => Columns is { } c ? new TensorSlice(c, Start, Count) : null;
 }
 
@@ -125,7 +129,8 @@ internal sealed class TensorHeader
 {
     public string Key { get; set; } = "";
 
-    /// <summary><c>value</c>, <c>grad</c>, <c>m</c> or <c>v</c>.</summary>
+    /// <summary><c>value</c>, <c>master</c> (what the optimiser updates: the value unless the weight trains
+    /// against its NVFP4 codes; setting it rounds the value again), <c>grad</c>, <c>m</c> or <c>v</c>.</summary>
     public string What { get; set; } = "value";
     public long Offset { get; set; }
     public int Count { get; set; }

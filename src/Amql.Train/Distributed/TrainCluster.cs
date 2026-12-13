@@ -35,6 +35,9 @@ public sealed class TrainClusterOptions
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     public Action<string>? Log { get; init; }
+
+    /// <summary>NVFP4 weights train against their own codes on every node (TrainOptions.Nvfp4Aware).</summary>
+    public bool Nvfp4Aware { get; init; }
 }
 
 /// <summary>
@@ -169,6 +172,7 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
                 TrainPatterns = selection.Include.Select(r => r.ToString()).ToList(),
                 FreezePatterns = selection.Exclude.Select(r => r.ToString()).ToList(),
                 MaxSeq = maxSeq,
+                Nvfp4Aware = options.Nvfp4Aware,
             });
             long messageBytes = Math.Max(16L << 20, TpTrainChannel.MessageBytes(4096, 2L * options.MaxRows * full.HiddenSize));
             var id = Guid.NewGuid();
@@ -184,7 +188,7 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
             }
             var peerList = links.Select((l, i) => new Peer { Node = l.Node, Link = l, Channel = joins[i].Result }).ToArray();
             cluster = new TrainCluster(container, store, full, plan, peerList);
-            cluster.Model = TrainableModel.ForNode(full, plan, 0, store, backend, selection, maxSeq, cluster);
+            cluster.Model = TrainableModel.ForNode(full, plan, 0, store, backend, selection, maxSeq, cluster, options.Nvfp4Aware);
             cluster.Model.Shard.Cluster = cluster;
             cluster.Catalog();
             return cluster;
@@ -745,6 +749,10 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
                 throw new ArgumentException($"{values.Length} values for '{key}' of {t.Length}");
             }
             Model.Backend.Upload(t, values);
+            if (what == "master")
+            {
+                Model.Parameters.Find(key)!.Round(Model.Backend);
+            }
             return;
         }
         var peer = PeerOf(node);

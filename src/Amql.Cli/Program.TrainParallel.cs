@@ -98,7 +98,7 @@ internal static partial class Program
     /// A resumed run (<paramref name="resumeCheckpoint"/>) is planned on its checkpoint's
     /// capacities unless <c>--tp-capacity</c> is given.</summary>
     private static TrainNodes? FormTrainNodes(string[] args, string containerDir, IBackend backend, TrainSelection selection, int maxSeq,
-        int maxRows, out bool planOnly, string? resumeCheckpoint = null)
+        int maxRows, out bool planOnly, string? resumeCheckpoint = null, bool nvfp4Aware = false)
     {
         planOnly = false;
         if (!TensorParallelRequested(args))
@@ -120,6 +120,7 @@ internal static partial class Program
                 MaxRows = maxRows,
                 ResumePlan = ResumePlanOf(args, resumeCheckpoint),
                 Log = CliProgress.Verbose ? line => Console.Error.WriteLine(line.TrimEnd()) : null,
+                Nvfp4Aware = nvfp4Aware,
             };
             if (HasOption(args, "--tp-plan"))
             {

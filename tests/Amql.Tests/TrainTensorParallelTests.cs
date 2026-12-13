@@ -61,11 +61,19 @@ public class TrainTensorParallelTests
         public ComponentOpPlan Plan { get; }
         public TrainCluster? Cluster { get; private set; }
 
-        public Rig(string family)
+        /// <param name="nvfp4">The container quantised to NVFP4 (nearest rounding) after it is encoded.</param>
+        public Rig(string family, bool nvfp4 = false)
         {
             Path = System.IO.Path.Combine(_dir.Path, "c");
             ModelToContainer.Encode(System.IO.Path.Combine(Zoo, family), Path, family,
                 new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+            if (nvfp4)
+            {
+                string f32 = Path + "-f32";
+                Directory.Move(Path, f32);
+                Amql.Merge.QuantiseContainer.Transform(f32, Path,
+                    new Amql.Merge.QuantiseOptions(Amql.Merge.Fp4Format.Nvfp4) { Rounding = Amql.Merge.Fp4Rounding.Nearest });
+            }
             Container = Vindex3Container.Open(Path);
             Store = Container.CreateOperandStore();
             Plan = Planner.Plan(Container, "target", Store);
@@ -84,7 +92,7 @@ public class TrainTensorParallelTests
         /// and forms the run; node 0 trains on <paramref name="coordinator"/>.</summary>
         public async Task<TrainCluster> Form(double[] shape, IBackend coordinator, Func<int, IBackend> worker, TrainSelection selection,
             int maxSeq = 16, int maxRows = 64, string key = "sesame", Func<int, ShardWorkerHooks?>? hooks = null,
-            double room = 1.3, ShardPlan? resumePlan = null)
+            double room = 1.3, ShardPlan? resumePlan = null, bool nvfp4Aware = false)
         {
             var capacities = Capacities(shape, selection, room);
             for (int i = 1; i < shape.Length; i++)
@@ -97,14 +105,17 @@ public class TrainTensorParallelTests
             }
             var peers = _nodes.Select((n, i) => new TpPeer { EndPoint = n.EndPoint, CapacityBytes = capacities[i + 1] }).ToList();
             Cluster = await TrainCluster.FormAsync(Path, coordinator, selection, maxSeq,
-                new TrainClusterOptions { CoordinatorCapacityBytes = capacities[0], MaxRows = maxRows, Link = Tcp, ResumePlan = resumePlan }, peers, key);
+                new TrainClusterOptions
+                {
+                    CoordinatorCapacityBytes = capacities[0], MaxRows = maxRows, Link = Tcp, ResumePlan = resumePlan, Nvfp4Aware = nvfp4Aware,
+                }, peers, key);
             return Cluster;
         }
 
         public IReadOnlyList<TpNode> Nodes => _nodes;
 
-        public TrainableModel Local(IBackend backend, TrainSelection selection, int maxSeq = 16, bool recompute = true) =>
-            new(Plan, Store, backend, selection, maxSeq) { RecomputeLayers = recompute };
+        public TrainableModel Local(IBackend backend, TrainSelection selection, int maxSeq = 16, bool recompute = true, bool nvfp4Aware = false) =>
+            new(Plan, Store, backend, selection, maxSeq, nvfp4Aware: nvfp4Aware) { RecomputeLayers = recompute };
 
         public async ValueTask DisposeAsync()
         {
@@ -140,7 +151,7 @@ public class TrainTensorParallelTests
     internal static Tensor ShardTensor(TrainableModel m, string key, string what)
     {
         var p = m.Parameters.Find(key)!;
-        return what switch { "value" => p.Value, "grad" => p.Grad!, "m" => p.M!, _ => p.V! };
+        return what switch { "value" => p.Value, "master" => p.Updated, "grad" => p.Grad!, "m" => p.M!, _ => p.V! };
     }
 
     /// <summary>Largest |a − b| over a weight, and that relative to the largest |a|.</summary>

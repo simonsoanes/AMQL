@@ -386,7 +386,7 @@ internal static partial class Program
         var sw = Stopwatch.StartNew();
         int maxSeq = Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
-        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null);
+        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware);
         using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware)
         {
             RecomputeLayers = o.Recompute,
@@ -396,9 +396,10 @@ internal static partial class Program
             Console.WriteLine($"nvfp4:     {fp4.Count} weights ({fp4.Sum(p => p.Elements):N0} values) trained against their FP4 codes; " +
                               "the weights written back are the codes trained");
         }
-        else if (nodes is not null && o.Nvfp4Aware)
+        else if (nodes?.Cluster.Nvfp4Counts() is { Weights: > 0 } across)
         {
-            Console.WriteLine("nvfp4:     not across nodes yet: any NVFP4 weights train as f32 here");
+            Console.WriteLine($"nvfp4:     {across.Weights} weights ({across.Elements:N0} values, across the nodes) trained against their FP4 codes; " +
+                              "the weights written back are the codes trained");
         }
         var model = nodes?.Cluster.Model ?? localModel!;
         model.RecomputeLayers = o.Recompute;

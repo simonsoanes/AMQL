@@ -148,8 +148,10 @@ Checkpoints hold the masters (marked `nvfp4_aware`), so a resume is exact, and a
 one is rounded the same way. It costs one more f32 copy of each trained NVFP4 weight.
 `--no-nvfp4-aware` trains them as plain f32 instead: the patch then holds the f32 result, but writing
 it back as codes loses most of it. The choice is fixed when a run starts; a run saved before this was
-the default resumes as plain f32. Not yet across nodes (`--tp`), and the block scales do not train: a
-block that is all zero stays zero.
+the default resumes as plain f32. Across nodes (`--tp`) each node holds its slices of an NVFP4 weight
+as masters with their share of the block scales (a slice of columns must start and end on a block of
+16; one that does not is refused by name at the start), rounds them after its own step, and the checkpoint holds the
+masters whole, as on one node. The block scales do not train: a block that is all zero stays zero.
 
 On the Qwen 3.5 4B NVFP4 container, training the MLPs of the last two layers for 300 steps (lr 3e-5,
 512 tokens × 4 per step, 1.2M characters of these docs) and measuring loss on six held-out docs:

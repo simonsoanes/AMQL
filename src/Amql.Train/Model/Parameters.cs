@@ -107,8 +107,9 @@ public sealed class ParameterSet : IDisposable
     /// <summary>A tensor-parallel node's weights: each operand in <paramref name="slices"/> is
     /// loaded as that slice of the stored tensor only (rows, columns, or elements of a
     /// vector), every other operand whole.</summary>
-    public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, IReadOnlyDictionary<OperandRef, TensorSlice> slices)
-        : this(store, backend, selection, startPatch: null)
+    public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, IReadOnlyDictionary<OperandRef, TensorSlice> slices,
+        bool nvfp4Aware = false)
+        : this(store, backend, selection, startPatch: null, nvfp4Aware)
     {
         _slices = slices;
     }
@@ -172,18 +173,9 @@ public sealed class ParameterSet : IDisposable
         // A trained weight the container stores as NVFP4: trained against its own codes (see Parameter.Master).
         Tensor? master = null, scales = null;
         float global = 1f;
-        if (_nvfp4Aware && trainable && _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is { Mxfp4: false } layout &&
-            (long)layout.Rows * layout.Cols == elements)
+        if (trainable && Fp4ScalesOf(operand, key, elements, slice: null) is { } fp4)
         {
-            var raw = _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
-            var decoded = new float[raw.Scales.Length];
-            for (int i = 0; i < decoded.Length; i++)
-            {
-                decoded[i] = Amql.Safetensors.BitPattern.DecodeF8E4M3(raw.Scales[i]);
-            }
-            scales = _backend.Alloc(1, decoded.Length);
-            _backend.Upload(scales, decoded);
-            global = raw.Global;
+            (scales, global) = fp4;
             master = value;
             value = _backend.Alloc(storedRows, storedCols);
         }
@@ -259,6 +251,15 @@ public sealed class ParameterSet : IDisposable
         _backend.Upload(value, values);
         bool trainable = _selection.Trains(key);
         Tensor? grad = trainable ? _backend.Zeros(rows, cols) : null;
+        // An NVFP4 weight's slice trains against its codes like a whole one, with its share of the block scales.
+        Tensor? master = null, scales = null;
+        float global = 1f;
+        if (trainable && shape.Length == 2 && Fp4ScalesOf(operand, key, shape[0] * shape[1], slice) is { } fp4)
+        {
+            (scales, global) = fp4;
+            master = value;
+            value = _backend.Alloc(rows, cols);
+        }
         var parameter = new Parameter
         {
             Ref = operand,
@@ -267,10 +268,65 @@ public sealed class ParameterSet : IDisposable
             Trainable = trainable,
             Grad = grad,
             Slice = slice,
+            Master = master,
+            Fp4Scales = scales,
+            Fp4Global = global,
         };
+        parameter.Round(_backend);
         _byKey[key] = parameter;
         return parameter.Var;
     }
+
+    /// <summary>
+    /// For NVFP4-aware training: the container's E4M3 block scales of a weight it stores as NVFP4 (decoded, on the
+    /// device, one per 16 values in the order of the weight as loaded) and its tensor scale; null when the run is
+    /// not aware or the weight is not NVFP4. A slice takes its rows of the scales ([rows, cols/16]), or for a slice
+    /// of columns each row's blocks within it: a column slice must start and end on a block of 16.
+    /// </summary>
+    private (Tensor Scales, float Global)? Fp4ScalesOf(OperandRef operand, string key, long elements, TensorSlice? slice)
+    {
+        if (!_nvfp4Aware || _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is not { Mxfp4: false } layout ||
+            (long)layout.Rows * layout.Cols != elements)
+        {
+            return null;
+        }
+        var raw = _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
+        int blocks = layout.Cols / Nvfp4Block;
+        byte[] held;
+        if (slice is not { } s)
+        {
+            held = raw.Scales;
+        }
+        else if (!s.Columns)
+        {
+            held = raw.Scales.AsSpan(s.Start * blocks, s.Count * blocks).ToArray();
+        }
+        else
+        {
+            if (s.Start % Nvfp4Block != 0 || s.Count % Nvfp4Block != 0)
+            {
+                throw new UnsupportedOperatorException(
+                    $"'{key}': NVFP4-aware training needs a slice of columns on its blocks of {Nvfp4Block}, not {s} " +
+                    "(--no-nvfp4-aware trains it as f32)");
+            }
+            int first = s.Start / Nvfp4Block, count = s.Count / Nvfp4Block;
+            held = new byte[(long)layout.Rows * count];
+            for (int r = 0; r < layout.Rows; r++)
+            {
+                Array.Copy(raw.Scales, (long)r * blocks + first, held, (long)r * count, count);
+            }
+        }
+        var decoded = new float[held.Length];
+        for (int i = 0; i < decoded.Length; i++)
+        {
+            decoded[i] = Amql.Safetensors.BitPattern.DecodeF8E4M3(held[i]);
+        }
+        var scales = _backend.Alloc(1, decoded.Length);
+        _backend.Upload(scales, decoded);
+        return (scales, raw.Global);
+    }
+
+    private const int Nvfp4Block = 16;
 
     private static Var ViewOf(Parameter p, int rows, int cols)
     {

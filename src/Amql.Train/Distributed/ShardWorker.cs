@@ -107,7 +107,7 @@ internal sealed class ShardWorker : ITpTrainingMember
             {
                 throw new TpException($"node {join.Node} of a {plan.Nodes}-node plan");
             }
-            model = TrainableModel.ForNode(full, plan, join.Node, store, backend, selection, settings.MaxSeq, exchange: null);
+            model = TrainableModel.ForNode(full, plan, join.Node, store, backend, selection, settings.MaxSeq, exchange: null, settings.Nvfp4Aware);
             model.Parameters.AllocateMoments();
             join.Log?.Invoke($"tp: training shard of node {join.Node}: {model.Parameters.TrainableElements:N0} of " +
                              $"{model.Parameters.TotalElements:N0} weights trained, on {backend.Describe()}");
@@ -247,6 +247,10 @@ internal sealed class ShardWorker : ITpTrainingMember
                 var all = t.ToArray();
                 request.Payload.CopyTo(all, h.Offset);
                 _b.Upload(t, all);
+                if (h.What == "master")
+                {
+                    _model.Parameters.Find(h.Key)!.Round(_b);
+                }
                 return ([], []);
             }
             case ShardOp.Release:
@@ -351,7 +355,8 @@ internal sealed class ShardWorker : ITpTrainingMember
         float eps = ApplyHeader.At(h.Eps), wd = ApplyHeader.At(h.WeightDecay), bias1 = ApplyHeader.At(h.Bias1), bias2 = ApplyHeader.At(h.Bias2);
         foreach (var p in trainable)
         {
-            _b.AdamW(p.Value, p.Grad!, p.M!, p.V!, lr, beta1, beta2, eps, wd, bias1, bias2);
+            _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, lr, beta1, beta2, eps, wd, bias1, bias2);
+            p.Round(_b);
         }
         _b.Synchronize();
     }
@@ -375,6 +380,7 @@ internal sealed class ShardWorker : ITpTrainingMember
         Columns = p.Slice?.Columns,
         Start = p.Slice?.Start ?? 0,
         Count = p.Slice?.Count ?? 0,
+        Nvfp4 = p.Master is not null,
     }).ToList();
 
     internal static Tensor TensorOf(TrainableModel model, string key, string what)
@@ -383,6 +389,7 @@ internal sealed class ShardWorker : ITpTrainingMember
         return what switch
         {
             "value" => p.Value,
+            "master" => p.Updated,
             "grad" => p.Grad ?? throw new InvalidDataException($"'{key}' is not trained here"),
             "m" => p.M ?? throw new InvalidDataException($"'{key}' has no first moment"),
             "v" => p.V ?? throw new InvalidDataException($"'{key}' has no second moment"),

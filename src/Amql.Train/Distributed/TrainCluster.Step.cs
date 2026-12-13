@@ -39,7 +39,7 @@ public sealed partial class TrainCluster
                 continue;
             }
             int owner = list[0].Node;
-            foreach (var what in new[] { "value", "m", "v" })
+            foreach (var what in new[] { "master", "m", "v" })
             {
                 var values = Read(owner, key, what);
                 foreach (var (node, _) in list.Skip(1))

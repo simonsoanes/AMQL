@@ -571,6 +571,10 @@ step, the tests and their tolerances, and what is not verified are in
   coordinator) plus `shard-plan.json`; a resume is planned on the checkpoint's capacities (unless
   `--tp-capacity` is given) and needs the same number of nodes, each able to hold its share;
 - the export is one ordinary patch;
+- NVFP4 weights train against their own codes as on one node (the run's choice is in the join):
+  each node keeps a master of its slices, with the block scales of the rows or the 16-column blocks
+  it holds, and rounds it after its step; a checkpoint and a resume carry the masters, and the
+  export the rounded values;
 - a training join gets the same checks as an inference join (the build, the container's identity,
   its system graph, the arithmetic settings); it carries no weight patch, and `train --patch` with
   `--tp` is refused by name; requests and answers carry a sequence number and the answer the kind

@@ -13,6 +13,9 @@ public sealed class TrainShardSettings
     /// <summary>Longest sequence (the rotary tables are built for it).</summary>
     public int MaxSeq { get; set; }
 
+    /// <summary>NVFP4 weights train against their own codes (TrainOptions.Nvfp4Aware).</summary>
+    public bool Nvfp4Aware { get; set; }
+
     public TrainSelection Selection() => TrainSelection.From(TrainPatterns, FreezePatterns);
 }
 
