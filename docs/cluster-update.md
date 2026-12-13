@@ -115,9 +115,10 @@ request answers.
    models' in-flight generations). A router in front of the nodes fails traffic over to a
    node that is not draining.
 
-3. **Replace**: the node writes a state file holding its loaded models, then spawns a
-   **successor** process — `<stage>/amql-server` with the *same arguments* plus
-   `--state <file>`, `AMQL_BIND_RETRY=60` and `AMQL_PREDECESSOR_PID=<its own pid>`. The
+3. **Replace**: the node writes a state file holding its loaded models (its own `--state`
+   file when it has one, else a temporary one), then spawns a
+   **successor** process — `<stage>/amql-server` with the *same arguments* (plus
+   `--state <file>` for a temporary one), `AMQL_BIND_RETRY=60` and `AMQL_PREDECESSOR_PID=<its own pid>`. The
    successor **waits for the predecessor to exit fully** (releasing the cluster node port
    *and* the HTTP port) before binding anything, so it never races the old process for a
    port; the predecessor then stops and exits. The successor loads the new binaries,
@@ -126,7 +127,10 @@ request answers.
 
 The successor inherits the predecessor's working directory and stdout (the same
 `~/amql-server.log`), and runs the binaries from `stage` (the .NET apphost resolves its DLLs
-beside its own executable, not the working directory).
+beside its own executable, not the working directory). Under systemd
+([amql-server as a service](server.md#as-a-systemd-service-linux)) the node sends
+`MAINPID=<successor>` as it spawns it, so the service follows the successor and stays up when
+the predecessor exits.
 
 ## Cluster coordination
 

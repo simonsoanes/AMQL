@@ -15,6 +15,7 @@
 #   OUT=/opt/amql scripts/publish-linux.sh
 #
 # Then:  bin/linux-arm64/Release/amql-gui       (in a terminal: ssh -t, tmux, a console)
+#   or:  sudo scripts/service/install-server-linux.sh bin/linux-arm64/Release   (amql-server as a systemd service)
 
 set -euo pipefail
 cd "$(dirname "$0")/.."

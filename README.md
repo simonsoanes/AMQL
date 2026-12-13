@@ -456,7 +456,9 @@ state on every page. It finds `amql-cli` and `amql-server` by itself, so there i
 Advanced settings stay out of the way until needed. See [AMQL Studio](docs/amql-studio.md).
 
 `amql-manager` is the headless counterpart: models each in their own server behind one endpoint, CLI
-jobs, a Windows service or systemd unit, and updates from releases ([manager](docs/manager.md)).
+jobs, a Windows service or systemd unit, and updates from releases ([manager](docs/manager.md)). A Linux
+host that only serves can run `amql-server` alone as a systemd service
+([scripts/service/install-server-linux.sh](docs/server.md#as-a-systemd-service-linux)).
 
 ![AMQL Studio — the server page](screenshots/AMQL%20Studio%20-%20Server.png)
 

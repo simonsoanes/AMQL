@@ -29,6 +29,41 @@ doing; everything below applies whichever way it is started.
 
 A sequence classifier or a bare encoder loads but is offered no endpoint (the log notes `amql-cli classify`).
 
+## As a systemd service (Linux)
+
+A host that only serves (an inference node, a cluster node) can run `amql-server` on its own as a systemd
+service, without [amql-manager](manager.md); a host that wants managed models, jobs and release updates
+installs the manager's service instead (`install-linux.sh`), not both on one port.
+
+```bash
+sudo scripts/service/install-server-linux.sh dist/amql-1.1.0-linux-arm64.tar.gz      # or a published folder
+sudo URLS=http://0.0.0.0:8000 MODELS="chat=/srv/models/qwen3.5-4b" SERVER_ARGS="--gpu-memory 20" \
+     scripts/service/install-server-linux.sh dist/amql-1.1.0-linux-arm64.tar.gz
+sudo CLUSTER_LISTEN=0.0.0.0:7100 CLUSTER_KEY_FILE=key.txt [CLUSTER_CAPACITY=12] [ADD_FIREWALL_RULE=1] \
+     scripts/service/install-server-linux.sh dist/amql-1.1.0-linux-arm64.tar.gz
+sudo scripts/service/install-server-linux.sh --uninstall                             # PURGE=1: data and settings too
+```
+
+| Path | What |
+|---|---|
+| `/opt/amql-server/bin/` | the release folder (`ROOT`); the one before an upgrade is kept in `bin.previous` |
+| `/etc/amql-server/amql-server.env` | the settings: `AMQL_URLS`, `AMQL_API_KEY`, `AMQL_SERVER_ARGS` (models and any other arguments), `AMQL_CLUSTER_ARGS`, `AMQL_CLUSTER_KEY`. Mode 600, root only (systemd reads it before dropping to the service user). Written once; edit it, then `systemctl restart amql-server` |
+| `/var/lib/amql-server/` | `containers/` (the [model store](#the-model-store)), `state.json` (models [added at run time](#settings-that-survive-a-restart)), `train-runs/` (`DATA`) |
+
+- **Models:** without `MODELS` the server starts empty; models put with `PUT /v1/models/{id}` or sent to the
+  store are kept in the state file, so they come back after a restart. The service user (`amql`, added to
+  `video` and `render` for the GPU) must be able to read any model folder named outside the store.
+- **Key:** generated on the first install and printed once (`API_KEY=none` serves without one; then only this
+  machine may add or remove models). A rerun keeps the settings file and changes only what it is given.
+- **The unit:** `Type=notify` (the server says it is ready once it listens; `START_TIMEOUT`, 30 minutes by
+  default, covers loading big models first), `Restart=on-failure` except for exit 2 (a refused start: bad
+  arguments, or `--cluster-listen` without a GPU), `LimitMEMLOCK=infinity` for pinned host memory and RDMA.
+  Logs: `journalctl -u amql-server -f`.
+- **Self-update:** `POST /amql/update` ([cluster updates](cluster-update.md)) works under the service: the server
+  hands systemd its successor as the main process (`MAINPID=`), so the service stays up through the swap, and
+  the successor keeps the same `--state` file. A later restart of the unit runs `/opt/amql-server/bin` again:
+  install a release there to keep an update.
+
 ## Several models
 
 One server serves any number of models, each under its own id, and a request picks one with `model`. Give them

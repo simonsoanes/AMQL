@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Inference.Distributed;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Hosting.Systemd;
 
 namespace Amql.Server;
 
@@ -196,7 +197,7 @@ internal static class SelfUpdate
             await WaitDrainedAsync(registry, TimeSpan.FromMinutes(req.DrainMinutes));
             run.Say("drained; spawning successor");
             run.Phase = "replacing";
-            SpawnSuccessor(run, req, registry);
+            SpawnSuccessor(run, req, registry, app);
             // Let the successor bind the port we are about to release.
             await Task.Delay(500);
             run.Say("stopping this process; the successor takes over");
@@ -483,16 +484,22 @@ internal static class SelfUpdate
 
     /// <summary>Spawns the successor process from the staging directory with the same arguments and
     /// a state file holding the loaded models; it retries binding the port until this process lets go.</summary>
-    private static void SpawnSuccessor(UpdateRun run, UpdateRequest req, ModelRegistry registry)
+    private static void SpawnSuccessor(UpdateRun run, UpdateRequest req, ModelRegistry registry, WebApplication app)
     {
         string exe = Path.Combine(req.Stage, "amql-server");
         if (!File.Exists(exe))
         {
             throw new InvalidOperationException($"no amql-server in '{req.Stage}'");
         }
-        // Persist the loaded models so the successor restores them.
-        string stateFile = Path.Combine(Path.GetTempPath(), $"amql-update-state-{Guid.NewGuid():N}.json");
-        registry.StateFile = new ServerStateFile(stateFile);
+        // Persist the loaded models so the successor restores them: into the server's own --state file when
+        // it has one (the successor gets the same arguments, so it keeps writing there and its changes outlive
+        // a restart), else into a temporary one given to the successor alone.
+        string? stateFile = null;
+        if (registry.StateFile is null)
+        {
+            stateFile = Path.Combine(Path.GetTempPath(), $"amql-update-state-{Guid.NewGuid():N}.json");
+            registry.StateFile = new ServerStateFile(stateFile);
+        }
         registry.SaveState();
 
         var original = Environment.GetCommandLineArgs();
@@ -509,8 +516,11 @@ internal static class SelfUpdate
         {
             psi.ArgumentList.Add(arg);
         }
-        psi.ArgumentList.Add("--state");
-        psi.ArgumentList.Add(stateFile);
+        if (stateFile is not null)
+        {
+            psi.ArgumentList.Add("--state");
+            psi.ArgumentList.Add(stateFile);
+        }
         psi.Environment["AMQL_BIND_RETRY"] = "60";
         // The successor waits for this process to exit fully (releasing the cluster and HTTP
         // ports) before it binds anything, so it never races us for a port.
@@ -522,6 +532,16 @@ internal static class SelfUpdate
             throw new InvalidOperationException("could not spawn the successor process");
         }
         run.Say($"successor pid {child.Id}");
+        // Under systemd the successor becomes the service's main process, so this one exiting does not
+        // end the service (and take the successor with it). The unit's NotifyAccess=main then ignores
+        // this process's STOPPING=1 as it shuts down. The host's own notifier: it read NOTIFY_SOCKET at
+        // the start, and the variable is gone from the environment since.
+        if (app.Services.GetService(typeof(ISystemdNotifier)) is ISystemdNotifier { IsEnabled: true } systemd)
+        {
+            systemd.Notify(new ServiceState($"MAINPID={child.Id}"));
+            run.Say($"systemd: main pid is now {child.Id}");
+            Console.WriteLine($"update:    systemd main pid handed to the successor, pid {child.Id}");
+        }
     }
 }
 

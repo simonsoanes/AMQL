@@ -7,6 +7,7 @@ using Amql.Hf;
 using Amql.Inference;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace Amql.Server;
@@ -142,6 +143,9 @@ public static class ServerApp
     {
         var builder = WebApplication.CreateSlimBuilder(args ?? Array.Empty<string>());
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        // Under systemd (Type=notify, scripts/service/install-server-linux.sh): READY=1 once listening,
+        // STOPPING=1 on SIGTERM, journal-shaped log lines. Does nothing anywhere else.
+        builder.Services.AddSystemd();
         // A conversation carries its images in every request, as text.
         builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 256L << 20);
         var app = builder.Build();

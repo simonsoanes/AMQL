@@ -197,6 +197,9 @@ scripts/service/install-windows.ps1 -Source dist/amql-1.1.0-win-x64.zip [-Urls h
 sudo scripts/service/install-linux.sh dist/amql-1.1.0-linux-arm64.tar.gz        # ROOT=/opt/amql URLS=... API_KEY=...
 ```
 
+To run `amql-server` alone as a systemd service, without the manager, see
+[amql-server as a systemd service](server.md#as-a-systemd-service-linux).
+
 For a cluster node, both take the listen address and the key:
 
 ```powershell
