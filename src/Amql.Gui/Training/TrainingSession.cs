@@ -629,7 +629,7 @@ public static class TrainingTools
     /// <summary>Where runs go when the settings do not say: the repository's runs folder, or Documents/AMQL/runs.</summary>
     public static string DefaultRunsFolder() =>
         ToolLocator.RepoRoot is { } repo ? Path.Combine(repo, "runs")
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AMQL", "runs");
+        : Path.Combine(ToolLocator.Workspace, "runs");
 
     public static string RunsFolder => AppSettings.Current.Training.RunsFolder is { Length: > 0 } chosen ? chosen : DefaultRunsFolder();
 

@@ -78,10 +78,9 @@ public sealed class AppSettings
             // a damaged file starts over from the defaults
         }
         var fresh = new AppSettings();
-        if (ToolLocator.RepoRoot is { } repo)
-        {
-            fresh.ModelFolders.Add(repo);
-        }
+        // Outside a checkout, the workspace's containers folder (CommandForms.ContainersFolder
+        // suggests it for new containers), so what Studio makes there is listed.
+        fresh.ModelFolders.Add(ToolLocator.RepoRoot ?? Path.Combine(ToolLocator.Workspace, "containers"));
         return fresh;
     }
 

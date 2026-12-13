@@ -38,6 +38,45 @@ public static class ToolLocator
     public static string? RepoRoot { get; } =
         FindRepoRoot(AppContext.BaseDirectory) ?? FindRepoRoot(Directory.GetCurrentDirectory());
 
+    /// <summary>
+    /// Where relative paths go outside a checkout: Documents\AMQL, the folder that already
+    /// holds the default containers and training runs.
+    /// </summary>
+    public static string Workspace { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AMQL");
+
+    /// <summary>
+    /// Run at start-up, before anything resolves a path. Started from a shortcut or by a
+    /// double-click, the working folder is the install folder (Program Files\AMQL for the
+    /// MSI), which an ordinary user cannot write: an --out of "models" became
+    /// Program Files\AMQL\models and the CLI was refused. Outside a checkout, a working
+    /// folder that is the install folder moves to <see cref="Workspace"/>; one chosen in a
+    /// terminal is kept. Studio, the CLI and the server it starts all share it, so a relative
+    /// path means the same folder to each.
+    /// </summary>
+    public static void SettleWorkingDirectory()
+    {
+        if (RepoRoot is not null)
+        {
+            return;
+        }
+        try
+        {
+            string cwd = Path.GetFullPath(Directory.GetCurrentDirectory()).TrimEnd(Path.DirectorySeparatorChar);
+            string install = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.Equals(cwd, install, comparison))
+            {
+                Directory.CreateDirectory(Workspace);
+                Directory.SetCurrentDirectory(Workspace);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // keep the folder we were given
+        }
+    }
+
     public static ToolLocation? Find(string tool)
     {
         lock (Cache)
@@ -115,7 +154,8 @@ public static class ToolLocator
                 {
                     best = new ToolLocation(Path.GetFullPath(path), Array.Empty<string>(), source, built)
                     {
-                        WorkingDirectory = RepoRoot ?? Path.GetDirectoryName(path)!,
+                        // Never the executable's folder: an install there is read-only.
+                        WorkingDirectory = RepoRoot ?? Directory.GetCurrentDirectory(),
                     };
                 }
             }

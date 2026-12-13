@@ -91,7 +91,7 @@ public static class CommandForms
     public static string ContainersFolder() =>
         ToolLocator.RepoRoot is { } repo ? Path.Combine(repo, "containers")
         : AppSettings.Current.ModelFolders.FirstOrDefault()
-          ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "AMQL", "containers");
+          ?? Path.Combine(ToolLocator.Workspace, "containers");
 
     /// <summary>The status a CLI exit code records.</summary>
     public static string StatusFor(int exit) => exit switch

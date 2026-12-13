@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Amql.Gui.Services;
 using Amql.Gui.Tui;
 
 namespace Amql.Gui;
@@ -14,6 +15,7 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        ToolLocator.SettleWorkingDirectory();
         if (args.Any(a => a is "--help" or "-h" or "-?" or "/?"))
         {
             EnsureConsole(outputOnly: true);

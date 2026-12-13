@@ -147,6 +147,19 @@ public sealed class ManagerConfig
             Uri.TryCreate(u.Replace("://+", "://0.0.0.0").Replace("://*", "://0.0.0.0"), UriKind.Absolute, out var uri) &&
             (uri.IsLoopback || uri.Host == "localhost"));
 
+    /// <summary>Creates the folder; with <paramref name="probe"/>, also proves it can be written.</summary>
+    private static string Created(string dir, bool probe = false)
+    {
+        Directory.CreateDirectory(dir);
+        if (probe)
+        {
+            string test = Path.Combine(dir, $".write-test-{Environment.ProcessId}");
+            File.WriteAllText(test, "");
+            File.Delete(test);
+        }
+        return dir;
+    }
+
     /// <summary>A path in the config is relative to the config file.</summary>
     public string Resolve(string path) =>
         Path.IsPathRooted(path) || SourcePath is null ? path : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(SourcePath)!, path));
@@ -157,11 +170,27 @@ public sealed class ManagerConfig
     {
         get
         {
-            string dir = DataDir is { } d ? Resolve(d)
-                : Environment.GetEnvironmentVariable("AMQL_ROOT") is { } root ? Path.Combine(root, "data")
-                : Path.Combine(AppContext.BaseDirectory, "manager-data");
-            Directory.CreateDirectory(dir);
-            return dir;
+            if (DataDir is { } d)
+            {
+                return Created(Resolve(d));
+            }
+            if (Environment.GetEnvironmentVariable("AMQL_ROOT") is { } root)
+            {
+                return Created(Path.Combine(root, "data"));
+            }
+            // Beside the binaries, as a build folder has always had it; an install there
+            // (Program Files\AMQL from the MSI) cannot be written by an ordinary user, so
+            // then the user's local app data, beside the server's own state.
+            string beside = Path.Combine(AppContext.BaseDirectory, "manager-data");
+            try
+            {
+                return Created(beside, probe: true);
+            }
+            catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+            {
+                return Created(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", "manager-data"));
+            }
         }
     }
 }
