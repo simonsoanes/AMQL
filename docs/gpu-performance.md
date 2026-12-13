@@ -401,6 +401,14 @@ small. The engine runs projections stored at 4 bits as they are stored.
   per 16 and an F32 tensor scale; MXFP4 has an E8M0 scale per 32. The embedding,
   the head, norms and convolutions stay as they were. On Qwen 3.5 4B the stack
   and drafter go from 7.38 GB to 2.08 GB (NVFP4) or 1.96 GB (MXFP4), in about 80 s.
+- **A stopped run carries on.** Each weight is saved under `<dir>/.quantise` as
+  it is rounded, so Ctrl+C (which stops after the weight in hand), a second
+  Ctrl+C or a killed process loses at most one weight. The same command into the
+  same folder then carries on: weights already rounded are read back, and the
+  model is loaded onto the GPU only if some are left. A rerun with other
+  settings is refused. `index.json` is written last and `.quantise` is removed
+  after it, so a folder with `index.json` and no `.quantise` is finished. Until
+  then, the saved weights take about the size of the 4-bit stack again on disk.
 - **Every runtime then multiplies by the same weights.** The operand store
   decodes them for the managed path, and the GPU engine reads them as stored. The
   two agree to f32 rounding, as at full precision (tested on both formats). An

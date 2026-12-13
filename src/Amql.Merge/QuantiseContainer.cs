@@ -79,6 +79,14 @@ public sealed record QuantiseOptions(Fp4Format Format)
     /// <summary>Progress lines, if anyone is listening.</summary>
     public Action<string>? Log { get; init; }
 
+    /// <summary>Stops the run at the next weight: the weights rounded so far are
+    /// kept, and running it again into the same folder carries on from there
+    /// (<see cref="OperationCanceledException"/> says it stopped).</summary>
+    public CancellationToken Cancel { get; init; }
+
+    /// <summary>Told each weight's name once it is rounded and saved (for tests).</summary>
+    internal Action<string>? Rounded { get; init; }
+
     /// <summary>The calibration GPTQ reads when none is given: about 130 KB of
     /// this repository's docs and C#. On Qwen 3.5 4B it took NVFP4's added
     /// perplexity from +4.9% to +1.3% on Python it never saw, so it carries
@@ -126,198 +134,318 @@ public static class QuantiseContainer
 
     public static QuantiseReport Transform(string containerDir, string outDir, QuantiseOptions options)
     {
-        var format = options.Format;
         if (options.Rounding == Fp4Rounding.Gptq && string.IsNullOrWhiteSpace(options.CalibrationText) && options.CalibrationIds is null)
         {
             options = options with { CalibrationText = QuantiseOptions.DefaultCalibration };
             options.Log?.Invoke("calibrating on the built-in text (--calibration for your own)");
         }
-        if (Directory.Exists(outDir) && Directory.EnumerateFileSystemEntries(outDir).Any())
+        // A run stopped part way into this folder carries on, if it has the same settings.
+        var progress = QuantiseProgress.Begin(outDir, QuantiseProgress.Settings(containerDir, options));
+        if (progress.Resumed)
         {
-            throw new MergeException($"quantise output '{outDir}' already exists and is not empty");
+            options.Log?.Invoke($"carrying on the stopped run in '{outDir}'");
         }
         if (options.Rounding == Fp4Rounding.Gptq && options.CalibrateWith is null && options.Reuse is null && TooLargeForTheGpu(containerDir, out long stackBytes))
         {
             // The whole model has to be on the GPU to read the calibration text: a
-            // nearest-rounded copy of it, made for that and then deleted.
+            // nearest-rounded copy of it, made for that and deleted once the run is
+            // done. A stopped run keeps it, to carry on with.
             string reader = Path.TrimEndingDirectorySeparator(Path.GetFullPath(outDir)) + ".calibration";
-            if (Directory.Exists(reader))
-            {
-                throw new MergeException($"'{reader}' is in the way: the {stackBytes / 1e9:F0} GB stack does not fit the GPU, and its calibration copy goes there");
-            }
             options.Log?.Invoke($"the {stackBytes / 1e9:F0} GB stack does not fit the GPU: calibrating with a 4-bit copy of it");
-            try
-            {
-                Transform(containerDir, reader, new QuantiseOptions(format) { Rounding = Fp4Rounding.Nearest });
-                return Transform(containerDir, outDir, options with { CalibrateWith = reader });
-            }
-            finally
-            {
-                if (Directory.Exists(reader))
-                {
-                    Directory.Delete(reader, recursive: true);
-                }
-            }
+            CalibrationCopy(containerDir, reader, options);
+            var report = Run(containerDir, outDir, options with { CalibrateWith = reader }, progress);
+            Directory.Delete(reader, recursive: true);
+            return report;
         }
+        return Run(containerDir, outDir, options, progress);
+    }
+
+    /// <summary>The nearest-rounded copy a model too large for the GPU calibrates with:
+    /// made, carried on from a stopped run, or kept from one that finished it.</summary>
+    private static void CalibrationCopy(string containerDir, string reader, QuantiseOptions options)
+    {
+        var nearest = new QuantiseOptions(options.Format) { Rounding = Fp4Rounding.Nearest, Cancel = options.Cancel, Log = options.Log };
+        if (Directory.Exists(reader) && !QuantiseProgress.Stopped(reader) && Directory.EnumerateFileSystemEntries(reader).Any())
+        {
+            string index = Path.Combine(reader, "index.json");
+            var was = File.Exists(index) ? JsonNode.Parse(File.ReadAllText(index)) : null;
+            using var source = Vindex3Container.Open(containerDir);
+            if (was?["derived_from_model"]?.GetValue<string>() == source.Index.Model &&
+                was["quantisation"]?["format"]?.GetValue<string>() == (options.Format == Fp4Format.Nvfp4 ? "nvfp4" : "mxfp4") &&
+                was["quantisation"]?["rounding"]?.GetValue<string>() == "nearest")
+            {
+                options.Log?.Invoke($"calibrating with '{reader}', made by the stopped run");
+                return;
+            }
+            throw new MergeException($"'{reader}' is in the way: the stack does not fit the GPU, and its calibration copy goes there");
+        }
+        if (QuantiseProgress.Stopped(reader) && !QuantiseProgress.Same(reader, QuantiseProgress.Settings(containerDir, nearest)))
+        {
+            // A copy stopped with other settings (another format) is only ever ours: start it again.
+            Directory.Delete(reader, recursive: true);
+        }
+        Transform(containerDir, reader, nearest);
+    }
+
+    private static QuantiseReport Run(string containerDir, string outDir, QuantiseOptions options, QuantiseProgress progress)
+    {
+        var format = options.Format;
+        var cancel = options.Cancel;
         using var container = Vindex3Container.Open(containerDir);
         var projections = Projections(container);
         var normOffsets = options.Scale.Count > 0 ? NormOffsets(container) : [];
         using var reuse = options.Reuse is null ? null : Vindex3Container.Open(options.Reuse);
-        using var calibrator = options.Rounding == Fp4Rounding.Nearest || reuse is not null ? null : new Calibrator(container, options);
-        Directory.CreateDirectory(outDir);
-        foreach (var file in Directory.EnumerateFiles(container.Root))
+        // The model goes on the GPU only when a weight is left to round: a run carried
+        // on after its last weight was saved needs none.
+        bool calibrate = options.Rounding != Fp4Rounding.Nearest && reuse is null;
+        Calibrator? calibrator = null;
+        Calibrator Calibrate()
         {
-            File.Copy(file, Path.Combine(outDir, Path.GetFileName(file)));
+            if (calibrator is null)
+            {
+                calibrator = new Calibrator(container, options);
+                if (options.Rounding == Fp4Rounding.Gptq && progress.CalibrationTokens is null)
+                {
+                    progress.CalibrationTokens = calibrator.Tokens;
+                }
+            }
+            return calibrator;
         }
+        try
+        {
+            // The index is written last: an output with one is finished.
+            foreach (var file in Directory.EnumerateFiles(container.Root).Where(f => Path.GetFileName(f) != "index.json"))
+            {
+                File.Copy(file, Path.Combine(outDir, Path.GetFileName(file)), overwrite: true);
+            }
 
-        var index = JsonNode.Parse(File.ReadAllText(Path.Combine(container.Root, "index.json")))!.AsObject();
-        var reps = index["representations"]!.AsObject();
-        var objects = options.Embedding ? [.. Objects, .. Tables] : Objects;
-        int quantised = 0, kept = 0;
-        long before = 0, after = 0;
-        var notes = new List<string>();
-        foreach (var (repId, entry) in container.Index.Representations)
-        {
-            string from = Path.Combine(container.Root, entry.Segment);
-            string to = Path.Combine(outDir, entry.Segment);
-            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-            if (!objects.Contains(entry.Object))
+            var index = JsonNode.Parse(File.ReadAllText(Path.Combine(container.Root, "index.json")))!.AsObject();
+            var reps = index["representations"]!.AsObject();
+            var objects = options.Embedding ? [.. Objects, .. Tables] : Objects;
+            int quantised = 0, kept = 0, thin = 0, carried = 0, restored = 0;
+            long before = 0, after = 0;
+            var notes = new List<string>();
+            foreach (var (repId, entry) in container.Index.Representations)
             {
-                File.Copy(from, to);
-                continue;
-            }
-            using var segment = SegmentFile.Open(from);
-            using var reused = reuse is not null && reuse.Index.Representations.TryGetValue(repId, out var other)
-                ? SegmentFile.Open(Path.Combine(reuse.Root, other.Segment)) : null;
-            var tensors = new List<NamedTensorData>();
-            foreach (var t in segment.Header.Tensors)
-            {
-                var dtype = DtypeExtensions.FromLabel(t.Dtype);
-                before += t.Len;
-                bool keep = options.Keep?.IsMatch(t.Name) == true;
-                if (!keep && reuse is not null && Quantisable(entry.Object, t, dtype, segment, projections, out _))
+                string from = Path.Combine(container.Root, entry.Segment);
+                string to = Path.Combine(outDir, entry.Segment);
+                if (progress.Segment(repId) is { } done)
                 {
-                    if (reused is null || !reused.Contains(t.Name + "_scale"))
+                    if (done["segment_sha256"] is not null)
                     {
-                        throw new MergeException($"'{t.Name}' is not quantised in '{options.Reuse}'");
-                    }
-                    foreach (var part in new[] { t.Name, t.Name + "_scale", t.Name + "_scale_2" }.Where(reused.Contains))
-                    {
-                        var rt = reused.GetTensor(part);
-                        var seg = reused;
-                        tensors.Add(new NamedTensorData
+                        var finished = reps[repId]!.AsObject();
+                        foreach (var key in new[] { "tensor_count", "payload_bytes", "payload_sha256", "segment_sha256" })
                         {
-                            Name = part, Dtype = DtypeExtensions.FromLabel(rt.Dtype), Shape = rt.Shape,
-                            Source = (offset, count) => seg.ReadBytes(part, offset, count), SourceLength = rt.Len,
-                        });
-                        after += rt.Len;
+                            finished[key] = done[key]!.DeepClone();
+                        }
                     }
-                    quantised++;
+                    quantised += done["quantised"]?.GetValue<int>() ?? 0;
+                    kept += done["kept"]?.GetValue<int>() ?? 0;
+                    thin += done["thin"]?.GetValue<int>() ?? 0;
+                    before += done["before"]?.GetValue<long>() ?? 0;
+                    after += done["after"]?.GetValue<long>() ?? 0;
+                    carried++;
                     continue;
                 }
-                if (!keep && Quantisable(entry.Object, t, dtype, segment, projections, out var reads))
+                cancel.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                if (!objects.Contains(entry.Object))
                 {
-                    int rows = checked((int)t.Shape[0]), cols = checked((int)t.Shape[1]);
-                    // Quantised as the segment is written, one weight at a time: the whole
-                    // of a large model's 4-bit weights is never held.
-                    var written = Deferred(t.Name, rows, cols, format, () =>
+                    File.Copy(from, to, overwrite: true);
+                    progress.Finished(repId, []);
+                    continue;
+                }
+                using var segment = SegmentFile.Open(from);
+                using var reused = reuse is not null && reuse.Index.Representations.TryGetValue(repId, out var other)
+                    ? SegmentFile.Open(Path.Combine(reuse.Root, other.Segment)) : null;
+                var tensors = new List<NamedTensorData>();
+                int segQuantised = 0, segKept = 0, segThin = 0, segRestored = 0;
+                long segBefore = 0, segAfter = 0;
+                foreach (var t in segment.Header.Tensors)
+                {
+                    var dtype = DtypeExtensions.FromLabel(t.Dtype);
+                    segBefore += t.Len;
+                    bool keep = options.Keep?.IsMatch(t.Name) == true;
+                    if (!keep && reuse is not null && Quantisable(entry.Object, t, dtype, segment, projections, out _))
                     {
-                        var values = BitPattern.WidenToF32(dtype, segment.ReadBytes(t.Name));
-                        return calibrator is null
-                            ? Quantise(t.Name, values, rows, cols, format)
-                            : calibrator.Quantise(t.Name, values, rows, cols, reads);
+                        if (reused is null || !reused.Contains(t.Name + "_scale"))
+                        {
+                            throw new MergeException($"'{t.Name}' is not quantised in '{options.Reuse}'");
+                        }
+                        foreach (var part in new[] { t.Name, t.Name + "_scale", t.Name + "_scale_2" }.Where(reused.Contains))
+                        {
+                            var rt = reused.GetTensor(part);
+                            var seg = reused;
+                            tensors.Add(new NamedTensorData
+                            {
+                                Name = part, Dtype = DtypeExtensions.FromLabel(rt.Dtype), Shape = rt.Shape,
+                                Source = (offset, count) => seg.ReadBytes(part, offset, count), SourceLength = rt.Len,
+                            });
+                            segAfter += rt.Len;
+                        }
+                        segQuantised++;
+                        continue;
+                    }
+                    if (!keep && Quantisable(entry.Object, t, dtype, segment, projections, out var reads))
+                    {
+                        segQuantised++;
+                        if (progress.Saved(repId, t.Name, out bool wasThin) is { } saved)
+                        {
+                            // Rounded by the stopped run.
+                            tensors.AddRange(saved);
+                            segAfter += saved.Sum(s => s.SourceLength);
+                            segThin += wasThin ? 1 : 0;
+                            segRestored++;
+                            continue;
+                        }
+                        int rows = checked((int)t.Shape[0]), cols = checked((int)t.Shape[1]);
+                        // Quantised as the segment is written, one weight at a time: the whole
+                        // of a large model's 4-bit weights is never held. Each is saved as it
+                        // is made, so a stop loses at most the one in hand.
+                        var written = Deferred(t.Name, rows, cols, format, () =>
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            var values = BitPattern.WidenToF32(dtype, segment.ReadBytes(t.Name));
+                            List<NamedTensorData> rounded;
+                            bool searched = false;
+                            if (!calibrate)
+                            {
+                                rounded = Quantise(t.Name, values, rows, cols, format);
+                            }
+                            else
+                            {
+                                var c = Calibrate();
+                                int thinBefore = c.Thin;
+                                rounded = c.Quantise(t.Name, values, rows, cols, reads, cancel);
+                                searched = c.Thin > thinBefore;
+                            }
+                            progress.Save(repId, t.Name, rounded, searched);
+                            segThin += searched ? 1 : 0;
+                            options.Rounded?.Invoke(t.Name);
+                            return rounded;
+                        });
+                        tensors.AddRange(written);
+                        segAfter += written.Sum(w => w.SourceLength);
+                        continue;
+                    }
+                    var name = t.Name;
+                    long length = t.Len;
+                    if (options.Scale.FirstOrDefault(s => s.Pattern.IsMatch(name)) is { Pattern: not null } rule)
+                    {
+                        // A norm read as x·(offset + w) is scaled as a whole: the stored w becomes
+                        // factor·(offset + w) − offset, so the factor multiplies what the norm applies.
+                        float shift = entry.Object == "target.decoder_stack" && normOffsets.TryGetValue(name, out var o) ? o : 0f;
+                        tensors.Add(Scaled(t, dtype, segment.ReadBytes(name), rule.Factor, shift));
+                        segAfter += length;
+                        segKept++;
+                        continue;
+                    }
+                    tensors.Add(new NamedTensorData
+                    {
+                        Name = t.Name,
+                        Dtype = dtype,
+                        Shape = t.Shape,
+                        Source = (offset, count) => segment.ReadBytes(name, offset, count),
+                        SourceLength = length,
                     });
-                    tensors.AddRange(written);
-                    after += written.Sum(w => w.SourceLength);
-                    quantised++;
-                    continue;
+                    segAfter += length;
+                    segKept++;
                 }
-                var name = t.Name;
-                long length = t.Len;
-                if (options.Scale.FirstOrDefault(s => s.Pattern.IsMatch(name)) is { Pattern: not null } rule)
+                if (segRestored > 0)
                 {
-                    // A norm read as x·(offset + w) is scaled as a whole: the stored w becomes
-                    // factor·(offset + w) − offset, so the factor multiplies what the norm applies.
-                    float shift = entry.Object == "target.decoder_stack" && normOffsets.TryGetValue(name, out var o) ? o : 0f;
-                    tensors.Add(Scaled(t, dtype, segment.ReadBytes(name), rule.Factor, shift));
-                    after += length;
-                    kept++;
-                    continue;
+                    options.Log?.Invoke($"{repId}: {segRestored} of {segQuantised} weights rounded by the stopped run");
                 }
-                tensors.Add(new NamedTensorData
+                string partial = to + ".partial";
+                var result = SegmentWriter.Write(partial, segment.Header.Representation, tensors);
+                File.Move(partial, to, overwrite: true);
+                var record = new JsonObject
                 {
-                    Name = t.Name,
-                    Dtype = dtype,
-                    Shape = t.Shape,
-                    Source = (offset, count) => segment.ReadBytes(name, offset, count),
-                    SourceLength = length,
-                });
-                after += length;
-                kept++;
+                    ["tensor_count"] = tensors.Count,
+                    ["payload_bytes"] = result.PayloadBytes,
+                    ["payload_sha256"] = result.PayloadSha256Hex,
+                    ["segment_sha256"] = result.SegmentSha256Hex,
+                    ["quantised"] = segQuantised, ["kept"] = segKept, ["thin"] = segThin,
+                    ["before"] = segBefore, ["after"] = segAfter,
+                };
+                var node = reps[repId]!.AsObject();
+                foreach (var key in new[] { "tensor_count", "payload_bytes", "payload_sha256", "segment_sha256" })
+                {
+                    node[key] = record[key]!.DeepClone();
+                }
+                progress.Finished(repId, record);
+                quantised += segQuantised; kept += segKept; thin += segThin; restored += segRestored;
+                before += segBefore; after += segAfter;
             }
-            var result = SegmentWriter.Write(to, segment.Header.Representation, tensors);
-            var node = reps[repId]!.AsObject();
-            node["tensor_count"] = tensors.Count;
-            node["payload_bytes"] = result.PayloadBytes;
-            node["payload_sha256"] = result.PayloadSha256Hex;
-            node["segment_sha256"] = result.SegmentSha256Hex;
-        }
-        foreach (var dir in Directory.EnumerateDirectories(container.Root))
-        {
-            string name = Path.GetFileName(dir);
-            if (name != "segments")
+            cancel.ThrowIfCancellationRequested();
+            foreach (var dir in Directory.EnumerateDirectories(container.Root))
             {
-                CopyDirectory(dir, Path.Combine(outDir, name));
+                string name = Path.GetFileName(dir);
+                if (name != "segments")
+                {
+                    CopyDirectory(dir, Path.Combine(outDir, name));
+                }
             }
-        }
-        index["authority"] = "derived";
-        index["derived_from_model"] = container.Index.Model;
-        var q = new JsonObject
-        {
-            ["format"] = format == Fp4Format.Nvfp4 ? "nvfp4" : "mxfp4",
-            ["rounding"] = options.Rounding switch
+            index["authority"] = "derived";
+            index["derived_from_model"] = container.Index.Model;
+            var q = new JsonObject
             {
-                Fp4Rounding.Gptq => "gptq",
-                Fp4Rounding.ScaleSearch => "scale_search",
-                _ => "nearest",
-            },
-            ["objects"] = new JsonArray(objects.Select(o => (JsonNode?)o).ToArray()),
-            ["quantised_tensors"] = quantised,
-        };
-        if (options.Keep is not null)
-        {
-            q["kept"] = options.Keep.ToString();
-        }
-        if (options.Scale.Count > 0)
-        {
-            q["scaled"] = new JsonArray(options.Scale.Select(s => (JsonNode)$"{s.Pattern}={s.Factor.ToString(System.Globalization.CultureInfo.InvariantCulture)}").ToArray());
-        }
-        if (reuse is not null && JsonNode.Parse(File.ReadAllText(Path.Combine(reuse.Root, "index.json")))?["quantisation"] is JsonObject was)
-        {
-            // The 4-bit tensors are the reused container's: so is how they were rounded.
-            foreach (var key in new[] { "format", "rounding", "calibration_tokens", "damp", "calibrated_with", "searched_experts" })
+                ["format"] = format == Fp4Format.Nvfp4 ? "nvfp4" : "mxfp4",
+                ["rounding"] = options.Rounding switch
+                {
+                    Fp4Rounding.Gptq => "gptq",
+                    Fp4Rounding.ScaleSearch => "scale_search",
+                    _ => "nearest",
+                },
+                ["objects"] = new JsonArray(objects.Select(o => (JsonNode?)o).ToArray()),
+                ["quantised_tensors"] = quantised,
+            };
+            if (options.Keep is not null)
             {
-                q[key] = was[key]?.DeepClone();
+                q["kept"] = options.Keep.ToString();
             }
-            q["reused"] = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.Reuse!)));
+            if (options.Scale.Count > 0)
+            {
+                q["scaled"] = new JsonArray(options.Scale.Select(s => (JsonNode)$"{s.Pattern}={s.Factor.ToString(System.Globalization.CultureInfo.InvariantCulture)}").ToArray());
+            }
+            if (reuse is not null && JsonNode.Parse(File.ReadAllText(Path.Combine(reuse.Root, "index.json")))?["quantisation"] is JsonObject was)
+            {
+                // The 4-bit tensors are the reused container's: so is how they were rounded.
+                foreach (var key in new[] { "format", "rounding", "calibration_tokens", "damp", "calibrated_with", "searched_experts" })
+                {
+                    q[key] = was[key]?.DeepClone();
+                }
+                q["reused"] = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.Reuse!)));
+            }
+            if (calibrate && options.Rounding == Fp4Rounding.Gptq)
+            {
+                if (progress.CalibrationTokens is { } tokens)
+                {
+                    q["calibration_tokens"] = tokens;
+                }
+                q["damp"] = options.Damp;
+                if (options.CalibrateWith is { } with)
+                {
+                    q["calibrated_with"] = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(with)));
+                }
+                if (thin > 0)
+                {
+                    q["searched_experts"] = thin;
+                }
+            }
+            index["quantisation"] = q;
+            QuantiseProgress.WriteAtomically(Path.Combine(outDir, "index.json"), index.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));
+            progress.Done();
+            notes.Add($"{quantised} projections to {format} ({q["rounding"]}), {kept} tensors kept; payload {before / 1e9:F2} GB -> {after / 1e9:F2} GB");
+            if (progress.Resumed)
+            {
+                notes.Add($"carried on a stopped run: {carried} segments and {restored} weights were already done");
+            }
+            return new QuantiseReport(outDir, format, quantised, kept, before, after, notes);
         }
-        if (calibrator is not null && options.Rounding == Fp4Rounding.Gptq)
+        finally
         {
-            q["calibration_tokens"] = calibrator.Tokens;
-            q["damp"] = options.Damp;
-            if (options.CalibrateWith is { } with)
-            {
-                q["calibrated_with"] = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(with)));
-            }
-            if (calibrator.Thin > 0)
-            {
-                q["searched_experts"] = calibrator.Thin;
-            }
+            calibrator?.Dispose();
         }
-        index["quantisation"] = q;
-        File.WriteAllText(Path.Combine(outDir, "index.json"), index.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));
-        notes.Add($"{quantised} projections to {format} ({q["rounding"]}), {kept} tensors kept; payload {before / 1e9:F2} GB -> {after / 1e9:F2} GB");
-        return new QuantiseReport(outDir, format, quantised, kept, before, after, notes);
     }
 
     /// <summary>A float tensor whose effective value, <paramref name="offset"/> + w, is
@@ -648,7 +776,7 @@ public static class QuantiseContainer
         public int Thin => _thin;
         private int _thin;
 
-        public List<NamedTensorData> Quantise(string name, float[] values, int rows, int cols, Reads reads)
+        public List<NamedTensorData> Quantise(string name, float[] values, int rows, int cols, Reads reads, CancellationToken cancel)
         {
             float[]? h = null;
             string? key = null;
@@ -656,7 +784,7 @@ public static class QuantiseContainer
             {
                 if (reads.Layer != _gramLayer)
                 {
-                    _grams = Grams(reads.Layer);
+                    _grams = Grams(reads.Layer, cancel);
                     _gramLayer = reads.Layer;
                 }
                 if (reads.Expert >= 0)
@@ -685,12 +813,13 @@ public static class QuantiseContainer
             return Searched(_engine, name, values, rows, cols, _options.Format, h, _options.Damp, key);
         }
 
-        private float[]?[] Grams(int layer)
+        private float[]?[] Grams(int layer, CancellationToken cancel)
         {
             var started = System.Diagnostics.Stopwatch.StartNew();
             _engine.BeginGrams(layer);
             foreach (var tokens in _sequences)
             {
+                cancel.ThrowIfCancellationRequested();
                 var seq = _engine.NewSequence();
                 try
                 {
@@ -723,7 +852,7 @@ public static class QuantiseContainer
         Directory.CreateDirectory(to);
         foreach (var file in Directory.EnumerateFiles(from))
         {
-            File.Copy(file, Path.Combine(to, Path.GetFileName(file)));
+            File.Copy(file, Path.Combine(to, Path.GetFileName(file)), overwrite: true);
         }
         foreach (var dir in Directory.EnumerateDirectories(from))
         {

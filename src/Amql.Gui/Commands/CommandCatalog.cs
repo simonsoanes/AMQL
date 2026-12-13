@@ -1210,7 +1210,7 @@ public static class CommandCatalog
         new("quantise", CatQuant, "Round a container's weights to 4-bit NVFP4 or MXFP4 (GPTQ by default).", new[]
         {
             ContainerParam,
-            OutDirParam with { Label = "--out quantised dir", Help = "Container directory to write." },
+            OutDirParam with { Label = "--out quantised dir", Help = "Container directory to write. A run stopped part way into it carries on where it stopped." },
             Opt("format", "--format", EditorKind.Choice, "nvfp4", "4-bit format to write.",
                 choices: new[] { "nvfp4", "mxfp4" }),
             Opt("rounding", "--rounding", EditorKind.Choice, "gptq",

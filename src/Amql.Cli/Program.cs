@@ -2222,7 +2222,9 @@ internal static partial class Program
     // ── generate-mtp: bootstrap an MTP drafter for a model without one ──────
 
     /// <summary>amql-cli quantise &lt;container&gt; --out &lt;dir&gt; [--format nvfp4|mxfp4]:
-    /// the container's projections compiled to 4 bits, once, for every runtime.</summary>
+    /// the container's projections compiled to 4 bits, once, for every runtime. Ctrl+C
+    /// stops it with the weights rounded so far kept; the same command run again into
+    /// the same folder carries on from there.</summary>
     private static int Quantise(string[] args)
     {
         if (Arg(args, 0) == "compare")
@@ -2246,6 +2248,7 @@ internal static partial class Program
             "gptq" => Amql.Merge.Fp4Rounding.Gptq,
             var other => throw new CliException($"unknown rounding '{other}': use nearest, search or gptq"),
         };
+        using var stop = new CancellationTokenSource();
         var options = new Amql.Merge.QuantiseOptions(format)
         {
             Rounding = rounding,
@@ -2259,8 +2262,37 @@ internal static partial class Program
             Reuse = OptionValue(args, "--reuse"),
             Scale = ScaleRules(args),
             Log = line => Console.WriteLine($"            {line}"),
+            Cancel = stop.Token,
         };
-        var report = Amql.Merge.QuantiseContainer.Transform(containerDir, outDir, options);
+        // Ctrl+C stops after the weight in hand, keeping every weight rounded so far; a
+        // second Ctrl+C stops at once, losing only that one. Either way the same command
+        // run again carries on.
+        int presses = 0;
+        ConsoleCancelEventHandler onCancel = (_, e) =>
+        {
+            if (Interlocked.Increment(ref presses) == 1)
+            {
+                e.Cancel = true;
+                stop.Cancel();
+                Console.WriteLine("\nstopping after the weight in hand; Ctrl+C again stops at once (the run carries on either way when run again)");
+            }
+        };
+        Console.CancelKeyPress += onCancel;
+        Amql.Merge.QuantiseReport report;
+        try
+        {
+            report = Amql.Merge.QuantiseContainer.Transform(containerDir, outDir, options);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            Console.WriteLine($"stopped:    the weights rounded so far are kept in {outDir}");
+            Console.WriteLine("            run the same command again to carry on");
+            return 130;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onCancel;
+        }
         Console.WriteLine($"quantised:  {report.Quantised} projections to {report.Format} ({rounding}), {report.Kept} tensors kept");
         Console.WriteLine($"payload:    {report.BytesBefore / 1e9:F2} GB -> {report.BytesAfter / 1e9:F2} GB (stack and drafter)");
         Console.WriteLine($"wrote:      {report.OutDir}");
