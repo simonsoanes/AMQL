@@ -194,7 +194,7 @@ internal static partial class Program
         if (HasOption(args, "--no-recompute")) o.Recompute = false;
         if (saved is null)
         {
-            o.Nvfp4Aware = HasOption(args, "--nvfp4-aware");
+            o.Nvfp4Aware = !HasOption(args, "--no-nvfp4-aware");
             o.Batch = I("--batch", o.Batch);
             o.Accumulate = I("--accumulate", o.Accumulate);
             o.SeqLen = I("--seq-len", o.SeqLen);
@@ -221,20 +221,12 @@ internal static partial class Program
         string outDir = OptionValue(args, "--out") ?? throw new CliException("train requires '--out <run-dir>' (checkpoints, logs and the exported patch go there)");
         // Where the finished weights go: into this container (the default), a new one (--bake), or only the patch.
         // Across machines (--tp) each node trains from its own copy, which an in-place bake here would leave behind:
-        // there the default is the patch alone. So it is for a container of NVFP4 weights: written back as FP4
-        // codes, a delta much smaller than half a step rounds away (bake-patch reports how much).
+        // there the default is the patch alone.
         bool remoteNodes = args.Skip(1).Contains("--tp");
-        bool chosen = HasOption(args, "--in-place") || HasOption(args, "--bake") || HasOption(args, "--patch-only");
-        bool nvfp4 = !chosen && !remoteNodes && ContainerWeights.HoldsNvfp4(containerDir);
-        var (result, bakeDir) = TrainResultOf(args, defaultInPlace: !remoteNodes && !nvfp4);
-        if (nvfp4 && !HasOption(args, "--resume"))
-        {
-            Console.WriteLine("result:    the patch only: this container stores NVFP4 weights, where small changes round away " +
-                "(--in-place writes them in anyway, --bake <dir> into a copy)");
-        }
+        var (result, bakeDir) = TrainResultOf(args, defaultInPlace: !remoteNodes);
         // A resumed run ends as it was started to, unless this command says otherwise.
         string runFile = Path.Combine(outDir, "run.json");
-        if (HasOption(args, "--resume") && !chosen &&
+        if (HasOption(args, "--resume") && !HasOption(args, "--in-place") && !HasOption(args, "--bake") && !HasOption(args, "--patch-only") &&
             File.Exists(runFile) && JsonNode.Parse(File.ReadAllText(runFile))?["result"] is JsonObject saved)
         {
             (result, bakeDir) = saved["kind"]?.GetValue<string>() switch
@@ -406,7 +398,7 @@ internal static partial class Program
         }
         else if (nodes is not null && o.Nvfp4Aware)
         {
-            Console.WriteLine("nvfp4:     not across nodes yet: NVFP4 weights train as f32 here");
+            Console.WriteLine("nvfp4:     not across nodes yet: any NVFP4 weights train as f32 here");
         }
         var model = nodes?.Cluster.Model ?? localModel!;
         model.RecomputeLayers = o.Recompute;

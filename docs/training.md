@@ -18,8 +18,7 @@ trained model from then on. One of three options chooses otherwise:
   to be writable, so a container a server has open is refused at the start, not hours later. The bake is
   checked whole first (a dry run): a tensor it cannot write in place (BF16 and NVFP4 can; MXFP4, FP8
   and F32 cannot) leaves every file as it was, keeps the patch and exits 1. Across machines (`--tp`),
-  where each node trains from its own copy, the default is `--patch-only` instead, and so it is for a
-  container of NVFP4 weights (below); `--in-place` still writes into one when asked.
+  where each node trains from its own copy, the default is `--patch-only` instead.
 
   An NVFP4 weight is written as FP4 codes again: each element is rounded to the nearest code of its
   block of 16, and the tensor scale is kept. A block keeps its E4M3 scale unless a larger one holds the
@@ -27,8 +26,9 @@ trained model from then on. One of three options chooses otherwise:
   about a quarter of each value, so a delta much smaller than half a step is rounded away. On the Qwen
   3.5 4B NVFP4 container, a delta of 2% of a matrix's size everywhere kept 0.2% of itself, while large
   deltas on 1% of the elements kept 85%. The bake prints how much of each delta it kept, and says so
-  when it kept less than half. The patch always keeps all of it. That is why a container holding NVFP4
-  weights (an FP4 tensor with an E4M3 `_scale`, read from its segment headers) defaults to the patch alone.
+  when it kept less than half. The patch always keeps all of it. That is why NVFP4 weights train
+  against their own codes by default (below): the codes the training ends on are written back as they
+  are, and nothing is lost.
 - `--bake <dir>`: a copy of the container with the training baked in, written to `dir`; the container
   trained is unchanged.
 - `--patch-only`: only `runs/docs/patch.safetensors`, an ordinary weight patch every command takes with
@@ -137,18 +137,32 @@ token in all of its micro-batches (`--batch` sequences a forward pass, `--accumu
 so accumulation changes the memory, not the result. A step whose loss or gradient is not finite is
 reported and not applied.
 
-**NVFP4 weights** (`--nvfp4-aware`). A weight the container stores as NVFP4 (FP4 codes, an E4M3
-scale per 16 values and a tensor scale) is otherwise widened to f32 and trained as f32. A change much
-smaller than half a 4-bit step is then lost when the weight is written back as codes. With
-`--nvfp4-aware` each such weight keeps an f32 master, and the forward pass reads the master rounded
-to the nearest code under the container's own scales, which stay fixed. The gradient against the
-rounded weight is applied to the master unchanged (the straight-through estimator), and the master
-is held within each block's range. Small updates build up in the master until they move a code, and
-they move it when that lowers the loss of the 4-bit model. The weights written back are then exactly
-the codes the last step used, so an update in place loses nothing. Checkpoints hold the masters
-(marked `nvfp4_aware`), so a resume is exact, and a patch exported from one is rounded the same way.
-It costs one more f32 copy of each trained NVFP4 weight. Not yet across nodes (`--tp`), and the block
-scales do not train: a block that is all zero stays zero.
+**NVFP4 weights.** A weight the container stores as NVFP4 (FP4 codes, an E4M3 scale per 16 values
+and a tensor scale) trains against its own codes. It keeps an f32 master, and the forward pass reads
+the master rounded to the nearest code under the container's own scales, which stay fixed. The
+gradient against the rounded weight is applied to the master unchanged (the straight-through
+estimator), and the master is held within each block's range. Small updates build up in the master
+until they move a code, and they move it when that lowers the loss of the 4-bit model. The weights
+written back are then exactly the codes the last step used, so an update in place loses nothing.
+Checkpoints hold the masters (marked `nvfp4_aware`), so a resume is exact, and a patch exported from
+one is rounded the same way. It costs one more f32 copy of each trained NVFP4 weight.
+`--no-nvfp4-aware` trains them as plain f32 instead: the patch then holds the f32 result, but writing
+it back as codes loses most of it. The choice is fixed when a run starts; a run saved before this was
+the default resumes as plain f32. Not yet across nodes (`--tp`), and the block scales do not train: a
+block that is all zero stays zero.
+
+On the Qwen 3.5 4B NVFP4 container, training the MLPs of the last two layers for 300 steps (lr 3e-5,
+512 tokens × 4 per step, 1.2M characters of these docs) and measuring loss on six held-out docs:
+
+| | held-out loss |
+|---|---|
+| the container as it was | 3.300 |
+| plain f32, served as a patch on top (f32 weights) | 2.899 |
+| plain f32, then written back as NVFP4 (loses 93–98% of each delta) | 3.118 |
+| trained against the codes, written back as NVFP4 (loses 0.0%) | 2.950 |
+
+So, for the 4-bit model that is served, training against the codes gains 0.350, against 0.182 for
+training in f32 and rounding, and close to the 0.402 that the f32 weights themselves gain.
 
 ## Pausing and resuming
 

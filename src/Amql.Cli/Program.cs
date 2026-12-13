@@ -3412,11 +3412,11 @@ internal static partial class Program
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
                               [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile]
-                              [--nvfp4-aware: train NVFP4 weights against their own FP4 codes, so they are written back as trained]
+                              [--no-nvfp4-aware: train NVFP4 weights as plain f32, not against their own FP4 codes (the default)]
                               [--in-place | --bake <new-container> | --patch-only]
                               (the finished weights: by default baked into <container-dir> itself, the weights they
                               replace kept in the run folder; --bake writes a copy with them; --patch-only keeps the
-                              patch alone, the default for a container of NVFP4 weights and with --tp)
+                              patch alone)
               amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …] [--in-place | --bake <dir> | --patch-only]
               amql-cli train status <run-dir>
               amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--in-place | --bake <new-container>]

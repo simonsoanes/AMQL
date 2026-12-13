@@ -34,59 +34,6 @@ public sealed class StudioTrainingTests : IDisposable
         return c;
     }
 
-    /// <summary>A container whose one segment header holds a 2-D weight of <paramref name="dtype"/> and, when given,
-    /// a block-scale tensor of <paramref name="scaleDtype"/> beside it. Only the headers are read.</summary>
-    private string HeaderContainer(string name, string dtype, string? scaleDtype)
-    {
-        string c = Path.Combine(_dir, name);
-        Directory.CreateDirectory(Path.Combine(c, "segments"));
-        var tensors = new List<object> { new { name = "0.w.weight", dtype, shape = new[] { 4, 32 }, offset = 0, len = 64 } };
-        if (scaleDtype is not null)
-        {
-            tensors.Add(new { name = "0.w.weight_scale", dtype = scaleDtype, shape = new[] { 4, 2 }, offset = 64, len = 8 });
-        }
-        var header = JsonSerializer.SerializeToUtf8Bytes(new { tensors });
-        using (var f = File.Create(Path.Combine(c, "segments", "stack.bin")))
-        {
-            f.Write(BitConverter.GetBytes((long)header.Length));
-            f.Write(header);
-            f.Write(new byte[72]);
-        }
-        File.WriteAllText(Path.Combine(c, "index.json"),
-            """{"representations":{"stack@BF16":{"object":"stack","segment":"segments/stack.bin"}}}""");
-        return c;
-    }
-
-    [Fact]
-    public void Result_DefaultsToThePatch_ForAModelOfNvfp4Weights()
-    {
-        string nvfp4 = HeaderContainer("nv", "FP4", "F8_E4M3"), mxfp4 = HeaderContainer("mx", "FP4", "U8"), bf16 = HeaderContainer("bf", "BF16", null);
-        Assert.True(Amql.Vindex3.ContainerWeights.HoldsNvfp4(nvfp4));
-        Assert.False(Amql.Vindex3.ContainerWeights.HoldsNvfp4(mxfp4));
-        Assert.False(Amql.Vindex3.ContainerWeights.HoldsNvfp4(bf16));
-        Assert.False(Amql.Vindex3.ContainerWeights.HoldsNvfp4(Path.Combine(_dir, "none")));
-
-        var s = new TrainingSettings();
-        s.ChooseModel(bf16);
-        Assert.Equal(TrainingResult.UpdateModel, s.Result);
-        s.ChooseModel(nvfp4);                                   // the default follows the model
-        Assert.Equal(TrainingResult.PatchOnly, s.Result);
-        Assert.DoesNotContain("--patch-only", TrainingArguments.Start(s)); // the command line's default too
-        s.ChooseModel(bf16);
-        Assert.Equal(TrainingResult.UpdateModel, s.Result);
-
-        s.Result = TrainingResult.PatchOnly;                    // chosen: stays
-        s.ChooseModel(mxfp4);
-        Assert.Equal(TrainingResult.PatchOnly, s.Result);
-        s.Result = TrainingResult.NewModel;
-        s.ChooseModel(nvfp4);
-        Assert.Equal(TrainingResult.NewModel, s.Result);
-        s.Result = TrainingResult.UpdateModel;                  // asked for on an NVFP4 model: said to the command line
-        s.ChooseModel(Path.Combine(_dir, "nv"));
-        Assert.Equal(TrainingResult.UpdateModel, s.Result);
-        Assert.Contains("--in-place", TrainingArguments.Start(s));
-    }
-
     private string File_(string name, string text)
     {
         string path = Path.Combine(_dir, name);
@@ -194,7 +141,7 @@ public sealed class StudioTrainingTests : IDisposable
     {
         var s = new TrainingSettings { Container = Container(), DataFile = File_("d.txt", "hello"), RunDirectory = Path.Combine(_dir, "runs", "r") };
         Assert.Equal(TrainingResult.UpdateModel, s.Result);
-        // Into the model trained is the CLI's default for this model: nothing on the command line.
+        // Into the model trained is the CLI's default: nothing on the command line.
         var start = TrainingArguments.Start(s);
         Assert.DoesNotContain("--bake", start);
         Assert.DoesNotContain("--patch-only", start);
@@ -218,8 +165,6 @@ public sealed class StudioTrainingTests : IDisposable
         Assert.DoesNotContain(fresh, TrainingArguments.RemoteArguments(s));
         s.Result = TrainingResult.PatchOnly;
         Assert.DoesNotContain("--patch-only", TrainingArguments.RemoteArguments(s));
-        s.Result = TrainingResult.UpdateModel;
-        Assert.DoesNotContain("--in-place", TrainingArguments.RemoteArguments(s));
 
         Assert.Equal(new[] { "export", "runs/x", "--best", "--in-place" }, TrainingArguments.ExportInPlace("runs/x", best: true));
     }

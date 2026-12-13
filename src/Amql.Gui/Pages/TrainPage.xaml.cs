@@ -229,10 +229,7 @@ public partial class TrainPage : UserControl
             TrainingResult.NewModel => f.IsLocal
                 ? "The finished weights are baked into a copy of the model in this folder, which must be empty or not exist yet; the copy takes as much disk as the model."
                 : "The server writes a new model of this name into its store from the finished weights; the model trained stays as it is.",
-            TrainingResult.PatchOnly => "The finished weights stay a patch in the run's folder; Make a model turns it into a model later." +
-                (TrainingSettings.StoresNvfp4(f.Container) ? " This is the default for this model: it stores NVFP4 weights, where small changes round away when written back in." : ""),
-            _ when TrainingSettings.StoresNvfp4(f.Container) =>
-                "This model stores NVFP4 weights: writing the finished weights back into it rounds each to a 4-bit code, and changes smaller than half a step are lost. The patch in the run's folder keeps all of it.",
+            TrainingResult.PatchOnly => "The finished weights stay a patch in the run's folder; Make a model turns it into a model later.",
             _ => f.IsLocal
                 ? "The finished weights are written into the model trained (it must not be open in a server), and the weights they replace are kept in the run's folder to put back."
                 : "The server updates its store's copy of the model with the finished weights; models it serves from it are given them.",
@@ -428,15 +425,6 @@ public partial class TrainPage : UserControl
             return;
         }
         CheckResult.Visibility = Visibility.Collapsed;
-        // A result left at the old model's default follows the new model's (the patch alone for NVFP4 weights).
-        var before = Form.Result;
-        Form.ChooseModel(TagOf(ModelBox, ""));
-        if (Form.Result != before)
-        {
-            _loading = true;
-            Select(ResultBox, Form.Result.ToString());
-            _loading = false;
-        }
         ReadForm();
         SuggestRunName();
         UpdateDerived();
