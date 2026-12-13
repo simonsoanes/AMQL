@@ -1,0 +1,323 @@
+using Amql.Cluster.Memory;
+using Amql.Safetensors;
+using Amql.Vindex3;
+
+namespace Amql.Inference;
+
+// Routed experts in host memory when the device cannot hold the whole model.
+//
+// A mixture-of-experts layer reads only the experts its tokens pick, so its expert stacks are the
+// one large weight that need not live on the device. Every other weight (attention, the router, the
+// shared expert, norms, embedding and head) is built first; the expert stacks come last, each one
+// on the device while it fits under the budget and otherwise in pinned host memory mapped into the
+// device's address space. The expert kernels take the mapped address as they take a device one and
+// read over the bus only the rows the routing picks: a decode step reads its few experts, a prompt
+// chunk each picked expert once. The engine's scratch, caches and every hot buffer stay on the
+// device.
+//
+// Without this, a model larger than the device was uploaded whole: on Windows the driver's system
+// memory fallback then let the allocations succeed in host memory it pages over the bus, and both
+// prompt and decode ran at a few tokens a second.
+//
+// The budget is --gpu-memory (ComputeBudget.GpuMemoryBytes: the weights the device may hold) when
+// given, and in any case the device's free memory less ExpertReserveBytes for scratch and caches.
+public sealed partial class GpuEngine
+{
+    /// <summary>Where expert stacks go: <c>"auto"</c> (the default: on the device while they fit,
+    /// in host memory past that), <c>"device"</c> (always on the device, the old behaviour) or
+    /// <c>"host"</c> (every routed expert stack in host memory). Also <c>AMQL_EXPERTS</c>.</summary>
+    public static string ExpertPlacement { get; set; } =
+        Environment.GetEnvironmentVariable("AMQL_EXPERTS")?.Trim().ToLowerInvariant() switch
+        {
+            "device" or "gpu" => "device",
+            "host" or "cpu" => "host",
+            _ => "auto",
+        };
+
+    /// <summary>Device memory left free past the weights for scratch, sequences' caches and the
+    /// libraries' workspaces when deciding whether an expert stack fits: <c>AMQL_GPU_RESERVE_GB</c>,
+    /// else the larger of 2.5 GiB and an eighth of the device.</summary>
+    internal static long ExpertReserveBytes(long total) =>
+        double.TryParse(Environment.GetEnvironmentVariable("AMQL_GPU_RESERVE_GB"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out double gb) && gb >= 0
+            ? (long)(gb * (1L << 30))
+            : Math.Max(5L << 29, total / 8);
+
+    /// <summary>A layer's expert stack waiting for its place: built once every other weight is.</summary>
+    private sealed record PendingStack(Func<MoeDevice> Moe, bool GateUp, WeightLoader Weights, int Cols,
+        IReadOnlyList<(OperandRef Operand, int Rows)> Parts);
+
+    private List<PendingStack>? _pendingStacks;
+
+    // While set, Alloc takes pinned, mapped host memory: an expert stack placed on the host.
+    private bool _allocHost;
+
+    // Bytes every weight allocation so far took, device and host: what a placed stack measured.
+    private long _builtBytes;
+
+    // Host memory holding weights: the mapped address the kernels use, the host address, the size.
+    private readonly Dictionary<IntPtr, (IntPtr Host, long Bytes)> _hostWeights = new();
+
+    /// <summary>Expert stacks on the device and in host memory, and their bytes.</summary>
+    public (int DeviceStacks, long DeviceBytes, int HostStacks, long HostBytes) ExpertPlacementCounts { get; private set; }
+
+    /// <summary>What the load placed where, for the load report; null when every expert stack is on the device.</summary>
+    public string? ExpertPlacementReport
+    {
+        get
+        {
+            var c = ExpertPlacementCounts;
+            return c.HostStacks == 0 ? null
+                : $"{c.HostStacks} of {c.HostStacks + c.DeviceStacks} expert stacks in pinned host memory ({Gib(c.HostBytes)}), " +
+                  $"{c.DeviceStacks} on the device ({Gib(c.DeviceBytes)})" +
+                  (StagingBytes > 0 ? $", {Gib(StagingBytes)} of staging for prompt chunks" : "");
+        }
+    }
+
+    private static string Gib(long bytes) => $"{bytes / (double)(1L << 30):0.00} GiB";
+
+    /// <summary>Whether this build defers expert stacks: a local engine's (a distributed node's
+    /// share is placed by the cluster's plan).</summary>
+    private bool DefersExperts => _shard is null && _pendingStacks is not null;
+
+    /// <summary>A routed layer's expert stack: built now, or (when deferring) a placeholder that
+    /// <see cref="PlaceExpertStacks"/> fills once every other weight is built.</summary>
+    private DeviceMatrix ExpertStack(Func<MoeDevice> moe, bool gateUp, WeightLoader weights, int cols,
+        IReadOnlyList<(OperandRef Operand, int Rows)> parts)
+    {
+        if (!DefersExperts)
+        {
+            return Stack(weights, cols, parts);
+        }
+        _pendingStacks!.Add(new PendingStack(moe, gateUp, weights, cols, parts));
+        return new DeviceMatrix { Ptr = IntPtr.Zero, Type = 0, Rows = parts.Sum(p => p.Rows), Cols = cols };
+    }
+
+    /// <summary>Builds every deferred expert stack, in the order the layers asked: on the device
+    /// while it fits under the budget, in pinned host memory past it (see the file's comment).</summary>
+    private void PlaceExpertStacks()
+    {
+        if (_pendingStacks is not { } pending)
+        {
+            return;
+        }
+        _pendingStacks = null;
+        if (pending.Count == 0)
+        {
+            return;
+        }
+        // Reads in flight have their memory allocated already: the free memory below counts them.
+        long? cap = ComputeBudget.GpuMemoryBytes;
+        var (_, total) = DeviceMemory();
+        long reserve = ExpertReserveBytes(total);
+        bool unified = NgramNative.amqe_device_integrated() != 0;
+        int devStacks = 0, hostStacks = 0;
+        long devBytes = 0, hostBytes = 0;
+        bool hostFull = false;
+        // When some stacks will be on the host, room for one layer's pair of them on the device too:
+        // the staging a prompt chunk copies them into (StagedStack).
+        var needs = pending.Select(EstimateStackBytes).ToArray();
+        long sum = needs.Sum();
+        bool allFit = ExpertPlacement == "device" || unified ||
+                      (ExpertPlacement != "host" && sum <= DeviceMemory().Free - reserve && (cap is not { } c0 || WeightBytes + sum <= c0));
+        long staging = allFit || !StageExperts ? 0 : StagingCap(needs, pending, true) + StagingCap(needs, pending, false);
+        for (int i = 0; i < pending.Count; i++)
+        {
+            var p = pending[i];
+            long need = needs[i];
+            bool onDevice = unified || ExpertPlacement == "device" || hostFull;
+            if (!onDevice && ExpertPlacement != "host")
+            {
+                long free = DeviceMemory().Free;
+                onDevice = need + staging <= free - reserve && (cap is not { } c || WeightBytes + need + staging <= c);
+            }
+            if (!onDevice && ExpertPlacement != "host")
+            {
+                // Pinned memory is taken from the system for good: leave the host what the n-gram
+                // placement leaves it, and past that put the rest on the device as before.
+                var (hostFree, hostTotal) = HostMemory();
+                if (need > hostFree - NgramHostReserve(hostTotal))
+                {
+                    Console.Error.WriteLine($"gpu: the host has {Gib(hostFree)} free; the remaining expert stacks go on the device and may not fit");
+                    hostFull = true;
+                    onDevice = true;
+                }
+            }
+            DeviceMatrix built;
+            long before = _builtBytes;
+            if (onDevice)
+            {
+                built = Stack(p.Weights, p.Cols, p.Parts);
+            }
+            else
+            {
+                try
+                {
+                    _allocHost = true;
+                    built = Stack(p.Weights, p.Cols, p.Parts);
+                }
+                catch (CudaException ex)
+                {
+                    // The host would not pin more: the rest go to the device, as before.
+                    Console.Error.WriteLine($"gpu: could not pin an expert stack in host memory ({ex.Message}); the rest go on the device");
+                    hostFull = true;
+                    _allocHost = false;
+                    built = Stack(p.Weights, p.Cols, p.Parts);
+                    onDevice = true;
+                }
+                finally
+                {
+                    _allocHost = false;
+                }
+            }
+            if (p.GateUp)
+            {
+                p.Moe().GateUp = built;
+            }
+            else
+            {
+                p.Moe().Down = built;
+            }
+            long took = _builtBytes - before;
+            if (onDevice)
+            {
+                devStacks++;
+                devBytes += took;
+            }
+            else
+            {
+                hostStacks++;
+                hostBytes += took;
+            }
+        }
+        ExpertPlacementCounts = (devStacks, devBytes, hostStacks, hostBytes);
+        if (hostStacks > 0 && StageExperts)
+        {
+            AllocStaging(pending);
+        }
+        if (ExpertPlacementReport is { } report)
+        {
+            Console.Error.WriteLine($"gpu: {report}" +
+                (cap is { } cc ? $" (weights capped at {Gib(cc)})" : $" ({Gib(reserve)} of the device kept free)"));
+        }
+    }
+
+    /// <summary>The bytes a stack takes once built, from its stored type alone (reading its form
+    /// through the loader would count as a read outside the stack's own build): four bits and a
+    /// scale per 16 for weights stored packed or converted to four bits at load, else two bytes.</summary>
+    private long EstimateStackBytes(PendingStack p)
+    {
+        long rows = p.Parts.Sum(x => x.Rows), elements = rows * p.Cols;
+        bool fourBit = ComputeBudget.GpuWeightFormat is GpuWeightFormat.Nvfp4 or GpuWeightFormat.Mxfp4 ||
+                       p.Weights.DtypeOf(p.Parts[0].Operand) is Dtype.U8 or Dtype.FP4;
+        return fourBit ? elements / 2 + elements / 16 + rows * 4 : elements * 2;
+    }
+
+    /// <summary>Pinned host memory mapped into the device's address space, as a weight allocation:
+    /// the mapped address, which kernels and copies take as they take device memory.</summary>
+    private IntPtr AllocHostWeight(long bytes)
+    {
+        _builtBytes += bytes;
+        Check(NgramNative.amqe_host_alloc_mapped(out var host, out var device, (nuint)Math.Max(16, bytes)),
+            $"pin {bytes} bytes of experts in host memory");
+        _hostWeights[device] = (host, bytes);
+        return device;
+    }
+
+    /// <summary>The host address of a host weight allocation, or zero when it is device memory.</summary>
+    private IntPtr HostWeightAddress(IntPtr ptr) => _hostWeights.TryGetValue(ptr, out var h) ? h.Host : IntPtr.Zero;
+
+    /// <summary>A storage-engine destination for a host weight allocation: the drive reads into it
+    /// unbuffered, no copy engine in between.</summary>
+    private NativeBuffer HostView(IntPtr host, long bytes) => NativeBuffer.Wrap(host, Math.Max(16, bytes), BufferKind.Host);
+
+    /// <summary>Whether a prompt chunk copies each host stack to the device before its experts run
+    /// (on unless <c>AMQL_EXPERT_STAGE=0</c>). A chunk whose tokens pick most of a layer's experts
+    /// would read nearly all of the stack over the bus anyway, and one bulk copy runs at the bus's
+    /// full rate where the kernels' scattered reads of mapped memory reach a fraction of it.</summary>
+    internal static bool StageExperts { get; set; } = Environment.GetEnvironmentVariable("AMQL_EXPERT_STAGE") is not "0";
+
+    // The device copy of one host stack of each kind: packed elements, block scales, row scales.
+    private readonly record struct Stage(IntPtr Ptr, IntPtr Scales, IntPtr RowScale, long PtrBytes, long ScaleBytes, long RowScaleBytes);
+    private Stage _stageGateUp, _stageDown;
+
+    /// <summary>Device bytes the staging takes (counted with the weights).</summary>
+    public long StagingBytes { get; private set; }
+
+    private long HostPartBytes(IntPtr ptr) => ptr != IntPtr.Zero && _hostWeights.TryGetValue(ptr, out var h) ? h.Bytes : 0;
+
+    /// <summary>The staging one kind of stack gets: room for the largest stack of that kind no more
+    /// than twice the median. A stack far larger (a drafter's layer kept at 16 bits beside 4-bit
+    /// layers, say) would make the staging take the room of several stacks; it is never staged, its
+    /// experts read through the mapped address.</summary>
+    private static long StagingCap(long[] needs, List<PendingStack> pending, bool gateUp)
+    {
+        var sizes = needs.Where((_, i) => pending[i].GateUp == gateUp).Order().ToArray();
+        if (sizes.Length == 0)
+        {
+            return 0;
+        }
+        long median = sizes[sizes.Length / 2];
+        return sizes.Where(x => x <= 2 * median).Max();
+    }
+
+    private void AllocStaging(List<PendingStack> pending)
+    {
+        var needs = pending.Select(EstimateStackBytes).ToArray();
+        Stage For(bool gateUp)
+        {
+            long limit = StagingCap(needs, pending, gateUp);
+            var host = pending.Where((p, i) => p.GateUp == gateUp && needs[i] <= limit).Select(p => gateUp ? p.Moe().GateUp : p.Moe().Down)
+                .Where(m => HostWeightAddress(m.Ptr) != IntPtr.Zero).ToList();
+            if (host.Count == 0)
+            {
+                return default;
+            }
+            long a = host.Max(m => HostPartBytes(m.Ptr)), b = host.Max(m => HostPartBytes(m.Scales)), c = host.Max(m => HostPartBytes(m.RowScale));
+            StagingBytes += a + b + c;
+            return new Stage(Alloc(a), b > 0 ? Alloc(b) : IntPtr.Zero, c > 0 ? Alloc(c) : IntPtr.Zero, a, b, c);
+        }
+        _stageGateUp = For(true);
+        _stageDown = For(false);
+    }
+
+    /// <summary>The stack the experts read for a pass of <paramref name="rows"/> rows: a host stack
+    /// copied to the staging when the pass picks enough pairs to touch most of the layer's experts,
+    /// else the stack as placed (a device stack, or a host one the kernels read through its mapped
+    /// address, the few picked rows alone).</summary>
+    private DeviceMatrix StagedStack(DeviceMatrix m, bool gateUp, RoutedFfnOp op, int rows)
+    {
+        var stage = gateUp ? _stageGateUp : _stageDown;
+        if (stage.Ptr == IntPtr.Zero || HostWeightAddress(m.Ptr) == IntPtr.Zero || (long)rows * op.TopK < op.NumExperts ||
+            HostPartBytes(m.Ptr) > stage.PtrBytes || HostPartBytes(m.Scales) > stage.ScaleBytes || HostPartBytes(m.RowScale) > stage.RowScaleBytes)
+        {
+            return m;   // a decode step's few experts, or a stack larger than the staging: read through the mapped address
+        }
+        IntPtr Copy(IntPtr dst, IntPtr src)
+        {
+            long bytes = HostPartBytes(src);
+            if (src == IntPtr.Zero || bytes == 0)
+            {
+                return src;
+            }
+            Check(Native.amqe_copy_async(_engine, dst, src, (nuint)bytes, CopyDefault), "stage experts");
+            return dst;
+        }
+        return new DeviceMatrix
+        {
+            Ptr = Copy(stage.Ptr, m.Ptr), Type = m.Type, Rows = m.Rows, Cols = m.Cols,
+            Scales = Copy(stage.Scales, m.Scales), RowScale = Copy(stage.RowScale, m.RowScale),
+        };
+    }
+
+    private const int CopyDefault = 4;   // cudaMemcpyDefault: the addresses say which way
+
+    private void FreeHostWeights()
+    {
+        foreach (var (_, h) in _hostWeights)
+        {
+            Native.amqe_host_free(h.Host);
+        }
+        _hostWeights.Clear();
+    }
+}

@@ -472,7 +472,11 @@ for (int i = 0; i < args.Length; i++)
                                 as it is (also AMQL_GPU_FORMAT, or "format" per model in --config)
                   --max-ram     GiB the process aims to stay under: weights stream through a cache sized to fit
                                 (the lean working set, as amql-cli --max-ram)
-                  --gpu-memory  GiB of GPU memory the weights may take (0 keeps every weight on the host)
+                  --gpu-memory  GiB of GPU memory the weights may take (0 keeps every weight on the host). On the
+                                GPU engine, a mixture of experts' expert stacks that do not fit under it, or under
+                                the device's free memory less a reserve (AMQL_GPU_RESERVE_GB), stay in pinned host
+                                memory, read over the bus as the router picks them; AMQL_EXPERTS=device|host forces
+                                where they go
                   --cpu         run on the CPU even when a GPU is available
                   --gpu-device  the GPU to run on: nvidia, amd, or an id from amql-cli gpus such as amd:1
                                 (also AMQL_GPU_DEVICE); the start fails if it cannot be used. By default an

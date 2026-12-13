@@ -346,6 +346,106 @@ public class Fp4EngineTests : IDisposable
         }
     }
 
+    /// <summary>Expert stacks in pinned host memory (GpuEngine.HostExperts.cs) change no bit: the
+    /// same kernels read them through the mapped address. Short prompts (the decode kernels), a
+    /// prompt long enough for the tensor-core path, steps and verifies, each with every stack on the
+    /// device, every stack on the host (copied to the device's staging for a long prompt, and read
+    /// through the mapped address throughout), and the stacks divided by a weight cap; the router and the
+    /// shared expert stay on the device throughout.</summary>
+    [Theory]
+    [InlineData("qwen4_exp-gdn-tiny")]
+    [InlineData("qwen2_moe")]
+    public void Expert_Stacks_In_Host_Memory_Change_No_Bit(string family)
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string quantised = Path.Combine(dir.Path, "q");
+        QuantiseContainer.Transform(Encode(dir, family), quantised, Nearest(Fp4Format.Nvfp4));
+        using var container = Vindex3Container.Open(quantised);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var (ids, _) = ArchZooTests.Golden(family);
+        var prompt = Enumerable.Range(0, 100).Select(i => ids[(i * 7 + i / 3) % ids.Length]).ToArray();
+
+        (List<float[]> Outs, (int DeviceStacks, long DeviceBytes, int HostStacks, long HostBytes) Counts, long WeightBytes, string? Refusal, long Staging)
+            Run(string placement, long? cap, bool stage = true)
+        {
+            string was = GpuEngine.ExpertPlacement;
+            bool wasStage = GpuEngine.StageExperts;
+            GpuEngine.StageExperts = stage;
+            long? wasCap = ComputeBudget.GpuMemoryBytes;
+            GpuEngine.ExpertPlacement = placement;
+            ComputeBudget.GpuMemoryBytes = cap;
+            try
+            {
+                using var host = new DecodeSession(plan, store);
+                host.Prefill(new[] { ids[0] });
+                var engine = host.DeviceEngine()!;
+                engine.RowInvariant = true;
+                var outs = new List<float[]>();
+                foreach (int length in new[] { 1, 3, 8, 100 })
+                {
+                    var seq = engine.NewSequence();
+                    outs.Add(engine.Prefill(seq, prompt.Take(length).ToArray()));
+                    outs.Add(engine.Step(new[] { seq }, new[] { prompt[length % prompt.Length] })[0]);
+                    engine.Release(seq);
+                }
+                var plain = engine.NewSequence();
+                var steps = new List<float[]> { engine.Prefill(plain, prompt.Take(19).ToArray()) };
+                var tokens = new List<int>();
+                for (int i = 0; i < 6; i++)
+                {
+                    tokens.Add(Sampler.ArgMax(steps[^1]));
+                    steps.Add(engine.Step(new[] { plain }, new[] { tokens[^1] })[0]);
+                }
+                outs.AddRange(steps);
+                var spec = engine.NewSequence();
+                engine.Prefill(spec, prompt.Take(19).ToArray());
+                engine.Verify(spec, tokens.Take(4).ToArray());
+                for (int r = 0; r < 4; r++)
+                {
+                    outs.Add(engine.HostLogits(r).ToArray());
+                }
+                return (outs, engine.ExpertPlacementCounts, engine.WeightBytes, engine.WeightRefreshRefusal, engine.StagingBytes);
+            }
+            finally
+            {
+                GpuEngine.ExpertPlacement = was;
+                GpuEngine.StageExperts = wasStage;
+                ComputeBudget.GpuMemoryBytes = wasCap;
+            }
+        }
+
+        var device = Run("device", null);
+        Assert.Equal(0, device.Counts.HostStacks);
+        Assert.Null(device.Refusal);
+        var onHost = Run("host", null);
+        Assert.Equal(0, onHost.Counts.DeviceStacks);
+        Assert.True(onHost.Counts.HostStacks >= 2);
+        Assert.True(onHost.Staging > 0);
+        Assert.Equal(device.WeightBytes - onHost.Counts.HostBytes + onHost.Staging, onHost.WeightBytes);   // only the stacks left the device
+        var mapped = Run("host", null, stage: false);   // every pass reads the host stacks through their mapped address
+        Assert.Equal(0, mapped.Staging);
+        Assert.NotNull(onHost.Refusal);
+        // A cap that holds every weight but about half the stacks.
+        long cap = device.WeightBytes - onHost.Counts.HostBytes / 2;
+        var divided = Run("auto", cap);
+        Assert.True(divided.Counts.DeviceStacks > 0 && divided.Counts.HostStacks > 0);
+        Assert.True(divided.WeightBytes <= cap, $"{divided.WeightBytes} > {cap}; device {device.WeightBytes}, host stacks {onHost.Counts.HostBytes}, divided {divided.Counts}");
+        foreach (var other in new[] { onHost.Outs, mapped.Outs, divided.Outs })
+        {
+            Assert.Equal(device.Outs.Count, other.Count);
+            for (int i = 0; i < device.Outs.Count; i++)
+            {
+                Assert.Equal(device.Outs[i], other[i]);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

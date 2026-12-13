@@ -129,7 +129,9 @@ public sealed partial class GpuEngine
 
     /// <summary>An engine allocation as a storage-engine destination.</summary>
     private NativeBuffer DeviceView(IntPtr ptr, long bytes) =>
-        NativeBuffer.Wrap(ptr, Math.Max(16, bytes), BufferKind.Device, DirectDevice!, (ulong)ptr);
+        HostWeightAddress(ptr) is var host && host != IntPtr.Zero
+            ? HostView(host, bytes)   // an expert stack in host memory: the drive reads into it directly
+            : NativeBuffer.Wrap(ptr, Math.Max(16, bytes), BufferKind.Device, DirectDevice!, (ulong)ptr);
 
     /// <summary>Bytes to read for a matrix held as its stored BF16, or -1.</summary>
     private long DirectBf16Bytes(WeightLoader weights, OperandRef operand, int rows, int cols) =>

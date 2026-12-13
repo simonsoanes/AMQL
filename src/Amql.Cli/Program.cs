@@ -3925,7 +3925,13 @@ internal static partial class Program
             dense matrices; by default it takes the free memory less
             1 GiB, and 0 keeps every weight on the host. With the GPU in
             use, 2 GiB of the RAM target is set aside for the CUDA
-            runtime's own host memory.
+            runtime's own host memory. On the GPU engine --gpu-memory
+            caps the weights on the device: a mixture of experts' expert
+            stacks past it, or past the device's free memory less
+            AMQL_GPU_RESERVE_GB (default the larger of 2.5 GiB and an
+            eighth of the device), stay in pinned host memory and are
+            read over the bus as the router picks them (AMQL_EXPERTS=
+            device|host forces where they go).
             Quantised checkpoints (NVIDIA ModelOpt NVFP4 / MXFP8 / FP8,
             FP8 block scales, MXFP4) encode as stored, each weight with
             its scale tensors, and run decoded through them; the lean set

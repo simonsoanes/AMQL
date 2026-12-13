@@ -104,7 +104,9 @@ public sealed partial class GpuEngine
         string form = type switch { NgQ8 => "q8", NgNvfp4 => "nvfp4", NgF32 => "f32", _ => "bf16" };
         string size = $"{bytes / (double)(1L << 30):0.0} GiB";
         var (free, total) = DeviceMemory();
-        if (!NgramForcePinned && bytes <= free - NgramDeviceReserve(total))
+        // --gpu-memory caps every weight on the device, the expert stacks placed before it included.
+        bool underCap = ComputeBudget.GpuMemoryBytes is not { } cap || WeightBytes + bytes <= cap;
+        if (!NgramForcePinned && underCap && bytes <= free - NgramDeviceReserve(total))
         {
             try
             {

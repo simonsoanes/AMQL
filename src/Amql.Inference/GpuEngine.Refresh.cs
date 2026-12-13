@@ -53,6 +53,12 @@ public sealed partial class GpuEngine
 
     /// <summary>Why this engine's weights cannot be replaced in place, or null when they can.</summary>
     public string? WeightRefreshRefusal =>
+        BufferRefusal ?? (_hostWeights.Count > 0 ? "some expert stacks are in host memory (the device could not hold every weight)" : null);
+
+    // Why no weight buffer can be written in place. A targeted patch (GpuEngine.Patch.cs) past it may
+    // still change device buffers beside expert stacks in host memory: those have no buffers in their
+    // leaf, so a change that reaches them is refused there.
+    private string? BufferRefusal =>
         _shard is not null ? "a node of a distributed model (its slices are the cluster's)"
         : _disposed ? "the engine is disposed"
         : _weightAllocations.Count == 0 ? "the engine recorded no weight buffers"

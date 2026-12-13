@@ -150,7 +150,7 @@ public sealed partial class GpuEngine
     /// </summary>
     public PreparedPatch? PreparePatch(WeightLoader weights, out string? why)
     {
-        why = WeightRefreshRefusal;
+        why = BufferRefusal;
         return why is null ? PrepareTargeted(weights, out why) : null;
     }
 
@@ -174,6 +174,11 @@ public sealed partial class GpuEngine
             return null;
         }
         var touched = _scopes.Where(s => s.Reads.Overlaps(changed)).ToList();
+        if (touched.FirstOrDefault(s => HostWeightAddress(s.Result.Ptr) != IntPtr.Zero) is { } onHost)
+        {
+            why = $"'{onHost.Reads.Intersect(changed).First().TensorName}' is in an expert stack held in host memory";
+            return null;
+        }
         var rebuilt = touched.Where(s => s.Allocs.Count > 0).ToList();
         // A leaf that allocated nothing handed back a matrix the engine already held (its cache): that buffer must be
         // one being rebuilt, or the change cannot be placed.

@@ -242,6 +242,10 @@ public sealed partial class GpuEngine : IDisposable
                 return;
             }
             bool worker = shard is { IsCoordinator: false };
+            if (shard is null)
+            {
+                _pendingStacks = new();   // expert stacks are placed once every other weight is built
+            }
             _streams = worker ? 1 : plan.ResidualStreams;
             _resWidth = _streams * _hidden;
             if (plan.FinalMixer is not null && shard?.Plan.Head is not null)
@@ -309,6 +313,7 @@ public sealed partial class GpuEngine : IDisposable
                     _drafter = DrafterDevice.TryUpload(this, weights, shard.Full.Drafter);
                 }
             }
+            PlaceExpertStacks();
             FinishDeferredReads();
             PlaceNgramTables();
             _recordingWeights = false;
@@ -574,7 +579,8 @@ public sealed partial class GpuEngine : IDisposable
             gateUp.Add((Expert(op.ExpertUpPrefix, e, op.ExpertUpStem), op.ExpertIntermediateSize));
             down.Add((Expert(op.ExpertDownPrefix, e, op.ExpertDownStem), op.HiddenSize));
         }
-        return new MoeDevice
+        MoeDevice? made = null;
+        made = new MoeDevice
         {
             Op = op,
             // A tensor-parallel holder's share has no router: the coordinator routes (GpuEngine.Shard.cs).
@@ -582,8 +588,10 @@ public sealed partial class GpuEngine : IDisposable
                 : Matrix(weights, op.Router, op.NumExperts, op.HiddenSize),
             RouterScale = OptionalVector(weights, op.RouterScale, op.HiddenSize),
             ExpertScale = OptionalVector(weights, op.ExpertScale, op.NumExperts),
-            GateUp = Stack(weights, op.HiddenSize, gateUp),
-            Down = Stack(weights, op.ExpertIntermediateSize, down),
+            // The stacks come last when they may be placed in host memory (GpuEngine.HostExperts.cs);
+            // the router, its scales and the shared expert stay on the device.
+            GateUp = ExpertStack(() => made!, true, weights, op.HiddenSize, gateUp),
+            Down = ExpertStack(() => made!, false, weights, op.ExpertIntermediateSize, down),
             Act = ActivationCode(op.Activation),
             DenseOut = op.Hybrid?.DenseOut is { } n1 ? Norm(weights, n1) : null,
             RoutedIn = op.Hybrid?.RoutedIn is { } n2 ? Norm(weights, n2) : null,
@@ -600,6 +608,7 @@ public sealed partial class GpuEngine : IDisposable
             SharedAct = op.SharedExpert is { } se5 ? ActivationCode(se5.Activation) : 0,
             SharedGated = op.SharedExpert?.IsGated ?? false,
         };
+        return made;
     }
 
     private static int ActivationCode(Activation activation) => activation switch
@@ -3925,8 +3934,11 @@ public sealed partial class GpuEngine : IDisposable
             // The f32 kernels leave each pair's gated activation to be read.
             Check(Native.amqe_set_prefill_f32(_engine, 1), "prefill precision");
         }
-        Check(Native.amqe_moe_experts(_engine, moe.GateUp.Ptr, moe.GateUp.Type, moe.GateUp.Scales, moe.GateUp.RowScale,
-            moe.Down.Ptr, moe.Down.Type, moe.Down.Scales, moe.Down.RowScale,
+        // A host stack (GpuEngine.HostExperts.cs) is copied to the device first when the pass touches most experts.
+        var gu = StagedStack(moe.GateUp, true, op, rows);
+        var dn = StagedStack(moe.Down, false, op, rows);
+        Check(Native.amqe_moe_experts(_engine, gu.Ptr, gu.Type, gu.Scales, gu.RowScale,
+            dn.Ptr, dn.Type, dn.Scales, dn.RowScale,
             op.NumExperts, hidden, op.ExpertIntermediateSize, op.TopK, moe.Act,
             expertsIn, hidden, rows, _routeIdx, _routeW, _moeOrder, _moeGroups, _moeGlu, _moeSlots, out int mixed), "experts");
         int slots = mixed != 0 ? 0 : op.TopK;
@@ -4708,8 +4720,18 @@ public sealed partial class GpuEngine : IDisposable
             _openScope?.Allocs.Add(given);
             return given.Ptr;
         }
+        if (_allocHost)
+        {
+            // An expert stack placed in host memory (GpuEngine.HostExperts.cs): kept out of the device's
+            // weight buffers and of the leaf's, so a weight swap or patch never copies device bytes onto it.
+            return AllocHostWeight(bytes);
+        }
         Check(Native.amqe_alloc(out var ptr, (nuint)Math.Max(16, bytes)), $"allocate {bytes} bytes");
         _allocations.Add(ptr);
+        if (_recordingWeights)
+        {
+            _builtBytes += bytes;
+        }
         if (_recordingWeights)
         {
             _weightAllocations.Add((ptr, bytes));
@@ -4913,6 +4935,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         FreeKeptHidden();
         FreeNgramPinned();
+        FreeHostWeights();
         if (_hostPrefillLogits != IntPtr.Zero)
         {
             Native.amqe_host_free(_hostPrefillLogits);
