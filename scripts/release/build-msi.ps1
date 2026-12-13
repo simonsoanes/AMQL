@@ -75,3 +75,9 @@ Move-Item -Force (Join-Path $bin 'amql.msi') $msi
 Remove-Item -Recurse -Force $work
 $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host ("[msi] {0} ({1:N0} MB) sha256 {2}" -f $msi, ((Get-Item $msi).Length / 1MB), $hash)
+
+# package.ps1 wrote SHA256SUMS before this MSI existed (listing an earlier one, if any): its line now.
+$sums = Join-Path $Out 'SHA256SUMS'
+$name = Split-Path $msi -Leaf
+$lines = @(if (Test-Path $sums) { Get-Content $sums | Where-Object { $_ -and -not $_.EndsWith("  $name") } }) + "$hash  $name"
+Set-Content -Path $sums -Value $lines -Encoding ascii
