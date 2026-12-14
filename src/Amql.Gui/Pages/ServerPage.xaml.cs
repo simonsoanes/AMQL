@@ -425,6 +425,29 @@ public partial class ServerPage : UserControl
         await RescanAsync();
     }
 
+    private async Task RenameModelAsync(ModelEntry m)
+    {
+        var dlg = new Dialogs.RenameModelDialog(m.Path, Settings) { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() != true)
+        {
+            return;
+        }
+        var plan = dlg.Plan;
+        FoldersText.Text = $"Renaming {plan.Name} to {plan.NewName}…";
+        try
+        {
+            await Task.Run(() => ModelRename.Rename(plan, Settings));
+            Changed();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            MessageBox.Show(Window.GetWindow(this), $"{plan.Name} was not renamed: {e.Message}" +
+                (e is IOException ? "\n\nA program may have a file in it open (the Explorer page, a training run, File Explorer)." : ""),
+                "Rename model", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        await RescanAsync();
+    }
+
     private static bool SamePath(string a, string b) =>
         string.Equals(Path.GetFullPath(a).TrimEnd('\\', '/'), Path.GetFullPath(b).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
 
@@ -466,6 +489,15 @@ public partial class ServerPage : UserControl
         delete.Click += async (_, _) => await DeleteModelAsync(m);
         DockPanel.SetDock(delete, Dock.Right);
         row.Children.Add(delete);
+        var rename = new Button
+        {
+            Content = new TextBlock { Text = "\uE8AC", Style = (Style)FindResource("Icon") },
+            ToolTip = "Rename this model's folder…",
+            Margin = new Thickness(6, 0, 0, 0),
+        };
+        rename.Click += async (_, _) => await RenameModelAsync(m);
+        DockPanel.SetDock(rename, Dock.Right);
+        row.Children.Add(rename);
 
         var options = new Button
         {

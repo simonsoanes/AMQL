@@ -80,9 +80,10 @@ internal sealed partial class ServerPageTui : ITuiPage
         var options = TuiKit.Button("Options", EditSelectedModel, Pos.Right(rescan) + 1, 0);
         var explore = TuiKit.Button("Explore", ExploreSelected, Pos.Right(options) + 1, 0);
         var folders = TuiKit.Button("Folders", ManageFolders, Pos.Right(explore) + 1, 0);
-        var delete = TuiKit.Button("Delete", DeleteSelected, Pos.Right(folders) + 1, 0);
+        var rename = TuiKit.Button("Rename", RenameSelected, Pos.Right(folders) + 1, 0);
+        var delete = TuiKit.Button("Delete", DeleteSelected, Pos.Right(rename) + 1, 0);
         var across = TuiKit.Button("Across", RunSelectedAcrossServers, Pos.Right(delete) + 1, 0);
-        buttons.Add(addFolder, addModel, rescan, options, explore, folders, delete, across);
+        buttons.Add(addFolder, addModel, rescan, options, explore, folders, rename, delete, across);
         buttons.Add(new Label { Text = "Space tick · Enter options · e explore · c across servers", X = Pos.Right(across) + 2, Y = 0, Width = Dim.Fill() });
         models.Add(_folders, _modelList, _selection, buttons);
 
@@ -514,6 +515,46 @@ internal sealed partial class ServerPageTui : ITuiPage
         {
             return false;
         }
+    }
+
+    /// <summary>Renames the selected model's container folder, after its new name is checked and the warnings shown.</summary>
+    private void RenameSelected()
+    {
+        if (SelectedModel is not { } m)
+        {
+            return;
+        }
+        string name = Path.GetFileName(Path.GetFullPath(m.Path).TrimEnd('\\', '/'));
+        if (TuiKit.Ask($"Rename {name}", "New folder name", name) is not { } typed
+            || string.Equals(typed.Trim(), name, StringComparison.Ordinal))
+        {
+            return;
+        }
+        var plan = ModelRename.Prepare(m.Path, typed, Settings);
+        string warnings = string.Join("\n\n", plan.Warnings.Select(w => "! " + w));
+        if (plan.Blocker is not null)
+        {
+            TuiKit.Error("Rename model", plan.Blocker);
+            return;
+        }
+        if (!TuiKit.Confirm($"Rename {plan.Name} to {plan.NewName}?", warnings, "_Rename", "_Cancel"))
+        {
+            return;
+        }
+        TuiKit.GuardAsync(async () =>
+        {
+            try
+            {
+                await Task.Run(() => ModelRename.Rename(plan, Settings));
+                TuiKit.Say($"Renamed {plan.Name} to {plan.NewName}.");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                TuiKit.Error("Rename model", $"{plan.Name} was not renamed: {e.Message}");
+            }
+            Changed();
+            await RescanAsync();
+        });
     }
 
     /// <summary>Deletes the selected model's container from disk, after the warnings and, when it cannot be undone, its name typed.</summary>

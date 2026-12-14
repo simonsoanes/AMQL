@@ -119,7 +119,7 @@ public static class ModelDeletion
     }
 
     /// <summary>True while the server AMQL Studio started may have this model open: it was started with it, or it is ticked to load.</summary>
-    private static bool LoadedByServer(string full, AppSettings settings)
+    internal static bool LoadedByServer(string full, AppSettings settings)
     {
         var server = ServerController.Instance;
         if (server.State is not (ServerState.Running or ServerState.Starting or ServerState.Stopping))
@@ -147,7 +147,7 @@ public static class ModelDeletion
         }
     }
 
-    private static bool Same(string a, string b)
+    internal static bool Same(string a, string b)
     {
         try
         {

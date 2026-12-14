@@ -55,7 +55,15 @@ count and size:
 - **Also warned:** when the model is on the server's list (it is taken off), and when it holds the original
   bytes of a baked patch (the bake can no longer be undone).
 
-In the terminal UI, **Folders** and **Delete** do the same.
+The rename button gives a container's folder a new name in the same place: the folder is moved, nothing is
+copied. The name is checked as it is typed, and the settings that named the old path follow it: the added
+models, the server's list (with adapters inside the container) and the Train page's form. A model the server
+names by its folder (no name of its own in its options) is then asked for by the new name, and the dialog says
+so. Scripts, remote servers and training runs that name the old path are not changed. Refused: a model the
+running server has loaded, a folder that is not a container, a searched folder itself, and a name already
+taken. A rename that only changes letter case works on Windows too.
+
+In the terminal UI, **Folders**, **Rename** and **Delete** do the same.
 
 Each container's kind is read from its system graph, the way the server decides what to serve it on:
 
