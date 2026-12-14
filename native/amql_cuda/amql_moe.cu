@@ -1460,6 +1460,160 @@ __global__ void __launch_bounds__(128) moe_fp4_gemm_ws_kernel(const unsigned cha
     }
 }
 
+// The same product with the weight reads coalesced. Reading 32 bytes of each of
+// 64 rows a step, as above, gets ~114 GB/s from GB10's LPDDR5X; a warp reading
+// whole 128-byte lines of a row gets ~240. So a load step here is 256 elements
+// (128 bytes) of each row: eight threads a row, the packed words staged in
+// shared memory with the step's block scales, then decoded and multiplied in
+// four steps of 64 exactly as above, so the sums are the same. The next load
+// step is in flight while those four run, and each 64-step's activations while
+// the one before it runs. RUNS: a CTA takes a run of up to R
+// blocks of one expert (weight-stationary); else one block, R 1.
+constexpr int FG_KO = 256;               // a load step: 128 bytes of each weight row
+constexpr int FG_RAW = FG_KO / 32 + 1;   // uint4 a staged row, one of padding against bank conflicts
+
+template <typename WT> struct FgScales;
+template <> struct FgScales<Fp4Nv>   // an E4M3 scale per 16: 16 bytes a row a load step
+{
+    using T = uint4;
+    __device__ static float get(const unsigned char* row, int ch, int half) { return e4m3_value(row[2 * ch + half]); }
+};
+template <> struct FgScales<Fp4Mx>   // an E8M0 scale per 32: 8 bytes a row a load step
+{
+    using T = uint2;
+    __device__ static float get(const unsigned char* row, int ch, int) { return e8m0_value(row[ch]); }
+};
+
+template <typename WT, int R, bool RUNS>
+__global__ void __launch_bounds__(128) moe_fp4_gemm_co_kernel(const unsigned char* w, const unsigned char* scales,
+    const int* blocks, const int* runs, const __nv_bfloat16* xb, int n, int k, float* raw)
+{
+    pdl_enter();
+    using namespace nvcuda;
+    using ST = typename FgScales<WT>::T;
+    __shared__ __align__(32) __nv_bfloat16 xs[R][MOE_BLOCK][FG_K + FG_PAD];
+    __shared__ __align__(32) __nv_bfloat16 ws[FG_N][FG_K + FG_PAD];
+    __shared__ __align__(16) uint4 wraw[FG_N][FG_RAW];
+    __shared__ __align__(16) unsigned char sc[FG_N][16];
+    const int n0 = blockIdx.x * FG_N, tid = threadIdx.x, warp = tid >> 5;
+    int b0, cnt;
+    if (RUNS) { b0 = runs[2 * blockIdx.y]; cnt = runs[2 * blockIdx.y + 1]; if (cnt == 0) return; }
+    else { b0 = blockIdx.y; cnt = 1; if (blocks[3 * b0 + 2] == 0) return; }   // past the last block of a device plan
+    const long long rowBase = (long long)blocks[3 * b0] * n * k + (long long)n0 * k;   // element of tile row 0, k 0
+    // Loads: rows lr + 16i, 16 bytes at chunk lc; the scales of row tid (tid < 64).
+    const int lr = tid >> 3, lc = tid & 7;
+    uint4 pk[4];
+    ST ps;
+    auto load = [&](int ko)
+    {
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+            pk[i] = __ldg(reinterpret_cast<const uint4*>(w + ((rowBase + (long long)(lr + 16 * i) * k + ko + lc * 32) >> 1)));
+        if (tid < FG_N)
+            ps = __ldg(reinterpret_cast<const ST*>(scales + (rowBase + (long long)tid * k + ko) / WTraits<WT>::block));
+    };
+    // Decode: row wr, 32 elements at half wh of each 64-step.
+    const int wr = tid >> 1, wh = tid & 1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[R][2];
+    #pragma unroll
+    for (int r = 0; r < R; r++)
+    {
+        wmma::fill_fragment(acc[r][0], 0.f);
+        wmma::fill_fragment(acc[r][1], 0.f);
+    }
+    // Activations: rows xr0 and xr0 + 16 of each block, 8 at xc; a 64-step ahead in registers.
+    const int xr0 = tid >> 3, xc = (tid & 7) * 8;
+    uint4 xp[R][2];
+    auto loadx = [&](int k0)
+    {
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+        {
+            if (r >= cnt) break;
+            const __nv_bfloat16* xrow = xb + (long long)(b0 + r) * MOE_BLOCK * k + k0 + xc;
+            xp[r][0] = __ldg(reinterpret_cast<const uint4*>(xrow + (long long)xr0 * k));
+            xp[r][1] = __ldg(reinterpret_cast<const uint4*>(xrow + (long long)(xr0 + 16) * k));
+        }
+    };
+    load(0);
+    loadx(0);
+    for (int ko = 0; ko < k; ko += FG_KO)
+    {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) wraw[lr + 16 * i][lc] = pk[i];
+        if (tid < FG_N) *reinterpret_cast<ST*>(&sc[tid][0]) = ps;
+        __syncthreads();
+        if (ko + FG_KO < k) load(ko + FG_KO);
+        #pragma unroll 1
+        for (int s = 0; s < FG_KO / FG_K; s++)
+        {
+            const int k0 = ko + s * FG_K;
+            #pragma unroll
+            for (int r = 0; r < R; r++)
+            {
+                if (r >= cnt) break;
+                *reinterpret_cast<uint4*>(&xs[r][xr0][xc]) = xp[r][0];
+                *reinterpret_cast<uint4*>(&xs[r][xr0 + 16][xc]) = xp[r][1];
+            }
+            if (k0 + FG_K < k) loadx(k0 + FG_K);
+            {
+                const int ch = 2 * s + wh;
+                const uint4 packed = wraw[wr][ch];
+                const unsigned int words[4] = { packed.x, packed.y, packed.z, packed.w };
+                const float s0 = FgScales<WT>::get(sc[wr], ch, 0), s1 = FgScales<WT>::get(sc[wr], ch, 1);
+                #pragma unroll
+                for (int t = 0; t < 4; t++)
+                {
+                    float v[8];
+                    decode8_e2m1(words[t], v);
+                    const float scl = t < 2 ? s0 : s1;
+                    unsigned int q4[4];
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++)
+                        q4[q] = (__float_as_uint(v[2 * q + 1] * scl) & 0xffff0000u) | (__float_as_uint(v[2 * q] * scl) >> 16);
+                    *reinterpret_cast<uint4*>(&ws[wr][wh * 32 + 8 * t]) = make_uint4(q4[0], q4[1], q4[2], q4[3]);
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int kk = 0; kk < FG_K; kk += 16)
+            {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> bf;
+                wmma::load_matrix_sync(bf, &ws[warp * 16][kk], FG_K + FG_PAD);
+                #pragma unroll
+                for (int r = 0; r < R; r++)
+                {
+                    if (r >= cnt) break;
+                    #pragma unroll
+                    for (int m = 0; m < 2; m++)
+                    {
+                        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> af;
+                        wmma::load_matrix_sync(af, &xs[r][m * 16][kk], FG_K + FG_PAD);
+                        wmma::mma_sync(acc[r][m], af, bf, acc[r][m]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; r++)
+    {
+        if (r >= cnt) break;
+        float* out = raw + (long long)(b0 + r) * MOE_BLOCK * n + n0 + warp * 16;
+        wmma::store_matrix_sync(out, acc[r][0], n, wmma::mem_row_major);
+        wmma::store_matrix_sync(out + 16LL * n, acc[r][1], n, wmma::mem_row_major);
+    }
+}
+
+// AMQE_MOE_COALESCE=0: the 32-bytes-a-row kernels above.
+static bool moe_coalesce_off()
+{
+    static int off = -1;
+    if (off < 0) { const char* v = getenv("AMQE_MOE_COALESCE"); off = v && v[0] == '0' ? 1 : 0; }
+    return off == 1;
+}
+
 // 0: done; -100: not a form or shape this kernel takes. runs/runCount/R describe
 // the weight-stationary grouping (R 1: a CTA per block, the original kernel).
 static bool moe_fp4_gemm_takes(int type, int n, int k)
@@ -1481,6 +1635,31 @@ static int moe_fp4_gemm(Engine* e, const void* w, int type, const unsigned char*
                         const int* runs, int runCount, int R, const __nv_bfloat16* xb, int n, int k, float* raw)
 {
     if (!moe_fp4_gemm_takes(type, n, k) || count < 1) return -100;
+    // The coalesced kernels read a step's scales as one 16- or 8-byte word a row.
+    const bool co = !moe_coalesce_off() && k % FG_KO == 0 && ((uintptr_t)scales & 15) == 0;
+    if (co)
+    {
+        const unsigned char* wb = (const unsigned char*)w;
+        if (R > 1 && runCount > 0)
+        {
+            const dim3 grid(n / FG_N, runCount);
+            if (R == 2)
+            {
+                if (type == 2) launch(moe_fp4_gemm_co_kernel<Fp4Nv, 2, true>, grid, 128, 0, e->stream, wb, scales, blocks, runs, xb, n, k, raw);
+                else launch(moe_fp4_gemm_co_kernel<Fp4Mx, 2, true>, grid, 128, 0, e->stream, wb, scales, blocks, runs, xb, n, k, raw);
+            }
+            else
+            {
+                if (type == 2) launch(moe_fp4_gemm_co_kernel<Fp4Nv, 4, true>, grid, 128, 0, e->stream, wb, scales, blocks, runs, xb, n, k, raw);
+                else launch(moe_fp4_gemm_co_kernel<Fp4Mx, 4, true>, grid, 128, 0, e->stream, wb, scales, blocks, runs, xb, n, k, raw);
+            }
+            return ok(cudaGetLastError());
+        }
+        const dim3 grid(n / FG_N, count);
+        if (type == 2) launch(moe_fp4_gemm_co_kernel<Fp4Nv, 1, false>, grid, 128, 0, e->stream, wb, scales, blocks, (const int*)nullptr, xb, n, k, raw);
+        else launch(moe_fp4_gemm_co_kernel<Fp4Mx, 1, false>, grid, 128, 0, e->stream, wb, scales, blocks, (const int*)nullptr, xb, n, k, raw);
+        return ok(cudaGetLastError());
+    }
     if (R > 1 && runCount > 0)
     {
         const dim3 grid(n / FG_N, runCount);
