@@ -109,7 +109,9 @@ for g in video render; do getent group "$g" >/dev/null && usermod -aG "$g" "$USE
 systemctl stop "$SERVICE" 2>/dev/null || true
 mkdir -p "$ROOT"
 rm -rf "$ROOT/bin.new"
-cp -a "$SOURCE" "$ROOT/bin.new"
+# Not -a: from a network share (CIFS, NFS) preserving ACLs and owners fails and
+# cp exits non-zero. Plain -R keeps the files, modes and symlinks; root owns them below.
+cp -R "$SOURCE" "$ROOT/bin.new"
 chown -R root:root "$ROOT/bin.new"
 chmod -R go-w "$ROOT/bin.new"
 if [ -d "$ROOT/bin" ]; then
