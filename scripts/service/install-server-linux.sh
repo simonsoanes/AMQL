@@ -276,6 +276,8 @@ TimeoutStopSec=120
 # Pinned host memory (experts offloaded to the host) and RDMA registration lock pages.
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
+# Out of memory, the kernel (and earlyoom) take other processes first; see oom-guard-linux.sh.
+OOMScoreAdjust=-500
 NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes
