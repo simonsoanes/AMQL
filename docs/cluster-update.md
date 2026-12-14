@@ -130,7 +130,16 @@ The successor inherits the predecessor's working directory and stdout (the same
 beside its own executable, not the working directory). Under systemd
 ([amql-server as a service](server.md#as-a-systemd-service-linux)) the node sends
 `MAINPID=<successor>` as it spawns it, so the service follows the successor and stays up when
-the predecessor exits.
+the predecessor exits, and passes the notify socket on so the successor can hand over in turn at
+the next update. A service starts the server through a link it owns (`/var/lib/amql-server/current`,
+`AMQL_CURRENT_LINK`): the node copies the stage into `/var/lib/amql-server/builds/` (local disk,
+before it drains) and runs the successor from that copy, and the successor points the link at its
+build once it serves. A restart of the service or a reboot then runs the new build; a successor that
+never serves leaves the link on the old one. The node keeps the build the link pointed at before
+(to go back to by hand) and removes older copies. Installing a release again points the link back
+at `/opt/amql-server/bin`. With no `stage` in the request, a service stages under
+`AMQL_UPDATE_STAGE_ROOT` (set it to the shared mount on a cluster): the folder beside its own
+build is root-owned or local.
 
 ## Cluster coordination
 
@@ -232,9 +241,10 @@ would otherwise race — `AMQL_PREDECESSOR_PID`); and prep's final chmod must ru
 - **Drain timeout**: if requests are still in flight after `drain_minutes`, the node does
   **not** replace itself (it reports `failed` and clears `draining`); raise the timeout for
   long generations.
-- **Successor fails to start**: the predecessor has already drained and stopped. The node is
-  down until restarted by hand (`bash <shared>/amql/start-amql-node.sh <fabric-ip>` with
-  `MODEL_STORE=<model store>`). The stage is validated (an `amql-server` must exist) before draining
+- **Successor fails to start**: the predecessor has already drained and stopped. Under systemd
+  the service restarts on the build its link still names (`Restart=on-failure`; `systemctl
+  restart amql-server` if it gave up). A hand-started node is down until restarted by hand
+  (`bash <shared>/amql/start-amql-node.sh <fabric-ip>` with `MODEL_STORE=<model store>`). The stage is validated (an `amql-server` must exist) before draining
   to make this unlikely; keep a known-good build to fall back to.
 - The state file restores the models that were **loaded**; a model that was listed but
   unloaded stays unloaded (as the state file records `wanted`).

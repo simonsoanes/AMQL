@@ -59,6 +59,8 @@ if [ "${1:-}" = "--uninstall" ]; then
     rm -f "$UNIT"
     systemctl daemon-reload
     rm -rf "$ROOT"
+    # The builds self-updates copied in go with the binaries; the link to them too.
+    rm -rf "$DATA/builds" "$DATA/current" "$DATA/current.new"
     if [ "${PURGE:-0}" = "1" ]; then
         rm -rf "$DATA" "$CONFIG_DIR"
         echo "Removed the '$SERVICE' service, $ROOT, $DATA and $CONFIG_DIR (the user '$USER_NAME' is kept)."
@@ -121,9 +123,16 @@ fi
 mv "$ROOT/bin.new" "$ROOT/bin"
 
 # ── data ────────────────────────────────────────────────────────────────────
-mkdir -p "$DATA/containers"
-chown "$USER_NAME:$USER_NAME" "$DATA" "$DATA/containers"
+mkdir -p "$DATA/containers" "$DATA/builds"
+chown "$USER_NAME:$USER_NAME" "$DATA" "$DATA/containers" "$DATA/builds"
 chmod 750 "$DATA"
+# The service starts the server through $DATA/current, a link the service user owns. Installing points
+# it at $ROOT/bin; a self-update (POST /amql/update) copies its build into $DATA/builds and, once the new
+# server serves, points the link there, so a restart or a reboot keeps the update. Installing again
+# (a release, or a rerun) points it back at $ROOT/bin.
+ln -sfn "$ROOT/bin" "$DATA/current.new"
+mv -Tf "$DATA/current.new" "$DATA/current"
+chown -h "$USER_NAME:$USER_NAME" "$DATA/current"
 
 # ── settings ────────────────────────────────────────────────────────────────
 # Values are written in single quotes (systemd takes them literally); a value holding one is refused
@@ -181,6 +190,12 @@ AMQL_SERVER_ARGS=$(quote "$(model_args)")
 # must prove (with no key, joins are refused).
 AMQL_CLUSTER_ARGS=''
 # AMQL_CLUSTER_KEY=''
+
+# Self-updates (POST /amql/update, docs/cluster-update.md): the checkout to build from, and the folder
+# new builds are staged in when a request names none. Every node of a cluster must read the stage, so
+# on a cluster give a shared mount.
+# AMQL_REPO_DIR=''
+# AMQL_UPDATE_STAGE_ROOT=''
 EOF
     )
     [ "$API_KEY" = "none" ] && sed -i 's/^AMQL_API_KEY=/# AMQL_API_KEY=/' "$ENV_FILE"
@@ -231,8 +246,8 @@ fi
 # ── unit ────────────────────────────────────────────────────────────────────
 # Type=notify: amql-server says READY=1 once it listens. A self-update (POST /amql/update) hands the
 # service to its successor with MAINPID=, which NotifyAccess=main accepts from the current main process
-# only; the old process's STOPPING=1 is then ignored and the service stays up. A later restart of the
-# unit runs $ROOT/bin again: install a release here to keep an update.
+# only; the old process's STOPPING=1 is then ignored and the service stays up. The new server points
+# $DATA/current at its own build once it serves (AMQL_CURRENT_LINK), so a later restart runs it too.
 cat > "$UNIT" <<EOF
 [Unit]
 Description=AMQL inference server (amql-server)
@@ -248,9 +263,10 @@ User=$USER_NAME
 Group=$USER_NAME
 EnvironmentFile=$ENV_FILE
 Environment=AMQL_MODEL_STORE=$DATA/containers
+Environment=AMQL_CURRENT_LINK=$DATA/current
 Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
 WorkingDirectory=$DATA
-ExecStart=$ROOT/bin/amql-server --urls \${AMQL_URLS} --state $DATA/state.json --model-store $DATA/containers \$AMQL_SERVER_ARGS \$AMQL_CLUSTER_ARGS
+ExecStart=$DATA/current/amql-server --urls \${AMQL_URLS} --state $DATA/state.json --model-store $DATA/containers \$AMQL_SERVER_ARGS \$AMQL_CLUSTER_ARGS
 Restart=on-failure
 RestartSec=5
 # Exit 2 is a refused start (bad arguments, an unusable setting): restarting will not help.

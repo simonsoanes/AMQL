@@ -43,6 +43,14 @@ internal static class SelfUpdate
     /// notifier deletes it from the environment); null when not under systemd.</summary>
     public static string? NotifySocket { get; set; }
 
+    /// <summary>The link a service starts the server through (<c>AMQL_CURRENT_LINK</c>, set by the
+    /// systemd unit of scripts/service/install-server-linux.sh), else null. With one, an update copies
+    /// the stage beside the link (<c>builds/</c>, local disk) and runs the successor from that copy;
+    /// the successor points the link at its build once it serves, so a later restart of the service,
+    /// or a reboot, keeps the update. A successor that never serves leaves the link on the old build.</summary>
+    public static string? CurrentLink =>
+        Environment.GetEnvironmentVariable("AMQL_CURRENT_LINK") is { Length: > 0 } link ? link : null;
+
     private static readonly object Gate = new();
     private static UpdateRun? _current;
     private static int _inference;
@@ -195,13 +203,20 @@ internal static class SelfUpdate
             }
 
             // ── replace self last ─────────────────────────────────────────
+            // Under a service, the successor runs from a local copy (before the drain: no serving
+            // time is spent copying), which it makes the service's build once it serves.
+            string runFrom = req.Stage;
+            if (CurrentLink is { } link)
+            {
+                runFrom = CopyToBuilds(run, req.Stage, link);
+            }
             run.Phase = "draining";
             run.Say("draining: refusing new inference, waiting for requests in flight");
             _draining = true;
             await WaitDrainedAsync(registry, TimeSpan.FromMinutes(req.DrainMinutes));
             run.Say("drained; spawning successor");
             run.Phase = "replacing";
-            SpawnSuccessor(run, req, registry, app);
+            SpawnSuccessor(run, runFrom, registry, app);
             // Let the successor bind the port we are about to release.
             await Task.Delay(500);
             run.Say("stopping this process; the successor takes over");
@@ -252,8 +267,12 @@ internal static class SelfUpdate
         string commit = (await Capture("git", $"-C \"{req.Repo}\" rev-parse --short HEAD", req.Repo)).Trim();
         if (string.IsNullOrEmpty(req.Stage))
         {
-            string parent = Path.GetDirectoryName(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))
-                ?? AppContext.BaseDirectory;
+            // AMQL_UPDATE_STAGE_ROOT (a folder every node reads, e.g. the shared mount) when set: a
+            // service runs from a root-owned or local folder whose parent neither it nor the other
+            // nodes can use. Else beside the running build, as a hand-started node always has.
+            string parent = Environment.GetEnvironmentVariable("AMQL_UPDATE_STAGE_ROOT") is { Length: > 0 } stageRoot
+                ? stageRoot
+                : Path.GetDirectoryName(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)) ?? AppContext.BaseDirectory;
             req.Stage = Path.Combine(parent, $"amql-{commit}");
             // A same-commit rebuild would otherwise land on the running dir again.
             string running = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
@@ -486,14 +505,113 @@ internal static class SelfUpdate
         }
     }
 
+    /// <summary>Copies the stage into <c>builds/</c> beside the service's link, under a new name
+    /// (a same-commit rebuild never lands on the running build), and returns the copy.</summary>
+    private static string CopyToBuilds(UpdateRun run, string stage, string link)
+    {
+        string builds = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(link)) ?? "/", "builds");
+        string name = Path.GetFileName(Path.GetFullPath(stage).TrimEnd(Path.DirectorySeparatorChar));
+        string dest = Path.Combine(builds, $"{name}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}");
+        string partial = dest + ".partial";
+        Directory.CreateDirectory(builds);
+        if (Directory.Exists(partial))
+        {
+            Directory.Delete(partial, recursive: true);
+        }
+        run.Say($"copying the stage to {dest} (the service runs local builds)");
+        CopyTree(stage, partial);
+        Directory.Move(partial, dest);
+        return dest;
+    }
+
+    private static void CopyTree(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var entry in new DirectoryInfo(from).EnumerateFileSystemInfos())
+        {
+            string target = Path.Combine(to, entry.Name);
+            if (entry.LinkTarget is { } linkTarget)
+            {
+                File.CreateSymbolicLink(target, linkTarget);
+            }
+            else if (entry is DirectoryInfo dir)
+            {
+                CopyTree(dir.FullName, target);
+            }
+            else
+            {
+                File.Copy(entry.FullName, target);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(target, File.GetUnixFileMode(entry.FullName));
+                }
+            }
+        }
+    }
+
+    /// <summary>A successor that serves points the service's link at its own build (set by its
+    /// predecessor with <c>AMQL_PROMOTE_BUILD</c>), then removes the builds in <c>builds/</c> other than
+    /// this one and the one the link pointed at before (kept to go back to). Best effort: a failure
+    /// leaves the link as it was, and the service restarts on the build it had.</summary>
+    public static void PromoteIfSuccessor()
+    {
+        if (Environment.GetEnvironmentVariable("AMQL_PROMOTE_BUILD") != "1" || CurrentLink is not { } link || OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        try
+        {
+            string self = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+            string? before = new FileInfo(link).LinkTarget;
+            string tmp = link + ".new";
+            if (File.Exists(tmp) || new FileInfo(tmp).LinkTarget is not null)
+            {
+                File.Delete(tmp);
+            }
+            File.CreateSymbolicLink(tmp, self);
+            // rename(2) over the old link, atomically; mv -T treats the destination as the link itself.
+            var psi = new ProcessStartInfo("mv") { UseShellExecute = false };
+            foreach (var a in new[] { "-Tf", tmp, link })
+            {
+                psi.ArgumentList.Add(a);
+            }
+            using (var mv = Process.Start(psi)!)
+            {
+                mv.WaitForExit();
+                if (mv.ExitCode != 0)
+                {
+                    throw new IOException($"mv exited {mv.ExitCode}");
+                }
+            }
+            Console.WriteLine($"update:    {link} -> {self}: a restart of the service runs this build");
+            string builds = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(link)) ?? "/", "builds");
+            string? kept = before is null ? null : Path.GetFullPath(before, Path.GetDirectoryName(Path.GetFullPath(link)) ?? "/").TrimEnd(Path.DirectorySeparatorChar);
+            if (Directory.Exists(builds) && Path.GetDirectoryName(self) == Path.GetFullPath(builds).TrimEnd(Path.DirectorySeparatorChar))
+            {
+                foreach (var dir in Directory.EnumerateDirectories(builds))
+                {
+                    string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar);
+                    if (full != self && full != kept)
+                    {
+                        Directory.Delete(full, recursive: true);
+                    }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"update:    could not point {link} at this build ({e.Message}); a restart of the service runs the build it had");
+        }
+    }
+
     /// <summary>Spawns the successor process from the staging directory with the same arguments and
     /// a state file holding the loaded models; it retries binding the port until this process lets go.</summary>
-    private static void SpawnSuccessor(UpdateRun run, UpdateRequest req, ModelRegistry registry, WebApplication app)
+    private static void SpawnSuccessor(UpdateRun run, string runFrom, ModelRegistry registry, WebApplication app)
     {
-        string exe = Path.Combine(req.Stage, "amql-server");
+        string exe = Path.Combine(runFrom, "amql-server");
         if (!File.Exists(exe))
         {
-            throw new InvalidOperationException($"no amql-server in '{req.Stage}'");
+            throw new InvalidOperationException($"no amql-server in '{runFrom}'");
         }
         // Persist the loaded models so the successor restores them: into the server's own --state file when
         // it has one (the successor gets the same arguments, so it keeps writing there and its changes outlive
@@ -512,7 +630,7 @@ internal static class SelfUpdate
             FileName = exe,
             // Run with the stage as the working directory (not the predecessor's, which may be
             // an old stage): the successor's logs and cuFile log belong beside the binaries it runs.
-            WorkingDirectory = req.Stage,
+            WorkingDirectory = runFrom,
             UseShellExecute = false,
         };
         // Skip arg0 (the old executable/dll); keep the rest verbatim.
@@ -529,6 +647,10 @@ internal static class SelfUpdate
         // The successor waits for this process to exit fully (releasing the cluster and HTTP
         // ports) before it binds anything, so it never races us for a port.
         psi.Environment["AMQL_PREDECESSOR_PID"] = Environment.ProcessId.ToString();
+        if (CurrentLink is not null)
+        {
+            psi.Environment["AMQL_PROMOTE_BUILD"] = "1";   // point the service's link at this build once serving
+        }
         // Under systemd the successor becomes the service's main process, so this one exiting does not
         // end the service (and take the successor with it). The unit's NotifyAccess=main then ignores
         // this process's STOPPING=1 as it shuts down. The host's own notifier: it read NOTIFY_SOCKET at

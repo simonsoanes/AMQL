@@ -915,6 +915,8 @@ if (int.TryParse(Environment.GetEnvironmentVariable("AMQL_BIND_RETRY"), out int 
             await Task.Delay(500);
         }
     }
+    // Serving (the models loaded before it listened): under a service, make this build the one it restarts on.
+    SelfUpdate.PromoteIfSuccessor();
     await app.WaitForShutdownAsync();
 }
 else
