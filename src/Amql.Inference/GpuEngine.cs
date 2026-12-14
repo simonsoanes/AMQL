@@ -274,7 +274,7 @@ public sealed partial class GpuEngine : IDisposable
                 _embed = Matrix(weights, embedOp.Table, embedOp.VocabSize, embedOp.HiddenSize);
                 _hasEmbedScale = embedOp.Scale is not null;
                 _embedScale = (float)(embedOp.Scale ?? 1.0);
-                _head = Matrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, project: QuantiseHead, linear: true);
+                _head = HeadMatrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, linear: true);
                 if (plan.FinalMixer is { } fm)
                 {
                     _finalMixer = UploadHyper(weights, fm);
@@ -4096,6 +4096,32 @@ public sealed partial class GpuEngine : IDisposable
     public static GpuWeightFormat WeightFormat { get; set; } = ComputeBudget.GpuWeightFormat;
 
     public static bool QuantiseHead { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HEAD") is "1";
+
+    /// <summary>The output head: as stored, or with <see cref="QuantiseHead"/> NVFP4 (in
+    /// <see cref="WeightFormat"/> when that quantises, else NVFP4 alone, every other weight
+    /// as stored). The head is a decode step's largest stored-BF16 read (vocabulary x hidden),
+    /// and it alone is a smaller change to the logits than quantising every projection. The
+    /// format is set inside the build, so a patch or refresh that rebuilds it keeps it.</summary>
+    private DeviceMatrix HeadMatrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool linear)
+    {
+        if (!QuantiseHead || WeightFormat != GpuWeightFormat.Fp16)
+        {
+            return Matrix(weights, operand, rows, cols, project: QuantiseHead, linear: linear);
+        }
+        return Leaf(weights, [operand], (e, w) =>
+        {
+            var saved = e._stackFormat;
+            e._stackFormat = GpuWeightFormat.Nvfp4;
+            try
+            {
+                return e.BuildMatrix(w, operand, rows, cols, project: true, linear: linear);
+            }
+            finally
+            {
+                e._stackFormat = saved;
+            }
+        });
+    }
 
     /// <summary>Matrices the engine holds at 4 bits, and their device bytes.</summary>
     public int Fp4Matrices { get; private set; }

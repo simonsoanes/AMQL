@@ -45,7 +45,7 @@ public sealed partial class GpuEngine
         ShardRole role, ComponentOpPlan sliced, WeightLoader weights)
     {
         var full = role.Full.Output!;
-        var head = sliced.Output is { } own ? Matrix(weights, own.Projection, own.VocabSize, own.HiddenSize, project: QuantiseHead) : null;
+        var head = sliced.Output is { } own ? HeadMatrix(weights, own.Projection, own.VocabSize, own.HiddenSize, linear: false) : null;
         if (!role.IsCoordinator)
         {
             return (full.VocabSize, null!, head!, false, 1f);
