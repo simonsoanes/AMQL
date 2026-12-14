@@ -39,6 +39,10 @@ internal static class SelfUpdate
     public static string Started { get; } =
         System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().ToString("O");
 
+    /// <summary>The systemd notify socket this process was started with (read before the host's
+    /// notifier deletes it from the environment); null when not under systemd.</summary>
+    public static string? NotifySocket { get; set; }
+
     private static readonly object Gate = new();
     private static UpdateRun? _current;
     private static int _inference;
@@ -525,6 +529,17 @@ internal static class SelfUpdate
         // The successor waits for this process to exit fully (releasing the cluster and HTTP
         // ports) before it binds anything, so it never races us for a port.
         psi.Environment["AMQL_PREDECESSOR_PID"] = Environment.ProcessId.ToString();
+        // Under systemd the successor becomes the service's main process, so this one exiting does not
+        // end the service (and take the successor with it). The unit's NotifyAccess=main then ignores
+        // this process's STOPPING=1 as it shuts down. The host's own notifier: it read NOTIFY_SOCKET at
+        // the start, and the variable is gone from the environment since. The successor gets the
+        // socket too: its parent is this process, not systemd, so without it its host has no notifier
+        // and could not hand the service on at the next update (the service would stop with it).
+        var systemd = app.Services.GetService(typeof(ISystemdNotifier)) as ISystemdNotifier;
+        if (systemd is { IsEnabled: true } && NotifySocket is { Length: > 0 } socket)
+        {
+            psi.Environment["NOTIFY_SOCKET"] = socket;
+        }
         run.Say($"successor: {exe} {string.Join(' ', psi.ArgumentList)}");
         var child = Process.Start(psi);
         if (child is null)
@@ -532,11 +547,7 @@ internal static class SelfUpdate
             throw new InvalidOperationException("could not spawn the successor process");
         }
         run.Say($"successor pid {child.Id}");
-        // Under systemd the successor becomes the service's main process, so this one exiting does not
-        // end the service (and take the successor with it). The unit's NotifyAccess=main then ignores
-        // this process's STOPPING=1 as it shuts down. The host's own notifier: it read NOTIFY_SOCKET at
-        // the start, and the variable is gone from the environment since.
-        if (app.Services.GetService(typeof(ISystemdNotifier)) is ISystemdNotifier { IsEnabled: true } systemd)
+        if (systemd is { IsEnabled: true })
         {
             systemd.Notify(new ServiceState($"MAINPID={child.Id}"));
             run.Say($"systemd: main pid is now {child.Id}");

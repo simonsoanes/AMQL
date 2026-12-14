@@ -145,6 +145,9 @@ public static class ServerApp
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         // Under systemd (Type=notify, scripts/service/install-server-linux.sh): READY=1 once listening,
         // STOPPING=1 on SIGTERM, journal-shaped log lines. Does nothing anywhere else.
+        // The host's notifier deletes NOTIFY_SOCKET from the environment when it is first resolved;
+        // a self-update hands the socket on to its successor, so keep the path first.
+        SelfUpdate.NotifySocket ??= Environment.GetEnvironmentVariable("NOTIFY_SOCKET");
         builder.Services.AddSystemd();
         // A conversation carries its images in every request, as text.
         builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 256L << 20);
