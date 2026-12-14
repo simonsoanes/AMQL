@@ -10,7 +10,9 @@ namespace Amql.Inference;
 // every other weight is loaded, each table goes, in order of preference:
 //   1. to the device, when it fits in the free memory less a reserve for the caches. On a
 //      device that shares the host's memory (an integrated or unified-memory GPU, such as a
-//      DGX Spark) this is the only copy: nothing is loaded twice;
+//      DGX Spark) this is the only copy: nothing is loaded twice. There the free memory is
+//      the host's available memory too: cudaMemGetInfo leaves out the page cache, which on
+//      a GB10 can hold tens of GiB of the container's own files and is given back on demand;
 //   2. to pinned host memory mapped into the device's address space ("pinned"), when the
 //      host has the room and pinning is allowed: the gather kernel reads its rows over the
 //      bus inside the captured step;
@@ -104,6 +106,10 @@ public sealed partial class GpuEngine
         string form = type switch { NgQ8 => "q8", NgNvfp4 => "nvfp4", NgF32 => "f32", _ => "bf16" };
         string size = $"{bytes / (double)(1L << 30):0.0} GiB";
         var (free, total) = DeviceMemory();
+        if (unified)
+        {
+            free = Math.Max(free, HostMemory().Available);
+        }
         // --gpu-memory caps every weight on the device, the expert stacks placed before it included.
         bool underCap = ComputeBudget.GpuMemoryBytes is not { } cap || WeightBytes + bytes <= cap;
         if (!NgramForcePinned && underCap && bytes <= free - NgramDeviceReserve(total))
