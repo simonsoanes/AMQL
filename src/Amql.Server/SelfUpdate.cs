@@ -319,12 +319,21 @@ internal static class SelfUpdate
         {
             string src = Path.Combine(req.Stage, extra);
             // Keep the launcher and secret already beside the running server, if the stage has none.
+            // Best effort: under a service the running build is root's (/opt/amql-server/bin), and a
+            // secret there may be unreadable to the service user; the stage works without either.
             if (!File.Exists(src))
             {
                 string beside = Path.Combine(AppContext.BaseDirectory, extra);
                 if (File.Exists(beside))
                 {
-                    File.Copy(beside, src, overwrite: true);
+                    try
+                    {
+                        File.Copy(beside, src, overwrite: true);
+                    }
+                    catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+                    {
+                        run.Say($"not copied into the stage: {extra} ({e.Message})");
+                    }
                 }
             }
         }
