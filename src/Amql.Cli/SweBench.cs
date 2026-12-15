@@ -117,7 +117,10 @@ internal static class SweBench
         var root = JsonNode.Parse(text)!;
         promptTokens = root["usage"]?["prompt_tokens"]?.GetValue<long>() ?? 0;
         completionTokens = root["usage"]?["completion_tokens"]?.GetValue<long>() ?? 0;
-        return root["choices"]![0]!["message"]!.AsObject();
+        var message = root["choices"]![0]!["message"]!.AsObject();
+        // Kept beside the message: an empty reply that ran out of tokens (all of them thinking) is not an idle one.
+        message["finish_reason"] = (string?)root["choices"]![0]!["finish_reason"];
+        return message;
     }
 
     internal static string Clip(string text, int max) => text.Length <= max ? text : text[..max] + "…";
@@ -206,7 +209,9 @@ internal static class SweBench
                 {
                     idle++;
                     messages.Add(assistant);
-                    log($"    turn {tally.Turns}: no tool call: {Clip(content.Replace('\n', ' '), 160)}");
+                    log(content.Length == 0 && (string?)reply["finish_reason"] == "length"
+                        ? $"    turn {tally.Turns}: no reply: the token limit ran out before the model answered (raise --max-tokens)"
+                        : $"    turn {tally.Turns}: no tool call: {Clip(content.Replace('\n', ' '), 160)}");
                     if (answerEnds)
                     {
                         answer = content;
@@ -359,7 +364,8 @@ internal static class SweBench
             Directory.CreateDirectory(outDir);
         }
         string? playbook = option(args, "--playbook") is { } pb ? File.ReadAllText(pb) : null;
-        return RunWith(endpoint, model, tasks, attempts, outDir, quiet, sampling, Options(args, option, has) with { Playbook = playbook });
+        return RunWith(endpoint, model, tasks, attempts, outDir, quiet, sampling, Options(args, option, has) with { Playbook = playbook },
+            option(args, "--api-key") ?? Environment.GetEnvironmentVariable("AMQL_API_KEY"));
     }
 
     /// <summary>The request fields the run options set (sampling, thinking, the server's call rules).</summary>
@@ -394,9 +400,13 @@ internal static class SweBench
     }
 
     private static int RunWith(string endpoint, string model, List<SweTask> tasks, int attempts, string? outDir, bool quiet, JsonObject sampling,
-        AttemptOptions options)
+        AttemptOptions options, string? key = null)
     {
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(20) };
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
+        if (key is { Length: > 0 })
+        {
+            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+        }
         var results = new List<TaskResult>();
         var clock = Stopwatch.StartNew();
         foreach (var task in tasks)
