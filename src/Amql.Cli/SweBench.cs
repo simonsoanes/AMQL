@@ -299,7 +299,10 @@ internal static class SweBench
                     messages.Add(new JsonObject
                     {
                         ["role"] = "user",
-                        ["content"] = "Continue with the tools. When the fix is done and verified, call report_completion.",
+                        ["content"] = content.Length == 0 && (string?)reply["finish_reason"] == "length"
+                            ? "Your reply ran out of tokens before it said or called anything, and what you were thinking is lost. " +
+                              "Do not work the whole solution out at once: take one small step now with a tool call (write one file, or run one check), then the next."
+                            : "Continue with the tools. When the fix is done and verified, call report_completion.",
                     });
                     continue;
                 }
@@ -465,6 +468,14 @@ internal static class SweBench
         }
         // amql-server's check-before-finish rule, for this toolset: after an edit, the turn may not end
         // (no call, or report_completion) before a build or a test run. Other servers ignore the field.
+        if (option(args, "--request") is { } extra)
+        {
+            // Fields the endpoint takes that this command has no option for (a thinking budget, say), as a JSON object.
+            foreach (var (name, value) in JsonNode.Parse(extra) as JsonObject ?? throw new CliException("--request takes a JSON object"))
+            {
+                sampling[name] = value?.DeepClone();
+            }
+        }
         if (has(args, "--stream"))
         {
             // Replies arrive as a stream and are put together here: for an endpoint behind a gateway with a time limit.

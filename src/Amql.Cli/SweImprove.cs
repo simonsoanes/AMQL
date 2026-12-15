@@ -275,7 +275,7 @@ public static class SweImprove
 
     // swe-bench improve --endpoint <url/v1> [--model m] [--api-key k] [--rounds 10] [--improve playbook,entail,lora]
     //   [--improver-endpoint <url/v1>] [--improver-model m] [--improver-key k] [--improver-max-tokens 8192]
-    //   [--teacher-endpoint <url/v1> --teacher-model m [--teacher-key k] [--teacher-max-tokens 16384] [--teacher-effort e]]
+    //   [--teacher-endpoint <url/v1> --teacher-model m [--teacher-key k] [--teacher-max-tokens 16384] [--teacher-effort e] [--teacher-request <json>]]
     //   [--playbook <file>] [--failing-only] [--continue] [--entail-reference <file>] [--lora-arguments "--rank 8 …"]
     //   [--staged [--item-turns 30] [--max-items 12] [--candidates 1]]
     //   and every swe-bench run option (--tasks, --task, --effort/--no-think, --max-tokens, --temperature, --out, --quiet, …)
@@ -313,7 +313,8 @@ public static class SweImprove
         }
         var teacherSampling = teacherEndpoint is null ? null : SweBench.Sampling(
             [.. new[] { "--max-tokens", option(args, "--teacher-max-tokens") ?? "16384" },
-             .. (option(args, "--teacher-effort") is { } te ? new[] { "--effort", te } : []), "--stream"], option, has);
+             .. (option(args, "--teacher-effort") is { } te ? new[] { "--effort", te } : []),
+             .. (option(args, "--teacher-request") is { } tr ? new[] { "--request", tr } : []), "--stream"], option, has);
         string playbook = option(args, "--playbook") is { } pb ? File.ReadAllText(pb) : "";
         bool failingOnly = has(args, "--failing-only");
         bool resume = has(args, "--continue");
