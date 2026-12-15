@@ -502,7 +502,7 @@ public static class SweImprove
             else
             {
                 Console.WriteLine($"  improver: {SweBench.Clip((improvement.Analysis ?? "").Replace('\n', ' '), 300)}");
-                playbook = improvement.Playbook ?? playbook;
+                playbook = kinds.Contains("playbook") ? improvement.Playbook ?? playbook : playbook;
                 File.WriteAllText(Path.Combine(outDir, $"playbook-r{round + 1}.md"), playbook);
             }
             if (server is not null && kinds.Contains("entail") && improvement.EntailProgram is { } program)
