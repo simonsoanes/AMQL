@@ -82,6 +82,10 @@ public partial class TrainPage : UserControl
         MixCheck.IsChecked = f.MixData;
         EvalBox.Text = f.EvalFile;
         EosCheck.IsChecked = f.Eos;
+        TeacherBox.Text = f.Teacher;
+        SamplesBox.Text = Num(f.Samples);
+        MaxNewBox.Text = Num(f.MaxNew);
+        SyncEveryBox.Text = Num(f.SyncEvery);
         string runs = TrainingTools.RunsFolder;
         RunNameBox.Text = f.RunDirectory.Length > 0 ? Path.GetFileName(f.RunDirectory.TrimEnd('/', '\\')) : "";
         if (Saved.AutoName && (f.Container.Length > 0 || f.DataFile.Length > 0))
@@ -160,6 +164,10 @@ public partial class TrainPage : UserControl
         f.MixData = MixCheck.IsChecked == true;
         f.EvalFile = EvalBox.Text.Trim();
         f.Eos = EosCheck.IsChecked == true;
+        f.Teacher = TeacherBox.Text.Trim();
+        f.Samples = Whole(SamplesBox, "Continuations per prompt", f.Samples, f.OnPolicy);
+        f.MaxNew = Whole(MaxNewBox, "New tokens per continuation", f.MaxNew, f.OnPolicy);
+        f.SyncEvery = Whole(SyncEveryBox, "Sync every", f.SyncEvery, f.OnPolicy);
         string name = RunNameBox.Text.Trim();
         if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
@@ -220,6 +228,16 @@ public partial class TrainPage : UserControl
     private void UpdateDerived()
     {
         var f = Form;
+        TeacherPanel.Visibility = f.OnPolicy ? Visibility.Visible : Visibility.Collapsed;
+        DataLabel.Text = f.OnPolicy ? "Training prompts" : "Training data";
+        DataHelp.Text = f.OnPolicy ? TrainingData.PromptsHelp : TrainingData.FormatHelp;
+        EvalHelp.Text = f.OnPolicy ? TeacherEvalHelp : EvalHelpText;
+        // The model writes its own endings with a teacher: --eos means nothing then.
+        EosCheck.IsEnabled = !f.OnPolicy;
+        long perStep = (long)Math.Max(1, f.Batch) * Math.Max(1, f.Accumulate);
+        PerStepText.Text = f.OnPolicy
+            ? $"= {perStep:N0} prompt{(perStep == 1 ? "" : "s")} a step, {perStep * Math.Max(1, f.Samples):N0} sequences"
+            : $"= {perStep:N0} sequence{(perStep == 1 ? "" : "s")} a step";
         CustomScopePanel.Visibility = f.Scope == TrainingScope.Custom ? Visibility.Visible : Visibility.Collapsed;
         NewModelFormPanel.Visibility = f.Result == TrainingResult.NewModel ? Visibility.Visible : Visibility.Collapsed;
         NewModelFormLabel.Text = f.IsLocal ? "New model's folder" : "New model's name";
@@ -236,8 +254,6 @@ public partial class TrainPage : UserControl
         };
         EpochsBox.IsEnabled = f.Length == TrainingLength.Epochs;
         StepsBox.IsEnabled = f.Length == TrainingLength.Steps;
-        long perStep = (long)Math.Max(1, f.Batch) * Math.Max(1, f.Accumulate);
-        PerStepText.Text = $"= {perStep:N0} sequence{(perStep == 1 ? "" : "s")} a step";
         RunPathText.Text = f.RunDirectory.Length == 0
             ? "The run's folder holds its checkpoints, its log and the finished weight patch."
             : TrainingRuns.IsRun(f.RunDirectory)
@@ -256,6 +272,12 @@ public partial class TrainPage : UserControl
                 TrainingArguments.RemoteArguments(shown), TrainingArguments.RemoteTp(shown))
             : TrainingArguments.CommandLine(TrainingArguments.Start(shown));
     }
+
+    private const string EvalHelpText =
+        "A second file of the same kind that the model is not trained on. Its loss is scored as the run goes: when it stops falling while the training loss still does, the model is memorising. The weights that scored best are kept, and the new model is made from them.";
+
+    private const string TeacherEvalHelp =
+        "A second file of prompts that the model is not trained on. Its score is the mean reverse KL to the teacher of the model's own continuations: lower is closer to the teacher. The weights that scored best are kept, and the new model is made from them.";
 
     // ── where it trains ─────────────────────────────────────────────────────
 
@@ -548,7 +570,8 @@ public partial class TrainPage : UserControl
             DataInfo.Visibility = Visibility.Collapsed;
             return;
         }
-        string text = await Task.Run(() => TrainingData.Describe(path));
+        bool prompts = Form.OnPolicy;
+        string text = await Task.Run(() => TrainingData.Describe(path, prompts));
         if (((DataList.SelectedItem as ListBoxItem)?.Tag as string) == path)
         {
             DataInfo.Text = (DataList.Items.Count > 1 ? Path.GetFileName(path) + ": " : "") + text;
@@ -560,6 +583,33 @@ public partial class TrainPage : UserControl
 
     private void OnBrowsePatch(object sender, RoutedEventArgs e) =>
         Browse(StartPatchBox, "A weight patch to start from", "Weight patch (*.safetensors)|*.safetensors|All files (*.*)|*.*");
+
+    private void OnBrowseTeacher(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "The teacher's container folder (it holds index.json)" };
+        if (dlg.ShowDialog(Window.GetWindow(this)) != true)
+        {
+            return;
+        }
+        if (!File.Exists(Path.Combine(dlg.FolderName, "index.json")))
+        {
+            Tell("That folder is not a container (it has no index.json). Make one with Tools ▸ encode or from-gguf.");
+            return;
+        }
+        TeacherBox.Text = dlg.FolderName;
+    }
+
+    /// <summary>A teacher named or cleared: the data files are read as prompts, or as examples again.</summary>
+    private void OnTeacherChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loading)
+        {
+            return;
+        }
+        OnSettingChanged(sender, e);
+        DescribeSelectedData();
+        DescribeData(EvalBox, EvalInfo);
+    }
 
     private void OnDataChanged(object sender, RoutedEventArgs? e)
     {
@@ -588,13 +638,14 @@ public partial class TrainPage : UserControl
     private static async void DescribeData(TextBox box, TextBlock info)
     {
         string path = box.Text.Trim();
+        bool prompts = Form.OnPolicy;
         if (path.Length == 0)
         {
             info.Text = "";
             info.Visibility = Visibility.Collapsed;
             return;
         }
-        string text = await Task.Run(() => TrainingData.Describe(path));
+        string text = await Task.Run(() => TrainingData.Describe(path, prompts));
         if (box.Text.Trim() == path)
         {
             info.Text = text;
@@ -827,6 +878,12 @@ public partial class TrainPage : UserControl
         if (p.Parameters > 0) facts.Add($"{p.Trained:N0} of {p.Parameters:N0} weights trained");
         if (p.Sequences > 0) facts.Add($"{p.Sequences:N0} training sequences" + (p.EvalSequences > 0 ? $", {p.EvalSequences:N0} held out" : ""));
         if (p.Checkpoints.Count > 0) facts.Add($"last checkpoint at step {p.Checkpoints[^1].Step:N0}");
+        if (p.ReverseKl is { } kl)
+        {
+            facts.Add($"latest continuations: reverse KL to the teacher {TrainingRuns.Loss(kl)}" +
+                      (p.RolloutMeanLength is { } length ? $", {length:N0} tokens on average" : "") +
+                      (p.RolloutStopped is { } stopped ? $", {stopped * 100:0}% ended on their own" : ""));
+        }
         DetailText.Text = string.Join(" · ", facts);
         NotesText.Text = string.Join(Environment.NewLine, p.Notes.TakeLast(3));
         NotesText.Visibility = p.Notes.Count > 0 ? Visibility.Visible : Visibility.Collapsed;

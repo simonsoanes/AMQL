@@ -173,7 +173,7 @@
                                  FontFamily="{StaticResource MonoFont}" FontSize="11.5" MaxHeight="220" VerticalScrollBarVisibility="Auto"/>
 
                         <DockPanel Margin="0,2">
-                            <TextBlock Text="Training data" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
+                            <TextBlock x:Name="DataLabel" Text="Training data" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
                             <StackPanel DockPanel.Dock="Right" Margin="6,0,0,0">
                                 <Button Click="OnBrowseData" Content="Add…" Margin="0,0,0,4" ToolTip="Add one or more data files at the end of the list"/>
                                 <Button Click="OnRemoveData" Content="Remove" Margin="0,0,0,4"/>
@@ -192,7 +192,7 @@
                             <Button DockPanel.Dock="Right" Click="OnBrowseEval" Margin="6,0,0,0" Content="Browse…"/>
                             <TextBox x:Name="EvalBox" TextChanged="OnEvalChanged"/>
                         </DockPanel>
-                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,6"
+                        <TextBlock x:Name="EvalHelp" Style="{StaticResource HelpText}" Margin="200,0,0,6"
                                    Text="A second file of the same kind that the model is not trained on. Its loss is scored as the run goes: when it stops falling while the training loss still does, the model is memorising. The weights that scored best are kept, and the new model is made from them."/>
                         <TextBlock x:Name="EvalInfo" Margin="200,0,0,8" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"/>
 
@@ -219,6 +219,40 @@
                             <TextBox x:Name="NewModelFormBox" TextChanged="OnSettingChanged"/>
                         </DockPanel>
                         <TextBlock x:Name="ResultHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- On-policy distillation: off unless a teacher is named -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="On-policy distillation (teacher)" Style="{StaticResource SectionTitle}"/>
+                        <DockPanel Margin="0,2">
+                            <TextBlock Text="Teacher (optional)" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <Button DockPanel.Dock="Right" Click="OnBrowseTeacher" Margin="6,0,0,0" Content="Browse…" ToolTip="Choose the teacher's container folder"/>
+                            <TextBox x:Name="TeacherBox" TextChanged="OnTeacherChanged"
+                                     ToolTip="--teacher: the container whose answers the model learns. Empty: ordinary training on your examples."/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="With a teacher, the model writes its own continuations of each prompt, the teacher grades every token of them, and the model learns from how far each token is from what the teacher would have said (the reverse KL). The data files are then prompts alone, and the teacher must use the same tokens as the model. Empty trains on your examples as usual."/>
+                        <StackPanel x:Name="TeacherPanel" Visibility="Collapsed">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Continuations per prompt" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="SamplesBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                         ToolTip="--samples: continuations the model writes for each prompt. The batch then counts prompts, each giving this many sequences."/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="New tokens per continuation" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="MaxNewBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                         ToolTip="--max-new: the most tokens a continuation may have; fewer than the sequence length, which also holds the prompt."/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Sync every (steps)" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="SyncEveryBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                         ToolTip="--sync-every: steps between putting the trained weights into the copy of the model that writes the continuations"/>
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,0"
+                                       Text="1 writes every continuation with the latest weights. More is faster; the continuations then lag behind the training, and the training corrects for it. A run with a teacher trains on this computer, on one device."/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

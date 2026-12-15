@@ -241,6 +241,116 @@ public sealed class StudioTrainingTests : IDisposable
         Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("already holds a run"));
     }
 
+    // ── on-policy distillation ──────────────────────────────────────────────
+
+    [Fact]
+    public void Teacher_DefaultsAreTheTrainersOwn_AndOffAddsNothing()
+    {
+        var s = new TrainingSettings();
+        var o = new OnPolicyOptions();
+        Assert.Equal((o.Samples, o.MaxNewTokens, o.SyncEvery), (s.Samples, s.MaxNew, s.SyncEvery));
+        Assert.False(s.OnPolicy);
+
+        // Without a teacher the on-policy settings are not written, even when changed, and --eos still is.
+        var plain = new TrainingSettings { Container = "c", DataFile = "d.jsonl", RunDirectory = "o", Samples = 8, MaxNew = 64, SyncEvery = 3, Eos = true };
+        var args = TrainingArguments.Start(plain);
+        foreach (var flag in new[] { "--teacher", "--samples", "--max-new", "--sync-every" })
+        {
+            Assert.DoesNotContain(flag, args);
+        }
+        Assert.Contains("--eos", args);
+    }
+
+    [Fact]
+    public void Start_WithATeacher_NamesItAndOnlyChangedOptions_AndLeavesEosOut()
+    {
+        var s = new TrainingSettings { Container = "c", DataFile = "p.jsonl", RunDirectory = "o", Teacher = " big model ", Eos = true };
+        Assert.Equal(new[] { "c", "--data", "p.jsonl", "--out", "o", "--epochs", "3", "--teacher", "big model" }, TrainingArguments.Start(s));
+
+        s.Samples = 8;
+        s.MaxNew = 128;
+        s.SyncEvery = 2;
+        var args = TrainingArguments.Start(s);
+        Assert.Equal(new[] { "--teacher", "big model", "--samples", "8", "--max-new", "128", "--sync-every", "2" },
+            args.Skip(args.IndexOf("--teacher")).Take(8));
+        Assert.DoesNotContain("--eos", args);
+
+        var copy = s.Clone();
+        Assert.Equal((s.Teacher, 8, 128, 2), (copy.Teacher, copy.Samples, copy.MaxNew, copy.SyncEvery));
+    }
+
+    [Fact]
+    public void Problems_WithATeacher()
+    {
+        var s = Valid();
+        string teacher = Path.Combine(_dir, "teacher");
+        Directory.CreateDirectory(teacher);
+        File.WriteAllText(Path.Combine(teacher, "index.json"), "{}");
+        s.Teacher = teacher;
+        Assert.Empty(TrainingArguments.Problems(s));
+
+        s.Teacher = _dir;                                    // no index.json
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("teacher") && p.Contains("not a container"));
+        s.Teacher = teacher;
+
+        s.Samples = 0;
+        s.MaxNew = 0;
+        s.SyncEvery = 0;
+        var problems = TrainingArguments.Problems(s);
+        Assert.Contains(problems, p => p.Contains("Continuations per prompt"));
+        Assert.Contains(problems, p => p.Contains("New tokens"));
+        Assert.Contains(problems, p => p.Contains("Sync every"));
+
+        s.Samples = s.SyncEvery = 1;
+        s.MaxNew = s.SeqLen;
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("fewer than the sequence length"));
+        s.MaxNew = s.SeqLen - 1;
+        Assert.Empty(TrainingArguments.Problems(s));
+
+        s.TpLocal = "0,1";
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("one device"));
+        s.TpLocal = "";
+
+        // A server's training route takes no teacher yet; nothing on-policy reaches its arguments.
+        s.Target = "srv";
+        Assert.Contains(TrainingArguments.Problems(s), p => p.Contains("a server does not take a teacher"));
+        Assert.DoesNotContain("--teacher", TrainingArguments.RemoteOptions);
+
+        // None of it is checked without a teacher.
+        var plain = Valid();
+        plain.Samples = 0;
+        plain.MaxNew = 10_000;
+        plain.TpLocal = "0,1";
+        Assert.Empty(TrainingArguments.Problems(plain));
+    }
+
+    [Fact]
+    public void DescribeData_AsPrompts()
+    {
+        string prompts = File_("prompts.jsonl", "{\"prompt\":\"a\"}\n{\"prompt\":\"b\",\"completion\":\"ignored\"}\n");
+        Assert.StartsWith("2 prompts", TrainingData.Describe(prompts, prompts: true));
+        Assert.Contains("no \"prompt\"", TrainingData.Describe(File_("texts.jsonl", "{\"text\":\"a\"}\n"), prompts: true));
+        Assert.Contains("not a .jsonl", TrainingData.Describe(File_("plain.txt", "hello"), prompts: true));
+        // Without a teacher a prompt alone is not an example.
+        Assert.Contains("neither", TrainingData.Describe(File_("alone.jsonl", "{\"prompt\":\"a\"}\n")));
+    }
+
+    [Fact]
+    public void Progress_ShowsTheLatestRollout()
+    {
+        var p = Replay(Start(0, 4),
+            Line("rollout", new RolloutRecord(1, 8, 900, 0.42, 112.5, 0.75, 3.0, 1.0, 0.5)),
+            Step(1, 0.41),
+            Line("rollout", new RolloutRecord(2, 8, 800, 0.30, 100, 0.875, 3.0, 1.0, 0)));
+        var e = TrainLog.Parse(Line("rollout", new RolloutRecord(1, 8, 900, 0.42, 112.5, 0.75, 3.0, 1.0, 0.5)))!;
+        Assert.Equal(("rollout", 1, 0.42, 112.5, 0.75), (e.Kind, e.Step, e.ReverseKl!.Value, e.MeanLength!.Value, e.Stopped!.Value));
+        Assert.Equal((0.30, 100.0, 0.875), (p.ReverseKl!.Value, p.RolloutMeanLength!.Value, p.RolloutStopped!.Value));
+        Assert.Equal(1, p.Step);                                         // a rollout is not a step
+        Assert.Equal(new[] { (1, 0.41) }, p.LossPoints);
+
+        Assert.Null(Replay(Start(0, 4), Step(1, 2.0)).ReverseKl);
+    }
+
     // ── log lines ───────────────────────────────────────────────────────────
 
     /// <summary>A line as amql-cli train writes it (Program.Train.cs, Log): the payload in camelCase, then kind and time.</summary>

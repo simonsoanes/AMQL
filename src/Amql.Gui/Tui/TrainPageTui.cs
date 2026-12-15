@@ -177,18 +177,19 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                     0 => "(choose)  ▸",
                     1 => Path.GetFileName(f.DataList[0]) + "  ▸",
                     int n => $"{Path.GetFileName(f.DataList[0])} and {n - 1} more  ▸",
-                }) { IsEnabled = Idle, HelpText = () => (_dataInfo.Length > 0 ? _dataInfo + " " : "") + TrainingData.FormatHelp },
+                }) { IsEnabled = Idle, HelpText = () => (_dataInfo.Length > 0 ? _dataInfo + " " : "") + (f.OnPolicy ? TrainingData.PromptsHelp : TrainingData.FormatHelp) },
             new BoolField("Mix the files", () => f.MixData, v => f.MixData = v,
                 "--data-mix: shuffle the examples of all the files together, instead of training the files in order each epoch.")
                 { IsEnabled = Idle, IsVisible = () => f.DataList.Count > 1 },
             new PathField("Held-out data (optional)", directory: false, () => f.EvalFile, v => { f.EvalFile = v; DescribeData(); })
             {
                 MustExist = true, IsEnabled = Idle,
-                HelpText = () => (_evalInfo.Length > 0 ? _evalInfo + " " : "") +
-                                 "A second file of the same kind that the model is not trained on. Its loss shows when the model starts memorising; the weights that scored best are kept. Space clears it.",
+                HelpText = () => (_evalInfo.Length > 0 ? _evalInfo + " " : "") + (f.OnPolicy
+                    ? "A second file of prompts that the model is not trained on. Its score is the mean reverse KL to the teacher of the model's own continuations; the weights that scored best are kept. Space clears it."
+                    : "A second file of the same kind that the model is not trained on. Its loss shows when the model starts memorising; the weights that scored best are kept. Space clears it."),
             },
             new BoolField("End examples with EOS", () => f.Eos, v => f.Eos = v,
-                "--eos: each example ends with the end-of-sequence token, so the model learns where to stop.") { IsEnabled = Idle },
+                "--eos: each example ends with the end-of-sequence token, so the model learns where to stop.") { IsEnabled = Idle, IsVisible = () => !f.OnPolicy },
             new TextValueField("Run name", () => RunName, v =>
             {
                 Saved.AutoName = v.Trim().Length == 0;
@@ -216,6 +217,22 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new TextValueField("New model", () => f.NewModel, v => f.NewModel = v.Trim(),
                 "On this computer, an empty folder for the new model; on a server, its name in the server's model store.")
                 { IsEnabled = Idle, IsVisible = () => f.Result == TrainingResult.NewModel, Placeholder = "a folder, or a store name for a server" },
+
+            new HeaderField("On-policy distillation (teacher)", "Empty trains on your examples as usual."),
+            new PathField("Teacher (optional)", directory: true, () => f.Teacher, v => { f.Teacher = v; DescribeData(); },
+                "--teacher: the container whose answers the model learns. The model writes its own continuations of each prompt, the teacher grades every token, " +
+                "and the model learns from the per-token reverse KL. The data files are then prompts alone; the teacher must use the same tokens. Space clears it.")
+                { MustExist = true, IsEnabled = Idle },
+            new TextValueField("Continuations per prompt", () => Num(f.Samples), v => f.Samples = I(v),
+                "--samples: continuations the model writes for each prompt. The batch then counts prompts, each giving this many sequences.")
+                { IsEnabled = Idle, IsVisible = () => f.OnPolicy, Validate = Whole(1) },
+            new TextValueField("New tokens per continuation", () => Num(f.MaxNew), v => f.MaxNew = I(v),
+                "--max-new: the most tokens a continuation may have; fewer than the sequence length, which also holds the prompt.")
+                { IsEnabled = Idle, IsVisible = () => f.OnPolicy, Validate = Whole(1) },
+            new TextValueField("Sync every (steps)", () => Num(f.SyncEvery), v => f.SyncEvery = I(v),
+                "--sync-every: steps between putting the trained weights into the copy of the model that writes the continuations. 1 always writes with the latest weights; " +
+                "more is faster, and the training corrects for the lag.")
+                { IsEnabled = Idle, IsVisible = () => f.OnPolicy, Validate = Whole(1) },
 
             new HeaderField("How to train"),
             new ChoiceField<TrainingLength>("How long", new[] { ("Passes over the data (epochs)", TrainingLength.Epochs), ("Steps", TrainingLength.Steps) },
@@ -401,8 +418,9 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private async void DescribeData()
     {
         string data = Form.DataFile, eval = Form.EvalFile;
-        string dataInfo = data.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(data));
-        string evalInfo = eval.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(eval));
+        bool prompts = Form.OnPolicy;
+        string dataInfo = data.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(data, prompts));
+        string evalInfo = eval.Length == 0 ? "" : await Task.Run(() => TrainingData.Describe(eval, prompts));
         if (data == Form.DataFile && eval == Form.EvalFile)
         {
             _dataInfo = dataInfo;
@@ -604,6 +622,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             {
                 parts.Add($"held-out {TrainingRuns.Loss(eval)}" + (p.BestEvalLoss is { } best ? $" (best {TrainingRuns.Loss(best)} at step {p.BestEvalStep})" : ""));
             }
+            if (p.ReverseKl is { } kl) parts.Add($"reverse KL {TrainingRuns.Loss(kl)}");
             if (p.TokensPerSecond is { } speed) parts.Add($"{speed:N0} tok/s");
             if (s.IsActive && p.Remaining is { } left) parts.Add($"{TrainingRuns.Duration(left)} left");
             if (p.Checkpoints.Count > 0) parts.Add($"saved at step {p.Checkpoints[^1].Step}");

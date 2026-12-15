@@ -66,6 +66,9 @@ public sealed class TrainingSettings
     public const int DefaultKeep = 2;
     public const int DefaultSeed = 1234;
     public const double DefaultClip = 1;
+    public const int DefaultSamples = 4;
+    public const int DefaultMaxNew = 256;
+    public const int DefaultSyncEvery = 1;
 
     /// <summary>The container to train.</summary>
     public string Container { get; set; } = string.Empty;
@@ -109,8 +112,28 @@ public sealed class TrainingSettings
     public int Batch { get; set; } = 1;
     public int Accumulate { get; set; } = 1;
 
-    /// <summary>--eos: end each example with the end-of-sequence token, so the model learns to stop.</summary>
+    /// <summary>--eos: end each example with the end-of-sequence token, so the model learns to stop. It has no
+    /// meaning with a <see cref="Teacher"/> (the model writes its own endings), and is left out then.</summary>
     public bool Eos { get; set; }
+
+    // ── on-policy distillation ──────────────────────────────────────────────
+
+    /// <summary>--teacher: the container whose answers the model learns, by on-policy distillation (the model writes
+    /// continuations of each prompt, the teacher grades every token, and the model learns from the per-token reverse
+    /// KL). The data and held-out files are then prompts alone. Empty for ordinary training.</summary>
+    public string Teacher { get; set; } = string.Empty;
+
+    /// <summary>--samples: continuations the model writes for each prompt; the batch then counts prompts.</summary>
+    public int Samples { get; set; } = DefaultSamples;
+
+    /// <summary>--max-new: the most new tokens in a continuation; less than the sequence length.</summary>
+    public int MaxNew { get; set; } = DefaultMaxNew;
+
+    /// <summary>--sync-every: steps between putting the trained weights into the model that writes the continuations.</summary>
+    public int SyncEvery { get; set; } = DefaultSyncEvery;
+
+    /// <summary>True when the run learns from a teacher.</summary>
+    public bool OnPolicy => Teacher.Trim().Length > 0;
 
     public TrainingScope Scope { get; set; } = TrainingScope.Everything;
 
@@ -231,7 +254,14 @@ public static class TrainingArguments
         if (s.SeqLen != TrainingSettings.DefaultSeqLen) Add("--seq-len", s.SeqLen.ToString(CultureInfo.InvariantCulture));
         if (s.Batch != 1) Add("--batch", s.Batch.ToString(CultureInfo.InvariantCulture));
         if (s.Accumulate != 1) Add("--accumulate", s.Accumulate.ToString(CultureInfo.InvariantCulture));
-        if (s.Eos) a.Add("--eos");
+        if (s.Eos && !s.OnPolicy) a.Add("--eos");
+        if (s.OnPolicy)
+        {
+            Add("--teacher", s.Teacher.Trim());
+            if (s.Samples != TrainingSettings.DefaultSamples) Add("--samples", s.Samples.ToString(CultureInfo.InvariantCulture));
+            if (s.MaxNew != TrainingSettings.DefaultMaxNew) Add("--max-new", s.MaxNew.ToString(CultureInfo.InvariantCulture));
+            if (s.SyncEvery != TrainingSettings.DefaultSyncEvery) Add("--sync-every", s.SyncEvery.ToString(CultureInfo.InvariantCulture));
+        }
         switch (s.Scope)
         {
             case TrainingScope.AllButEmbedding:
@@ -542,7 +572,47 @@ public static class TrainingArguments
         {
             problems.Add("The schedule is cosine, linear or constant.");
         }
+        if (s.OnPolicy)
+        {
+            problems.AddRange(TeacherProblems(s));
+        }
         problems.AddRange(NodeProblems(s));
+        return problems;
+    }
+
+    /// <summary>What is wrong with the on-policy distillation settings of a run with a teacher.</summary>
+    private static List<string> TeacherProblems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        string teacher = s.Teacher.Trim();
+        if (!s.IsLocal)
+        {
+            problems.Add("Learning from a teacher is for runs on this computer for now: a server does not take a teacher.");
+        }
+        else if (!File.Exists(Path.Combine(teacher, "index.json")))
+        {
+            problems.Add($"The teacher {teacher} is not a container (it has no index.json).");
+        }
+        if (s.Samples < 1)
+        {
+            problems.Add("Continuations per prompt must be at least 1.");
+        }
+        if (s.MaxNew < 1)
+        {
+            problems.Add("New tokens per continuation must be at least 1.");
+        }
+        else if (s.MaxNew >= s.SeqLen)
+        {
+            problems.Add($"New tokens per continuation ({s.MaxNew}) must be fewer than the sequence length ({s.SeqLen}), to leave room for the prompt.");
+        }
+        if (s.SyncEvery < 1)
+        {
+            problems.Add("Sync every must be at least 1 step.");
+        }
+        if (List(s.TpLocal).Count > 0)
+        {
+            problems.Add("Learning from a teacher trains on one device: leave Devices empty.");
+        }
         return problems;
     }
 
@@ -605,6 +675,13 @@ public sealed record TrainLogEvent(string Kind, int Step)
     public string? Note { get; init; }
     public string? Checkpoint { get; init; }
     public DateTime? Time { get; init; }
+
+    /// <summary>On a <c>rollout</c> line (on-policy distillation): the mean per-token reverse KL to the teacher of the
+    /// continuations written, their mean length in tokens, and the share of them that ended on their own.</summary>
+    public double? ReverseKl { get; init; }
+
+    public double? MeanLength { get; init; }
+    public double? Stopped { get; init; }
 }
 
 /// <summary>Reads the trainer's log lines.</summary>
@@ -645,6 +722,9 @@ public static class TrainLog
                 Reason = Text(o, "reason"),
                 Note = Text(o, "note"),
                 Checkpoint = Text(o, "checkpoint"),
+                ReverseKl = Number(o, "reverseKl"),
+                MeanLength = Number(o, "meanLength"),
+                Stopped = Number(o, "stopped"),
                 Time = Text(o, "time") is { } t && DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? at : null,
             };
         }
@@ -774,6 +854,13 @@ public sealed class TrainingProgress
     public double? LearningRate { get; private set; }
     public double? GradNorm { get; private set; }
 
+    /// <summary>On-policy distillation: the latest rollout's mean per-token reverse KL to the teacher, the mean
+    /// length of its continuations and the share that ended on their own; null before a rollout.</summary>
+    public double? ReverseKl { get; private set; }
+
+    public double? RolloutMeanLength { get; private set; }
+    public double? RolloutStopped { get; private set; }
+
     /// <summary>Learned tokens a second over the last few steps.</summary>
     public double? TokensPerSecond { get; private set; }
 
@@ -858,6 +945,11 @@ public sealed class TrainingProgress
                 {
                     AddEval(e.Step, scored);
                 }
+                break;
+            case "rollout":
+                ReverseKl = e.ReverseKl ?? ReverseKl;
+                RolloutMeanLength = e.MeanLength ?? RolloutMeanLength;
+                RolloutStopped = e.Stopped ?? RolloutStopped;
                 break;
             case "checkpoint":
                 Checkpoints.Add(new TrainingCheckpoint(e.Step, e.Path ?? "", e.Seconds ?? 0));
@@ -1326,14 +1418,20 @@ public static class TrainingData
         "One file: JSONL of {\"prompt\", \"completion\"} (only the completion is learned; render the prompt with the model's chat template first), " +
         "JSONL of {\"text\"} (every token is learned), or anything else as plain text.";
 
+    /// <summary>The data help for a run with a teacher, whose data files are prompts alone.</summary>
+    public const string PromptsHelp =
+        "With a teacher, each file is JSONL of {\"prompt\"} (render it with the model's chat template first): the model writes its own " +
+        "continuations and the teacher grades every token. A \"completion\" is ignored.";
+
     private const long CountLimitBytes = 256L << 20;
 
     /// <summary>
     /// "128 examples of prompt and completion", "40 lines of text", "plain text, 1.2 MB" —
     /// or what is wrong with the file, as the CLI would find on its first line. Reads the
-    /// file once; one larger than 256 MB is described by its size alone.
+    /// file once; one larger than 256 MB is described by its size alone. With <paramref name="prompts"/> (a run with a
+    /// teacher) the file is read as prompts alone.
     /// </summary>
-    public static string Describe(string path)
+    public static string Describe(string path, bool prompts = false)
     {
         try
         {
@@ -1344,6 +1442,10 @@ public static class TrainingData
             }
             string size = Size(info.Length);
             bool jsonl = path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+            if (!jsonl && prompts)
+            {
+                return "A run with a teacher takes JSONL of {\"prompt\"}: this is not a .jsonl file.";
+            }
             if (!jsonl)
             {
                 return $"Plain text, {size}: cut into windows of the sequence length, every token learned.";
@@ -1370,6 +1472,7 @@ public static class TrainingData
                     using var doc = JsonDocument.Parse(line);
                     var o = doc.RootElement;
                     kind = o.ValueKind != JsonValueKind.Object ? "?"
+                        : prompts ? (o.TryGetProperty("prompt", out var p) && p.ValueKind == JsonValueKind.String ? "prompts" : "?")
                         : o.TryGetProperty("text", out _) ? "text"
                         : o.TryGetProperty("prompt", out _) && o.TryGetProperty("completion", out _) ? "pairs"
                         : "?";
@@ -1383,6 +1486,8 @@ public static class TrainingData
             return kind switch
             {
                 null => "The file is empty.",
+                "prompts" => $"{(examples == 1 ? "1 prompt" : $"{examples:N0} prompts")} ({size}): the model writes the continuations and the teacher grades them.",
+                _ when prompts => "The first line has no \"prompt\": a run with a teacher needs one on each line.",
                 "text" => $"{count} of text ({size}): every token is learned.",
                 "pairs" => $"{count} of prompt and completion ({size}): only the completions are learned.",
                 _ => "The first line has neither \"text\" nor \"prompt\" and \"completion\".",
