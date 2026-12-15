@@ -16,6 +16,17 @@ public sealed class TokenBatch
     public required int Batch { get; init; }
     public required int Seq { get; init; }
 
+    /// <summary>
+    /// On-policy training (<see cref="OnPolicyDistiller"/>): [Batch·Seq] the advantage of each target token, held
+    /// fixed (no gradient flows through it). Null trains on cross-entropy. With it the loss of a target row is the
+    /// importance-weighted policy gradient's surrogate, −A·exp(log π(target) − <see cref="SampleLogprobs"/>).
+    /// </summary>
+    public float[]? Advantages { get; init; }
+
+    /// <summary>[Batch·Seq] the log-probability the sampler gave each target token when it drew it (the behaviour
+    /// policy); required with <see cref="Advantages"/>.</summary>
+    public float[]? SampleLogprobs { get; init; }
+
     public int TargetCount => Targets.Count(t => t >= 0);
 }
 
@@ -460,6 +471,13 @@ public sealed partial class TrainableModel : IDisposable
 
     // ── head and loss ────────────────────────────────────────────────────
 
+    /// <summary>|log r| = |log π_θ − log π_sampler| over the policy-gradient rows scored since the last
+    /// <see cref="ResetPolicyLogRatios"/>: how far the sampler's log-probabilities are from the trainer's (0 when the
+    /// sampler holds the weights trained and computes as the trainer does).</summary>
+    public (double SumAbs, double MaxAbs, int Count) PolicyLogRatios { get; private set; }
+
+    public void ResetPolicyLogRatios() => PolicyLogRatios = default;
+
     /// <summary>The logits of every row: for checking against inference, not for training.</summary>
     public float[] Logits(TokenBatch batch)
     {
@@ -482,13 +500,20 @@ public sealed partial class TrainableModel : IDisposable
     /// The mean next-token loss over the batch's target positions, each weighted by
     /// <paramref name="rowWeight"/> (1 / the step's target count for an exact mean
     /// over micro-batches). With <paramref name="backward"/> the gradients of every
-    /// trained weight are added to; the returned value is Σ weight·loss.
+    /// trained weight are added to; the returned value is Σ weight·loss. The loss is
+    /// cross-entropy, or with <see cref="TokenBatch.Advantages"/> the policy-gradient
+    /// surrogate (see <see cref="PolicyRowWeights"/>).
     /// </summary>
     public double Step(TokenBatch batch, float rowWeight, bool backward)
     {
         var o = _plan.Output!;
         var rows = new List<int>();
         var targets = new List<int>();
+        if ((batch.Advantages is null) != (batch.SampleLogprobs is null) ||
+            (batch.Advantages is { } a && (a.Length != batch.Targets.Length || batch.SampleLogprobs!.Length != batch.Targets.Length)))
+        {
+            throw new ArgumentException("advantages and sample log-probabilities come together, one per position");
+        }
         for (int i = 0; i < batch.Targets.Length; i++)
         {
             if (batch.Targets[i] >= 0)
@@ -501,6 +526,8 @@ public sealed partial class TrainableModel : IDisposable
                 targets.Add(batch.Targets[i]);
             }
         }
+        float[]? advantages = batch.Advantages is { } adv ? rows.Select(i => adv[i]).ToArray() : null;
+        float[]? sampled = batch.SampleLogprobs is { } lp ? rows.Select(i => lp[i]).ToArray() : null;
         if (rows.Count == 0)
         {
             return 0;
@@ -510,7 +537,8 @@ public sealed partial class TrainableModel : IDisposable
         using var pick = _b.Indices(rows.ToArray());
         var selected = Ops.Rows(tape, hidden, pick);
         var head = W(o.Projection, o.StoredRows, o.HiddenSize);
-        var (loss, dSelected) = HeadLoss(selected.Value, head, o, targets.ToArray(), rowWeight, backward && (selected.RequiresGrad || head.RequiresGrad));
+        var (loss, dSelected) = HeadLoss(selected.Value, head, o, targets.ToArray(), rowWeight, backward && (selected.RequiresGrad || head.RequiresGrad),
+            advantages, sampled);
         if (backward && dSelected is not null && selected.RequiresGrad)
         {
             tape.Backward(selected, rootGrad: dSelected);
@@ -524,7 +552,8 @@ public sealed partial class TrainableModel : IDisposable
     /// logits never exist at once. With <paramref name="grad"/> the head's weight
     /// gradient is added here and the gradient on the hidden rows is returned.
     /// </summary>
-    private (double Loss, Tensor? DHidden) HeadLoss(Tensor hidden, Var head, OutputOp o, int[] targets, float rowWeight, bool grad)
+    private (double Loss, Tensor? DHidden) HeadLoss(Tensor hidden, Var head, OutputOp o, int[] targets, float rowWeight, bool grad,
+        float[]? advantages = null, float[]? sampled = null)
     {
         int n = hidden.Rows;
         int d = hidden.Cols;
@@ -547,10 +576,37 @@ public sealed partial class TrainableModel : IDisposable
             }
             using var t = _b.Indices(targets.AsSpan(r0, cn));
             using var w = _b.Alloc(cn, 1);
-            _b.Fill(w, rowWeight);
             using var loss = _b.Alloc(cn, 1);
-            _b.CrossEntropy(logits, t, w, loss);
-            total += _b.Sum(loss) * rowWeight;
+            if (advantages is null)
+            {
+                _b.Fill(w, rowWeight);
+                _b.CrossEntropy(logits, t, w, loss);
+                total += _b.Sum(loss) * rowWeight;
+            }
+            else
+            {
+                // The trainer's own log-probability of each target first (cross-entropy on a copy, weight 1), then
+                // each row's weight from it, then cross-entropy again for the gradient at those weights.
+                using (var probe = _b.Alloc(cn, vocab))
+                {
+                    _b.Copy(logits, probe);
+                    _b.Fill(w, 1f);
+                    _b.CrossEntropy(probe, t, w, loss);
+                }
+                var nll = loss.ToArray();
+                var (weights, rowsLoss) = PolicyRowWeights(nll, advantages.AsSpan(r0, cn), sampled!.AsSpan(r0, cn), rowWeight);
+                for (int i = 0; i < cn; i++)
+                {
+                    double logRatio = Math.Abs(-(double)nll[i] - sampled[r0 + i]);
+                    PolicyLogRatios = (PolicyLogRatios.SumAbs + logRatio, Math.Max(PolicyLogRatios.MaxAbs, logRatio), PolicyLogRatios.Count + 1);
+                }
+                total += rowsLoss;
+                if (grad)
+                {
+                    _b.Upload(w, weights);
+                    _b.CrossEntropy(logits, t, w, loss);
+                }
+            }
             if (grad)
             {
                 // logits now holds the gradient on the (capped) logits.
@@ -569,6 +625,29 @@ public sealed partial class TrainableModel : IDisposable
             capped?.Dispose();
         }
         return (total, dHidden);
+    }
+
+    /// <summary>
+    /// The importance-weighted policy gradient over a chunk of target rows (the "importance_sampling" loss of on-policy
+    /// distillation, Lu et al. 2025). For row t with the trainer's log-probability ℓ_t = −<paramref name="nll"/>[t] of
+    /// its target, the sampler's s_t and the advantage A_t (fixed): ratio r_t = exp(ℓ_t − s_t), loss_t = −c·A_t·r_t with
+    /// c = <paramref name="rowWeight"/>. Its derivative in ℓ_t is −c·A_t·r_t, and ℓ_t = −CE_t, so the gradient on the
+    /// logits is cross-entropy's at row weight c·A_t·r_t: the weights returned. Sampled from the weights being
+    /// trained, r_t = 1 and the gradient is −c·A_t·∇ℓ_t, the plain policy gradient.
+    /// </summary>
+    internal static (float[] Weights, double Loss) PolicyRowWeights(ReadOnlySpan<float> nll, ReadOnlySpan<float> advantages,
+        ReadOnlySpan<float> sampled, float rowWeight)
+    {
+        var weights = new float[nll.Length];
+        double loss = 0;
+        for (int i = 0; i < nll.Length; i++)
+        {
+            double ratio = Math.Exp(-(double)nll[i] - sampled[i]);
+            double w = (double)rowWeight * advantages[i] * ratio;
+            weights[i] = (float)w;
+            loss -= w;
+        }
+        return (weights, loss);
     }
 
     public void Dispose()
