@@ -176,6 +176,99 @@ public sealed class SweImproveTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// A teacher: the model under test never edits; the teacher model resolves the task once, and its replies are
+    /// what the LoRA run is given. The scripted server refuses the run itself, so no adapter is loaded.
+    /// </summary>
+    [Fact]
+    public async Task A_teachers_passed_attempt_is_the_lora_runs_training_data()
+    {
+        string tasks = FindUp(Path.Combine("benchmarks", "swe"));
+        string fix = File.ReadAllText(Path.Combine(tasks, "business-days", "solution", "src", "BusinessDays.cs"));
+        int teacherConversations = 0;
+        string? data = null;
+        var app = WebApplication.CreateBuilder().Build();
+        app.MapPut("/amql/adapter-runs/{name}/input/{file}", async (HttpContext ctx, string file) =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body);
+            string text = await reader.ReadToEndAsync();
+            if (file == "data.jsonl") data = text;
+            return Results.Ok();
+        });
+        app.MapPost("/amql/adapter-runs/{name}", () => Results.BadRequest("no training here"));
+        app.MapPost("/v1/chat/completions", async (HttpContext ctx) =>
+        {
+            var body = (await JsonNode.ParseAsync(ctx.Request.Body))!.AsObject();
+            var messages = body["messages"]!.AsArray();
+            string system = (string?)messages[0]!["content"] ?? "";
+            JsonObject message;
+            if (system.StartsWith("You improve a coding agent", StringComparison.Ordinal))
+            {
+                message = new JsonObject { ["role"] = "assistant", ["content"] = new JsonObject { ["analysis"] = "none" }.ToJsonString() };
+            }
+            else if ((string?)body["model"] == "teacher" && !messages.Any(m => (string?)m!["role"] == "tool"))
+            {
+                Interlocked.Increment(ref teacherConversations);
+                message = new JsonObject
+                {
+                    ["role"] = "assistant", ["content"] = "",
+                    ["tool_calls"] = new JsonArray(new JsonObject
+                    {
+                        ["id"] = "c1", ["type"] = "function",
+                        ["function"] = new JsonObject
+                        {
+                            ["name"] = "create_file",
+                            ["arguments"] = new JsonObject { ["path"] = "src/BusinessDays.cs", ["content"] = fix, ["overwrite"] = true }.ToJsonString(),
+                        },
+                    }),
+                };
+            }
+            else
+            {
+                message = new JsonObject { ["role"] = "assistant", ["content"] = "I think it is fine." };
+            }
+            return Results.Json(new JsonObject
+            {
+                ["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["message"] = message, ["finish_reason"] = "stop" }),
+                ["usage"] = new JsonObject { ["prompt_tokens"] = 1, ["completion_tokens"] = 1 },
+            });
+        });
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        string url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        try
+        {
+            string outDir = Path.Combine(_work.Path, "out");
+            string[] args = ["--endpoint", url + "/v1", "--model", "m", "--tasks", tasks, "--task", "business-days", "--rounds", "3",
+                "--improve", "playbook,lora", "--teacher-endpoint", url + "/v1", "--teacher-model", "teacher", "--out", outDir, "--quiet"];
+            int exit = await Task.Run(() => SweImprove.Run(args, Option, Has));
+            Assert.Equal(1, exit);
+            var rounds = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "improve.json")))!["rounds"]!.AsArray();
+            Assert.True((bool?)rounds[0]!["teacher"]![0]!["Resolved"] ?? (bool?)rounds[0]!["teacher"]![0]!["resolved"]);
+            Assert.Null(rounds[1]!["teacher"]);
+            Assert.Equal(1, teacherConversations);
+            Assert.NotNull(data);
+            Assert.Contains("create_file", data);
+            Assert.Contains("business-days", data);
+            Assert.True(File.Exists(Path.Combine(outDir, "teacher", "business-days", "messages.json")));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public void A_teacher_needs_a_model_and_the_lora_kind()
+    {
+        string tasks = FindUp(Path.Combine("benchmarks", "swe"));
+        Assert.Contains("--teacher-model", Assert.ThrowsAny<Exception>(() =>
+            SweImprove.Run(["--teacher-endpoint", "http://x/v1", "--tasks", tasks], Option, Has)).Message);
+        Assert.Contains("lora", Assert.ThrowsAny<Exception>(() =>
+            SweImprove.Run(["--teacher-endpoint", "http://x/v1", "--teacher-model", "t", "--tasks", tasks], Option, Has)).Message);
+    }
+
     [Fact]
     public void An_unknown_improvement_kind_is_refused()
     {

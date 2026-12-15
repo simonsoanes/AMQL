@@ -122,6 +122,11 @@ Each round runs every task (`--failing-only`: only those not yet passed) and gra
 While any task fails, an **improver** model is shown the failures and changes what the next round runs with.
 The loop ends when every task passes in one round (exit 0) or after `--rounds` (default 10; exit 1).
 
+- **A teacher.** `--teacher-endpoint` and `--teacher-model` (key: `--teacher-key`, else `AMQL_TEACHER_KEY`) name
+  another, usually larger, model. After a round it attempts, once, each task the model under test has not
+  resolved, with the same tools and no playbook. An attempt of its that passes the hidden tests is training data
+  for the LoRA (`--improve` must include `lora`), exactly as the model's own passed attempts are; one that fails
+  is not used. Its attempts are kept under `teacher/` and in `improve.json`.
 - **The improver.** By default the model under test, on the same endpoint and key: the model improves itself.
   `--improver-endpoint`, `--improver-model` and `--improver-key` (else `AMQL_IMPROVER_KEY`, else
   `OPENAI_API_KEY`) name any OpenAI-compatible model instead. It gets the current playbook, the score, and per

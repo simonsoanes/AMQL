@@ -3608,6 +3608,8 @@ internal static partial class Program
                               [--rounds 10] [--improve playbook[,entail][,lora]]
                               [--improver-endpoint <url/v1>] [--improver-model <id>]
                               [--improver-key <key>] [--improver-max-tokens 8192]
+                              [--teacher-endpoint <url/v1> --teacher-model <id>
+                               [--teacher-key <key>] [--teacher-max-tokens 16384] [--teacher-effort <e>]]
                               [--playbook <file>] [--failing-only] [--continue]
                               [--entail-reference docs/entail-language.md]
                               [--lora-arguments "--rank 8 --steps 40 --keep-best"]

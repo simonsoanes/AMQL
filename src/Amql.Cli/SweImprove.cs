@@ -275,6 +275,7 @@ public static class SweImprove
 
     // swe-bench improve --endpoint <url/v1> [--model m] [--api-key k] [--rounds 10] [--improve playbook,entail,lora]
     //   [--improver-endpoint <url/v1>] [--improver-model m] [--improver-key k] [--improver-max-tokens 8192]
+    //   [--teacher-endpoint <url/v1> --teacher-model m [--teacher-key k] [--teacher-max-tokens 16384] [--teacher-effort e]]
     //   [--playbook <file>] [--failing-only] [--continue] [--entail-reference <file>] [--lora-arguments "--rank 8 …"]
     //   [--staged [--item-turns 30] [--max-items 12] [--candidates 1]]
     //   and every swe-bench run option (--tasks, --task, --effort/--no-think, --max-tokens, --temperature, --out, --quiet, …)
@@ -298,6 +299,21 @@ public static class SweImprove
         string? improverKey = option(args, "--improver-key")
             ?? (external ? Environment.GetEnvironmentVariable("AMQL_IMPROVER_KEY") ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY") : key);
         int improverTokens = int.Parse(option(args, "--improver-max-tokens") ?? "8192", CultureInfo.InvariantCulture);
+        // A teacher: another model that attempts what the model under test failed; what it resolves is LoRA training data.
+        string? teacherEndpoint = option(args, "--teacher-endpoint")?.TrimEnd('/');
+        string? teacherModel = option(args, "--teacher-model");
+        string? teacherKey = option(args, "--teacher-key") ?? Environment.GetEnvironmentVariable("AMQL_TEACHER_KEY");
+        if (teacherEndpoint is null != teacherModel is null)
+        {
+            throw new CliException("a teacher takes both --teacher-endpoint <url/v1> and --teacher-model <name>");
+        }
+        if (teacherEndpoint is not null && !kinds.Contains("lora"))
+        {
+            throw new CliException("a teacher's passed attempts train a LoRA: add lora to --improve");
+        }
+        var teacherSampling = teacherEndpoint is null ? null : SweBench.Sampling(
+            [.. new[] { "--max-tokens", option(args, "--teacher-max-tokens") ?? "16384" },
+             .. (option(args, "--teacher-effort") is { } te ? new[] { "--effort", te } : [])], option, has);
         string playbook = option(args, "--playbook") is { } pb ? File.ReadAllText(pb) : "";
         bool failingOnly = has(args, "--failing-only");
         bool resume = has(args, "--continue");
@@ -318,6 +334,8 @@ public static class SweImprove
 
         using var subject = Client(key, TimeSpan.FromMinutes(20));
         using var improverHttp = Client(improverKey, TimeSpan.FromMinutes(30));
+        using var teacherHttp = Client(teacherKey, TimeSpan.FromMinutes(30));
+        var taught = new HashSet<string>(StringComparer.Ordinal);
         var server = kinds.Overlaps(["entail", "lora"]) ? new AdapterServer(subject, endpoint, model, Console.WriteLine) : null;
         string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
 
@@ -424,6 +442,25 @@ public static class SweImprove
             if (round == rounds)
             {
                 break;
+            }
+
+            // ── teach: the teacher attempts, once, each task the model has not resolved ──
+            if (teacherEndpoint is not null)
+            {
+                foreach (var task in tasks.Where(t => !passed.ContainsKey(t.Id) && taught.Add(t.Id)))
+                {
+                    Console.WriteLine($"teacher {teacherModel}: {task.Id}");
+                    var contexts = new List<(JsonArray Messages, JsonArray Tools)>();
+                    var r = SweBench.Attempt(teacherHttp, teacherEndpoint, teacherModel!, task, teacherSampling!, Path.Combine(outDir, "teacher"),
+                        quiet ? _ => { } : Console.WriteLine, attemptOptions with { Playbook = "", Transcript = (m, t) => contexts.Add((m, t)) });
+                    Console.WriteLine($"  {(r.Resolved ? "RESOLVED" : "unresolved")}  fail_to_pass {r.FailToPassPassed}/{r.FailToPass}, " +
+                                      $"pass_to_pass {r.PassToPassPassed}/{r.PassToPass}, {r.Turns} turns{(r.Error is null ? "" : $"; {r.Error}")}");
+                    (entry["teacher"] as JsonArray ?? (JsonArray)(entry["teacher"] = new JsonArray())).Add(JsonSerializer.SerializeToNode(r));
+                    if (r.Resolved && contexts.Count > 0)
+                    {
+                        successes[task.Id] = contexts;
+                    }
+                }
             }
 
             // ── improve ──
@@ -656,7 +693,7 @@ public static class SweImprove
             string text = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             try
             {
-                return (string?)JsonNode.Parse(text)?["error"]?["message"] ?? text;
+                return JsonNode.Parse(text) is JsonObject o && o["error"] is JsonObject error ? (string?)error["message"] ?? text : text;
             }
             catch (JsonException)
             {
