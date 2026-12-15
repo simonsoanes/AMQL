@@ -313,7 +313,7 @@ public static class SweImprove
         }
         var teacherSampling = teacherEndpoint is null ? null : SweBench.Sampling(
             [.. new[] { "--max-tokens", option(args, "--teacher-max-tokens") ?? "16384" },
-             .. (option(args, "--teacher-effort") is { } te ? new[] { "--effort", te } : [])], option, has);
+             .. (option(args, "--teacher-effort") is { } te ? new[] { "--effort", te } : []), "--stream"], option, has);
         string playbook = option(args, "--playbook") is { } pb ? File.ReadAllText(pb) : "";
         bool failingOnly = has(args, "--failing-only");
         bool resume = has(args, "--continue");

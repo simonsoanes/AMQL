@@ -186,6 +186,7 @@ public sealed class SweImproveTests : IDisposable
         string tasks = FindUp(Path.Combine("benchmarks", "swe"));
         string fix = File.ReadAllText(Path.Combine(tasks, "business-days", "solution", "src", "BusinessDays.cs"));
         int teacherConversations = 0;
+        int streamed = 0;
         string? data = null;
         var app = WebApplication.CreateBuilder().Build();
         app.MapPut("/amql/adapter-runs/{name}/input/{file}", async (HttpContext ctx, string file) =>
@@ -227,6 +228,44 @@ public sealed class SweImproveTests : IDisposable
             {
                 message = new JsonObject { ["role"] = "assistant", ["content"] = "I think it is fine." };
             }
+            if (body["stream"]?.GetValue<bool>() == true)
+            {
+                // The teacher is asked for a stream: the same message in pieces, a call's arguments split in two.
+                Interlocked.Increment(ref streamed);
+                var chunks = new List<JsonObject>();
+                if (message["tool_calls"] is JsonArray calls)
+                {
+                    string arguments = (string)calls[0]!["function"]!["arguments"]!;
+                    JsonObject Piece(string? id, string? name, string text) => new()
+                    {
+                        ["tool_calls"] = new JsonArray(new JsonObject
+                        {
+                            ["index"] = 0, ["id"] = id, ["function"] = new JsonObject { ["name"] = name, ["arguments"] = text },
+                        }),
+                    };
+                    chunks.Add(new JsonObject { ["reasoning_content"] = "I will write the file." });
+                    chunks.Add(Piece("c1", "create_file", arguments[..(arguments.Length / 2)]));
+                    chunks.Add(Piece(null, null, arguments[(arguments.Length / 2)..]));
+                }
+                else
+                {
+                    chunks.Add(new JsonObject { ["content"] = (string?)message["content"] });
+                }
+                ctx.Response.ContentType = "text/event-stream";
+                foreach (var delta in chunks)
+                {
+                    await ctx.Response.WriteAsync("data: " + new JsonObject
+                    {
+                        ["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["delta"] = delta }),
+                    }.ToJsonString() + "\n\n");
+                }
+                await ctx.Response.WriteAsync("data: " + new JsonObject
+                {
+                    ["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["delta"] = new JsonObject(), ["finish_reason"] = "stop" }),
+                    ["usage"] = new JsonObject { ["prompt_tokens"] = 1, ["completion_tokens"] = 1 },
+                }.ToJsonString() + "\n\ndata: [DONE]\n\n");
+                return Results.Empty;
+            }
             return Results.Json(new JsonObject
             {
                 ["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["message"] = message, ["finish_reason"] = "stop" }),
@@ -247,6 +286,7 @@ public sealed class SweImproveTests : IDisposable
             Assert.True((bool?)rounds[0]!["teacher"]![0]!["Resolved"] ?? (bool?)rounds[0]!["teacher"]![0]!["resolved"]);
             Assert.Null(rounds[1]!["teacher"]);
             Assert.Equal(1, teacherConversations);
+            Assert.True(streamed >= 2, "the teacher is asked for streamed replies");
             Assert.NotNull(data);
             Assert.Contains("create_file", data);
             Assert.Contains("business-days", data);

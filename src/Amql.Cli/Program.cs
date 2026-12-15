@@ -3602,6 +3602,7 @@ internal static partial class Program
               amql-cli swe-bench run --endpoint <url/v1> [--model <id>] [--tasks benchmarks/swe]
                               [--task a,b] [--attempts 1] [--effort low | --no-think]
                               [--max-tokens 4096] [--temperature 0] [--out <dir>] [--quiet]
+                              [--api-key <key>] [--stream]
                               [--check-before-finish] [--seen-values] [--playbook <file>]
                               [--staged [--item-turns 30] [--max-items 12] [--candidates 1]]
               amql-cli swe-bench improve --endpoint <url/v1> [--model <id>] [--api-key <key>]

@@ -107,8 +107,22 @@ internal static class SweBench
 
     internal static JsonObject Complete(HttpClient http, string endpoint, JsonObject body, out long promptTokens, out long completionTokens)
     {
-        using var response = http.PostAsync($"{endpoint}/chat/completions",
-            new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+        bool stream = body["stream"]?.GetValue<bool>() == true;
+        if (stream)
+        {
+            body["stream_options"] = new JsonObject { ["include_usage"] = true };
+        }
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{endpoint}/chat/completions")
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+        };
+        using var response = http.SendAsync(request, stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead)
+            .GetAwaiter().GetResult();
+        if (stream && response.IsSuccessStatusCode && response.Content.Headers.ContentType?.MediaType == "text/event-stream")
+        {
+            using var reader = new StreamReader(response.Content.ReadAsStream(), Encoding.UTF8);
+            return ReadStream(reader, out promptTokens, out completionTokens);
+        }
         string text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         if (!response.IsSuccessStatusCode)
         {
@@ -120,6 +134,71 @@ internal static class SweBench
         var message = root["choices"]![0]!["message"]!.AsObject();
         // Kept beside the message: an empty reply that ran out of tokens (all of them thinking) is not an idle one.
         message["finish_reason"] = (string?)root["choices"]![0]!["finish_reason"];
+        return message;
+    }
+
+    /// <summary>
+    /// A streamed reply (server-sent events) put together as the message a plain reply carries: the text, the
+    /// reasoning, the calls (each one's argument text arrives in pieces, by index), the finish reason and the usage.
+    /// A stream is what keeps a long reply alive through a gateway that gives up on a silent connection.
+    /// </summary>
+    public static JsonObject ReadStream(TextReader reader, out long promptTokens, out long completionTokens)
+    {
+        promptTokens = completionTokens = 0;
+        var content = new StringBuilder();
+        var reasoning = new StringBuilder();
+        var calls = new SortedDictionary<int, (string? Id, string? Name, StringBuilder Arguments)>();
+        string? finish = null;
+        while (reader.ReadLine() is { } line)
+        {
+            if (!line.StartsWith("data:", StringComparison.Ordinal) || line.AsSpan(5).Trim() is "[DONE]")
+            {
+                continue;
+            }
+            var chunk = JsonNode.Parse(line[5..]);
+            if (chunk?["error"] is { } error)
+            {
+                throw new HttpRequestException($"the stream ended in an error: {Clip(error.ToJsonString(), 300)}");
+            }
+            if (chunk?["usage"] is JsonObject usage)
+            {
+                promptTokens = usage["prompt_tokens"]?.GetValue<long>() ?? promptTokens;
+                completionTokens = usage["completion_tokens"]?.GetValue<long>() ?? completionTokens;
+            }
+            if (chunk?["choices"] is not JsonArray { Count: > 0 } choices || choices[0] is not JsonObject choice)
+            {
+                continue;
+            }
+            finish = (string?)choice["finish_reason"] ?? finish;
+            if (choice["delta"] is not JsonObject delta)
+            {
+                continue;
+            }
+            content.Append((string?)delta["content"]);
+            reasoning.Append((string?)delta["reasoning_content"]);
+            foreach (var call in delta["tool_calls"] as JsonArray ?? [])
+            {
+                int index = call?["index"]?.GetValue<int>() ?? calls.Count;
+                var entry = calls.TryGetValue(index, out var have) ? have : (null, null, new StringBuilder());
+                entry.Id = (string?)call?["id"] ?? entry.Id;
+                entry.Name = (string?)call?["function"]?["name"] ?? entry.Name;
+                entry.Arguments.Append((string?)call?["function"]?["arguments"]);
+                calls[index] = entry;
+            }
+        }
+        var message = new JsonObject { ["role"] = "assistant", ["content"] = content.ToString(), ["finish_reason"] = finish };
+        if (reasoning.Length > 0)
+        {
+            message["reasoning_content"] = reasoning.ToString();
+        }
+        if (calls.Count > 0)
+        {
+            message["tool_calls"] = new JsonArray(calls.Values.Select(c => (JsonNode?)new JsonObject
+            {
+                ["id"] = c.Id, ["type"] = "function",
+                ["function"] = new JsonObject { ["name"] = c.Name, ["arguments"] = c.Arguments.ToString() },
+            }).ToArray());
+        }
         return message;
     }
 
@@ -386,6 +465,11 @@ internal static class SweBench
         }
         // amql-server's check-before-finish rule, for this toolset: after an edit, the turn may not end
         // (no call, or report_completion) before a build or a test run. Other servers ignore the field.
+        if (has(args, "--stream"))
+        {
+            // Replies arrive as a stream and are put together here: for an endpoint behind a gateway with a time limit.
+            sampling["stream"] = true;
+        }
         if (has(args, "--check-before-finish"))
         {
             sampling["check_before_finish"] = CheckBeforeFinish;
