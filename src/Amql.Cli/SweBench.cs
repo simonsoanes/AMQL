@@ -285,6 +285,12 @@ internal static class SweBench
                 var (found, _) = ToolEval.ExtractCalls(reply);
                 string content = reply["content"]?.GetValue<string>() ?? "";
                 var assistant = new JsonObject { ["role"] = "assistant", ["content"] = content };
+                // The reasoning goes back with the turn it belongs to: what the model worked out is otherwise lost to its
+                // next step, and a history of turns without reasoning shows it turns that do not reason.
+                if ((string?)reply["reasoning_content"] is { Length: > 0 } reasoning)
+                {
+                    assistant["reasoning_content"] = reasoning;
+                }
                 if (found.Count == 0 || tools.Count == 0)
                 {
                     idle++;

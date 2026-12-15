@@ -187,6 +187,7 @@ public sealed class SweImproveTests : IDisposable
         string fix = File.ReadAllText(Path.Combine(tasks, "business-days", "solution", "src", "BusinessDays.cs"));
         int teacherConversations = 0;
         int streamed = 0;
+        int reasoningReturned = 0;
         string? data = null;
         var app = WebApplication.CreateBuilder().Build();
         app.MapPut("/amql/adapter-runs/{name}/input/{file}", async (HttpContext ctx, string file) =>
@@ -202,6 +203,10 @@ public sealed class SweImproveTests : IDisposable
             var body = (await JsonNode.ParseAsync(ctx.Request.Body))!.AsObject();
             var messages = body["messages"]!.AsArray();
             string system = (string?)messages[0]!["content"] ?? "";
+            if ((string?)body["model"] == "teacher" && messages.Any(m => (string?)m!["reasoning_content"] == "I will write the file."))
+            {
+                Interlocked.Increment(ref reasoningReturned);
+            }
             JsonObject message;
             if (system.StartsWith("You improve a coding agent", StringComparison.Ordinal))
             {
@@ -292,6 +297,9 @@ public sealed class SweImproveTests : IDisposable
             Assert.Contains("create_file", data);
             Assert.Contains("business-days", data);
             Assert.True(File.Exists(Path.Combine(outDir, "teacher", "business-days", "messages.json")));
+            // The reasoning stays on the turn it came with: sent back on the next request, and kept in the transcript.
+            Assert.True(reasoningReturned >= 1, "the reasoning goes back with its turn");
+            Assert.Contains("I will write the file.", File.ReadAllText(Path.Combine(outDir, "teacher", "business-days", "messages.json")));
         }
         finally
         {
