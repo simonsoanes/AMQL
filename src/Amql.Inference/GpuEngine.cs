@@ -1203,13 +1203,31 @@ public sealed partial class GpuEngine : IDisposable
     /// Every path (prompt, decode, batch, verify, drafter) writes and reads the
     /// same rows, so a reply does not depend on which path ran it, but it
     /// differs from f32's.</summary>
-    public static string RequestedKvFormat { get; set; } =
-        Environment.GetEnvironmentVariable("AMQL_KV_FORMAT")?.Trim().ToLowerInvariant() switch
-        {
-            "nvfp4" or "fp4" => "nvfp4",
-            "f32" or "fp32" => "f32",
-            _ => "fp16",
-        };
+    public static string RequestedKvFormat
+    {
+        get => _askedKvFormat ?? "fp16";
+        set => _askedKvFormat = value;
+    }
+
+    // Null until somebody asks (the variable, or a caller that sets the property).
+    private static string? _askedKvFormat = Environment.GetEnvironmentVariable("AMQL_KV_FORMAT")?.Trim().ToLowerInvariant() switch
+    {
+        "nvfp4" or "fp4" => "nvfp4",
+        "f32" or "fp32" => "f32",
+        "fp16" or "f16" => "fp16",
+        _ => null,
+    };
+
+    /// <summary>Whether a KV format was asked for (<c>AMQL_KV_FORMAT</c>, <c>--kv-format</c>); otherwise an engine
+    /// stores the one its container was tuned with, and FP16 where the container records none.</summary>
+    public static bool KvFormatAsked => _askedKvFormat is not null;
+
+    /// <summary>The format an engine stores: a cluster's plan first, then what was asked for, then the format the
+    /// container was tuned with, then FP16.</summary>
+    public static string ResolveKvFormat(string? planned, string? asked, string? tuned) => planned ?? asked ?? tuned ?? "fp16";
+
+    /// <summary>The format engines over this plan store on this process's settings (no cluster plan).</summary>
+    public static string KvFormatFor(ComponentOpPlan plan) => ResolveKvFormat(null, _askedKvFormat, plan.KvFormat);
 
     /// <summary>The KV format this engine stores: <c>"f32"</c>, <c>"fp16"</c> or <c>"nvfp4"</c>.</summary>
     public string KvFormat => _kvAllF16 ? "fp16" : _kvFp4 ? "nvfp4" : "f32";
@@ -1229,7 +1247,7 @@ public sealed partial class GpuEngine : IDisposable
     {
         var heads = _layers.Select(l => l.Plan.Attention).Append(_mtp?.Layer?.Plan.Attention).OfType<AttentionOp>().ToList();
         // A distributed model's nodes store the format the coordinator planned for, whatever each process asks.
-        string requested = _shard?.Plan.KvFormat ?? RequestedKvFormat;
+        string requested = ResolveKvFormat(_shard?.Plan.KvFormat, _askedKvFormat, _plan.KvFormat);
         if (_shard is not null)
         {
             heads = _shard.Full.Layers.Select(l => l.Attention).OfType<AttentionOp>().ToList();   // every node refuses alike

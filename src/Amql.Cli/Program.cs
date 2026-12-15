@@ -2254,6 +2254,12 @@ internal static partial class Program
             Rounding = rounding,
             CalibrationText = calibration is null ? null : ReadText(calibration),
             CalibrateWith = OptionValue(args, "--calibrate-with"),
+            KvFormat = OptionValue(args, "--kv-format")?.Trim().ToLowerInvariant() switch
+            {
+                null => null,
+                "nvfp4" or "fp16" or "f32" => OptionValue(args, "--kv-format")!.Trim().ToLowerInvariant(),
+                var other => throw new CliException($"--kv-format records nvfp4, fp16 or f32, not '{other}'"),
+            },
             Embedding = HasOption(args, "--embedding"),
             CalibrationTokens = IntOption(args, "--calibration-tokens", 32768),
             SequenceTokens = IntOption(args, "--sequence-tokens", 1024),

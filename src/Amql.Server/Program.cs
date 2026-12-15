@@ -509,7 +509,9 @@ for (int i = 0; i < args.Length; i++)
                                 2 or 3 also the copy draft's rivals (the drafter's draft, another occurrence),
                                 each on a copy of the reply's state; pauses itself when the extra rows do not
                                 win tokens (AMQL_DRAFT_BRANCHES)
-                  --kv-format F fp16 (the default) stores the GPU engine's KV cache as FP16: half f32's memory, a
+                  --kv-format F how the GPU engine stores its KV cache. Without it a model uses the format its
+                                container records it was tuned with ("kv_format" in the index's quantisation
+                                record), and fp16 where it records none. fp16 stores the cache as FP16: half f32's memory, a
                                 little faster decode at long contexts, and no measurable difference on Qwen 3.5 4B.
                                 f32 keeps the values as computed. nvfp4 (E2M1 values, an E4M3 scale per 16, an f32
                                 scale per head) takes ~7x less memory a token than f32, with replies that differ

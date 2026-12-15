@@ -853,10 +853,11 @@ public sealed partial class GpuEngine
     private DepthSequence NewDepthSequence(int capacity)
     {
         var vd = _visits!;
-        int format = KvFormatCode(RequestedKvFormat);
+        string asked = ResolveKvFormat(null, _askedKvFormat, _plan.KvFormat);
+        int format = KvFormatCode(asked);
         if (format != KvF32 && vd.Layers.Any(l => l.HeadDim % 16 != 0))
         {
-            KvFormatRefusal = $"{RequestedKvFormat.ToUpperInvariant()} KV needs heads a multiple of 16 wide";
+            KvFormatRefusal = $"{asked.ToUpperInvariant()} KV needs heads a multiple of 16 wide";
             format = KvF32;
         }
         var s = new DepthSequence { Slots = new DepthSlot[vd.SlotLayer.Length], Format = format, Capacity = capacity };

@@ -12,6 +12,23 @@ namespace Amql.Inference;
 /// </summary>
 public static partial class Planner
 {
+    /// <summary>
+    /// The KV cache format a container records as the one it was tuned with: <c>kv_format</c> in its index's
+    /// <c>quantisation</c> record (<c>"fp16"</c>, <c>"f32"</c> or <c>"nvfp4"</c>). Null when it records none or
+    /// one this build does not know.
+    /// </summary>
+    public static string? TunedKvFormat(Vindex3Index index) =>
+        index.Extra is { } extra && extra.TryGetValue("quantisation", out var q) && q.ValueKind == System.Text.Json.JsonValueKind.Object
+            && q.TryGetProperty("kv_format", out var f) && f.ValueKind == System.Text.Json.JsonValueKind.String
+            ? f.GetString()!.Trim().ToLowerInvariant() switch
+            {
+                "nvfp4" or "fp4" => "nvfp4",
+                "fp16" or "f16" => "fp16",
+                "f32" or "fp32" => "f32",
+                _ => null,
+            }
+            : null;
+
     public static ComponentOpPlan Plan(Vindex3Container container, string componentId, OperandStore store)
     {
         var plan = PlanStack(container, componentId, store);
@@ -142,6 +159,7 @@ public static partial class Planner
         return new ComponentOpPlan
         {
             ComponentId = componentId,
+            KvFormat = TunedKvFormat(container.Index),
             Embedding = BuildEmbedding(store, embedObj, surface, component.HiddenSize),
             Layers = layers,
             FinalNorm = finalMixer is not null

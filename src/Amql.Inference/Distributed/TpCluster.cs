@@ -30,7 +30,8 @@ public sealed class TpClusterOptions
 
     public long ReserveBytes { get; init; } = 3L << 29;
 
-    /// <summary>The KV format every node stores; null is <see cref="GpuEngine.RequestedKvFormat"/>.</summary>
+    /// <summary>The KV format every node stores; null is the one asked for, else the one the container was tuned with
+    /// (<see cref="GpuEngine.KvFormatFor"/>).</summary>
     public string? KvFormat { get; init; }
 
     /// <summary>Sequences planned for at the planned context each.</summary>
@@ -447,7 +448,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         {
             PlannedContext = plannedContext,
             PlannedSequences = Math.Max(1, options.PlannedSequences),
-            KvFormat = options.KvFormat ?? GpuEngine.RequestedKvFormat,
+            KvFormat = options.KvFormat ?? GpuEngine.KvFormatFor(full),
             VocabularyUnitRows = options.VocabularyUnitRows,
             BytesOf = operand =>
             {

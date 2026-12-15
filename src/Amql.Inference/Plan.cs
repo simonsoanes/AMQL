@@ -554,6 +554,10 @@ public sealed class ComponentOpPlan
     /// one). 1.0 is the plain add.</summary>
     public double ResidualScale { get; init; } = 1.0;
 
+    /// <summary>The KV cache format the container records as the one it was tuned with (<c>"fp16"</c>, <c>"f32"</c>
+    /// or <c>"nvfp4"</c>), or null: what the engine stores when nobody asks for a format.</summary>
+    public string? KvFormat { get; init; }
+
     /// <summary>The container's drafter over this component's caches, when it has one.</summary>
     public DrafterPlan? Drafter { get; init; }
 

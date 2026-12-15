@@ -116,7 +116,10 @@ defaults it applies, and `GET /v1/models/{id}` returns one (404 `model_not_found
 - `--gpu-memory GB` caps the GPU memory the weights may take. The rest stay on the host, and 0 keeps every
   weight there. Without it the loader takes the device's free memory, less a margin.
 - `--cpu` serves on the CPU even when a GPU is available.
-- The GPU engine's KV cache is FP16 by default (`--kv-format fp16`): half f32's memory (32 KiB a token on
+- Without `--kv-format`, a model's KV cache is stored in the format its container records it was tuned with
+  (`kv_format` in the index's `quantisation` record, written by `amql-cli quantise --kv-format nvfp4`), so a
+  model tuned for an NVFP4 cache gets one unasked. A container that records none gets FP16.
+- The GPU engine's KV cache is otherwise FP16 (`--kv-format fp16`): half f32's memory (32 KiB a token on
   Qwen 3.5 4B), a little faster decode at long contexts, and on the 4B no measurable difference from f32
   (perplexity 10.325 against 10.326, the same top token at all 8,192 positions). Paged-out files are half the size
   too. `--kv-format f32` (or `AMQL_KV_FORMAT=f32`) keeps the values as computed.

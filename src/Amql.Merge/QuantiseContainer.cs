@@ -46,6 +46,11 @@ public sealed record QuantiseOptions(Fp4Format Format)
     /// large for the GPU at full precision. The weights rounded are the source's.</summary>
     public string? CalibrateWith { get; init; }
 
+    /// <summary>The KV cache format the model is tuned to run with ("nvfp4", "fp16" or "f32"), recorded as
+    /// <c>kv_format</c>: engines store it when nobody asks for a format. Null records none (a reused container's
+    /// is kept).</summary>
+    public string? KvFormat { get; init; }
+
     /// <summary>Also the token embedding and the head (one table in a tied model), which
     /// stay as they are otherwise: with searched scales, whatever the rounding (nearest
     /// when the rounding is).</summary>
@@ -410,7 +415,7 @@ public static class QuantiseContainer
             if (reuse is not null && JsonNode.Parse(File.ReadAllText(Path.Combine(reuse.Root, "index.json")))?["quantisation"] is JsonObject was)
             {
                 // The 4-bit tensors are the reused container's: so is how they were rounded.
-                foreach (var key in new[] { "format", "rounding", "calibration_tokens", "damp", "calibrated_with", "searched_experts" })
+                foreach (var key in new[] { "format", "rounding", "calibration_tokens", "damp", "calibrated_with", "searched_experts", "kv_format" })
                 {
                     q[key] = was[key]?.DeepClone();
                 }
@@ -431,6 +436,14 @@ public static class QuantiseContainer
                 {
                     q["searched_experts"] = thin;
                 }
+            }
+            if ((options.KvFormat ?? (string?)q["kv_format"]) is { } kv)
+            {
+                q["kv_format"] = kv;
+            }
+            else
+            {
+                q.Remove("kv_format");
             }
             index["quantisation"] = q;
             QuantiseProgress.WriteAtomically(Path.Combine(outDir, "index.json"), index.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));
