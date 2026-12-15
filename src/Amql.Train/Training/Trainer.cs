@@ -141,6 +141,18 @@ public sealed class Trainer
 
     private readonly IReadOnlyList<int>? _dataGroups;
 
+    /// <summary>
+    /// Makes each step's micro-batches from the sequence indices the step picked (one list per micro-batch), in
+    /// place of <see cref="BatchOf"/>: on-policy distillation (<see cref="OnPolicyDistiller.Rollout"/>), where the
+    /// sequences are prompts and the batches are the student's graded continuations of them. Given the step number.
+    /// Null: the sequences are trained as they are.
+    /// </summary>
+    public Func<int, IReadOnlyList<List<int>>, List<TokenBatch>>? Batches { get; init; }
+
+    /// <summary>The evaluation score in place of the mean cross-entropy over the evaluation sequences (lower is
+    /// better; on-policy distillation: the reverse KL to the teacher on continuations of the evaluation prompts).</summary>
+    public Func<double>? Evaluation { get; init; }
+
     private int[]? _orderCache;
     private int _orderEpoch = -1;
 
@@ -241,7 +253,7 @@ public sealed class Trainer
             {
                 micro.Add(Take(O.Batch, ref epoch, ref cursor));
             }
-            var batches = micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
+            var batches = Batches is { } make ? make(step, micro) : micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
             int targets = batches.Sum(b => b.TargetCount);
             if (targets == 0)
             {
@@ -252,6 +264,7 @@ public sealed class Trainer
                 continue;
             }
             float weight = 1f / targets;
+            _model.ResetPolicyLogRatios();
             _model.Parameters.ZeroGrads();
             cluster?.ZeroGrads();
             double loss = 0;
@@ -338,6 +351,11 @@ public sealed class Trainer
                     SaveWeightsOnly(Path.Combine(_outDir, "best"));
                 }
             }
+            if (_model.PolicyLogRatios is { Count: > 0 } ratios)
+            {
+                // On-policy: how far the sampler's log-probabilities were from the trainer's, token by token.
+                _log("ratios", new { step, meanAbsLogRatio = ratios.SumAbs / ratios.Count, maxAbsLogRatio = ratios.MaxAbs, tokens = ratios.Count });
+            }
             var record = new StepRecord(step, loss, lr, norm, seconds, targets, eval);
             State.History.Add(record);
             if (State.History.Count > 10000)
@@ -376,6 +394,10 @@ public sealed class Trainer
         if (_eval.Count == 0)
         {
             return double.NaN;
+        }
+        if (Evaluation is { } score)
+        {
+            return score();
         }
         double loss = 0;
         int counted = 0;

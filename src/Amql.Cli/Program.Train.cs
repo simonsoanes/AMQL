@@ -212,6 +212,8 @@ internal static partial class Program
                 }
             }
         }
+        // After the sequence length, which bounds the new tokens.
+        OnPolicyOptionsFrom(args, o, resumed: saved is not null);
         return o;
     }
 
@@ -300,6 +302,11 @@ internal static partial class Program
             throw new CliException("train requires '--data <file>' (repeat it for several files, trained in that order): JSONL of {\"prompt\",\"completion\"} or {\"text\"}, or a .txt file");
         }
         var o = state.Options;
+        bool onPolicy = o.Teacher is not null;
+        if (onPolicy && TensorParallelRequested(args))
+        {
+            throw new CliException("on-policy distillation (--teacher) trains on one node; --tp is not supported with it");
+        }
         string tokenizerDir = ResolveTokenizerDir(containerDir, args);
         var tokenizer = Tokenizer(tokenizerDir);
         int? eos = HasOption(args, "--eos") || (resume && File.Exists(Path.Combine(outDir, "run.json")) &&
@@ -311,7 +318,8 @@ internal static partial class Program
         var summaries = new List<string>();
         foreach (string path in dataPaths)
         {
-            var part = ReadTrainSequences(path, tokenizer, o.SeqLen, eos, out string partSummary);
+            var part = onPolicy ? ReadPromptSequences(path, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out string partSummary)
+                : ReadTrainSequences(path, tokenizer, o.SeqLen, eos, out partSummary);
             train.AddRange(part);
             groups.Add(part.Count);
             summaries.Add(dataPaths.Count == 1 ? partSummary : $"{Path.GetFileName(path)}: {partSummary}");
@@ -323,7 +331,9 @@ internal static partial class Program
         {
             evalPath = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eval"]?.GetValue<string>();
         }
-        var eval = evalPath is null ? new List<TrainSequence>() : ReadTrainSequences(evalPath, tokenizer, o.SeqLen, eos, out _);
+        var eval = evalPath is null ? new List<TrainSequence>()
+            : onPolicy ? ReadPromptSequences(evalPath, tokenizer, o.SeqLen, o.OnPolicy!.MaxNewTokens, out _)
+            : ReadTrainSequences(evalPath, tokenizer, o.SeqLen, eos, out _);
         // One file hashes as it always did; several also record how they are ordered.
         string dataHash = HashOf([.. dataPaths]) + "-" + o.SeqLen + (dataPaths.Count > 1 && !dataMix ? "-seq" : "");
         if (resume && state.DataHash != dataHash && !HasOption(args, "--force"))
@@ -381,10 +391,11 @@ internal static partial class Program
         var backend = TrainDevice(args);
         var selection = TrainSelection.From(o.TrainPatterns, o.FreezePatterns);
         Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
-        Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} sequences" : "")}");
+        Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(onPolicy ? "prompts" : "sequences")}" : "")}");
         Console.WriteLine($"device:    {backend.Describe()}");
         var sw = Stopwatch.StartNew();
-        int maxSeq = Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
+        // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
+        int maxSeq = onPolicy ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware);
         using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware)
@@ -429,6 +440,7 @@ internal static partial class Program
             }
         };
         Console.CancelKeyPress += onCancel;
+        IDisposable? teacherOwned = null;
 
         string logPath = Path.Combine(outDir, "train.log.jsonl");
         using var logWriter = new StreamWriter(logPath, append: true) { AutoFlush = true };
@@ -457,6 +469,12 @@ internal static partial class Program
                     break;
                 case "start":
                     break;
+                case "rollout":
+                    PrintRollout((RolloutRecord)payload);
+                    break;
+                case "ratios":
+                    PrintRatios(node);
+                    break;
                 default:
                     Console.WriteLine($"{kind,-9} {node.ToJsonString()}");
                     break;
@@ -465,7 +483,13 @@ internal static partial class Program
 
         try
         {
-            var trainer = new Trainer(model, state, train, eval, outDir, Log) { DataGroups = dataMix ? null : groups };
+            using var distil = onPolicy ? OpenDistiller(o, tokenizer, tokenizerDir, model, plan, store, startPatch, train, Log, out teacherOwned) : null;
+            var trainer = new Trainer(model, state, train, eval, outDir, Log)
+            {
+                DataGroups = dataMix ? null : groups,
+                Batches = distil is null ? null : distil.Rollout,
+                Evaluation = distil is null ? null : () => distil.Evaluate(eval),
+            };
             CudaBackend.Profile = HasOption(args, "--profile") && model.Backend is CudaBackend;
             TrainState final;
             try
@@ -512,6 +536,7 @@ internal static partial class Program
         finally
         {
             Console.CancelKeyPress -= onCancel;
+            teacherOwned?.Dispose();
         }
     }
 

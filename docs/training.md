@@ -166,6 +166,81 @@ On the Qwen 3.5 4B NVFP4 container, training the MLPs of the last two layers for
 So, for the 4-bit model that is served, training against the codes gains 0.350, against 0.182 for
 training in f32 and rounding, and close to the 0.402 that the f32 weights themselves gain.
 
+## On-policy distillation
+
+`--teacher <container>` trains the student (the container trained) toward a second model on the student's own
+text, as in Lu et al., [On-Policy Distillation](https://thinkingmachines.ai/blog/on-policy-distillation/)
+(Thinking Machines Lab, 2025; after Agarwal et al. 2024 and Gu et al. 2024):
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --teacher containers/qwen3.5-4b-nvfp4 --data prompts.jsonl --eval held-out.jsonl --out runs/distil --steps 150 --batch 16 --samples 4 --max-new 256 --lr 1e-6 --patch-only
+```
+
+The data are prompts: JSONL with a `"prompt"` on each line, rendered with the chat template as for any training
+data; a `"completion"`, if there is one, is ignored. Each step:
+
+1. **The student samples.** For each of the step's prompts (`--batch` prompts a forward pass, `--accumulate`
+   passes), `--samples` continuations (default 4) are drawn at temperature 1 from the whole distribution, until an
+   end-of-sequence token of the student's tokenizer or `--max-new` tokens (default 256; the sequence length
+   bounds both together, and a prompt too long for that loses its start). The sampler is the inference runtime
+   (the device engine when training on CUDA) over the container with the trainer's current weights as a patch, put
+   in place every `--sync-every` steps (default 1).
+2. **The teacher grades every token.** It is run over each prompt and continuation, teacher-forced, and gives the
+   log-probability of each token the student drew. It is never trained.
+3. **The student learns from the per-token reverse KL.** Each drawn token's advantage is A = log π_teacher − log
+   π_sampler, the negative of that token's reverse KL estimate, held fixed (no discount: each token answers for
+   itself). The loss is the importance-weighted policy gradient: for each token, −A·exp(log π_θ − log π_sampler),
+   averaged over the step's tokens. It needs no new kernel: its gradient on the logits is cross-entropy's at row
+   weight A·ratio (`TrainableModel.PolicyRowWeights`). With the sampler holding the weights being trained, the
+   ratio is 1 and the step's loss is the rollout's mean reverse KL; a stale sampler (`--sync-every` above 1) makes
+   the ratio differ from 1, and it corrects for the lag.
+
+The console and `train.log.jsonl` gain a `rollout` line a step: sequences, tokens, mean length, the share that
+stopped on their own, the reverse KL, and the seconds spent sampling, grading and putting the weights in.
+A `ratios` line gives the mean and largest |log r| over the step's tokens, where r is the trainer's probability
+of a token over the sampler's: near 0 when the sampler holds the weights being trained (it computes in another
+precision, so not exactly 0), larger between syncs. `--eval` is a prompts file too, and its score is the mean
+reverse KL over `--samples` continuations a prompt with a fixed seed (lower is better; the best weights are kept
+as before). An evaluation puts the current weights into the sampler, so it also restarts the `--sync-every`
+count.
+
+The teacher must use the student's token ids: the two tokenizers are compared id by id, and the teacher's head
+must score every token the student's can; anything else is refused. The teacher can be any container the runtime
+runs (a larger model, the same model in another precision, an earlier checkpoint baked to a container). On-policy
+distillation runs on one node: `--tp` is refused with it. When training on CUDA, the student's sampler and the
+teacher must both run on the device engine; a plan it refuses is refused (the managed runtime is only for
+`--device cpu`, where it is slow). `--teacher`, `--samples` and `--max-new` are fixed when a run starts; a resume
+keeps them and may change `--sync-every`. With `--sync-every 1` a resumed run samples as an unbroken one would;
+above 1, the resumed sampler starts from the checkpoint's weights where an unbroken run would still be on its last
+sync's, so the two differ. The teacher is named by its path: changing that container under a run is not noticed.
+
+Memory and time: the student trains in f32 as always, its sampler holds the trained weights in f32 on the device
+(a patch over every trained weight), and the teacher holds its weights as stored. The host keeps two f32 copies of
+every trained weight to build the patch (the stored values and the delta). A 0.8B student (embedding frozen) with
+a 4B NVFP4 teacher ran on a 32 GB card at `--batch 2 --samples 4 --max-new 64`; larger settings are not yet
+measured. Each sync rebuilds every weight of the sampler (1.5 to 2 s for the 0.8B), and a continuation that stops
+early keeps its place in its group of up to 8 sequences until the longest has finished.
+
+Checked (`TrainOnPolicyTests`): the loss against the formula computed from the logits; its gradients against
+central differences; at A = 1 and ratio 1, the gradient equals cross-entropy's on CPU and CUDA; CUDA against CPU;
+the managed runtime's scores against the trainer's log-probabilities; and a 150-step run on the CPU in which a
+small hybrid's reverse KL to a perturbed copy of itself falls by more than 40% (measured over 64 samples a prompt;
+1.05 to 0.37 in 300 steps), with every token's |log r| below 1e-4. The device engine does not run that test model,
+so there is no automated test of the device path; it was checked by hand on a real pair, Qwen 3.5 0.8B against the
+4B NVFP4:
+
+| Qwen 3.5 0.8B ← 4B NVFP4, RTX 5090, `--batch 2 --samples 4 --max-new 64 --lr 1e-6`, embedding frozen | |
+|---|---|
+| a step (8 sequences, 250–510 tokens): sampling, grading, sync, training | 2.4–4.7 s (sample 0.8–1.5 s, teacher 1.4–1.7 s, sync 1.5–1.8 s) |
+| \|log r\| on synced steps, mean / largest token | 0.8–2.0e-4 / 2.7e-3 |
+| \|log r\| on the one step a stale sampler drew (`--sync-every 2`) | 1.9e-2 / 0.32 |
+| evaluation reverse KL (32 continuations), steps 0 / 6 | 0.757 / 0.627 |
+
+The sampler's log-probabilities agree with the trainer's token by token when synced, and a resume (to step 10,
+`--sync-every 2`) carried on from the checkpoint. Ten steps at this learning rate are not evidence of a better
+model; the evaluation moves by about its own noise. Not yet measured: whether a long run improves a task
+benchmark.
+
 ## Pausing and resuming
 
 The state is consistent only between optimiser steps: then the weights, both AdamW moments and the
@@ -241,7 +316,10 @@ remote server is chosen: then the server runs `amql-cli train` (`/amql/training`
 [remote-training.md](remote-training.md)), optionally across its GPUs (`--tp-local`) and cluster partners
 (`--tp`), and the app mirrors the run's log into its runs folder and fetches the results (latest checkpoint,
 best weights; not the moments) so the export runs locally. See
-[AMQL Studio ▸ Train](amql-studio.md#train).
+[AMQL Studio ▸ Train](amql-studio.md#train). **On-policy distillation (teacher)** names a teacher container
+(`--teacher`, above) with the continuations per prompt, new tokens and sync interval; the data files are then
+prompts, and the progress line shows the latest rollout's reverse KL. It is for runs on this computer: a server
+does not take a teacher yet.
 
 ## Checking a model
 

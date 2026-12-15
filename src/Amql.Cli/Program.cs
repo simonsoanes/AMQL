@@ -3449,6 +3449,11 @@ internal static partial class Program
                               (the finished weights: by default baked into <container-dir> itself, the weights they
                               replace kept in the run folder; --bake writes a copy with them; --patch-only keeps the
                               patch alone)
+              amql-cli train <student-container> --teacher <teacher-container> --data <prompts.jsonl> --out <run-dir> (--steps N | --epochs N)
+                              [--samples 4] [--max-new 256] [--sync-every 1] [--eval <prompts.jsonl>] and the options above
+                              (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher
+                              grades every token, and the student learns from the per-token reverse KL; --batch counts
+                              prompts, each giving --samples sequences)
               amql-cli train <container-dir> --out <run-dir> --resume [--steps N] [--lr …] [--in-place | --bake <dir> | --patch-only]
               amql-cli train status <run-dir>
               amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--in-place | --bake <new-container>]

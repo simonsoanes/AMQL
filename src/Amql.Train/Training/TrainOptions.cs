@@ -82,6 +82,14 @@ public sealed class TrainOptions
     public bool Tf32 { get; set; }
     public List<string> TrainPatterns { get; set; } = new();
     public List<string> FreezePatterns { get; set; } = new();
+
+    /// <summary>On-policy distillation (<see cref="OnPolicyDistiller"/>): the teacher's container, whose
+    /// log-probabilities grade the student's own samples of the training prompts. Null trains on the data as it is.
+    /// Fixed when a run starts.</summary>
+    public string? Teacher { get; set; }
+
+    /// <summary>How on-policy distillation samples (with <see cref="Teacher"/>).</summary>
+    public OnPolicyOptions? OnPolicy { get; set; }
 }
 
 /// <summary>Where a run stands: everything needed to continue it exactly.</summary>
