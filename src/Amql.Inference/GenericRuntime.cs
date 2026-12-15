@@ -792,7 +792,9 @@ public sealed partial class GenericRuntime
 
     private static Tensor2D RepeatInterleave(Tensor2D heads, int srcHeads, int headDim, int ratio)
     {
-        var result = new float[heads.Rows * srcHeads * ratio * headDim];
+        // The row stride as a number of its own: rows times the whole length overflows an int on a long sequence.
+        int stride = srcHeads * ratio * headDim;
+        var result = new float[heads.Rows * stride];
         for (int r = 0; r < heads.Rows; r++)
         {
             for (int raw = 0; raw < srcHeads * headDim; raw++)
@@ -802,7 +804,7 @@ public sealed partial class GenericRuntime
                 for (int rep = 0; rep < ratio; rep++)
                 {
                     int dst = ((srcHead * ratio + rep) * headDim + dim);
-                    result[r * result.Length / heads.Rows + dst] = heads.Data[r * heads.Cols + raw];
+                    result[r * stride + dst] = heads.Data[r * heads.Cols + raw];
                 }
             }
         }
