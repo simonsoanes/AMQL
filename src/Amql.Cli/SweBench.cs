@@ -27,7 +27,7 @@ internal static class SweBench
 {
     public sealed record TaskResult(string Id, bool Resolved, int FailToPassPassed, int FailToPass, int PassToPassPassed, int PassToPass,
         int Turns, int ToolCalls, int FailedCalls, string? Completion, string[] ChangedFiles, string[] DeletedFiles, Dictionary<string, int> Tools,
-        long PromptTokens, long CompletionTokens, double Seconds, string? Error);
+        long PromptTokens, long CompletionTokens, double Seconds, string? Error, long CachedTokens = 0);
 
     public static int Run(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
     {
@@ -135,6 +135,7 @@ internal static class SweBench
         var message = root["choices"]![0]!["message"]!.AsObject();
         // Kept beside the message: an empty reply that ran out of tokens (all of them thinking) is not an idle one.
         message["finish_reason"] = (string?)root["choices"]![0]!["finish_reason"];
+        message["cached_tokens"] = root["usage"]?["prompt_tokens_details"]?["cached_tokens"]?.GetValue<long>() ?? 0;
         return message;
     }
 
@@ -150,6 +151,7 @@ internal static class SweBench
         var reasoning = new StringBuilder();
         var calls = new SortedDictionary<int, (string? Id, string? Name, StringBuilder Arguments)>();
         string? finish = null;
+        long cached = 0;
         while (reader.ReadLine() is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal) || line.AsSpan(5).Trim() is "[DONE]")
@@ -165,6 +167,7 @@ internal static class SweBench
             {
                 promptTokens = usage["prompt_tokens"]?.GetValue<long>() ?? promptTokens;
                 completionTokens = usage["completion_tokens"]?.GetValue<long>() ?? completionTokens;
+                cached = usage["prompt_tokens_details"]?["cached_tokens"]?.GetValue<long>() ?? cached;
             }
             if (chunk?["choices"] is not JsonArray { Count: > 0 } choices || choices[0] is not JsonObject choice)
             {
@@ -187,7 +190,7 @@ internal static class SweBench
                 calls[index] = entry;
             }
         }
-        var message = new JsonObject { ["role"] = "assistant", ["content"] = content.ToString(), ["finish_reason"] = finish };
+        var message = new JsonObject { ["role"] = "assistant", ["content"] = content.ToString(), ["finish_reason"] = finish, ["cached_tokens"] = cached };
         if (reasoning.Length > 0)
         {
             message["reasoning_content"] = reasoning.ToString();
@@ -204,6 +207,13 @@ internal static class SweBench
     }
 
     internal static string Clip(string text, int max) => text.Length <= max ? text : text[..max] + "…";
+
+    /// <summary>How much of the prompts read the server already held (a low figure on a long run means the conversation
+    /// is being read again every turn); nothing where the endpoint does not say.</summary>
+    internal static string Reuse(long cached, long prompt) => prompt > 0 && cached > 0 ? $"{100.0 * cached / prompt:F0}% of prompt tokens reused, " : "";
+
+    /// <summary>How many turns pass before an unchanged task list is shown again.</summary>
+    internal const int TaskListEvery = 10;
 
     /// <summary>The model's arguments as JSON again (arrays and objects arrive as JSON text).</summary>
     private static string ArgumentsJson(Dictionary<string, string> args)
@@ -237,7 +247,7 @@ internal static class SweBench
     internal sealed class Tally
     {
         public int Turns, Calls, Failed;
-        public long Prompt, Completion;
+        public long Prompt, Completion, Cached;
         public string? Error;
         public Dictionary<string, int> Usage { get; } = new(StringComparer.Ordinal);
     }
@@ -261,9 +271,11 @@ internal static class SweBench
         else
         {
             system = messages[0]!.AsObject();
+            system["content"] = basePrompt;
         }
         messages.Add(new JsonObject { ["role"] = "user", ["content"] = user });
-        int turns = 0, idle = 0;
+        int turns = 0, idle = 0, shownAt = 0;
+        string? shownTasks = null;
         string answer = "";
         try
         {
@@ -271,7 +283,6 @@ internal static class SweBench
             {
                 turns++;
                 tally.Turns++;
-                system["content"] = toolset.TaskListReminder() is { } tasks ? basePrompt + "\n" + tasks : basePrompt;
                 var body = sampling.DeepClone().AsObject();
                 body["model"] = model;
                 body["messages"] = messages.DeepClone();
@@ -281,6 +292,7 @@ internal static class SweBench
                 }
                 var reply = Complete(http, endpoint, body, out long p, out long c);
                 tally.Prompt += p;
+                tally.Cached += reply["cached_tokens"]?.GetValue<long>() ?? 0;
                 tally.Completion += c;
                 var (found, _) = ToolEval.ExtractCalls(reply);
                 string content = reply["content"]?.GetValue<string>() ?? "";
@@ -335,6 +347,16 @@ internal static class SweBench
                     log($"    turn {tally.Turns}: {call.Name}({Clip(string.Join(", ", call.Args.Select(a => $"{a.Key}={a.Value.Replace('\n', ' ')}")), 140)})" +
                         $" -> {(result.Ok ? "" : "FAILED ")}{Clip(result.Content.Replace('\n', ' '), 110)}");
                     messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = ids[i], ["content"] = result.Content });
+                }
+                // The task list is shown again now and then, at the end of the newest result: the conversation only ever
+                // grows at its end, so a server that keeps a conversation's state reuses all of it. (Rewriting the system
+                // prompt with the list would change the start and have every token read again.)
+                if (toolset.TaskListReminder() is { } tasks && (tasks != shownTasks || turns - shownAt >= TaskListEvery))
+                {
+                    var newest = messages[^1]!.AsObject();
+                    newest["content"] = (string?)newest["content"] + "\n\n" + tasks;
+                    shownTasks = tasks;
+                    shownAt = turns;
                 }
             }
         }
@@ -404,7 +426,7 @@ internal static class SweBench
         var grade = task.Score(workspace);
         return new TaskResult(task.Id, grade.Resolved(task), grade.FailToPassPassed, task.FailToPass.Length, grade.PassToPassPassed,
             task.PassToPass.Length, tally.Turns, tally.Calls, tally.Failed, completion, [.. changed], [.. deleted], tally.Usage,
-            tally.Prompt, tally.Completion, clock.Elapsed.TotalSeconds, tally.Error ?? (grade.Built ? null : $"does not build: {grade.BuildError}"));
+            tally.Prompt, tally.Completion, clock.Elapsed.TotalSeconds, tally.Error ?? (grade.Built ? null : $"does not build: {grade.BuildError}"), tally.Cached);
     }
 
     /// <summary>What a resumed attempt is told before the state of the workspace.</summary>
@@ -523,7 +545,7 @@ internal static class SweBench
                 Console.WriteLine($"  {(r.Resolved ? "RESOLVED" : "unresolved")}  fail_to_pass {r.FailToPassPassed}/{r.FailToPass}, " +
                                   $"pass_to_pass {r.PassToPassPassed}/{r.PassToPass}, {r.Turns} turns, {r.ToolCalls} calls ({r.FailedCalls} failed), " +
                                   $"completion {r.Completion ?? "not reported"}, changed [{string.Join(", ", r.ChangedFiles)}], " +
-                                  $"{r.CompletionTokens:N0} tokens out, {r.Seconds:F0}s{(r.Error is null ? "" : $"; {r.Error}")}");
+                                  $"{r.CompletionTokens:N0} tokens out, {Reuse(r.CachedTokens, r.PromptTokens)}{r.Seconds:F0}s{(r.Error is null ? "" : $"; {r.Error}")}");
             }
         }
 
@@ -533,7 +555,7 @@ internal static class SweBench
         Console.WriteLine();
         Console.WriteLine($"swe-bench: {resolved}/{results.Count} attempts resolved ({100.0 * resolved / Math.Max(1, results.Count):F1}%)" +
                           (attempts > 1 ? $"; pass@{attempts} {anyResolved}/{byTask.Count}" : "") +
-                          $"; {results.Sum(r => r.CompletionTokens):N0} tokens out, {clock.Elapsed.TotalMinutes:F1} min");
+                          $"; {results.Sum(r => r.CompletionTokens):N0} tokens out, {Reuse(results.Sum(r => r.CachedTokens), results.Sum(r => r.PromptTokens))}{clock.Elapsed.TotalMinutes:F1} min");
         if (outDir is not null)
         {
             File.WriteAllText(Path.Combine(outDir, "report.json"), JsonSerializer.Serialize(new
