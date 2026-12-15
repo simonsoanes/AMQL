@@ -39,7 +39,8 @@ internal static class SweBench
             "check" => Check(rest, option),
             "tools" => PrintTools(),
             "improve" => SweImprove.Run(rest, option, has),
-            _ => throw new CliException("swe-bench takes 'run', 'improve', 'check' or 'tools' (see --help)"),
+            "gaps" => SweGaps.Run(rest, option, has),
+            _ => throw new CliException("swe-bench takes 'run', 'improve', 'gaps', 'check' or 'tools' (see --help)"),
         };
     }
 
