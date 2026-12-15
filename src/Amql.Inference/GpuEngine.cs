@@ -2832,13 +2832,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             return false;
         }
-        // Doubling to 128K rows, then a quarter at a time: at long contexts a
-        // doubled cache would be gigabytes nothing fills.
-        int capacity = Math.Max(1024, seq.KvCapacity);
-        while (capacity < needed)
-        {
-            capacity = capacity < GrowStep ? capacity * 2 : checked(capacity + Math.Max(GrowStep, capacity / 4 / GrowStep * GrowStep));
-        }
+        int capacity = GrownCapacity(seq.KvCapacity, needed);
         for (int i = 0; i < _layers.Length; i++)
         {
             if (_layers[i].Plan.Attention is not { } attn)
@@ -2941,6 +2935,22 @@ public sealed partial class GpuEngine : IDisposable
     private IntPtr Table(int layer, int kind) => _batchTable + (layer * TableKinds + kind) * MaxBatch * 8;
 
     private const int GrowStep = 1 << 17;
+    private const int LongGrowStep = 1 << 14;
+
+    /// <summary>The capacity a KV cache of <paramref name="current"/> rows grows to for
+    /// <paramref name="needed"/> rows: doubling to 128K rows, then to the next 16K rows.
+    /// Past 128K a row is no longer cheap against the device, and every row a long
+    /// conversation holds but does not fill is memory its next turn cannot be kept in;
+    /// the price is a copy of the cache each 16K rows.</summary>
+    internal static int GrownCapacity(int current, int needed)
+    {
+        int capacity = Math.Max(1024, current);
+        while (capacity < needed && capacity < GrowStep)
+        {
+            capacity *= 2;
+        }
+        return capacity >= needed ? capacity : checked((needed + LongGrowStep - 1) / LongGrowStep * LongGrowStep);
+    }
 
     // Scratch slots the decode attention needs for a cache this long.
     private static int PartSlots(GpuSequence seq) => Native.amqe_attention_part_slots(Splits(seq));
