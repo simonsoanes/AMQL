@@ -263,12 +263,21 @@ internal static class ToolEval
         {
             try
             {
-                node = JsonNode.Parse(s);
+                // Read as a document: a model can write a key twice, which a JsonObject refuses. The last one counts.
+                using var document = System.Text.Json.JsonDocument.Parse(s);
+                if (document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object)
+                {
+                    foreach (var property in document.RootElement.EnumerateObject())
+                    {
+                        args[property.Name] = property.Value.ValueKind == System.Text.Json.JsonValueKind.String
+                            ? property.Value.GetString()! : property.Value.GetRawText();
+                    }
+                }
             }
             catch (JsonException)
             {
-                return args;
             }
+            return args;
         }
         if (node is JsonObject obj)
         {

@@ -235,7 +235,8 @@ public sealed class SweImproveTests : IDisposable
                 var chunks = new List<JsonObject>();
                 if (message["tool_calls"] is JsonArray calls)
                 {
-                    string arguments = (string)calls[0]!["function"]!["arguments"]!;
+                    // A key written twice, as a model sometimes does: the last one counts.
+                    string arguments = "{\"path\":\"src/Wrong.cs\"," + ((string)calls[0]!["function"]!["arguments"]!)[1..];
                     JsonObject Piece(string? id, string? name, string text) => new()
                     {
                         ["tool_calls"] = new JsonArray(new JsonObject
