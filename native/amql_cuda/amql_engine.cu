@@ -2798,6 +2798,418 @@ static int attention_rows_segmented(Engine* e, const float* q, const float* kCac
     return ok(cudaGetLastError());
 }
 
+// ── prompt attention, fused (flash) ────────────────────────────────────────
+//
+// One block per (query head, 64 query rows): the rows' queries (times the
+// score scale) as FP16 in shared memory, then keys and values FA_KT at a
+// time, loaded while the tile before is in use. Each of the 4 warps takes 16
+// rows: S = Q·Kᵀ on the tensor cores (FP16 in, f32 out), the mask and an
+// online softmax in registers, then O += P·V from the same registers. The
+// scores never reach memory, and nothing is widened: an FP16 cache's rows are
+// copied into shared memory as they are; an f32 row is rounded to FP16 as it
+// loads. Same masks as the GEMM path (causal, window, softcap, a block list:
+// each row's listed blocks as a bitmap, fa_bits_kernel); NVFP4 rows and a
+// reach still go through the GEMMs.
+
+// CUDA only for now: on HIP flash_prefill declines and the GEMMs run.
+#if !defined(AMQL_HIP)
+
+constexpr int FA_QT = 64;   // query rows per block (16 per warp)
+constexpr int FA_KT = 32;   // keys per tile
+
+static bool flash_attention_off()
+{
+    static int off = -1;
+    if (off < 0) { const char* v = getenv("AMQE_FLASH_ATTN"); off = v && v[0] == '0' ? 1 : 0; }
+    return off == 1;
+}
+
+__device__ __forceinline__ unsigned int fa_pair(const __half* p) { return *reinterpret_cast<const unsigned int*>(p); }
+
+// The B fragments of two adjacent n-tiles of V (keys k0.., dims n0..n0+15),
+// from V held [key][dim]: ldmatrix's transposing load.
+__device__ __forceinline__ void fa_load_v(const __half* sV, int ld, int k0, int n0, unsigned int* b)
+{
+    const int lane = threadIdx.x & 31;
+    const __half* p = sV + (k0 + (lane & 7) + ((lane >> 3) & 1) * 8) * ld + n0 + (lane >> 4) * 8;
+    unsigned a = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(a));
+}
+
+// Keys kt..kt+FA_KT-1 of one KV head into sK and sV ([key][D + 8] FP16); keys
+// past last are zeros. FP16 rows by cp.async, others through registers.
+template <int D, bool FP4>
+__device__ __forceinline__ void fa_load_kv(__half* sK, __half* sV, const float* kCache, const float* vCache,
+    int kt, int last, int kvh, int kvDim, int exact, bool vec)
+{
+    constexpr int LD = D + 8;
+    const bool f16 = FP4 && vec && ex_f16(exact) && kt + FA_KT <= ex_rows(exact);
+    if (f16)
+    {
+        const __half* kh = reinterpret_cast<const __half*>(kCache);
+        const __half* vh = reinterpret_cast<const __half*>(vCache);
+        for (int i = threadIdx.x; i < FA_KT * D / 8; i += blockDim.x)
+        {
+            int j = i / (D / 8), c = (i % (D / 8)) * 8;
+            int key = kt + j;
+            __half* dk = sK + j * LD + c;
+            __half* dv = sV + j * LD + c;
+            if (key <= last)
+            {
+                long long src = (long long)key * kvDim + kvh * D + c;
+                amql_cp_async16(dk, kh + src);
+                amql_cp_async16(dv, vh + src);
+            }
+            else
+            {
+                *reinterpret_cast<uint4*>(dk) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(dv) = make_uint4(0, 0, 0, 0);
+            }
+        }
+    }
+    else
+    {
+        for (int i = threadIdx.x; i < FA_KT * D / 2; i += blockDim.x)
+        {
+            int j = i / (D / 2), c = (i % (D / 2)) * 2;
+            int key = kt + j;
+            unsigned int kb = 0u, vb = 0u;
+            if (key <= last)
+            {
+                int col = kvh * D + c;
+                if constexpr (!FP4)
+                {
+                    float2 kf = *reinterpret_cast<const float2*>(kCache + (long long)key * kvDim + col);
+                    float2 vf = *reinterpret_cast<const float2*>(vCache + (long long)key * kvDim + col);
+                    kb = half2_bits(kf.x, kf.y);
+                    vb = half2_bits(vf.x, vf.y);
+                }
+                else
+                {
+                    kb = half2_bits(kv_at<FP4>(kCache, key, col, kvDim, D, exact), kv_at<FP4>(kCache, key, col + 1, kvDim, D, exact));
+                    vb = half2_bits(kv_at<FP4>(vCache, key, col, kvDim, D, exact), kv_at<FP4>(vCache, key, col + 1, kvDim, D, exact));
+                }
+            }
+            *reinterpret_cast<unsigned int*>(sK + j * LD + c) = kb;
+            *reinterpret_cast<unsigned int*>(sV + j * LD + c) = vb;
+        }
+    }
+}
+
+// A block list ([rows x topK] block indices, -1 unused) as one bitmap per row
+// of nbWords words.
+__global__ void fa_bits_kernel(const int* sel, int topK, unsigned* bits, int nbWords)
+{
+    pdl_enter();
+    int r = blockIdx.x;
+    unsigned* row = bits + (long long)r * nbWords;
+    for (int w = threadIdx.x; w < nbWords; w += blockDim.x) row[w] = 0u;
+    __syncthreads();
+    const int* s = sel + (long long)r * topK;
+    for (int t = threadIdx.x; t < topK; t += blockDim.x)
+    {
+        int b = s[t];
+        if (b >= 0 && b < nbWords * 32) atomicOr(&row[b >> 5], 1u << (b & 31));
+    }
+}
+
+template <int D, bool FP4, bool SEL>
+__global__ void __launch_bounds__(128) flash_prefill_kernel(const float* q, const float* kCache, const float* vCache,
+    const float* gate, float* out, int pos0, int rows, int hq, int hkv, float scale, float softcap, int window,
+    int exact, int stages, int vec, const unsigned* bits, int nbWords, int shift)
+{
+    pdl_enter();
+    constexpr int LD = D + 8;
+    constexpr int NT = D / 8;              // n-tiles of the output
+    constexpr int ST = FA_KT / 8;          // n-tiles of a score tile
+    constexpr float LOG2E = 1.4426950408889634f;
+    extern __shared__ __align__(16) unsigned char fa_smem[];
+    __half* sQ = reinterpret_cast<__half*>(fa_smem);
+    __half* sKV = sQ + FA_QT * LD;         // stage s: K at sKV + 2s·KT·LD, V after it
+    const int h = blockIdx.x, kvh = h / (hq / hkv), kvDim = hkv * D;
+    const int t0 = blockIdx.y * FA_QT;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int lastRow = min(t0 + FA_QT, rows) - 1;
+    const int maxQ = pos0 + lastRow, minQ = pos0 + t0;
+    int kFirst = window > 0 ? max(0, minQ - window + 1) : 0;
+    kFirst -= kFirst % FA_KT;
+
+    for (int i = threadIdx.x; i < FA_QT * D / 2; i += blockDim.x)
+    {
+        int r = i / (D / 2), c = (i % (D / 2)) * 2;
+        float2 v = make_float2(0.f, 0.f);
+        if (t0 + r < rows) v = *reinterpret_cast<const float2*>(q + ((long long)(t0 + r) * hq + h) * D + c);
+        *reinterpret_cast<unsigned int*>(sQ + r * LD + c) = half2_bits(v.x * scale, v.y * scale);
+    }
+
+    // This warp's rows: positions wLo..wHi (rows past the chunk see every key
+    // up to maxQ and are never written).
+    const int wLo = minQ + warp * 16, wHi = min(wLo + 15, maxQ);
+    const int qLo = wLo + g, qHi = wLo + g + 8;
+    float o[NT][4];
+    #pragma unroll
+    for (int n = 0; n < NT; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    float mLo = -INFINITY, mHi = -INFINITY, lLo = 0.f, lHi = 0.f;
+
+    int it = 0;
+    for (int kt = kFirst; kt <= maxQ; kt += FA_KT, it++)
+    {
+        int buf = stages == 2 ? (it & 1) : 0;
+        __half* sK = sKV + (size_t)buf * 2 * FA_KT * LD;
+        __half* sV = sK + FA_KT * LD;
+        if (stages == 1 || it == 0)
+        {
+            fa_load_kv<D, FP4>(sK, sV, kCache, vCache, kt, maxQ, kvh, kvDim, exact, vec != 0);
+            AMQL_CP_ASYNC_COMMIT();
+        }
+        if (stages == 2 && kt + FA_KT <= maxQ)
+        {
+            __half* nK = sKV + (size_t)(buf ^ 1) * 2 * FA_KT * LD;
+            fa_load_kv<D, FP4>(nK, nK + FA_KT * LD, kCache, vCache, kt + FA_KT, maxQ, kvh, kvDim, exact, vec != 0);
+            AMQL_CP_ASYNC_COMMIT();
+            AMQL_CP_ASYNC_WAIT(1);
+        }
+        else
+        {
+            AMQL_CP_ASYNC_WAIT(0);
+        }
+        __syncthreads();
+
+        // Warp-uniform: a tile wholly after this warp's rows, or wholly before
+        // their window, adds nothing.
+        bool skip = t0 + warp * 16 >= rows || kt > wHi || (window > 0 && kt + FA_KT - 1 <= wLo - window);
+        // Under a block list: the tile's blocks (block size 1 << shift) of this
+        // thread's two rows, from two bitmap words (bit i is block w0·32 + i),
+        // and a key's block is seen when listed or past the row's complete ones.
+        // Most tiles of a long span are listed by none of the warp's rows.
+        unsigned long long selLo = 0ull, selHi = 0ull;
+        int nbLo = 0, nbHi = 0;
+        const int w0 = (kt >> shift) >> 5;
+        if constexpr (SEL)
+        {
+            int rLo = t0 + warp * 16 + g, rHi = rLo + 8;
+            nbLo = (qLo + 1) >> shift;
+            nbHi = (qHi + 1) >> shift;
+            if (!skip)
+            {
+                auto words = [&](int r) {
+                    const unsigned* row = bits + (long long)r * nbWords;
+                    unsigned long long lo = __ldg(row + w0);
+                    unsigned long long hi = w0 + 1 < nbWords ? __ldg(row + w0 + 1) : 0u;
+                    return lo | (hi << 32);
+                };
+                if (rLo < rows) selLo = words(rLo);
+                if (rHi < rows) selHi = words(rHi);
+            }
+            int b0 = (kt >> shift) - (w0 << 5), b1 = ((kt + FA_KT - 1) >> shift) - (w0 << 5);
+            auto seen = [&](unsigned long long sel, int nb, int r, int qp) {
+                if (r >= rows || kt > qp) return false;
+                if (kt + FA_KT - 1 >= (nb << shift)) return true;   // reaches the row's tail
+                unsigned long long span = (b1 - b0 >= 63 ? ~0ull : ((2ull << (b1 - b0)) - 1ull)) << b0;
+                return (sel & span) != 0ull;
+            };
+            int rLoV = t0 + warp * 16 + g;
+            bool vis = !skip && (seen(selLo, nbLo, rLoV, qLo) || seen(selHi, nbHi, rLoV + 8, qHi));
+            skip = skip || !__any_sync(0xffffffffu, vis);
+        }
+        if (!skip)
+        {
+            float s[ST][4];
+            #pragma unroll
+            for (int n = 0; n < ST; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+            const __half* qa = sQ + (warp * 16 + g) * LD + 2 * t;
+            #pragma unroll
+            for (int k0 = 0; k0 < D; k0 += 16)
+            {
+                unsigned int a[4] = { fa_pair(qa + k0), fa_pair(qa + 8 * LD + k0), fa_pair(qa + k0 + 8), fa_pair(qa + 8 * LD + k0 + 8) };
+                #pragma unroll
+                for (int n = 0; n < ST; n++)
+                {
+                    const __half* kb = sK + (n * 8 + g) * LD + k0 + 2 * t;
+                    mma16816(s[n], a, fa_pair(kb), fa_pair(kb + 8));
+                }
+            }
+            // Mask, softcap and the running maximum, in base 2.
+            float tLo = -INFINITY, tHi = -INFINITY;
+            #pragma unroll
+            for (int n = 0; n < ST; n++)
+            {
+                #pragma unroll
+                for (int e = 0; e < 4; e++)
+                {
+                    int key = kt + n * 8 + 2 * t + (e & 1);
+                    int qp = e < 2 ? qLo : qHi;
+                    bool masked = key > qp || (window > 0 && qp - key >= window);
+                    if constexpr (SEL)
+                    {
+                        int b = key >> shift;
+                        unsigned long long sel = e < 2 ? selLo : selHi;
+                        masked = masked || (b < (e < 2 ? nbLo : nbHi) && !((sel >> (b - (w0 << 5))) & 1ull));
+                    }
+                    float v = masked ? -INFINITY : softcapped(s[n][e], softcap) * LOG2E;
+                    s[n][e] = v;
+                    if (e < 2) tLo = fmaxf(tLo, v); else tHi = fmaxf(tHi, v);
+                }
+            }
+            tLo = fmaxf(tLo, __shfl_xor_sync(0xffffffffu, tLo, 1));
+            tLo = fmaxf(tLo, __shfl_xor_sync(0xffffffffu, tLo, 2));
+            tHi = fmaxf(tHi, __shfl_xor_sync(0xffffffffu, tHi, 1));
+            tHi = fmaxf(tHi, __shfl_xor_sync(0xffffffffu, tHi, 2));
+            float nLo = fmaxf(mLo, tLo), nHi = fmaxf(mHi, tHi);
+            float uLo = nLo == -INFINITY ? 0.f : nLo, uHi = nHi == -INFINITY ? 0.f : nHi;
+            float cLo = exp2f(mLo - uLo), cHi = exp2f(mHi - uHi);
+            mLo = nLo; mHi = nHi;
+            float sumLo = 0.f, sumHi = 0.f;
+            #pragma unroll
+            for (int n = 0; n < ST; n++)
+            {
+                s[n][0] = exp2f(s[n][0] - uLo); s[n][1] = exp2f(s[n][1] - uLo);
+                s[n][2] = exp2f(s[n][2] - uHi); s[n][3] = exp2f(s[n][3] - uHi);
+                sumLo += s[n][0] + s[n][1];
+                sumHi += s[n][2] + s[n][3];
+            }
+            lLo = lLo * cLo + sumLo;
+            lHi = lHi * cHi + sumHi;
+            #pragma unroll
+            for (int n = 0; n < NT; n++) { o[n][0] *= cLo; o[n][1] *= cLo; o[n][2] *= cHi; o[n][3] *= cHi; }
+            // O += P·V: P's accumulator layout is the A fragment's, 16 keys at a time.
+            #pragma unroll
+            for (int kk = 0; kk < FA_KT / 16; kk++)
+            {
+                unsigned int a[4] = { half2_bits(s[2 * kk][0], s[2 * kk][1]), half2_bits(s[2 * kk][2], s[2 * kk][3]),
+                                      half2_bits(s[2 * kk + 1][0], s[2 * kk + 1][1]), half2_bits(s[2 * kk + 1][2], s[2 * kk + 1][3]) };
+                #pragma unroll
+                for (int np = 0; np < NT / 2; np++)
+                {
+                    unsigned int b[4];
+                    fa_load_v(sV, LD, kk * 16, np * 16, b);
+                    mma16816(o[2 * np], a, b[0], b[1]);
+                    mma16816(o[2 * np + 1], a, b[2], b[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    lLo += __shfl_xor_sync(0xffffffffu, lLo, 1);
+    lLo += __shfl_xor_sync(0xffffffffu, lLo, 2);
+    lHi += __shfl_xor_sync(0xffffffffu, lHi, 1);
+    lHi += __shfl_xor_sync(0xffffffffu, lHi, 2);
+    float iLo = lLo > 0.f ? 1.f / lLo : 0.f, iHi = lHi > 0.f ? 1.f / lHi : 0.f;
+    int rLo = t0 + warp * 16 + g, rHi = rLo + 8;
+    #pragma unroll
+    for (int n = 0; n < NT; n++)
+    {
+        int c = n * 8 + 2 * t;
+        if (rLo < rows)
+        {
+            long long at = ((long long)rLo * hq + h) * D + c;
+            float2 v = make_float2(o[n][0] * iLo, o[n][1] * iLo);
+            if (gate) { v.x *= sigmoidf_(gate[at]); v.y *= sigmoidf_(gate[at + 1]); }
+            *reinterpret_cast<float2*>(out + at) = v;
+        }
+        if (rHi < rows)
+        {
+            long long at = ((long long)rHi * hq + h) * D + c;
+            float2 v = make_float2(o[n][2] * iHi, o[n][3] * iHi);
+            if (gate) { v.x *= sigmoidf_(gate[at]); v.y *= sigmoidf_(gate[at + 1]); }
+            *reinterpret_cast<float2*>(out + at) = v;
+        }
+    }
+}
+
+template <int D, bool FP4, bool SEL>
+static int launch_flash_prefill(Engine* e, const float* q, const float* kCache, const float* vCache, const float* gate,
+    float* out, int pos0, int rows, int hq, int hkv, float scale, float softcap, int window, int exact)
+{
+    constexpr int LD = D + 8;
+    static int stages = -1;
+    if (stages < 0)
+    {
+        int dev = 0, optin = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        stages = 0;
+        for (int s = 2; s >= 1 && stages == 0; s--)
+        {
+            size_t bytes = (size_t)(FA_QT * LD + 2 * s * FA_KT * LD) * sizeof(__half);
+            if ((int)bytes <= optin &&
+                cudaFuncSetAttribute(flash_prefill_kernel<D, FP4, SEL>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) == cudaSuccess)
+                stages = s;
+        }
+        cudaGetLastError();
+    }
+    if (stages == 0) return -200;
+    size_t smem = (size_t)(FA_QT * LD + 2 * stages * FA_KT * LD) * sizeof(__half);
+    // FP16 rows go by 16-byte copies when every row starts 16-byte aligned.
+    int vec = (((uintptr_t)kCache | (uintptr_t)vCache) & 15) == 0 && (hkv * D) % 8 == 0 ? 1 : 0;
+    // A block list as bitmaps, in the scores scratch (this path keeps no scores).
+    unsigned* bits = nullptr;
+    int nbWords = 0, shift = 0;
+    if constexpr (SEL)
+    {
+        while ((1 << shift) < e->selRatio) shift++;
+        nbWords = ((pos0 + rows) >> shift) / 32 + 2;
+        size_t need = (size_t)rows * nbWords;
+        if (need > e->scoresElems)
+        {
+            if (e->scores)
+            {
+                cudaStreamSynchronize(e->stream);
+                cudaFree(e->scores);
+            }
+            e->scores = nullptr;
+            e->scoresElems = 0;
+            if (cudaMalloc(&e->scores, need * sizeof(float)) != cudaSuccess) return -200;
+            e->scoresElems = need;
+        }
+        bits = reinterpret_cast<unsigned*>(e->scores);
+        launch(fa_bits_kernel, rows, 256, 0, e->stream, e->blockSel, e->selTopK, bits, nbWords);
+    }
+    dim3 grid(hq, (rows + FA_QT - 1) / FA_QT);
+    launch(flash_prefill_kernel<D, FP4, SEL>, grid, 128, smem, e->stream, q, kCache, vCache, gate, out, pos0, rows, hq, hkv,
+        scale, softcap, window, exact, stages, vec, (const unsigned*)bits, nbWords, shift);
+    return ok(cudaGetLastError());
+}
+
+// -200: not a shape or mode this path takes (the GEMMs then run).
+template <int D>
+static int flash_prefill_d(Engine* e, bool fp4, bool sel, const float* q, const float* kCache, const float* vCache, const float* gate,
+    float* out, int pos0, int rows, int hq, int hkv, float scale, float softcap, int window, int exact)
+{
+    if (fp4)
+        return sel ? launch_flash_prefill<D, true, true>(e, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, scale, softcap, window, exact)
+                   : launch_flash_prefill<D, true, false>(e, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, scale, softcap, window, exact);
+    return sel ? launch_flash_prefill<D, false, true>(e, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, scale, softcap, window, exact)
+               : launch_flash_prefill<D, false, false>(e, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, scale, softcap, window, exact);
+}
+
+#endif   // !AMQL_HIP
+
+static int flash_prefill(Engine* e, const float* q, const float* kCache, const float* vCache, const float* gate,
+    float* out, int pos0, int rows, int hq, int hkv, int d, float scale, float softcap, int window, int exact)
+{
+#if defined(AMQL_HIP)
+    return -200;
+#else
+    if (flash_attention_off() || e->prefillF32 || e->reach) return -200;
+    bool fp4 = e->kvFp4 != 0, sel = e->blockSel != nullptr;
+    if (sel && (e->selRatio < 1 || e->selRatio > 32 || (e->selRatio & (e->selRatio - 1)) != 0 || e->selTopK < 1)) return -200;   // power-of-two blocks
+    // Of the NVFP4 layouts, only a span of FP16 rows (the FP16 format): NVFP4
+    // rows would be decoded a value at a time here, not yet measured.
+    if (fp4 && !(ex_f16(exact) && ex_rows(exact) >= pos0 + rows)) return -200;
+    if (!fp4 && (((uintptr_t)kCache | (uintptr_t)vCache) & 7) != 0) return -200;   // f32 rows load in pairs
+    switch (d)
+    {
+        case 64:  return flash_prefill_d<64>(e, fp4, sel, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, scale, softcap, window, exact);
+        case 128: return flash_prefill_d<128>(e, fp4, sel, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, scale, softcap, window, exact);
+        case 256: return flash_prefill_d<256>(e, fp4, sel, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, scale, softcap, window, exact);
+        default:  return -200;
+    }
+#endif
+}
+
 /// Prompt attention through cuBLAS; pos0 is the chunk's first position (the
 /// host's copy of the device counter). A span whose scores would pass the
 /// scratch budget runs in segments. Returns -200 when there is no memory for
@@ -2811,6 +3223,10 @@ AMQE_EXPORT int amqe_attention_rows(Engine* e, const float* q, const float* kCac
     int kvDim = hkv * d;
     int last = pos0 + rows - 1;
     if (e->blockSel && (last + 1) / e->selRatio > SEL_BLOCKS_MAX) return -100;
+    {
+        int rc = flash_prefill(e, q, kCache, vCache, gate, out, pos0, rows, hq, hkv, d, scale, softcap, window, exact);
+        if (rc != -200) return rc;
+    }
     int kStart = window > 0 ? max(0, pos0 - window + 1) : 0;
     int keys = last + 1 - kStart;
     size_t need = (size_t)g * rows * keys;

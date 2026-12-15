@@ -392,3 +392,51 @@ static inline void amql_bind_device()
 }
 
 #define AMQL_BIND_DEVICE() amql_bind_device()
+
+// ── tensor-core fragments ──────────────────────────────────────────────────
+// mma.sync m16n8k16 (FP16 in, f32 accumulate) and the FP16 pair it takes; on
+// HIP the same product from the same fragment layout, with shuffles.
+
+__device__ __forceinline__ unsigned int half2_bits(float lo, float hi)
+{
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<unsigned int*>(&h);
+}
+
+__device__ __forceinline__ void mma16816(float* c, const unsigned int* a, unsigned int b0, unsigned int b1)
+{
+#if defined(AMQL_HIP)
+    // mma.sync's m16n8k16 (row-major A, column-major B, f32 accumulate) from
+    // its own fragment layout, with shuffles. Lane l = 4g + t holds A rows g
+    // and g + 8 at columns 2t, 2t + 1 (a[0], a[1]) and 2t + 8, 2t + 9 (a[2],
+    // a[3]); B column g at rows 2t, 2t + 1 (b0) and 2t + 8, 2t + 9 (b1); and
+    // gets C rows g, g + 8 at columns 2t, 2t + 1. Every lane takes part.
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    auto h2f2 = [](unsigned int bits) { return __half22float2(*reinterpret_cast<const __half2*>(&bits)); };
+    float c00 = c[0], c01 = c[1], c10 = c[2], c11 = c[3];
+    #pragma unroll
+    for (int s = 0; s < 4; s++)
+    {
+        // A rows g and g + 8, columns 2s, 2s + 1, 2s + 8, 2s + 9: held by lane 4g + s.
+        const int src = 4 * g + s;
+        float2 r0lo = h2f2(__shfl(a[0], src));
+        float2 r1lo = h2f2(__shfl(a[1], src));
+        float2 r0hi = h2f2(__shfl(a[2], src));
+        float2 r1hi = h2f2(__shfl(a[3], src));
+        // B columns 2t, 2t + 1 at the same rows: held by lanes 4(2t) + s, 4(2t + 1) + s.
+        float2 b0lo = h2f2(__shfl(b0, 8 * t + s));
+        float2 b0hi = h2f2(__shfl(b1, 8 * t + s));
+        float2 b1lo = h2f2(__shfl(b0, 8 * t + 4 + s));
+        float2 b1hi = h2f2(__shfl(b1, 8 * t + 4 + s));
+        c00 = fmaf(r0lo.x, b0lo.x, fmaf(r0lo.y, b0lo.y, fmaf(r0hi.x, b0hi.x, fmaf(r0hi.y, b0hi.y, c00))));
+        c01 = fmaf(r0lo.x, b1lo.x, fmaf(r0lo.y, b1lo.y, fmaf(r0hi.x, b1hi.x, fmaf(r0hi.y, b1hi.y, c01))));
+        c10 = fmaf(r1lo.x, b0lo.x, fmaf(r1lo.y, b0lo.y, fmaf(r1hi.x, b0hi.x, fmaf(r1hi.y, b0hi.y, c10))));
+        c11 = fmaf(r1lo.x, b1lo.x, fmaf(r1lo.y, b1lo.y, fmaf(r1hi.x, b1hi.x, fmaf(r1hi.y, b1hi.y, c11))));
+    }
+    c[0] = c00; c[1] = c01; c[2] = c10; c[3] = c11;
+#else
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
