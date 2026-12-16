@@ -1,0 +1,924 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  calculator.entail — whole-number expressions, read left to right
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#  mathematics.entail.txt answers `A op B =` by looking back over a window.
+#  Beside a model that writes its working out, that is not enough: the model
+#  writes `2 + 8 + 4 =`, the window finds `8 + 4 =`, and the program says 12.
+#
+#  This program reads the whole expression instead. It is a fold (`carry`):
+#  each token updates a small machine from the token before, as a calculator
+#  does, so an expression may be any length and any number of them may stand
+#  in one text. It runs as an adapter (or `entail run`); a fixed-depth model
+#  cannot hold a carry.
+#
+#  What it reads:  whole numbers (plain, or grouped in threes by commas),
+#  + - * /, brackets nested up to DEPTH deep, and a minus sign in front of a
+#  number or a bracket. * and / bind tighter than + and -, and equal ranks
+#  go left to right. Every value on the way must stay below 10^DIG.
+#
+#  What it says:  at the `=` that closes such an expression, the answer, one
+#  token at a time: a sign, the digits, and for a division that does not
+#  come out whole, the decimal places if there are at most FRAC of them.
+#  The answer is then read as the first number of whatever follows, so
+#  `2 + 8 = 10 + 4 =` works as written.
+#
+#  How it says it:  as a preference (`prefer ... at ASK`), token by token.
+#  A model often means to write a step, not the answer: `3 * 6 - 14 = 18 -
+#  14 = 4`. Forcing a 4 after the first `=` leaves it mid-thought, and it
+#  goes on to write `4 * 6 - 14`. So each token of the answer is said only
+#  if the model itself gives it a probability of ASK or more, which the
+#  right digit of a sum it is unsure of has and the answer in place of a
+#  step it has planned has not. (Measured on Qwen4: where it wrote a wrong
+#  number, the right digit had a median 7% at the first wrong place, and 46
+#  of 48 had 0.2% or more after the first digit; where it wrote a step, the
+#  answer's digit had under 0.02% in two cases of three.) Where the model
+#  writes something else, the program stops, and reads what the model wrote
+#  as the start of the next expression: the step's own `=` gets its answer
+#  in turn. A model that groups its digits with commas has its commas. With
+#  SAY = 1 it says every token outright, which is how `entail run` and the
+#  tests run it, having no model to ask.
+#
+#  What it leaves alone:  everything else. An expression that holds anything
+#  the program does not read exactly (a letter, a decimal point, a power, a
+#  percent sign, a unit, a function, a bracket straight after a number)
+#  entails nothing, and the model it runs beside carries on by itself. The
+#  rule throughout is that a wrong answer is worse than none: when in doubt
+#  the machine is `dead` until the text next gives it a clean start.
+#
+#  Around a sum it reads the layout a model writes its working in: a list
+#  mark at the start of a line, indentation, a table's bars, bold marks, and
+#  LaTeX's `$`, `\(`, `\times`, `\cdot` and `\div`.
+
+program calculator
+
+const DIG   = 15          # digits of the largest value held
+const LIM   = 10^DIG
+const DEPTH = 4           # brackets inside brackets
+const FRAC  = 6           # decimal places of a quotient that ends
+const ASK   = 0.02        # the least the model must think of the answer's first token for the program to say it
+const ASK_ON = 0.002      # and of each token after the first
+const ASK_COMMA = 0.5     # and of a comma between groups of three, which is the model's style, not the program's
+const SAY   = 0           # 1: say the answer outright (with no model beside it, as in `entail run`)
+
+# ─── 1. Tokens ──────────────────────────────────────────────────────────────
+#
+# A token is a digit, one to three of the marks below, or unknown. An unknown
+# token ends whatever expression was being read. t1X says the token's first
+# symbol is X, t2X its second and t3X its third.
+
+state val
+state t1D, t1Add, t1Sub, t1Mul, t1Div, t1Eqt, t1Eqs, t1Gap, t1LP, t1LPS, t1RP, t1Com, t1NL, t1Pt, t1Bul, t1Eqm, t1Bad
+state t2D, t2Add, t2Sub, t2Mul, t2Div, t2Eqt, t2Eqs, t2Gap, t2LP, t2LPS, t2RP, t2Com, t2NL, t2Pt, t2Bul, t2Eqm, t2Bad
+state t3D, t3Add, t3Sub, t3Mul, t3Div, t3Eqt, t3Eqs, t3Gap, t3LP, t3LPS, t3RP, t3Com, t3NL, t3Pt, t3Bul, t3Eqm, t3Bad
+
+for d in 0 to 9
+    token "{d}" means val = d, t1D = 1
+end
+token "+", " +"                   means t1Add = 1, t1Bul = 1
+token "-", " -"                   means t1Sub = 1, t1Bul = 1
+token "−", " −"                   means t1Sub = 1
+token "*", " *"                   means t1Mul = 1, t1Bul = 1
+token "×", " ×", " x", "·", " ·", "times", " times", "cdot" means t1Mul = 1
+token "/", " /", "div"            means t1Div = 1
+token "="                         means t1Eqt = 1
+token " ="                        means t1Eqs = 1
+# Blanks, and what sets a sum off from prose without being part of it: the
+# marks of money, of mathematics in LaTeX, of a table and of bold type.
+token " ", "  ", "   ", "    ", "     ", "      ", "       ", "        " means t1Gap = 1
+token "         ", "          ", "           ", "            ", "             ", "              ", "               ", "                " means t1Gap = 1
+token "\t", "\t\t", "$", " $", "$$", " $$", "£", " £", "\", " \", "\(", " \(", "\[", " \[" means t1Gap = 1
+token "|", " |", "**", " **" means t1Gap = 1
+token "("                         means t1LP = 1
+token " ("                        means t1LPS = 1
+token ")", " )"                   means t1RP = 1
+token ","                         means t1Com = 1
+token "."                         means t1Pt = 1
+
+# A function's name: what follows is its argument, not a number to add up.
+token "sin", " sin", "cos", " cos", "tan", " tan", "cot", " cot", "sec", " sec", "csc", " csc", "log", " log", "ln", " ln", "lg", " lg", "exp", " exp",
+      "sqrt", " sqrt", "mod", " mod", "abs", " abs", "max", " max", "min", " min", "gcd", " gcd", "lcm", " lcm", "frac", " frac", "binom", " binom", "pow", " pow" means t1Bad = 1
+token "\n", "\n\n", "\n\n\n", " \n", " \n\n", "\r\n" means t1NL = 1
+token ".\n", ".\n\n", ":\n", ":\n\n", "?\n", "?\n\n", ",\n", ";\n" means t1NL = 1
+
+# Marks a tokenizer may join: every run of two or three of ( ) + - * / = that
+# has a bracket in it, with or without a blank in front (`((`, `))`, `)*(`,
+# `*(-`, `)=`). An `=` gives an answer only where it ends the token after
+# nothing but closing brackets; elsewhere (`=(`) it only ends the expression.
+# A run with no bracket is left unknown (`+=`, `==`, `//`), but for an
+# operator with a minus sign after it (`*-`, `--`).
+token "+-", " +-" means t1Add = 1, t2Sub = 1
+token "--", " --", "−-", " −-" means t1Sub = 1, t2Sub = 1
+token "*-", " *-", "×-", " ×-", "×−", " ×−" means t1Mul = 1, t2Sub = 1
+token "/-", " /-" means t1Div = 1, t2Sub = 1
+token "+(", " +(" means t1Add = 1, t2LP = 1
+token "+(+", " +(+" means t1Add = 1, t2LP = 1, t3Add = 1
+token "+(/", " +(/" means t1Add = 1, t2LP = 1, t3Div = 1
+token "+(=", " +(=" means t1Add = 1, t2LP = 1, t3Eqm = 1
+token "+((", " +((" means t1Add = 1, t2LP = 1, t3LP = 1
+token "+(*", " +(*", "+(×", " +(×", "+(·", " +(·" means t1Add = 1, t2LP = 1, t3Mul = 1
+token "+()", " +()" means t1Add = 1, t2LP = 1, t3RP = 1
+token "+(-", " +(-", "+(−", " +(−" means t1Add = 1, t2LP = 1, t3Sub = 1
+token "+)", " +)" means t1Add = 1, t2RP = 1
+token "+)+", " +)+" means t1Add = 1, t2RP = 1, t3Add = 1
+token "+)/", " +)/" means t1Add = 1, t2RP = 1, t3Div = 1
+token "+)=", " +)=" means t1Add = 1, t2RP = 1, t3Eqm = 1
+token "+)(", " +)(" means t1Add = 1, t2RP = 1, t3LP = 1
+token "+)*", " +)*", "+)×", " +)×", "+)·", " +)·" means t1Add = 1, t2RP = 1, t3Mul = 1
+token "+))", " +))" means t1Add = 1, t2RP = 1, t3RP = 1
+token "+)-", " +)-", "+)−", " +)−" means t1Add = 1, t2RP = 1, t3Sub = 1
+token "+-(", " +-(", "+−(", " +−(" means t1Add = 1, t2Sub = 1, t3LP = 1
+token "+-)", " +-)", "+−)", " +−)" means t1Add = 1, t2Sub = 1, t3RP = 1
+token "/(", " /(" means t1Div = 1, t2LP = 1
+token "/(+", " /(+" means t1Div = 1, t2LP = 1, t3Add = 1
+token "/(/", " /(/" means t1Div = 1, t2LP = 1, t3Div = 1
+token "/(=", " /(=" means t1Div = 1, t2LP = 1, t3Eqm = 1
+token "/((", " /((" means t1Div = 1, t2LP = 1, t3LP = 1
+token "/(*", " /(*", "/(×", " /(×", "/(·", " /(·" means t1Div = 1, t2LP = 1, t3Mul = 1
+token "/()", " /()" means t1Div = 1, t2LP = 1, t3RP = 1
+token "/(-", " /(-", "/(−", " /(−" means t1Div = 1, t2LP = 1, t3Sub = 1
+token "/)", " /)" means t1Div = 1, t2RP = 1
+token "/)+", " /)+" means t1Div = 1, t2RP = 1, t3Add = 1
+token "/)/", " /)/" means t1Div = 1, t2RP = 1, t3Div = 1
+token "/)=", " /)=" means t1Div = 1, t2RP = 1, t3Eqm = 1
+token "/)(", " /)(" means t1Div = 1, t2RP = 1, t3LP = 1
+token "/)*", " /)*", "/)×", " /)×", "/)·", " /)·" means t1Div = 1, t2RP = 1, t3Mul = 1
+token "/))", " /))" means t1Div = 1, t2RP = 1, t3RP = 1
+token "/)-", " /)-", "/)−", " /)−" means t1Div = 1, t2RP = 1, t3Sub = 1
+token "/-(", " /-(", "/−(", " /−(" means t1Div = 1, t2Sub = 1, t3LP = 1
+token "/-)", " /-)", "/−)", " /−)" means t1Div = 1, t2Sub = 1, t3RP = 1
+token "=(", " =(" means t1Eqm = 1, t2LP = 1
+token "=(+", " =(+" means t1Eqm = 1, t2LP = 1, t3Add = 1
+token "=(/", " =(/" means t1Eqm = 1, t2LP = 1, t3Div = 1
+token "=(=", " =(=" means t1Eqm = 1, t2LP = 1, t3Eqm = 1
+token "=((", " =((" means t1Eqm = 1, t2LP = 1, t3LP = 1
+token "=(*", " =(*", "=(×", " =(×", "=(·", " =(·" means t1Eqm = 1, t2LP = 1, t3Mul = 1
+token "=()", " =()" means t1Eqm = 1, t2LP = 1, t3RP = 1
+token "=(-", " =(-", "=(−", " =(−" means t1Eqm = 1, t2LP = 1, t3Sub = 1
+token "=)", " =)" means t1Eqm = 1, t2RP = 1
+token "=)+", " =)+" means t1Eqm = 1, t2RP = 1, t3Add = 1
+token "=)/", " =)/" means t1Eqm = 1, t2RP = 1, t3Div = 1
+token "=)=", " =)=" means t1Eqm = 1, t2RP = 1, t3Eqm = 1
+token "=)(", " =)(" means t1Eqm = 1, t2RP = 1, t3LP = 1
+token "=)*", " =)*", "=)×", " =)×", "=)·", " =)·" means t1Eqm = 1, t2RP = 1, t3Mul = 1
+token "=))", " =))" means t1Eqm = 1, t2RP = 1, t3RP = 1
+token "=)-", " =)-", "=)−", " =)−" means t1Eqm = 1, t2RP = 1, t3Sub = 1
+token "=-(", " =-(", "=−(", " =−(" means t1Eqm = 1, t2Sub = 1, t3LP = 1
+token "=-)", " =-)", "=−)", " =−)" means t1Eqm = 1, t2Sub = 1, t3RP = 1
+token "(+" means t1LP = 1, t2Add = 1
+token "(+(" means t1LP = 1, t2Add = 1, t3LP = 1
+token "(+)" means t1LP = 1, t2Add = 1, t3RP = 1
+token "(+-", "(+−" means t1LP = 1, t2Add = 1, t3Sub = 1
+token "(/" means t1LP = 1, t2Div = 1
+token "(/(" means t1LP = 1, t2Div = 1, t3LP = 1
+token "(/)" means t1LP = 1, t2Div = 1, t3RP = 1
+token "(/-", "(/−" means t1LP = 1, t2Div = 1, t3Sub = 1
+token "(=" means t1LP = 1, t2Eqm = 1
+token "(=(" means t1LP = 1, t2Eqm = 1, t3LP = 1
+token "(=)" means t1LP = 1, t2Eqm = 1, t3RP = 1
+token "(=-", "(=−" means t1LP = 1, t2Eqm = 1, t3Sub = 1
+token "((" means t1LP = 1, t2LP = 1
+token "((+" means t1LP = 1, t2LP = 1, t3Add = 1
+token "((/" means t1LP = 1, t2LP = 1, t3Div = 1
+token "((=" means t1LP = 1, t2LP = 1, t3Eqm = 1
+token "(((" means t1LP = 1, t2LP = 1, t3LP = 1
+token "((*", "((×", "((·" means t1LP = 1, t2LP = 1, t3Mul = 1
+token "(()" means t1LP = 1, t2LP = 1, t3RP = 1
+token "((-", "((−" means t1LP = 1, t2LP = 1, t3Sub = 1
+token "(*", "(×", "(·" means t1LP = 1, t2Mul = 1
+token "(*(", "(×(", "(·(" means t1LP = 1, t2Mul = 1, t3LP = 1
+token "(*)", "(×)", "(·)" means t1LP = 1, t2Mul = 1, t3RP = 1
+token "(*-", "(*−", "(×-", "(×−", "(·-", "(·−" means t1LP = 1, t2Mul = 1, t3Sub = 1
+token "()" means t1LP = 1, t2RP = 1
+token "()+" means t1LP = 1, t2RP = 1, t3Add = 1
+token "()/" means t1LP = 1, t2RP = 1, t3Div = 1
+token "()=" means t1LP = 1, t2RP = 1, t3Eqm = 1
+token "()(" means t1LP = 1, t2RP = 1, t3LP = 1
+token "()*", "()×", "()·" means t1LP = 1, t2RP = 1, t3Mul = 1
+token "())" means t1LP = 1, t2RP = 1, t3RP = 1
+token "()-", "()−" means t1LP = 1, t2RP = 1, t3Sub = 1
+token "(-", "(−" means t1LP = 1, t2Sub = 1
+token "(-(", "(−(" means t1LP = 1, t2Sub = 1, t3LP = 1
+token "(-)", "(−)" means t1LP = 1, t2Sub = 1, t3RP = 1
+token "(--", "(-−", "(−-", "(−−" means t1LP = 1, t2Sub = 1, t3Sub = 1
+token " (+" means t1LPS = 1, t2Add = 1
+token " (+(" means t1LPS = 1, t2Add = 1, t3LP = 1
+token " (+)" means t1LPS = 1, t2Add = 1, t3RP = 1
+token " (+-", " (+−" means t1LPS = 1, t2Add = 1, t3Sub = 1
+token " (/" means t1LPS = 1, t2Div = 1
+token " (/(" means t1LPS = 1, t2Div = 1, t3LP = 1
+token " (/)" means t1LPS = 1, t2Div = 1, t3RP = 1
+token " (/-", " (/−" means t1LPS = 1, t2Div = 1, t3Sub = 1
+token " (=" means t1LPS = 1, t2Eqm = 1
+token " (=(" means t1LPS = 1, t2Eqm = 1, t3LP = 1
+token " (=)" means t1LPS = 1, t2Eqm = 1, t3RP = 1
+token " (=-", " (=−" means t1LPS = 1, t2Eqm = 1, t3Sub = 1
+token " ((" means t1LPS = 1, t2LP = 1
+token " ((+" means t1LPS = 1, t2LP = 1, t3Add = 1
+token " ((/" means t1LPS = 1, t2LP = 1, t3Div = 1
+token " ((=" means t1LPS = 1, t2LP = 1, t3Eqm = 1
+token " (((" means t1LPS = 1, t2LP = 1, t3LP = 1
+token " ((*", " ((×", " ((·" means t1LPS = 1, t2LP = 1, t3Mul = 1
+token " (()" means t1LPS = 1, t2LP = 1, t3RP = 1
+token " ((-", " ((−" means t1LPS = 1, t2LP = 1, t3Sub = 1
+token " (*", " (×", " (·" means t1LPS = 1, t2Mul = 1
+token " (*(", " (×(", " (·(" means t1LPS = 1, t2Mul = 1, t3LP = 1
+token " (*)", " (×)", " (·)" means t1LPS = 1, t2Mul = 1, t3RP = 1
+token " (*-", " (*−", " (×-", " (×−", " (·-", " (·−" means t1LPS = 1, t2Mul = 1, t3Sub = 1
+token " ()" means t1LPS = 1, t2RP = 1
+token " ()+" means t1LPS = 1, t2RP = 1, t3Add = 1
+token " ()/" means t1LPS = 1, t2RP = 1, t3Div = 1
+token " ()=" means t1LPS = 1, t2RP = 1, t3Eqm = 1
+token " ()(" means t1LPS = 1, t2RP = 1, t3LP = 1
+token " ()*", " ()×", " ()·" means t1LPS = 1, t2RP = 1, t3Mul = 1
+token " ())" means t1LPS = 1, t2RP = 1, t3RP = 1
+token " ()-", " ()−" means t1LPS = 1, t2RP = 1, t3Sub = 1
+token " (-", " (−" means t1LPS = 1, t2Sub = 1
+token " (-(", " (−(" means t1LPS = 1, t2Sub = 1, t3LP = 1
+token " (-)", " (−)" means t1LPS = 1, t2Sub = 1, t3RP = 1
+token " (--", " (-−", " (−-", " (−−" means t1LPS = 1, t2Sub = 1, t3Sub = 1
+token "*(", " *(", "×(", " ×(", "·(", " ·(" means t1Mul = 1, t2LP = 1
+token "*(+", " *(+", "×(+", " ×(+", "·(+", " ·(+" means t1Mul = 1, t2LP = 1, t3Add = 1
+token "*(/", " *(/", "×(/", " ×(/", "·(/", " ·(/" means t1Mul = 1, t2LP = 1, t3Div = 1
+token "*(=", " *(=", "×(=", " ×(=", "·(=", " ·(=" means t1Mul = 1, t2LP = 1, t3Eqm = 1
+token "*((", " *((", "×((", " ×((", "·((", " ·((" means t1Mul = 1, t2LP = 1, t3LP = 1
+token "*(*", " *(*", "*(×", " *(×", "*(·", " *(·", "×(*", " ×(*", "×(×", " ×(×", "×(·", " ×(·",
+      "·(*", " ·(*", "·(×", " ·(×", "·(·", " ·(·" means t1Mul = 1, t2LP = 1, t3Mul = 1
+token "*()", " *()", "×()", " ×()", "·()", " ·()" means t1Mul = 1, t2LP = 1, t3RP = 1
+token "*(-", " *(-", "*(−", " *(−", "×(-", " ×(-", "×(−", " ×(−", "·(-", " ·(-", "·(−", " ·(−" means t1Mul = 1, t2LP = 1, t3Sub = 1
+token "*)", " *)", "×)", " ×)", "·)", " ·)" means t1Mul = 1, t2RP = 1
+token "*)+", " *)+", "×)+", " ×)+", "·)+", " ·)+" means t1Mul = 1, t2RP = 1, t3Add = 1
+token "*)/", " *)/", "×)/", " ×)/", "·)/", " ·)/" means t1Mul = 1, t2RP = 1, t3Div = 1
+token "*)=", " *)=", "×)=", " ×)=", "·)=", " ·)=" means t1Mul = 1, t2RP = 1, t3Eqm = 1
+token "*)(", " *)(", "×)(", " ×)(", "·)(", " ·)(" means t1Mul = 1, t2RP = 1, t3LP = 1
+token "*)*", " *)*", "*)×", " *)×", "*)·", " *)·", "×)*", " ×)*", "×)×", " ×)×", "×)·", " ×)·",
+      "·)*", " ·)*", "·)×", " ·)×", "·)·", " ·)·" means t1Mul = 1, t2RP = 1, t3Mul = 1
+token "*))", " *))", "×))", " ×))", "·))", " ·))" means t1Mul = 1, t2RP = 1, t3RP = 1
+token "*)-", " *)-", "*)−", " *)−", "×)-", " ×)-", "×)−", " ×)−", "·)-", " ·)-", "·)−", " ·)−" means t1Mul = 1, t2RP = 1, t3Sub = 1
+token "*-(", " *-(", "*−(", " *−(", "×-(", " ×-(", "×−(", " ×−(", "·-(", " ·-(", "·−(", " ·−(" means t1Mul = 1, t2Sub = 1, t3LP = 1
+token "*-)", " *-)", "*−)", " *−)", "×-)", " ×-)", "×−)", " ×−)", "·-)", " ·-)", "·−)", " ·−)" means t1Mul = 1, t2Sub = 1, t3RP = 1
+token ")+", " )+" means t1RP = 1, t2Add = 1
+token ")+(", " )+(" means t1RP = 1, t2Add = 1, t3LP = 1
+token ")+)", " )+)" means t1RP = 1, t2Add = 1, t3RP = 1
+token ")+-", " )+-", ")+−", " )+−" means t1RP = 1, t2Add = 1, t3Sub = 1
+token ")/", " )/" means t1RP = 1, t2Div = 1
+token ")/(", " )/(" means t1RP = 1, t2Div = 1, t3LP = 1
+token ")/)", " )/)" means t1RP = 1, t2Div = 1, t3RP = 1
+token ")/-", " )/-", ")/−", " )/−" means t1RP = 1, t2Div = 1, t3Sub = 1
+token ")=(", " )=(" means t1RP = 1, t2Eqm = 1, t3LP = 1
+token ")=)", " )=)" means t1RP = 1, t2Eqm = 1, t3RP = 1
+token ")=-", " )=-", ")=−", " )=−" means t1RP = 1, t2Eqm = 1, t3Sub = 1
+token ")=", " )=" means t1RP = 1, t2Eqt = 1
+token ")(", " )(" means t1RP = 1, t2LP = 1
+token ")(+", " )(+" means t1RP = 1, t2LP = 1, t3Add = 1
+token ")(/", " )(/" means t1RP = 1, t2LP = 1, t3Div = 1
+token ")(=", " )(=" means t1RP = 1, t2LP = 1, t3Eqm = 1
+token ")((", " )((" means t1RP = 1, t2LP = 1, t3LP = 1
+token ")(*", " )(*", ")(×", " )(×", ")(·", " )(·" means t1RP = 1, t2LP = 1, t3Mul = 1
+token ")()", " )()" means t1RP = 1, t2LP = 1, t3RP = 1
+token ")(-", " )(-", ")(−", " )(−" means t1RP = 1, t2LP = 1, t3Sub = 1
+token ")*", " )*", ")×", " )×", ")·", " )·" means t1RP = 1, t2Mul = 1
+token ")*(", " )*(", ")×(", " )×(", ")·(", " )·(" means t1RP = 1, t2Mul = 1, t3LP = 1
+token ")*)", " )*)", ")×)", " )×)", ")·)", " )·)" means t1RP = 1, t2Mul = 1, t3RP = 1
+token ")*-", " )*-", ")*−", " )*−", ")×-", " )×-", ")×−", " )×−", ")·-", " )·-", ")·−", " )·−" means t1RP = 1, t2Mul = 1, t3Sub = 1
+token "))", " ))" means t1RP = 1, t2RP = 1
+token "))+", " ))+" means t1RP = 1, t2RP = 1, t3Add = 1
+token "))/", " ))/" means t1RP = 1, t2RP = 1, t3Div = 1
+token "))=", " ))=" means t1RP = 1, t2RP = 1, t3Eqt = 1
+token "))(", " ))(" means t1RP = 1, t2RP = 1, t3LP = 1
+token "))*", " ))*", "))×", " ))×", "))·", " ))·" means t1RP = 1, t2RP = 1, t3Mul = 1
+token ")))", " )))" means t1RP = 1, t2RP = 1, t3RP = 1
+token "))-", " ))-", "))−", " ))−" means t1RP = 1, t2RP = 1, t3Sub = 1
+token ")-", " )-", ")−", " )−" means t1RP = 1, t2Sub = 1
+token ")-(", " )-(", ")−(", " )−(" means t1RP = 1, t2Sub = 1, t3LP = 1
+token ")-)", " )-)", ")−)", " )−)" means t1RP = 1, t2Sub = 1, t3RP = 1
+token ")--", " )--", ")-−", " )-−", ")−-", " )−-", ")−−", " )−−" means t1RP = 1, t2Sub = 1, t3Sub = 1
+token "-(", " -(", "−(", " −(" means t1Sub = 1, t2LP = 1
+token "-(+", " -(+", "−(+", " −(+" means t1Sub = 1, t2LP = 1, t3Add = 1
+token "-(/", " -(/", "−(/", " −(/" means t1Sub = 1, t2LP = 1, t3Div = 1
+token "-(=", " -(=", "−(=", " −(=" means t1Sub = 1, t2LP = 1, t3Eqm = 1
+token "-((", " -((", "−((", " −((" means t1Sub = 1, t2LP = 1, t3LP = 1
+token "-(*", " -(*", "-(×", " -(×", "-(·", " -(·", "−(*", " −(*", "−(×", " −(×", "−(·", " −(·" means t1Sub = 1, t2LP = 1, t3Mul = 1
+token "-()", " -()", "−()", " −()" means t1Sub = 1, t2LP = 1, t3RP = 1
+token "-(-", " -(-", "-(−", " -(−", "−(-", " −(-", "−(−", " −(−" means t1Sub = 1, t2LP = 1, t3Sub = 1
+token "-)", " -)", "−)", " −)" means t1Sub = 1, t2RP = 1
+token "-)+", " -)+", "−)+", " −)+" means t1Sub = 1, t2RP = 1, t3Add = 1
+token "-)/", " -)/", "−)/", " −)/" means t1Sub = 1, t2RP = 1, t3Div = 1
+token "-)=", " -)=", "−)=", " −)=" means t1Sub = 1, t2RP = 1, t3Eqm = 1
+token "-)(", " -)(", "−)(", " −)(" means t1Sub = 1, t2RP = 1, t3LP = 1
+token "-)*", " -)*", "-)×", " -)×", "-)·", " -)·", "−)*", " −)*", "−)×", " −)×", "−)·", " −)·" means t1Sub = 1, t2RP = 1, t3Mul = 1
+token "-))", " -))", "−))", " −))" means t1Sub = 1, t2RP = 1, t3RP = 1
+token "-)-", " -)-", "-)−", " -)−", "−)-", " −)-", "−)−", " −)−" means t1Sub = 1, t2RP = 1, t3Sub = 1
+token "--(", " --(", "-−(", " -−(", "−-(", " −-(", "−−(", " −−(" means t1Sub = 1, t2Sub = 1, t3LP = 1
+token "--)", " --)", "-−)", " -−)", "−-)", " −-)", "−−)", " −−)" means t1Sub = 1, t2Sub = 1, t3RP = 1
+
+# ─── 2. What the machine remembers from the token before ────────────────────
+#
+#   num    a number is being read          N      its value so far
+#   pc     the token before was a comma inside it
+#   cm     it has a comma                  grp    digits since the comma
+#   E      a value is complete: an operator may follow
+#   S, T   the sum so far, and the term being built
+#   minus  the term will be subtracted     mm, md the term awaits * or /
+#   neg    a minus sign awaits its number or bracket
+#   uok    a minus sign here would be a sign, not a subtraction
+#   has    the expression has an operator
+#   inex   the last division left a remainder (rem, over divisor, sign)
+#   d      brackets open                   clean  a number may start here
+#   dead   this expression is not one the program reads
+
+state lnum, lN, lpc, lcm, lgrp, lE, lS, lT, lminus, lmm, lmd, lneg, luok, lhas, linex, lfrem, lfdiv, lfneg, ld, lclean, ldead, lnl
+# The brackets still open, innermost first: what each was in the middle of.
+state lsS[DEPTH + 2], lsT[DEPTH + 2], lsminus[DEPTH + 2], lsmm[DEPTH + 2], lsmd[DEPTH + 2], lsneg[DEPTH + 2]
+
+# ─── 3. Putting a value into the term ───────────────────────────────────────
+#
+# A value arrives either as a number that has just ended or as a bracket that
+# has just closed. It becomes the term, multiplies it, or divides it.
+#
+# Two held values cannot be multiplied directly: a product of two states is
+# not linear. So the value is taken apart into decimal digits, most
+# significant first, each digit a staircase of facts (>=1, >=2, ...), and
+# each step that holds adds the term at that digit's place. Division is long
+# division the same way: each multiple of the divisor that fits is a step of
+# the quotient digit, and takes itself from the remainder.
+
+def deliver(p, cond, V, TT, MM, MD)
+    state {p}_vneg, {p}_vabs
+    entail {p}_vneg when cond, V <= -1
+    entail {p}_vabs = V when cond, not {p}_vneg
+    entail {p}_vabs = -V when {p}_vneg
+
+    # the digits of the value
+    state {p}_f[DIG][10]
+    let {p}_r[DIG] = {p}_vabs
+    for i in 0 to DIG-1
+        const K = DIG - 1 - i
+        for m in 1 to 9
+            entail {p}_f[K][m] when {p}_r[K+1] - m*10^K >= 0
+        end
+        let {p}_r[K] = {p}_r[K+1] - 10^K * (sum m in 1 to 9 : {p}_f[K][m])
+    end
+
+    # A product must stay below 10^DIG, and one that would not is never formed:
+    # the digits of the two together say so beforehand. (This turns away a few
+    # products that would have fitted; a threshold on a value past 2^52 is not
+    # exact, and those it lets through are.)
+    state {p}_tg[DIG], {p}_vg[DIG], {p}_ov
+    for k in 0 to DIG-1
+        entail {p}_tg[k] when TT >= 10^k
+        entail {p}_tg[k] when TT <= -10^k
+        entail {p}_vg[k] when {p}_vabs >= 10^k
+    end
+    entail {p}_ov when cond, MM, (sum k in 0 to DIG-1 : {p}_tg[k] + {p}_vg[k]) >= DIG + 1
+
+
+    # times
+    state {p}_P
+    for k in 0 to DIG-1
+        for m in 1 to 9
+            entail {p}_P = 10^k * TT when {p}_f[k][m], MM, not {p}_ov
+        end
+    end
+
+    # divided by
+    state {p}_tneg, {p}_tabs, {p}_dv, {p}_dz
+    entail {p}_tneg when cond, MD, TT <= -1
+    entail {p}_tabs = TT when cond, MD, not {p}_tneg
+    entail {p}_tabs = -TT when {p}_tneg
+    entail {p}_dv when cond, MD, {p}_vabs >= 1
+    entail {p}_dz when cond, MD, {p}_vabs <= 0
+
+    state {p}_q[DIG][10], {p}_g[DIG]
+    let {p}_s[DIG] = {p}_tabs
+    for i in 0 to DIG-1
+        const K = DIG - 1 - i
+        for m in 1 to 9
+            entail {p}_q[K][m] when {p}_dv, {p}_s[K+1] - m*10^K*{p}_vabs >= 0
+            entail {p}_g[K] = -10^K * {p}_vabs when {p}_q[K][m]
+        end
+        let {p}_s[K] = {p}_s[K+1] + {p}_g[K]
+    end
+    let {p}_Q = (sum k in 0 to DIG-1 : 10^k * (sum m in 1 to 9 : {p}_q[k][m]))
+    state {p}_ix
+    entail {p}_ix when {p}_dv, {p}_s[0] >= 1
+
+    # the new term
+    state {p}_T
+    entail {p}_T = V when cond, not MM, not MD
+    entail {p}_T = {p}_P when cond, MM, not {p}_vneg
+    entail {p}_T = -{p}_P when cond, MM, {p}_vneg
+    entail {p}_T = {p}_Q when {p}_dv, not {p}_tneg, not {p}_vneg
+    entail {p}_T = {p}_Q when {p}_dv, {p}_tneg, {p}_vneg
+    entail {p}_T = -{p}_Q when {p}_dv, {p}_tneg, not {p}_vneg
+    entail {p}_T = -{p}_Q when {p}_dv, not {p}_tneg, {p}_vneg
+
+    # what a division that does not come out whole leaves behind
+    state {p}_fr, {p}_fd, {p}_fn
+    entail {p}_fr = {p}_s[0] when {p}_ix
+    entail {p}_fd = {p}_vabs when {p}_ix
+    entail {p}_fn when {p}_ix, {p}_tneg, not {p}_vneg
+    entail {p}_fn when {p}_ix, not {p}_tneg, {p}_vneg
+
+    let {p}_bad = {p}_ov + {p}_dz
+end
+
+# ─── 4. One symbol ──────────────────────────────────────────────────────────
+#
+# A tokenizer may cut `((`, `))`, `)*(` or `)=` as one token, so a token is
+# read as up to three symbols, one after another. `step` is the machine for
+# one symbol: it reads the state named by `a` and writes the state named by
+# `b`. A symbol that is not there (most tokens have one) changes nothing.
+
+def step(a, b, t, first)
+    let {b}tEqg  = {t}Eqt + {t}Eqs
+    let {b}tEq   = {t}Eqt + {t}Eqs + {t}Eqm
+    let {b}tAS   = {t}Add + {t}Sub
+    let {b}tMD   = {t}Mul + {t}Div
+    let {b}tLPa  = {t}LP + {t}LPS
+    let {b}opTok = {b}tAS + {b}tMD + {b}tLPa
+    let {b}known = {t}D + {b}opTok + {b}tEq + {t}Gap + {t}RP + {t}Com + {t}NL + {t}Bad
+    if first == 1
+        let {b}unk = 1 - {b}known
+        let {b}noop = 0
+        # what follows a list mark is a blank, or the mark was not a list mark
+        state {b}notBul
+        entail {b}notBul when lbp, not {t}Gap
+    else
+        let {b}unk = 0
+        let {b}notBul = 0
+        state {b}noop
+        entail {b}noop when {b}known <= 0
+    end
+
+    state {b}num, {b}N, {b}pc, {b}cm, {b}grp, {b}E, {b}S, {b}T, {b}minus, {b}mm, {b}md, {b}neg, {b}uok, {b}has, {b}inex, {b}frem, {b}fdiv, {b}fneg, {b}d, {b}clean, {b}dead, {b}nl
+    state {b}sS[DEPTH + 2], {b}sT[DEPTH + 2], {b}sminus[DEPTH + 2], {b}smm[DEPTH + 2], {b}smd[DEPTH + 2], {b}sneg[DEPTH + 2]
+
+    # ── reading a number
+
+    state {b}dStart, {b}dCont, {b}comIn, {b}sepCom, {b}numEnd
+    entail {b}dCont  when {t}D, {a}num
+    entail {b}dStart when {t}D, not {a}num
+    entail {b}comIn  when {t}Com, {a}num, not {a}pc
+    entail {b}sepCom when {a}pc, not {t}D, not {b}noop                   # that comma was not part of a number
+    entail {b}numEnd when {a}num, not {a}pc, not {t}D, not {t}Com, not {b}noop
+
+    # Grouping: one to three digits, then threes.
+    state {b}badGrp
+    entail {b}badGrp when {b}comIn, not {a}cm, {a}grp >= 4
+    entail {b}badGrp when {b}comIn, {a}cm, {a}grp <= 2
+    entail {b}badGrp when {b}comIn, {a}cm, {a}grp >= 4
+    entail {b}badGrp when {b}numEnd, {a}cm, {a}grp <= 2
+    entail {b}badGrp when {b}numEnd, {a}cm, {a}grp >= 4
+    entail {b}badGrp when {b}dCont, {a}cm, {a}grp >= 3
+
+    state {b}nOver
+    entail {b}nOver when {b}dCont, {a}N >= LIM / 10
+
+    entail {b}N = 10*{a}N + val when {b}dCont
+    entail {b}N = val when {b}dStart
+    entail {b}N = {a}N when {b}comIn
+    entail {b}grp = {a}grp + 1 when {b}dCont
+    entail {b}grp = 1 when {b}dStart
+    entail {b}cm when {b}comIn
+    entail {b}cm when {b}dCont, {a}cm
+    entail {b}pc when {b}comIn
+    entail {b}num when {t}D
+    entail {b}num when {b}comIn
+
+    # A number may start only where the text gives it a {b}clean start.
+    state {b}unclean
+    entail {b}unclean when {b}dStart, not {a}dead, not {a}clean
+
+    # A number that {b}has just ended.
+    state {b}fin, {b}V1
+    entail {b}fin when {b}numEnd, not {a}dead, not {b}badGrp
+    entail {b}V1 = {a}N when {b}fin, not {a}neg
+    entail {b}V1 = -{a}N when {b}fin, {a}neg
+    call deliver({b}A, {b}fin, {b}V1, {a}T, {a}mm, {a}md)
+
+    # The machine once that number is in.
+    state {b}aT, {b}a_mm, {b}a_md, {b}a_neg, {b}a_inex, {b}aFr, {b}aFd, {b}aFn, {b}adead
+    entail {b}aT = {a}T when not {b}fin
+    entail {b}aT = {b}A_T when {b}fin
+    let {b}aE = {a}E + {b}fin
+    entail {b}a_mm when {a}mm, not {b}fin
+    entail {b}a_md when {a}md, not {b}fin
+    entail {b}a_neg when {a}neg, not {b}fin
+    entail {b}a_inex when {a}inex + {b}A_ix >= 1
+    entail {b}aFr = {a}frem when not {b}fin
+    entail {b}aFr = {b}A_fr when {b}fin
+    entail {b}aFd = {a}fdiv when not {b}fin
+    entail {b}aFd = {b}A_fd when {b}fin
+    entail {b}aFn when {a}fneg, not {b}fin
+    entail {b}aFn when {b}A_fn
+    entail {b}adead when {a}dead + {b}badGrp + {b}nOver + {b}unclean + {b}A_bad + {t}Bad + {b}notBul >= 1
+
+    # ── what this symbol does
+
+    # A mark that starts a line opens a list item, and is no part of a sum.
+    state {b}bullet
+    entail {b}bullet when {t}Bul, {a}nl
+
+    state {b}act
+    entail {b}act when not {b}adead, not {b}sepCom, not {b}bullet
+
+    state {b}evAS, {b}evNeg, {b}evMul, {b}evDiv, {b}pcl, {b}evPush, {b}popOK
+    entail {b}evAS   when {b}tAS, {b}aE, not {b}a_inex, {b}act
+    entail {b}evNeg  when {t}Sub, not {b}aE, {a}uok, not {a}neg, {b}act
+    entail {b}evMul  when {t}Mul, {b}aE, not {b}a_inex, {b}act
+    entail {b}evDiv  when {t}Div, {b}aE, not {b}a_inex, {b}act
+    entail {b}pcl    when {t}LPS
+    entail {b}pcl    when {t}LP, {a}clean
+    entail {b}evPush when {b}tLPa, not {b}aE, {b}pcl, {a}d <= DEPTH - 1, {b}act
+    entail {b}popOK  when {t}RP, {b}aE, {a}d >= 1, not {b}a_inex, {b}act
+
+    # A bracket that closes: its value, with its sign, goes into the term outside.
+    state {b}V2, {b}V2s, {b}popOver
+    entail {b}V2 = {a}S + {b}aT when {b}popOK, not {a}minus
+    entail {b}V2 = {a}S - {b}aT when {b}popOK, {a}minus
+    entail {b}V2s = {b}V2 when {b}popOK, not {a}sneg[1]
+    entail {b}V2s = -{b}V2 when {b}popOK, {a}sneg[1]
+    entail {b}popOver when {b}popOK, {b}V2 >= LIM
+    entail {b}popOver when {b}popOK, {b}V2 <= -LIM
+    let {b}pT  = {a}sT[1]
+    let {b}pMM = {a}smm[1]
+    let {b}pMD = {a}smd[1]
+    call deliver({b}B, {b}popOK, {b}V2s, {b}pT, {b}pMM, {b}pMD)
+
+    # Starting again: an unknown token, a line break, a comma that is not part
+    # of a number, a closing bracket with nothing to close, the `=`, and a number
+    # straight after a complete value.
+    state {b}comOut, {b}rpRst, {b}restart, {b}rst
+    entail {b}comOut  when {t}Com, not {b}comIn
+    entail {b}rpRst   when {t}RP, not {b}popOK
+    entail {b}restart when {b}dStart, {a}E, {a}clean, not {a}dead
+    entail {b}rst when {b}unk + {t}NL + {b}comOut + {b}sepCom + {b}rpRst + {b}tEq + {b}restart + {b}bullet >= 1
+
+    let {b}okEv = {b}evAS + {b}evNeg + {b}evMul + {b}evDiv + {b}evPush
+    state {b}bdead, {b}sOver
+    entail {b}bdead when {b}opTok, not {b}okEv, not {b}bullet
+    entail {b}sOver when {b}evAS, not {a}minus, {a}S + {b}aT >= LIM
+    entail {b}sOver when {b}evAS, not {a}minus, {a}S + {b}aT <= -LIM
+    entail {b}sOver when {b}evAS, {a}minus, {a}S - {b}aT >= LIM
+    entail {b}sOver when {b}evAS, {a}minus, {a}S - {b}aT <= -LIM
+
+    entail {b}dead when {b}adead + {b}bdead + {b}sOver + {b}popOver + {b}B_bad >= 1, not {b}rst
+    entail {b}dead when {b}sepCom, {b}opTok
+
+    state {b}hold
+    entail {b}hold when not {b}rst, not {b}evAS, not {b}evPush, not {b}popOK
+
+    entail {b}S = {a}S when {b}hold
+    entail {b}S = {a}S + {b}aT when {b}evAS, not {a}minus
+    entail {b}S = {a}S - {b}aT when {b}evAS, {a}minus
+    entail {b}S = {a}sS[1] when {b}popOK
+
+    entail {b}T = {b}aT when {b}hold
+    entail {b}T = {b}B_T when {b}popOK
+
+    entail {b}minus when {b}hold, {a}minus
+    entail {b}minus when {b}evAS, {t}Sub
+    entail {b}minus when {b}popOK, {a}sminus[1]
+
+    entail {b}mm when {b}hold, {b}a_mm
+    entail {b}mm when {b}evMul
+    entail {b}md when {b}hold, {b}a_md
+    entail {b}md when {b}evDiv
+
+    entail {b}neg when {b}hold, {b}a_neg
+    entail {b}neg when {b}evNeg
+
+    entail {b}E when {b}hold, {b}aE, not {b}tMD
+    entail {b}E when {b}popOK
+
+    entail {b}has when {a}has + {b}evAS + {b}evMul + {b}evDiv >= 1, not {b}rst
+
+    entail {b}uok when {t}Gap, {a}uok, not {b}rst
+    entail {b}uok when {b}evAS
+    entail {b}uok when {b}evMul
+    entail {b}uok when {b}evDiv
+    entail {b}uok when {b}evPush
+    entail {b}uok when {b}tEq
+
+    entail {b}clean when {t}Gap + {t}NL + {b}tEq + {b}opTok >= 1, not {b}bullet
+    entail {b}nl when {t}NL
+    entail {b}nl when {t}Gap, {a}nl
+
+    entail {b}d = {a}d when not {b}rst, not {b}evPush, not {b}popOK
+    entail {b}d = {a}d + 1 when {b}evPush
+    entail {b}d = {a}d - 1 when {b}popOK
+
+    entail {b}inex when {b}hold, {b}a_inex
+    entail {b}inex when {b}popOK, {b}B_ix
+    entail {b}frem = {b}aFr when {b}hold
+    entail {b}frem = {b}B_fr when {b}popOK
+    entail {b}fdiv = {b}aFd when {b}hold
+    entail {b}fdiv = {b}B_fd when {b}popOK
+    entail {b}fneg when {b}hold, {b}aFn
+    entail {b}fneg when {b}popOK, {b}B_fn
+
+    state {b}stay
+    entail {b}stay when not {b}evPush, not {b}popOK
+    for j in 1 to DEPTH
+        entail {b}sS[j] = {a}sS[j] when {b}stay
+        entail {b}sT[j] = {a}sT[j] when {b}stay
+        entail {b}sminus[j] when {b}stay, {a}sminus[j]
+        entail {b}smm[j] when {b}stay, {a}smm[j]
+        entail {b}smd[j] when {b}stay, {a}smd[j]
+        entail {b}sneg[j] when {b}stay, {a}sneg[j]
+        if j == 1
+            entail {b}sS[j] = {a}S when {b}evPush
+            entail {b}sT[j] = {b}aT when {b}evPush
+            entail {b}sminus[j] when {b}evPush, {a}minus
+            entail {b}smm[j] when {b}evPush, {b}a_mm
+            entail {b}smd[j] when {b}evPush, {b}a_md
+            entail {b}sneg[j] when {b}evPush, {b}a_neg
+        else
+            entail {b}sS[j] = {a}sS[j-1] when {b}evPush
+            entail {b}sT[j] = {a}sT[j-1] when {b}evPush
+            entail {b}sminus[j] when {b}evPush, {a}sminus[j-1]
+            entail {b}smm[j] when {b}evPush, {a}smm[j-1]
+            entail {b}smd[j] when {b}evPush, {a}smd[j-1]
+            entail {b}sneg[j] when {b}evPush, {a}sneg[j-1]
+        end
+        if j < DEPTH
+            entail {b}sS[j] = {a}sS[j+1] when {b}popOK
+            entail {b}sT[j] = {a}sT[j+1] when {b}popOK
+            entail {b}sminus[j] when {b}popOK, {a}sminus[j+1]
+            entail {b}smm[j] when {b}popOK, {a}smm[j+1]
+            entail {b}smd[j] when {b}popOK, {a}smd[j+1]
+            entail {b}sneg[j] when {b}popOK, {a}sneg[j+1]
+        end
+    end
+
+    # ── the answer, at the `=`
+
+    state {b}Rv
+    entail {b}Rv = {a}S + {b}aT when {b}tEq, not {a}minus
+    entail {b}Rv = {a}S - {b}aT when {b}tEq, {a}minus
+
+    state {b}eqOK, {b}goI, {b}ieq
+    entail {b}eqOK when {b}tEqg, {b}aE, {a}has, {a}d <= 0, not {b}adead
+    entail {b}goI  when {b}eqOK, not {b}a_inex, {b}Rv <= LIM - 1, {b}Rv >= 1 - LIM
+    entail {b}ieq  when {b}eqOK, {b}a_inex, not {a}minus, {a}S <= 0, {a}S >= 0
+
+    # The decimal places of a quotient, and whether they end.
+    state {b}fq[FRAC + 1][10], {b}fg[FRAC + 1], {b}ft[FRAC + 1]
+    let {b}fr[0] = {b}aFr
+    for i in 1 to FRAC
+        for m in 1 to 9
+            entail {b}fq[i][m] when {b}ieq, 10*{b}fr[i-1] - m*{b}aFd >= 0
+            entail {b}fg[i] = -{b}aFd when {b}fq[i][m]
+        end
+        let {b}fr[i] = 10*{b}fr[i-1] + {b}fg[i]
+        let {b}fdg[i] = (sum m in 1 to 9 : {b}fq[i][m])
+        entail {b}ft[i] when {b}ieq, {b}fr[i] <= 0, {b}fr[i-1] >= 1
+    end
+    state {b}goF
+    entail {b}goF when {b}ieq, (sum i in 1 to FRAC : {b}ft[i]) >= 1
+    let {b}go = {b}goI + {b}goF
+
+    state {b}absR
+    entail {b}absR = {b}Rv when {b}goI, {b}Rv >= 0
+    entail {b}absR = -{b}Rv when {b}goI, {b}Rv <= -1
+    entail {b}absR = {b}aT when {b}goF, {b}aT >= 0
+    entail {b}absR = -{b}aT when {b}goF, {b}aT <= -1
+
+    state {b}ge[DIG + 1], {b}top[DIG]
+    for k in 1 to DIG-1
+        entail {b}ge[k] when {b}absR >= 10^k
+    end
+    entail {b}top[0] when {b}go, not {b}ge[1]
+    for k in 1 to DIG-1
+        entail {b}top[k] when {b}go, {b}ge[k], not {b}ge[k+1]
+    end
+
+    state {b}ngI, {b}ngF
+    entail {b}ngI when {b}goI, {b}Rv <= -1
+    entail {b}ngF when {b}goF, {b}aFn
+    if first == 0
+        # no symbol here: a number being read is still being read
+        entail {b}num when {b}noop, {a}num
+        entail {b}N = {a}N when {b}noop
+        entail {b}pc when {b}noop, {a}pc
+        entail {b}cm when {b}noop, {a}cm
+        entail {b}grp = {a}grp when {b}noop
+        entail {b}uok when {b}noop, {a}uok
+        entail {b}clean when {b}noop, {a}clean
+        entail {b}nl when {b}noop, {a}nl
+    end
+end
+
+state bp, lbp
+carry lbp from bp
+
+call step(l, m1_, t1, 1)
+call step(m1_, m2_, t2, 0)
+call step(m2_, m3_, t3, 0)
+
+# A list mark at the start of a line (`- `, `* `, `+ `) has a blank after it.
+entail bp when m1_bullet
+
+# What the next token starts from: the state after this token's last symbol.
+carry lnum from m3_num
+carry lN from m3_N
+carry lpc from m3_pc
+carry lcm from m3_cm
+carry lgrp from m3_grp
+carry lE from m3_E
+carry lS from m3_S
+carry lT from m3_T
+carry lminus from m3_minus
+carry lmm from m3_mm
+carry lmd from m3_md
+carry lneg from m3_neg
+carry luok from m3_uok
+carry lhas from m3_has
+carry linex from m3_inex
+carry lfrem from m3_frem
+carry lfdiv from m3_fdiv
+carry lfneg from m3_fneg
+carry ld from m3_d
+carry lclean from m3_clean
+carry ldead from m3_dead
+carry lnl from m3_nl
+for j in 1 to DEPTH
+    carry lsS[j] from m3_sS[j]
+    carry lsT[j] from m3_sT[j]
+    carry lsminus[j] from m3_sminus[j]
+    carry lsmm[j] from m3_smm[j]
+    carry lsmd[j] from m3_smd[j]
+    carry lsneg[j] from m3_sneg[j]
+end
+
+# ─── 5. Writing it, one token at a time ─────────────────────────────────────
+#
+# wB, wS, wI, wP, wF, wE: the next token is a blank, the sign, a digit of the
+# whole part, the point, a decimal place, or the end of the answer. Each
+# written token is read back like any other, and the writing goes on only
+# while the text is what was said.
+
+def keep(x)
+    state {x}, l{x}
+    carry l{x} from {x}
+end
+
+# What the three symbols found between them: at most one of them is the `=`.
+let go   = m1_go + m2_go + m3_go
+let goF  = m1_goF + m2_goF + m3_goF
+let ngA  = m1_ngI + m2_ngI + m3_ngI + m1_ngF + m2_ngF + m3_ngF
+let absR = m1_absR + m2_absR + m3_absR
+for k in 0 to DIG-1
+    let top[k] = m1_top[k] + m2_top[k] + m3_top[k]
+end
+for i in 1 to FRAC
+    let fdg[i] = m1_fdg[i] + m2_fdg[i] + m3_fdg[i]
+    let ft[i]  = m1_ft[i] + m2_ft[i] + m3_ft[i]
+end
+
+call keep(wB)
+call keep(wS)
+call keep(wI)
+call keep(wP)
+call keep(wF)
+call keep(wE)
+call keep(oneg)
+call keep(orem)
+call keep(osay)
+call keep(ofirst)
+call keep(wC)
+state idx[DIG + 1], lidx[DIG + 1]
+for k in 0 to DIG-1
+    carry lidx[k] from idx[k]
+end
+state ofd[FRAC + 2], lofd[FRAC + 2], ofc[FRAC + 2], lofc[FRAC + 2], ofp[FRAC + 2], lofp[FRAC + 2]
+for i in 1 to FRAC
+    carry lofd[i] from ofd[i]
+    carry lofc[i] from ofc[i]
+    carry lofp[i] from ofp[i]
+end
+
+# What was read back: the blank, more blanks or marks before the number (a
+# model may write `= $7` or `= **7**`), the sign, and the digit that was said.
+state contB, contG, contS, contI, contP, contF, contC
+entail contC when lwC, t1Com
+entail contB when lwB, t1Gap
+entail contG when lofirst, t1Gap
+entail contS when lwS, t1Sub
+entail contS when lwB, loneg, t1Sub      # ` -` in one token, straight after ` =`
+entail contI when lwI, t1D, val - losay <= 0, val - losay >= 0
+entail contP when lwP, t1Pt
+entail contF when lwF, t1D, val - losay <= 0, val - losay >= 0
+let cont = contB + contG + contS + contI + contP + contF + contC
+let lofn = (sum i in 1 to FRAC : lofc[i])
+
+entail oneg when ngA
+entail oneg when cont, loneg
+
+entail orem = absR when go
+entail orem = lorem when contB
+entail orem = lorem when contG
+entail orem = lorem when contC
+entail orem = lorem when contS
+for k in 0 to DIG-1
+    entail orem = lorem - 10^k * val when contI, lidx[k]
+    entail idx[k] when top[k]
+    entail idx[k] when contB, lidx[k]
+    entail idx[k] when contG, lidx[k]
+    entail idx[k] when contC, lidx[k]
+    entail idx[k] when contS, lidx[k]
+    if k < DIG-1
+        entail idx[k] when contI, lidx[k+1]
+    end
+end
+
+for i in 1 to FRAC
+    entail ofd[i] = fdg[i] when goF
+    entail ofd[i] = lofd[i] when cont
+    entail ofc[i] when goF, ft[i]
+    entail ofc[i] when cont, lofc[i]
+end
+
+state startC, fl[FRAC + 2]
+entail startC when go, not t1Eqs
+entail startC when contB
+entail startC when contG
+entail ofirst when startC
+for i in 1 to FRAC
+    entail fl[i] when contF, lofp[i], lofc[i]
+end
+let fLast = (sum i in 1 to FRAC : fl[i])
+
+entail wB when go, t1Eqs
+entail wS when startC, oneg
+entail wI when startC, not oneg
+entail wI when contS
+entail wI when contC
+entail wI when contI, not lidx[0]
+# a comma may stand where three, six, nine or twelve digits are still to come
+for g in 1 to 4
+    entail wC when contI, lidx[3*g]
+end
+# the first digit, which the model must think likelier than the ones after it
+state w1
+entail w1 when startC, not oneg
+entail w1 when contS
+entail wP when contI, lidx[0], lofn
+entail wE when contI, lidx[0], not lofn
+entail wF when contP
+entail wF when contF, not fLast
+entail wE when fLast
+
+entail ofp[1] when contP
+for i in 2 to FRAC
+    entail ofp[i] when contF, lofp[i-1]
+end
+
+# The digit to say: the multiples of its place that fit in what is left.
+state dfit[10], dFv
+for k in 0 to DIG-1
+    for m in 1 to 9
+        entail dfit[m] when wI, idx[k], orem - m*10^k >= 0
+    end
+end
+for i in 1 to FRAC
+    entail dFv = ofd[i] when ofp[i], wF
+end
+let dsay = (sum m in 1 to 9 : dfit[m]) + dFv
+let wDig = wI + wF
+entail osay = dsay when wDig
+
+# ─── 6. Output ──────────────────────────────────────────────────────────────
+
+state o[10], o1[10]
+for dd in 0 to 9
+    entail o1[dd] when w1, dsay == dd
+    entail o[dd] when wDig, not w1, dsay == dd
+end
+if SAY == 1
+    for dd in 0 to 9
+        emit "{dd}" when o[dd]
+        emit "{dd}" when o1[dd]
+    end
+    emit "-" when wS
+    emit "." when wP
+    emit " " when wB
+    emit end when wE
+else
+    prefer "," at ASK_COMMA when wC
+    for dd in 0 to 9
+        prefer "{dd}" at ASK when o1[dd]
+        prefer "{dd}" at ASK_ON when o[dd]
+    end
+    prefer "-" at ASK when wS
+    prefer "." at ASK_ON when wP
+    # after ` =` a model writes ` -` for a negative number, and a blank for any other
+    state wBn, wBp
+    entail wBn when wB, oneg
+    entail wBp when wB, not oneg
+    prefer " -" at ASK when wBn
+    prefer " " at ASK when wBp
+    # the answer is whole: no digit follows it
+    forbid "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" when wE
+end

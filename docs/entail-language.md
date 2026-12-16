@@ -389,6 +389,31 @@ operation is a recurrent layer, such as the Gated DeltaNet layers that make up 1
 Qwen 3.5's 24: a decay of 1 keeps a value, and the delta rule replaces the value stored
 under a key.
 
+Since nothing but doubles runs a fold, a program with a `carry` or a `repeat` is compiled
+for doubles: gated values at twice the gate level and thresholds at gain 1, which keeps a
+whole number exact through a gate, and a comparison exact, up to 2^52. (The gain of 4
+elsewhere is a noise margin for 32-bit weights, and costs two bits of that range.)
+
+[`calculator.entail.txt`](../scripts/entail/calculator.entail.txt) is a fold of this
+kind: a calculator's registers (the sum, the term, the pending operator and sign, a
+stack of four open brackets) carried from token to token, so it answers
+`3 * (2 + (4 - 1) * 5) - -2 =` or the fifth sum in a list where
+`mathematics.entail.txt`, which looks back over a window, reads only the last two
+numbers. Two of its devices are worth copying. A product of two held values is not
+linear, so one value is taken apart into decimal digits by thresholds and each digit
+gates the other value at its place; division is the same staircase run as long division.
+And a tokenizer that joins marks (`((`, `))`, `)*(`) is met by running the machine's
+step up to three times per token, as a `def` called with the state names before and
+after.
+
+It also shows why a program beside a model should `prefer` rather than `emit` where the
+model may have a plan of its own. A model writing `3 * 6 - 14 =` often means to go on
+`18 - 14 = 4`; told `4` there, it carries on mid-thought with `4 * 6 - 14`. So each token
+of the answer is a preference, said only if the model gives it some probability itself:
+the right digit of a sum the model is unsure of has that, and the answer in place of a
+planned step does not. The program reads back what was actually written, goes on only
+while it is the answer, and otherwise treats it as the start of the next expression.
+
 Ask the question before the text where you can. A fold that knows the question keeps one
 answer. Asked afterwards, it has to keep the answer to every question it might be asked:
 [`scan-index.entail.txt`](../scripts/entail/scan-index.entail.txt) keeps one register per

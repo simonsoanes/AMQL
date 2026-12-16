@@ -291,8 +291,37 @@ public static class EntailCompiler
         private Dictionary<string, object> _env = new();
         private List<(int, Lin)>? _copies;
 
+        // The gate level of a gated value. A program that carries or repeats runs only in doubles
+        // (the interpreter and the sparse adapter; a model of weights refuses it), where silu(G) is
+        // G to one part in 10^14 and silu(2G) is exact: a value near 10^13 copied through a gate came
+        // out a unit or two off. At twice the level both are exact, so a fold may hold whole numbers
+        // up to 2^52.
+        private double _gateLevel = G;
+
+        // A threshold in such a program: gain 1 and sharpness 64. The gain of 4 is a noise margin for
+        // weights in 32 bits and costs range in doubles: the two ramps are 4(e - c) + 2½ and + 1½,
+        // which a double holds only while e - c is below 2^50, so a comparison of two values near
+        // 10^15 came out 0 where it should be 1. At gain 1 they are (e - c) + 1 and (e - c), exact to
+        // 2^53, and with nothing rounding the values there is no noise to keep clear of.
+        private double _stepGain = K, _stepBeta = Beta;
+
+        private static bool Folds(IEnumerable<Stmt> body) => body.Any(s => s switch
+        {
+            CarryStmt or RepeatStmt or RepeatBanStmt => true,
+            ForStmt f => Folds(f.Body),
+            IfStmt i => Folds(i.Then) || Folds(i.Else),
+            DefStmt d => Folds(d.Body),
+            _ => false,
+        });
+
         public void Run(IReadOnlyList<Stmt> body)
         {
+            if (Folds(body))
+            {
+                _gateLevel = 2 * G;
+                _stepGain = 1;
+                _stepBeta = 2 * Beta;
+            }
             foreach (var stmt in body)
             {
                 Exec(stmt);
@@ -711,9 +740,9 @@ public static class EntailCompiler
         {
             // [e >= c] on whole numbers: relu(h + ½) - relu(h - ½) with
             // h = K(e - c + ½); exact at every integer, ±3/8 of noise margin.
-            var h = e.Add(Lin.Of(0.5 - threshold)).Scaled(K);
-            Program.Ops.Add(new Neuron(h.Add(Lin.Of(0.5)).Scaled(Beta), Lin.Of(1 / Beta), dest, coef));
-            Program.Ops.Add(new Neuron(h.Add(Lin.Of(-0.5)).Scaled(Beta), Lin.Of(1 / Beta), dest, -coef));
+            var h = e.Add(Lin.Of(0.5 - threshold)).Scaled(_stepGain);
+            Program.Ops.Add(new Neuron(h.Add(Lin.Of(0.5)).Scaled(_stepBeta), Lin.Of(1 / _stepBeta), dest, coef));
+            Program.Ops.Add(new Neuron(h.Add(Lin.Of(-0.5)).Scaled(_stepBeta), Lin.Of(1 / _stepBeta), dest, -coef));
         }
 
         private void Threshold(Lin e, string compare, double bound, int dest, double coef)
@@ -766,9 +795,9 @@ public static class EntailCompiler
             {
                 gate = gate.Add(Fact(c), 2);
             }
-            var high = gate.Scaled(G * Lift);
-            Program.Ops.Add(new Neuron(high, value.Scaled(1 / G), dest, 1));
-            Program.Ops.Add(new Neuron(high.Add(Lin.Of(-G)), value.Scaled(1 / G), dest, -1));
+            var high = gate.Scaled(_gateLevel * Lift);
+            Program.Ops.Add(new Neuron(high, value.Scaled(1 / _gateLevel), dest, 1));
+            Program.Ops.Add(new Neuron(high.Add(Lin.Of(-_gateLevel)), value.Scaled(1 / _gateLevel), dest, -1));
         }
     }
 }
