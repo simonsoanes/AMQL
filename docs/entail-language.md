@@ -414,6 +414,17 @@ the right digit of a sum the model is unsure of has that, and the answer in plac
 planned step does not. The program reads back what was actually written, goes on only
 while it is the answer, and otherwise treats it as the start of the next expression.
 
+[`calendar.entail.txt`](../scripts/entail/calendar.entail.txt) does the same for dates,
+where the question and the answer are further apart. A date is read wherever it stands,
+and what it implies (its weekday, its ISO week, the days to the date before it, the date
+some days on) is kept in carried registers. The offer is tied to the text by one rule:
+it stands while nothing but words has been written since the date, and any digit, month
+or weekday the model writes of its own accord ends it. So a reply that is only
+`Saturday`, or a sentence `June 6, 1959 fell on a`, gets the right day, and working that
+begins `Step 1` or `January has 31 days` is left to the model. How low the probability
+may be was measured, not guessed: where the model named the wrong weekday in a short
+answer, the right one had between 0.1% and 30%, and where it was right, never under 2%.
+
 Ask the question before the text where you can. A fold that knows the question keeps one
 answer. Asked afterwards, it has to keep the answer to every question it might be asked:
 [`scan-index.entail.txt`](../scripts/entail/scan-index.entail.txt) keeps one register per

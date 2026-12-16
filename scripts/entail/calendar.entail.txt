@@ -1,0 +1,657 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  calendar.entail — the Gregorian calendar, beside a model
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#  dates.entail.txt answers set phrases (`2024-03-15 was a`) by looking back
+#  over a window, and says its answer outright. Beside a model that writes its
+#  working out, that does harm: the phrases turn up in the middle of a step,
+#  and a forced answer there leaves the model mid-thought.
+#
+#  This program reads dates wherever they stand, as a fold (`carry`), and
+#  offers what follows from them as a preference (`prefer ... at ASK`): a
+#  token is said only if the model itself gives it some probability. Where
+#  the model is about to name the weekday of the date it has just written,
+#  the right one has that. Where it is about to write a step of its working,
+#  the answer has not, and the program is silent.
+#
+#  What it reads:
+#    2024-03-15            a year, a month and a day joined by dashes
+#    15 March 2024         15th of March, 2024    15 Mar 2024
+#    March 15, 2024        March 15th 2024        Mar. 15, 2024
+#  Years run from 1583, the first whole Gregorian year, to 9999. A date that
+#  does not exist, such as 2023-02-29, is not a date.
+#
+#  What it offers:
+#    the weekday      while nothing but words has been written since a date:
+#                     `June 6, 1959 fell on a` Saturday, or a reply that is
+#                     only the day's name
+#    the ISO week     the same, where the text speaks of an ISO week or a
+#                     week number: `2028-10-04 is in ISO week` 40
+#    days between     after two dates joined by `to`, `and`, `until` and the
+#                     like, the first number written: `from 1999-08-06 to
+#                     2007-08-05 is` 2921. Silent where the text asks for
+#                     the count inclusive of both days.
+#    a date moved     after `N days after DATE`, `N days before DATE`,
+#                     `DATE plus N days` or `DATE + N days`, the date that
+#                     gives, written with dashes: 2010-03-02
+#
+#  Each number is offered a digit at a time and read back: the program goes
+#  on only while the text is what it said. Any digit, month or weekday the
+#  model writes of its own accord ends what was on offer, so working that
+#  starts `Step 1` or `January has 31 days` is left alone.
+#
+#  With SAY = 1 it says its answers outright, at ` a` for a weekday, at the
+#  word `week` for a week and at ` =` for a number or a date, which is how
+#  `entail run` and the tests run it, having no model to ask.
+#
+#  It reads a tokenizer that writes each digit as its own token.
+
+program calendar
+
+const ASK_NEAR = 0.001    # the least the model must think of a weekday straight after `DATE is a`
+const ASK_FAR  = 0.004    # and of one further from its date
+const ASK      = 0.005    # of the first digit of a number
+const ASK_ON   = 0.002    # and of each token after the first
+const ASK_WK2  = 0.0003   # of a week's second digit, its first having been written
+const LIMIT    = 96       # tokens a date stays in mind with nothing said about it
+const WKSPAN   = 40       # tokens a mention of an ISO week reaches forward to a date
+const INCL     = 200      # tokens a request to count both days holds for
+const NDG      = 7        # digits of the longest count of days
+const MOVE     = 30       # years a date may be moved
+const SAY      = 0
+
+# ─── 1. Tokens ──────────────────────────────────────────────────────────────
+
+state val, isD
+for d in 0 to 9
+    token "{d}" means val = d, isD = 1
+end
+
+state tDash, tGap, tCom, tDot, tOrd, tOf, tBold, tMon, mv, tWd, tWeek, tNumw, tIso, tIncl
+state tLink, tConn, tA, tEq, tDays, tAfter, tBefore, tPlus, tMinus
+token "-"                           means tDash = 1
+token " "                           means tGap = 1, tLink = 1
+token ","                           means tCom = 1, tLink = 1
+token "."                           means tDot = 1
+token "st", "nd", "rd", "th"        means tOrd = 1
+token " of"                         means tOf = 1
+token "**", " **"                   means tBold = 1, tLink = 1
+token " January", "January", " Jan", "Jan"       means tMon = 1, mv = 1
+token " February", "February", " Feb", "Feb"     means tMon = 1, mv = 2
+token " March", "March", " Mar", "Mar"           means tMon = 1, mv = 3
+token " April", "April", " Apr", "Apr"           means tMon = 1, mv = 4
+token " May", "May"                              means tMon = 1, mv = 5
+token " June", "June", " Jun", "Jun"             means tMon = 1, mv = 6
+token " July", "July", " Jul", "Jul"             means tMon = 1, mv = 7
+token " August", "August", " Aug", "Aug"         means tMon = 1, mv = 8
+token " September", "September", " Sep", "Sep", " Sept", "Sept" means tMon = 1, mv = 9
+token " October", "October", " Oct", "Oct"       means tMon = 1, mv = 10
+token " November", "November", " Nov", "Nov"     means tMon = 1, mv = 11
+token " December", "December", " Dec", "Dec"     means tMon = 1, mv = 12
+token " Sunday", "Sunday", " Monday", "Monday", " Tuesday", "Tuesday", " Wednesday", "Wednesday",
+      " Thursday", "Thursday", " Friday", "Friday", " Saturday", "Saturday",
+      " Sun", " Mon", "Mon", " Tue", "Tue", " Tues", " Wed", "Wed", " Thu", "Thu", " Thur", " Thurs", " Fri", "Fri", " Sat" means tWd = 1
+token " week", "week", " Week", "Week"           means tWeek = 1
+token " number", " Number", " no", " No"         means tNumw = 1
+token " ISO", "ISO"                              means tIso = 1
+token " inclusive", "inclusive", " inclusively", " including", " inclusion" means tIncl = 1
+# What may stand between a date and its weekday: `was a`, `falls on a`, `:`.
+token " is", " was", " will", " be", " it", " falls", " fell", " fall", " on", ":", " lands", " landed" means tLink = 1
+token " a"                          means tLink = 1, tA = 1
+token " =", "="                     means tLink = 1, tEq = 1
+# What may join two dates.
+token " from"                       means tConn = 1, tAfter = 1
+token " to", " and", " until", " till", " through", " the", " between", " -", " –", "–", " —", "—", " up" means tConn = 1
+token " days", " day"               means tDays = 1
+token " after"                      means tAfter = 1
+token " before"                     means tBefore = 1
+token " plus", " +", "+"            means tPlus = 1
+token " minus"                      means tMinus = 1
+
+# The number in `ISO 8601` is the standard's name, not a number of the text's.
+state inIso, linIso, xD
+carry linIso from inIso
+entail inIso when tIso
+entail inIso when linIso, tGap
+entail inIso when linIso, isD
+entail xD when isD, not inIso
+
+# A token that may stand inside a date, and one that may stand between two.
+state kp, kc
+entail kp when isD + tDash + tGap + tCom + tDot + tOrd + tOf + tBold + tMon >= 1
+entail kc when isD + tDash + tGap + tCom + tDot + tOrd + tOf + tBold + tMon + tConn >= 1
+
+# ─── 2. A number, read a digit at a time ────────────────────────────────────
+#
+# num and N are its value and length so far. y3..y0 are its last four digits,
+# which stay after it ends, so the token that ends a year can read them.
+
+state num, lnum, N, lN, y0, y1, y2, y3, ly0, ly1, ly2, ly3
+carry lnum from num
+carry lN from N
+carry ly0 from y0
+carry ly1 from y1
+carry ly2 from y2
+carry ly3 from y3
+entail N = lN + 1 when isD, lN <= 4
+entail N = 5 when isD, lN >= 5
+entail num = 10*lnum + val when isD, lN <= 4
+entail y0 = val when isD
+entail y1 = ly0 when isD, lN >= 1
+entail y2 = ly1 when isD, lN >= 2
+entail y3 = ly2 when isD, lN >= 3
+entail y0 = ly0 when not isD
+entail y1 = ly1 when not isD
+entail y2 = ly2 when not isD
+entail y3 = ly3 when not isD
+
+state nEnd, dEnd, yEnd, bEnd
+entail nEnd when not isD, lN >= 1
+entail dEnd when not isD, lN >= 1, lN <= 2
+entail yEnd when not isD, lN == 4
+entail bEnd when not isD, lN == 3
+entail bEnd when not isD, lN >= 5
+
+# ─── 3. A date, ending at this token ────────────────────────────────────────
+#
+# In words: pday and pmon are a day and a month waiting for their year, kept
+# while only tokens that may stand inside a date go by. Either may come first.
+
+state pday, lpday, pmon, lpmon
+carry lpday from pday
+carry lpmon from pmon
+entail pday = lnum when dEnd, kp
+entail pday = lpday when kp, not nEnd
+entail pmon = mv when tMon
+entail pmon = lpmon when kp, not tMon, not yEnd, not bEnd
+
+state tEv
+entail tEv when yEnd, lpmon >= 1, lpday >= 1
+
+# With dashes: ip is 1 after `2024-`, 2 after `2024-03-`.
+state ip, lip, iC, liC, iY, liY, im, lim, i1, i2, isoEv
+carry lip from ip
+carry liC from iC
+carry liY from iY
+carry lim from im
+entail i1 when tDash, lN == 4
+entail i2 when tDash, lN == 2, lip == 1
+entail ip = 1 when i1
+entail ip = 2 when i2
+entail ip = lip when isD
+entail iC = 10*ly3 + ly2 when i1
+entail iY = 10*ly1 + ly0 when i1
+entail iC = liC when i2
+entail iY = liY when i2
+entail iC = liC when isD
+entail iY = liY when isD
+entail im = lnum when i2
+entail im = lim when isD
+entail isoEv when not isD, not tDash, lip == 2, lN == 2
+
+# The date: C its century, Y the year within it.
+state C, Y, mo, dy
+entail C = liC when isoEv
+entail Y = liY when isoEv
+entail mo = lim when isoEv
+entail dy = lnum when isoEv
+entail C = 10*ly3 + ly2 when tEv
+entail Y = 10*ly1 + ly0 when tEv
+entail mo = lpmon when tEv
+entail dy = lpday when tEv
+
+# ─── 4. The law ─────────────────────────────────────────────────────────────
+#
+# 365 days, plus a day every 4 years, less one every 100, plus one every 400.
+# floor(Y/4) and floor(C/4) are counts of thresholds.
+
+state q4[25], c4[25]
+for k in 1 to 24
+    entail q4[k] when Y >= 4*k
+    entail c4[k] when C >= 4*k
+end
+let fY = (sum k in 1 to 24 : q4[k])
+let fC = (sum k in 1 to 24 : c4[k])
+let r4 = Y - 4*fY
+let k4 = C - 4*fC
+
+state lp
+entail lp when r4 == 0, Y >= 1
+entail lp when Y == 0, k4 == 0
+
+let len[1] = 31
+let len[2] = 28
+let len[3] = 31
+let len[4] = 30
+let len[5] = 31
+let len[6] = 30
+let len[7] = 31
+let len[8] = 31
+let len[9] = 30
+let len[10] = 31
+let len[11] = 30
+let len[12] = 31
+let cum[1] = 0
+for m in 2 to 13
+    let cum[m] = cum[m-1] + len[m-1]
+end
+
+state mge[13], mis[13], febl, late
+for m in 2 to 12
+    entail mge[m] when mo >= m
+end
+for m in 1 to 12
+    entail mis[m] when mo == m
+end
+entail febl when lp, mis[2]
+entail late when lp, mge[3]
+
+let mlen = (sum m in 1 to 12 : len[m]*mis[m]) + febl
+let doy  = (sum m in 1 to 11 : len[m]*mge[m+1]) + dy - 1 + late    # 0 on 1 January
+
+state good
+entail good when isoEv + tEv >= 1, dy >= 1, dy - mlen <= 0, mo >= 1, mo <= 12, 100*C + Y >= 1583
+
+# The weekday, 0 for Sunday.
+let wx = 5*C + Y + fY + fC - lp + doy
+state w7[150]
+for k in 1 to 149
+    entail w7[k] when wx >= 7*k
+end
+let wday = wx - 7*(sum k in 1 to 149 : w7[k])
+
+# Days since an origin: the leap days up to this year are 24C + fY + fC.
+let dn = 36500*C + 365*Y + 24*C + fY + fC - lp + doy
+
+# The ISO week: weeks run Monday to Sunday, and week 1 holds 4 January. A day
+# before it belongs to the last week of the year before, which is week 53 if
+# that year began or ended on a Thursday; a day in a 53rd week that this year
+# does not have belongs to week 1 of the next.
+state sun
+entail sun when wday <= 0
+let iwd = wday + 7*sun
+let tt = doy - iwd + 11
+state k7[54]
+for k in 1 to 53
+    entail k7[k] when tt >= 7*k
+end
+let wk0 = (sum k in 1 to 53 : k7[k])
+
+let jx = wx - doy               # 1 January
+state j7[96]
+for k in 1 to 95
+    entail j7[k] when jx >= 7*k
+end
+let j1 = jx - 7*(sum k in 1 to 95 : j7[k])
+
+state has53, lpPrev, prev53, w0, w53, wkv
+entail has53 when j1 == 4
+entail has53 when j1 == 3, lp
+entail lpPrev when r4 == 1, Y >= 2
+entail lpPrev when Y == 1, k4 == 0
+entail prev53 when j1 == 5
+entail prev53 when j1 == 6, lpPrev
+entail w0 when wk0 <= 0
+entail w53 when wk0 >= 53
+entail wkv = wk0 when wk0 >= 1, wk0 <= 52
+entail wkv = 53 when w53, has53
+entail wkv = 1 when w53, not has53
+entail wkv = 52 + prev53 when w0
+
+# ─── 5. What is kept of the latest date ─────────────────────────────────────
+
+state have, lhave, cwd, lcwd, cwk, lcwk, cnum, lcnum
+state cC, lcC, cY, lcY, cr4, lcr4, ck4, lck4, cdoy, lcdoy
+carry lhave from have
+carry lcwd from cwd
+carry lcwk from cwk
+carry lcnum from cnum
+carry lcC from cC
+carry lcY from cY
+carry lcr4 from cr4
+carry lck4 from ck4
+carry lcdoy from cdoy
+entail have when good
+entail have when not good, lhave
+entail cwd = wday when good
+entail cwd = lcwd when not good
+entail cwk = wkv when good
+entail cwk = lcwk when not good
+entail cnum = dn when good
+entail cnum = lcnum when not good
+entail cC = C when good
+entail cC = lcC when not good
+entail cY = Y when good
+entail cY = lcY when not good
+entail cr4 = r4 when good
+entail cr4 = lcr4 when not good
+entail ck4 = k4 when good
+entail ck4 = lck4 when not good
+entail cdoy = doy when good
+entail cdoy = lcdoy when not good
+
+# fresh: nothing but words since the date. near: nothing but `is a` and the like.
+# (Further from its date a weekday is not offered where a week is: `falls in` is
+# followed by `week 22` there, and a day's name offered first reads badly.)
+# hw is 2 while `N days after` waits for its date (section 7): that date is to be
+# moved, so its own weekday is not what is asked.
+state hn, lhn, hsub, lhsub, hw, lhw, sawAft, sawBef
+carry lhn from hn
+carry lhsub from hsub
+carry lhw from hw
+state fresh, lfresh, cnt, lcnt, near, lnear, chain, lchain
+carry lfresh from fresh
+carry lcnt from cnt
+carry lnear from near
+carry lchain from chain
+entail fresh when good, lhw <= 1
+entail fresh when not good, lfresh, not xD, not tMon, not tWd, lcnt <= LIMIT
+entail cnt = lcnt + 1 when not good, lfresh
+entail near when good, tLink, lhw <= 1
+entail near when not good, lnear, tLink, fresh
+entail chain when good
+entail chain when not good, lchain, kc
+
+# ─── 6. Two dates ───────────────────────────────────────────────────────────
+
+state pair, dpos, dneg, dabs, ic, lic
+carry lic from ic
+entail ic = INCL when tIncl
+entail ic = lic - 1 when not tIncl, lic >= 1
+entail pair when good, lchain, lhave
+let dif = dn - lcnum
+entail dpos when pair, dif >= 1
+entail dneg when pair, dif <= -1
+entail dabs = dif when dpos
+entail dabs = 0 - dif when dneg
+
+# ─── 7. A date moved by a number of days ────────────────────────────────────
+#
+# `N days after DATE`: the number is kept from `days` until the date comes.
+# `DATE plus N days`: the date is fresh, and the number ends at `days`.
+# mv is the days to add, 0 if none; mneg says they are taken away.
+
+# hw: 1 at `days` after a number, 2 from `after` or `before` until the date
+entail sawAft when tAfter, lhw == 1
+entail sawBef when tBefore, lhw == 1
+entail hw = 1 when tDays, nEnd, lN <= 4
+entail hw = 2 when sawAft
+entail hw = 2 when sawBef
+entail hw = 2 when lhw == 2, kc, not good
+entail hn = lnum when tDays, nEnd, lN <= 4
+entail hn = lhn when not tDays, hw >= 1
+entail hsub when sawBef
+entail hsub when lhsub, lhw == 2, hw == 2
+
+state mvA, mvB
+entail mvA when good, lhw == 2
+# `DATE plus N days`: pw from the `plus` straight after a date to `days`
+state pw, lpw, pwm, lpwm
+carry lpw from pw
+carry lpwm from pwm
+entail pw when tPlus, fresh
+entail pw when tMinus, fresh
+entail pw when lpw, kp, not good
+entail pwm when tMinus, fresh
+entail pwm when lpwm, lpw, kp, not good
+entail mvB when tDays, lpw, nEnd, lN <= 4
+state moved, mdays, mneg
+entail moved when mvA
+entail moved when mvB
+entail mdays = lhn when mvA
+entail mdays = lnum when mvB
+entail mneg when mvA, lhsub
+entail mneg when mvB, lpwm
+
+# The new date. T counts days from 1 January of the date's year. lk[i] says
+# year y + i - MOVE is a leap year; only its place in the 4-year and 100-year
+# cycles matters. bb[i] is the days from 1 January of y to that year's.
+state T
+entail T = cdoy + mdays when moved, not mneg
+entail T = cdoy - mdays when moved, mneg
+
+state lk[2*MOVE + 2], cen[2*MOVE + 2], ck[2*MOVE + 2]
+for i in 0 to 2*MOVE + 1
+    const YEARS = i - MOVE
+    const REM = YEARS - 4*floor(YEARS/4)
+    const BACK4 = 4*min(1, REM) - REM
+    if YEARS <= 0
+        entail cen[i] when cY == 0 - YEARS
+        entail ck[i] when cen[i], ck4 == 0
+    else
+        entail cen[i] when cY == 100 - YEARS
+        entail ck[i] when cen[i], ck4 == 3
+    end
+    entail lk[i] when cr4 == BACK4, not cen[i]
+    entail lk[i] = ck[i]
+end
+let bb[MOVE] = 0
+for jj in 1 to MOVE + 1
+    let bb[MOVE+jj] = bb[MOVE+jj-1] + 365 + lk[MOVE+jj-1]
+end
+for jj in 1 to MOVE
+    let bb[MOVE-jj] = bb[MOVE-jj+1] - 365 - lk[MOVE-jj]
+end
+
+state ge[2*MOVE + 2], sel[2*MOVE + 1]
+for i in 0 to 2*MOVE + 1
+    entail ge[i] when moved, T - bb[i] >= 0
+end
+for i in 0 to 2*MOVE
+    entail sel[i] when ge[i], not ge[i+1]
+end
+state tp, ls, yo
+for i in 0 to 2*MOVE
+    entail tp = T - bb[i] when sel[i]
+    entail ls = lk[i] when sel[i]
+    entail yo = i - MOVE when sel[i]
+end
+let yy = 100*cC + cY + yo
+state yOK
+entail yOK when moved, yy >= 1583, yy <= 9999, (sum i in 0 to 2*MOVE : sel[i]) >= 1
+
+state ng[13], late2
+entail ng[2] when tp >= 31
+for m in 3 to 12
+    entail ng[m] when tp - ls - cum[m] >= 0
+end
+entail late2 when ls, ng[3]
+let nm = 1 + (sum m in 2 to 12 : ng[m])
+let nd = tp + 1 - (sum m in 1 to 11 : len[m]*ng[m+1]) - late2
+
+# ─── 8. Writing a number, one token at a time ───────────────────────────────
+#
+# One register serves both numbers: a count of days, or a date written as
+# YYYYMMDD with a dash after its fourth and sixth digits. orem is what is
+# still to write and idx[k] the place of the next digit. dwait: nothing of it
+# written yet. dgo: under way. wdash: a dash comes next.
+
+state startN, startD
+entail startN when dpos, ic <= 0
+entail startN when dneg, ic <= 0
+entail startD when yOK
+let dval = 10000*yy + 100*nm + nd
+
+state orem, lorem, idx[8], lidx[8], dwait, ldwait, dgo, ldgo, say, lsay, jc, ljc, isdt, lisdt, wdash, lwdash
+carry lorem from orem
+carry ldwait from dwait
+carry ldgo from dgo
+carry lsay from say
+carry ljc from jc
+carry lisdt from isdt
+carry lwdash from wdash
+for k in 0 to 7
+    carry lidx[k] from idx[k]
+end
+
+state top[8]
+entail top[0] when startN, dabs <= 9
+for k in 1 to NDG - 2
+    entail top[k] when startN, dabs >= 10^k, dabs <= 10^(k+1) - 1
+end
+entail top[NDG - 1] when startN, dabs >= 10^(NDG - 1)
+entail top[7] when startD
+
+let st = startN + startD
+state hit, acc, hold, comma, dashok, wc, lwc
+carry lwc from wc
+entail hit when xD, val - lsay <= 0, val - lsay >= 0
+entail acc when hit, ldwait
+entail acc when hit, ldgo
+entail hold when ldwait, not xD, not tMon, not tWd, not tIncl, st <= 0, lwc <= LIMIT
+entail comma when ldgo, tCom, lidx[2] + lidx[5] >= 1, not ljc, not lisdt
+entail dashok when lwdash, tDash
+
+entail orem = dabs when startN
+entail orem = dval when startD
+entail orem = lorem when hold
+entail orem = lorem when comma
+entail orem = lorem when dashok
+for k in 0 to 7
+    entail orem = lorem - 10^k * val when acc, lidx[k]
+    entail idx[k] when top[k]
+    entail idx[k] when hold, lidx[k]
+    entail idx[k] when comma, lidx[k]
+    entail idx[k] when dashok, lidx[k]
+    if k < 7
+        entail idx[k] when acc, lidx[k+1]
+    end
+end
+entail isdt when startD
+entail isdt when lisdt, hold
+entail isdt when lisdt, acc
+entail isdt when lisdt, dashok
+entail dwait when st >= 1
+entail dwait when hold
+# in a date, a dash stands before the digits at places 3 and 1
+entail wdash when acc, lisdt, lidx[4]
+entail wdash when acc, lisdt, lidx[2]
+entail dgo when acc, not lidx[0], not wdash
+entail dgo when comma
+entail dgo when dashok
+entail jc when comma
+entail wc = lwc + 1 when hold
+
+state fit[10], wrs
+for k in 0 to 7
+    for m in 1 to 9
+        entail fit[m] when idx[k], orem - m*10^k >= 0
+    end
+end
+let dsay = (sum m in 1 to 9 : fit[m])
+entail wrs when dwait
+entail wrs when dgo
+entail say = dsay when wrs
+
+# ─── 9. The ISO week ────────────────────────────────────────────────────────
+#
+# Offered while the date is fresh, if an ISO week or a week number was asked
+# about shortly before the date, or a week has been spoken of since.
+
+state wqs, wqc, lwqc, lwasW, ws, lws, warm, lwarm
+carry lwqc from wqc
+carry lwasW from tWeek
+carry lws from ws
+carry lwarm from warm
+entail wqs when tIso
+entail wqs when tNumw, lwasW
+entail wqc = WKSPAN when wqs
+entail wqc = lwqc - 1 when not wqs, lwqc >= 1
+entail ws when tWeek, fresh
+entail ws when lws, fresh, not good, not tWeek
+entail warm when fresh, wqc >= 1, not wrs
+entail warm when fresh, ws, wqc <= 0, not wrs
+
+state wt[6], two, wfd, lwfd, w2
+carry lwfd from wfd
+for k in 1 to 5
+    entail wt[k] when cwk >= 10*k
+end
+let wten = (sum k in 1 to 5 : wt[k])
+let wone = cwk - 10*wten
+entail two when cwk >= 10
+entail wfd = wten when warm, two
+entail wfd = wone when warm, not two
+entail w2 when lwarm, two, xD, val - lwfd <= 0, val - lwfd >= 0
+
+# ─── 10. Output ─────────────────────────────────────────────────────────────
+
+state oN[7], oF[7], o1[10], o[10], o2[10]
+for d in 0 to 6
+    entail oN[d] when near, cwd == d
+    entail oF[d] when fresh, not near, not warm, cwd == d
+end
+for d in 0 to 9
+    entail o1[d] when dwait, dsay == d
+    entail o1[d] when warm, wfd == d
+    entail o[d] when dgo, dsay == d
+    entail o2[d] when w2, wone == d
+end
+
+if SAY == 1
+    state sN[7], s1[10], fin, lsaid, said
+    carry lsaid from said
+    for d in 0 to 6
+        entail sN[d] when oN[d], tA
+    end
+    emit " Sunday" when sN[0]
+    emit " Monday" when sN[1]
+    emit " Tuesday" when sN[2]
+    emit " Wednesday" when sN[3]
+    emit " Thursday" when sN[4]
+    emit " Friday" when sN[5]
+    emit " Saturday" when sN[6]
+    for d in 0 to 9
+        entail s1[d] when dwait, dsay == d, tEq
+        entail s1[d] when warm, wfd == d, tWeek
+        emit "{d}" when s1[d]
+        emit "{d}" when o[d]
+        emit "{d}" when o2[d]
+    end
+    emit "-" when wdash
+    # the end of an answer: a weekday, a week's last digit, a number's last digit
+    state w2f, lw2f
+    carry lw2f from w2f
+    entail w2f when w2
+    entail said when warm, tWeek
+    entail fin when tWd, lnear
+    entail fin when acc, lidx[0]
+    entail fin when lw2f
+    entail fin when lsaid, isD, not two
+    emit end when fin
+else
+    prefer " Sunday" at ASK_NEAR when oN[0]
+    prefer "Sunday" at ASK_NEAR when oN[0]
+    prefer " Monday" at ASK_NEAR when oN[1]
+    prefer "Monday" at ASK_NEAR when oN[1]
+    prefer " Tuesday" at ASK_NEAR when oN[2]
+    prefer "Tuesday" at ASK_NEAR when oN[2]
+    prefer " Wednesday" at ASK_NEAR when oN[3]
+    prefer "Wednesday" at ASK_NEAR when oN[3]
+    prefer " Thursday" at ASK_NEAR when oN[4]
+    prefer "Thursday" at ASK_NEAR when oN[4]
+    prefer " Friday" at ASK_NEAR when oN[5]
+    prefer "Friday" at ASK_NEAR when oN[5]
+    prefer " Saturday" at ASK_NEAR when oN[6]
+    prefer "Saturday" at ASK_NEAR when oN[6]
+    prefer " Sunday" at ASK_FAR when oF[0]
+    prefer "Sunday" at ASK_FAR when oF[0]
+    prefer " Monday" at ASK_FAR when oF[1]
+    prefer "Monday" at ASK_FAR when oF[1]
+    prefer " Tuesday" at ASK_FAR when oF[2]
+    prefer "Tuesday" at ASK_FAR when oF[2]
+    prefer " Wednesday" at ASK_FAR when oF[3]
+    prefer "Wednesday" at ASK_FAR when oF[3]
+    prefer " Thursday" at ASK_FAR when oF[4]
+    prefer "Thursday" at ASK_FAR when oF[4]
+    prefer " Friday" at ASK_FAR when oF[5]
+    prefer "Friday" at ASK_FAR when oF[5]
+    prefer " Saturday" at ASK_FAR when oF[6]
+    prefer "Saturday" at ASK_FAR when oF[6]
+    for d in 0 to 9
+        prefer "{d}" at ASK when o1[d]
+        prefer "{d}" at ASK_ON when o[d]
+        prefer "{d}" at ASK_WK2 when o2[d]
+    end
+    prefer "-" at ASK_ON when wdash
+end
