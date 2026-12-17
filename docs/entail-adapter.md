@@ -66,12 +66,20 @@ must feed it: only the last reach plus its window, and the verdicts are the same
 feeding every token. A program that repeats or cycles has no reach and is fed the
 whole prompt.
 
+A program is at rest on most tokens: a calculator has nothing to do in prose. So the sparse
+adapter runs, at each token, only the neurons that read a lane which differs from the row a
+meaningless token gives after a row of zeros (found once, at load). The rest add what they add
+at rest without being run, and the row comes out bit for bit as if every neuron had run. What a
+program costs therefore follows what it is doing, not its size: on 4,661 tokens of mixed prose
+and code a 16,866-neuron program ran 655 neurons a token (0.039 ms; 0.229 ms run whole), and a
+10,310-neuron one that reads truth tables ran none.
+
 ```bash
 amql-cli entail time --tokenizer <container> --adapter adapters/dates,adapters/bases --text sample.txt
 ```
 
-prints each adapter's time per token, its reach, and a check of the shortcut against
-token-by-token feeding at 25 cuts of the text.
+prints each adapter's time per token, how many of its neurons a token ran, its reach, and a
+check of the shortcut against token-by-token feeding at 25 cuts of the text.
 
 ## Two forms of the same adapter
 
