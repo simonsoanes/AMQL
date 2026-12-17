@@ -18,7 +18,8 @@ public enum ServerState
     Stopping,
     Failed,
 
-    /// <summary>A server this app did not start answers on the port: it can be watched, not stopped.</summary>
+    /// <summary>A server this app did not start answers on the port: it can be watched, and stopped
+    /// when it runs on this machine and says which process it is (<see cref="ServerController.ExternalProcessId"/>).</summary>
     External,
 }
 
@@ -43,6 +44,8 @@ public sealed class ServerController : INotifyPropertyChanged
     private string _detail = "Not running";
     private string? _loadingModel;
     private int _modelsLoaded, _modelsTotal;
+    private int? _externalPid;
+    private DateTime _externalStartTime;
 
     private ServerController()
     {
@@ -83,7 +86,22 @@ public sealed class ServerController : INotifyPropertyChanged
 
     public bool CanStart => State is ServerState.Stopped or ServerState.Failed;
 
-    public bool CanStop => State is ServerState.Running or ServerState.Starting;
+    public bool CanStop => State is ServerState.Running or ServerState.Starting
+                           || (State == ServerState.External && ExternalProcessId is not null);
+
+    /// <summary>The process of a server started outside the app, when it runs on this machine: what
+    /// <see cref="StopAsync"/> ends. Null for a server elsewhere, or one too old to say its pid.</summary>
+    public int? ExternalProcessId
+    {
+        get => _externalPid;
+        private set
+        {
+            if (Set(ref _externalPid, value))
+            {
+                OnPropertyChanged(nameof(CanStop));
+            }
+        }
+    }
 
     /// <summary>The URL clients reach the running server at.</summary>
     public string BaseUrl { get; private set; } = AppSettings.Current.Server.BaseUrl;
@@ -117,8 +135,42 @@ public sealed class ServerController : INotifyPropertyChanged
         {
             BaseUrl = profile.BaseUrl;
             ApiKey = profile.ApiKey;
+            var local = await LocalServerProcessAsync(profile);
+            _externalStartTime = local?.StartTime ?? default;
+            ExternalProcessId = local?.Id;
             State = ServerState.External;
-            Detail = $"Running on port {profile.Port} (started outside AMQL Studio)";
+            Detail = ExternalProcessId is { } pid
+                ? $"Running on port {profile.Port} (started outside AMQL Studio, process {pid})"
+                : $"Running on port {profile.Port} (started outside AMQL Studio)";
+        }
+    }
+
+    /// <summary>The process of the server answering at the profile's address, when it is on this machine:
+    /// it names its host and pid at <c>/amql/system</c>, and the process must be running here as amql-server
+    /// (or under dotnet, from a build).</summary>
+    private static async Task<(int Id, DateTime StartTime)?> LocalServerProcessAsync(ServerProfile profile)
+    {
+        try
+        {
+            var system = await new ServerClient(profile.BaseUrl, profile.ApiKey).GetSystemAsync();
+            if (!system.Ok || system.Value is not { ProcessId: { } pid } host
+                || !string.Equals(host.Host, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            using var process = Process.GetProcessById(pid);
+            string name = process.ProcessName;
+            if (!name.Equals(ToolLocator.Server, StringComparison.OrdinalIgnoreCase)
+                && !name.Equals("Amql.Server", StringComparison.OrdinalIgnoreCase)
+                && !name.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            return (pid, process.StartTime);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception or HttpRequestException)
+        {
+            return null;    // gone, not ours to see, or the server does not say
         }
     }
 
@@ -127,9 +179,65 @@ public sealed class ServerController : INotifyPropertyChanged
     {
         if (State == ServerState.External)
         {
+            ExternalProcessId = null;
             State = ServerState.Stopped;
             Detail = "Not running";
         }
+    }
+
+    /// <summary>Ends a server this app did not start, by the process it reported when detected. The process
+    /// must still be the one seen then (same start time), so a reused pid is never killed.</summary>
+    private async Task StopExternalAsync()
+    {
+        if (ExternalProcessId is not { } pid)
+        {
+            return;
+        }
+        string detail = Detail;
+        State = ServerState.Stopping;
+        Detail = "Stopping…";
+        try
+        {
+            Process? process;
+            try
+            {
+                process = Process.GetProcessById(pid);
+            }
+            catch (ArgumentException)
+            {
+                process = null;     // already gone
+            }
+            if (process is not null)
+            {
+                using (process)
+                {
+                    if (process.StartTime != _externalStartTime)
+                    {
+                        throw new InvalidOperationException(
+                            $"Process {pid} is no longer the server that was detected; nothing was stopped.");
+                    }
+                    if (!process.HasExited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+        }
+        catch (Exception e) when (e is InvalidOperationException or TimeoutException or Win32Exception)
+        {
+            if (await ServerClient.IsHealthyAsync(BaseUrl, ApiKey))
+            {
+                State = ServerState.External;
+                Detail = detail;
+                throw new InvalidOperationException(e is Win32Exception
+                    ? $"Could not stop process {pid}: {e.Message}. It may run as another user or as administrator."
+                    : $"Could not stop process {pid}: {e.Message}", e);
+            }
+        }
+        ExternalProcessId = null;
+        State = ServerState.Stopped;
+        Detail = "Stopped";
     }
 
     public async Task StartAsync(ServerProfile profile)
@@ -196,6 +304,11 @@ public sealed class ServerController : INotifyPropertyChanged
 
     public async Task StopAsync()
     {
+        if (State == ServerState.External)
+        {
+            await StopExternalAsync();
+            return;
+        }
         if (_process is not { } process || !CanStop)
         {
             return;

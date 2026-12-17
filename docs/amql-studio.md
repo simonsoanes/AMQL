@@ -260,7 +260,9 @@ not a log to scroll through. It reads the server's `GET /amql/status` once a sec
 
 **Pause** freezes the view. **Keep on top** keeps it over other windows. If a server is already answering on
 the port when the app starts (one started outside it, say), the app watches that one. It can be monitored and
-chatted with, but not stopped.
+chatted with. When it runs on this machine (its `/amql/system` names this host and an amql-server process), the
+start button reads **Stop server…** and asks whether to stop it or only forget it, which leaves it running. A
+server elsewhere, or one too old to report its process, can only be forgotten.
 
 ## Playground
 

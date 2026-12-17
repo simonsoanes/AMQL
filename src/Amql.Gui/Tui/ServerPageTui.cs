@@ -701,7 +701,7 @@ internal sealed partial class ServerPageTui : ITuiPage
         _startStop.Text = server.State switch
         {
             ServerState.Stopping => "Stopping…",
-            ServerState.External => "Forget server",
+            ServerState.External => server.CanStop ? "Stop server…" : "Forget server",
             _ when stop => "Stop server",
             _ => "Start server",
         };

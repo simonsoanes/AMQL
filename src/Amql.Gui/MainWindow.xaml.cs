@@ -186,7 +186,7 @@ public partial class MainWindow : Window
         {
             ServerState.Running or ServerState.Starting => "Stop",
             ServerState.Stopping => "Stopping…",
-            ServerState.External => "Forget",
+            ServerState.External => server.CanStop ? "Stop…" : "Forget",
             _ => "Start",
         };
         ServerToggleButton.IsEnabled = server.State != ServerState.Stopping;
@@ -202,7 +202,24 @@ public partial class MainWindow : Window
         {
             if (server.State == ServerState.External)
             {
-                server.Detach();
+                if (!server.CanStop)
+                {
+                    server.Detach();
+                    return;
+                }
+                // Not started here: stopping it may end someone else's work, so say so and offer to only forget it.
+                var answer = MessageBox.Show(this,
+                    $"This server was started outside AMQL Studio (process {server.ExternalProcessId}).\n\n" +
+                    "Yes: stop it (anything using it loses its connection).\nNo: only forget it here; it keeps running.",
+                    "Stop the server?", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+                if (answer == MessageBoxResult.Yes)
+                {
+                    await server.StopAsync();
+                }
+                else if (answer == MessageBoxResult.No)
+                {
+                    server.Detach();
+                }
             }
             else if (server.CanStop)
             {

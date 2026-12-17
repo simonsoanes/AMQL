@@ -376,7 +376,7 @@ internal sealed class Shell : Window
         {
             ServerState.Running or ServerState.Starting => "Stop",
             ServerState.Stopping => "Stopping…",
-            ServerState.External => "Forget",
+            ServerState.External => server.CanStop ? "Stop…" : "Forget",
             _ => "Start",
         };
         _toggle.Enabled = server.State != ServerState.Stopping;
@@ -388,7 +388,23 @@ internal sealed class Shell : Window
         var server = ServerController.Instance;
         if (server.State == ServerState.External)
         {
-            server.Detach();
+            if (!server.CanStop)
+            {
+                server.Detach();
+                return;
+            }
+            // Not started here: stopping it may end someone else's work, so say so and offer to only forget it.
+            int answer = Terminal.Gui.Views.MessageBox.Query(TuiKit.App, "Stop the server?",
+                $"This server was started outside AMQL Studio (process {server.ExternalProcessId}).\n" +
+                "Stop it, or only forget it here (it keeps running)?", "_Cancel", "_Forget", "_Stop it") ?? 0;
+            if (answer == 2)
+            {
+                await server.StopAsync();
+            }
+            else if (answer == 1)
+            {
+                server.Detach();
+            }
         }
         else if (server.CanStop)
         {

@@ -201,7 +201,7 @@ public partial class HomePage : UserControl
         {
             ServerState.Running or ServerState.Starting => "Stop server",
             ServerState.Stopping => "Stopping…",
-            ServerState.External => "Forget server",
+            ServerState.External => server.CanStop ? "Stop server…" : "Forget server",
             _ => "Start server",
         };
         StartButton.IsEnabled = server.State != ServerState.Stopping;
