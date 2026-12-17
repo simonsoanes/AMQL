@@ -231,6 +231,7 @@ public sealed partial class GpuEngine : IDisposable
                 BuildVisitDevice(plan, weights);
                 FinishDeferredReads();
                 _recordingWeights = false;
+                CapDenseCache();
                 StopProbing(weights);
                 if (build != WeightBuild.Serving)
                 {
@@ -317,6 +318,7 @@ public sealed partial class GpuEngine : IDisposable
             FinishDeferredReads();
             PlaceNgramTables();
             _recordingWeights = false;
+            CapDenseCache();
             StopProbing(weights);
             if (build != WeightBuild.Serving)
             {
@@ -5038,11 +5040,24 @@ public sealed partial class GpuEngine : IDisposable
         }
     }
 
+    /// <summary>--gpu-memory caps the weights on the device, and the BF16 copies the
+    /// engine keeps of dense 4-bit matrices for prompt GEMMs are weights too: the
+    /// copies get what the cap leaves after the weights themselves.</summary>
+    private void CapDenseCache()
+    {
+        if (ComputeBudget.GpuMemoryBytes is not { } cap)
+        {
+            return;
+        }
+        Check(Native.amqe_dense_cache_cap(_engine, Math.Max(0, cap - WeightBytes)), "dense cache cap");
+    }
+
     private static class Native
     {
         private const string Lib = "amql_cuda";
 
         [DllImport(Lib)] public static extern int amqe_create(out IntPtr engine);
+        [DllImport(Lib)] public static extern int amqe_dense_cache_cap(IntPtr engine, long bytes);
         [DllImport(Lib)] public static extern void amqe_destroy(IntPtr engine);
         [DllImport(Lib)] public static extern int amqe_alloc(out IntPtr ptr, nuint bytes);
         [DllImport(Lib)] public static extern int amqe_free(IntPtr ptr);

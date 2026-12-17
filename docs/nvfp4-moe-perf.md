@@ -590,8 +590,20 @@ BF16 copy, without its 4 GB. Its cost in quality is the 4,096 rise (3.466 to
 3.5 GB of the 5090 held by desktop programs, the A16 baseline ran 3,500-4,900
 tok/s prefill and 78-155 tok/s decode, varying run to run, with the device at
 30.4 of 32 GB; the cache off, 8,400 and 171, steady. The cache keeps an eighth
-of the device free, but that did not prevent it here, and `--gpu-memory` does
-not bound the cache. Not fixed; dense W4A4 sidesteps it.
+of the device free, but that did not prevent it here: the OS pages a process
+out once it passes the budget it is given, which is less than the device's free
+memory when other programs hold video memory. And `--gpu-memory` did not bound
+the cache.
+
+Fixed since: the cache keeps its reserve of the WDDM budget too (DXGI
+`QueryVideoMemoryInfo` for the adapter the CUDA device's LUID names), and takes
+no more than `--gpu-memory` leaves after the weights (`amqe_dense_cache_cap`).
+It also no longer evicts a copy to admit another: a cache short of the whole
+set freed and allocated copies every chunk, which cost more than none (1,500
+MB: 5,860 tok/s against 7,960 with the cache off). It now fills once and the
+rest decodes into scratch. Same conditions as the spill, A16: cache on 9,165
+tok/s prefill and 165-181 decode, with `--gpu-memory 26` 9,189, cache off
+8,464; the checksum is unchanged.
 
 **Tests.** `DenseW4a4Tests` holds the dense mode to the host emulation at
 weight rows that are not a multiple of 128 and token counts that do not fill a

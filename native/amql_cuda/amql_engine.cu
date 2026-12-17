@@ -1286,9 +1286,12 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
 // A dense 4-bit projection decodes to a BF16 copy for the tensor-core GEMM.
 // The copy is exact and the weights never change, so it is kept: a long prompt
 // decodes each dense matrix once, not once a chunk. The cache has a byte budget
-// (AMQE_DENSE_CACHE_MB, default 4096; 0 disables) and keeps the device's free
-// memory above a reserve (an eighth of the device up to 2560 MB), evicting at
-// random — a prompt cycles through every layer, which LRU would thrash. The
+// (AMQE_DENSE_CACHE_MB, default 4096; 0 disables), no more than --gpu-memory leaves
+// after the weights (amqe_dense_cache_cap), and keeps a reserve (an eighth of the
+// device up to 2560 MB) both of the device's free memory and, under WDDM, of the
+// OS's budget for the process (amql_wddm_memory). It fills once and then holds:
+// a copy that does not fit decodes into scratch, and none is evicted to admit
+// another (dense_cache_room says why). The
 // reserve holds after the copy is made too: every later allocation of the
 // engine (a growing KV cache, a chunk's scratch) first takes back what it needs
 // from the cache (dense_cache_yield), so the cache only ever uses memory nothing
@@ -1349,22 +1352,48 @@ static DenseCache* dense_cache(Engine* e)
     if (it != gDense.end()) return it->second;
     auto* c = new DenseCache();
     c->budget = (size_t)budgetMb << 20;
+    if (e->denseCap < c->budget) c->budget = e->denseCap;
     gDense[e] = c;
     return c;
 }
 
-// Evicts until the entry fits the budget and the device keeps its reserve.
-static bool dense_cache_room(DenseCache* c, size_t need)
+// Whether the device can take `need` more bytes and keep its reserve: in its free memory and,
+// under WDDM, in the OS's budget for this process. Past that budget the OS pages the process's
+// allocations to system memory, and its free memory does not show where the budget lies when
+// other programs hold video memory.
+static bool dense_device_room(size_t need)
 {
     size_t freeB = 0, totalB = 0;
     cudaMemGetInfo(&freeB, &totalB);
-    while (c->total + need > c->budget || freeB < dense_reserve() + need)
-    {
-        if (c->order.empty()) break;
+    if (freeB < dense_reserve() + need) return false;
+    size_t usage = 0, budget = 0;
+    if (amql_wddm_memory(&usage, &budget) && usage + dense_reserve() + need > budget) return false;
+    return true;
+}
+
+// Whether the entry fits the budget with the device keeping its reserve. Nothing is evicted
+// to make room: a prompt cycles through every layer, so a cache short of the whole set would
+// free and allocate copies every chunk, and an allocation (slow under WDDM) plus a decode
+// costs more than the decode into scratch alone. Copies that do not fit decode into scratch.
+static bool dense_cache_room(DenseCache* c, size_t need)
+{
+    return c->total + need <= c->budget && dense_device_room(need);
+}
+
+// What --gpu-memory leaves for this engine's copies once its weights are placed. A cache
+// over it gives back the difference at once.
+AMQE_EXPORT int amqe_dense_cache_cap(Engine* e, long long bytes)
+{ AMQL_BIND_DEVICE();
+    e->denseCap = bytes < 0 ? 0 : (size_t)bytes;
+    std::lock_guard<std::mutex> lock(gDenseMutex);
+    auto it = gDense.find(e);
+    if (it == gDense.end()) return 0;
+    DenseCache* c = it->second;
+    if (e->denseCap < c->budget) c->budget = e->denseCap;
+    if (c->total > c->budget) cudaDeviceSynchronize();   // a queued kernel may still read a copy
+    while (c->total > c->budget && !c->order.empty())
         dense_cache_evict(c, (size_t)rand() % c->order.size());
-        cudaMemGetInfo(&freeB, &totalB);
-    }
-    return c->total + need <= c->budget && freeB >= dense_reserve() + need;
+    return 0;
 }
 
 // Before the engine allocates `need` bytes: cached copies go until the device would
@@ -1374,18 +1403,15 @@ static void dense_cache_yield(size_t need)
 {
     if (gDenseHeld.load() == 0) return;
     std::lock_guard<std::mutex> lock(gDenseMutex);
-    size_t freeB = 0, totalB = 0;
-    cudaMemGetInfo(&freeB, &totalB);
     bool waited = false;
     for (auto& kv : gDense)
     {
         DenseCache* c = kv.second;
-        while (!c->order.empty() && (need == (size_t)-1 || freeB < dense_reserve() + need))
+        while (!c->order.empty() && (need == (size_t)-1 || !dense_device_room(need)))
         {
             // A queued kernel may still read the copy: let the device finish first.
             if (!waited) { cudaDeviceSynchronize(); waited = true; }
             dense_cache_evict(c, (size_t)rand() % c->order.size());
-            cudaMemGetInfo(&freeB, &totalB);
         }
     }
 }

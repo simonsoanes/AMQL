@@ -122,7 +122,7 @@ rem the quotes from paths with spaces (C:\Program Files\...).
     -O3 -std=c++17 -DAMQL_HIP=1 -x hip %HIP_HOST_FLAGS% -parallel-jobs=%AMQL_HIP_JOBS% ^
     -Wno-unused-result -Wno-ignored-attributes -Wno-unused-value ^
     -shared -o bin\amql_hip.dll ^
-    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu ^
+    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu ^
     "-L%HIP_PATH%lib" -lhipblas -lhipsolver -lamdhip64
 if errorlevel 1 (
     echo [amql-hip] hipcc build FAILED for %HIP_ARCH%.

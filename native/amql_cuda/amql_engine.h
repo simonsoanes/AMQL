@@ -51,6 +51,7 @@ struct Engine
     float* massScratch = nullptr;   // [heads x (2 x massSplits + 2)]
     int massSplits = 0;
     MoePrompt* moe = nullptr;       // routed prompts' scratch (amql_moe.cu)
+    size_t denseCap = (size_t)-1;   // bytes its dense cache may hold: what --gpu-memory leaves after the weights (amqe_dense_cache_cap)
     const int* reach = nullptr;     // how far ahead a prompt's rows see (amqe_set_reach)
     const int* blockSel = nullptr;  // each prompt row's block list [rows x selTopK] (amqe_set_block_list)
     int selTopK = 0, selRatio = 0;
@@ -59,6 +60,10 @@ struct Engine
 void moe_prompt_free(Engine* e);
 
 // amql_moe.cu: a prompt chunk's dense NVFP4 projection with NVFP4 activations (W4A4).
+// The current device's local video memory under WDDM: the process's usage and the OS's budget
+// for it (amql_memory.cu). False off Windows, under TCC, or when the query fails.
+bool amql_wddm_memory(size_t* usage, size_t* budget);
+
 bool w4a4_dense_takes(int wType, const void* w, const unsigned char* wScales, int n, int k, int rows);
 size_t w4a4_dense_scratch(int rows, int k);
 int w4a4_dense(Engine* e, const void* w, const unsigned char* wScales, int n, int k,
