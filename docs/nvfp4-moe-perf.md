@@ -553,3 +553,48 @@ block attention 13.1, route 8.0, the hyper-connection kernels ~25 together,
 shared expert ~5.2. At 1,024 rows an expert holds ~32 pairs, so its weights
 (~18 GB a chunk over 40 layers, ~10 ms at full bandwidth) bound the experts;
 longer chunks would spread that read over more rows.
+
+## Dense prompt projections at W4A4, and int8-row weights (2026-12-17)
+
+**What.** `AMQE_DENSE_W4A4=1` runs a prompt chunk's NVFP4 dense projections
+(attention q/k/v/o, the gated DeltaNet's in/out projections) on the experts'
+W4A4 kernel in a dense mode: the tokens are rounded once as above, the weights
+are read as stored, and the usual epilogue adds bias, GLU, activation and
+residual. It takes chunks of `AMQE_DENSE_W4A4_FROM` rows or more (1,024) and
+matrices with K a multiple of 128 and N of 16; others keep the A16 path. It
+needs no BF16 copy of the weights, so the dense cache (up to 4 GB) is not used.
+
+`quantise --dense int8` (from a BF16 container, with `--reuse` for the rest)
+writes the decoder's dense projections as int8 with an f32 scale per row
+(weight type 5). Decode reads them in the GEMV; a prompt rounds each token to
+int8 with a scale per row and runs cuBLAS int8 into int32. It is kept for later
+use; no container has been made with it yet.
+
+**Results, RTX 5090, Qwen4-35B-A3B NVFP4 GPTQ, `AMQL_NGRAM_FORMAT=q8`,
+`--gpu-memory 26`, `AMQE_DENSE_CACHE_MB=0`** (why the cache is off: below):
+
+| | A16 | W4A4 experts | W4A4 experts + dense |
+|---|---|---|---|
+| pp4096 (`bench --prompt-tokens 4096`, best of 2) | 8,418 tok/s | 9,237 tok/s | 11,206 tok/s (+33%) |
+| tg8 | 171.5 | 168.9 | 169.9 |
+| perplexity, `context bench --plain` on corpus.txt, 4,096 | 3.535 | 3.466 | 3.526 |
+| the same at 28,672 | 3.272 | 3.300 | 3.310 |
+| checksum | 22c5159b79b35ae9 | 715b126942aa7e9a | 8cc238f099866e6f |
+
+Earlier today, with memory to spare, the dense cache made A16 9,805 and W4A4
+experts 11,038 tok/s: dense W4A4 runs about as fast as cuBLAS over the cached
+BF16 copy, without its 4 GB. Its cost in quality is the 4,096 rise (3.466 to
+3.526); at 28,672 it is 0.01. One text again, so not yet a default.
+
+**The dense cache can push the device into WDDM spill.** With the cache on and
+3.5 GB of the 5090 held by desktop programs, the A16 baseline ran 3,500-4,900
+tok/s prefill and 78-155 tok/s decode, varying run to run, with the device at
+30.4 of 32 GB; the cache off, 8,400 and 171, steady. The cache keeps an eighth
+of the device free, but that did not prevent it here, and `--gpu-memory` does
+not bound the cache. Not fixed; dense W4A4 sidesteps it.
+
+**Tests.** `DenseW4a4Tests` holds the dense mode to the host emulation at
+weight rows that are not a multiple of 128 and token counts that do not fill a
+block, with GLU, bias and residual: relative RMS under 4e-8. `Int8LinearTests`
+covers the int8 GEMV (1, 4, 8 rows) and GEMM (9 to 1,024 rows); an engine test
+quantises a small model with `--dense int8` and matches the CPU path.
