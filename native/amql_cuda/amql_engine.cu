@@ -1163,9 +1163,14 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
     int n, int k, const float* x, int ldx, int rows, float* y, int ldy,
     const float* bias, const float* residual, int ldr, float resScale, int act, int glu, float* raw);
 
+static int linear_i8_gemm(Engine* e, const void* w, const float* rowScale,
+    int n, int k, const float* x, int ldx, int rows, float* y, int ldy,
+    const float* bias, const float* residual, int ldr, float resScale, int act, int glu, float* raw);
+
 /// y = epilogue(x · Wᵀ). wType 0 = BF16, 1 = f32, 2 = NVFP4, 3 = MXFP4, 4 = MXFP8 (the
 /// 4-bit layout above: wScales the block scales, rowScale each output row's
-/// tensor scale or null). `raw` is scratch for the batched path,
+/// tensor scale or null), 5 = int8 rows (no block scales; rowScale each output
+/// row's scale, required). `raw` is scratch for the batched path,
 /// [rows × (glu ? 2n : n)] floats.
 AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
     const float* x, int ldx, int rows, float* y, int ldy,
@@ -1174,7 +1179,9 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
     const unsigned char* wScales, const float* rowScale)
 { AMQL_BIND_DEVICE();
     if (rows <= 0) return 0;
-    if (wType >= 2 && (k % 32 != 0 || wScales == nullptr)) return -100;
+    if (wType >= 2 && wType <= 4 && (k % 32 != 0 || wScales == nullptr)) return -100;
+    if (wType == 5 && (k % 16 != 0 || rowScale == nullptr)) return -100;
+    if (wType > 5) return -100;
     static int prefetch = -1;
     if (prefetch < 0) { const char* v = getenv("AMQE_GEMV_PREFETCH"); prefetch = v ? atoi(v) : 1; }
     GemvArgs a{ w, n, k, x, ldx, y, ldy, bias, residual, ldr, resScale, act, glu,
@@ -1192,9 +1199,12 @@ AMQE_EXPORT int amqe_linear(Engine* e, const void* w, int wType, int n, int k,
             case 2: return launch_gemv<Fp4Nv>(e, a, rows);
             case 3: return launch_gemv<Fp4Mx>(e, a, rows);
             case 4: return launch_gemv<Fp8Mx>(e, a, rows);
+            case 5: return launch_gemv<I8Row>(e, a, rows);
             default: return -100;
         }
     }
+    if (wType == 5)
+        return linear_i8_gemm(e, w, rowScale, n, k, x, ldx, rows, y, ldy, bias, residual, ldr, resScale, act, glu, raw);
     if (wType >= 2)
         return linear_fp4_gemm(e, w, wType, wScales, rowScale, n, k, x, ldx, rows, y, ldy, bias, residual, ldr, resScale, act, glu, raw);
     if (rowScale) return -100;
@@ -1404,6 +1414,26 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
     long long count = (long long)outRows * k;
     unsigned blocks = (unsigned)((count / 8 + 255) / 256);
     const float alpha = 1.f, beta0 = 0.f;
+    if (!e->prefillF32 && w4a4_dense_takes(wType, w, wScales, outRows, k, rows))
+    {
+        // NVFP4 activations on the FP4 tensor cores: the weight read as stored, no BF16 copy.
+        const size_t need = (w4a4_dense_scratch(rows, k) + 1) / 2;
+        if (need > e->xbElems)
+        {
+            if (e->xb) cudaFree(e->xb);
+            e->xb = nullptr;
+            e->xbElems = 0;
+            dense_cache_yield(need * sizeof(__nv_bfloat16));
+            if (cudaMalloc(&e->xb, need * sizeof(__nv_bfloat16)) != cudaSuccess) return -2;
+            e->xbElems = need;
+        }
+        int rc = w4a4_dense(e, w, wScales, outRows, k, x, ldx, rows, raw, e->xb);
+        if (rc) return rc;
+        long long total = (long long)rows * n;
+        launch(epilogue_kernel, (unsigned)((total + 255) / 256), 256, 0, e->stream,
+            raw, outRows, rows, n, y, ldy, bias, residual, ldr, resScale, act, glu, rowScale);
+        return ok(cudaGetLastError());
+    }
     if (!e->prefillF32)
     {
         size_t need = (size_t)count;
@@ -1490,6 +1520,126 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
     long long total = (long long)rows * n;
     launch(epilogue_kernel, (unsigned)((total + 255) / 256), 256, 0, e->stream,
         raw, outRows, rows, n, y, ldy, bias, residual, ldr, resScale, act, glu, (const float*)nullptr);
+    return ok(cudaGetLastError());
+}
+
+// ── int8 rows: W8A8 for batched rows ───────────────────────────────────────
+//
+// A weight stored as int8 rows (an integer an element, an f32 scale an output
+// row) multiplies batched rows on the int8 tensor cores: each activation row
+// is rounded to int8 against its own peak (scale amax / 127, codes to nearest),
+// cuBLAS sums the integer products exactly in int32, and the epilogue applies
+// the token's scale and the weight row's. The weight is read as stored, never
+// widened, so nothing is cached for it. One to eight rows take the GEMV, which
+// reads the integers and keeps f32 activations.
+
+__global__ void i8_quant_rows_kernel(const float* x, int ldx, int rows, int k, signed char* q, float* scale)
+{
+    pdl_enter();
+    const int row = (int)((blockIdx.x * (long long)blockDim.x + threadIdx.x) >> 5), lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const float* xr = x + (long long)row * ldx;
+    float m = 0.f;
+    for (int c = lane; c < k; c += 32) m = fmaxf(m, fabsf(xr[c]));
+    m = warp_max(m);
+    const float inv = m > 0.f ? 127.f / m : 0.f;
+    if (lane == 0) scale[row] = m / 127.f;
+    signed char* qr = q + (long long)row * k;
+    for (int c = lane * 4; c < k; c += 128)
+    {
+        char4 v;
+        v.x = (signed char)__float2int_rn(fminf(fmaxf(xr[c] * inv, -127.f), 127.f));
+        v.y = (signed char)__float2int_rn(fminf(fmaxf(xr[c + 1] * inv, -127.f), 127.f));
+        v.z = (signed char)__float2int_rn(fminf(fmaxf(xr[c + 2] * inv, -127.f), 127.f));
+        v.w = (signed char)__float2int_rn(fminf(fmaxf(xr[c + 3] * inv, -127.f), 127.f));
+        *reinterpret_cast<char4*>(qr + c) = v;
+    }
+}
+
+// epilogue_kernel's for int32 products: each one times its token's scale, then
+// its weight row's.
+__global__ void epilogue_i8_kernel(const int* raw, int ldraw, int rows, int n,
+    float* y, int ldy, const float* bias, const float* residual, int ldr, float resScale, int act, int glu,
+    const float* rowScale, const float* tokScale)
+{
+    pdl_enter();
+    long long idx = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (idx >= (long long)rows * n) return;
+    int r = (int)(idx / n), j = (int)(idx % n);
+    const float ts = tokScale[r];
+    float v;
+    if (glu)
+    {
+        float g = (float)raw[(long long)r * ldraw + j] * ts * rowScale[j];
+        float u = (float)raw[(long long)r * ldraw + n + j] * ts * rowScale[n + j];
+        if (bias) { g += bias[j]; u += bias[n + j]; }
+        v = activate(g, act) * u;
+    }
+    else
+    {
+        v = (float)raw[(long long)r * ldraw + j] * ts * rowScale[j];
+        if (bias) v += bias[j];
+        v = activate(v, act);
+    }
+    if (residual) v = residual[(long long)r * ldr + j] + resScale * v;
+    y[(long long)r * ldy + j] = v;
+}
+
+static int linear_i8_gemm(Engine* e, const void* w, const float* rowScale,
+    int n, int k, const float* x, int ldx, int rows, float* y, int ldy,
+    const float* bias, const float* residual, int ldr, float resScale, int act, int glu, float* raw)
+{
+    const int outRows = glu ? 2 * n : n;
+    if (e->prefillF32)
+    {
+        // Exact prompts: the weight widened to f32 with its row scales, f32 activations.
+        const long long count = (long long)outRows * k;
+        if ((size_t)count > e->widenElems)
+        {
+            if (e->widen) cudaFree(e->widen);
+            e->widen = nullptr;
+            e->widenElems = 0;
+            dense_cache_yield((size_t)count * sizeof(float));
+            if (cudaMalloc(&e->widen, (size_t)count * sizeof(float)) != cudaSuccess) return -2;
+            e->widenElems = (size_t)count;
+        }
+        launch(dequant_fp4_kernel<I8Row, float>, (unsigned)((count / 8 + 255) / 256), 256, 0, e->stream,
+            (const I8Row*)w, (const unsigned char*)nullptr, rowScale, k, count, e->widen);
+        const float alpha = 1.f, beta0 = 0.f;
+        auto st = cublasSgemm(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, outRows, rows, k,
+            &alpha, e->widen, k, x, ldx, &beta0, raw, outRows);
+        if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
+        long long total = (long long)rows * n;
+        launch(epilogue_kernel, (unsigned)((total + 255) / 256), 256, 0, e->stream,
+            raw, outRows, rows, n, y, ldy, bias, residual, ldr, resScale, act, glu, (const float*)nullptr);
+        return ok(cudaGetLastError());
+    }
+    if (outRows % 4 != 0) return -100;
+    // The codes, then (256-byte aligned) the token scales, in the BF16 activation scratch.
+    const size_t codes = ((size_t)rows * k + 255) & ~(size_t)255;
+    const size_t bytes = codes + (size_t)rows * sizeof(float);
+    const size_t need = (bytes + 1) / 2;
+    if (need > e->xbElems)
+    {
+        if (e->xb) cudaFree(e->xb);
+        e->xb = nullptr;
+        e->xbElems = 0;
+        dense_cache_yield(need * sizeof(__nv_bfloat16));
+        if (cudaMalloc(&e->xb, need * sizeof(__nv_bfloat16)) != cudaSuccess) return -2;
+        e->xbElems = need;
+    }
+    signed char* q = reinterpret_cast<signed char*>(e->xb);
+    float* tok = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(e->xb) + codes);
+    launch(i8_quant_rows_kernel, (unsigned)((rows + 7) / 8), 256, 0, e->stream, x, ldx, rows, k, q, tok);
+    const int alpha = 1, beta = 0;
+    int* acc = reinterpret_cast<int*>(raw);
+    auto st = cublasGemmEx(e->blas, CUBLAS_OP_T, CUBLAS_OP_N, outRows, rows, k,
+        &alpha, w, CUDA_R_8I, k, q, CUDA_R_8I, k, &beta, acc, CUDA_R_32I, outRows,
+        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) return -(1000 + (int)st);
+    long long total = (long long)rows * n;
+    launch(epilogue_i8_kernel, (unsigned)((total + 255) / 256), 256, 0, e->stream,
+        (const int*)acc, outRows, rows, n, y, ldy, bias, residual, ldr, resScale, act, glu, rowScale, (const float*)tok);
     return ok(cudaGetLastError());
 }
 

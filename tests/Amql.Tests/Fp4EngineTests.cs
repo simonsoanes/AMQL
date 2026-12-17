@@ -169,6 +169,64 @@ public class Fp4EngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public void Int8_Dense_Projections_Are_Int8_Rows_And_The_Engine_Runs_Them_As_The_Managed_Path_Does()
+    {
+        using var dir = new TempDir();
+        string source = Encode(dir, "qwen3_5-gdn");
+        string quantised = Path.Combine(dir.Path, "q8");
+        var report = QuantiseContainer.Transform(source, quantised, Nearest(Fp4Format.Nvfp4) with { Int8Dense = true });
+        Assert.True(report.Quantised > 0);
+        Assert.Contains("\"dense\":\"int8\"", File.ReadAllText(Path.Combine(quantised, "index.json")));
+
+        using var container = Vindex3Container.Open(quantised);
+        using var store = container.CreateOperandStore();
+        using var original = Vindex3Container.Open(source);
+        using var originalStore = original.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var attention = plan.Layers.First(l => l.Attention is not null).Attention!;
+        var scaled = store.ResolveScaled(attention.QProj);
+        Assert.NotNull(scaled);
+        Assert.True(scaled!.IsInt8Rows);
+        // Each weight within half its row's step of the original.
+        var before = originalStore.ResolveWidened(attention.QProj).Values;
+        var after = store.ResolveWidened(attention.QProj).Values;
+        int cols = scaled.Cols;
+        for (int i = 0; i < before.Length; i++)
+        {
+            float step = scaled.Scales[i / cols];
+            Assert.True(Math.Abs(before[i] - after[i]) <= step / 2 * 1.0001f + 1e-9f, $"element {i}: {before[i]} became {after[i]}");
+        }
+
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        var (ids, _) = ArchZooTests.Golden("qwen3_5-gdn");
+        foreach (int length in new[] { 3, 600 })
+        {
+            var prompt = Enumerable.Range(0, length).Select(i => ids[i % ids.Length]).ToArray();
+            using var gpu = new DecodeSession(plan, store) { ExactGpuPrefill = true };
+            using var cpu = new DecodeSession(plan, store) { AllowGpuEngine = false };
+            var a = gpu.Prefill(prompt).FirstRow().ToArray();
+            var b = cpu.Prefill(prompt).FirstRow().ToArray();
+            Assert.Equal("gpu", gpu.Backend);
+            Assert.True(gpu.DeviceEngine()!.Int8Matrices > 0);
+            for (int step = 0; ; step++)
+            {
+                AssertClose(b, a, $"int8 dense, {length}-token prompt, step {step}", 1e-3);
+                if (step == 4)
+                {
+                    break;
+                }
+                int next = Sampler.ArgMax(b);
+                a = gpu.Step(next).FirstRow().ToArray();
+                b = cpu.Step(next).FirstRow().ToArray();
+            }
+        }
+    }
+
     [Theory]
     [InlineData(Fp4Format.Nvfp4)]
     [InlineData(Fp4Format.Mxfp4)]

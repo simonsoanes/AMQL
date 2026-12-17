@@ -101,7 +101,7 @@ internal sealed class QuantiseProgress
             : options.CalibrationIds is { } ids ? Hash(ids.SelectMany(BitConverter.GetBytes).ToArray())
             : options.CalibrationText is { } text ? Hash(Encoding.UTF8.GetBytes(text)) : null;
         string? Full(string? path) => path is null ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        return new JsonObject
+        var settings = new JsonObject
         {
             ["schema"] = 1,
             ["source_index"] = Hash(File.ReadAllBytes(Path.Combine(containerDir, "index.json"))),
@@ -117,6 +117,11 @@ internal sealed class QuantiseProgress
             ["damp"] = options.Rounding == Fp4Rounding.Gptq ? options.Damp : null,
             ["calibrate_with"] = Full(options.CalibrateWith),
         };
+        if (options.Int8Dense)
+        {
+            settings["dense"] = "int8";   // only when set, so a stopped run from before the option still matches
+        }
+        return settings;
     }
 
     /// <summary>What a finished segment's index entry and the report took from it, or null.</summary>

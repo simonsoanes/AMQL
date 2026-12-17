@@ -58,6 +58,12 @@ struct Engine
 
 void moe_prompt_free(Engine* e);
 
+// amql_moe.cu: a prompt chunk's dense NVFP4 projection with NVFP4 activations (W4A4).
+bool w4a4_dense_takes(int wType, const void* w, const unsigned char* wScales, int n, int k, int rows);
+size_t w4a4_dense_scratch(int rows, int k);
+int w4a4_dense(Engine* e, const void* w, const unsigned char* wScales, int n, int k,
+    const float* x, int ldx, int rows, float* raw, void* scratch);
+
 static int ok(cudaError_t e) { return e == cudaSuccess ? 0 : -(int)e; }
 
 // ── programmatic dependent launch ─────────────────────────────────────────
@@ -210,6 +216,7 @@ constexpr int kFp4Unroll = FP4_UNROLL;
 struct Fp4Nv { unsigned char b; };   // tags: the pointer type picks the reader
 struct Fp4Mx { unsigned char b; };
 struct Fp8Mx { unsigned char b; };   // MXFP8: E4M3 elements, an E8M0 scale per 32
+struct I8Row { signed char b; };     // int8 elements; each output row's scale is the matrix's rowScale
 
 template <typename WT> struct WTraits
 {
@@ -359,6 +366,24 @@ __device__ __forceinline__ float loadw1(const Fp8Mx* w, const unsigned char* sc,
 {
     __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)__ldg(reinterpret_cast<const unsigned char*>(w) + idx), __NV_E4M3);
     return __half2float(*reinterpret_cast<__half*>(&h)) * e8m0_value(__ldg(sc + (idx >> 5)));
+}
+
+// int8 rows: the integers as they are (eight from idx, a multiple of 8); the
+// caller applies each output row's scale (rowScale) to the row's sum.
+__device__ __forceinline__ void loadw(const I8Row* w, const unsigned char*, long long idx, float* o)
+{
+    const uint2 q = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const signed char*>(w) + idx));
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        o[i] = (float)(signed char)(q.x >> (8 * i));
+        o[4 + i] = (float)(signed char)(q.y >> (8 * i));
+    }
+}
+
+__device__ __forceinline__ float loadw1(const I8Row* w, const unsigned char*, long long idx)
+{
+    return (float)__ldg(reinterpret_cast<const signed char*>(w) + idx);
 }
 
 

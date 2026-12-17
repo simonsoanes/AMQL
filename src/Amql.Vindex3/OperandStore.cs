@@ -199,7 +199,7 @@ public sealed class OperandStore : IDisposable
         }
         var dtype = DtypeExtensions.FromLabel(tensor.Dtype);
         ScaleGrid? grid = null;
-        if (dtype is Dtype.FP4 or Dtype.F8_E4M3 or Dtype.F8_E5M2 && tensor.Shape.Length is 1 or 2)
+        if (dtype is Dtype.FP4 or Dtype.F8_E4M3 or Dtype.F8_E5M2 or Dtype.I8 && tensor.Shape.Length is 1 or 2)
         {
             string? scaleName = new[] { tensor.Name + "_scale", tensor.Name + "_scale_inv" }
                 .FirstOrDefault(segment.Contains);

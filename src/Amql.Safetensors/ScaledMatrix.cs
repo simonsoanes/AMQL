@@ -86,6 +86,10 @@ public sealed class ScaledMatrix
 
     private bool? _isMxfp8;
 
+    /// <summary>int8 rows: an integer an element, one scale a row, no tensor scale. These
+    /// go to the GPU as stored, the scales as each output row's.</summary>
+    public bool IsInt8Rows => Element == Dtype.I8 && BlockRows == 1 && ScaleCols == 1 && ScaleRows == Rows && Global == 1f;
+
     /// <summary>MXFP8 block scales as E8M0 exponent bytes (exact: they are powers of two).</summary>
     public byte[] Mxfp8ScaleBytes()
     {

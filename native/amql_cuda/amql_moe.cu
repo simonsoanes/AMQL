@@ -2066,7 +2066,10 @@ __global__ void __launch_bounds__(256) w4a4_glu_quant_kernel(const float* raw, i
 // its token's (order[pair] / topK) in the token planes; else the block row's own.
 // A CTA: the run's rows by 128 weight rows, K 128 values a stage through a cp.async
 // ring; warp w takes weight rows 16w..16w + 15 against every row of the run.
-template <int R, bool RUNS, bool GATHER>
+// DENSE: one matrix of n rows (n a multiple of 16) against topK token rows, the
+// token planes' own rows in blocks of 32, R blocks a CTA (blocks, runs and order
+// unused); token rows past topK and weight rows past n are read clamped and not stored.
+template <int R, bool RUNS, bool GATHER, bool DENSE = false>
 __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned char* w, const unsigned char* wScales,
     const int* blocks, const int* runs, const int* order, int topK,
     const unsigned char* aCodes, const unsigned char* aScales, const float* gs, int n, int k, float* raw)
@@ -2078,15 +2081,18 @@ __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned ch
     __shared__ int srcRow[L::rows];
     __shared__ float rowG[L::rows];
     const int n0 = blockIdx.x * W4_N, tid = threadIdx.x;
+    const int tokens = topK;   // DENSE: the token rows
     int b0, cnt;
-    if (RUNS) { b0 = runs[2 * blockIdx.y]; cnt = runs[2 * blockIdx.y + 1]; if (cnt == 0) return; }
+    if (DENSE) { b0 = blockIdx.y * R; cnt = min(R, (tokens - b0 * MOE_BLOCK + MOE_BLOCK - 1) / MOE_BLOCK); if (cnt <= 0) return; }
+    else if (RUNS) { b0 = runs[2 * blockIdx.y]; cnt = runs[2 * blockIdx.y + 1]; if (cnt == 0) return; }
     else { b0 = blockIdx.y; cnt = 1; if (blocks[3 * b0 + 2] == 0) return; }
-    const int expert = blocks[3 * b0];
+    const int expert = DENSE ? 0 : blocks[3 * b0];
     if (tid < L::rows)
     {
         const int bi = tid / MOE_BLOCK, rr = tid % MOE_BLOCK;
         int src;
-        if (bi >= cnt) src = GATHER ? order[blocks[3 * b0 + 1]] / topK : b0 * MOE_BLOCK;   // never stored
+        if (DENSE) src = min((b0 + (bi < cnt ? bi : 0)) * MOE_BLOCK + rr, tokens - 1);
+        else if (bi >= cnt) src = GATHER ? order[blocks[3 * b0 + 1]] / topK : b0 * MOE_BLOCK;   // never stored
         else if (!GATHER) src = (b0 + bi) * MOE_BLOCK + rr;
         else
         {
@@ -2118,14 +2124,15 @@ __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned ch
             w4_cp16(sa + row * 64 + w4_swz(row, ch * 16), aCodes + (long long)srcRow[row] * (k / 2) + kt * 64 + ch * 16);
         }
         if (tid < liveRows) w4_cp8(saS + tid * 8, aScales + (long long)srcRow[tid] * (k / 16) + kt * 8);
-        // Weights: 128 rows of 64 code bytes and 8 scale bytes.
+        // Weights: 128 rows of 64 code bytes and 8 scale bytes (past n: the last row again).
         #pragma unroll
         for (int i = tid; i < W4_N * 4; i += W4_THREADS)
         {
             const int row = i >> 2, ch = i & 3;
-            w4_cp16(sb + row * W4_BROW + ch * 16, wc + (long long)row * (k / 2) + kt * 64 + ch * 16);
+            const int wr = DENSE ? min(row, n - 1 - n0) : row;
+            w4_cp16(sb + row * W4_BROW + ch * 16, wc + (long long)wr * (k / 2) + kt * 64 + ch * 16);
         }
-        if (tid < W4_N) w4_cp8(sbS + tid * 8, ws + (long long)tid * (k / 16) + kt * 8);
+        if (tid < W4_N) w4_cp8(sbS + tid * 8, ws + (long long)(DENSE ? min(tid, n - 1 - n0) : tid) * (k / 16) + kt * 8);
     };
 
     const int lane = tid & 31, warp = tid >> 5, group = lane >> 2, tig = lane & 3;
@@ -2193,17 +2200,19 @@ __global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned ch
         for (int h = 0; h < 2; h++)
         {
             const int row = mt * 16 + group + 8 * h;
+            if (DENSE && b0 * MOE_BLOCK + row >= tokens) continue;
             const float g = rowG[row];
             float* out = raw + ((long long)b0 * MOE_BLOCK + row) * n + n0 + warp * 16 + 2 * tig;
             #pragma unroll
             for (int t = 0; t < 2; t++)
-                *reinterpret_cast<float2*>(out + 8 * t) = make_float2(acc[mt][t][2 * h] * g, acc[mt][t][2 * h + 1] * g);
+                if (!DENSE || n0 + warp * 16 + 8 * t < n)
+                    *reinterpret_cast<float2*>(out + 8 * t) = make_float2(acc[mt][t][2 * h] * g, acc[mt][t][2 * h + 1] * g);
         }
     }
 #endif
 }
 
-template <int R, bool RUNS, bool GATHER>
+template <int R, bool RUNS, bool GATHER, bool DENSE = false>
 static void launch_w4a4_gemm(Engine* e, dim3 grid, const unsigned char* w, const unsigned char* wScales, const int* blocks,
     const int* runs, const int* order, int topK, const unsigned char* aCodes, const unsigned char* aScales, const float* gs,
     int n, int k, float* raw)
@@ -2211,10 +2220,10 @@ static void launch_w4a4_gemm(Engine* e, dim3 grid, const unsigned char* w, const
     static bool set = false;
     if (!set)
     {
-        cudaFuncSetAttribute(w4a4_gemm_kernel<R, RUNS, GATHER>, cudaFuncAttributeMaxDynamicSharedMemorySize, W4Layout<R>::smem);
+        cudaFuncSetAttribute(w4a4_gemm_kernel<R, RUNS, GATHER, DENSE>, cudaFuncAttributeMaxDynamicSharedMemorySize, W4Layout<R>::smem);
         set = true;
     }
-    launch(w4a4_gemm_kernel<R, RUNS, GATHER>, grid, W4_THREADS, W4Layout<R>::smem, e->stream,
+    launch(w4a4_gemm_kernel<R, RUNS, GATHER, DENSE>, grid, W4_THREADS, W4Layout<R>::smem, e->stream,
         w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
 }
 
@@ -2239,6 +2248,64 @@ static bool w4a4_takes(int guType, int dType, const void* gateUp, const unsigned
     auto aligned = [](const void* p) { return ((uintptr_t)p & 15) == 0; };
     if (!aligned(gateUp) || !aligned(guScales) || !aligned(down) || !aligned(dScales)) return false;
     return w4a4_built();
+}
+
+// ── dense projections at four bits both sides ─────────────────────────────
+//
+// A prompt chunk's dense NVFP4 projection (attention, the Gated DeltaNet's) on the same
+// kernel, the matrix one "expert" and the chunk's tokens its blocks: the activations
+// rounded once to NVFP4 (as the experts' are), the weights read as stored, no BF16
+// copy. Opt-in like the experts: AMQE_DENSE_W4A4=1, from AMQE_DENSE_W4A4_FROM rows (1,024).
+
+static int gDenseW4a4 = -1;   // -1: AMQE_DENSE_W4A4 decides (off unless 1)
+static int dense_w4a4_from()
+{
+    if (gDenseW4a4 < 0) { const char* v = getenv("AMQE_DENSE_W4A4"); gDenseW4a4 = v && v[0] == '1' ? 1 : 0; }
+    if (gDenseW4a4 != 1) return 0;
+    static int from = -1;
+    if (from < 0) { const char* v = getenv("AMQE_DENSE_W4A4_FROM"); from = v ? atoi(v) : 1024; if (from < 9) from = 1024; }
+    return from;
+}
+
+/// Sets whether prompt chunks run dense NVFP4 projections with NVFP4 activations (1) or
+/// 16-bit ones (0), for every engine of the process; -1 leaves it. Returns what it was,
+/// or -1 when this build or device has no FP4 instruction.
+AMQE_EXPORT int amqe_dense_w4a4(int on)
+{ AMQL_BIND_DEVICE();
+    const int was = dense_w4a4_from() > 0 ? 1 : 0;
+    if (!w4a4_built()) return -1;
+    if (on == 0 || on == 1) gDenseW4a4 = on;
+    return was;
+}
+
+size_t w4a4_dense_scratch(int rows, int k)
+{
+    auto up16 = [](size_t b) { return (b + 15) & ~(size_t)15; };
+    return up16((size_t)rows * (k / 2)) + up16((size_t)rows * (k / 16)) + up16((size_t)rows * 4);
+}
+
+bool w4a4_dense_takes(int wType, const void* w, const unsigned char* wScales, int n, int k, int rows)
+{
+    const int from = dense_w4a4_from();
+    if (from <= 0 || rows < from || wType != 2 || k % W4_KT != 0 || n % 16 != 0 || n < 16) return false;
+    if (((uintptr_t)w & 15) != 0 || ((uintptr_t)wScales & 15) != 0) return false;
+    return w4a4_built();
+}
+
+/// raw[r][j] = Σk x[r][k] · W[j][k] with x rounded to NVFP4 by rows (W's tensor scales
+/// not applied); scratch holds w4a4_dense_scratch(rows, k) bytes.
+int w4a4_dense(Engine* e, const void* w, const unsigned char* wScales, int n, int k,
+    const float* x, int ldx, int rows, float* raw, void* scratch)
+{
+    auto up16 = [](size_t b) { return (b + 15) & ~(size_t)15; };
+    unsigned char* codes = (unsigned char*)scratch;
+    unsigned char* scales = codes + up16((size_t)rows * (k / 2));
+    float* gs = (float*)(scales + up16((size_t)rows * (k / 16)));
+    launch(w4a4_quant_tokens_kernel, (rows + 7) / 8, 256, 0, e->stream, x, (long long)ldx, rows, k, codes, scales, gs);
+    const dim3 grid((n + W4_N - 1) / W4_N, (rows + 4 * MOE_BLOCK - 1) / (4 * MOE_BLOCK));
+    launch_w4a4_gemm<4, true, false, true>(e, grid, (const unsigned char*)w, wScales, nullptr, nullptr, nullptr, rows,
+        codes, scales, gs, n, k, raw);
+    return ok(cudaGetLastError());
 }
 
 // The W4A4 products over a plan already laid out (blk, runs; runs of up to rCap blocks).

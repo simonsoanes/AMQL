@@ -1118,6 +1118,26 @@ public sealed partial class WeightLoader
         return (scaled.Elements, scaled.Mxfp8ScaleBytes());
     }
 
+    /// <summary>A matrix stored as int8 rows (an integer an element, an f32 scale a row),
+    /// as its element bytes and row scales for the device; null when it is stored
+    /// otherwise, patched, added, or a tensor-parallel slice of it.</summary>
+    internal (byte[] Elements, float[] RowScale)? StoredInt8Rows(OperandRef operand, int rows, int cols)
+    {
+        Probe(operand);
+        if ((_slices is not null && SliceOf(operand) is not null) || Patched(operand) ||
+            _store.DtypeOf(operand.ObjectId, operand.TensorName) != Dtype.I8 ||
+            _store.ResolveScaled(operand, SegmentRead.Once) is not { IsInt8Rows: true } scaled)
+        {
+            return null;
+        }
+        if (scaled.Rows != rows || scaled.Cols != cols)
+        {
+            throw new ContainerException(
+                $"operand '{operand.ObjectId}/{operand.TensorName}' is [{scaled.Rows} x {scaled.Cols}] — expected [{rows} x {cols}]");
+        }
+        return (scaled.Elements, scaled.Scales);
+    }
+
     /// <summary>How an operand is stored in the container.</summary>
     public Dtype DtypeOf(OperandRef operand) => _store.DtypeOf(operand.ObjectId, operand.TensorName);
 

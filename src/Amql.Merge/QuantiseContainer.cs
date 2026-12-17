@@ -62,6 +62,13 @@ public sealed record QuantiseOptions(Fp4Format Format)
     /// 4 bits only when all three are: keep them together.</summary>
     public System.Text.RegularExpressions.Regex? Keep { get; init; }
 
+    /// <summary>The stack's dense projections (every projection but the routed experts:
+    /// attention, the Gated DeltaNet's, a dense FFN) as int8 rows rounded to nearest from
+    /// the source's precision, one scale a row, rather than 4 bits: the GPU multiplies a
+    /// prompt's rows by them on the int8 tensor cores with int8 activations (W8A8) and
+    /// reads them as stored, no wider copy. Twice a 4-bit projection's bytes.</summary>
+    public bool Int8Dense { get; init; }
+
     /// <summary>A quantised container of the same source: a projection it already
     /// holds at 4 bits is copied from it rather than rounded again, so trying
     /// another <see cref="Keep"/> takes minutes, not a calibration.</summary>
@@ -227,7 +234,7 @@ public static class QuantiseContainer
             var index = JsonNode.Parse(File.ReadAllText(Path.Combine(container.Root, "index.json")))!.AsObject();
             var reps = index["representations"]!.AsObject();
             var objects = options.Embedding ? [.. Objects, .. Tables] : Objects;
-            int quantised = 0, kept = 0, thin = 0, carried = 0, restored = 0;
+            int quantised = 0, kept = 0, thin = 0, carried = 0, restored = 0, int8 = 0;
             long before = 0, after = 0;
             var notes = new List<string>();
             foreach (var (repId, entry) in container.Index.Representations)
@@ -247,6 +254,7 @@ public static class QuantiseContainer
                     quantised += done["quantised"]?.GetValue<int>() ?? 0;
                     kept += done["kept"]?.GetValue<int>() ?? 0;
                     thin += done["thin"]?.GetValue<int>() ?? 0;
+                    int8 += done["int8"]?.GetValue<int>() ?? 0;
                     before += done["before"]?.GetValue<long>() ?? 0;
                     after += done["after"]?.GetValue<long>() ?? 0;
                     carried++;
@@ -264,13 +272,32 @@ public static class QuantiseContainer
                 using var reused = reuse is not null && reuse.Index.Representations.TryGetValue(repId, out var other)
                     ? SegmentFile.Open(Path.Combine(reuse.Root, other.Segment)) : null;
                 var tensors = new List<NamedTensorData>();
-                int segQuantised = 0, segKept = 0, segThin = 0, segRestored = 0;
+                int segQuantised = 0, segKept = 0, segThin = 0, segRestored = 0, segInt8 = 0;
                 long segBefore = 0, segAfter = 0;
                 foreach (var t in segment.Header.Tensors)
                 {
                     var dtype = DtypeExtensions.FromLabel(t.Dtype);
                     segBefore += t.Len;
                     bool keep = options.Keep?.IsMatch(t.Name) == true;
+                    if (!keep && options.Int8Dense && entry.Object == "target.decoder_stack" &&
+                        Quantisable(entry.Object, t, dtype, segment, projections, out var denseReads) && denseReads.Expert < 0)
+                    {
+                        int rows8 = checked((int)t.Shape[0]), cols8 = checked((int)t.Shape[1]);
+                        string name8 = t.Name;
+                        long elements8 = (long)rows8 * cols8;
+                        var written8 = Deferred(name8,
+                            [(name8, Dtype.I8, [rows8, cols8], elements8), (name8 + "_scale", Dtype.F32, [rows8, 1], rows8 * 4L)],
+                            () =>
+                            {
+                                cancel.ThrowIfCancellationRequested();
+                                return Int8Rows(name8, BitPattern.WidenToF32(dtype, segment.ReadBytes(name8)), rows8, cols8);
+                            });
+                        tensors.AddRange(written8);
+                        segAfter += elements8 + rows8 * 4L;
+                        segQuantised++;
+                        segInt8++;
+                        continue;
+                    }
                     if (!keep && reuse is not null && Quantisable(entry.Object, t, dtype, segment, projections, out _))
                     {
                         if (reused is null || !reused.Contains(t.Name + "_scale"))
@@ -369,7 +396,7 @@ public static class QuantiseContainer
                     ["payload_bytes"] = result.PayloadBytes,
                     ["payload_sha256"] = result.PayloadSha256Hex,
                     ["segment_sha256"] = result.SegmentSha256Hex,
-                    ["quantised"] = segQuantised, ["kept"] = segKept, ["thin"] = segThin,
+                    ["quantised"] = segQuantised, ["kept"] = segKept, ["thin"] = segThin, ["int8"] = segInt8,
                     ["before"] = segBefore, ["after"] = segAfter,
                 };
                 var node = reps[repId]!.AsObject();
@@ -378,7 +405,7 @@ public static class QuantiseContainer
                     node[key] = record[key]!.DeepClone();
                 }
                 progress.Finished(repId, record);
-                quantised += segQuantised; kept += segKept; thin += segThin; restored += segRestored;
+                quantised += segQuantised; kept += segKept; thin += segThin; restored += segRestored; int8 += segInt8;
                 before += segBefore; after += segAfter;
             }
             cancel.ThrowIfCancellationRequested();
@@ -444,6 +471,11 @@ public static class QuantiseContainer
             else
             {
                 q.Remove("kv_format");
+            }
+            if (int8 > 0)
+            {
+                q["dense"] = "int8";
+                q["int8_tensors"] = int8;
             }
             index["quantisation"] = q;
             QuantiseProgress.WriteAtomically(Path.Combine(outDir, "index.json"), index.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));
@@ -616,6 +648,26 @@ public static class QuantiseContainer
     private static List<NamedTensorData> Deferred(string name, int rows, int cols, Fp4Format format,
         Func<List<NamedTensorData>> quantise)
     {
+        long elements = (long)rows * cols;
+        return Deferred(name, format == Fp4Format.Nvfp4
+            ?
+            [
+                (name, Dtype.FP4, [rows, cols], elements / 2),
+                (name + "_scale", Dtype.F8_E4M3, [rows, cols / Nvfp4.BlockElements], elements / Nvfp4.BlockElements),
+                (name + "_scale_2", Dtype.F32, [1], 4),
+            ]
+            :
+            [
+                (name, Dtype.FP4, [rows, cols], elements / 2),
+                (name + "_scale", Dtype.U8, [rows, cols / Mxfp4.BlockElements], elements / Mxfp4.BlockElements),
+            ], quantise);
+    }
+
+    /// <summary><see cref="Deferred(string, int, int, Fp4Format, Func{List{NamedTensorData}})"/>
+    /// for tensors laid out as <paramref name="layout"/> says.</summary>
+    private static List<NamedTensorData> Deferred(string name, (string Name, Dtype Dtype, long[] Shape, long Bytes)[] layout,
+        Func<List<NamedTensorData>> quantise)
+    {
         Dictionary<string, byte[]>? held = null;
         bool ran = false;
         byte[] Read(string tensor, long offset, int count)
@@ -641,23 +693,42 @@ public static class QuantiseContainer
             }
             return slice;
         }
-        long elements = (long)rows * cols;
-        NamedTensorData Tensor(string tensor, Dtype dtype, long[] shape, long bytes) => new()
+        return layout.Select(t => new NamedTensorData
         {
-            Name = tensor, Dtype = dtype, Shape = shape, Source = (offset, count) => Read(tensor, offset, count), SourceLength = bytes,
-        };
-        return format == Fp4Format.Nvfp4
-            ?
-            [
-                Tensor(name, Dtype.FP4, [rows, cols], elements / 2),
-                Tensor(name + "_scale", Dtype.F8_E4M3, [rows, cols / Nvfp4.BlockElements], elements / Nvfp4.BlockElements),
-                Tensor(name + "_scale_2", Dtype.F32, [1], 4),
-            ]
-            :
-            [
-                Tensor(name, Dtype.FP4, [rows, cols], elements / 2),
-                Tensor(name + "_scale", Dtype.U8, [rows, cols / Mxfp4.BlockElements], elements / Mxfp4.BlockElements),
-            ];
+            Name = t.Name, Dtype = t.Dtype, Shape = t.Shape, Source = (offset, count) => Read(t.Name, offset, count), SourceLength = t.Bytes,
+        }).ToList();
+    }
+
+    /// <summary>A weight as int8 rows: each row's scale its peak / 127, each element
+    /// rounded to the nearest integer step (ties to even). The tensor and its
+    /// <c>{name}_scale</c> (F32, one a row), as the operand store reads them.</summary>
+    public static List<NamedTensorData> Int8Rows(string name, float[] values, int rows, int cols)
+    {
+        var codes = new byte[(long)rows * cols];
+        var scales = new float[rows];
+        for (int r = 0; r < rows; r++)
+        {
+            var row = values.AsSpan(r * cols, cols);
+            float peak = 0f;
+            foreach (float v in row)
+            {
+                peak = MathF.Max(peak, MathF.Abs(v));
+            }
+            float scale = peak / 127f;
+            scales[r] = scale;
+            for (int c = 0; c < cols; c++)
+            {
+                float q = scale > 0f ? MathF.Round(row[c] / scale, MidpointRounding.ToEven) : 0f;
+                codes[(long)r * cols + c] = (byte)(sbyte)Math.Clamp(q, -127f, 127f);
+            }
+        }
+        var scaleBytes = new byte[rows * 4];
+        Buffer.BlockCopy(scales, 0, scaleBytes, 0, scaleBytes.Length);
+        return
+        [
+            new() { Name = name, Dtype = Dtype.I8, Shape = [rows, cols], Data = codes },
+            new() { Name = name + "_scale", Dtype = Dtype.F32, Shape = [rows, 1], Data = scaleBytes },
+        ];
     }
 
     /// <summary>The tensor and its scale companions, as the operand store reads them.</summary>

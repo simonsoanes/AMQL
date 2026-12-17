@@ -2266,6 +2266,12 @@ internal static partial class Program
             Damp = DoubleOption(args, "--damp", 0.01),
             Keep = OptionValue(args, "--keep") is { } keep ? new System.Text.RegularExpressions.Regex(keep) : null,
             Reuse = OptionValue(args, "--reuse"),
+            Int8Dense = OptionValue(args, "--dense")?.Trim().ToLowerInvariant() switch
+            {
+                null or "fp4" => false,
+                "int8" => true,
+                var other => throw new CliException($"--dense takes int8 or fp4, not '{other}'"),
+            },
             Scale = ScaleRules(args),
             Log = line => Console.WriteLine($"            {line}"),
             Cancel = stop.Token,
@@ -3971,7 +3977,10 @@ internal static partial class Program
             that match (an edit with no training; a norm read as x·(1 + w)
             has 1 + w multiplied), and --reuse <container>
             copies the 4-bit weights of an earlier run instead of rounding
-            again (docs/long-context-editing.md).
+            again (docs/long-context-editing.md). --dense int8 writes
+            the stack's dense projections (all but the routed experts) as
+            int8 rows instead, one scale a row, rounded from the source:
+            prompts multiply them on the int8 tensor cores (W8A8).
             Prefill products with NVFP4 weights run on the FP4 tensor
             cores, quantising the activations to NVFP4 as well (W4A4,
             what NVFP4 checkpoints are trained for); decode keeps FP32

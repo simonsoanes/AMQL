@@ -317,7 +317,7 @@ public class MoeW4a4Tests(ITestOutputHelper output)
     }
 
     // A row as the kernels round it: the dequantized values without the row scale, and the row scale g.
-    private static (float[] Values, float G) Quantize(float[] row)
+    internal static (float[] Values, float G) Quantize(float[] row)
     {
         float amax = 0f;
         foreach (var v in row)
@@ -353,9 +353,9 @@ public class MoeW4a4Tests(ITestOutputHelper output)
         return (q, g);
     }
 
-    private sealed record Fp4(byte[] Packed, byte[] Scales, int Cols);
+    internal sealed record Fp4(byte[] Packed, byte[] Scales, int Cols);
 
-    private static Fp4 Fp4Matrix(Random rng, int rowCount, int cols)
+    internal static Fp4 Fp4Matrix(Random rng, int rowCount, int cols)
     {
         var packed = new byte[(long)rowCount * cols / 2];
         rng.NextBytes(packed);
@@ -373,7 +373,7 @@ public class MoeW4a4Tests(ITestOutputHelper output)
         return E2m1[nibble & 7] * ((nibble & 8) != 0 ? -1f : 1f) * E4m3Value(m.Scales[at >> 4]);
     }
 
-    private static double Dot(Fp4 m, int row, float[] v)
+    internal static double Dot(Fp4 m, int row, float[] v)
     {
         double s = 0;
         for (int c = 0; c < m.Cols; c++)
@@ -383,7 +383,7 @@ public class MoeW4a4Tests(ITestOutputHelper output)
         return s;
     }
 
-    private static double DotAbs(Fp4 m, int row, float[] v)
+    internal static double DotAbs(Fp4 m, int row, float[] v)
     {
         double s = 0;
         for (int c = 0; c < m.Cols; c++)
