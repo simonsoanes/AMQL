@@ -43,6 +43,10 @@ if [ -z "${CUDA_ARCH:-}" ]; then
         CUDA_ARCH="sm_120"
     fi
 fi
+# sm_120 and sm_121 build as their architecture-specific targets (sm_120a, sm_121a):
+# the FP4 tensor-core products of amql_moe.cu (W4A4 experts) need them. Set
+# AMQL_ARCH_GENERIC=1 to keep the portable target.
+case "$CUDA_ARCH" in sm_120|sm_121) [ "${AMQL_ARCH_GENERIC:-0}" = 1 ] || CUDA_ARCH="${CUDA_ARCH}a" ;; esac
 echo "[amql-cuda] target: $CUDA_ARCH ($(uname -m))"
 
 # ── Build ────────────────────────────────────────────────────────────

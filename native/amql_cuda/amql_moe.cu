@@ -1843,6 +1843,436 @@ AMQE_EXPORT int amqe_moe_device_plan(int on)
     return was;
 }
 
+// ── W4A4: NVFP4 experts against NVFP4 activations ─────────────────────────
+//
+// A prompt chunk's expert products on the FP4 tensor cores: the activations are
+// rounded to NVFP4 as well (E2M1 codes, an E4M3 scale per 16 values and an f32
+// scale a row, amax / (6 · 448)), and mma.sync kind::mxf4nvf4 multiplies both at
+// four bits, so nothing is widened to BF16 and an instruction covers 64 values of
+// K. Each token is rounded once, not once a pair; the gate/up product gathers its
+// rows from those planes by the pairs' order, and the down product's input is the
+// GLU, rounded the same way as it is formed. The layout of the plan (blocks of 32
+// rows of one expert, runs of up to R of them) and of the raw products are the
+// A16 path's, so the scatter after them is unchanged.
+//
+// The instruction needs an architecture-specific build (sm_120a, sm_121a); other
+// builds keep the A16 path. Rounding the activations is a change of numerics, so
+// it is opt-in: AMQE_MOE_W4A4=1 takes it for chunks of AMQE_MOE_W4A4_FROM rows or
+// more (1,024). The fragment and scale layouts follow basalt's NVFP4 expert GEMM
+// (github.com/jesdga95/basalt, MIT), whose weights hold a 16-value block's codes
+// in another order; here both operands keep the stored order (element 2j in the
+// low nibble of byte j), which is the instruction's own K order.
+
+#if !defined(AMQL_HIP) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+#define AMQL_FP4_MMA 1
+#endif
+
+constexpr int W4_N = 128;          // weight rows a CTA
+constexpr int W4_KT = 128;         // values of K a stage: 64 code bytes a row
+constexpr int W4_STAGES = 3;
+constexpr int W4_BROW = 80;        // bytes a staged weight row (64 used): rows land on distinct banks
+constexpr int W4_THREADS = 256;
+
+template <int R> struct W4Layout
+{
+    static constexpr int rows = R * MOE_BLOCK;
+    static constexpr int aCodes = rows * 64, aScales = rows * 8;
+    static constexpr int bCodes = W4_N * W4_BROW, bScales = W4_N * 8;
+    static constexpr int stage = aCodes + aScales + bCodes + bScales;
+    static constexpr int smem = W4_STAGES * stage;
+};
+
+__global__ void w4a4_probe_kernel(int* out)
+{
+#if defined(AMQL_FP4_MMA)
+    *out = 1;
+#else
+    *out = 0;
+#endif
+}
+
+// Whether this build has the FP4 instruction for the current device (asked once).
+static bool w4a4_built()
+{
+    static int built = -1;
+    if (built < 0)
+    {
+        built = 0;
+        int* d = nullptr;
+        int h = 0;
+        if (cudaMalloc(&d, sizeof(int)) == cudaSuccess)
+        {
+            w4a4_probe_kernel<<<1, 1>>>(d);
+            if (cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess) built = h;
+            cudaFree(d);
+        }
+        cudaGetLastError();
+    }
+    return built == 1;
+}
+
+static int gMoeW4a4 = -1;   // -1: AMQE_MOE_W4A4 decides (off unless 1)
+static int moe_w4a4_from()
+{
+    if (gMoeW4a4 < 0) { const char* v = getenv("AMQE_MOE_W4A4"); gMoeW4a4 = v && v[0] == '1' ? 1 : 0; }
+    if (gMoeW4a4 != 1) return 0;
+    static int from = -1;
+    if (from < 0) { const char* v = getenv("AMQE_MOE_W4A4_FROM"); from = v ? atoi(v) : 1024; if (from < 1) from = 1024; }
+    return from;
+}
+
+/// Sets whether prompt chunks run NVFP4 experts with NVFP4 activations (1) or 16-bit
+/// ones (0), for every engine of the process; -1 leaves it. Returns what it was, or
+/// -1 when this build or device has no FP4 instruction. For A/B tests.
+AMQE_EXPORT int amqe_moe_w4a4(int on)
+{ AMQL_BIND_DEVICE();
+    const int was = moe_w4a4_from() > 0 ? 1 : 0;
+    if (!w4a4_built()) return -1;
+    if (on == 0 || on == 1) gMoeW4a4 = on;
+    return was;
+}
+
+#if defined(AMQL_FP4_MMA)
+__device__ __forceinline__ uint32_t w4_smem(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ void w4_cp16(void* dst, const void* src)
+{ asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(w4_smem(dst)), "l"(src)); }
+__device__ __forceinline__ void w4_cp8(void* dst, const void* src)
+{ asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(w4_smem(dst)), "l"(src)); }
+__device__ __forceinline__ void w4_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void w4_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+
+// c += A (16 rows x 64 values) · B (64 values x 8 weight rows), both E2M1 with a UE4M3 scale per 16.
+__device__ __forceinline__ void w4_mma(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa, unsigned sfb)
+{
+    constexpr unsigned short id = 0;
+    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(id), "h"(id),
+                   "r"(sfb), "h"(id), "h"(id));
+}
+
+__device__ __forceinline__ void w4_ldmatrix4(unsigned* r, uint32_t addr)
+{
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+
+// Byte lb of a 64-byte staged activation row rr: the four 16-byte chunks rotate with
+// the row, so the eight rows of an ldmatrix read distinct banks.
+__device__ __forceinline__ int w4_swz(int rr, int lb) { return (((lb >> 4) ^ ((rr >> 1) & 3)) << 4) + (lb & 15); }
+
+// 16 values (times inv) as E2M1 codes, element 2j in the low nibble of byte j.
+__device__ __forceinline__ uint2 w4_codes16(const float* v, float inv)
+{
+    uint32_t w[2] = { 0, 0 };
+    #pragma unroll
+    for (int j = 0; j < 8; j++)
+    {
+        unsigned short c;
+        asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %1, %2; cvt.u16.u8 %0, t; }"
+            : "=h"(c) : "f"(v[2 * j + 1] * inv), "f"(v[2 * j] * inv));
+        w[j >> 2] |= (uint32_t)(c & 0xff) << (8 * (j & 3));
+    }
+    return make_uint2(w[0], w[1]);
+}
+#endif
+
+// A row's 16-value block b as NVFP4: its scale byte, the codes, given the row's g.
+// The row's values come from get(c) (c in [0, cols)).
+template <typename Get>
+__device__ __forceinline__ void w4_quant_row(Get get, int cols, float amax, unsigned char* codes, unsigned char* scales, float* gs)
+{
+#if defined(AMQL_FP4_MMA)
+    const int lane = threadIdx.x & 31, nb = cols / 16;
+    const float g = amax * (1.0f / (6.0f * 448.0f));
+    if (lane == 0) *gs = g;
+    const float rawInvG = g > 0.f ? 1.f / g : 0.f;
+    const float invG = isfinite(rawInvG) ? rawInvG : 0.f;
+    for (int b = lane; b < nb; b += 32)
+    {
+        float v[16];
+        float m = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) { v[j] = get(16 * b + j); m = fmaxf(m, fabsf(v[j])); }
+        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * invG * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+        const __half_raw hr = __nv_cvt_fp8_to_halfraw(sb, __NV_E4M3);
+        const float sdg = __half2float(*reinterpret_cast<const __half*>(&hr)) * g;
+        const float rawInv = sdg > 0.f ? 1.f / sdg : 0.f;
+        const float inv = isfinite(rawInv) ? rawInv : 0.f;
+        *reinterpret_cast<uint2*>(codes + 8 * b) = w4_codes16(v, inv);
+        scales[b] = (unsigned char)sb;
+    }
+#endif
+}
+
+// Token rows of x as NVFP4 planes: codes [rows][cols / 2], scales [rows][cols / 16], gs [rows].
+// A warp a row.
+__global__ void __launch_bounds__(256) w4a4_quant_tokens_kernel(const float* x, long long ldx, int rows, int cols,
+    unsigned char* codes, unsigned char* scales, float* gs)
+{
+    pdl_enter();
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    const float* xr = x + (long long)r * ldx;
+    float amax = 0.f;
+    for (int c = lane; c < cols; c += 32) amax = fmaxf(amax, fabsf(xr[c]));
+    amax = warp_max(amax);
+    w4_quant_row([&](int c) { return xr[c]; }, cols, amax, codes + (long long)r * (cols / 2), scales + (long long)r * (cols / 16), gs + r);
+}
+
+// The GLU of each block row's gate/up products (the A16 path's glu kernels' arithmetic)
+// as NVFP4 planes, a row per block row ([maxBlocks · 32][n / 2], [..][n / 16], gs);
+// rows past a block's last pair are zero. A warp a row.
+__global__ void __launch_bounds__(256) w4a4_glu_quant_kernel(const float* raw, int n, const int* blocks, int blockRows,
+    const float* rowScale, int rowsPerExpert, int paired, int act, float gateCap, float upCap,
+    unsigned char* codes, unsigned char* scales, float* gs)
+{
+    pdl_enter();
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= blockRows) return;
+    const int b = row / MOE_BLOCK, r = row % MOE_BLOCK;
+    unsigned char* co = codes + (long long)row * (n / 2);
+    unsigned char* so = scales + (long long)row * (n / 16);
+    if (r >= blocks[3 * b + 2])
+    {
+        for (int c = lane * 16; c < n / 2; c += 512) *reinterpret_cast<uint4*>(co + c) = make_uint4(0, 0, 0, 0);
+        for (int c = lane; c < n / 16; c += 32) so[c] = 0;
+        if (lane == 0) gs[row] = 0.f;
+        return;
+    }
+    const float* in = raw + (long long)row * 2 * n;
+    const float* rs = rowScale ? rowScale + (long long)blocks[3 * b] * rowsPerExpert : nullptr;
+    auto glu = [&](int c) -> float
+    {
+        if (paired)
+        {
+            float g = in[2 * c], u = in[2 * c + 1];
+            if (rs) { g *= rs[2 * c]; u *= rs[2 * c + 1]; }
+            return tanhf(g / gateCap) * gateCap / (1.f + expf(-g)) * (tanhf(u / upCap) * upCap);
+        }
+        float g = in[c], u = in[n + c];
+        if (rs) { g *= rs[c]; u *= rs[n + c]; }
+        return activate(g, act) * u;
+    };
+    float amax = 0.f;
+    for (int c = lane; c < n; c += 32) amax = fmaxf(amax, fabsf(glu(c)));
+    amax = warp_max(amax);
+    w4_quant_row(glu, n, amax, co, so, gs + row);
+}
+
+// raw[block row][n0 + c] = gs[row] · Σk A[row][k] · W[expert][n0 + c][k] over a run of up
+// to R blocks of one expert (or one block, RUNS false). GATHER: a row's activations are
+// its token's (order[pair] / topK) in the token planes; else the block row's own.
+// A CTA: the run's rows by 128 weight rows, K 128 values a stage through a cp.async
+// ring; warp w takes weight rows 16w..16w + 15 against every row of the run.
+template <int R, bool RUNS, bool GATHER>
+__global__ void __launch_bounds__(W4_THREADS) w4a4_gemm_kernel(const unsigned char* w, const unsigned char* wScales,
+    const int* blocks, const int* runs, const int* order, int topK,
+    const unsigned char* aCodes, const unsigned char* aScales, const float* gs, int n, int k, float* raw)
+{
+    pdl_enter();
+#if defined(AMQL_FP4_MMA)
+    using L = W4Layout<R>;
+    extern __shared__ __align__(128) unsigned char smem[];
+    __shared__ int srcRow[L::rows];
+    __shared__ float rowG[L::rows];
+    const int n0 = blockIdx.x * W4_N, tid = threadIdx.x;
+    int b0, cnt;
+    if (RUNS) { b0 = runs[2 * blockIdx.y]; cnt = runs[2 * blockIdx.y + 1]; if (cnt == 0) return; }
+    else { b0 = blockIdx.y; cnt = 1; if (blocks[3 * b0 + 2] == 0) return; }
+    const int expert = blocks[3 * b0];
+    if (tid < L::rows)
+    {
+        const int bi = tid / MOE_BLOCK, rr = tid % MOE_BLOCK;
+        int src;
+        if (bi >= cnt) src = GATHER ? order[blocks[3 * b0 + 1]] / topK : b0 * MOE_BLOCK;   // never stored
+        else if (!GATHER) src = (b0 + bi) * MOE_BLOCK + rr;
+        else
+        {
+            const int start = blocks[3 * (b0 + bi) + 1], live = blocks[3 * (b0 + bi) + 2];
+            src = order[start + (rr < live ? rr : 0)] / topK;
+        }
+        srcRow[tid] = src;
+        rowG[tid] = gs[src];
+    }
+    __syncthreads();
+    const int liveRows = cnt * MOE_BLOCK;
+    const long long wRow0 = (long long)expert * n + n0;   // the tile's first weight row
+    const unsigned char* wc = w + wRow0 * (k / 2);
+    const unsigned char* ws = wScales + wRow0 * (k / 16);
+    const int nkt = k / W4_KT;
+
+    auto stageAt = [&](int s) { return smem + s * L::stage; };
+    auto load = [&](int s, int kt)
+    {
+        unsigned char* st = stageAt(s);
+        unsigned char* sa = st;
+        unsigned char* saS = st + L::aCodes;
+        unsigned char* sb = saS + L::aScales;
+        unsigned char* sbS = sb + L::bCodes;
+        // Activations: the live rows' 64 code bytes (four 16-byte chunks) and 8 scale bytes.
+        for (int i = tid; i < liveRows * 4; i += W4_THREADS)
+        {
+            const int row = i >> 2, ch = i & 3;
+            w4_cp16(sa + row * 64 + w4_swz(row, ch * 16), aCodes + (long long)srcRow[row] * (k / 2) + kt * 64 + ch * 16);
+        }
+        if (tid < liveRows) w4_cp8(saS + tid * 8, aScales + (long long)srcRow[tid] * (k / 16) + kt * 8);
+        // Weights: 128 rows of 64 code bytes and 8 scale bytes.
+        #pragma unroll
+        for (int i = tid; i < W4_N * 4; i += W4_THREADS)
+        {
+            const int row = i >> 2, ch = i & 3;
+            w4_cp16(sb + row * W4_BROW + ch * 16, wc + (long long)row * (k / 2) + kt * 64 + ch * 16);
+        }
+        if (tid < W4_N) w4_cp8(sbS + tid * 8, ws + (long long)tid * (k / 16) + kt * 8);
+    };
+
+    const int lane = tid & 31, warp = tid >> 5, group = lane >> 2, tig = lane & 3;
+    const int aRow = (lane & 7) + (((lane >> 3) & 1) << 3), aCol = (lane >> 4) * 16;
+    const int sfaRow = ((lane & 1) << 3) | (lane >> 2);
+    const int mTiles = 2 * cnt;   // m16 tiles holding live blocks
+    float acc[2 * R][2][4];
+    #pragma unroll
+    for (int i = 0; i < 2 * R; i++)
+        #pragma unroll
+        for (int t = 0; t < 2; t++)
+            #pragma unroll
+            for (int q = 0; q < 4; q++) acc[i][t][q] = 0.f;
+
+    #pragma unroll
+    for (int s = 0; s < W4_STAGES - 1; s++)
+    {
+        if (s < nkt) load(s, s);
+        w4_commit();
+    }
+    for (int kt = 0; kt < nkt; kt++)
+    {
+        w4_wait<W4_STAGES - 2>();
+        __syncthreads();
+        if (kt + W4_STAGES - 1 < nkt) load((kt + W4_STAGES - 1) % W4_STAGES, kt + W4_STAGES - 1);
+        w4_commit();
+        const unsigned char* st = stageAt(kt % W4_STAGES);
+        const unsigned char* sa = st;
+        const unsigned char* saS = st + L::aCodes;
+        const unsigned char* sb = saS + L::aScales;
+        const unsigned char* sbS = sb + L::bCodes;
+        #pragma unroll
+        for (int s = 0; s < 2; s++)
+        {
+            unsigned b0r[2], b1r[2], sbr[2];
+            #pragma unroll
+            for (int t = 0; t < 2; t++)
+            {
+                const int sr = warp * 16 + t * 8 + group;
+                const unsigned char* p = sb + sr * W4_BROW + s * 32;
+                b0r[t] = *reinterpret_cast<const uint32_t*>(p + 4 * tig);
+                b1r[t] = *reinterpret_cast<const uint32_t*>(p + 16 + 4 * tig);
+                const unsigned v = *reinterpret_cast<const uint32_t*>(sbS + sr * 8 + 4 * s) & 0x7f7f7f7fu;
+                sbr[t] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);   // the NaN code as zero
+            }
+            #pragma unroll
+            for (int mt = 0; mt < 2 * R; mt++)
+            {
+                if (mt >= mTiles) break;
+                unsigned af[4];
+                const int row = mt * 16 + aRow;
+                w4_ldmatrix4(af, w4_smem(sa + row * 64 + w4_swz(row, s * 32 + aCol)));
+                const unsigned asc = *reinterpret_cast<const uint32_t*>(saS + (mt * 16 + sfaRow) * 8 + 4 * s);
+                #pragma unroll
+                for (int t = 0; t < 2; t++) w4_mma(acc[mt][t], af, b0r[t], b1r[t], asc, sbr[t]);
+            }
+        }
+    }
+    w4_wait<0>();
+    #pragma unroll
+    for (int mt = 0; mt < 2 * R; mt++)
+    {
+        if (mt >= mTiles) break;
+        #pragma unroll
+        for (int h = 0; h < 2; h++)
+        {
+            const int row = mt * 16 + group + 8 * h;
+            const float g = rowG[row];
+            float* out = raw + ((long long)b0 * MOE_BLOCK + row) * n + n0 + warp * 16 + 2 * tig;
+            #pragma unroll
+            for (int t = 0; t < 2; t++)
+                *reinterpret_cast<float2*>(out + 8 * t) = make_float2(acc[mt][t][2 * h] * g, acc[mt][t][2 * h + 1] * g);
+        }
+    }
+#endif
+}
+
+template <int R, bool RUNS, bool GATHER>
+static void launch_w4a4_gemm(Engine* e, dim3 grid, const unsigned char* w, const unsigned char* wScales, const int* blocks,
+    const int* runs, const int* order, int topK, const unsigned char* aCodes, const unsigned char* aScales, const float* gs,
+    int n, int k, float* raw)
+{
+    static bool set = false;
+    if (!set)
+    {
+        cudaFuncSetAttribute(w4a4_gemm_kernel<R, RUNS, GATHER>, cudaFuncAttributeMaxDynamicSharedMemorySize, W4Layout<R>::smem);
+        set = true;
+    }
+    launch(w4a4_gemm_kernel<R, RUNS, GATHER>, grid, W4_THREADS, W4Layout<R>::smem, e->stream,
+        w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
+}
+
+template <bool GATHER>
+static void w4a4_gemm(Engine* e, int R, const unsigned char* w, const unsigned char* wScales, const int* blocks, int maxBlocks,
+    const int* runs, int maxRuns, const int* order, int topK, const unsigned char* aCodes, const unsigned char* aScales,
+    const float* gs, int n, int k, float* raw)
+{
+    if (R == 4) launch_w4a4_gemm<4, true, GATHER>(e, dim3(n / W4_N, maxRuns), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
+    else if (R == 2) launch_w4a4_gemm<2, true, GATHER>(e, dim3(n / W4_N, maxRuns), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
+    else launch_w4a4_gemm<1, false, GATHER>(e, dim3(n / W4_N, maxBlocks), w, wScales, blocks, runs, order, topK, aCodes, aScales, gs, n, k, raw);
+}
+
+// Whether a chunk's experts take the W4A4 path: NVFP4 both, K and N in whole stages and
+// tiles, 16-byte aligned weights and scales, enough rows.
+static bool w4a4_takes(int guType, int dType, const void* gateUp, const unsigned char* guScales, const void* down,
+    const unsigned char* dScales, int hidden, int inter, int tokens)
+{
+    const int from = moe_w4a4_from();
+    if (from <= 0 || tokens < from || guType != 2 || dType != 2) return false;
+    if (hidden % W4_KT != 0 || inter % W4_KT != 0 || hidden % W4_N != 0 || (2 * inter) % W4_N != 0) return false;
+    auto aligned = [](const void* p) { return ((uintptr_t)p & 15) == 0; };
+    if (!aligned(gateUp) || !aligned(guScales) || !aligned(down) || !aligned(dScales)) return false;
+    return w4a4_built();
+}
+
+// The W4A4 products over a plan already laid out (blk, runs; runs of up to rCap blocks).
+static int moe_experts_w4a4(Engine* e, MoePrompt& m,
+    const void* gateUp, const unsigned char* guScales, const float* guRowScale,
+    const void* down, const unsigned char* dScales, const float* dRowScale,
+    int hidden, int inter, int act, const float* x, int ldx, int topK, int pairs, const int* order,
+    const int* blk, int maxBlocks, const int* runs, int maxRuns, int rCap, float* raw, float* slots,
+    int paired, float gateCap, float upCap)
+{
+    const int tokens = pairs / topK;
+    const size_t blockRows = (size_t)maxBlocks * MOE_BLOCK;
+    auto up16 = [](size_t b) { return (b + 15) & ~(size_t)15; };
+    const size_t tCodes = up16((size_t)tokens * (hidden / 2)), tScales = up16((size_t)tokens * (hidden / 16)), tG = up16((size_t)tokens * 4);
+    const size_t gCodes = up16(blockRows * (inter / 2)), gScales = up16(blockRows * (inter / 16)), gG = up16(blockRows * 4);
+    auto* base = (unsigned char*)m.get(4, tCodes + tScales + tG + gCodes + gScales + gG);
+    if (!base) return -2;
+    unsigned char* tc = base;
+    unsigned char* ts = tc + tCodes;
+    float* tg = (float*)(ts + tScales);
+    unsigned char* gc = (unsigned char*)tg + tG;
+    unsigned char* gsc = gc + gCodes;
+    float* gg = (float*)(gsc + gScales);
+    launch(w4a4_quant_tokens_kernel, (tokens + 7) / 8, 256, 0, e->stream, x, (long long)ldx, tokens, hidden, tc, ts, tg);
+    const int R = rCap >= 4 ? 4 : rCap >= 2 ? 2 : 1;
+    w4a4_gemm<true>(e, R, (const unsigned char*)gateUp, guScales, blk, maxBlocks, runs, maxRuns, order, topK, tc, ts, tg, 2 * inter, hidden, raw);
+    launch(w4a4_glu_quant_kernel, (unsigned)((blockRows + 7) / 8), 256, 0, e->stream, (const float*)raw, inter, blk, (int)blockRows,
+        guRowScale, 2 * inter, paired, act, gateCap, upCap, gc, gsc, gg);
+    w4a4_gemm<false>(e, R, (const unsigned char*)down, dScales, blk, maxBlocks, runs, maxRuns, order, topK, gc, gsc, gg, hidden, inter, raw);
+    const dim3 grid(maxBlocks, MOE_BLOCK);
+    launch(moe_scatter_kernel, grid, 256, 0, e->stream, (const float*)raw, hidden, order, blk, dRowScale, slots);
+    return ok(cudaGetLastError());
+}
+
 // The device-planned prompt path: both products on the fused FP4 GEMM. 1: not taken
 // (the caller runs the host path).
 static int moe_experts_prompt_device(Engine* e, MoePrompt& m,
@@ -1862,13 +2292,17 @@ static int moe_experts_prompt_device(Engine* e, MoePrompt& m,
     const int rCap = moe_ws_off() ? 1 : (long long)pairs > 2LL * MOE_BLOCK * experts ? 4 : 2;
     const size_t rowsAll = (size_t)maxBlocks * MOE_BLOCK;
     const size_t inCols = hidden > inter ? hidden : inter, outCols = hidden > 2 * inter ? hidden : 2 * inter;
-    auto* xb = (__nv_bfloat16*)m.get(0, rowsAll * inCols * sizeof(__nv_bfloat16));
     auto* raw = (float*)m.get(1, rowsAll * outCols * sizeof(float));
     auto* plan = (int*)m.get(3, (size_t)(3 * maxBlocks + 2 * maxRuns) * sizeof(int));
-    if (!xb || !raw || !plan) return -2;
+    if (!raw || !plan) return -2;
     int* blk = plan;
     int* runs = plan + 3 * maxBlocks;
     launch(moe_plan_kernel, 1, 1024, 0, e->stream, counts, experts, rCap, maxBlocks, maxRuns, blk, runs);
+    if (w4a4_takes(guType, dType, gateUp, guScales, down, dScales, hidden, inter, pairs / topK))
+        return moe_experts_w4a4(e, m, gateUp, guScales, guRowScale, down, dScales, dRowScale, hidden, inter, act, x, ldx, topK, pairs,
+            order, blk, maxBlocks, runs, maxRuns, rCap, raw, slots, paired, gateCap, upCap);
+    auto* xb = (__nv_bfloat16*)m.get(0, rowsAll * inCols * sizeof(__nv_bfloat16));
+    if (!xb) return -2;
     const dim3 grid(maxBlocks, MOE_BLOCK);
     launch(moe_gather_kernel, grid, 256, 0, e->stream, x, (long long)ldx, topK, order, (const int*)blk, hidden, xb);
     int rc = moe_fp4_gemm(e, gateUp, guType, guScales, blk, maxBlocks, runs, rCap > 1 ? maxRuns : 0, rCap, xb, 2 * inter, hidden, raw);

@@ -6,7 +6,7 @@ rem Exit code 0 on success, 1 on any failure (missing toolchain, nvcc error).
 rem
 rem Environment overrides:
 rem   CUDA_ROOT  — path to the CUDA Toolkit (default: auto-detect v13.x)
-rem   CUDA_ARCH  — target SM architecture (default: sm_120; e.g. sm_121)
+rem   CUDA_ARCH  — target SM architecture (default: sm_120, built as sm_120a; e.g. sm_121)
 rem   VCVARS     — path to vcvars64.bat (default: VS 2022 Enterprise)
 rem   VCVARS_VER — MSVC toolset for vcvars64.bat, e.g. 14.44 (nvcc 13.3's cudafe++ crashes on 14.52's headers)
 rem   CLI_OUT    — optional deployment directory (default: the Release build, bin\win-x64\Release)
@@ -49,6 +49,13 @@ if not exist "%VCVARS%" (
 rem ── Architecture ─────────────────────────────────────────────────────
 if not defined CUDA_ARCH (
     set CUDA_ARCH=sm_120
+)
+rem sm_120 and sm_121 build as their architecture-specific targets (sm_120a,
+rem sm_121a): the FP4 tensor-core products of amql_moe.cu (W4A4 experts) need
+rem them. Set AMQL_ARCH_GENERIC=1 to keep the portable target.
+if not "%AMQL_ARCH_GENERIC%"=="1" (
+    if "%CUDA_ARCH%"=="sm_120" set CUDA_ARCH=sm_120a
+    if "%CUDA_ARCH%"=="sm_121" set CUDA_ARCH=sm_121a
 )
 
 rem ── Output ───────────────────────────────────────────────────────────

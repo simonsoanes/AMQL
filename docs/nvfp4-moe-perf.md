@@ -509,3 +509,47 @@ one block a (head, row, split) with a serial pass over the keys, and wants a
 rewrite; the GDN scan's growth is mostly its per-row state snapshots for the
 rewind; the gated read's down and up kernels (+0.57 ms together) are the next
 candidates, untried here (`AMQL_HYPER_RW` not swept).
+
+## Prompt experts at four bits both sides: W4A4 (2026-12-17)
+
+**What.** A prompt chunk's NVFP4 experts can run with NVFP4 activations on the
+FP4 tensor cores (`mma.sync kind::mxf4nvf4.block_scale`, m16n8k64): each token
+is rounded once to E2M1 codes with an E4M3 scale per 16 values and an f32 scale
+a row (amax / 2688), the gate/up product gathers its rows from those planes by
+the plan's pair order, the GLU is rounded the same way as it is formed, and the
+down product reads it straight. Weights are read as stored (no BF16 widening);
+a CTA takes a run of up to R blocks of one expert against 128 weight rows, K in
+stages of 128 values through a three-deep cp.async ring. The plan, the raw
+products' layout and the scatter are the A16 path's. The fragment and scale
+layouts follow basalt's NVFP4 expert GEMM (github.com/jesdga95/basalt, MIT).
+
+**Opt-in.** Rounding the activations changes numerics: `AMQE_MOE_W4A4=1` takes
+it for chunks of `AMQE_MOE_W4A4_FROM` rows or more (1,024); `amqe_moe_w4a4`
+switches it for A/B tests. The instruction needs an architecture-specific
+build: `build-cuda.cmd` / `build-cuda.sh` now build sm_120 and sm_121 as
+sm_120a and sm_121a (`AMQL_ARCH_GENERIC=1` keeps the portable target, which
+keeps the A16 path).
+
+**Results, RTX 5090, Qwen4-35B-A3B NVFP4 GPTQ, `AMQL_NGRAM_FORMAT=q8`:**
+
+| | A16 | W4A4 |
+|---|---|---|
+| pp4096 (`bench --prompt-tokens 4096`, best of 2) | 9,805 tok/s | 11,038 tok/s (+12.6%) |
+| 1,024-row chunk at 3,072 (`--profile-at`) | 110.4 ms | 97.8 ms |
+| its experts | 32.6 ms | 20.9 ms |
+| perplexity, `context bench --plain` on corpus.txt, 4,096 / 28,672 | 3.535 / 3.272 | 3.466 / 3.300 |
+
+corpus.txt holds 28.7K tokens, so the perplexity rows are one text; a wider
+quality check is still to do before this could be the default.
+
+**Tests.** `MoeW4a4Tests` holds the device to a host emulation of the same
+rounding (products summed in double) at runs of 1, 2 and 4 blocks, row scales,
+the softcapped GLU and a node's range of experts: relative RMS 0 to 4e-9, no
+value past f32 agreement; two runs give the same bits.
+
+**What is left in the chunk** (W4A4, ms of 97.8): experts 20.9, gated DeltaNet
+13.7, dense projections ("linear", BF16 cuBLAS over the decoded cache) 13.6,
+block attention 13.1, route 8.0, the hyper-connection kernels ~25 together,
+shared expert ~5.2. At 1,024 rows an expert holds ~32 pairs, so its weights
+(~18 GB a chunk over 40 layers, ~10 ms at full bandwidth) bound the experts;
+longer chunks would spread that read over more rows.
