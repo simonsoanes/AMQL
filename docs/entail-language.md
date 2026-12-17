@@ -442,6 +442,31 @@ nothing to work on, a bracket that closes nothing, a `/`, a `0` with a word join
 it), because the tail of a longer expression is itself a well-formed sum with a wrong
 answer.
 
+The same program does the arithmetic of GF(2^n), n up to 8, and that part is circuits, not
+tables: the field's polynomial is an input like any other, read as `0x11B`, as
+`x^8 + x^4 + x^3 + x + 1` or from the word AES. In a field `+` is XOR and a product is a
+carry-less one, an AND a partial product and a parity a column. It is reduced by the rows
+`x^k mod P`, each made from the one before by a shift and, where the degree bit comes up, an
+XOR with P. Squaring is the even rows, the square root is n - 1 squarings and the inverse the
+product of those squares (a^(2^n - 2)); both are checked by working back (the root squared,
+the inverse times a), which is also what refuses a polynomial that makes no field. An
+operation may come before its field or its polynomial (`0x57 * 0x83 mod 0x11B in GF(2^8)`),
+so one that could be a field's is kept in a register until one arrives, or a few dozen tokens
+pass. A larger field costs a wider circuit, not a longer table.
+
+[`boolean.entail.txt`](../scripts/entail/boolean.entail.txt) reads a Boolean function as
+its truth table, 4 to 256 bits into a shift register, and runs two butterflies over it. The
+Walsh-Hadamard transform is sums and differences, which are linear, so all n stages are
+`let`s and cost no neurons at all: each W(a) is one linear form over the table. Only what is
+not linear costs anything: the largest |W(a)|, a tournament of comparisons n + 1 deep, for the
+nonlinearity, and picking out the W(a) that was asked for. The Möbius transform is the same
+butterfly over GF(2), one neuron an XOR, n layers for the algebraic normal form, and the
+algebraic degree is read off its coefficients. A table shorter than the vector sits at the
+bottom with zeros above it, and since a stage only hands values upward, the bottom of the
+result is the transform of the smaller function: one circuit serves every n. The circuits read
+a copy of the table that is zero except on the token that ends a table or names an `a`, so
+they are at rest everywhere else and the adapter does not run them.
+
 Ask the question before the text where you can. A fold that knows the question keeps one
 answer. Asked afterwards, it has to keep the answer to every question it might be asked:
 [`scan-index.entail.txt`](../scripts/entail/scan-index.entail.txt) keeps one register per

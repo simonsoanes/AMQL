@@ -20,7 +20,7 @@ public partial class EntailProgrammerTests
     /// after it and a run of letters is one token.</summary>
     private static List<string> Cut(string text) => [.. Pieces().Matches(text).Select(m => m.Value)];
 
-    [GeneratedRegex(@" ?\*\*|</think>| ?<<| ?>>| [KMG]i(?=B)| ?[A-Za-z]+|\d| [=+\-*&|^%~(]|.", RegexOptions.Singleline)]
+    [GeneratedRegex(@" ?\*\*|</think>| ?<<| ?>>|\^\{-|\^\{|\^-| [KMG]i(?=B)| ?[A-Za-z]+|\d| [=+\-*&|^%~(]|.", RegexOptions.Singleline)]
     private static partial Regex Pieces();
 
     // (a blank first: a number at the very start of a text has nothing before it to say it is not
@@ -107,6 +107,87 @@ public partial class EntailProgrammerTests
             };
             string right = shift ? b.ToString(CultureInfo.InvariantCulture) : "0b" + Convert.ToString(b, 2);
             Assert.Equal(want == 0 ? " 0" : " 0b" + Convert.ToString(want, 2), Answer($"0b{Convert.ToString(a, 2)} {op} {right} ="));
+        }
+    }
+
+    // A field of 2^n elements: a number is a polynomial over GF(2), + is XOR, and a product is
+    // reduced by the field's polynomial. (Said with no model beside it, the blank before an answer
+    // follows the form of the sentence, and is not what these are about.)
+    [Theory]
+    [InlineData("In GF(2^8) with polynomial 0x11B, 0x57 * 0x83 =", "0xC1")]
+    [InlineData("In GF(2^8) with the AES polynomial x^8 + x^4 + x^3 + x + 1, what is 0x57 * 0x83?", "0xC1")]
+    [InlineData("0x57 * 0x83 mod 0x11B in GF(2^8) =", "0xC1")]                 // the field named last
+    [InlineData("In GF(2^8), 0x57 * 0x83 mod 0x11B =", "0xC1")]
+    [InlineData("Multiply 0x57 by 0x83 in GF(2^8) modulo 0x11B.", "0xC1")]
+    [InlineData("What is the product of 0x57 and 0x83 in the AES finite field GF(2^8)?", "0xC1")]   // AES names its polynomial
+    [InlineData("In GF(2^8) with m(x) = x^{8}+x^{4}+x^{3}+x+1, 0x57 * 0x83 =", "0xC1")]
+    [InlineData("In GF(2^8) with polynomial 0x11D, 0x57 * 0x83 =", "0x31")]    // another polynomial, another field
+    [InlineData("In GF(2^8) with polynomial 0x11B, 0x57 * 0x83 + 0x02 * 0x03 =", "0xC7")]
+    [InlineData("In GF(2^8) with polynomial 0x11B, 0x57 * x =", "0xAE")]
+    [InlineData("What is 0x57 + 0x83 in GF(2^8)?", "0xD4")]                      // a sum needs no polynomial
+    [InlineData("Add 0x57 and 0x83 in GF(2^8).", "0xD4")]
+    [InlineData("Find the inverse of 0x53 in GF(2^8) modulo 0x11B.", "0xCA")]
+    [InlineData("In GF(2^8) with reduction polynomial 0x11B, compute 0x53^-1 =", "0xCA")]
+    [InlineData("In GF(2^8) with polynomial 0x11D, inv(0x7E) =", "0xFE")]
+    [InlineData("What is the square root of 0x7E in GF(2^8) with the irreducible polynomial x^8 + x^4 + x^3 + x + 1?", "0xDE")]
+    [InlineData("In GF(2^8) with polynomial 0x11D, sqrt(0x7E) =", "0xB2")]
+    [InlineData("In GF(2^4) with the irreducible polynomial x^4 + x + 1, what is 0xD * 0x6?", "0x8")]
+    [InlineData("Multiply 0xD by 0x6 in GF(16) modulo 0x13.", "0x8")]
+    [InlineData("0x57 * 0x83 =", "0x2C85")]                                     // no field: integers, as before
+    [InlineData("In GF(3^2), 0x57 + 0x83 =", "0xDA")]                           // not a field of characteristic 2
+    public void ComputesInAFieldOfTwoToTheN(string text, string answer) => Assert.Equal(answer, Answer(text).TrimStart());
+
+    [Theory]
+    [InlineData("In GF(2^8), 0x57 * 0x83 =")]                                    // no polynomial: which field?
+    [InlineData("In GF(2^8) with polynomial 0x11B, the inverse of 0x00 =")]      // zero has none
+    [InlineData("In GF(2^8) with polynomial 0x11A, 0x57 * 0x83 =")]              // an even polynomial makes no field
+    [InlineData("In GF(2^8) with polynomial x^8 + 1, the inverse of 0x03 =")]    // reducible, and 3 has no inverse there
+    [InlineData("In GF(2^8) with polynomial 0x13, 0x57 * 0x83 =")]               // degree 4 in a field of 2^8
+    [InlineData("In GF(2^8) with polynomial 0x11B, 0x57 * 0x83 * 0x02 =")]       // three factors are not read
+    public void SaysNothingInAFieldItCannotBeSureOf(string text) => Assert.Equal("", Answer(text));
+
+    /// <summary>Random products, inverses and square roots in random fields, in binary, against
+    /// the definitions worked out the slow way.</summary>
+    [Fact]
+    public void AgreesWithFieldArithmetic()
+    {
+        static int Degree(int p) => 31 - int.LeadingZeroCount(p);
+        static int Reduce(int a, int p)
+        {
+            for (int d = Degree(p); a != 0 && Degree(a) >= d;)
+            {
+                a ^= p << (Degree(a) - d);
+            }
+            return a;
+        }
+        static int Multiply(int a, int b, int p)
+        {
+            int product = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                product ^= (b >> i & 1) != 0 ? a << i : 0;
+            }
+            return Reduce(product, p);
+        }
+        static string Binary(int v) => "0b" + Convert.ToString(v, 2);
+
+        var random = new Random(20261217);
+        for (int n = 0; n < 150; n++)
+        {
+            int bits = random.Next(2, 9);
+            // (irreducible: no polynomial of lower degree divides it)
+            var irreducible = Enumerable.Range(1 << bits, 1 << bits)
+                .Where(p => Enumerable.Range(2, (1 << (bits / 2 + 1)) - 2).All(q => Reduce(p, q) != 0)).ToArray();
+            int poly = irreducible[random.Next(irreducible.Length)];
+            int a = random.Next(1, 1 << bits), b = random.Next(1, 1 << bits);
+            string field = $"In GF(2^{bits}) with polynomial {Binary(poly)}, ";
+            var (question, want) = (n % 3) switch
+            {
+                0 => ($"{Binary(a)} * {Binary(b)} =", Multiply(a, b, poly)),
+                1 => ($"inv({Binary(a)}) =", Enumerable.Range(1, (1 << bits) - 1).Single(v => Multiply(a, v, poly) == 1)),
+                _ => ($"sqrt({Binary(a)}) =", Enumerable.Range(0, 1 << bits).Single(v => Multiply(v, v, poly) == a)),
+            };
+            Assert.Equal(want == 0 ? "0" : Binary(want), Answer(field + question).TrimStart());
         }
     }
 }

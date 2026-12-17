@@ -1,0 +1,447 @@
+program boolean
+
+# A Boolean function given as its truth table, a vector of 2^n bits, and what
+# two butterflies make of it.
+#
+#   A Boolean function f(x1, x2, x3) has the truth table 00001101. What is
+#   its algebraic degree?                                              -> 3
+#   ... What is its nonlinearity?                                      -> 1
+#   ... What is its Walsh-Hadamard coefficient W(4)?                   -> -2
+#
+# The table is read a bit to a token into a shift register, and is taken when
+# its length is a power of two: 4 to 2^NV bits, entry x the value at input x.
+#
+# The Walsh-Hadamard transform W(a) = sum over x of (-1)^(f(x) + a.x) is a
+# butterfly of sums and differences, n stages deep. Sums and differences are
+# linear, so the whole transform is a set of `let`s and costs no neurons: each
+# W(a) is one linear form over the table. What costs neurons is what is not
+# linear: the largest |W(a)|, a tournament of 2^(n+1) - 1 comparisons n + 1
+# deep, which gives the nonlinearity 2^(n-1) - max|W|/2, and picking out the
+# W(a) that was asked for.
+#
+# The Möbius transform is the same butterfly over GF(2): entry x takes the XOR
+# of itself and entry x - 2^k at stage k, one neuron an XOR (the AND of the
+# two; a + b - 2ab is linear in it). It turns the truth table into the
+# algebraic normal form, coefficient x being that of the monomial whose
+# variables are the set bits of x, and the algebraic degree is the most set
+# bits of a coefficient that is 1.
+#
+# A table shorter than 2^NV sits at the bottom of the vector with zeros above
+# it (zeros of the signed vector too, for Walsh). Stage k of either butterfly
+# changes only what entries below 2^k hand upward, so the bottom 2^n entries
+# are the transform of the n-variable function, whatever n is.
+#
+# Everything is worked out on the token that ends a table, or that ends the
+# `a` of a W(a), and only then: the circuits read a copy of the table that is
+# zero at every other token, and what they find is kept in a few numbers.
+#
+# Beside a model the answer is preferred, not said: at the start of a reply,
+# and wherever the reply names the quantity and comes to a number ("the
+# algebraic degree is", "W(5) ="). A reply that lists W(0), W(1), ... is given
+# each coefficient in turn.
+
+const NV       = 8         # variables at most: a table of up to 2^NV bits
+const L        = 2^NV
+const ARM      = 24        # tokens from `truth table` to the table
+const KEY      = 12        # tokens from the name of a quantity to its number
+const ASK_NEAR = 0.001     # the least the model must think of the first token of an answer at the start of a reply
+const ASK_FAR  = 0.005     # and of one after the quantity is named in the reply, where other numbers are likely too
+const ASK_ON   = 0.002     # and of each token after the first
+const SAY      = 0         # 1: say the answer outright (with no model beside it, as in `entail run`)
+
+# ─── 1. Tokens ──────────────────────────────────────────────────────────────
+
+state isD, val, tB, tOne, tSep, tSp, tArm
+state tAlg, tIc, tAlgW, tDegW, tNon, tLine, tArity, tNlW, tWalsh, tCoef
+state tW, tUF, tLP, tA, tEq, tPre, tMinus, tQ, tThink, tNL, tStop, tWrap, tBoxed, tLB
+
+token "0" means isD = 1, tB = 1
+token "1" means isD = 1, val = 1, tB = 1, tOne = 1
+for d in 2 to 9
+    token "{d}" means isD = 1, val = d
+end
+token " " means tSep = 1, tSp = 1, tPre = 1
+token "," means tSep = 1, tStop = 1
+token " truth", "truth", " Truth", "Truth", " table", " tables", " vector" means tArm = 1
+
+# the names of the quantities, whole or as a tokenizer cuts them
+token " algebra", "algebra", " Algebra", "Algebra" means tAlg = 1
+token "ic" means tIc = 1
+token " algebraic", "algebraic", " Algebraic", "Algebraic" means tAlgW = 1
+token " degree", "degree" means tDegW = 1
+token " non", "non", " Non", "Non" means tNon = 1
+token "line", "-line" means tLine = 1
+token "arity" means tArity = 1
+token " nonlinearity", "nonlinearity", " Nonlinearity", "Nonlinearity", " NL", "NL" means tNlW = 1
+token " Walsh", "Walsh" means tWalsh = 1
+token " coefficient", "coefficient" means tCoef = 1
+
+# W(a), W_f(a) and a = ...
+token "W", " W" means tW = 1
+token "_f" means tUF = 1
+token "(" means tLP = 1
+token " a" means tA = 1
+token " =", "=" means tEq = 1, tPre = 1, tStop = 1
+
+# what comes before a number in a reply, and a minus sign
+token " **", "**", " $", "$", "`", " `" means tPre = 1, tWrap = 1
+token " is" means tPre = 1, tStop = 1
+token ":" means tPre = 1, tStop = 1
+token "-", " -", "−", " −", "**-" means tMinus = 1
+token "?", ")?", ".", ")." means tQ = 1, tStop = 1
+token ")", "),", ")$", " and", ";" means tStop = 1
+token "</think>" means tThink = 1
+token "boxed" means tBoxed = 1
+token "\{" means tLB = 1
+token "\n\n", "\n" means tNL = 1, tStop = 1
+
+# ─── 2. The table ───────────────────────────────────────────────────────────
+
+state larmc, lint, lcnt, lisD, ls[L], lb[L]
+state armc, tstart, int, shf, hld, cnt, tend
+
+entail armc = ARM when tArm
+entail armc = larmc - 1 when not tArm, larmc >= 1
+
+# a table starts at a bit that follows no digit, and runs on through bits,
+# blanks and commas
+entail tstart when tB, not lint, not lisD, larmc >= 1
+entail int when tstart
+entail int when lint, tB
+entail int when lint, tSep
+entail shf when int, tB
+entail hld when lint, tSep
+entail cnt = 1 when tstart
+entail cnt = lcnt + 1 when lint, tB
+entail cnt = lcnt when hld
+entail tend when lint, not int
+
+# the newest bit at 0
+state s[L]
+entail s[0] when shf, tOne
+entail s[0] when ls[0], hld
+for i in 1 to L - 1
+    entail s[i] when ls[i - 1], shf
+    entail s[i] when ls[i], hld
+end
+
+# taken when it ends with 2^n bits (a digit straight after the last bit is more of the number: no table)
+state lshf, tv[NV + 1]
+for n in 2 to NV
+    entail tv[n] when tend, isD + lshf <= 1, lcnt == 2^n
+end
+let tvAny = (sum n in 2 to NV : tv[n])
+
+# ─── 3. The a of W(a) ───────────────────────────────────────────────────────
+
+state law, laeq, laopen, lard, lad, lav, laHave
+state aw, aeq, aopen, ard, ad, aEnd, av, aHave
+entail aw when tW
+entail aw when law, tUF
+entail aeq when tA
+entail aopen when law, tLP
+entail aopen when laeq, tEq
+entail aopen when laopen, tSp
+entail ard when laopen, isD
+entail ard when lard, isD
+entail ad = val when laopen, isD
+entail ad = 10 * lad + val when lard, isD, lad <= L
+entail ad = L when lard, isD, lad >= L + 1
+# (ended by a mark: `a = 0b110` and `a = 2^n` name no number here)
+entail aEnd when lard, tStop, lad <= L - 1
+entail av = lad when aEnd
+entail av = lav when not aEnd
+entail aHave when aEnd
+entail aHave when laHave, not aEnd
+
+# ─── 4. The vector the circuits read ────────────────────────────────────────
+# The table as taken (entry x is the bit 2^n - 1 - x places back), or the one
+# held when an `a` arrives; zero at every other token.
+
+state lth, lhn[NV + 1]
+state goA, gn[NV + 1], g[L], f[L]
+entail goA when aEnd, lth, tvAny <= 0
+for n in 2 to NV
+    entail gn[n] when tv[n]
+    entail gn[n] when goA, lhn[n]
+    for x in 0 to 2^n - 1
+        entail g[x] when ls[2^n - 1 - x], tv[n]
+    end
+end
+for x in 0 to L - 1
+    entail f[x] when g[x]
+    entail f[x] when lb[x], goA
+end
+let go = tvAny + goA
+
+# the table held, and its n
+state th, hn[NV + 1], b[L]
+entail th when go + lth >= 1
+for n in 2 to NV
+    entail hn[n] when tv[n]
+    entail hn[n] when lhn[n], tvAny <= 0
+end
+for x in 0 to L - 1
+    entail b[x] when g[x]
+    entail b[x] when lb[x], tvAny <= 0
+end
+
+# ─── 5. Möbius: the algebraic normal form ───────────────────────────────────
+# c[k*L + x] is entry x before stage k.
+
+state mAnd[NV * L]
+for x in 0 to L - 1
+    let c[x] = f[x]
+end
+for k in 0 to NV - 1
+    for x in 0 to L - 1
+        if floor(x / 2^k) - 2 * floor(x / 2^(k + 1)) == 1
+            entail mAnd[k * L + x] when c[k * L + x] + c[k * L + x - 2^k] >= 2
+            let c[(k + 1) * L + x] = c[k * L + x] + c[k * L + x - 2^k] - 2 * mAnd[k * L + x]
+        else
+            let c[(k + 1) * L + x] = c[k * L + x]
+        end
+    end
+end
+
+# the degree: the most variables in a monomial that is there. dge[w]: some
+# monomial of the n-variable function has w variables or more (0: any at all)
+state dge[NV + 1]
+for n in 2 to NV
+    for w in 0 to n
+        let dsum = 0
+        for x in 0 to 2^n - 1
+            if (sum k in 0 to NV - 1 : floor(x / 2^k) - 2 * floor(x / 2^(k + 1))) >= w
+                let dsum = dsum + c[NV * L + x]
+            end
+        end
+        entail dge[w] when dsum >= 1, gn[n]
+    end
+end
+let degv = (sum w in 1 to NV : dge[w])
+
+# ─── 6. Walsh-Hadamard ──────────────────────────────────────────────────────
+# h[k*L + x] before stage k; the signed vector is +1 for a 0, -1 for a 1, and
+# 0 above the table.
+
+for x in 0 to L - 1
+    let inT = 0
+    for n in 2 to NV
+        if 2^n > x
+            let inT = inT + gn[n]
+        end
+    end
+    let h[x] = inT - 2 * f[x]
+end
+for k in 0 to NV - 1
+    for x in 0 to L - 1
+        if floor(x / 2^k) - 2 * floor(x / 2^(k + 1)) == 1
+            let h[(k + 1) * L + x] = h[k * L + x - 2^k] - h[k * L + x]
+        else
+            let h[(k + 1) * L + x] = h[k * L + x] + h[k * L + x + 2^k]
+        end
+    end
+end
+
+# the largest of W(a) and -W(a): 2L values, halved level by level
+state tr[2 * L]
+for i in 0 to L - 1
+    let t0[i] = h[NV * L + i]
+    let t0[L + i] = 0 - h[NV * L + i]
+end
+# level j has 2L / 2^j values at t0[off .. ], off = 2L * (2 - 2^(1-j))... kept in one array:
+# level j starts at 4L - 4L / 2^j
+for j in 0 to NV
+    for i in 0 to L / 2^j - 1
+        # max(p, q) = q + (p - q when p - q >= 1)
+        let pa = t0[4 * L - 4 * L / 2^j + 2 * i]
+        let pb = t0[4 * L - 4 * L / 2^j + 2 * i + 1]
+        entail tr[2 * L - 2 * L / 2^j + i] = pa - pb when pa - pb >= 1
+        let t0[4 * L - 2 * L / 2^j + i] = pb + tr[2 * L - 2 * L / 2^j + i]
+    end
+end
+let wmax = t0[4 * L - 2]
+let half = (sum n in 2 to NV : 2^(n - 1) * gn[n])
+let nlv = half - wmax / 2
+
+# the coefficient asked for
+state wsel, wok
+let aNow = av
+for a in 0 to L - 1
+    entail wsel = h[NV * L + a] when go >= 1, aHave, aNow == a
+end
+entail wok when go >= 1, aHave, 2 * half - aNow >= 1
+
+# ─── 7. What was found, kept ────────────────────────────────────────────────
+
+state lsDeg, lsNz, lsNl, lsW, lsWok
+state sDeg, sNz, sNl, sW, sWok
+entail sDeg = degv when go >= 1
+entail sDeg = lsDeg when go <= 0
+entail sNz when dge[0]
+entail sNz when lsNz, go <= 0
+entail sNl = nlv when go >= 1
+entail sNl = lsNl when go <= 0
+entail sW = wsel when go >= 1
+entail sW = lsW when go <= 0
+entail sWok when wok
+entail sWok when lsWok, go <= 0
+
+# ─── 8. Which quantity ──────────────────────────────────────────────────────
+
+state lalg0, lalg, lnl1, lnl2, lkD, lkN, lkW, lkwc
+state alg0, alg, nl1, nl2, evD, evN, evW, kD, kN, kW, kwc
+entail alg0 when tAlg
+entail alg when tIc, lalg0
+entail alg when tAlgW
+entail evD when tDegW, lalg
+entail nl1 when tNon
+entail nl2 when tLine, lnl1
+entail evN when tArity, lnl2
+entail evN when tNlW
+entail evW when tWalsh + tCoef + aEnd >= 1
+let ev = evD + evN + evW
+entail kD when evD
+entail kD when lkD, ev <= 0
+entail kN when evN
+entail kN when lkN, ev <= 0
+entail kW when evW
+entail kW when lkW, ev <= 0
+entail kwc = KEY when ev >= 1
+entail kwc = lkwc - 1 when ev <= 0, lkwc >= 1
+
+# the answer: R and whether it is below zero
+state R, neg, ok
+entail R = sDeg when kD, th, sNz
+entail R = sNl when kN, th
+entail R = sW when kW, sWok, sW >= 0
+entail R = 0 - sW when kW, sWok, sW <= -1
+entail neg when kW, sWok, sW <= -1
+entail ok when kD, th, sNz
+entail ok when kN, th
+entail ok when kW, sWok
+
+# its digits
+state dh[3], dt[10]
+entail dh[1] when R >= 100
+entail dh[2] when R >= 200
+let H = dh[1] + dh[2]
+for k in 1 to 9
+    entail dt[k] when R - 100 * H >= 10 * k
+end
+let T = (sum k in 1 to 9 : dt[k])
+let U = R - 100 * H - 10 * T
+state ge10
+entail ge10 when R >= 10
+
+# ─── 9. Where it goes ───────────────────────────────────────────────────────
+# near: the first token of a reply. far: after the quantity was named, where a
+# number may come. Then token by token, as long as the reply follows.
+
+state lthink, lboxed, lcN, loS, loH, loT, loU, ldv
+state cN, cF, oS, sOK, firstN, firstF, oH, oT, oU, mN, mF, mO, dv
+# (a reply starts straight after the end of the thinking, or a line later, and may open with a mark)
+entail cN when ok, tThink
+entail cN when ok, tNL, lthink
+entail cN when ok, tWrap, lcN
+if SAY == 1
+    entail cN when ok, tQ
+    entail cN when ok, tEq, kwc >= 1
+else
+    entail cF when ok, tPre, kwc >= 1, not cN
+    entail cF when ok, tLB, lboxed, kwc >= 1          # \boxed{
+end
+let cAny = cN + cF
+entail oS when cAny, neg
+entail sOK when loS, tMinus
+# the first digit is offered where the answer may start, or after its sign
+entail firstN when cN, not neg
+entail firstF when cF, not neg
+let first = firstN + firstF + sOK
+entail oH when first, dh[1]
+entail oT when first, ge10, not dh[1]
+entail oT when loH, isD, val - ldv == 0
+entail oU when first, not ge10
+entail oU when loT, isD, val - ldv == 0
+let oAny = oH + oT + oU
+entail mN when firstN
+entail mF when firstF
+entail mO when oAny, not firstN, not firstF
+entail dv = H when oH
+entail dv = T when oT
+entail dv = U when oU
+
+state sN, sF, on[10], of[10], oo[10]
+entail sN when oS, cN
+entail sF when oS, cF
+for v in 0 to 9
+    entail on[v] when mN, dv == v
+    entail of[v] when mF, dv == v
+    entail oo[v] when mO, dv == v
+end
+
+# the last digit written: no digit follows it
+state fin
+entail fin when loU, isD, val - ldv == 0
+if SAY == 1
+    emit "-" when oS
+    for v in 0 to 9
+        emit "{v}" when on[v]
+        emit "{v}" when oo[v]
+    end
+    emit end when fin
+else
+    forbid "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" when fin
+    prefer "-" at ASK_NEAR when sN
+    prefer " -" at ASK_FAR when sF
+    prefer "-" at ASK_FAR when sF
+    for v in 0 to 9
+        prefer "{v}" at ASK_NEAR when on[v]
+        prefer "{v}" at ASK_FAR when of[v]
+        prefer "{v}" at ASK_ON when oo[v]
+    end
+end
+
+# ─── 10. Carries ────────────────────────────────────────────────────────────
+
+carry larmc from armc
+carry lint from int
+carry lshf from shf
+carry lcnt from cnt
+carry lisD from isD
+carry law from aw
+carry laeq from aeq
+carry laopen from aopen
+carry lard from ard
+carry lad from ad
+carry lav from av
+carry laHave from aHave
+carry lth from th
+carry lsDeg from sDeg
+carry lsNz from sNz
+carry lsNl from sNl
+carry lsW from sW
+carry lsWok from sWok
+carry lalg0 from alg0
+carry lalg from alg
+carry lnl1 from nl1
+carry lnl2 from nl2
+carry lkD from kD
+carry lkN from kN
+carry lkW from kW
+carry lkwc from kwc
+carry lthink from tThink
+carry lboxed from tBoxed
+carry lcN from cN
+carry loS from oS
+carry loH from oH
+carry loT from oT
+carry loU from oU
+carry ldv from dv
+for n in 2 to NV
+    carry lhn[n] from hn[n]
+end
+for x in 0 to L - 1
+    carry ls[x] from s[x]
+    carry lb[x] from b[x]
+end

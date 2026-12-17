@@ -71,8 +71,12 @@ const ASK_ZERO  = 0.05     # and of the 0 of 0x or 0b there, which says only tha
 const ASK_SURE  = 0.000000000001 # and of a digit after the first, where the number can only be the answer
 const ASK_ON    = 0.0002   # and of each digit after the first
 const ASK_X     = 0.0001   # and of the x of 0x, said alone so that the digits can follow one by one
+const ASK_OPEN  = 0.000001 # and of the first digit of a field's element that opens a reply, after its 0x: the model's own is a guess
 const ASK_COMMA = 0.5     # and of a comma between groups of three, which is the model's style
 const SAY   = 0           # 1: say the answer outright (with no model beside it, as in `entail run`)
+const GW    = 8           # bits of an element of GF(2^n): n is at most GW
+const ARMP  = 8           # tokens that are no part of a sum, from `polynomial` or `mod` to the polynomial
+const WAIT  = 96          # tokens an operation waits for its field or its polynomial
 
 # ─── 1. Tokens ──────────────────────────────────────────────────────────────
 
@@ -85,7 +89,8 @@ end
 # blank (hsp) or an x (hpx), in capitals (hup) or small letters (hlo). The
 # table is written by make_hex_tokens.py from the tokenizers it is given.
 state hc, hpx, hsp, hl, hb0, hb1, hb2, hb3, h1, hup, hlo, tB
-token "x" means hpx = 1
+state tX, tXS
+token "x" means hpx = 1, tX = 1
 # >>> hex tokens
 token "A" means hc = 1, hl = 1, hb0 = 10, h1 = 10, hup = 1
 token "B" means hc = 1, hl = 1, hb0 = 11, h1 = 11, hup = 1
@@ -930,6 +935,7 @@ token "xffffffff" means hpx = 1, hl = 8, hb0 = 255, hb1 = 255, hb2 = 255, hb3 = 
 let hv = hb0 + 256*hb1 + 65536*hb2 + 16777216*hb3
 
 state tAnd, tOr, tXor, tXorW, tShl, tShr, tAdd, tSub, tMul, tMod, tInv, tLP, tRP, tEq
+state tTE, lTE, lcG, lrop, lwo
 state tLPS, tLI, tIL, tGap, tNL, tCom, tPt, tUS, tAndJ, tBytes, tAfter, tBefore, tIn, tB2, tB10, tB16, tSumW, tBitW
 state tU10, tU20, tU30
 
@@ -985,7 +991,36 @@ token "**", " **" means tGap = 1, tPow = 1
 token "\n", "\n\n", "\n\n\n", " \n", " \n\n", "\r\n" means tNL = 1
 token ".\n", ".\n\n", ":\n", ":\n\n", "?\n", "?\n\n", ",\n", ";\n" means tNL = 1
 # the end of a model's thinking: its reply starts straight after it, as a line does
-token "</think>" means tNL = 1
+token "</think>" means tNL = 1, tTE = 1
+
+# The arithmetic of GF(2^n): the field, its polynomial, the words for its
+# operations, and a power of x as a polynomial is written.
+state lgcapin
+state tGF, tGE, tPolyW, tAES, tInvW, tSqrtW, tSqW, tRootW, tMulW, tAddW, tBy, tTimes, tMd, tBS, tCB, tRB, tCM
+token "GF", " GF" means tGF = 1
+token ")$", "})", "}$", "}),", "}).", "})?", "}):" means tGE = 1
+token " polynomial", " Polynomial", "ynomial", " poly", " modulus" means tPolyW = 1
+token " AES", "AES", " Rij", "Rij" means tAES = 1     # (Rijndael, as a tokenizer starts it)
+token " inverse", "inverse", " invert", " inv", "inv", " Inv", "Inv" means tInvW = 1
+token " sqrt", "sqrt", "qrt" means tSqrtW = 1
+# Inverse and Invert at the start of a sentence, as a tokenizer cuts them
+state tCapIn, tVerse
+token " In", "In" means tCapIn = 1
+token "verse", "vert" means tVerse = 1
+token " square", " Square", "square" means tSqW = 1
+token " root", "root" means tRootW = 1
+token " product", " Product", "product", " multiply", " Multiply", "Multiply" means tMulW = 1
+token " Add", "Add", " add" means tAddW = 1
+token " by" means tBy = 1
+token " times", "times", "cdot", "·", " ·" means tTimes = 1
+token " multiplied" means tMd = 1
+token "\", " \" means tBS = 1
+token " x" means tX = 1, tXS = 1
+token "+x" means tAdd = 1, tX = 1, tXS = 1
+token "*x" means tMul = 1, tX = 1, tXS = 1
+token "^\{" means tCB = 1
+token "}" means tRB = 1
+token "^-", "^\{-" means tCM = 1
 
 # ─── 2. What is remembered from the token before ────────────────────────────
 
@@ -1003,6 +1038,12 @@ state lcHave, lcR, lcHexl, lcBinl, lcNeed, lcConv, lcS16, lcS2, lcOK, lage, lnea
 state ltb16, ltb2, ltb10
 # the answer being written
 state lwOn, lwP, lwm10, lwm16, lwm2, lidx, lrem, lcg, lwn, lpz, lcW2, lw2, lpow, ltd, ltdh, linx, lfst, lfTop, lfHex, lcF, lcFh, lcL, lcLh, lws
+# GF(2^n): the field and its polynomial, a power of x being read, what the
+# expression holds, and an operation that awaits its field or its polynomial
+state lgf, lgn, lgq, lgqn, lgqv, lgqc, lge, lgpoly, lxm, lxp, lxb, lxe
+state lgm, lgnx, lgfn1, lgfn2, lgpa, lgpl, lgpls, lgtun, lgparm, lgpage, lgfa1, lgfa2, lgfage, lgfw, lgpw, lgpwn
+state lgipA, lgipB, lgpc, lgsq, lgonly, lgnch, lgany, lgshp, lgAlt
+state lqH, lqM, lqf1, lqf2, lqHex, lqBin, lqage, lqT, lqNP
 
 # ─── 3. Reading a number ────────────────────────────────────────────────────
 #
@@ -1020,15 +1061,27 @@ entail dContH  when lnum, lhexm, isD
 entail cContH  when lnum, lhexm, hc, not hsp
 entail dCont2  when lnum, lbinm, isD, val <= 1
 entail bad2    when lnum, lbinm, isD, val >= 2
-entail dCont10 when lnum, not lhexm, not lbinm, isD
-let cont = pfxX + pfxB + dContH + cContH + dCont2 + bad2 + dCont10
+entail dCont10 when lnum, not lhexm, not lbinm, not lxm, isD
+
+# A power of x, where a field's polynomial may stand: x, x^k, x^{k}. It is a
+# number like any other, worth 2^k, so x^8 + x^4 + x^3 + x + 1 is read as a sum.
+state startX, xCar, xD1, xD2, xBad, xRB
+entail startX when tX, tXS, lgf + lgparm >= 1
+entail startX when tX, not tXS, lgf + lgparm >= 1, not lnum, lclean
+entail xCar when lnum, lxm, lxp == 1, tXor + tCB >= 1, not tXorW
+entail xD1  when lnum, lxm, lxp == 2, isD
+entail xD2  when lnum, lxm, lxp == 3, isD, lxe == 1, val <= 6
+entail xBad when lnum, lxm, lxp >= 3, lxp <= 4, isD, not xD2
+entail xRB  when lnum, lxm, lxb, lxp >= 3, lxp <= 4, tRB
+let xcont = xCar + xD1 + xD2 + xBad + xRB
+let cont = pfxX + pfxB + dContH + cContH + dCont2 + bad2 + dCont10 + xcont
 
 state numEnd, startD, startC
 entail numEnd when lnum, not cont
-entail startD when isD, not lnum
+entail startD when isD, not lnum, not lgipA, not lgq      # (the 1 of ^-1 and the 2^8 of GF(2^8) are no numbers of a sum)
 entail startC when hc, armH, hsp                          # ` FF` ends the number before it and starts one
 entail startC when hc, armH, not hsp, not lnum, lclean
-let start = startD + startC
+let start = startD + startC + startX
 
 state num, hexm, binm, N, nd, z, hexy, nbad
 entail num when start
@@ -1052,6 +1105,27 @@ entail N = 2*lN + val when dCont2
 for k in 1 to 8
     entail N = 16^k * lN + hv when cContH, hl == k
 end
+entail N = 2 when startX
+for d in 0 to 9
+    entail N = 2^d when xD1, val == d
+end
+for d in 0 to 6
+    entail N = 2^(10 + d) when xD2, val == d
+end
+entail N = lN when xCar + xRB + xBad >= 1
+entail nd = 1 when startX
+entail nd = lnd when xcont >= 1
+state xm, xp, xb, xe
+entail xm when startX
+entail xm when xcont >= 1
+entail xp = 1 when startX
+entail xp = 2 when xCar
+entail xp = 3 when xD1
+entail xp = 4 when xD2 + xBad >= 1
+entail xp = 5 when xRB
+entail xb when xCar, tCB
+entail xb when lxb, xD1 + xD2 + xBad >= 1
+entail xe = val when xD1
 entail nd = 1 when startD
 entail nd = hl when startC
 entail nd = hl when pfxX
@@ -1066,7 +1140,9 @@ entail hexy when dContH, lhexy
 
 # A number is no good where it starts in the middle of a word, has a digit
 # its base has not, or is too long to hold.
-entail nbad when lnbad, cont
+entail nbad when lnbad, cont, not xD1
+entail nbad when xCar                                     # x^ and no power
+entail nbad when xBad, not lnbad
 entail nbad when bad2, not lnbad
 entail nbad when startD, not lclean
 entail nbad when dCont10, lN >= 10^(DECD - 1), not lnbad
@@ -1095,7 +1171,36 @@ entail low when llow, hexEv, not hlo, not hup
 # into bits and each bit adds the term at its place. A modulus must be a
 # power of two: the term keeps the bits below it.
 
-def deliver(p, cond, V, TT, MM, MO)
+# the bits of a whole number V below 2^n: {p}_b[k]
+def bits(p, V, n)
+    state {p}_b[n + 1]
+    let {p}_r[n] = V
+    for i in 0 to n-1
+        const K = n - 1 - i
+        entail {p}_b[K] when {p}_r[K+1] - 2^K >= 0
+        let {p}_r[K] = {p}_r[K+1] - 2^K * {p}_b[K]
+    end
+end
+
+# The product of two polynomials over GF(2), each n bits: bit m of it is the
+# parity of the pairs of bits whose places add up to m. {p}_c[m], m < 2n - 1.
+def clmul(p, A, B, n)
+    state {p}_m[n][n], {p}_c[2*n - 1]
+    for i in 0 to n-1
+        for j in 0 to n-1
+            entail {p}_m[i][j] when A[i], B[j]
+        end
+    end
+    for m in 0 to 2*n - 2
+        for r in 1 to min(m, 2*n - 2 - m) + 1
+            if r - 2*floor(r/2) == 1
+                entail {p}_c[m] when (sum i in m - min(m, n-1) to min(m, n-1) : {p}_m[i][m-i]) == r
+            end
+        end
+    end
+end
+
+def deliver(p, cond, V, TT, MM, MO, UN)
     state {p}_use, {p}_u, {p}_bad
     entail {p}_use when cond, MM + MO >= 1
     entail {p}_u = V when {p}_use, V >= 0, V <= 2^W - 1
@@ -1143,11 +1248,26 @@ def deliver(p, cond, V, TT, MM, MO)
         entail {p}_M = (sum j in 0 to k-1 : 2^j * {p}_tb[j]) when {p}_vb[k], {p}_p2
     end
 
+    # In GF(2^n) a product has no carries. It is reduced when the expression
+    # ends, by the field's polynomial, which may only then be known. Outside
+    # a field it is worked out beside the whole-number product, for a text
+    # that names its field after the sum. UN: an operand is itself a product.
+    state {p}_gok, {p}_gbad, {p}_ga, {p}_gb
+    entail {p}_gok when cond, MM, not UN, TT >= 0, TT <= 2^GW - 1, V >= 0, V <= 2^GW - 1
+    entail {p}_gbad when cond, MM, lgf, not {p}_gok
+    entail {p}_ga = TT when {p}_gok
+    entail {p}_gb = V when {p}_gok
+    call bits({p}_gx, {p}_ga, GW)
+    call bits({p}_gy, {p}_gb, GW)
+    call clmul({p}_gc, {p}_gx_b, {p}_gy_b, GW)
+    let {p}_G = (sum m in 0 to 2*GW - 2 : 2^m * {p}_gc_c[m])
+
     state {p}_T
     entail {p}_T = V when cond, not MM, not MO
-    entail {p}_T = {p}_P when cond, MM, not {p}_ov
+    entail {p}_T = {p}_P when cond, MM, not {p}_ov, not lgf
+    entail {p}_T = {p}_G when {p}_gok, lgf
     entail {p}_T = {p}_M when {p}_p2
-    let {p}_bads = {p}_bad + {p}_ov
+    let {p}_bads = {p}_bad + {p}_ov + {p}_gbad
 end
 
 # ─── 5. The expression ──────────────────────────────────────────────────────
@@ -1182,12 +1302,14 @@ entail unitEv when fin, tU
 entail litH when fin, lhexy
 entail litHm when fin, lhexm
 entail litB when fin, lbinm
+state litX
+entail litX when fin, lxm
 # a byte in a list has two digits, or says it is hexadecimal
 state oddItem
 entail oddItem when fin, llist, llh, not lhexy, lnd <= 1
 entail oddItem when fin, llist, llh, not lhexy, lnd >= 3
 
-call deliver(A, fin, V1, lT, lmm, lmo)
+call deliver(A, fin, V1, lT, lmm, lmo, lgtun)
 
 state aT, a_mm, a_mo, a_inv, adead
 let aE = lE + fin
@@ -1218,12 +1340,25 @@ state evChain, evImpl, evMul, evMod, evModL, evModN, evInv, evPush, evPop, keepT
 entail evChain when chainTok, aE
 entail evImpl  when start, aE, llist                     # the next item of a list
 entail evMul   when tMul, aE
-entail evMod   when tMod, aE
-entail evModL  when tMod, aE, llist                      # the modulus of the whole list
-entail evModN  when tMod, aE, not llist
+# the words for a product (`A times B`, `multiply A by B`, `the product of A and B`): only a field gives them an answer
+state gMulW, gAndM
+entail gAndM   when tAndJ + tBy >= 1, aE, lgpw, not llist
+entail gMulW   when tTimes, aE
+entail gMulW   when gAndM
+entail evMul   when gMulW
+# (in GF(2^n) `mod` names the field's polynomial: it ends the expression)
+entail evMod   when tMod, aE, not lgf
+entail evModL  when tMod, aE, llist, not lgf             # the modulus of the whole list
+entail evModN  when tMod, aE, not llist, not lgf
 entail evInv   when tInv, not aE, not a_inv
 # a bracket opens where a value may start: after a blank or a mark, not after a name (`f(`)
-entail evPush  when tLP, not aE, ld <= DEPTH - 1, lclean + tLPS >= 1, a_inv + tIL <= 1
+entail evPush  when tLP, not aE, ld <= DEPTH - 1, lclean + tLPS + lgfw >= 1, a_inv + tIL <= 1
+# a^-1, a^{-1}: the inverse of the lone value before it
+state gipEv, gipOne, gipA, gipB
+entail gipEv  when tCM, aE, cnone, not a_mm, ld <= 0, lgfn1 + lgfn2 <= 0
+entail gipOne when lgipA, isD, val == 1
+entail gipA when gipEv
+entail gipB when gipOne
 entail evPop   when tRP, aE, ld >= 1
 # a list mark at the start of a line
 state bul
@@ -1235,6 +1370,11 @@ entail keepTok when tBytes, aE
 entail keepTok when unitEv
 entail keepTok when llist, tCom + tAndJ >= 1
 entail keepTok when bul
+entail keepTok when tMd, aE
+entail keepTok when tBS, aE
+entail keepTok when gipEv
+entail keepTok when gipOne
+entail keepTok when lgipB, tRB
 let evC = evChain + evImpl
 let ev = evC + evMul + evMod + evInv + evPush + evPop + keepTok
 entail term when ev <= 0
@@ -1245,10 +1385,11 @@ entail term when ev <= 0
 # tail of something else, and is not read as an expression of its own until
 # the text moves on.
 state stray
-entail stray when tAdd + tSub + tAnd + tOrOK + tShl + tShr + tMul + tMod >= 1, not aE, not bul
-entail stray when tXor, not tXorW, not aE
-entail stray when tRP, not evPop
-entail stray when tLP, not aE, not evPush
+entail stray when tAdd + tSub + tAnd + tOrOK + tShl + tShr + tMul >= 1, not aE, not bul
+entail stray when tMod, not aE, not lgf
+entail stray when tXor, not tXorW, not aE, not xCar, not lgq
+entail stray when tRP, not evPop, not lgpa, not lgq      # (the bracket of `(mod 0x11B)` closes nothing, nor does that of GF(2^8))
+entail stray when tLP, not aE, not evPush, not lgq
 entail stray when tInv, not evInv
 entail stray when tJ
 # a 0 with a word joined to it (`0xyz`, or a prefix token this table does not hold) is no zero
@@ -1262,7 +1403,14 @@ entail pow when tPow, lnum
 state nop, okc, clash
 entail nop = topc when evChain
 entail nop = 1 when evImpl, llop <= 1
-entail nop = 6 when evImpl, llop >= 2
+entail nop = 6 when evImpl, llop == 2
+entail nop = 1 when evImpl, llop == 3, not lgf           # `add A and B`
+entail nop = 6 when evImpl, llop == 3, lgf
+# in GF(2^n) a sum and a difference are both XOR
+state gAdd
+entail gAdd when evChain, tAdd + tSub >= 1, lgf
+entail nop = 5 when gAdd, tAdd
+entail nop = 4 when gAdd, tSub
 entail okc when evC, cnone
 entail okc when evC, cq[1] + cq[2] >= 1, nop <= 2
 entail okc when evC, cq[4], nop == 4
@@ -1340,7 +1488,7 @@ entail V2 = -X - 1 when evPop, lsi[1], not xbad
 let pT = lsT[1]
 let pMM = lsm[1]
 let pMO = lso[1]
-call deliver(B, evPop, V2, pT, pMM, pMO)
+call deliver(B, evPop, V2, pT, pMM, pMO, lgm)
 
 # ── the machine after this token
 
@@ -1377,6 +1525,97 @@ state bitEv, carEv, xuse
 entail bitEv when evC, nop >= 4
 entail carEv when evChain, tXor, not tXorW
 entail xuse when xbads >= 1, evC + evPop + evModL >= 1
+
+# ── what GF(2^n) needs to know of the expression
+#   gtun  the term is a product not yet reduced     gm     there is a product
+#   gnx   an operator that is not a sum or XOR      gpls   a + or - read as XOR
+#   gpl   a power of x                              gonly  a product in words
+#   gnch  how many operators chain it               gany   something but one + or -
+#   gshp  it is exactly A * B, worth gAlt in a field
+state gtun, gm, gnx, gnxEv, gpls, gpl, gonly, gnch, gany, gpc, gdead, gshpNow, gshp, gAlt
+entail gtun when A_gok
+entail gtun when B_gok
+entail gtun when lgtun, hold, not fin
+entail gtun when evPop, lgm, not pMM
+entail gm when lgm + A_gok + B_gok >= 1, not term
+entail gnxEv when evC, nop >= 2, nop <= 5
+entail gnxEv when evC, nop >= 7
+entail gnx when lgnx + gnxEv >= 1, not term
+entail gpls when lgpls + gAdd >= 1, not term
+entail gpl when lgpl + litX >= 1, not term
+entail gonly when lgonly + gMulW >= 1, not term
+entail gnch = lgnch + evC when not term
+entail gany when lgany + evMul + evMod + evInv + evPush + unitEv >= 1, not term
+entail gpc when carEv
+entail gpc when lgpc, not fin, not term
+entail gshpNow when A_gok, cnone, ld <= 0, not lgm
+entail gshp when gshpNow
+entail gshp when lgshp, keepTok
+entail gAlt = A_G when gshpNow
+entail gAlt = lgAlt when lgshp, keepTok
+# a product of three, a function of more than one value, a ^ before a plain number (a power?), a ^- and no 1
+entail gdead when evMul, lgtun, lgf
+entail gdead when evC + evMul + evPush >= 1, lgfn1 + lgfn2 >= 1, lgf
+entail gdead when fin, lgpc, lgf, not lhexm, not lbinm, not lxm
+entail gdead when lgipA, not gipOne
+
+# ── a word that asks for the inverse or the square root of the value after it
+state gsq, grootEv, gfw, gfst, gfcap, gfa1, gfa2, gfage, gfn1, gfn2
+entail gsq when tSqW
+entail grootEv when tRootW, lgsq
+state gInvW
+entail gInvW when tInvW
+entail gInvW when tVerse, lgcapin
+let gfw1 = gInvW
+let gfw2 = tSqrtW + grootEv
+entail gfw when gfw1 + gfw2 >= 1
+entail gfst when start, not linx
+entail gfcap when gfst, lgfa1 + lgfa2 >= 1
+entail gfcap when evPush, lgfw
+entail gfa1 when gInvW
+entail gfa2 when gfw2 >= 1
+entail gfa1 when lgfa1, gfw1 + gfw2 <= 0, not gfcap, lgfage + term <= ARM
+entail gfa2 when lgfa2, gfw1 + gfw2 <= 0, not gfcap, lgfage + term <= ARM
+entail gfage = lgfage + term when lgfa1 + lgfa2 >= 1, gfw1 + gfw2 <= 0
+entail gfn1 when gfcap, lgfa1
+entail gfn2 when gfcap, lgfa2
+entail gfn1 when gipEv
+entail gfn1 when lgfn1, not term, evC + evMul + evPush <= 0
+entail gfn2 when lgfn2, not term, evC + evMul + evPush <= 0
+
+# ── the word before a product: `multiply`, `the product of`, `multiplied`
+state gpw, gpwn
+entail gpw when tMulW
+entail gpw when tMd, aE
+entail gpw when lgpw, not tMulW, not tMd, not gAndM, lgpwn + term <= ARM
+entail gpwn = lgpwn + term when lgpw, not tMulW, not tMd
+
+# ── the field: GF(2^n), GF(256). What stands in its brackets is no sum
+# (gq), and says whether the field has characteristic 2 and what n is.
+state gq, gqn, gqv, gqc, ge, gqEnd, gqOK, gqK, gqBad, gf, gn
+entail gq when tGF
+entail gq when lgq, lgqn <= 0, tLP, not tGF
+entail gq when lgq, lgqn >= 1, lgqn <= 5, tRP + tGE <= 0, not tGF
+entail gqn = lgqn + 1 when lgq, not tGF
+entail gqEnd when lgq, not gq
+entail gqc when lgq, tXor + tCB >= 1, not tXorW
+entail gqc when lgqc, lgq, not tGF
+entail gqv = 10*lgqv + val when lgq, isD, not lgqc
+entail gqv = lgqv when lgq, isD, lgqc
+entail gqv = lgqv when lgq, not isD, not tGF
+entail ge = 10*lge + val when lgq, isD, lgqc
+entail ge = lge when lgq, not isD, not tGF
+entail gqOK when gqEnd, lgqv == 2
+entail gn = lge when gqEnd, lgqv == 2, lgqc
+for k in 2 to 16
+    entail gqK when gqEnd, not lgqc, lgqv == 2^k
+    entail gn = k when gqEnd, not lgqc, lgqv == 2^k
+end
+entail gn = lgn when not gqEnd
+let gqV = gqOK + gqK
+entail gqBad when gqEnd, lgqn >= 1, gqV <= 0
+entail gf when lgf, not gqBad
+entail gf when gqV >= 1, not lgf
 
 let ahexl = lhexl + litH
 let abinl = lbinl + litB
@@ -1440,10 +1679,12 @@ end
 
 state armEv, arm, armop, armn, armb, ab
 entail armEv when tSumW
+entail armEv when tAddW
 entail armEv when tXorW, not aE
 entail arm when armEv
 entail arm when larm, not armEv, not start, larmn <= ARM - 1
 entail armop = 1 when tSumW
+entail armop = 3 when tAddW
 entail armop = 2 when tXorW, not aE
 entail armop = larmop when larm, not armEv
 entail armn = larmn + 1 when larm, not armEv
@@ -1610,6 +1851,9 @@ entail cg when acc10, ci - tl == 11
 # the answer began straight after its `=`
 entail wn when stZero, lnear
 entail wn when lwn, lwP, not barex, not bareb
+state wo
+entail wo when stZero, lrop
+entail wo when lwo, lwP, not barex, not bareb
 let wBusy = acc + barex + bareb + keepW + stZero + zMore
 
 # ─── 7. The answer kept ─────────────────────────────────────────────────────
@@ -1620,10 +1864,256 @@ let wBusy = acc + barex + bareb + keepW + stZero + zMore
 # the next words ask for it in another base.
 
 state okEnd, done, conv, nh
-entail okEnd when term, aE, not start, not stray, ld <= 0, not adead, xbads <= 0, X >= 0
-entail done when okEnd, lhas, lcode + litH + litB + unitEv >= 1
-entail conv when okEnd, not lhas, not unitEv, cnone, not a_inv
+state okEnd0
+entail okEnd0 when term, aE, not start, not stray, ld <= 0, not adead, xbads <= 0, gdead <= 0
+entail okEnd when okEnd0, X >= 0
+
+# ─── 7a. GF(2^n) ────────────────────────────────────────────────────────────
+#
+# An expression that needs the field's polynomial (a product, an inverse, a
+# square root) is kept as an operation in waiting (q...): its value before
+# reduction, and what is to be done with it. It is worked out when it ends, if
+# the field and its polynomial are known by then (gRunA); when the polynomial
+# is named afterwards, as in `0x57 * 0x83 mod 0x11B` (gRunB); or when the
+# field is, as in `multiply 0x57 by 0x83 in GF(2^8)` (gRunC). Read outside a
+# field, a single product or a single sum is kept with the value it would
+# have inside one (qT), and that value replaces the whole-number answer when
+# a field is named.
+let agm = lgm + A_gok + B_gok
+let aefn = lgfn1 + lgfn2
+let ahexish = ahexl + abinl + lgpl + litX
+state gplo, gpo, gnod, isPc
+entail gplo when okEnd, lgpl + litX >= 1, ahexl + abinl <= 0     # powers of x and no number in a base: an answer would have none to be written in
+entail gpo  when okEnd, lgpls, ahexish <= 0                      # a + is XOR only between elements written as such
+entail gnod when okEnd, lgf, agm >= 1
+entail gnod when okEnd, lgonly, not lgf
+# the field's polynomial: one number in a base, or a sum of powers of x; of degree 2 to GW
+entail isPc when okEnd, lgpa, agm + aefn <= 0, X >= 5, X <= 2^(GW + 1) - 1, not lhas, ahexl + abinl >= 1
+entail isPc when okEnd, lgpa, agm + aefn <= 0, X >= 5, X <= 2^(GW + 1) - 1, lgpl + litX >= 1, lgnx <= 0
+# (unannounced, a sum of powers of x is the polynomial if its degree is the field's: an element's is less)
+for k in 2 to GW
+    entail isPc when okEnd, not lgpa, lgf, agm + aefn <= 0, lgpl + litX >= 1, ahexl + abinl <= 0, lgnx <= 0, gn == k, X >= 2^k, X <= 2^(k + 1) - 1
+end
+
+state gE1, gE2, gshA, gshB, gE4, qNewX
+entail gE1 when okEnd, aefn >= 1, ahexl + abinl >= 1
+entail gE2 when okEnd, lgf, agm >= 1, aefn <= 0, lgnx <= 0, ahexl + abinl >= 1
+entail gshA when okEnd, not lgf, gshpNow, ahexl + abinl >= 1
+entail gshB when okEnd, not lgf, lgshp, not fin, ahexl + abinl >= 1
+entail gE4 when okEnd0, not lgf, cq[1] + cq[2] >= 1, lgnch == 1, agm + lgany <= 0, lS >= 0, lS <= 2^(2*GW - 1) - 1, aT >= 0, aT <= 2^(2*GW - 1) - 1, ahexl + abinl >= 1
+# (sums alone need no polynomial, but are reduced by one that is known, or named afterwards)
+state gE5, gE5p
+entail gE5 when okEnd, lgf, agm + aefn <= 0, lgnx <= 0, lhas, ahexl + abinl >= 1, X <= 2^(2*GW - 1) - 1, not isPc
+entail gE5p when gE5, lgpoly >= 5
+state gE6
+entail gE6 when okEnd, not lgf, cq[6], lgnch == 1, agm + lgany <= 0, X <= 2^(2*GW - 1) - 1, ahexl + abinl >= 1
+entail qNewX when gE1 + gE2 + gE5p >= 1, X <= 2^(2*GW - 1) - 1
+# Outside a field `A * B mod M` is a whole-number sum, which this program
+# works out only for M a power of two. The product is kept all the same, and
+# an odd M as a polynomial, in case a field is named after them.
+state gshMa, gshMb, isPm
+entail gshMa when tMod, aE, not lgf, ld <= 0, gshpNow, ahexl + abinl >= 1
+entail gshMb when tMod, aE, not lgf, ld <= 0, lgshp, not fin, ahexl + abinl >= 1
+entail isPm when fin, lmo, not lgf, lqH, lqT, lqNP, lqage <= 12, lN >= 5, lN <= 2^(GW + 1) - 1, lhexm + lbinm >= 1
+let qNewP = qNewX + gshA + gshB + gshMa + gshMb
+let qNew = qNewP + gE4 + gE5 - gE5p + gE6
+
+# A + B, as it would be in a field
+state gps, gpt, gpand[16]
+entail gps = lS when gE4
+entail gpt = aT when gE4
+call bits(gpsb, gps, 16)
+call bits(gptb, gpt, 16)
+for j in 0 to 15
+    entail gpand[j] when gpsb_b[j], gptb_b[j]
+end
+let gxorv = gps + gpt - 2*(sum j in 0 to 15 : 2^j * gpand[j])
+
+state gconf, gxc, gRunA, gRunB, gRunC, gA, gPin, gF1, gF2
+entail gconf when gqV >= 1, lqH, lqT, lqage <= WAIT - 1, qNew <= 0
+entail gxc when gconf, not lqNP
+entail gRunA when qNewX, lgf, lgpoly >= 5
+entail gRunB when isPc, lqH, lgf
+entail gRunC when gconf, lqNP, lgpoly >= 5
+entail gA = X when gRunA
+entail gA = lqM when gRunB + gRunC >= 1
+entail gPin = lgpoly when gRunA + gRunC >= 1
+entail gPin = X when isPc
+entail gPin = lN when isPm
+entail gF1 when gRunA, lgfn1
+entail gF1 when gRunB + gRunC >= 1, lqf1
+entail gF2 when gRunA, lgfn2
+entail gF2 when gRunB + gRunC >= 1, lqf2
+let gRun = gRunA + gRunB + gRunC
+let gFromQ = gRunB + gRunC + gxc
+
+# ── The field's arithmetic, as circuits over the bits of the value and of the
+# polynomial. gt[k] is x^k reduced: each row is the row before it times x,
+# with the polynomial taken off where its degree is reached. Everything else
+# is a choice among those rows: a value reduced is the XOR of the rows its
+# bits choose, a square the XOR of the even rows, a product the carry-less
+# product reduced. The square root is the value squared n - 1 times, and the
+# inverse the product of those squares; each is checked before it is said
+# (the root squared, the inverse multiplied back), so a polynomial that
+# defines no field gives no answer.
+call bits(gab, gA, 2*GW - 1)
+call bits(gpb, gPin, GW + 1)
+state gdn[GW + 1], gfit
+for k in 2 to GW - 1
+    entail gdn[k] when gPin >= 2^k, gPin <= 2^(k + 1) - 1
+end
+entail gdn[GW] when gPin >= 2^GW
+# (a polynomial of another degree than the field named is not this field's)
+entail gfit when gn <= 1
+for k in 2 to GW
+    entail gfit when gn == k, gdn[k]
+end
+
+state gt[2*GW - 1][GW], gg[2*GW - 1]
+entail gt[0][0] when gRun >= 1
+for k in 0 to 2*GW - 3
+    for j in 2 to GW
+        entail gg[k] when gt[k][j-1], gdn[j]
+    end
+    entail gt[k+1][0] when gg[k], gpb_b[0]
+    for j in 1 to GW - 1
+        entail gt[k+1][j] when gt[k][j-1], not gg[k]
+        entail gt[k+1][j] when gt[k][j-1], gg[k], not gpb_b[j]
+        entail gt[k+1][j] when not gt[k][j-1], gg[k], gpb_b[j]
+    end
+end
+
+# {p}_o: the XOR of the rows gt[step*k] chosen by the bits {p}_i[k], k < n
+def gfold(p, n, step)
+    state {p}_a[n][GW], {p}_o[GW]
+    for k in 0 to n-1
+        for j in 0 to GW-1
+            entail {p}_a[k][j] when {p}_i[k], gt[step*k][j]
+        end
+    end
+    for j in 0 to GW-1
+        for r in 1 to n
+            if r - 2*floor(r/2) == 1
+                entail {p}_o[j] when (sum k in 0 to n-1 : {p}_a[k][j]) == r
+            end
+        end
+    end
+end
+
+# the value reduced, and its squares: gr{m} is a^(2^m)
+for k in 0 to 2*GW - 2
+    let gr0_i[k] = gab_b[k]
+end
+call gfold(gr0, 2*GW - 1, 1)
+for m in 1 to GW
+    for q in m-1 to m-1
+        for k in 0 to GW-1
+            let gr{m}_i[k] = gr{q}_o[k]
+        end
+    end
+    call gfold(gr{m}, GW, 2)
+end
+let gV0 = (sum j in 0 to GW-1 : 2^j * gr0_o[j])
+
+# the square root: a^(2^(n-1)), which squared must be a again
+state gsr[GW], gsOK
+for d in 2 to GW
+    for q in d-1 to d-1
+        for j in 0 to GW-1
+            entail gsr[j] when gr{q}_o[j], gdn[d]
+        end
+    end
+    entail gsOK when gF2, gdn[d], (sum j in 0 to GW-1 : 2^j * gr{d}_o[j]) - gV0 == 0
+end
+
+# the inverse: a^(2^n - 2) = a^2 * a^4 * ... * a^(2^(n-1)), which times a must be 1
+for j in 0 to GW-1
+    let gi1_o[j] = gr1_o[j]
+end
+for k in 2 to GW - 1
+    for q in k-1 to k-1
+        call clmul(gic{k}, gi{q}_o, gr{k}_o, GW)
+    end
+    for m in 0 to 2*GW - 2
+        let gi{k}_i[m] = gic{k}_c[m]
+    end
+    call gfold(gi{k}, 2*GW - 1, 1)
+end
+state ginv[GW]
+for d in 2 to GW
+    for q in d-1 to d-1
+        for j in 0 to GW-1
+            entail ginv[j] when gi{q}_o[j], gdn[d]
+        end
+    end
+end
+call clmul(gvc, ginv, gr0_o, GW)
+for m in 0 to 2*GW - 2
+    let gv_i[m] = gvc_c[m]
+end
+call gfold(gv, 2*GW - 1, 1)
+
+state gOK0, gOKi, gOKs, gR, gpset
+entail gOK0 when gRun >= 1, gpb_b[0], gfit, not gF1, not gF2
+entail gOKi when gF1, gpb_b[0], gfit, (sum j in 0 to GW-1 : 2^j * gv_o[j]) == 1
+entail gOKs when gsOK, gpb_b[0], gfit
+entail gR = gV0 when gOK0
+entail gR = (sum j in 0 to GW-1 : 2^j * ginv[j]) when gOKi
+entail gR = (sum j in 0 to GW-1 : 2^j * gsr[j]) when gOKs
+let gOK = gOK0 + gOKi + gOKs
+entail gpset when isPc, gpb_b[0], gfit
+state gpsetM
+entail gpsetM when isPm, gpb_b[0], gfit
+
+# ── what is remembered: the polynomial, the word that announces one, the operation in waiting
+state gpoly, gpword, gparm, gpage, gpa
+entail gpoly = lgpoly when not gpset, not gpsetM
+entail gpoly = X when gpset
+entail gpoly = lN when gpsetM
+if GW >= 8
+    entail gpoly = 283 when tAES, lgpoly <= 0, not gpset, not gpsetM   # the polynomial of AES, where no other is named
+end
+entail gpword when tPolyW
+entail gpword when tMod, lgf
+entail gparm when gpword
+entail gparm when lgparm, not gpword, not gpset, lgpage + term <= ARMP
+entail gpage = lgpage + term when lgparm, not gpword
+entail gpa when gfst, lgparm
+entail gpa when lgpa, not term
+
+state qH, qM, qf1, qf2, qHex, qBin, qage, qT, qNP
+entail qH when qNew >= 1
+entail qH when lqH, qNew <= 0, lqage <= WAIT - 1
+entail qM = X when qNewX
+entail qM = A_G when gshA + gshMa >= 1
+entail qM = lgAlt when gshB + gshMb >= 1
+entail qM = gxorv when gE4
+entail qM = X when gE5, not gE5p
+entail qM = X when gE6
+entail qM = lqM when lqH, qNew <= 0
+entail qage = lqage + 1 when lqH, qNew <= 0
+entail qNP when qNewP >= 1
+entail qNP when lqNP, qNew <= 0
+entail qT when qNew >= 1, not lgf
+entail qT when lqT, qNew <= 0, not gconf
+entail qf1 when qNewP >= 1, lgfn1
+entail qf1 when lqf1, qNew <= 0
+entail qf2 when qNewP >= 1, lgfn2
+entail qf2 when lqf2, qNew <= 0
+entail qHex when qNew >= 1, ahexl >= 1
+entail qHex when lqHex, qNew <= 0
+entail qBin when qNew >= 1, abinl >= 1, ahexl <= 0
+entail qBin when lqBin, qNew <= 0
+
+state nhG, nhX
+entail nhG when gOK >= 1, not wBusy
+entail nhX when gxc, not wBusy
+
+entail done when okEnd, lhas, lcode + litH + litB + unitEv >= 1, gnod + gplo + gpo + isPc + gE5p <= 0
+entail conv when okEnd, not lhas, not unitEv, cnone, not a_inv, aefn + isPc <= 0
 entail nh when done + conv >= 1, not wBusy
+entail nh when nhG
+entail nh when nhX
 
 # a decimal point: the number before it was not whole
 state ptn, fracBad
@@ -1633,12 +2123,14 @@ entail fracBad when lptn, isD
 state kept
 # (an answer begun with a bare letter is no number start, but it is the answer: the offer ends there too)
 # (so does a bare letter that is not the answer's: the model is writing some other number)
-entail kept when lcHave, not nh, not start, not fracBad, not acc, not hcStart, lage <= LIMIT - 1
+entail kept when lcHave, not nh, not start, not fracBad, not acc, not hcStart, lage <= LIMIT - 1, not gconf
 
 state cHave, cR, cHexl, cBinl, cNeed, cConv, cS16, cS2, cOK, age, near, cW2
 entail cHave when nh
 entail cHave when kept
-entail cR = X when nh
+entail cR = X when nh, not nhG, not nhX
+entail cR = gR when nhG
+entail cR = lqM when nhX
 entail cR = lcR when not nh
 entail age = lage + 1 when kept
 
@@ -1691,14 +2183,19 @@ entail ws when lws, not fa, acc + keepW >= 1
 
 # what the expression held: its numbers' base, and a list without one hexadecimal item is not offered
 state nhHex, nhBin, nhList
-entail nhHex when nh, ahexl >= 1
-entail nhBin when nh, abinl >= 1, ahexl <= 0
-entail nhList when nh, lisl, ahexl <= 0
+entail nhHex when nh, ahexl >= 1, gFromQ <= 0
+entail nhHex when nh, lqHex, gFromQ >= 1
+entail nhBin when nh, abinl >= 1, ahexl <= 0, gFromQ <= 0
+entail nhBin when nh, lqBin, gFromQ >= 1
+entail nhList when nh, lisl, ahexl + abinl <= 0, gFromQ <= 0
 entail cHexl when nhHex
 entail cHexl when kept, lcHexl
 entail cBinl when nhBin
 entail cBinl when kept, lcBinl
 entail cW2 when nh, lisl
+# (and so has an element of a field of more than 16: 0x08, which a model will not leave at 0x8)
+entail cW2 when nhG, gn >= 5
+entail cW2 when nhX, gn >= 5
 entail cW2 when kept, lcW2
 entail cConv when nh, conv
 entail cConv when kept, lcConv
@@ -1724,6 +2221,8 @@ entail tb10 when tbEv10
 entail tb10 when ltb10, not tbEv
 
 entail cOK when nh, done, not nhList
+entail cOK when nhG
+entail cOK when nhX
 entail cOK when kept, lcOK
 entail cOK when kept, lcConv, not lcOK, tbEv16, not lcS16, lage <= 1
 entail cOK when kept, lcConv, not lcOK, tbEv2, not lcS2, lage <= 1
@@ -1731,6 +2230,20 @@ entail cOK when kept, lcConv, not lcOK, tbEv10, lcS16 + lcS2 >= 1, lage <= 1
 
 entail near when nh, tEq
 entail near when kept, lnear, tGap
+# A field's answer is not one a model knows by sight, so one that opens a reply is asked for as
+# one after an `=` is: the model's own first digit there is a guess.
+state cG
+entail cG when nhG
+entail cG when nhX
+entail cG when kept, lcG
+entail near when kept, lcG, tTE
+entail near when kept, lcG, tNL, lTE, not tTE
+# rop: nothing of the reply has been written but a mark (`**`, a backtick). A 0x there starts the
+# answer, and after it the digit is asked for however little the model thinks of it (ASK_OPEN).
+state rop
+entail rop when kept, lcG, tTE
+entail rop when kept, lcG, tNL, lTE, not tTE
+entail rop when kept, lrop, tGap
 
 state bit
 entail bit when lbit + tXorW + tBitW >= 1
@@ -1825,14 +2338,20 @@ end
 state fn, ff, on
 entail fn when wait, not e2, near
 entail ff when wait, not e2, not near
-entail fn when barex, lwn
-entail ff when barex, not lwn
+# (a field's element that is to have two digits starts with its 0, not with its one digit)
+state padG
+entail padG when barex, lw2, lcG, cR <= 15
+state fo
+entail fo when barex, lwo, not padG
+entail fn when barex, lwn, not padG, not lwo
+entail ff when barex, not lwn, not padG
 entail on when wOn, not barex
 
-state dv[16], o1n[16], o1f[16], o[16], os[16]
+state dv[16], o1n[16], o1f[16], o[16], os[16], o1p[16]
 for v in 0 to 15
     entail dv[v] when dsay == v
     entail o1n[v] when fn, dv[v]
+    entail o1p[v] when fo, dv[v]
     entail o1f[v] when ff, dv[v]
     entail o[v] when on, dv[v]
     entail os[v] when on, ws, dv[v]
@@ -1846,9 +2365,17 @@ entail wPx when wP, le16
 entail z0n when wait, e16 + e2 >= 1, near
 entail z0f when wait, e16 + e2 >= 1, not near
 entail wPb when wP, le2
-entail wPn when wP, le16, wn
-entail wPf when wP, le16, not wn
+# (not where a field's element is to start with a 0: the x then stands alone)
+state padH
+entail padH when wP, w2, lcG, cR <= 15
+entail wPn when wP, le16, wn, not padH
+# (wPp: where a field's element opens a reply, the tokens of an x and one or two letters at ASK_OPEN)
+state wPp
+entail wPp when wP, le16, wo, not padH
+entail wPf when wP, le16, not wn, not padH
 entail padO when barex, lw2, not g16[1]
+state padP
+entail padP when padO, lwo
 state wDoneH
 entail wDoneH when wDone, cm16
 entail onH when on, s16
@@ -1916,6 +2443,10 @@ carry lcS2 from cS2
 carry lcOK from cOK
 carry lage from age
 carry lnear from near
+carry lTE from tTE
+carry lrop from rop
+carry lwo from wo
+carry lcG from cG
 carry lgo from go
 carry le16 from e16
 carry le2 from e2
@@ -1946,12 +2477,61 @@ carry lws from ws
 carry lpow from pow
 carry lcW2 from cW2
 carry lw2 from w2
+carry lgf from gf
+carry lgcapin from tCapIn
+carry lgn from gn
+carry lgq from gq
+carry lgqn from gqn
+carry lgqv from gqv
+carry lgqc from gqc
+carry lge from ge
+carry lgpoly from gpoly
+carry lxm from xm
+carry lxp from xp
+carry lxb from xb
+carry lxe from xe
+carry lgm from gm
+carry lgnx from gnx
+carry lgfn1 from gfn1
+carry lgfn2 from gfn2
+carry lgpa from gpa
+carry lgpl from gpl
+carry lgpls from gpls
+carry lgtun from gtun
+carry lgparm from gparm
+carry lgpage from gpage
+carry lgfa1 from gfa1
+carry lgfa2 from gfa2
+carry lgfage from gfage
+carry lgfw from gfw
+carry lgpw from gpw
+carry lgpwn from gpwn
+carry lgipA from gipA
+carry lgipB from gipB
+carry lgpc from gpc
+carry lgsq from gsq
+carry lgonly from gonly
+carry lgnch from gnch
+carry lgany from gany
+carry lgshp from gshp
+carry lgAlt from gAlt
+carry lqH from qH
+carry lqM from qM
+carry lqf1 from qf1
+carry lqf2 from qf2
+carry lqHex from qHex
+carry lqBin from qBin
+carry lqage from qage
+carry lqT from qT
+carry lqNP from qNP
 
 # ─── 10. Output ─────────────────────────────────────────────────────────────
 
 # a hexadecimal letter, in the case the text uses
 def letter(v, U, L)
-    state up{U}n, up{U}f, up{U}o, lo{L}n, lo{L}f, lo{L}o, up{U}s, lo{L}s
+    state up{U}n, up{U}f, up{U}o, lo{L}n, lo{L}f, lo{L}o, up{U}s, lo{L}s, up{U}p, lo{L}p
+    entail up{U}p when o1p[v], not low
+    entail lo{L}p when o1p[v], low
     entail up{U}s when os[v], not low
     entail lo{L}s when os[v], low
     entail up{U}n when o1n[v], not low
@@ -1962,6 +2542,8 @@ def letter(v, U, L)
     entail lo{L}o when o[v], low
     if SAY == 1
         emit "{U}" when up{U}n
+        emit "{U}" when up{U}p
+        emit "{L}" when lo{L}p
         emit "{U}" when up{U}f
         emit "{U}" when up{U}o
         emit "{L}" when lo{L}n
@@ -1969,6 +2551,8 @@ def letter(v, U, L)
         emit "{L}" when lo{L}o
     else
         prefer "{U}" at ASK_NEAR when up{U}n
+        prefer "{U}" at ASK_OPEN when up{U}p
+        prefer "{L}" at ASK_OPEN when lo{L}p
         prefer "{U}" at ASK_FAR when up{U}f
         prefer "{U}" at ASK_ON when up{U}o
         prefer "{L}" at ASK_NEAR when lo{L}n
@@ -1985,6 +2569,8 @@ if SAY == 1
     state sayB, sayZ
     entail sayB when nh, done, not nhList, not cNeed
     entail sayB when nh, done, not nhList, cNeed, bit
+    entail sayB when nhG
+    entail sayB when nhX
     entail sayZ when wait, e16 + e2 >= 1
     emit " " when sayB
     emit "0" when sayZ
@@ -1993,6 +2579,7 @@ if SAY == 1
     emit "0" when padO
     for v in 0 to 9
         emit "{v}" when o1n[v]
+        emit "{v}" when o1p[v]
         emit "{v}" when o1f[v]
         emit "{v}" when o[v]
     end
@@ -2037,426 +2624,594 @@ else
     entail oxl_ffff when wPf, dv[15], h2[15], h3[15], low
     prefer "xfff" at ASK_NEAR when oxl_fffn
     prefer "xfff" at ASK_FAR when oxl_ffff
-    state oxu_AAn, oxu_AAf
+    state oxu_AAn, oxu_AAf, oxu_AAp
     entail oxu_AAn when wPn, dv[10], h2[10], not low
     entail oxu_AAf when wPf, dv[10], h2[10], not low
+    entail oxu_AAp when wPp, dv[10], h2[10], not low
     prefer "xAA" at ASK_NEAR when oxu_AAn
     prefer "xAA" at ASK_FAR when oxu_AAf
-    state oxu_ABn, oxu_ABf
+    prefer "xAA" at ASK_OPEN when oxu_AAp
+    state oxu_ABn, oxu_ABf, oxu_ABp
     entail oxu_ABn when wPn, dv[10], h2[11], not low
     entail oxu_ABf when wPf, dv[10], h2[11], not low
+    entail oxu_ABp when wPp, dv[10], h2[11], not low
     prefer "xAB" at ASK_NEAR when oxu_ABn
     prefer "xAB" at ASK_FAR when oxu_ABf
-    state oxu_ACn, oxu_ACf
+    prefer "xAB" at ASK_OPEN when oxu_ABp
+    state oxu_ACn, oxu_ACf, oxu_ACp
     entail oxu_ACn when wPn, dv[10], h2[12], not low
     entail oxu_ACf when wPf, dv[10], h2[12], not low
+    entail oxu_ACp when wPp, dv[10], h2[12], not low
     prefer "xAC" at ASK_NEAR when oxu_ACn
     prefer "xAC" at ASK_FAR when oxu_ACf
-    state oxu_ADn, oxu_ADf
+    prefer "xAC" at ASK_OPEN when oxu_ACp
+    state oxu_ADn, oxu_ADf, oxu_ADp
     entail oxu_ADn when wPn, dv[10], h2[13], not low
     entail oxu_ADf when wPf, dv[10], h2[13], not low
+    entail oxu_ADp when wPp, dv[10], h2[13], not low
     prefer "xAD" at ASK_NEAR when oxu_ADn
     prefer "xAD" at ASK_FAR when oxu_ADf
-    state oxu_AEn, oxu_AEf
+    prefer "xAD" at ASK_OPEN when oxu_ADp
+    state oxu_AEn, oxu_AEf, oxu_AEp
     entail oxu_AEn when wPn, dv[10], h2[14], not low
     entail oxu_AEf when wPf, dv[10], h2[14], not low
+    entail oxu_AEp when wPp, dv[10], h2[14], not low
     prefer "xAE" at ASK_NEAR when oxu_AEn
     prefer "xAE" at ASK_FAR when oxu_AEf
-    state oxu_AFn, oxu_AFf
+    prefer "xAE" at ASK_OPEN when oxu_AEp
+    state oxu_AFn, oxu_AFf, oxu_AFp
     entail oxu_AFn when wPn, dv[10], h2[15], not low
     entail oxu_AFf when wPf, dv[10], h2[15], not low
+    entail oxu_AFp when wPp, dv[10], h2[15], not low
     prefer "xAF" at ASK_NEAR when oxu_AFn
     prefer "xAF" at ASK_FAR when oxu_AFf
-    state oxu_BAn, oxu_BAf
+    prefer "xAF" at ASK_OPEN when oxu_AFp
+    state oxu_BAn, oxu_BAf, oxu_BAp
     entail oxu_BAn when wPn, dv[11], h2[10], not low
     entail oxu_BAf when wPf, dv[11], h2[10], not low
+    entail oxu_BAp when wPp, dv[11], h2[10], not low
     prefer "xBA" at ASK_NEAR when oxu_BAn
     prefer "xBA" at ASK_FAR when oxu_BAf
-    state oxu_BBn, oxu_BBf
+    prefer "xBA" at ASK_OPEN when oxu_BAp
+    state oxu_BBn, oxu_BBf, oxu_BBp
     entail oxu_BBn when wPn, dv[11], h2[11], not low
     entail oxu_BBf when wPf, dv[11], h2[11], not low
+    entail oxu_BBp when wPp, dv[11], h2[11], not low
     prefer "xBB" at ASK_NEAR when oxu_BBn
     prefer "xBB" at ASK_FAR when oxu_BBf
-    state oxu_BCn, oxu_BCf
+    prefer "xBB" at ASK_OPEN when oxu_BBp
+    state oxu_BCn, oxu_BCf, oxu_BCp
     entail oxu_BCn when wPn, dv[11], h2[12], not low
     entail oxu_BCf when wPf, dv[11], h2[12], not low
+    entail oxu_BCp when wPp, dv[11], h2[12], not low
     prefer "xBC" at ASK_NEAR when oxu_BCn
     prefer "xBC" at ASK_FAR when oxu_BCf
-    state oxu_BDn, oxu_BDf
+    prefer "xBC" at ASK_OPEN when oxu_BCp
+    state oxu_BDn, oxu_BDf, oxu_BDp
     entail oxu_BDn when wPn, dv[11], h2[13], not low
     entail oxu_BDf when wPf, dv[11], h2[13], not low
+    entail oxu_BDp when wPp, dv[11], h2[13], not low
     prefer "xBD" at ASK_NEAR when oxu_BDn
     prefer "xBD" at ASK_FAR when oxu_BDf
-    state oxu_BEn, oxu_BEf
+    prefer "xBD" at ASK_OPEN when oxu_BDp
+    state oxu_BEn, oxu_BEf, oxu_BEp
     entail oxu_BEn when wPn, dv[11], h2[14], not low
     entail oxu_BEf when wPf, dv[11], h2[14], not low
+    entail oxu_BEp when wPp, dv[11], h2[14], not low
     prefer "xBE" at ASK_NEAR when oxu_BEn
     prefer "xBE" at ASK_FAR when oxu_BEf
-    state oxu_BFn, oxu_BFf
+    prefer "xBE" at ASK_OPEN when oxu_BEp
+    state oxu_BFn, oxu_BFf, oxu_BFp
     entail oxu_BFn when wPn, dv[11], h2[15], not low
     entail oxu_BFf when wPf, dv[11], h2[15], not low
+    entail oxu_BFp when wPp, dv[11], h2[15], not low
     prefer "xBF" at ASK_NEAR when oxu_BFn
     prefer "xBF" at ASK_FAR when oxu_BFf
-    state oxu_CAn, oxu_CAf
+    prefer "xBF" at ASK_OPEN when oxu_BFp
+    state oxu_CAn, oxu_CAf, oxu_CAp
     entail oxu_CAn when wPn, dv[12], h2[10], not low
     entail oxu_CAf when wPf, dv[12], h2[10], not low
+    entail oxu_CAp when wPp, dv[12], h2[10], not low
     prefer "xCA" at ASK_NEAR when oxu_CAn
     prefer "xCA" at ASK_FAR when oxu_CAf
-    state oxu_CBn, oxu_CBf
+    prefer "xCA" at ASK_OPEN when oxu_CAp
+    state oxu_CBn, oxu_CBf, oxu_CBp
     entail oxu_CBn when wPn, dv[12], h2[11], not low
     entail oxu_CBf when wPf, dv[12], h2[11], not low
+    entail oxu_CBp when wPp, dv[12], h2[11], not low
     prefer "xCB" at ASK_NEAR when oxu_CBn
     prefer "xCB" at ASK_FAR when oxu_CBf
-    state oxu_CCn, oxu_CCf
+    prefer "xCB" at ASK_OPEN when oxu_CBp
+    state oxu_CCn, oxu_CCf, oxu_CCp
     entail oxu_CCn when wPn, dv[12], h2[12], not low
     entail oxu_CCf when wPf, dv[12], h2[12], not low
+    entail oxu_CCp when wPp, dv[12], h2[12], not low
     prefer "xCC" at ASK_NEAR when oxu_CCn
     prefer "xCC" at ASK_FAR when oxu_CCf
-    state oxu_CDn, oxu_CDf
+    prefer "xCC" at ASK_OPEN when oxu_CCp
+    state oxu_CDn, oxu_CDf, oxu_CDp
     entail oxu_CDn when wPn, dv[12], h2[13], not low
     entail oxu_CDf when wPf, dv[12], h2[13], not low
+    entail oxu_CDp when wPp, dv[12], h2[13], not low
     prefer "xCD" at ASK_NEAR when oxu_CDn
     prefer "xCD" at ASK_FAR when oxu_CDf
-    state oxu_CEn, oxu_CEf
+    prefer "xCD" at ASK_OPEN when oxu_CDp
+    state oxu_CEn, oxu_CEf, oxu_CEp
     entail oxu_CEn when wPn, dv[12], h2[14], not low
     entail oxu_CEf when wPf, dv[12], h2[14], not low
+    entail oxu_CEp when wPp, dv[12], h2[14], not low
     prefer "xCE" at ASK_NEAR when oxu_CEn
     prefer "xCE" at ASK_FAR when oxu_CEf
-    state oxu_CFn, oxu_CFf
+    prefer "xCE" at ASK_OPEN when oxu_CEp
+    state oxu_CFn, oxu_CFf, oxu_CFp
     entail oxu_CFn when wPn, dv[12], h2[15], not low
     entail oxu_CFf when wPf, dv[12], h2[15], not low
+    entail oxu_CFp when wPp, dv[12], h2[15], not low
     prefer "xCF" at ASK_NEAR when oxu_CFn
     prefer "xCF" at ASK_FAR when oxu_CFf
-    state oxu_DAn, oxu_DAf
+    prefer "xCF" at ASK_OPEN when oxu_CFp
+    state oxu_DAn, oxu_DAf, oxu_DAp
     entail oxu_DAn when wPn, dv[13], h2[10], not low
     entail oxu_DAf when wPf, dv[13], h2[10], not low
+    entail oxu_DAp when wPp, dv[13], h2[10], not low
     prefer "xDA" at ASK_NEAR when oxu_DAn
     prefer "xDA" at ASK_FAR when oxu_DAf
-    state oxu_DBn, oxu_DBf
+    prefer "xDA" at ASK_OPEN when oxu_DAp
+    state oxu_DBn, oxu_DBf, oxu_DBp
     entail oxu_DBn when wPn, dv[13], h2[11], not low
     entail oxu_DBf when wPf, dv[13], h2[11], not low
+    entail oxu_DBp when wPp, dv[13], h2[11], not low
     prefer "xDB" at ASK_NEAR when oxu_DBn
     prefer "xDB" at ASK_FAR when oxu_DBf
-    state oxu_DCn, oxu_DCf
+    prefer "xDB" at ASK_OPEN when oxu_DBp
+    state oxu_DCn, oxu_DCf, oxu_DCp
     entail oxu_DCn when wPn, dv[13], h2[12], not low
     entail oxu_DCf when wPf, dv[13], h2[12], not low
+    entail oxu_DCp when wPp, dv[13], h2[12], not low
     prefer "xDC" at ASK_NEAR when oxu_DCn
     prefer "xDC" at ASK_FAR when oxu_DCf
-    state oxu_DDn, oxu_DDf
+    prefer "xDC" at ASK_OPEN when oxu_DCp
+    state oxu_DDn, oxu_DDf, oxu_DDp
     entail oxu_DDn when wPn, dv[13], h2[13], not low
     entail oxu_DDf when wPf, dv[13], h2[13], not low
+    entail oxu_DDp when wPp, dv[13], h2[13], not low
     prefer "xDD" at ASK_NEAR when oxu_DDn
     prefer "xDD" at ASK_FAR when oxu_DDf
-    state oxu_DEn, oxu_DEf
+    prefer "xDD" at ASK_OPEN when oxu_DDp
+    state oxu_DEn, oxu_DEf, oxu_DEp
     entail oxu_DEn when wPn, dv[13], h2[14], not low
     entail oxu_DEf when wPf, dv[13], h2[14], not low
+    entail oxu_DEp when wPp, dv[13], h2[14], not low
     prefer "xDE" at ASK_NEAR when oxu_DEn
     prefer "xDE" at ASK_FAR when oxu_DEf
-    state oxu_DFn, oxu_DFf
+    prefer "xDE" at ASK_OPEN when oxu_DEp
+    state oxu_DFn, oxu_DFf, oxu_DFp
     entail oxu_DFn when wPn, dv[13], h2[15], not low
     entail oxu_DFf when wPf, dv[13], h2[15], not low
+    entail oxu_DFp when wPp, dv[13], h2[15], not low
     prefer "xDF" at ASK_NEAR when oxu_DFn
     prefer "xDF" at ASK_FAR when oxu_DFf
-    state oxu_EAn, oxu_EAf
+    prefer "xDF" at ASK_OPEN when oxu_DFp
+    state oxu_EAn, oxu_EAf, oxu_EAp
     entail oxu_EAn when wPn, dv[14], h2[10], not low
     entail oxu_EAf when wPf, dv[14], h2[10], not low
+    entail oxu_EAp when wPp, dv[14], h2[10], not low
     prefer "xEA" at ASK_NEAR when oxu_EAn
     prefer "xEA" at ASK_FAR when oxu_EAf
-    state oxu_EBn, oxu_EBf
+    prefer "xEA" at ASK_OPEN when oxu_EAp
+    state oxu_EBn, oxu_EBf, oxu_EBp
     entail oxu_EBn when wPn, dv[14], h2[11], not low
     entail oxu_EBf when wPf, dv[14], h2[11], not low
+    entail oxu_EBp when wPp, dv[14], h2[11], not low
     prefer "xEB" at ASK_NEAR when oxu_EBn
     prefer "xEB" at ASK_FAR when oxu_EBf
-    state oxu_ECn, oxu_ECf
+    prefer "xEB" at ASK_OPEN when oxu_EBp
+    state oxu_ECn, oxu_ECf, oxu_ECp
     entail oxu_ECn when wPn, dv[14], h2[12], not low
     entail oxu_ECf when wPf, dv[14], h2[12], not low
+    entail oxu_ECp when wPp, dv[14], h2[12], not low
     prefer "xEC" at ASK_NEAR when oxu_ECn
     prefer "xEC" at ASK_FAR when oxu_ECf
-    state oxu_EDn, oxu_EDf
+    prefer "xEC" at ASK_OPEN when oxu_ECp
+    state oxu_EDn, oxu_EDf, oxu_EDp
     entail oxu_EDn when wPn, dv[14], h2[13], not low
     entail oxu_EDf when wPf, dv[14], h2[13], not low
+    entail oxu_EDp when wPp, dv[14], h2[13], not low
     prefer "xED" at ASK_NEAR when oxu_EDn
     prefer "xED" at ASK_FAR when oxu_EDf
-    state oxu_EEn, oxu_EEf
+    prefer "xED" at ASK_OPEN when oxu_EDp
+    state oxu_EEn, oxu_EEf, oxu_EEp
     entail oxu_EEn when wPn, dv[14], h2[14], not low
     entail oxu_EEf when wPf, dv[14], h2[14], not low
+    entail oxu_EEp when wPp, dv[14], h2[14], not low
     prefer "xEE" at ASK_NEAR when oxu_EEn
     prefer "xEE" at ASK_FAR when oxu_EEf
-    state oxu_EFn, oxu_EFf
+    prefer "xEE" at ASK_OPEN when oxu_EEp
+    state oxu_EFn, oxu_EFf, oxu_EFp
     entail oxu_EFn when wPn, dv[14], h2[15], not low
     entail oxu_EFf when wPf, dv[14], h2[15], not low
+    entail oxu_EFp when wPp, dv[14], h2[15], not low
     prefer "xEF" at ASK_NEAR when oxu_EFn
     prefer "xEF" at ASK_FAR when oxu_EFf
-    state oxu_FAn, oxu_FAf
+    prefer "xEF" at ASK_OPEN when oxu_EFp
+    state oxu_FAn, oxu_FAf, oxu_FAp
     entail oxu_FAn when wPn, dv[15], h2[10], not low
     entail oxu_FAf when wPf, dv[15], h2[10], not low
+    entail oxu_FAp when wPp, dv[15], h2[10], not low
     prefer "xFA" at ASK_NEAR when oxu_FAn
     prefer "xFA" at ASK_FAR when oxu_FAf
-    state oxu_FBn, oxu_FBf
+    prefer "xFA" at ASK_OPEN when oxu_FAp
+    state oxu_FBn, oxu_FBf, oxu_FBp
     entail oxu_FBn when wPn, dv[15], h2[11], not low
     entail oxu_FBf when wPf, dv[15], h2[11], not low
+    entail oxu_FBp when wPp, dv[15], h2[11], not low
     prefer "xFB" at ASK_NEAR when oxu_FBn
     prefer "xFB" at ASK_FAR when oxu_FBf
-    state oxu_FCn, oxu_FCf
+    prefer "xFB" at ASK_OPEN when oxu_FBp
+    state oxu_FCn, oxu_FCf, oxu_FCp
     entail oxu_FCn when wPn, dv[15], h2[12], not low
     entail oxu_FCf when wPf, dv[15], h2[12], not low
+    entail oxu_FCp when wPp, dv[15], h2[12], not low
     prefer "xFC" at ASK_NEAR when oxu_FCn
     prefer "xFC" at ASK_FAR when oxu_FCf
-    state oxu_FDn, oxu_FDf
+    prefer "xFC" at ASK_OPEN when oxu_FCp
+    state oxu_FDn, oxu_FDf, oxu_FDp
     entail oxu_FDn when wPn, dv[15], h2[13], not low
     entail oxu_FDf when wPf, dv[15], h2[13], not low
+    entail oxu_FDp when wPp, dv[15], h2[13], not low
     prefer "xFD" at ASK_NEAR when oxu_FDn
     prefer "xFD" at ASK_FAR when oxu_FDf
-    state oxu_FEn, oxu_FEf
+    prefer "xFD" at ASK_OPEN when oxu_FDp
+    state oxu_FEn, oxu_FEf, oxu_FEp
     entail oxu_FEn when wPn, dv[15], h2[14], not low
     entail oxu_FEf when wPf, dv[15], h2[14], not low
+    entail oxu_FEp when wPp, dv[15], h2[14], not low
     prefer "xFE" at ASK_NEAR when oxu_FEn
     prefer "xFE" at ASK_FAR when oxu_FEf
-    state oxu_FFn, oxu_FFf
+    prefer "xFE" at ASK_OPEN when oxu_FEp
+    state oxu_FFn, oxu_FFf, oxu_FFp
     entail oxu_FFn when wPn, dv[15], h2[15], not low
     entail oxu_FFf when wPf, dv[15], h2[15], not low
+    entail oxu_FFp when wPp, dv[15], h2[15], not low
     prefer "xFF" at ASK_NEAR when oxu_FFn
     prefer "xFF" at ASK_FAR when oxu_FFf
-    state oxl_aan, oxl_aaf
+    prefer "xFF" at ASK_OPEN when oxu_FFp
+    state oxl_aan, oxl_aaf, oxl_aap
     entail oxl_aan when wPn, dv[10], h2[10], low
     entail oxl_aaf when wPf, dv[10], h2[10], low
+    entail oxl_aap when wPp, dv[10], h2[10], low
     prefer "xaa" at ASK_NEAR when oxl_aan
     prefer "xaa" at ASK_FAR when oxl_aaf
-    state oxl_abn, oxl_abf
+    prefer "xaa" at ASK_OPEN when oxl_aap
+    state oxl_abn, oxl_abf, oxl_abp
     entail oxl_abn when wPn, dv[10], h2[11], low
     entail oxl_abf when wPf, dv[10], h2[11], low
+    entail oxl_abp when wPp, dv[10], h2[11], low
     prefer "xab" at ASK_NEAR when oxl_abn
     prefer "xab" at ASK_FAR when oxl_abf
-    state oxl_acn, oxl_acf
+    prefer "xab" at ASK_OPEN when oxl_abp
+    state oxl_acn, oxl_acf, oxl_acp
     entail oxl_acn when wPn, dv[10], h2[12], low
     entail oxl_acf when wPf, dv[10], h2[12], low
+    entail oxl_acp when wPp, dv[10], h2[12], low
     prefer "xac" at ASK_NEAR when oxl_acn
     prefer "xac" at ASK_FAR when oxl_acf
-    state oxl_adn, oxl_adf
+    prefer "xac" at ASK_OPEN when oxl_acp
+    state oxl_adn, oxl_adf, oxl_adp
     entail oxl_adn when wPn, dv[10], h2[13], low
     entail oxl_adf when wPf, dv[10], h2[13], low
+    entail oxl_adp when wPp, dv[10], h2[13], low
     prefer "xad" at ASK_NEAR when oxl_adn
     prefer "xad" at ASK_FAR when oxl_adf
-    state oxl_aen, oxl_aef
+    prefer "xad" at ASK_OPEN when oxl_adp
+    state oxl_aen, oxl_aef, oxl_aep
     entail oxl_aen when wPn, dv[10], h2[14], low
     entail oxl_aef when wPf, dv[10], h2[14], low
+    entail oxl_aep when wPp, dv[10], h2[14], low
     prefer "xae" at ASK_NEAR when oxl_aen
     prefer "xae" at ASK_FAR when oxl_aef
-    state oxl_afn, oxl_aff
+    prefer "xae" at ASK_OPEN when oxl_aep
+    state oxl_afn, oxl_aff, oxl_afp
     entail oxl_afn when wPn, dv[10], h2[15], low
     entail oxl_aff when wPf, dv[10], h2[15], low
+    entail oxl_afp when wPp, dv[10], h2[15], low
     prefer "xaf" at ASK_NEAR when oxl_afn
     prefer "xaf" at ASK_FAR when oxl_aff
-    state oxl_ban, oxl_baf
+    prefer "xaf" at ASK_OPEN when oxl_afp
+    state oxl_ban, oxl_baf, oxl_bap
     entail oxl_ban when wPn, dv[11], h2[10], low
     entail oxl_baf when wPf, dv[11], h2[10], low
+    entail oxl_bap when wPp, dv[11], h2[10], low
     prefer "xba" at ASK_NEAR when oxl_ban
     prefer "xba" at ASK_FAR when oxl_baf
-    state oxl_bbn, oxl_bbf
+    prefer "xba" at ASK_OPEN when oxl_bap
+    state oxl_bbn, oxl_bbf, oxl_bbp
     entail oxl_bbn when wPn, dv[11], h2[11], low
     entail oxl_bbf when wPf, dv[11], h2[11], low
+    entail oxl_bbp when wPp, dv[11], h2[11], low
     prefer "xbb" at ASK_NEAR when oxl_bbn
     prefer "xbb" at ASK_FAR when oxl_bbf
-    state oxl_bcn, oxl_bcf
+    prefer "xbb" at ASK_OPEN when oxl_bbp
+    state oxl_bcn, oxl_bcf, oxl_bcp
     entail oxl_bcn when wPn, dv[11], h2[12], low
     entail oxl_bcf when wPf, dv[11], h2[12], low
+    entail oxl_bcp when wPp, dv[11], h2[12], low
     prefer "xbc" at ASK_NEAR when oxl_bcn
     prefer "xbc" at ASK_FAR when oxl_bcf
-    state oxl_bdn, oxl_bdf
+    prefer "xbc" at ASK_OPEN when oxl_bcp
+    state oxl_bdn, oxl_bdf, oxl_bdp
     entail oxl_bdn when wPn, dv[11], h2[13], low
     entail oxl_bdf when wPf, dv[11], h2[13], low
+    entail oxl_bdp when wPp, dv[11], h2[13], low
     prefer "xbd" at ASK_NEAR when oxl_bdn
     prefer "xbd" at ASK_FAR when oxl_bdf
-    state oxl_ben, oxl_bef
+    prefer "xbd" at ASK_OPEN when oxl_bdp
+    state oxl_ben, oxl_bef, oxl_bep
     entail oxl_ben when wPn, dv[11], h2[14], low
     entail oxl_bef when wPf, dv[11], h2[14], low
+    entail oxl_bep when wPp, dv[11], h2[14], low
     prefer "xbe" at ASK_NEAR when oxl_ben
     prefer "xbe" at ASK_FAR when oxl_bef
-    state oxl_bfn, oxl_bff
+    prefer "xbe" at ASK_OPEN when oxl_bep
+    state oxl_bfn, oxl_bff, oxl_bfp
     entail oxl_bfn when wPn, dv[11], h2[15], low
     entail oxl_bff when wPf, dv[11], h2[15], low
+    entail oxl_bfp when wPp, dv[11], h2[15], low
     prefer "xbf" at ASK_NEAR when oxl_bfn
     prefer "xbf" at ASK_FAR when oxl_bff
-    state oxl_can, oxl_caf
+    prefer "xbf" at ASK_OPEN when oxl_bfp
+    state oxl_can, oxl_caf, oxl_cap
     entail oxl_can when wPn, dv[12], h2[10], low
     entail oxl_caf when wPf, dv[12], h2[10], low
+    entail oxl_cap when wPp, dv[12], h2[10], low
     prefer "xca" at ASK_NEAR when oxl_can
     prefer "xca" at ASK_FAR when oxl_caf
-    state oxl_cbn, oxl_cbf
+    prefer "xca" at ASK_OPEN when oxl_cap
+    state oxl_cbn, oxl_cbf, oxl_cbp
     entail oxl_cbn when wPn, dv[12], h2[11], low
     entail oxl_cbf when wPf, dv[12], h2[11], low
+    entail oxl_cbp when wPp, dv[12], h2[11], low
     prefer "xcb" at ASK_NEAR when oxl_cbn
     prefer "xcb" at ASK_FAR when oxl_cbf
-    state oxl_ccn, oxl_ccf
+    prefer "xcb" at ASK_OPEN when oxl_cbp
+    state oxl_ccn, oxl_ccf, oxl_ccp
     entail oxl_ccn when wPn, dv[12], h2[12], low
     entail oxl_ccf when wPf, dv[12], h2[12], low
+    entail oxl_ccp when wPp, dv[12], h2[12], low
     prefer "xcc" at ASK_NEAR when oxl_ccn
     prefer "xcc" at ASK_FAR when oxl_ccf
-    state oxl_cdn, oxl_cdf
+    prefer "xcc" at ASK_OPEN when oxl_ccp
+    state oxl_cdn, oxl_cdf, oxl_cdp
     entail oxl_cdn when wPn, dv[12], h2[13], low
     entail oxl_cdf when wPf, dv[12], h2[13], low
+    entail oxl_cdp when wPp, dv[12], h2[13], low
     prefer "xcd" at ASK_NEAR when oxl_cdn
     prefer "xcd" at ASK_FAR when oxl_cdf
-    state oxl_cen, oxl_cef
+    prefer "xcd" at ASK_OPEN when oxl_cdp
+    state oxl_cen, oxl_cef, oxl_cep
     entail oxl_cen when wPn, dv[12], h2[14], low
     entail oxl_cef when wPf, dv[12], h2[14], low
+    entail oxl_cep when wPp, dv[12], h2[14], low
     prefer "xce" at ASK_NEAR when oxl_cen
     prefer "xce" at ASK_FAR when oxl_cef
-    state oxl_cfn, oxl_cff
+    prefer "xce" at ASK_OPEN when oxl_cep
+    state oxl_cfn, oxl_cff, oxl_cfp
     entail oxl_cfn when wPn, dv[12], h2[15], low
     entail oxl_cff when wPf, dv[12], h2[15], low
+    entail oxl_cfp when wPp, dv[12], h2[15], low
     prefer "xcf" at ASK_NEAR when oxl_cfn
     prefer "xcf" at ASK_FAR when oxl_cff
-    state oxl_dan, oxl_daf
+    prefer "xcf" at ASK_OPEN when oxl_cfp
+    state oxl_dan, oxl_daf, oxl_dap
     entail oxl_dan when wPn, dv[13], h2[10], low
     entail oxl_daf when wPf, dv[13], h2[10], low
+    entail oxl_dap when wPp, dv[13], h2[10], low
     prefer "xda" at ASK_NEAR when oxl_dan
     prefer "xda" at ASK_FAR when oxl_daf
-    state oxl_dbn, oxl_dbf
+    prefer "xda" at ASK_OPEN when oxl_dap
+    state oxl_dbn, oxl_dbf, oxl_dbp
     entail oxl_dbn when wPn, dv[13], h2[11], low
     entail oxl_dbf when wPf, dv[13], h2[11], low
+    entail oxl_dbp when wPp, dv[13], h2[11], low
     prefer "xdb" at ASK_NEAR when oxl_dbn
     prefer "xdb" at ASK_FAR when oxl_dbf
-    state oxl_dcn, oxl_dcf
+    prefer "xdb" at ASK_OPEN when oxl_dbp
+    state oxl_dcn, oxl_dcf, oxl_dcp
     entail oxl_dcn when wPn, dv[13], h2[12], low
     entail oxl_dcf when wPf, dv[13], h2[12], low
+    entail oxl_dcp when wPp, dv[13], h2[12], low
     prefer "xdc" at ASK_NEAR when oxl_dcn
     prefer "xdc" at ASK_FAR when oxl_dcf
-    state oxl_ddn, oxl_ddf
+    prefer "xdc" at ASK_OPEN when oxl_dcp
+    state oxl_ddn, oxl_ddf, oxl_ddp
     entail oxl_ddn when wPn, dv[13], h2[13], low
     entail oxl_ddf when wPf, dv[13], h2[13], low
+    entail oxl_ddp when wPp, dv[13], h2[13], low
     prefer "xdd" at ASK_NEAR when oxl_ddn
     prefer "xdd" at ASK_FAR when oxl_ddf
-    state oxl_den, oxl_def
+    prefer "xdd" at ASK_OPEN when oxl_ddp
+    state oxl_den, oxl_def, oxl_dep
     entail oxl_den when wPn, dv[13], h2[14], low
     entail oxl_def when wPf, dv[13], h2[14], low
+    entail oxl_dep when wPp, dv[13], h2[14], low
     prefer "xde" at ASK_NEAR when oxl_den
     prefer "xde" at ASK_FAR when oxl_def
-    state oxl_dfn, oxl_dff
+    prefer "xde" at ASK_OPEN when oxl_dep
+    state oxl_dfn, oxl_dff, oxl_dfp
     entail oxl_dfn when wPn, dv[13], h2[15], low
     entail oxl_dff when wPf, dv[13], h2[15], low
+    entail oxl_dfp when wPp, dv[13], h2[15], low
     prefer "xdf" at ASK_NEAR when oxl_dfn
     prefer "xdf" at ASK_FAR when oxl_dff
-    state oxl_ean, oxl_eaf
+    prefer "xdf" at ASK_OPEN when oxl_dfp
+    state oxl_ean, oxl_eaf, oxl_eap
     entail oxl_ean when wPn, dv[14], h2[10], low
     entail oxl_eaf when wPf, dv[14], h2[10], low
+    entail oxl_eap when wPp, dv[14], h2[10], low
     prefer "xea" at ASK_NEAR when oxl_ean
     prefer "xea" at ASK_FAR when oxl_eaf
-    state oxl_ebn, oxl_ebf
+    prefer "xea" at ASK_OPEN when oxl_eap
+    state oxl_ebn, oxl_ebf, oxl_ebp
     entail oxl_ebn when wPn, dv[14], h2[11], low
     entail oxl_ebf when wPf, dv[14], h2[11], low
+    entail oxl_ebp when wPp, dv[14], h2[11], low
     prefer "xeb" at ASK_NEAR when oxl_ebn
     prefer "xeb" at ASK_FAR when oxl_ebf
-    state oxl_ecn, oxl_ecf
+    prefer "xeb" at ASK_OPEN when oxl_ebp
+    state oxl_ecn, oxl_ecf, oxl_ecp
     entail oxl_ecn when wPn, dv[14], h2[12], low
     entail oxl_ecf when wPf, dv[14], h2[12], low
+    entail oxl_ecp when wPp, dv[14], h2[12], low
     prefer "xec" at ASK_NEAR when oxl_ecn
     prefer "xec" at ASK_FAR when oxl_ecf
-    state oxl_edn, oxl_edf
+    prefer "xec" at ASK_OPEN when oxl_ecp
+    state oxl_edn, oxl_edf, oxl_edp
     entail oxl_edn when wPn, dv[14], h2[13], low
     entail oxl_edf when wPf, dv[14], h2[13], low
+    entail oxl_edp when wPp, dv[14], h2[13], low
     prefer "xed" at ASK_NEAR when oxl_edn
     prefer "xed" at ASK_FAR when oxl_edf
-    state oxl_een, oxl_eef
+    prefer "xed" at ASK_OPEN when oxl_edp
+    state oxl_een, oxl_eef, oxl_eep
     entail oxl_een when wPn, dv[14], h2[14], low
     entail oxl_eef when wPf, dv[14], h2[14], low
+    entail oxl_eep when wPp, dv[14], h2[14], low
     prefer "xee" at ASK_NEAR when oxl_een
     prefer "xee" at ASK_FAR when oxl_eef
-    state oxl_efn, oxl_eff
+    prefer "xee" at ASK_OPEN when oxl_eep
+    state oxl_efn, oxl_eff, oxl_efp
     entail oxl_efn when wPn, dv[14], h2[15], low
     entail oxl_eff when wPf, dv[14], h2[15], low
+    entail oxl_efp when wPp, dv[14], h2[15], low
     prefer "xef" at ASK_NEAR when oxl_efn
     prefer "xef" at ASK_FAR when oxl_eff
-    state oxl_fan, oxl_faf
+    prefer "xef" at ASK_OPEN when oxl_efp
+    state oxl_fan, oxl_faf, oxl_fap
     entail oxl_fan when wPn, dv[15], h2[10], low
     entail oxl_faf when wPf, dv[15], h2[10], low
+    entail oxl_fap when wPp, dv[15], h2[10], low
     prefer "xfa" at ASK_NEAR when oxl_fan
     prefer "xfa" at ASK_FAR when oxl_faf
-    state oxl_fbn, oxl_fbf
+    prefer "xfa" at ASK_OPEN when oxl_fap
+    state oxl_fbn, oxl_fbf, oxl_fbp
     entail oxl_fbn when wPn, dv[15], h2[11], low
     entail oxl_fbf when wPf, dv[15], h2[11], low
+    entail oxl_fbp when wPp, dv[15], h2[11], low
     prefer "xfb" at ASK_NEAR when oxl_fbn
     prefer "xfb" at ASK_FAR when oxl_fbf
-    state oxl_fcn, oxl_fcf
+    prefer "xfb" at ASK_OPEN when oxl_fbp
+    state oxl_fcn, oxl_fcf, oxl_fcp
     entail oxl_fcn when wPn, dv[15], h2[12], low
     entail oxl_fcf when wPf, dv[15], h2[12], low
+    entail oxl_fcp when wPp, dv[15], h2[12], low
     prefer "xfc" at ASK_NEAR when oxl_fcn
     prefer "xfc" at ASK_FAR when oxl_fcf
-    state oxl_fdn, oxl_fdf
+    prefer "xfc" at ASK_OPEN when oxl_fcp
+    state oxl_fdn, oxl_fdf, oxl_fdp
     entail oxl_fdn when wPn, dv[15], h2[13], low
     entail oxl_fdf when wPf, dv[15], h2[13], low
+    entail oxl_fdp when wPp, dv[15], h2[13], low
     prefer "xfd" at ASK_NEAR when oxl_fdn
     prefer "xfd" at ASK_FAR when oxl_fdf
-    state oxl_fen, oxl_fef
+    prefer "xfd" at ASK_OPEN when oxl_fdp
+    state oxl_fen, oxl_fef, oxl_fep
     entail oxl_fen when wPn, dv[15], h2[14], low
     entail oxl_fef when wPf, dv[15], h2[14], low
+    entail oxl_fep when wPp, dv[15], h2[14], low
     prefer "xfe" at ASK_NEAR when oxl_fen
     prefer "xfe" at ASK_FAR when oxl_fef
-    state oxl_ffn, oxl_fff
+    prefer "xfe" at ASK_OPEN when oxl_fep
+    state oxl_ffn, oxl_fff, oxl_ffp
     entail oxl_ffn when wPn, dv[15], h2[15], low
     entail oxl_fff when wPf, dv[15], h2[15], low
+    entail oxl_ffp when wPp, dv[15], h2[15], low
     prefer "xff" at ASK_NEAR when oxl_ffn
     prefer "xff" at ASK_FAR when oxl_fff
-    state oxu_An, oxu_Af
+    prefer "xff" at ASK_OPEN when oxl_ffp
+    state oxu_An, oxu_Af, oxu_Ap
     entail oxu_An when wPn, dv[10], not low
     entail oxu_Af when wPf, dv[10], not low
+    entail oxu_Ap when wPp, dv[10], not low
     prefer "xA" at ASK_NEAR when oxu_An
     prefer "xA" at ASK_FAR when oxu_Af
-    state oxu_Bn, oxu_Bf
+    prefer "xA" at ASK_OPEN when oxu_Ap
+    state oxu_Bn, oxu_Bf, oxu_Bp
     entail oxu_Bn when wPn, dv[11], not low
     entail oxu_Bf when wPf, dv[11], not low
+    entail oxu_Bp when wPp, dv[11], not low
     prefer "xB" at ASK_NEAR when oxu_Bn
     prefer "xB" at ASK_FAR when oxu_Bf
-    state oxu_Cn, oxu_Cf
+    prefer "xB" at ASK_OPEN when oxu_Bp
+    state oxu_Cn, oxu_Cf, oxu_Cp
     entail oxu_Cn when wPn, dv[12], not low
     entail oxu_Cf when wPf, dv[12], not low
+    entail oxu_Cp when wPp, dv[12], not low
     prefer "xC" at ASK_NEAR when oxu_Cn
     prefer "xC" at ASK_FAR when oxu_Cf
-    state oxu_Dn, oxu_Df
+    prefer "xC" at ASK_OPEN when oxu_Cp
+    state oxu_Dn, oxu_Df, oxu_Dp
     entail oxu_Dn when wPn, dv[13], not low
     entail oxu_Df when wPf, dv[13], not low
+    entail oxu_Dp when wPp, dv[13], not low
     prefer "xD" at ASK_NEAR when oxu_Dn
     prefer "xD" at ASK_FAR when oxu_Df
-    state oxu_En, oxu_Ef
+    prefer "xD" at ASK_OPEN when oxu_Dp
+    state oxu_En, oxu_Ef, oxu_Ep
     entail oxu_En when wPn, dv[14], not low
     entail oxu_Ef when wPf, dv[14], not low
+    entail oxu_Ep when wPp, dv[14], not low
     prefer "xE" at ASK_NEAR when oxu_En
     prefer "xE" at ASK_FAR when oxu_Ef
-    state oxu_Fn, oxu_Ff
+    prefer "xE" at ASK_OPEN when oxu_Ep
+    state oxu_Fn, oxu_Ff, oxu_Fp
     entail oxu_Fn when wPn, dv[15], not low
     entail oxu_Ff when wPf, dv[15], not low
+    entail oxu_Fp when wPp, dv[15], not low
     prefer "xF" at ASK_NEAR when oxu_Fn
     prefer "xF" at ASK_FAR when oxu_Ff
-    state oxl_an, oxl_af
+    prefer "xF" at ASK_OPEN when oxu_Fp
+    state oxl_an, oxl_af, oxl_ap
     entail oxl_an when wPn, dv[10], low
     entail oxl_af when wPf, dv[10], low
+    entail oxl_ap when wPp, dv[10], low
     prefer "xa" at ASK_NEAR when oxl_an
     prefer "xa" at ASK_FAR when oxl_af
-    state oxl_bn, oxl_bf
+    prefer "xa" at ASK_OPEN when oxl_ap
+    state oxl_bn, oxl_bf, oxl_bp
     entail oxl_bn when wPn, dv[11], low
     entail oxl_bf when wPf, dv[11], low
+    entail oxl_bp when wPp, dv[11], low
     prefer "xb" at ASK_NEAR when oxl_bn
     prefer "xb" at ASK_FAR when oxl_bf
-    state oxl_cn, oxl_cf
+    prefer "xb" at ASK_OPEN when oxl_bp
+    state oxl_cn, oxl_cf, oxl_cp
     entail oxl_cn when wPn, dv[12], low
     entail oxl_cf when wPf, dv[12], low
+    entail oxl_cp when wPp, dv[12], low
     prefer "xc" at ASK_NEAR when oxl_cn
     prefer "xc" at ASK_FAR when oxl_cf
-    state oxl_dn, oxl_df
+    prefer "xc" at ASK_OPEN when oxl_cp
+    state oxl_dn, oxl_df, oxl_dp
     entail oxl_dn when wPn, dv[13], low
     entail oxl_df when wPf, dv[13], low
+    entail oxl_dp when wPp, dv[13], low
     prefer "xd" at ASK_NEAR when oxl_dn
     prefer "xd" at ASK_FAR when oxl_df
-    state oxl_en, oxl_ef
+    prefer "xd" at ASK_OPEN when oxl_dp
+    state oxl_en, oxl_ef, oxl_ep
     entail oxl_en when wPn, dv[14], low
     entail oxl_ef when wPf, dv[14], low
+    entail oxl_ep when wPp, dv[14], low
     prefer "xe" at ASK_NEAR when oxl_en
     prefer "xe" at ASK_FAR when oxl_ef
-    state oxl_fn, oxl_ff
+    prefer "xe" at ASK_OPEN when oxl_ep
+    state oxl_fn, oxl_ff, oxl_fp
     entail oxl_fn when wPn, dv[15], low
     entail oxl_ff when wPf, dv[15], low
+    entail oxl_fp when wPp, dv[15], low
     prefer "xf" at ASK_NEAR when oxl_fn
     prefer "xf" at ASK_FAR when oxl_ff
+    prefer "xf" at ASK_OPEN when oxl_fp
     # <<< hex prefix offers
     prefer "x" at ASK_X when wPx
     prefer "b" at ASK_X when wPb
@@ -3612,6 +4367,7 @@ else
     # <<< hex run offers
     for v in 0 to 9
         prefer "{v}" at ASK_NEAR when o1n[v]
+        prefer "{v}" at ASK_OPEN when o1p[v]
         prefer "{v}" at ASK_FAR when o1f[v]
         prefer "{v}" at ASK_ON when o[v]
         prefer "{v}" at ASK_SURE when os[v]
@@ -3623,6 +4379,7 @@ else
     call letter(14, E, e)
     call letter(15, F, f)
     prefer "0" at ASK_NEAR when z0n
+    prefer "0" at ASK_OPEN when padP
     prefer "0" at ASK_ZERO when z0f
     # the answer is complete: no digit follows it
     forbid "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" when wDone

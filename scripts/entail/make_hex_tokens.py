@@ -54,11 +54,15 @@ def offers(found):
         conds.append("not low" if case == "u" else "low")
         if x:
             name = f"ox{case}_{digits}"
-            prefix += [f"    state {name}n, {name}f",
+            # (one or two letters: also where a field's element opens a reply, wPp at ASK_OPEN)
+            opens = len(digits) <= 2
+            prefix += [f"    state {name}n, {name}f" + (f", {name}p" if opens else ""),
                        f"    entail {name}n when wPn, " + ", ".join(conds),
-                       f"    entail {name}f when wPf, " + ", ".join(conds),
-                       f'    prefer "{text}" at ASK_NEAR when {name}n',
+                       f"    entail {name}f when wPf, " + ", ".join(conds)]
+            prefix += [f"    entail {name}p when wPp, " + ", ".join(conds)] if opens else []
+            prefix += [f'    prefer "{text}" at ASK_NEAR when {name}n',
                        f'    prefer "{text}" at ASK_FAR when {name}f']
+            prefix += [f'    prefer "{text}" at ASK_OPEN when {name}p'] if opens else []
         elif len(digits) >= 2:
             name = f"or{case}_{digits}"
             run += [f"    state {name}",
