@@ -177,7 +177,9 @@ public class Int8LinearTests(ITestOutputHelper output)
             double relEmu = Math.Sqrt(errEmu / norm), relRef = Math.Sqrt(errRef / norm);
             output.WriteLine($"{(gemm ? "W8A8 GEMM" : "GEMV")} rows {rows}: against the emulation rel RMS {relEmu:E2}, against the unrounded product {relRef:E2}");
             Assert.True(relEmu < 1e-5, $"rel RMS against the emulation {relEmu:E3}");
-            Assert.True(relRef < (gemm ? 2e-2 : 1e-5), $"rel RMS against the unrounded product {relRef:E3}");
+            // A row's step is its peak / 127, and these rows carry 12x outliers: 3-5% rel RMS
+            // here. A gross check only; the cost on a model is measured by perplexity.
+            Assert.True(relRef < (gemm ? 0.08 : 1e-5), $"rel RMS against the unrounded product {relRef:E3}");
         }
         finally
         {
