@@ -420,6 +420,23 @@ small. The engine runs projections stored at 4 bits as they are stored.
   them. It uses the same quantiser on the same set, so the engine's logits are bit
   for bit those of the compiled container. The managed path still reads the
   originals. `AMQL_GPU_FORMAT_HEAD=1` quantises the head as well (the engine only).
+- **Or an 8-bit head and hyper-connections at load** (opt-in, the engine only):
+  `AMQL_GPU_FORMAT_HEAD=int8` holds a BF16 head as int8 rows (a byte an element,
+  peak / 127 a row), and `AMQL_GPU_FORMAT_HYPER=mxfp8` holds the gated residual's
+  mixes as MXFP8. Qwen4-35B-A3B NVFP4 GPTQ on the 5090, `quantise compare` over
+  4,096 tokens of corpus.txt against the stored model, KV pinned to nvfp4 (a second
+  load in one process without `@kv=` does not get the container's KV format, and
+  differs by KL 0.083 from that alone):
+
+  | | perplexity | KL mean / p95 | top-1 | tg128 (best of 3) |
+  |---|---|---|---|---|
+  | stored (BF16 head and mixes) | 8.799 | 0 | 100% | 210.5 tok/s |
+  | `HEAD=int8` | 8.807 | 0.0003 / 0.0010 | 98.8% | 221.1 tok/s |
+  | `HYPER=mxfp8` | 8.912 | 0.083 / 0.314 | 87.9% | |
+
+  The int8 head is nearly free; the MXFP8 mixes are not (basalt reports ~0.002 for
+  FP8 rows with a scale a row, so a row scale or int8 rows may do better there).
+  `quantise compare` takes `<dir>@head=int8|nvfp4|bf16` and `<dir>@hyper=mxfp8|bf16`.
 - **Decode** decodes FP4 in registers. A lane loads 16 bytes (32 elements) a step,
   and a byte permute turns four elements at a time into f32s: E2M1's magnitudes
   are f32s whose low two bytes are zero. There are no conversion instructions,

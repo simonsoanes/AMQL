@@ -704,24 +704,7 @@ public static class QuantiseContainer
     /// <c>{name}_scale</c> (F32, one a row), as the operand store reads them.</summary>
     public static List<NamedTensorData> Int8Rows(string name, float[] values, int rows, int cols)
     {
-        var codes = new byte[(long)rows * cols];
-        var scales = new float[rows];
-        for (int r = 0; r < rows; r++)
-        {
-            var row = values.AsSpan(r * cols, cols);
-            float peak = 0f;
-            foreach (float v in row)
-            {
-                peak = MathF.Max(peak, MathF.Abs(v));
-            }
-            float scale = peak / 127f;
-            scales[r] = scale;
-            for (int c = 0; c < cols; c++)
-            {
-                float q = scale > 0f ? MathF.Round(row[c] / scale, MidpointRounding.ToEven) : 0f;
-                codes[(long)r * cols + c] = (byte)(sbyte)Math.Clamp(q, -127f, 127f);
-            }
-        }
+        var (codes, scales) = Amql.Safetensors.Int8Rows.Quantize(values, rows, cols);
         var scaleBytes = new byte[rows * 4];
         Buffer.BlockCopy(scales, 0, scaleBytes, 0, scaleBytes.Length);
         return

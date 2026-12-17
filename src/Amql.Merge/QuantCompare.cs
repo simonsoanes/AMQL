@@ -106,6 +106,45 @@ public static class QuantCompare
     private static void Read(string spec, int[] ids, Action<int, float[]> each)
     {
         string saved = GpuEngine.RequestedKvFormat;
+        bool savedHeadFp4 = GpuEngine.QuantiseHead, savedHead8 = GpuEngine.Int8Head, savedHyper8 = GpuEngine.Fp8Hyper;
+        // <dir>@head=int8|nvfp4|bf16 and <dir>@hyper=mxfp8|bf16: the load-time forms of the
+        // output head and the gated residual's mixes (GpuEngine.Int8Head, QuantiseHead, Fp8Hyper).
+        while (true)
+        {
+            // The last tag first, so they may come in any order.
+            var (tag, at) = new[] { "@hyper=", "@head=" }
+                .Select(t => (t, spec.LastIndexOf(t, StringComparison.Ordinal))).MaxBy(p => p.Item2);
+            if (at <= 0)
+            {
+                break;
+            }
+            int end = spec.IndexOf('@', at + tag.Length);
+            if (end < 0)
+            {
+                end = spec.Length;
+            }
+            string form = spec[(at + tag.Length)..end].ToLowerInvariant();
+            spec = spec[..at] + spec[end..];
+            if (tag == "@head=")
+            {
+                (GpuEngine.QuantiseHead, GpuEngine.Int8Head) = form switch
+                {
+                    "int8" => (false, true),
+                    "nvfp4" => (true, false),
+                    "bf16" => (false, false),
+                    _ => throw new MergeException($"unknown head form '{form}': use int8, nvfp4 or bf16"),
+                };
+            }
+            else
+            {
+                GpuEngine.Fp8Hyper = form switch
+                {
+                    "mxfp8" => true,
+                    "bf16" => false,
+                    _ => throw new MergeException($"unknown hyper form '{form}': use mxfp8 or bf16"),
+                };
+            }
+        }
         // <dir>@exact=N keeps the first N positions at f32 in an NVFP4 cache; @exact16=N at FP16.
         int exact = 0;
         bool f16 = false;
@@ -141,6 +180,7 @@ public static class QuantCompare
         finally
         {
             GpuEngine.RequestedKvFormat = saved;
+            (GpuEngine.QuantiseHead, GpuEngine.Int8Head, GpuEngine.Fp8Hyper) = (savedHeadFp4, savedHead8, savedHyper8);
         }
     }
 

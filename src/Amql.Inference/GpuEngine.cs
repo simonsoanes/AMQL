@@ -4128,7 +4128,15 @@ public sealed partial class GpuEngine : IDisposable
     /// <c>AMQL_GPU_FORMAT_HEAD=1</c>.</summary>
     public static GpuWeightFormat WeightFormat { get; set; } = ComputeBudget.GpuWeightFormat;
 
-    public static bool QuantiseHead { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HEAD") is "1";
+    public static bool QuantiseHead { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HEAD") is "1" or "nvfp4";
+
+    /// <summary>The output head as int8 rows at load (<c>AMQL_GPU_FORMAT_HEAD=int8</c>): a byte an
+    /// element and a scale a row, half the BF16 head's read. A head stored in fewer bits keeps its form.</summary>
+    public static bool Int8Head { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HEAD") is "int8";
+
+    /// <summary>The gated residual's mixes (down, up and write gates) as MXFP8 at load
+    /// (<c>AMQL_GPU_FORMAT_HYPER=mxfp8</c>): half the BF16 read of the two reads a layer makes.</summary>
+    public static bool Fp8Hyper { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HYPER") is "mxfp8";
 
     /// <summary>The output head: as stored, or with <see cref="QuantiseHead"/> NVFP4 (in
     /// <see cref="WeightFormat"/> when that quantises, else NVFP4 alone, every other weight
@@ -4137,6 +4145,10 @@ public sealed partial class GpuEngine : IDisposable
     /// format is set inside the build, so a patch or refresh that rebuilds it keeps it.</summary>
     private DeviceMatrix HeadMatrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool linear)
     {
+        if (Int8Head)
+        {
+            return Matrix8(weights, operand, rows, cols, int8: true, project: false, linear: linear);
+        }
         if (!QuantiseHead || WeightFormat != GpuWeightFormat.Fp16)
         {
             return Matrix(weights, operand, rows, cols, project: QuantiseHead, linear: linear);
@@ -4555,6 +4567,37 @@ public sealed partial class GpuEngine : IDisposable
 
     private DeviceMatrix Matrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project = false, bool linear = false) =>
         Leaf(weights, [operand], (e, w) => e.BuildMatrix(w, operand, rows, cols, project, linear));
+
+    /// <summary>A weight quantised at load to 8 bits: int8 rows, or MXFP8. One stored in
+    /// fewer bits than BF16 (4-bit, MXFP8, int8 rows) keeps its form, as does an MXFP8 one
+    /// whose columns do not fill its blocks.</summary>
+    private DeviceMatrix Matrix8(WeightLoader weights, OperandRef operand, int rows, int cols, bool int8, bool project, bool linear) =>
+        Leaf(weights, [operand], (e, w) => e.BuildMatrix8(w, operand, rows, cols, int8, project, linear));
+
+    private DeviceMatrix BuildMatrix8(WeightLoader weights, OperandRef operand, int rows, int cols, bool int8, bool project, bool linear)
+    {
+        if ((!int8 && cols % Mxfp8.BlockElements != 0)
+            || weights.StoredInt8Rows(operand, rows, cols) is not null
+            || weights.StoredMxfp8(operand, rows, cols) is not null
+            || weights.StoredRawFp4(operand) is not null
+            || weights.StoredFp4(operand) is not null)
+        {
+            return BuildMatrix(weights, operand, rows, cols, project, linear);
+        }
+        var key = (operand.ObjectId, operand.TensorName + (int8 ? "#i8" : "#fp8"));
+        if (_matrixCache.TryGetValue(key, out var hit))
+        {
+            return hit;
+        }
+        var values = weights.StoredValues(operand, rows, cols);
+        if (int8)
+        {
+            var (codes, rowScale) = Int8Rows.Quantize(values, rows, cols);
+            return _matrixCache[key] = UploadInt8Rows([(codes, rowScale)], rows, cols);
+        }
+        var fp8 = Mxfp8.Quantize(values, rows, cols);
+        return _matrixCache[key] = UploadMxfp8([(fp8.Elements, fp8.Mxfp8ScaleBytes())], rows, cols);
+    }
 
     private DeviceMatrix BuildMatrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool project, bool linear)
     {

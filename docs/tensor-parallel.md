@@ -417,7 +417,7 @@ computation without changing the plan's geometry (`TpComputation`):
 | positions and rotary settings, the context | the system graph as it opened, after the context extension, hashed; the extension itself is sent and every node opens the container with it (`ContextExtension.AsTrained` when there is none, whatever the node's `--max-context`) | refused: the graph differs |
 | KV format, planned context, sequences | in the plan (as before) | refused: another plan |
 | prefill precision | mirrored with every change (`ExactPrefill`), as before | — |
-| settings that change a node's sums | `AMQE_GEMM_FROM` (`--batch-bf16`), `AMQE_ATTN_ROWS`, `AMQE_SIDE`, `AMQL_ATTENTION_SCRATCH_MB`, `AMQL_RESIDENT_BF16`, `AMQL_GPU_FORMAT`, `AMQL_GPU_FORMAT_HEAD` | refused, naming each with both values |
+| settings that change a node's sums | `AMQE_GEMM_FROM` (`--batch-bf16`), `AMQE_ATTN_ROWS`, `AMQE_SIDE`, `AMQL_ATTENTION_SCRATCH_MB`, `AMQL_RESIDENT_BF16`, `AMQL_GPU_FORMAT`, `AMQL_GPU_FORMAT_HEAD`, `AMQL_GPU_FORMAT_HYPER` | refused, naming each with both values |
 | the weights | the container's identity; a patch's SHA-256 and length | refused: "the weight patch arrived damaged" |
 
 The protocol's magic was then `AMQLTP02` (the second round's is `AMQLTP03`), so a node of the first version refuses the hello ("not a

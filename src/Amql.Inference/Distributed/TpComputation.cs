@@ -25,7 +25,7 @@ public static class TpComputation
     private static readonly string[] NumericVariables =
     [
         "AMQE_ATTN_ROWS", "AMQE_SIDE", "AMQE_GEMM_FROM", "AMQL_ATTENTION_SCRATCH_MB", "AMQL_RESIDENT_BF16",
-        "AMQL_GPU_FORMAT", "AMQL_GPU_FORMAT_HEAD",
+        "AMQL_GPU_FORMAT", "AMQL_GPU_FORMAT_HEAD", "AMQL_GPU_FORMAT_HYPER",
     ];
 
     /// <summary>The settings of this process that change a node's arithmetic, as

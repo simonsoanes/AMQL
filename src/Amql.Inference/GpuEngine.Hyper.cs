@@ -57,6 +57,10 @@ public sealed partial class GpuEngine
         public int Lowrank => Op.Lowrank;
     }
 
+    private DeviceMatrix HyperMatrix(WeightLoader weights, OperandRef operand, int rows, int cols) =>
+        Fp8Hyper ? Matrix8(weights, operand, rows, cols, int8: false, project: true, linear: false)
+                 : Matrix(weights, operand, rows, cols, project: true);
+
     private HyperDevice UploadHyper(WeightLoader weights, HyperConnectionOp op)
     {
         _maxLowrank = Math.Max(_maxLowrank, op.Lowrank);
@@ -66,9 +70,9 @@ public sealed partial class GpuEngine
             NormW = Vector(weights, op.Norm, op.Width),
             NormOff = op.NormWeightOffset,
             NormEps = (float)op.Eps,
-            Down = Matrix(weights, op.Down, op.Lowrank, op.Width, project: true),
-            Up = Matrix(weights, op.Up, op.Width, op.Lowrank, project: true),
-            Inject = op.Inject is { } inj ? Matrix(weights, inj, op.Streams, op.Width, project: true) : null,
+            Down = HyperMatrix(weights, op.Down, op.Lowrank, op.Width),
+            Up = HyperMatrix(weights, op.Up, op.Width, op.Lowrank),
+            Inject = op.Inject is { } inj ? HyperMatrix(weights, inj, op.Streams, op.Width) : null,
         };
     }
 

@@ -227,6 +227,59 @@ public class Fp4EngineTests : IDisposable
         }
     }
 
+    /// <summary><see cref="GpuEngine.Int8Head"/>: the head goes to the device as int8 rows (one
+    /// more int8 matrix than without), and the logits stay those of the BF16 head to its rounding:
+    /// the same pick, every logit within 2% of the largest, through a prompt and steps. With the
+    /// switch back off, the next engine's logits are the stored head's bit for bit.</summary>
+    [Fact]
+    public void An_Int8_Head_At_Load_Keeps_The_Logits_To_Its_Rounding()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string source = Encode(dir, "qwen3_5-gdn");
+        using var container = Vindex3Container.Open(source);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var (ids, _) = ArchZooTests.Golden("qwen3_5-gdn");
+        var prompt = Enumerable.Range(0, 40).Select(i => ids[i % ids.Length]).ToArray();
+
+        (List<float[]> Logits, int Int8) Run(bool int8Head)
+        {
+            bool was = GpuEngine.Int8Head;
+            GpuEngine.Int8Head = int8Head;
+            try
+            {
+                using var gpu = new DecodeSession(plan, store);
+                var outs = new List<float[]> { gpu.Prefill(prompt).FirstRow().ToArray() };
+                Assert.Equal("gpu", gpu.Backend);
+                for (int step = 0; step < 4; step++)
+                {
+                    outs.Add(gpu.Step(Sampler.ArgMax(outs[^1])).FirstRow().ToArray());
+                }
+                return (outs, gpu.DeviceEngine()!.Int8Matrices);
+            }
+            finally
+            {
+                GpuEngine.Int8Head = was;
+            }
+        }
+
+        var stored = Run(false);
+        var int8 = Run(true);
+        var again = Run(false);
+        Assert.Equal(stored.Int8 + 1, int8.Int8);
+        for (int i = 0; i < stored.Logits.Count; i++)
+        {
+            Assert.Equal(Sampler.ArgMax(stored.Logits[i]), Sampler.ArgMax(int8.Logits[i]));
+            AssertClose(stored.Logits[i], int8.Logits[i], $"int8 head, output {i}", 0.02);
+            Assert.Equal(stored.Logits[i], again.Logits[i]);
+        }
+    }
+
     [Theory]
     [InlineData(Fp4Format.Nvfp4)]
     [InlineData(Fp4Format.Mxfp4)]

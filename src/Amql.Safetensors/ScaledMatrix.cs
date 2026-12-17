@@ -413,6 +413,41 @@ public static class Nvfp4
 }
 
 /// <summary>
+/// The int8-row weight codec: each row's scale is its peak / 127, and each
+/// element is rounded to the nearest integer step (ties to even), clamped to
+/// ±127. A byte an element and an f32 scale a row.
+/// </summary>
+public static class Int8Rows
+{
+    public static (byte[] Codes, float[] RowScale) Quantize(ReadOnlySpan<float> values, int rows, int cols)
+    {
+        if (values.Length != (long)rows * cols)
+        {
+            throw new SafetensorsException($"int8 rows need [{rows}, {cols}] values, got {values.Length}");
+        }
+        var codes = new byte[(long)rows * cols];
+        var scales = new float[rows];
+        for (int r = 0; r < rows; r++)
+        {
+            var row = values.Slice(r * cols, cols);
+            float peak = 0f;
+            foreach (float v in row)
+            {
+                peak = MathF.Max(peak, MathF.Abs(v));
+            }
+            float scale = peak / 127f;
+            scales[r] = scale;
+            for (int c = 0; c < cols; c++)
+            {
+                float q = scale > 0f ? MathF.Round(row[c] / scale, MidpointRounding.ToEven) : 0f;
+                codes[(long)r * cols + c] = (byte)(sbyte)Math.Clamp(q, -127f, 127f);
+            }
+        }
+        return (codes, scales);
+    }
+}
+
+/// <summary>
 /// The MXFP8 weight codec (OCP MX, as ModelOpt writes it): E4M3 elements and
 /// one E8M0 scale per 32 columns, the smallest power of two that keeps the
 /// block's peak within E4M3's 448. Used to build test weights; a checkpoint
