@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Amql.Entail;
 using Amql.Hf;
 using Amql.Inference;
@@ -188,6 +189,61 @@ public class EntailAdapterTests
             spoke += said is null ? 0 : 1;
         }
         Assert.True(spoke > 40);
+    }
+
+    /// <summary>A step runs only the neurons whose inputs differ from rest. Every lane has to come
+    /// out as it does when every neuron runs, to the last bit, through sums, prose and a rewind.</summary>
+    [Theory]
+    [InlineData("mathematics")]
+    [InlineData("calendar")]
+    [InlineData("programmer")]
+    public void Running_Only_What_Changed_Leaves_Every_Lane_As_Running_Everything_Does(string name)
+    {
+        using var dir = new TempDir();
+        string source = File.ReadAllText(EntailTests.RepoFile("scripts", "entail", name + ".entail.txt"));
+        var (checkpoint, _) = Partner(dir.Path);
+        EntailSparseAdapter.Write(source, checkpoint, Path.Combine(dir.Path, "sparse"));
+        using var quick = EntailSparseAdapter.Open(Path.Combine(dir.Path, "sparse"), checkpoint);
+        using var all = EntailSparseAdapter.Open(Path.Combine(dir.Path, "sparse"), checkpoint, changesOnly: false);
+        var tokenizer = HfTokenizer.FromModelDir(checkpoint);
+
+        string text = string.Concat(Enumerable.Range(0, 12).Select(i =>
+            $" The sum {i * 37}+{i * 91 + 5}= and 0x{i * 29 + 3:X} ^ 0x{i * 7 + 1:X} = so, in GF(2^8) with polynomial 0x11B, 0x{i * 19 + 2:X} * 0x{i + 3:X} = " +
+            $"and what day of the week was {i + 1} March 20{i + 10}? Nothing here is a sum, only words, for a while."));
+        // (word by word: the partner's tokens are single characters, and it does not have them all)
+        var ids = new List<int>();
+        foreach (Match word in Regex.Matches(text, @" ?\S+"))
+        {
+            try
+            {
+                ids.AddRange(tokenizer.EncodeToIds(word.Value));
+            }
+            catch (TokenizerException)
+            {
+            }
+        }
+        Assert.True(ids.Count > 400);
+        int most = 0, least = int.MaxValue, rewound = -1;
+        for (int t = 0; t < ids.Count; t++)
+        {
+            quick.Step(ids[t]);
+            all.Step(ids[t]);
+            Assert.True(all.Row.SequenceEqual(quick.Row), $"token {t}");
+            Assert.True(all.Outputs.SequenceEqual(quick.Outputs));
+            most = Math.Max(most, quick.NeuronsRun);
+            least = Math.Min(least, quick.NeuronsRun);
+            // Three tokens taken back and read again, once at each such place.
+            if (t % 97 == 96 && t > rewound && quick.RewindLimit >= 3)
+            {
+                quick.Rewind(3);
+                all.Rewind(3);
+                rewound = t;
+                t -= 3;
+            }
+        }
+        Assert.Equal(all.Neurons, all.NeuronsRun);
+        Assert.True(most > least);
+        Assert.True(least < quick.Neurons / 2, $"{least} of {quick.Neurons} neurons at the quietest token");
     }
 
     [Fact]

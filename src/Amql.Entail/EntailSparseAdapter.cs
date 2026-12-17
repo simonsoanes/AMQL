@@ -39,6 +39,17 @@ public interface IEntailAdapter : IDisposable
 /// <remarks>
 /// A row kept from an earlier token holds that token's final values, which are
 /// the values a head would have read at its layer: a state is closed once read.
+/// <para>
+/// Most of a program is at rest on most tokens: a calculator's circuits have nothing to do in
+/// prose. So a step works out only what differs from the row a token that means nothing gives
+/// after a row of zeros (the rest row, found once when the program is loaded). A lane is
+/// touched when a token, a carry or a repeat sets it, or when a neuron or a head adds to it
+/// otherwise than at rest; only the neurons that read a touched lane are run. A neuron that
+/// reads no touched lane has the inputs it has at rest, bit for bit, and so adds what it adds
+/// at rest: nothing for most, and for the rest a number found when the program was loaded,
+/// which is added without running them. The row is the same as running every neuron, sum for
+/// sum in the same order.
+/// </para>
 /// </remarks>
 public sealed class EntailSparseAdapter : IEntailAdapter
 {
@@ -52,9 +63,25 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     private int _position;
     private readonly EntailRepeat _repeat;
 
-    private EntailSparseAdapter(Compiled plan)
+    // What the step in hand has touched (see the remarks): a lane or a neuron is marked with the
+    // step's number, so nothing is cleared between steps but the lists of neurons to run.
+    private readonly bool _changesOnly;
+    private readonly int[] _laneStep;
+    private readonly int[] _neuronStep;
+    private readonly List<int>[] _toRun;
+    private int _step;
+
+    private EntailSparseAdapter(Compiled plan, bool changesOnly)
     {
         _plan = plan;
+        _changesOnly = changesOnly;
+        _laneStep = new int[plan.Lanes];
+        _neuronStep = new int[plan.Neurons];
+        _toRun = new List<int>[plan.Stages.Length];
+        for (int i = 0; i < _toRun.Length; i++)
+        {
+            _toRun[i] = new List<int>();
+        }
         _repeat = new EntailRepeat(plan.RepeatSpans, MaxRewind);
         // Rows beyond the window let the latest MaxRewind tokens be taken back:
         // their steps overwrite no row a later step at the rewound position reads.
@@ -86,14 +113,31 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     }
 
     /// <summary>Loads an adapter, refusing one built for another tokenizer.</summary>
-    public static EntailSparseAdapter Open(string dir, string partnerTokenizerDir)
+    /// <param name="changesOnly">False runs every neuron at every token: the same rows, slower.
+    /// It is there to check the other way against.</param>
+    public static EntailSparseAdapter Open(string dir, string partnerTokenizerDir, bool changesOnly = true)
     {
         EntailAdapterManifest.Load(dir).RequirePartner(partnerTokenizerDir);
         var program = EntailCompiler.Compile(File.ReadAllText(Path.Combine(dir, ProgramFile)));
-        return new EntailSparseAdapter(new Compiled(program, EntailWeights.BindAdapter(program, partnerTokenizerDir)));
+        return new EntailSparseAdapter(new Compiled(program, EntailWeights.BindAdapter(program, partnerTokenizerDir)), changesOnly);
     }
 
-    public IEntailAdapter Sibling() => new EntailSparseAdapter(_plan);
+    public IEntailAdapter Sibling() => new EntailSparseAdapter(_plan, _changesOnly);
+
+    /// <summary>The lanes a program's outputs are read from, as the latest step left them.</summary>
+    public ReadOnlySpan<float> Outputs => _outputs;
+
+    /// <summary>Every lane as the latest step left it.</summary>
+    public ReadOnlySpan<double> Row => _position > 0 ? _ring[(_position - 1) % _ring.Length] : default;
+
+    /// <summary>How many neurons the program has.</summary>
+    public int Neurons => _plan.Neurons;
+
+    /// <summary>How many of the program's neurons add something at rest.</summary>
+    public int NeuronsAtRest => _plan.AtRest.Sum(a => a.Length);
+
+    /// <summary>How many neurons the latest step ran.</summary>
+    public int NeuronsRun { get; private set; }
 
     /// <summary>How many of the latest tokens can be taken back: more than a
     /// speculative step drafts (<c>GpuEngine.MaxDrafts</c>, 7).</summary>
@@ -159,11 +203,18 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     {
         var x = _ring[_position % _ring.Length];
         Array.Clear(x);
+        if (++_step == int.MaxValue)
+        {
+            Array.Clear(_laneStep);
+            Array.Clear(_neuronStep);
+            _step = 1;
+        }
         if (_plan.Tokens.TryGetValue(partnerToken, out var writes))
         {
             foreach (var (lane, value) in writes)
             {
                 x[lane] = value;
+                Touch(lane, -1);
             }
         }
         if (_position > 0)
@@ -171,7 +222,12 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             var previous = _ring[(_position - 1) % _ring.Length];
             foreach (var (from, to) in _plan.Carries)
             {
-                x[to] += previous[from];
+                double carried = previous[from];
+                if (carried != 0)
+                {
+                    x[to] += carried;
+                    Touch(to, -1);
+                }
             }
         }
         if (_repeat.Any)
@@ -179,33 +235,103 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             _repeat.Push(partnerToken, _plan.RepeatScope is not { } scope || x[scope] > 0.5);
             foreach (var (lane, span, times) in _plan.Repeats)
             {
-                x[lane] = _repeat.Seen(span, times) ? 1 : 0;
+                if (_repeat.Seen(span, times))
+                {
+                    x[lane] = 1;
+                    Touch(lane, -1);
+                }
             }
         }
 
         // Every op in a stage sees the state before the stage, as a layer does.
-        foreach (var stage in _plan.Stages)
+        int ran = 0;
+        for (int s = 0; s < _plan.Stages.Length; s++)
         {
+            var stage = _plan.Stages[s];
             _delta.Clear();
-            foreach (var head in stage.Heads)
+            for (int h = 0; h < stage.Heads.Length; h++)
             {
-                Read(head, x);
-            }
-            foreach (var n in stage.Neurons)
-            {
-                double up = n.Up.Eval(x);
-                double gate = n.Gate.Eval(x);
-                // A closed gate adds nothing a double could hold.
-                if (up != 0 && gate > -40)
+                int before = _delta.Count;
+                Read(stage.Heads[h], x);
+                // A head reads other rows, so it is always run; what it adds otherwise than at rest touches the lane.
+                var rest = _plan.HeadsAtRest[s][h];
+                if (_delta.Count - before != rest.Length)
                 {
-                    _delta.Add((n.Dest, n.Coef * gate / (1 + Math.Exp(-gate)) * up));
+                    foreach (var (dest, _) in stage.Heads[h].Copies)
+                    {
+                        Touch(dest, s);
+                    }
                 }
+                else
+                {
+                    for (int c = 0; c < rest.Length; c++)
+                    {
+                        if (_delta[before + c].Value != rest[c])
+                        {
+                            Touch(_delta[before + c].Lane, s);
+                        }
+                    }
+                }
+            }
+            if (!_changesOnly)
+            {
+                foreach (var n in stage.Neurons)
+                {
+                    if (Fire(n, x, out double value))
+                    {
+                        _delta.Add((n.Dest, value));
+                    }
+                }
+                ran += stage.Neurons.Length;
+            }
+            else if (stage.Neurons.Length > 0)
+            {
+                // The neurons that add something at rest, and those that read a touched lane, in
+                // the order the stage holds them: sums to one lane are then made in the same order
+                // as when every neuron runs.
+                var atRest = _plan.AtRest[s];
+                var toRun = _toRun[s];
+                if (toRun.Count > 1)
+                {
+                    toRun.Sort();
+                }
+                int first = _plan.FirstNeuron[s];
+                int a = 0, b = 0;
+                while (a < atRest.Length || b < toRun.Count)
+                {
+                    int i;
+                    if (b >= toRun.Count || (a < atRest.Length && atRest[a] < toRun[b]))
+                    {
+                        // Nothing it reads was touched: it adds what it adds at rest, and need not be run.
+                        i = atRest[a++];
+                        _delta.Add((stage.Neurons[i].Dest, _plan.ValueAtRest[first + i]));
+                        continue;
+                    }
+                    i = toRun[b++];
+                    if (a < atRest.Length && atRest[a] == i)
+                    {
+                        a++;
+                    }
+                    var n = stage.Neurons[i];
+                    bool fired = Fire(n, x, out double value);
+                    if (fired)
+                    {
+                        _delta.Add((n.Dest, value));
+                    }
+                    if (fired != _plan.FiresAtRest[first + i] || value != _plan.ValueAtRest[first + i])
+                    {
+                        Touch(n.Dest, s);
+                    }
+                }
+                ran += toRun.Count;
+                toRun.Clear();
             }
             foreach (var (lane, value) in _delta)
             {
                 x[lane] += value;
             }
         }
+        NeuronsRun = ran;
 
         if (_position == 0)
         {
@@ -258,6 +384,41 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             }
         }
         return verdict;
+    }
+
+    private static bool Fire(CompiledNeuron n, double[] x, out double value)
+    {
+        double up = n.Up.Eval(x);
+        double gate = n.Gate.Eval(x);
+        // A closed gate adds nothing a double could hold.
+        if (up != 0 && gate > -40)
+        {
+            value = n.Coef * gate / (1 + Math.Exp(-gate)) * up;
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    /// <summary>Marks a lane as differing from rest once stage <paramref name="stage"/> has run (-1:
+    /// from the start), and lists the neurons of later stages that read it. An earlier stage read
+    /// the lane before it changed, and a lane is touched once: its readers are all listed then.</summary>
+    private void Touch(int lane, int stage)
+    {
+        if (!_changesOnly || _laneStep[lane] == _step)
+        {
+            return;
+        }
+        _laneStep[lane] = _step;
+        foreach (var (s, i) in _plan.Readers[lane])
+        {
+            int neuron = _plan.FirstNeuron[s] + i;
+            if (s > stage && _neuronStep[neuron] != _step)
+            {
+                _neuronStep[neuron] = _step;
+                _toRun[s].Add(i);
+            }
+        }
     }
 
     private void Read(CompiledHead head, double[] x)
@@ -319,6 +480,8 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             }
             return sum;
         }
+
+        public ReadOnlySpan<int> Lanes => _lanes;
     }
 
     /// <summary>What every reader of a program shares.</summary>
@@ -350,6 +513,7 @@ public sealed class EntailSparseAdapter : IEntailAdapter
                 }
             }
             Stages = stages.ToArray();
+            Rest();
             Window = p.Ops.OfType<Head>().Select(h => Math.Max(h.Offset, h.Pointer?.Max(x => x.Offset) ?? 0)).DefaultIfEmpty(0).Max();
             Carries = p.Carries.ToArray();
             Repeats = p.Repeats.ToArray();
@@ -424,6 +588,100 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             }
             return reach.DefaultIfEmpty(0).Max();
         }
+
+        /// <summary>
+        /// The rest row: what the stages make of a row of zeros, with every other row zero too.
+        /// For each neuron, whether it adds something then and how much; for each head, what it
+        /// copies then; for each lane, the neurons that read it.
+        /// </summary>
+        [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(FirstNeuron), nameof(AtRest), nameof(FiresAtRest), nameof(ValueAtRest), nameof(HeadsAtRest), nameof(Readers))]
+        private void Rest()
+        {
+            FirstNeuron = new int[Stages.Length];
+            for (int s = 0; s < Stages.Length; s++)
+            {
+                FirstNeuron[s] = Neurons;
+                Neurons += Stages[s].Neurons.Length;
+            }
+            FiresAtRest = new bool[Neurons];
+            ValueAtRest = new double[Neurons];
+            AtRest = new int[Stages.Length][];
+            HeadsAtRest = new double[Stages.Length][][];
+            var readers = new List<(int, int)>[Lanes];
+            var x = new double[Lanes];
+            var zeros = new double[Lanes];
+            var delta = new List<(int Lane, double Value)>();
+            for (int s = 0; s < Stages.Length; s++)
+            {
+                delta.Clear();
+                HeadsAtRest[s] = new double[Stages[s].Heads.Length][];
+                for (int h = 0; h < Stages[s].Heads.Length; h++)
+                {
+                    var head = Stages[s].Heads[h];
+                    int offset = head.Offset;
+                    if (head.Pointer is { } pointer)
+                    {
+                        offset = -1;
+                        foreach (var (lane, o) in pointer)
+                        {
+                            if (x[lane] > 0.5)
+                            {
+                                offset = o;
+                            }
+                        }
+                    }
+                    var copied = offset < 0 ? Array.Empty<double>() : head.Copies.Select(c => c.Form.Eval(offset == 0 ? x : zeros)).ToArray();
+                    HeadsAtRest[s][h] = copied;
+                    for (int c = 0; c < copied.Length; c++)
+                    {
+                        delta.Add((head.Copies[c].Dest, copied[c]));
+                    }
+                }
+                var atRest = new List<int>();
+                for (int i = 0; i < Stages[s].Neurons.Length; i++)
+                {
+                    var n = Stages[s].Neurons[i];
+                    if (Fire(n, x, out double value))
+                    {
+                        FiresAtRest[FirstNeuron[s] + i] = true;
+                        ValueAtRest[FirstNeuron[s] + i] = value;
+                        atRest.Add(i);
+                        delta.Add((n.Dest, value));
+                    }
+                    foreach (int lane in n.Gate.Lanes)
+                    {
+                        (readers[lane] ??= new()).Add((s, i));
+                    }
+                    foreach (int lane in n.Up.Lanes)
+                    {
+                        if (readers[lane] is not { Count: > 0 } list || list[^1] != (s, i))
+                        {
+                            (readers[lane] ??= new()).Add((s, i));
+                        }
+                    }
+                }
+                AtRest[s] = atRest.ToArray();
+                foreach (var (lane, value) in delta)
+                {
+                    x[lane] += value;
+                }
+            }
+            Readers = readers.Select(r => r?.ToArray() ?? Array.Empty<(int, int)>()).ToArray();
+        }
+
+        public int Neurons { get; private set; }
+
+        public int[] FirstNeuron { get; private set; }
+
+        public int[][] AtRest { get; private set; }
+
+        public bool[] FiresAtRest { get; private set; }
+
+        public double[] ValueAtRest { get; private set; }
+
+        public double[][][] HeadsAtRest { get; private set; }
+
+        public (int Stage, int Index)[][] Readers { get; private set; }
 
         public (int From, int To)[] Carries { get; }
 

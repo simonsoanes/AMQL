@@ -321,10 +321,12 @@ internal static partial class Program
             long print = 17;
             int spoke = 0;
             var each = new long[ids.Length];
+            long ran = 0;
             var clock = Stopwatch.StartNew();
             for (int i = 0; i < ids.Length; i++)
             {
                 var v = adapter.Step(ids[i]);
+                ran += (adapter as EntailSparseAdapter)?.NeuronsRun ?? 0;
                 each[i] = Fold(17, v);
                 if (!v.Silent)
                 {
@@ -349,6 +351,11 @@ internal static partial class Program
                 differ += Fold(17, read) == each[n - 1] ? 0 : 1;
             }
             string reach = adapter is EntailSparseAdapter sparse ? sparse.Reach is { } r ? $"reach {r} tokens" : "reaches the whole text" : "dense";
+            if (adapter is EntailSparseAdapter counted)
+            {
+                // (a neuron whose inputs are as they are at rest is not run: see EntailSparseAdapter)
+                reach = $"{ran / ids.Length} of {counted.Neurons} neurons run a token; " + reach;
+            }
             Console.WriteLine($"  {Path.GetFileName(name.TrimEnd('/', '\\')),-24} {ms,8:F3} ms a token   spoke at {spoke}, verdicts {print & 0xFFFFFFFF:x8}");
             Console.WriteLine($"    {reach}; a prompt read at once in {slowest:F0} ms at most, " +
                               (differ == 0 ? $"as token by token at all {cuts.Count} cuts" : $"DIFFERENT from token by token at {differ} of {cuts.Count} cuts"));
