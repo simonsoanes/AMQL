@@ -425,6 +425,23 @@ begins `Step 1` or `January has 31 days` is left to the model. How low the proba
 may be was measured, not guessed: where the model named the wrong weekday in a short
 answer, the right one had between 0.1% and 30%, and where it was right, never under 2%.
 
+[`programmer.entail.txt`](../scripts/entail/programmer.entail.txt) is the calculator for
+the arithmetic that stands next to code: numbers in decimal, `0x` hexadecimal and `0b`
+binary, the operators `& | ^ << >> ~` with `+ - *` and `%`, `N bytes after ADDRESS`, sizes
+in `KiB`/`MiB`/`GiB`, the sum or XOR of a list of bytes, and one number asked for in
+another base. Three things in it are worth copying. A tokenizer joins hexadecimal letters
+as it pleases (`xDE`, `ADB`, ` FF`), so the token table is generated from the tokenizers
+by [`make_hex_tokens.py`](../scripts/entail/make_hex_tokens.py), each token with its
+length and value, and the same script writes the offers of the joined tokens: a model
+that has written one letter gives the next letter no probability at all, because its
+tokenizer would have joined them. A reply that starts with a number may be the question
+written out again, so the first digit of the expression's first and last number is kept,
+and only a number that starts otherwise is completed whatever the model thinks of each
+digit. And anything not read exactly poisons the expression around it (an operator with
+nothing to work on, a bracket that closes nothing, a `/`, a `0` with a word joined to
+it), because the tail of a longer expression is itself a well-formed sum with a wrong
+answer.
+
 Ask the question before the text where you can. A fold that knows the question keeps one
 answer. Asked afterwards, it has to keep the answer to every question it might be asked:
 [`scan-index.entail.txt`](../scripts/entail/scan-index.entail.txt) keeps one register per

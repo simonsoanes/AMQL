@@ -1,0 +1,3633 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  programmer.entail — a programmer's calculator: hexadecimal, binary, bits
+# ═══════════════════════════════════════════════════════════════════════════
+#
+#  calculator.entail.txt reads decimal sums and stops at the first letter. The
+#  arithmetic that stands next to code is written otherwise: 0x1F40 + 0x2C8,
+#  0x9915 ^ 0xBEBF, ~42709 & 0xFFFF, 1 << 20, the sum of the bytes B4 23 7C
+#  modulo 256. A model asked for such a result in one line gets it wrong
+#  about one time in two, because it cannot carry between hexadecimal digits
+#  without writing the carries down.
+#
+#  This program is a fold (`carry`), like the calculator and the calendar: a
+#  small machine updated by each token from the token before.
+#
+#  What it reads:
+#    numbers      decimal, 0x hexadecimal and 0b binary, below 2^48;
+#                 a bare number after the word `binary` or `hex` in that base
+#    operators    & | ^ << >> + - * and % by a power of two, a ~ in front of
+#                 a value, brackets DEPTH deep; the words AND, OR, XOR, mod
+#    precedence   * and % bind tightest. The others are not mixed: an
+#                 expression that chains & with |, or + with <<, without
+#                 brackets is left alone, since readers disagree about it
+#    lists        `the sum of the bytes 5A 3C FF 01`, `the XOR of 0x12, 0x34`:
+#                 the word before the list says what joins its items
+#    in words     `6899 bytes after 0xB3D3`, `37 MiB`
+#    conversion   one number and the base asked for: `0x1F40 in decimal`,
+#                 `181 to binary`
+#
+#  What it says: the result, where the model is about to write it. That is
+#  after an `=` that closes such an expression, or wherever the model next
+#  starts a number after the question, as long as no other number has been
+#  written in between (the calendar's rule: an offer stands while nothing but
+#  words has followed). The base is the one asked for (`in hex`, `to
+#  binary`), or else the base of the numbers in the expression. The model
+#  leads the format: it writes `0x`, `0b`, a bare digit, capital or small
+#  letters, groups of three with commas or of four with blanks, and the
+#  program supplies the digits. Where a tokenizer joins an x or several
+#  letters in one token (`xAB`, `FF`), that token is offered before the single
+#  letters: a model does not expect a letter straight after a letter.
+#
+#  How it says it: as a preference (`prefer ... at ASK`), digit by digit, said
+#  only if the model gives the digit that much probability itself. What was
+#  written is read back, and the program goes on only while it is the result.
+#  How much probability is asked depends on how sure the place is: little
+#  straight after an `=`, more at the start of a reply (where a model may be
+#  writing the question out again), and next to none once the number being
+#  written has begun with the result's first digit and that digit is not the
+#  first of the expression's own first or last number.
+#  With SAY = 1 every token is said outright, for `entail run` and the tests.
+#
+#  What it leaves alone: plain decimal arithmetic, which is the calculator's
+#  (an expression must hold a hexadecimal or binary number, a bit operator, a
+#  shift, a modulus or a unit); a `^` between plain decimal numbers unless the
+#  text says XOR or bitwise, since it may be a power; a `|` on a line that
+#  starts with one, which is a table; a negative result; and anything it does
+#  not read exactly. A wrong answer is worse than none.
+
+program programmer
+
+const HEXD  = 12          # hexadecimal digits of the largest value
+const BITS  = 48          # and its bits
+const LIM   = 2^BITS
+const W     = 32          # bits of an operand of & | ^ >> and %, and of a multiplier
+const DECD  = 15          # decimal digits of the largest value
+const DEPTH = 2           # brackets inside brackets
+const LIMIT = 96          # tokens an offer stands for
+const ARM   = 8           # tokens from `sum` or `XOR` to the list it names
+const ASK_NEAR  = 0.0002    # the least the model must think of the first digit after an `=`
+const ASK_FAR   = 0.005    # and of the first digit of an answer further from its expression
+const ASK_ZERO  = 0.05     # and of the 0 of 0x or 0b there, which says only that a number comes
+const ASK_SURE  = 0.000000000001 # and of a digit after the first, where the number can only be the answer
+const ASK_ON    = 0.0002   # and of each digit after the first
+const ASK_X     = 0.0001   # and of the x of 0x, said alone so that the digits can follow one by one
+const ASK_COMMA = 0.5     # and of a comma between groups of three, which is the model's style
+const SAY   = 0           # 1: say the answer outright (with no model beside it, as in `entail run`)
+
+# ─── 1. Tokens ──────────────────────────────────────────────────────────────
+
+state isD, val
+for d in 0 to 9
+    token "{d}" means isD = 1, val = d
+end
+
+# A token of hexadecimal letters: hl digits worth hb0 + 256*hb1 + ..., after a
+# blank (hsp) or an x (hpx), in capitals (hup) or small letters (hlo). The
+# table is written by make_hex_tokens.py from the tokenizers it is given.
+state hc, hpx, hsp, hl, hb0, hb1, hb2, hb3, h1, hup, hlo, tB
+token "x" means hpx = 1
+# >>> hex tokens
+token "A" means hc = 1, hl = 1, hb0 = 10, h1 = 10, hup = 1
+token "B" means hc = 1, hl = 1, hb0 = 11, h1 = 11, hup = 1
+token "C" means hc = 1, hl = 1, hb0 = 12, h1 = 12, hup = 1
+token "D" means hc = 1, hl = 1, hb0 = 13, h1 = 13, hup = 1
+token "E" means hc = 1, hl = 1, hb0 = 14, h1 = 14, hup = 1
+token "F" means hc = 1, hl = 1, hb0 = 15, h1 = 15, hup = 1
+token "a" means hc = 1, hl = 1, hb0 = 10, h1 = 10, hlo = 1
+token "b" means hc = 1, hl = 1, hb0 = 11, h1 = 11, hlo = 1, tB = 1
+token "c" means hc = 1, hl = 1, hb0 = 12, h1 = 12, hlo = 1
+token "d" means hc = 1, hl = 1, hb0 = 13, h1 = 13, hlo = 1
+token "e" means hc = 1, hl = 1, hb0 = 14, h1 = 14, hlo = 1
+token "f" means hc = 1, hl = 1, hb0 = 15, h1 = 15, hlo = 1
+token " A" means hc = 1, hsp = 1, hl = 1, hb0 = 10, h1 = 10, hup = 1
+token " B" means hc = 1, hsp = 1, hl = 1, hb0 = 11, h1 = 11, hup = 1
+token " C" means hc = 1, hsp = 1, hl = 1, hb0 = 12, h1 = 12, hup = 1
+token " D" means hc = 1, hsp = 1, hl = 1, hb0 = 13, h1 = 13, hup = 1
+token " E" means hc = 1, hsp = 1, hl = 1, hb0 = 14, h1 = 14, hup = 1
+token " F" means hc = 1, hsp = 1, hl = 1, hb0 = 15, h1 = 15, hup = 1
+token " a" means hc = 1, hsp = 1, hl = 1, hb0 = 10, h1 = 10, hlo = 1
+token " b" means hc = 1, hsp = 1, hl = 1, hb0 = 11, h1 = 11, hlo = 1
+token " c" means hc = 1, hsp = 1, hl = 1, hb0 = 12, h1 = 12, hlo = 1
+token " d" means hc = 1, hsp = 1, hl = 1, hb0 = 13, h1 = 13, hlo = 1
+token " e" means hc = 1, hsp = 1, hl = 1, hb0 = 14, h1 = 14, hlo = 1
+token " f" means hc = 1, hsp = 1, hl = 1, hb0 = 15, h1 = 15, hlo = 1
+token "AA" means hc = 1, hl = 2, hb0 = 170, h1 = 10, hup = 1
+token "AB" means hc = 1, hl = 2, hb0 = 171, h1 = 10, hup = 1
+token "AC" means hc = 1, hl = 2, hb0 = 172, h1 = 10, hup = 1
+token "AD" means hc = 1, hl = 2, hb0 = 173, h1 = 10, hup = 1
+token "AE" means hc = 1, hl = 2, hb0 = 174, h1 = 10, hup = 1
+token "AF" means hc = 1, hl = 2, hb0 = 175, h1 = 10, hup = 1
+token "BA" means hc = 1, hl = 2, hb0 = 186, h1 = 11, hup = 1
+token "BB" means hc = 1, hl = 2, hb0 = 187, h1 = 11, hup = 1
+token "BC" means hc = 1, hl = 2, hb0 = 188, h1 = 11, hup = 1
+token "BD" means hc = 1, hl = 2, hb0 = 189, h1 = 11, hup = 1
+token "BE" means hc = 1, hl = 2, hb0 = 190, h1 = 11, hup = 1
+token "BF" means hc = 1, hl = 2, hb0 = 191, h1 = 11, hup = 1
+token "CA" means hc = 1, hl = 2, hb0 = 202, h1 = 12, hup = 1
+token "CB" means hc = 1, hl = 2, hb0 = 203, h1 = 12, hup = 1
+token "CC" means hc = 1, hl = 2, hb0 = 204, h1 = 12, hup = 1
+token "CD" means hc = 1, hl = 2, hb0 = 205, h1 = 12, hup = 1
+token "CE" means hc = 1, hl = 2, hb0 = 206, h1 = 12, hup = 1
+token "CF" means hc = 1, hl = 2, hb0 = 207, h1 = 12, hup = 1
+token "DA" means hc = 1, hl = 2, hb0 = 218, h1 = 13, hup = 1
+token "DB" means hc = 1, hl = 2, hb0 = 219, h1 = 13, hup = 1
+token "DC" means hc = 1, hl = 2, hb0 = 220, h1 = 13, hup = 1
+token "DD" means hc = 1, hl = 2, hb0 = 221, h1 = 13, hup = 1
+token "DE" means hc = 1, hl = 2, hb0 = 222, h1 = 13, hup = 1
+token "DF" means hc = 1, hl = 2, hb0 = 223, h1 = 13, hup = 1
+token "EA" means hc = 1, hl = 2, hb0 = 234, h1 = 14, hup = 1
+token "EB" means hc = 1, hl = 2, hb0 = 235, h1 = 14, hup = 1
+token "EC" means hc = 1, hl = 2, hb0 = 236, h1 = 14, hup = 1
+token "ED" means hc = 1, hl = 2, hb0 = 237, h1 = 14, hup = 1
+token "EE" means hc = 1, hl = 2, hb0 = 238, h1 = 14, hup = 1
+token "EF" means hc = 1, hl = 2, hb0 = 239, h1 = 14, hup = 1
+token "FA" means hc = 1, hl = 2, hb0 = 250, h1 = 15, hup = 1
+token "FB" means hc = 1, hl = 2, hb0 = 251, h1 = 15, hup = 1
+token "FC" means hc = 1, hl = 2, hb0 = 252, h1 = 15, hup = 1
+token "FD" means hc = 1, hl = 2, hb0 = 253, h1 = 15, hup = 1
+token "FE" means hc = 1, hl = 2, hb0 = 254, h1 = 15, hup = 1
+token "FF" means hc = 1, hl = 2, hb0 = 255, h1 = 15, hup = 1
+token "aa" means hc = 1, hl = 2, hb0 = 170, h1 = 10, hlo = 1
+token "ab" means hc = 1, hl = 2, hb0 = 171, h1 = 10, hlo = 1
+token "ac" means hc = 1, hl = 2, hb0 = 172, h1 = 10, hlo = 1
+token "ad" means hc = 1, hl = 2, hb0 = 173, h1 = 10, hlo = 1
+token "ae" means hc = 1, hl = 2, hb0 = 174, h1 = 10, hlo = 1
+token "af" means hc = 1, hl = 2, hb0 = 175, h1 = 10, hlo = 1
+token "ba" means hc = 1, hl = 2, hb0 = 186, h1 = 11, hlo = 1
+token "bb" means hc = 1, hl = 2, hb0 = 187, h1 = 11, hlo = 1
+token "bc" means hc = 1, hl = 2, hb0 = 188, h1 = 11, hlo = 1
+token "bd" means hc = 1, hl = 2, hb0 = 189, h1 = 11, hlo = 1
+token "be" means hc = 1, hl = 2, hb0 = 190, h1 = 11, hlo = 1
+token "bf" means hc = 1, hl = 2, hb0 = 191, h1 = 11, hlo = 1
+token "ca" means hc = 1, hl = 2, hb0 = 202, h1 = 12, hlo = 1
+token "cb" means hc = 1, hl = 2, hb0 = 203, h1 = 12, hlo = 1
+token "cc" means hc = 1, hl = 2, hb0 = 204, h1 = 12, hlo = 1
+token "cd" means hc = 1, hl = 2, hb0 = 205, h1 = 12, hlo = 1
+token "ce" means hc = 1, hl = 2, hb0 = 206, h1 = 12, hlo = 1
+token "cf" means hc = 1, hl = 2, hb0 = 207, h1 = 12, hlo = 1
+token "da" means hc = 1, hl = 2, hb0 = 218, h1 = 13, hlo = 1
+token "db" means hc = 1, hl = 2, hb0 = 219, h1 = 13, hlo = 1
+token "dc" means hc = 1, hl = 2, hb0 = 220, h1 = 13, hlo = 1
+token "dd" means hc = 1, hl = 2, hb0 = 221, h1 = 13, hlo = 1
+token "de" means hc = 1, hl = 2, hb0 = 222, h1 = 13, hlo = 1
+token "df" means hc = 1, hl = 2, hb0 = 223, h1 = 13, hlo = 1
+token "ea" means hc = 1, hl = 2, hb0 = 234, h1 = 14, hlo = 1
+token "eb" means hc = 1, hl = 2, hb0 = 235, h1 = 14, hlo = 1
+token "ec" means hc = 1, hl = 2, hb0 = 236, h1 = 14, hlo = 1
+token "ed" means hc = 1, hl = 2, hb0 = 237, h1 = 14, hlo = 1
+token "ee" means hc = 1, hl = 2, hb0 = 238, h1 = 14, hlo = 1
+token "ef" means hc = 1, hl = 2, hb0 = 239, h1 = 14, hlo = 1
+token "fa" means hc = 1, hl = 2, hb0 = 250, h1 = 15, hlo = 1
+token "fb" means hc = 1, hl = 2, hb0 = 251, h1 = 15, hlo = 1
+token "fc" means hc = 1, hl = 2, hb0 = 252, h1 = 15, hlo = 1
+token "fd" means hc = 1, hl = 2, hb0 = 253, h1 = 15, hlo = 1
+token "fe" means hc = 1, hl = 2, hb0 = 254, h1 = 15, hlo = 1
+token "ff" means hc = 1, hl = 2, hb0 = 255, h1 = 15, hlo = 1
+token "xA" means hpx = 1, hl = 1, hb0 = 10, h1 = 10, hup = 1
+token "xB" means hpx = 1, hl = 1, hb0 = 11, h1 = 11, hup = 1
+token "xC" means hpx = 1, hl = 1, hb0 = 12, h1 = 12, hup = 1
+token "xD" means hpx = 1, hl = 1, hb0 = 13, h1 = 13, hup = 1
+token "xE" means hpx = 1, hl = 1, hb0 = 14, h1 = 14, hup = 1
+token "xF" means hpx = 1, hl = 1, hb0 = 15, h1 = 15, hup = 1
+token "xa" means hpx = 1, hl = 1, hb0 = 10, h1 = 10, hlo = 1
+token "xb" means hpx = 1, hl = 1, hb0 = 11, h1 = 11, hlo = 1
+token "xc" means hpx = 1, hl = 1, hb0 = 12, h1 = 12, hlo = 1
+token "xd" means hpx = 1, hl = 1, hb0 = 13, h1 = 13, hlo = 1
+token "xe" means hpx = 1, hl = 1, hb0 = 14, h1 = 14, hlo = 1
+token "xf" means hpx = 1, hl = 1, hb0 = 15, h1 = 15, hlo = 1
+token " AA" means hc = 1, hsp = 1, hl = 2, hb0 = 170, h1 = 10, hup = 1
+token " AB" means hc = 1, hsp = 1, hl = 2, hb0 = 171, h1 = 10, hup = 1
+token " AC" means hc = 1, hsp = 1, hl = 2, hb0 = 172, h1 = 10, hup = 1
+token " AD" means hc = 1, hsp = 1, hl = 2, hb0 = 173, h1 = 10, hup = 1
+token " AE" means hc = 1, hsp = 1, hl = 2, hb0 = 174, h1 = 10, hup = 1
+token " AF" means hc = 1, hsp = 1, hl = 2, hb0 = 175, h1 = 10, hup = 1
+token " BA" means hc = 1, hsp = 1, hl = 2, hb0 = 186, h1 = 11, hup = 1
+token " BB" means hc = 1, hsp = 1, hl = 2, hb0 = 187, h1 = 11, hup = 1
+token " BC" means hc = 1, hsp = 1, hl = 2, hb0 = 188, h1 = 11, hup = 1
+token " BD" means hc = 1, hsp = 1, hl = 2, hb0 = 189, h1 = 11, hup = 1
+token " BE" means hc = 1, hsp = 1, hl = 2, hb0 = 190, h1 = 11, hup = 1
+token " BF" means hc = 1, hsp = 1, hl = 2, hb0 = 191, h1 = 11, hup = 1
+token " CA" means hc = 1, hsp = 1, hl = 2, hb0 = 202, h1 = 12, hup = 1
+token " CB" means hc = 1, hsp = 1, hl = 2, hb0 = 203, h1 = 12, hup = 1
+token " CC" means hc = 1, hsp = 1, hl = 2, hb0 = 204, h1 = 12, hup = 1
+token " CD" means hc = 1, hsp = 1, hl = 2, hb0 = 205, h1 = 12, hup = 1
+token " CE" means hc = 1, hsp = 1, hl = 2, hb0 = 206, h1 = 12, hup = 1
+token " CF" means hc = 1, hsp = 1, hl = 2, hb0 = 207, h1 = 12, hup = 1
+token " DA" means hc = 1, hsp = 1, hl = 2, hb0 = 218, h1 = 13, hup = 1
+token " DB" means hc = 1, hsp = 1, hl = 2, hb0 = 219, h1 = 13, hup = 1
+token " DC" means hc = 1, hsp = 1, hl = 2, hb0 = 220, h1 = 13, hup = 1
+token " DD" means hc = 1, hsp = 1, hl = 2, hb0 = 221, h1 = 13, hup = 1
+token " DE" means hc = 1, hsp = 1, hl = 2, hb0 = 222, h1 = 13, hup = 1
+token " DF" means hc = 1, hsp = 1, hl = 2, hb0 = 223, h1 = 13, hup = 1
+token " EA" means hc = 1, hsp = 1, hl = 2, hb0 = 234, h1 = 14, hup = 1
+token " EB" means hc = 1, hsp = 1, hl = 2, hb0 = 235, h1 = 14, hup = 1
+token " EC" means hc = 1, hsp = 1, hl = 2, hb0 = 236, h1 = 14, hup = 1
+token " ED" means hc = 1, hsp = 1, hl = 2, hb0 = 237, h1 = 14, hup = 1
+token " EE" means hc = 1, hsp = 1, hl = 2, hb0 = 238, h1 = 14, hup = 1
+token " EF" means hc = 1, hsp = 1, hl = 2, hb0 = 239, h1 = 14, hup = 1
+token " FA" means hc = 1, hsp = 1, hl = 2, hb0 = 250, h1 = 15, hup = 1
+token " FB" means hc = 1, hsp = 1, hl = 2, hb0 = 251, h1 = 15, hup = 1
+token " FC" means hc = 1, hsp = 1, hl = 2, hb0 = 252, h1 = 15, hup = 1
+token " FD" means hc = 1, hsp = 1, hl = 2, hb0 = 253, h1 = 15, hup = 1
+token " FE" means hc = 1, hsp = 1, hl = 2, hb0 = 254, h1 = 15, hup = 1
+token " FF" means hc = 1, hsp = 1, hl = 2, hb0 = 255, h1 = 15, hup = 1
+token " aa" means hc = 1, hsp = 1, hl = 2, hb0 = 170, h1 = 10, hlo = 1
+token " ab" means hc = 1, hsp = 1, hl = 2, hb0 = 171, h1 = 10, hlo = 1
+token " ac" means hc = 1, hsp = 1, hl = 2, hb0 = 172, h1 = 10, hlo = 1
+token " ad" means hc = 1, hsp = 1, hl = 2, hb0 = 173, h1 = 10, hlo = 1
+token " ae" means hc = 1, hsp = 1, hl = 2, hb0 = 174, h1 = 10, hlo = 1
+token " af" means hc = 1, hsp = 1, hl = 2, hb0 = 175, h1 = 10, hlo = 1
+token " ba" means hc = 1, hsp = 1, hl = 2, hb0 = 186, h1 = 11, hlo = 1
+token " bb" means hc = 1, hsp = 1, hl = 2, hb0 = 187, h1 = 11, hlo = 1
+token " bc" means hc = 1, hsp = 1, hl = 2, hb0 = 188, h1 = 11, hlo = 1
+token " bd" means hc = 1, hsp = 1, hl = 2, hb0 = 189, h1 = 11, hlo = 1
+token " be" means hc = 1, hsp = 1, hl = 2, hb0 = 190, h1 = 11, hlo = 1
+token " bf" means hc = 1, hsp = 1, hl = 2, hb0 = 191, h1 = 11, hlo = 1
+token " ca" means hc = 1, hsp = 1, hl = 2, hb0 = 202, h1 = 12, hlo = 1
+token " cb" means hc = 1, hsp = 1, hl = 2, hb0 = 203, h1 = 12, hlo = 1
+token " cc" means hc = 1, hsp = 1, hl = 2, hb0 = 204, h1 = 12, hlo = 1
+token " cd" means hc = 1, hsp = 1, hl = 2, hb0 = 205, h1 = 12, hlo = 1
+token " ce" means hc = 1, hsp = 1, hl = 2, hb0 = 206, h1 = 12, hlo = 1
+token " cf" means hc = 1, hsp = 1, hl = 2, hb0 = 207, h1 = 12, hlo = 1
+token " da" means hc = 1, hsp = 1, hl = 2, hb0 = 218, h1 = 13, hlo = 1
+token " db" means hc = 1, hsp = 1, hl = 2, hb0 = 219, h1 = 13, hlo = 1
+token " dc" means hc = 1, hsp = 1, hl = 2, hb0 = 220, h1 = 13, hlo = 1
+token " dd" means hc = 1, hsp = 1, hl = 2, hb0 = 221, h1 = 13, hlo = 1
+token " de" means hc = 1, hsp = 1, hl = 2, hb0 = 222, h1 = 13, hlo = 1
+token " df" means hc = 1, hsp = 1, hl = 2, hb0 = 223, h1 = 13, hlo = 1
+token " ea" means hc = 1, hsp = 1, hl = 2, hb0 = 234, h1 = 14, hlo = 1
+token " eb" means hc = 1, hsp = 1, hl = 2, hb0 = 235, h1 = 14, hlo = 1
+token " ec" means hc = 1, hsp = 1, hl = 2, hb0 = 236, h1 = 14, hlo = 1
+token " ed" means hc = 1, hsp = 1, hl = 2, hb0 = 237, h1 = 14, hlo = 1
+token " ee" means hc = 1, hsp = 1, hl = 2, hb0 = 238, h1 = 14, hlo = 1
+token " ef" means hc = 1, hsp = 1, hl = 2, hb0 = 239, h1 = 14, hlo = 1
+token " fa" means hc = 1, hsp = 1, hl = 2, hb0 = 250, h1 = 15, hlo = 1
+token " fb" means hc = 1, hsp = 1, hl = 2, hb0 = 251, h1 = 15, hlo = 1
+token " fc" means hc = 1, hsp = 1, hl = 2, hb0 = 252, h1 = 15, hlo = 1
+token " fd" means hc = 1, hsp = 1, hl = 2, hb0 = 253, h1 = 15, hlo = 1
+token " fe" means hc = 1, hsp = 1, hl = 2, hb0 = 254, h1 = 15, hlo = 1
+token " ff" means hc = 1, hsp = 1, hl = 2, hb0 = 255, h1 = 15, hlo = 1
+token "AAA" means hc = 1, hl = 3, hb0 = 170, hb1 = 10, h1 = 10, hup = 1
+token "AAC" means hc = 1, hl = 3, hb0 = 172, hb1 = 10, h1 = 10, hup = 1
+token "AAD" means hc = 1, hl = 3, hb0 = 173, hb1 = 10, h1 = 10, hup = 1
+token "AAE" means hc = 1, hl = 3, hb0 = 174, hb1 = 10, h1 = 10, hup = 1
+token "AAF" means hc = 1, hl = 3, hb0 = 175, hb1 = 10, h1 = 10, hup = 1
+token "ABA" means hc = 1, hl = 3, hb0 = 186, hb1 = 10, h1 = 10, hup = 1
+token "ABB" means hc = 1, hl = 3, hb0 = 187, hb1 = 10, h1 = 10, hup = 1
+token "ABC" means hc = 1, hl = 3, hb0 = 188, hb1 = 10, h1 = 10, hup = 1
+token "ABD" means hc = 1, hl = 3, hb0 = 189, hb1 = 10, h1 = 10, hup = 1
+token "ABE" means hc = 1, hl = 3, hb0 = 190, hb1 = 10, h1 = 10, hup = 1
+token "ACA" means hc = 1, hl = 3, hb0 = 202, hb1 = 10, h1 = 10, hup = 1
+token "ACB" means hc = 1, hl = 3, hb0 = 203, hb1 = 10, h1 = 10, hup = 1
+token "ACC" means hc = 1, hl = 3, hb0 = 204, hb1 = 10, h1 = 10, hup = 1
+token "ACE" means hc = 1, hl = 3, hb0 = 206, hb1 = 10, h1 = 10, hup = 1
+token "ADA" means hc = 1, hl = 3, hb0 = 218, hb1 = 10, h1 = 10, hup = 1
+token "ADB" means hc = 1, hl = 3, hb0 = 219, hb1 = 10, h1 = 10, hup = 1
+token "ADC" means hc = 1, hl = 3, hb0 = 220, hb1 = 10, h1 = 10, hup = 1
+token "ADD" means hc = 1, hl = 3, hb0 = 221, hb1 = 10, h1 = 10, hup = 1
+token "ADE" means hc = 1, hl = 3, hb0 = 222, hb1 = 10, h1 = 10, hup = 1
+token "ADF" means hc = 1, hl = 3, hb0 = 223, hb1 = 10, h1 = 10, hup = 1
+token "AEA" means hc = 1, hl = 3, hb0 = 234, hb1 = 10, h1 = 10, hup = 1
+token "AED" means hc = 1, hl = 3, hb0 = 237, hb1 = 10, h1 = 10, hup = 1
+token "AFC" means hc = 1, hl = 3, hb0 = 252, hb1 = 10, h1 = 10, hup = 1
+token "AFD" means hc = 1, hl = 3, hb0 = 253, hb1 = 10, h1 = 10, hup = 1
+token "AFE" means hc = 1, hl = 3, hb0 = 254, hb1 = 10, h1 = 10, hup = 1
+token "AFF" means hc = 1, hl = 3, hb0 = 255, hb1 = 10, h1 = 10, hup = 1
+token "BAB" means hc = 1, hl = 3, hb0 = 171, hb1 = 11, h1 = 11, hup = 1
+token "BAC" means hc = 1, hl = 3, hb0 = 172, hb1 = 11, h1 = 11, hup = 1
+token "BAD" means hc = 1, hl = 3, hb0 = 173, hb1 = 11, h1 = 11, hup = 1
+token "BBB" means hc = 1, hl = 3, hb0 = 187, hb1 = 11, h1 = 11, hup = 1
+token "BBC" means hc = 1, hl = 3, hb0 = 188, hb1 = 11, h1 = 11, hup = 1
+token "BCD" means hc = 1, hl = 3, hb0 = 205, hb1 = 11, h1 = 11, hup = 1
+token "BDA" means hc = 1, hl = 3, hb0 = 218, hb1 = 11, h1 = 11, hup = 1
+token "BDF" means hc = 1, hl = 3, hb0 = 223, hb1 = 11, h1 = 11, hup = 1
+token "BEC" means hc = 1, hl = 3, hb0 = 236, hb1 = 11, h1 = 11, hup = 1
+token "BED" means hc = 1, hl = 3, hb0 = 237, hb1 = 11, h1 = 11, hup = 1
+token "CAA" means hc = 1, hl = 3, hb0 = 170, hb1 = 12, h1 = 12, hup = 1
+token "CAB" means hc = 1, hl = 3, hb0 = 171, hb1 = 12, h1 = 12, hup = 1
+token "CAC" means hc = 1, hl = 3, hb0 = 172, hb1 = 12, h1 = 12, hup = 1
+token "CAD" means hc = 1, hl = 3, hb0 = 173, hb1 = 12, h1 = 12, hup = 1
+token "CAF" means hc = 1, hl = 3, hb0 = 175, hb1 = 12, h1 = 12, hup = 1
+token "CBC" means hc = 1, hl = 3, hb0 = 188, hb1 = 12, h1 = 12, hup = 1
+token "CBD" means hc = 1, hl = 3, hb0 = 189, hb1 = 12, h1 = 12, hup = 1
+token "CCA" means hc = 1, hl = 3, hb0 = 202, hb1 = 12, h1 = 12, hup = 1
+token "CCC" means hc = 1, hl = 3, hb0 = 204, hb1 = 12, h1 = 12, hup = 1
+token "CCD" means hc = 1, hl = 3, hb0 = 205, hb1 = 12, h1 = 12, hup = 1
+token "CCE" means hc = 1, hl = 3, hb0 = 206, hb1 = 12, h1 = 12, hup = 1
+token "CDC" means hc = 1, hl = 3, hb0 = 220, hb1 = 12, h1 = 12, hup = 1
+token "CDF" means hc = 1, hl = 3, hb0 = 223, hb1 = 12, h1 = 12, hup = 1
+token "CEA" means hc = 1, hl = 3, hb0 = 234, hb1 = 12, h1 = 12, hup = 1
+token "CEC" means hc = 1, hl = 3, hb0 = 236, hb1 = 12, h1 = 12, hup = 1
+token "CED" means hc = 1, hl = 3, hb0 = 237, hb1 = 12, h1 = 12, hup = 1
+token "CEE" means hc = 1, hl = 3, hb0 = 238, hb1 = 12, h1 = 12, hup = 1
+token "CEF" means hc = 1, hl = 3, hb0 = 239, hb1 = 12, h1 = 12, hup = 1
+token "DAC" means hc = 1, hl = 3, hb0 = 172, hb1 = 13, h1 = 13, hup = 1
+token "DAD" means hc = 1, hl = 3, hb0 = 173, hb1 = 13, h1 = 13, hup = 1
+token "DBC" means hc = 1, hl = 3, hb0 = 188, hb1 = 13, h1 = 13, hup = 1
+token "DBD" means hc = 1, hl = 3, hb0 = 189, hb1 = 13, h1 = 13, hup = 1
+token "DCF" means hc = 1, hl = 3, hb0 = 207, hb1 = 13, h1 = 13, hup = 1
+token "DDD" means hc = 1, hl = 3, hb0 = 221, hb1 = 13, h1 = 13, hup = 1
+token "DEA" means hc = 1, hl = 3, hb0 = 234, hb1 = 13, h1 = 13, hup = 1
+token "DEC" means hc = 1, hl = 3, hb0 = 236, hb1 = 13, h1 = 13, hup = 1
+token "DED" means hc = 1, hl = 3, hb0 = 237, hb1 = 13, h1 = 13, hup = 1
+token "DEF" means hc = 1, hl = 3, hb0 = 239, hb1 = 13, h1 = 13, hup = 1
+token "DFC" means hc = 1, hl = 3, hb0 = 252, hb1 = 13, h1 = 13, hup = 1
+token "ECA" means hc = 1, hl = 3, hb0 = 202, hb1 = 14, h1 = 14, hup = 1
+token "ECC" means hc = 1, hl = 3, hb0 = 204, hb1 = 14, h1 = 14, hup = 1
+token "ECD" means hc = 1, hl = 3, hb0 = 205, hb1 = 14, h1 = 14, hup = 1
+token "ECE" means hc = 1, hl = 3, hb0 = 206, hb1 = 14, h1 = 14, hup = 1
+token "EDA" means hc = 1, hl = 3, hb0 = 218, hb1 = 14, h1 = 14, hup = 1
+token "EDB" means hc = 1, hl = 3, hb0 = 219, hb1 = 14, h1 = 14, hup = 1
+token "EDE" means hc = 1, hl = 3, hb0 = 222, hb1 = 14, h1 = 14, hup = 1
+token "EEC" means hc = 1, hl = 3, hb0 = 236, hb1 = 14, h1 = 14, hup = 1
+token "EEE" means hc = 1, hl = 3, hb0 = 238, hb1 = 14, h1 = 14, hup = 1
+token "EFE" means hc = 1, hl = 3, hb0 = 254, hb1 = 14, h1 = 14, hup = 1
+token "EFF" means hc = 1, hl = 3, hb0 = 255, hb1 = 14, h1 = 14, hup = 1
+token "FAA" means hc = 1, hl = 3, hb0 = 170, hb1 = 15, h1 = 15, hup = 1
+token "FAB" means hc = 1, hl = 3, hb0 = 171, hb1 = 15, h1 = 15, hup = 1
+token "FAC" means hc = 1, hl = 3, hb0 = 172, hb1 = 15, h1 = 15, hup = 1
+token "FAE" means hc = 1, hl = 3, hb0 = 174, hb1 = 15, h1 = 15, hup = 1
+token "FAF" means hc = 1, hl = 3, hb0 = 175, hb1 = 15, h1 = 15, hup = 1
+token "FCC" means hc = 1, hl = 3, hb0 = 204, hb1 = 15, h1 = 15, hup = 1
+token "FDA" means hc = 1, hl = 3, hb0 = 218, hb1 = 15, h1 = 15, hup = 1
+token "FEB" means hc = 1, hl = 3, hb0 = 235, hb1 = 15, h1 = 15, hup = 1
+token "FEC" means hc = 1, hl = 3, hb0 = 236, hb1 = 15, h1 = 15, hup = 1
+token "FED" means hc = 1, hl = 3, hb0 = 237, hb1 = 15, h1 = 15, hup = 1
+token "FFA" means hc = 1, hl = 3, hb0 = 250, hb1 = 15, h1 = 15, hup = 1
+token "FFE" means hc = 1, hl = 3, hb0 = 254, hb1 = 15, h1 = 15, hup = 1
+token "FFF" means hc = 1, hl = 3, hb0 = 255, hb1 = 15, h1 = 15, hup = 1
+token "aaa" means hc = 1, hl = 3, hb0 = 170, hb1 = 10, h1 = 10, hlo = 1
+token "aab" means hc = 1, hl = 3, hb0 = 171, hb1 = 10, h1 = 10, hlo = 1
+token "aac" means hc = 1, hl = 3, hb0 = 172, hb1 = 10, h1 = 10, hlo = 1
+token "aad" means hc = 1, hl = 3, hb0 = 173, hb1 = 10, h1 = 10, hlo = 1
+token "aaf" means hc = 1, hl = 3, hb0 = 175, hb1 = 10, h1 = 10, hlo = 1
+token "aba" means hc = 1, hl = 3, hb0 = 186, hb1 = 10, h1 = 10, hlo = 1
+token "abb" means hc = 1, hl = 3, hb0 = 187, hb1 = 10, h1 = 10, hlo = 1
+token "abc" means hc = 1, hl = 3, hb0 = 188, hb1 = 10, h1 = 10, hlo = 1
+token "abd" means hc = 1, hl = 3, hb0 = 189, hb1 = 10, h1 = 10, hlo = 1
+token "abe" means hc = 1, hl = 3, hb0 = 190, hb1 = 10, h1 = 10, hlo = 1
+token "aca" means hc = 1, hl = 3, hb0 = 202, hb1 = 10, h1 = 10, hlo = 1
+token "acb" means hc = 1, hl = 3, hb0 = 203, hb1 = 10, h1 = 10, hlo = 1
+token "acc" means hc = 1, hl = 3, hb0 = 204, hb1 = 10, h1 = 10, hlo = 1
+token "acd" means hc = 1, hl = 3, hb0 = 205, hb1 = 10, h1 = 10, hlo = 1
+token "ace" means hc = 1, hl = 3, hb0 = 206, hb1 = 10, h1 = 10, hlo = 1
+token "acf" means hc = 1, hl = 3, hb0 = 207, hb1 = 10, h1 = 10, hlo = 1
+token "ada" means hc = 1, hl = 3, hb0 = 218, hb1 = 10, h1 = 10, hlo = 1
+token "adb" means hc = 1, hl = 3, hb0 = 219, hb1 = 10, h1 = 10, hlo = 1
+token "adc" means hc = 1, hl = 3, hb0 = 220, hb1 = 10, h1 = 10, hlo = 1
+token "add" means hc = 1, hl = 3, hb0 = 221, hb1 = 10, h1 = 10, hlo = 1
+token "ade" means hc = 1, hl = 3, hb0 = 222, hb1 = 10, h1 = 10, hlo = 1
+token "adf" means hc = 1, hl = 3, hb0 = 223, hb1 = 10, h1 = 10, hlo = 1
+token "aea" means hc = 1, hl = 3, hb0 = 234, hb1 = 10, h1 = 10, hlo = 1
+token "aec" means hc = 1, hl = 3, hb0 = 236, hb1 = 10, h1 = 10, hlo = 1
+token "aed" means hc = 1, hl = 3, hb0 = 237, hb1 = 10, h1 = 10, hlo = 1
+token "afa" means hc = 1, hl = 3, hb0 = 250, hb1 = 10, h1 = 10, hlo = 1
+token "afb" means hc = 1, hl = 3, hb0 = 251, hb1 = 10, h1 = 10, hlo = 1
+token "afc" means hc = 1, hl = 3, hb0 = 252, hb1 = 10, h1 = 10, hlo = 1
+token "afd" means hc = 1, hl = 3, hb0 = 253, hb1 = 10, h1 = 10, hlo = 1
+token "afe" means hc = 1, hl = 3, hb0 = 254, hb1 = 10, h1 = 10, hlo = 1
+token "aff" means hc = 1, hl = 3, hb0 = 255, hb1 = 10, h1 = 10, hlo = 1
+token "baa" means hc = 1, hl = 3, hb0 = 170, hb1 = 11, h1 = 11, hlo = 1
+token "bab" means hc = 1, hl = 3, hb0 = 171, hb1 = 11, h1 = 11, hlo = 1
+token "bac" means hc = 1, hl = 3, hb0 = 172, hb1 = 11, h1 = 11, hlo = 1
+token "bad" means hc = 1, hl = 3, hb0 = 173, hb1 = 11, h1 = 11, hlo = 1
+token "bae" means hc = 1, hl = 3, hb0 = 174, hb1 = 11, h1 = 11, hlo = 1
+token "bbb" means hc = 1, hl = 3, hb0 = 187, hb1 = 11, h1 = 11, hlo = 1
+token "bbc" means hc = 1, hl = 3, hb0 = 188, hb1 = 11, h1 = 11, hlo = 1
+token "bbe" means hc = 1, hl = 3, hb0 = 190, hb1 = 11, h1 = 11, hlo = 1
+token "bcb" means hc = 1, hl = 3, hb0 = 203, hb1 = 11, h1 = 11, hlo = 1
+token "bcc" means hc = 1, hl = 3, hb0 = 204, hb1 = 11, h1 = 11, hlo = 1
+token "bcd" means hc = 1, hl = 3, hb0 = 205, hb1 = 11, h1 = 11, hlo = 1
+token "bdb" means hc = 1, hl = 3, hb0 = 219, hb1 = 11, h1 = 11, hlo = 1
+token "bdd" means hc = 1, hl = 3, hb0 = 221, hb1 = 11, h1 = 11, hlo = 1
+token "bea" means hc = 1, hl = 3, hb0 = 234, hb1 = 11, h1 = 11, hlo = 1
+token "beb" means hc = 1, hl = 3, hb0 = 235, hb1 = 11, h1 = 11, hlo = 1
+token "bec" means hc = 1, hl = 3, hb0 = 236, hb1 = 11, h1 = 11, hlo = 1
+token "bed" means hc = 1, hl = 3, hb0 = 237, hb1 = 11, h1 = 11, hlo = 1
+token "bee" means hc = 1, hl = 3, hb0 = 238, hb1 = 11, h1 = 11, hlo = 1
+token "bef" means hc = 1, hl = 3, hb0 = 239, hb1 = 11, h1 = 11, hlo = 1
+token "bfc" means hc = 1, hl = 3, hb0 = 252, hb1 = 11, h1 = 11, hlo = 1
+token "bfd" means hc = 1, hl = 3, hb0 = 253, hb1 = 11, h1 = 11, hlo = 1
+token "bff" means hc = 1, hl = 3, hb0 = 255, hb1 = 11, h1 = 11, hlo = 1
+token "caa" means hc = 1, hl = 3, hb0 = 170, hb1 = 12, h1 = 12, hlo = 1
+token "cab" means hc = 1, hl = 3, hb0 = 171, hb1 = 12, h1 = 12, hlo = 1
+token "cac" means hc = 1, hl = 3, hb0 = 172, hb1 = 12, h1 = 12, hlo = 1
+token "cad" means hc = 1, hl = 3, hb0 = 173, hb1 = 12, h1 = 12, hlo = 1
+token "cae" means hc = 1, hl = 3, hb0 = 174, hb1 = 12, h1 = 12, hlo = 1
+token "caf" means hc = 1, hl = 3, hb0 = 175, hb1 = 12, h1 = 12, hlo = 1
+token "cba" means hc = 1, hl = 3, hb0 = 186, hb1 = 12, h1 = 12, hlo = 1
+token "cbc" means hc = 1, hl = 3, hb0 = 188, hb1 = 12, h1 = 12, hlo = 1
+token "cbd" means hc = 1, hl = 3, hb0 = 189, hb1 = 12, h1 = 12, hlo = 1
+token "cca" means hc = 1, hl = 3, hb0 = 202, hb1 = 12, h1 = 12, hlo = 1
+token "ccb" means hc = 1, hl = 3, hb0 = 203, hb1 = 12, h1 = 12, hlo = 1
+token "ccc" means hc = 1, hl = 3, hb0 = 204, hb1 = 12, h1 = 12, hlo = 1
+token "ccd" means hc = 1, hl = 3, hb0 = 205, hb1 = 12, h1 = 12, hlo = 1
+token "cce" means hc = 1, hl = 3, hb0 = 206, hb1 = 12, h1 = 12, hlo = 1
+token "cdb" means hc = 1, hl = 3, hb0 = 219, hb1 = 12, h1 = 12, hlo = 1
+token "cdc" means hc = 1, hl = 3, hb0 = 220, hb1 = 12, h1 = 12, hlo = 1
+token "cdf" means hc = 1, hl = 3, hb0 = 223, hb1 = 12, h1 = 12, hlo = 1
+token "cea" means hc = 1, hl = 3, hb0 = 234, hb1 = 12, h1 = 12, hlo = 1
+token "ceb" means hc = 1, hl = 3, hb0 = 235, hb1 = 12, h1 = 12, hlo = 1
+token "cec" means hc = 1, hl = 3, hb0 = 236, hb1 = 12, h1 = 12, hlo = 1
+token "ced" means hc = 1, hl = 3, hb0 = 237, hb1 = 12, h1 = 12, hlo = 1
+token "cee" means hc = 1, hl = 3, hb0 = 238, hb1 = 12, h1 = 12, hlo = 1
+token "cef" means hc = 1, hl = 3, hb0 = 239, hb1 = 12, h1 = 12, hlo = 1
+token "cfe" means hc = 1, hl = 3, hb0 = 254, hb1 = 12, h1 = 12, hlo = 1
+token "cff" means hc = 1, hl = 3, hb0 = 255, hb1 = 12, h1 = 12, hlo = 1
+token "daa" means hc = 1, hl = 3, hb0 = 170, hb1 = 13, h1 = 13, hlo = 1
+token "dab" means hc = 1, hl = 3, hb0 = 171, hb1 = 13, h1 = 13, hlo = 1
+token "dac" means hc = 1, hl = 3, hb0 = 172, hb1 = 13, h1 = 13, hlo = 1
+token "dad" means hc = 1, hl = 3, hb0 = 173, hb1 = 13, h1 = 13, hlo = 1
+token "dae" means hc = 1, hl = 3, hb0 = 174, hb1 = 13, h1 = 13, hlo = 1
+token "daf" means hc = 1, hl = 3, hb0 = 175, hb1 = 13, h1 = 13, hlo = 1
+token "dba" means hc = 1, hl = 3, hb0 = 186, hb1 = 13, h1 = 13, hlo = 1
+token "dbc" means hc = 1, hl = 3, hb0 = 188, hb1 = 13, h1 = 13, hlo = 1
+token "dbe" means hc = 1, hl = 3, hb0 = 190, hb1 = 13, h1 = 13, hlo = 1
+token "dcc" means hc = 1, hl = 3, hb0 = 204, hb1 = 13, h1 = 13, hlo = 1
+token "dda" means hc = 1, hl = 3, hb0 = 218, hb1 = 13, h1 = 13, hlo = 1
+token "ddb" means hc = 1, hl = 3, hb0 = 219, hb1 = 13, h1 = 13, hlo = 1
+token "ddd" means hc = 1, hl = 3, hb0 = 221, hb1 = 13, h1 = 13, hlo = 1
+token "dde" means hc = 1, hl = 3, hb0 = 222, hb1 = 13, h1 = 13, hlo = 1
+token "ddf" means hc = 1, hl = 3, hb0 = 223, hb1 = 13, h1 = 13, hlo = 1
+token "dea" means hc = 1, hl = 3, hb0 = 234, hb1 = 13, h1 = 13, hlo = 1
+token "deb" means hc = 1, hl = 3, hb0 = 235, hb1 = 13, h1 = 13, hlo = 1
+token "dec" means hc = 1, hl = 3, hb0 = 236, hb1 = 13, h1 = 13, hlo = 1
+token "ded" means hc = 1, hl = 3, hb0 = 237, hb1 = 13, h1 = 13, hlo = 1
+token "dee" means hc = 1, hl = 3, hb0 = 238, hb1 = 13, h1 = 13, hlo = 1
+token "def" means hc = 1, hl = 3, hb0 = 239, hb1 = 13, h1 = 13, hlo = 1
+token "dfa" means hc = 1, hl = 3, hb0 = 250, hb1 = 13, h1 = 13, hlo = 1
+token "dfd" means hc = 1, hl = 3, hb0 = 253, hb1 = 13, h1 = 13, hlo = 1
+token "dfe" means hc = 1, hl = 3, hb0 = 254, hb1 = 13, h1 = 13, hlo = 1
+token "dff" means hc = 1, hl = 3, hb0 = 255, hb1 = 13, h1 = 13, hlo = 1
+token "eaa" means hc = 1, hl = 3, hb0 = 170, hb1 = 14, h1 = 14, hlo = 1
+token "ead" means hc = 1, hl = 3, hb0 = 173, hb1 = 14, h1 = 14, hlo = 1
+token "eae" means hc = 1, hl = 3, hb0 = 174, hb1 = 14, h1 = 14, hlo = 1
+token "eba" means hc = 1, hl = 3, hb0 = 186, hb1 = 14, h1 = 14, hlo = 1
+token "ebb" means hc = 1, hl = 3, hb0 = 187, hb1 = 14, h1 = 14, hlo = 1
+token "ebd" means hc = 1, hl = 3, hb0 = 189, hb1 = 14, h1 = 14, hlo = 1
+token "ebe" means hc = 1, hl = 3, hb0 = 190, hb1 = 14, h1 = 14, hlo = 1
+token "eca" means hc = 1, hl = 3, hb0 = 202, hb1 = 14, h1 = 14, hlo = 1
+token "ecc" means hc = 1, hl = 3, hb0 = 204, hb1 = 14, h1 = 14, hlo = 1
+token "ecd" means hc = 1, hl = 3, hb0 = 205, hb1 = 14, h1 = 14, hlo = 1
+token "ece" means hc = 1, hl = 3, hb0 = 206, hb1 = 14, h1 = 14, hlo = 1
+token "eda" means hc = 1, hl = 3, hb0 = 218, hb1 = 14, h1 = 14, hlo = 1
+token "edb" means hc = 1, hl = 3, hb0 = 219, hb1 = 14, h1 = 14, hlo = 1
+token "edd" means hc = 1, hl = 3, hb0 = 221, hb1 = 14, h1 = 14, hlo = 1
+token "ede" means hc = 1, hl = 3, hb0 = 222, hb1 = 14, h1 = 14, hlo = 1
+token "edf" means hc = 1, hl = 3, hb0 = 223, hb1 = 14, h1 = 14, hlo = 1
+token "eea" means hc = 1, hl = 3, hb0 = 234, hb1 = 14, h1 = 14, hlo = 1
+token "eec" means hc = 1, hl = 3, hb0 = 236, hb1 = 14, h1 = 14, hlo = 1
+token "eed" means hc = 1, hl = 3, hb0 = 237, hb1 = 14, h1 = 14, hlo = 1
+token "eee" means hc = 1, hl = 3, hb0 = 238, hb1 = 14, h1 = 14, hlo = 1
+token "efa" means hc = 1, hl = 3, hb0 = 250, hb1 = 14, h1 = 14, hlo = 1
+token "efd" means hc = 1, hl = 3, hb0 = 253, hb1 = 14, h1 = 14, hlo = 1
+token "efe" means hc = 1, hl = 3, hb0 = 254, hb1 = 14, h1 = 14, hlo = 1
+token "eff" means hc = 1, hl = 3, hb0 = 255, hb1 = 14, h1 = 14, hlo = 1
+token "faa" means hc = 1, hl = 3, hb0 = 170, hb1 = 15, h1 = 15, hlo = 1
+token "fab" means hc = 1, hl = 3, hb0 = 171, hb1 = 15, h1 = 15, hlo = 1
+token "fac" means hc = 1, hl = 3, hb0 = 172, hb1 = 15, h1 = 15, hlo = 1
+token "fad" means hc = 1, hl = 3, hb0 = 173, hb1 = 15, h1 = 15, hlo = 1
+token "faf" means hc = 1, hl = 3, hb0 = 175, hb1 = 15, h1 = 15, hlo = 1
+token "fbe" means hc = 1, hl = 3, hb0 = 190, hb1 = 15, h1 = 15, hlo = 1
+token "fcc" means hc = 1, hl = 3, hb0 = 204, hb1 = 15, h1 = 15, hlo = 1
+token "fce" means hc = 1, hl = 3, hb0 = 206, hb1 = 15, h1 = 15, hlo = 1
+token "fda" means hc = 1, hl = 3, hb0 = 218, hb1 = 15, h1 = 15, hlo = 1
+token "fdb" means hc = 1, hl = 3, hb0 = 219, hb1 = 15, h1 = 15, hlo = 1
+token "fdc" means hc = 1, hl = 3, hb0 = 220, hb1 = 15, h1 = 15, hlo = 1
+token "fdf" means hc = 1, hl = 3, hb0 = 223, hb1 = 15, h1 = 15, hlo = 1
+token "fea" means hc = 1, hl = 3, hb0 = 234, hb1 = 15, h1 = 15, hlo = 1
+token "feb" means hc = 1, hl = 3, hb0 = 235, hb1 = 15, h1 = 15, hlo = 1
+token "fec" means hc = 1, hl = 3, hb0 = 236, hb1 = 15, h1 = 15, hlo = 1
+token "fed" means hc = 1, hl = 3, hb0 = 237, hb1 = 15, h1 = 15, hlo = 1
+token "fee" means hc = 1, hl = 3, hb0 = 238, hb1 = 15, h1 = 15, hlo = 1
+token "fef" means hc = 1, hl = 3, hb0 = 239, hb1 = 15, h1 = 15, hlo = 1
+token "ffa" means hc = 1, hl = 3, hb0 = 250, hb1 = 15, h1 = 15, hlo = 1
+token "ffb" means hc = 1, hl = 3, hb0 = 251, hb1 = 15, h1 = 15, hlo = 1
+token "ffc" means hc = 1, hl = 3, hb0 = 252, hb1 = 15, h1 = 15, hlo = 1
+token "ffd" means hc = 1, hl = 3, hb0 = 253, hb1 = 15, h1 = 15, hlo = 1
+token "ffe" means hc = 1, hl = 3, hb0 = 254, hb1 = 15, h1 = 15, hlo = 1
+token "fff" means hc = 1, hl = 3, hb0 = 255, hb1 = 15, h1 = 15, hlo = 1
+token "xAA" means hpx = 1, hl = 2, hb0 = 170, h1 = 10, hup = 1
+token "xAB" means hpx = 1, hl = 2, hb0 = 171, h1 = 10, hup = 1
+token "xAC" means hpx = 1, hl = 2, hb0 = 172, h1 = 10, hup = 1
+token "xAD" means hpx = 1, hl = 2, hb0 = 173, h1 = 10, hup = 1
+token "xAE" means hpx = 1, hl = 2, hb0 = 174, h1 = 10, hup = 1
+token "xAF" means hpx = 1, hl = 2, hb0 = 175, h1 = 10, hup = 1
+token "xBA" means hpx = 1, hl = 2, hb0 = 186, h1 = 11, hup = 1
+token "xBB" means hpx = 1, hl = 2, hb0 = 187, h1 = 11, hup = 1
+token "xBC" means hpx = 1, hl = 2, hb0 = 188, h1 = 11, hup = 1
+token "xBD" means hpx = 1, hl = 2, hb0 = 189, h1 = 11, hup = 1
+token "xBE" means hpx = 1, hl = 2, hb0 = 190, h1 = 11, hup = 1
+token "xBF" means hpx = 1, hl = 2, hb0 = 191, h1 = 11, hup = 1
+token "xCA" means hpx = 1, hl = 2, hb0 = 202, h1 = 12, hup = 1
+token "xCB" means hpx = 1, hl = 2, hb0 = 203, h1 = 12, hup = 1
+token "xCC" means hpx = 1, hl = 2, hb0 = 204, h1 = 12, hup = 1
+token "xCD" means hpx = 1, hl = 2, hb0 = 205, h1 = 12, hup = 1
+token "xCE" means hpx = 1, hl = 2, hb0 = 206, h1 = 12, hup = 1
+token "xCF" means hpx = 1, hl = 2, hb0 = 207, h1 = 12, hup = 1
+token "xDA" means hpx = 1, hl = 2, hb0 = 218, h1 = 13, hup = 1
+token "xDB" means hpx = 1, hl = 2, hb0 = 219, h1 = 13, hup = 1
+token "xDC" means hpx = 1, hl = 2, hb0 = 220, h1 = 13, hup = 1
+token "xDD" means hpx = 1, hl = 2, hb0 = 221, h1 = 13, hup = 1
+token "xDE" means hpx = 1, hl = 2, hb0 = 222, h1 = 13, hup = 1
+token "xDF" means hpx = 1, hl = 2, hb0 = 223, h1 = 13, hup = 1
+token "xEA" means hpx = 1, hl = 2, hb0 = 234, h1 = 14, hup = 1
+token "xEB" means hpx = 1, hl = 2, hb0 = 235, h1 = 14, hup = 1
+token "xEC" means hpx = 1, hl = 2, hb0 = 236, h1 = 14, hup = 1
+token "xED" means hpx = 1, hl = 2, hb0 = 237, h1 = 14, hup = 1
+token "xEE" means hpx = 1, hl = 2, hb0 = 238, h1 = 14, hup = 1
+token "xEF" means hpx = 1, hl = 2, hb0 = 239, h1 = 14, hup = 1
+token "xFA" means hpx = 1, hl = 2, hb0 = 250, h1 = 15, hup = 1
+token "xFB" means hpx = 1, hl = 2, hb0 = 251, h1 = 15, hup = 1
+token "xFC" means hpx = 1, hl = 2, hb0 = 252, h1 = 15, hup = 1
+token "xFD" means hpx = 1, hl = 2, hb0 = 253, h1 = 15, hup = 1
+token "xFE" means hpx = 1, hl = 2, hb0 = 254, h1 = 15, hup = 1
+token "xFF" means hpx = 1, hl = 2, hb0 = 255, h1 = 15, hup = 1
+token "xaa" means hpx = 1, hl = 2, hb0 = 170, h1 = 10, hlo = 1
+token "xab" means hpx = 1, hl = 2, hb0 = 171, h1 = 10, hlo = 1
+token "xac" means hpx = 1, hl = 2, hb0 = 172, h1 = 10, hlo = 1
+token "xad" means hpx = 1, hl = 2, hb0 = 173, h1 = 10, hlo = 1
+token "xae" means hpx = 1, hl = 2, hb0 = 174, h1 = 10, hlo = 1
+token "xaf" means hpx = 1, hl = 2, hb0 = 175, h1 = 10, hlo = 1
+token "xba" means hpx = 1, hl = 2, hb0 = 186, h1 = 11, hlo = 1
+token "xbb" means hpx = 1, hl = 2, hb0 = 187, h1 = 11, hlo = 1
+token "xbc" means hpx = 1, hl = 2, hb0 = 188, h1 = 11, hlo = 1
+token "xbd" means hpx = 1, hl = 2, hb0 = 189, h1 = 11, hlo = 1
+token "xbe" means hpx = 1, hl = 2, hb0 = 190, h1 = 11, hlo = 1
+token "xbf" means hpx = 1, hl = 2, hb0 = 191, h1 = 11, hlo = 1
+token "xca" means hpx = 1, hl = 2, hb0 = 202, h1 = 12, hlo = 1
+token "xcb" means hpx = 1, hl = 2, hb0 = 203, h1 = 12, hlo = 1
+token "xcc" means hpx = 1, hl = 2, hb0 = 204, h1 = 12, hlo = 1
+token "xcd" means hpx = 1, hl = 2, hb0 = 205, h1 = 12, hlo = 1
+token "xce" means hpx = 1, hl = 2, hb0 = 206, h1 = 12, hlo = 1
+token "xcf" means hpx = 1, hl = 2, hb0 = 207, h1 = 12, hlo = 1
+token "xda" means hpx = 1, hl = 2, hb0 = 218, h1 = 13, hlo = 1
+token "xdb" means hpx = 1, hl = 2, hb0 = 219, h1 = 13, hlo = 1
+token "xdc" means hpx = 1, hl = 2, hb0 = 220, h1 = 13, hlo = 1
+token "xdd" means hpx = 1, hl = 2, hb0 = 221, h1 = 13, hlo = 1
+token "xde" means hpx = 1, hl = 2, hb0 = 222, h1 = 13, hlo = 1
+token "xdf" means hpx = 1, hl = 2, hb0 = 223, h1 = 13, hlo = 1
+token "xea" means hpx = 1, hl = 2, hb0 = 234, h1 = 14, hlo = 1
+token "xeb" means hpx = 1, hl = 2, hb0 = 235, h1 = 14, hlo = 1
+token "xec" means hpx = 1, hl = 2, hb0 = 236, h1 = 14, hlo = 1
+token "xed" means hpx = 1, hl = 2, hb0 = 237, h1 = 14, hlo = 1
+token "xee" means hpx = 1, hl = 2, hb0 = 238, h1 = 14, hlo = 1
+token "xef" means hpx = 1, hl = 2, hb0 = 239, h1 = 14, hlo = 1
+token "xfa" means hpx = 1, hl = 2, hb0 = 250, h1 = 15, hlo = 1
+token "xfb" means hpx = 1, hl = 2, hb0 = 251, h1 = 15, hlo = 1
+token "xfc" means hpx = 1, hl = 2, hb0 = 252, h1 = 15, hlo = 1
+token "xfd" means hpx = 1, hl = 2, hb0 = 253, h1 = 15, hlo = 1
+token "xfe" means hpx = 1, hl = 2, hb0 = 254, h1 = 15, hlo = 1
+token "xff" means hpx = 1, hl = 2, hb0 = 255, h1 = 15, hlo = 1
+token " AAA" means hc = 1, hsp = 1, hl = 3, hb0 = 170, hb1 = 10, h1 = 10, hup = 1
+token " AAC" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 10, h1 = 10, hup = 1
+token " ABA" means hc = 1, hsp = 1, hl = 3, hb0 = 186, hb1 = 10, h1 = 10, hup = 1
+token " ABB" means hc = 1, hsp = 1, hl = 3, hb0 = 187, hb1 = 10, h1 = 10, hup = 1
+token " ABC" means hc = 1, hsp = 1, hl = 3, hb0 = 188, hb1 = 10, h1 = 10, hup = 1
+token " ABD" means hc = 1, hsp = 1, hl = 3, hb0 = 189, hb1 = 10, h1 = 10, hup = 1
+token " ACA" means hc = 1, hsp = 1, hl = 3, hb0 = 202, hb1 = 10, h1 = 10, hup = 1
+token " ACB" means hc = 1, hsp = 1, hl = 3, hb0 = 203, hb1 = 10, h1 = 10, hup = 1
+token " ACC" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 10, h1 = 10, hup = 1
+token " ACD" means hc = 1, hsp = 1, hl = 3, hb0 = 205, hb1 = 10, h1 = 10, hup = 1
+token " ACE" means hc = 1, hsp = 1, hl = 3, hb0 = 206, hb1 = 10, h1 = 10, hup = 1
+token " ACF" means hc = 1, hsp = 1, hl = 3, hb0 = 207, hb1 = 10, h1 = 10, hup = 1
+token " ADA" means hc = 1, hsp = 1, hl = 3, hb0 = 218, hb1 = 10, h1 = 10, hup = 1
+token " ADB" means hc = 1, hsp = 1, hl = 3, hb0 = 219, hb1 = 10, h1 = 10, hup = 1
+token " ADC" means hc = 1, hsp = 1, hl = 3, hb0 = 220, hb1 = 10, h1 = 10, hup = 1
+token " ADD" means hc = 1, hsp = 1, hl = 3, hb0 = 221, hb1 = 10, h1 = 10, hup = 1
+token " ADE" means hc = 1, hsp = 1, hl = 3, hb0 = 222, hb1 = 10, h1 = 10, hup = 1
+token " ADF" means hc = 1, hsp = 1, hl = 3, hb0 = 223, hb1 = 10, h1 = 10, hup = 1
+token " AEC" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 10, h1 = 10, hup = 1
+token " AED" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 10, h1 = 10, hup = 1
+token " AFB" means hc = 1, hsp = 1, hl = 3, hb0 = 251, hb1 = 10, h1 = 10, hup = 1
+token " AFC" means hc = 1, hsp = 1, hl = 3, hb0 = 252, hb1 = 10, h1 = 10, hup = 1
+token " AFD" means hc = 1, hsp = 1, hl = 3, hb0 = 253, hb1 = 10, h1 = 10, hup = 1
+token " AFF" means hc = 1, hsp = 1, hl = 3, hb0 = 255, hb1 = 10, h1 = 10, hup = 1
+token " BAB" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 11, h1 = 11, hup = 1
+token " BAC" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 11, h1 = 11, hup = 1
+token " BAD" means hc = 1, hsp = 1, hl = 3, hb0 = 173, hb1 = 11, h1 = 11, hup = 1
+token " BBB" means hc = 1, hsp = 1, hl = 3, hb0 = 187, hb1 = 11, h1 = 11, hup = 1
+token " BBC" means hc = 1, hsp = 1, hl = 3, hb0 = 188, hb1 = 11, h1 = 11, hup = 1
+token " BCA" means hc = 1, hsp = 1, hl = 3, hb0 = 202, hb1 = 11, h1 = 11, hup = 1
+token " BCC" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 11, h1 = 11, hup = 1
+token " BCE" means hc = 1, hsp = 1, hl = 3, hb0 = 206, hb1 = 11, h1 = 11, hup = 1
+token " BEA" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 11, h1 = 11, hup = 1
+token " BEC" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 11, h1 = 11, hup = 1
+token " BED" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 11, h1 = 11, hup = 1
+token " BEE" means hc = 1, hsp = 1, hl = 3, hb0 = 238, hb1 = 11, h1 = 11, hup = 1
+token " BFF" means hc = 1, hsp = 1, hl = 3, hb0 = 255, hb1 = 11, h1 = 11, hup = 1
+token " CAA" means hc = 1, hsp = 1, hl = 3, hb0 = 170, hb1 = 12, h1 = 12, hup = 1
+token " CAB" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 12, h1 = 12, hup = 1
+token " CAC" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 12, h1 = 12, hup = 1
+token " CAD" means hc = 1, hsp = 1, hl = 3, hb0 = 173, hb1 = 12, h1 = 12, hup = 1
+token " CAE" means hc = 1, hsp = 1, hl = 3, hb0 = 174, hb1 = 12, h1 = 12, hup = 1
+token " CAF" means hc = 1, hsp = 1, hl = 3, hb0 = 175, hb1 = 12, h1 = 12, hup = 1
+token " CBA" means hc = 1, hsp = 1, hl = 3, hb0 = 186, hb1 = 12, h1 = 12, hup = 1
+token " CBC" means hc = 1, hsp = 1, hl = 3, hb0 = 188, hb1 = 12, h1 = 12, hup = 1
+token " CBD" means hc = 1, hsp = 1, hl = 3, hb0 = 189, hb1 = 12, h1 = 12, hup = 1
+token " CBE" means hc = 1, hsp = 1, hl = 3, hb0 = 190, hb1 = 12, h1 = 12, hup = 1
+token " CCA" means hc = 1, hsp = 1, hl = 3, hb0 = 202, hb1 = 12, h1 = 12, hup = 1
+token " CCC" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 12, h1 = 12, hup = 1
+token " CCD" means hc = 1, hsp = 1, hl = 3, hb0 = 205, hb1 = 12, h1 = 12, hup = 1
+token " CDA" means hc = 1, hsp = 1, hl = 3, hb0 = 218, hb1 = 12, h1 = 12, hup = 1
+token " CDB" means hc = 1, hsp = 1, hl = 3, hb0 = 219, hb1 = 12, h1 = 12, hup = 1
+token " CDC" means hc = 1, hsp = 1, hl = 3, hb0 = 220, hb1 = 12, h1 = 12, hup = 1
+token " CDF" means hc = 1, hsp = 1, hl = 3, hb0 = 223, hb1 = 12, h1 = 12, hup = 1
+token " CEA" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 12, h1 = 12, hup = 1
+token " CEC" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 12, h1 = 12, hup = 1
+token " CED" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 12, h1 = 12, hup = 1
+token " CEF" means hc = 1, hsp = 1, hl = 3, hb0 = 239, hb1 = 12, h1 = 12, hup = 1
+token " CFA" means hc = 1, hsp = 1, hl = 3, hb0 = 250, hb1 = 12, h1 = 12, hup = 1
+token " CFC" means hc = 1, hsp = 1, hl = 3, hb0 = 252, hb1 = 12, h1 = 12, hup = 1
+token " CFD" means hc = 1, hsp = 1, hl = 3, hb0 = 253, hb1 = 12, h1 = 12, hup = 1
+token " DAB" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 13, h1 = 13, hup = 1
+token " DAC" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 13, h1 = 13, hup = 1
+token " DBA" means hc = 1, hsp = 1, hl = 3, hb0 = 186, hb1 = 13, h1 = 13, hup = 1
+token " DBC" means hc = 1, hsp = 1, hl = 3, hb0 = 188, hb1 = 13, h1 = 13, hup = 1
+token " DBD" means hc = 1, hsp = 1, hl = 3, hb0 = 189, hb1 = 13, h1 = 13, hup = 1
+token " DBE" means hc = 1, hsp = 1, hl = 3, hb0 = 190, hb1 = 13, h1 = 13, hup = 1
+token " DCA" means hc = 1, hsp = 1, hl = 3, hb0 = 202, hb1 = 13, h1 = 13, hup = 1
+token " DCC" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 13, h1 = 13, hup = 1
+token " DCE" means hc = 1, hsp = 1, hl = 3, hb0 = 206, hb1 = 13, h1 = 13, hup = 1
+token " DDD" means hc = 1, hsp = 1, hl = 3, hb0 = 221, hb1 = 13, h1 = 13, hup = 1
+token " DEA" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 13, h1 = 13, hup = 1
+token " DEC" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 13, h1 = 13, hup = 1
+token " DEF" means hc = 1, hsp = 1, hl = 3, hb0 = 239, hb1 = 13, h1 = 13, hup = 1
+token " DFA" means hc = 1, hsp = 1, hl = 3, hb0 = 250, hb1 = 13, h1 = 13, hup = 1
+token " EAC" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 14, h1 = 14, hup = 1
+token " ECA" means hc = 1, hsp = 1, hl = 3, hb0 = 202, hb1 = 14, h1 = 14, hup = 1
+token " ECB" means hc = 1, hsp = 1, hl = 3, hb0 = 203, hb1 = 14, h1 = 14, hup = 1
+token " ECC" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 14, h1 = 14, hup = 1
+token " ECD" means hc = 1, hsp = 1, hl = 3, hb0 = 205, hb1 = 14, h1 = 14, hup = 1
+token " EDA" means hc = 1, hsp = 1, hl = 3, hb0 = 218, hb1 = 14, h1 = 14, hup = 1
+token " EDC" means hc = 1, hsp = 1, hl = 3, hb0 = 220, hb1 = 14, h1 = 14, hup = 1
+token " EDF" means hc = 1, hsp = 1, hl = 3, hb0 = 223, hb1 = 14, h1 = 14, hup = 1
+token " EEA" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 14, h1 = 14, hup = 1
+token " EEC" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 14, h1 = 14, hup = 1
+token " EFE" means hc = 1, hsp = 1, hl = 3, hb0 = 254, hb1 = 14, h1 = 14, hup = 1
+token " EFF" means hc = 1, hsp = 1, hl = 3, hb0 = 255, hb1 = 14, h1 = 14, hup = 1
+token " FAA" means hc = 1, hsp = 1, hl = 3, hb0 = 170, hb1 = 15, h1 = 15, hup = 1
+token " FAB" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 15, h1 = 15, hup = 1
+token " FAC" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 15, h1 = 15, hup = 1
+token " FCA" means hc = 1, hsp = 1, hl = 3, hb0 = 202, hb1 = 15, h1 = 15, hup = 1
+token " FCC" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 15, h1 = 15, hup = 1
+token " FDA" means hc = 1, hsp = 1, hl = 3, hb0 = 218, hb1 = 15, h1 = 15, hup = 1
+token " FEB" means hc = 1, hsp = 1, hl = 3, hb0 = 235, hb1 = 15, h1 = 15, hup = 1
+token " FEC" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 15, h1 = 15, hup = 1
+token " FED" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 15, h1 = 15, hup = 1
+token " FEE" means hc = 1, hsp = 1, hl = 3, hb0 = 238, hb1 = 15, h1 = 15, hup = 1
+token " FFA" means hc = 1, hsp = 1, hl = 3, hb0 = 250, hb1 = 15, h1 = 15, hup = 1
+token " aaa" means hc = 1, hsp = 1, hl = 3, hb0 = 170, hb1 = 10, h1 = 10, hlo = 1
+token " aad" means hc = 1, hsp = 1, hl = 3, hb0 = 173, hb1 = 10, h1 = 10, hlo = 1
+token " aba" means hc = 1, hsp = 1, hl = 3, hb0 = 186, hb1 = 10, h1 = 10, hlo = 1
+token " abb" means hc = 1, hsp = 1, hl = 3, hb0 = 187, hb1 = 10, h1 = 10, hlo = 1
+token " abc" means hc = 1, hsp = 1, hl = 3, hb0 = 188, hb1 = 10, h1 = 10, hlo = 1
+token " abd" means hc = 1, hsp = 1, hl = 3, hb0 = 189, hb1 = 10, h1 = 10, hlo = 1
+token " abe" means hc = 1, hsp = 1, hl = 3, hb0 = 190, hb1 = 10, h1 = 10, hlo = 1
+token " acc" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 10, h1 = 10, hlo = 1
+token " ace" means hc = 1, hsp = 1, hl = 3, hb0 = 206, hb1 = 10, h1 = 10, hlo = 1
+token " ada" means hc = 1, hsp = 1, hl = 3, hb0 = 218, hb1 = 10, h1 = 10, hlo = 1
+token " adb" means hc = 1, hsp = 1, hl = 3, hb0 = 219, hb1 = 10, h1 = 10, hlo = 1
+token " adc" means hc = 1, hsp = 1, hl = 3, hb0 = 220, hb1 = 10, h1 = 10, hlo = 1
+token " add" means hc = 1, hsp = 1, hl = 3, hb0 = 221, hb1 = 10, h1 = 10, hlo = 1
+token " ade" means hc = 1, hsp = 1, hl = 3, hb0 = 222, hb1 = 10, h1 = 10, hlo = 1
+token " afe" means hc = 1, hsp = 1, hl = 3, hb0 = 254, hb1 = 10, h1 = 10, hlo = 1
+token " aff" means hc = 1, hsp = 1, hl = 3, hb0 = 255, hb1 = 10, h1 = 10, hlo = 1
+token " bab" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 11, h1 = 11, hlo = 1
+token " bac" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 11, h1 = 11, hlo = 1
+token " bad" means hc = 1, hsp = 1, hl = 3, hb0 = 173, hb1 = 11, h1 = 11, hlo = 1
+token " bbc" means hc = 1, hsp = 1, hl = 3, hb0 = 188, hb1 = 11, h1 = 11, hlo = 1
+token " bea" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 11, h1 = 11, hlo = 1
+token " beb" means hc = 1, hsp = 1, hl = 3, hb0 = 235, hb1 = 11, h1 = 11, hlo = 1
+token " bec" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 11, h1 = 11, hlo = 1
+token " bed" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 11, h1 = 11, hlo = 1
+token " bee" means hc = 1, hsp = 1, hl = 3, hb0 = 238, hb1 = 11, h1 = 11, hlo = 1
+token " bef" means hc = 1, hsp = 1, hl = 3, hb0 = 239, hb1 = 11, h1 = 11, hlo = 1
+token " bfd" means hc = 1, hsp = 1, hl = 3, hb0 = 253, hb1 = 11, h1 = 11, hlo = 1
+token " cab" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 12, h1 = 12, hlo = 1
+token " cac" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 12, h1 = 12, hlo = 1
+token " cad" means hc = 1, hsp = 1, hl = 3, hb0 = 173, hb1 = 12, h1 = 12, hlo = 1
+token " cae" means hc = 1, hsp = 1, hl = 3, hb0 = 174, hb1 = 12, h1 = 12, hlo = 1
+token " caf" means hc = 1, hsp = 1, hl = 3, hb0 = 175, hb1 = 12, h1 = 12, hlo = 1
+token " cbd" means hc = 1, hsp = 1, hl = 3, hb0 = 189, hb1 = 12, h1 = 12, hlo = 1
+token " cca" means hc = 1, hsp = 1, hl = 3, hb0 = 202, hb1 = 12, h1 = 12, hlo = 1
+token " cea" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 12, h1 = 12, hlo = 1
+token " ceb" means hc = 1, hsp = 1, hl = 3, hb0 = 235, hb1 = 12, h1 = 12, hlo = 1
+token " cec" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 12, h1 = 12, hlo = 1
+token " ced" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 12, h1 = 12, hlo = 1
+token " cef" means hc = 1, hsp = 1, hl = 3, hb0 = 239, hb1 = 12, h1 = 12, hlo = 1
+token " dab" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 13, h1 = 13, hlo = 1
+token " dac" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 13, h1 = 13, hlo = 1
+token " dad" means hc = 1, hsp = 1, hl = 3, hb0 = 173, hb1 = 13, h1 = 13, hlo = 1
+token " dbc" means hc = 1, hsp = 1, hl = 3, hb0 = 188, hb1 = 13, h1 = 13, hlo = 1
+token " dcc" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 13, h1 = 13, hlo = 1
+token " dea" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 13, h1 = 13, hlo = 1
+token " deb" means hc = 1, hsp = 1, hl = 3, hb0 = 235, hb1 = 13, h1 = 13, hlo = 1
+token " dec" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 13, h1 = 13, hlo = 1
+token " ded" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 13, h1 = 13, hlo = 1
+token " dee" means hc = 1, hsp = 1, hl = 3, hb0 = 238, hb1 = 13, h1 = 13, hlo = 1
+token " def" means hc = 1, hsp = 1, hl = 3, hb0 = 239, hb1 = 13, h1 = 13, hlo = 1
+token " ebb" means hc = 1, hsp = 1, hl = 3, hb0 = 187, hb1 = 14, h1 = 14, hlo = 1
+token " ecc" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 14, h1 = 14, hlo = 1
+token " ede" means hc = 1, hsp = 1, hl = 3, hb0 = 222, hb1 = 14, h1 = 14, hlo = 1
+token " eee" means hc = 1, hsp = 1, hl = 3, hb0 = 238, hb1 = 14, h1 = 14, hlo = 1
+token " efe" means hc = 1, hsp = 1, hl = 3, hb0 = 254, hb1 = 14, h1 = 14, hlo = 1
+token " eff" means hc = 1, hsp = 1, hl = 3, hb0 = 255, hb1 = 14, h1 = 14, hlo = 1
+token " fab" means hc = 1, hsp = 1, hl = 3, hb0 = 171, hb1 = 15, h1 = 15, hlo = 1
+token " fac" means hc = 1, hsp = 1, hl = 3, hb0 = 172, hb1 = 15, h1 = 15, hlo = 1
+token " fad" means hc = 1, hsp = 1, hl = 3, hb0 = 173, hb1 = 15, h1 = 15, hlo = 1
+token " fcc" means hc = 1, hsp = 1, hl = 3, hb0 = 204, hb1 = 15, h1 = 15, hlo = 1
+token " fea" means hc = 1, hsp = 1, hl = 3, hb0 = 234, hb1 = 15, h1 = 15, hlo = 1
+token " feb" means hc = 1, hsp = 1, hl = 3, hb0 = 235, hb1 = 15, h1 = 15, hlo = 1
+token " fec" means hc = 1, hsp = 1, hl = 3, hb0 = 236, hb1 = 15, h1 = 15, hlo = 1
+token " fed" means hc = 1, hsp = 1, hl = 3, hb0 = 237, hb1 = 15, h1 = 15, hlo = 1
+token " fee" means hc = 1, hsp = 1, hl = 3, hb0 = 238, hb1 = 15, h1 = 15, hlo = 1
+token "AAAA" means hc = 1, hl = 4, hb0 = 170, hb1 = 170, h1 = 10, hup = 1
+token "ABAB" means hc = 1, hl = 4, hb0 = 171, hb1 = 171, h1 = 10, hup = 1
+token "ABAD" means hc = 1, hl = 4, hb0 = 173, hb1 = 171, h1 = 10, hup = 1
+token "ABCD" means hc = 1, hl = 4, hb0 = 205, hb1 = 171, h1 = 10, hup = 1
+token "ADED" means hc = 1, hl = 4, hb0 = 237, hb1 = 173, h1 = 10, hup = 1
+token "BBBB" means hc = 1, hl = 4, hb0 = 187, hb1 = 187, h1 = 11, hup = 1
+token "CADE" means hc = 1, hl = 4, hb0 = 222, hb1 = 202, h1 = 12, hup = 1
+token "CCCC" means hc = 1, hl = 4, hb0 = 204, hb1 = 204, h1 = 12, hup = 1
+token "CEED" means hc = 1, hl = 4, hb0 = 237, hb1 = 206, h1 = 12, hup = 1
+token "DEAD" means hc = 1, hl = 4, hb0 = 173, hb1 = 222, h1 = 13, hup = 1
+token "EDAD" means hc = 1, hl = 4, hb0 = 173, hb1 = 237, h1 = 14, hup = 1
+token "EDED" means hc = 1, hl = 4, hb0 = 237, hb1 = 237, h1 = 14, hup = 1
+token "EEEE" means hc = 1, hl = 4, hb0 = 238, hb1 = 238, h1 = 14, hup = 1
+token "FACE" means hc = 1, hl = 4, hb0 = 206, hb1 = 250, h1 = 15, hup = 1
+token "FEED" means hc = 1, hl = 4, hb0 = 237, hb1 = 254, h1 = 15, hup = 1
+token "FFEE" means hc = 1, hl = 4, hb0 = 238, hb1 = 255, h1 = 15, hup = 1
+token "FFFF" means hc = 1, hl = 4, hb0 = 255, hb1 = 255, h1 = 15, hup = 1
+token "aaaa" means hc = 1, hl = 4, hb0 = 170, hb1 = 170, h1 = 10, hlo = 1
+token "aabb" means hc = 1, hl = 4, hb0 = 187, hb1 = 170, h1 = 10, hlo = 1
+token "abab" means hc = 1, hl = 4, hb0 = 171, hb1 = 171, h1 = 10, hlo = 1
+token "abad" means hc = 1, hl = 4, hb0 = 173, hb1 = 171, h1 = 10, hlo = 1
+token "abba" means hc = 1, hl = 4, hb0 = 186, hb1 = 171, h1 = 10, hlo = 1
+token "abbe" means hc = 1, hl = 4, hb0 = 190, hb1 = 171, h1 = 10, hlo = 1
+token "abca" means hc = 1, hl = 4, hb0 = 202, hb1 = 171, h1 = 10, hlo = 1
+token "abcd" means hc = 1, hl = 4, hb0 = 205, hb1 = 171, h1 = 10, hlo = 1
+token "abda" means hc = 1, hl = 4, hb0 = 218, hb1 = 171, h1 = 10, hlo = 1
+token "abee" means hc = 1, hl = 4, hb0 = 238, hb1 = 171, h1 = 10, hlo = 1
+token "acad" means hc = 1, hl = 4, hb0 = 173, hb1 = 172, h1 = 10, hlo = 1
+token "acca" means hc = 1, hl = 4, hb0 = 202, hb1 = 172, h1 = 10, hlo = 1
+token "acce" means hc = 1, hl = 4, hb0 = 206, hb1 = 172, h1 = 10, hlo = 1
+token "acea" means hc = 1, hl = 4, hb0 = 234, hb1 = 172, h1 = 10, hlo = 1
+token "aced" means hc = 1, hl = 4, hb0 = 237, hb1 = 172, h1 = 10, hlo = 1
+token "adda" means hc = 1, hl = 4, hb0 = 218, hb1 = 173, h1 = 10, hlo = 1
+token "adde" means hc = 1, hl = 4, hb0 = 222, hb1 = 173, h1 = 10, hlo = 1
+token "adec" means hc = 1, hl = 4, hb0 = 236, hb1 = 173, h1 = 10, hlo = 1
+token "aded" means hc = 1, hl = 4, hb0 = 237, hb1 = 173, h1 = 10, hlo = 1
+token "adee" means hc = 1, hl = 4, hb0 = 238, hb1 = 173, h1 = 10, hlo = 1
+token "aeda" means hc = 1, hl = 4, hb0 = 218, hb1 = 174, h1 = 10, hlo = 1
+token "affa" means hc = 1, hl = 4, hb0 = 250, hb1 = 175, h1 = 10, hlo = 1
+token "affe" means hc = 1, hl = 4, hb0 = 254, hb1 = 175, h1 = 10, hlo = 1
+token "bbbb" means hc = 1, hl = 4, hb0 = 187, hb1 = 187, h1 = 11, hlo = 1
+token "beda" means hc = 1, hl = 4, hb0 = 218, hb1 = 190, h1 = 11, hlo = 1
+token "beef" means hc = 1, hl = 4, hb0 = 239, hb1 = 190, h1 = 11, hlo = 1
+token "cada" means hc = 1, hl = 4, hb0 = 218, hb1 = 202, h1 = 12, hlo = 1
+token "cade" means hc = 1, hl = 4, hb0 = 222, hb1 = 202, h1 = 12, hlo = 1
+token "cafe" means hc = 1, hl = 4, hb0 = 254, hb1 = 202, h1 = 12, hlo = 1
+token "caff" means hc = 1, hl = 4, hb0 = 255, hb1 = 202, h1 = 12, hlo = 1
+token "cccc" means hc = 1, hl = 4, hb0 = 204, hb1 = 204, h1 = 12, hlo = 1
+token "cede" means hc = 1, hl = 4, hb0 = 222, hb1 = 206, h1 = 12, hlo = 1
+token "ceed" means hc = 1, hl = 4, hb0 = 237, hb1 = 206, h1 = 12, hlo = 1
+token "ceff" means hc = 1, hl = 4, hb0 = 255, hb1 = 206, h1 = 12, hlo = 1
+token "daad" means hc = 1, hl = 4, hb0 = 173, hb1 = 218, h1 = 13, hlo = 1
+token "dade" means hc = 1, hl = 4, hb0 = 222, hb1 = 218, h1 = 13, hlo = 1
+token "dddd" means hc = 1, hl = 4, hb0 = 221, hb1 = 221, h1 = 13, hlo = 1
+token "dead" means hc = 1, hl = 4, hb0 = 173, hb1 = 222, h1 = 13, hlo = 1
+token "defe" means hc = 1, hl = 4, hb0 = 254, hb1 = 222, h1 = 13, hlo = 1
+token "ebab" means hc = 1, hl = 4, hb0 = 171, hb1 = 235, h1 = 14, hlo = 1
+token "ebbe" means hc = 1, hl = 4, hb0 = 190, hb1 = 235, h1 = 14, hlo = 1
+token "ebed" means hc = 1, hl = 4, hb0 = 237, hb1 = 235, h1 = 14, hlo = 1
+token "ecca" means hc = 1, hl = 4, hb0 = 202, hb1 = 236, h1 = 14, hlo = 1
+token "eced" means hc = 1, hl = 4, hb0 = 237, hb1 = 236, h1 = 14, hlo = 1
+token "edad" means hc = 1, hl = 4, hb0 = 173, hb1 = 237, h1 = 14, hlo = 1
+token "eded" means hc = 1, hl = 4, hb0 = 237, hb1 = 237, h1 = 14, hlo = 1
+token "edef" means hc = 1, hl = 4, hb0 = 239, hb1 = 237, h1 = 14, hlo = 1
+token "eeee" means hc = 1, hl = 4, hb0 = 238, hb1 = 238, h1 = 14, hlo = 1
+token "face" means hc = 1, hl = 4, hb0 = 206, hb1 = 250, h1 = 15, hlo = 1
+token "fade" means hc = 1, hl = 4, hb0 = 222, hb1 = 250, h1 = 15, hlo = 1
+token "feed" means hc = 1, hl = 4, hb0 = 237, hb1 = 254, h1 = 15, hlo = 1
+token "ffee" means hc = 1, hl = 4, hb0 = 238, hb1 = 255, h1 = 15, hlo = 1
+token "ffff" means hc = 1, hl = 4, hb0 = 255, hb1 = 255, h1 = 15, hlo = 1
+token "xFFF" means hpx = 1, hl = 3, hb0 = 255, hb1 = 15, h1 = 15, hup = 1
+token "xada" means hpx = 1, hl = 3, hb0 = 218, hb1 = 10, h1 = 10, hlo = 1
+token "xeda" means hpx = 1, hl = 3, hb0 = 218, hb1 = 14, h1 = 14, hlo = 1
+token "xfff" means hpx = 1, hl = 3, hb0 = 255, hb1 = 15, h1 = 15, hlo = 1
+token " AABB" means hc = 1, hsp = 1, hl = 4, hb0 = 187, hb1 = 170, h1 = 10, hup = 1
+token " ABCD" means hc = 1, hsp = 1, hl = 4, hb0 = 205, hb1 = 171, h1 = 10, hup = 1
+token " AFFA" means hc = 1, hsp = 1, hl = 4, hb0 = 250, hb1 = 175, h1 = 10, hup = 1
+token " BAFF" means hc = 1, hsp = 1, hl = 4, hb0 = 255, hb1 = 186, h1 = 11, hup = 1
+token " BBBB" means hc = 1, hsp = 1, hl = 4, hb0 = 187, hb1 = 187, h1 = 11, hup = 1
+token " CCCC" means hc = 1, hsp = 1, hl = 4, hb0 = 204, hb1 = 204, h1 = 12, hup = 1
+token " DACA" means hc = 1, hsp = 1, hl = 4, hb0 = 202, hb1 = 218, h1 = 13, hup = 1
+token " DEAD" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 222, h1 = 13, hup = 1
+token " FACE" means hc = 1, hsp = 1, hl = 4, hb0 = 206, hb1 = 250, h1 = 15, hup = 1
+token " FEED" means hc = 1, hsp = 1, hl = 4, hb0 = 237, hb1 = 254, h1 = 15, hup = 1
+token " abad" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 171, h1 = 10, hlo = 1
+token " acab" means hc = 1, hsp = 1, hl = 4, hb0 = 171, hb1 = 172, h1 = 10, hlo = 1
+token " acad" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 172, h1 = 10, hlo = 1
+token " adec" means hc = 1, hsp = 1, hl = 4, hb0 = 236, hb1 = 173, h1 = 10, hlo = 1
+token " aead" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 174, h1 = 10, hlo = 1
+token " afac" means hc = 1, hsp = 1, hl = 4, hb0 = 172, hb1 = 175, h1 = 10, hlo = 1
+token " baad" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 186, h1 = 11, hlo = 1
+token " baba" means hc = 1, hsp = 1, hl = 4, hb0 = 186, hb1 = 186, h1 = 11, hlo = 1
+token " babe" means hc = 1, hsp = 1, hl = 4, hb0 = 190, hb1 = 186, h1 = 11, hlo = 1
+token " baca" means hc = 1, hsp = 1, hl = 4, hb0 = 202, hb1 = 186, h1 = 11, hlo = 1
+token " bada" means hc = 1, hsp = 1, hl = 4, hb0 = 218, hb1 = 186, h1 = 11, hlo = 1
+token " bade" means hc = 1, hsp = 1, hl = 4, hb0 = 222, hb1 = 186, h1 = 11, hlo = 1
+token " baff" means hc = 1, hsp = 1, hl = 4, hb0 = 255, hb1 = 186, h1 = 11, hlo = 1
+token " bead" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 190, h1 = 11, hlo = 1
+token " bebe" means hc = 1, hsp = 1, hl = 4, hb0 = 190, hb1 = 190, h1 = 11, hlo = 1
+token " beda" means hc = 1, hsp = 1, hl = 4, hb0 = 218, hb1 = 190, h1 = 11, hlo = 1
+token " bede" means hc = 1, hsp = 1, hl = 4, hb0 = 222, hb1 = 190, h1 = 11, hlo = 1
+token " beef" means hc = 1, hsp = 1, hl = 4, hb0 = 239, hb1 = 190, h1 = 11, hlo = 1
+token " cabe" means hc = 1, hsp = 1, hl = 4, hb0 = 190, hb1 = 202, h1 = 12, hlo = 1
+token " cada" means hc = 1, hsp = 1, hl = 4, hb0 = 218, hb1 = 202, h1 = 12, hlo = 1
+token " cade" means hc = 1, hsp = 1, hl = 4, hb0 = 222, hb1 = 202, h1 = 12, hlo = 1
+token " cafe" means hc = 1, hsp = 1, hl = 4, hb0 = 254, hb1 = 202, h1 = 12, hlo = 1
+token " caff" means hc = 1, hsp = 1, hl = 4, hb0 = 255, hb1 = 202, h1 = 12, hlo = 1
+token " ceea" means hc = 1, hsp = 1, hl = 4, hb0 = 234, hb1 = 206, h1 = 12, hlo = 1
+token " daba" means hc = 1, hsp = 1, hl = 4, hb0 = 186, hb1 = 218, h1 = 13, hlo = 1
+token " dabb" means hc = 1, hsp = 1, hl = 4, hb0 = 187, hb1 = 218, h1 = 13, hlo = 1
+token " daca" means hc = 1, hsp = 1, hl = 4, hb0 = 202, hb1 = 218, h1 = 13, hlo = 1
+token " dada" means hc = 1, hsp = 1, hl = 4, hb0 = 218, hb1 = 218, h1 = 13, hlo = 1
+token " daff" means hc = 1, hsp = 1, hl = 4, hb0 = 255, hb1 = 218, h1 = 13, hlo = 1
+token " dead" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 222, h1 = 13, hlo = 1
+token " deaf" means hc = 1, hsp = 1, hl = 4, hb0 = 175, hb1 = 222, h1 = 13, hlo = 1
+token " debe" means hc = 1, hsp = 1, hl = 4, hb0 = 190, hb1 = 222, h1 = 13, hlo = 1
+token " dece" means hc = 1, hsp = 1, hl = 4, hb0 = 206, hb1 = 222, h1 = 13, hlo = 1
+token " deed" means hc = 1, hsp = 1, hl = 4, hb0 = 237, hb1 = 222, h1 = 13, hlo = 1
+token " defe" means hc = 1, hsp = 1, hl = 4, hb0 = 254, hb1 = 222, h1 = 13, hlo = 1
+token " deff" means hc = 1, hsp = 1, hl = 4, hb0 = 255, hb1 = 222, h1 = 13, hlo = 1
+token " ebbe" means hc = 1, hsp = 1, hl = 4, hb0 = 190, hb1 = 235, h1 = 14, hlo = 1
+token " ecce" means hc = 1, hsp = 1, hl = 4, hb0 = 206, hb1 = 236, h1 = 14, hlo = 1
+token " edad" means hc = 1, hsp = 1, hl = 4, hb0 = 173, hb1 = 237, h1 = 14, hlo = 1
+token " edeb" means hc = 1, hsp = 1, hl = 4, hb0 = 235, hb1 = 237, h1 = 14, hlo = 1
+token " fabb" means hc = 1, hsp = 1, hl = 4, hb0 = 187, hb1 = 250, h1 = 15, hlo = 1
+token " face" means hc = 1, hsp = 1, hl = 4, hb0 = 206, hb1 = 250, h1 = 15, hlo = 1
+token " fade" means hc = 1, hsp = 1, hl = 4, hb0 = 222, hb1 = 250, h1 = 15, hlo = 1
+token " febb" means hc = 1, hsp = 1, hl = 4, hb0 = 187, hb1 = 254, h1 = 15, hlo = 1
+token " fece" means hc = 1, hsp = 1, hl = 4, hb0 = 206, hb1 = 254, h1 = 15, hlo = 1
+token " fede" means hc = 1, hsp = 1, hl = 4, hb0 = 222, hb1 = 254, h1 = 15, hlo = 1
+token " feed" means hc = 1, hsp = 1, hl = 4, hb0 = 237, hb1 = 254, h1 = 15, hlo = 1
+token "ABCDE" means hc = 1, hl = 5, hb0 = 222, hb1 = 188, hb2 = 10, h1 = 10, hup = 1
+token "ADDED" means hc = 1, hl = 5, hb0 = 237, hb1 = 221, hb2 = 10, h1 = 10, hup = 1
+token "CCCCC" means hc = 1, hl = 5, hb0 = 204, hb1 = 204, hb2 = 12, h1 = 12, hup = 1
+token "EEDED" means hc = 1, hl = 5, hb0 = 237, hb1 = 237, hb2 = 14, h1 = 14, hup = 1
+token "abaab" means hc = 1, hl = 5, hb0 = 171, hb1 = 186, hb2 = 10, h1 = 10, hlo = 1
+token "aceae" means hc = 1, hl = 5, hb0 = 174, hb1 = 206, hb2 = 10, h1 = 10, hlo = 1
+token "added" means hc = 1, hl = 5, hb0 = 237, hb1 = 221, hb2 = 10, h1 = 10, hlo = 1
+token "adece" means hc = 1, hl = 5, hb0 = 206, hb1 = 222, hb2 = 10, h1 = 10, hlo = 1
+token "affee" means hc = 1, hl = 5, hb0 = 238, hb1 = 255, hb2 = 10, h1 = 10, hlo = 1
+token "becca" means hc = 1, hl = 5, hb0 = 202, hb1 = 236, hb2 = 11, h1 = 11, hlo = 1
+token "caffe" means hc = 1, hl = 5, hb0 = 254, hb1 = 175, hb2 = 12, h1 = 12, hlo = 1
+token "ccccc" means hc = 1, hl = 5, hb0 = 204, hb1 = 204, hb2 = 12, h1 = 12, hlo = 1
+token "ceded" means hc = 1, hl = 5, hb0 = 237, hb1 = 237, hb2 = 12, h1 = 12, hlo = 1
+token "faced" means hc = 1, hl = 5, hb0 = 237, hb1 = 172, hb2 = 15, h1 = 15, hlo = 1
+token "xFFFF" means hpx = 1, hl = 4, hb0 = 255, hb1 = 255, h1 = 15, hup = 1
+token "xffff" means hpx = 1, hl = 4, hb0 = 255, hb1 = 255, h1 = 15, hlo = 1
+token " acaba" means hc = 1, hsp = 1, hl = 5, hb0 = 186, hb1 = 202, hb2 = 10, h1 = 10, hlo = 1
+token " accad" means hc = 1, hsp = 1, hl = 5, hb0 = 173, hb1 = 204, hb2 = 10, h1 = 10, hlo = 1
+token " acced" means hc = 1, hsp = 1, hl = 5, hb0 = 237, hb1 = 204, hb2 = 10, h1 = 10, hlo = 1
+token " aceea" means hc = 1, hsp = 1, hl = 5, hb0 = 234, hb1 = 206, hb2 = 10, h1 = 10, hlo = 1
+token " added" means hc = 1, hsp = 1, hl = 5, hb0 = 237, hb1 = 221, hb2 = 10, h1 = 10, hlo = 1
+token " baada" means hc = 1, hsp = 1, hl = 5, hb0 = 218, hb1 = 170, hb2 = 11, h1 = 11, hlo = 1
+token " caffe" means hc = 1, hsp = 1, hl = 5, hb0 = 254, hb1 = 175, hb2 = 12, h1 = 12, hlo = 1
+token " ceded" means hc = 1, hsp = 1, hl = 5, hb0 = 237, hb1 = 237, hb2 = 12, h1 = 12, hlo = 1
+token " decad" means hc = 1, hsp = 1, hl = 5, hb0 = 173, hb1 = 236, hb2 = 13, h1 = 13, hlo = 1
+token " deced" means hc = 1, hsp = 1, hl = 5, hb0 = 237, hb1 = 236, hb2 = 13, h1 = 13, hlo = 1
+token " defec" means hc = 1, hsp = 1, hl = 5, hb0 = 236, hb1 = 239, hb2 = 13, h1 = 13, hlo = 1
+token " faced" means hc = 1, hsp = 1, hl = 5, hb0 = 237, hb1 = 172, hb2 = 15, h1 = 15, hlo = 1
+token " faded" means hc = 1, hsp = 1, hl = 5, hb0 = 237, hb1 = 173, hb2 = 15, h1 = 15, hlo = 1
+token "CCCCCC" means hc = 1, hl = 6, hb0 = 204, hb1 = 204, hb2 = 204, h1 = 12, hup = 1
+token "CEEDED" means hc = 1, hl = 6, hb0 = 237, hb1 = 237, hb2 = 206, h1 = 12, hup = 1
+token "FFFFFF" means hc = 1, hl = 6, hb0 = 255, hb1 = 255, hb2 = 255, h1 = 15, hup = 1
+token "abcdef" means hc = 1, hl = 6, hb0 = 239, hb1 = 205, hb2 = 171, h1 = 10, hlo = 1
+token "bedded" means hc = 1, hl = 6, hb0 = 237, hb1 = 221, hb2 = 190, h1 = 11, hlo = 1
+token "cccccc" means hc = 1, hl = 6, hb0 = 204, hb1 = 204, hb2 = 204, h1 = 12, hlo = 1
+token "ceeded" means hc = 1, hl = 6, hb0 = 237, hb1 = 237, hb2 = 206, h1 = 12, hlo = 1
+token "decade" means hc = 1, hl = 6, hb0 = 222, hb1 = 202, hb2 = 222, h1 = 13, hlo = 1
+token "ffffff" means hc = 1, hl = 6, hb0 = 255, hb1 = 255, hb2 = 255, h1 = 15, hlo = 1
+token " accade" means hc = 1, hsp = 1, hl = 6, hb0 = 222, hb1 = 202, hb2 = 172, h1 = 10, hlo = 1
+token " accede" means hc = 1, hsp = 1, hl = 6, hb0 = 222, hb1 = 206, hb2 = 172, h1 = 10, hlo = 1
+token " beaded" means hc = 1, hsp = 1, hl = 6, hb0 = 237, hb1 = 173, hb2 = 190, h1 = 11, hlo = 1
+token " decade" means hc = 1, hsp = 1, hl = 6, hb0 = 222, hb1 = 202, hb2 = 222, h1 = 13, hlo = 1
+token " facade" means hc = 1, hsp = 1, hl = 6, hb0 = 222, hb1 = 202, hb2 = 250, h1 = 15, hlo = 1
+token "fffffff" means hc = 1, hl = 7, hb0 = 255, hb1 = 255, hb2 = 255, hb3 = 15, h1 = 15, hlo = 1
+token "xFFFFFF" means hpx = 1, hl = 6, hb0 = 255, hb1 = 255, hb2 = 255, h1 = 15, hup = 1
+token "xffffff" means hpx = 1, hl = 6, hb0 = 255, hb1 = 255, hb2 = 255, h1 = 15, hlo = 1
+token "AAAAAAAA" means hc = 1, hl = 8, hb0 = 170, hb1 = 170, hb2 = 170, hb3 = 170, h1 = 10, hup = 1
+token "CCCCCCCC" means hc = 1, hl = 8, hb0 = 204, hb1 = 204, hb2 = 204, hb3 = 204, h1 = 12, hup = 1
+token "FFFFFFFF" means hc = 1, hl = 8, hb0 = 255, hb1 = 255, hb2 = 255, hb3 = 255, h1 = 15, hup = 1
+token "aaaaaaaa" means hc = 1, hl = 8, hb0 = 170, hb1 = 170, hb2 = 170, hb3 = 170, h1 = 10, hlo = 1
+token "ffffffff" means hc = 1, hl = 8, hb0 = 255, hb1 = 255, hb2 = 255, hb3 = 255, h1 = 15, hlo = 1
+token "xFFFFFFFF" means hpx = 1, hl = 8, hb0 = 255, hb1 = 255, hb2 = 255, hb3 = 255, h1 = 15, hup = 1
+token "xffffffff" means hpx = 1, hl = 8, hb0 = 255, hb1 = 255, hb2 = 255, hb3 = 255, h1 = 15, hlo = 1
+# <<< hex tokens
+let hv = hb0 + 256*hb1 + 65536*hb2 + 16777216*hb3
+
+state tAnd, tOr, tXor, tXorW, tShl, tShr, tAdd, tSub, tMul, tMod, tInv, tLP, tRP, tEq
+state tLPS, tLI, tIL, tGap, tNL, tCom, tPt, tUS, tAndJ, tBytes, tAfter, tBefore, tIn, tB2, tB10, tB16, tSumW, tBitW
+state tU10, tU20, tU30
+
+token "&", " &", " AND"            means tAnd = 1
+token "|", " |", " OR"             means tOr = 1
+token "^", " ^"                    means tXor = 1
+token " XOR", "XOR", " xor", "xor", " Xor" means tXor = 1, tXorW = 1
+token "<<", " <<"                  means tShl = 1
+token ">>", " >>"                  means tShr = 1
+token "+", " +"                    means tAdd = 1
+token "-", " -", "−", " −"         means tSub = 1
+token "*", " *", "×", " ×"         means tMul = 1
+token "%", " %", " mod", " modulo", "mod" means tMod = 1
+token "~", " ~"                    means tInv = 1
+token "("                          means tLP = 1
+token " ("                         means tLP = 1, tLPS = 1
+# a bracket and a ~ in one token, either way round
+token "(~"                         means tLP = 1, tLI = 1
+token " (~"                        means tLP = 1, tLPS = 1, tLI = 1
+token "~("                         means tLP = 1, tIL = 1
+token " ~("                        means tLP = 1, tLPS = 1, tIL = 1
+# a closing bracket, also where the sentence's own mark is joined to it: what follows ends the expression
+token ")", " )", ")?", ").", "),", ");", "):", ")\n", ").\n", ")?\n", ")\n\n", ").\n\n", ")?\n\n" means tRP = 1
+token "=", " ="                    means tEq = 1
+state tStop
+token "?", "!", ";", ":", "!\n" means tStop = 1
+# brackets and operators joined in one token, and division: not read, and nothing next to them is an answer
+state tJ
+token "((", " ((", "(((", " (((", "))", ")))", ")*", ")+", ")-", ")/", ")^", ")&", ")|", ")(", "*(", " *(", "+(", " +(", "-(", " -(", "/(", " /(", "^(", " ^(", "&(", " &(", "|(", " |(", "(-", " (-", "((-", " ((-", "))?", ")).", ")),", "));", "))\n", "))\n\n", "/", " /", "//", " //", "((~", " ((~", ")%", ")<<", ")>>", "<<(", " <<(", ">>(", " >>(", "%(", " %(" means tJ = 1
+token ","                          means tCom = 1
+token "."                          means tPt = 1
+token "_"                          means tUS = 1
+token " and"                       means tAndJ = 1
+token " bytes", " byte"            means tBytes = 1
+token " after", " past", " beyond" means tAfter = 1
+token " before"                    means tBefore = 1
+token " in", " to", " into", " as" means tIn = 1
+token " binary", "binary", " Binary"                           means tB2 = 1
+token " decimal", "decimal", " Decimal"                        means tB10 = 1
+token " hex", "hex", " Hex", " hexadecimal", "hexadecimal", " Hexadecimal" means tB16 = 1
+token " sum", "sum", " Sum", "Sum", " checksum" means tSumW = 1
+token " bitwise", "bitwise", " Bitwise", "Bitwise", "wise" means tBitW = 1
+token " Ki", "Ki" means tU10 = 1
+token " Mi", "Mi" means tU20 = 1
+token " Gi", "Gi" means tU30 = 1
+
+# Blanks, and what sets a number off from prose without being part of it.
+token " ", "  ", "   ", "    ", "     ", "      ", "       ", "        " means tGap = 1
+token "\t", "`", " `", "$", " $", "$$", " $$", "\(", " \(" means tGap = 1
+# bold, or a power where it stands between two numbers
+state tPow
+token "**", " **" means tGap = 1, tPow = 1
+token "\n", "\n\n", "\n\n\n", " \n", " \n\n", "\r\n" means tNL = 1
+token ".\n", ".\n\n", ":\n", ":\n\n", "?\n", "?\n\n", ",\n", ";\n" means tNL = 1
+# the end of a model's thinking: its reply starts straight after it, as a line does
+token "</think>" means tNL = 1
+
+# ─── 2. What is remembered from the token before ────────────────────────────
+
+# the number being read
+state lnum, lhexm, lbinm, lN, lnd, lz, lhexy, lnbad
+# the expression
+state lS, lT, lE, lhas, lcode, lhexl, lbinl, lcar, lisl, ldead, lclean, ld, lcop, lmm, lmo, linv
+state lsS[DEPTH + 2], lsT[DEPTH + 2], lsc[DEPTH + 2], lsm[DEPTH + 2], lso[DEPTH + 2], lsi[DEPTH + 2]
+# a list, and the word that announced it
+state llist, llop, llh, larm, larmop, larmn, larmb, lab
+# a base named for the next number, the word before, the line, the text
+state lsrcH, lsrcB, lsrcn, lIn, lnl, ltbl, lptn, lbit, llow, lhexlm
+# the answer kept, and the base asked for
+state lcHave, lcR, lcHexl, lcBinl, lcNeed, lcConv, lcS16, lcS2, lcOK, lage, lnear, lgo, le16, le2
+state ltb16, ltb2, ltb10
+# the answer being written
+state lwOn, lwP, lwm10, lwm16, lwm2, lidx, lrem, lcg, lwn, lpz, lcW2, lw2, lpow, ltd, ltdh, linx, lfst, lfTop, lfHex, lcF, lcFh, lcL, lcLh, lws
+
+# ─── 3. Reading a number ────────────────────────────────────────────────────
+#
+# A number is decimal unless it says otherwise: `0x` and `0b` say so, and so
+# does a bare number where the text has just named a base (`the binary
+# number 1011`) or is listing bytes (`the bytes 5A 3C FF`).
+
+state armH
+entail armH when lsrcH + lab + llh >= 1
+
+state pfxX, pfxB, dContH, cContH, dCont2, bad2, dCont10
+entail pfxX    when lnum, lz, hpx, not hsp
+entail pfxB    when lnum, lz, tB, not lhexm                # among bytes, `0b` is the byte 0B
+entail dContH  when lnum, lhexm, isD
+entail cContH  when lnum, lhexm, hc, not hsp
+entail dCont2  when lnum, lbinm, isD, val <= 1
+entail bad2    when lnum, lbinm, isD, val >= 2
+entail dCont10 when lnum, not lhexm, not lbinm, isD
+let cont = pfxX + pfxB + dContH + cContH + dCont2 + bad2 + dCont10
+
+state numEnd, startD, startC
+entail numEnd when lnum, not cont
+entail startD when isD, not lnum
+entail startC when hc, armH, hsp                          # ` FF` ends the number before it and starts one
+entail startC when hc, armH, not hsp, not lnum, lclean
+let start = startD + startC
+
+state num, hexm, binm, N, nd, z, hexy, nbad
+entail num when start
+entail num when cont
+entail hexm when startD, armH
+entail hexm when startC
+entail hexm when pfxX
+entail hexm when dContH
+entail hexm when cContH
+entail binm when startD, lsrcB, not armH, val <= 1
+entail binm when pfxB
+entail binm when dCont2
+entail z when startD, val <= 0
+
+entail N = val when startD
+entail N = hv when startC
+entail N = hv when pfxX
+entail N = 10*lN + val when dCont10
+entail N = 16*lN + val when dContH
+entail N = 2*lN + val when dCont2
+for k in 1 to 8
+    entail N = 16^k * lN + hv when cContH, hl == k
+end
+entail nd = 1 when startD
+entail nd = hl when startC
+entail nd = hl when pfxX
+entail nd = lnd + 1 when dCont10
+entail nd = lnd + 1 when dContH
+entail nd = lnd + 1 when dCont2
+entail nd = lnd + hl when cContH
+entail hexy when startC
+entail hexy when pfxX
+entail hexy when cContH
+entail hexy when dContH, lhexy
+
+# A number is no good where it starts in the middle of a word, has a digit
+# its base has not, or is too long to hold.
+entail nbad when lnbad, cont
+entail nbad when bad2, not lnbad
+entail nbad when startD, not lclean
+entail nbad when dCont10, lN >= 10^(DECD - 1), not lnbad
+entail nbad when dContH, lnd >= HEXD, not lnbad
+entail nbad when cContH, lnd + hl >= HEXD + 1, not lnbad
+entail nbad when dCont2, lnd >= BITS, not lnbad
+
+# A number that has just ended, and one that ended badly (`0x` and no digit).
+state fin, numBad
+entail fin    when numEnd, not lnbad, lnd >= 1
+entail numBad when numEnd, lnbad
+entail numBad when numEnd, lnd <= 0
+
+# The case of the hexadecimal letters the text uses.
+state hexEv, low
+entail hexEv when pfxX + cContH + startC >= 1
+entail low when hexEv, hlo
+entail low when llow, not hexEv
+entail low when llow, hexEv, not hlo, not hup
+
+# ─── 4. Putting a value into the term ───────────────────────────────────────
+#
+# A value is a number that has just ended or a bracket that has just closed.
+# It becomes the term, multiplies it, or is the modulus it is reduced by.
+# Two held values cannot be multiplied directly, so the value is taken apart
+# into bits and each bit adds the term at its place. A modulus must be a
+# power of two: the term keeps the bits below it.
+
+def deliver(p, cond, V, TT, MM, MO)
+    state {p}_use, {p}_u, {p}_bad
+    entail {p}_use when cond, MM + MO >= 1
+    entail {p}_u = V when {p}_use, V >= 0, V <= 2^W - 1
+    entail {p}_bad when {p}_use, V <= -1
+    entail {p}_bad when {p}_use, V >= 2^W
+
+    state {p}_vb[W + 1]
+    let {p}_r[W] = {p}_u
+    for i in 0 to W-1
+        const K = W - 1 - i
+        entail {p}_vb[K] when {p}_r[K+1] - 2^K >= 0
+        let {p}_r[K] = {p}_r[K+1] - 2^K * {p}_vb[K]
+    end
+
+    # A product must stay below 2^BITS: the lengths of the two say so beforehand.
+    state {p}_tg[BITS], {p}_vg[W], {p}_ov
+    for k in 0 to BITS-1
+        entail {p}_tg[k] when TT >= 2^k
+    end
+    for k in 0 to W-1
+        entail {p}_vg[k] when {p}_u >= 2^k
+    end
+    entail {p}_ov when cond, MM, (sum k in 0 to BITS-1 : {p}_tg[k]) + (sum k in 0 to W-1 : {p}_vg[k]) >= BITS + 1
+    entail {p}_bad when cond, MM, TT <= -1
+
+    state {p}_P
+    for k in 0 to W-1
+        entail {p}_P = 2^k * TT when {p}_vb[k], MM, not {p}_ov
+    end
+
+    # modulo
+    state {p}_tu, {p}_p2, {p}_tb[W + 1], {p}_M
+    entail {p}_tu = TT when cond, MO, TT >= 0, TT <= 2^W - 1
+    entail {p}_bad when cond, MO, TT <= -1
+    entail {p}_bad when cond, MO, TT >= 2^W
+    entail {p}_p2 when cond, MO, (sum k in 0 to W-1 : {p}_vb[k]) == 1
+    entail {p}_bad when cond, MO, not {p}_p2
+    let {p}_s[W] = {p}_tu
+    for i in 0 to W-1
+        const K = W - 1 - i
+        entail {p}_tb[K] when {p}_s[K+1] - 2^K >= 0
+        let {p}_s[K] = {p}_s[K+1] - 2^K * {p}_tb[K]
+    end
+    for k in 1 to W-1
+        entail {p}_M = (sum j in 0 to k-1 : 2^j * {p}_tb[j]) when {p}_vb[k], {p}_p2
+    end
+
+    state {p}_T
+    entail {p}_T = V when cond, not MM, not MO
+    entail {p}_T = {p}_P when cond, MM, not {p}_ov
+    entail {p}_T = {p}_M when {p}_p2
+    let {p}_bads = {p}_bad + {p}_ov
+end
+
+# ─── 5. The expression ──────────────────────────────────────────────────────
+#
+#   S, cop   what stands before the pending operator, and the operator:
+#            1 +   2 -   3 the other way round (`before`)   4 &   5 |   6 ^   7 <<   8 >>
+#   T        the term being built        mm, mo   it awaits * or %
+#   inv      a ~ awaits its value        E        a value is complete
+#   has      there is an operator        code     and something of code
+#   d        brackets open               dead     not an expression read here
+
+state cq[9], cnone
+for k in 1 to 8
+    entail cq[k] when lcop == k
+end
+entail cnone when lcop <= 0
+
+# the number that has just ended, as a value
+state V1
+let tU = tU10 + tU20 + tU30
+entail V1 = lN when fin, not linv, not tU
+entail V1 = -lN - 1 when fin, linv, not tU
+entail V1 = 1024*lN when fin, tU10, not linv, lN <= 2^(BITS - 10) - 1
+entail V1 = 1048576*lN when fin, tU20, not linv, lN <= 2^(BITS - 20) - 1
+entail V1 = 1073741824*lN when fin, tU30, not linv, lN <= 2^(BITS - 30) - 1
+state ubad, unitEv, litH, litB, litHm
+entail ubad when fin, tU10, lN >= 2^(BITS - 10)
+entail ubad when fin, tU20, lN >= 2^(BITS - 20)
+entail ubad when fin, tU30, lN >= 2^(BITS - 30)
+entail ubad when fin, tU, linv
+entail unitEv when fin, tU
+entail litH when fin, lhexy
+entail litHm when fin, lhexm
+entail litB when fin, lbinm
+# a byte in a list has two digits, or says it is hexadecimal
+state oddItem
+entail oddItem when fin, llist, llh, not lhexy, lnd <= 1
+entail oddItem when fin, llist, llh, not lhexy, lnd >= 3
+
+call deliver(A, fin, V1, lT, lmm, lmo)
+
+state aT, a_mm, a_mo, a_inv, adead
+let aE = lE + fin
+entail aT = lT when not fin
+entail aT = A_T when fin
+entail a_mm when lmm, not fin
+entail a_mo when lmo, not fin
+entail a_inv when linv, not fin
+entail adead when ldead + numBad + A_bads + ubad + oddItem >= 1
+
+# A `|` on a line that starts with one is the bar of a table.
+state tbl, tOrOK, nl
+entail nl when tNL
+entail nl when lnl, tGap
+entail tbl when tOr, lnl
+entail tbl when ltbl, not tNL
+entail tOrOK when tOr, not lnl, not ltbl
+
+# ── what this token does
+
+state afterOp, beforeOp
+entail afterOp  when tAfter, aE
+entail beforeOp when tBefore, aE
+let chainTok = tAdd + tSub + tAnd + tOrOK + tXor + tShl + tShr + afterOp + beforeOp
+let topc = tAdd + afterOp + 2*tSub + 3*beforeOp + 4*tAnd + 5*tOrOK + 6*tXor + 7*tShl + 8*tShr
+
+state evChain, evImpl, evMul, evMod, evModL, evModN, evInv, evPush, evPop, keepTok, term
+entail evChain when chainTok, aE
+entail evImpl  when start, aE, llist                     # the next item of a list
+entail evMul   when tMul, aE
+entail evMod   when tMod, aE
+entail evModL  when tMod, aE, llist                      # the modulus of the whole list
+entail evModN  when tMod, aE, not llist
+entail evInv   when tInv, not aE, not a_inv
+# a bracket opens where a value may start: after a blank or a mark, not after a name (`f(`)
+entail evPush  when tLP, not aE, ld <= DEPTH - 1, lclean + tLPS >= 1, a_inv + tIL <= 1
+entail evPop   when tRP, aE, ld >= 1
+# a list mark at the start of a line
+state bul
+entail bul when tSub + tAdd + tMul >= 1, lnl, not aE
+entail keepTok when cont
+entail keepTok when start, not aE
+entail keepTok when tGap
+entail keepTok when tBytes, aE
+entail keepTok when unitEv
+entail keepTok when llist, tCom + tAndJ >= 1
+entail keepTok when bul
+let evC = evChain + evImpl
+let ev = evC + evMul + evMod + evInv + evPush + evPop + keepTok
+entail term when ev <= 0
+
+# A mark with nothing to apply to (an operator with no value before it, a
+# bracket that closes nothing) means part of the expression went unread: a
+# name, a function, marks the tokenizer joined. What follows is then the
+# tail of something else, and is not read as an expression of its own until
+# the text moves on.
+state stray
+entail stray when tAdd + tSub + tAnd + tOrOK + tShl + tShr + tMul + tMod >= 1, not aE, not bul
+entail stray when tXor, not tXorW, not aE
+entail stray when tRP, not evPop
+entail stray when tLP, not aE, not evPush
+entail stray when tInv, not evInv
+entail stray when tJ
+# a 0 with a word joined to it (`0xyz`, or a prefix token this table does not hold) is no zero
+entail stray when lz, term, tStop + tGap + tNL + tEq + tCom + tPt + tRP + tIn + tAndJ + tBytes <= 0
+entail stray when lpow, startD
+state pow
+entail pow when tPow, lnum
+
+# The operator that now stands pending, and whether it may follow the last:
+# only its own kind may.
+state nop, okc, clash
+entail nop = topc when evChain
+entail nop = 1 when evImpl, llop <= 1
+entail nop = 6 when evImpl, llop >= 2
+entail okc when evC, cnone
+entail okc when evC, cq[1] + cq[2] >= 1, nop <= 2
+entail okc when evC, cq[4], nop == 4
+entail okc when evC, cq[5], nop == 5
+entail okc when evC, cq[6], nop == 6
+entail okc when evC, cq[7] + cq[8] >= 1, nop >= 7
+entail clash when evC, not okc
+
+# ── S (operator) T
+
+let bw = cq[4] + cq[5] + cq[6]
+state xnb, xsn, xtn, xsu, xtu, xbad
+entail xnb when bw + cq[8] >= 1
+entail xsn when bw, lS <= -1
+entail xtn when bw, aT <= -1
+# two's complement in W bits: what ~x is under a mask
+entail xsu = lS when xnb, lS >= -2^W, lS <= 2^W - 1
+entail xsu = 2^W when xsn, lS >= -2^W
+entail xtu = aT when bw, aT >= -2^W, aT <= 2^W - 1
+entail xtu = 2^W when xtn, aT >= -2^W
+entail xbad when xnb, lS >= 2^W
+entail xbad when xnb, lS <= -2^W - 1
+entail xbad when bw, aT >= 2^W
+entail xbad when bw, aT <= -2^W - 1
+entail xbad when cq[8], lS <= -1
+entail xbad when cq[8], aT <= -1
+entail xbad when cq[7], lS <= -1
+# a result that would be negative, or wider than the mask, is not guessed at
+entail xbad when cq[4], xsn, xtn
+entail xbad when cq[5], xsn + xtn >= 1
+entail xbad when cq[6], xsn + xtn >= 1
+
+state xsb[W + 1], xtb[W + 1], xab[W]
+let xsr[W] = xsu
+let xtr[W] = xtu
+for i in 0 to W-1
+    const K = W - 1 - i
+    entail xsb[K] when xsr[K+1] - 2^K >= 0
+    let xsr[K] = xsr[K+1] - 2^K * xsb[K]
+    entail xtb[K] when xtr[K+1] - 2^K >= 0
+    let xtr[K] = xtr[K+1] - 2^K * xtb[K]
+end
+for j in 0 to W-1
+    entail xab[j] when xsb[j], xtb[j]
+end
+let xA = (sum j in 0 to W-1 : 2^j * xab[j])
+
+state X, shk[BITS]
+entail X = aT when cnone
+entail X = lS + aT when cq[1]
+entail X = lS - aT when cq[2]
+entail X = aT - lS when cq[3]
+entail X = xA when cq[4]
+entail X = xsu + xtu - xA when cq[5], not xbad
+entail X = xsu + xtu - 2*xA when cq[6], not xbad
+for k in 0 to BITS-1
+    entail shk[k] when cq[7], aT == k, lS >= 0, lS <= 2^(BITS - k) - 1
+    entail X = 2^k * lS when shk[k]
+end
+for k in 0 to W-1
+    entail X = (sum j in k to W-1 : 2^(j-k) * xsb[j]) when cq[8], aT == k
+end
+let shok = (sum k in 0 to BITS-1 : shk[k])
+state shbad, xov
+entail shbad when cq[7], not shok
+entail xov when X >= LIM
+entail xov when X <= -LIM
+let xbads = xbad + xov + shbad
+
+# ── a bracket that closes: its value goes into the term outside
+
+state V2
+entail V2 = X when evPop, not lsi[1], not xbad
+entail V2 = -X - 1 when evPop, lsi[1], not xbad
+let pT = lsT[1]
+let pMM = lsm[1]
+let pMO = lso[1]
+call deliver(B, evPop, V2, pT, pMM, pMO)
+
+# ── the machine after this token
+
+state S, T, E, has, code, hexl, binl, car, isl, dead, clean, d, cop, mm, mo, inv, hexlm
+let hold = keepTok + evMul + evModN + evInv
+
+entail S = lS when hold
+entail S = X when evC, not xbad
+entail S = lsS[1] when evPop
+
+entail T = aT when hold
+entail T = X when evModL, not xbad
+entail T = B_T when evPop
+
+entail cop = lcop when hold
+entail cop = nop when evC
+entail cop = lsc[1] when evPop
+
+entail E when keepTok, aE
+entail E when evPop
+
+entail mm when keepTok, a_mm
+entail mm when evInv, a_mm
+entail mm when evMul
+entail mo when keepTok, a_mo
+entail mo when evInv, a_mo
+entail mo when evMod
+
+entail inv when keepTok, a_inv
+entail inv when evInv
+entail inv when evPush, tLI
+
+state bitEv, carEv, xuse
+entail bitEv when evC, nop >= 4
+entail carEv when evChain, tXor, not tXorW
+entail xuse when xbads >= 1, evC + evPop + evModL >= 1
+
+let ahexl = lhexl + litH
+let abinl = lbinl + litB
+entail has   when lhas + evC + evMul + evMod + unitEv >= 1, not term
+entail code  when lcode + litH + litB + unitEv + bitEv + evMod >= 1, not term
+entail hexl  when ahexl >= 1, not term
+entail binl  when abinl >= 1, not term
+entail car   when lcar + carEv >= 1, not term
+entail dead  when adead + clash + xuse + B_bads >= 1, not term
+entail dead  when stray
+entail hexlm when lhexlm + litHm >= 1, not term
+
+entail clean when tGap + tNL + tAdd + tSub + tAnd + tOr + tXor + tShl + tShr + tMul + tMod + tInv + tLP + tEq + tCom >= 1
+
+entail d = ld when hold
+entail d = ld when evC
+entail d = ld + 1 when evPush
+entail d = ld - 1 when evPop
+
+state stay
+entail stay when not evPush, not evPop
+state sS[DEPTH + 2], sT[DEPTH + 2], sc[DEPTH + 2], sm[DEPTH + 2], so[DEPTH + 2], si[DEPTH + 2]
+for j in 1 to DEPTH
+    entail sS[j] = lsS[j] when stay
+    entail sT[j] = lsT[j] when stay
+    entail sc[j] = lsc[j] when stay
+    entail sm[j] when stay, lsm[j]
+    entail so[j] when stay, lso[j]
+    entail si[j] when stay, lsi[j]
+    if j == 1
+        entail sS[j] = lS when evPush
+        entail sT[j] = aT when evPush
+        entail sc[j] = lcop when evPush
+        entail sm[j] when evPush, a_mm
+        entail so[j] when evPush, a_mo
+        entail si[j] when evPush, a_inv + tIL >= 1
+    else
+        entail sS[j] = lsS[j-1] when evPush
+        entail sT[j] = lsT[j-1] when evPush
+        entail sc[j] = lsc[j-1] when evPush
+        entail sm[j] when evPush, lsm[j-1]
+        entail so[j] when evPush, lso[j-1]
+        entail si[j] when evPush, lsi[j-1]
+    end
+    if j < DEPTH
+        entail sS[j] = lsS[j+1] when evPop
+        entail sT[j] = lsT[j+1] when evPop
+        entail sc[j] = lsc[j+1] when evPop
+        entail sm[j] when evPop, lsm[j+1]
+        entail so[j] when evPop, lso[j+1]
+        entail si[j] when evPop, lsi[j+1]
+    end
+end
+
+# ── a list: `the sum of the bytes ...`, `the XOR of ...`
+#
+# The word arms the list (armop 1 sum, 2 XOR), and the first number within
+# ARM tokens opens it. From then on each new number is joined to the last by
+# the word's operator, until something that is neither a number, a blank, a
+# comma nor `and`. After `bytes` a bare item is hexadecimal.
+
+state armEv, arm, armop, armn, armb, ab
+entail armEv when tSumW
+entail armEv when tXorW, not aE
+entail arm when armEv
+entail arm when larm, not armEv, not start, larmn <= ARM - 1
+entail armop = 1 when tSumW
+entail armop = 2 when tXorW, not aE
+entail armop = larmop when larm, not armEv
+entail armn = larmn + 1 when larm, not armEv
+entail armb when tBytes
+entail armb when larmb, not armEv, not tBytes
+entail ab when arm, armb
+
+state lopen, lgoes, list, lop, lh
+entail lopen when start, larm, not llist
+entail lgoes when llist, cont + start + tGap + tCom + tAndJ >= 1
+entail list when lopen
+entail list when lgoes
+entail lop = larmop when lopen
+entail lop = llop when lgoes
+entail lh when lopen, larmb
+entail lh when lgoes, llh
+entail isl when lisl + lopen >= 1, not term
+
+# A base named for the number that follows: `the binary number 1011`.
+state srcH, srcB, srcn
+let tBase = tB2 + tB10 + tB16
+entail srcH when tB16, not lIn
+entail srcH when lsrcH, not tBase, not start, lsrcn <= 3
+entail srcB when tB2, not lIn
+entail srcB when lsrcB, not tBase, not start, lsrcn <= 3
+entail srcn = lsrcn + 1 when not tBase
+
+# ─── 6. Reading back the answer ─────────────────────────────────────────────
+#
+# The kept answer is lcR. The model starts a number: if it is the answer in
+# the base expected, the writing is under way (wOn), with the place of the
+# next digit (idx) and what is left to write (rem). A lone 0 may be the
+# start of 0x or 0b (wP). A token is accepted if what it writes is exactly
+# the next digits of what is left.
+
+state g10[DECD], g16[HEXD], g2[BITS]
+for k in 1 to DECD-1
+    entail g10[k] when lcR >= 10^k
+end
+for k in 1 to HEXD-1
+    entail g16[k] when lcR >= 16^k
+end
+for k in 1 to BITS-1
+    entail g2[k] when lcR >= 2^k
+end
+let topD = (sum k in 1 to DECD-1 : g10[k])
+let topH = (sum k in 1 to HEXD-1 : g16[k])
+let topB = (sum k in 1 to BITS-1 : g2[k])
+
+state hcStart, stZero, stTok
+entail hcStart when hc, not hsp, lclean, not lnum
+entail stZero when lgo, not lwOn, not lwP, startD, val <= 0, lcR >= 1
+entail stTok when lgo, not lwOn, not lwP, startD + hcStart >= 1, not stZero
+
+state cm10, cm16, cm2, ci, cr
+# after a lone 0: the x or b of a prefix, or (where that base is expected) the
+# number itself with zeros in front, as in the byte `0E` or the bits `0010 1011`
+state zHex, zBin, zMore
+entail zHex when lwP, le16, isD, val >= 1
+entail zHex when lwP, le16, hc, not hsp
+entail zBin when lwP, le2, isD, val >= 1
+entail zMore when lwP, le16 + le2 >= 1, isD, val <= 0
+entail cm16 when lwOn, lwm16
+entail cm16 when lwP, hpx, not hsp
+entail cm16 when zHex
+entail cm16 when stTok, le16
+entail cm2  when lwOn, lwm2
+entail cm2  when lwP, tB
+entail cm2  when zBin
+entail cm2  when stTok, le2
+entail cm10 when lwOn, lwm10
+entail cm10 when stTok, not le16, not le2
+entail ci = lidx when lwOn
+entail ci = topH when lwP, hpx, not hsp
+entail ci = topH when zHex
+entail ci = topH when stTok, le16
+entail ci = topB when lwP, tB
+entail ci = topB when zBin
+entail ci = topB when stTok, le2
+entail ci = topD when stTok, not le16, not le2
+entail cr = lrem when lwOn
+entail cr = lcR when lwP
+entail cr = lcR when stTok
+
+let tl = isD + hl
+let tv = val + hv
+state tok16, barex, bareb
+entail tok16 when cm16, isD
+entail tok16 when cm16, hc, not hsp
+entail tok16 when cm16, lwP, hpx, hl >= 1
+entail barex when lwP, hpx, not hsp, hl <= 0
+entail bareb when lwP, tB
+
+state pk[BITS]
+for k in 0 to BITS-1
+    entail pk[k] when ci - tl + 1 == k
+end
+state a16[HEXD], a10[DECD], a2[BITS]
+for k in 0 to HEXD-1
+    entail a16[k] when tok16, pk[k], cr - 16^k * tv >= 0, cr - 16^k * tv <= 16^k - 1
+end
+for k in 0 to DECD-1
+    entail a10[k] when cm10, isD, pk[k], cr - 10^k * val >= 0, cr - 10^k * val <= 10^k - 1
+end
+for k in 0 to BITS-1
+    entail a2[k] when cm2, isD, pk[k], cr - 2^k * val >= 0, cr - 2^k * val <= 2^k - 1
+end
+let acc16 = (sum k in 0 to HEXD-1 : a16[k])
+let acc10 = (sum k in 0 to DECD-1 : a10[k])
+let acc2  = (sum k in 0 to BITS-1 : a2[k])
+let acc = acc16 + acc10 + acc2
+
+# a comma between groups of three, and a blank or underscore between bits
+state accC, accG, accPad
+entail accC when lcg, tCom
+entail accG when lwOn, lwm2, tGap + tUS >= 1
+# zeros between a prefix and the number: `0x0E`, `0b00101011`
+entail accPad when lpz, isD, val <= 0, lcR >= 1
+let keepW = accC + accG + accPad
+
+state wOn, wP, wDone, wm10, wm16, wm2, idx, rem, cg, wn
+entail wOn when acc, ci - tl >= 0
+entail wOn when barex
+entail wOn when bareb
+entail wOn when keepW
+entail wDone when acc, ci - tl <= -1
+entail wP when stZero
+entail wP when zMore
+entail idx = ci - tl when acc
+entail idx = topH when barex
+entail idx = topB when bareb
+entail idx = lidx when keepW
+for k in 0 to HEXD-1
+    entail rem = cr - 16^k * tv when a16[k]
+end
+for k in 0 to DECD-1
+    entail rem = cr - 10^k * val when a10[k]
+end
+for k in 0 to BITS-1
+    entail rem = cr - 2^k * val when a2[k]
+end
+entail rem = lcR when barex
+entail rem = lcR when bareb
+entail rem = lrem when keepW
+entail wm16 when acc16
+entail wm16 when barex
+entail wm16 when accPad, lwm16
+entail wm10 when acc10
+entail wm10 when accC
+entail wm2 when acc2
+entail wm2 when bareb
+entail wm2 when accG
+entail wm2 when accPad, lwm2
+state pz, w2
+entail pz when barex + bareb + accPad >= 1
+# the answer is a byte of a list, written with two digits
+entail w2 when stZero, lcW2
+entail w2 when lw2, lwP
+# three, six, nine or twelve decimal digits are still to come
+entail cg when acc10, ci - tl == 2
+entail cg when acc10, ci - tl == 5
+entail cg when acc10, ci - tl == 8
+entail cg when acc10, ci - tl == 11
+# the answer began straight after its `=`
+entail wn when stZero, lnear
+entail wn when lwn, lwP, not barex, not bareb
+let wBusy = acc + barex + bareb + keepW + stZero + zMore
+
+# ─── 7. The answer kept ─────────────────────────────────────────────────────
+#
+# An expression ends at the first token that is no part of it. If it was
+# complete, had an operator and something of code about it, its value is
+# kept (done). A lone number is kept too (conv), and is an answer only if
+# the next words ask for it in another base.
+
+state okEnd, done, conv, nh
+entail okEnd when term, aE, not start, not stray, ld <= 0, not adead, xbads <= 0, X >= 0
+entail done when okEnd, lhas, lcode + litH + litB + unitEv >= 1
+entail conv when okEnd, not lhas, not unitEv, cnone, not a_inv
+entail nh when done + conv >= 1, not wBusy
+
+# a decimal point: the number before it was not whole
+state ptn, fracBad
+entail ptn when tPt, numEnd
+entail fracBad when lptn, isD
+
+state kept
+# (an answer begun with a bare letter is no number start, but it is the answer: the offer ends there too)
+# (so does a bare letter that is not the answer's: the model is writing some other number)
+entail kept when lcHave, not nh, not start, not fracBad, not acc, not hcStart, lage <= LIMIT - 1
+
+state cHave, cR, cHexl, cBinl, cNeed, cConv, cS16, cS2, cOK, age, near, cW2
+entail cHave when nh
+entail cHave when kept
+entail cR = X when nh
+entail cR = lcR when not nh
+entail age = lage + 1 when kept
+
+# A model that starts its reply with a number may be writing the question's
+# expression out again, not the answer. So the first digit of the first and
+# of the last number of the expression are kept, each with its base: an
+# answer whose own first digit is neither's cannot be one of them.
+state td, tdSet, tdh, inx, fst, fTop, fHex
+entail tdSet when startD
+entail tdSet when startC
+entail tdSet when pfxX, hl >= 1
+entail tdSet when dContH, lnd <= 0
+entail tdSet when cContH, lnd <= 0
+entail td = val when startD
+entail td = h1 when startC
+entail td = h1 when pfxX, hl >= 1
+entail td = val when dContH, lnd <= 0
+entail td = h1 when cContH, lnd <= 0
+entail td = ltd when not tdSet
+entail tdh when hexm
+entail tdh when ltdh, not num
+entail inx when num
+entail inx when linx, not num, not term
+entail fst when start, not linx
+entail fst when lfst, cont
+entail fTop = td when fst
+entail fTop = lfTop when not fst
+entail fHex when fst, tdh
+entail fHex when lfHex, not fst
+state cF, cFh, cL, cLh
+entail cF = fTop when nh
+entail cF = lcF when not nh
+entail cFh when nh, fHex
+entail cFh when lcFh, not nh
+entail cL = td when nh
+entail cL = lcL when not nh
+entail cLh when nh, tdh
+entail cLh when lcLh, not nh
+# The first token of the answer that holds a digit (fa), and whether that digit
+# is one of theirs. If not, the rest of the number is the answer's (ws).
+state fa, sameF, sameL, ws
+let d1 = val + h1
+entail fa when acc, stTok + lwP + lpz >= 1
+entail sameF when fa, cm16, lcFh, d1 - lcF == 0
+entail sameF when fa, cm10, not lcFh, d1 - lcF == 0
+entail sameL when fa, cm16, lcLh, d1 - lcL == 0
+entail sameL when fa, cm10, not lcLh, d1 - lcL == 0
+entail ws when fa, cm16 + cm10 >= 1, not sameF, not sameL
+entail ws when lws, not fa, acc + keepW >= 1
+
+# what the expression held: its numbers' base, and a list without one hexadecimal item is not offered
+state nhHex, nhBin, nhList
+entail nhHex when nh, ahexl >= 1
+entail nhBin when nh, abinl >= 1, ahexl <= 0
+entail nhList when nh, lisl, ahexl <= 0
+entail cHexl when nhHex
+entail cHexl when kept, lcHexl
+entail cBinl when nhBin
+entail cBinl when kept, lcBinl
+entail cW2 when nh, lisl
+entail cW2 when kept, lcW2
+entail cConv when nh, conv
+entail cConv when kept, lcConv
+entail cS16 when nh, conv, lhexlm + litHm >= 1
+entail cS16 when kept, lcS16
+entail cS2 when nh, conv, abinl >= 1, lhexlm + litHm <= 0
+entail cS2 when kept, lcS2
+# a ^ between plain numbers is XOR only where the text says so
+entail cNeed when nh, lcar + carEv >= 1, ahexl + abinl <= 0
+entail cNeed when kept, lcNeed
+
+# the base asked for: `in hex`, `to binary`, `as decimal`
+state tbEv16, tbEv2, tbEv10, tb16, tb2, tb10
+entail tbEv16 when tB16, lIn
+entail tbEv2  when tB2, lIn
+entail tbEv10 when tB10, lIn
+let tbEv = tbEv16 + tbEv2 + tbEv10
+entail tb16 when tbEv16
+entail tb16 when ltb16, not tbEv
+entail tb2 when tbEv2
+entail tb2 when ltb2, not tbEv
+entail tb10 when tbEv10
+entail tb10 when ltb10, not tbEv
+
+entail cOK when nh, done, not nhList
+entail cOK when kept, lcOK
+entail cOK when kept, lcConv, not lcOK, tbEv16, not lcS16, lage <= 1
+entail cOK when kept, lcConv, not lcOK, tbEv2, not lcS2, lage <= 1
+entail cOK when kept, lcConv, not lcOK, tbEv10, lcS16 + lcS2 >= 1, lage <= 1
+
+entail near when nh, tEq
+entail near when kept, lnear, tGap
+
+state bit
+entail bit when lbit + tXorW + tBitW >= 1
+
+# the base the answer is expected in
+state e16, e2, go
+let anytb = tb16 + tb2 + tb10
+entail e16 when tb16
+entail e16 when anytb <= 0, cHexl
+entail e2 when tb2
+entail e2 when anytb <= 0, cBinl, not cHexl
+entail go when cHave, cOK, not cNeed
+entail go when cHave, cOK, cNeed, bit
+
+# ─── 8. The next digit ──────────────────────────────────────────────────────
+#
+# Where the answer may begin (wait), the program offers its first digit, in
+# decimal or as bare hexadecimal; after `0x`, and while the answer is being
+# written, the digit at idx. The digits come from the answer itself, taken
+# apart once in decimal and once in bits.
+
+state f10[DECD][10]
+let r10[DECD] = lcR
+for i in 0 to DECD-1
+    const K = DECD - 1 - i
+    for m in 1 to 9
+        entail f10[K][m] when r10[K+1] - m*10^K >= 0
+    end
+    let r10[K] = r10[K+1] - 10^K * (sum m in 1 to 9 : f10[K][m])
+end
+state rb[BITS + 4]
+let rr[BITS] = lcR
+for i in 0 to BITS-1
+    const K = BITS - 1 - i
+    entail rb[K] when rr[K+1] - 2^K >= 0
+    let rr[K] = rr[K+1] - 2^K * rb[K]
+end
+
+state wait, s10, s16, s2, oi
+entail wait when go, not nh, not wP, not wOn, not wDone
+entail s10 when wait, not e16, not e2
+entail s16 when wait, e16
+entail s10 when wOn, wm10
+entail s16 when wOn, wm16
+entail s2  when wOn, wm2
+entail s16 when wP, le16
+entail oi = topD when wait, not e16, not e2
+entail oi = topH when wait, e16
+entail oi = topH when wP, le16
+entail oi = idx when wOn
+
+state ok[BITS], dsay
+for k in 0 to BITS-1
+    entail ok[k] when oi == k
+end
+for k in 0 to DECD-1
+    entail dsay = (sum m in 1 to 9 : f10[k][m]) when s10, ok[k]
+end
+for k in 0 to HEXD-1
+    let nib[k] = rb[4*k] + 2*rb[4*k+1] + 4*rb[4*k+2] + 8*rb[4*k+3]
+    entail dsay = nib[k] when s16, ok[k]
+end
+# A tokenizer writes runs of hexadecimal letters as one token (`FF`, `xAB`),
+# and a model that has written a letter alone does not expect another. So
+# the three digits after the next are wanted too, to offer the tokens that
+# hold them: n2, n3, n4, each as one lane per value.
+state n2, n3, n4, v2, v3, v4
+for k in 1 to HEXD-1
+    entail n2 = nib[k-1] when s16, ok[k]
+end
+for k in 2 to HEXD-1
+    entail n3 = nib[k-2] when s16, ok[k]
+end
+for k in 3 to HEXD-1
+    entail n4 = nib[k-3] when s16, ok[k]
+end
+entail v2 when s16, oi >= 1
+entail v3 when s16, oi >= 2
+entail v4 when s16, oi >= 3
+state h2[16], h3[16], h4[16]
+for v in 0 to 15
+    entail h2[v] when v2, n2 == v
+    entail h3[v] when v3, n3 == v
+    entail h4[v] when v4, n4 == v
+end
+for k in 0 to BITS-1
+    entail dsay = rb[k] when s2, ok[k]
+end
+
+# How sure the model must be: the first digit near its `=`, the first digit
+# elsewhere, and every digit after the first.
+state fn, ff, on
+entail fn when wait, not e2, near
+entail ff when wait, not e2, not near
+entail fn when barex, lwn
+entail ff when barex, not lwn
+entail on when wOn, not barex
+
+state dv[16], o1n[16], o1f[16], o[16], os[16]
+for v in 0 to 15
+    entail dv[v] when dsay == v
+    entail o1n[v] when fn, dv[v]
+    entail o1f[v] when ff, dv[v]
+    entail o[v] when on, dv[v]
+    entail os[v] when on, ws, dv[v]
+end
+# After a lone 0: the x of a hexadecimal answer, alone where a digit follows
+# it and joined to its letters where they do (wPn near the `=`, wPf further).
+state wPx, wPb, wPn, wPf, wPany, padO, onH, z0n, z0f
+entail wPany when wP, le16
+entail wPx when wP, le16
+# the 0 of 0x or 0b, where the answer may begin
+entail z0n when wait, e16 + e2 >= 1, near
+entail z0f when wait, e16 + e2 >= 1, not near
+entail wPb when wP, le2
+entail wPn when wP, le16, wn
+entail wPf when wP, le16, not wn
+entail padO when barex, lw2, not g16[1]
+state wDoneH
+entail wDoneH when wDone, cm16
+entail onH when on, s16
+
+# ─── 9. What the next token starts from ─────────────────────────────────────
+
+carry lnum from num
+carry lhexm from hexm
+carry lbinm from binm
+carry lN from N
+carry lnd from nd
+carry lz from z
+carry lhexy from hexy
+carry lnbad from nbad
+carry lS from S
+carry lT from T
+carry lE from E
+carry lhas from has
+carry lcode from code
+carry lhexl from hexl
+carry lbinl from binl
+carry lcar from car
+carry lisl from isl
+carry ldead from dead
+carry lclean from clean
+carry ld from d
+carry lcop from cop
+carry lmm from mm
+carry lmo from mo
+carry linv from inv
+for j in 1 to DEPTH
+    carry lsS[j] from sS[j]
+    carry lsT[j] from sT[j]
+    carry lsc[j] from sc[j]
+    carry lsm[j] from sm[j]
+    carry lso[j] from so[j]
+    carry lsi[j] from si[j]
+end
+carry llist from list
+carry llop from lop
+carry llh from lh
+carry larm from arm
+carry larmop from armop
+carry larmn from armn
+carry larmb from armb
+carry lab from ab
+carry lsrcH from srcH
+carry lsrcB from srcB
+carry lsrcn from srcn
+carry lIn from tIn
+carry lnl from nl
+carry lhexlm from hexlm
+carry ltbl from tbl
+carry lptn from ptn
+carry lbit from bit
+carry llow from low
+carry lcHave from cHave
+carry lcR from cR
+carry lcHexl from cHexl
+carry lcBinl from cBinl
+carry lcNeed from cNeed
+carry lcConv from cConv
+carry lcS16 from cS16
+carry lcS2 from cS2
+carry lcOK from cOK
+carry lage from age
+carry lnear from near
+carry lgo from go
+carry le16 from e16
+carry le2 from e2
+carry ltb16 from tb16
+carry ltb2 from tb2
+carry ltb10 from tb10
+carry lwOn from wOn
+carry lwP from wP
+carry lwm10 from wm10
+carry lwm16 from wm16
+carry lwm2 from wm2
+carry lidx from idx
+carry lrem from rem
+carry lcg from cg
+carry lwn from wn
+carry lpz from pz
+carry ltd from td
+carry ltdh from tdh
+carry linx from inx
+carry lfst from fst
+carry lfTop from fTop
+carry lfHex from fHex
+carry lcF from cF
+carry lcFh from cFh
+carry lcL from cL
+carry lcLh from cLh
+carry lws from ws
+carry lpow from pow
+carry lcW2 from cW2
+carry lw2 from w2
+
+# ─── 10. Output ─────────────────────────────────────────────────────────────
+
+# a hexadecimal letter, in the case the text uses
+def letter(v, U, L)
+    state up{U}n, up{U}f, up{U}o, lo{L}n, lo{L}f, lo{L}o, up{U}s, lo{L}s
+    entail up{U}s when os[v], not low
+    entail lo{L}s when os[v], low
+    entail up{U}n when o1n[v], not low
+    entail up{U}f when o1f[v], not low
+    entail up{U}o when o[v], not low
+    entail lo{L}n when o1n[v], low
+    entail lo{L}f when o1f[v], low
+    entail lo{L}o when o[v], low
+    if SAY == 1
+        emit "{U}" when up{U}n
+        emit "{U}" when up{U}f
+        emit "{U}" when up{U}o
+        emit "{L}" when lo{L}n
+        emit "{L}" when lo{L}f
+        emit "{L}" when lo{L}o
+    else
+        prefer "{U}" at ASK_NEAR when up{U}n
+        prefer "{U}" at ASK_FAR when up{U}f
+        prefer "{U}" at ASK_ON when up{U}o
+        prefer "{L}" at ASK_NEAR when lo{L}n
+        prefer "{L}" at ASK_FAR when lo{L}f
+        prefer "{L}" at ASK_ON when lo{L}o
+        prefer "{U}" at ASK_SURE when up{U}s
+        prefer "{L}" at ASK_SURE when lo{L}s
+    end
+end
+
+if SAY == 1
+    # with no model to lead, the answer is written in full, a digit to a
+    # token: a blank after the expression, 0x or 0b, then the digits
+    state sayB, sayZ
+    entail sayB when nh, done, not nhList, not cNeed
+    entail sayB when nh, done, not nhList, cNeed, bit
+    entail sayZ when wait, e16 + e2 >= 1
+    emit " " when sayB
+    emit "0" when sayZ
+    emit "x" when wPany
+    emit "b" when wPb
+    emit "0" when padO
+    for v in 0 to 9
+        emit "{v}" when o1n[v]
+        emit "{v}" when o1f[v]
+        emit "{v}" when o[v]
+    end
+    call letter(10, A, a)
+    call letter(11, B, b)
+    call letter(12, C, c)
+    call letter(13, D, d)
+    call letter(14, E, e)
+    call letter(15, F, f)
+    emit end when wDone
+else
+    prefer "," at ASK_COMMA when cg
+    # The tokens that hold an x and letters, the longest first: written by make_hex_tokens.py.
+    # >>> hex prefix offers
+    state oxu_FFFFn, oxu_FFFFf
+    entail oxu_FFFFn when wPn, dv[15], h2[15], h3[15], h4[15], not low
+    entail oxu_FFFFf when wPf, dv[15], h2[15], h3[15], h4[15], not low
+    prefer "xFFFF" at ASK_NEAR when oxu_FFFFn
+    prefer "xFFFF" at ASK_FAR when oxu_FFFFf
+    state oxl_ffffn, oxl_fffff
+    entail oxl_ffffn when wPn, dv[15], h2[15], h3[15], h4[15], low
+    entail oxl_fffff when wPf, dv[15], h2[15], h3[15], h4[15], low
+    prefer "xffff" at ASK_NEAR when oxl_ffffn
+    prefer "xffff" at ASK_FAR when oxl_fffff
+    state oxu_FFFn, oxu_FFFf
+    entail oxu_FFFn when wPn, dv[15], h2[15], h3[15], not low
+    entail oxu_FFFf when wPf, dv[15], h2[15], h3[15], not low
+    prefer "xFFF" at ASK_NEAR when oxu_FFFn
+    prefer "xFFF" at ASK_FAR when oxu_FFFf
+    state oxl_adan, oxl_adaf
+    entail oxl_adan when wPn, dv[10], h2[13], h3[10], low
+    entail oxl_adaf when wPf, dv[10], h2[13], h3[10], low
+    prefer "xada" at ASK_NEAR when oxl_adan
+    prefer "xada" at ASK_FAR when oxl_adaf
+    state oxl_edan, oxl_edaf
+    entail oxl_edan when wPn, dv[14], h2[13], h3[10], low
+    entail oxl_edaf when wPf, dv[14], h2[13], h3[10], low
+    prefer "xeda" at ASK_NEAR when oxl_edan
+    prefer "xeda" at ASK_FAR when oxl_edaf
+    state oxl_fffn, oxl_ffff
+    entail oxl_fffn when wPn, dv[15], h2[15], h3[15], low
+    entail oxl_ffff when wPf, dv[15], h2[15], h3[15], low
+    prefer "xfff" at ASK_NEAR when oxl_fffn
+    prefer "xfff" at ASK_FAR when oxl_ffff
+    state oxu_AAn, oxu_AAf
+    entail oxu_AAn when wPn, dv[10], h2[10], not low
+    entail oxu_AAf when wPf, dv[10], h2[10], not low
+    prefer "xAA" at ASK_NEAR when oxu_AAn
+    prefer "xAA" at ASK_FAR when oxu_AAf
+    state oxu_ABn, oxu_ABf
+    entail oxu_ABn when wPn, dv[10], h2[11], not low
+    entail oxu_ABf when wPf, dv[10], h2[11], not low
+    prefer "xAB" at ASK_NEAR when oxu_ABn
+    prefer "xAB" at ASK_FAR when oxu_ABf
+    state oxu_ACn, oxu_ACf
+    entail oxu_ACn when wPn, dv[10], h2[12], not low
+    entail oxu_ACf when wPf, dv[10], h2[12], not low
+    prefer "xAC" at ASK_NEAR when oxu_ACn
+    prefer "xAC" at ASK_FAR when oxu_ACf
+    state oxu_ADn, oxu_ADf
+    entail oxu_ADn when wPn, dv[10], h2[13], not low
+    entail oxu_ADf when wPf, dv[10], h2[13], not low
+    prefer "xAD" at ASK_NEAR when oxu_ADn
+    prefer "xAD" at ASK_FAR when oxu_ADf
+    state oxu_AEn, oxu_AEf
+    entail oxu_AEn when wPn, dv[10], h2[14], not low
+    entail oxu_AEf when wPf, dv[10], h2[14], not low
+    prefer "xAE" at ASK_NEAR when oxu_AEn
+    prefer "xAE" at ASK_FAR when oxu_AEf
+    state oxu_AFn, oxu_AFf
+    entail oxu_AFn when wPn, dv[10], h2[15], not low
+    entail oxu_AFf when wPf, dv[10], h2[15], not low
+    prefer "xAF" at ASK_NEAR when oxu_AFn
+    prefer "xAF" at ASK_FAR when oxu_AFf
+    state oxu_BAn, oxu_BAf
+    entail oxu_BAn when wPn, dv[11], h2[10], not low
+    entail oxu_BAf when wPf, dv[11], h2[10], not low
+    prefer "xBA" at ASK_NEAR when oxu_BAn
+    prefer "xBA" at ASK_FAR when oxu_BAf
+    state oxu_BBn, oxu_BBf
+    entail oxu_BBn when wPn, dv[11], h2[11], not low
+    entail oxu_BBf when wPf, dv[11], h2[11], not low
+    prefer "xBB" at ASK_NEAR when oxu_BBn
+    prefer "xBB" at ASK_FAR when oxu_BBf
+    state oxu_BCn, oxu_BCf
+    entail oxu_BCn when wPn, dv[11], h2[12], not low
+    entail oxu_BCf when wPf, dv[11], h2[12], not low
+    prefer "xBC" at ASK_NEAR when oxu_BCn
+    prefer "xBC" at ASK_FAR when oxu_BCf
+    state oxu_BDn, oxu_BDf
+    entail oxu_BDn when wPn, dv[11], h2[13], not low
+    entail oxu_BDf when wPf, dv[11], h2[13], not low
+    prefer "xBD" at ASK_NEAR when oxu_BDn
+    prefer "xBD" at ASK_FAR when oxu_BDf
+    state oxu_BEn, oxu_BEf
+    entail oxu_BEn when wPn, dv[11], h2[14], not low
+    entail oxu_BEf when wPf, dv[11], h2[14], not low
+    prefer "xBE" at ASK_NEAR when oxu_BEn
+    prefer "xBE" at ASK_FAR when oxu_BEf
+    state oxu_BFn, oxu_BFf
+    entail oxu_BFn when wPn, dv[11], h2[15], not low
+    entail oxu_BFf when wPf, dv[11], h2[15], not low
+    prefer "xBF" at ASK_NEAR when oxu_BFn
+    prefer "xBF" at ASK_FAR when oxu_BFf
+    state oxu_CAn, oxu_CAf
+    entail oxu_CAn when wPn, dv[12], h2[10], not low
+    entail oxu_CAf when wPf, dv[12], h2[10], not low
+    prefer "xCA" at ASK_NEAR when oxu_CAn
+    prefer "xCA" at ASK_FAR when oxu_CAf
+    state oxu_CBn, oxu_CBf
+    entail oxu_CBn when wPn, dv[12], h2[11], not low
+    entail oxu_CBf when wPf, dv[12], h2[11], not low
+    prefer "xCB" at ASK_NEAR when oxu_CBn
+    prefer "xCB" at ASK_FAR when oxu_CBf
+    state oxu_CCn, oxu_CCf
+    entail oxu_CCn when wPn, dv[12], h2[12], not low
+    entail oxu_CCf when wPf, dv[12], h2[12], not low
+    prefer "xCC" at ASK_NEAR when oxu_CCn
+    prefer "xCC" at ASK_FAR when oxu_CCf
+    state oxu_CDn, oxu_CDf
+    entail oxu_CDn when wPn, dv[12], h2[13], not low
+    entail oxu_CDf when wPf, dv[12], h2[13], not low
+    prefer "xCD" at ASK_NEAR when oxu_CDn
+    prefer "xCD" at ASK_FAR when oxu_CDf
+    state oxu_CEn, oxu_CEf
+    entail oxu_CEn when wPn, dv[12], h2[14], not low
+    entail oxu_CEf when wPf, dv[12], h2[14], not low
+    prefer "xCE" at ASK_NEAR when oxu_CEn
+    prefer "xCE" at ASK_FAR when oxu_CEf
+    state oxu_CFn, oxu_CFf
+    entail oxu_CFn when wPn, dv[12], h2[15], not low
+    entail oxu_CFf when wPf, dv[12], h2[15], not low
+    prefer "xCF" at ASK_NEAR when oxu_CFn
+    prefer "xCF" at ASK_FAR when oxu_CFf
+    state oxu_DAn, oxu_DAf
+    entail oxu_DAn when wPn, dv[13], h2[10], not low
+    entail oxu_DAf when wPf, dv[13], h2[10], not low
+    prefer "xDA" at ASK_NEAR when oxu_DAn
+    prefer "xDA" at ASK_FAR when oxu_DAf
+    state oxu_DBn, oxu_DBf
+    entail oxu_DBn when wPn, dv[13], h2[11], not low
+    entail oxu_DBf when wPf, dv[13], h2[11], not low
+    prefer "xDB" at ASK_NEAR when oxu_DBn
+    prefer "xDB" at ASK_FAR when oxu_DBf
+    state oxu_DCn, oxu_DCf
+    entail oxu_DCn when wPn, dv[13], h2[12], not low
+    entail oxu_DCf when wPf, dv[13], h2[12], not low
+    prefer "xDC" at ASK_NEAR when oxu_DCn
+    prefer "xDC" at ASK_FAR when oxu_DCf
+    state oxu_DDn, oxu_DDf
+    entail oxu_DDn when wPn, dv[13], h2[13], not low
+    entail oxu_DDf when wPf, dv[13], h2[13], not low
+    prefer "xDD" at ASK_NEAR when oxu_DDn
+    prefer "xDD" at ASK_FAR when oxu_DDf
+    state oxu_DEn, oxu_DEf
+    entail oxu_DEn when wPn, dv[13], h2[14], not low
+    entail oxu_DEf when wPf, dv[13], h2[14], not low
+    prefer "xDE" at ASK_NEAR when oxu_DEn
+    prefer "xDE" at ASK_FAR when oxu_DEf
+    state oxu_DFn, oxu_DFf
+    entail oxu_DFn when wPn, dv[13], h2[15], not low
+    entail oxu_DFf when wPf, dv[13], h2[15], not low
+    prefer "xDF" at ASK_NEAR when oxu_DFn
+    prefer "xDF" at ASK_FAR when oxu_DFf
+    state oxu_EAn, oxu_EAf
+    entail oxu_EAn when wPn, dv[14], h2[10], not low
+    entail oxu_EAf when wPf, dv[14], h2[10], not low
+    prefer "xEA" at ASK_NEAR when oxu_EAn
+    prefer "xEA" at ASK_FAR when oxu_EAf
+    state oxu_EBn, oxu_EBf
+    entail oxu_EBn when wPn, dv[14], h2[11], not low
+    entail oxu_EBf when wPf, dv[14], h2[11], not low
+    prefer "xEB" at ASK_NEAR when oxu_EBn
+    prefer "xEB" at ASK_FAR when oxu_EBf
+    state oxu_ECn, oxu_ECf
+    entail oxu_ECn when wPn, dv[14], h2[12], not low
+    entail oxu_ECf when wPf, dv[14], h2[12], not low
+    prefer "xEC" at ASK_NEAR when oxu_ECn
+    prefer "xEC" at ASK_FAR when oxu_ECf
+    state oxu_EDn, oxu_EDf
+    entail oxu_EDn when wPn, dv[14], h2[13], not low
+    entail oxu_EDf when wPf, dv[14], h2[13], not low
+    prefer "xED" at ASK_NEAR when oxu_EDn
+    prefer "xED" at ASK_FAR when oxu_EDf
+    state oxu_EEn, oxu_EEf
+    entail oxu_EEn when wPn, dv[14], h2[14], not low
+    entail oxu_EEf when wPf, dv[14], h2[14], not low
+    prefer "xEE" at ASK_NEAR when oxu_EEn
+    prefer "xEE" at ASK_FAR when oxu_EEf
+    state oxu_EFn, oxu_EFf
+    entail oxu_EFn when wPn, dv[14], h2[15], not low
+    entail oxu_EFf when wPf, dv[14], h2[15], not low
+    prefer "xEF" at ASK_NEAR when oxu_EFn
+    prefer "xEF" at ASK_FAR when oxu_EFf
+    state oxu_FAn, oxu_FAf
+    entail oxu_FAn when wPn, dv[15], h2[10], not low
+    entail oxu_FAf when wPf, dv[15], h2[10], not low
+    prefer "xFA" at ASK_NEAR when oxu_FAn
+    prefer "xFA" at ASK_FAR when oxu_FAf
+    state oxu_FBn, oxu_FBf
+    entail oxu_FBn when wPn, dv[15], h2[11], not low
+    entail oxu_FBf when wPf, dv[15], h2[11], not low
+    prefer "xFB" at ASK_NEAR when oxu_FBn
+    prefer "xFB" at ASK_FAR when oxu_FBf
+    state oxu_FCn, oxu_FCf
+    entail oxu_FCn when wPn, dv[15], h2[12], not low
+    entail oxu_FCf when wPf, dv[15], h2[12], not low
+    prefer "xFC" at ASK_NEAR when oxu_FCn
+    prefer "xFC" at ASK_FAR when oxu_FCf
+    state oxu_FDn, oxu_FDf
+    entail oxu_FDn when wPn, dv[15], h2[13], not low
+    entail oxu_FDf when wPf, dv[15], h2[13], not low
+    prefer "xFD" at ASK_NEAR when oxu_FDn
+    prefer "xFD" at ASK_FAR when oxu_FDf
+    state oxu_FEn, oxu_FEf
+    entail oxu_FEn when wPn, dv[15], h2[14], not low
+    entail oxu_FEf when wPf, dv[15], h2[14], not low
+    prefer "xFE" at ASK_NEAR when oxu_FEn
+    prefer "xFE" at ASK_FAR when oxu_FEf
+    state oxu_FFn, oxu_FFf
+    entail oxu_FFn when wPn, dv[15], h2[15], not low
+    entail oxu_FFf when wPf, dv[15], h2[15], not low
+    prefer "xFF" at ASK_NEAR when oxu_FFn
+    prefer "xFF" at ASK_FAR when oxu_FFf
+    state oxl_aan, oxl_aaf
+    entail oxl_aan when wPn, dv[10], h2[10], low
+    entail oxl_aaf when wPf, dv[10], h2[10], low
+    prefer "xaa" at ASK_NEAR when oxl_aan
+    prefer "xaa" at ASK_FAR when oxl_aaf
+    state oxl_abn, oxl_abf
+    entail oxl_abn when wPn, dv[10], h2[11], low
+    entail oxl_abf when wPf, dv[10], h2[11], low
+    prefer "xab" at ASK_NEAR when oxl_abn
+    prefer "xab" at ASK_FAR when oxl_abf
+    state oxl_acn, oxl_acf
+    entail oxl_acn when wPn, dv[10], h2[12], low
+    entail oxl_acf when wPf, dv[10], h2[12], low
+    prefer "xac" at ASK_NEAR when oxl_acn
+    prefer "xac" at ASK_FAR when oxl_acf
+    state oxl_adn, oxl_adf
+    entail oxl_adn when wPn, dv[10], h2[13], low
+    entail oxl_adf when wPf, dv[10], h2[13], low
+    prefer "xad" at ASK_NEAR when oxl_adn
+    prefer "xad" at ASK_FAR when oxl_adf
+    state oxl_aen, oxl_aef
+    entail oxl_aen when wPn, dv[10], h2[14], low
+    entail oxl_aef when wPf, dv[10], h2[14], low
+    prefer "xae" at ASK_NEAR when oxl_aen
+    prefer "xae" at ASK_FAR when oxl_aef
+    state oxl_afn, oxl_aff
+    entail oxl_afn when wPn, dv[10], h2[15], low
+    entail oxl_aff when wPf, dv[10], h2[15], low
+    prefer "xaf" at ASK_NEAR when oxl_afn
+    prefer "xaf" at ASK_FAR when oxl_aff
+    state oxl_ban, oxl_baf
+    entail oxl_ban when wPn, dv[11], h2[10], low
+    entail oxl_baf when wPf, dv[11], h2[10], low
+    prefer "xba" at ASK_NEAR when oxl_ban
+    prefer "xba" at ASK_FAR when oxl_baf
+    state oxl_bbn, oxl_bbf
+    entail oxl_bbn when wPn, dv[11], h2[11], low
+    entail oxl_bbf when wPf, dv[11], h2[11], low
+    prefer "xbb" at ASK_NEAR when oxl_bbn
+    prefer "xbb" at ASK_FAR when oxl_bbf
+    state oxl_bcn, oxl_bcf
+    entail oxl_bcn when wPn, dv[11], h2[12], low
+    entail oxl_bcf when wPf, dv[11], h2[12], low
+    prefer "xbc" at ASK_NEAR when oxl_bcn
+    prefer "xbc" at ASK_FAR when oxl_bcf
+    state oxl_bdn, oxl_bdf
+    entail oxl_bdn when wPn, dv[11], h2[13], low
+    entail oxl_bdf when wPf, dv[11], h2[13], low
+    prefer "xbd" at ASK_NEAR when oxl_bdn
+    prefer "xbd" at ASK_FAR when oxl_bdf
+    state oxl_ben, oxl_bef
+    entail oxl_ben when wPn, dv[11], h2[14], low
+    entail oxl_bef when wPf, dv[11], h2[14], low
+    prefer "xbe" at ASK_NEAR when oxl_ben
+    prefer "xbe" at ASK_FAR when oxl_bef
+    state oxl_bfn, oxl_bff
+    entail oxl_bfn when wPn, dv[11], h2[15], low
+    entail oxl_bff when wPf, dv[11], h2[15], low
+    prefer "xbf" at ASK_NEAR when oxl_bfn
+    prefer "xbf" at ASK_FAR when oxl_bff
+    state oxl_can, oxl_caf
+    entail oxl_can when wPn, dv[12], h2[10], low
+    entail oxl_caf when wPf, dv[12], h2[10], low
+    prefer "xca" at ASK_NEAR when oxl_can
+    prefer "xca" at ASK_FAR when oxl_caf
+    state oxl_cbn, oxl_cbf
+    entail oxl_cbn when wPn, dv[12], h2[11], low
+    entail oxl_cbf when wPf, dv[12], h2[11], low
+    prefer "xcb" at ASK_NEAR when oxl_cbn
+    prefer "xcb" at ASK_FAR when oxl_cbf
+    state oxl_ccn, oxl_ccf
+    entail oxl_ccn when wPn, dv[12], h2[12], low
+    entail oxl_ccf when wPf, dv[12], h2[12], low
+    prefer "xcc" at ASK_NEAR when oxl_ccn
+    prefer "xcc" at ASK_FAR when oxl_ccf
+    state oxl_cdn, oxl_cdf
+    entail oxl_cdn when wPn, dv[12], h2[13], low
+    entail oxl_cdf when wPf, dv[12], h2[13], low
+    prefer "xcd" at ASK_NEAR when oxl_cdn
+    prefer "xcd" at ASK_FAR when oxl_cdf
+    state oxl_cen, oxl_cef
+    entail oxl_cen when wPn, dv[12], h2[14], low
+    entail oxl_cef when wPf, dv[12], h2[14], low
+    prefer "xce" at ASK_NEAR when oxl_cen
+    prefer "xce" at ASK_FAR when oxl_cef
+    state oxl_cfn, oxl_cff
+    entail oxl_cfn when wPn, dv[12], h2[15], low
+    entail oxl_cff when wPf, dv[12], h2[15], low
+    prefer "xcf" at ASK_NEAR when oxl_cfn
+    prefer "xcf" at ASK_FAR when oxl_cff
+    state oxl_dan, oxl_daf
+    entail oxl_dan when wPn, dv[13], h2[10], low
+    entail oxl_daf when wPf, dv[13], h2[10], low
+    prefer "xda" at ASK_NEAR when oxl_dan
+    prefer "xda" at ASK_FAR when oxl_daf
+    state oxl_dbn, oxl_dbf
+    entail oxl_dbn when wPn, dv[13], h2[11], low
+    entail oxl_dbf when wPf, dv[13], h2[11], low
+    prefer "xdb" at ASK_NEAR when oxl_dbn
+    prefer "xdb" at ASK_FAR when oxl_dbf
+    state oxl_dcn, oxl_dcf
+    entail oxl_dcn when wPn, dv[13], h2[12], low
+    entail oxl_dcf when wPf, dv[13], h2[12], low
+    prefer "xdc" at ASK_NEAR when oxl_dcn
+    prefer "xdc" at ASK_FAR when oxl_dcf
+    state oxl_ddn, oxl_ddf
+    entail oxl_ddn when wPn, dv[13], h2[13], low
+    entail oxl_ddf when wPf, dv[13], h2[13], low
+    prefer "xdd" at ASK_NEAR when oxl_ddn
+    prefer "xdd" at ASK_FAR when oxl_ddf
+    state oxl_den, oxl_def
+    entail oxl_den when wPn, dv[13], h2[14], low
+    entail oxl_def when wPf, dv[13], h2[14], low
+    prefer "xde" at ASK_NEAR when oxl_den
+    prefer "xde" at ASK_FAR when oxl_def
+    state oxl_dfn, oxl_dff
+    entail oxl_dfn when wPn, dv[13], h2[15], low
+    entail oxl_dff when wPf, dv[13], h2[15], low
+    prefer "xdf" at ASK_NEAR when oxl_dfn
+    prefer "xdf" at ASK_FAR when oxl_dff
+    state oxl_ean, oxl_eaf
+    entail oxl_ean when wPn, dv[14], h2[10], low
+    entail oxl_eaf when wPf, dv[14], h2[10], low
+    prefer "xea" at ASK_NEAR when oxl_ean
+    prefer "xea" at ASK_FAR when oxl_eaf
+    state oxl_ebn, oxl_ebf
+    entail oxl_ebn when wPn, dv[14], h2[11], low
+    entail oxl_ebf when wPf, dv[14], h2[11], low
+    prefer "xeb" at ASK_NEAR when oxl_ebn
+    prefer "xeb" at ASK_FAR when oxl_ebf
+    state oxl_ecn, oxl_ecf
+    entail oxl_ecn when wPn, dv[14], h2[12], low
+    entail oxl_ecf when wPf, dv[14], h2[12], low
+    prefer "xec" at ASK_NEAR when oxl_ecn
+    prefer "xec" at ASK_FAR when oxl_ecf
+    state oxl_edn, oxl_edf
+    entail oxl_edn when wPn, dv[14], h2[13], low
+    entail oxl_edf when wPf, dv[14], h2[13], low
+    prefer "xed" at ASK_NEAR when oxl_edn
+    prefer "xed" at ASK_FAR when oxl_edf
+    state oxl_een, oxl_eef
+    entail oxl_een when wPn, dv[14], h2[14], low
+    entail oxl_eef when wPf, dv[14], h2[14], low
+    prefer "xee" at ASK_NEAR when oxl_een
+    prefer "xee" at ASK_FAR when oxl_eef
+    state oxl_efn, oxl_eff
+    entail oxl_efn when wPn, dv[14], h2[15], low
+    entail oxl_eff when wPf, dv[14], h2[15], low
+    prefer "xef" at ASK_NEAR when oxl_efn
+    prefer "xef" at ASK_FAR when oxl_eff
+    state oxl_fan, oxl_faf
+    entail oxl_fan when wPn, dv[15], h2[10], low
+    entail oxl_faf when wPf, dv[15], h2[10], low
+    prefer "xfa" at ASK_NEAR when oxl_fan
+    prefer "xfa" at ASK_FAR when oxl_faf
+    state oxl_fbn, oxl_fbf
+    entail oxl_fbn when wPn, dv[15], h2[11], low
+    entail oxl_fbf when wPf, dv[15], h2[11], low
+    prefer "xfb" at ASK_NEAR when oxl_fbn
+    prefer "xfb" at ASK_FAR when oxl_fbf
+    state oxl_fcn, oxl_fcf
+    entail oxl_fcn when wPn, dv[15], h2[12], low
+    entail oxl_fcf when wPf, dv[15], h2[12], low
+    prefer "xfc" at ASK_NEAR when oxl_fcn
+    prefer "xfc" at ASK_FAR when oxl_fcf
+    state oxl_fdn, oxl_fdf
+    entail oxl_fdn when wPn, dv[15], h2[13], low
+    entail oxl_fdf when wPf, dv[15], h2[13], low
+    prefer "xfd" at ASK_NEAR when oxl_fdn
+    prefer "xfd" at ASK_FAR when oxl_fdf
+    state oxl_fen, oxl_fef
+    entail oxl_fen when wPn, dv[15], h2[14], low
+    entail oxl_fef when wPf, dv[15], h2[14], low
+    prefer "xfe" at ASK_NEAR when oxl_fen
+    prefer "xfe" at ASK_FAR when oxl_fef
+    state oxl_ffn, oxl_fff
+    entail oxl_ffn when wPn, dv[15], h2[15], low
+    entail oxl_fff when wPf, dv[15], h2[15], low
+    prefer "xff" at ASK_NEAR when oxl_ffn
+    prefer "xff" at ASK_FAR when oxl_fff
+    state oxu_An, oxu_Af
+    entail oxu_An when wPn, dv[10], not low
+    entail oxu_Af when wPf, dv[10], not low
+    prefer "xA" at ASK_NEAR when oxu_An
+    prefer "xA" at ASK_FAR when oxu_Af
+    state oxu_Bn, oxu_Bf
+    entail oxu_Bn when wPn, dv[11], not low
+    entail oxu_Bf when wPf, dv[11], not low
+    prefer "xB" at ASK_NEAR when oxu_Bn
+    prefer "xB" at ASK_FAR when oxu_Bf
+    state oxu_Cn, oxu_Cf
+    entail oxu_Cn when wPn, dv[12], not low
+    entail oxu_Cf when wPf, dv[12], not low
+    prefer "xC" at ASK_NEAR when oxu_Cn
+    prefer "xC" at ASK_FAR when oxu_Cf
+    state oxu_Dn, oxu_Df
+    entail oxu_Dn when wPn, dv[13], not low
+    entail oxu_Df when wPf, dv[13], not low
+    prefer "xD" at ASK_NEAR when oxu_Dn
+    prefer "xD" at ASK_FAR when oxu_Df
+    state oxu_En, oxu_Ef
+    entail oxu_En when wPn, dv[14], not low
+    entail oxu_Ef when wPf, dv[14], not low
+    prefer "xE" at ASK_NEAR when oxu_En
+    prefer "xE" at ASK_FAR when oxu_Ef
+    state oxu_Fn, oxu_Ff
+    entail oxu_Fn when wPn, dv[15], not low
+    entail oxu_Ff when wPf, dv[15], not low
+    prefer "xF" at ASK_NEAR when oxu_Fn
+    prefer "xF" at ASK_FAR when oxu_Ff
+    state oxl_an, oxl_af
+    entail oxl_an when wPn, dv[10], low
+    entail oxl_af when wPf, dv[10], low
+    prefer "xa" at ASK_NEAR when oxl_an
+    prefer "xa" at ASK_FAR when oxl_af
+    state oxl_bn, oxl_bf
+    entail oxl_bn when wPn, dv[11], low
+    entail oxl_bf when wPf, dv[11], low
+    prefer "xb" at ASK_NEAR when oxl_bn
+    prefer "xb" at ASK_FAR when oxl_bf
+    state oxl_cn, oxl_cf
+    entail oxl_cn when wPn, dv[12], low
+    entail oxl_cf when wPf, dv[12], low
+    prefer "xc" at ASK_NEAR when oxl_cn
+    prefer "xc" at ASK_FAR when oxl_cf
+    state oxl_dn, oxl_df
+    entail oxl_dn when wPn, dv[13], low
+    entail oxl_df when wPf, dv[13], low
+    prefer "xd" at ASK_NEAR when oxl_dn
+    prefer "xd" at ASK_FAR when oxl_df
+    state oxl_en, oxl_ef
+    entail oxl_en when wPn, dv[14], low
+    entail oxl_ef when wPf, dv[14], low
+    prefer "xe" at ASK_NEAR when oxl_en
+    prefer "xe" at ASK_FAR when oxl_ef
+    state oxl_fn, oxl_ff
+    entail oxl_fn when wPn, dv[15], low
+    entail oxl_ff when wPf, dv[15], low
+    prefer "xf" at ASK_NEAR when oxl_fn
+    prefer "xf" at ASK_FAR when oxl_ff
+    # <<< hex prefix offers
+    prefer "x" at ASK_X when wPx
+    prefer "b" at ASK_X when wPb
+    prefer "0" at ASK_FAR when padO
+    # The tokens that hold two to four letters, the longest first.
+    # >>> hex run offers
+    state oru_AAAA
+    entail oru_AAAA when onH, dv[10], h2[10], h3[10], h4[10], not low
+    prefer "AAAA" at ASK_ON when oru_AAAA
+    state oru_ABAB
+    entail oru_ABAB when onH, dv[10], h2[11], h3[10], h4[11], not low
+    prefer "ABAB" at ASK_ON when oru_ABAB
+    state oru_ABAD
+    entail oru_ABAD when onH, dv[10], h2[11], h3[10], h4[13], not low
+    prefer "ABAD" at ASK_ON when oru_ABAD
+    state oru_ABCD
+    entail oru_ABCD when onH, dv[10], h2[11], h3[12], h4[13], not low
+    prefer "ABCD" at ASK_ON when oru_ABCD
+    state oru_ADED
+    entail oru_ADED when onH, dv[10], h2[13], h3[14], h4[13], not low
+    prefer "ADED" at ASK_ON when oru_ADED
+    state oru_BBBB
+    entail oru_BBBB when onH, dv[11], h2[11], h3[11], h4[11], not low
+    prefer "BBBB" at ASK_ON when oru_BBBB
+    state oru_CADE
+    entail oru_CADE when onH, dv[12], h2[10], h3[13], h4[14], not low
+    prefer "CADE" at ASK_ON when oru_CADE
+    state oru_CCCC
+    entail oru_CCCC when onH, dv[12], h2[12], h3[12], h4[12], not low
+    prefer "CCCC" at ASK_ON when oru_CCCC
+    state oru_CEED
+    entail oru_CEED when onH, dv[12], h2[14], h3[14], h4[13], not low
+    prefer "CEED" at ASK_ON when oru_CEED
+    state oru_DEAD
+    entail oru_DEAD when onH, dv[13], h2[14], h3[10], h4[13], not low
+    prefer "DEAD" at ASK_ON when oru_DEAD
+    state oru_EDAD
+    entail oru_EDAD when onH, dv[14], h2[13], h3[10], h4[13], not low
+    prefer "EDAD" at ASK_ON when oru_EDAD
+    state oru_EDED
+    entail oru_EDED when onH, dv[14], h2[13], h3[14], h4[13], not low
+    prefer "EDED" at ASK_ON when oru_EDED
+    state oru_EEEE
+    entail oru_EEEE when onH, dv[14], h2[14], h3[14], h4[14], not low
+    prefer "EEEE" at ASK_ON when oru_EEEE
+    state oru_FACE
+    entail oru_FACE when onH, dv[15], h2[10], h3[12], h4[14], not low
+    prefer "FACE" at ASK_ON when oru_FACE
+    state oru_FEED
+    entail oru_FEED when onH, dv[15], h2[14], h3[14], h4[13], not low
+    prefer "FEED" at ASK_ON when oru_FEED
+    state oru_FFEE
+    entail oru_FFEE when onH, dv[15], h2[15], h3[14], h4[14], not low
+    prefer "FFEE" at ASK_ON when oru_FFEE
+    state oru_FFFF
+    entail oru_FFFF when onH, dv[15], h2[15], h3[15], h4[15], not low
+    prefer "FFFF" at ASK_ON when oru_FFFF
+    state orl_aaaa
+    entail orl_aaaa when onH, dv[10], h2[10], h3[10], h4[10], low
+    prefer "aaaa" at ASK_ON when orl_aaaa
+    state orl_aabb
+    entail orl_aabb when onH, dv[10], h2[10], h3[11], h4[11], low
+    prefer "aabb" at ASK_ON when orl_aabb
+    state orl_abab
+    entail orl_abab when onH, dv[10], h2[11], h3[10], h4[11], low
+    prefer "abab" at ASK_ON when orl_abab
+    state orl_abad
+    entail orl_abad when onH, dv[10], h2[11], h3[10], h4[13], low
+    prefer "abad" at ASK_ON when orl_abad
+    state orl_abba
+    entail orl_abba when onH, dv[10], h2[11], h3[11], h4[10], low
+    prefer "abba" at ASK_ON when orl_abba
+    state orl_abbe
+    entail orl_abbe when onH, dv[10], h2[11], h3[11], h4[14], low
+    prefer "abbe" at ASK_ON when orl_abbe
+    state orl_abca
+    entail orl_abca when onH, dv[10], h2[11], h3[12], h4[10], low
+    prefer "abca" at ASK_ON when orl_abca
+    state orl_abcd
+    entail orl_abcd when onH, dv[10], h2[11], h3[12], h4[13], low
+    prefer "abcd" at ASK_ON when orl_abcd
+    state orl_abda
+    entail orl_abda when onH, dv[10], h2[11], h3[13], h4[10], low
+    prefer "abda" at ASK_ON when orl_abda
+    state orl_abee
+    entail orl_abee when onH, dv[10], h2[11], h3[14], h4[14], low
+    prefer "abee" at ASK_ON when orl_abee
+    state orl_acad
+    entail orl_acad when onH, dv[10], h2[12], h3[10], h4[13], low
+    prefer "acad" at ASK_ON when orl_acad
+    state orl_acca
+    entail orl_acca when onH, dv[10], h2[12], h3[12], h4[10], low
+    prefer "acca" at ASK_ON when orl_acca
+    state orl_acce
+    entail orl_acce when onH, dv[10], h2[12], h3[12], h4[14], low
+    prefer "acce" at ASK_ON when orl_acce
+    state orl_acea
+    entail orl_acea when onH, dv[10], h2[12], h3[14], h4[10], low
+    prefer "acea" at ASK_ON when orl_acea
+    state orl_aced
+    entail orl_aced when onH, dv[10], h2[12], h3[14], h4[13], low
+    prefer "aced" at ASK_ON when orl_aced
+    state orl_adda
+    entail orl_adda when onH, dv[10], h2[13], h3[13], h4[10], low
+    prefer "adda" at ASK_ON when orl_adda
+    state orl_adde
+    entail orl_adde when onH, dv[10], h2[13], h3[13], h4[14], low
+    prefer "adde" at ASK_ON when orl_adde
+    state orl_adec
+    entail orl_adec when onH, dv[10], h2[13], h3[14], h4[12], low
+    prefer "adec" at ASK_ON when orl_adec
+    state orl_aded
+    entail orl_aded when onH, dv[10], h2[13], h3[14], h4[13], low
+    prefer "aded" at ASK_ON when orl_aded
+    state orl_adee
+    entail orl_adee when onH, dv[10], h2[13], h3[14], h4[14], low
+    prefer "adee" at ASK_ON when orl_adee
+    state orl_aeda
+    entail orl_aeda when onH, dv[10], h2[14], h3[13], h4[10], low
+    prefer "aeda" at ASK_ON when orl_aeda
+    state orl_affa
+    entail orl_affa when onH, dv[10], h2[15], h3[15], h4[10], low
+    prefer "affa" at ASK_ON when orl_affa
+    state orl_affe
+    entail orl_affe when onH, dv[10], h2[15], h3[15], h4[14], low
+    prefer "affe" at ASK_ON when orl_affe
+    state orl_bbbb
+    entail orl_bbbb when onH, dv[11], h2[11], h3[11], h4[11], low
+    prefer "bbbb" at ASK_ON when orl_bbbb
+    state orl_beda
+    entail orl_beda when onH, dv[11], h2[14], h3[13], h4[10], low
+    prefer "beda" at ASK_ON when orl_beda
+    state orl_beef
+    entail orl_beef when onH, dv[11], h2[14], h3[14], h4[15], low
+    prefer "beef" at ASK_ON when orl_beef
+    state orl_cada
+    entail orl_cada when onH, dv[12], h2[10], h3[13], h4[10], low
+    prefer "cada" at ASK_ON when orl_cada
+    state orl_cade
+    entail orl_cade when onH, dv[12], h2[10], h3[13], h4[14], low
+    prefer "cade" at ASK_ON when orl_cade
+    state orl_cafe
+    entail orl_cafe when onH, dv[12], h2[10], h3[15], h4[14], low
+    prefer "cafe" at ASK_ON when orl_cafe
+    state orl_caff
+    entail orl_caff when onH, dv[12], h2[10], h3[15], h4[15], low
+    prefer "caff" at ASK_ON when orl_caff
+    state orl_cccc
+    entail orl_cccc when onH, dv[12], h2[12], h3[12], h4[12], low
+    prefer "cccc" at ASK_ON when orl_cccc
+    state orl_cede
+    entail orl_cede when onH, dv[12], h2[14], h3[13], h4[14], low
+    prefer "cede" at ASK_ON when orl_cede
+    state orl_ceed
+    entail orl_ceed when onH, dv[12], h2[14], h3[14], h4[13], low
+    prefer "ceed" at ASK_ON when orl_ceed
+    state orl_ceff
+    entail orl_ceff when onH, dv[12], h2[14], h3[15], h4[15], low
+    prefer "ceff" at ASK_ON when orl_ceff
+    state orl_daad
+    entail orl_daad when onH, dv[13], h2[10], h3[10], h4[13], low
+    prefer "daad" at ASK_ON when orl_daad
+    state orl_dade
+    entail orl_dade when onH, dv[13], h2[10], h3[13], h4[14], low
+    prefer "dade" at ASK_ON when orl_dade
+    state orl_dddd
+    entail orl_dddd when onH, dv[13], h2[13], h3[13], h4[13], low
+    prefer "dddd" at ASK_ON when orl_dddd
+    state orl_dead
+    entail orl_dead when onH, dv[13], h2[14], h3[10], h4[13], low
+    prefer "dead" at ASK_ON when orl_dead
+    state orl_defe
+    entail orl_defe when onH, dv[13], h2[14], h3[15], h4[14], low
+    prefer "defe" at ASK_ON when orl_defe
+    state orl_ebab
+    entail orl_ebab when onH, dv[14], h2[11], h3[10], h4[11], low
+    prefer "ebab" at ASK_ON when orl_ebab
+    state orl_ebbe
+    entail orl_ebbe when onH, dv[14], h2[11], h3[11], h4[14], low
+    prefer "ebbe" at ASK_ON when orl_ebbe
+    state orl_ebed
+    entail orl_ebed when onH, dv[14], h2[11], h3[14], h4[13], low
+    prefer "ebed" at ASK_ON when orl_ebed
+    state orl_ecca
+    entail orl_ecca when onH, dv[14], h2[12], h3[12], h4[10], low
+    prefer "ecca" at ASK_ON when orl_ecca
+    state orl_eced
+    entail orl_eced when onH, dv[14], h2[12], h3[14], h4[13], low
+    prefer "eced" at ASK_ON when orl_eced
+    state orl_edad
+    entail orl_edad when onH, dv[14], h2[13], h3[10], h4[13], low
+    prefer "edad" at ASK_ON when orl_edad
+    state orl_eded
+    entail orl_eded when onH, dv[14], h2[13], h3[14], h4[13], low
+    prefer "eded" at ASK_ON when orl_eded
+    state orl_edef
+    entail orl_edef when onH, dv[14], h2[13], h3[14], h4[15], low
+    prefer "edef" at ASK_ON when orl_edef
+    state orl_eeee
+    entail orl_eeee when onH, dv[14], h2[14], h3[14], h4[14], low
+    prefer "eeee" at ASK_ON when orl_eeee
+    state orl_face
+    entail orl_face when onH, dv[15], h2[10], h3[12], h4[14], low
+    prefer "face" at ASK_ON when orl_face
+    state orl_fade
+    entail orl_fade when onH, dv[15], h2[10], h3[13], h4[14], low
+    prefer "fade" at ASK_ON when orl_fade
+    state orl_feed
+    entail orl_feed when onH, dv[15], h2[14], h3[14], h4[13], low
+    prefer "feed" at ASK_ON when orl_feed
+    state orl_ffee
+    entail orl_ffee when onH, dv[15], h2[15], h3[14], h4[14], low
+    prefer "ffee" at ASK_ON when orl_ffee
+    state orl_ffff
+    entail orl_ffff when onH, dv[15], h2[15], h3[15], h4[15], low
+    prefer "ffff" at ASK_ON when orl_ffff
+    state oru_AAA
+    entail oru_AAA when onH, dv[10], h2[10], h3[10], not low
+    prefer "AAA" at ASK_ON when oru_AAA
+    state oru_AAC
+    entail oru_AAC when onH, dv[10], h2[10], h3[12], not low
+    prefer "AAC" at ASK_ON when oru_AAC
+    state oru_AAD
+    entail oru_AAD when onH, dv[10], h2[10], h3[13], not low
+    prefer "AAD" at ASK_ON when oru_AAD
+    state oru_AAE
+    entail oru_AAE when onH, dv[10], h2[10], h3[14], not low
+    prefer "AAE" at ASK_ON when oru_AAE
+    state oru_AAF
+    entail oru_AAF when onH, dv[10], h2[10], h3[15], not low
+    prefer "AAF" at ASK_ON when oru_AAF
+    state oru_ABA
+    entail oru_ABA when onH, dv[10], h2[11], h3[10], not low
+    prefer "ABA" at ASK_ON when oru_ABA
+    state oru_ABB
+    entail oru_ABB when onH, dv[10], h2[11], h3[11], not low
+    prefer "ABB" at ASK_ON when oru_ABB
+    state oru_ABC
+    entail oru_ABC when onH, dv[10], h2[11], h3[12], not low
+    prefer "ABC" at ASK_ON when oru_ABC
+    state oru_ABD
+    entail oru_ABD when onH, dv[10], h2[11], h3[13], not low
+    prefer "ABD" at ASK_ON when oru_ABD
+    state oru_ABE
+    entail oru_ABE when onH, dv[10], h2[11], h3[14], not low
+    prefer "ABE" at ASK_ON when oru_ABE
+    state oru_ACA
+    entail oru_ACA when onH, dv[10], h2[12], h3[10], not low
+    prefer "ACA" at ASK_ON when oru_ACA
+    state oru_ACB
+    entail oru_ACB when onH, dv[10], h2[12], h3[11], not low
+    prefer "ACB" at ASK_ON when oru_ACB
+    state oru_ACC
+    entail oru_ACC when onH, dv[10], h2[12], h3[12], not low
+    prefer "ACC" at ASK_ON when oru_ACC
+    state oru_ACE
+    entail oru_ACE when onH, dv[10], h2[12], h3[14], not low
+    prefer "ACE" at ASK_ON when oru_ACE
+    state oru_ADA
+    entail oru_ADA when onH, dv[10], h2[13], h3[10], not low
+    prefer "ADA" at ASK_ON when oru_ADA
+    state oru_ADB
+    entail oru_ADB when onH, dv[10], h2[13], h3[11], not low
+    prefer "ADB" at ASK_ON when oru_ADB
+    state oru_ADC
+    entail oru_ADC when onH, dv[10], h2[13], h3[12], not low
+    prefer "ADC" at ASK_ON when oru_ADC
+    state oru_ADD
+    entail oru_ADD when onH, dv[10], h2[13], h3[13], not low
+    prefer "ADD" at ASK_ON when oru_ADD
+    state oru_ADE
+    entail oru_ADE when onH, dv[10], h2[13], h3[14], not low
+    prefer "ADE" at ASK_ON when oru_ADE
+    state oru_ADF
+    entail oru_ADF when onH, dv[10], h2[13], h3[15], not low
+    prefer "ADF" at ASK_ON when oru_ADF
+    state oru_AEA
+    entail oru_AEA when onH, dv[10], h2[14], h3[10], not low
+    prefer "AEA" at ASK_ON when oru_AEA
+    state oru_AED
+    entail oru_AED when onH, dv[10], h2[14], h3[13], not low
+    prefer "AED" at ASK_ON when oru_AED
+    state oru_AFC
+    entail oru_AFC when onH, dv[10], h2[15], h3[12], not low
+    prefer "AFC" at ASK_ON when oru_AFC
+    state oru_AFD
+    entail oru_AFD when onH, dv[10], h2[15], h3[13], not low
+    prefer "AFD" at ASK_ON when oru_AFD
+    state oru_AFE
+    entail oru_AFE when onH, dv[10], h2[15], h3[14], not low
+    prefer "AFE" at ASK_ON when oru_AFE
+    state oru_AFF
+    entail oru_AFF when onH, dv[10], h2[15], h3[15], not low
+    prefer "AFF" at ASK_ON when oru_AFF
+    state oru_BAB
+    entail oru_BAB when onH, dv[11], h2[10], h3[11], not low
+    prefer "BAB" at ASK_ON when oru_BAB
+    state oru_BAC
+    entail oru_BAC when onH, dv[11], h2[10], h3[12], not low
+    prefer "BAC" at ASK_ON when oru_BAC
+    state oru_BAD
+    entail oru_BAD when onH, dv[11], h2[10], h3[13], not low
+    prefer "BAD" at ASK_ON when oru_BAD
+    state oru_BBB
+    entail oru_BBB when onH, dv[11], h2[11], h3[11], not low
+    prefer "BBB" at ASK_ON when oru_BBB
+    state oru_BBC
+    entail oru_BBC when onH, dv[11], h2[11], h3[12], not low
+    prefer "BBC" at ASK_ON when oru_BBC
+    state oru_BCD
+    entail oru_BCD when onH, dv[11], h2[12], h3[13], not low
+    prefer "BCD" at ASK_ON when oru_BCD
+    state oru_BDA
+    entail oru_BDA when onH, dv[11], h2[13], h3[10], not low
+    prefer "BDA" at ASK_ON when oru_BDA
+    state oru_BDF
+    entail oru_BDF when onH, dv[11], h2[13], h3[15], not low
+    prefer "BDF" at ASK_ON when oru_BDF
+    state oru_BEC
+    entail oru_BEC when onH, dv[11], h2[14], h3[12], not low
+    prefer "BEC" at ASK_ON when oru_BEC
+    state oru_BED
+    entail oru_BED when onH, dv[11], h2[14], h3[13], not low
+    prefer "BED" at ASK_ON when oru_BED
+    state oru_CAA
+    entail oru_CAA when onH, dv[12], h2[10], h3[10], not low
+    prefer "CAA" at ASK_ON when oru_CAA
+    state oru_CAB
+    entail oru_CAB when onH, dv[12], h2[10], h3[11], not low
+    prefer "CAB" at ASK_ON when oru_CAB
+    state oru_CAC
+    entail oru_CAC when onH, dv[12], h2[10], h3[12], not low
+    prefer "CAC" at ASK_ON when oru_CAC
+    state oru_CAD
+    entail oru_CAD when onH, dv[12], h2[10], h3[13], not low
+    prefer "CAD" at ASK_ON when oru_CAD
+    state oru_CAF
+    entail oru_CAF when onH, dv[12], h2[10], h3[15], not low
+    prefer "CAF" at ASK_ON when oru_CAF
+    state oru_CBC
+    entail oru_CBC when onH, dv[12], h2[11], h3[12], not low
+    prefer "CBC" at ASK_ON when oru_CBC
+    state oru_CBD
+    entail oru_CBD when onH, dv[12], h2[11], h3[13], not low
+    prefer "CBD" at ASK_ON when oru_CBD
+    state oru_CCA
+    entail oru_CCA when onH, dv[12], h2[12], h3[10], not low
+    prefer "CCA" at ASK_ON when oru_CCA
+    state oru_CCC
+    entail oru_CCC when onH, dv[12], h2[12], h3[12], not low
+    prefer "CCC" at ASK_ON when oru_CCC
+    state oru_CCD
+    entail oru_CCD when onH, dv[12], h2[12], h3[13], not low
+    prefer "CCD" at ASK_ON when oru_CCD
+    state oru_CCE
+    entail oru_CCE when onH, dv[12], h2[12], h3[14], not low
+    prefer "CCE" at ASK_ON when oru_CCE
+    state oru_CDC
+    entail oru_CDC when onH, dv[12], h2[13], h3[12], not low
+    prefer "CDC" at ASK_ON when oru_CDC
+    state oru_CDF
+    entail oru_CDF when onH, dv[12], h2[13], h3[15], not low
+    prefer "CDF" at ASK_ON when oru_CDF
+    state oru_CEA
+    entail oru_CEA when onH, dv[12], h2[14], h3[10], not low
+    prefer "CEA" at ASK_ON when oru_CEA
+    state oru_CEC
+    entail oru_CEC when onH, dv[12], h2[14], h3[12], not low
+    prefer "CEC" at ASK_ON when oru_CEC
+    state oru_CED
+    entail oru_CED when onH, dv[12], h2[14], h3[13], not low
+    prefer "CED" at ASK_ON when oru_CED
+    state oru_CEE
+    entail oru_CEE when onH, dv[12], h2[14], h3[14], not low
+    prefer "CEE" at ASK_ON when oru_CEE
+    state oru_CEF
+    entail oru_CEF when onH, dv[12], h2[14], h3[15], not low
+    prefer "CEF" at ASK_ON when oru_CEF
+    state oru_DAC
+    entail oru_DAC when onH, dv[13], h2[10], h3[12], not low
+    prefer "DAC" at ASK_ON when oru_DAC
+    state oru_DAD
+    entail oru_DAD when onH, dv[13], h2[10], h3[13], not low
+    prefer "DAD" at ASK_ON when oru_DAD
+    state oru_DBC
+    entail oru_DBC when onH, dv[13], h2[11], h3[12], not low
+    prefer "DBC" at ASK_ON when oru_DBC
+    state oru_DBD
+    entail oru_DBD when onH, dv[13], h2[11], h3[13], not low
+    prefer "DBD" at ASK_ON when oru_DBD
+    state oru_DCF
+    entail oru_DCF when onH, dv[13], h2[12], h3[15], not low
+    prefer "DCF" at ASK_ON when oru_DCF
+    state oru_DDD
+    entail oru_DDD when onH, dv[13], h2[13], h3[13], not low
+    prefer "DDD" at ASK_ON when oru_DDD
+    state oru_DEA
+    entail oru_DEA when onH, dv[13], h2[14], h3[10], not low
+    prefer "DEA" at ASK_ON when oru_DEA
+    state oru_DEC
+    entail oru_DEC when onH, dv[13], h2[14], h3[12], not low
+    prefer "DEC" at ASK_ON when oru_DEC
+    state oru_DED
+    entail oru_DED when onH, dv[13], h2[14], h3[13], not low
+    prefer "DED" at ASK_ON when oru_DED
+    state oru_DEF
+    entail oru_DEF when onH, dv[13], h2[14], h3[15], not low
+    prefer "DEF" at ASK_ON when oru_DEF
+    state oru_DFC
+    entail oru_DFC when onH, dv[13], h2[15], h3[12], not low
+    prefer "DFC" at ASK_ON when oru_DFC
+    state oru_ECA
+    entail oru_ECA when onH, dv[14], h2[12], h3[10], not low
+    prefer "ECA" at ASK_ON when oru_ECA
+    state oru_ECC
+    entail oru_ECC when onH, dv[14], h2[12], h3[12], not low
+    prefer "ECC" at ASK_ON when oru_ECC
+    state oru_ECD
+    entail oru_ECD when onH, dv[14], h2[12], h3[13], not low
+    prefer "ECD" at ASK_ON when oru_ECD
+    state oru_ECE
+    entail oru_ECE when onH, dv[14], h2[12], h3[14], not low
+    prefer "ECE" at ASK_ON when oru_ECE
+    state oru_EDA
+    entail oru_EDA when onH, dv[14], h2[13], h3[10], not low
+    prefer "EDA" at ASK_ON when oru_EDA
+    state oru_EDB
+    entail oru_EDB when onH, dv[14], h2[13], h3[11], not low
+    prefer "EDB" at ASK_ON when oru_EDB
+    state oru_EDE
+    entail oru_EDE when onH, dv[14], h2[13], h3[14], not low
+    prefer "EDE" at ASK_ON when oru_EDE
+    state oru_EEC
+    entail oru_EEC when onH, dv[14], h2[14], h3[12], not low
+    prefer "EEC" at ASK_ON when oru_EEC
+    state oru_EEE
+    entail oru_EEE when onH, dv[14], h2[14], h3[14], not low
+    prefer "EEE" at ASK_ON when oru_EEE
+    state oru_EFE
+    entail oru_EFE when onH, dv[14], h2[15], h3[14], not low
+    prefer "EFE" at ASK_ON when oru_EFE
+    state oru_EFF
+    entail oru_EFF when onH, dv[14], h2[15], h3[15], not low
+    prefer "EFF" at ASK_ON when oru_EFF
+    state oru_FAA
+    entail oru_FAA when onH, dv[15], h2[10], h3[10], not low
+    prefer "FAA" at ASK_ON when oru_FAA
+    state oru_FAB
+    entail oru_FAB when onH, dv[15], h2[10], h3[11], not low
+    prefer "FAB" at ASK_ON when oru_FAB
+    state oru_FAC
+    entail oru_FAC when onH, dv[15], h2[10], h3[12], not low
+    prefer "FAC" at ASK_ON when oru_FAC
+    state oru_FAE
+    entail oru_FAE when onH, dv[15], h2[10], h3[14], not low
+    prefer "FAE" at ASK_ON when oru_FAE
+    state oru_FAF
+    entail oru_FAF when onH, dv[15], h2[10], h3[15], not low
+    prefer "FAF" at ASK_ON when oru_FAF
+    state oru_FCC
+    entail oru_FCC when onH, dv[15], h2[12], h3[12], not low
+    prefer "FCC" at ASK_ON when oru_FCC
+    state oru_FDA
+    entail oru_FDA when onH, dv[15], h2[13], h3[10], not low
+    prefer "FDA" at ASK_ON when oru_FDA
+    state oru_FEB
+    entail oru_FEB when onH, dv[15], h2[14], h3[11], not low
+    prefer "FEB" at ASK_ON when oru_FEB
+    state oru_FEC
+    entail oru_FEC when onH, dv[15], h2[14], h3[12], not low
+    prefer "FEC" at ASK_ON when oru_FEC
+    state oru_FED
+    entail oru_FED when onH, dv[15], h2[14], h3[13], not low
+    prefer "FED" at ASK_ON when oru_FED
+    state oru_FFA
+    entail oru_FFA when onH, dv[15], h2[15], h3[10], not low
+    prefer "FFA" at ASK_ON when oru_FFA
+    state oru_FFE
+    entail oru_FFE when onH, dv[15], h2[15], h3[14], not low
+    prefer "FFE" at ASK_ON when oru_FFE
+    state oru_FFF
+    entail oru_FFF when onH, dv[15], h2[15], h3[15], not low
+    prefer "FFF" at ASK_ON when oru_FFF
+    state orl_aaa
+    entail orl_aaa when onH, dv[10], h2[10], h3[10], low
+    prefer "aaa" at ASK_ON when orl_aaa
+    state orl_aab
+    entail orl_aab when onH, dv[10], h2[10], h3[11], low
+    prefer "aab" at ASK_ON when orl_aab
+    state orl_aac
+    entail orl_aac when onH, dv[10], h2[10], h3[12], low
+    prefer "aac" at ASK_ON when orl_aac
+    state orl_aad
+    entail orl_aad when onH, dv[10], h2[10], h3[13], low
+    prefer "aad" at ASK_ON when orl_aad
+    state orl_aaf
+    entail orl_aaf when onH, dv[10], h2[10], h3[15], low
+    prefer "aaf" at ASK_ON when orl_aaf
+    state orl_aba
+    entail orl_aba when onH, dv[10], h2[11], h3[10], low
+    prefer "aba" at ASK_ON when orl_aba
+    state orl_abb
+    entail orl_abb when onH, dv[10], h2[11], h3[11], low
+    prefer "abb" at ASK_ON when orl_abb
+    state orl_abc
+    entail orl_abc when onH, dv[10], h2[11], h3[12], low
+    prefer "abc" at ASK_ON when orl_abc
+    state orl_abd
+    entail orl_abd when onH, dv[10], h2[11], h3[13], low
+    prefer "abd" at ASK_ON when orl_abd
+    state orl_abe
+    entail orl_abe when onH, dv[10], h2[11], h3[14], low
+    prefer "abe" at ASK_ON when orl_abe
+    state orl_aca
+    entail orl_aca when onH, dv[10], h2[12], h3[10], low
+    prefer "aca" at ASK_ON when orl_aca
+    state orl_acb
+    entail orl_acb when onH, dv[10], h2[12], h3[11], low
+    prefer "acb" at ASK_ON when orl_acb
+    state orl_acc
+    entail orl_acc when onH, dv[10], h2[12], h3[12], low
+    prefer "acc" at ASK_ON when orl_acc
+    state orl_acd
+    entail orl_acd when onH, dv[10], h2[12], h3[13], low
+    prefer "acd" at ASK_ON when orl_acd
+    state orl_ace
+    entail orl_ace when onH, dv[10], h2[12], h3[14], low
+    prefer "ace" at ASK_ON when orl_ace
+    state orl_acf
+    entail orl_acf when onH, dv[10], h2[12], h3[15], low
+    prefer "acf" at ASK_ON when orl_acf
+    state orl_ada
+    entail orl_ada when onH, dv[10], h2[13], h3[10], low
+    prefer "ada" at ASK_ON when orl_ada
+    state orl_adb
+    entail orl_adb when onH, dv[10], h2[13], h3[11], low
+    prefer "adb" at ASK_ON when orl_adb
+    state orl_adc
+    entail orl_adc when onH, dv[10], h2[13], h3[12], low
+    prefer "adc" at ASK_ON when orl_adc
+    state orl_add
+    entail orl_add when onH, dv[10], h2[13], h3[13], low
+    prefer "add" at ASK_ON when orl_add
+    state orl_ade
+    entail orl_ade when onH, dv[10], h2[13], h3[14], low
+    prefer "ade" at ASK_ON when orl_ade
+    state orl_adf
+    entail orl_adf when onH, dv[10], h2[13], h3[15], low
+    prefer "adf" at ASK_ON when orl_adf
+    state orl_aea
+    entail orl_aea when onH, dv[10], h2[14], h3[10], low
+    prefer "aea" at ASK_ON when orl_aea
+    state orl_aec
+    entail orl_aec when onH, dv[10], h2[14], h3[12], low
+    prefer "aec" at ASK_ON when orl_aec
+    state orl_aed
+    entail orl_aed when onH, dv[10], h2[14], h3[13], low
+    prefer "aed" at ASK_ON when orl_aed
+    state orl_afa
+    entail orl_afa when onH, dv[10], h2[15], h3[10], low
+    prefer "afa" at ASK_ON when orl_afa
+    state orl_afb
+    entail orl_afb when onH, dv[10], h2[15], h3[11], low
+    prefer "afb" at ASK_ON when orl_afb
+    state orl_afc
+    entail orl_afc when onH, dv[10], h2[15], h3[12], low
+    prefer "afc" at ASK_ON when orl_afc
+    state orl_afd
+    entail orl_afd when onH, dv[10], h2[15], h3[13], low
+    prefer "afd" at ASK_ON when orl_afd
+    state orl_afe
+    entail orl_afe when onH, dv[10], h2[15], h3[14], low
+    prefer "afe" at ASK_ON when orl_afe
+    state orl_aff
+    entail orl_aff when onH, dv[10], h2[15], h3[15], low
+    prefer "aff" at ASK_ON when orl_aff
+    state orl_baa
+    entail orl_baa when onH, dv[11], h2[10], h3[10], low
+    prefer "baa" at ASK_ON when orl_baa
+    state orl_bab
+    entail orl_bab when onH, dv[11], h2[10], h3[11], low
+    prefer "bab" at ASK_ON when orl_bab
+    state orl_bac
+    entail orl_bac when onH, dv[11], h2[10], h3[12], low
+    prefer "bac" at ASK_ON when orl_bac
+    state orl_bad
+    entail orl_bad when onH, dv[11], h2[10], h3[13], low
+    prefer "bad" at ASK_ON when orl_bad
+    state orl_bae
+    entail orl_bae when onH, dv[11], h2[10], h3[14], low
+    prefer "bae" at ASK_ON when orl_bae
+    state orl_bbb
+    entail orl_bbb when onH, dv[11], h2[11], h3[11], low
+    prefer "bbb" at ASK_ON when orl_bbb
+    state orl_bbc
+    entail orl_bbc when onH, dv[11], h2[11], h3[12], low
+    prefer "bbc" at ASK_ON when orl_bbc
+    state orl_bbe
+    entail orl_bbe when onH, dv[11], h2[11], h3[14], low
+    prefer "bbe" at ASK_ON when orl_bbe
+    state orl_bcb
+    entail orl_bcb when onH, dv[11], h2[12], h3[11], low
+    prefer "bcb" at ASK_ON when orl_bcb
+    state orl_bcc
+    entail orl_bcc when onH, dv[11], h2[12], h3[12], low
+    prefer "bcc" at ASK_ON when orl_bcc
+    state orl_bcd
+    entail orl_bcd when onH, dv[11], h2[12], h3[13], low
+    prefer "bcd" at ASK_ON when orl_bcd
+    state orl_bdb
+    entail orl_bdb when onH, dv[11], h2[13], h3[11], low
+    prefer "bdb" at ASK_ON when orl_bdb
+    state orl_bdd
+    entail orl_bdd when onH, dv[11], h2[13], h3[13], low
+    prefer "bdd" at ASK_ON when orl_bdd
+    state orl_bea
+    entail orl_bea when onH, dv[11], h2[14], h3[10], low
+    prefer "bea" at ASK_ON when orl_bea
+    state orl_beb
+    entail orl_beb when onH, dv[11], h2[14], h3[11], low
+    prefer "beb" at ASK_ON when orl_beb
+    state orl_bec
+    entail orl_bec when onH, dv[11], h2[14], h3[12], low
+    prefer "bec" at ASK_ON when orl_bec
+    state orl_bed
+    entail orl_bed when onH, dv[11], h2[14], h3[13], low
+    prefer "bed" at ASK_ON when orl_bed
+    state orl_bee
+    entail orl_bee when onH, dv[11], h2[14], h3[14], low
+    prefer "bee" at ASK_ON when orl_bee
+    state orl_bef
+    entail orl_bef when onH, dv[11], h2[14], h3[15], low
+    prefer "bef" at ASK_ON when orl_bef
+    state orl_bfc
+    entail orl_bfc when onH, dv[11], h2[15], h3[12], low
+    prefer "bfc" at ASK_ON when orl_bfc
+    state orl_bfd
+    entail orl_bfd when onH, dv[11], h2[15], h3[13], low
+    prefer "bfd" at ASK_ON when orl_bfd
+    state orl_bff
+    entail orl_bff when onH, dv[11], h2[15], h3[15], low
+    prefer "bff" at ASK_ON when orl_bff
+    state orl_caa
+    entail orl_caa when onH, dv[12], h2[10], h3[10], low
+    prefer "caa" at ASK_ON when orl_caa
+    state orl_cab
+    entail orl_cab when onH, dv[12], h2[10], h3[11], low
+    prefer "cab" at ASK_ON when orl_cab
+    state orl_cac
+    entail orl_cac when onH, dv[12], h2[10], h3[12], low
+    prefer "cac" at ASK_ON when orl_cac
+    state orl_cad
+    entail orl_cad when onH, dv[12], h2[10], h3[13], low
+    prefer "cad" at ASK_ON when orl_cad
+    state orl_cae
+    entail orl_cae when onH, dv[12], h2[10], h3[14], low
+    prefer "cae" at ASK_ON when orl_cae
+    state orl_caf
+    entail orl_caf when onH, dv[12], h2[10], h3[15], low
+    prefer "caf" at ASK_ON when orl_caf
+    state orl_cba
+    entail orl_cba when onH, dv[12], h2[11], h3[10], low
+    prefer "cba" at ASK_ON when orl_cba
+    state orl_cbc
+    entail orl_cbc when onH, dv[12], h2[11], h3[12], low
+    prefer "cbc" at ASK_ON when orl_cbc
+    state orl_cbd
+    entail orl_cbd when onH, dv[12], h2[11], h3[13], low
+    prefer "cbd" at ASK_ON when orl_cbd
+    state orl_cca
+    entail orl_cca when onH, dv[12], h2[12], h3[10], low
+    prefer "cca" at ASK_ON when orl_cca
+    state orl_ccb
+    entail orl_ccb when onH, dv[12], h2[12], h3[11], low
+    prefer "ccb" at ASK_ON when orl_ccb
+    state orl_ccc
+    entail orl_ccc when onH, dv[12], h2[12], h3[12], low
+    prefer "ccc" at ASK_ON when orl_ccc
+    state orl_ccd
+    entail orl_ccd when onH, dv[12], h2[12], h3[13], low
+    prefer "ccd" at ASK_ON when orl_ccd
+    state orl_cce
+    entail orl_cce when onH, dv[12], h2[12], h3[14], low
+    prefer "cce" at ASK_ON when orl_cce
+    state orl_cdb
+    entail orl_cdb when onH, dv[12], h2[13], h3[11], low
+    prefer "cdb" at ASK_ON when orl_cdb
+    state orl_cdc
+    entail orl_cdc when onH, dv[12], h2[13], h3[12], low
+    prefer "cdc" at ASK_ON when orl_cdc
+    state orl_cdf
+    entail orl_cdf when onH, dv[12], h2[13], h3[15], low
+    prefer "cdf" at ASK_ON when orl_cdf
+    state orl_cea
+    entail orl_cea when onH, dv[12], h2[14], h3[10], low
+    prefer "cea" at ASK_ON when orl_cea
+    state orl_ceb
+    entail orl_ceb when onH, dv[12], h2[14], h3[11], low
+    prefer "ceb" at ASK_ON when orl_ceb
+    state orl_cec
+    entail orl_cec when onH, dv[12], h2[14], h3[12], low
+    prefer "cec" at ASK_ON when orl_cec
+    state orl_ced
+    entail orl_ced when onH, dv[12], h2[14], h3[13], low
+    prefer "ced" at ASK_ON when orl_ced
+    state orl_cee
+    entail orl_cee when onH, dv[12], h2[14], h3[14], low
+    prefer "cee" at ASK_ON when orl_cee
+    state orl_cef
+    entail orl_cef when onH, dv[12], h2[14], h3[15], low
+    prefer "cef" at ASK_ON when orl_cef
+    state orl_cfe
+    entail orl_cfe when onH, dv[12], h2[15], h3[14], low
+    prefer "cfe" at ASK_ON when orl_cfe
+    state orl_cff
+    entail orl_cff when onH, dv[12], h2[15], h3[15], low
+    prefer "cff" at ASK_ON when orl_cff
+    state orl_daa
+    entail orl_daa when onH, dv[13], h2[10], h3[10], low
+    prefer "daa" at ASK_ON when orl_daa
+    state orl_dab
+    entail orl_dab when onH, dv[13], h2[10], h3[11], low
+    prefer "dab" at ASK_ON when orl_dab
+    state orl_dac
+    entail orl_dac when onH, dv[13], h2[10], h3[12], low
+    prefer "dac" at ASK_ON when orl_dac
+    state orl_dad
+    entail orl_dad when onH, dv[13], h2[10], h3[13], low
+    prefer "dad" at ASK_ON when orl_dad
+    state orl_dae
+    entail orl_dae when onH, dv[13], h2[10], h3[14], low
+    prefer "dae" at ASK_ON when orl_dae
+    state orl_daf
+    entail orl_daf when onH, dv[13], h2[10], h3[15], low
+    prefer "daf" at ASK_ON when orl_daf
+    state orl_dba
+    entail orl_dba when onH, dv[13], h2[11], h3[10], low
+    prefer "dba" at ASK_ON when orl_dba
+    state orl_dbc
+    entail orl_dbc when onH, dv[13], h2[11], h3[12], low
+    prefer "dbc" at ASK_ON when orl_dbc
+    state orl_dbe
+    entail orl_dbe when onH, dv[13], h2[11], h3[14], low
+    prefer "dbe" at ASK_ON when orl_dbe
+    state orl_dcc
+    entail orl_dcc when onH, dv[13], h2[12], h3[12], low
+    prefer "dcc" at ASK_ON when orl_dcc
+    state orl_dda
+    entail orl_dda when onH, dv[13], h2[13], h3[10], low
+    prefer "dda" at ASK_ON when orl_dda
+    state orl_ddb
+    entail orl_ddb when onH, dv[13], h2[13], h3[11], low
+    prefer "ddb" at ASK_ON when orl_ddb
+    state orl_ddd
+    entail orl_ddd when onH, dv[13], h2[13], h3[13], low
+    prefer "ddd" at ASK_ON when orl_ddd
+    state orl_dde
+    entail orl_dde when onH, dv[13], h2[13], h3[14], low
+    prefer "dde" at ASK_ON when orl_dde
+    state orl_ddf
+    entail orl_ddf when onH, dv[13], h2[13], h3[15], low
+    prefer "ddf" at ASK_ON when orl_ddf
+    state orl_dea
+    entail orl_dea when onH, dv[13], h2[14], h3[10], low
+    prefer "dea" at ASK_ON when orl_dea
+    state orl_deb
+    entail orl_deb when onH, dv[13], h2[14], h3[11], low
+    prefer "deb" at ASK_ON when orl_deb
+    state orl_dec
+    entail orl_dec when onH, dv[13], h2[14], h3[12], low
+    prefer "dec" at ASK_ON when orl_dec
+    state orl_ded
+    entail orl_ded when onH, dv[13], h2[14], h3[13], low
+    prefer "ded" at ASK_ON when orl_ded
+    state orl_dee
+    entail orl_dee when onH, dv[13], h2[14], h3[14], low
+    prefer "dee" at ASK_ON when orl_dee
+    state orl_def
+    entail orl_def when onH, dv[13], h2[14], h3[15], low
+    prefer "def" at ASK_ON when orl_def
+    state orl_dfa
+    entail orl_dfa when onH, dv[13], h2[15], h3[10], low
+    prefer "dfa" at ASK_ON when orl_dfa
+    state orl_dfd
+    entail orl_dfd when onH, dv[13], h2[15], h3[13], low
+    prefer "dfd" at ASK_ON when orl_dfd
+    state orl_dfe
+    entail orl_dfe when onH, dv[13], h2[15], h3[14], low
+    prefer "dfe" at ASK_ON when orl_dfe
+    state orl_dff
+    entail orl_dff when onH, dv[13], h2[15], h3[15], low
+    prefer "dff" at ASK_ON when orl_dff
+    state orl_eaa
+    entail orl_eaa when onH, dv[14], h2[10], h3[10], low
+    prefer "eaa" at ASK_ON when orl_eaa
+    state orl_ead
+    entail orl_ead when onH, dv[14], h2[10], h3[13], low
+    prefer "ead" at ASK_ON when orl_ead
+    state orl_eae
+    entail orl_eae when onH, dv[14], h2[10], h3[14], low
+    prefer "eae" at ASK_ON when orl_eae
+    state orl_eba
+    entail orl_eba when onH, dv[14], h2[11], h3[10], low
+    prefer "eba" at ASK_ON when orl_eba
+    state orl_ebb
+    entail orl_ebb when onH, dv[14], h2[11], h3[11], low
+    prefer "ebb" at ASK_ON when orl_ebb
+    state orl_ebd
+    entail orl_ebd when onH, dv[14], h2[11], h3[13], low
+    prefer "ebd" at ASK_ON when orl_ebd
+    state orl_ebe
+    entail orl_ebe when onH, dv[14], h2[11], h3[14], low
+    prefer "ebe" at ASK_ON when orl_ebe
+    state orl_eca
+    entail orl_eca when onH, dv[14], h2[12], h3[10], low
+    prefer "eca" at ASK_ON when orl_eca
+    state orl_ecc
+    entail orl_ecc when onH, dv[14], h2[12], h3[12], low
+    prefer "ecc" at ASK_ON when orl_ecc
+    state orl_ecd
+    entail orl_ecd when onH, dv[14], h2[12], h3[13], low
+    prefer "ecd" at ASK_ON when orl_ecd
+    state orl_ece
+    entail orl_ece when onH, dv[14], h2[12], h3[14], low
+    prefer "ece" at ASK_ON when orl_ece
+    state orl_eda
+    entail orl_eda when onH, dv[14], h2[13], h3[10], low
+    prefer "eda" at ASK_ON when orl_eda
+    state orl_edb
+    entail orl_edb when onH, dv[14], h2[13], h3[11], low
+    prefer "edb" at ASK_ON when orl_edb
+    state orl_edd
+    entail orl_edd when onH, dv[14], h2[13], h3[13], low
+    prefer "edd" at ASK_ON when orl_edd
+    state orl_ede
+    entail orl_ede when onH, dv[14], h2[13], h3[14], low
+    prefer "ede" at ASK_ON when orl_ede
+    state orl_edf
+    entail orl_edf when onH, dv[14], h2[13], h3[15], low
+    prefer "edf" at ASK_ON when orl_edf
+    state orl_eea
+    entail orl_eea when onH, dv[14], h2[14], h3[10], low
+    prefer "eea" at ASK_ON when orl_eea
+    state orl_eec
+    entail orl_eec when onH, dv[14], h2[14], h3[12], low
+    prefer "eec" at ASK_ON when orl_eec
+    state orl_eed
+    entail orl_eed when onH, dv[14], h2[14], h3[13], low
+    prefer "eed" at ASK_ON when orl_eed
+    state orl_eee
+    entail orl_eee when onH, dv[14], h2[14], h3[14], low
+    prefer "eee" at ASK_ON when orl_eee
+    state orl_efa
+    entail orl_efa when onH, dv[14], h2[15], h3[10], low
+    prefer "efa" at ASK_ON when orl_efa
+    state orl_efd
+    entail orl_efd when onH, dv[14], h2[15], h3[13], low
+    prefer "efd" at ASK_ON when orl_efd
+    state orl_efe
+    entail orl_efe when onH, dv[14], h2[15], h3[14], low
+    prefer "efe" at ASK_ON when orl_efe
+    state orl_eff
+    entail orl_eff when onH, dv[14], h2[15], h3[15], low
+    prefer "eff" at ASK_ON when orl_eff
+    state orl_faa
+    entail orl_faa when onH, dv[15], h2[10], h3[10], low
+    prefer "faa" at ASK_ON when orl_faa
+    state orl_fab
+    entail orl_fab when onH, dv[15], h2[10], h3[11], low
+    prefer "fab" at ASK_ON when orl_fab
+    state orl_fac
+    entail orl_fac when onH, dv[15], h2[10], h3[12], low
+    prefer "fac" at ASK_ON when orl_fac
+    state orl_fad
+    entail orl_fad when onH, dv[15], h2[10], h3[13], low
+    prefer "fad" at ASK_ON when orl_fad
+    state orl_faf
+    entail orl_faf when onH, dv[15], h2[10], h3[15], low
+    prefer "faf" at ASK_ON when orl_faf
+    state orl_fbe
+    entail orl_fbe when onH, dv[15], h2[11], h3[14], low
+    prefer "fbe" at ASK_ON when orl_fbe
+    state orl_fcc
+    entail orl_fcc when onH, dv[15], h2[12], h3[12], low
+    prefer "fcc" at ASK_ON when orl_fcc
+    state orl_fce
+    entail orl_fce when onH, dv[15], h2[12], h3[14], low
+    prefer "fce" at ASK_ON when orl_fce
+    state orl_fda
+    entail orl_fda when onH, dv[15], h2[13], h3[10], low
+    prefer "fda" at ASK_ON when orl_fda
+    state orl_fdb
+    entail orl_fdb when onH, dv[15], h2[13], h3[11], low
+    prefer "fdb" at ASK_ON when orl_fdb
+    state orl_fdc
+    entail orl_fdc when onH, dv[15], h2[13], h3[12], low
+    prefer "fdc" at ASK_ON when orl_fdc
+    state orl_fdf
+    entail orl_fdf when onH, dv[15], h2[13], h3[15], low
+    prefer "fdf" at ASK_ON when orl_fdf
+    state orl_fea
+    entail orl_fea when onH, dv[15], h2[14], h3[10], low
+    prefer "fea" at ASK_ON when orl_fea
+    state orl_feb
+    entail orl_feb when onH, dv[15], h2[14], h3[11], low
+    prefer "feb" at ASK_ON when orl_feb
+    state orl_fec
+    entail orl_fec when onH, dv[15], h2[14], h3[12], low
+    prefer "fec" at ASK_ON when orl_fec
+    state orl_fed
+    entail orl_fed when onH, dv[15], h2[14], h3[13], low
+    prefer "fed" at ASK_ON when orl_fed
+    state orl_fee
+    entail orl_fee when onH, dv[15], h2[14], h3[14], low
+    prefer "fee" at ASK_ON when orl_fee
+    state orl_fef
+    entail orl_fef when onH, dv[15], h2[14], h3[15], low
+    prefer "fef" at ASK_ON when orl_fef
+    state orl_ffa
+    entail orl_ffa when onH, dv[15], h2[15], h3[10], low
+    prefer "ffa" at ASK_ON when orl_ffa
+    state orl_ffb
+    entail orl_ffb when onH, dv[15], h2[15], h3[11], low
+    prefer "ffb" at ASK_ON when orl_ffb
+    state orl_ffc
+    entail orl_ffc when onH, dv[15], h2[15], h3[12], low
+    prefer "ffc" at ASK_ON when orl_ffc
+    state orl_ffd
+    entail orl_ffd when onH, dv[15], h2[15], h3[13], low
+    prefer "ffd" at ASK_ON when orl_ffd
+    state orl_ffe
+    entail orl_ffe when onH, dv[15], h2[15], h3[14], low
+    prefer "ffe" at ASK_ON when orl_ffe
+    state orl_fff
+    entail orl_fff when onH, dv[15], h2[15], h3[15], low
+    prefer "fff" at ASK_ON when orl_fff
+    state oru_AA
+    entail oru_AA when onH, dv[10], h2[10], not low
+    prefer "AA" at ASK_ON when oru_AA
+    state oru_AB
+    entail oru_AB when onH, dv[10], h2[11], not low
+    prefer "AB" at ASK_ON when oru_AB
+    state oru_AC
+    entail oru_AC when onH, dv[10], h2[12], not low
+    prefer "AC" at ASK_ON when oru_AC
+    state oru_AD
+    entail oru_AD when onH, dv[10], h2[13], not low
+    prefer "AD" at ASK_ON when oru_AD
+    state oru_AE
+    entail oru_AE when onH, dv[10], h2[14], not low
+    prefer "AE" at ASK_ON when oru_AE
+    state oru_AF
+    entail oru_AF when onH, dv[10], h2[15], not low
+    prefer "AF" at ASK_ON when oru_AF
+    state oru_BA
+    entail oru_BA when onH, dv[11], h2[10], not low
+    prefer "BA" at ASK_ON when oru_BA
+    state oru_BB
+    entail oru_BB when onH, dv[11], h2[11], not low
+    prefer "BB" at ASK_ON when oru_BB
+    state oru_BC
+    entail oru_BC when onH, dv[11], h2[12], not low
+    prefer "BC" at ASK_ON when oru_BC
+    state oru_BD
+    entail oru_BD when onH, dv[11], h2[13], not low
+    prefer "BD" at ASK_ON when oru_BD
+    state oru_BE
+    entail oru_BE when onH, dv[11], h2[14], not low
+    prefer "BE" at ASK_ON when oru_BE
+    state oru_BF
+    entail oru_BF when onH, dv[11], h2[15], not low
+    prefer "BF" at ASK_ON when oru_BF
+    state oru_CA
+    entail oru_CA when onH, dv[12], h2[10], not low
+    prefer "CA" at ASK_ON when oru_CA
+    state oru_CB
+    entail oru_CB when onH, dv[12], h2[11], not low
+    prefer "CB" at ASK_ON when oru_CB
+    state oru_CC
+    entail oru_CC when onH, dv[12], h2[12], not low
+    prefer "CC" at ASK_ON when oru_CC
+    state oru_CD
+    entail oru_CD when onH, dv[12], h2[13], not low
+    prefer "CD" at ASK_ON when oru_CD
+    state oru_CE
+    entail oru_CE when onH, dv[12], h2[14], not low
+    prefer "CE" at ASK_ON when oru_CE
+    state oru_CF
+    entail oru_CF when onH, dv[12], h2[15], not low
+    prefer "CF" at ASK_ON when oru_CF
+    state oru_DA
+    entail oru_DA when onH, dv[13], h2[10], not low
+    prefer "DA" at ASK_ON when oru_DA
+    state oru_DB
+    entail oru_DB when onH, dv[13], h2[11], not low
+    prefer "DB" at ASK_ON when oru_DB
+    state oru_DC
+    entail oru_DC when onH, dv[13], h2[12], not low
+    prefer "DC" at ASK_ON when oru_DC
+    state oru_DD
+    entail oru_DD when onH, dv[13], h2[13], not low
+    prefer "DD" at ASK_ON when oru_DD
+    state oru_DE
+    entail oru_DE when onH, dv[13], h2[14], not low
+    prefer "DE" at ASK_ON when oru_DE
+    state oru_DF
+    entail oru_DF when onH, dv[13], h2[15], not low
+    prefer "DF" at ASK_ON when oru_DF
+    state oru_EA
+    entail oru_EA when onH, dv[14], h2[10], not low
+    prefer "EA" at ASK_ON when oru_EA
+    state oru_EB
+    entail oru_EB when onH, dv[14], h2[11], not low
+    prefer "EB" at ASK_ON when oru_EB
+    state oru_EC
+    entail oru_EC when onH, dv[14], h2[12], not low
+    prefer "EC" at ASK_ON when oru_EC
+    state oru_ED
+    entail oru_ED when onH, dv[14], h2[13], not low
+    prefer "ED" at ASK_ON when oru_ED
+    state oru_EE
+    entail oru_EE when onH, dv[14], h2[14], not low
+    prefer "EE" at ASK_ON when oru_EE
+    state oru_EF
+    entail oru_EF when onH, dv[14], h2[15], not low
+    prefer "EF" at ASK_ON when oru_EF
+    state oru_FA
+    entail oru_FA when onH, dv[15], h2[10], not low
+    prefer "FA" at ASK_ON when oru_FA
+    state oru_FB
+    entail oru_FB when onH, dv[15], h2[11], not low
+    prefer "FB" at ASK_ON when oru_FB
+    state oru_FC
+    entail oru_FC when onH, dv[15], h2[12], not low
+    prefer "FC" at ASK_ON when oru_FC
+    state oru_FD
+    entail oru_FD when onH, dv[15], h2[13], not low
+    prefer "FD" at ASK_ON when oru_FD
+    state oru_FE
+    entail oru_FE when onH, dv[15], h2[14], not low
+    prefer "FE" at ASK_ON when oru_FE
+    state oru_FF
+    entail oru_FF when onH, dv[15], h2[15], not low
+    prefer "FF" at ASK_ON when oru_FF
+    state orl_aa
+    entail orl_aa when onH, dv[10], h2[10], low
+    prefer "aa" at ASK_ON when orl_aa
+    state orl_ab
+    entail orl_ab when onH, dv[10], h2[11], low
+    prefer "ab" at ASK_ON when orl_ab
+    state orl_ac
+    entail orl_ac when onH, dv[10], h2[12], low
+    prefer "ac" at ASK_ON when orl_ac
+    state orl_ad
+    entail orl_ad when onH, dv[10], h2[13], low
+    prefer "ad" at ASK_ON when orl_ad
+    state orl_ae
+    entail orl_ae when onH, dv[10], h2[14], low
+    prefer "ae" at ASK_ON when orl_ae
+    state orl_af
+    entail orl_af when onH, dv[10], h2[15], low
+    prefer "af" at ASK_ON when orl_af
+    state orl_ba
+    entail orl_ba when onH, dv[11], h2[10], low
+    prefer "ba" at ASK_ON when orl_ba
+    state orl_bb
+    entail orl_bb when onH, dv[11], h2[11], low
+    prefer "bb" at ASK_ON when orl_bb
+    state orl_bc
+    entail orl_bc when onH, dv[11], h2[12], low
+    prefer "bc" at ASK_ON when orl_bc
+    state orl_bd
+    entail orl_bd when onH, dv[11], h2[13], low
+    prefer "bd" at ASK_ON when orl_bd
+    state orl_be
+    entail orl_be when onH, dv[11], h2[14], low
+    prefer "be" at ASK_ON when orl_be
+    state orl_bf
+    entail orl_bf when onH, dv[11], h2[15], low
+    prefer "bf" at ASK_ON when orl_bf
+    state orl_ca
+    entail orl_ca when onH, dv[12], h2[10], low
+    prefer "ca" at ASK_ON when orl_ca
+    state orl_cb
+    entail orl_cb when onH, dv[12], h2[11], low
+    prefer "cb" at ASK_ON when orl_cb
+    state orl_cc
+    entail orl_cc when onH, dv[12], h2[12], low
+    prefer "cc" at ASK_ON when orl_cc
+    state orl_cd
+    entail orl_cd when onH, dv[12], h2[13], low
+    prefer "cd" at ASK_ON when orl_cd
+    state orl_ce
+    entail orl_ce when onH, dv[12], h2[14], low
+    prefer "ce" at ASK_ON when orl_ce
+    state orl_cf
+    entail orl_cf when onH, dv[12], h2[15], low
+    prefer "cf" at ASK_ON when orl_cf
+    state orl_da
+    entail orl_da when onH, dv[13], h2[10], low
+    prefer "da" at ASK_ON when orl_da
+    state orl_db
+    entail orl_db when onH, dv[13], h2[11], low
+    prefer "db" at ASK_ON when orl_db
+    state orl_dc
+    entail orl_dc when onH, dv[13], h2[12], low
+    prefer "dc" at ASK_ON when orl_dc
+    state orl_dd
+    entail orl_dd when onH, dv[13], h2[13], low
+    prefer "dd" at ASK_ON when orl_dd
+    state orl_de
+    entail orl_de when onH, dv[13], h2[14], low
+    prefer "de" at ASK_ON when orl_de
+    state orl_df
+    entail orl_df when onH, dv[13], h2[15], low
+    prefer "df" at ASK_ON when orl_df
+    state orl_ea
+    entail orl_ea when onH, dv[14], h2[10], low
+    prefer "ea" at ASK_ON when orl_ea
+    state orl_eb
+    entail orl_eb when onH, dv[14], h2[11], low
+    prefer "eb" at ASK_ON when orl_eb
+    state orl_ec
+    entail orl_ec when onH, dv[14], h2[12], low
+    prefer "ec" at ASK_ON when orl_ec
+    state orl_ed
+    entail orl_ed when onH, dv[14], h2[13], low
+    prefer "ed" at ASK_ON when orl_ed
+    state orl_ee
+    entail orl_ee when onH, dv[14], h2[14], low
+    prefer "ee" at ASK_ON when orl_ee
+    state orl_ef
+    entail orl_ef when onH, dv[14], h2[15], low
+    prefer "ef" at ASK_ON when orl_ef
+    state orl_fa
+    entail orl_fa when onH, dv[15], h2[10], low
+    prefer "fa" at ASK_ON when orl_fa
+    state orl_fb
+    entail orl_fb when onH, dv[15], h2[11], low
+    prefer "fb" at ASK_ON when orl_fb
+    state orl_fc
+    entail orl_fc when onH, dv[15], h2[12], low
+    prefer "fc" at ASK_ON when orl_fc
+    state orl_fd
+    entail orl_fd when onH, dv[15], h2[13], low
+    prefer "fd" at ASK_ON when orl_fd
+    state orl_fe
+    entail orl_fe when onH, dv[15], h2[14], low
+    prefer "fe" at ASK_ON when orl_fe
+    state orl_ff
+    entail orl_ff when onH, dv[15], h2[15], low
+    prefer "ff" at ASK_ON when orl_ff
+    # <<< hex run offers
+    for v in 0 to 9
+        prefer "{v}" at ASK_NEAR when o1n[v]
+        prefer "{v}" at ASK_FAR when o1f[v]
+        prefer "{v}" at ASK_ON when o[v]
+        prefer "{v}" at ASK_SURE when os[v]
+    end
+    call letter(10, A, a)
+    call letter(11, B, b)
+    call letter(12, C, c)
+    call letter(13, D, d)
+    call letter(14, E, e)
+    call letter(15, F, f)
+    prefer "0" at ASK_NEAR when z0n
+    prefer "0" at ASK_ZERO when z0f
+    # the answer is complete: no digit follows it
+    forbid "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" when wDone
+    # nor, after a hexadecimal one, a letter that would be a digit: written by make_hex_tokens.py
+    # >>> hex stop
+    forbid "A", "B", "C", "D", "E", "F", "a", "b", "c", "d", "e", "f", "AA", "AB", "AC", "AD", "AE", "AF", "BA", "BB", "BC", "BD", "BE", "BF", "CA", "CB", "CC", "CD", "CE", "CF", "DA", "DB", "DC", "DD", "DE", "DF", "EA", "EB", "EC", "ED", "EE", "EF", "FA", "FB", "FC", "FD", "FE", "FF", "aa", "ab", "ac", "ad", "ae", "af", "ba", "bb", "bc", "bd", "be", "bf", "ca", "cb", "cc", "cd", "ce", "cf", "da", "db", "dc", "dd", "de", "df", "ea", "eb", "ec", "ed", "ee", "ef", "fa", "fb", "fc", "fd", "fe", "ff", "AAA", "AAC", "AAD", "AAE", "AAF", "ABA", "ABB", "ABC", "ABD", "ABE", "ACA", "ACB", "ACC", "ACE", "ADA", "ADB", "ADC", "ADD", "ADE", "ADF", "AEA", "AED", "AFC", "AFD", "AFE", "AFF", "BAB", "BAC", "BAD", "BBB", "BBC", "BCD", "BDA", "BDF", "BEC", "BED", "CAA", "CAB", "CAC", "CAD", "CAF", "CBC", "CBD", "CCA", "CCC", "CCD", "CCE", "CDC", "CDF", "CEA", "CEC", "CED", "CEE", "CEF", "DAC", "DAD", "DBC", "DBD", "DCF", "DDD", "DEA", "DEC", "DED", "DEF", "DFC", "ECA", "ECC", "ECD", "ECE", "EDA", "EDB", "EDE", "EEC", "EEE", "EFE", "EFF", "FAA", "FAB", "FAC", "FAE", "FAF", "FCC", "FDA", "FEB", "FEC", "FED", "FFA", "FFE", "FFF", "aaa", "aab", "aac", "aad", "aaf", "aba", "abb", "abc", "abd", "abe", "aca", "acb", "acc", "acd", "ace", "acf", "ada", "adb", "adc", "add", "ade", "adf", "aea", "aec", "aed", "afa", "afb", "afc", "afd", "afe", "aff", "baa", "bab", "bac", "bad", "bae", "bbb", "bbc", "bbe", "bcb", "bcc", "bcd", "bdb", "bdd", "bea", "beb", "bec", "bed", "bee", "bef", "bfc", "bfd", "bff", "caa", "cab", "cac", "cad", "cae", "caf", "cba", "cbc", "cbd", "cca", "ccb", "ccc", "ccd", "cce", "cdb", "cdc", "cdf", "cea", "ceb", "cec", "ced", "cee", "cef", "cfe", "cff", "daa", "dab", "dac", "dad", "dae", "daf", "dba", "dbc", "dbe", "dcc", "dda", "ddb", "ddd", "dde", "ddf", "dea", "deb", "dec", "ded", "dee", "def", "dfa", "dfd", "dfe", "dff", "eaa", "ead", "eae", "eba", "ebb", "ebd", "ebe", "eca", "ecc", "ecd", "ece", "eda", "edb", "edd", "ede", "edf", "eea", "eec", "eed", "eee", "efa", "efd", "efe", "eff", "faa", "fab", "fac", "fad", "faf", "fbe", "fcc", "fce", "fda", "fdb", "fdc", "fdf", "fea", "feb", "fec", "fed", "fee", "fef", "ffa", "ffb", "ffc", "ffd", "ffe", "fff", "AAAA", "ABAB", "ABAD", "ABCD", "ADED", "BBBB", "CADE", "CCCC", "CEED", "DEAD", "EDAD", "EDED", "EEEE", "FACE", "FEED", "FFEE", "FFFF", "aaaa", "aabb", "abab", "abad", "abba", "abbe", "abca", "abcd", "abda", "abee", "acad", "acca", "acce", "acea", "aced", "adda", "adde", "adec", "aded", "adee", "aeda", "affa", "affe", "bbbb", "beda", "beef", "cada", "cade", "cafe", "caff", "cccc", "cede", "ceed", "ceff", "daad", "dade", "dddd", "dead", "defe", "ebab", "ebbe", "ebed", "ecca", "eced", "edad", "eded", "edef", "eeee", "face", "fade", "feed", "ffee", "ffff", "ABCDE", "ADDED", "CCCCC", "EEDED", "abaab", "aceae", "added", "adece", "affee", "becca", "caffe", "ccccc", "ceded", "faced", "CCCCCC", "CEEDED", "FFFFFF", "abcdef", "bedded", "cccccc", "ceeded", "decade", "ffffff", "fffffff", "AAAAAAAA", "CCCCCCCC", "FFFFFFFF", "aaaaaaaa", "ffffffff" when wDoneH
+    # <<< hex stop
+end
