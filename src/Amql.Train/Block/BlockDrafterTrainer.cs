@@ -1,0 +1,482 @@
+using Amql.Vindex3;
+
+namespace Amql.Train.Block;
+
+/// <summary>One sequence and the positions in it a step drafts from.</summary>
+public sealed class BlockExample
+{
+    /// <summary>The sequence's tokens: after a position in the model's reply, its own greedy choices.</summary>
+    public required int[] Tokens { get; init; }
+
+    /// <summary>[tokens, taps × hidden]: what the drafter reads at each position (<c>block-data</c>).</summary>
+    public required float[] Taps { get; init; }
+
+    /// <summary>Positions whose token is a block's first row: the block drafts the tokens after
+    /// it, so each needs <c>block − 1</c> tokens after it in the sequence.</summary>
+    public required int[] Anchors { get; init; }
+}
+
+/// <summary>
+/// Trains a block drafter (<see cref="BlockDraftPolicy"/>) as the engine runs it
+/// (<c>GpuEngine.BlockDraft</c>): the taps of every position before an anchor through <c>fc</c>
+/// and the hidden norm are the context, each layer's keys and values made from them (k-normed
+/// and turned at their positions); the block (the anchor's token, then mask tokens, through the
+/// model's embedding) goes through the layers, each attention and MLP between the two halves of
+/// its two-tap convolution, and attends causally to the last window of context and to itself; the
+/// rows after the first go through the final norm and the model's head. The loss is each row's
+/// cross-entropy against the model's own choice there, row j weighted by exp(−(j − 1)/γ).
+///
+/// It is made of the training library's operations only. One anchor's attention is a sequence of
+/// its context rows then its block rows, the context rows' queries zero (their outputs unread),
+/// so a causal window over it is exactly what a draft attends to. Anchors with the same context
+/// length run as one batch.
+/// </summary>
+public sealed class BlockDrafterTrainer : IDisposable
+{
+    private readonly IBackend _b;
+    private readonly BlockDraftPolicy _p;
+    private readonly int _h, _hd, _qDim, _kvDim, _groups, _tapWidth, _vocab;
+    private readonly Tensor _head;
+    private readonly float _headMultiplier;
+    private readonly float? _softcap;
+    private readonly Func<int[], float[]> _embedRows;
+    private readonly RopeTable _rope;
+    private readonly IndexTensor _first2, _last2, _stage0, _stage1, _qCols, _gateCols;
+    private readonly List<BlockParameter> _params = new();
+    private readonly Dictionary<string, BlockParameter> _byName = new(StringComparer.Ordinal);
+    private int _step;
+
+    /// <summary>Row j's weight (j ≥ 1) is exp(−(j − 1)/<see cref="Decay"/>); infinity weighs all alike.</summary>
+    public double Decay { get; init; } = 7.0;
+
+    public IReadOnlyList<BlockParameter> Parameters => _params;
+
+    /// <param name="weights">The drafter's tensors by name (<c>drafter.block</c>'s), as f32.</param>
+    /// <param name="head">The model's output head, [vocab, hidden].</param>
+    /// <param name="embedRows">The model's embedding of each token (scaled as the model scales it), [n, hidden].</param>
+    /// <param name="positions">The longest sequence a step will see, plus a block.</param>
+    public BlockDrafterTrainer(IBackend backend, BlockDraftPolicy policy, int hidden, int tapLayers, IReadOnlyDictionary<string, float[]> weights,
+        float[] head, int vocab, double? headMultiplier, float? softcap, Func<int[], float[]> embedRows, int layers, int positions)
+    {
+        _b = backend;
+        _p = policy;
+        _h = hidden;
+        _hd = policy.HeadDim;
+        _qDim = policy.Heads * policy.HeadDim;
+        _kvDim = policy.KvHeads * policy.HeadDim;
+        _groups = hidden / policy.ConvGroup;
+        _tapWidth = tapLayers * hidden;
+        _vocab = vocab;
+        _headMultiplier = (float)(headMultiplier ?? 1.0);
+        _softcap = softcap;
+        _embedRows = embedRows;
+        if (policy.Rank != 0)
+        {
+            throw new ArgumentException("training a block drafter with a pair table is not supported (rank 0 only)");
+        }
+        _head = backend.Alloc(vocab, hidden);
+        backend.Upload(_head, head);
+        int rotary = policy.RotaryDim ?? policy.HeadDim;
+        _rope = RopeTable.Build(backend, new PositionPartialRope { Theta = policy.RopeTheta, RotaryFactor = (double)rotary / policy.HeadDim },
+            policy.HeadDim, policy.RopeInterleaved, positions);
+        _first2 = backend.Indices([0, 1]);
+        _last2 = backend.Indices([2, 3]);
+        // The engine's per-row taps are [stage][tap][group]; the convolution reads [group][tap].
+        int g = _groups;
+        _stage0 = backend.Indices(Enumerable.Range(0, 2 * g).Select(i => (i % 2) * g + i / 2).ToArray());
+        _stage1 = backend.Indices(Enumerable.Range(0, 2 * g).Select(i => 2 * g + (i % 2) * g + i / 2).ToArray());
+        // A gated query projection interleaves each head's queries and gate.
+        _qCols = backend.Indices(Enumerable.Range(0, _qDim).Select(i => (i / _hd) * 2 * _hd + i % _hd).ToArray());
+        _gateCols = backend.Indices(Enumerable.Range(0, _qDim).Select(i => (i / _hd) * 2 * _hd + _hd + i % _hd).ToArray());
+
+        int qProj = policy.OutputGate ? 2 * _qDim : _qDim, inter = policy.Intermediate;
+        Add("fc.weight", weights, hidden, _tapWidth);
+        Add("hidden_norm.weight", weights, 1, hidden);
+        Add("norm.weight", weights, 1, hidden);
+        for (int i = 0; i < layers; i++)
+        {
+            string p = $"layers.{i}.";
+            Add(p + "input_layernorm.weight", weights, 1, hidden);
+            Add(p + "post_attention_layernorm.weight", weights, 1, hidden);
+            Add(p + "self_attn.q_proj.weight", weights, qProj, hidden);
+            Add(p + "self_attn.k_proj.weight", weights, _kvDim, hidden);
+            Add(p + "self_attn.v_proj.weight", weights, _kvDim, hidden);
+            Add(p + "self_attn.o_proj.weight", weights, hidden, _qDim);
+            Add(p + "self_attn.q_norm.weight", weights, 1, _hd);
+            Add(p + "self_attn.k_norm.weight", weights, 1, _hd);
+            Add(p + "mlp.gate_proj.weight", weights, inter, hidden);
+            Add(p + "mlp.up_proj.weight", weights, inter, hidden);
+            Add(p + "mlp.down_proj.weight", weights, hidden, inter);
+            foreach (string conv in new[] { "attention_conv", "mlp_conv" })
+            {
+                Add(p + conv + ".base_kernel", weights, 4, hidden);
+                Add(p + conv + ".kernel_projection.weight", weights, 4 * _groups, hidden);
+            }
+        }
+        _layers = layers;
+    }
+
+    private readonly int _layers;
+
+    private void Add(string name, IReadOnlyDictionary<string, float[]> weights, int rows, int cols)
+    {
+        if (!weights.TryGetValue(name, out var values))
+        {
+            throw new ArgumentException($"the drafter has no tensor '{name}'");
+        }
+        if (values.LongLength != (long)rows * cols)
+        {
+            throw new ArgumentException($"the drafter's '{name}' holds {values.LongLength} values, not {rows} x {cols}");
+        }
+        var value = _b.Alloc(rows, cols);
+        _b.Upload(value, values);
+        var p = new BlockParameter
+        {
+            Name = name,
+            Var = new Var(value, true, _b.Zeros(rows, cols)),
+            M = _b.Zeros(rows, cols),
+            V = _b.Zeros(rows, cols),
+        };
+        _params.Add(p);
+        _byName[name] = p;
+    }
+
+    private Var W(string name) => _byName[name].Var;
+
+    /// <summary>
+    /// The mean weighted loss over the example's drafted rows; with <paramref name="backward"/> the
+    /// parameters' gradients of that loss, times <paramref name="scale"/>, are added to theirs.
+    /// </summary>
+    public double Run(BlockExample ex, bool backward, float scale = 1f) => Run(ex, backward, scale, null, null);
+
+    /// <summary>The loss, as <see cref="Run(BlockExample, bool, float)"/> without a gradient, and for
+    /// each anchor how many of its drafts (each row's best token) match the model's own choices
+    /// before the first that does not: what a verify would keep.</summary>
+    public (double Loss, int[] Kept) Evaluate(BlockExample ex)
+    {
+        var kept = new int[ex.Anchors.Length];
+        double loss = Run(ex, false, 1f, kept, null);
+        return (loss, kept);
+    }
+
+    /// <summary>Each anchor's drafts: the best token of each row after the block's first, [anchors, block − 1].</summary>
+    public int[] Drafts(BlockExample ex)
+    {
+        var drafts = new int[ex.Anchors.Length * (_p.Block - 1)];
+        Run(ex, false, 1f, new int[ex.Anchors.Length], drafts);
+        return drafts;
+    }
+
+    private double Run(BlockExample ex, bool backward, float scale, int[]? kept, int[]? drafts = null)
+    {
+        int n = ex.Tokens.Length, a = ex.Anchors.Length, block = _p.Block, rows = a * block, window = _p.Window;
+        if (a == 0)
+        {
+            return 0;
+        }
+        if (ex.Taps.LongLength != (long)n * _tapWidth)
+        {
+            throw new ArgumentException($"the example's taps are {ex.Taps.LongLength} values, not {n} x {_tapWidth}");
+        }
+        foreach (int s in ex.Anchors)
+        {
+            if (s < 1 || s + block - 1 >= n)
+            {
+                throw new ArgumentException($"anchor {s} needs context before it and {block - 1} tokens after it in a sequence of {n}");
+            }
+        }
+        var own = new List<IDisposable>();
+        IndexTensor Idx(int[] v)
+        {
+            var t = _b.Indices(v);
+            own.Add(t);
+            return t;
+        }
+        try
+        {
+            using var tape = new Tape(_b) { Recording = backward };
+            float eps = (float)_p.NormEps;
+            Var Rms(Var x, string weight, int width) => Ops.Norm(tape, x, NormKind.Rms, width, W(weight), 0f, null, eps);
+
+            // The context: every position's taps, through fc and the hidden norm.
+            var tapsT = _b.Alloc(n, _tapWidth);
+            _b.Upload(tapsT, ex.Taps);
+            var u = Rms(Ops.Linear(tape, tape.Leaf(tapsT, false), W("fc.weight")), "hidden_norm.weight", _h);
+            var ctxPos = Idx(Enumerable.Range(0, n).ToArray());
+
+            // The block: the anchor's token then mask tokens, at the anchor's position on.
+            var tokens = new int[rows];
+            var blockPos = new int[rows];
+            for (int i = 0; i < a; i++)
+            {
+                for (int j = 0; j < block; j++)
+                {
+                    tokens[i * block + j] = j == 0 ? ex.Tokens[ex.Anchors[i]] : _p.MaskToken;
+                    blockPos[i * block + j] = ex.Anchors[i] + j;
+                }
+            }
+            var embedded = _b.Alloc(rows, _h);
+            _b.Upload(embedded, _embedRows(tokens));
+            var x = tape.Leaf(embedded, false);
+            var posB = Idx(blockPos);
+
+            // Each anchor's attention sequence: its last window of context, then its block. Keys and
+            // values come from a table of the context's rows then the block's; queries from a table
+            // whose row 0 is zero (the context's) and then the block's.
+            var byContext = Enumerable.Range(0, a).GroupBy(i => Math.Min(ex.Anchors[i], window)).OrderBy(g => g.Key).ToList();
+            var plans = byContext.Select(g =>
+            {
+                int c = g.Key, len = c + block;
+                var members = g.ToArray();
+                var kIds = new int[members.Length * len];
+                var qIds = new int[members.Length * len];
+                var outIds = new int[members.Length * block];
+                var blockRows = new int[members.Length * block];
+                for (int m = 0; m < members.Length; m++)
+                {
+                    int i = members[m], s = ex.Anchors[i];
+                    for (int r = 0; r < len; r++)
+                    {
+                        kIds[m * len + r] = r < c ? s - c + r : n + i * block + (r - c);
+                        qIds[m * len + r] = r < c ? 0 : 1 + i * block + (r - c);
+                    }
+                    for (int j = 0; j < block; j++)
+                    {
+                        outIds[m * block + j] = m * len + c + j;
+                        blockRows[m * block + j] = i * block + j;
+                    }
+                }
+                return (Count: members.Length, Len: len, K: Idx(kIds), Q: Idx(qIds), Out: Idx(outIds), Rows: Idx(blockRows));
+            }).ToList();
+            var ctxRows = Idx(Enumerable.Range(0, n).ToArray());
+            var blockInTable = Idx(Enumerable.Range(n, rows).ToArray());
+            var blockInQueries = Idx(Enumerable.Range(1, rows).ToArray());
+
+            Var Conv(Var input, string conv, IndexTensor taps, IndexTensor stage, Var dyn) =>
+                Ops.DynamicConv(tape, input, Ops.Rows(tape, W(conv + ".base_kernel"), taps), Ops.GatherCols(tape, dyn, stage), a, block, 2, _groups);
+
+            for (int l = 0; l < _layers; l++)
+            {
+                string p = $"layers.{l}.";
+                // The context's keys and values for this layer.
+                var kc = Ops.Rope(tape, Rms(Ops.Linear(tape, u, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, ctxPos, _p.KvHeads);
+                var vc = Ops.Linear(tape, u, W(p + "self_attn.v_proj.weight"));
+
+                // The attention, between the two halves of its convolution.
+                var h1 = Rms(x, p + "input_layernorm.weight", _h);
+                var dyn = Ops.Linear(tape, h1, W(p + "attention_conv.kernel_projection.weight"));
+                var hc = Conv(h1, p + "attention_conv", _first2, _stage0, dyn);
+                var qf = Ops.Linear(tape, hc, W(p + "self_attn.q_proj.weight"));
+                var q = _p.OutputGate ? Ops.GatherCols(tape, qf, _qCols) : qf;
+                q = Ops.Rope(tape, Rms(q, p + "self_attn.q_norm.weight", _hd), _rope, posB, _p.Heads);
+                var kb = Ops.Rope(tape, Rms(Ops.Linear(tape, hc, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, posB, _p.KvHeads);
+                var vb = Ops.Linear(tape, hc, W(p + "self_attn.v_proj.weight"));
+                var kTable = Ops.ScatterRows(tape, [(kc, ctxRows), (kb, blockInTable)], n + rows, _kvDim);
+                var vTable = Ops.ScatterRows(tape, [(vc, ctxRows), (vb, blockInTable)], n + rows, _kvDim);
+                var qTable = Ops.ScatterRows(tape, [(q, blockInQueries)], 1 + rows, _qDim);
+                var parts = new List<(Var, IndexTensor)>();
+                foreach (var plan in plans)
+                {
+                    var shape = new AttentionShape(plan.Count, plan.Len, _p.Heads, _p.KvHeads, _hd,
+                        (float)(_p.ScoreScale ?? 1.0 / Math.Sqrt(_hd)), 0f, true, window);
+                    var o = Ops.Attention(tape, Ops.Rows(tape, qTable, plan.Q), Ops.Rows(tape, kTable, plan.K), Ops.Rows(tape, vTable, plan.K), shape);
+                    parts.Add((Ops.Rows(tape, o, plan.Out), plan.Rows));
+                }
+                var ctx = Ops.ScatterRows(tape, parts, rows, _qDim);
+                if (_p.OutputGate)
+                {
+                    ctx = Ops.Mul(tape, ctx, Ops.Act(tape, ActKind.Sigmoid, Ops.GatherCols(tape, qf, _gateCols)));
+                }
+                var attn = Ops.Linear(tape, ctx, W(p + "self_attn.o_proj.weight"));
+                x = Ops.Add(tape, x, Conv(attn, p + "attention_conv", _last2, _stage1, dyn));
+
+                // The MLP, likewise.
+                var h2 = Rms(x, p + "post_attention_layernorm.weight", _h);
+                var dm = Ops.Linear(tape, h2, W(p + "mlp_conv.kernel_projection.weight"));
+                var hm = Conv(h2, p + "mlp_conv", _first2, _stage0, dm);
+                var act = Ops.Glu(tape, ActKind.Silu, Ops.Linear(tape, hm, W(p + "mlp.gate_proj.weight")), Ops.Linear(tape, hm, W(p + "mlp.up_proj.weight")));
+                x = Ops.Add(tape, x, Conv(Ops.Linear(tape, act, W(p + "mlp.down_proj.weight")), p + "mlp_conv", _last2, _stage1, dm));
+            }
+
+            // The rows after each block's first, through the final norm and the head.
+            int drafted = a * (block - 1);
+            var pick = new int[drafted];
+            var targets = new int[drafted];
+            var weights = new float[drafted];
+            double total = 0;
+            for (int i = 0; i < a; i++)
+            {
+                for (int j = 1; j < block; j++)
+                {
+                    int r = i * (block - 1) + (j - 1);
+                    pick[r] = i * block + j;
+                    targets[r] = ex.Tokens[ex.Anchors[i] + j];
+                    weights[r] = (float)Math.Exp(-(j - 1) / Decay);
+                    total += weights[r];
+                }
+            }
+            for (int r = 0; r < drafted; r++)
+            {
+                weights[r] = (float)(weights[r] / total);
+            }
+            var y = Rms(Ops.Rows(tape, x, Idx(pick)), "norm.weight", _h);
+            var best = kept is null ? null : new int[drafted];
+            var (loss, dy) = HeadLoss(y.Value, targets, weights, backward, scale, best);
+            if (best is not null)
+            {
+                if (drafts is not null)
+                {
+                    Array.Copy(best, drafts, best.Length);
+                }
+                for (int i = 0; i < a; i++)
+                {
+                    int k = 0;
+                    while (k < block - 1 && best[i * (block - 1) + k] == targets[i * (block - 1) + k])
+                    {
+                        k++;
+                    }
+                    kept![i] = k;
+                }
+            }
+            if (backward)
+            {
+                tape.Backward(y, rootGrad: dy);
+            }
+            dy?.Dispose();
+            return loss;
+        }
+        finally
+        {
+            foreach (var d in own)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Σ weight × cross-entropy through the frozen head, a few rows at a time; with
+    /// <paramref name="grad"/> the gradient on the rows (times <paramref name="scale"/>).</summary>
+    private (double Loss, Tensor? DHidden) HeadLoss(Tensor hidden, int[] targets, float[] weights, bool grad, float scale, int[]? best = null)
+    {
+        int n = hidden.Rows, d = hidden.Cols;
+        int chunk = Math.Max(1, (int)Math.Min(n, (64L << 20) / _vocab));
+        Tensor? dHidden = grad ? _b.Zeros(n, d) : null;
+        double total = 0;
+        for (int r0 = 0; r0 < n; r0 += chunk)
+        {
+            int cn = Math.Min(chunk, n - r0);
+            using var logits = _b.Alloc(cn, _vocab);
+            _b.Gemm(false, true, cn, _vocab, d, _headMultiplier, hidden, (long)r0 * d, d, _head, 0, d, 0f, logits, 0, _vocab);
+            Tensor? capped = null;
+            if (_softcap is { } cap)
+            {
+                capped = _b.Alloc(cn, _vocab);
+                _b.Softcap(cap, logits, capped);
+                _b.Copy(capped, logits);
+            }
+            if (best is not null)
+            {
+                var host = logits.ToArray();
+                for (int i = 0; i < cn; i++)
+                {
+                    int arg = 0;
+                    for (int v = 1; v < _vocab; v++)
+                    {
+                        if (host[(long)i * _vocab + v] > host[(long)i * _vocab + arg]) arg = v;
+                    }
+                    best[r0 + i] = arg;
+                }
+            }
+            using var t = _b.Indices(targets.AsSpan(r0, cn));
+            using var w = _b.Alloc(cn, 1);
+            using var loss = _b.Alloc(cn, 1);
+            _b.Upload(w, weights.AsSpan(r0, cn));
+            _b.CrossEntropy(logits, t, w, loss);
+            // The loss is each row's own (the weight scales only the gradient).
+            var nll = loss.ToArray();
+            for (int i = 0; i < cn; i++)
+            {
+                total += (double)nll[i] * weights[r0 + i];
+            }
+            if (grad)
+            {
+                if (capped is not null)
+                {
+                    using var dRaw = _b.Zeros(cn, _vocab);
+                    _b.SoftcapBackward(_softcap!.Value, capped, logits, dRaw);
+                    _b.Copy(dRaw, logits);
+                }
+                _b.Gemm(false, false, cn, d, _vocab, _headMultiplier * scale, logits, 0, _vocab, _head, 0, d, 1f, dHidden!, (long)r0 * d, d);
+            }
+            capped?.Dispose();
+        }
+        return (total, dHidden);
+    }
+
+    /// <summary>The square root of Σ‖gradient‖².</summary>
+    public double GradNorm() => Math.Sqrt(_params.Sum(p => _b.SumSquares(p.Var.Grad!)));
+
+    /// <summary>One AdamW step from the gradients collected, then the gradients cleared. A gradient
+    /// whose norm is over <paramref name="clip"/> (when positive) is scaled down to it first.</summary>
+    public void Update(float lr, float clip = 1f, float beta1 = 0.9f, float beta2 = 0.95f, float eps = 1e-8f, float weightDecay = 0f)
+    {
+        _step++;
+        double norm = GradNorm();
+        if (clip > 0 && norm > clip)
+        {
+            float s = (float)(clip / norm);
+            foreach (var p in _params)
+            {
+                _b.Axpby(0f, p.Var.Grad!, s, p.Var.Grad!);
+            }
+        }
+        float bias1 = (float)(1 - Math.Pow(beta1, _step)), bias2 = (float)(1 - Math.Pow(beta2, _step));
+        foreach (var p in _params)
+        {
+            _b.AdamW(p.Var.Value, p.Var.Grad!, p.M, p.V, lr, beta1, beta2, eps, weightDecay, bias1, bias2);
+            _b.Fill(p.Var.Grad!, 0f);
+        }
+    }
+
+    public void ZeroGrads()
+    {
+        foreach (var p in _params)
+        {
+            _b.Fill(p.Var.Grad!, 0f);
+        }
+    }
+
+    /// <summary>The drafter's tensors as trained, by name.</summary>
+    public Dictionary<string, float[]> Weights() => _params.ToDictionary(p => p.Name, p => p.Var.Value.ToArray(), StringComparer.Ordinal);
+
+    public void Dispose()
+    {
+        foreach (var p in _params)
+        {
+            p.Dispose();
+        }
+        _head.Dispose();
+        _rope.Dispose();
+        foreach (var t in new[] { _first2, _last2, _stage0, _stage1, _qCols, _gateCols })
+        {
+            t.Dispose();
+        }
+    }
+}
+
+/// <summary>One trained tensor of a block drafter, its gradient and its optimiser moments.</summary>
+public sealed class BlockParameter : IDisposable
+{
+    public required string Name { get; init; }
+    public required Var Var { get; init; }
+    public required Tensor M { get; init; }
+    public required Tensor V { get; init; }
+
+    public void Dispose()
+    {
+        Var.Value.Dispose();
+        Var.Grad?.Dispose();
+        M.Dispose();
+        V.Dispose();
+    }
+}

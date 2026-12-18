@@ -1,0 +1,328 @@
+using Amql.Train;
+using Amql.Train.Block;
+using Amql.Vindex3;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// The block drafter's training forward against a reference written from the engine's kernels
+/// (amqe_dyn_conv2, amqe_attn_prep, amqe_attention), in double precision and plain loops: the
+/// per-row convolution's [stage][tap][group] layout, each head's interleaved query and gate, the
+/// partial rotary turn of the leading pairs, the window over context and block. Then its gradient
+/// against central differences of its own loss, every tensor of a tiny drafter.
+/// </summary>
+public class BlockDrafterTrainerTests
+{
+    private const int Hidden = 16, Taps = 2, Vocab = 11, Layers = 2, Inter = 12, Mask = 10;
+
+    private static BlockDraftPolicy Policy(bool gated) => new()
+    {
+        Block = 4, MaskToken = Mask, TapLayers = [1, 2], Window = 5, Heads = 2, KvHeads = 1, HeadDim = 8, Intermediate = Inter,
+        RopeTheta = 100.0, RotaryDim = 4, OutputGate = gated, NormEps = 1e-6, ConvGroup = 4, TopK = 4, Rank = 0,
+    };
+
+    private static Dictionary<string, float[]> Weights(BlockDraftPolicy p, Random r)
+    {
+        float[] R(long n, double scale, double mean = 0) => Enumerable.Range(0, (int)n).Select(_ => (float)(mean + scale * (r.NextDouble() * 2 - 1))).ToArray();
+        int qProj = p.Heads * p.HeadDim * (p.OutputGate ? 2 : 1), kv = p.KvHeads * p.HeadDim, g = Hidden / p.ConvGroup;
+        var w = new Dictionary<string, float[]>
+        {
+            ["fc.weight"] = R(Hidden * Taps * Hidden, 0.3),
+            ["hidden_norm.weight"] = R(Hidden, 0.2, 1),
+            ["norm.weight"] = R(Hidden, 0.2, 1),
+        };
+        for (int i = 0; i < Layers; i++)
+        {
+            string l = $"layers.{i}.";
+            w[l + "input_layernorm.weight"] = R(Hidden, 0.2, 1);
+            w[l + "post_attention_layernorm.weight"] = R(Hidden, 0.2, 1);
+            w[l + "self_attn.q_proj.weight"] = R(qProj * Hidden, 0.4);
+            w[l + "self_attn.k_proj.weight"] = R(kv * Hidden, 0.4);
+            w[l + "self_attn.v_proj.weight"] = R(kv * Hidden, 0.4);
+            w[l + "self_attn.o_proj.weight"] = R(Hidden * p.Heads * p.HeadDim, 0.3);
+            w[l + "self_attn.q_norm.weight"] = R(p.HeadDim, 0.2, 1);
+            w[l + "self_attn.k_norm.weight"] = R(p.HeadDim, 0.2, 1);
+            w[l + "mlp.gate_proj.weight"] = R(Inter * Hidden, 0.4);
+            w[l + "mlp.up_proj.weight"] = R(Inter * Hidden, 0.4);
+            w[l + "mlp.down_proj.weight"] = R(Hidden * Inter, 0.3);
+            foreach (string conv in new[] { "attention_conv", "mlp_conv" })
+            {
+                w[l + conv + ".base_kernel"] = R(4 * Hidden, 0.5, 0.5);
+                w[l + conv + ".kernel_projection.weight"] = R(4 * g * Hidden, 0.3);
+            }
+        }
+        return w;
+    }
+
+    private sealed record Setup(BlockDraftPolicy Policy, Dictionary<string, float[]> W, float[] Embed, float[] Head, BlockExample Ex);
+
+    private static Setup Make(bool gated, int seed)
+    {
+        var r = new Random(seed);
+        var p = Policy(gated);
+        int n = 13;
+        var ex = new BlockExample
+        {
+            Tokens = Enumerable.Range(0, n).Select(_ => r.Next(Vocab - 1)).ToArray(),
+            Taps = Enumerable.Range(0, n * Taps * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray(),
+            // Context lengths 2, 5 and 5 (the window): two batches, one anchor short of the window.
+            Anchors = [2, 6, 9],
+        };
+        var embed = Enumerable.Range(0, Vocab * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
+        var head = Enumerable.Range(0, Vocab * Hidden).Select(_ => (float)(r.NextDouble() * 2 - 1)).ToArray();
+        return new Setup(p, Weights(p, r), embed, head, ex);
+    }
+
+    private static BlockDrafterTrainer Trainer(IBackend b, Setup s, Dictionary<string, float[]>? w = null) =>
+        new(b, s.Policy, Hidden, Taps, w ?? s.W, s.Head, Vocab, 1.5, null,
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64) { Decay = 3.0 };
+
+    // ── the reference ──
+
+    private static double[] RmsNorm(ReadOnlySpan<double> x, float[] w, double eps)
+    {
+        double ss = 0;
+        foreach (double v in x) ss += v * v;
+        double inv = 1.0 / Math.Sqrt(ss / x.Length + eps);
+        var y = new double[x.Length];
+        for (int i = 0; i < x.Length; i++) y[i] = x[i] * inv * w[i];
+        return y;
+    }
+
+    private static double[] MatVec(float[] w, int rows, int cols, double[] x)
+    {
+        var y = new double[rows];
+        for (int r = 0; r < rows; r++)
+        {
+            double s = 0;
+            for (int c = 0; c < cols; c++) s += w[r * cols + c] * x[c];
+            y[r] = s;
+        }
+        return y;
+    }
+
+    /// <summary>Per head: RMS norm over the head, then the leading pairs turned (amqe_attn_prep).</summary>
+    private static double[] NormTurn(double[] x, int heads, int hd, float[] normW, double eps, BlockDraftPolicy p, int position)
+    {
+        var y = new double[heads * hd];
+        int rotary = p.RotaryDim ?? hd, pairs = rotary / 2;
+        for (int h = 0; h < heads; h++)
+        {
+            var b = RmsNorm(x.AsSpan(h * hd, hd), normW, eps);
+            for (int i = 0; i < pairs; i++)
+            {
+                int ia = p.RopeInterleaved ? 2 * i : i, ib = p.RopeInterleaved ? ia + 1 : i + pairs;
+                double angle = position * (1.0 / Math.Pow(p.RopeTheta, 2.0 * i / rotary));
+                double c = Math.Cos(angle), s = Math.Sin(angle), x1 = b[ia], x2 = b[ib];
+                b[ia] = x1 * c - x2 * s;
+                b[ib] = x1 * s + x2 * c;
+            }
+            Array.Copy(b, 0, y, h * hd, hd);
+        }
+        return y;
+    }
+
+    /// <summary>amqe_dyn_conv2: base [stage][tap][C], each row's additions [stage][tap][group].</summary>
+    private static double[][] Conv(double[][] x, float[] baseK, double[][] dyn, int stage, int groups)
+    {
+        int c = x[0].Length, group = c / groups;
+        var y = new double[x.Length][];
+        for (int t = 0; t < x.Length; t++)
+        {
+            y[t] = new double[c];
+            for (int ch = 0; ch < c; ch++)
+            {
+                double own = baseK[(stage * 2 + 0) * c + ch] + dyn[t][stage * 2 * groups + 0 * groups + ch / group];
+                double v = own * x[t][ch];
+                if (t > 0)
+                {
+                    v += (baseK[(stage * 2 + 1) * c + ch] + dyn[t][stage * 2 * groups + 1 * groups + ch / group]) * x[t - 1][ch];
+                }
+                y[t][ch] = v;
+            }
+        }
+        return y;
+    }
+
+    private static double ReferenceLoss(Setup s, double decay)
+    {
+        var p = s.Policy;
+        var w = s.W;
+        int hd = p.HeadDim, qDim = p.Heads * hd, kvDim = p.KvHeads * hd, groups = Hidden / p.ConvGroup, block = p.Block, n = s.Ex.Tokens.Length;
+        double eps = p.NormEps, scale = 1.0 / Math.Sqrt(hd);
+        var u = new double[n][];
+        for (int t = 0; t < n; t++)
+        {
+            var tap = s.Ex.Taps.AsSpan(t * Taps * Hidden, Taps * Hidden).ToArray().Select(v => (double)v).ToArray();
+            u[t] = RmsNorm(MatVec(w["fc.weight"], Hidden, Taps * Hidden, tap), w["hidden_norm.weight"], eps);
+        }
+        double total = 0, weightSum = 0;
+        foreach (int s0 in s.Ex.Anchors)
+        {
+            var x = new double[block][];
+            for (int j = 0; j < block; j++)
+            {
+                int tok = j == 0 ? s.Ex.Tokens[s0] : p.MaskToken;
+                x[j] = s.Embed.AsSpan(tok * Hidden, Hidden).ToArray().Select(v => (double)v).ToArray();
+            }
+            for (int l = 0; l < Layers; l++)
+            {
+                string pre = $"layers.{l}.";
+                var kN = w[pre + "self_attn.k_norm.weight"];
+                // Keys and values by position: the context's from u, the block's from its rows.
+                var keys = new Dictionary<int, (double[] K, double[] V)>();
+                for (int t = 0; t < s0; t++)
+                {
+                    keys[t] = (NormTurn(MatVec(w[pre + "self_attn.k_proj.weight"], kvDim, Hidden, u[t]), p.KvHeads, hd, kN, eps, p, t),
+                        MatVec(w[pre + "self_attn.v_proj.weight"], kvDim, Hidden, u[t]));
+                }
+                var h1 = x.Select(r => RmsNorm(r, w[pre + "input_layernorm.weight"], eps)).ToArray();
+                var dyn = h1.Select(r => MatVec(w[pre + "attention_conv.kernel_projection.weight"], 4 * groups, Hidden, r)).ToArray();
+                var hc = Conv(h1, w[pre + "attention_conv.base_kernel"], dyn, 0, groups);
+                int qProj = p.OutputGate ? 2 * qDim : qDim;
+                var qs = new double[block][];
+                var gates = new double[block][];
+                for (int j = 0; j < block; j++)
+                {
+                    var qf = MatVec(w[pre + "self_attn.q_proj.weight"], qProj, Hidden, hc[j]);
+                    var q = new double[qDim];
+                    gates[j] = new double[qDim];
+                    for (int h = 0; h < p.Heads; h++)
+                    {
+                        for (int c = 0; c < hd; c++)
+                        {
+                            q[h * hd + c] = p.OutputGate ? qf[h * 2 * hd + c] : qf[h * hd + c];
+                            gates[j][h * hd + c] = p.OutputGate ? qf[h * 2 * hd + hd + c] : 0;
+                        }
+                    }
+                    qs[j] = NormTurn(q, p.Heads, hd, w[pre + "self_attn.q_norm.weight"], eps, p, s0 + j);
+                    keys[s0 + j] = (NormTurn(MatVec(w[pre + "self_attn.k_proj.weight"], kvDim, Hidden, hc[j]), p.KvHeads, hd, kN, eps, p, s0 + j),
+                        MatVec(w[pre + "self_attn.v_proj.weight"], kvDim, Hidden, hc[j]));
+                }
+                var attn = new double[block][];
+                for (int j = 0; j < block; j++)
+                {
+                    int at = s0 + j;
+                    var outRow = new double[qDim];
+                    for (int h = 0; h < p.Heads; h++)
+                    {
+                        int kvh = h / (p.Heads / p.KvHeads);
+                        var visible = keys.Keys.Where(k => k <= at && at - k < p.Window).OrderBy(k => k).ToList();
+                        var sc = visible.Select(k =>
+                        {
+                            double d = 0;
+                            for (int c = 0; c < hd; c++) d += qs[j][h * hd + c] * keys[k].K[kvh * hd + c];
+                            return d * scale;
+                        }).ToArray();
+                        double max = sc.Max(), z = sc.Sum(v => Math.Exp(v - max));
+                        for (int c = 0; c < hd; c++)
+                        {
+                            double v = 0;
+                            for (int i = 0; i < visible.Count; i++) v += Math.Exp(sc[i] - max) / z * keys[visible[i]].V[kvh * hd + c];
+                            if (p.OutputGate) v *= 1.0 / (1.0 + Math.Exp(-gates[j][h * hd + c]));
+                            outRow[h * hd + c] = v;
+                        }
+                    }
+                    attn[j] = MatVec(w[pre + "self_attn.o_proj.weight"], Hidden, qDim, outRow);
+                }
+                var add = Conv(attn, w[pre + "attention_conv.base_kernel"], dyn, 1, groups);
+                for (int j = 0; j < block; j++) for (int c = 0; c < Hidden; c++) x[j][c] += add[j][c];
+
+                var h2 = x.Select(r => RmsNorm(r, w[pre + "post_attention_layernorm.weight"], eps)).ToArray();
+                var dm = h2.Select(r => MatVec(w[pre + "mlp_conv.kernel_projection.weight"], 4 * groups, Hidden, r)).ToArray();
+                var hm = Conv(h2, w[pre + "mlp_conv.base_kernel"], dm, 0, groups);
+                var down = hm.Select(r =>
+                {
+                    var g = MatVec(w[pre + "mlp.gate_proj.weight"], Inter, Hidden, r);
+                    var up = MatVec(w[pre + "mlp.up_proj.weight"], Inter, Hidden, r);
+                    var a = g.Select((gv, i) => gv / (1 + Math.Exp(-gv)) * up[i]).ToArray();
+                    return MatVec(w[pre + "mlp.down_proj.weight"], Hidden, Inter, a);
+                }).ToArray();
+                var addM = Conv(down, w[pre + "mlp_conv.base_kernel"], dm, 1, groups);
+                for (int j = 0; j < block; j++) for (int c = 0; c < Hidden; c++) x[j][c] += addM[j][c];
+            }
+            for (int j = 1; j < block; j++)
+            {
+                var y = RmsNorm(x[j], w["norm.weight"], eps);
+                var logits = MatVec(s.Head, Vocab, Hidden, y).Select(v => v * 1.5).ToArray();
+                double max = logits.Max(), lse = max + Math.Log(logits.Sum(v => Math.Exp(v - max)));
+                double weight = Math.Exp(-(j - 1) / decay);
+                total += weight * (lse - logits[s.Ex.Tokens[s0 + j]]);
+                weightSum += weight;
+            }
+        }
+        return total / weightSum;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Loss_Matches_The_Engines_Kernels(bool gated)
+    {
+        var s = Make(gated, 7);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = Trainer(b, s);
+        double loss = trainer.Run(s.Ex, backward: false);
+        double reference = ReferenceLoss(s, 3.0);
+        Assert.True(Math.Abs(loss - reference) < 1e-4 * Math.Max(1, Math.Abs(reference)), $"trainer {loss}, reference {reference}");
+    }
+
+    [Fact]
+    public void Cuda_Matches_Cpu()
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;   // no device or no kernels: the CPU tests stand alone
+        }
+        var s = Make(gated: true, seed: 5);
+        using var cpu = new CpuBackend(threads: 2);
+        using var onCpu = Trainer(cpu, s);
+        using var onGpu = Trainer(gpu, s);
+        double a = onCpu.Run(s.Ex, backward: true), b = onGpu.Run(s.Ex, backward: true);
+        Assert.True(Math.Abs(a - b) < 1e-4 * Math.Max(1, Math.Abs(a)), $"CPU {a}, CUDA {b}");
+        foreach (var (pc, pg) in onCpu.Parameters.Zip(onGpu.Parameters))
+        {
+            var gc = pc.Var.Grad!.ToArray();
+            var gg = pg.Var.Grad!.ToArray();
+            double scale = Math.Max(1e-3, gc.Max(v => Math.Abs((double)v)));
+            for (int i = 0; i < gc.Length; i++)
+            {
+                Assert.True(Math.Abs(gc[i] - gg[i]) < 2e-3 * scale, $"{pc.Name}[{i}]: CPU {gc[i]}, CUDA {gg[i]}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Gradient_Matches_Central_Differences()
+    {
+        var s = Make(gated: true, seed: 11);
+        using var b = new CpuBackend(threads: 2);
+        using var trainer = Trainer(b, s);
+        trainer.Run(s.Ex, backward: true);
+        var grads = trainer.Parameters.ToDictionary(p => p.Name, p => p.Var.Grad!.ToArray());
+        var r = new Random(3);
+        const float h = 1e-2f;
+        int checkedCount = 0;
+        foreach (var (name, values) in s.W)
+        {
+            // A few entries of every tensor.
+            foreach (int i in Enumerable.Range(0, 4).Select(_ => r.Next(values.Length)).Distinct())
+            {
+                double At(float delta)
+                {
+                    var w = s.W.ToDictionary(kv => kv.Key, kv => (float[])kv.Value.Clone());
+                    w[name][i] += delta;
+                    using var t = Trainer(b, s, w);
+                    return t.Run(s.Ex, backward: false);
+                }
+                double numeric = (At(h) - At(-h)) / (2 * h);
+                double analytic = grads[name][i];
+                Assert.True(Math.Abs(numeric - analytic) < 2e-3 + 2e-2 * Math.Abs(numeric),
+                    $"{name}[{i}]: analytic {analytic}, central difference {numeric}");
+                checkedCount++;
+            }
+        }
+        Assert.True(checkedCount > 60);
+    }
+}
