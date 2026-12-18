@@ -16,6 +16,10 @@ amql-cli swe-bench tools
   - `--attempts N` runs each task N times and also reports pass@N.
   - `--task a,b` picks tasks.
   - `--effort` / `--no-think`, `--max-tokens` and `--temperature` set the sampling.
+  - `--max-turns N` replaces each task's own `max_turns`, and `--from <dir>` starts each task from the files an
+    earlier run kept (that run's `--out`: `<dir>/<task>/changed` laid over the repository; files it deleted come
+    back). The model gets a new conversation, told that earlier work is in the workspace and how its tests
+    stand. Say both beside a score: it is no longer one attempt within the task's limit.
   - `--check-before-finish` sends amql-server's [check-before-finish](server.md#calls-held-to-the-tools) relation
     for this toolset, `edit_file|create_file:run_build|run_tests:report_completion`: after an edit, a reply that
     would end the turn or report completion first runs a build or the tests. Other servers ignore it. The

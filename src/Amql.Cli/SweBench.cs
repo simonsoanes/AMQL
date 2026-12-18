@@ -241,7 +241,7 @@ internal static class SweBench
     /// <param name="Transcript">Gets each conversation as it ended and the tools it was offered (a staged attempt's kept ones, one call each).</param>
     /// <param name="Ended">Gets the workspace as the attempt left it and the state of its own tests, as the harness ran them.</param>
     internal sealed record AttemptOptions(string? Playbook = null, bool Staged = false, int ItemTurns = 30, int MaxItems = 12, int Candidates = 1,
-        VirtualFileSystem? Resume = null, Action<JsonArray, JsonArray>? Transcript = null, Action<VirtualFileSystem, SweStaged.Judgement, string>? Ended = null);
+        VirtualFileSystem? Resume = null, string? From = null, int? MaxTurns = null, Action<JsonArray, JsonArray>? Transcript = null, Action<VirtualFileSystem, SweStaged.Judgement, string>? Ended = null);
 
     /// <summary>What an attempt's conversations add up to.</summary>
     internal sealed class Tally
@@ -376,6 +376,14 @@ internal static class SweBench
         var clock = Stopwatch.StartNew();
         var start = task.Repo();
         var workspace = options.Resume?.Clone() ?? start.Clone();
+        // --from: the files an earlier run of this task kept (its out folder's <task>/changed) are laid over the start.
+        bool goesOn = options.Resume is not null;
+        if (!goesOn && options.From is { } from && Path.Combine(from, task.Id, "changed") is var kept && Directory.Exists(kept))
+        {
+            workspace.Overlay(VirtualFileSystem.Load(kept));
+            goesOn = true;
+            log($"    going on from {kept}");
+        }
         var tally = new Tally();
         string? completion;
         string? plan = null;
@@ -389,8 +397,8 @@ internal static class SweBench
         {
             var toolset = new CodingToolset(workspace, task.Id);
             var tools = toolset.Definitions();
-            string user = options.Resume is null ? task.Problem : task.Problem.Trim() + "\n\n" + ResumeNote + "\n" + SweStaged.Judge(workspace).Describe();
-            var (messages, _) = Converse(http, endpoint, model, toolset, tools, basePrompt, user, sampling, task.MaxTurns, log, tally);
+            string user = !goesOn ? task.Problem : task.Problem.Trim() + "\n\n" + ResumeNote + "\n" + SweStaged.Judge(workspace).Describe();
+            var (messages, _) = Converse(http, endpoint, model, toolset, tools, basePrompt, user, sampling, options.MaxTurns ?? task.MaxTurns, log, tally);
             completion = toolset.Completion?["status"]?.ToString();
             options.Transcript?.Invoke(messages, tools);
             if (keepDir is not null)
@@ -449,7 +457,10 @@ internal static class SweBench
             }
         }
         return new AttemptOptions(Staged: staged, ItemTurns: Number("--item-turns", 30, 1), MaxItems: Number("--max-items", 12, 1),
-            Candidates: Number("--candidates", 1, 1));
+            Candidates: Number("--candidates", 1, 1), From: From(), MaxTurns: option(args, "--max-turns") is null ? null : Number("--max-turns", 1, 1));
+
+        string? From() => option(args, "--from") is not { } from ? null
+            : Directory.Exists(from) ? from : throw new CliException($"--from: no folder {from}");
     }
     /// <summary>The heading the playbook goes under in the system prompt.</summary>
     internal const string PlaybookHeading = "Lessons from earlier attempts at tasks like this one (follow them):";
@@ -460,7 +471,7 @@ internal static class SweBench
 
     // swe-bench run --endpoint <url> [--model m] [--tasks dir] [--task a,b] [--attempts 1] [--max-tokens 4096]
     //   [--no-think | --effort e] [--temperature 0] [--out <dir>] [--quiet] [--check-before-finish] [--seen-values]
-    //   [--staged [--item-turns 30] [--max-items 12] [--candidates 1]]
+    //   [--staged [--item-turns 30] [--max-items 12] [--candidates 1]] [--max-turns n] [--from <an earlier run's --out>]
     private static int RunTasks(string[] args, Func<string[], string, string?> option, Func<string[], string, bool> has)
     {
         string endpoint = (option(args, "--endpoint") ?? "http://127.0.0.1:8080/v1").TrimEnd('/');
