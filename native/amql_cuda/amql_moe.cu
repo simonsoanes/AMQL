@@ -1082,45 +1082,38 @@ static void launch_moe_mix(Engine* e, const MoeMixArgs& a, int rows, bool skip =
 
 // ── a step's experts on the tensor cores (swap-AB) ─────────────────────────
 //
-// A step's few rows (decode, a verify window): an expert's weight rows are the
-// mma's 16-row operand and the step's pairs of that expert its 8 (or 16)
-// columns, so an expert's weights are read once however many rows picked it,
-// where the kernels above read them once a pair. A block: 32 weight rows of one
-// expert (a GLU's 16 gate rows and their 16 up rows, else 32 output rows), over
-// all its pairs. A producer warp streams the rows into shared memory with
-// cp.async, TC_STAGES spans ahead, through named barriers; TC_KW consumer warps
-// each take a quarter of every span (64 values a row), decode the 4-bit weights
-// times their block scale to BF16 (exact), and multiply. x goes in as two BF16s,
-// hi = bf16(x) and lo = bf16(x - hi), two products each, so the sum keeps ~16 bits
-// of x's mantissa, not 8. The warps' partial sums add in warp order, and a column
-// never depends on the others, so a pair's output is the same bits whatever rows
-// share the step: decode and verify agree. Block of a pair's expert: the block of
-// its first pair; the rest return. Off unless AMQE_MOE_TC=1.
-constexpr int TC_KW = 4;                  // consumer warps
-constexpr int TC_SPAN = 64 * TC_KW;       // values of each row a stage holds (128 bytes)
-constexpr int TC_ROWS = 32;               // weight rows a block
-constexpr int TC_STAGES = 4;
-constexpr int TC_THREADS = 32 * (TC_KW + 1);
+// A verify step's rows share many experts, which the kernels above read once a
+// pair. Here an expert's weight rows go in the mma's 16-row slot and the step's
+// pairs of that expert in its 8 columns (NC tiles of 8), so a step reads each
+// expert once. A block is TC_WARPS warps: RG groups of 32 weight rows (two
+// tiles; for a GLU, 16 gate rows and their 16 up rows) by KW warps along k. A
+// lane loads its own 16 bytes of four rows a chunk of 128 values straight into
+// registers (two chunks in flight), decodes them times their block scale to
+// BF16 (exact), and multiplies. x goes in as two BF16s, hi = bf16(x) and
+// lo = bf16(x - hi), two products each, so the sum keeps ~16 bits of x's
+// mantissa, not 8. The k-warps' sums add in warp order, and a column never
+// depends on the others, so a pair's output is the same bits whatever rows share
+// the step: decode and verify agree. Block of a pair's expert: the block of its
+// first pair; the rest return. Off unless AMQE_MOE_TC=1.
+constexpr int TC_WARPS = 8;
+constexpr int TC_THREADS = 32 * TC_WARPS;
+constexpr int TC_CHUNK = 128;             // values of a row a warp takes at a time (64 bytes)
 constexpr int TC_MAX_ROWS = 16;           // most rows a step this path takes (two column tiles)
 constexpr int TC_MAX_PAIRS = 512;         // most pairs a step (rows x top-k)
 
 template <typename WT> struct TcScale;
-template <> struct TcScale<Fp4Nv>   // an E4M3 scale per 16 values: 16 bytes a row a span
+template <> struct TcScale<Fp4Nv>   // an E4M3 scale per 16 values: two a lane's 32
 {
-    static constexpr int shift = 4;
-    __device__ static float get(unsigned char b) { return e4m3_value(b); }
+    __device__ static unsigned load(const unsigned char* s, long long e) { return __ldg(reinterpret_cast<const unsigned short*>(s + (e >> 4))); }
+    __device__ static float of(unsigned b, int w) { return e4m3_value((unsigned char)(w < 2 ? b & 0xff : b >> 8)); }
 };
-template <> struct TcScale<Fp4Mx>   // an E8M0 scale per 32: 8 bytes a row a span
+template <> struct TcScale<Fp4Mx>   // an E8M0 scale per 32: one a lane's 32
 {
-    static constexpr int shift = 5;
-    __device__ static float get(unsigned char b) { return e8m0_value(b); }
+    __device__ static unsigned load(const unsigned char* s, long long e) { return __ldg(s + (e >> 5)); }
+    __device__ static float of(unsigned b, int) { return e8m0_value((unsigned char)b); }
 };
 
 #if !defined(AMQL_HIP)
-__device__ __forceinline__ uint32_t tc_smem(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
-__device__ __forceinline__ void tc_bar_sync(int id, int threads) { asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(threads) : "memory"); }
-__device__ __forceinline__ void tc_bar_arrive(int id, int threads) { asm volatile("bar.arrive %0, %1;" :: "r"(id), "r"(threads) : "memory"); }
-
 // c (16 x 8, f32) += a (16 x 16, BF16) · b (16 x 8, BF16).
 __device__ __forceinline__ void tc_mma(float* c, const unsigned* a, unsigned b0, unsigned b1)
 {
@@ -1139,27 +1132,36 @@ __device__ __forceinline__ void tc_decode(unsigned int word, float s, unsigned* 
     for (int q = 0; q < 4; q++)
         p[q] = (__float_as_uint(v[2 * q + 1] * s) & 0xffff0000u) | (__float_as_uint(v[2 * q] * s) >> 16);
 }
+
+// x's four values as hi and lo BF16 pairs.
+__device__ __forceinline__ void tc_split(float4 f, unsigned* h2, unsigned* l2)
+{
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(f.x, f.y), h1 = __floats2bfloat162_rn(f.z, f.w);
+    const __nv_bfloat162 l0 = __floats2bfloat162_rn(f.x - __low2float(h0), f.y - __high2float(h0));
+    const __nv_bfloat162 l1 = __floats2bfloat162_rn(f.z - __low2float(h1), f.w - __high2float(h1));
+    h2[0] = *reinterpret_cast<const unsigned*>(&h0); h2[1] = *reinterpret_cast<const unsigned*>(&h1);
+    l2[0] = *reinterpret_cast<const unsigned*>(&l0); l2[1] = *reinterpret_cast<const unsigned*>(&l1);
+}
 #endif
 
 // The mma's fragments, for lane (g = lane / 4, t = lane % 4): A rows g and g + 8,
 // B column g, C rows g and g + 8 by columns 2t and 2t + 1. A k-step's fragment
 // columns 2t, 2t + 1 and 2t + 8, 2t + 9 are taken to be the lane's values
-// e0 + 4s + {0, 1} and {2, 3} (e0 = its 16 values of the span, s the step), in A
-// and B alike, so a lane's A comes from one 8-byte read of each row and its B
-// from 16 consecutive values of x: the product is the same sum, reordered.
-template <typename WT, bool GLU, int NC>
-__global__ void __launch_bounds__(TC_THREADS) moe_tc_kernel(MoeGemvArgs a)
+// e0 + 4s + {0, 1} and {2, 3} (e0 = its 32 values of the chunk, s the step), in A
+// and B alike, so a lane's A comes from one 16-byte read of each row and its B
+// from 32 consecutive values of x: the product is the same sum, reordered.
+template <typename WT, bool GLU, int NC, int KW>
+__global__ void __launch_bounds__(TC_THREADS, 2) moe_tc_kernel(MoeGemvArgs a)
 {
 #if defined(AMQL_HIP)
     (void)a;
 #else
-    pdl_enter();
-    __shared__ __align__(16) unsigned char wsm[TC_STAGES][TC_ROWS][TC_SPAN / 2];   // 16-byte chunks swizzled by row
-    __shared__ __align__(16) unsigned char ssm[TC_STAGES][TC_ROWS][16];
-    __shared__ float red[TC_KW - 1][32][2 * NC * 4];
+    constexpr int RG = TC_WARPS / KW;   // groups of 32 weight rows a block
+    __shared__ float red[RG][KW > 1 ? KW - 1 : 1][32][2 * NC * 4];
     __shared__ int pairAt[8 * NC];
     __shared__ int liveS;
     __shared__ int ids[TC_MAX_PAIRS];
+    pdl_enter();
     const int g = blockIdx.y, pairs = gridDim.y, tid = threadIdx.x;
     for (int q = tid; q < pairs; q += TC_THREADS) ids[q] = a.idx[q];
     __syncthreads();
@@ -1169,57 +1171,7 @@ __global__ void __launch_bounds__(TC_THREADS) moe_tc_kernel(MoeGemvArgs a)
     bool before = false;
     for (int q = tid; q < g; q += TC_THREADS) before |= ids[q] == expert;
     if (__syncthreads_or(before)) return;
-    const int k = a.k, n = a.n, spans = k / TC_SPAN;
     const int lane = tid & 31, warp = tid >> 5;
-    const long long rowBase0 = (long long)expert * a.rowsPerExpert;
-    const int j0 = blockIdx.x * (GLU ? 16 : 32);
-    // Weight row r of the block (0..31), within the stack.
-    auto wrow = [&](int r) -> long long
-    {
-        if (GLU) return rowBase0 + (r < 16 ? 0 : n) + min(j0 + (r & 15), n - 1);
-        return rowBase0 + min(j0 + r, n - 1);
-    };
-    constexpr int SC = TcScale<WT>::shift;
-    if (warp == TC_KW)
-    {
-        // Producer: span sp into stage sp % TC_STAGES once its consumers are done with it.
-        const unsigned char* W = static_cast<const unsigned char*>(a.w);
-        long long rowAt[8];
-        #pragma unroll
-        for (int i = 0; i < 8; i++) rowAt[i] = wrow((lane >> 3) + 4 * i) * k;
-        const long long scaleRow = wrow(lane) * k;
-        const int c = lane & 7;
-        for (int sp = 0; sp < spans; sp++)
-        {
-            const int st = sp % TC_STAGES;
-            if (sp >= TC_STAGES) tc_bar_sync(1 + TC_STAGES + st, TC_THREADS);
-            const long long e0 = (long long)sp * TC_SPAN;
-            #pragma unroll
-            for (int i = 0; i < 8; i++)
-            {
-                const int r = (lane >> 3) + 4 * i;
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::
-                    "r"(tc_smem(&wsm[st][r][16 * (c ^ (r & 7))])), "l"(W + ((rowAt[i] + e0) >> 1) + 16 * c));
-            }
-            const unsigned char* s = a.wScales + ((scaleRow + e0) >> SC);
-            if (SC == 4) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(tc_smem(&ssm[st][lane][0])), "l"(s));
-            else asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(tc_smem(&ssm[st][lane][0])), "l"(s));
-            asm volatile("cp.async.commit_group;\n" ::);
-            if (sp >= TC_STAGES - 1)
-            {
-                asm volatile("cp.async.wait_group %0;\n" :: "n"(TC_STAGES - 1));
-                tc_bar_arrive(1 + (sp - TC_STAGES + 1) % TC_STAGES, TC_THREADS);
-            }
-        }
-        asm volatile("cp.async.wait_group 0;\n" ::);
-        for (int sp = spans - TC_STAGES + 1 > 0 ? spans - TC_STAGES + 1 : 0; sp < spans; sp++)
-            tc_bar_arrive(1 + sp % TC_STAGES, TC_THREADS);
-        // Take the consumers' last releases too, so no barrier is left part-way.
-        for (int sp = spans - TC_STAGES > 0 ? spans - TC_STAGES : 0; sp < spans; sp++)
-            tc_bar_sync(1 + TC_STAGES + sp % TC_STAGES, TC_THREADS);
-        return;
-    }
-    // Consumers. Warp 0 lists the expert's pairs (in order) while the producer starts.
     if (warp == 0)
     {
         int cnt = 0;
@@ -1234,11 +1186,21 @@ __global__ void __launch_bounds__(TC_THREADS) moe_tc_kernel(MoeGemvArgs a)
         }
         if (lane == 0) liveS = min(cnt, 8 * NC);
     }
-    tc_bar_sync(2 + 2 * TC_STAGES, 32 * TC_KW);
+    __syncthreads();
     const int live = liveS;
+    const int k = a.k, n = a.n, chunks = k / TC_CHUNK;
+    const int rg = warp / KW, kw = warp % KW;
     const int gq = lane >> 2, t = lane & 3;
-    const int eLane = 64 * warp + 16 * t;              // the lane's 16 values of a span
-    const int chunk = eLane >> 5, half = (eLane >> 1) & 15;   // its 16-byte chunk of a row, and 8 bytes of it
+    const long long rowBase0 = (long long)expert * a.rowsPerExpert;
+    const int j0 = (blockIdx.x * RG + rg) * (GLU ? 16 : 32);
+    // The lane's rows gq + 8i (i = 0..3): tile i / 2, its rows gq and gq + 8.
+    long long rowAt[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        const int r = gq + 8 * i;
+        rowAt[i] = (GLU ? rowBase0 + (r < 16 ? 0 : n) + min(j0 + (r & 15), n - 1) : rowBase0 + min(j0 + r, n - 1)) * k;
+    }
     const float* xr[NC];
     #pragma unroll
     for (int nc = 0; nc < NC; nc++)
@@ -1246,6 +1208,7 @@ __global__ void __launch_bounds__(TC_THREADS) moe_tc_kernel(MoeGemvArgs a)
         const int col = 8 * nc + gq;
         xr[nc] = col < live ? a.x + (long long)(pairAt[col] / a.xDiv) * a.ldx : nullptr;
     }
+    const unsigned char* W = static_cast<const unsigned char*>(a.w);
     float acc[2][NC][4];
     #pragma unroll
     for (int tt = 0; tt < 2; tt++)
@@ -1253,93 +1216,84 @@ __global__ void __launch_bounds__(TC_THREADS) moe_tc_kernel(MoeGemvArgs a)
         for (int nc = 0; nc < NC; nc++)
             #pragma unroll
             for (int i = 0; i < 4; i++) acc[tt][nc][i] = 0.f;
-    for (int sp = 0; sp < spans; sp++)
+    for (int c0 = kw; c0 < chunks; c0 += 2 * KW)
     {
-        const int st = sp % TC_STAGES;
-        // x first: its loads are in flight while the stage is awaited.
-        unsigned bh[NC][8], bl[NC][8];
+        // Two chunks' weights in flight before any product; x (in L2) a chunk at a time.
+        uint4 wv[2][4];
+        unsigned sb[2][4];
         #pragma unroll
-        for (int nc = 0; nc < NC; nc++)
+        for (int u = 0; u < 2; u++)
         {
-            if (xr[nc])
+            const long long e = (long long)min(c0 + u * KW, chunks - 1) * TC_CHUNK + 32 * t;
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
             {
-                const float4* xp = reinterpret_cast<const float4*>(xr[nc] + (long long)sp * TC_SPAN + eLane);
-                float xv[16];
-                #pragma unroll
-                for (int q = 0; q < 4; q++)
-                {
-                    const float4 f = __ldg(xp + q);
-                    xv[4 * q] = f.x; xv[4 * q + 1] = f.y; xv[4 * q + 2] = f.z; xv[4 * q + 3] = f.w;
-                }
+                wv[u][i] = __ldg(reinterpret_cast<const uint4*>(W + ((rowAt[i] + e) >> 1)));
+                sb[u][i] = TcScale<WT>::load(a.wScales, rowAt[i] + e);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < 2; u++)
+        {
+            if (c0 + u * KW >= chunks) break;
+            const long long e = (long long)(c0 + u * KW) * TC_CHUNK + 32 * t;
+            float4 xv[NC][8];
+            #pragma unroll
+            for (int nc = 0; nc < NC; nc++)
                 #pragma unroll
                 for (int q = 0; q < 8; q++)
-                {
-                    const __nv_bfloat162 h = __floats2bfloat162_rn(xv[2 * q], xv[2 * q + 1]);
-                    const __nv_bfloat162 l = __floats2bfloat162_rn(xv[2 * q] - __low2float(h), xv[2 * q + 1] - __high2float(h));
-                    bh[nc][q] = *reinterpret_cast<const unsigned*>(&h);
-                    bl[nc][q] = *reinterpret_cast<const unsigned*>(&l);
-                }
-            }
-            else
-                #pragma unroll
-                for (int q = 0; q < 8; q++) { bh[nc][q] = 0u; bl[nc][q] = 0u; }
-        }
-        tc_bar_sync(1 + st, TC_THREADS);
-        // Rows g, g + 8 of tile 0 (block rows 0..15) and tile 1 (16..31).
-        uint2 wv[4];
-        float sv[4];
-        #pragma unroll
-        for (int i = 0; i < 4; i++)
-        {
-            const int r = gq + 8 * i;
-            wv[i] = *reinterpret_cast<const uint2*>(&wsm[st][r][16 * (chunk ^ (r & 7)) + half]);
-            sv[i] = TcScale<WT>::get(ssm[st][r][eLane >> SC]);
-        }
-        tc_bar_arrive(1 + TC_STAGES + st, TC_THREADS);
-        #pragma unroll
-        for (int w = 0; w < 2; w++)   // the lane's two words: steps 2w and 2w + 1
-        {
-            unsigned p[4][4];
+                    xv[nc][q] = xr[nc] ? __ldg(reinterpret_cast<const float4*>(xr[nc] + e) + q) : make_float4(0.f, 0.f, 0.f, 0.f);
             #pragma unroll
-            for (int i = 0; i < 4; i++) tc_decode(w ? wv[i].y : wv[i].x, sv[i], p[i]);
-            #pragma unroll
-            for (int h = 0; h < 2; h++)
+            for (int w = 0; w < 4; w++)   // the lane's four words: steps 2w and 2w + 1
             {
-                const int s = 2 * w + h;
+                unsigned p[4][4];
                 #pragma unroll
-                for (int tt = 0; tt < 2; tt++)
+                for (int i = 0; i < 4; i++)
+                    tc_decode(w == 0 ? wv[u][i].x : w == 1 ? wv[u][i].y : w == 2 ? wv[u][i].z : wv[u][i].w, TcScale<WT>::of(sb[u][i], w), p[i]);
+                #pragma unroll
+                for (int h = 0; h < 2; h++)
                 {
-                    const unsigned af[4] = { p[2 * tt][2 * h], p[2 * tt + 1][2 * h], p[2 * tt][2 * h + 1], p[2 * tt + 1][2 * h + 1] };
+                    unsigned bh[NC][2], bl[NC][2];
                     #pragma unroll
-                    for (int nc = 0; nc < NC; nc++)
+                    for (int nc = 0; nc < NC; nc++) tc_split(xv[nc][2 * w + h], bh[nc], bl[nc]);
+                    #pragma unroll
+                    for (int tt = 0; tt < 2; tt++)
                     {
-                        tc_mma(acc[tt][nc], af, bh[nc][2 * s], bh[nc][2 * s + 1]);
-                        tc_mma(acc[tt][nc], af, bl[nc][2 * s], bl[nc][2 * s + 1]);
+                        const unsigned af[4] = { p[2 * tt][2 * h], p[2 * tt + 1][2 * h], p[2 * tt][2 * h + 1], p[2 * tt + 1][2 * h + 1] };
+                        #pragma unroll
+                        for (int nc = 0; nc < NC; nc++)
+                        {
+                            tc_mma(acc[tt][nc], af, bh[nc][0], bh[nc][1]);
+                            tc_mma(acc[tt][nc], af, bl[nc][0], bl[nc][1]);
+                        }
                     }
                 }
             }
         }
     }
-    // The warps' sums, added in warp order.
-    if (warp > 0)
+    // The k-warps' sums, added in warp order.
+    if (KW > 1)
     {
-        #pragma unroll
-        for (int tt = 0; tt < 2; tt++)
+        if (kw > 0)
+        {
             #pragma unroll
-            for (int nc = 0; nc < NC; nc++)
+            for (int tt = 0; tt < 2; tt++)
                 #pragma unroll
-                for (int i = 0; i < 4; i++) red[warp - 1][lane][(tt * NC + nc) * 4 + i] = acc[tt][nc][i];
+                for (int nc = 0; nc < NC; nc++)
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) red[rg][kw - 1][lane][(tt * NC + nc) * 4 + i] = acc[tt][nc][i];
+        }
+        __syncthreads();
+        if (kw != 0) return;
+        #pragma unroll
+        for (int w = 0; w < KW - 1; w++)
+            #pragma unroll
+            for (int tt = 0; tt < 2; tt++)
+                #pragma unroll
+                for (int nc = 0; nc < NC; nc++)
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) acc[tt][nc][i] += red[rg][w][lane][(tt * NC + nc) * 4 + i];
     }
-    tc_bar_sync(1 + 2 * TC_STAGES, 32 * TC_KW);
-    if (warp != 0) return;
-    #pragma unroll
-    for (int w = 0; w < TC_KW - 1; w++)
-        #pragma unroll
-        for (int tt = 0; tt < 2; tt++)
-            #pragma unroll
-            for (int nc = 0; nc < NC; nc++)
-                #pragma unroll
-                for (int i = 0; i < 4; i++) acc[tt][nc][i] += red[w][lane][(tt * NC + nc) * 4 + i];
     #pragma unroll
     for (int nc = 0; nc < NC; nc++)
         #pragma unroll
@@ -1396,20 +1350,31 @@ static bool launch_moe_tc_typed(Engine* e, const MoeGemvArgs& a, int rows, int p
     (void)e; (void)a; (void)rows; (void)pairs;
     return false;
 #else
-    if (rows < 1 || rows > TC_MAX_ROWS || pairs > TC_MAX_PAIRS || a.order || a.k % TC_SPAN != 0 || a.n < 16 || (a.glu && a.n % 16 != 0) ||
-        (a.ldx & 3) != 0 || (reinterpret_cast<uintptr_t>(a.x) & 15) != 0 || (reinterpret_cast<uintptr_t>(a.w) & 15) != 0 ||
-        (reinterpret_cast<uintptr_t>(a.wScales) & 15) != 0) return false;
-    const dim3 grid(a.glu ? a.n / 16 : (a.n + 31) / 32, pairs);
-    if (rows <= 8)
+    // One row has no expert to share, and the CUDA-core kernels are faster there (RTX 5090).
+    if (rows < 2 || rows > TC_MAX_ROWS || pairs > TC_MAX_PAIRS || a.order || a.k % TC_CHUNK != 0 || a.k < 2 * TC_CHUNK ||
+        a.n < 16 || (a.glu && a.n % 16 != 0) || (a.ldx & 3) != 0 || (reinterpret_cast<uintptr_t>(a.x) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(a.w) & 15) != 0 || (reinterpret_cast<uintptr_t>(a.wScales) & 1) != 0) return false;
+    // k-warps: two chunks each, at most eight; the rest of the block's warps take more rows.
+    const int kw = a.k >= 16 * TC_CHUNK ? 8 : a.k >= 8 * TC_CHUNK ? 4 : 2;
+    const int rowsBlock = (TC_WARPS / kw) * (a.glu ? 16 : 32);
+    const dim3 grid((a.n + rowsBlock - 1) / rowsBlock, pairs);
+    auto go = [&](auto kwc)
     {
-        if (a.glu) launch(moe_tc_kernel<WT, true, 1>, grid, TC_THREADS, 0, e->stream, a);
-        else launch(moe_tc_kernel<WT, false, 1>, grid, TC_THREADS, 0, e->stream, a);
-    }
-    else
-    {
-        if (a.glu) launch(moe_tc_kernel<WT, true, 2>, grid, TC_THREADS, 0, e->stream, a);
-        else launch(moe_tc_kernel<WT, false, 2>, grid, TC_THREADS, 0, e->stream, a);
-    }
+        constexpr int KW = decltype(kwc)::value;
+        if (rows <= 8)
+        {
+            if (a.glu) launch(moe_tc_kernel<WT, true, 1, KW>, grid, TC_THREADS, 0, e->stream, a);
+            else launch(moe_tc_kernel<WT, false, 1, KW>, grid, TC_THREADS, 0, e->stream, a);
+        }
+        else
+        {
+            if (a.glu) launch(moe_tc_kernel<WT, true, 2, KW>, grid, TC_THREADS, 0, e->stream, a);
+            else launch(moe_tc_kernel<WT, false, 2, KW>, grid, TC_THREADS, 0, e->stream, a);
+        }
+    };
+    if (kw == 8) go(std::integral_constant<int, 8>{});
+    else if (kw == 4) go(std::integral_constant<int, 4>{});
+    else go(std::integral_constant<int, 2>{});
     return true;
 #endif
 }

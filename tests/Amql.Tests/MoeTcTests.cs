@@ -45,7 +45,7 @@ public class MoeTcTests(ITestOutputHelper output)
     private const int Nvfp4 = 2, Mxfp4 = 3, Silu = 1;
 
     [Theory]
-    [InlineData(Nvfp4, 1, false)]
+    [InlineData(Nvfp4, 2, false)]   // the fewest rows it takes
     [InlineData(Nvfp4, 5, false)]
     [InlineData(Nvfp4, 8, true)]
     [InlineData(Nvfp4, 12, false)]   // two column tiles
@@ -107,17 +107,16 @@ public class MoeTcTests(ITestOutputHelper output)
             var all = gpu.Run(x, idx, rows, topK, out _);
             foreach (int r in new[] { 0, 3, 7, 11 })
             {
-                var alone = gpu.Run(x.AsSpan(r * hidden, hidden).ToArray(), idx.AsSpan(r * topK, topK).ToArray(), 1, topK, out _);
+                // As the first of two-row windows with different second rows (one row alone
+                // takes the CUDA-core kernels).
+                float[] Two(int other) => gpu.Run([.. x.AsSpan(r * hidden, hidden), .. x.AsSpan(other * hidden, hidden)],
+                    [.. idx.AsSpan(r * topK, topK), .. idx.AsSpan(other * topK, topK)], 2, topK, out _);
+                var two = Two((r + 1) % rows);
+                var other = Two((r + 5) % rows);
                 for (int i = 0; i < topK * hidden; i++)
                 {
-                    Assert.Equal(BitConverter.SingleToInt32Bits(all[r * topK * hidden + i]), BitConverter.SingleToInt32Bits(alone[i]));
-                }
-                // And as the first of a two-row window.
-                var two = gpu.Run([.. x.AsSpan(r * hidden, hidden), .. x.AsSpan(((r + 1) % rows) * hidden, hidden)],
-                    [.. idx.AsSpan(r * topK, topK), .. idx.AsSpan(((r + 1) % rows) * topK, topK)], 2, topK, out _);
-                for (int i = 0; i < topK * hidden; i++)
-                {
-                    Assert.Equal(BitConverter.SingleToInt32Bits(alone[i]), BitConverter.SingleToInt32Bits(two[i]));
+                    Assert.Equal(BitConverter.SingleToInt32Bits(all[r * topK * hidden + i]), BitConverter.SingleToInt32Bits(two[i]));
+                    Assert.Equal(BitConverter.SingleToInt32Bits(two[i]), BitConverter.SingleToInt32Bits(other[i]));
                 }
             }
         }
