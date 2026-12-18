@@ -59,6 +59,12 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     private readonly double[][] _ring;
     private readonly double[] _first;
     private readonly float[] _outputs;
+    // A program with a table of offers has tens of thousands of outputs and says nothing at
+    // nearly every token. While no output lane differs from rest the outputs are those of rest,
+    // read once and kept, and if none of them is set the verdict is silence without a look.
+    private readonly bool[] _isOutput;
+    private bool _outputTouched, _outputsAtRest, _restSilent;
+    private float[]? _restOutputs;
     private readonly List<(int Lane, double Value)> _delta = new();
     private int _position;
     private readonly EntailRepeat _repeat;
@@ -92,6 +98,11 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         }
         _first = new double[plan.Lanes];
         _outputs = new float[plan.Manifest.Outputs.Count];
+        _isOutput = new bool[plan.Lanes];
+        foreach (int lane in plan.Outputs)
+        {
+            _isOutput[lane] = true;
+        }
         _phrase = new (int, int)[_ring.Length];
     }
 
@@ -203,6 +214,7 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     {
         var x = _ring[_position % _ring.Length];
         Array.Clear(x);
+        _outputTouched = !_changesOnly;
         if (++_step == int.MaxValue)
         {
             Array.Clear(_laneStep);
@@ -340,9 +352,31 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         _position++;
         _furthest = Math.Max(_furthest, _position);
 
-        for (int i = 0; i < _outputs.Length; i++)
+        bool quiet = !_outputTouched && _restOutputs is not null;
+        if (quiet)
         {
-            _outputs[i] = (float)x[_plan.Outputs[i]];
+            if (!_outputsAtRest)
+            {
+                _restOutputs!.CopyTo(_outputs, 0);
+                _outputsAtRest = true;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < _outputs.Length; i++)
+            {
+                _outputs[i] = (float)x[_plan.Outputs[i]];
+            }
+            _outputsAtRest = !_outputTouched;
+            if (!_outputTouched)
+            {
+                _restOutputs = (float[])_outputs.Clone();
+                _restSilent = true;
+                foreach (float o in _outputs)
+                {
+                    _restSilent &= o <= 0.5f;
+                }
+            }
         }
 
         // A phrase under way says its next token, whatever else the program would say, for as
@@ -361,6 +395,10 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             }
         }
 
+        if (quiet && _restSilent)
+        {
+            return EntailVerdict.Silence;
+        }
         var verdict = EntailVerdict.Read(_plan.Manifest, _outputs);
         // The first emit that fires is what is said (as in EntailVerdict.Read); a phrase begins there.
         foreach (var o in _plan.Manifest.Outputs)
@@ -410,6 +448,7 @@ public sealed class EntailSparseAdapter : IEntailAdapter
             return;
         }
         _laneStep[lane] = _step;
+        _outputTouched |= _isOutput[lane];
         foreach (var (s, i) in _plan.Readers[lane])
         {
             int neuron = _plan.FirstNeuron[s] + i;

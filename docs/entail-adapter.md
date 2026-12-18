@@ -72,7 +72,10 @@ meaningless token gives after a row of zeros (found once, at load). The rest add
 at rest without being run, and the row comes out bit for bit as if every neuron had run. What a
 program costs therefore follows what it is doing, not its size: on 4,661 tokens of mixed prose
 and code a 16,866-neuron program ran 655 neurons a token (0.039 ms; 0.229 ms run whole), and a
-10,310-neuron one that reads truth tables ran none.
+10,310-neuron one that reads truth tables ran none. The outputs are read the same way: while no
+output lane differs from rest they are those of rest, so a program with a table of 23,000
+offers says nothing at a prose token without looking at one of them (0.083 ms a token before,
+0.010 after).
 
 ```bash
 amql-cli entail time --tokenizer <container> --adapter adapters/dates,adapters/bases --text sample.txt
