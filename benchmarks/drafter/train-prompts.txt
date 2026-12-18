@@ -1,0 +1,535 @@
+What should I pack for a week of hiking in Scotland?
+What are common misconceptions about why ice floats?
+Write a function that computes the Levenshtein distance between two strings in JavaScript, with a few unit tests.
+Implement a producer-consumer example with cancellation in Haskell and analyse its time complexity.
+What is 247 times 98?
+In PHP, implement a debounce helper. Explain the design briefly.
+Write a regular expression that matches time in 24-hour format, and explain it.
+Write a short story about a museum after closing time.
+Implement a function that detects a cycle in a directed graph in F# and analyse its time complexity.
+Design a REST API for an issue tracker: list the endpoints.
+Describe a long-distance runner in vivid detail.
+Write a diary entry from the point of view of a city that runs on clockwork.
+Implement a function that pretty-prints a JSON document in C and analyse its time complexity.
+What are common misconceptions about what the central limit theorem says?
+Find the greatest common divisor of 263 and 89.
+Is 206 a prime number? Explain.
+Write Java code for a function that validates an IBAN checksum.
+Describe a power cut in a big city in vivid detail.
+Write SQL tables for a hotel booking system, with foreign keys.
+Show me idiomatic PowerShell for a ring buffer, and point out one edge case.
+Explain how a CPU cache works, then give a real-world example.
+Explain how compound interest works.
+Compute 418 plus 77 minus 341.
+Summarise what entropy means in thermodynamics in five bullet points.
+Explain what a mortgage is.
+Write a poem about an old bookshop.
+Write a polite email declining a meeting invitation.
+Write a JSON schema for an issue tracker.
+Describe a detective who cannot read in vivid detail.
+Write a dialogue between two characters about a garden in winter.
+Find the greatest common divisor of 619 and 13.
+Describe a robot learning to paint in vivid detail.
+What is 524 times 65?
+Write Haskell code for a function that deduplicates records by a key while keeping order.
+Write a 200-word scene about a museum after closing time, in the present tense.
+Write a 200-word scene about a garden in winter, in the present tense.
+What are common misconceptions about why the sky is blue?
+Write a function that checks whether parentheses are balanced in Java, with a few unit tests.
+Summarise why ice floats in five bullet points.
+Write a 200-word scene about a long-distance runner, in the present tense.
+Write a function that deduplicates records by a key while keeping order in F#, with a few unit tests.
+Write a function that merges two sorted lists into one sorted list in Python, with a few unit tests.
+Write Rust code for a producer-consumer example with cancellation.
+Summarise the plot of Romeo and Juliet.
+Summarise the causes of the First World War in five bullet points.
+Describe an old bookshop in vivid detail.
+Write a short story about a city that runs on clockwork.
+Write a diary entry from the point of view of a detective who cannot read.
+Convert 171 degrees Celsius to Fahrenheit.
+A train travels 181 km in 90 hours. What is its average speed?
+Show me idiomatic C for Dijkstra's shortest path on an adjacency list, and point out one edge case.
+Show me idiomatic Java for a command-line tool that counts lines, words and characters in files, and point out one edge case.
+Write Go code for a function that converts Roman numerals to integers and back.
+Implement a function that splits a sentence into words keeping contractions in Haskell and analyse its time complexity.
+Explain what machine learning overfitting is.
+Write a function that detects a cycle in a directed graph in Haskell, with a few unit tests.
+Describe a letter that arrives fifty years late in vivid detail.
+Convert 715 degrees Celsius to Fahrenheit.
+In F#, implement a function that generates all permutations of a list. Explain the design briefly.
+A shop sells pens at 84 pence each. How much do 388 pens cost in pounds?
+Write a poem about two rival inventors.
+How do I keep a remote team motivated?
+Show me idiomatic C++ for a function that flattens a nested list or array, and point out one edge case.
+Convert 957 degrees Celsius to Fahrenheit.
+Write a limerick about the last tree on an island.
+Write a diary entry from the point of view of a letter that arrives fifty years late.
+A shop sells pens at 72 pence each. How much do 958 pens cost in pounds?
+How do I make fresh pasta?
+Is 957 a prime number? Explain.
+What is the area of a circle with radius 31 cm?
+What is 708 times 32?
+A train travels 155 km in 43 hours. What is its average speed?
+Summarise how tides work in five bullet points.
+Show me idiomatic F# for a command-line tool that counts lines, words and characters in files, and point out one edge case.
+Write a poem about a family recipe.
+Implement a function that parses a CSV line with quoted fields in JavaScript and analyse its time complexity.
+Write a tiny template engine that replaces {{name}} placeholders in JavaScript, with a few unit tests.
+Find the bug in this SQL code and fix it:\n\nSELECT customer_id, COUNT(*) FROM orders WHERE status = 'shipped' GROUP BY customer_id HAVING COUNT(*) > 5 ORDER BY 2;
+Factorise 616.
+Solve for x: 703x + 36 = 315.
+What are common misconceptions about how an electric motor works?
+Write Ruby code for a function that converts Roman numerals to integers and back.
+Write Ruby code for a function that formats a byte count as a human-readable size.
+Write the opening paragraph of a novel about a chess tournament.
+Explain what this Rust snippet does and suggest an improvement:\n\nfn first_word(s: &String) -> &str {\n    let bytes = s.as_bytes();\n    for (i, &item) in bytes.iter().enumerate() {\n        if item == b' ' { return &s[0..i]; }\n    }\n    &s[..]\n}
+Find the bug in this Rust code and fix it:\n\nfn first_word(s: &String) -> &str {\n    let bytes = s.as_bytes();\n    for (i, &item) in bytes.iter().enumerate() {\n        if item == b' ' { return &s[0..i]; }\n    }\n    &s[..]\n}
+Write the opening paragraph of a novel about a family recipe.
+If a recipe for 81 people needs 52 grams of flour, how much is needed for 113 people?
+What is the sum of the integers from 1 to 861?
+Find the bug in this Go code and fix it:\n\nfunc Reverse(s string) string {\n	b := []byte(s)\n	for i := 0; i < len(b)/2; i++ {\n		b[i], b[len(b)-i] = b[len(b)-i], b[i]\n	}\n	return string(b)\n}
+In Rust, implement a function that computes a moving average over a stream. Explain the design briefly.
+Write a function that detects a cycle in a directed graph in Swift, with a few unit tests.
+Write Ruby code for a memoised Fibonacci with big integers.
+Show me idiomatic Scala for a function that chunks a list into batches of n, and point out one edge case.
+Explain what a database index does.
+Solve for x: 343x + 62 = 9.
+Show me idiomatic Ruby for a function that deduplicates records by a key while keeping order, and point out one edge case.
+Implement Dijkstra's shortest path on an adjacency list in C# and analyse its time complexity.
+Write a dialogue between two characters about a bakery at dawn.
+Find the bug in this Python code and fix it:\n\ndef avg(xs):\n    total = 0\n    for x in xs:\n        total += x\n    return total / len(xs)
+Show me idiomatic Haskell for a unit-tested FizzBuzz variant with configurable rules, and point out one edge case.
+Write JavaScript code for a simple state machine for a traffic light.
+Give a concise technical explanation of why bread rises.
+Convert 421 degrees Celsius to Fahrenheit.
+How do I care for a houseplant that is losing leaves?
+Write the opening paragraph of a novel about a robot learning to paint.
+If a recipe for 68 people needs 845 grams of flour, how much is needed for 60 people?
+What are common misconceptions about how photosynthesis works?
+How do I change a flat tyre on a bicycle?
+Explain how a bill becomes law in the UK.
+Summarise how garbage collection works in managed languages in five bullet points.
+Solve for x: 158x + 8 = 273.
+Implement a function that splits a sentence into words keeping contractions in Scala and analyse its time complexity.
+Write Rust code for a matrix multiplication routine with dimension checks.
+Write a Dockerfile for a Node.js web app.
+Write a dialogue between two characters about a letter that arrives fifty years late.
+Show me idiomatic C for a function that diffs two lists and reports additions and removals, and point out one edge case.
+Solve for x: 525x + 9 = 142.
+Show me idiomatic PowerShell for a trie with insert, search and prefix search, and point out one edge case.
+Write SQL code for a small HTTP client that retries with exponential backoff.
+Write SQL tables for a gym membership system, with foreign keys.
+Explain what this C# snippet does and suggest an improvement:\n\npublic static int Sum(List<int> xs) {\n    int s = 0;\n    for (int i = 0; i <= xs.Count; i++) s += xs[i];\n    return s;\n}
+Implement a trie with insert, search and prefix search in SQL and analyse its time complexity.
+Write a limerick about a chess tournament.
+Implement a function that reads a config file of key=value lines in Java and analyse its time complexity.
+Write a complaint letter about a delayed train.
+Write a short story about a garden in winter.
+Write the opening paragraph of a novel about a train journey across mountains.
+Implement a producer-consumer example with cancellation in TypeScript and analyse its time complexity.
+Write a poem about a chess tournament.
+In Java, implement a function that chunks a list into batches of n. Explain the design briefly.
+Solve for x: 640x + 65 = 20.
+Write Rust code for a function that deduplicates records by a key while keeping order.
+Write a small HTTP client that retries with exponential backoff in Bash, with a few unit tests.
+Write C++ code for a function that computes a moving average over a stream.
+Show me idiomatic PowerShell for a memoised Fibonacci with big integers, and point out one edge case.
+Show me idiomatic Kotlin for Dijkstra's shortest path on an adjacency list, and point out one edge case.
+What is 88 percent of 37?
+Write a diary entry from the point of view of two rival inventors.
+Write Lua code for a function that detects a cycle in a directed graph.
+Write a function that computes the Levenshtein distance between two strings in TypeScript, with a few unit tests.
+Write a poem about a storm at sea.
+How do I learn to touch type?
+Write Java code for a unit-tested FizzBuzz variant with configurable rules.
+Explain how solar panels generate electricity.
+Describe a bakery at dawn in vivid detail.
+Implement a matrix multiplication routine with dimension checks in Kotlin and analyse its time complexity.
+In C++, implement an LRU cache with a fixed capacity. Explain the design briefly.
+Explain what Big-O notation means, then give a real-world example.
+How do I plan a week of healthy meals on a budget?
+Write a limerick about a lost dog finding its way home.
+Write a short story about a robot learning to paint.
+Write a 200-word scene about a lost dog finding its way home, in the present tense.
+Show me idiomatic PowerShell for a producer-consumer example with cancellation, and point out one edge case.
+Write TypeScript code for a function that converts Roman numerals to integers and back.
+Show me idiomatic Java for a rate limiter using the token bucket algorithm, and point out one edge case.
+Summarise how noise-cancelling headphones work in five bullet points.
+Write Kotlin code for a function that validates an email address without a regex library.
+In F#, implement a function that parses a CSV line with quoted fields. Explain the design briefly.
+How do I negotiate a pay rise?
+Show me idiomatic F# for a function that chunks a list into batches of n, and point out one edge case.
+Write C++ code for Dijkstra's shortest path on an adjacency list.
+In Swift, implement a function that deduplicates records by a key while keeping order. Explain the design briefly.
+Explain how the heart pumps blood, then give a real-world example.
+Write a function that flattens a nested list or array in Bash, with a few unit tests.
+Describe the first day at a new school in vivid detail.
+Compute 168 plus 78 minus 312.
+Write Kotlin code for a word frequency counter that ignores case and punctuation.
+Write a tiny template engine that replaces {{name}} placeholders in PHP, with a few unit tests.
+Create a Markdown table comparing laptops for students.
+In Scala, implement a function that reads a config file of key=value lines. Explain the design briefly.
+Write a ring buffer in Swift, with a few unit tests.
+Implement a function that validates an email address without a regex library in Lua and analyse its time complexity.
+Write a short story about a power cut in a big city.
+Explain how antibiotics resistance develops, then give a real-world example.
+What is 728 times 21?
+How do I organise a small conference?
+Is 929 a prime number? Explain.
+What are common misconceptions about the basics of supply and demand?
+Show me idiomatic C# for a function that deduplicates records by a key while keeping order, and point out one edge case.
+What is the sum of the integers from 1 to 281?
+What are common misconceptions about how DNS resolves a domain name?
+Find the bug in this JavaScript code and fix it:\n\nfunction last(arr) {\n  return arr[arr.length];\n}
+Implement a function that generates all permutations of a list in TypeScript and analyse its time complexity.
+Solve for x: 640x + 65 = 178.
+Create a Markdown table comparing four project management methods.
+Compute 99 plus 41 minus 268.
+Write Haskell code for a rate limiter using the token bucket algorithm.
+Explain how an electric motor works.
+Show me idiomatic SQL for a min-heap priority queue, and point out one edge case.
+Write SQL tables for a to-do app with tags, with foreign keys.
+Show me idiomatic Go for a function that parses a CSV line with quoted fields, and point out one edge case.
+Design a REST API for a music playlist service: list the endpoints.
+Show me idiomatic Kotlin for a small HTTP client that retries with exponential backoff, and point out one edge case.
+Write a debounce helper in Swift, with a few unit tests.
+A train travels 406 km in 58 hours. What is its average speed?
+What are the pros and cons of working from home?
+Write a diary entry from the point of view of a garden in winter.
+Explain how a refrigerator moves heat, then give a real-world example.
+Write a dialogue between two characters about the first day at a new school.
+Find the greatest common divisor of 780 and 45.
+Implement a function that formats a byte count as a human-readable size in Haskell and analyse its time complexity.
+Explain how tides work.
+Write a GitHub Actions workflow that runs the tests on every pull request.
+Explain how a transistor works.
+Write a JSON schema for a to-do app with tags.
+In Bash, implement a function that converts Roman numerals to integers and back. Explain the design briefly.
+Explain how a jet engine works to a ten-year-old.
+Explain how photosynthesis works, then give a real-world example.
+Write a short bio for a software engineer's conference talk.
+Describe a migrating flock of geese in vivid detail.
+What is 623 percent of 89?
+Is 999 a prime number? Explain.
+Give a concise technical explanation of how GPS determines position.
+Describe two rival inventors in vivid detail.
+Write a GitHub Actions workflow that lints Python code.
+Write the opening paragraph of a novel about a market in a desert town.
+Summarise how a CPU cache works in five bullet points.
+Explain what entropy means in thermodynamics.
+Show me idiomatic SQL for a function that formats a byte count as a human-readable size, and point out one edge case.
+Explain the basics of supply and demand to a ten-year-old.
+Explain why bread rises to a ten-year-old.
+Write a poem about a scientist who discovers a new colour.
+Show me idiomatic C for a min-heap priority queue, and point out one edge case.
+Write a short story about the first day at a new school.
+In Go, implement a simple event bus with subscribe and publish. Explain the design briefly.
+In SQL, implement Dijkstra's shortest path on an adjacency list. Explain the design briefly.
+Factorise 661.
+Implement a function that computes a moving average over a stream in PowerShell and analyse its time complexity.
+What is a good way to start a conversation at a networking event?
+Write a 200-word scene about a scientist who discovers a new colour, in the present tense.
+Factorise 466.
+Recommend a few board games for four players.
+Write C++ code for a function that reads a config file of key=value lines.
+Write a short story about a migrating flock of geese.
+A train travels 15 km in 34 hours. What is its average speed?
+Show me idiomatic C for a ring buffer, and point out one edge case.
+What are some good books for learning about history?
+Write a simple state machine for a traffic light in PHP, with a few unit tests.
+Implement a small HTTP client that retries with exponential backoff in JavaScript and analyse its time complexity.
+Write a diary entry from the point of view of an astronaut's first night in orbit.
+In SQL, implement a function that merges two sorted lists into one sorted list. Explain the design briefly.
+Write a tiny template engine that replaces {{name}} placeholders in PowerShell, with a few unit tests.
+Show me idiomatic Go for a small HTTP client that retries with exponential backoff, and point out one edge case.
+How do I write a good commit message?
+Solve for x: 330x + 96 = 234.
+Factorise 238.
+In C#, implement a function that computes a moving average over a stream. Explain the design briefly.
+Write Scala code for a function that formats a byte count as a human-readable size.
+Write a thank-you note to a colleague who helped me.
+How do I train for a 10k run?
+In Go, implement a function that validates an email address without a regex library. Explain the design briefly.
+Write Go code for a unit-tested FizzBuzz variant with configurable rules.
+Write a limerick about a market in a desert town.
+Write a diary entry from the point of view of a museum after closing time.
+Write a diary entry from the point of view of a bakery at dawn.
+Summarise the difference between weather and climate in five bullet points.
+Write a diary entry from the point of view of a migrating flock of geese.
+How do I reduce my energy bills at home?
+Give me ideas for a ten-year-old's birthday party.
+In SQL, implement a function that checks whether parentheses are balanced. Explain the design briefly.
+Implement a simple state machine for a traffic light in F# and analyse its time complexity.
+Write a memoised Fibonacci with big integers in JavaScript, with a few unit tests.
+In C#, implement a producer-consumer example with cancellation. Explain the design briefly.
+Write the opening paragraph of a novel about a bakery at dawn.
+Write Lua code for a function that computes the Levenshtein distance between two strings.
+Summarise how public-key cryptography works in five bullet points.
+Explain what a black hole is.
+Write a short story about a scientist who discovers a new colour.
+What are common misconceptions about what inflation is and what causes it?
+Explain what a neural network is, then give a real-world example.
+Write a poem about the last tree on an island.
+Write a limerick about the first day at a new school.
+Compute 168 plus 72 minus 330.
+Write a 200-word scene about a village festival, in the present tense.
+Explain what this JavaScript snippet does and suggest an improvement:\n\nfunction last(arr) {\n  return arr[arr.length];\n}
+What is the area of a circle with radius 46 cm?
+In Lua, implement a small HTTP client that retries with exponential backoff. Explain the design briefly.
+Write Dijkstra's shortest path on an adjacency list in Bash, with a few unit tests.
+Write a unit-tested FizzBuzz variant with configurable rules in Swift, with a few unit tests.
+Implement a function that computes the Levenshtein distance between two strings in Go and analyse its time complexity.
+Implement a ring buffer in Python and analyse its time complexity.
+Compute 946 plus 59 minus 317.
+How do I set up a Python virtual environment?
+Draft a tweet announcing a new open-source release.
+Explain what the Doppler effect is to a ten-year-old.
+In Bash, implement a function that validates an IBAN checksum. Explain the design briefly.
+Write TypeScript code for a debounce helper.
+Write a 200-word scene about a chess tournament, in the present tense.
+Write a poem about a market in a desert town.
+Write Python code for a function that reads a config file of key=value lines.
+Explain what this Go snippet does and suggest an improvement:\n\nfunc Reverse(s string) string {\n	b := []byte(s)\n	for i := 0; i < len(b)/2; i++ {\n		b[i], b[len(b)-i] = b[len(b)-i], b[i]\n	}\n	return string(b)\n}
+Convert 611 degrees Celsius to Fahrenheit.
+Write a short story about a family recipe.
+What are common misconceptions about what Big-O notation means?
+Summarise what a neural network is in five bullet points.
+Show me idiomatic JavaScript for a unit-tested FizzBuzz variant with configurable rules, and point out one edge case.
+Write a poem about a train journey across mountains.
+In PowerShell, implement a function that generates all permutations of a list. Explain the design briefly.
+Find the bug in this C# code and fix it:\n\npublic static int Sum(List<int> xs) {\n    int s = 0;\n    for (int i = 0; i <= xs.Count; i++) s += xs[i];\n    return s;\n}
+A train travels 35 km in 41 hours. What is its average speed?
+Design a REST API for an online shop's orders: list the endpoints.
+Write a short story about a market in a desert town.
+In Python, implement Dijkstra's shortest path on an adjacency list. Explain the design briefly.
+Implement a function that checks whether parentheses are balanced in C# and analyse its time complexity.
+Describe a lighthouse keeper in vivid detail.
+Explain how a refrigerator moves heat.
+Write a function that chunks a list into batches of n in Go, with a few unit tests.
+How can I improve my sleep?
+Solve for x: 129x + 9 = 4.
+Write a short product description for a reusable water bottle.
+Implement a function that finds all anagrams of a word in a list in C and analyse its time complexity.
+Summarise how a jet engine works in five bullet points.
+Implement a simple state machine for a traffic light in C# and analyse its time complexity.
+What is the sum of the integers from 1 to 213?
+Write a function that diffs two lists and reports additions and removals in SQL, with a few unit tests.
+How do I make a sourdough starter?
+Explain what a hash table is, then give a real-world example.
+Write a short story about a long-distance runner.
+Write a poem about a lighthouse keeper.
+How do I start learning the guitar?
+In PHP, implement Dijkstra's shortest path on an adjacency list. Explain the design briefly.
+Implement a function that parses a CSV line with quoted fields in Kotlin and analyse its time complexity.
+Show me idiomatic C++ for a small HTTP client that retries with exponential backoff, and point out one edge case.
+Write a limerick about a robot learning to paint.
+Write a YAML configuration for a library lending system.
+Show me idiomatic PHP for a matrix multiplication routine with dimension checks, and point out one edge case.
+Give a concise technical explanation of how DNS resolves a domain name.
+Write Lua code for a unit-tested FizzBuzz variant with configurable rules.
+What is the sum of the integers from 1 to 764?
+Create a Markdown table comparing Python, Go and Rust for web services.
+Implement a small HTTP client that retries with exponential backoff in PowerShell and analyse its time complexity.
+Write a trie with insert, search and prefix search in Ruby, with a few unit tests.
+Implement a command-line tool that counts lines, words and characters in files in C++ and analyse its time complexity.
+Factorise 229.
+Design a REST API for a recipe collection: list the endpoints.
+Explain what inflation is and what causes it, then give a real-world example.
+Write a debounce helper in Ruby, with a few unit tests.
+Write a Dockerfile for a static site served by nginx.
+How do I choose between renting and buying a home?
+Give a concise technical explanation of how recursion works.
+Show me idiomatic Python for a function that detects a cycle in a directed graph, and point out one edge case.
+Give a concise technical explanation of what a black hole is.
+Implement a command-line tool that counts lines, words and characters in files in TypeScript and analyse its time complexity.
+Write a dialogue between two characters about two rival inventors.
+Show me idiomatic PHP for a function that computes the Levenshtein distance between two strings, and point out one edge case.
+What are common misconceptions about what a hash table is?
+Write a haiku about Monday mornings.
+Write a dialogue between two characters about a train journey across mountains.
+Is 614 a prime number? Explain.
+Write Swift code for a function that converts Roman numerals to integers and back.
+How do I debug a memory leak in a web application?
+In Bash, implement a function that chunks a list into batches of n. Explain the design briefly.
+Show me idiomatic PHP for a function that converts Roman numerals to integers and back, and point out one edge case.
+Write a regular expression that matches hexadecimal colour codes, and explain it.
+Implement a function that pretty-prints a JSON document in Rust and analyse its time complexity.
+What is 635 times 42?
+Write a JSON schema for a library lending system.
+How do I teach a child to ride a bike?
+Write a short story about an astronaut's first night in orbit.
+Write a Dockerfile for a Python Flask service.
+How do I clean a cast-iron pan?
+How should I prepare for a job interview?
+Show me idiomatic C++ for a tiny template engine that replaces {{name}} placeholders, and point out one edge case.
+Write Ruby code for a function that checks whether parentheses are balanced.
+A shop sells pens at 35 pence each. How much do 86 pens cost in pounds?
+In Java, implement a binary search tree with insert, delete and in-order traversal. Explain the design briefly.
+Describe a family recipe in vivid detail.
+Implement a function that checks whether parentheses are balanced in Scala and analyse its time complexity.
+What is 753 times 7?
+Explain why the seasons change, then give a real-world example.
+Implement a function that merges two sorted lists into one sorted list in Rust and analyse its time complexity.
+If a recipe for 74 people needs 700 grams of flour, how much is needed for 313 people?
+In TypeScript, implement a trie with insert, search and prefix search. Explain the design briefly.
+Write a function that diffs two lists and reports additions and removals in JavaScript, with a few unit tests.
+Give a concise technical explanation of what machine learning overfitting is.
+Write a function that detects a cycle in a directed graph in Kotlin, with a few unit tests.
+How do I back up my photos safely?
+Compute 299 plus 72 minus 162.
+How do I write a cover letter?
+Is 108 a prime number? Explain.
+In PHP, implement a function that splits a sentence into words keeping contractions. Explain the design briefly.
+What are common misconceptions about how earthquakes happen?
+Explain how GPS determines position.
+Describe an astronaut's first night in orbit in vivid detail.
+Write SQL tables for a fleet of delivery vans, with foreign keys.
+Write a function that chunks a list into batches of n in C#, with a few unit tests.
+Compute 676 plus 12 minus 365.
+Compute 786 plus 4 minus 330.
+Write SQL tables for an issue tracker, with foreign keys.
+Explain how noise-cancelling headphones work, then give a real-world example.
+Implement a function that detects a cycle in a directed graph in Scala and analyse its time complexity.
+Write a 200-word scene about a power cut in a big city, in the present tense.
+Explain how vaccines train the immune system.
+Write a diary entry from the point of view of a long-distance runner.
+Find the greatest common divisor of 787 and 3.
+Summarise how antibiotics resistance develops in five bullet points.
+Write a JSON schema for a gym membership system.
+Write a short story about a village festival.
+Explain how garbage collection works in managed languages.
+In Lua, implement a binary search tree with insert, delete and in-order traversal. Explain the design briefly.
+Summarise the difference between TCP and UDP in five bullet points.
+In F#, implement a function that formats a byte count as a human-readable size. Explain the design briefly.
+Write a limerick about a museum after closing time.
+In PHP, implement a function that merges two sorted lists into one sorted list. Explain the design briefly.
+Write a dialogue between two characters about a storm at sea.
+In Python, implement a word frequency counter that ignores case and punctuation. Explain the design briefly.
+If a recipe for 98 people needs 507 grams of flour, how much is needed for 211 people?
+Explain what this SQL snippet does and suggest an improvement:\n\nSELECT customer_id, COUNT(*) FROM orders WHERE status = 'shipped' GROUP BY customer_id HAVING COUNT(*) > 5 ORDER BY 2;
+Write Rust code for Dijkstra's shortest path on an adjacency list.
+Convert 295 degrees Celsius to Fahrenheit.
+Explain what this Python snippet does and suggest an improvement:\n\ndef avg(xs):\n    total = 0\n    for x in xs:\n        total += x\n    return total / len(xs)
+Solve for x: 745x + 11 = 370.
+Show me idiomatic TypeScript for a word frequency counter that ignores case and punctuation, and point out one edge case.
+Show me idiomatic Python for a function that validates an email address without a regex library, and point out one edge case.
+What is the sum of the integers from 1 to 639?
+Show me idiomatic JavaScript for a function that merges two sorted lists into one sorted list, and point out one edge case.
+Write a 200-word scene about a storm at sea, in the present tense.
+Explain the causes of the First World War to a ten-year-old.
+Write a YAML configuration for a recipe collection.
+A shop sells pens at 96 pence each. How much do 634 pens cost in pounds?
+Write a 200-word scene about an astronaut's first night in orbit, in the present tense.
+Write a limerick about a migrating flock of geese.
+What are common misconceptions about the difference between weather and climate?
+Translate 'Where is the train station?' into French, Spanish and German.
+Give a concise technical explanation of how solar panels generate electricity.
+Write a short story about a letter that arrives fifty years late.
+Implement a memoised Fibonacci with big integers in C and analyse its time complexity.
+Convert 119 degrees Celsius to Fahrenheit.
+Write a JSON schema for a music playlist service.
+Explain what the Doppler effect is.
+Write C++ code for a function that formats a byte count as a human-readable size.
+Summarise how a transistor works in five bullet points.
+Write C# code for a word frequency counter that ignores case and punctuation.
+Give a concise technical explanation of how earthquakes happen.
+In Scala, implement a ring buffer. Explain the design briefly.
+Show me idiomatic Rust for a ring buffer, and point out one edge case.
+Write a dialogue between two characters about a village festival.
+Factorise 773.
+Show me idiomatic Swift for a function that reads a config file of key=value lines, and point out one edge case.
+Write a rate limiter using the token bucket algorithm in Kotlin, with a few unit tests.
+What is the sum of the integers from 1 to 571?
+Show me idiomatic Lua for a min-heap priority queue, and point out one edge case.
+Convert 518 degrees Celsius to Fahrenheit.
+Write a short story about a storm at sea.
+A shop sells pens at 46 pence each. How much do 761 pens cost in pounds?
+What is the sum of the integers from 1 to 240?
+Write Kotlin code for a function that computes a moving average over a stream.
+If a recipe for 23 people needs 578 grams of flour, how much is needed for 250 people?
+Write a 200-word scene about the last tree on an island, in the present tense.
+Is 339 a prime number? Explain.
+Write a poem about a power cut in a big city.
+Write a YAML configuration for an online shop's orders.
+Show me idiomatic Bash for a simple event bus with subscribe and publish, and point out one edge case.
+In Haskell, implement a class that implements a thread-safe bounded queue. Explain the design briefly.
+Write a GitHub Actions workflow that builds and publishes a Docker image on a tag.
+Write a limerick about a lighthouse keeper.
+Show me idiomatic Bash for a binary search tree with insert, delete and in-order traversal, and point out one edge case.
+Write a dialogue between two characters about a lost dog finding its way home.
+Explain what a mortgage is to a ten-year-old.
+Find the greatest common divisor of 655 and 89.
+If a recipe for 49 people needs 835 grams of flour, how much is needed for 81 people?
+Can you suggest a name for a small coffee shop?
+Describe a city that runs on clockwork in vivid detail.
+Explain how vaccines train the immune system, then give a real-world example.
+Show me idiomatic Go for a debounce helper, and point out one edge case.
+Show me idiomatic Lua for a function that formats a byte count as a human-readable size, and point out one edge case.
+In Python, implement a min-heap priority queue. Explain the design briefly.
+Explain why the sky is blue to a ten-year-old.
+Write a dialogue between two characters about a scientist who discovers a new colour.
+What is the area of a circle with radius 69 cm?
+What are the main differences between British and American English?
+Explain why the seasons change to a ten-year-old.
+Design a REST API for a school timetable: list the endpoints.
+Solve for x: 178x + 6 = 275.
+Write a Dockerfile for a .NET 8 API.
+Write a regular expression that matches US phone numbers, and explain it.
+Explain the difference between TCP and UDP.
+Explain how public-key cryptography works.
+Implement a function that splits a sentence into words keeping contractions in Bash and analyse its time complexity.
+Give a concise technical explanation of what a database index does.
+Write Scala code for a function that finds all anagrams of a word in a list.
+In SQL, implement a simple event bus with subscribe and publish. Explain the design briefly.
+Help me write a toast for my sister's wedding.
+What is the sum of the integers from 1 to 453?
+Implement a simple event bus with subscribe and publish in Scala and analyse its time complexity.
+What is the area of a circle with radius 59 cm?
+What is 565 percent of 41?
+How do I make a simple budget spreadsheet?
+In Haskell, implement a debounce helper. Explain the design briefly.
+Write Rust code for a function that validates an email address without a regex library.
+Write a regular expression that matches IPv4 addresses, and explain it.
+Write the opening paragraph of a novel about the last tree on an island.
+In C#, implement a function that converts Roman numerals to integers and back. Explain the design briefly.
+Convert 556 degrees Celsius to Fahrenheit.
+Write a poem about a village festival.
+What are common misconceptions about how a bill becomes law in the UK?
+In Ruby, implement a simple event bus with subscribe and publish. Explain the design briefly.
+What are common misconceptions about how compound interest works?
+Describe a lost dog finding its way home in vivid detail.
+Write a 200-word scene about a detective who cannot read, in the present tense.
+Show me idiomatic Swift for a word frequency counter that ignores case and punctuation, and point out one edge case.
+Write a diary entry from the point of view of a lighthouse keeper.
+A shop sells pens at 94 pence each. How much do 33 pens cost in pounds?
+Write a dialogue between two characters about a detective who cannot read.
+What is the sum of the integers from 1 to 419?
+Write a rate limiter using the token bucket algorithm in Swift, with a few unit tests.
+Give a concise technical explanation of how the heart pumps blood.
+I feel stuck in my career. Any advice?
+Compare cats and dogs as pets.
+Show me idiomatic Lua for a simple event bus with subscribe and publish, and point out one edge case.
+Implement a function that splits a sentence into words keeping contractions in C and analyse its time complexity.
+Factorise 899.
+Write a YAML configuration for a hotel booking system.
+Explain the water cycle, then give a real-world example.
+Write a short story about a train journey across mountains.
+A train travels 37 km in 12 hours. What is its average speed?
+Write Java code for a function that computes the Levenshtein distance between two strings.
+Write PowerShell code for a function that validates an IBAN checksum.
+Give a concise technical explanation of the water cycle.
+Show me idiomatic Ruby for a function that splits a sentence into words keeping contractions, and point out one edge case.
+Write a short story about an old bookshop.
+Write C code for an LRU cache with a fixed capacity.
+Show me idiomatic F# for a function that computes a moving average over a stream, and point out one edge case.
+Write TypeScript code for a function that checks whether parentheses are balanced.
+Write a 200-word scene about an old bookshop, in the present tense.
+Explain what the central limit theorem says.
+If a recipe for 21 people needs 501 grams of flour, how much is needed for 228 people?
+If a recipe for 18 people needs 861 grams of flour, how much is needed for 83 people?
+Convert 593 degrees Celsius to Fahrenheit.
+Explain how recursion works to a ten-year-old.
+Write the opening paragraph of a novel about a city that runs on clockwork.
+If a recipe for 77 people needs 246 grams of flour, how much is needed for 294 people?
+Show me idiomatic Python for a function that validates an IBAN checksum, and point out one edge case.
+How do I set up SSH keys for GitHub?
