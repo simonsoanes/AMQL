@@ -32,7 +32,7 @@ internal static partial class Program
         Directory.CreateDirectory(outDir);
         string dataPath = Path.Combine(outDir, "data.bin"), indexPath = Path.Combine(outDir, "index.json");
         var index = append && File.Exists(indexPath)
-            ? JsonSerializer.Deserialize<BlockDataIndex>(File.ReadAllText(indexPath)) ?? throw new CliException($"'{indexPath}' is not a block-data index")
+            ? JsonSerializer.Deserialize<BlockDataIndex>(File.ReadAllText(indexPath), BlockDataIndex.Json) ?? throw new CliException($"'{indexPath}' is not a block-data index")
             : new BlockDataIndex();
         if (!append && File.Exists(dataPath))
         {
