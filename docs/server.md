@@ -921,7 +921,12 @@ prefills only the rest.
   gives the memory back. The reserve defaults to a quarter of the memory free once the model loaded, at least
   1 GiB and at most 4 GiB. A fixed 4 GiB kept nothing for Qwen4-35B-A3B on a 32 GB card, which has about 2 GB
   free after loading, so every turn read its whole conversation again. A request that needs more memory than
-  is free still evicts kept prefixes first. A kept sequence also drops its verify snapshots (several copies of
+  is free still evicts kept prefixes first. The reserve is for replies that are running: with none running on
+  any model of the server, nothing leaves for it, and when a reply starts, what is kept beside its own
+  sequence gives the reserve back before its prompt is read. Before that, one long conversation that took the
+  free memory below the reserve was released after every reply and read again from its first token on the
+  next turn (an agent session past about 185,000 tokens on that card spent most of each turn doing so),
+  though the turn needs the same memory either way. A kept sequence also drops its verify snapshots (several copies of
   every Gated DeltaNet layer's state, most of a hybrid model's sequence) until it generates again.
 
   Time to first token for Qwen4-35B-A3B (NVFP4 GPTQ) on an RTX 5090, streaming, before and after that change:

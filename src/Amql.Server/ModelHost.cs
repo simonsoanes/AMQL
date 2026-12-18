@@ -2422,6 +2422,8 @@ internal sealed partial class BatchScheduler : IDisposable
     private GpuSequence? _priorSeq;
     private KvPaging _paging = KvPaging.Defaults;
     private readonly long _freeAfterLoad;   // device memory free once the model was on it (auto reserve)
+    // Replies holding a sequence, over every model of the process: the active work the reserve is kept for.
+    private static int s_working;
     private KvPageStore? _store;
     private Action<string>? _log;
     private long _lastHousekeep;
@@ -3356,6 +3358,7 @@ internal sealed partial class BatchScheduler : IDisposable
                 _held.Remove(seq!);
                 return seq!;
             });
+            Interlocked.Increment(ref s_working);
             if (paged is { } unused && _store is { } store)
             {
                 // A kept sequence went further: the state read from disk goes back.
@@ -3380,6 +3383,8 @@ internal sealed partial class BatchScheduler : IDisposable
             long a0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var seqNow = job.Seq;
             KeepHiddenFor(job);
+            // This reply is active work now: what is kept beside it gives the reserve back before its prompt is read.
+            TrimToBudget();
             Reserve(seqNow, prompt.Length + 1, plannedLength);
             seqNow.Images = Spans(job.Run, reused);
             return new Admission(job, prompt, mark, reused, fromDisk, plannedLength, prior, a0);
@@ -3552,6 +3557,7 @@ internal sealed partial class BatchScheduler : IDisposable
         if (job.Seq is { } seq)
         {
             job.Seq = null;
+            Interlocked.Decrement(ref s_working);
             Return(seq);
         }
         ReturnWithout(job);
@@ -3613,7 +3619,10 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Releases the least recently used kept sequences until the rest fit the budget:
     /// a hard cap when one is set, and — dynamically — while the device's free memory is below
     /// the reserve active work needs. With no hard cap the cache grows into free memory (a
-    /// server with room keeps more prompts warm) and gives it back as active work takes it.</summary>
+    /// server with room keeps more prompts warm) and gives it back as active work takes it.
+    /// The reserve is for active work, so with no reply running on any model nothing leaves for
+    /// it: a long conversation that fills the device stays for its next turn, which takes the
+    /// same memory whether it finds the sequence or reads the conversation again.</summary>
     private void TrimToBudget()
     {
         if (_free.Count == 0)
@@ -3626,7 +3635,8 @@ internal sealed partial class BatchScheduler : IDisposable
         bool gpu = CudaShim.Enabled;
         long free = gpu ? GpuEngine.DeviceMemory().Free : long.MaxValue;
         long reserve = _paging.ReserveFor(_freeAfterLoad);
-        while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && free < reserve)))
+        int working = Volatile.Read(ref s_working);
+        while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && KvPaging.GivesBack(free, reserve, working))))
         {
             var oldest = _free[0];
             long bytes = _engine.DeviceBytes(oldest);

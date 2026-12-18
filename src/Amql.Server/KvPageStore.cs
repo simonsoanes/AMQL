@@ -35,6 +35,11 @@ public sealed record KvPaging
     public long ReserveFor(long freeAfterLoad) =>
         GpuReserveBytes >= 0 ? GpuReserveBytes : Math.Clamp(Math.Max(0, freeAfterLoad) / 4, 1L << 30, 4L << 30);
 
+    /// <summary>Whether kept sequences leave for the reserve: free memory is below it and a reply is
+    /// running (on any model of the process). With none running nothing needs the memory, and the
+    /// next turn of a kept conversation needs no more with its sequence than without.</summary>
+    public static bool GivesBack(long free, long reserve, int working) => working > 0 && free < reserve;
+
     /// <summary>The disk tier's folder for this model, or null with the disk tier off.</summary>
     public string? DiskDir { get; init; }
 

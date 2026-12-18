@@ -301,4 +301,15 @@ public class KvPagingTests
             (KvPaging.DiskRoot, KvPaging.DiskEnabled) = saved;
         }
     }
+
+    /// <summary>The reserve is for replies that are running: with none, a kept conversation that fills the
+    /// device stays for its next turn instead of being read again from its first token.</summary>
+    [Fact]
+    public void Kept_Sequences_Leave_For_The_Reserve_Only_While_A_Reply_Runs()
+    {
+        const long GiB = 1L << 30;
+        Assert.False(KvPaging.GivesBack(free: GiB / 2, reserve: GiB, working: 0));
+        Assert.True(KvPaging.GivesBack(free: GiB / 2, reserve: GiB, working: 1));
+        Assert.False(KvPaging.GivesBack(free: 2 * GiB, reserve: GiB, working: 3));
+    }
 }
