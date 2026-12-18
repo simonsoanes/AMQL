@@ -1,0 +1,1108 @@
+program brackets
+
+# A string of brackets, read by a stack machine, and what a question may ask
+# of it.
+#
+#   Is this bracket string correctly balanced and nested? ([{}])[(])   -> No
+#   What is the maximum nesting depth of {[()()]}[]?                   -> 3
+#   Which closing brackets must be appended to {[(()[ to balance it?   -> ])]}
+#
+# The string is a run of ( ) [ ] { }: tokens that are nothing but brackets,
+# with blanks between them if there are any. A tokenizer joins brackets as it
+# likes (`((`, `)]}`, `}).`), so the table of bracket tokens is written by
+# make_bracket_tokens.py from the tokenizers the program is to run beside, each
+# token with its brackets in order, and the machine takes up to K steps a
+# token. A step pushes an opening bracket's kind on a stack or pops it for the
+# closing bracket of the same kind; a closing bracket that finds the stack
+# empty or another kind on top is an error. The stack is DEPTH deep; a string
+# nested deeper is not judged at all.
+#
+# When a run of MINB brackets or more ends, what the machine found is kept: no
+# error and an empty stack (balanced), the deepest the stack was, and the
+# stack itself, which read from the top is the brackets still to be closed.
+# The question's words say which of the three is wanted. A question that
+# turns the sense round (`unbalanced`, `invalid`, `mismatched`, `not`) is left
+# to the model, and so is a text with two strings in it.
+#
+# Beside a model the answer is preferred, not said: Yes or No, the depth, or
+# the closing brackets one after another, at the start of a reply and where a
+# reply comes to its verdict after working (after a bold mark, a colon or a
+# new line). The model's own tokens are read back: closing brackets it writes
+# by itself count if they are the right ones, and anything else withdraws the
+# offer until the next place an answer may start.
+
+const K        = 5         # brackets in one token at most
+const DEPTH    = 48        # the deepest nesting followed
+const CD       = 16        # the most brackets left open that are closed for the model
+const MINB     = 4         # the shortest string taken
+const KEY      = 12        # tokens from `depth` to its number
+const ASK_V    = 0.002     # the least the model must think of Yes or No where a verdict may stand
+const ASK_W    = 0.03      # and of `not` or `balanced` after a bold mark
+const ASK_NEAR = 0.001     # and of the depth's first digit at the start of a reply
+const ASK_FAR  = 0.005     # and after the depth was named in the reply
+const ASK_ON   = 0.002     # and of each digit after the first
+const ASK_CS   = 0.01      # and of the first closing bracket at the start of a reply
+const ASK_CM   = 0.05      # and later in it, where the reply may be naming a bracket of the string instead
+const ASK_CO   = 0.001     # and of each closing bracket after it
+const ASK_C2   = 0.2       # and of two closing brackets in one token
+const ASK_CF   = 0.000001  # and of each closing bracket after the first where they open the reply: the answer has begun
+const ASK_MAX  = 0.0003    # and of the depth's first digit after the reply names the deepest or the maximum
+const SAY      = 0         # 1: say the answer outright (with no model beside it, as in `entail run`)
+
+# ─── 1. Tokens ──────────────────────────────────────────────────────────────
+# o[j], c[j]: the token's j-th bracket opens, closes. to[j], tc[j]: its kind
+# (1 round, 2 square, 3 curly) on the side it is on. bn: how many brackets.
+# bEnd: something that is no bracket follows them in the same token.
+
+state isB, bEnd, bn, o[K + 1], c[K + 1], to[K + 1], tc[K + 1]
+
+# >>> bracket tokens
+token "(" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token ")" means isB = 1, bn = 1, c[1] = 1, tc[1] = 1
+token "[" means isB = 1, bn = 1, o[1] = 1, to[1] = 2
+token "]" means isB = 1, bn = 1, c[1] = 1, tc[1] = 2
+token "\{" means isB = 1, bn = 1, o[1] = 1, to[1] = 3
+token "}" means isB = 1, bn = 1, c[1] = 1, tc[1] = 3
+token " (" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token " )" means isB = 1, bn = 1, c[1] = 1, tc[1] = 1
+token " [" means isB = 1, bn = 1, o[1] = 1, to[1] = 2
+token " ]" means isB = 1, bn = 1, c[1] = 1, tc[1] = 2
+token " \{" means isB = 1, bn = 1, o[1] = 1, to[1] = 3
+token " }" means isB = 1, bn = 1, c[1] = 1, tc[1] = 3
+token "\q(" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token "\q)" means isB = 1, bn = 1, c[1] = 1, tc[1] = 1
+token "\q[" means isB = 1, bn = 1, o[1] = 1, to[1] = 2
+token "\q]" means isB = 1, bn = 1, c[1] = 1, tc[1] = 2
+token "\q\{" means isB = 1, bn = 1, o[1] = 1, to[1] = 3
+token "\q}" means isB = 1, bn = 1, c[1] = 1, tc[1] = 3
+token "'(" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token "')" means isB = 1, bn = 1, c[1] = 1, tc[1] = 1
+token "'[" means isB = 1, bn = 1, o[1] = 1, to[1] = 2
+token "']" means isB = 1, bn = 1, c[1] = 1, tc[1] = 2
+token "'\{" means isB = 1, bn = 1, o[1] = 1, to[1] = 3
+token "'}" means isB = 1, bn = 1, c[1] = 1, tc[1] = 3
+token "(!" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "((" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token "()" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "(." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(;" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(?" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "([" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2
+token "(`" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 3
+token ")!" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")(" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1
+token "))" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token ")," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "):" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ");" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")?" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")[" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token ")]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2
+token ")`" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")\{" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 3
+token ")}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3
+token "[\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "['" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[(" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 1
+token "[," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[[" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 2
+token "[]" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token "[`" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 3
+token "]\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "]'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "](" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 1
+token "])" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "]," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "]." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "]:" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "];" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "]?" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "][" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "]]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "]\{" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 3
+token "]}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 3
+token "`(" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token "`)" means isB = 1, bn = 1, c[1] = 1, tc[1] = 1
+token "`]" means isB = 1, bn = 1, c[1] = 1, tc[1] = 2
+token "`}" means isB = 1, bn = 1, c[1] = 1, tc[1] = 3
+token "\{\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token "\{'" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token "\{(" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 1
+token "\{:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token "\{\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 3
+token "\{}" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token "}\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}(" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, o[2] = 1, to[2] = 1
+token "})" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "}," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}:" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "};" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}?" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}[" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, o[2] = 1, to[2] = 2
+token "}]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 2
+token "}`" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}\{" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, o[2] = 1, to[2] = 3
+token "}}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3
+token " \q(" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token " \q)" means isB = 1, bn = 1, c[1] = 1, tc[1] = 1
+token " \q[" means isB = 1, bn = 1, o[1] = 1, to[1] = 2
+token " \q]" means isB = 1, bn = 1, c[1] = 1, tc[1] = 2
+token " \q\{" means isB = 1, bn = 1, o[1] = 1, to[1] = 3
+token " \q}" means isB = 1, bn = 1, c[1] = 1, tc[1] = 3
+token " '(" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token " ')" means isB = 1, bn = 1, c[1] = 1, tc[1] = 1
+token " '[" means isB = 1, bn = 1, o[1] = 1, to[1] = 2
+token " ']" means isB = 1, bn = 1, c[1] = 1, tc[1] = 2
+token " '\{" means isB = 1, bn = 1, o[1] = 1, to[1] = 3
+token " '}" means isB = 1, bn = 1, c[1] = 1, tc[1] = 3
+token " (!" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " (\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " ('" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " ((" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token " ()" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token " (." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " (:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " (;" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " (?" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " ([" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2
+token " (`" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " (\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 3
+token " )\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " )(" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1
+token " ))" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token " )," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " )." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " ):" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " );" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " )[" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token " )\{" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 3
+token " [\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " ['" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [(" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 1
+token " [," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [[" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 2
+token " []" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token " [`" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 3
+token " ])" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token " ]," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token " ]." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token " ];" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token " ][" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token " ]]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token " `(" means isB = 1, bn = 1, o[1] = 1, to[1] = 1
+token " `[" means isB = 1, bn = 1, o[1] = 1, to[1] = 2
+token " `\{" means isB = 1, bn = 1, o[1] = 1, to[1] = 3
+token " \{!" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{'" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{(" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 1
+token " \{." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{?" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{[" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 2
+token " \{\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 3
+token " \{}" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " }(" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, o[2] = 1, to[2] = 1
+token " })" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token " }," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token " }." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token " }:" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token " };" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token " }]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 2
+token " }}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3
+token "\q)(" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1
+token "\q))" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "\q)," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "\q)." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "\q):" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "\q);" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "\q)[" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token "\q)]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2
+token "\q)\{" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 3
+token "\q)}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3
+token "\q](" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 1
+token "\q])" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "\q]," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "\q]." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "\q]:" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "\q];" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "\q][" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "\q]]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "\q]}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 3
+token "\q})" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "\q}," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "\q}}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3
+token "')\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "')(" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1
+token "'))" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "')," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "')." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "'):" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "');" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "')[" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token "')]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2
+token "')\{" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 3
+token "')}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3
+token "'](" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 1
+token "'])" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "']," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "']." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "']:" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "'];" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "'][" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "']]" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "']}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 3
+token "'})" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "'}," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "'}}" means isB = 1, bn = 2, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3
+token "(\q!" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q'" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q;" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q?" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q`" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(':" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(';" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('?" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "((\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token "(('" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token "(((" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1
+token "(()" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, c[3] = 1, tc[3] = 1
+token "(([" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 2
+token "((\{" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 3
+token "()\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()'" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()(" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 1
+token "())" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "()," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "():" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "();" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()?" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()[" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 2
+token "()]" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 2
+token "()`" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()\{" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 3
+token "()}" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 3
+token "(.." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(:," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(::" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(?:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "([\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2
+token "(['" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2
+token "([(" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, o[3] = 1, to[3] = 1
+token "([[" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, o[3] = 1, to[3] = 2
+token "([]" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, c[3] = 1, tc[3] = 2
+token "([\{" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, o[3] = 1, to[3] = 3
+token "(\{\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 3
+token "(\{'" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 3
+token ")\q," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")\q." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")\q:" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")'," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")':" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")(\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1
+token ")((" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1
+token "))(" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 1
+token ")))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "))," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "))." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token ")):" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "));" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "))?" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "))[" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 2
+token "))]" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 2
+token "))\{" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 3
+token "),\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "),'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ").\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ").'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ").." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")::" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ");\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")?." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")[\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token ")['" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token ")[:" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token ")])" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2, c[3] = 1, tc[3] = 1
+token ")]," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2
+token ")]." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2
+token ")];" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2
+token ")][" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 2
+token ")})" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 1
+token ")}," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3
+token ")}." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3
+token ")}}" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 3
+token "[\q." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[((" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1
+token "[.." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[:," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[['" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 2
+token "[]\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token "[](" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 1
+token "[])" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, c[3] = 1, tc[3] = 1
+token "[]," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token "[]." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token "[][" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 2
+token "[]\{" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 3
+token "[]}" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, c[3] = 1, tc[3] = 3
+token "]\q," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "]'," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "](\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 1
+token "]()" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 1, c[3] = 1, tc[3] = 1
+token "])(" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 1
+token "]))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "])," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "])." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "]):" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "]);" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "])[" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 2
+token "])]" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 2
+token "])\{" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 3
+token "],\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "],'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "].\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "].'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "]?." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "][\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "]['" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "][(" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2, o[3] = 1, to[3] = 1
+token "][:" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "][]" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2, c[3] = 1, tc[3] = 2
+token "]])" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2, c[3] = 1, tc[3] = 1
+token "]]," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "]]." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "]];" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "]][" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 2
+token "]}\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 3
+token "]}," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 3
+token "`()" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "`)." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "`](" means isB = 1, bn = 2, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 1
+token "\{!!" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token "\{\{\{" means isB = 1, bn = 3, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 3, o[3] = 1, to[3] = 3
+token "\{})" means isB = 1, bn = 3, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 1
+token "\{}," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token "\{}." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token "\{}]" means isB = 1, bn = 3, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 2
+token "}\q," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}\q." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}'," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}'." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "})(" means isB = 1, bn = 3, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 1
+token "}))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "})," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "})." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "}):" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "});" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "},\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "},'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}]," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 2
+token "}`," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}}\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3
+token "}}," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3
+token "}}}" means isB = 1, bn = 3, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 3
+token " \q(\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " \q('" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " \q()" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token " \q)\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " \q))" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token " \q)," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " \q)." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " \q);" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " \q)[" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token " \q[\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " \q]\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token " \q\{\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \q\{\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 3
+token " \q\{}" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " '('" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " '((" means isB = 1, bn = 2, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token " ')'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " ')," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " ')." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " ');" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token " ')[" means isB = 1, bn = 2, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token " '['" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " '\{\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " '\{\{" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 3
+token " '\{}" means isB = 1, bn = 2, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " (!!" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " ((!" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token " ((\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token " (('" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1
+token " (((" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1
+token " (()" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, c[3] = 1, tc[3] = 1
+token " ())" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token " ()," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token " ()." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token " ():" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token " ();" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token " ()\{" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 3
+token " (::" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " (;;" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " (?," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " ([[" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, o[3] = 1, to[3] = 2
+token " ([]" means isB = 1, bn = 3, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, c[3] = 1, tc[3] = 2
+token " )))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token " ));" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token " ['." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [(\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 1
+token " [('" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 1
+token " [[\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 2
+token " [['" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 2
+token " [[[" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 2, o[3] = 1, to[3] = 2
+token " [[]" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 2, c[3] = 1, tc[3] = 2
+token " [](" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 1
+token " [])" means isB = 1, bn = 3, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, c[3] = 1, tc[3] = 1
+token " []," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token " []." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token " [];" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2
+token " [\{\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 3
+token " [\{'" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 2, o[2] = 1, to[2] = 3
+token " ])." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token " ]);" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token " ]];" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token " \{!!" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{:." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{\{\{" means isB = 1, bn = 3, o[1] = 1, to[1] = 3, o[2] = 1, to[2] = 3, o[3] = 1, to[3] = 3
+token " \{})" means isB = 1, bn = 3, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 1
+token " \{}," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " \{}." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " \{}:" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " \{};" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " })(" means isB = 1, bn = 3, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 1
+token " }))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token " })," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token " })." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token " }):" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token " });" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token " }}\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3
+token " }}}" means isB = 1, bn = 3, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 3
+token "\q)))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "\q))," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "\q))." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "\q));" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "\q),\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "\q]))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "\q])," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "\q])." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "\q]);" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "\q],\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "\q].\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "\q][\q" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "\q},\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "')))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "'))," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "'))." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "'));" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1
+token "'),'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "').\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "').'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "');\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token "')['" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 2
+token "')}}" means isB = 1, bn = 3, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 3
+token "']\q," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "']))" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "'])," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "'])." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "']):" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "']);" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "'])?" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1
+token "'])[" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 2
+token "'],'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "'].\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "'].'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "']['" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2
+token "'][]" means isB = 1, bn = 3, c[1] = 1, tc[1] = 2, o[2] = 1, to[2] = 2, c[3] = 1, tc[3] = 2
+token "']]," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "']]." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2
+token "']}'" means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 3
+token "'})." means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "(\q\q\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q\q," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q'\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q,\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q.\q" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q.." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('''" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(''," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(','" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('.'" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "((((" means isB = 1, bn = 4, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1, o[4] = 1, to[4] = 1
+token "()\q," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()'," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()))" means isB = 1, bn = 4, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1
+token "())," means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "())." means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "()):" means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "());" means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "())[" means isB = 1, bn = 4, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, o[4] = 1, to[4] = 2
+token "())\{" means isB = 1, bn = 4, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, o[4] = 1, to[4] = 3
+token "(),\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "(),'" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "().\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "().'" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "();\q" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()?." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1
+token "()[\q" means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 2
+token "()['" means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 2
+token "()]," means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 2
+token "()]." means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 2
+token "()][" means isB = 1, bn = 4, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 2, o[4] = 1, to[4] = 2
+token "()}," means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 3
+token "(..." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "([('" means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, o[3] = 1, to[3] = 1
+token "([]," means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2, c[3] = 1, tc[3] = 2
+token "(\{}," means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 3, c[3] = 1, tc[3] = 3
+token ")\q,\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")','" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")(((" means isB = 1, bn = 4, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1, o[4] = 1, to[4] = 1
+token "))))" means isB = 1, bn = 4, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1
+token ")))," means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token ")))." means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token ")));" means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token ")..." means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 1
+token ")}}\q" means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 3
+token "[:,:" means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[]):" means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, c[3] = 1, tc[3] = 1
+token "[][]" means isB = 1, bn = 4, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 2, c[4] = 1, tc[4] = 2
+token "[]\{\q" means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 3
+token "])))" means isB = 1, bn = 4, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1
+token "]))," means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "]))." means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "]));" means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "\{}\q," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token "\{}\q." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token "\{}'." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token "}'\q," means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "}','" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 3
+token "})\q," means isB = 1, bn = 2, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1
+token "}}\{\{" means isB = 1, bn = 4, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 3, o[3] = 1, to[3] = 3, o[4] = 1, to[4] = 3
+token " '\{}'" means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " ((((" means isB = 1, bn = 4, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1, o[4] = 1, to[4] = 1
+token " (..." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token " [''," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [..." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token " [])." means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, c[3] = 1, tc[3] = 1
+token " [][]" means isB = 1, bn = 4, o[1] = 1, to[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 2, c[4] = 1, tc[4] = 2
+token " \{..." means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 3
+token " \{}\q," means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " \{}\q." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " \{}'." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3
+token " \{})." means isB = 1, bn = 3, bEnd = 1, o[1] = 1, to[1] = 3, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 1
+token " }))." means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "\q)));" means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "')}}\q" means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 3, c[3] = 1, tc[3] = 3
+token "']));" means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1
+token "']))\{" means isB = 1, bn = 4, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, o[4] = 1, to[4] = 3
+token "'].\q'" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "'].'\q" means isB = 1, bn = 1, bEnd = 1, c[1] = 1, tc[1] = 2
+token "']]['" means isB = 1, bn = 3, bEnd = 1, c[1] = 1, tc[1] = 2, c[2] = 1, tc[2] = 2, o[3] = 1, to[3] = 2
+token "(\q'\q," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q,\q," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(\q.\q," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(','," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "('.'," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "(':'," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "())))" means isB = 1, bn = 5, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1, c[5] = 1, tc[5] = 1
+token "()))," means isB = 1, bn = 4, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1
+token "()))." means isB = 1, bn = 4, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1
+token "()));" means isB = 1, bn = 4, bEnd = 1, o[1] = 1, to[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1
+token "(:,:," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 1
+token "([..." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 2
+token "(\{..." means isB = 1, bn = 2, bEnd = 1, o[1] = 1, to[1] = 1, o[2] = 1, to[2] = 3
+token ")((((" means isB = 1, bn = 5, c[1] = 1, tc[1] = 1, o[2] = 1, to[2] = 1, o[3] = 1, to[3] = 1, o[4] = 1, to[4] = 1, o[5] = 1, to[5] = 1
+token "))))," means isB = 1, bn = 4, bEnd = 1, c[1] = 1, tc[1] = 1, c[2] = 1, tc[2] = 1, c[3] = 1, tc[3] = 1, c[4] = 1, tc[4] = 1
+token "[...," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "[:,:," means isB = 1, bn = 1, bEnd = 1, o[1] = 1, to[1] = 2
+token "})();" means isB = 1, bn = 4, bEnd = 1, c[1] = 1, tc[1] = 3, c[2] = 1, tc[2] = 1, o[3] = 1, to[3] = 1, c[4] = 1, tc[4] = 1
+# <<< bracket tokens
+
+state tSp, tIms, tAsst, tThink, tNL, tWrap, tColon, tQ, tPre, isD, val
+state tV, tDep, tC, tNeg, tNot, tOr, tMax
+
+token " ", "  " means tSp = 1, tPre = 1
+token "<|im_start|>", "<start_of_turn>", "<|start_header_id|>", "<|turn|>" means tIms = 1
+token "assistant", "model" means tAsst = 1
+token "</think>" means tThink = 1
+token "\n", "\n\n", ".\n\n", ":\n\n", ":\n", ".\n" means tNL = 1
+token "**", " **", "`", " `", "$", " $", "#", " #", "##", " ##", "###", " ###" means tWrap = 1, tPre = 1
+token ":", " is", "=", " =" means tPre = 1
+token ":" means tColon = 1
+token ":**", ":** ", "**:" means tPre = 1, tColon = 1
+token " maximum", " Maximum", "Maximum", " max", " deepest", " Deepest", "Deepest" means tMax = 1
+token "?", ".", "?\n", "?\n\n" means tQ = 1
+for d in 0 to 9
+    token "{d}" means isD = 1, val = d
+end
+
+# what is asked
+token " balanced", "balanced", " Balanced", "Balanced", " valid", " Valid", " matched", " nested", " well", " properly", " correctly" means tV = 1
+token " depth", "depth", " Depth", " deep", " deeply", " deepest", " levels" means tDep = 1
+token " closing", " close", " closed", " append", " appended", " complete", " Complete", "Complete", " completion", " missing", " balance", " finish", " Finish" means tC = 1
+token " unbalanced", " un", "un", " Un", " invalid", " Invalid", " mis", " mism", " mismatch", " mismatched", " incorrectly", " improperly", " isn", " wrong", " error", " errors", " any", " first", " position", " index", " where", " Where", " how", " How", " count", " many" means tNeg = 1
+token " not" means tNot = 1
+token " or" means tOr = 1
+
+# ─── 2. Whose turn it is ────────────────────────────────────────────────────
+# What is asked is read in the turns of others; the reply's own words change
+# nothing, and a string the reply writes is not taken.
+
+state lims, lasst
+state asst, newU
+entail asst when lims, tAsst
+# (another's turn begins: what was asked before is forgotten, the string kept)
+entail newU when lims, not tAsst
+entail asst when lasst, not tIms
+
+# ─── 3. The machine ─────────────────────────────────────────────────────────
+
+state lin, lpend, lD, lerr, lbad, ln, lmx, lT[DEPTH]
+state cont
+entail cont when isB
+entail cont when tSp, lin
+
+# where a run stands before this token: what the token before left, or nothing
+state d0, e0, x0, n0, m0, T[(K + 1) * DEPTH]
+entail d0 = lD when lin, cont
+entail e0 when lerr, lin, cont
+entail x0 when lbad, lin, cont
+entail n0 = ln when lin, cont
+entail m0 = lmx when lin, cont
+for i in 0 to DEPTH - 1
+    entail T[i] = lT[i] when lin, cont
+end
+
+state cp[K + 1], eU[K + 1], eM[K + 1], eO[K + 1], up[K + 1]
+let Dv[0] = d0
+let Ev[0] = e0
+let Xv[0] = x0
+let Mv[0] = m0
+for j in 1 to K
+    entail cp[j] when c[j], Dv[j - 1] >= 1
+    entail eU[j] when c[j], Dv[j - 1] <= 0
+    entail eM[j] when cp[j], T[(j - 1) * DEPTH] - tc[j] >= 1
+    entail eM[j] when cp[j], T[(j - 1) * DEPTH] - tc[j] <= -1
+    entail eO[j] when o[j], Dv[j - 1] >= DEPTH
+    let Dv[j] = Dv[j - 1] + o[j] - cp[j]
+    let Ev[j] = Ev[j - 1] + eU[j] + eM[j]
+    let Xv[j] = Xv[j - 1] + eO[j]
+    entail up[j] when Dv[j] - Mv[j - 1] >= 1
+    let Mv[j] = Mv[j - 1] + up[j]
+    entail T[j * DEPTH] = to[j] when o[j]
+    for i in 0 to DEPTH - 1
+        entail T[j * DEPTH + i] = T[(j - 1) * DEPTH + i] when o[j] + cp[j] <= 0
+        if i >= 1
+            entail T[j * DEPTH + i] = T[(j - 1) * DEPTH + i - 1] when o[j]
+        end
+        if i <= DEPTH - 2
+            entail T[j * DEPTH + i] = T[(j - 1) * DEPTH + i + 1] when cp[j]
+        end
+    end
+end
+
+state in, pend, D, err, bad, n, mx
+entail in when cont, not bEnd
+entail pend when cont
+entail D = Dv[K]
+entail err when Ev[K] >= 1
+entail bad when Xv[K] >= 1
+entail n = n0 + bn
+entail mx = Mv[K]
+
+# ─── 4. A string taken ──────────────────────────────────────────────────────
+# At the token after a run (or after a token that ended one itself).
+
+state take, tk
+entail take when lpend, not lin
+entail take when lin, not cont
+entail tk when take, ln >= MINB, not asst
+
+state lhHave, lhBal, lhOpen, lhBad, lhMx, lnrun, lhT[CD]
+state hHave, hBal, hOpen, hBad, hMx, nrun, hT[CD]
+entail hHave when tk
+entail hHave when lhHave, not tk
+entail hBal when tk, lD <= 0, not lerr, not lbad
+entail hBal when lhBal, not tk
+# (nested deeper than the stack goes: not judged)
+entail hBad when tk, lbad
+entail hBad when lhBad, not tk
+entail hOpen when tk, lD >= 1, lD <= CD, not lerr, not lbad
+entail hOpen when lhOpen, not tk
+entail hMx = lmx when tk
+entail hMx = lhMx when not tk
+for i in 0 to CD - 1
+    entail hT[i] = lT[i] when tk
+    entail hT[i] = lhT[i] when not tk
+end
+# strings in this turn: two leave the question open
+entail nrun = lnrun + tk when not newU
+
+# ─── 5. What is asked ───────────────────────────────────────────────────────
+
+state lsV, lsD, lsC, lsNeg, lor
+state sV, sD, sC, sNeg, ng
+entail sV when tV, not asst
+entail sV when lsV, not newU, not tV
+entail sD when tDep, not asst
+entail sD when lsD, not newU, not tDep
+entail sC when tC, not asst
+entail sC when lsC, not newU, not tC
+entail ng when tNeg, not asst
+entail ng when tNot, not lor, not asst
+entail sNeg when ng
+entail sNeg when lsNeg, not newU, not ng
+
+state okV, okD, okC, yes, no
+entail okV when sV, not sC, not sD, not sNeg, hHave, not hBad, nrun <= 1
+entail okD when sD, not sC, hBal, nrun <= 1
+entail okC when sC, hOpen, nrun <= 1
+entail yes when okV, hBal
+entail no when okV, not hBal
+
+# ─── 6. Where an answer may stand ───────────────────────────────────────────
+# pS: the first token of a reply. pM: later, where a reply comes to its point.
+
+state lthink, lpS
+state pS, pM
+if SAY == 1
+    entail pS when tQ
+    entail pS when tNL
+else
+    entail pS when tThink
+    entail pS when tNL, lthink
+    entail pS when tWrap, lpS
+    entail pM when asst, tWrap, not lpS
+    entail pM when asst, tNL, not lthink
+    entail pM when asst, tColon
+end
+
+# ─── 7. Yes or no ───────────────────────────────────────────────────────────
+
+state yS, nS, yM, nM, yW, nW, lsaid, said
+entail yS when yes, pS
+entail nS when no, pS
+entail yM when yes, pM
+entail nM when no, pM
+entail yW when yes, pM, tWrap
+entail nW when no, pM, tWrap
+if SAY == 1
+    emit "Yes" when yS
+    emit "No" when nS
+else
+    prefer "Yes" at ASK_V when yS
+    prefer "yes" at ASK_V when yS
+    prefer "True" at ASK_V when yS
+    prefer "No" at ASK_V when nS
+    prefer "no" at ASK_V when nS
+    prefer "False" at ASK_V when nS
+    prefer "Yes" at ASK_V when yM
+    prefer " Yes" at ASK_V when yM
+    prefer "No" at ASK_V when nM
+    prefer " No" at ASK_V when nM
+    prefer "not" at ASK_W when nW
+    prefer "Not" at ASK_W when nW
+    prefer "NOT" at ASK_W when nW
+    prefer "un" at ASK_W when nW
+    prefer "Un" at ASK_W when nW
+    prefer "balanced" at ASK_W when yW
+    prefer "Balanced" at ASK_W when yW
+end
+
+# ─── 8. The depth ───────────────────────────────────────────────────────────
+
+state lkwc, kwc, lkmx, kmx
+entail kwc = KEY when tDep
+entail kwc = lkwc - 1 when not tDep, lkwc >= 1
+entail kmx = KEY when tMax
+entail kmx = lkmx - 1 when not tMax, lkmx >= 1
+
+state dt[5], ge10
+for k in 1 to 4
+    entail dt[k] when hMx >= 10 * k, okD
+end
+let T10 = (sum k in 1 to 4 : dt[k])
+let U10 = hMx - 10 * T10
+entail ge10 when hMx >= 10, okD
+
+state loT, loU, ldv
+state firstN, firstF, firstX, oT, oU, mN, mF, mX, mO, dv
+entail firstN when okD, pS
+if SAY == 0
+    entail firstF when okD, asst, tPre, kwc >= 1, kmx <= 0, not pS
+    entail firstX when okD, asst, tPre, kmx >= 1, not pS
+end
+let first = firstN + firstF + firstX
+entail oT when first, ge10
+entail oU when first, not ge10
+entail oU when loT, isD, val - ldv == 0
+let oAny = oT + oU
+entail mN when firstN
+entail mF when firstF
+entail mX when firstX
+entail mO when oAny, first <= 0
+entail dv = T10 when oT
+entail dv = U10 when oU
+
+state on[10], of[10], ox[10], oo[10], fin
+for v in 0 to 9
+    entail on[v] when mN, dv == v
+    entail of[v] when mF, dv == v
+    entail ox[v] when mX, dv == v
+    entail oo[v] when mO, dv == v
+end
+entail fin when loU, isD, val - ldv == 0
+if SAY == 1
+    for v in 0 to 9
+        emit "{v}" when on[v]
+        emit "{v}" when oo[v]
+    end
+else
+    forbid "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" when fin
+    for v in 0 to 9
+        prefer "{v}" at ASK_NEAR when on[v]
+        prefer "{v}" at ASK_FAR when of[v]
+        prefer "{v}" at ASK_MAX when ox[v]
+        prefer "{v}" at ASK_ON when oo[v]
+    end
+end
+
+# ─── 9. The closing brackets ────────────────────────────────────────────────
+# W is what is still to be closed, the next at 0. It is the string's stack
+# until a closing token the reply writes at a place an answer may stand is the
+# right one; then it is what that token leaves, and the next is offered. Any
+# other token puts the whole stack back.
+
+state lW[CD], lcr, lpC, lcrS, lpCS, lcfw
+state pC
+entail pC when okC, pS
+entail pC when okC, pM
+
+# the token read against W: every bracket in it must close the one on top
+state mk[K + 1], Wm[(K + 1) * CD], wgo
+entail wgo when okC, isB, lcr + lpC >= 1
+for i in 0 to CD - 1
+    entail Wm[i] = lW[i] when wgo
+end
+for j in 1 to K
+    entail mk[j] when c[j], wgo, Wm[(j - 1) * CD] - tc[j] == 0
+    for i in 0 to CD - 1
+        entail Wm[j * CD + i] = Wm[(j - 1) * CD + i] when not mk[j]
+        if i <= CD - 2
+            entail Wm[j * CD + i] = Wm[(j - 1) * CD + i + 1] when mk[j]
+        end
+    end
+end
+state acc, cr, crS, pCS, W[CD]
+entail acc when wgo, bn - (sum j in 1 to K : mk[j]) <= 0
+entail cr when acc
+entail pCS when okC, pS
+entail crS when acc, lpCS
+entail crS when acc, lcrS
+for i in 0 to CD - 1
+    entail W[i] = Wm[K * CD + i] when acc
+    entail W[i] = hT[i] when not acc
+end
+
+# the next one or two, where they are offered
+state offS, offM, offO, offF, cfin, cfw, ot, ot2
+entail offS when pC, pS, not acc
+entail offM when pC, not pS, not acc
+entail offO when acc, not crS, W[0] >= 1
+entail offF when crS, W[0] >= 1
+entail cfin when acc, W[0] <= 0
+# (and for a few tokens after the last one)
+entail cfw = 3 when cfin
+entail cfw = lcfw - 1 when not cfin, lcfw >= 1
+state cstop
+entail cstop when cfw >= 1
+entail ot = W[0] when offS
+entail ot = W[0] when offM
+entail ot = W[0] when offO
+entail ot = W[0] when offF
+entail ot2 = W[1] when offS
+entail ot2 = W[1] when offM
+entail ot2 = W[1] when offO
+entail ot2 = W[1] when offF
+
+state ocS[4], ocM[4], ocO[4], ocF[4], oc2[16]
+for a in 1 to 3
+    entail ocS[a] when offS, ot == a
+    entail ocM[a] when offM, ot == a
+    entail ocO[a] when offO, ot == a
+    entail ocF[a] when offF, ot == a
+    for b in 1 to 3
+        entail oc2[4 * a + b] when ot == a, ot2 == b
+    end
+end
+
+if SAY == 1
+    emit ")" when ocS[1]
+    emit ")" when ocM[1]
+    emit ")" when ocO[1]
+    emit ")" when ocF[1]
+    emit "]" when ocS[2]
+    emit "]" when ocM[2]
+    emit "]" when ocO[2]
+    emit "]" when ocF[2]
+    emit "}" when ocS[3]
+    emit "}" when ocM[3]
+    emit "}" when ocO[3]
+    emit "}" when ocF[3]
+else
+    prefer "))" at ASK_C2 when oc2[5]
+    prefer ")]" at ASK_C2 when oc2[6]
+    prefer ")}" at ASK_C2 when oc2[7]
+    prefer "])" at ASK_C2 when oc2[9]
+    prefer "]]" at ASK_C2 when oc2[10]
+    prefer "]}" at ASK_C2 when oc2[11]
+    prefer "})" at ASK_C2 when oc2[13]
+    prefer "}]" at ASK_C2 when oc2[14]
+    prefer "}}" at ASK_C2 when oc2[15]
+    prefer ")" at ASK_CS when ocS[1]
+    prefer ")" at ASK_CM when ocM[1]
+    prefer " )" at ASK_CM when ocM[1]
+    prefer ")" at ASK_CO when ocO[1]
+    prefer " )" at ASK_CO when ocO[1]
+    prefer ")" at ASK_CF when ocF[1]
+    prefer " )" at ASK_CF when ocF[1]
+    prefer "]" at ASK_CS when ocS[2]
+    prefer "]" at ASK_CM when ocM[2]
+    prefer " ]" at ASK_CM when ocM[2]
+    prefer "]" at ASK_CO when ocO[2]
+    prefer " ]" at ASK_CO when ocO[2]
+    prefer "]" at ASK_CF when ocF[2]
+    prefer " ]" at ASK_CF when ocF[2]
+    prefer "}" at ASK_CS when ocS[3]
+    prefer "}" at ASK_CM when ocM[3]
+    prefer " }" at ASK_CM when ocM[3]
+    prefer "}" at ASK_CO when ocO[3]
+    prefer " }" at ASK_CO when ocO[3]
+    prefer "}" at ASK_CF when ocF[3]
+    prefer " }" at ASK_CF when ocF[3]
+end
+
+# >>> bracket stop
+if SAY == 0
+    forbid "(", ")", "[", "]", "\{", "}", " (", " )", " [", " ]", " \{", " }",
+           "\q(", "\q)", "\q[", "\q]", "\q\{", "\q}", "'(", "')", "'[", "']", "'\{", "'}",
+           "(!", "(\q", "('", "((", "()", "(.", "(:", "(;", "(?", "([", "(`", "(\{",
+           ")!", ")\q", ")'", ")(", "))", "),", ").", "):", ");", ")?", ")[", ")]",
+           ")`", ")\{", ")}", "[\q", "['", "[(", "[,", "[:", "[[", "[]", "[`", "[\{",
+           "]\q", "]'", "](", "])", "],", "].", "]:", "];", "]?", "][", "]]", "]\{",
+           "]}", "`(", "`)", "`]", "`}", "\{\q", "\{'", "\{(", "\{:", "\{\{", "\{}", "}\q",
+           "}'", "}(", "})", "},", "}.", "}:", "};", "}?", "}[", "}]", "}`", "}\{",
+           "}}", " \q(", " \q)", " \q[", " \q]", " \q\{", " \q}", " '(", " ')", " '[", " ']", " '\{",
+           " '}", " (!", " (\q", " ('", " ((", " ()", " (.", " (:", " (;", " (?", " ([", " (`",
+           " (\{", " )\q", " )(", " ))", " ),", " ).", " ):", " );", " )[", " )\{", " [\q", " ['",
+           " [(", " [,", " [.", " [:", " [[", " []", " [`", " [\{", " ])", " ],", " ].", " ];",
+           " ][", " ]]", " `(", " `[", " `\{", " \{!", " \{\q", " \{'", " \{(", " \{.", " \{:", " \{?",
+           " \{[", " \{\{", " \{}", " }(", " })", " },", " }.", " }:", " };", " }]", " }}", "\q)(",
+           "\q))", "\q),", "\q).", "\q):", "\q);", "\q)[", "\q)]", "\q)\{", "\q)}", "\q](", "\q])", "\q],",
+           "\q].", "\q]:", "\q];", "\q][", "\q]]", "\q]}", "\q})", "\q},", "\q}}", "')\q", "')(", "'))",
+           "'),", "').", "'):", "');", "')[", "')]", "')\{", "')}", "'](", "'])", "'],", "'].",
+           "']:", "'];", "'][", "']]", "']}", "'})", "'},", "'}}", "(\q!", "(\q\q", "(\q'", "(\q,",
+           "(\q.", "(\q:", "(\q;", "(\q?", "(\q`", "('\q", "(',", "('.", "(':", "(';", "('?", "((\q",
+           "(('", "(((", "(()", "(([", "((\{", "()\q", "()'", "()(", "())", "(),", "().", "():",
+           "();", "()?", "()[", "()]", "()`", "()\{", "()}", "(..", "(:,", "(::", "(?:", "([\q",
+           "(['", "([(", "([[", "([]", "([\{", "(\{\q", "(\{'", ")\q,", ")\q.", ")\q:", ")',", ")':",
+           ")(\q", ")((", "))(", ")))", ")),", ")).", ")):", "));", "))?", "))[", "))]", "))\{",
+           "),\q", "),'", ").\q", ").'", ")..", ")::", ");\q", ")?.", ")[\q", ")['", ")[:", ")])",
+           ")],", ")].", ")];", ")][", ")})", ")},", ")}.", ")}}", "[\q.", "[((", "[..", "[:,",
+           "[['", "[]\q", "[](", "[])", "[],", "[].", "[][", "[]\{", "[]}", "]\q,", "]',", "](\q",
+           "]()", "])(", "]))", "]),", "]).", "]):", "]);", "])[", "])]", "])\{", "],\q", "],'",
+           "].\q", "].'", "]?.", "][\q", "]['", "][(", "][:", "][]", "]])", "]],", "]].", "]];",
+           "]][", "]}\q", "]},", "`()", "`).", "`](", "\{!!", "\{\{\{", "\{})", "\{},", "\{}.", "\{}]",
+           "}\q,", "}\q.", "}',", "}'.", "})(", "}))", "}),", "}).", "}):", "});", "},\q", "},'",
+           "}],", "}`,", "}}\q", "}},", "}}}", " \q(\q", " \q('", " \q()", " \q)\q", " \q))", " \q),", " \q).",
+           " \q);", " \q)[", " \q[\q", " \q]\q", " \q\{\q", " \q\{\{", " \q\{}", " '('", " '((", " ')'", " '),", " ').",
+           " ');", " ')[", " '['", " '\{\q", " '\{\{", " '\{}", " (!!", " ((!", " ((\q", " (('", " (((", " (()",
+           " ())", " (),", " ().", " ():", " ();", " ()\{", " (::", " (;;", " (?,", " ([[", " ([]", " )))",
+           " ));", " ['.", " [(\q", " [('", " [[\q", " [['", " [[[", " [[]", " [](", " [])", " [],", " [].",
+           " [];", " [\{\q", " [\{'", " ]).", " ]);", " ]];", " \{!!", " \{:.", " \{\{\{", " \{})", " \{},", " \{}.",
+           " \{}:", " \{};", " })(", " }))", " }),", " }).", " }):", " });", " }}\q", " }}}", "\q)))", "\q)),",
+           "\q)).", "\q));", "\q),\q", "\q]))", "\q]),", "\q]).", "\q]);", "\q],\q", "\q].\q", "\q][\q", "\q},\q", "')))",
+           "')),", "')).", "'));", "'),'", "').\q", "').'", "');\q", "')['", "')}}", "']\q,", "']))", "']),",
+           "']).", "']):", "']);", "'])?", "'])[", "'],'", "'].\q", "'].'", "']['", "'][]", "']],", "']].",
+           "']}'", "'}).", "(\q\q\q", "(\q\q,", "(\q'\q", "(\q,\q", "(\q.\q", "(\q..", "('''", "('',", "(','", "('.'",
+           "((((", "()\q,", "()',", "()))", "()),", "()).", "()):", "());", "())[", "())\{", "(),\q", "(),'",
+           "().\q", "().'", "();\q", "()?.", "()[\q", "()['", "()],", "()].", "()][", "()},", "(...", "([('",
+           "([],", "(\{},", ")\q,\q", ")','", ")(((", "))))", "))),", "))).", ")));", ")...", ")}}\q", "[:,:",
+           "[]):", "[][]", "[]\{\q", "])))", "])),", "])).", "]));", "\{}\q,", "\{}\q.", "\{}'.", "}'\q,", "}','",
+           "})\q,", "}}\{\{", " '\{}'", " ((((", " (...", " ['',", " [...", " []).", " [][]", " \{...", " \{}\q,", " \{}\q.",
+           " \{}'.", " \{}).", " })).", "\q)));", "')}}\q", "']));", "']))\{", "'].\q'", "'].'\q", "']]['", "(\q'\q,", "(\q,\q,",
+           "(\q.\q,", "(',',", "('.',", "(':',", "())))", "())),", "())).", "()));", "(:,:,", "([...", "(\{...", ")((((",
+           ")))),", "[...,", "[:,:,", "})();" when cstop
+end
+# <<< bracket stop
+
+if SAY == 1
+    entail said when yS + nS >= 1
+    entail said when fin
+    entail said when cfin
+    emit end when lsaid
+end
+
+# ─── 10. Carries ────────────────────────────────────────────────────────────
+
+carry lims from tIms
+carry lasst from asst
+carry lin from in
+carry lpend from pend
+carry lD from D
+carry lerr from err
+carry lbad from bad
+carry ln from n
+carry lmx from mx
+for i in 0 to DEPTH - 1
+    carry lT[i] from T[K * DEPTH + i]
+end
+carry lhHave from hHave
+carry lhBal from hBal
+carry lhBad from hBad
+carry lhOpen from hOpen
+carry lhMx from hMx
+carry lnrun from nrun
+for i in 0 to CD - 1
+    carry lhT[i] from hT[i]
+    carry lW[i] from W[i]
+end
+carry lsV from sV
+carry lsD from sD
+carry lsC from sC
+carry lsNeg from sNeg
+carry lor from tOr
+carry lthink from tThink
+carry lpS from pS
+carry lkwc from kwc
+carry lkmx from kmx
+carry loT from oT
+carry loU from oU
+carry ldv from dv
+carry lcr from cr
+carry lcrS from crS
+carry lpCS from pCS
+carry lcfw from cfw
+carry lpC from pC
+carry lsaid from said

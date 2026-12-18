@@ -1,0 +1,1263 @@
+program reverse
+
+# A string written backwards, character by character.
+#
+#   Write the string "igjqhyskirne" backwards.          -> enriksyhqjgi
+#   What is the word "silhouette" spelled backwards?    -> etteuohlis
+#   Spell strawberry backwards.                         -> yrrebwarts
+#   Reverse this string: w5DQL05HA064G                  -> G460AH50LQD5w
+#
+# A model reads and writes tokens, not characters, and a string like these is
+# a few tokens of two to five characters each, cut wherever its tokenizer
+# likes. Reversing it means taking every token apart, which is where a model
+# drops and swaps letters. So the program is given the spelling of every token:
+# make_text_tokens.py writes, for each token of printable characters in the
+# tokenizers the program is to run beside, how long it is and its characters,
+# last first. The table in this file is the single characters alone, which is
+# all `entail run` and a tokenizer of characters need.
+#
+# The string is kept as a stack of characters, the last one read at 0, so the
+# stack read from the top is the string backwards. A token pushes all its
+# characters in one step: the cells move up by its length and its characters,
+# already last first, go in below.
+#
+# Which string: what stands between quotation marks (double, single or a
+# backtick), or failing that one word, the one a `backwards` or `reversed`
+# follows, or the one that follows `word`, `string`, a colon, `Reverse` or
+# `Spell` in a text that asks for a reversal. The first quoted string of a turn
+# is the one kept. A text about the order of words, a list, digits or lines is
+# left to the model.
+#
+# Beside a model each character is preferred, not said, at the start of a
+# reply and after a mark that may open the answer later in it. The model's own
+# tokens are read back against the stack: a token that spells the next
+# characters is taken, whatever its length, and the next one offered after it;
+# any other token puts the whole string back, to be offered again at the next
+# place an answer may start. Once the first token of a reply was the string's
+# first characters, the rest is said whatever the model thinks of it: the
+# token the model would cut next if it gives one any weight, a lone character
+# if not.
+
+const N        = 64        # characters of the longest string kept
+const ML       = 16        # characters of the longest token in the table
+const SPC      = 1         # the code of a blank (a character's code is its ASCII code less 31)
+const MINL     = 2         # the shortest string reversed
+const B        = 128       # the base a run of characters is compared in
+const ASK_S    = 0.0000001 # the least the model must think of the first character at the start of a reply
+const ASK_M    = 0.0002    # and after a mark later in the reply
+const ASK_T    = 0.0005    # and of a token of several characters, anywhere
+const ASK_F    = 1 / 10^200  # and of each character after the first: the answer has begun, and is finished whatever the model thinks
+const OL       = 4         # characters of the longest token offered
+const SAY      = 0         # 1: say the answer outright (with no model beside it, as in `entail run`)
+
+# ─── 1. Tokens ──────────────────────────────────────────────────────────────
+# xt: a token of the table. xn[L]: it has L characters. xr[i]: the code of its
+# i-th character from the end. sp: it is a blank and then letters or digits.
+# xa: it is letters and digits, with or without that blank. tQc: its characters
+# are followed by a quotation mark (`.\q`, `!'`), which ends a string they are the last of.
+# tQo: a blank, a quotation mark and then its characters (` \q-`): a string begins with them.
+
+state xt, xa, sp, xn[ML + 1], xr[ML], tQ1, tQ2, tQ3, tQc, tQo
+
+# >>> text tokens
+token " " means xt = 1, xn[1] = 1, xr[0] = 1
+token "!" means xt = 1, xn[1] = 1, xr[0] = 2
+token "#" means xt = 1, xn[1] = 1, xr[0] = 4
+token "$" means xt = 1, xn[1] = 1, xr[0] = 5
+token "%" means xt = 1, xn[1] = 1, xr[0] = 6
+token "&" means xt = 1, xn[1] = 1, xr[0] = 7
+token "(" means xt = 1, xn[1] = 1, xr[0] = 9
+token ")" means xt = 1, xn[1] = 1, xr[0] = 10
+token "*" means xt = 1, xn[1] = 1, xr[0] = 11
+token "+" means xt = 1, xn[1] = 1, xr[0] = 12
+token "," means xt = 1, xn[1] = 1, xr[0] = 13
+token "-" means xt = 1, xn[1] = 1, xr[0] = 14
+token "." means xt = 1, xn[1] = 1, xr[0] = 15
+token "/" means xt = 1, xn[1] = 1, xr[0] = 16
+token "0" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 17
+token "1" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 18
+token "2" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 19
+token "3" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 20
+token "4" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 21
+token "5" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 22
+token "6" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 23
+token "7" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 24
+token "8" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 25
+token "9" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 26
+token ":" means xt = 1, xn[1] = 1, xr[0] = 27
+token ";" means xt = 1, xn[1] = 1, xr[0] = 28
+token "<" means xt = 1, xn[1] = 1, xr[0] = 29
+token "=" means xt = 1, xn[1] = 1, xr[0] = 30
+token ">" means xt = 1, xn[1] = 1, xr[0] = 31
+token "?" means xt = 1, xn[1] = 1, xr[0] = 32
+token "@" means xt = 1, xn[1] = 1, xr[0] = 33
+token "A" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 34
+token "B" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 35
+token "C" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 36
+token "D" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 37
+token "E" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 38
+token "F" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 39
+token "G" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 40
+token "H" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 41
+token "I" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 42
+token "J" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 43
+token "K" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 44
+token "L" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 45
+token "M" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 46
+token "N" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 47
+token "O" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 48
+token "P" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 49
+token "Q" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 50
+token "R" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 51
+token "S" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 52
+token "T" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 53
+token "U" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 54
+token "V" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 55
+token "W" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 56
+token "X" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 57
+token "Y" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 58
+token "Z" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 59
+token "[" means xt = 1, xn[1] = 1, xr[0] = 60
+token "\e" means xt = 1, xn[1] = 1, xr[0] = 61
+token "]" means xt = 1, xn[1] = 1, xr[0] = 62
+token "^" means xt = 1, xn[1] = 1, xr[0] = 63
+token "_" means xt = 1, xn[1] = 1, xr[0] = 64
+token "a" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 66
+token "b" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 67
+token "c" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 68
+token "d" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 69
+token "e" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 70
+token "f" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 71
+token "g" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 72
+token "h" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 73
+token "i" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 74
+token "j" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 75
+token "k" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 76
+token "l" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 77
+token "m" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 78
+token "n" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 79
+token "o" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 80
+token "p" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 81
+token "q" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 82
+token "r" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 83
+token "s" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 84
+token "t" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 85
+token "u" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 86
+token "v" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 87
+token "w" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 88
+token "x" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 89
+token "y" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 90
+token "z" means xt = 1, xa = 1, xn[1] = 1, xr[0] = 91
+token "\{" means xt = 1, xn[1] = 1, xr[0] = 92
+token "|" means xt = 1, xn[1] = 1, xr[0] = 93
+token "}" means xt = 1, xn[1] = 1, xr[0] = 94
+token "~" means xt = 1, xn[1] = 1, xr[0] = 95
+# <<< text tokens
+
+state tIms, tAsst, tThink, tNL, tWrap, tColon, tEnd
+state tTrig, tTrigB, tIntro, tSW, tNoW, tPoison, tBl
+
+token "<|im_start|>", "<start_of_turn>", "<|start_header_id|>", "<|turn|>" means tIms = 1
+token "assistant", "model" means tAsst = 1
+token "</think>" means tThink = 1
+token "\n", "\n\n", ".\n\n", ":\n\n", ":\n", ".\n" means tNL = 1
+token "**", " **", ":**", "#", " #", "##", " ##", "###", " ###", "$", " $" means tWrap = 1
+token ":", ":**", ":\n\n", ":\n", " is", " →", "→" means tColon = 1
+token "?", ".", "?\n", "?\n\n", ".\n", ".\n\n", ":", ":\n", ":\n\n", "\n", "\n\n", "\q?", "\q.", "'?", "'.", "`?", "`." means tEnd = 1
+
+# quotation marks, alone or with what a sentence puts after one
+token "\q", " \q", "\q.", "\q,", "\q?", "\q:", "\q)", "\q;", "\q!", "\q\n", "\q\n\n", "\q.\n", "\q.\n\n", ":\q", "(\q", " (\q" means tQ1 = 1
+token "'", " '", "'.", "',", "'?", "':", "')", "';", "'!", "'\n", "'\n\n", "'.\n", ":'", "('", " ('" means tQ2 = 1
+token "`", " `", "`.", "`,", "`?", "`:", "`)", "`;", "`\n", "`\n\n", "`.\n", ":`", "(`", " (`" means tQ3 = 1
+
+# (a blank that is a token of its own, as a tokenizer of characters has it, changes nothing between two words)
+token " " means tBl = 1
+
+# what asks for a reversal, and what names the word
+token " backwards", " backward", " Backwards", " reversed", " Reversed" means tTrig = 1, tTrigB = 1, tNoW = 1
+token " reverse", " Reverse", "Reverse", " reversing", " Reversing", "reverse", " reversal" means tTrig = 1, tNoW = 1
+token " Reverse", "Reverse", " reverse", " Spell", "Spell", " spell", " word", " string", " name", " text", " term", ":" means tIntro = 1, tNoW = 1
+token " the", " this", " that", " a", " an", " following", " given", " it", " me", " my", " of", " in", " is", " to", " and", " out", " for",
+      " characters", " letters", " order", " please", " Please", " you", " can", " Can", " what", " What", "What", " how", " How", " would", " be",
+      " written", " spelled", " spelt", " read", " write", " Write", "Write", " say", " Say", "Say", " get", " if", " when", " I", " we" means tSW = 1, tNoW = 1
+token " words", " list", " array", " digits", " lines", " each", " every", " sort", " sorted", " alphabet", " number", " numbers", " bits", " binary",
+      " linked", " engineer", " engineering", " sentences", " items", " elements", " alphabetical",
+      " function", " code", " Python", " python", " program", " script", " algorithm", " Java", " JavaScript", " implement", " Implement", " explain", " Explain", "Explain",
+      " why", " Why", "Why", " method", " regex", " SQL", " loop", " recursion", " recursive", " complexity", " pointer", " pointers", " without" means tPoison = 1, tNoW = 1
+
+# ─── 2. Whose turn it is ────────────────────────────────────────────────────
+
+state lims, lasst
+state asst, newU
+entail asst when lims, tAsst
+entail asst when lasst, not tIms
+entail newU when lims, not tAsst
+
+# ─── 3. Which string ────────────────────────────────────────────────────────
+
+let xl = (sum k in 1 to ML : k * xn[k])
+let tQ = tQ1 + tQ2 + tQ3
+
+state linq, lqk, llock, llockq, lwd, lwp, lintro, linN, ltrig, lpoison, lrl, lR[N]
+
+# between quotation marks: opened by a mark where no quoted string is kept
+# yet, closed by the same mark, and given up at anything the table does not
+# spell or at more than N characters
+state qopen, qclose, qsame, ovf, pushq
+entail qopen when tQ >= 1, not tQc, not linq, not llockq, not asst
+state qopen2
+entail qopen2 when qopen, tQo
+entail qsame when linq, tQ1 + 2 * tQ2 + 3 * tQ3 - lqk == 0
+entail qclose when qsame, tQ >= 1, lrl >= 1, not tQc
+entail ovf when xt, lrl + xl >= N + 1
+entail pushq when linq, xt, not ovf, not tQc
+entail pushq when linq, xt, not ovf, tQc, qsame
+state qclose2
+entail qclose2 when pushq, tQc
+state inq, qk
+entail inq when qopen
+entail inq when pushq, not tQc
+entail qk = tQ1 + 2 * tQ2 + 3 * tQ3 when qopen
+entail qk = lqk when pushq, not tQc
+
+# a word: letters and digits that follow a blank, and those joined to them
+state isw, wstart, wapp, wend, wkeep
+entail isw when xa, not tNoW
+# (free: no quoted string open or kept, no word kept, and not the reply's turn)
+state free
+entail free when linq + llock + asst + qopen <= 0
+entail wstart when isw, free, sp + 1 - lwd >= 1
+entail wapp when isw, free, not sp, lwd, not ovf
+# the word before this token is the one meant: a `backwards` follows it, or it was named and the text asks for a reversal
+entail wend when lwd, free, not wapp
+entail wkeep when wend, tTrigB
+entail wkeep when wend, lintro, ltrig, not tTrigB
+entail wkeep when wend, lintro, tTrig, not ltrig, not tTrigB
+entail wkeep when lwp, tTrigB, free
+
+# a word and then only small words (`rhythm spelled`, `lemon written`) waits for a `backwards`
+state wp
+entail wp when wend, not wkeep, tSW + tBl >= 1
+entail wp when lwp, tSW + tBl >= 1, free
+
+state wd, intro, inN
+entail wd when wstart, not wkeep
+entail wd when wapp
+entail intro when wstart, linN, not wkeep
+entail intro when wapp, lintro
+entail inN when tIntro
+entail inN when linN, tSW + tBl >= 1
+
+state trig, poison
+entail trig when tTrig, not asst, not linq
+entail trig when ltrig, not newU, not tTrig
+entail poison when tPoison, not asst
+entail poison when lpoison, not newU, not tPoison
+
+# kept: a quoted string that was closed, or the word; until another's turn begins
+state lock, lockq
+entail lockq when qclose
+entail lockq when qclose2
+entail lockq when llockq, not newU
+entail lock when qclose
+entail lock when qclose2
+entail lock when wkeep
+entail lock when llock, not newU, not qopen
+
+# the stack
+state hold, ins, psh[ML + 1], R[N], rl
+entail hold when lock, not newU, not pushq
+entail hold when wp
+entail ins when pushq
+entail ins when qopen2
+entail ins when wstart, not wkeep
+entail ins when wapp
+for k in 1 to ML
+    entail psh[k] when pushq, xn[k]
+    entail psh[k] when wapp, xn[k]
+end
+for i in 0 to N - 1
+    entail R[i] = lR[i] when hold
+    for k in 1 to ML
+        if i - k >= 0
+            entail R[i] = lR[i - k] when psh[k]
+        end
+    end
+    if i <= ML - 1
+        entail R[i] = xr[i] when ins
+    end
+end
+# a word does not begin with the blank its first token brings
+state wsp
+entail wsp when wstart, sp, not wkeep
+for k in 2 to ML
+    entail R[k - 1] = 0 - SPC when wsp, xn[k]
+end
+entail rl = lrl when hold
+entail rl = lrl + xl when pushq
+entail rl = xl when qopen2
+entail rl = lrl + xl when wapp
+entail rl = xl - sp when wstart, not wkeep
+
+# ─── 4. Where an answer may stand ───────────────────────────────────────────
+
+state ok
+if SAY == 1
+    entail ok when lock, trig, not poison, rl >= MINL
+else
+    entail ok when lock, trig, not poison, rl >= MINL, asst
+end
+
+state lthink, lpS
+state pS, pM
+if SAY == 1
+    entail pS when ok, tEnd
+else
+    entail pS when ok, tThink
+    entail pS when ok, tNL, lthink
+    entail pS when ok, tWrap + tQ >= 1, lpS
+    entail pM when ok, tWrap + tQ + tNL + tColon >= 1, not pS, not lthink
+end
+
+# ─── 5. The reply read back ─────────────────────────────────────────────────
+# W is what is still to be written, the next character at 0: the whole string
+# until a token at a place an answer may stand spells its first characters,
+# then what that token leaves.
+
+state lW[N], lrun, lrunS, lpl, lplS
+state wgo, m0[ML + 1], m1[ML + 1]
+entail wgo when ok, xt, lrun + lpl >= 1
+# (a run of characters is compared six at a time, as one number in base B)
+for k in 1 to ML
+    # the token's characters in order are xr[k-1] .. xr[0]
+    let a0 = (sum j in 0 to min(k, 6) - 1 : B^j * (lW[j] - xr[k - 1 - j]))
+    let a1 = (sum j in 6 to min(k, 12) - 1 : B^(j - 6) * (lW[j] - xr[k - 1 - j]))
+    let a2 = (sum j in 12 to k - 1 : B^(j - 12) * (lW[j] - xr[k - 1 - j]))
+    if k <= 6
+        entail m0[k] when wgo, xn[k], a0 == 0
+    else
+        if k <= 12
+            entail m0[k] when wgo, xn[k], a0 == 0, a1 == 0
+        else
+            entail m0[k] when wgo, xn[k], a0 == 0, a1 == 0, a2 == 0
+        end
+    end
+    # or without its blank, where the string has none there (`: abc`, `a b c`)
+    if k >= 2
+        let b0 = (sum j in 1 to min(k - 1, 6) : B^(j - 1) * (lW[j - 1] - xr[k - 1 - j]))
+        let b1 = (sum j in 7 to min(k - 1, 12) : B^(j - 7) * (lW[j - 1] - xr[k - 1 - j]))
+        let b2 = (sum j in 13 to k - 1 : B^(j - 13) * (lW[j - 1] - xr[k - 1 - j]))
+        if k <= 7
+            entail m1[k] when wgo, xn[k], sp, lW[0] >= SPC + 1, b0 == 0
+        else
+            if k <= 13
+                entail m1[k] when wgo, xn[k], sp, lW[0] >= SPC + 1, b0 == 0, b1 == 0
+            else
+                entail m1[k] when wgo, xn[k], sp, lW[0] >= SPC + 1, b0 == 0, b1 == 0, b2 == 0
+            end
+        end
+    end
+end
+state pp[ML + 1], acc
+for k in 1 to ML
+    entail pp[k] when m0[k]
+    if k <= ML - 1
+        entail pp[k] when m1[k + 1]
+    end
+end
+entail acc when (sum k in 1 to ML : pp[k]) >= 1
+
+state W[N], run, runS, pl, plS
+for i in 0 to N - 1
+    entail W[i] = R[i] when not acc
+    for k in 1 to ML
+        if i + k <= N - 1
+            entail W[i] = lW[i + k] when pp[k]
+        end
+    end
+end
+entail run when acc
+entail runS when acc, lplS
+entail runS when acc, lrunS
+entail pl when pS
+entail pl when pM
+entail plS when pS
+
+# ─── 6. The next character, offered ─────────────────────────────────────────
+
+state offS, offM, offO, offF, fin, gAny, og[OL]
+entail offS when pS, not acc
+entail offM when pM, not acc
+entail offO when acc, not runS, W[0] >= 1
+entail offF when runS, W[0] >= 1
+entail fin when acc, W[0] <= 0
+entail gAny when offS + offM + offO + offF >= 1
+# the next OL characters, one lane a value, only where something is offered
+state ch[OL * 96]
+for j in 0 to OL - 1
+    entail og[j] = W[j] when gAny
+    for v in 1 to 95
+        entail ch[j * 96 + v] when og[j] == v
+    end
+end
+
+state oS[96], oM[96], oO[96], oF[96]
+for v in 1 to 95
+    entail oS[v] when offS, ch[v]
+    entail oM[v] when offM, ch[v]
+    entail oO[v] when offO, ch[v]
+    entail oF[v] when offF, ch[v]
+end
+
+# A model writes a string in the tokens its tokenizer would cut it into, and
+# gives a lone letter next to nothing where two letters make a token. So the
+# tokens that spell the next two to OL characters are offered first, the
+# longest first, and a lone character after them: the cut the model itself
+# would make is the one that passes.
+
+# >>> text offers
+state tk[1]
+if SAY == 1
+    emit " " when oS[1]
+    emit " " when oM[1]
+    emit " " when oO[1]
+    emit " " when oF[1]
+    emit "!" when oS[2]
+    emit "!" when oM[2]
+    emit "!" when oO[2]
+    emit "!" when oF[2]
+    emit "#" when oS[4]
+    emit "#" when oM[4]
+    emit "#" when oO[4]
+    emit "#" when oF[4]
+    emit "$" when oS[5]
+    emit "$" when oM[5]
+    emit "$" when oO[5]
+    emit "$" when oF[5]
+    emit "%" when oS[6]
+    emit "%" when oM[6]
+    emit "%" when oO[6]
+    emit "%" when oF[6]
+    emit "&" when oS[7]
+    emit "&" when oM[7]
+    emit "&" when oO[7]
+    emit "&" when oF[7]
+    emit "(" when oS[9]
+    emit "(" when oM[9]
+    emit "(" when oO[9]
+    emit "(" when oF[9]
+    emit ")" when oS[10]
+    emit ")" when oM[10]
+    emit ")" when oO[10]
+    emit ")" when oF[10]
+    emit "*" when oS[11]
+    emit "*" when oM[11]
+    emit "*" when oO[11]
+    emit "*" when oF[11]
+    emit "+" when oS[12]
+    emit "+" when oM[12]
+    emit "+" when oO[12]
+    emit "+" when oF[12]
+    emit "," when oS[13]
+    emit "," when oM[13]
+    emit "," when oO[13]
+    emit "," when oF[13]
+    emit "-" when oS[14]
+    emit "-" when oM[14]
+    emit "-" when oO[14]
+    emit "-" when oF[14]
+    emit "." when oS[15]
+    emit "." when oM[15]
+    emit "." when oO[15]
+    emit "." when oF[15]
+    emit "/" when oS[16]
+    emit "/" when oM[16]
+    emit "/" when oO[16]
+    emit "/" when oF[16]
+    emit "0" when oS[17]
+    emit "0" when oM[17]
+    emit "0" when oO[17]
+    emit "0" when oF[17]
+    emit "1" when oS[18]
+    emit "1" when oM[18]
+    emit "1" when oO[18]
+    emit "1" when oF[18]
+    emit "2" when oS[19]
+    emit "2" when oM[19]
+    emit "2" when oO[19]
+    emit "2" when oF[19]
+    emit "3" when oS[20]
+    emit "3" when oM[20]
+    emit "3" when oO[20]
+    emit "3" when oF[20]
+    emit "4" when oS[21]
+    emit "4" when oM[21]
+    emit "4" when oO[21]
+    emit "4" when oF[21]
+    emit "5" when oS[22]
+    emit "5" when oM[22]
+    emit "5" when oO[22]
+    emit "5" when oF[22]
+    emit "6" when oS[23]
+    emit "6" when oM[23]
+    emit "6" when oO[23]
+    emit "6" when oF[23]
+    emit "7" when oS[24]
+    emit "7" when oM[24]
+    emit "7" when oO[24]
+    emit "7" when oF[24]
+    emit "8" when oS[25]
+    emit "8" when oM[25]
+    emit "8" when oO[25]
+    emit "8" when oF[25]
+    emit "9" when oS[26]
+    emit "9" when oM[26]
+    emit "9" when oO[26]
+    emit "9" when oF[26]
+    emit ":" when oS[27]
+    emit ":" when oM[27]
+    emit ":" when oO[27]
+    emit ":" when oF[27]
+    emit ";" when oS[28]
+    emit ";" when oM[28]
+    emit ";" when oO[28]
+    emit ";" when oF[28]
+    emit "<" when oS[29]
+    emit "<" when oM[29]
+    emit "<" when oO[29]
+    emit "<" when oF[29]
+    emit "=" when oS[30]
+    emit "=" when oM[30]
+    emit "=" when oO[30]
+    emit "=" when oF[30]
+    emit ">" when oS[31]
+    emit ">" when oM[31]
+    emit ">" when oO[31]
+    emit ">" when oF[31]
+    emit "?" when oS[32]
+    emit "?" when oM[32]
+    emit "?" when oO[32]
+    emit "?" when oF[32]
+    emit "@" when oS[33]
+    emit "@" when oM[33]
+    emit "@" when oO[33]
+    emit "@" when oF[33]
+    emit "A" when oS[34]
+    emit "A" when oM[34]
+    emit "A" when oO[34]
+    emit "A" when oF[34]
+    emit "B" when oS[35]
+    emit "B" when oM[35]
+    emit "B" when oO[35]
+    emit "B" when oF[35]
+    emit "C" when oS[36]
+    emit "C" when oM[36]
+    emit "C" when oO[36]
+    emit "C" when oF[36]
+    emit "D" when oS[37]
+    emit "D" when oM[37]
+    emit "D" when oO[37]
+    emit "D" when oF[37]
+    emit "E" when oS[38]
+    emit "E" when oM[38]
+    emit "E" when oO[38]
+    emit "E" when oF[38]
+    emit "F" when oS[39]
+    emit "F" when oM[39]
+    emit "F" when oO[39]
+    emit "F" when oF[39]
+    emit "G" when oS[40]
+    emit "G" when oM[40]
+    emit "G" when oO[40]
+    emit "G" when oF[40]
+    emit "H" when oS[41]
+    emit "H" when oM[41]
+    emit "H" when oO[41]
+    emit "H" when oF[41]
+    emit "I" when oS[42]
+    emit "I" when oM[42]
+    emit "I" when oO[42]
+    emit "I" when oF[42]
+    emit "J" when oS[43]
+    emit "J" when oM[43]
+    emit "J" when oO[43]
+    emit "J" when oF[43]
+    emit "K" when oS[44]
+    emit "K" when oM[44]
+    emit "K" when oO[44]
+    emit "K" when oF[44]
+    emit "L" when oS[45]
+    emit "L" when oM[45]
+    emit "L" when oO[45]
+    emit "L" when oF[45]
+    emit "M" when oS[46]
+    emit "M" when oM[46]
+    emit "M" when oO[46]
+    emit "M" when oF[46]
+    emit "N" when oS[47]
+    emit "N" when oM[47]
+    emit "N" when oO[47]
+    emit "N" when oF[47]
+    emit "O" when oS[48]
+    emit "O" when oM[48]
+    emit "O" when oO[48]
+    emit "O" when oF[48]
+    emit "P" when oS[49]
+    emit "P" when oM[49]
+    emit "P" when oO[49]
+    emit "P" when oF[49]
+    emit "Q" when oS[50]
+    emit "Q" when oM[50]
+    emit "Q" when oO[50]
+    emit "Q" when oF[50]
+    emit "R" when oS[51]
+    emit "R" when oM[51]
+    emit "R" when oO[51]
+    emit "R" when oF[51]
+    emit "S" when oS[52]
+    emit "S" when oM[52]
+    emit "S" when oO[52]
+    emit "S" when oF[52]
+    emit "T" when oS[53]
+    emit "T" when oM[53]
+    emit "T" when oO[53]
+    emit "T" when oF[53]
+    emit "U" when oS[54]
+    emit "U" when oM[54]
+    emit "U" when oO[54]
+    emit "U" when oF[54]
+    emit "V" when oS[55]
+    emit "V" when oM[55]
+    emit "V" when oO[55]
+    emit "V" when oF[55]
+    emit "W" when oS[56]
+    emit "W" when oM[56]
+    emit "W" when oO[56]
+    emit "W" when oF[56]
+    emit "X" when oS[57]
+    emit "X" when oM[57]
+    emit "X" when oO[57]
+    emit "X" when oF[57]
+    emit "Y" when oS[58]
+    emit "Y" when oM[58]
+    emit "Y" when oO[58]
+    emit "Y" when oF[58]
+    emit "Z" when oS[59]
+    emit "Z" when oM[59]
+    emit "Z" when oO[59]
+    emit "Z" when oF[59]
+    emit "[" when oS[60]
+    emit "[" when oM[60]
+    emit "[" when oO[60]
+    emit "[" when oF[60]
+    emit "\e" when oS[61]
+    emit "\e" when oM[61]
+    emit "\e" when oO[61]
+    emit "\e" when oF[61]
+    emit "]" when oS[62]
+    emit "]" when oM[62]
+    emit "]" when oO[62]
+    emit "]" when oF[62]
+    emit "^" when oS[63]
+    emit "^" when oM[63]
+    emit "^" when oO[63]
+    emit "^" when oF[63]
+    emit "_" when oS[64]
+    emit "_" when oM[64]
+    emit "_" when oO[64]
+    emit "_" when oF[64]
+    emit "a" when oS[66]
+    emit "a" when oM[66]
+    emit "a" when oO[66]
+    emit "a" when oF[66]
+    emit "b" when oS[67]
+    emit "b" when oM[67]
+    emit "b" when oO[67]
+    emit "b" when oF[67]
+    emit "c" when oS[68]
+    emit "c" when oM[68]
+    emit "c" when oO[68]
+    emit "c" when oF[68]
+    emit "d" when oS[69]
+    emit "d" when oM[69]
+    emit "d" when oO[69]
+    emit "d" when oF[69]
+    emit "e" when oS[70]
+    emit "e" when oM[70]
+    emit "e" when oO[70]
+    emit "e" when oF[70]
+    emit "f" when oS[71]
+    emit "f" when oM[71]
+    emit "f" when oO[71]
+    emit "f" when oF[71]
+    emit "g" when oS[72]
+    emit "g" when oM[72]
+    emit "g" when oO[72]
+    emit "g" when oF[72]
+    emit "h" when oS[73]
+    emit "h" when oM[73]
+    emit "h" when oO[73]
+    emit "h" when oF[73]
+    emit "i" when oS[74]
+    emit "i" when oM[74]
+    emit "i" when oO[74]
+    emit "i" when oF[74]
+    emit "j" when oS[75]
+    emit "j" when oM[75]
+    emit "j" when oO[75]
+    emit "j" when oF[75]
+    emit "k" when oS[76]
+    emit "k" when oM[76]
+    emit "k" when oO[76]
+    emit "k" when oF[76]
+    emit "l" when oS[77]
+    emit "l" when oM[77]
+    emit "l" when oO[77]
+    emit "l" when oF[77]
+    emit "m" when oS[78]
+    emit "m" when oM[78]
+    emit "m" when oO[78]
+    emit "m" when oF[78]
+    emit "n" when oS[79]
+    emit "n" when oM[79]
+    emit "n" when oO[79]
+    emit "n" when oF[79]
+    emit "o" when oS[80]
+    emit "o" when oM[80]
+    emit "o" when oO[80]
+    emit "o" when oF[80]
+    emit "p" when oS[81]
+    emit "p" when oM[81]
+    emit "p" when oO[81]
+    emit "p" when oF[81]
+    emit "q" when oS[82]
+    emit "q" when oM[82]
+    emit "q" when oO[82]
+    emit "q" when oF[82]
+    emit "r" when oS[83]
+    emit "r" when oM[83]
+    emit "r" when oO[83]
+    emit "r" when oF[83]
+    emit "s" when oS[84]
+    emit "s" when oM[84]
+    emit "s" when oO[84]
+    emit "s" when oF[84]
+    emit "t" when oS[85]
+    emit "t" when oM[85]
+    emit "t" when oO[85]
+    emit "t" when oF[85]
+    emit "u" when oS[86]
+    emit "u" when oM[86]
+    emit "u" when oO[86]
+    emit "u" when oF[86]
+    emit "v" when oS[87]
+    emit "v" when oM[87]
+    emit "v" when oO[87]
+    emit "v" when oF[87]
+    emit "w" when oS[88]
+    emit "w" when oM[88]
+    emit "w" when oO[88]
+    emit "w" when oF[88]
+    emit "x" when oS[89]
+    emit "x" when oM[89]
+    emit "x" when oO[89]
+    emit "x" when oF[89]
+    emit "y" when oS[90]
+    emit "y" when oM[90]
+    emit "y" when oO[90]
+    emit "y" when oF[90]
+    emit "z" when oS[91]
+    emit "z" when oM[91]
+    emit "z" when oO[91]
+    emit "z" when oF[91]
+    emit "\{" when oS[92]
+    emit "\{" when oM[92]
+    emit "\{" when oO[92]
+    emit "\{" when oF[92]
+    emit "|" when oS[93]
+    emit "|" when oM[93]
+    emit "|" when oO[93]
+    emit "|" when oF[93]
+    emit "}" when oS[94]
+    emit "}" when oM[94]
+    emit "}" when oO[94]
+    emit "}" when oF[94]
+    emit "~" when oS[95]
+    emit "~" when oM[95]
+    emit "~" when oO[95]
+    emit "~" when oF[95]
+else
+    prefer " " at ASK_S when oS[1]
+    prefer " " at ASK_M when oM[1]
+    prefer " " at ASK_F when oO[1]
+    prefer " " at ASK_F when oF[1]
+    prefer "!" at ASK_S when oS[2]
+    prefer "!" at ASK_M when oM[2]
+    prefer "!" at ASK_F when oO[2]
+    prefer "!" at ASK_F when oF[2]
+    prefer "#" at ASK_S when oS[4]
+    prefer "#" at ASK_M when oM[4]
+    prefer "#" at ASK_F when oO[4]
+    prefer "#" at ASK_F when oF[4]
+    prefer "$" at ASK_S when oS[5]
+    prefer "$" at ASK_M when oM[5]
+    prefer "$" at ASK_F when oO[5]
+    prefer "$" at ASK_F when oF[5]
+    prefer "%" at ASK_S when oS[6]
+    prefer "%" at ASK_M when oM[6]
+    prefer "%" at ASK_F when oO[6]
+    prefer "%" at ASK_F when oF[6]
+    prefer "&" at ASK_S when oS[7]
+    prefer "&" at ASK_M when oM[7]
+    prefer "&" at ASK_F when oO[7]
+    prefer "&" at ASK_F when oF[7]
+    prefer "(" at ASK_S when oS[9]
+    prefer "(" at ASK_M when oM[9]
+    prefer "(" at ASK_F when oO[9]
+    prefer "(" at ASK_F when oF[9]
+    prefer ")" at ASK_S when oS[10]
+    prefer ")" at ASK_M when oM[10]
+    prefer ")" at ASK_F when oO[10]
+    prefer ")" at ASK_F when oF[10]
+    prefer "*" at ASK_S when oS[11]
+    prefer "*" at ASK_M when oM[11]
+    prefer "*" at ASK_F when oO[11]
+    prefer "*" at ASK_F when oF[11]
+    prefer "+" at ASK_S when oS[12]
+    prefer "+" at ASK_M when oM[12]
+    prefer "+" at ASK_F when oO[12]
+    prefer "+" at ASK_F when oF[12]
+    prefer "," at ASK_S when oS[13]
+    prefer "," at ASK_M when oM[13]
+    prefer "," at ASK_F when oO[13]
+    prefer "," at ASK_F when oF[13]
+    prefer "-" at ASK_S when oS[14]
+    prefer "-" at ASK_M when oM[14]
+    prefer "-" at ASK_F when oO[14]
+    prefer "-" at ASK_F when oF[14]
+    prefer "." at ASK_S when oS[15]
+    prefer "." at ASK_M when oM[15]
+    prefer "." at ASK_F when oO[15]
+    prefer "." at ASK_F when oF[15]
+    prefer "/" at ASK_S when oS[16]
+    prefer "/" at ASK_M when oM[16]
+    prefer "/" at ASK_F when oO[16]
+    prefer "/" at ASK_F when oF[16]
+    prefer "0" at ASK_S when oS[17]
+    prefer "0" at ASK_M when oM[17]
+    prefer "0" at ASK_F when oO[17]
+    prefer "0" at ASK_F when oF[17]
+    prefer " 0" at ASK_M when oM[17]
+    prefer "1" at ASK_S when oS[18]
+    prefer "1" at ASK_M when oM[18]
+    prefer "1" at ASK_F when oO[18]
+    prefer "1" at ASK_F when oF[18]
+    prefer " 1" at ASK_M when oM[18]
+    prefer "2" at ASK_S when oS[19]
+    prefer "2" at ASK_M when oM[19]
+    prefer "2" at ASK_F when oO[19]
+    prefer "2" at ASK_F when oF[19]
+    prefer " 2" at ASK_M when oM[19]
+    prefer "3" at ASK_S when oS[20]
+    prefer "3" at ASK_M when oM[20]
+    prefer "3" at ASK_F when oO[20]
+    prefer "3" at ASK_F when oF[20]
+    prefer " 3" at ASK_M when oM[20]
+    prefer "4" at ASK_S when oS[21]
+    prefer "4" at ASK_M when oM[21]
+    prefer "4" at ASK_F when oO[21]
+    prefer "4" at ASK_F when oF[21]
+    prefer " 4" at ASK_M when oM[21]
+    prefer "5" at ASK_S when oS[22]
+    prefer "5" at ASK_M when oM[22]
+    prefer "5" at ASK_F when oO[22]
+    prefer "5" at ASK_F when oF[22]
+    prefer " 5" at ASK_M when oM[22]
+    prefer "6" at ASK_S when oS[23]
+    prefer "6" at ASK_M when oM[23]
+    prefer "6" at ASK_F when oO[23]
+    prefer "6" at ASK_F when oF[23]
+    prefer " 6" at ASK_M when oM[23]
+    prefer "7" at ASK_S when oS[24]
+    prefer "7" at ASK_M when oM[24]
+    prefer "7" at ASK_F when oO[24]
+    prefer "7" at ASK_F when oF[24]
+    prefer " 7" at ASK_M when oM[24]
+    prefer "8" at ASK_S when oS[25]
+    prefer "8" at ASK_M when oM[25]
+    prefer "8" at ASK_F when oO[25]
+    prefer "8" at ASK_F when oF[25]
+    prefer " 8" at ASK_M when oM[25]
+    prefer "9" at ASK_S when oS[26]
+    prefer "9" at ASK_M when oM[26]
+    prefer "9" at ASK_F when oO[26]
+    prefer "9" at ASK_F when oF[26]
+    prefer " 9" at ASK_M when oM[26]
+    prefer ":" at ASK_S when oS[27]
+    prefer ":" at ASK_M when oM[27]
+    prefer ":" at ASK_F when oO[27]
+    prefer ":" at ASK_F when oF[27]
+    prefer ";" at ASK_S when oS[28]
+    prefer ";" at ASK_M when oM[28]
+    prefer ";" at ASK_F when oO[28]
+    prefer ";" at ASK_F when oF[28]
+    prefer "<" at ASK_S when oS[29]
+    prefer "<" at ASK_M when oM[29]
+    prefer "<" at ASK_F when oO[29]
+    prefer "<" at ASK_F when oF[29]
+    prefer "=" at ASK_S when oS[30]
+    prefer "=" at ASK_M when oM[30]
+    prefer "=" at ASK_F when oO[30]
+    prefer "=" at ASK_F when oF[30]
+    prefer ">" at ASK_S when oS[31]
+    prefer ">" at ASK_M when oM[31]
+    prefer ">" at ASK_F when oO[31]
+    prefer ">" at ASK_F when oF[31]
+    prefer "?" at ASK_S when oS[32]
+    prefer "?" at ASK_M when oM[32]
+    prefer "?" at ASK_F when oO[32]
+    prefer "?" at ASK_F when oF[32]
+    prefer "@" at ASK_S when oS[33]
+    prefer "@" at ASK_M when oM[33]
+    prefer "@" at ASK_F when oO[33]
+    prefer "@" at ASK_F when oF[33]
+    prefer "A" at ASK_S when oS[34]
+    prefer "A" at ASK_M when oM[34]
+    prefer "A" at ASK_F when oO[34]
+    prefer "A" at ASK_F when oF[34]
+    prefer " A" at ASK_M when oM[34]
+    prefer "B" at ASK_S when oS[35]
+    prefer "B" at ASK_M when oM[35]
+    prefer "B" at ASK_F when oO[35]
+    prefer "B" at ASK_F when oF[35]
+    prefer " B" at ASK_M when oM[35]
+    prefer "C" at ASK_S when oS[36]
+    prefer "C" at ASK_M when oM[36]
+    prefer "C" at ASK_F when oO[36]
+    prefer "C" at ASK_F when oF[36]
+    prefer " C" at ASK_M when oM[36]
+    prefer "D" at ASK_S when oS[37]
+    prefer "D" at ASK_M when oM[37]
+    prefer "D" at ASK_F when oO[37]
+    prefer "D" at ASK_F when oF[37]
+    prefer " D" at ASK_M when oM[37]
+    prefer "E" at ASK_S when oS[38]
+    prefer "E" at ASK_M when oM[38]
+    prefer "E" at ASK_F when oO[38]
+    prefer "E" at ASK_F when oF[38]
+    prefer " E" at ASK_M when oM[38]
+    prefer "F" at ASK_S when oS[39]
+    prefer "F" at ASK_M when oM[39]
+    prefer "F" at ASK_F when oO[39]
+    prefer "F" at ASK_F when oF[39]
+    prefer " F" at ASK_M when oM[39]
+    prefer "G" at ASK_S when oS[40]
+    prefer "G" at ASK_M when oM[40]
+    prefer "G" at ASK_F when oO[40]
+    prefer "G" at ASK_F when oF[40]
+    prefer " G" at ASK_M when oM[40]
+    prefer "H" at ASK_S when oS[41]
+    prefer "H" at ASK_M when oM[41]
+    prefer "H" at ASK_F when oO[41]
+    prefer "H" at ASK_F when oF[41]
+    prefer " H" at ASK_M when oM[41]
+    prefer "I" at ASK_S when oS[42]
+    prefer "I" at ASK_M when oM[42]
+    prefer "I" at ASK_F when oO[42]
+    prefer "I" at ASK_F when oF[42]
+    prefer " I" at ASK_M when oM[42]
+    prefer "J" at ASK_S when oS[43]
+    prefer "J" at ASK_M when oM[43]
+    prefer "J" at ASK_F when oO[43]
+    prefer "J" at ASK_F when oF[43]
+    prefer " J" at ASK_M when oM[43]
+    prefer "K" at ASK_S when oS[44]
+    prefer "K" at ASK_M when oM[44]
+    prefer "K" at ASK_F when oO[44]
+    prefer "K" at ASK_F when oF[44]
+    prefer " K" at ASK_M when oM[44]
+    prefer "L" at ASK_S when oS[45]
+    prefer "L" at ASK_M when oM[45]
+    prefer "L" at ASK_F when oO[45]
+    prefer "L" at ASK_F when oF[45]
+    prefer " L" at ASK_M when oM[45]
+    prefer "M" at ASK_S when oS[46]
+    prefer "M" at ASK_M when oM[46]
+    prefer "M" at ASK_F when oO[46]
+    prefer "M" at ASK_F when oF[46]
+    prefer " M" at ASK_M when oM[46]
+    prefer "N" at ASK_S when oS[47]
+    prefer "N" at ASK_M when oM[47]
+    prefer "N" at ASK_F when oO[47]
+    prefer "N" at ASK_F when oF[47]
+    prefer " N" at ASK_M when oM[47]
+    prefer "O" at ASK_S when oS[48]
+    prefer "O" at ASK_M when oM[48]
+    prefer "O" at ASK_F when oO[48]
+    prefer "O" at ASK_F when oF[48]
+    prefer " O" at ASK_M when oM[48]
+    prefer "P" at ASK_S when oS[49]
+    prefer "P" at ASK_M when oM[49]
+    prefer "P" at ASK_F when oO[49]
+    prefer "P" at ASK_F when oF[49]
+    prefer " P" at ASK_M when oM[49]
+    prefer "Q" at ASK_S when oS[50]
+    prefer "Q" at ASK_M when oM[50]
+    prefer "Q" at ASK_F when oO[50]
+    prefer "Q" at ASK_F when oF[50]
+    prefer " Q" at ASK_M when oM[50]
+    prefer "R" at ASK_S when oS[51]
+    prefer "R" at ASK_M when oM[51]
+    prefer "R" at ASK_F when oO[51]
+    prefer "R" at ASK_F when oF[51]
+    prefer " R" at ASK_M when oM[51]
+    prefer "S" at ASK_S when oS[52]
+    prefer "S" at ASK_M when oM[52]
+    prefer "S" at ASK_F when oO[52]
+    prefer "S" at ASK_F when oF[52]
+    prefer " S" at ASK_M when oM[52]
+    prefer "T" at ASK_S when oS[53]
+    prefer "T" at ASK_M when oM[53]
+    prefer "T" at ASK_F when oO[53]
+    prefer "T" at ASK_F when oF[53]
+    prefer " T" at ASK_M when oM[53]
+    prefer "U" at ASK_S when oS[54]
+    prefer "U" at ASK_M when oM[54]
+    prefer "U" at ASK_F when oO[54]
+    prefer "U" at ASK_F when oF[54]
+    prefer " U" at ASK_M when oM[54]
+    prefer "V" at ASK_S when oS[55]
+    prefer "V" at ASK_M when oM[55]
+    prefer "V" at ASK_F when oO[55]
+    prefer "V" at ASK_F when oF[55]
+    prefer " V" at ASK_M when oM[55]
+    prefer "W" at ASK_S when oS[56]
+    prefer "W" at ASK_M when oM[56]
+    prefer "W" at ASK_F when oO[56]
+    prefer "W" at ASK_F when oF[56]
+    prefer " W" at ASK_M when oM[56]
+    prefer "X" at ASK_S when oS[57]
+    prefer "X" at ASK_M when oM[57]
+    prefer "X" at ASK_F when oO[57]
+    prefer "X" at ASK_F when oF[57]
+    prefer " X" at ASK_M when oM[57]
+    prefer "Y" at ASK_S when oS[58]
+    prefer "Y" at ASK_M when oM[58]
+    prefer "Y" at ASK_F when oO[58]
+    prefer "Y" at ASK_F when oF[58]
+    prefer " Y" at ASK_M when oM[58]
+    prefer "Z" at ASK_S when oS[59]
+    prefer "Z" at ASK_M when oM[59]
+    prefer "Z" at ASK_F when oO[59]
+    prefer "Z" at ASK_F when oF[59]
+    prefer " Z" at ASK_M when oM[59]
+    prefer "[" at ASK_S when oS[60]
+    prefer "[" at ASK_M when oM[60]
+    prefer "[" at ASK_F when oO[60]
+    prefer "[" at ASK_F when oF[60]
+    prefer "\e" at ASK_S when oS[61]
+    prefer "\e" at ASK_M when oM[61]
+    prefer "\e" at ASK_F when oO[61]
+    prefer "\e" at ASK_F when oF[61]
+    prefer "]" at ASK_S when oS[62]
+    prefer "]" at ASK_M when oM[62]
+    prefer "]" at ASK_F when oO[62]
+    prefer "]" at ASK_F when oF[62]
+    prefer "^" at ASK_S when oS[63]
+    prefer "^" at ASK_M when oM[63]
+    prefer "^" at ASK_F when oO[63]
+    prefer "^" at ASK_F when oF[63]
+    prefer "_" at ASK_S when oS[64]
+    prefer "_" at ASK_M when oM[64]
+    prefer "_" at ASK_F when oO[64]
+    prefer "_" at ASK_F when oF[64]
+    prefer "a" at ASK_S when oS[66]
+    prefer "a" at ASK_M when oM[66]
+    prefer "a" at ASK_F when oO[66]
+    prefer "a" at ASK_F when oF[66]
+    prefer " a" at ASK_M when oM[66]
+    prefer "b" at ASK_S when oS[67]
+    prefer "b" at ASK_M when oM[67]
+    prefer "b" at ASK_F when oO[67]
+    prefer "b" at ASK_F when oF[67]
+    prefer " b" at ASK_M when oM[67]
+    prefer "c" at ASK_S when oS[68]
+    prefer "c" at ASK_M when oM[68]
+    prefer "c" at ASK_F when oO[68]
+    prefer "c" at ASK_F when oF[68]
+    prefer " c" at ASK_M when oM[68]
+    prefer "d" at ASK_S when oS[69]
+    prefer "d" at ASK_M when oM[69]
+    prefer "d" at ASK_F when oO[69]
+    prefer "d" at ASK_F when oF[69]
+    prefer " d" at ASK_M when oM[69]
+    prefer "e" at ASK_S when oS[70]
+    prefer "e" at ASK_M when oM[70]
+    prefer "e" at ASK_F when oO[70]
+    prefer "e" at ASK_F when oF[70]
+    prefer " e" at ASK_M when oM[70]
+    prefer "f" at ASK_S when oS[71]
+    prefer "f" at ASK_M when oM[71]
+    prefer "f" at ASK_F when oO[71]
+    prefer "f" at ASK_F when oF[71]
+    prefer " f" at ASK_M when oM[71]
+    prefer "g" at ASK_S when oS[72]
+    prefer "g" at ASK_M when oM[72]
+    prefer "g" at ASK_F when oO[72]
+    prefer "g" at ASK_F when oF[72]
+    prefer " g" at ASK_M when oM[72]
+    prefer "h" at ASK_S when oS[73]
+    prefer "h" at ASK_M when oM[73]
+    prefer "h" at ASK_F when oO[73]
+    prefer "h" at ASK_F when oF[73]
+    prefer " h" at ASK_M when oM[73]
+    prefer "i" at ASK_S when oS[74]
+    prefer "i" at ASK_M when oM[74]
+    prefer "i" at ASK_F when oO[74]
+    prefer "i" at ASK_F when oF[74]
+    prefer " i" at ASK_M when oM[74]
+    prefer "j" at ASK_S when oS[75]
+    prefer "j" at ASK_M when oM[75]
+    prefer "j" at ASK_F when oO[75]
+    prefer "j" at ASK_F when oF[75]
+    prefer " j" at ASK_M when oM[75]
+    prefer "k" at ASK_S when oS[76]
+    prefer "k" at ASK_M when oM[76]
+    prefer "k" at ASK_F when oO[76]
+    prefer "k" at ASK_F when oF[76]
+    prefer " k" at ASK_M when oM[76]
+    prefer "l" at ASK_S when oS[77]
+    prefer "l" at ASK_M when oM[77]
+    prefer "l" at ASK_F when oO[77]
+    prefer "l" at ASK_F when oF[77]
+    prefer " l" at ASK_M when oM[77]
+    prefer "m" at ASK_S when oS[78]
+    prefer "m" at ASK_M when oM[78]
+    prefer "m" at ASK_F when oO[78]
+    prefer "m" at ASK_F when oF[78]
+    prefer " m" at ASK_M when oM[78]
+    prefer "n" at ASK_S when oS[79]
+    prefer "n" at ASK_M when oM[79]
+    prefer "n" at ASK_F when oO[79]
+    prefer "n" at ASK_F when oF[79]
+    prefer " n" at ASK_M when oM[79]
+    prefer "o" at ASK_S when oS[80]
+    prefer "o" at ASK_M when oM[80]
+    prefer "o" at ASK_F when oO[80]
+    prefer "o" at ASK_F when oF[80]
+    prefer " o" at ASK_M when oM[80]
+    prefer "p" at ASK_S when oS[81]
+    prefer "p" at ASK_M when oM[81]
+    prefer "p" at ASK_F when oO[81]
+    prefer "p" at ASK_F when oF[81]
+    prefer " p" at ASK_M when oM[81]
+    prefer "q" at ASK_S when oS[82]
+    prefer "q" at ASK_M when oM[82]
+    prefer "q" at ASK_F when oO[82]
+    prefer "q" at ASK_F when oF[82]
+    prefer " q" at ASK_M when oM[82]
+    prefer "r" at ASK_S when oS[83]
+    prefer "r" at ASK_M when oM[83]
+    prefer "r" at ASK_F when oO[83]
+    prefer "r" at ASK_F when oF[83]
+    prefer " r" at ASK_M when oM[83]
+    prefer "s" at ASK_S when oS[84]
+    prefer "s" at ASK_M when oM[84]
+    prefer "s" at ASK_F when oO[84]
+    prefer "s" at ASK_F when oF[84]
+    prefer " s" at ASK_M when oM[84]
+    prefer "t" at ASK_S when oS[85]
+    prefer "t" at ASK_M when oM[85]
+    prefer "t" at ASK_F when oO[85]
+    prefer "t" at ASK_F when oF[85]
+    prefer " t" at ASK_M when oM[85]
+    prefer "u" at ASK_S when oS[86]
+    prefer "u" at ASK_M when oM[86]
+    prefer "u" at ASK_F when oO[86]
+    prefer "u" at ASK_F when oF[86]
+    prefer " u" at ASK_M when oM[86]
+    prefer "v" at ASK_S when oS[87]
+    prefer "v" at ASK_M when oM[87]
+    prefer "v" at ASK_F when oO[87]
+    prefer "v" at ASK_F when oF[87]
+    prefer " v" at ASK_M when oM[87]
+    prefer "w" at ASK_S when oS[88]
+    prefer "w" at ASK_M when oM[88]
+    prefer "w" at ASK_F when oO[88]
+    prefer "w" at ASK_F when oF[88]
+    prefer " w" at ASK_M when oM[88]
+    prefer "x" at ASK_S when oS[89]
+    prefer "x" at ASK_M when oM[89]
+    prefer "x" at ASK_F when oO[89]
+    prefer "x" at ASK_F when oF[89]
+    prefer " x" at ASK_M when oM[89]
+    prefer "y" at ASK_S when oS[90]
+    prefer "y" at ASK_M when oM[90]
+    prefer "y" at ASK_F when oO[90]
+    prefer "y" at ASK_F when oF[90]
+    prefer " y" at ASK_M when oM[90]
+    prefer "z" at ASK_S when oS[91]
+    prefer "z" at ASK_M when oM[91]
+    prefer "z" at ASK_F when oO[91]
+    prefer "z" at ASK_F when oF[91]
+    prefer " z" at ASK_M when oM[91]
+    prefer "\{" at ASK_S when oS[92]
+    prefer "\{" at ASK_M when oM[92]
+    prefer "\{" at ASK_F when oO[92]
+    prefer "\{" at ASK_F when oF[92]
+    prefer "|" at ASK_S when oS[93]
+    prefer "|" at ASK_M when oM[93]
+    prefer "|" at ASK_F when oO[93]
+    prefer "|" at ASK_F when oF[93]
+    prefer "}" at ASK_S when oS[94]
+    prefer "}" at ASK_M when oM[94]
+    prefer "}" at ASK_F when oO[94]
+    prefer "}" at ASK_F when oF[94]
+    prefer "~" at ASK_S when oS[95]
+    prefer "~" at ASK_M when oM[95]
+    prefer "~" at ASK_F when oO[95]
+    prefer "~" at ASK_F when oF[95]
+end
+# <<< text offers
+
+# >>> text stop
+if SAY == 0
+    forbid "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
+           "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V",
+           "W", "X", "Y", "Z", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
+           "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z" when fin
+end
+# <<< text stop
+
+state lsaid, said
+if SAY == 1
+    entail said when fin
+    emit end when lsaid
+end
+
+# ─── 7. Carries ─────────────────────────────────────────────────────────────
+
+carry lims from tIms
+carry lasst from asst
+carry linq from inq
+carry lqk from qk
+carry llock from lock
+carry llockq from lockq
+carry lwd from wd
+carry lwp from wp
+carry lintro from intro
+carry linN from inN
+carry ltrig from trig
+carry lpoison from poison
+carry lrl from rl
+for i in 0 to N - 1
+    carry lR[i] from R[i]
+    carry lW[i] from W[i]
+end
+carry lthink from tThink
+carry lpS from pS
+carry lrun from run
+carry lrunS from runS
+carry lpl from pl
+carry lplS from plS
+carry lsaid from said

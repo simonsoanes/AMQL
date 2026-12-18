@@ -467,6 +467,33 @@ result is the transform of the smaller function: one circuit serves every n. The
 a copy of the table that is zero except on the token that ends a table or names an `a`, so
 they are at rest everywhere else and the adapter does not run them.
 
+[`brackets.entail.txt`](../scripts/entail/brackets.entail.txt) is a stack machine: a run of
+`( ) [ ] { }` pushes and pops the kinds of bracket on a stack 48 deep, and when the run ends
+three things are kept, whether it was balanced, how deep it went and the stack itself, which
+read from the top is what would close the string. The question's words pick one. A tokenizer
+joins brackets (`((`, `)]}`, `}).`), so the machine takes up to five steps a token and
+[`make_bracket_tokens.py`](../scripts/entail/make_bracket_tokens.py) writes what each such
+token holds. Two rules keep it honest: a question that turns the sense round (`unbalanced`,
+`invalid`, `not`) is left to the model, and so is a text with two strings in it.
+
+[`reverse.entail.txt`](../scripts/entail/reverse.entail.txt) writes a string backwards, and
+shows what a program needs to work on characters when the model works in tokens.
+[`make_text_tokens.py`](../scripts/entail/make_text_tokens.py) gives it the spelling of every
+token of printable characters, some 120,000 for a large tokenizer, as embedding rows: its
+length and its characters, last first. The string is a stack of characters with the last read
+at the bottom cell, so a token pushes all its characters in one step and the stack read from
+the top is the answer. The other direction matters as much. A model writes a string in the
+tokens its tokenizer would cut it into and gives a lone letter next to no probability where
+two letters make a token, so the program offers every token of two to four letters that
+spells the next characters, the longest first, and a lone character after them; whichever the
+model would have cut is the one that passes. It reads back what was written by comparing a
+token's characters with the top of the stack as one number in base 128, six characters at a
+time, so a token of any length is taken if it is right. Once a reply has begun with the
+string's first characters the rest is asked for at a probability of 1e-200: the answer is
+finished whatever the model thinks, which is what a reversal needs, because the model's own
+next token is confidently wrong. A table that large lives in a copy of the program, written
+for one tokenizer; the file in the repository holds the single characters.
+
 Ask the question before the text where you can. A fold that knows the question keeps one
 answer. Asked afterwards, it has to keep the answer to every question it might be asked:
 [`scan-index.entail.txt`](../scripts/entail/scan-index.entail.txt) keeps one register per

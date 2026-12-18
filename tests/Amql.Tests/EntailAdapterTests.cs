@@ -197,6 +197,8 @@ public class EntailAdapterTests
     [InlineData("mathematics")]
     [InlineData("calendar")]
     [InlineData("programmer")]
+    [InlineData("brackets")]
+    [InlineData("reverse")]
     public void Running_Only_What_Changed_Leaves_Every_Lane_As_Running_Everything_Does(string name)
     {
         using var dir = new TempDir();
@@ -209,7 +211,7 @@ public class EntailAdapterTests
 
         string text = string.Concat(Enumerable.Range(0, 12).Select(i =>
             $" The sum {i * 37}+{i * 91 + 5}= and 0x{i * 29 + 3:X} ^ 0x{i * 7 + 1:X} = so, in GF(2^8) with polynomial 0x11B, 0x{i * 19 + 2:X} * 0x{i + 3:X} = " +
-            $"and what day of the week was {i + 1} March 20{i + 10}? Nothing here is a sum, only words, for a while."));
+            $"and what day of the week was {i + 1} March 20{i + 10}? Is ([{{}}]){(i % 2 == 0 ? ")" : "")} balanced? Write the string \"ab{i}c d\" backwards. Nothing here is a sum, only words, for a while."));
         // (word by word: the partner's tokens are single characters, and it does not have them all)
         var ids = new List<int>();
         foreach (Match word in Regex.Matches(text, @" ?\S+"))
