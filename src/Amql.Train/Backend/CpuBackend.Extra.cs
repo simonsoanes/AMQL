@@ -324,6 +324,23 @@ public sealed partial class CpuBackend
                 vs.AsSpan((int)(s * block), (int)((e - s) * block))));
     }
 
+    public void KvRound(KvRounding format, int heads, int headDim, Tensor x, Tensor y)
+    {
+        if (x.Length != y.Length || x.Length % ((long)heads * headDim) != 0)
+        {
+            throw new ArgumentException($"KV round: {x.Length} values, {y.Length} outputs, heads of {heads}x{headDim}");
+        }
+        var xs = H(x);
+        var ys = H(y);
+        Ranges(x.Length / headDim, (s, e) =>
+        {
+            for (long i = s; i < e; i++)
+            {
+                Amql.Train.KvRound.Head(format, xs.AsSpan((int)(i * headDim), headDim), ys.AsSpan((int)(i * headDim), headDim));
+            }
+        });
+    }
+
     public void SignedRoot(float floor, Tensor x, Tensor y)
     {
         var xs = H(x);

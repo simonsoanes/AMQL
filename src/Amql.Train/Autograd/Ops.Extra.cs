@@ -200,6 +200,22 @@ public static partial class Ops
         return y;
     }
 
+    /// <summary>Keys or values as an inference engine stores them (<see cref="KvRounding"/>), [rows, heads·headDim].
+    /// The gradient passes straight through: the rounding's own derivative is zero almost everywhere,
+    /// so the gradient is that of the values before it, taken at the rounded ones.</summary>
+    public static Var KvRound(Tape tape, Var x, KvRounding format, int heads, int headDim)
+    {
+        if (format == KvRounding.F32)
+        {
+            return x;
+        }
+        var b = tape.Backend;
+        var y = tape.Output(b.Alloc(x.Rows, x.Cols), Any(x));
+        b.KvRound(format, heads, headDim, x.Value, y.Value);
+        tape.Record(y, () => b.Axpby(1f, y.Grad!, 1f, tape.GradOf(x)));
+        return y;
+    }
+
     /// <summary>sign(x)·√max(|x|, floor).</summary>
     public static Var SignedRoot(Tape tape, Var x, float floor)
     {

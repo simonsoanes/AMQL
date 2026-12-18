@@ -1104,6 +1104,52 @@ AMQT_EXPORT int amqt_nvfp4_round(i64 n, float* master, const float* scales, floa
     return Status();
 }
 
+// ══ KV rounding (IBackend.KvRound) ═══════════════════════════════════════════
+// Keys or values as the engine stores them: format 1 FP16 (round to nearest),
+// 2 NVFP4 as kv4_write_head writes it and kv4_load reads it back (head scale
+// |max|/(448·6), E4M3 block scales of 16, E2M1 codes by e2m1_code's thresholds).
+// A thread a head of a row.
+
+__device__ __forceinline__ float kvr_e2m1(float x) {
+    float a = fabsf(x);
+    float m = a <= 0.25f ? 0.f : a < 0.75f ? 0.5f : a <= 1.25f ? 1.f : a < 1.75f ? 1.5f
+            : a <= 2.5f ? 2.f : a < 3.5f ? 3.f : a <= 5.f ? 4.f : 6.f;
+    return x < 0.f ? -m : m;
+}
+
+__global__ void k_kv_round(i64 heads, int d, int format, const float* x, float* y) {
+    GRID_STRIDE(t, heads) {
+        const float* src = x + t * d;
+        float* dst = y + t * d;
+        if (format == 1) {
+            for (int c = 0; c < d; c++) dst[c] = __half2float(__float2half_rn(src[c]));
+            continue;
+        }
+        if (format != 2) {
+            for (int c = 0; c < d; c++) dst[c] = src[c];
+            continue;
+        }
+        float ha = 0.f;
+        for (int c = 0; c < d; c++) ha = fmaxf(ha, fabsf(src[c]));
+        const float s0 = ha / (448.f * 6.f);
+        for (int b = 0; b < d; b += 16) {
+            float am = 0.f;
+            for (int j = 0; j < 16; j++) am = fmaxf(am, fabsf(src[b + j]));
+            unsigned char sb = s0 > 0.f ? (unsigned char)__nv_cvt_float_to_fp8(am / 6.f / s0, __NV_SATFINITE, __NV_E4M3) : 0;
+            __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)sb, __NV_E4M3);
+            float s = __half2float(*reinterpret_cast<__half*>(&hr)) * s0;
+            float inv = s > 0.f ? 1.f / s : 0.f;
+            for (int j = 0; j < 16; j++) dst[b + j] = s > 0.f ? kvr_e2m1(src[b + j] * inv) * s : 0.f;
+        }
+    }
+}
+
+AMQT_EXPORT int amqt_kv_round(i64 heads, int d, int format, const float* x, float* y) { AMQL_BIND_DEVICE();
+    if (format == 2 && d % 16 != 0) return -1;
+    k_kv_round<<<Blocks(heads), 256>>>(heads, d, format, x, y);
+    return Status();
+}
+
 // ══ extra operators (src/Amql.Train/Backend/IBackend.Extra.cs) ══════════════
 // Depth mixes and routers, the length clip, residual convolutions with
 // token-dependent taps, attention with a relative bias and sinks, and the

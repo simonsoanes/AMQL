@@ -66,4 +66,8 @@ public partial interface IBackend
     /// and sets <paramref name="value"/> to the nearest FP4 code decoded, <c>(code × scale) × global</c>
     /// (<see cref="Amql.Safetensors.Nvfp4.RoundMaster"/>).</summary>
     void Nvfp4Round(Tensor master, Tensor scales, float global, Tensor value);
+
+    /// <summary>Attention keys or values as an inference engine stores them (<see cref="KvRounding"/>):
+    /// <paramref name="x"/> [rows, heads·headDim] rounded a head of a row at a time into <paramref name="y"/>.</summary>
+    void KvRound(KvRounding format, int heads, int headDim, Tensor x, Tensor y);
 }

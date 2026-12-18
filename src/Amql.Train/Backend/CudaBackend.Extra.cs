@@ -27,6 +27,7 @@ internal static class TrainNativeExtra
         IntPtr q, IntPtr k, IntPtr v, IntPtr probs, IntPtr capped, IntPtr dOut, IntPtr dq, IntPtr dk, IntPtr dv, IntPtr scratch,
         IntPtr dProfile, int extent, IntPtr dSinks);
     [DllImport(Lib)] public static extern int amqt_nvfp4_round(long n, IntPtr master, IntPtr scales, float global, IntPtr value);
+    [DllImport(Lib)] public static extern int amqt_kv_round(long heads, int headDim, int format, IntPtr x, IntPtr y);
 }
 
 /// <summary>The device kernels of <see cref="IBackend"/>'s extra operators (IBackend.Extra.cs).</summary>
@@ -73,6 +74,15 @@ public sealed partial class CudaBackend
             throw new ArgumentException($"NVFP4 round: {master.Length} values, {value.Length} outputs, {scales.Length} block scales");
         }
         Check(TrainNativeExtra.amqt_nvfp4_round(master.Length, master.Device, scales.Device, global, value.Device), "NVFP4 round");
+    }
+
+    public void KvRound(KvRounding format, int heads, int headDim, Tensor x, Tensor y)
+    {
+        if (x.Length != y.Length || x.Length % ((long)heads * headDim) != 0 || (format == KvRounding.Nvfp4 && headDim % 16 != 0))
+        {
+            throw new ArgumentException($"KV round: {x.Length} values, {y.Length} outputs, heads of {heads}x{headDim}");
+        }
+        Check(TrainNativeExtra.amqt_kv_round(x.Length / headDim, headDim, (int)format, x.Device, y.Device), "KV round");
     }
 
     public void SignedRoot(float floor, Tensor x, Tensor y) =>
