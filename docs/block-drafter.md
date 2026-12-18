@@ -99,8 +99,17 @@ amql-cli train-block <container> --data <dir> --check 6
   - The loss is cross-entropy against the model's own next tokens, row j weighted
     exp(−(j − 1)/7).
   - The trained drafter is written over the container's.
+  - Keys and values are rounded as the engine stores them: in the model's KV format (f32,
+    FP16, or NVFP4 rows with a per-head f32 scale, E4M3 block scales and E2M1 codes), after
+    the key norm and rotation. The gradient passes straight through the rounding.
+    `--kv-format` overrides the format.
   - `--check` compares the trainer's drafts with the engine's at held-out anchors. The engine
     goes first and the trainer reads the engine's own taps.
+- The drafter's own cache follows the model's KV format: f32 rows, NVFP4 rows, or with the FP16
+  format every row FP16. Before 2026-12-18 it was NVFP4 under the FP16 format too.
+- The KV rounding is tested against the engine's cache: the engine's attention prep writes
+  keys and values in each format, and the decoded bytes must equal training's rounding
+  exactly (`KvRoundTests`), the CUDA rounding the managed one too.
 - The training forward is tested against a double-precision reference written from the
   engine's kernels. That covers the conv layout, gated heads, partial rotary, the window and
   grouped KV heads. Its gradients are tested against central differences for every tensor,

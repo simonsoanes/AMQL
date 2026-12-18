@@ -49,6 +49,10 @@ public sealed class BlockDrafterTrainer : IDisposable
     /// <summary>Row j's weight (j ≥ 1) is exp(−(j − 1)/<see cref="Decay"/>); infinity weighs all alike.</summary>
     public double Decay { get; init; } = 7.0;
 
+    /// <summary>How the engine stores the drafter's keys and values (its KV format): they are rounded
+    /// so here, after the key norm and rotation, as the engine rounds them when it writes its cache.</summary>
+    public KvRounding KvFormat { get; init; } = KvRounding.F32;
+
     public IReadOnlyList<BlockParameter> Parameters => _params;
 
     /// <param name="weights">The drafter's tensors by name (<c>drafter.block</c>'s), as f32.</param>
@@ -252,6 +256,8 @@ public sealed class BlockDrafterTrainer : IDisposable
             var blockInTable = Idx(Enumerable.Range(n, rows).ToArray());
             var blockInQueries = Idx(Enumerable.Range(1, rows).ToArray());
 
+            Var Kv(Var keys) => Ops.KvRound(tape, keys, KvFormat, _p.KvHeads, _hd);
+
             Var Conv(Var input, string conv, IndexTensor taps, IndexTensor stage, Var dyn) =>
                 Ops.DynamicConv(tape, input, Ops.Rows(tape, W(conv + ".base_kernel"), taps), Ops.GatherCols(tape, dyn, stage), a, block, 2, _groups);
 
@@ -259,8 +265,8 @@ public sealed class BlockDrafterTrainer : IDisposable
             {
                 string p = $"layers.{l}.";
                 // The context's keys and values for this layer.
-                var kc = Ops.Rope(tape, Rms(Ops.Linear(tape, u, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, ctxPos, _p.KvHeads);
-                var vc = Ops.Linear(tape, u, W(p + "self_attn.v_proj.weight"));
+                var kc = Kv(Ops.Rope(tape, Rms(Ops.Linear(tape, u, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, ctxPos, _p.KvHeads));
+                var vc = Kv(Ops.Linear(tape, u, W(p + "self_attn.v_proj.weight")));
 
                 // The attention, between the two halves of its convolution.
                 var h1 = Rms(x, p + "input_layernorm.weight", _h);
@@ -269,8 +275,8 @@ public sealed class BlockDrafterTrainer : IDisposable
                 var qf = Ops.Linear(tape, hc, W(p + "self_attn.q_proj.weight"));
                 var q = _p.OutputGate ? Ops.GatherCols(tape, qf, _qCols) : qf;
                 q = Ops.Rope(tape, Rms(q, p + "self_attn.q_norm.weight", _hd), _rope, posB, _p.Heads);
-                var kb = Ops.Rope(tape, Rms(Ops.Linear(tape, hc, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, posB, _p.KvHeads);
-                var vb = Ops.Linear(tape, hc, W(p + "self_attn.v_proj.weight"));
+                var kb = Kv(Ops.Rope(tape, Rms(Ops.Linear(tape, hc, W(p + "self_attn.k_proj.weight")), p + "self_attn.k_norm.weight", _hd), _rope, posB, _p.KvHeads));
+                var vb = Kv(Ops.Linear(tape, hc, W(p + "self_attn.v_proj.weight")));
                 var kTable = Ops.ScatterRows(tape, [(kc, ctxRows), (kb, blockInTable)], n + rows, _kvDim);
                 var vTable = Ops.ScatterRows(tape, [(vc, ctxRows), (vb, blockInTable)], n + rows, _kvDim);
                 var qTable = Ops.ScatterRows(tape, [(q, blockInQueries)], 1 + rows, _qDim);

@@ -15,9 +15,9 @@ public class BlockDrafterTrainerTests
 {
     private const int Hidden = 16, Taps = 2, Vocab = 11, Layers = 2, Inter = 12, Mask = 10;
 
-    private static BlockDraftPolicy Policy(bool gated) => new()
+    private static BlockDraftPolicy Policy(bool gated, int headDim = 8) => new()
     {
-        Block = 4, MaskToken = Mask, TapLayers = [1, 2], Window = 5, Heads = 2, KvHeads = 1, HeadDim = 8, Intermediate = Inter,
+        Block = 4, MaskToken = Mask, TapLayers = [1, 2], Window = 5, Heads = 2, KvHeads = 1, HeadDim = headDim, Intermediate = Inter,
         RopeTheta = 100.0, RotaryDim = 4, OutputGate = gated, NormEps = 1e-6, ConvGroup = 4, TopK = 4, Rank = 0,
     };
 
@@ -56,10 +56,10 @@ public class BlockDrafterTrainerTests
 
     private sealed record Setup(BlockDraftPolicy Policy, Dictionary<string, float[]> W, float[] Embed, float[] Head, BlockExample Ex);
 
-    private static Setup Make(bool gated, int seed)
+    private static Setup Make(bool gated, int seed, int headDim = 8)
     {
         var r = new Random(seed);
-        var p = Policy(gated);
+        var p = Policy(gated, headDim);
         int n = 13;
         var ex = new BlockExample
         {
@@ -73,9 +73,9 @@ public class BlockDrafterTrainerTests
         return new Setup(p, Weights(p, r), embed, head, ex);
     }
 
-    private static BlockDrafterTrainer Trainer(IBackend b, Setup s, Dictionary<string, float[]>? w = null) =>
+    private static BlockDrafterTrainer Trainer(IBackend b, Setup s, Dictionary<string, float[]>? w = null, KvRounding kv = KvRounding.F32) =>
         new(b, s.Policy, Hidden, Taps, w ?? s.W, s.Head, Vocab, 1.5, null,
-            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64) { Decay = 3.0 };
+            ids => ids.SelectMany(t => s.Embed.AsSpan(t * Hidden, Hidden).ToArray()).ToArray(), Layers, 64) { Decay = 3.0, KvFormat = kv };
 
     // ── the reference ──
 
@@ -144,7 +144,19 @@ public class BlockDrafterTrainerTests
         return y;
     }
 
-    private static double ReferenceLoss(Setup s, double decay)
+    /// <summary>Keys or values as the engine's cache holds them: each head rounded from f32 by the KV format.</summary>
+    private static double[] Stored(double[] x, int hd, KvRounding kv)
+    {
+        var f = x.Select(v => (float)v).ToArray();
+        var y = new float[f.Length];
+        for (int h = 0; h < f.Length; h += hd)
+        {
+            KvRound.Head(kv, f.AsSpan(h, hd), y.AsSpan(h, hd));
+        }
+        return kv == KvRounding.F32 ? x : y.Select(v => (double)v).ToArray();
+    }
+
+    private static double ReferenceLoss(Setup s, double decay, KvRounding kv = KvRounding.F32)
     {
         var p = s.Policy;
         var w = s.W;
@@ -173,8 +185,8 @@ public class BlockDrafterTrainerTests
                 var keys = new Dictionary<int, (double[] K, double[] V)>();
                 for (int t = 0; t < s0; t++)
                 {
-                    keys[t] = (NormTurn(MatVec(w[pre + "self_attn.k_proj.weight"], kvDim, Hidden, u[t]), p.KvHeads, hd, kN, eps, p, t),
-                        MatVec(w[pre + "self_attn.v_proj.weight"], kvDim, Hidden, u[t]));
+                    keys[t] = (Stored(NormTurn(MatVec(w[pre + "self_attn.k_proj.weight"], kvDim, Hidden, u[t]), p.KvHeads, hd, kN, eps, p, t), hd, kv),
+                        Stored(MatVec(w[pre + "self_attn.v_proj.weight"], kvDim, Hidden, u[t]), hd, kv));
                 }
                 var h1 = x.Select(r => RmsNorm(r, w[pre + "input_layernorm.weight"], eps)).ToArray();
                 var dyn = h1.Select(r => MatVec(w[pre + "attention_conv.kernel_projection.weight"], 4 * groups, Hidden, r)).ToArray();
@@ -196,8 +208,8 @@ public class BlockDrafterTrainerTests
                         }
                     }
                     qs[j] = NormTurn(q, p.Heads, hd, w[pre + "self_attn.q_norm.weight"], eps, p, s0 + j);
-                    keys[s0 + j] = (NormTurn(MatVec(w[pre + "self_attn.k_proj.weight"], kvDim, Hidden, hc[j]), p.KvHeads, hd, kN, eps, p, s0 + j),
-                        MatVec(w[pre + "self_attn.v_proj.weight"], kvDim, Hidden, hc[j]));
+                    keys[s0 + j] = (Stored(NormTurn(MatVec(w[pre + "self_attn.k_proj.weight"], kvDim, Hidden, hc[j]), p.KvHeads, hd, kN, eps, p, s0 + j), hd, kv),
+                        Stored(MatVec(w[pre + "self_attn.v_proj.weight"], kvDim, Hidden, hc[j]), hd, kv));
                 }
                 var attn = new double[block][];
                 for (int j = 0; j < block; j++)
@@ -255,30 +267,42 @@ public class BlockDrafterTrainerTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Loss_Matches_The_Engines_Kernels(bool gated)
+    [InlineData(true, KvRounding.F32)]
+    [InlineData(false, KvRounding.F32)]
+    [InlineData(true, KvRounding.Fp16)]
+    [InlineData(true, KvRounding.Nvfp4)]
+    [InlineData(false, KvRounding.Nvfp4)]
+    public void Loss_Matches_The_Engines_Kernels(bool gated, KvRounding kv)
     {
-        var s = Make(gated, 7);
+        // NVFP4 rounds blocks of 16, so its heads are 16 wide.
+        var s = Make(gated, 7, kv == KvRounding.Nvfp4 ? 16 : 8);
         using var b = new CpuBackend(threads: 2);
-        using var trainer = Trainer(b, s);
+        using var trainer = Trainer(b, s, kv: kv);
         double loss = trainer.Run(s.Ex, backward: false);
-        double reference = ReferenceLoss(s, 3.0);
+        double reference = ReferenceLoss(s, 3.0, kv);
+        if (kv != KvRounding.F32)
+        {
+            double unrounded = ReferenceLoss(s, 3.0);
+            Assert.True(Math.Abs(unrounded - reference) > 1e-5, $"{kv} keys and values left the loss at {reference}: the rounding is not being tested");
+        }
         Assert.True(Math.Abs(loss - reference) < 1e-4 * Math.Max(1, Math.Abs(reference)), $"trainer {loss}, reference {reference}");
     }
 
-    [Fact]
-    public void Cuda_Matches_Cpu()
+    [Theory]
+    [InlineData(KvRounding.F32)]
+    [InlineData(KvRounding.Fp16)]
+    [InlineData(KvRounding.Nvfp4)]
+    public void Cuda_Matches_Cpu(KvRounding kv)
     {
         using var gpu = CudaBackend.TryCreate(out _);
         if (gpu is null)
         {
             return;   // no device or no kernels: the CPU tests stand alone
         }
-        var s = Make(gated: true, seed: 5);
+        var s = Make(gated: true, seed: 5, kv == KvRounding.Nvfp4 ? 16 : 8);
         using var cpu = new CpuBackend(threads: 2);
-        using var onCpu = Trainer(cpu, s);
-        using var onGpu = Trainer(gpu, s);
+        using var onCpu = Trainer(cpu, s, kv: kv);
+        using var onGpu = Trainer(gpu, s, kv: kv);
         double a = onCpu.Run(s.Ex, backward: true), b = onGpu.Run(s.Ex, backward: true);
         Assert.True(Math.Abs(a - b) < 1e-4 * Math.Max(1, Math.Abs(a)), $"CPU {a}, CUDA {b}");
         foreach (var (pc, pg) in onCpu.Parameters.Zip(onGpu.Parameters))

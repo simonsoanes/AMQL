@@ -21,6 +21,7 @@ internal static partial class Program
 {
     // train-block <container> --data <dir> [--steps 2000] [--lr 3e-4] [--warmup 100] [--anchors 32] [--decay 7]
     //   [--eval-every 250] [--eval 24] [--save-every 0] [--format nvfp4|none] [--seed 1] [--cpu]
+    //   (the global --kv-format f32|fp16|nvfp4 sets the model's KV format, which the drafter's keys and values are rounded to)
     private static int TrainBlock(string[] args)
     {
         string dir = Arg(args, 0) ?? throw new CliException("train-block requires a container directory");
@@ -47,6 +48,7 @@ internal static partial class Program
         int hidden, vocab, layers;
         double? multiplier, embedScale;
         float? softcap;
+        KvRounding kvFormat;
         {
             using var container = Vindex3Container.Open(dir);
             using var store = container.CreateOperandStore();
@@ -54,6 +56,8 @@ internal static partial class Program
             var drafter = BlockDrafterPlan.Build(container.Graph ?? throw new CliException("the container has no graph"), store, plan)
                 ?? throw new CliException("the container has no block drafter to train (amql-cli attach --block-from-mtp)");
             policy = drafter.Policy;
+            // The drafter's keys and values as the engine will store them (the global --kv-format sets the model's format).
+            kvFormat = KvRound.Parse(GpuEngine.BlockKvFormatFor(plan, policy.HeadDim));
             if (!policy.TapLayers.SequenceEqual(index.TapLayers))
             {
                 throw new CliException($"the data taps layers {string.Join(", ", index.TapLayers)}; the drafter taps {string.Join(", ", policy.TapLayers)}");
@@ -126,11 +130,11 @@ internal static partial class Program
             : CudaBackend.TryCreate(out string? why) ?? throw new CliException($"train-block runs on the GPU ({why}); --cpu runs it on the CPU");
         using var _b = backend;
         using var trainer = new BlockDrafterTrainer(backend, policy, hidden, policy.TapLayers.Count, weights, head, vocab, multiplier, softcap,
-            EmbedRows, layers, longest) { Decay = decay };
+            EmbedRows, layers, longest) { Decay = decay, KvFormat = kvFormat };
         weights.Clear();
         head = [];
         Console.WriteLine($"training:   {layers}-layer block drafter, {trainer.Parameters.Sum(p => p.Var.Value.Length):N0} weights, " +
-                          $"{train.Count} sequences ({held.Count} held out), {anchors} anchors a step, {steps} steps on {backend.Describe()}");
+                          $"{train.Count} sequences ({held.Count} held out), {anchors} anchors a step, {steps} steps on {backend.Describe()}, keys and values as {kvFormat}");
 
         // The held-out anchors are the same every time.
         var evalRng = new Random(12345);
@@ -216,11 +220,14 @@ internal static partial class Program
         // The engine first: its drafts, and the taps it read (f32, as it read them), for the trainer.
         var engineDrafts = new List<int[]>();
         var fed = new List<BlockExample>();
+        KvRounding kvFormat;
         {
             using var container = Vindex3Container.Open(dir);
             using var store = container.CreateOperandStore();
             var (session, engine, _) = DistilEngine(store, container, args);
             using var _s = session;
+            kvFormat = KvRound.Parse(engine.BlockKvFormat);
+            Console.WriteLine($"engine:     KV {engine.KvFormat}, the drafter's {engine.BlockKvFormat}");
             foreach (var ex in examples)
             {
                 foreach (int s in ex.Anchors)
@@ -249,6 +256,7 @@ internal static partial class Program
                         float stored = ex.Taps[i];
                         if (Math.Abs(stored - taps[i]) > 0.01f * Math.Max(1f, Math.Abs(taps[i]))) differ++;
                     }
+                    // The model's prefill rounds a little differently with its chunks, so some differ.
                     Console.WriteLine($"anchor {s,5}: {differ} of {taps.LongLength} taps differ from the data's by over 1%");
                 }
             }
@@ -257,7 +265,7 @@ internal static partial class Program
         {
             using var backend = CudaBackend.TryCreate(out string? why) ?? throw new CliException($"--check runs on the GPU ({why})");
             using var trainer = new BlockDrafterTrainer(backend, policy, hidden, policy.TapLayers.Count, weights, head, vocab, multiplier, softcap,
-                embedRows, layers, longest);
+                embedRows, layers, longest) { KvFormat = kvFormat };
             trained.AddRange(fed.Select(trainer.Drafts));
         }
         int rows = 0, same = 0, whole = 0;
