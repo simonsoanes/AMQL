@@ -26,16 +26,22 @@ public sealed partial class GpuEngine
     private sealed class BlockDrafterDevice
     {
         public required BlockDrafterPlan Plan;
-        public required int Width, TapWidth, Groups, Heads, KvHeads, HeadDim, Inter, Block, Window, TopK, Rank, Capacity, Splits;
+        public required int Width, TapWidth, Groups, Heads, KvHeads, HeadDim, Inter, Block, Window, TopK, Rank, Capacity, Splits, Pairs;
+        public required bool Gated, Interleaved;
+        public required float ScoreScale;
         public required int[] TapSlot;   // by model layer: its tap's place in the concatenation, or -1
-        public required DeviceMatrix Fc, Selector, Pred, Succ;
+        public required DeviceMatrix Fc;
+        public required DeviceMatrix? Selector, Pred, Succ;
         public required (IntPtr W, IntPtr B, float Off, float Eps, int Kind) HiddenNorm, FinalNorm;
         public required IntPtr InvFreq, Tokens;
         public required LayerOf[] Layers;
-        public IntPtr TapRows, U, Kv, X, H, Hc, Dyn, Qkv, Q, Ctx, Tmp, Ffn, Logits, TopV, TopI, TopScratch, Sel, Part;
+        public IntPtr TapRows, U, Kv, X, H, Hc, Dyn, Qkv, Q, Gate, Ctx, Tmp, Ffn, Logits, TopV, TopI, TopScratch, Sel, Part;
         public int TapCapacity, CommitRows;
 
         public int QDim => Heads * HeadDim;
+
+        /// <summary>The query projection's width: the queries, and a gate beside each head's when gated.</summary>
+        public int QProj => Gated ? 2 * QDim : QDim;
 
         /// <summary>Rows the head is run over: an int8 head's GEMV slows with every row past one, and
         /// its GEMM (from 9 rows) reads the table once, so a few rows are padded to 9 (the rows after
@@ -58,7 +64,9 @@ public sealed partial class GpuEngine
             }
             var p = plan.Policy;
             int w = plan.HiddenSize;
-            if (w != e._hidden || p.Block < 2 || p.Block - 1 > MaxDrafts || p.TopK > 16 || w % p.ConvGroup != 0 || p.HeadDim % 16 != 0)
+            int rotary = p.RotaryDim ?? p.HeadDim;
+            if (w != e._hidden || p.Block < 2 || p.Block - 1 > MaxDrafts || p.TopK is < 1 or > 16 || w % p.ConvGroup != 0 || p.HeadDim % 16 != 0
+                || rotary < 2 || rotary > p.HeadDim || rotary % 2 != 0 || p.Rank < 0)
             {
                 Console.Error.WriteLine($"amql: the block drafter ({w} wide, blocks of {p.Block}, {p.TopK} candidates) does not fit this engine; not loaded");
                 return null;
@@ -68,7 +76,7 @@ public sealed partial class GpuEngine
             {
                 slot[p.TapLayers[t]] = t;
             }
-            int qDim = p.Heads * p.HeadDim, kvDim = p.KvHeads * p.HeadDim, groups = w / p.ConvGroup, inter = p.Intermediate;
+            int qDim = p.Heads * p.HeadDim * (p.OutputGate ? 2 : 1), kvDim = p.KvHeads * p.HeadDim, groups = w / p.ConvGroup, inter = p.Intermediate;
             (IntPtr, IntPtr, float, float, int) Rms(OperandRef r, int width) =>
                 e.Norm(weights, new NormOp { Weight = r, Kind = NormType.RmsNorm, Eps = p.NormEps, Width = width });
             var layers = plan.Layers.Select(l => new LayerOf
@@ -77,7 +85,7 @@ public sealed partial class GpuEngine
                 QNorm = Rms(l.QNorm, p.HeadDim), KNorm = Rms(l.KNorm, p.HeadDim),
                 Qkv = e.Concat(weights, w, (l.Q, qDim), (l.K, kvDim), (l.V, kvDim)),
                 Kv = e.Concat(weights, w, (l.K, kvDim), (l.V, kvDim)),
-                O = e.Matrix(weights, l.O, w, qDim, project: true),
+                O = e.Matrix(weights, l.O, w, p.Heads * p.HeadDim, project: true),
                 GateUp = e.Concat(weights, w, (l.Gate, inter), (l.Up, inter)),
                 Down = e.Matrix(weights, l.Down, w, inter, project: true),
                 AttnDyn = e.Matrix(weights, l.AttnConvProjection, 4 * groups, w, project: true),
@@ -85,11 +93,11 @@ public sealed partial class GpuEngine
                 AttnBase = e.Vector(weights, l.AttnConvBase, 4 * w),
                 MlpBase = e.Vector(weights, l.MlpConvBase, 4 * w),
             }).ToArray();
-            int pairs = p.HeadDim / 2;
+            int pairs = rotary / 2;
             var invFreq = new float[pairs];
             for (int i = 0; i < pairs; i++)
             {
-                invFreq[i] = (float)(1.0 / Math.Pow(p.RopeTheta, 2.0 * i / p.HeadDim));
+                invFreq[i] = (float)(1.0 / Math.Pow(p.RopeTheta, 2.0 * i / rotary));
             }
             int capacity = 3 * p.Window + p.Block;
             var tokens = Enumerable.Repeat(p.MaskToken, p.Block).ToArray();
@@ -98,17 +106,19 @@ public sealed partial class GpuEngine
                 Plan = plan,
                 Width = w, TapWidth = p.TapLayers.Count * e._hidden, Groups = groups, Heads = p.Heads, KvHeads = p.KvHeads, HeadDim = p.HeadDim,
                 Inter = inter, Block = p.Block, Window = p.Window, TopK = p.TopK, Rank = p.Rank, Capacity = capacity, Splits = SplitsOf(capacity),
+                Pairs = pairs, Gated = p.OutputGate, Interleaved = p.RopeInterleaved,
+                ScoreScale = (float)(p.ScoreScale ?? 1.0 / Math.Sqrt(p.HeadDim)),
                 TapSlot = slot,
                 Fc = e.Matrix(weights, plan.Fc, w, p.TapLayers.Count * e._hidden, project: true),
-                Selector = e.Matrix(weights, plan.SelectorProjection, p.Rank, w, project: true),
-                Pred = e.Matrix(weights, plan.Predecessors, e._vocab, p.Rank),
-                Succ = e.Matrix(weights, plan.Successors, e._vocab, p.Rank),
+                Selector = plan.SelectorProjection is { } sp ? e.Matrix(weights, sp, p.Rank, w, project: true) : null,
+                Pred = plan.Predecessors is { } pr ? e.Matrix(weights, pr, e._vocab, p.Rank) : null,
+                Succ = plan.Successors is { } su ? e.Matrix(weights, su, e._vocab, p.Rank) : null,
                 HiddenNorm = Rms(plan.HiddenNorm, w), FinalNorm = Rms(plan.FinalNorm, w),
                 InvFreq = e.UploadFloats(invFreq),
                 Tokens = e.Alloc(p.Block * 4L),
                 Layers = layers,
             };
-            if (d.Pred.Type != BF16 || d.Succ.Type != BF16)
+            if (p.Rank > 0 && (d.Pred is not { Type: BF16 } || d.Succ is not { Type: BF16 } || d.Selector is null))
             {
                 throw new ContainerException("the block drafter's pair table is not held as BF16");
             }
@@ -138,8 +148,9 @@ public sealed partial class GpuEngine
             H = e.Alloc((long)Math.Max(b, HeadRows) * w * 4);
             Hc = e.Alloc((long)b * w * 4);
             Dyn = e.Alloc((long)b * 4 * Groups * 4);
-            Qkv = e.Alloc((long)b * (QDim + 2 * KvDim) * 4);
+            Qkv = e.Alloc((long)b * (QProj + 2 * KvDim) * 4);
             Q = e.Alloc((long)b * QDim * 4);
+            Gate = Gated ? e.Alloc((long)b * QDim * 4) : IntPtr.Zero;
             Ctx = e.Alloc((long)b * QDim * 4);
             Tmp = e.Alloc((long)b * w * 4);
             Ffn = e.Alloc((long)b * Inter * 4);
@@ -147,7 +158,7 @@ public sealed partial class GpuEngine
             TopV = e.Alloc((long)(b - 1) * TopK * 4);
             TopI = e.Alloc((long)(b - 1) * TopK * 4);
             TopScratch = e.Alloc(Native.amqe_row_topk_scratch(b - 1, TopK) * 4);
-            Sel = e.Alloc((long)(b - 1) * Rank * 4);
+            Sel = Rank > 0 ? e.Alloc((long)(b - 1) * Rank * 4) : IntPtr.Zero;
             Part = e.Alloc(8L * Heads * Native.amqe_attention_part_slots(Splits) * (HeadDim + 2) * 4);
         }
     }
@@ -226,6 +237,26 @@ public sealed partial class GpuEngine
             x, (nuint)((long)ldx * 4), (nuint)((long)_hidden * 4), rows), "tap");
     }
 
+    /// <summary>When set, a prompt's every chunk is tapped for the block drafter and its taps given
+    /// here (the chunk's first position, its rows, and [rows, taps × hidden] as the drafter reads
+    /// them, in its tap order). Each call waits for the device; for training a block drafter.</summary>
+    public Action<int, int, float[]>? BlockTapProbe { get; set; }
+
+    /// <summary>The block drafter's tapped layers in the order it reads them, or null without one.</summary>
+    public IReadOnlyList<int>? BlockTapLayers => _block?.Plan.Policy.TapLayers;
+
+    private void ProbeBlockTaps(int position, int rows)
+    {
+        if (BlockTapProbe is not { } probe || _block is not { } d)
+        {
+            return;
+        }
+        var host = new float[(long)rows * d.TapWidth];
+        Check(Native.amqe_sync(_engine), "block taps");
+        Download(host, d.TapRows);
+        probe(position, rows, host);
+    }
+
     /// <summary>Whether a prompt chunk's rows are within the drafter's window of where the prompt ends.</summary>
     private bool BlockReaches(int chunkEnd, int promptEnd) => _block is not null && chunkEnd > promptEnd - _block.Window;
 
@@ -265,7 +296,7 @@ public sealed partial class GpuEngine
             Linear(l.Kv, d.U, w, rows, d.Kv, kv, IntPtr.Zero, what: "block kv");
             Check(Native.amqe_attn_prep(_engine, d.Kv, kv, rows, 0, d.KvHeads, d.HeadDim, 0, IntPtr.Zero, IntPtr.Zero,
                 seq.BlockK![i], seq.BlockV![i], seq.BlockPos, IntPtr.Zero, 0f, 0f, l.KNorm.W, l.KNorm.Off, l.KNorm.Eps,
-                d.InvFreq, d.HeadDim / 2, 1.0, 0, 1, 0f), "block keys");
+                d.InvFreq, d.Pairs, 1.0, d.Interleaved ? 1 : 0, 1, 0f), "block keys");
         }
     }
 
@@ -285,11 +316,10 @@ public sealed partial class GpuEngine
     private void BlockDraftRun(GpuSequence seq)
     {
         var d = _block!;
-        int b = d.Block, w = d.Width, g = d.Groups, qkv = d.QDim + 2 * d.KvDim;
+        int b = d.Block, w = d.Width, g = d.Groups, qkv = d.QProj + 2 * d.KvDim;
         Check(Native.amqe_copy_async(_engine, d.Tokens, _hostDrafts + DraftTokenAt, 4, 1), "block anchor");
         Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, d.Tokens, b, _hidden,
             _embedScale, _hasEmbedScale ? 1 : 0, d.X), "block embed");
-        float scale = 1f / MathF.Sqrt(d.HeadDim);
         for (int i = 0; i < d.Layers.Length; i++)
         {
             var l = d.Layers[i];
@@ -298,11 +328,11 @@ public sealed partial class GpuEngine
             Linear(l.AttnDyn, d.H, w, b, d.Dyn, 4 * g, IntPtr.Zero, what: "block conv taps");
             Check(Native.amqe_dyn_conv2(_engine, d.H, w, d.Hc, w, b, w, l.AttnBase, d.Dyn, 4 * g, w / g, b, 0), "block conv");
             Linear(l.Qkv, d.Hc, w, b, d.Qkv, qkv, IntPtr.Zero, what: "block qkv");
-            Check(Native.amqe_attn_prep(_engine, d.Qkv, qkv, b, d.Heads, d.KvHeads, d.HeadDim, 0, d.Q, IntPtr.Zero,
+            Check(Native.amqe_attn_prep(_engine, d.Qkv, qkv, b, d.Heads, d.KvHeads, d.HeadDim, d.Gated ? 1 : 0, d.Q, d.Gate,
                 seq.BlockK![i], seq.BlockV![i], seq.BlockPos, l.QNorm.W, l.QNorm.Off, l.QNorm.Eps, l.KNorm.W, l.KNorm.Off, l.KNorm.Eps,
-                d.InvFreq, d.HeadDim / 2, 1.0, 0, 1, 0f), "block prep");
-            Check(Native.amqe_attention(_engine, d.Q, seq.BlockK[i], seq.BlockV[i], IntPtr.Zero, d.Ctx, seq.BlockPos, b,
-                d.Heads, d.KvHeads, d.HeadDim, scale, 0f, d.Window, d.Part, d.Splits), "block attention");
+                d.InvFreq, d.Pairs, 1.0, d.Interleaved ? 1 : 0, 1, 0f), "block prep");
+            Check(Native.amqe_attention(_engine, d.Q, seq.BlockK[i], seq.BlockV[i], d.Gate, d.Ctx, seq.BlockPos, b,
+                d.Heads, d.KvHeads, d.HeadDim, d.ScoreScale, 0f, d.Window, d.Part, d.Splits), "block attention");
             Linear(l.O, d.Ctx, d.QDim, b, d.Tmp, w, IntPtr.Zero, what: "block o");
             Check(Native.amqe_dyn_conv2(_engine, d.Tmp, w, d.X, w, b, w, l.AttnBase + 2 * w * 4, d.Dyn + 2 * g * 4, 4 * g, w / g, b, 1), "block conv");
             // The MLP, likewise.
@@ -324,8 +354,11 @@ public sealed partial class GpuEngine
                 output.Multiplier is null ? 0 : 1, output.LogitSoftcapping ?? 0f), "block logit post");
         }
         Check(Native.amqe_row_topk(_engine, d.Logits, _vocab, n, _vocab, d.TopK, d.TopV, d.TopI, d.TopK, d.TopScratch), "block top-k");
-        Linear(d.Selector, d.H, w, n, d.Sel, d.Rank, IntPtr.Zero, what: "block selector");
-        Check(Native.amqe_candidate_walk(_engine, d.TopV, d.TopI, d.TopK, d.TopK, d.Sel, d.Rank, d.Pred.Ptr, d.Succ.Ptr,
+        if (d.Selector is { } selector)
+        {
+            Linear(selector, d.H, w, n, d.Sel, d.Rank, IntPtr.Zero, what: "block selector");
+        }
+        Check(Native.amqe_candidate_walk(_engine, d.TopV, d.TopI, d.TopK, d.TopK, d.Sel, d.Rank, d.Pred?.Ptr ?? IntPtr.Zero, d.Succ?.Ptr ?? IntPtr.Zero,
             d.Tokens, n, _drafts, _drafts + MaxDrafts * 4), "block path");
     }
 

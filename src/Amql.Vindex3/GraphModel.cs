@@ -160,8 +160,23 @@ public sealed class BlockDraftPolicy
     public required int HeadDim { get; init; }
     public required int Intermediate { get; init; }
 
-    /// <summary>The rotary base: every pair turns, halves rotated (not interleaved).</summary>
+    /// <summary>The rotary base. Pair i of the turning channels turns by position ×
+    /// theta^(−2i / <see cref="RotaryDim"/>).</summary>
     public required double RopeTheta { get; init; }
+
+    /// <summary>The leading channels of each head that turn; all of them when null.</summary>
+    public int? RotaryDim { get; init; }
+
+    /// <summary>Whether a turning pair is two neighbouring channels rather than the two halves.</summary>
+    public bool RopeInterleaved { get; init; }
+
+    /// <summary>Whether the query projection gives each head a gate beside its queries (so it is
+    /// twice the queries' width, laid out as the model's own gated attention), and each head's
+    /// output is scaled by the gate's sigmoid.</summary>
+    public bool OutputGate { get; init; }
+
+    /// <summary>The attention scores' scale; 1/√<see cref="HeadDim"/> when null.</summary>
+    public double? ScoreScale { get; init; }
 
     /// <summary>RMS norms' epsilon (each scales by its weight as stored).</summary>
     public required double NormEps { get; init; }
@@ -169,7 +184,8 @@ public sealed class BlockDraftPolicy
     /// <summary>Channels that share a per-row convolution tap.</summary>
     public required int ConvGroup { get; init; }
 
-    /// <summary>Candidates a row offers the path, and the pair table's rank.</summary>
+    /// <summary>Candidates a row offers the path, and the pair table's rank. Rank 0 is no pair
+    /// table: each row's best candidate is its draft.</summary>
     public required int TopK { get; init; }
     public required int Rank { get; init; }
 }

@@ -1994,10 +1994,11 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     Check(Native.amqe_set_attention_mass(_engine, _massOut, _massScratch, _massSplits), "attention mass");
                 }
-                _tapping = BlockReaches(seq.Position + rows, promptEnd);
+                _tapping = BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null);
                 Forward(new[] { seq }, rows, head: start + rows == ids.Length, hidden: drafting, images: seq.Images is not null);
                 if (_tapping)
                 {
+                    ProbeBlockTaps(seq.Position, rows);
                     BlockCatchUp(seq, 0, seq.Position, rows);
                 }
             }

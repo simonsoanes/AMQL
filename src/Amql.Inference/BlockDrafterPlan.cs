@@ -24,10 +24,11 @@ public sealed class BlockDrafterPlan
     public required OperandRef HiddenNorm { get; init; }
     public required OperandRef FinalNorm { get; init; }
 
-    /// <summary>[rank, hidden], and the pair table's two halves, [vocab, rank] each.</summary>
-    public required OperandRef SelectorProjection { get; init; }
-    public required OperandRef Predecessors { get; init; }
-    public required OperandRef Successors { get; init; }
+    /// <summary>[rank, hidden], and the pair table's two halves, [vocab, rank] each; null when the
+    /// policy's rank is 0.</summary>
+    public required OperandRef? SelectorProjection { get; init; }
+    public required OperandRef? Predecessors { get; init; }
+    public required OperandRef? Successors { get; init; }
 
     public required List<BlockDrafterLayer> Layers { get; init; }
 
@@ -84,9 +85,9 @@ public sealed class BlockDrafterPlan
             Fc = fc,
             HiddenNorm = Ref("hidden_norm.weight"),
             FinalNorm = Ref("norm.weight"),
-            SelectorProjection = Ref("candidate_selector.hidden_projection.weight"),
-            Predecessors = Ref("candidate_selector.predecessor_codebook"),
-            Successors = Ref("candidate_selector.successor_codebook"),
+            SelectorProjection = policy.Rank > 0 ? Ref("candidate_selector.hidden_projection.weight") : null,
+            Predecessors = policy.Rank > 0 ? Ref("candidate_selector.predecessor_codebook") : null,
+            Successors = policy.Rank > 0 ? Ref("candidate_selector.successor_codebook") : null,
             Layers = layers,
         };
     }
