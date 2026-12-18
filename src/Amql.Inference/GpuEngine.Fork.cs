@@ -66,7 +66,7 @@ public sealed partial class GpuEngine
             }
             ForkIndex(source, seq, at);   // a block-sparse indexer's rows; nothing without one
             seq.MtpValid = false;
-            if (HasDrafter && source.MtpValid && source.MtpPending != IntPtr.Zero && seq.MtpPending != IntPtr.Zero)
+            if (HasDrafter && _block is null && source.MtpValid && source.MtpPending != IntPtr.Zero && seq.MtpPending != IntPtr.Zero)
             {
                 // An MTP layer has a cache of its own; an attached drafter reads the model's.
                 long mtp = _mtp is not null && source.MtpK != IntPtr.Zero ? MtpKvBytes(at, source) : 0;
@@ -171,7 +171,7 @@ public sealed partial class GpuEngine
             }
         }
         FollowIndex(source, seq, from, at);
-        if (HasDrafter && source.MtpValid && source.MtpPending != IntPtr.Zero && seq.MtpPending != IntPtr.Zero)
+        if (HasDrafter && _block is null && source.MtpValid && source.MtpPending != IntPtr.Zero && seq.MtpPending != IntPtr.Zero)
         {
             // The drafter's rows run one position behind the model's; a sequence it had passed by needs all of them.
             if (_mtp is not null && source.MtpK != IntPtr.Zero)

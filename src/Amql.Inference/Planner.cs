@@ -37,10 +37,13 @@ public static partial class Planner
         {
             plan = LoopDepth.ApplyRequested(plan);
         }
-        return container.Graph is { } graph && graph.Component(componentId).Role == ComponentRole.PrimaryText &&
-               DrafterPlan.Build(graph, store, plan) is { } drafter
-            ? plan.With(drafter)
-            : plan;
+        if (container.Graph is not { } graph || graph.Component(componentId).Role != ComponentRole.PrimaryText)
+        {
+            return plan;
+        }
+        var drafter = DrafterPlan.Build(graph, store, plan);
+        var block = BlockDrafterPlan.Build(graph, store, plan);
+        return drafter is null && block is null ? plan : plan.With(drafter, block);
     }
 
     private static ComponentOpPlan PlanStack(Vindex3Container container, string componentId, OperandStore store)

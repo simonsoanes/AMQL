@@ -100,7 +100,7 @@ public sealed class DrafterPlan
 /// How many drafts a reply's next step asks for: one more when all held twice running, one
 /// fewer when most did not. Prose keeps one or two at a time and code four.
 /// </summary>
-public sealed class DraftPace(int most)
+public sealed class DraftPace(int most, int start = 2)
 {
     /// <summary>The least chance of holding, by the drafter's own reckoning, that a draft is checked at.</summary>
     public const float Floor = 0.45f;
@@ -128,7 +128,7 @@ public sealed class DraftPace(int most)
 
     private int _held;
 
-    public int Next { get; private set; } = Math.Min(2, most);
+    public int Next { get; private set; } = Math.Clamp(start, 1, Math.Max(1, most));
 
     public void Saw(int drafted, int kept)
     {

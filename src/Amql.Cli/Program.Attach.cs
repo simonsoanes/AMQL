@@ -56,7 +56,11 @@ internal static partial class Program
         };
         if (drafter is not null)
         {
-            Report(Attach.Drafter(containerDir, CheckpointDir(drafter, args), format));
+            string dir = CheckpointDir(drafter, args);
+            // A block drafter keeps its weights as stored unless a format is asked for.
+            Report(Attach.IsBlockDrafter(dir)
+                ? Attach.BlockDrafter(containerDir, dir, OptionValue(args, "--format") is null ? null : format)
+                : Attach.Drafter(containerDir, dir, format));
         }
         if (vision is not null)
         {
@@ -121,7 +125,7 @@ internal static partial class Program
         float floor = FloatOption(args, "--draft-floor", 0f);
         for (int n = 0; n <= drafts + 1; n++)
         {
-            var pace = n > drafts ? new DraftPace(engine.DraftsThatPay) : null;   // last, as the server does it
+            var pace = n > drafts ? new DraftPace(engine.DraftsThatPay, engine.DraftsToStart) : null;   // last, as the server does it
             if (pace is not null)
             {
                 floor = DraftPace.Floor;

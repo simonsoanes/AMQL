@@ -107,7 +107,7 @@ public sealed partial class GpuEngine : IDisposable
 
     /// <summary>Whether the container carries a drafter the engine runs: the model's own MTP
     /// layer, or one that reads its caches (<c>AMQL_MTP=0</c> turns it off).</summary>
-    public bool HasDrafter => _mtp is not null || _drafter is not null;
+    public bool HasDrafter => _mtp is not null || _drafter is not null || _block is not null;
 
     /// <summary>True makes every decode projection sum each row in the order
     /// one-row decode does, so a <see cref="Verify"/> row's logits equal a
@@ -301,8 +301,13 @@ public sealed partial class GpuEngine : IDisposable
             // (GpuEngine.Speculation.cs); its workers load none.
             if (shard is null)
             {
-                _mtp = Environment.GetEnvironmentVariable("AMQL_MTP") is "0" ? null : MtpDevice.TryUpload(this, weights, plan);
-                if (Environment.GetEnvironmentVariable("AMQL_MTP") is not "0")
+                // A block drafter, when the container has one, drafts instead of any other
+                // (AMQL_BLOCK_DRAFTER=0 keeps to the others).
+                bool drafting = Environment.GetEnvironmentVariable("AMQL_MTP") is not "0";
+                _block = drafting && Environment.GetEnvironmentVariable("AMQL_BLOCK_DRAFTER") is not "0" && _visits is null
+                    ? BlockDrafterDevice.TryUpload(this, weights, plan.BlockDrafter) : null;
+                _mtp = drafting && _block is null ? MtpDevice.TryUpload(this, weights, plan) : null;
+                if (drafting && _block is null)
                 {
                     _drafter = DrafterDevice.TryUpload(this, weights, plan.Drafter);
                 }
@@ -401,6 +406,7 @@ public sealed partial class GpuEngine : IDisposable
                 ShardSettle(shard);
                 VocabularySettle(shard, weights);
             }
+            _block?.Allocate(this, (int)rows);
             if (HasDrafter)
             {
                 _hfin = Alloc(rows * MtpWidth * 4L);
@@ -994,6 +1000,7 @@ public sealed partial class GpuEngine : IDisposable
                 Free(ptr);
             }
         }
+        FreeBlockRing(seq);
         seq.Released = true;
         if (_shard is not null)
         {
@@ -1043,7 +1050,8 @@ public sealed partial class GpuEngine : IDisposable
         seq.Position = 0;
         seq.RopeChosen = false;
         seq.MarkedAt = -1;
-        seq.MtpValid = _mtp is not null;
+        seq.MtpValid = _mtp is not null || _block is not null;
+        seq.BlockBase = 0;
         seq.VerifyRows = 0;
         if (_shard is not null)
         {
@@ -1116,6 +1124,10 @@ public sealed partial class GpuEngine : IDisposable
             Check(Native.amqe_copy_async(_engine, seq.MarkMtpPending, seq.MtpPending, (nuint)(MtpWidth * 4), 3), "mark");
             seq.MarkMtpValid = seq.MtpValid;
         }
+        else if (_block is not null)
+        {
+            seq.MarkMtpValid = seq.MtpValid;   // its caches hold the rows before the mark until they slide
+        }
         Check(Native.amqe_sync(_engine), "mark");
         seq.MarkedAt = seq.Position;
         seq.MarkWinRows = 0;   // the windowed rows before it are in the cache until it slides
@@ -1164,6 +1176,11 @@ public sealed partial class GpuEngine : IDisposable
         {
             Check(Native.amqe_copy_async(_engine, seq.MtpPending, seq.MarkMtpPending, (nuint)(MtpWidth * 4), 3), "rewind");
             seq.MtpValid = seq.MarkMtpValid;
+        }
+        else if (_block is not null)
+        {
+            // Its caches still hold the rows before the mark, unless they have slid past it.
+            seq.MtpValid = seq.MarkMtpValid && seq.BlockK is not null && seq.MarkedAt >= seq.BlockBase;
         }
         else
         {
@@ -1955,6 +1972,7 @@ public sealed partial class GpuEngine : IDisposable
                 ids[i] = _visionPlan is { ImageToken: >= 0 } plan ? plan.ImageToken : 0;
             }
         }
+        int promptEnd = seq.Position + ids.Length;
         for (int start = 0, rows; start < ids.Length; start += rows)
         {
             rows = WholeImages(seq, seq.Position, Math.Min(_chunkRows, ids.Length - start));
@@ -1976,10 +1994,16 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     Check(Native.amqe_set_attention_mass(_engine, _massOut, _massScratch, _massSplits), "attention mass");
                 }
+                _tapping = BlockReaches(seq.Position + rows, promptEnd);
                 Forward(new[] { seq }, rows, head: start + rows == ids.Length, hidden: drafting, images: seq.Images is not null);
+                if (_tapping)
+                {
+                    BlockCatchUp(seq, 0, seq.Position, rows);
+                }
             }
             finally
             {
+                _tapping = false;
                 _reaching = false;
                 _probeFrom = -1;
                 if (_massOut != IntPtr.Zero)
@@ -2037,12 +2061,20 @@ public sealed partial class GpuEngine : IDisposable
             Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
         }
         bool drafting = _drafter is not null || (_mtp is not null && seq.MtpValid);
-        Pass(seq, n + (drafting ? 16 : 0), () =>
+        _tapping = _block is not null;
+        try
         {
-            Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(n * 4), 1), "tokens");
-            Forward(new[] { seq }, n, head: true, allRows: true, hidden: drafting, snap: n > 1);
-            Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)n * _vocab * 4), 2), "logits");
-        });
+            Pass(seq, n + (drafting ? 16 : 0) + (_tapping ? BlockVerifyKeys : 0), () =>
+            {
+                Check(Native.amqe_copy_async(_engine, _tokens, _hostToken, (nuint)(n * 4), 1), "tokens");
+                Forward(new[] { seq }, n, head: true, allRows: true, hidden: drafting, snap: n > 1);
+                Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)n * _vocab * 4), 2), "logits");
+            });
+        }
+        finally
+        {
+            _tapping = false;
+        }
         Check(Native.amqe_sync(_engine), "verify");
         seq.VerifyFrom = seq.Position;
         seq.VerifyRows = n;
@@ -2103,6 +2135,10 @@ public sealed partial class GpuEngine : IDisposable
         {
             // A lone verify's rows (or a segmented verify's first sequence's, at the same offsets).
             Pass(seq, rows + MtpCatchUpKeys, () => MtpCatchUpRun(seq, rows), onRepeat: true);
+        }
+        else if (_block is not null)
+        {
+            BlockCatchUp(seq, seq.VerifySegStart, seq.VerifyFrom, rows, capture: true);
         }
         else if (_drafter is not null || (_mtp is not null && seq.MtpValid))
         {
@@ -2184,12 +2220,14 @@ public sealed partial class GpuEngine : IDisposable
         _graphReady = false;   // the pass is not captured; the next plain step re-captures
         _segStart = start;
         _segRows = segRows;
+        _tapping = _block is not null;
         try
         {
             Forward(seqs.ToArray(), rows, head: true, allRows: true, hidden: drafting, snap: true);
         }
         finally
         {
+            _tapping = false;
             _segStart = _segRows = null;
         }
         Check(Native.amqe_copy_async(_engine, _hostLogits, _logits, (nuint)((long)rows * _vocab * 4), 2), "logits");
@@ -2229,7 +2267,12 @@ public sealed partial class GpuEngine : IDisposable
         {
             _graphReady = false;
         }
-        if (_drafter is not null)
+        if (_block is not null)
+        {
+            Marshal.WriteInt32(_hostDrafts, DraftTokenAt, token);
+            BlockDraft(seq);
+        }
+        else if (_drafter is not null)
         {
             Marshal.WriteInt32(_hostDrafts, DraftTokenAt, token);
             if (_embed is null)
@@ -3580,6 +3623,19 @@ public sealed partial class GpuEngine : IDisposable
             {
                 ApplyNorm(pre, _x, _hn, rows);
                 hIn = _hn;
+            }
+        }
+
+        // The block drafter's taps: the mixer's input, the gated read or the residual as it enters.
+        if (_tapping && i >= 0 && _block!.TapSlot[i] >= 0)
+        {
+            if (l.MixerHc is not null)
+            {
+                TapBlockRows(i, _hn, _hidden, rows);
+            }
+            else
+            {
+                TapBlockRows(i, _x, _resWidth, rows);
             }
         }
 
@@ -5320,6 +5376,22 @@ public sealed partial class GpuEngine : IDisposable
             int seqs, int rowsPerSeq, int width, int kernel, int dilation, IntPtr output, IntPtr convSnap);
         [DllImport(Lib)] public static extern int amqe_attention_split_keys();
         [DllImport(Lib)] public static extern int amqe_attention_part_slots(int nsplit);
+
+        [DllImport(Lib)]
+        public static extern int amqe_dyn_conv2(IntPtr e, IntPtr x, int ldx, IntPtr output, int ldo, int rows, int channels,
+            IntPtr baseTaps, IntPtr dyn, int ldDyn, int group, int block, int accumulate);
+
+        [DllImport(Lib)] public static extern long amqe_row_topk_scratch(int rows, int k);
+
+        [DllImport(Lib)]
+        public static extern int amqe_row_topk(IntPtr e, IntPtr x, long ldx, int rows, int n, int k, IntPtr outV, IntPtr outI, int ldo, IntPtr scratch);
+
+        [DllImport(Lib)]
+        public static extern int amqe_candidate_walk(IntPtr e, IntPtr vals, IntPtr ids, int ld, int k, IntPtr h, int rank,
+            IntPtr pred, IntPtr succ, IntPtr anchor, int rows, IntPtr outIds, IntPtr outShares);
+
+        [DllImport(Lib)]
+        public static extern int amqe_copy_rows(IntPtr e, IntPtr dst, nuint dpitch, IntPtr src, nuint spitch, nuint width, int rows);
         [DllImport(Lib)] public static extern int amqe_set_attention_mass(IntPtr e, IntPtr output, IntPtr scratch, int splits);
         [DllImport(Lib)] public static extern int amqe_set_attention_segments(int splits, int keys, long budget);
 
@@ -5375,6 +5447,13 @@ public sealed class GpuSequence
     internal IntPtr MtpK, MtpV, MtpPos, MtpPending, MarkMtpPending;
     internal IntPtr MtpIxKeys, MtpIxBlocks;   // the drafter layer's block-sparse indexer rows
     internal bool MtpValid, MarkMtpValid;
+
+    // A block drafter's caches (null until it first keeps a row), by drafter layer: a ring of
+    // rows whose first stands for position BlockBase; its position block; the bytes of a row.
+    internal IntPtr[]? BlockK, BlockV;
+    internal IntPtr BlockPos;
+    internal int BlockBase;
+    internal long BlockRow;
 
     /// <summary>The images of the prompt being read, by position in the sequence: set before
     /// <see cref="GpuEngine.Prefill(GpuSequence, ReadOnlySpan{int})"/> reads them.</summary>

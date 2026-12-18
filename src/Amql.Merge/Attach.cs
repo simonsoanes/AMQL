@@ -126,6 +126,141 @@ public static class Attach
             [$"{layers}-layer drafter, {hidden} wide: {tensors.Count} tensors" + (format is null ? "" : $", {rounded} matrices to {format}")]);
     }
 
+    private const string BlockDrafterComponent = "block_drafter";
+
+    /// <summary>The block drafter's matrices that a 4-bit copy rounds (its pair table stays as stored).</summary>
+    internal static bool BlockDrafterMatrix(string name) =>
+        name is "fc.weight" or "candidate_selector.hidden_projection.weight" ||
+        (name.StartsWith("layers.", StringComparison.Ordinal) && name.EndsWith(".weight", StringComparison.Ordinal) &&
+         (name.Contains("_proj.", StringComparison.Ordinal) || name.Contains(".kernel_projection.", StringComparison.Ordinal)));
+
+    /// <summary>Whether a checkpoint is a block drafter's (a DFlash 2 draft model's config).</summary>
+    public static bool IsBlockDrafter(string checkpointDir)
+    {
+        string path = Path.Combine(checkpointDir, "config.json");
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+        using var config = JsonDocument.Parse(File.ReadAllBytes(path));
+        return config.RootElement.TryGetProperty("dflash_config", out var d) && d.ValueKind == JsonValueKind.Object;
+    }
+
+    /// <summary>
+    /// Adds a block drafter (a DFlash 2 draft model) as the container's, replacing one it has: it
+    /// taps the mixer input of the layer after each of its target layers, keeps caches of its own
+    /// and reads the model's embedding and head. <paramref name="format"/> rounds its projections
+    /// to 4 bits; null keeps them as stored.
+    /// </summary>
+    public static AttachReport BlockDrafter(string containerDir, string checkpointDir, Fp4Format? format)
+    {
+        using var config = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(checkpointDir, "config.json")));
+        var root = config.RootElement;
+        var dc = root.TryGetProperty("dflash_config", out var dcv) && dcv.ValueKind == JsonValueKind.Object
+            ? dcv : throw new MergeException($"'{checkpointDir}' is not a block drafter's checkpoint (no dflash_config)");
+        void Refuse(bool bad, string what)
+        {
+            if (bad)
+            {
+                throw new MergeException($"the drafter {what}, which this build does not run");
+            }
+        }
+        double Num(JsonElement e, string name, double fallback) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : fallback;
+        bool Set(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind is not (JsonValueKind.Null or JsonValueKind.False);
+        Refuse(Num(dc, "output_multiplier", 1.0) != 1.0, "scales its output");
+        Refuse(Set(dc, "final_logit_softcapping") || Set(dc, "projector_type") || Set(dc, "attention_value_scale"), "caps its logits, projects its taps another way or scales its values");
+        Refuse(Set(dc, "attention_sink_bias") || Set(root, "attention_sink_bias") || Set(root, "attention_bias"), "has attention biases or sinks");
+        Refuse((Str(dc, "attention_mode") ?? "gqa") != "gqa" || (Str(root, "hidden_act") ?? "silu") != "silu", "is not GQA attention and a SiLU MLP");
+        Refuse(Int(dc, "conv_kernel_size") != 2, "has convolutions of other than two taps");
+        Refuse(Set(root, "use_gemma_norm"), "scales its norms by one more than their weights");
+        Refuse(root.TryGetProperty("is_causal", out var causal) && causal.ValueKind == JsonValueKind.False, "attends both ways within a block");
+        Refuse(Num(root, "partial_rotary_factor", 1.0) != 1.0, "turns only part of each head");
+        if (root.TryGetProperty("rope_scaling", out var rs) && rs.ValueKind == JsonValueKind.Object)
+        {
+            Refuse((Str(rs, "rope_type") ?? "default") != "default", "scales its rotary positions");
+        }
+        Refuse(root.TryGetProperty("is_neox_style", out var neox) && neox.ValueKind == JsonValueKind.False, "turns interleaved pairs");
+        int layers = root.GetProperty("num_hidden_layers").GetInt32();
+        if (root.TryGetProperty("layer_types", out var types))
+        {
+            Refuse(types.EnumerateArray().Any(t => t.GetString() != "sliding_attention"), "has layers that are not windowed");
+        }
+        double theta = Num(root, "rope_theta", 0);
+        if (theta <= 0 && root.TryGetProperty("rope_parameters", out var rp))
+        {
+            theta = Num(rp, "rope_theta", 0);
+        }
+        Refuse(theta <= 0, "gives no rotary base");
+
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        int hidden = root.GetProperty("hidden_size").GetInt32();
+        if (hidden != plan.HiddenSize || Int(root, "vocab_size") != plan.Output?.VocabSize)
+        {
+            throw new MergeException($"the drafter is for a model {hidden} wide with {Int(root, "vocab_size")} tokens; " +
+                                     $"this one is {plan.HiddenSize} wide with {plan.Output?.VocabSize}");
+        }
+        var targets = dc.GetProperty("target_layer_ids").EnumerateArray().Select(t => t.GetInt32()).ToList();
+        if (targets.Count == 0 || targets.Any(t => t < 0 || t + 1 >= plan.Layers.Count))
+        {
+            throw new MergeException($"the drafter's target layers {string.Join(", ", targets)} do not fit a model of {plan.Layers.Count}");
+        }
+        int headDim = Int(root, "head_dim") ?? hidden / root.GetProperty("num_attention_heads").GetInt32();
+        var policy = new BlockDraftPolicy
+        {
+            Block = Int(dc, "block_size") ?? root.GetProperty("block_size").GetInt32(),
+            MaskToken = dc.GetProperty("mask_token_id").GetInt32(),
+            // A target layer's completed output is what the layer after it reads.
+            TapLayers = targets.Select(t => t + 1).ToList(),
+            Window = root.GetProperty("sliding_window").GetInt32(),
+            Heads = root.GetProperty("num_attention_heads").GetInt32(),
+            KvHeads = root.GetProperty("num_key_value_heads").GetInt32(),
+            HeadDim = headDim,
+            Intermediate = root.GetProperty("intermediate_size").GetInt32(),
+            RopeTheta = theta,
+            NormEps = Num(root, "rms_norm_eps", 1e-6),
+            ConvGroup = dc.GetProperty("conv_group_size").GetInt32(),
+            TopK = dc.GetProperty("selector_top_k").GetInt32(),
+            Rank = dc.GetProperty("selector_rank").GetInt32(),
+        };
+
+        using var inventory = HfInventory.Open(checkpointDir);
+        var tensors = new List<NamedTensorData>();
+        int rounded = 0;
+        foreach (string name in inventory.TensorNames.OrderBy(n => n, StringComparer.Ordinal))
+        {
+            var info = inventory.Get(name);
+            string relative = name.StartsWith("model.", StringComparison.Ordinal) ? name["model.".Length..] : name;
+            if (format is { } fp4 && BlockDrafterMatrix(relative) && info.Shape.Length == 2 && info.Shape[1] % 32 == 0)
+            {
+                var values = BitPattern.WidenToF32(info.Dtype, inventory.ReadBytes(name));
+                tensors.AddRange(QuantiseContainer.Quantise(relative, values, (int)info.Shape[0], (int)info.Shape[1], fp4));
+                rounded++;
+                continue;
+            }
+            tensors.Add(new NamedTensorData
+            {
+                Name = relative, Dtype = info.Dtype, Shape = info.Shape,
+                Source = (offset, count) => inventory.ReadBytes(name, offset, count), SourceLength = info.DataLength,
+            });
+        }
+        var component = new Component
+        {
+            Id = BlockDrafterComponent, Role = ComponentRole.Drafter, SourceArtifact = "model", NumLayers = layers, HiddenSize = hidden, BlockDraft = policy,
+        };
+        var obj = new LogicalObject
+        {
+            Id = BlockDrafterPlan.Stack, Component = BlockDrafterComponent, Kind = ObjectKind.DecoderStack,
+            SourceBindings = [new SourceBinding { Artifact = "model", TensorPrefix = "model", Tensors = tensors.Count, Bytes = tensors.Sum(t => t.PayloadLength) }],
+            Representations = [new Representation { Encoding = Encoding(container), Fidelity = format is null ? Fidelity.Canonical : Fidelity.Approximate }],
+        };
+        store.Dispose();
+        return Write(containerDir, container, [component], [(obj, tensors)],
+            [$"{layers}-layer block drafter, blocks of {policy.Block}, tapping layers {string.Join(", ", policy.TapLayers)}: {tensors.Count} tensors" +
+             (format is null ? "" : $", {rounded} matrices to {format}")]);
+    }
+
     /// <summary>The object and component a model's own drafter is kept in.</summary>
     public const string MtpStack = "mtp.stack", MtpComponent = "mtp";
 

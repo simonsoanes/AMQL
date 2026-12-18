@@ -561,6 +561,9 @@ public sealed class ComponentOpPlan
     /// <summary>The container's drafter over this component's caches, when it has one.</summary>
     public DrafterPlan? Drafter { get; init; }
 
+    /// <summary>The container's block drafter over this component's taps, when it has one.</summary>
+    public BlockDrafterPlan? BlockDrafter { get; init; }
+
     /// <summary>Set for a masked diffusion LM: the stack is bidirectional and
     /// generation unmasks <see cref="MaskedDiffusionOp.MaskTokenId"/> runs
     /// rather than stepping one token at a time.</summary>
@@ -590,10 +593,10 @@ public sealed class ComponentOpPlan
     /// <summary>The visit schedule, explicit or the default one.</summary>
     public IReadOnlyList<LayerVisit> Schedule => Visits ?? Layers.Select((_, l) => new LayerVisit(l, 0, l)).ToList();
 
-    internal ComponentOpPlan With(DrafterPlan drafter) => new()
+    internal ComponentOpPlan With(DrafterPlan? drafter, BlockDrafterPlan? blockDrafter) => new()
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
-        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter, BlockDrafter = blockDrafter,
         DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual,
     };
 
@@ -601,7 +604,7 @@ public sealed class ComponentOpPlan
     internal ComponentOpPlan WithLoop(DepthLoopOp loop, IReadOnlyList<LayerVisit> visits) => new()
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
-        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter,
         DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual,
     };
 

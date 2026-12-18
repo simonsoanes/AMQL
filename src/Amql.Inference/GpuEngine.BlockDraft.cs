@@ -1,0 +1,344 @@
+using System.Runtime.InteropServices;
+using Amql.Vindex3;
+
+namespace Amql.Inference;
+
+public sealed partial class GpuEngine
+{
+    // A drafter that drafts a block in one pass from the model's tapped rows (null without one).
+    private readonly BlockDrafterDevice? _block;
+
+    // Set while a pass's rows are tapped for the block drafter (Layer reads it).
+    private bool _tapping;
+
+    /// <summary>Whether drafts come from a block drafter: a whole block costs one pass, however
+    /// many of its drafts are asked for.</summary>
+    public bool DraftsInBlocks => _block is not null;
+
+    // Pass keys: a verify of n rows with the taps (n + 80), a block draft, a catch-up over n rows (n + 96).
+    private const int BlockVerifyKeys = 80, BlockDraftKey = 64, BlockCatchUpKeys = 96;
+
+    /// <summary>
+    /// <see cref="BlockDrafterPlan"/> on the device and the scratch of its passes. What it keeps of
+    /// a sequence is its caches (<c>GpuSequence.BlockK/V</c>): a ring of <see cref="Capacity"/> rows a
+    /// layer, its first row standing for position <c>BlockBase</c>, moved back when full.
+    /// </summary>
+    private sealed class BlockDrafterDevice
+    {
+        public required BlockDrafterPlan Plan;
+        public required int Width, TapWidth, Groups, Heads, KvHeads, HeadDim, Inter, Block, Window, TopK, Rank, Capacity, Splits;
+        public required int[] TapSlot;   // by model layer: its tap's place in the concatenation, or -1
+        public required DeviceMatrix Fc, Selector, Pred, Succ;
+        public required (IntPtr W, IntPtr B, float Off, float Eps, int Kind) HiddenNorm, FinalNorm;
+        public required IntPtr InvFreq, Tokens;
+        public required LayerOf[] Layers;
+        public IntPtr TapRows, U, Kv, X, H, Hc, Dyn, Qkv, Q, Ctx, Tmp, Ffn, Logits, TopV, TopI, TopScratch, Sel, Part;
+        public int TapCapacity, CommitRows;
+
+        public int QDim => Heads * HeadDim;
+
+        /// <summary>Rows the head is run over: an int8 head's GEMV slows with every row past one, and
+        /// its GEMM (from 9 rows) reads the table once, so a few rows are padded to 9 (the rows after
+        /// the block's are scratch). A draft need not match the model's own rounding.</summary>
+        public int HeadRows;
+        public int KvDim => KvHeads * HeadDim;
+
+        public sealed class LayerOf
+        {
+            public required (IntPtr W, IntPtr B, float Off, float Eps, int Kind) InNorm, PostNorm, QNorm, KNorm;
+            public required DeviceMatrix Qkv, Kv, O, GateUp, Down, AttnDyn, MlpDyn;
+            public required IntPtr AttnBase, MlpBase;
+        }
+
+        public static BlockDrafterDevice? TryUpload(GpuEngine e, WeightLoader weights, BlockDrafterPlan? plan)
+        {
+            if (plan is null || e._embed is null || e._head is null)
+            {
+                return null;
+            }
+            var p = plan.Policy;
+            int w = plan.HiddenSize;
+            if (w != e._hidden || p.Block < 2 || p.Block - 1 > MaxDrafts || p.TopK > 16 || w % p.ConvGroup != 0 || p.HeadDim % 16 != 0)
+            {
+                Console.Error.WriteLine($"amql: the block drafter ({w} wide, blocks of {p.Block}, {p.TopK} candidates) does not fit this engine; not loaded");
+                return null;
+            }
+            var slot = Enumerable.Repeat(-1, e._layers.Length).ToArray();
+            for (int t = 0; t < p.TapLayers.Count; t++)
+            {
+                slot[p.TapLayers[t]] = t;
+            }
+            int qDim = p.Heads * p.HeadDim, kvDim = p.KvHeads * p.HeadDim, groups = w / p.ConvGroup, inter = p.Intermediate;
+            (IntPtr, IntPtr, float, float, int) Rms(OperandRef r, int width) =>
+                e.Norm(weights, new NormOp { Weight = r, Kind = NormType.RmsNorm, Eps = p.NormEps, Width = width });
+            var layers = plan.Layers.Select(l => new LayerOf
+            {
+                InNorm = Rms(l.InputNorm, w), PostNorm = Rms(l.PostNorm, w),
+                QNorm = Rms(l.QNorm, p.HeadDim), KNorm = Rms(l.KNorm, p.HeadDim),
+                Qkv = e.Concat(weights, w, (l.Q, qDim), (l.K, kvDim), (l.V, kvDim)),
+                Kv = e.Concat(weights, w, (l.K, kvDim), (l.V, kvDim)),
+                O = e.Matrix(weights, l.O, w, qDim, project: true),
+                GateUp = e.Concat(weights, w, (l.Gate, inter), (l.Up, inter)),
+                Down = e.Matrix(weights, l.Down, w, inter, project: true),
+                AttnDyn = e.Matrix(weights, l.AttnConvProjection, 4 * groups, w, project: true),
+                MlpDyn = e.Matrix(weights, l.MlpConvProjection, 4 * groups, w, project: true),
+                AttnBase = e.Vector(weights, l.AttnConvBase, 4 * w),
+                MlpBase = e.Vector(weights, l.MlpConvBase, 4 * w),
+            }).ToArray();
+            int pairs = p.HeadDim / 2;
+            var invFreq = new float[pairs];
+            for (int i = 0; i < pairs; i++)
+            {
+                invFreq[i] = (float)(1.0 / Math.Pow(p.RopeTheta, 2.0 * i / p.HeadDim));
+            }
+            int capacity = 3 * p.Window + p.Block;
+            var tokens = Enumerable.Repeat(p.MaskToken, p.Block).ToArray();
+            var d = new BlockDrafterDevice
+            {
+                Plan = plan,
+                Width = w, TapWidth = p.TapLayers.Count * e._hidden, Groups = groups, Heads = p.Heads, KvHeads = p.KvHeads, HeadDim = p.HeadDim,
+                Inter = inter, Block = p.Block, Window = p.Window, TopK = p.TopK, Rank = p.Rank, Capacity = capacity, Splits = SplitsOf(capacity),
+                TapSlot = slot,
+                Fc = e.Matrix(weights, plan.Fc, w, p.TapLayers.Count * e._hidden, project: true),
+                Selector = e.Matrix(weights, plan.SelectorProjection, p.Rank, w, project: true),
+                Pred = e.Matrix(weights, plan.Predecessors, e._vocab, p.Rank),
+                Succ = e.Matrix(weights, plan.Successors, e._vocab, p.Rank),
+                HiddenNorm = Rms(plan.HiddenNorm, w), FinalNorm = Rms(plan.FinalNorm, w),
+                InvFreq = e.UploadFloats(invFreq),
+                Tokens = e.Alloc(p.Block * 4L),
+                Layers = layers,
+            };
+            if (d.Pred.Type != BF16 || d.Succ.Type != BF16)
+            {
+                throw new ContainerException("the block drafter's pair table is not held as BF16");
+            }
+            var handle = GCHandle.Alloc(tokens, GCHandleType.Pinned);
+            try
+            {
+                Check(Native.amqe_upload(e._engine, d.Tokens, handle.AddrOfPinnedObject(), (nuint)(tokens.Length * 4)), "block drafter");
+            }
+            finally
+            {
+                handle.Free();
+            }
+            return d;
+        }
+
+        /// <summary>The scratch of its passes, for passes of up to <paramref name="rows"/> rows.</summary>
+        public void Allocate(GpuEngine e, int rows)
+        {
+            int b = Block, w = Width;
+            HeadRows = e._head.Type == INT8ROWS && Environment.GetEnvironmentVariable("AMQL_BLOCK_HEAD_PAD") is not "0" ? 9 : 1;
+            TapCapacity = Math.Max(rows, MaxBatch * (MaxDrafts + 1));
+            CommitRows = Math.Min(TapCapacity, Window);
+            TapRows = e.Alloc((long)TapCapacity * TapWidth * 4);
+            U = e.Alloc((long)CommitRows * w * 4);
+            Kv = e.Alloc((long)CommitRows * 2 * KvDim * 4);
+            X = e.Alloc((long)b * w * 4);
+            H = e.Alloc((long)Math.Max(b, HeadRows) * w * 4);
+            Hc = e.Alloc((long)b * w * 4);
+            Dyn = e.Alloc((long)b * 4 * Groups * 4);
+            Qkv = e.Alloc((long)b * (QDim + 2 * KvDim) * 4);
+            Q = e.Alloc((long)b * QDim * 4);
+            Ctx = e.Alloc((long)b * QDim * 4);
+            Tmp = e.Alloc((long)b * w * 4);
+            Ffn = e.Alloc((long)b * Inter * 4);
+            Logits = e.Alloc((long)Math.Max(b - 1, HeadRows) * e._vocab * 4);
+            TopV = e.Alloc((long)(b - 1) * TopK * 4);
+            TopI = e.Alloc((long)(b - 1) * TopK * 4);
+            TopScratch = e.Alloc(Native.amqe_row_topk_scratch(b - 1, TopK) * 4);
+            Sel = e.Alloc((long)(b - 1) * Rank * 4);
+            Part = e.Alloc(8L * Heads * Native.amqe_attention_part_slots(Splits) * (HeadDim + 2) * 4);
+        }
+    }
+
+    /// <summary>The block drafter's caches for the sequence, made on first use, and its position block.</summary>
+    private void EnsureBlockRing(GpuSequence seq)
+    {
+        var d = _block!;
+        if (seq.BlockK is not null)
+        {
+            return;
+        }
+        long row = Native.amqe_kv_row_bytes(d.KvHeads, d.HeadDim, _kvFp4 ? 1 : 0);
+        seq.BlockRow = row;
+        seq.BlockK = new IntPtr[d.Layers.Length];
+        seq.BlockV = new IntPtr[d.Layers.Length];
+        for (int i = 0; i < d.Layers.Length; i++)
+        {
+            seq.BlockK[i] = Alloc(row * d.Capacity);
+            seq.BlockV[i] = Alloc(row * d.Capacity);
+            Check(Native.amqe_memset(_engine, seq.BlockK[i], 0, (nuint)(row * d.Capacity)), "block ring");
+            Check(Native.amqe_memset(_engine, seq.BlockV[i], 0, (nuint)(row * d.Capacity)), "block ring");
+        }
+        seq.BlockPos = Alloc(16);
+        UploadPos(seq.BlockPos, 0, 0);
+        seq.BlockBase = 0;
+        if (ReferenceEquals(_passesFor, seq))
+        {
+            DropPasses();
+        }
+    }
+
+    /// <summary>Makes room in the sequence's drafter caches for <paramref name="rows"/> rows at
+    /// <paramref name="from"/>: what the window still reaches moves to the front when they would
+    /// run past the end. The rows before a position the caches no longer reach are dropped.</summary>
+    private void BlockRoom(GpuSequence seq, int from, int rows)
+    {
+        var d = _block!;
+        if (from < seq.BlockBase)
+        {
+            seq.BlockBase = from;   // gone back past the first row: the caches start again there
+            return;
+        }
+        if (from - seq.BlockBase + rows <= d.Capacity)
+        {
+            return;
+        }
+        int newBase = from - d.Window, kept = d.Window, at = newBase - seq.BlockBase;
+        // A slide follows a third window or more of rows, so what is kept never overlaps where it goes.
+        if (at >= kept && at + kept <= d.Capacity)
+        {
+            for (int i = 0; i < d.Layers.Length; i++)
+            {
+                nint src = (nint)(at * seq.BlockRow);
+                Check(Native.amqe_copy_async(_engine, seq.BlockK![i], seq.BlockK[i] + src, (nuint)(kept * seq.BlockRow), 3), "block slide");
+                Check(Native.amqe_copy_async(_engine, seq.BlockV![i], seq.BlockV[i] + src, (nuint)(kept * seq.BlockRow), 3), "block slide");
+            }
+            seq.BlockBase = newBase;
+        }
+        else
+        {
+            seq.BlockBase = from;   // the rows a window reaches were never written: start again
+        }
+    }
+
+    /// <summary>Copies the rows of a tapped layer's mixer input into its place among the taps.</summary>
+    private void TapBlockRows(int layer, IntPtr x, int ldx, int rows)
+    {
+        var d = _block!;
+        int t = d.TapSlot[layer];
+        if (rows > d.TapCapacity)
+        {
+            throw new InvalidOperationException($"a pass of {rows} rows past the block drafter's {d.TapCapacity}");
+        }
+        Check(Native.amqe_copy_rows(_engine, d.TapRows + (nint)((long)t * _hidden * 4), (nuint)((long)d.TapWidth * 4),
+            x, (nuint)((long)ldx * 4), (nuint)((long)_hidden * 4), rows), "tap");
+    }
+
+    /// <summary>Whether a prompt chunk's rows are within the drafter's window of where the prompt ends.</summary>
+    private bool BlockReaches(int chunkEnd, int promptEnd) => _block is not null && chunkEnd > promptEnd - _block.Window;
+
+    /// <summary>The drafter's caches over the model's rows just run at positions <paramref name="from"/>..,
+    /// tapped from the pass's rows <paramref name="tapRow"/>..: their keys and values in each layer.
+    /// Only the last window of them is kept.</summary>
+    private void BlockCatchUp(GpuSequence seq, int tapRow, int from, int rows, bool capture = false)
+    {
+        var d = _block!;
+        int take = Math.Min(rows, d.CommitRows);
+        tapRow += rows - take;
+        from += rows - take;
+        EnsureBlockRing(seq);
+        BlockRoom(seq, from, take + d.Block);
+        Check(Native.amqe_set_int(_engine, seq.BlockPos, from - seq.BlockBase), "block position");
+        Check(Native.amqe_set_int(_engine, seq.BlockPos + 8, seq.BlockBase), "block position");
+        if (capture && tapRow == 0 && take <= MaxDrafts + 1)
+        {
+            Pass(seq, BlockCatchUpKeys + take, () => BlockCommit(seq, 0, take), onRepeat: true);
+        }
+        else
+        {
+            BlockCommit(seq, tapRow, take);
+        }
+        seq.MtpValid = true;
+    }
+
+    private void BlockCommit(GpuSequence seq, int tapRow, int rows)
+    {
+        var d = _block!;
+        int w = d.Width, kv = 2 * d.KvDim;
+        Linear(d.Fc, d.TapRows + (nint)((long)tapRow * d.TapWidth * 4), d.TapWidth, rows, d.U, w, IntPtr.Zero, what: "block fc");
+        ApplyNorm(d.HiddenNorm, d.U, d.U, rows);
+        for (int i = 0; i < d.Layers.Length; i++)
+        {
+            var l = d.Layers[i];
+            Linear(l.Kv, d.U, w, rows, d.Kv, kv, IntPtr.Zero, what: "block kv");
+            Check(Native.amqe_attn_prep(_engine, d.Kv, kv, rows, 0, d.KvHeads, d.HeadDim, 0, IntPtr.Zero, IntPtr.Zero,
+                seq.BlockK![i], seq.BlockV![i], seq.BlockPos, IntPtr.Zero, 0f, 0f, l.KNorm.W, l.KNorm.Off, l.KNorm.Eps,
+                d.InvFreq, d.HeadDim / 2, 1.0, 0, 1, 0f), "block keys");
+        }
+    }
+
+    /// <summary>A block's drafts after the token on the host (at <c>DraftTokenAt</c>), into
+    /// <c>_drafts</c> and their shares after them.</summary>
+    private void BlockDraft(GpuSequence seq)
+    {
+        var d = _block!;
+        int s = seq.Position;
+        EnsureBlockRing(seq);
+        BlockRoom(seq, s, d.Block);
+        Check(Native.amqe_set_int(_engine, seq.BlockPos, s - seq.BlockBase), "block position");
+        Check(Native.amqe_set_int(_engine, seq.BlockPos + 8, seq.BlockBase), "block position");
+        Pass(seq, BlockDraftKey, () => BlockDraftRun(seq), onRepeat: true);
+    }
+
+    private void BlockDraftRun(GpuSequence seq)
+    {
+        var d = _block!;
+        int b = d.Block, w = d.Width, g = d.Groups, qkv = d.QDim + 2 * d.KvDim;
+        Check(Native.amqe_copy_async(_engine, d.Tokens, _hostDrafts + DraftTokenAt, 4, 1), "block anchor");
+        Check(Native.amqe_embed(_engine, _embed.Ptr, _embed.Type, _embed.Scales, _embed.RowScale, d.Tokens, b, _hidden,
+            _embedScale, _hasEmbedScale ? 1 : 0, d.X), "block embed");
+        float scale = 1f / MathF.Sqrt(d.HeadDim);
+        for (int i = 0; i < d.Layers.Length; i++)
+        {
+            var l = d.Layers[i];
+            // The attention, between the two halves of its convolution.
+            ApplyNorm(l.InNorm, d.X, d.H, b);
+            Linear(l.AttnDyn, d.H, w, b, d.Dyn, 4 * g, IntPtr.Zero, what: "block conv taps");
+            Check(Native.amqe_dyn_conv2(_engine, d.H, w, d.Hc, w, b, w, l.AttnBase, d.Dyn, 4 * g, w / g, b, 0), "block conv");
+            Linear(l.Qkv, d.Hc, w, b, d.Qkv, qkv, IntPtr.Zero, what: "block qkv");
+            Check(Native.amqe_attn_prep(_engine, d.Qkv, qkv, b, d.Heads, d.KvHeads, d.HeadDim, 0, d.Q, IntPtr.Zero,
+                seq.BlockK![i], seq.BlockV![i], seq.BlockPos, l.QNorm.W, l.QNorm.Off, l.QNorm.Eps, l.KNorm.W, l.KNorm.Off, l.KNorm.Eps,
+                d.InvFreq, d.HeadDim / 2, 1.0, 0, 1, 0f), "block prep");
+            Check(Native.amqe_attention(_engine, d.Q, seq.BlockK[i], seq.BlockV[i], IntPtr.Zero, d.Ctx, seq.BlockPos, b,
+                d.Heads, d.KvHeads, d.HeadDim, scale, 0f, d.Window, d.Part, d.Splits), "block attention");
+            Linear(l.O, d.Ctx, d.QDim, b, d.Tmp, w, IntPtr.Zero, what: "block o");
+            Check(Native.amqe_dyn_conv2(_engine, d.Tmp, w, d.X, w, b, w, l.AttnBase + 2 * w * 4, d.Dyn + 2 * g * 4, 4 * g, w / g, b, 1), "block conv");
+            // The MLP, likewise.
+            ApplyNorm(l.PostNorm, d.X, d.H, b);
+            Linear(l.MlpDyn, d.H, w, b, d.Dyn, 4 * g, IntPtr.Zero, what: "block conv taps");
+            Check(Native.amqe_dyn_conv2(_engine, d.H, w, d.Hc, w, b, w, l.MlpBase, d.Dyn, 4 * g, w / g, b, 0), "block conv");
+            Linear(l.GateUp, d.Hc, w, b, d.Ffn, d.Inter, IntPtr.Zero, act: ActivationCode(Activation.Silu), glu: true, n: d.Inter, what: "block mlp");
+            Linear(l.Down, d.Ffn, d.Inter, b, d.Tmp, w, IntPtr.Zero, what: "block down");
+            Check(Native.amqe_dyn_conv2(_engine, d.Tmp, w, d.X, w, b, w, l.MlpBase + 2 * w * 4, d.Dyn + 2 * g * 4, 4 * g, w / g, b, 1), "block conv");
+        }
+        // Rows after the first: the head's best candidates, the pair table's projection, one path.
+        int n = b - 1;
+        ApplyNorm(d.FinalNorm, d.X + w * 4, d.H, n);
+        Linear(_head, d.H, _hidden, Math.Max(n, d.HeadRows), d.Logits, _vocab, IntPtr.Zero, n: _vocab, what: "block head");
+        var output = _plan.Output!;
+        if (output.Multiplier is not null || output.LogitSoftcapping is not null)
+        {
+            Check(Native.amqe_logit_post(_engine, d.Logits, (long)n * _vocab, (float)(output.Multiplier ?? 1.0),
+                output.Multiplier is null ? 0 : 1, output.LogitSoftcapping ?? 0f), "block logit post");
+        }
+        Check(Native.amqe_row_topk(_engine, d.Logits, _vocab, n, _vocab, d.TopK, d.TopV, d.TopI, d.TopK, d.TopScratch), "block top-k");
+        Linear(d.Selector, d.H, w, n, d.Sel, d.Rank, IntPtr.Zero, what: "block selector");
+        Check(Native.amqe_candidate_walk(_engine, d.TopV, d.TopI, d.TopK, d.TopK, d.Sel, d.Rank, d.Pred.Ptr, d.Succ.Ptr,
+            d.Tokens, n, _drafts, _drafts + MaxDrafts * 4), "block path");
+    }
+
+    private void FreeBlockRing(GpuSequence seq)
+    {
+        foreach (var ptr in (seq.BlockK ?? []).Concat(seq.BlockV ?? []).Append(seq.BlockPos))
+        {
+            if (ptr != IntPtr.Zero)
+            {
+                Free(ptr);
+            }
+        }
+        seq.BlockK = seq.BlockV = null;
+        seq.BlockPos = IntPtr.Zero;
+    }
+}

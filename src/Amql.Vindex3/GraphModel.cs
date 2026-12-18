@@ -127,6 +127,51 @@ public sealed class Component
     /// opaque JSON; not executed by this build.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? Perception { get; init; }
+
+    /// <summary>A block drafter's facts (null for any other component).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public BlockDraftPolicy? BlockDraft { get; init; }
+}
+
+/// <summary>
+/// A drafter that drafts a block of tokens in one pass from hidden states tapped out of the
+/// model (a component's <see cref="Component.BlockDraft"/>). Its layers keep a windowed cache
+/// of their own, filled from the taps of every position the model keeps; a draft runs the
+/// token chosen last and <see cref="Block"/> − 1 mask tokens through them, and the model's own
+/// head and a low-rank pair table pick one path through each row's best candidates.
+/// </summary>
+public sealed class BlockDraftPolicy
+{
+    /// <summary>Rows a draft runs: the token chosen last, then the mask tokens.</summary>
+    public required int Block { get; init; }
+
+    /// <summary>The token the rows after the first stand for.</summary>
+    public required int MaskToken { get; init; }
+
+    /// <summary>The model's layers whose mixer input (the gated residual's read, or the
+    /// residual where a layer has none) is tapped, in the order the taps are concatenated.</summary>
+    public required List<int> TapLayers { get; init; }
+
+    /// <summary>Keys each query reaches back over, itself included.</summary>
+    public required int Window { get; init; }
+
+    public required int Heads { get; init; }
+    public required int KvHeads { get; init; }
+    public required int HeadDim { get; init; }
+    public required int Intermediate { get; init; }
+
+    /// <summary>The rotary base: every pair turns, halves rotated (not interleaved).</summary>
+    public required double RopeTheta { get; init; }
+
+    /// <summary>RMS norms' epsilon (each scales by its weight as stored).</summary>
+    public required double NormEps { get; init; }
+
+    /// <summary>Channels that share a per-row convolution tap.</summary>
+    public required int ConvGroup { get; init; }
+
+    /// <summary>Candidates a row offers the path, and the pair table's rank.</summary>
+    public required int TopK { get; init; }
+    public required int Rank { get; init; }
 }
 
 /// <summary>One layer's attention policy row — the sole authority for

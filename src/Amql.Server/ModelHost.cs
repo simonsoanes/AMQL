@@ -2912,7 +2912,7 @@ internal sealed partial class BatchScheduler : IDisposable
             return false;
         }
         var seq = job.Seq!;
-        job.Pace ??= new DraftPace(Drafts);
+        job.Pace ??= new DraftPace(Drafts, _engine.DraftsToStart);
         job.Context ??= NewContext(job);
         job.Context?.Add(token);
         var copies = CopyDrafts(job, GpuEngine.MaxDrafts, MayBranch(job) ? DraftBranchCount : 1);
