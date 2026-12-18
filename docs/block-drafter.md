@@ -65,3 +65,70 @@ it took 2.5 ms. The model's MTP drafter keeps the same share of the story's firs
 The server starts a reply at its most drafts (4) for a block drafter, since a block costs
 the same however many drafts are taken. It then paces and cuts on the drafter's confidence
 as for any other drafter.
+
+## A block drafter of our own, from the model's MTP layer
+
+A model with no block-drafter checkpoint can still get one: start from its own one-token
+drafter (its MTP layer), then train it on the model's own replies.
+
+```
+amql-cli attach <container> --block-from-mtp [--layers 2] [--window 512] [--taps t,…] [--experts 8]
+amql-cli block-data <container> --prompts benchmarks/drafter/train-prompts.txt --out <dir> [--max-tokens 768]
+amql-cli train-block <container> --data <dir> [--steps 10000] [--anchors 32] [--lr 3e-4]
+amql-cli train-block <container> --data <dir> --check 6
+```
+
+- **`--block-from-mtp`** writes a block drafter whose layers each start as a copy of the MTP
+  layer:
+  - **Attention.** Copied as it is, including a gated output and partial rotary.
+  - **MLP.** A dense MLP: the shared expert at half, plus the `--experts` routed experts with
+    the largest router rows at 1/top-k each. A dense MTP MLP is copied as it is.
+  - **Convolutions.** They start as the identity, and `fc` reads the deepest tap alone.
+  - **Pair table.** There is none (rank 0), so each row's draft is its best token.
+  - **Norms.** Norm offsets are folded into the weights.
+  - **Taps.** By default, five spaced through the model's second half (layers 20–36 on a
+    40-layer model).
+- **`block-data`** has the model answer each prompt greedily. It then runs prompt and reply
+  through one prefill with every chunk tapped, and writes the tokens and taps (BF16, 20 KB a
+  token on Qwen4).
+- **`train-block`** trains every drafter tensor with AdamW. The model's embedding and head are
+  frozen.
+  - Each step draws one sequence and its anchors in the reply. Each anchor's attention is its
+    last window of context, then its block, in one causal windowed sequence, so it sees what
+    a draft sees.
+  - The loss is cross-entropy against the model's own next tokens, row j weighted
+    exp(−(j − 1)/7).
+  - The trained drafter is written over the container's.
+  - `--check` compares the trainer's drafts with the engine's at held-out anchors. The engine
+    goes first and the trainer reads the engine's own taps.
+- The training forward is tested against a double-precision reference written from the
+  engine's kernels. That covers the conv layout, gated heads, partial rotary, the window and
+  grouped KV heads. Its gradients are tested against central differences for every tensor,
+  and CUDA against the CPU (`BlockDrafterTrainerTests`).
+
+### What it reached on Qwen4 (2026-12-18)
+
+- **Data.** 535 prompts, 277,538 tokens of the model's replies. Generation took 19 minutes on
+  the 5090.
+- **Training.** 10,000 steps of 32 anchors, 0.09–0.11 s a step, about 18 minutes.
+  - Held-out loss went from 11.7 to 4.27. The first figure is close to uniform over the
+    vocabulary, so the MTP weights gave little head start.
+  - The drafts kept a block went from 0 to 1.33 (first row 52%).
+  - Training loss fell to 1.9, so this much data is memorised.
+- **Engine against trainer.** 83 of 84 drafts were the same at held-out anchors; the one
+  difference was a near-tie.
+- **Bench** (the code prompt, 5090, lossless throughout):
+
+  | Drafter | Best | Tokens a step |
+  |---|---|---|
+  | Plain decode | 235 tok/s | 1 |
+  | Converted and trained | 217 tok/s (server pacing) | 1.43 (1 draft), 1.68 (4 drafts) |
+  | RadixArk's | 423 tok/s (4 drafts) | 4.20 |
+
+  So at this scale the converted drafter costs more than it saves. RadixArk's stays the one
+  to use for Qwen4.
+- **Closing the gap** would take more data first: a few hundred thousand tokens are memorised
+  within one pass. Many millions of tokens of taps means hundreds of GB on disk, or taps made
+  on the fly beside training.
+- **Memory.** Sixty-four anchors a step filled the 5090's memory, so the default is 32. The
+  attention keeps each anchor's [heads, window + block]² scores for its backward.
