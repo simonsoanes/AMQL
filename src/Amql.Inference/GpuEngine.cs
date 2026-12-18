@@ -275,7 +275,8 @@ public sealed partial class GpuEngine : IDisposable
                 _embed = Matrix(weights, embedOp.Table, embedOp.VocabSize, embedOp.HiddenSize);
                 _hasEmbedScale = embedOp.Scale is not null;
                 _embedScale = (float)(embedOp.Scale ?? 1.0);
-                _head = HeadMatrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, linear: true);
+                _head = HeadMatrix(weights, plan.Output.Projection, plan.Output.StoredRows, plan.Output.HiddenSize, linear: true,
+                    tied: plan.Output.ReusesEmbedding);
                 if (plan.FinalMixer is { } fm)
                 {
                     _finalMixer = UploadHyper(weights, fm);
@@ -4128,11 +4129,23 @@ public sealed partial class GpuEngine : IDisposable
     /// <c>AMQL_GPU_FORMAT_HEAD=1</c>.</summary>
     public static GpuWeightFormat WeightFormat { get; set; } = ComputeBudget.GpuWeightFormat;
 
-    public static bool QuantiseHead { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HEAD") is "1" or "nvfp4";
+    // AMQL_GPU_FORMAT_HEAD: unset, int8 rows for a head of its own; int8, for a tied head too;
+    // 1 or nvfp4, NVFP4; bf16 (or 0), as stored. Read before the switches below, which use it.
+    private static readonly string? HeadFormatSetting = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HEAD")?.Trim().ToLowerInvariant();
 
-    /// <summary>The output head as int8 rows at load (<c>AMQL_GPU_FORMAT_HEAD=int8</c>): a byte an
-    /// element and a scale a row, half the BF16 head's read. A head stored in fewer bits keeps its form.</summary>
-    public static bool Int8Head { get; set; } = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT_HEAD") is "int8";
+    public static bool QuantiseHead { get; set; } = HeadFormatSetting is "1" or "nvfp4";
+
+    /// <summary>Every output head as int8 rows at load (<c>AMQL_GPU_FORMAT_HEAD=int8</c>), a tied
+    /// one included: a byte an element and a scale a row, half the BF16 head's read. A head
+    /// stored in fewer bits keeps its form.</summary>
+    public static bool Int8Head { get; set; } = HeadFormatSetting is "int8";
+
+    /// <summary>The default: a head of its own (not the embedding table) as int8 rows. It replaces
+    /// the BF16 copy, so it needs half the memory; a tied head stays BF16, since the table stays
+    /// on the device for lookups and an int8 copy would be extra. Off with
+    /// <c>AMQL_GPU_FORMAT_HEAD=bf16</c>. On Qwen4-35B-A3B NVFP4 GPTQ: KL 0.0003 to the BF16 head,
+    /// top-1 98.8%, decode +5% on an RTX 5090 (docs/gpu-performance.md).</summary>
+    public static bool Int8UntiedHead { get; set; } = string.IsNullOrEmpty(HeadFormatSetting);
 
     /// <summary>The gated residual's mixes (down, up and write gates) as MXFP8 at load
     /// (<c>AMQL_GPU_FORMAT_HYPER=mxfp8</c>): half the BF16 read of the two reads a layer makes.</summary>
@@ -4143,9 +4156,9 @@ public sealed partial class GpuEngine : IDisposable
     /// as stored). The head is a decode step's largest stored-BF16 read (vocabulary x hidden),
     /// and it alone is a smaller change to the logits than quantising every projection. The
     /// format is set inside the build, so a patch or refresh that rebuilds it keeps it.</summary>
-    private DeviceMatrix HeadMatrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool linear)
+    private DeviceMatrix HeadMatrix(WeightLoader weights, OperandRef operand, int rows, int cols, bool linear, bool tied)
     {
-        if (Int8Head)
+        if (Int8Head || (Int8UntiedHead && !tied && !QuantiseHead))
         {
             return Matrix8(weights, operand, rows, cols, int8: true, project: false, linear: linear);
         }

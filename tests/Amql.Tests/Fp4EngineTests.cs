@@ -280,6 +280,47 @@ public class Fp4EngineTests : IDisposable
         }
     }
 
+    /// <summary>The default head form (<see cref="GpuEngine.Int8UntiedHead"/>): a head of its own
+    /// goes to the device as int8 rows, and a tied head (the embedding table, kept for lookups)
+    /// stays as stored.</summary>
+    [Theory]
+    [InlineData("qwen3_5-gdn", false)]
+    [InlineData("gemma3_text", true)]
+    public void The_Default_Head_Is_Int8_Rows_Unless_It_Is_The_Embedding_Table(string family, bool tied)
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled)
+        {
+            return;
+        }
+        using var dir = new TempDir();
+        string source = Encode(dir, family);
+        using var container = Vindex3Container.Open(source);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        Assert.Equal(tied, plan.Output!.ReusesEmbedding);
+        var (ids, _) = ArchZooTests.Golden(family);
+
+        int Int8Matrices(bool untied)
+        {
+            bool was = GpuEngine.Int8UntiedHead;
+            GpuEngine.Int8UntiedHead = untied;
+            try
+            {
+                using var gpu = new DecodeSession(plan, store);
+                gpu.Prefill(ids.Take(4).ToArray());
+                Assert.Equal("gpu", gpu.Backend);
+                return gpu.DeviceEngine()!.Int8Matrices;
+            }
+            finally
+            {
+                GpuEngine.Int8UntiedHead = was;
+            }
+        }
+
+        Assert.Equal(Int8Matrices(false) + (tied ? 0 : 1), Int8Matrices(true));
+    }
+
     [Theory]
     [InlineData(Fp4Format.Nvfp4)]
     [InlineData(Fp4Format.Mxfp4)]

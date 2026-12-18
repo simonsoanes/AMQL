@@ -420,10 +420,14 @@ small. The engine runs projections stored at 4 bits as they are stored.
   them. It uses the same quantiser on the same set, so the engine's logits are bit
   for bit those of the compiled container. The managed path still reads the
   originals. `AMQL_GPU_FORMAT_HEAD=1` quantises the head as well (the engine only).
-- **Or an 8-bit head and hyper-connections at load** (opt-in, the engine only):
-  `AMQL_GPU_FORMAT_HEAD=int8` holds a BF16 head as int8 rows (a byte an element,
-  peak / 127 a row), and `AMQL_GPU_FORMAT_HYPER=mxfp8` holds the gated residual's
-  mixes as MXFP8. Qwen4-35B-A3B NVFP4 GPTQ on the 5090, `quantise compare` over
+- **An int8 head by default, and 8-bit hyper-connections opt-in** (the engine
+  only). A head of its own (not the embedding table) goes to the device as int8
+  rows (a byte an element, peak / 127 a row), in place of its BF16 copy, so it
+  takes half the memory. A tied head stays BF16: the table stays on the device for
+  lookups, and an int8 copy would be extra; `AMQL_GPU_FORMAT_HEAD=int8` makes it
+  int8 too, and `AMQL_GPU_FORMAT_HEAD=bf16` keeps every head as stored. A head
+  stored in fewer bits keeps its form. `AMQL_GPU_FORMAT_HYPER=mxfp8` holds the
+  gated residual's mixes as MXFP8. Qwen4-35B-A3B NVFP4 GPTQ on the 5090, `quantise compare` over
   4,096 tokens of corpus.txt against the stored model, KV pinned to nvfp4 (a second
   load in one process without `@kv=` does not get the container's KV format, and
   differs by KL 0.083 from that alone):

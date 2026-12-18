@@ -106,7 +106,8 @@ public static class QuantCompare
     private static void Read(string spec, int[] ids, Action<int, float[]> each)
     {
         string saved = GpuEngine.RequestedKvFormat;
-        bool savedHeadFp4 = GpuEngine.QuantiseHead, savedHead8 = GpuEngine.Int8Head, savedHyper8 = GpuEngine.Fp8Hyper;
+        bool savedHeadFp4 = GpuEngine.QuantiseHead, savedHead8 = GpuEngine.Int8Head, savedUntied8 = GpuEngine.Int8UntiedHead,
+            savedHyper8 = GpuEngine.Fp8Hyper;
         // <dir>@head=int8|nvfp4|bf16 and <dir>@hyper=mxfp8|bf16: the load-time forms of the
         // output head and the gated residual's mixes (GpuEngine.Int8Head, QuantiseHead, Fp8Hyper).
         while (true)
@@ -127,11 +128,11 @@ public static class QuantCompare
             spec = spec[..at] + spec[end..];
             if (tag == "@head=")
             {
-                (GpuEngine.QuantiseHead, GpuEngine.Int8Head) = form switch
+                (GpuEngine.QuantiseHead, GpuEngine.Int8Head, GpuEngine.Int8UntiedHead) = form switch
                 {
-                    "int8" => (false, true),
-                    "nvfp4" => (true, false),
-                    "bf16" => (false, false),
+                    "int8" => (false, true, false),
+                    "nvfp4" => (true, false, false),
+                    "bf16" => (false, false, false),
                     _ => throw new MergeException($"unknown head form '{form}': use int8, nvfp4 or bf16"),
                 };
             }
@@ -180,7 +181,8 @@ public static class QuantCompare
         finally
         {
             GpuEngine.RequestedKvFormat = saved;
-            (GpuEngine.QuantiseHead, GpuEngine.Int8Head, GpuEngine.Fp8Hyper) = (savedHeadFp4, savedHead8, savedHyper8);
+            (GpuEngine.QuantiseHead, GpuEngine.Int8Head, GpuEngine.Int8UntiedHead, GpuEngine.Fp8Hyper) =
+                (savedHeadFp4, savedHead8, savedUntied8, savedHyper8);
         }
     }
 
