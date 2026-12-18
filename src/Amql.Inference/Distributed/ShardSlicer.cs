@@ -274,6 +274,7 @@ public static class ShardSlicer
             FinalMixer = full.FinalMixer,
             Output = output,
             ResidualScale = full.ResidualScale,
+            NgramFormat = full.NgramFormat,
         };
         return new ShardSlice { Node = node, Plan = sliced, Slices = slices };
     }

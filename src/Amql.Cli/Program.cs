@@ -2256,10 +2256,12 @@ internal static partial class Program
             Rounding = rounding,
             CalibrationText = calibration is null ? null : ReadText(calibration),
             CalibrateWith = OptionValue(args, "--calibrate-with"),
-            KvFormat = OptionValue(args, "--kv-format")?.Trim().ToLowerInvariant() switch
+            // --kv-format and --ngram-format are read with the global options, before the command sees its own.
+            NgramFormat = GpuEngine.NgramFormatAsked ? GpuEngine.NgramFormat : null,
+            KvFormat = (OptionValue(args, "--kv-format") ?? (GpuEngine.KvFormatAsked ? GpuEngine.RequestedKvFormat : null))?.Trim().ToLowerInvariant() switch
             {
                 null => null,
-                "nvfp4" or "fp16" or "f32" => OptionValue(args, "--kv-format")!.Trim().ToLowerInvariant(),
+                ("nvfp4" or "fp16" or "f32") and var kv => kv,
                 var other => throw new CliException($"--kv-format records nvfp4, fp16 or f32, not '{other}'"),
             },
             Embedding = HasOption(args, "--embedding"),

@@ -51,6 +51,10 @@ public sealed record QuantiseOptions(Fp4Format Format)
     /// is kept).</summary>
     public string? KvFormat { get; init; }
 
+    /// <summary>The form the model's n-gram table rows are held in when it runs ("q8", "nvfp4" or "stored"),
+    /// recorded as <c>ngram_format</c>. Null records none (a reused container's is kept).</summary>
+    public string? NgramFormat { get; init; }
+
     /// <summary>Also the token embedding and the head (one table in a tied model), which
     /// stay as they are otherwise: with searched scales, whatever the rounding (nearest
     /// when the rounding is).</summary>
@@ -442,7 +446,7 @@ public static class QuantiseContainer
             if (reuse is not null && JsonNode.Parse(File.ReadAllText(Path.Combine(reuse.Root, "index.json")))?["quantisation"] is JsonObject was)
             {
                 // The 4-bit tensors are the reused container's: so is how they were rounded.
-                foreach (var key in new[] { "format", "rounding", "calibration_tokens", "damp", "calibrated_with", "searched_experts", "kv_format" })
+                foreach (var key in new[] { "format", "rounding", "calibration_tokens", "damp", "calibrated_with", "searched_experts", "kv_format", "ngram_format" })
                 {
                     q[key] = was[key]?.DeepClone();
                 }
@@ -476,6 +480,14 @@ public static class QuantiseContainer
             {
                 q["dense"] = "int8";
                 q["int8_tensors"] = int8;
+            }
+            if ((options.NgramFormat ?? (string?)q["ngram_format"]) is { } table)
+            {
+                q["ngram_format"] = table;
+            }
+            else
+            {
+                q.Remove("ngram_format");
             }
             index["quantisation"] = q;
             QuantiseProgress.WriteAtomically(Path.Combine(outDir, "index.json"), index.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));

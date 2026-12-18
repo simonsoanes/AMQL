@@ -558,6 +558,10 @@ public sealed class ComponentOpPlan
     /// or <c>"nvfp4"</c>), or null: what the engine stores when nobody asks for a format.</summary>
     public string? KvFormat { get; init; }
 
+    /// <summary>The form the container records for its n-gram table rows in memory (<c>"stored"</c>, <c>"q8"</c>
+    /// or <c>"nvfp4"</c>), or null: what the engine holds them in when nobody asks for a form.</summary>
+    public string? NgramFormat { get; init; }
+
     /// <summary>The container's drafter over this component's caches, when it has one.</summary>
     public DrafterPlan? Drafter { get; init; }
 
@@ -596,7 +600,7 @@ public sealed class ComponentOpPlan
     internal ComponentOpPlan With(DrafterPlan? drafter, BlockDrafterPlan? blockDrafter) => new()
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
-        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter, BlockDrafter = blockDrafter,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = drafter, BlockDrafter = blockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat,
         DepthLoop = DepthLoop, Visits = Visits, BlockResidual = BlockResidual,
     };
 
@@ -604,7 +608,7 @@ public sealed class ComponentOpPlan
     internal ComponentOpPlan WithLoop(DepthLoopOp loop, IReadOnlyList<LayerVisit> visits) => new()
     {
         ComponentId = ComponentId, Embedding = Embedding, Layers = Layers, FinalNorm = FinalNorm, FinalMixer = FinalMixer,
-        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter,
+        Output = Output, ResidualScale = ResidualScale, Diffusion = Diffusion, Drafter = Drafter, BlockDrafter = BlockDrafter, KvFormat = KvFormat, NgramFormat = NgramFormat,
         DepthLoop = loop, Visits = visits, BlockResidual = BlockResidual,
     };
 

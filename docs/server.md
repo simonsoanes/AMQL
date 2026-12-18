@@ -119,6 +119,13 @@ defaults it applies, and `GET /v1/models/{id}` returns one (404 `model_not_found
 - Without `--kv-format`, a model's KV cache is stored in the format its container records it was tuned with
   (`kv_format` in the index's `quantisation` record, written by `amql-cli quantise --kv-format nvfp4`), so a
   model tuned for an NVFP4 cache gets one unasked. A container that records none gets FP16.
+- Without `--ngram-format`, a model's n-gram table rows are held in the form its container records
+  (`ngram_format` in the same record: `stored`, `q8` or `nvfp4`; `amql-cli --ngram-format nvfp4 quantise …`
+  writes it). The table stays in the container as it was trained and is rounded as it loads, so the record
+  names what the model was measured with and what a machine has to hold: Qwen4-35B-A3B's table is 38.1 GiB
+  of pinned host memory as stored (BF16), 21.5 GiB at Q8 and 11.9 GiB at NVFP4. On that model the three
+  gave the same perplexity on four 4,096-token texts (within 2%, in both directions) and 79 or 80 of 80 on
+  the hard reasoning suite. A container that records none holds the rows as stored.
 - The GPU engine's KV cache is otherwise FP16 (`--kv-format fp16`): half f32's memory (32 KiB a token on
   Qwen 3.5 4B), a little faster decode at long contexts, and on the 4B no measurable difference from f32
   (perplexity 10.325 against 10.326, the same top token at all 8,192 positions). Paged-out files are half the size
@@ -1732,6 +1739,31 @@ peers}` with the same list (`[]` with no peers). This is how a peer that was dow
 adapters, catches up. It runs only on request, never at load, so a restarted head does not wipe its peers.
 Adapters given at load (`adapters`, `loras`) are not propagated: only changes through the routes and sync.
 The peer list is also the default `nodes` of `POST /amql/update` ([Updating a running cluster](cluster-update.md)).
+
+### Exploring a model
+
+A client on another machine can look into a model without its files: the server reads its own container and
+answers JSON (the shape Studio's Explorer draws, whether the container is local or on a server). Managed as the
+adapter routes: the API key when one is set, else callers on this machine only.
+
+- `GET /amql/models/{id}/explore`: the container's `index` (model, family, sizes, authority, payload bytes),
+  `components` (each layer's operator, span, position and head geometry), `objects` (kind, component,
+  representations, sources, tensor count and bytes), `edges`, and `adapters` — the Entail adapters the container
+  carries (`adapters/` and `index.json`'s list), each with its kind, files and bytes, `revision.json`, program,
+  form, output kinds and whether it was built for this container's tokenizer (`tokenizer_matches`). Beside them
+  `model`, `state`, and `running`: the `GET /v1/models/{id}/adapters` answer with each adapter described from
+  its folder the same way (a LoRA's `adapter_config.json` as `config`). The model need not be loaded.
+- `GET /amql/models/{id}/explore/tensors?object=`: the object's tensors as its segment lists them
+  (`name`, `dtype`, `shape`, `bytes`).
+- `GET /amql/models/{id}/explore/tensor?object=&name=&rows=&cols=`: a window of the tensor's values widened to
+  f32 — its first `rows` rows and `cols` columns (256 each by default, at most 4096 and 1024; a vector gives its
+  first `rows × cols` values) — with `shape`, `window`, `dtype`, and `stats` (`count`, `min`, `max`, `mean`,
+  `std`, `non_finite`) over every value. Non-finite values are `null`.
+- The same three under `/amql/containers/{name}/explore` for a container of the model store (its newest
+  version), with `container` in place of `model`, `state` and `running`.
+
+An object or tensor that is not there is 404 (`object_not_found`, `tensor_not_found`); a folder that cannot be
+read as a container is 422 `container_unreadable`. Adapters are changed with the adapter routes above.
 
 ### State fingerprint
 

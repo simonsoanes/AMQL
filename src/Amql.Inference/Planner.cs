@@ -29,6 +29,24 @@ public static partial class Planner
             }
             : null;
 
+    /// <summary>
+    /// The form a container records for its n-gram table rows in memory: <c>ngram_format</c> in its index's
+    /// <c>quantisation</c> record (<c>"stored"</c>, <c>"q8"</c> or <c>"nvfp4"</c>). The table is stored as it was
+    /// trained and rounded as it loads, so this names what the model was measured with, and what a machine
+    /// has to hold. Null when it records none or one this build does not know.
+    /// </summary>
+    public static string? TunedNgramFormat(Vindex3Index index) =>
+        index.Extra is { } extra && extra.TryGetValue("quantisation", out var q) && q.ValueKind == System.Text.Json.JsonValueKind.Object
+            && q.TryGetProperty("ngram_format", out var f) && f.ValueKind == System.Text.Json.JsonValueKind.String
+            ? f.GetString()!.Trim().ToLowerInvariant() switch
+            {
+                "nvfp4" or "fp4" => "nvfp4",
+                "q8" or "int8" => "q8",
+                "stored" => "stored",
+                _ => null,
+            }
+            : null;
+
     public static ComponentOpPlan Plan(Vindex3Container container, string componentId, OperandStore store)
     {
         var plan = PlanStack(container, componentId, store);
@@ -163,6 +181,7 @@ public static partial class Planner
         {
             ComponentId = componentId,
             KvFormat = TunedKvFormat(container.Index),
+            NgramFormat = TunedNgramFormat(container.Index),
             Embedding = BuildEmbedding(store, embedObj, surface, component.HiddenSize),
             Layers = layers,
             FinalNorm = finalMixer is not null

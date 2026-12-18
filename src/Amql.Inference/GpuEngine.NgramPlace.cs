@@ -36,13 +36,27 @@ public sealed partial class GpuEngine
     /// <summary>The form n-gram table rows are held in: <c>"stored"</c> (the default: as the
     /// container holds them), <c>"q8"</c> or <c>"nvfp4"</c>, quantised while loading. Also
     /// <c>AMQL_NGRAM_FORMAT</c>.</summary>
-    public static string NgramFormat { get; set; } =
-        Environment.GetEnvironmentVariable("AMQL_NGRAM_FORMAT")?.Trim().ToLowerInvariant() switch
-        {
-            "q8" or "int8" => "q8",
-            "nvfp4" or "fp4" => "nvfp4",
-            _ => "stored",
-        };
+    public static string NgramFormat
+    {
+        get => _askedNgramFormat ?? "stored";
+        set => _askedNgramFormat = value;
+    }
+
+    // Null until somebody asks (the variable, or a caller that sets the property): then the container's.
+    private static string? _askedNgramFormat = Environment.GetEnvironmentVariable("AMQL_NGRAM_FORMAT")?.Trim().ToLowerInvariant() switch
+    {
+        "q8" or "int8" => "q8",
+        "nvfp4" or "fp4" => "nvfp4",
+        "stored" => "stored",
+        _ => null,
+    };
+
+    /// <summary>Whether a form was asked for (<c>AMQL_NGRAM_FORMAT</c>, <c>--ngram-format</c>); otherwise an engine
+    /// holds the rows in the form its container records, and as stored where it records none.</summary>
+    public static bool NgramFormatAsked => _askedNgramFormat is not null;
+
+    /// <summary>The form an engine holds the rows in: what was asked for, then the container's, then as stored.</summary>
+    public static string ResolveNgramFormat(string? asked, string? tuned) => asked ?? tuned ?? "stored";
 
     /// <summary>Tests: pin every n-gram table in host memory, even one that fits on the device.</summary>
     public static bool NgramForcePinned { get; set; }
@@ -80,12 +94,13 @@ public sealed partial class GpuEngine
             }
             // A table stored 4- or 8-bit is widened to BF16 as it loads (WeightLoader.DeviceSource).
             int stored = shards.All(s => weights.DtypeOf(s) is Dtype.F32) ? NgF32 : NgBf16;
-            int requested = NgramFormat switch { "q8" => NgQ8, "nvfp4" => NgNvfp4, _ => stored };
+            string format = ResolveNgramFormat(_askedNgramFormat, _plan.NgramFormat);
+            int requested = format switch { "q8" => NgQ8, "nvfp4" => NgNvfp4, _ => stored };
             // Reading rows from the container each pass costs ~40% of Qwen4's decode (95 against
             // 155 tok/s on an RTX 5090), and once the table is read inside the step its form does
             // not change the speed. So with the stored form asked for and pinning on auto, a table
             // that fits nowhere as stored tries Q8, then NVFP4, before that slow path.
-            var forms = NgramFormat == "stored" && NgramPin == "auto" ? new[] { stored, NgQ8, NgNvfp4 } : new[] { requested };
+            var forms = format == "stored" && NgramPin == "auto" ? new[] { stored, NgQ8, NgNvfp4 } : new[] { requested };
             if (!forms.Any(f => Placed(ng, weights, f, unified)))
             {
                 HostRead(ng, weights, storedSize);
