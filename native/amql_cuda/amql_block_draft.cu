@@ -178,7 +178,8 @@ AMQE_EXPORT int amqe_row_topk(Engine* e, const float* x, long long ldx, int rows
 // candidate's score gains the pair term Σ_r pred[prev][r] · h[j][r] · succ[cand][r], prev
 // being the token picked at the row before (the anchor before the first); the pick is the
 // best (the lower candidate on a tie). Writes the picks to outIds and each pick's share of
-// the softmax of its row's scores to outShares. pred and succ are BF16 [vocab][rank].
+// the softmax of its row's scores to outShares. pred and succ are BF16 [vocab][rank]; rank 0
+// is no pair table (h, pred and succ unread), so each row's best candidate.
 // One block: a warp a candidate.
 __global__ void candidate_walk_kernel(const float* __restrict__ vals, const int* __restrict__ ids, int ld, int k,
     const float* __restrict__ h, int rank, const __nv_bfloat16* __restrict__ pred, const __nv_bfloat16* __restrict__ succ,
@@ -198,7 +199,7 @@ __global__ void candidate_walk_kernel(const float* __restrict__ vals, const int*
         {
             int cand = ids[(long long)j * ld + c];
             float v = 0.f;
-            if (cand >= 0 && prev >= 0)
+            if (cand >= 0 && prev >= 0 && rank > 0)
             {
                 const __nv_bfloat16* pr = pred + (long long)prev * rank;
                 const __nv_bfloat16* sr = succ + (long long)cand * rank;
@@ -232,7 +233,7 @@ AMQE_EXPORT int amqe_candidate_walk(Engine* e, const float* vals, const int* ids
     const float* h, int rank, const void* pred, const void* succ, const int* anchor, int rows, int* outIds, float* outShares)
 { AMQL_BIND_DEVICE();
     if (rows <= 0) return 0;
-    if (k < 1 || k > TOPK_MAX || rank < 1) return -100;
+    if (k < 1 || k > TOPK_MAX || rank < 0 || (rank > 0 && (!h || !pred || !succ))) return -100;
     launch(candidate_walk_kernel, 1, 32 * k, 0, e->stream, vals, ids, ld, k, h, rank,
         (const __nv_bfloat16*)pred, (const __nv_bfloat16*)succ, anchor, rows, outIds, outShares);
     return ok(cudaGetLastError());
