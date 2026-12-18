@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Amql.Gui.Services;
@@ -321,6 +322,47 @@ public partial class ServerMonitorWindow : Window
         {
             LoadChart.Add(_gpu.UtilisationPercent);
         }
+    }
+
+    // ── Explore model ───────────────────────────────────────────────────
+
+    /// <summary>A right-click picks the row under the pointer first, so the menu acts on the model clicked.</summary>
+    private void OnModelRightButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject source &&
+            ItemsControl.ContainerFromElement(ModelsGrid, source) is DataGridRow row)
+        {
+            ModelsGrid.SelectedItem = row.Item;
+        }
+    }
+
+    private void OnModelDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject source && ItemsControl.ContainerFromElement(ModelsGrid, source) is DataGridRow)
+        {
+            Explore();
+        }
+    }
+
+    private void OnExploreModel(object sender, RoutedEventArgs e) => Explore();
+
+    /// <summary>Opens the selected model in the main window's Explorer, described by this server.</summary>
+    private void Explore()
+    {
+        if (ModelsGrid.SelectedItem?.GetType().GetProperty("Id")?.GetValue(ModelsGrid.SelectedItem) is not string id
+            || Application.Current.MainWindow is not MainWindow main)
+        {
+            return;
+        }
+        var client = _remote?.Client ?? ServerClient.ForRunningServer();
+        string label = _remote?.Label ?? "this machine's server";
+        var page = (Pages.ExplorerPage)main.Navigate("explorer");
+        if (main.WindowState == WindowState.Minimized)
+        {
+            main.WindowState = WindowState.Normal;
+        }
+        main.Activate();
+        _ = page.Open(new Explorer.ServerModelSource(client, label, id));
     }
 
     private static string Ago(DateTime utc)

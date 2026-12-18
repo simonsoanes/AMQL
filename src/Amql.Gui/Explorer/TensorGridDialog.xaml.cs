@@ -12,6 +12,7 @@ public partial class TensorGridDialog : Window
     private float[] _values = Array.Empty<float>();
     private long[] _shape = Array.Empty<long>();
     private DataTable? _table;
+    private string? _note;
 
     public TensorGridDialog(string objectId, string tensorName, TensorData data)
     {
@@ -19,7 +20,13 @@ public partial class TensorGridDialog : Window
         Owner = Application.Current.MainWindow;
 
         TensorNameText.Text = $"{objectId} / {tensorName}";
-        TensorShapeText.Text = $"[{string.Join(" × ", data.Shape)}]";
+        TensorShapeText.Text = $"[{string.Join(" × ", data.FullShape)}]";
+        if (data.Note is { } note)
+        {
+            TensorShapeText.ToolTip = note;
+            _note = note;
+            Title = $"{objectId} / {tensorName} — {note}";
+        }
         TensorDtypeText.Text = data.Dtype.Label();
         _values = data.Values;
         _shape = data.Shape;
@@ -125,7 +132,7 @@ public partial class TensorGridDialog : Window
         }
 
         TensorGrid.ItemsSource = _table.DefaultView;
-        StatsText.Text = $"{_table.Rows.Count} entries";
+        StatsText.Text = $"{_table.Rows.Count} entries" + (_note is null ? "" : " · " + _note);
     }
 
     private void UpdateCellInfo()

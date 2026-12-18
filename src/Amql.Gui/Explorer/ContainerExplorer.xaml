@@ -10,18 +10,26 @@
         <!-- Header -->
         <Border DockPanel.Dock="Top" Padding="6" Background="{DynamicResource LayerFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
             <StackPanel>
-                <StackPanel Orientation="Horizontal">
+                <WrapPanel Orientation="Horizontal">
                     <Button x:Name="OpenButton" Content="📂 Open Container…" Click="OnOpenContainer"
-                            Padding="8,4" FontWeight="Bold"/>
+                            Padding="8,4" FontWeight="Bold" Margin="0,0,4,4"/>
+                    <Button x:Name="OpenServerButton" Content="🌐 Open from a server…" Click="OnOpenFromServer"
+                            Padding="8,4" Margin="0,0,4,4"
+                            ToolTip="Look into a model a server runs (this machine's or a remote one): the server reads its own files and sends what is in them"/>
+                    <Button x:Name="AddAdapterButton" Content="🧩 Add adapter…" Click="OnAddAdapter"
+                            Padding="8,4" Margin="0,0,4,4" IsEnabled="False"/>
+                    <Button x:Name="RefreshButton" Content="⟳" Click="OnRefresh"
+                            Padding="6,4" Margin="0,0,4,4" ToolTip="Read the container again" IsEnabled="{Binding IsLoaded}"/>
                     <Button x:Name="CloseButton" Content="✕" Click="OnCloseContainer"
-                            Padding="6,4" ToolTip="Close container"/>
-                </StackPanel>
+                            Padding="6,4" Margin="0,0,4,4" ToolTip="Close container"/>
+                </WrapPanel>
                 <Button x:Name="RunInferenceButton" Content="▶ Run and display inference…"
-                        Click="OnRunInference" Padding="8,4" Margin="0,4,0,0"
-                        HorizontalAlignment="Left" IsEnabled="{Binding IsLoaded}"
+                        Click="OnRunInference" Padding="8,4" Margin="0,0,0,0"
+                        HorizontalAlignment="Left" IsEnabled="{Binding IsLocal}"
                         ToolTip="Run a prompt through this container and watch the inference visualiser fill in live as each token completes"/>
                 <TextBlock x:Name="PathText" Text="No container loaded" FontSize="10"
                            TextTrimming="CharacterEllipsis" Foreground="Gray" Margin="0,4,0,0"/>
+                <TextBlock x:Name="StatusText" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed"/>
             </StackPanel>
         </Border>
 
@@ -41,7 +49,7 @@
                                           ItemsSource="{Binding Children}">
                     <StackPanel Orientation="Horizontal" ToolTip="{Binding Tooltip}">
                         <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"
-                                   MaxWidth="260"/>
+                                   MaxWidth="900"/>
                     </StackPanel>
                 </HierarchicalDataTemplate>
             </TreeView.Resources>

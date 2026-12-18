@@ -69,6 +69,34 @@ public static class ShippedAdapters
         return names;
     }
 
+    /// <summary>Takes an adapter out of the container: its name leaves <c>index.json</c>'s list and its folder is
+    /// deleted. False when the container carries none of that name.</summary>
+    public static bool Detach(string containerDir, string name)
+    {
+        string indexPath = Path.Combine(containerDir, "index.json");
+        var index = JsonNode.Parse(File.ReadAllText(indexPath))!.AsObject();
+        var names = (index["adapters"] as JsonArray)?.Select(n => (string)n!).ToList() ?? [];
+        if (!names.Remove(name))
+        {
+            return false;
+        }
+        if (names.Count == 0)
+        {
+            index.Remove("adapters");
+        }
+        else
+        {
+            index["adapters"] = new JsonArray(names.Select(n => (JsonNode)n).ToArray());
+        }
+        File.WriteAllText(indexPath, index.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));
+        string dir = Path.Combine(containerDir, Folder, name);
+        if (Directory.Exists(dir))
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        return true;
+    }
+
     /// <summary>Refuses an adapter a container cannot carry: one built for another tokenizer, or a dense one.</summary>
     public static void Check(string containerDir, string adapterDir)
     {

@@ -268,6 +268,7 @@ public static class ServerApp
         ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
         ModelStoreRoutes.Map(app, models, settings);
         AdapterRoutes.Map(app, models, settings);
+        ExploreRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
         VersionRoutes.Map(app, settings);
         TrainingRoutes.Map(app, models, settings);

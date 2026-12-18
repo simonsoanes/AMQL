@@ -26,7 +26,7 @@ public sealed class ExplorerPage : UserControl
         titles.Children.Add(new TextBlock { Text = "Explorer", Style = (Style)FindResource("PageTitle") });
         titles.Children.Add(new TextBlock
         {
-            Text = "Look inside a container: its objects and tensors, the values in any tensor, and which tensors carry a prompt when you run it.",
+            Text = "Look inside a container, here or on a server: its objects and tensors, the values in any tensor, the adapters it runs (add or remove them from the Adapters branch), and which tensors carry a prompt when you run it.",
             Style = (Style)FindResource("PageSubtitle"),
             Margin = new Thickness(0),
         });
@@ -44,6 +44,9 @@ public sealed class ExplorerPage : UserControl
     /// <summary>Opens a container (from the Server page's model list, say).</summary>
     public void Open(string containerPath) => _explorer.Open(containerPath);
 
+    /// <summary>Opens a model a server runs, described by that server (from the server monitor, say).</summary>
+    public Task<bool> Open(ExplorerSource source) => _explorer.OpenAsync(source);
+
     private void OpenTrace()
     {
         var dlg = new OpenFileDialog { Title = "Open an inference trace", Filter = "Inference trace (*.json)|*.json|All files (*.*)|*.*" };
@@ -53,15 +56,25 @@ public sealed class ExplorerPage : UserControl
         window.Show();
     }
 
-    private void OnTensorSelected(string objectId, string tensorName)
+    private async void OnTensorSelected(string objectId, string tensorName)
     {
-        var data = _explorer.Model.ReadTensor(objectId, tensorName);
-        if (data is null)
+        TensorData data;
+        var owner = Window.GetWindow(this);
+        try
         {
-            MessageBox.Show(Window.GetWindow(this), $"Could not read tensor '{tensorName}' of '{objectId}'.", "Explorer",
+            owner.Cursor = System.Windows.Input.Cursors.Wait;
+            data = await _explorer.Model.ReadTensorAsync(objectId, tensorName);
+        }
+        catch (Exception e)
+        {
+            MessageBox.Show(owner, $"Could not read tensor '{tensorName}' of '{objectId}': {e.Message}", "Explorer",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        new TensorGridDialog(objectId, tensorName, data) { Owner = Window.GetWindow(this) }.ShowDialog();
+        finally
+        {
+            owner.Cursor = null;
+        }
+        new TensorGridDialog(objectId, tensorName, data) { Owner = owner }.ShowDialog();
     }
 }

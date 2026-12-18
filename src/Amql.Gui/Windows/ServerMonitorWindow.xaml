@@ -94,7 +94,15 @@
                     <TextBlock Text="Models" Style="{StaticResource SectionTitle}"/>
                     <DataGrid x:Name="ModelsGrid" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
                               GridLinesVisibility="None" CanUserAddRows="False" BorderThickness="0" Background="Transparent"
-                              SelectionMode="Single" MaxHeight="260">
+                              SelectionMode="Single" MaxHeight="260"
+                              MouseDoubleClick="OnModelDoubleClick"
+                              PreviewMouseRightButtonDown="OnModelRightButtonDown">
+                        <DataGrid.ContextMenu>
+                            <ContextMenu>
+                                <MenuItem Header="🔍 Explore model" FontWeight="Bold" Click="OnExploreModel"
+                                          ToolTip="Open the model in the Explorer: what is in its container and the adapters it runs, read by the server"/>
+                            </ContextMenu>
+                        </DataGrid.ContextMenu>
                         <DataGrid.Columns>
                             <DataGridTemplateColumn Header="" Width="28">
                                 <DataGridTemplateColumn.CellTemplate>

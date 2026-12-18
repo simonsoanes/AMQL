@@ -125,14 +125,29 @@ internal static class AdapterRoutes
 
                 JsonObject answer;
                 int status;
-                if (when == "idle")
+                try
                 {
-                    (answer, status) = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
+                    if (when == "idle")
+                    {
+                        (answer, status) = await registry.ChangeWhenIdleAsync(model, within, Apply, ctx.RequestAborted);
+                    }
+                    else
+                    {
+                        using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
+                        (answer, status) = await Apply(lease.Host);
+                    }
                 }
-                else
+                catch when (uploaded && applied?.AdapterDirs.Concat(applied.Loras.Select(l => l.Dir)).Contains(dir) != true)
                 {
-                    using var lease = await registry.AcquireAsync(model, ctx.RequestAborted);
-                    (answer, status) = await Apply(lease.Host);
+                    // A refused upload leaves nothing behind in the store: its folder runs nowhere.
+                    try
+                    {
+                        Directory.Delete(dir, recursive: true);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                    throw;
                 }
                 // The change stands; the peers are told under the same gate, so two changes reach them in order.
                 if (propagate && applied is { } changedHost)
@@ -443,7 +458,7 @@ internal static class AdapterRoutes
         return o;
     }
 
-    private static JsonObject Listed(ModelHost host) => new()
+    internal static JsonObject Listed(ModelHost host) => new()
     {
         ["object"] = "list",
         ["model"] = host.Id,
@@ -458,7 +473,7 @@ internal static class AdapterRoutes
     };
 
     // Not loaded: what its settings will load.
-    private static JsonObject Listed(ServedModel model)
+    internal static JsonObject Listed(ServedModel model)
     {
         var spec = model.Spec;
         return new JsonObject
