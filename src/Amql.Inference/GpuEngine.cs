@@ -1249,6 +1249,23 @@ public sealed partial class GpuEngine : IDisposable
     /// <summary>The format engines over this plan store on this process's settings (no cluster plan).</summary>
     public static string KvFormatFor(ComponentOpPlan plan) => ResolveKvFormat(null, _askedKvFormat, plan.KvFormat);
 
+    /// <summary>The format the block drafter's own cache stores (<see cref="BlockKvFormatFor"/>): the
+    /// engine's, but f32 for NVFP4 when the drafter's heads are not a multiple of 16 wide.</summary>
+    public string BlockKvFormat => _kvAllF16 ? "fp16" : _kvFp4 && _block is { HeadDim: var hd } && hd % 16 == 0 ? "nvfp4" : "f32";
+
+    /// <summary>The format an engine over this plan on this process's settings stores a block drafter's
+    /// cache in (as <see cref="BlockKvFormat"/>): f32 where the engine refuses the asked format (a model
+    /// head not a multiple of 16 wide), f32 for NVFP4 when the drafter's heads are not a multiple of 16.</summary>
+    public static string BlockKvFormatFor(ComponentOpPlan plan, int drafterHeadDim)
+    {
+        string format = KvFormatFor(plan);
+        if (format is "nvfp4" or "fp16" && plan.Layers.Any(l => l.Attention is { } a && a.HeadDim % 16 != 0))
+        {
+            return "f32";
+        }
+        return format == "nvfp4" && drafterHeadDim % 16 != 0 ? "f32" : format;
+    }
+
     /// <summary>The KV format this engine stores: <c>"f32"</c>, <c>"fp16"</c> or <c>"nvfp4"</c>.</summary>
     public string KvFormat => _kvAllF16 ? "fp16" : _kvFp4 ? "nvfp4" : "f32";
 

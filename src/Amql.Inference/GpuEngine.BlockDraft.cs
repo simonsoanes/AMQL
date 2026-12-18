@@ -171,7 +171,12 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        long row = Native.amqe_kv_row_bytes(d.KvHeads, d.HeadDim, _kvFp4 ? 1 : 0);
+        // The model's KV format (BlockKvFormat): f32 rows (every row exact in an NVFP4 engine), NVFP4 rows,
+        // or every row exact at FP16.
+        string format = BlockKvFormat;
+        long kvDim = (long)d.KvHeads * d.HeadDim;
+        long row = format switch { "nvfp4" => Native.amqe_kv_row_bytes(d.KvHeads, d.HeadDim, 1), "fp16" => 2 * kvDim, _ => 4 * kvDim };
+        int exact = format switch { "fp16" => AllRows | 1 << 30, "f32" when _kvFp4 => AllRows, _ => 0 };
         seq.BlockRow = row;
         seq.BlockK = new IntPtr[d.Layers.Length];
         seq.BlockV = new IntPtr[d.Layers.Length];
@@ -183,7 +188,7 @@ public sealed partial class GpuEngine
             Check(Native.amqe_memset(_engine, seq.BlockV[i], 0, (nuint)(row * d.Capacity)), "block ring");
         }
         seq.BlockPos = Alloc(16);
-        UploadPos(seq.BlockPos, 0, 0);
+        UploadPos(seq.BlockPos, 0, exact);
         seq.BlockBase = 0;
         if (ReferenceEquals(_passesFor, seq))
         {
