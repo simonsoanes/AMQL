@@ -1432,6 +1432,14 @@ first round, finished (`stop` / `completed`), since it said what it had to say o
 line for 32,000 tokens now ends after 424, in 4.7 s. `--no-loop-guard` turns it off; structured output is exempt
 (its grammar bounds it).
 
+### A call begun inside the reasoning
+
+A model thinking at length can write its call, whole, without ever closing its reasoning: a 35,000-character
+`create_file` that is reasoning text, not a call, in a reply that then says nothing. With tools offered and the
+reasoning open, the token that would complete a call's opening markup is not taken: the reasoning is closed
+there instead, and the model, now outside it, writes the call. The markup and the reasoning marks are the
+model's own, read from its template. It applies only where the call was lost anyway.
+
 ### Contrastive context decoding
 
 A small model often answers from memory against what it was shown: given a file called `RecurrenceRule.cs` it

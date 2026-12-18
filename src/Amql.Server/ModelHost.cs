@@ -1501,6 +1501,9 @@ internal sealed partial class GenerationRun
     /// <summary>Steps at which the copy prior moved a call's value (all replies; for the log).</summary>
     internal static int CopyNudges;
 
+    /// <summary>Times a call begun inside the reasoning closed the reasoning instead.</summary>
+    internal static int CallsKeptOutOfReasoning;
+
     private readonly TextGenerator _g;
     private readonly GenerationParams _p;
     private readonly Action<string>? _onDelta;
@@ -1659,7 +1662,8 @@ internal sealed partial class GenerationRun
         MemoryStep();
 
         int token;
-        if (_forced.Count > 0)
+        bool wasForced = _forced.Count > 0;
+        if (wasForced)
         {
             token = _forced.Dequeue();
         }
@@ -1695,6 +1699,23 @@ internal sealed partial class GenerationRun
             if (_logprobs is not null && Sampler.SampleWithLogprobs(Row(), _config, new Random(0), _logprobsTopK).Logprobs is { } lp)
             {
                 _logprobs.Add(lp);
+            }
+        }
+        // A call written inside the reasoning is lost: it is not a call there, and the reply ends with
+        // nothing said. The token that would complete a call's markup closes the reasoning instead, and
+        // the model writes its call where it counts.
+        if (!wasForced && _toolGrammar is not null && _p.Thinking && !_thinkClosed && _g.ThinkClose is not null &&
+            _json is null && _call is null && _g.Calls is { } inReasoning &&
+            !NoCallOpen.After(inReasoning, (_p.Prefill ?? "") + _stableText).Accepts(_g.TokenPiece(token)))
+        {
+            foreach (int id in _g.Tokenizer.EncodeToIds(_g.CloseThinking(lineEnded: false)))
+            {
+                _forced.Enqueue(id);
+            }
+            if (_forced.Count > 0)
+            {
+                token = _forced.Dequeue();
+                CallsKeptOutOfReasoning++;
             }
         }
         if (_g.StopTokenIds.Contains(token))
