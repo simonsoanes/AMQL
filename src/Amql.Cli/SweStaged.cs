@@ -282,6 +282,7 @@ public static class SweStaged
             if (kept is { } k)
             {
                 workspace.ReplaceWith(k.Files);
+                options.Checkpoint?.Invoke();
                 before = k.After;
                 item.State = "done";
                 item.Note = k.Note;

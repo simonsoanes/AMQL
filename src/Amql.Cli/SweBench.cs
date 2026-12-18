@@ -241,7 +241,7 @@ internal static class SweBench
     /// <param name="Transcript">Gets each conversation as it ended and the tools it was offered (a staged attempt's kept ones, one call each).</param>
     /// <param name="Ended">Gets the workspace as the attempt left it and the state of its own tests, as the harness ran them.</param>
     internal sealed record AttemptOptions(string? Playbook = null, bool Staged = false, int ItemTurns = 30, int MaxItems = 12, int Candidates = 1,
-        VirtualFileSystem? Resume = null, string? From = null, int? MaxTurns = null, Action<JsonArray, JsonArray>? Transcript = null, Action<VirtualFileSystem, SweStaged.Judgement, string>? Ended = null);
+        VirtualFileSystem? Resume = null, string? From = null, int? MaxTurns = null, Action? Checkpoint = null, Action<JsonArray, JsonArray>? Transcript = null, Action<VirtualFileSystem, SweStaged.Judgement, string>? Ended = null);
 
     /// <summary>What an attempt's conversations add up to.</summary>
     internal sealed class Tally
@@ -260,7 +260,8 @@ internal static class SweBench
     /// <param name="tools">The tools offered; none when empty.</param>
     /// <param name="messages">A conversation to go on with (the user message is added to it); null for a new one.</param>
     internal static (JsonArray Messages, string Answer) Converse(HttpClient http, string endpoint, string model, CodingToolset toolset, JsonArray tools,
-        string basePrompt, string user, JsonObject sampling, int maxTurns, Action<string> log, Tally tally, bool answerEnds = false, JsonArray? messages = null)
+        string basePrompt, string user, JsonObject sampling, int maxTurns, Action<string> log, Tally tally, bool answerEnds = false, JsonArray? messages = null,
+        Action? turnEnded = null)
     {
         JsonObject system;
         if (messages is null)
@@ -358,6 +359,7 @@ internal static class SweBench
                     shownTasks = tasks;
                     shownAt = turns;
                 }
+                turnEnded?.Invoke();
             }
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
@@ -387,6 +389,33 @@ internal static class SweBench
         var tally = new Tally();
         string? completion;
         string? plan = null;
+        // The changed files are written as the attempt goes (after each turn that changed one, each stage kept), so
+        // a run that is stopped leaves work --from can go on with.
+        var written = new Dictionary<string, string>(StringComparer.Ordinal);
+        void KeepChanged()
+        {
+            if (keepDir is null) return;
+            string root = Path.GetFullPath(Path.Combine(keepDir, task.Id, "changed"));
+            foreach (string r in workspace.Diff(start).Changed)
+            {
+                string text = workspace.Read(r);
+                if (written.TryGetValue(r, out string? was) && was == text) continue;
+                // Virtual paths never leave their root, but check before writing a real file from one.
+                string target = Path.GetFullPath(Path.Combine(root, r));
+                if (!target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.WriteAllText(target, text);
+                written[r] = text;
+            }
+            // A file the attempt made and then removed does not stay behind.
+            foreach (string gone in written.Keys.Where(r => !workspace.FileExists(r)).ToList())
+            {
+                string target = Path.GetFullPath(Path.Combine(root, gone));
+                if (target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) File.Delete(target);
+                written.Remove(gone);
+            }
+        }
+        options = options with { Checkpoint = KeepChanged };
         if (options.Staged)
         {
             var items = SweStaged.Run(http, endpoint, model, task, sampling, workspace, basePrompt, options, log, tally, keepDir);
@@ -398,7 +427,7 @@ internal static class SweBench
             var toolset = new CodingToolset(workspace, task.Id);
             var tools = toolset.Definitions();
             string user = !goesOn ? task.Problem : task.Problem.Trim() + "\n\n" + ResumeNote + "\n" + SweStaged.Judge(workspace).Describe();
-            var (messages, _) = Converse(http, endpoint, model, toolset, tools, basePrompt, user, sampling, options.MaxTurns ?? task.MaxTurns, log, tally);
+            var (messages, _) = Converse(http, endpoint, model, toolset, tools, basePrompt, user, sampling, options.MaxTurns ?? task.MaxTurns, log, tally, turnEnded: KeepChanged);
             completion = toolset.Completion?["status"]?.ToString();
             options.Transcript?.Invoke(messages, tools);
             if (keepDir is not null)
@@ -413,18 +442,7 @@ internal static class SweBench
         }
 
         var (changed, deleted) = workspace.Diff(start);
-        if (keepDir is not null)
-        {
-            string root = Path.GetFullPath(Path.Combine(keepDir, task.Id, "changed"));
-            foreach (string r in changed)
-            {
-                // Virtual paths never leave their root, but check before writing a real file from one.
-                string target = Path.GetFullPath(Path.Combine(root, r));
-                if (!target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.WriteAllText(target, workspace.Read(r));
-            }
-        }
+        KeepChanged();
         if (options.Ended is { } ended)
         {
             // What the model could see of its own result: the workspace's tests, never the hidden ones.
