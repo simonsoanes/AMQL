@@ -11,6 +11,8 @@ internal static partial class Program
 {
     /// <summary><c>attach &lt;container&gt; [--drafter &lt;checkpoint&gt;] [--vision &lt;checkpoint&gt;] [--adapter &lt;dir&gt;,…] [--format nvfp4|mxfp4|none]</c>:
     /// adds the part to the container as it stands. The format is the container's own unless given.
+    /// <c>--block-from-mtp [--layers N] [--taps t,…] [--experts N] [--block N] [--window N]</c> makes a block
+    /// drafter from the model's own MTP layer instead (untrained; BF16 unless a format is given).
     /// Adapters are copied in, to run beside the model wherever it is served.</summary>
     private static int AttachPart(string[] args)
     {
@@ -18,9 +20,34 @@ internal static partial class Program
             "attach requires a container directory, e.g. 'amql-cli attach <container> --drafter <checkpoint>'");
         string? drafter = OptionValue(args, "--drafter"), vision = OptionValue(args, "--vision"), adapters = OptionValue(args, "--adapter");
         string? mtp = OptionValue(args, "--mtp");
+        if (HasOption(args, "--block-from-mtp"))
+        {
+            // A block drafter of our own, started from the model's MTP layer (to train).
+            Fp4Format? fp4 = OptionValue(args, "--format")?.ToLowerInvariant() switch
+            {
+                null or "none" or "bf16" => null,
+                "nvfp4" => Fp4Format.Nvfp4,
+                "mxfp4" => Fp4Format.Mxfp4,
+                var other => throw new CliException($"unknown format '{other}': use nvfp4, mxfp4 or none"),
+            };
+            int Opt(string name, int fallback) => OptionValue(args, name) is { } v
+                ? int.TryParse(v, out int n) ? n : throw new CliException($"{name} takes a whole number, not '{v}'")
+                : fallback;
+            var defaults = new BlockFromMtpOptions();
+            Report(Attach.BlockDrafterFromMtp(containerDir, new BlockFromMtpOptions
+            {
+                Layers = Opt("--layers", defaults.Layers), Block = Opt("--block", defaults.Block), Window = Opt("--window", defaults.Window),
+                Experts = Opt("--experts", defaults.Experts), TopK = Opt("--top-k", defaults.TopK),
+                MaskToken = OptionValue(args, "--mask-token") is null ? null : Opt("--mask-token", 0),
+                TargetLayers = OptionValue(args, "--taps")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(t => int.TryParse(t, out int n) ? n : throw new CliException($"--taps takes target layer numbers, not '{t}'")).ToList(),
+                Format = fp4,
+            }));
+            return 0;
+        }
         if (drafter is null && vision is null && adapters is null && mtp is null)
         {
-            throw new CliException("attach requires '--drafter <checkpoint>', '--mtp <checkpoint>', '--vision <checkpoint>' or '--adapter <dir>,…'");
+            throw new CliException("attach requires '--drafter <checkpoint>', '--block-from-mtp', '--mtp <checkpoint>', '--vision <checkpoint>' or '--adapter <dir>,…'");
         }
         if (mtp is not null)
         {

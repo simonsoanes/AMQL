@@ -15,7 +15,7 @@ public sealed record AttachReport(string Container, IReadOnlyList<string> Object
 /// the model's caches. Only new segments are written; the model's own are not touched, and the
 /// index and graph are replaced once the segments are whole.
 /// </summary>
-public static class Attach
+public static partial class Attach
 {
     private const string DrafterComponent = "drafter";
 
