@@ -7,6 +7,51 @@ using Amql.Server;
 using System.Globalization;
 using System.Text.Json;
 
+// ── provisioning (docs/provisioning.md): before anything else, bring the manifest's models down and serve them ──
+// --provision URL|DIR (AMQL_PROVISION_URL), --provision-key KEY (AMQL_PROVISION_KEY), --provision-dir DIR
+// (AMQL_PROVISION_DIR; default: the model store, else ./provisioned). The manifest's server flags come first, so
+// the command line's own win; its models are added as a --config file.
+string[] startArgs = args;
+string? provisionFrom = Environment.GetEnvironmentVariable("AMQL_PROVISION_URL") is { Length: > 0 } pu ? pu : null;
+string? provisionKey = Environment.GetEnvironmentVariable("AMQL_PROVISION_KEY") is { Length: > 0 } pk ? pk : null;
+string? provisionDir = Environment.GetEnvironmentVariable("AMQL_PROVISION_DIR") is { Length: > 0 } pd ? pd : null;
+string? provisionServe = Environment.GetEnvironmentVariable("AMQL_PROVISION_SERVE") is { Length: > 0 } ps ? ps : null;
+{
+    var rest = new List<string>();
+    for (int i = 0; i < args.Length; i++)
+    {
+        bool hasValue = i + 1 < args.Length;
+        switch (args[i])
+        {
+            case "--provision" when hasValue: provisionFrom = args[++i]; break;
+            case "--provision-key" when hasValue: provisionKey = args[++i]; break;
+            case "--provision-dir" when hasValue: provisionDir = args[++i]; break;
+            case "--provision-serve" when hasValue: provisionServe = Path.GetFullPath(args[++i]); break;
+            default: rest.Add(args[i]); break;
+        }
+    }
+    if (provisionFrom is not null)
+    {
+        int store = rest.IndexOf("--model-store");
+        provisionDir ??= store >= 0 && store + 1 < rest.Count ? rest[store + 1]
+            : Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } s ? s : "provisioned";
+        try
+        {
+            var got = await Provisioning.ProvisionAsync(provisionFrom, provisionKey, provisionDir,
+                line => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}"));
+            Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} provision: {got.Models} models, flags: {string.Join(' ', got.ServerArgs)}");
+            rest = [.. got.ServerArgs, "--config", got.ConfigFile, .. rest];
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or JsonException or
+                                       UnauthorizedAccessException or FormatException or InvalidOperationException)
+        {
+            Console.Error.WriteLine($"provision: {e.Message}");
+            return 2;
+        }
+    }
+    args = rest.ToArray();
+}
+
 var containers = new List<ConfiguredModel>();
 string? clusterListen = null;
 string? clusterName = null;
@@ -536,6 +581,17 @@ for (int i = 0; i < args.Length; i++)
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
                                             start, after --model/--config. An unreadable file is reported and ignored
+                  --provision URL|DIR       at start, read amql-manifest.json there (a backup folder, a web server
+                                            serving one, or another server's /amql/provision) and bring its files into
+                                            --provision-dir where missing, a different size or older (resuming a broken
+                                            download; nothing hashed, nothing deleted), then serve its models with its
+                                            flags (yours win). Also AMQL_PROVISION_URL. See docs/provisioning.md
+                  --provision-key KEY       sent as "Authorization: Bearer KEY" (also AMQL_PROVISION_KEY)
+                  --provision-dir DIR       where the files go (also AMQL_PROVISION_DIR; default: --model-store, else
+                                            ./provisioned)
+                  --provision-serve DIR     serve a backup folder at /amql/provision/… to other servers' --provision
+                                            (the API key guards it). POST /amql/backup {"to": DIR} writes one: the
+                                            models served now, their settings and their files, copied by date
                   --peers URL,…             the other servers' base URLs (also AMQL_PEERS, "peers" at the top of
                                             --config): a successful adapter change is repeated on every peer model
                                             of the same container (?peers=none changes only this server), and
@@ -777,7 +833,7 @@ catch (ArgumentException e)
     Console.Error.WriteLine(e.Message);
     return 2;
 }
-if (containers.Count == 0 && clusterListen is null && statePath is null && modelStore is null)
+if (containers.Count == 0 && clusterListen is null && statePath is null && modelStore is null && provisionServe is null)
 {
     Console.Error.WriteLine("amql-server needs at least one --model <container-dir> or --config <models.json> (see --help); " +
                             "with --cluster-listen or --model-store it may start with none and be given models (PUT /v1/models/{id}) or joined to clusters");
@@ -1007,6 +1063,8 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     TrainRuns = trainRuns,
     PeerList = peerList,
     DynamicAdapters = dynamicAdapters,
+    BackupArgs = Provisioning.PortableArgs(startArgs),
+    ProvisionServe = provisionServe,
 });
 if (dynamicAdapters.Mode != DynamicAdapterMode.Off)
 {

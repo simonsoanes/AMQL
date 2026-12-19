@@ -8,6 +8,11 @@
 #
 # The server listens on 0.0.0.0:8000 (--urls is already given; a later --urls wins).
 # Model containers are mounted under /models; --model-store /models also works.
+#
+# Provisioned (docs/provisioning.md; e.g. on RunPod, with two environment variables and no command):
+#   docker run --gpus all -p 8000:8000 -e AMQL_PROVISION_URL=https://host/backup -e AMQL_PROVISION_KEY=… \
+#       -e AMQL_API_KEY=… amql-inference-server
+# brings the manifest's models into /models (kept across restarts when /models is a volume) and serves them.
 
 ARG CUDA_VERSION=13.3.0
 ARG UBUNTU=ubuntu24.04
@@ -54,5 +59,7 @@ USER amql
 WORKDIR /data
 EXPOSE 8000
 VOLUME ["/models", "/data"]
+ENV AMQL_PROVISION_DIR=/models
 ENTRYPOINT ["/opt/amql/amql-server", "--urls", "http://0.0.0.0:8000"]
-CMD ["--help"]
+# No default command: with AMQL_PROVISION_URL set the server provisions and starts; without, give --model or --help.
+CMD []

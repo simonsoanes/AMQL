@@ -61,6 +61,13 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// Null: no store (those routes answer 501).</summary>
     public string? ModelStore { get; init; }
 
+    /// <summary>The server's own flags a backup writes into its manifest (<see cref="Provisioning.PortableArgs"/>).</summary>
+    public IReadOnlyList<string> BackupArgs { get; init; } = [];
+
+    /// <summary>A backup folder served to provisioning servers at <c>/amql/provision/…</c> (<c>--provision-serve</c>);
+    /// null: not served.</summary>
+    public string? ProvisionServe { get; init; }
+
     /// <summary>The voice store (<c>--voice-store</c>): named voices for <c>/v1/audio/speech</c>, listed at
     /// <c>/v1/audio/voices</c> and changed over <c>/amql/voices</c>. Null: a <c>voices</c> folder beside the model store.</summary>
     public string? VoiceStore { get; init; }
@@ -286,6 +293,7 @@ public static partial class ServerApp
             ? Results.Json(ModelJson(model, settings), Json)
             : throw ModelRegistry.NotFound(id));
         ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
+        ProvisioningRoutes.Map(app, models, settings);
         ModelStoreRoutes.Map(app, models, settings);
         AdapterRoutes.Map(app, models, settings);
         DynamicAdapterRoutes.Map(app, models, settings);
