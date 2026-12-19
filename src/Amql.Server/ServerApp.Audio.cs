@@ -61,7 +61,19 @@ public static partial class ServerApp
         }
 
         using var named = JsonDocument.Parse(new JsonObject { ["model"] = Field("model") }.ToJsonString());
+        var asked = System.Diagnostics.Stopwatch.StartNew();
+        bool wasLoaded = (Field("model") is { } asking && models.Models.FirstOrDefault(m => m.Id == asking) is { } one
+                ? [one] : models.Models.Where(m => m.Capabilities is { } c && c.HasFlag(Capability.Transcription)))
+            .All(m => m.State == ModelState.Loaded);
         var model = await Route(ctx, models, named.RootElement, Capability.Transcription);
+        double routeMs = asked.Elapsed.TotalMilliseconds;
+        // One line a request, to check a client's report from the logs: what came in and what went back, never the
+        // audio or the words.
+        void Heard(Amql.Cli.Transcript t, double gateMs) =>
+            Log($"transcription: {model.Id}{(stream ? " (stream)" : "")}: {seconds:F2} s at {clip.SampleRate} Hz x {clip.Channels}; " +
+                $"{t.Text.Length} chars, {t.Tokens.Length} tokens; " +
+                $"{(wasLoaded ? "model loaded" : $"model loaded for the request ({routeMs:F0} ms)")}; waited {gateMs:F0} ms; " +
+                $"encode {t.EncodeMs:F0} ms, prefill {t.PrefillMs:F0} ms, decode {t.DecodeMs:F0} ms");
         var recognizer = model.Recognizer!;
         if (language is not null && recognizer.Languages is { } known &&
             !known.ContainsKey(language.ToLowerInvariant()) && !known.Values.Any(n => n.Equals(language, StringComparison.OrdinalIgnoreCase)))
@@ -75,13 +87,19 @@ public static partial class ServerApp
             Amql.Cli.Transcript heard;
             try
             {
-                heard = await Locked(model, ctx.RequestAborted, () => recognizer.Transcribe(clip, language, prompt, maxTokens));
+                var queued = System.Diagnostics.Stopwatch.StartNew();
+                double gateMs = 0;
+                heard = await Locked(model, ctx.RequestAborted, () =>
+                {
+                    gateMs = queued.Elapsed.TotalMilliseconds;
+                    return recognizer.Transcribe(clip, language, prompt, maxTokens);
+                });
+                Heard(heard, gateMs);
             }
             catch (ArgumentException e)
             {
                 throw new ApiException(400, e.Message, param: "language");
             }
-            Log($"transcribed {seconds:F1} s in {heard.EncodeMs + heard.PrefillMs + heard.DecodeMs:F0} ms ({heard.Tokens.Length} tokens)");
             return format switch
             {
                 "text" => Results.Text(heard.Text + "\n", "text/plain; charset=utf-8"),
@@ -106,11 +124,14 @@ public static partial class ServerApp
         string Event(JsonObject e) => $"data: {e.ToJsonString(Json)}\n\n";
         var running = Task.Run(async () =>
         {
+            var queued = System.Diagnostics.Stopwatch.StartNew();
             await model.Gate.WaitAsync(ctx.RequestAborted);
+            double gateMs = queued.Elapsed.TotalMilliseconds;
             try
             {
                 var heard = recognizer.Transcribe(clip, language, prompt, maxTokens,
                     delta => channel.Writer.TryWrite(Event(new JsonObject { ["type"] = "transcript.text.delta", ["delta"] = delta })));
+                Heard(heard, gateMs);
                 channel.Writer.TryWrite(Event(new JsonObject
                 {
                     ["type"] = "transcript.text.done", ["text"] = heard.Text, ["usage"] = Usage(seconds),
