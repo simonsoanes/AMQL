@@ -82,6 +82,26 @@ Streaming: the server decodes frames in groups (the first 3 frames, then 12) wit
 
 Setup note: as for the ASR model, generate `tokenizer.json` once with `AutoTokenizer.from_pretrained(dir).save_pretrained(dir)` before `amql-cli encode`.
 
+### What the Omni weights hold (as built)
+
+Read from `Qwen/Qwen3-Omni-30B-A3B-Instruct` (Apache-2.0) and transformers 5.24.1's `qwen3_omni_moe` source. One checkpoint holds three modules under `thinker.*`, `talker.*` and `code2wav.*`, with a root config that wraps `thinker_config`, `talker_config` and `code2wav_config`.
+
+**Reused unchanged:**
+- *The audio encoder.* The same algorithm and op program as the ASR model's tower (conv2d downsampling in 100-frame chunks, windowed bidirectional encoder, projector), wider (1280, 32 layers, 20 heads, into 2048); the same log-mel front end, 13 rows a second. Its conventions entry is the ASR one without the half-second minimum. The reference preprocessor silently cuts a clip at 30 s; AMQL does not.
+- *The thinker* is an ordinary routed-expert text model (48 layers, width 2048, 128 experts, top 8, no shared expert, untied head) imported through the text path. Its multimodal rope degenerates to ordinary rope for text and audio, as audio rows take positions in sequence (checked against the reference's own position ids).
+- *The depth module* has the TTS model's shape (5 layers, 16 groups of 2048) and is imported the same way, with the TTS model's sampling rule.
+- *The speech generator's prompt and frame rows* (`SpeechPlan.PromptRows`, `FrameRow`, `SpeechGenerator`): the reply's 9 rows are the TTS prompt's rule exactly (role header as text rows; the codec prefix `nothink, think_bos, think_eos, SPEAKER, pad, bos` under text pads, the text start and the first word; the other words ride on the frames said).
+- *The codec decoder's* transformer, upsampling and SnakeBeta decoder blocks (same shapes, 1920 samples a frame at 24 kHz).
+
+**New:**
+- *Import beside a text model.* The importer finds the text model in the root's sub-config that hears or sees (more than one holds a `text_config`), and its tensors under that module's name (`thinker.model`). The talker's conventions entry (`qwen3_omni_moe.speech_generation`, `beside_text: true`) imports the talker as a component of its own (`talker`, role `SpeechDecoder`) beside the text model's `target`, plus the depth module, the text-track projection and the context projection; the facts say which component decodes.
+- *The talker* is itself a routed-expert decoder (20 layers, width 1024, 128 experts top 6 plus a shared expert behind a sigmoid gate). Its input for a user's turn is the thinker's word embeddings through `text_projection`, except at audio, image and video rows, where it is the thinker's residual entering layer 24 (`accept_hidden_layer`) through `hidden_projection`. System turns and earlier replies are not read. A voice is a preset id (`chelsie`, `ethan`, `aiden`) in the speaker slot: there is no speaker encoder.
+- *The thinker's state part way up.* `GpuEngine.PrefillResidualSink` hands each prefill chunk's residual entering a layer to the server, which keeps the rows the talker reads (`ResidualCapture`). Managed code only; the prompt is read whole for it.
+- *The codec decoder's code table* is one `[32768, 1024]` table indexed `code + 2048 × group` and averaged over the 16 groups (new op `code_embedding`), and its transposed convolutions trim `kernel − stride` from both ends (`trim_start`), so T frames give `1920 T − 555` samples, as the reference's do; the last frame's tail is less than a frame.
+- *The model's own voice in the server* (`ReplySpeaker`, capability `spoken_replies`) and audio parts in chat (capability `audio_input`); see Server.
+
+Goldens: tiny random models built with the reference classes (`make_omni_lm_tiny.py`, `make_omni_code2wav_tiny.py`, `make_omni_talker_tiny.py`), saved in the published layout. The talker golden checks the thinker's state at a clip's rows, the talker's prompt as the reference's generate builds it, and teacher-forced logits of the talker and the depth module.
+
 ## Server
 
 New capabilities `Transcription` and `Speech`, chosen from container facts like the existing ones.
@@ -105,7 +125,9 @@ As built (milestone 6), where it adds to or differs from the above:
 - **Manager.** `/v1/realtime` is forwarded: the socket is joined to one on the instance serving `?model=` (started on demand), messages passed both ways unchanged; an instance key opens it for that instance's model. One instance serves a session, so a realtime session needs its three models on that instance's server.
 - **Browsers** cannot set `Authorization` on a WebSocket; OpenAI's `openai-insecure-api-key.` subprotocol is not taken, so a server with `--api-key` is reachable only from clients that can send the header.
 
-**Audio content parts in chat** (`{"type": "input_audio", "input_audio": {"data": base64, "format": "wav"}}`, WAV or FLAC) are read and checked, then refused with a 400 (`audio_not_supported`) naming the model and why: no model with an audio encoder and a chat surface exists yet, and the chat path (`TextGenerator`, the batch scheduler) does not yet place audio rows the way it places image rows. A model that has an audio encoder is told apart in the message.
+**Audio content parts in chat** (`{"type": "input_audio", "input_audio": {"data": base64, "format": "wav"}}`, WAV, FLAC or MP3) are heard by a chat model with an audio encoder on its chat path (an omni model: capability `audio_input` in `/v1/models`). The clip is encoded once and its rows placed in the prompt where the template's audio placeholder stands, as image rows are; a request with audio runs alone (not batched with others) and its prompt is not kept as a reusable prefix past the clip. A recent clip is cached by its bytes, so a conversation about one clip encodes it once. Any other model refuses audio parts with a 400 (`audio_not_supported`), naming the model and why (no audio encoder, or a recogniser that serves transcription only).
+
+**The model's own voice** (an omni model's talker: capability `spoken_replies`). It is used in `realtime` sessions; chat completions do not return audio (no `modalities: ["audio"]`). A realtime session whose chat model hears takes the user's committed audio itself, as an audio part, rather than transcribing it; it is transcribed as well only when the session names a recogniser (`session.audio.input.transcription.model`). A reply is said by the chat model itself when the session names no speech model (`session.audio.output.model`) and its voice is unset or one of the model's own (the model's load notes name them; Qwen3-Omni has `chelsie`, `ethan`, `aiden`; unset takes the first). Any other voice, `cori` among them, goes to the session's speech model as before, so an omni model can hear the user and reply through the standalone speech model in the cori voice. The model's own voice speaks once the reply is written (its transcript deltas go as it is written), not sentence by sentence; the prompt is read whole for it, keeping the thinker's state where the talker reads it (`ResidualCapture`), so no prefix is reused.
 
 **Partial transcripts** without re-decoding everything: the encoder runs in windows, so earlier windows' outputs are stable and cached; the decoder prompt up to the last stable window reuses its KV prefix. A partial then costs one new window and a short decode.
 
@@ -132,8 +154,34 @@ Each is committed on `main` when its tests pass. Goldens come from the reference
 5. **TTS serving and voices.** `/v1/audio/speech` with chunked streaming, the voice store, the cori voice from reference recordings. Done: time to first audio is recorded; a round trip (synthesise, then transcribe with milestone 3) has a low word error rate; speaker similarity to real cori recordings is recorded; sample files are written for a listening test.
 6. **Realtime.** The WebSocket, transcription sessions first, then composed speech-to-speech sessions with barge-in. Audio content parts in chat completions are accepted for models that have an audio tower.
 7. **Later, each on its own go-ahead:** cori fine-tune if cloning is not close enough; Qwen3-Omni; batching across streams; MP3 and Opus.
+   *Decided 2026-12-19:* Simon accepted the cloned cori voice ("perfectly adequate"), so the cori fine-tune of the standalone speech model is dropped. MP3, Qwen3-Omni and Opus (as AMQL's own code, no third-party library) are approved. The standalone recogniser and speech model with `cori` stay the speech stages for any chat model, including Qwen4 for the large Ariadne; the Omni talker keeps its preset voices for now. Giving the Omni talker the cori voice is later work: AMQL must be able to do that fine-tune itself (`amql-cli train`, no Python), and readiness is to be shown without running it. Batching across streams is still not approved.
 
 Cutover on the cluster happens only when Simon says so: point the Ariadne Router's `asr` and `tts` host rows at AMQL, listen to it for a while, then remove the faster-whisper and Piper services from the compose file.
+
+## Giving the Omni talker the cori voice (assessment, 2026-12-19)
+
+Not started; this is what it would take. **Measured** means read from the checkpoint or run here; everything else is an estimate.
+
+**What a voice is in the talker.** One 1024-wide row of the talker's codec embedding, placed in the speaker slot of the reply's prefix (ids 2301–2303 are chelsie, ethan, aiden). There is no speaker encoder, so a voice cannot be cloned from a recording the way the standalone speech model does it.
+
+**The reference method.** Qwen publishes no talker fine-tune for Qwen3-Omni and says nothing of adding voices. The nearest recipe is Qwen3-TTS's single-speaker fine-tune (`finetuning/sft_12hz.py` in the Qwen3-TTS repository): the whole talker and code predictor are trained with AdamW (lr 2e-5, weight decay 0.01, bf16, batch 2 × 4 accumulation, 3 epochs, gradient clip 1.0), loss = codebook-0 cross-entropy + 0.3 × the code predictor's cross-entropy over codebooks 1–15; target codes come from the Qwen3-TTS tokenizer's encoder; the new speaker's row is the speaker encoder's output for the reference clip, copied into the table after training, never trained itself. Data is JSONL of audio, transcript and one reference clip. No amount of data is given.
+
+**Parameters (measured, from the checkpoint).** Talker 3.32 B in all: routed experts 3.02 B, code predictor 142 M, attention and norms 94 M, shared expert 47 M, text and hidden projections 6.3 M each, codec embedding and head 3.1 M each, routers 2.6 M. Active per frame: about 0.28 B in the talker plus the code predictor's 142 M run for 15 steps.
+
+**The hard part: target codes in Omni's code space.** Training needs the codes the talker should have said for each recording. Omni ships no codec encoder, and its codec decoder is not the TTS tokenizer's (one averaged table of 32,768 rows where the TTS decoder sums 16 residual codebooks; the rest of the decoder has the same shapes). **Measured (2026-12-19): they do not share a code space.** 12 s of real cori (War of the Worlds) was encoded by the Qwen3-TTS tokenizer (12 Hz, 16 codebooks) and decoded two ways (reference code, CPU). Its own decoder gives the audio back (correlation 0.89, level within 3%; the recogniser's transcript is word for word the original's). Omni's code2wav, given the same codes, gives unrelated sound: correlation −0.01, 2.7 times the level, and the recogniser hears nothing. So the TTS encoder cannot make training targets for the talker. The options are training a codec encoder against Omni's decoder (a project of its own: an encoder of the TTS tokenizer's size, trained with the decoder frozen, on many hours of speech), or finding codes for each recording by optimisation through the decoder (slow, and unproven for a decoder that averages 16 lookups). This is what makes giving the talker cori weeks of work rather than days.
+
+**Choices, cheapest first.**
+1. *Learn the speaker row only* (1,024 values; talker, code predictor and thinker frozen). Smallest risk to the talker's other voices and to the thinker; may not reach cori's timbre from one row. The talker still runs forward and backward through all 20 layers for the gradient of one row.
+2. *A LoRA on the talker's attention and shared expert, plus the row* (a few million values). AMQL's adapter trainer already trains LoRA on routed-expert models (the Qwen4 dynamic adapters).
+3. *Full fine-tune as Qwen3-TTS does.* AdamW state for 3.3 B parameters is about 53 GB in f32 (weights, gradients, two moments): it does not fit the 5090; on a DGX node's 128 GB of unified memory it fits beside nothing else.
+
+**Data.** OpenSLR 109 (Hi-Fi TTS) reader 92 (cori), about 27 h, CC BY 4.0, plus the LibriVox recordings in `D:\Models\Voice`. Each example needs a user turn for the talker to read; a plain request to say the text ("Read this aloud: …") with the thinker's embeddings is the simplest, and keeps the thinker out of the gradient.
+
+**Cost (estimate).** 27 h is about 1.2 M frames. A pass is roughly 6 × active parameters × rows: about 2e15 for the talker and 1.6e16 for the code predictor per epoch, so minutes per epoch at the 5090's rate and, allowing for an unoptimised trainer, about an hour; on a GB10 node several times that. Option 1 or 2 fits the 5090 with the talker's experts in 4 bits (the talker in BF16 is 6.6 GB).
+
+**Risks.** The code-space question above decides whether this is days or weeks. Training the talker on one speaker may pull its other voices and its prosody; a row-only first attempt limits that. The reference's own recipe trains in bf16 without an f32 master copy, so its learning rate is not a guide for AMQL's f32 trainer. Success has to be judged by ear and by speaker similarity against real cori recordings, as milestone 5 did.
+
+**What AMQL needs to do it itself (no Python).** Gradients through the talker with rows as input (not token ids) and through the code predictor; the speaker row (or a LoRA) as the trained parameter; a dataset reader for audio + transcript that makes target codes with a codec encoder; the loss above. Status of each is recorded under Measurements as it is built.
 
 ## Ariadne side (separate repository)
 
