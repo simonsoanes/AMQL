@@ -75,6 +75,28 @@ public sealed class LoraDeviceGradTests : IDisposable
                 ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-engine"), lm, "qwen-lm-engine");
             container = Vindex3Container.Open(lm);
         }
+        else if (kind == "mtp")
+        {
+            // The shared-expert fixture's twin with an MTP drafter, as the speculation tests encode it.
+            string path = Path.Combine(_dir.Path, "mtp");
+            if (!Directory.Exists(path))
+                ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "arch-zoo", "qwen4_exp-mtp-tiny"), path, "qwen4_exp-mtp-tiny",
+                    new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = true });
+            container = Vindex3Container.Open(path);
+        }
+        else if (kind == "block")
+        {
+            // The same with a block drafter made from its MTP layer (untrained: it drafts poorly, but drafts), tapping
+            // the mixer input of layers 1 and 2: below and at a LoRA's lowest layer of 2.
+            string path = Path.Combine(_dir.Path, "block");
+            if (!Directory.Exists(path))
+            {
+                ModelToContainer.Encode(Path.Combine(ServerTests.Hosts.Fixtures, "arch-zoo", "qwen4_exp-mtp-tiny"), path, "qwen4_exp-mtp-tiny",
+                    new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = true });
+                Attach.BlockDrafterFromMtp(path, new BlockFromMtpOptions { Layers = 1, TargetLayers = [0, 1], Block = 4, Window = 32, TopK = 4, Experts = 2, MaskToken = 0 });
+            }
+            container = Vindex3Container.Open(path);
+        }
         else
         {
             string root = Path.Combine(_dir.Path, "se");
@@ -483,6 +505,53 @@ public sealed class LoraDeviceGradTests : IDisposable
         {
             _logits = engine.Step(new[] { _seq }, new[] { Sampler.ArgMax(_logits) })[0];
             Logits.Add(_logits);
+        }
+
+        public void Release() => engine.Release(_seq);
+    }
+
+    /// <summary>Decodes an owner's sequence greedily by speculation: each step drafts after the chosen token (MTP or
+    /// block drafter), verifies the token and the drafts in one pass and accepts what held, keeping the drafts and
+    /// every verified row's logits.</summary>
+    private sealed class SpecOwner(GpuEngine engine, int[] prompt)
+    {
+        private readonly GpuSequence _seq = engine.NewSequence();
+        private int _next;
+        public readonly List<float[]> Logits = new();
+        public readonly List<int[]> Drafts = new();
+        public int Accepted;
+
+        public void Start()
+        {
+            engine.Reset(_seq);
+            Logits.Clear();
+            Drafts.Clear();
+            Accepted = 0;
+            var logits = engine.Prefill(_seq, prompt);
+            Logits.Add(logits);
+            _next = Sampler.ArgMax(logits);
+        }
+
+        public void Step()
+        {
+            var drafts = engine.Draft(_seq, _next, engine.DraftsThatPay);
+            Drafts.Add(drafts);
+            engine.Verify(_seq, new[] { _next }.Concat(drafts).ToArray());
+            int kept = 0;
+            while (true)
+            {
+                var row = engine.HostLogits(kept).ToArray();
+                Logits.Add(row);
+                int choice = Sampler.ArgMax(row);
+                kept++;
+                if (kept > drafts.Length || choice != drafts[kept - 1])
+                {
+                    _next = choice;
+                    break;
+                }
+            }
+            Accepted += kept - 1;
+            engine.Accept(_seq, kept);
         }
 
         public void Release() => engine.Release(_seq);
@@ -1086,5 +1155,348 @@ public sealed class LoraDeviceGradTests : IDisposable
         Assert.Equal(options.Steps, report.StepsRun);
         Assert.Null(report.StopReason);
         Assert.Single(log, e => e.GetProperty("kind").GetString() == "best");
+    }
+
+    // ── 7. the layers below the lowest LoRA layer, read once ─────────────
+
+    private static LoraExample Lone(int k) =>
+        new($"lone{k}", Enumerable.Range(0, 24).Select(i => 4 + (i * 13 + k) % 100).ToArray(), [90, 44, 101 - k % 3, 12]);
+
+    private static void SetFactors(Bench b, int seed)
+    {
+        var rng = new Random(seed);
+        foreach (var l in b.Loras)
+            for (int j = 0; j < l.B.Length; j++)
+                l.B[j] = (float)((rng.NextDouble() * 2 - 1) * 0.05);
+        b.Engine.UpdateLora(b.Lora, LoraTrainer.DeviceTargets(b.Loras));
+    }
+
+    private static (LoraPassResult Pass, Dictionary<int, (float[] A, float[] B)> Grads) Run(Bench b, LoraExample e, int p,
+        LoraLowerRows? rows = null, bool start = false, GpuSequence? seq = null) =>
+        Read(b, b.Engine.LoraPass(seq ?? b.Seq, b.Work, LoraTrainer.Tokens(e).AsSpan(p), e.Prompt.Length - 1 - p, e.Completion, 1.0, true, rows, start));
+
+    /// <summary>
+    /// Passes that start at the lowest LoRA layer from kept residual rows against the same passes through every layer,
+    /// as the trainer runs them (a prefix read and marked, each sharer's remainder after a rewind, an example that
+    /// shares nothing read whole after them), three rounds with new factors each: the first keeps every residual, the
+    /// second reads the prefix through every layer (a whole pass reset the sequence) and starts every pass from its rows,
+    /// the third reads the prefix again from its rows through the layers from L up only, under the mark the second
+    /// left. The layers from L see the same residual, the same tokens and the same per-layer state, so the passes are
+    /// the same computation: bit for bit, at every precision. Also the cost, and the rows kept in host memory instead.
+    /// </summary>
+    [Theory]
+    [InlineData("shared", 200)]
+    [InlineData("dense", 200)]
+    [InlineData("dense", 2000)]
+    [InlineData("mtp", 200)]
+    [InlineData("block", 200)]
+    public void Passes_From_The_Kept_Lower_Layers_Equal_Passes_Through_Every_Layer(string kind, int sharedTokens)
+    {
+        if (!Gpu())
+            return;
+        using var m = Open(kind);
+        var sharers = LongExamples("s", 8, 0, sharedTokens);
+        var prefix = LoraTrainer.SharedPrefix(sharers, 64)!;
+        var lone = Lone(1);
+        int p = prefix.Length;
+        foreach (int[] layers in new[] { new[] { 1 }, new[] { m.Last - 1, m.Last } })
+        {
+            int low = layers.Min();
+            foreach (var (kv, exactPrefill) in new (string?, bool)[] { ("f32", true), (null, false), ("nvfp4", false) })
+            {
+                string name = $"{kind} {sharedTokens} LoRA at [{string.Join(",", layers)}] kv={kv ?? "default"}";
+                Bench b;
+                try
+                {
+                    b = OpenBench(m, Loras(m, layers, seed: 5, bSize: 0.05), kv, exactPrefill);
+                }
+                catch (Exception e) when (kv == "nvfp4")
+                {
+                    _out.WriteLine($"{name}: no engine ({e.Message})");
+                    continue;
+                }
+                using (b)
+                {
+                    Assert.Null(b.Engine.LowerLayersRefusal(low));
+                    // Today's path, on a sequence of its own: every layer, the prefix read and marked each round.
+                    var other = b.Engine.NewSequence();
+                    b.Engine.SetLora(other, b.Lora);
+                    List<(LoraPassResult, Dictionary<int, (float[] A, float[] B)>)> Full()
+                    {
+                        b.Engine.Reset(other);
+                        b.Engine.Prefill(other, prefix);
+                        b.Engine.Mark(other);
+                        var r = sharers.Select(e =>
+                        {
+                            b.Engine.Rewind(other);
+                            return Run(b, e, p, seq: other);
+                        }).ToList();
+                        b.Engine.Reset(other);
+                        r.Add(Run(b, lone, 0, seq: other));
+                        return r;
+                    }
+                    foreach (bool device in new[] { true, false })
+                    {
+                        var rows = sharers.Select(e => b.Engine.NewLowerRows(low, LoraTrainer.Tokens(e).Length - p, device)).ToList();
+                        var loneRows = b.Engine.NewLowerRows(low, LoraTrainer.Tokens(lone).Length, device);
+                        var prefixRows = b.Engine.NewLowerRows(low, p, device);
+                        List<(LoraPassResult, Dictionary<int, (float[] A, float[] B)>)> Cached(int round)
+                        {
+                            if (round == 1)
+                            {
+                                b.Engine.Reset(b.Seq);
+                                b.Engine.PrefillLower(b.Seq, b.Work, prefix, prefixRows, start: false);
+                            }
+                            else if (round == 2)
+                            {
+                                b.Engine.Reset(b.Seq);
+                                b.Engine.Prefill(b.Seq, prefix);
+                            }
+                            else
+                            {
+                                b.Engine.Rewind(b.Seq);
+                                b.Engine.ResetFrom(b.Seq, low);
+                                b.Engine.PrefillLower(b.Seq, b.Work, prefix, prefixRows, start: true);
+                            }
+                            b.Engine.Mark(b.Seq);
+                            var r = sharers.Select((e, i) =>
+                            {
+                                b.Engine.Rewind(b.Seq);
+                                return Run(b, e, p, rows[i], start: round > 1);
+                            }).ToList();
+                            if (round == 1)
+                                b.Engine.Reset(b.Seq);
+                            else
+                                b.Engine.ResetFrom(b.Seq, low);   // the mark and the layers below kept
+                            r.Add(Run(b, lone, 0, loneRows, start: round > 1));
+                            return r;
+                        }
+                        for (int round = 1; round <= 3; round++)
+                        {
+                            SetFactors(b, 100 * round);
+                            var want = Full();
+                            var got = Cached(round);
+                            for (int i = 0; i < want.Count; i++)
+                            {
+                                Assert.True(want[i].Item1.Loss == got[i].Item1.Loss, $"{name} round {round} example {i}: loss {got[i].Item1.Loss} != {want[i].Item1.Loss}");
+                                Assert.Equal(want[i].Item1.ArgMax, got[i].Item1.ArgMax);
+                                foreach (var (layer, g) in want[i].Item2)
+                                {
+                                    Assert.True(g.A.AsSpan().SequenceEqual(got[i].Item2[layer].A), $"{name} round {round} example {i}: dA of layer {layer}");
+                                    Assert.True(g.B.AsSpan().SequenceEqual(got[i].Item2[layer].B), $"{name} round {round} example {i}: dB of layer {layer}");
+                                }
+                            }
+                        }
+
+                        // The cost of a step's passes: every layer against the third round's (gradients kept on the device).
+                        double Time(Action run)
+                        {
+                            run();
+                            double best = double.MaxValue;
+                            for (int r = 0; r < 5; r++)
+                            {
+                                var t = System.Diagnostics.Stopwatch.StartNew();
+                                run();
+                                best = Math.Min(best, t.Elapsed.TotalMilliseconds);
+                            }
+                            b.Engine.ClearLoraGrads(b.Work);
+                            return best;
+                        }
+                        double full = Time(() => Full()), cached = Time(() => Cached(3));
+                        _out.WriteLine($"{name}, rows {(device ? "on the device" : "in host memory")}: bit-identical over 3 rounds x {want0(sharers.Count)} passes; " +
+                                       $"prefix + 9 passes ({m.Plan.Layers.Count} layers, from layer {low}): every layer {full:F2} ms, kept lower layers {cached:F2} ms; " +
+                                       $"kept {rows.Sum(r => r.Bytes) + loneRows.Bytes + prefixRows.Bytes} bytes");
+                        foreach (var r in rows.Append(loneRows).Append(prefixRows))
+                            b.Engine.FreeLowerRows(r);
+                    }
+                    Assert.Equal(0, b.Engine.LowerRowsHeld);
+                    b.Engine.SetLora(other, null);
+                    b.Engine.Release(other);
+                }
+            }
+        }
+
+        static int want0(int sharers) => sharers + 1;
+    }
+
+    /// <summary>
+    /// A run that keeps the residual entering the lowest LoRA layer trains as the run that reads every layer: the same
+    /// step losses, evaluation losses and decodes of misses, bit for bit (the passes are the same computation), with
+    /// an example that shares no prefix in each set, with the rows on the device, in host memory, or capped (the
+    /// examples past the cap read through every layer); on a lent engine the owner's steps between the trainer's turns
+    /// are as with no trainer, and a finished or cancelled run holds no rows. A plan that cannot keep them says why.
+    /// </summary>
+    [Theory]
+    [InlineData("shared")]
+    [InlineData("dense")]
+    [InlineData("mtp")]
+    [InlineData("block")]
+    public void A_Run_Keeping_The_Lower_Layers_Trains_As_One_Running_Every_Layer(string kind)
+    {
+        if (!Gpu())
+            return;
+        using var m = Open(kind);
+        var train = LongExamples("t", 8, 0).Append(Lone(1)).ToList();
+        var eval = LongExamples("e", 8, 3).Append(Lone(2)).ToList();
+        var asked = new List<int>();
+        var options = new LoraTrainOptions
+        {
+            Steps = 6, Rank = 4, LearningRate = 2e-2, GradChecks = 0, EvalEvery = 3, TargetLoss = 0, Seed = 17,
+            ExtraDecodeTokens = 2, KeepBest = true, StopWhen = c => { asked.Add(c.Step); return false; },
+        };
+        foreach (var (kv, exactPrefill) in new (string?, bool)[] { ("f32", true), (null, false) })
+        {
+            if (kv is null)
+                AskedKvField.SetValue(null, null);
+            else
+                GpuEngine.RequestedKvFormat = kv;
+            using var engine = GpuEngine.TryCreate(m.Plan, new WeightLoader(m.Store, null), out var why) ?? throw new InvalidOperationException(why);
+            engine.ExactPrefill = exactPrefill;
+            (LoraTrainReport Report, List<JsonElement> Log, double Seconds) Run(LoraTrainOptions o, Action? between = null, CancellationToken cancel = default)
+            {
+                var lease = new LoraEngineLease(engine, m.Plan, work =>
+                {
+                    work();
+                    between?.Invoke();
+                });
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                var (report, log) = TrainLent(lease, o, train, eval, cancel);
+                return (report, log, t.Elapsed.TotalSeconds);
+            }
+            static double[] Steps(List<JsonElement> log) =>
+                log.Where(e => e.GetProperty("kind").GetString() == "step").Select(e => e.GetProperty("loss").GetDouble()).ToArray();
+            static double StepMs(List<JsonElement> log) =>
+                1000 * log.Where(e => e.GetProperty("kind").GetString() == "step").Average(e => e.GetProperty("seconds").GetDouble());
+            static JsonElement Entry(List<JsonElement> log, string kind) => log.Single(e => e.GetProperty("kind").GetString() == kind);
+            void Same((LoraTrainReport Report, List<JsonElement> Log, double) want, (LoraTrainReport Report, List<JsonElement> Log, double) got, string what)
+            {
+                Assert.Equal(Steps(want.Log), Steps(got.Log));
+                Assert.Equal(want.Report.StepsRun, got.Report.StepsRun);
+                foreach (var (x, y) in want.Report.EvalAfter.Zip(got.Report.EvalAfter).Concat(want.Report.TrainAfter.Zip(got.Report.TrainAfter))
+                             .Concat(want.Report.EvalBefore.Zip(got.Report.EvalBefore)))
+                {
+                    Assert.True(x.Loss == y.Loss, $"{what}: {x.Id} loss {y.Loss} != {x.Loss}");
+                    Assert.Equal(x.Output, y.Output);
+                }
+                for (int i = 0; i < want.Report.Layers.Count; i++)
+                {
+                    Assert.True(want.Report.Layers[i].A.AsSpan().SequenceEqual(got.Report.Layers[i].A), $"{what}: A of layer {want.Report.Layers[i].Layer}");
+                    Assert.True(want.Report.Layers[i].B.AsSpan().SequenceEqual(got.Report.Layers[i].B), $"{what}: B of layer {want.Report.Layers[i].Layer}");
+                }
+            }
+            foreach (int[] layers in new[] { new[] { 1, m.Last }, new[] { m.Last } })
+            {
+                string name = $"{kind} kv={kv ?? "default"} LoRA at [{string.Join(",", layers)}]";
+                var o = options with { Layers = layers };
+                asked.Clear();
+                var every = Run(o with { KeepLowerLayers = false });
+                var askedEvery = asked.ToList();
+                asked.Clear();
+                var kept = Run(o);
+                Assert.Equal(askedEvery, asked);
+                var lower = Entry(kept.Log, "lower");
+                Assert.True(lower.GetProperty("kept").GetBoolean(), $"{name}: {lower}");
+                Assert.False(Entry(every.Log, "lower").GetProperty("kept").GetBoolean());
+                var counts = Entry(kept.Log, "evaluations");
+                _out.WriteLine($"{name}: step losses [{string.Join(", ", Steps(kept.Log).Select(x => x.ToString("F6")))}]; " +
+                               $"step {StepMs(every.Log):F1} -> {StepMs(kept.Log):F1} ms, run {every.Seconds:F2} -> {kept.Seconds:F2} s; " +
+                               $"starts {counts.GetProperty("lowerStarts").GetInt64()}, prefix reads {counts.GetProperty("prefixReads").GetInt64()} " +
+                               $"({counts.GetProperty("upperPrefixReads").GetInt64()} from layer {layers.Min()}), cache {counts.GetProperty("lower")}");
+                Same(every, kept, name);
+                Assert.True(counts.GetProperty("lowerStarts").GetInt64() > 0);
+                Assert.True(counts.GetProperty("upperPrefixReads").GetInt64() > 0);
+                Assert.Equal(0, engine.LowerRowsHeld);
+
+                // In host memory, and capped at the prefix's rows and three remainders' (13 rows each): the same run.
+                var host = Run(o with { LowerCacheDeviceBytes = 0 });
+                Same(every, host, name + " host");
+                Assert.Equal(0L, Entry(host.Log, "evaluations").GetProperty("lower").GetProperty("deviceBytes").GetInt64());
+                long three = (200L + 3 * 13) * engine.ResidualWidth * 4;
+                var capped = Run(o with { LowerCacheBytes = three });
+                var cappedLower = Entry(capped.Log, "evaluations").GetProperty("lower");
+                _out.WriteLine($"{name}: host step {StepMs(host.Log):F1} ms; capped at {three} bytes: {cappedLower}");
+                Assert.True(cappedLower.GetProperty("over").GetInt32() > 0);
+                Assert.True(cappedLower.GetProperty("bytes").GetInt64() <= three);
+                Same(every, capped, name + " capped");
+            }
+
+            // Lent, the owner stepping between the trainer's turns: the owner's steps as with no trainer, the run the same.
+            var o2 = options with { Layers = [1, m.Last] };
+            var alone = Run(o2);
+            var owner = new Owner(engine, [7, 21, 40, 61, 9, 4, 12]);
+            owner.Start();
+            for (int i = 0; i < 60; i++)
+                owner.Step();
+            var reference = owner.Logits.ToList();
+            owner.Start();
+            var lent = Run(o2, () =>
+            {
+                if (owner.Logits.Count < reference.Count)
+                    owner.Step();
+            });
+            while (owner.Logits.Count < reference.Count)
+                owner.Step();
+            for (int i = 0; i < reference.Count; i++)
+                Assert.True(reference[i].AsSpan().SequenceEqual(owner.Logits[i]), $"{kind}: the owner's step {i} differs with the trainer in between");
+            Same(alone, lent, kind + " lent");
+            owner.Release();
+
+            // With a drafter, an owner decoding by speculation between the turns: its drafts and every verified row as
+            // with no trainer (the trainer's passes leave the drafter's tap scratch and the owner's caches alone).
+            if (engine.HasDrafter)
+            {
+                var spec = new SpecOwner(engine, [7, 21, 40, 61, 9, 4, 12, 7, 21, 40, 61, 9, 4, 12]);
+                spec.Start();
+                for (int i = 0; i < 40; i++)
+                    spec.Step();
+                var specLogits = spec.Logits.ToList();
+                var specDrafts = spec.Drafts.ToList();
+                int accepted = spec.Accepted;
+                spec.Start();
+                // The LoRAs at the last two layers: a block drafter's tap at layer 1 is below the lowest of them.
+                var o3 = options with { Layers = [m.Last - 1, m.Last] };
+                var alone3 = Run(o3);
+                var lentSpec = Run(o3, () =>
+                {
+                    if (spec.Drafts.Count < specDrafts.Count)
+                        spec.Step();
+                });
+                while (spec.Drafts.Count < specDrafts.Count)
+                    spec.Step();
+                _out.WriteLine($"{kind} kv={kv ?? "default"}: speculating owner, {specDrafts.Count} steps, {specDrafts.Sum(d => d.Length)} drafts, " +
+                               $"{accepted} accepted; LoRA at [{m.Last - 1},{m.Last}], lower {Entry(lentSpec.Log, "lower")}, starts {Entry(lentSpec.Log, "evaluations").GetProperty("lowerStarts")}");
+                Assert.True(specDrafts.Sum(d => d.Length) > 0, $"{kind}: the owner drafted nothing");
+                Assert.True(Entry(lentSpec.Log, "lower").GetProperty("kept").GetBoolean());
+                Assert.True(Entry(lentSpec.Log, "evaluations").GetProperty("lowerStarts").GetInt64() > 0);
+                Assert.Equal(specLogits.Count, spec.Logits.Count);
+                for (int i = 0; i < specDrafts.Count; i++)
+                    Assert.Equal(specDrafts[i], spec.Drafts[i]);
+                for (int i = 0; i < specLogits.Count; i++)
+                    Assert.True(specLogits[i].AsSpan().SequenceEqual(spec.Logits[i]), $"{kind}: the speculating owner's row {i} differs with the trainer in between");
+                Assert.Equal(accepted, spec.Accepted);
+                Same(alone3, lentSpec, kind + " lent beside a speculating owner");
+                spec.Release();
+            }
+
+            // Cancelled part-way: no rows held after.
+            using var cts = new CancellationTokenSource();
+            int seen = 0;
+            Assert.ThrowsAny<OperationCanceledException>(() => Run(o2, () =>
+            {
+                if (++seen == 30)
+                    cts.Cancel();
+            }, cts.Token));
+            Assert.Equal(0, engine.LowerRowsHeld);
+        }
+
+        // Refused, with the reason logged: a LoRA on layer 0 has nothing below it.
+        AskedKvField.SetValue(null, null);
+        var log = new List<JsonElement>();
+        LoraTrainer.Train(m.Container, m.Component, train.Take(2).ToList(), [], options with { Layers = [0, m.Last], Steps = 1, DeviceForward = true },
+            entry => log.Add(JsonSerializer.SerializeToElement(entry, LogJson)));
+        var refused = log.Single(e => e.GetProperty("kind").GetString() == "lower");
+        _out.WriteLine($"{kind}: LoRA at [0,{m.Last}]: {refused}");
+        Assert.False(refused.GetProperty("kept").GetBoolean());
+        Assert.Contains("no layer below", refused.GetProperty("reason").GetString());
     }
 }

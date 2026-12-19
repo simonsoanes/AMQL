@@ -81,6 +81,19 @@ public sealed record LoraTrainOptions
     /// prefix saves too little to be worth the extra pass.</summary>
     public int SharedPrefixMin { get; init; } = 64;
 
+    /// <summary>Device mode: keep the residual entering the lowest LoRA layer for each example's rows and each shared
+    /// prefix, read once, so later passes run only the layers from there up (GpuEngine.LoraLower.cs). Refused, with
+    /// the reason logged, where the engine's plan does not allow it.</summary>
+    public bool KeepLowerLayers { get; init; } = true;
+
+    /// <summary>The most bytes of kept residual rows (rows × hidden × streams × 4): an example or prefix past it is
+    /// read through every layer, as without the cache.</summary>
+    public long LowerCacheBytes { get; init; } = 4L << 30;
+
+    /// <summary>Of <see cref="LowerCacheBytes"/>, how much is kept on the device; the rest is in host memory and
+    /// uploaded for each pass that starts from it.</summary>
+    public long LowerCacheDeviceBytes { get; init; } = 512L << 20;
+
     public IReadOnlySet<int>? StopTokens { get; init; }
     public int ExtraDecodeTokens { get; init; } = 8;
 
@@ -549,7 +562,8 @@ public static partial class LoraTrainer
         log(new
         {
             kind = "evaluations", passes = passes.Evaluations, decodes = passes.Decodes,
-            prefixReads = passes.PrefixReads, sharedTokens = passes.SharedTokens, seconds = sw.Elapsed.TotalSeconds,
+            prefixReads = passes.PrefixReads, sharedTokens = passes.SharedTokens, upperPrefixReads = passes.UpperPrefixReads,
+            lowerStarts = passes.LowerStarts, lower = passes.Lower, seconds = sw.Elapsed.TotalSeconds,
         });
         return new LoraTrainReport(loras, stepsRun, initialLoss, finalLoss, trainBefore, trainAfter, evalBefore, evalAfter, notes)
         {

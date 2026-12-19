@@ -20,6 +20,13 @@ public static partial class LoraTrainer
         /// did not read again, over the whole run.</summary>
         public long PrefixReads, SharedTokens;
 
+        /// <summary>Of the prefix reads, those that ran only the layers from the lowest LoRA layer up; and the passes
+        /// that started there from kept rows.</summary>
+        public long UpperPrefixReads, LowerStarts;
+
+        /// <summary>What the cache of the layers below the lowest LoRA layer held at the end, for the log; null without one.</summary>
+        public virtual object? Lower => null;
+
         /// <summary>The examples about to be read (a step's batch, a gradient check's set): the order to read them in,
         /// as indices into <paramref name="examples"/>. The device passes read a prefix they share once and put its
         /// sharers first; the managed passes read them in order.</summary>

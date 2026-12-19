@@ -74,6 +74,23 @@ public static partial class LoraTrainer
         private LoraTraining? _work;
         private bool _pending;
 
+        // ── The layers below the lowest LoRA layer, read once (GpuEngine.LoraLower.cs) ──
+        //
+        // Nothing below the lowest LoRA layer L depends on the factors, so the residual entering L is kept: for each
+        // example's rows as one of its passes reads them (after its shared prefix, or whole), and for each shared
+        // prefix. A pass that finds its rows kept starts at L; the first one runs every layer and keeps them. The
+        // prefix's KV and state below L stay on the sequence under its mark: read again for new factors, the prefix
+        // runs from its kept residual through layers L and up only (a rewind, then ResetFrom(L)), and the remainders
+        // after it, from theirs, attend to the prefix's KV of layers L and up as just read. A greedy decode runs every
+        // layer (its steps read the lower layers' KV of its own rows), from the mark or whole.
+        private readonly int _lowerLayer = -1;   // L, or -1: every pass runs every layer
+        private readonly string? _lowerWhy;
+        private readonly Dictionary<(LoraExample, int), LoraLowerRows?> _rows = new();
+        private readonly List<(int[] Tokens, LoraLowerRows? Rows)> _prefixRows = new();
+        private long _lowerBytes, _lowerDevice;
+        private int _lowerOver;
+        private int[]? _lowerOf;   // the prefix whose KV and state below L the sequence holds under its mark
+
         public DevicePasses(LoraEngineLease lease, List<LoraLayer> loras, LoraTrainOptions options, CancellationToken cancel)
         {
             _lease = lease;
@@ -81,6 +98,10 @@ public static partial class LoraTrainer
             _loras = loras;
             _options = options;
             _cancel = cancel;
+            int lowest = loras.Min(l => l.Layer);
+            _lowerWhy = !options.KeepLowerLayers ? "not asked (KeepLowerLayers)" : _engine.LowerLayersRefusal(lowest);
+            if (_lowerWhy is null)
+                _lowerLayer = lowest;
             try
             {
                 Turn(() =>
@@ -165,16 +186,40 @@ public static partial class LoraTrainer
             if (_marked is null || !_marked.AsSpan().SequenceEqual(s) || !_markedWith.AsSpan().SequenceEqual(now))
             {
                 _marked = null;
+                int slot = _prefixRows.FindIndex(x => x.Tokens.AsSpan().SequenceEqual(s));
+                var kept = slot >= 0 ? _prefixRows[slot].Rows : null;
+                // Layers L and up only: the residual entering L kept, and the layers below held under the mark.
+                bool upper = kept is { Filled: true } && _lowerOf is not null && _lowerOf.AsSpan().SequenceEqual(s);
                 Turn(() =>
                 {
                     Sync(now);
-                    _engine.Reset(_seq!);
-                    _engine.Prefill(_seq!, s);
+                    if (upper)
+                    {
+                        _engine.Rewind(_seq!);
+                        _engine.ResetFrom(_seq!, _lowerLayer);
+                        _engine.PrefillLower(_seq!, _work!, s, kept!, start: true);
+                    }
+                    else
+                    {
+                        ResetSeq();
+                        if (slot < 0 && _lowerLayer >= 0)
+                        {
+                            kept = NewRows(s.Length);
+                            _prefixRows.Add((s, kept));
+                        }
+                        if (kept is { Filled: false })
+                            _engine.PrefillLower(_seq!, _work!, s, kept, start: false);
+                        else
+                            _engine.Prefill(_seq!, s);
+                        _lowerOf = s;
+                    }
                     _engine.Mark(_seq!);
                     return 0;
                 });
                 (_marked, _markedWith) = (s, now);
                 PrefixReads++;
+                if (upper)
+                    UpperPrefixReads++;
             }
             SharedTokens += s.Length;
             return s.Length;
@@ -184,22 +229,70 @@ public static partial class LoraTrainer
         {
             var now = Factors();
             int p = Prefix(e.Prompt, now);
+            var tokens = Tokens(e);
             return Turn(() =>
             {
                 Sync(now);
+                if (!_rows.TryGetValue((e, p), out var kept) && _lowerLayer >= 0)
+                    _rows[(e, p)] = kept = NewRows(tokens.Length - p);
+                bool start = kept is { Filled: true };
+                if (start)
+                    LowerStarts++;
                 if (p > 0)
                 {
                     _engine.Rewind(_seq!);
-                    return _engine.LoraPass(_seq!, _work!, Tokens(e).AsSpan(p), e.Prompt.Length - 1 - p, e.Completion, weight, grad);
                 }
-                _marked = null;
-                _engine.Reset(_seq!);
-                return _engine.LoraPass(_seq!, _work!, Tokens(e), e.Prompt.Length - 1, e.Completion, weight, grad);
+                else
+                {
+                    _marked = null;   // the layers from L are written from row 0
+                    if (start && _lowerOf is not null)
+                        _engine.ResetFrom(_seq!, _lowerLayer);   // the layers below, and the mark, kept
+                    else
+                        ResetSeq();
+                }
+                return _engine.LoraPass(_seq!, _work!, tokens.AsSpan(p), e.Prompt.Length - 1 - p, e.Completion, weight, grad,
+                    kept, start);
             });
         }
 
-        public override void Prepare(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, Action<object> log, System.Diagnostics.Stopwatch sw) =>
+        private void ResetSeq()
+        {
+            _marked = null;
+            _lowerOf = null;
+            _engine.Reset(_seq!);
+        }
+
+        // Room for an example's or a prefix's rows, on the device while the device budget lasts, else in host memory;
+        // none past the cap (that one is read through every layer, as without the cache).
+        private LoraLowerRows? NewRows(int rows)
+        {
+            long bytes = (long)rows * _engine.ResidualWidth * 4;
+            if (_lowerBytes + bytes > _options.LowerCacheBytes)
+            {
+                _lowerOver++;
+                return null;
+            }
+            bool device = _lowerDevice + bytes <= _options.LowerCacheDeviceBytes;
+            var r = _engine.NewLowerRows(_lowerLayer, rows, device);
+            _lowerBytes += bytes;
+            if (device)
+                _lowerDevice += bytes;
+            return r;
+        }
+
+        public override void Prepare(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, Action<object> log, System.Diagnostics.Stopwatch sw)
+        {
             log(new { kind = "prefix", layers = 0, examples = train.Count + eval.Count, seconds = sw.Elapsed.TotalSeconds });
+            log(_lowerLayer >= 0
+                ? new { kind = "lower", kept = true, layer = _lowerLayer, reason = (string?)null }
+                : new { kind = "lower", kept = false, layer = _loras.Min(l => l.Layer), reason = _lowerWhy });
+        }
+
+        public override object? Lower => _lowerLayer < 0 ? null : new
+        {
+            layer = _lowerLayer, rows = _rows.Values.Count(r => r is not null) + _prefixRows.Count(x => x.Rows is not null),
+            bytes = _lowerBytes, deviceBytes = _lowerDevice, over = _lowerOver, starts = LowerStarts, upperPrefixReads = UpperPrefixReads,
+        };
 
         public override (double Loss, int Rows) LossAndGrad(bool evalSet, int index, LoraExample e, List<(float[] A, float[] B)>? grads, double weight)
         {
@@ -277,10 +370,9 @@ public static partial class LoraTrainer
                 if (p > 0)
                 {
                     _engine.Rewind(_seq!);
-                    return _engine.Prefill(_seq!, prompt.AsSpan(p));
+                    return _engine.Prefill(_seq!, prompt.AsSpan(p));   // every layer: the steps read the lower layers' KV of these rows
                 }
-                _marked = null;
-                _engine.Reset(_seq!);
+                ResetSeq();
                 return _engine.Prefill(_seq!, prompt);
             });
             while (output.Count < max)
@@ -315,6 +407,11 @@ public static partial class LoraTrainer
                         errors.Add(e);
                     }
                 }
+                foreach (var r in _rows.Values.Concat(_prefixRows.Select(x => x.Rows)))
+                {
+                    if (r is not null)
+                        Try(() => _engine.FreeLowerRows(r));
+                }
                 if (_seq is { } seq)
                 {
                     Try(() => _engine.SetLora(seq, null));
@@ -328,6 +425,8 @@ public static partial class LoraTrainer
             _seq = null;
             _work = null;
             _lora = null;
+            _rows.Clear();
+            _prefixRows.Clear();
             if (errors.Count > 0)
                 throw new AggregateException("freeing the trainer's LoRA and sequence on the engine", errors);
         }

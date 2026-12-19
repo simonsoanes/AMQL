@@ -1993,6 +1993,7 @@ public sealed partial class GpuEngine : IDisposable
         for (int start = 0, rows; start < ids.Length; start += rows)
         {
             rows = WholeImages(seq, seq.Position, Math.Min(_chunkRows, ids.Length - start));
+            _passRow = start;   // where a kept residual's rows stand for this chunk (GpuEngine.LoraLower.cs)
             Slide(seq, rows);
             var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
             try
@@ -2003,7 +2004,9 @@ public sealed partial class GpuEngine : IDisposable
             {
                 handle.Free();
             }
-            bool drafting = _mtp is not null ? seq.MtpValid : _drafter is not null && start + rows == ids.Length;
+            // A pass from or keeping a trainer's kept residual (GpuEngine.LoraLower.cs) feeds no block drafter's or
+            // attached drafter's caches: the trainer's sequence never drafts (LowerUndrafted).
+            bool drafting = _mtp is not null ? seq.MtpValid : _drafter is not null && start + rows == ids.Length && _lowerLayer < 0;
             _probeFrom = QueryProbe is null && BlockListProbe is null ? -1 : seq.Position;
             try
             {
@@ -2011,7 +2014,7 @@ public sealed partial class GpuEngine : IDisposable
                 {
                     Check(Native.amqe_set_attention_mass(_engine, _massOut, _massScratch, _massSplits), "attention mass");
                 }
-                _tapping = BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null);
+                _tapping = _lowerLayer < 0 && (BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null));
                 Forward(new[] { seq }, rows, head: start + rows == ids.Length, hidden: drafting, images: seq.Images is not null);
                 if (_tapping)
                 {
@@ -2035,6 +2038,10 @@ public sealed partial class GpuEngine : IDisposable
                 CatchUp(seq, seq.Position, rows);
             }
             seq.Position += rows;
+        }
+        if (_lowerLayer >= 0 && _mtp is null && HasDrafter)
+        {
+            seq.MtpValid = false;   // its drafter's caches were not fed these rows (LowerUndrafted)
         }
         Check(Native.amqe_sync(_engine), "prefill");
         seq.VerifyRows = 0;
@@ -3048,9 +3055,11 @@ public sealed partial class GpuEngine : IDisposable
         Native.amqe_set_pdl(Fp4Matrices == 0 || (Fp4PrefillPdl && rows > 8) ? 1 : 0);
         // A host-read n-gram table: hash at the pass's start and mark the place, so
         // the host's row read overlaps the layers before the gather (GpuEngine.Ngram.cs).
+        // A LoRA trainer's pass from a kept residual starts at the layer it was kept at (GpuEngine.LoraLower.cs).
+        int firstLayer = _lowerFrom != IntPtr.Zero ? _lowerLayer : 0;
         if (NgramOnHost && NgramEarlyHash)
         {
-            for (int i = 0; i < _layers.Length; i++)
+            for (int i = firstLayer; i < _layers.Length; i++)
             {
                 if (_layers[i].Ngram is not null)
                 {
@@ -3060,7 +3069,11 @@ public sealed partial class GpuEngine : IDisposable
             Check(Native.amqe_stream_mark(_engine), "ngram mark");
             _ngramHashed = true;
         }
-        if (_embed is not null)
+        if (firstLayer > 0)
+        {
+            LowerStart(rows);
+        }
+        else if (_embed is not null)
         {
             if (_streams > 1)
             {
@@ -3100,9 +3113,16 @@ public sealed partial class GpuEngine : IDisposable
         {
             RopeAxes(seqs[0], seqs[0].Position, rows);
         }
-        TapResidual(-1, _x, rows);
-        for (int i = 0; i < _layers.Length; i++)
+        if (firstLayer == 0)
         {
+            TapResidual(-1, _x, rows);
+        }
+        for (int i = firstLayer; i < _layers.Length; i++)
+        {
+            if (i == _lowerLayer && _lowerInto != IntPtr.Zero)
+            {
+                LowerKeep(rows);
+            }
             if (_shard is not null)
             {
                 ShardLayer(_layers[i], i, seqs, rows, snap);   // a distributed model (GpuEngine.Shard.cs)

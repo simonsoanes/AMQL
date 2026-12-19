@@ -55,6 +55,10 @@ public sealed class LoraTraining
 
     public DeviceLora Lora { get; }
     internal readonly List<SiteGrad> Sites = new();
+
+    // Where kept residual rows that live in host memory are uploaded to, or kept into (GpuEngine.LoraLower.cs).
+    internal IntPtr LowerStage;
+    internal long LowerStageBytes;
     internal readonly List<IntPtr> Owned = new();
     internal IntPtr Normed, Logits, Tile, DNormed, Dx, G, U, GU, Targets, RowLoss, ArgMax;
     internal IntPtr MixDown, MixUp, MixScratch;
@@ -213,6 +217,12 @@ public sealed partial class GpuEngine
             Free(p);
         }
         t.Owned.Clear();
+        if (t.LowerStage != IntPtr.Zero)
+        {
+            Free(t.LowerStage);
+            t.LowerStage = IntPtr.Zero;
+            t.LowerStageBytes = 0;
+        }
         FreeCapture(t);
     }
 
@@ -246,9 +256,12 @@ public sealed partial class GpuEngine
     /// position), then for the rows <c>[from, from + targets.Length)</c> (counted from the first token) the loss of
     /// each row's target and its argmax. With <paramref name="grad"/>, the gradient of the summed loss times
     /// <paramref name="weight"/> is added into each site's dA and dB. The sequence holds the tokens afterwards.
+    /// With <paramref name="lower"/>, the pass keeps the residual entering their layer (<paramref name="lowerStart"/>
+    /// false) or starts there from them (true; GpuEngine.LoraLower.cs): the layers below are then not run, and the
+    /// sequence's state below that layer is stale for these rows until it is rewound or reset.
     /// </summary>
     public LoraPassResult LoraPass(GpuSequence seq, LoraTraining t, ReadOnlySpan<int> tokens, int from, ReadOnlySpan<int> targets,
-        double weight, bool grad)
+        double weight, bool grad, LoraLowerRows? lower = null, bool lowerStart = false)
     {
         LiveTraining(t);
         LiveLora(t.Lora);
@@ -284,14 +297,20 @@ public sealed partial class GpuEngine
                 state.Gates[s.Layer] = (gates, _streams);
             }
         }
+        // With kept rows: the pass keeps the residual entering their layer, or starts there (GpuEngine.LoraLower.cs).
+        if (lower is not null)
+            BeginLower(t, lower, tokens.Length, lowerStart);
         _capture = state;
         try
         {
             Prefill(seq, tokens);
+            if (lower is not null && !lowerStart)
+                Kept(t, lower);
         }
         finally
         {
             _capture = null;
+            EndLower();
         }
 
         var output = _shard?.Full.Output ?? _plan.Output!;
