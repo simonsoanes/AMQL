@@ -307,7 +307,7 @@ public sealed partial class GpuEngine
         "silu" => 1,
         "gelu_tanh" => 2,
         "relu" => 3,
-        // (the engine's code 4 is not a plain sigmoid on every path: run apart)
+        "sigmoid" => 4,
         "gelu_erf" => 5,
         _ => null,
     };

@@ -181,6 +181,7 @@ __device__ __forceinline__ float activate(float x, int act)
         case ACT_SILU: return silu(x);
         case ACT_GELU: return gelu_tanh(x);
         case ACT_RELU: return x > 0.f ? x : 0.f;
+        case ACT_SIGMOID: return sigmoidf_(x);
         case ACT_GELU_ERF: return 0.5f * x * (1.f + erff(x * 0.7071067811865476f));
         default: return x;
     }
