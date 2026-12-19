@@ -301,3 +301,10 @@ As built, and where it adds to the shapes above:
 | Barge-in (the question sent again in real time over the reply) | `speech_started` and `response.done` (`turn_detected`) together, 1.09 s into the second clip (its first second is too quiet for the threshold) |
 
 The speech model made audio slower than real time in this run (2.0–5.0 s of audio in 5.7–15 s, the same through `/v1/audio/speech`), so a client playing it as it comes would hear gaps; the codec decoder runs on the CPU, at low priority here. After a cancel the speech model finishes its current frame and flushes its codec (about 1 s) while holding the device gate, which on CUDA is shared with the recogniser; the next turn's transcript waited for it once (2.4 s from commit to first audio instead of 1.3 s).
+
+
+### On the DGX nodes (GB10), 2026-12-19
+
+Deployed at 50ff710 on dgx-01 and dgx-02 (Simon's go-ahead): `asr-0.6b` and `tts-0.6b` loaded beside Qwen4-35B-A3B on each node, the cori voice (with the `en_GB-cori-medium` and `en_GB-cori-high` aliases) in each node's voice store (`/models/.voices`, since the model store is at the top of the drive).
+- Speech in cori, "Please remind me to call the dentist tomorrow morning at nine." (wav): first byte 0.26 s (dgx-01) and 0.29 s (dgx-02), whole 4–5 s clip in 1.7 s and 2.0 s. The recogniser on the same node gives the sentence back word for word, in 0.16 s.
+- Realtime session on dgx-01 with Qwen4 as the chat model, `asr-0.6b` and `tts-0.6b` with cori (client commits; the question "What is the capital of France, and what river runs through it?" spoken in cori at 24 kHz): heard in 0.17 s, first reply text 222 ms and first reply audio 533 ms from the reply's start, 0.71 s from the commit at the client (through an SSH tunnel). Reply: "The capital of France is Paris, and the Seine River runs through it." (5.0 s of audio; transcribed back word for word).
