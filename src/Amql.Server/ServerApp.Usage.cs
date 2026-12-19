@@ -9,7 +9,7 @@ public static partial class ServerApp
     private static JsonObject InferenceMetrics(GenerationResult result, DynamicTurn? turn)
     {
         var trace = ServerStats.Current;
-        return new JsonObject
+        var metrics = new JsonObject
         {
             ["prefilled_tokens"] = result.PromptTokens - result.CachedTokens,
             ["queue_ms"] = trace?.QueueMs,
@@ -20,6 +20,8 @@ public static partial class ServerApp
             ["adapter_version"] = turn?.Version,
             ["control"] = turn?.Control,
         };
+        trace?.AddWorkMetrics(metrics);
+        return metrics;
     }
 
     private static void UsageHeaders(IHeaderDictionary headers, GenerationResult result, DynamicTurn? turn)

@@ -3076,10 +3076,11 @@ internal sealed partial class BatchScheduler : IDisposable
                     .ToArray();
             })
             : null;
-        Device(() =>
+        long verifyTicks = Device(() =>
         {
+            long verifyStart = System.Diagnostics.Stopwatch.GetTimestamp();
             _engine.Verify(seq, rows);
-            return 0;
+            return System.Diagnostics.Stopwatch.GetTimestamp() - verifyStart;
         });
         _tVerify += System.Diagnostics.Stopwatch.GetTimestamp() - t1;
         var ruled = ruling?.GetAwaiter().GetResult();
@@ -3125,6 +3126,7 @@ internal sealed partial class BatchScheduler : IDisposable
         });
         _tSpecFeed += System.Diagnostics.Stopwatch.GetTimestamp() - t2;
         _specCycles++;
+        job.Run.Trace?.Verified(rows.Length - 1, kept - 1, verifyTicks);
         _specDrafted += rows.Length - 1;
         _specKept += kept - 1;
         Interlocked.Increment(ref _specStepsTotal);
@@ -3345,6 +3347,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private Admission? Prepare(Job job)
     {
         job.Run.Trace?.Admitted(_cacheGeneration);
+        job.TrainingAtAdmission = _trainingTicks;
         if (job.Run.Cancelled)
         {
             // The client went while the request waited to be admitted: its prompt is not read.
@@ -3443,6 +3446,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     _free.Remove(seq);
                     _usedAt.Remove(seq);
                     PublishKept();
+                    _copyIndexes.Remove(seq, out job.PreviousContext);
                     _engine.Rewind(seq);
                     reused = seq.Position;
                     // Its adapters' readers, if they were kept at this mark of the prompt it still holds.
@@ -3723,7 +3727,11 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             job.Seq = null;
             Interlocked.Decrement(ref s_working);
-            Return(seq);
+            if (job.TrainingAtAdmission is { } trainingStart)
+            {
+                job.Run.Trace?.Training(_trainingTicks - trainingStart);
+            }
+            Return(seq, job.Context);
         }
         ReturnWithout(job);
     }
@@ -3734,7 +3742,7 @@ internal sealed partial class BatchScheduler : IDisposable
     private const int ReuseMissWorthLogging = 2048;
 
     /// <summary>A finished reply's sequence: kept for the next requests, or released.</summary>
-    private void Return(GpuSequence seq)
+    private void Return(GpuSequence seq, CopyDraftIndex? context = null)
     {
         if (PrefixReuse && _held.ContainsKey(seq) && seq.MarkedAt > 0)
         {
@@ -3745,6 +3753,10 @@ internal sealed partial class BatchScheduler : IDisposable
                 _engine.Slim(seq);
                 return 0;
             });
+            if (context is not null && seq.MarkedAt <= context.Count)
+            {
+                _copyIndexes[seq] = context;
+            }
             _free.Add(seq);
             _usedAt[seq] = DateTime.UtcNow;
             TrimToBudget();
@@ -3825,6 +3837,7 @@ internal sealed partial class BatchScheduler : IDisposable
         _free.Remove(seq);
         var usedAt = _usedAt.Remove(seq, out var t) ? t : DateTime.UtcNow;
         _held.Remove(seq, out var held);
+        _copyIndexes.Remove(seq);
         PublishKept();
         long bytes = _engine.DeviceBytes(seq);
         string where = "released";

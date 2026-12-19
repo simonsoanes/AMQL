@@ -15,6 +15,8 @@ internal sealed partial class BatchScheduler
 {
     private sealed partial class Job
     {
+        public CopyDraftIndex? PreviousContext;
+        public long? TrainingAtAdmission;
         public CopyPace? CopyPace;          // how long its next copy draft is
         public DraftBranches? Branches;     // its twins, once it has branched
     }
@@ -61,9 +63,33 @@ internal sealed partial class BatchScheduler
 
     /// <summary>The reply's context index, made the first time it is wanted: the prompt and every
     /// token run since, but for the one just chosen (the caller adds it).</summary>
-    private static CopyDraftIndex? NewContext(Job job) => CopyDraftKey > 0
-        ? new CopyDraftIndex(CopyDraftKey, job.Run.Prompt.Concat(job.Run.Generated.Take(Math.Max(0, job.Run.Generated.Count - 1))))
-        : null;
+    private static CopyDraftIndex? NewContext(Job job)
+    {
+        if (CopyDraftKey <= 0) return null;
+        var index = ContinueContext(job.PreviousContext, CopyDraftKey, job.Run.Prompt, job.Run.CachedTokens,
+            job.Run.Generated, job.Run.Trace);
+        job.PreviousContext = null;
+        return index;
+    }
+
+    // Only idle, marked, in-memory sequences own an index. Rewind transfers ownership to one job.
+    private readonly Dictionary<GpuSequence, CopyDraftIndex> _copyIndexes = new();
+
+    internal static CopyDraftIndex ContinueContext(CopyDraftIndex? previous, int key, int[] prompt,
+        int validated, IReadOnlyList<int> generated, RequestTrace? trace)
+    {
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        // Reusable already compared these exact tokens and checked the LoRA. Never trust a generated
+        // suffix, a disk restore, or an index built with another match length.
+        int reuse = previous is not null && previous.KeyLength == key && previous.Count >= validated
+            && validated > 0 && validated <= prompt.Length ? validated : 0;
+        var index = reuse == 0 ? new CopyDraftIndex(key) : previous!;
+        index.Truncate(reuse);
+        for (int i = reuse; i < prompt.Length; ++i) index.Add(prompt[i]);
+        for (int i = 0; i < generated.Count - 1; ++i) index.Add(generated[i]);
+        trace?.Indexed(reuse, index.Count - reuse, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+        return index;
+    }
 
     /// <summary>Copy drafts after the reply's latest token (already in its context), best first:
     /// up to <paramref name="branches"/>, each at most <paramref name="max"/> and its pace.</summary>
@@ -191,6 +217,7 @@ internal sealed partial class BatchScheduler
             return null;
         }
         var seq = job.Seq!;
+        long verifyTicks = 0;
         var plan = Device(() =>
         {
             var rivals = Rivals(job, token, copies[0], copies.Skip(1).ToList(), DraftBranchCount - 1);
@@ -215,7 +242,9 @@ internal sealed partial class BatchScheduler
             {
                 seqs.Add(job.Branches![b]);
             }
+            long verifyStart = System.Diagnostics.Stopwatch.GetTimestamp();
             _engine.VerifyMany(seqs, branches);
+            verifyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - verifyStart;
             return branches;
         });
         if (plan is null)
@@ -248,6 +277,7 @@ internal sealed partial class BatchScheduler
             return 0;
         });
         job.Pending = walked.Pending;
+        job.Run.Trace?.Verified(plan.Sum(p => p.Length - 1), walked.Kept - 1, verifyTicks);
         _tVerify += System.Diagnostics.Stopwatch.GetTimestamp() - t1;
         SawBranches(job, plan, walked);
         return walked.Pending is not null;
@@ -366,6 +396,7 @@ internal sealed partial class BatchScheduler
             var starts = new int[n][];
             var seqs = new List<GpuSequence>();
             var rows = new List<int[]>();
+            long verifyTicks = 0;
             long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             Device(() =>
             {
@@ -453,7 +484,9 @@ internal sealed partial class BatchScheduler
                         starts[i][b] = rowAt[t++];
                     }
                 }
+                long verifyStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 _engine.VerifyMany(seqs, rows);
+                verifyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - verifyStart;
                 return 0;
             });
             long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -471,6 +504,8 @@ internal sealed partial class BatchScheduler
                     job.Run.Fed(() => _engine.HostLogits(job.Row), EntailVerdict.Merge([]));
                     return (job.Run.Next(), false);
                 });
+                int drafted = plan.Length == 1 ? plan[0].Length - 1 : plan.Sum(p => p.Length - 1);
+                job.Run.Trace?.Verified(drafted, walked.Kept - 1, verifyTicks);
                 var won = plan[walked.Winner];
                 for (int r = 1; r < walked.Kept; r++)
                 {

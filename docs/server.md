@@ -1102,6 +1102,20 @@ and include `dynamic_saved_tokens` there for adapted requests.
 - `adapter_version` identifies the active dynamic adapter used for this reply.
   `control` indicates selection for the control group. Neither contains the session key.
 
+The same usage extension and the per-request status record include these work measurements.
+
+- `prompt_prepare_ms` measures building the turn, including template rendering and tokenisation.
+  `adapter_load_ms` counts dynamic adapter loading charged to this request and may overlap preparation.
+- `copy_index_ms`, `copy_index_reused_tokens` and `copy_index_added_tokens` measure initialising
+  the copy-draft index. A warm sequence retains its index in host memory. On reuse it drops the
+  old suffix and indexes only tokens after the validated mark. Disk restores and key-length
+  changes rebuild. Eviction releases the retained index. A zero count can mean no draft was needed.
+- `drafted_tokens` counts proposed tokens across all verified branches, and `accepted_drafts`
+  counts accepted draft tokens. `verify_ms` includes the whole shared verification call for
+  each participating request. Avoid summing it across a batch.
+- `training_overlap_ms` counts time spent in local adapter training turns between admission
+  and release. This measures overlapping scheduler activity, not causal latency or queue time.
+
 Non-streaming responses also send `X-AMQL-Cached-Tokens`, `X-AMQL-Prefilled-Tokens`
 and, where available, `X-AMQL-Queue-Ms`, `X-AMQL-Prefill-Ms`,
 `X-AMQL-Cache-Generation` and `X-AMQL-Adapter-Version` (URL-escaped).

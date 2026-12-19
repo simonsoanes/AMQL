@@ -129,6 +129,38 @@ public sealed class ServerCopyDraftTests(ServerClusterTests.ChatModel c, ITestOu
 
     private long _last, _lastBranches;
 
+    [Fact]
+    public async Task ARewoundSequenceReusesItsCopyIndex()
+    {
+        CudaShim.Reset();
+        if (!CudaShim.Enabled) return;
+        BatchScheduler.CopyDraftKey = 2;
+        await using var server = await Start(c.Lm);
+        async Task<JsonNode> Ask()
+        {
+            string json = JsonSerializer.Serialize(new
+            {
+                model = "m", max_tokens = 32, temperature = 0,
+                messages = new[] { new { role = "system", content = Prompts[0] }, new { role = "user", content = Prompts[1] } },
+            });
+            using var response = await server.Client.PostAsync("/v1/chat/completions", new StringContent(json, Encoding.UTF8, "application/json"));
+            response.EnsureSuccessStatusCode();
+            return JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+        }
+        var first = await Ask();
+        var second = await Ask();
+        var usage = second["usage"]!;
+        int cached = usage["prompt_tokens_details"]!["cached_tokens"]!.GetValue<int>();
+        Assert.True(cached > 0);
+        Assert.Equal(cached, usage["amql"]!["copy_index_reused_tokens"]!.GetValue<int>());
+        var metrics = usage["amql"]!;
+        Assert.True(metrics["prompt_prepare_ms"]!.GetValue<double>() >= 0);
+        Assert.True(metrics["copy_index_added_tokens"]!.GetValue<int>() > 0);
+        Assert.True(metrics["drafted_tokens"]!.GetValue<int>() >= metrics["accepted_drafts"]!.GetValue<int>());
+        Assert.Equal(0d, metrics["training_overlap_ms"]!.GetValue<double>());
+        Assert.Equal(first["choices"]!.ToJsonString(), second["choices"]!.ToJsonString());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

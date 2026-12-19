@@ -525,12 +525,14 @@ public sealed partial class DynamicAdapterHost : IDisposable
 
     private Loaded Load(DynamicAdapterEntry entry)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         var lora = LoraAdapter.Load(entry.Dir, $"dynamic-{entry.PrefixHash}-{entry.Version}");
         var store = _model.WeightStore ?? throw new InvalidOperationException("the model has no stored weights to check the LoRA against");
         lora.ValidateAgainst(store);
         var engine = _model.Generator!.Batch!.Engine;
         // In a device turn: the batch thread steps only between turns, so it never sees the list half changed.
         var device = ModelHost.DeviceTurns.Run(() => engine.LoadLora(lora.Name, lora.Targets, 1.0));
+        ServerStats.Current?.AdapterLoaded(System.Diagnostics.Stopwatch.GetTimestamp() - started);
         _loadedEver++;
         return new Loaded(entry, device);
     }

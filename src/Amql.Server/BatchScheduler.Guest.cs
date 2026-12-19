@@ -27,7 +27,7 @@ internal sealed partial class BatchScheduler
     private readonly SemaphoreSlim _iteration = new(1, 1);
     private readonly object _turns = new();
     private int _guestsWaiting;
-    private long _guestTurns, _iterations;
+    private long _guestTurns, _iterations, _trainingTicks;
     private volatile bool _busy;
     private List<Job>? _running;   // the batch loop's active replies, read by a guest only while it holds the iteration lock
 
@@ -45,8 +45,17 @@ internal sealed partial class BatchScheduler
     /// </summary>
     internal void GuestTurn(Action work, double share = 1.0) => Guest(() => Device(() =>
     {
-        work();
-        return 0;
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            work();
+            return 0;
+        }
+        finally
+        {
+            // The iteration lock also covers admission and release on the scheduler thread.
+            _trainingTicks += System.Diagnostics.Stopwatch.GetTimestamp() - start;
+        }
     }), share);
 
     /// <summary>

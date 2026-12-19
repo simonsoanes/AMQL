@@ -1624,6 +1624,7 @@ public static partial class ServerApp
         List<JsonElement>? tools, int maxTokens, string? effort, JsonFormat? format, string? affinity)
     {
         var generator = model.Generator!;
+        long preparationStart = System.Diagnostics.Stopwatch.GetTimestamp();
         // What the reply is contrasted against, marked on the request's own messages before anything moves them.
         ContrastRequest? contrast;
         try
@@ -1820,6 +1821,10 @@ public static partial class ServerApp
                 Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
                 Lora = dynamic?.Lora,
             };
+            if (ServerStats.Current is { } trace)
+            {
+                trace.PreparationMs = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(preparationStart).TotalMilliseconds, 3);
+            }
             return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic);
         }
         catch

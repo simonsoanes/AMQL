@@ -231,6 +231,41 @@ public sealed class RequestTrace
 
     public void GenerateStarted() => _generateStartSeconds ??= _clock.Elapsed.TotalSeconds;
 
+    private long _indexTicks, _verifyTicks, _trainingTicks, _loadTicks;
+    private int _indexed, _indexReused, _drafted, _accepted;
+    internal double? PreparationMs { get; set; }
+
+    internal void Indexed(int reused, int added, long ticks)
+    {
+        _indexTicks += ticks;
+        _indexReused += reused;
+        _indexed += added;
+    }
+
+    internal void Verified(int drafted, int accepted, long ticks)
+    {
+        _drafted += drafted;
+        _accepted += accepted;
+        _verifyTicks += ticks;
+    }
+
+    internal void Training(long ticks) => _trainingTicks += ticks;
+    internal void AdapterLoaded(long ticks) => _loadTicks += ticks;
+    private static double Ms(long ticks) => Math.Round(ticks * 1000.0 / Stopwatch.Frequency, 3);
+
+    internal void AddWorkMetrics(JsonObject metrics)
+    {
+        metrics["prompt_prepare_ms"] = PreparationMs;
+        metrics["adapter_load_ms"] = Ms(_loadTicks);
+        metrics["copy_index_ms"] = Ms(_indexTicks);
+        metrics["copy_index_reused_tokens"] = _indexReused;
+        metrics["copy_index_added_tokens"] = _indexed;
+        metrics["drafted_tokens"] = _drafted;
+        metrics["accepted_drafts"] = _accepted;
+        metrics["verify_ms"] = Ms(_verifyTicks);
+        metrics["training_overlap_ms"] = Ms(_trainingTicks);
+    }
+
     private double? _queued, _queueSeconds;
     internal string? CacheGeneration { get; private set; }
     internal void Queued() => _queued = _clock.Elapsed.TotalSeconds;
@@ -322,7 +357,7 @@ public sealed class RequestTrace
         int tokens = FinishedUtc is null ? Math.Max(CompletionTokens, _streamed) : CompletionTokens;
         double? decodeTps = DecodeTps();
         double? prefillTps = PrefillTps();
-        return new JsonObject
+        var metrics = new JsonObject
         {
             ["id"] = Id,
             ["method"] = Method,
@@ -344,5 +379,7 @@ public sealed class RequestTrace
             ["cached_tokens"] = CachedTokens,
             ["finish_reason"] = FinishReason,
         };
+        AddWorkMetrics(metrics);
+        return metrics;
     }
 }
