@@ -96,6 +96,9 @@ public sealed class RealtimeSession
         public string? Text { get; set; }
         public bool Audio { get; init; }
         public long? CommittedAt { get; init; }   // Stopwatch timestamp, for latency
+
+        /// <summary>The user's audio as a WAV file, kept for a chat model that hears it itself (null: not kept).</summary>
+        public byte[]? Heard { get; set; }
     }
 
     /// <summary>A message for the client; one tagged with a reply is dropped once that reply is cancelled.</summary>
@@ -422,6 +425,30 @@ public sealed class RealtimeSession
         Send(Event(beta ? "transcription_session.updated" : "session.updated", new JsonObject { ["session"] = Describe(c, beta) }));
     }
 
+    /// <summary>The chat model of a realtime session, or null when there is none to choose yet.</summary>
+    private static string? ChatModel(IRealtimeBackend backend, RealtimeConfig c)
+    {
+        try
+        {
+            return c.Type == "realtime" ? backend.Choose(c.Model, Capability.Chat) : null;
+        }
+        catch (ApiException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary><paramref name="name"/> when it is one of the session's chat model's own voices (case as the model
+    /// spells it), else null.</summary>
+    private static string? OwnVoice(IRealtimeBackend backend, RealtimeConfig c, string name) =>
+        ChatModel(backend, c) is { } chat ? backend.OwnVoices(chat).FirstOrDefault(v => v.Equals(name, StringComparison.OrdinalIgnoreCase)) : null;
+
+    /// <summary>Whether a reply is said by the chat model itself: it has voices of its own, no speech model was
+    /// named, and the voice (if set) is one of its own. Otherwise the session's speech model says it.</summary>
+    private static bool SpeaksItself(IRealtimeBackend backend, RealtimeConfig c, string chat) =>
+        c.SpeechModel is null && backend.OwnVoices(chat) is { Count: > 0 } own &&
+        (c.Voice is null || own.Contains(c.Voice, StringComparer.OrdinalIgnoreCase));
+
     /// <summary>A config with a session object's fields applied (GA and beta names); nothing changes on an error.</summary>
     public static RealtimeConfig Apply(RealtimeConfig c, JsonElement s, bool beta, IRealtimeBackend backend)
     {
@@ -508,7 +535,7 @@ public sealed class RealtimeSession
             {
                 throw new ApiException(400, "a voice is a name, or {\"id\": name}", param: "session.audio.output.voice");
             }
-            c = c with { Voice = backend.Voice(name).Name };
+            c = c with { Voice = OwnVoice(backend, c, name) ?? backend.Voice(name).Name };
         }
         if ((Str(output, "model") ?? Str(s, "speech_model")) is { } speech)
         {
@@ -754,7 +781,23 @@ public sealed class RealtimeSession
         }
         Send(Event("input_audio_buffer.committed", new JsonObject { ["previous_item_id"] = previous, ["item_id"] = itemId }));
         Send(Event("conversation.item.added", new JsonObject { ["previous_item_id"] = previous, ["item"] = ItemJson(item, "in_progress") }));
-        Enqueue(() => Hear(item, samples, c));
+        // A chat model that hears takes the audio itself; it is transcribed too only when the session names a recogniser.
+        if (c.Type == "realtime" && ChatModel(_backend, c) is { } chat && _backend.Hears(chat))
+        {
+            item.Heard = AudioFile.WriteWav(samples, c.InputRate, 1);
+            if (c.TranscriptionModel is not null)
+            {
+                Enqueue(() => Hear(item, samples, c));
+            }
+            else
+            {
+                Send(Event("conversation.item.done", new JsonObject { ["item"] = ItemJson(item, "completed") }));
+            }
+        }
+        else
+        {
+            Enqueue(() => Hear(item, samples, c));
+        }
         if (respond)
         {
             Enqueue(() => Respond(c, item));
@@ -885,6 +928,11 @@ public sealed class RealtimeSession
         {
             foreach (var item in _items)
             {
+                if (item.Heard is { } heard && item != reply)
+                {
+                    messages.Add(new ChatMessage(item.Role, "") { Parts = [new ChatPart(null) { Audio = heard }] });
+                    continue;
+                }
                 if (item == reply || string.IsNullOrWhiteSpace(item.Text))
                 {
                     continue;
@@ -930,6 +978,7 @@ public sealed class RealtimeSession
 
         string chat, speech = "";
         Voice? voice = null;
+        string? ownVoice = null;
         try
         {
             if (interrupted)
@@ -941,7 +990,11 @@ public sealed class RealtimeSession
                 }
             }
             chat = _backend.Choose(c.Model, Capability.Chat);
-            if (c.Audio)
+            if (c.Audio && SpeaksItself(_backend, c, chat))
+            {
+                ownVoice = c.Voice ?? _backend.OwnVoices(chat)[0];
+            }
+            else if (c.Audio)
             {
                 speech = _backend.Choose(c.SpeechModel, Capability.Speech);
                 voice = _backend.Voice(c.Voice ?? throw new ApiException(400,
@@ -986,10 +1039,52 @@ public sealed class RealtimeSession
         var sentences = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         var cutter = new SentenceCutter();
         Exception? failure = null;
+        void SendAudio(float[] samples, int rate)
+        {
+            if (cancel.IsCancellationRequested || samples.Length == 0)
+            {
+                return;
+            }
+            var pcm = rate == OutputRate ? samples : Resampler.Resample(samples, rate, OutputRate);
+            var bytes = new byte[pcm.Length * 2];
+            AudioFile.Pcm16(pcm, bytes);
+            if (firstAudio < 0)
+            {
+                firstAudio = clock.Elapsed.TotalMilliseconds;
+                if (after?.CommittedAt is { } committed)
+                {
+                    ServerApp.Log($"realtime: first reply audio {Stopwatch.GetElapsedTime(committed).TotalMilliseconds:F0} ms after the commit " +
+                        $"({firstText:F0} ms to the first text, {firstAudio:F0} ms to the first audio from the reply's start)");
+                }
+            }
+            Send(Delta("response.output_audio.delta", Convert.ToBase64String(bytes)), responseId);
+        }
         var replying = Task.Run(async () =>
         {
             try
             {
+                if (ownVoice is not null)
+                {
+                    // The model says its reply itself, once it is written: the transcript goes as it is written.
+                    await _backend.ReplySpoken(chat, Messages(c, item), new RealtimeReplyOptions(c.MaxOutputTokens, c.Temperature), ownVoice, delta =>
+                    {
+                        if (cancel.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        if (firstText < 0)
+                        {
+                            firstText = clock.Elapsed.TotalMilliseconds;
+                        }
+                        lock (written)
+                        {
+                            written.Append(delta);
+                            said.Append(delta);
+                        }
+                        Send(Delta("response.output_audio_transcript.delta", delta), responseId);
+                    }, SendAudio, cancel.Token);
+                    return;
+                }
                 await _backend.Reply(chat, Messages(c, item), new RealtimeReplyOptions(c.MaxOutputTokens, c.Temperature), delta =>
                 {
                     if (cancel.IsCancellationRequested)
@@ -1043,26 +1138,7 @@ public sealed class RealtimeSession
                     string piece = (said.Length > 0 ? " " : "") + sentence;
                     said.Append(piece);
                     Send(Delta("response.output_audio_transcript.delta", piece), responseId);
-                    var speaking = _backend.Speak(speech, voice!, sentence, null, (samples, rate) =>
-                    {
-                        if (cancel.IsCancellationRequested || samples.Length == 0)
-                        {
-                            return;
-                        }
-                        var pcm = rate == OutputRate ? samples : Resampler.Resample(samples, rate, OutputRate);
-                        var bytes = new byte[pcm.Length * 2];
-                        AudioFile.Pcm16(pcm, bytes);
-                        if (firstAudio < 0)
-                        {
-                            firstAudio = clock.Elapsed.TotalMilliseconds;
-                            if (after?.CommittedAt is { } committed)
-                            {
-                                ServerApp.Log($"realtime: first reply audio {Stopwatch.GetElapsedTime(committed).TotalMilliseconds:F0} ms after the commit " +
-                                    $"({firstText:F0} ms to the first text, {firstAudio:F0} ms to the first audio from the reply's start)");
-                            }
-                        }
-                        Send(Delta("response.output_audio.delta", Convert.ToBase64String(bytes)), responseId);
-                    }, cancel.Token);
+                    var speaking = _backend.Speak(speech, voice!, sentence, null, SendAudio, cancel.Token);
                     // A cancelled reply ends now: the speech model stops at its next frame on its own time,
                     // still holding its gate, and nothing more it makes is sent.
                     _ = speaking.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);

@@ -524,6 +524,14 @@ public static partial class ServerApp
         {
             yield return "speech";
         }
+        if (c.HasFlag(Capability.SpokenReplies))
+        {
+            yield return "spoken_replies";
+        }
+        if (c.HasFlag(Capability.Hearing))
+        {
+            yield return "audio_input";
+        }
     }
 
     // ── routing ──────────────────────────────────────────────────────────
@@ -1782,6 +1790,7 @@ public static partial class ServerApp
 
             int[] prompt;
             IReadOnlyList<PromptImage>? images;
+            IReadOnlyList<PromptAudio>? clips;
             bool thinkOpened;
             bool rendersThinking = thinking;
             try
@@ -1792,14 +1801,14 @@ public static partial class ServerApp
                 // Where there is no switch, the prompt or the model may open a block all the same.
                 thinking |= thinkOpened || (format is null && forced is null && !generator.Thinks && generator.Dialect.ThinkOpen is not null);
                 var pictures = messages.SelectMany(m => m.Parts ?? []).Where(x => x.Text is null).ToList();
-                if (pictures.Count > 0 && generator.Vision is null)
+                if (pictures.Any(x => x.Audio is null) && generator.Vision is null)
                 {
                     throw new ApiException(400, $"model '{model.Id}' does not read images", param: "messages");
                 }
-                (prompt, images) = generator.EncodeWithImages(rendered + prefill, pictures);
+                (prompt, images, clips) = generator.EncodeWithMedia(rendered + prefill, pictures);
                 dynamic?.Measured(prompt.Length, () => generator.EncodeWithImages(generator.Template.Apply(messages, rendersThinking, tools, variables), []).Item1.Length);
             }
-            catch (Exception e) when (e is ChatTemplateException or ImageException or ArgumentException)
+            catch (Exception e) when (e is ChatTemplateException or ImageException or ArgumentException or Amql.Inference.Audio.AudioException)
             {
                 throw new ApiException(400, e.Message, param: "messages");
             }
@@ -1810,7 +1819,7 @@ public static partial class ServerApp
             string recent = string.Join("\n", since.Where(m => m.Role is "user" or "tool").Select(m => m.Content));
             var p = Sampling(body, maxTokens, settings, model.Defaults) with
             {
-                Forced = forced, Thinking = thinking, ThinkOpened = thinkOpened, Images = images, Json = format?.Schema, Tools = tools,
+                Forced = forced, Thinking = thinking, ThinkOpened = thinkOpened, Images = images, Audio = clips, Json = format?.Schema, Tools = tools,
                 Recent = string.Join("\n", since.Where(m => m.Role == "user").Select(m => m.Content)),
                 RecentResults = string.Join("\n", since.Where(m => m.Role == "tool").Select(m => m.Content)),
                 Task = lastUser >= 0 ? messages[lastUser].Content : null,

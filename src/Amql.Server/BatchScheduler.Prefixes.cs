@@ -109,9 +109,9 @@ internal sealed partial class BatchScheduler
         {
             return;
         }
-        if (job.Run.Images.Any(i => i.Start < boundary))
+        if (job.Run.Images.Any(i => i.Start < boundary) || job.Run.Audio.Any(a => a.Start < boundary))
         {
-            return;   // an image in the system block: its state is not kept
+            return;   // an image or a clip in the system block: its state is not kept
         }
         string hash = store.HashOf(prompt.AsSpan(0, boundary));
         store.Sight(hash);

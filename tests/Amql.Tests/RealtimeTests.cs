@@ -36,6 +36,7 @@ public sealed class RealtimeTests : IClassFixture<RealtimeTests.Host>
         public int FrameDelayMs = 5;
         public readonly List<IReadOnlyList<ChatMessage>> Asked = new();
         public int Spoken;   // frames
+        public readonly List<string> OwnVoicesUsed = new();
     }
 
     public sealed class Host : IAsyncLifetime
@@ -83,7 +84,33 @@ public sealed class RealtimeTests : IClassFixture<RealtimeTests.Host>
         private static readonly Dictionary<string, Capability> Known = new()
         {
             ["asr"] = Capability.Transcription, ["tts"] = Capability.Speech, ["chat"] = Capability.Chat,
+            ["omni"] = Capability.Chat,
         };
+
+        public bool Hears(string model) => model == "omni";
+
+        public IReadOnlyList<string> OwnVoices(string model) => model == "omni" ? ["Anna", "Ben"] : [];
+
+        public async Task<string> ReplySpoken(string model, IReadOnlyList<ChatMessage> messages, RealtimeReplyOptions options, string voice,
+            Action<string> onText, Action<float[], int> onAudio, CancellationToken cancel)
+        {
+            Assert.Equal("omni", model);
+            lock (script.Asked)
+            {
+                script.Asked.Add(messages);
+                script.OwnVoicesUsed.Add(voice);
+            }
+            string text = string.Concat(script.Sentences);
+            onText(text);
+            for (int f = 0; f < script.FramesPerSentence; f++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                await Task.Delay(script.FrameDelayMs, CancellationToken.None);
+                onAudio(Enumerable.Range(0, 1920).Select(i => 0.1f * MathF.Sin(i * 0.1f)).ToArray(), 24000);
+                Interlocked.Increment(ref script.Spoken);
+            }
+            return text;
+        }
 
         public string Choose(string? name, Capability need)
         {
@@ -117,7 +144,7 @@ public sealed class RealtimeTests : IClassFixture<RealtimeTests.Host>
         public async Task<string> Reply(string model, IReadOnlyList<ChatMessage> messages, RealtimeReplyOptions options,
             Action<string> onText, CancellationToken cancel)
         {
-            if (model != "chat")
+            if (model is not ("chat" or "omni"))
             {
                 return await real.Reply(model, messages, options, onText, cancel);
             }
@@ -301,6 +328,55 @@ public sealed class RealtimeTests : IClassFixture<RealtimeTests.Host>
          "audio":{"input":{"transcription":{"model":"asr"},"turn_detection":null},
                   "output":{"voice":"alias-voice","model":"tts"}}}}
         """;
+
+    // ── a chat model that hears and speaks itself ───────────────────────
+
+    [Fact]
+    public async Task A_Model_That_Hears_Takes_The_Audio_And_Speaks_In_Its_Own_Voice()
+    {
+        await using var c = await Connect("model=omni");
+        await c.Send("""
+            {"type":"session.update","session":{"type":"realtime","model":"omni",
+             "audio":{"input":{"turn_detection":null},"output":{"voice":"ben"}}}}
+            """);
+        var updated = (await c.Until("session.updated"))[^1];
+        Assert.Equal("Ben", updated["session"]!["audio"]!["output"]!["voice"]!.GetValue<string>());
+        await Speak(c, 500, 0.3f);
+        await c.Send("""{"type":"input_audio_buffer.commit"}""");
+        await c.Send("""{"type":"response.create"}""");
+        var events = await c.Until("response.done");
+        // No recogniser was named: the audio was not transcribed, it went to the model as a clip.
+        Assert.DoesNotContain(events, e => Type(e).StartsWith("conversation.item.input_audio_transcription", StringComparison.Ordinal));
+        var asked = _h.Script.Asked.Single();
+        var clip = asked.Single(m => m.Role == "user").Parts!.Single().Audio!;
+        Assert.Equal(24000 / 2, AudioFile.Read(clip).Frames);
+        Assert.Equal(["Ben"], _h.Script.OwnVoicesUsed);
+        Assert.Equal(3, events.Count(e => Type(e) == "response.output_audio.delta"));
+        Assert.Equal(string.Concat(_h.Script.Sentences), string.Concat(events.Where(e => Type(e) == "response.output_audio_transcript.delta")
+            .Select(e => e["delta"]!.GetValue<string>())));
+        Assert.Equal("completed", events[^1]["response"]!["status"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_Model_That_Hears_Can_Reply_Through_The_Speech_Model()
+    {
+        await using var c = await Connect("model=omni");
+        await c.Send("""
+            {"type":"session.update","session":{"type":"realtime","model":"omni",
+             "audio":{"input":{"transcription":{"model":"asr"},"turn_detection":null},"output":{"voice":"alias-voice","model":"tts"}}}}
+            """);
+        await c.Until("session.updated");
+        await Speak(c, 500, 0.3f);
+        await c.Send("""{"type":"input_audio_buffer.commit"}""");
+        await c.Send("""{"type":"response.create"}""");
+        var events = await c.Until("response.done");
+        // A recogniser was named, so the clip is transcribed too; the model still hears the clip itself.
+        Assert.Contains(events, e => Type(e) == "conversation.item.input_audio_transcription.completed");
+        Assert.NotNull(_h.Script.Asked.Single().Single(m => m.Role == "user").Parts!.Single().Audio);
+        Assert.Empty(_h.Script.OwnVoicesUsed);
+        Assert.Equal(_h.Script.Sentences.Length * _h.Script.FramesPerSentence, events.Count(e => Type(e) == "response.output_audio.delta"));
+        Assert.Equal("completed", events[^1]["response"]!["status"]!.GetValue<string>());
+    }
 
     // ── transcription sessions ──────────────────────────────────────────
 
@@ -634,9 +710,9 @@ public sealed class RealtimeTests : IClassFixture<RealtimeTests.Host>
         Assert.Equal("audio_not_supported", body["error"]!["code"]!.GetValue<string>());
         Assert.Contains("does not hear audio", body["error"]!["message"]!.GetValue<string>());
 
-        (status, body) = await Ask("""{"type":"input_audio","input_audio":{"data":"AAAA","format":"mp3"}}""");
+        (status, body) = await Ask("""{"type":"input_audio","input_audio":{"data":"AAAA","format":"aac"}}""");
         Assert.Equal(HttpStatusCode.BadRequest, status);
-        Assert.Contains("mp3", body["error"]!["message"]!.GetValue<string>());
+        Assert.Contains("aac", body["error"]!["message"]!.GetValue<string>());
         (status, body) = await Ask("""{"type":"input_audio","input_audio":{"data":"not base64!","format":"wav"}}""");
         Assert.Equal(HttpStatusCode.BadRequest, status);
         (status, _) = await Ask("""{"type":"input_audio","input_audio":{"data":"AAAAAAAA","format":"wav"}}""");

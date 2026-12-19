@@ -22,6 +22,12 @@ public enum Capability
     Classification = 8,
     Transcription = 16,
     Speech = 32,
+
+    /// <summary>Chat replies said in the model's own voice (a speech generator beside it).</summary>
+    SpokenReplies = 64,
+
+    /// <summary>Audio in chat: the model hears clips itself (an audio encoder on its chat path).</summary>
+    Hearing = 128,
 }
 
 /// <summary>
@@ -444,12 +450,19 @@ public sealed partial class ModelHost : IDisposable
             {
                 notes.Add($"images are not read: {noVision}");
             }
+            if (sessions is null && Amql.Inference.Audio.AudioPlan.Build(container, out _) is { Transcription: null } hearing)
+            {
+                notes.Add(generator.UseAudio(hearing, store)
+                    ? $"audio: clips in chat ({hearing.FrontEnd.SampleRate} Hz)"
+                    : "audio is not heard: the audio encoder runs on the GPU engine's batches");
+            }
+            var voice = LoadVoice(container, store, Session, sessions is not null, notes);
             notes.Add(generator.RendersTools ? "tools: calls are read as the chat template writes them"
                 : $"no tools: {template.Dialect.CallsRefusal ?? "the chat template does not render tools or their results"}");
             notes.Add(generator.BatchRefusal is null
                 ? $"continuous batching: up to {generator.Concurrency} requests generate together on the GPU"
                 : $"one request at a time: {generator.BatchRefusal}");
-            return new ModelHost(id, path, container, store, null, generator, null, null, notes) { _loras = loras };
+            return new ModelHost(id, path, container, store, null, generator, null, null, notes) { _loras = loras, Voice = voice, Hears = generator.Hearing is not null };
         }
         catch
         {
@@ -569,6 +582,7 @@ public sealed partial class ModelHost : IDisposable
         Free(() => Embedder?.Dispose());
         Free(() => Recognizer?.Dispose());
         Free(() => Synthesizer?.Dispose());
+        Free(() => Voice?.Dispose());
         Free(() => (Decisions as IDisposable)?.Dispose());
         if (Generator?.Live is { } live)
         {
@@ -780,6 +794,13 @@ public sealed record GenerationParams(
     /// <summary>The prompt's images, where they stand in it.</summary>
     public IReadOnlyList<PromptImage>? Images { get; init; }
 
+    /// <summary>The prompt's audio clips, where they stand in it.</summary>
+    public IReadOnlyList<PromptAudio>? Audio { get; init; }
+
+    /// <summary>The residual entering one layer at some of the prompt's positions, kept as the prompt is read
+    /// (for a speech generator that reads the model's state part way up). The prompt is read whole for it.</summary>
+    public ResidualCapture? Residual { get; init; }
+
     /// <summary>N-gram packs blended into the logits outside thinking (null: none).</summary>
     public Amql.Inference.NGram.NGramPrior? NGram { get; init; }
 
@@ -817,6 +838,69 @@ public sealed class ServedImage(PreparedImage image)
 
 /// <summary>An image's place in a prompt.</summary>
 public sealed record PromptImage(int Start, ServedImage Image);
+
+/// <summary>An audio clip as the tower heard it: its rows, which take the place of its placeholder's.</summary>
+public sealed class ServedAudio(float[] features, int rows)
+{
+    public float[] Features { get; } = features;
+    public int Rows { get; } = rows;
+}
+
+/// <summary>An audio clip's place in a prompt.</summary>
+public sealed record PromptAudio(int Start, ServedAudio Clip);
+
+/// <summary>The residual entering layer <see cref="Layer"/> at the prompt positions <paramref name="wanted"/>
+/// picks, filled in as the prompt is read (<see cref="GenerationParams.Residual"/>).</summary>
+public sealed class ResidualCapture(int layer, Func<int, bool> wanted)
+{
+    public int Layer => layer;
+
+    /// <summary>The rows kept, by prompt position.</summary>
+    public Dictionary<int, float[]> Rows { get; } = new();
+
+    internal void Take(int start, float[] rows, int width)
+    {
+        for (int r = 0; r < rows.Length / width; r++)
+        {
+            if (wanted(start + r))
+            {
+                Rows[start + r] = rows.AsSpan(r * width, width).ToArray();
+            }
+        }
+    }
+}
+
+/// <summary>The audio clips lately sent, by file, so that a conversation about a clip hears it once.</summary>
+public sealed class AudioCache
+{
+    private const int Most = 16;
+
+    private readonly Dictionary<string, (ServedAudio Clip, long Used)> _clips = new(StringComparer.Ordinal);
+    private long _clock;
+
+    public ServedAudio Get(byte[] file, Func<byte[], ServedAudio> hear)
+    {
+        string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file));
+        lock (_clips)
+        {
+            if (_clips.TryGetValue(key, out var known))
+            {
+                _clips[key] = (known.Clip, ++_clock);
+                return known.Clip;
+            }
+        }
+        var clip = hear(file);
+        lock (_clips)
+        {
+            if (_clips.Count >= Most)
+            {
+                _clips.Remove(_clips.MinBy(p => p.Value.Used).Key);
+            }
+            _clips[key] = (clip, ++_clock);
+        }
+        return clip;
+    }
+}
 
 /// <summary>The images lately sent, by file and token limit, so that a conversation about a picture reads it once.</summary>
 public sealed class ImageCache
@@ -1231,6 +1315,23 @@ public sealed class TextGenerator : IDisposable
 
     internal ImageCache Images { get; } = new();
 
+    /// <summary>How the model hears audio in a chat, when it does.</summary>
+    public Amql.Inference.Audio.AudioPlan? Hearing { get; private set; }
+
+    internal AudioCache Clips { get; } = new();
+
+    /// <summary>Lets requests carry audio clips: the container's audio encoder runs on the GPU engine.</summary>
+    internal bool UseAudio(Amql.Inference.Audio.AudioPlan plan, OperandStore store)
+    {
+        if (_batch is null)
+        {
+            return false;
+        }
+        _batch.UseAudio(plan, store);
+        Hearing = plan;
+        return true;
+    }
+
     /// <summary>Lets requests carry images: the container's tower runs on the GPU engine.</summary>
     internal bool UseVision(VisionPlan plan, OperandStore store)
     {
@@ -1247,21 +1348,43 @@ public sealed class TextGenerator : IDisposable
     /// <summary>A rendered prompt as tokens, each image's mark replaced by the tokens it takes.</summary>
     internal (int[] Prompt, IReadOnlyList<PromptImage>? Images) EncodeWithImages(string rendered, IReadOnlyList<ChatPart> images)
     {
+        var (prompt, placed, _) = EncodeWithMedia(rendered, images);
+        return (prompt, placed);
+    }
+
+    /// <summary>A rendered prompt as tokens, each image's and each audio clip's mark replaced by the rows it takes.</summary>
+    internal (int[] Prompt, IReadOnlyList<PromptImage>? Images, IReadOnlyList<PromptAudio>? Audio) EncodeWithMedia(string rendered, IReadOnlyList<ChatPart> media)
+    {
         var ids = Tokenizer.EncodeToIds(rendered);
-        if (images.Count == 0)
+        if (media.Count == 0)
         {
-            return (ids.ToArray(), null);
+            return (ids.ToArray(), null, null);
         }
-        var vision = Vision!;
-        if (ids.Count(i => i == vision.ImageToken) != images.Count)
+        var images = media.Where(m => m.Audio is null).ToList();
+        var clips = media.Where(m => m.Audio is not null).ToList();
+        var vision = Vision;
+        var hearing = Hearing;
+        if (images.Count > 0 && (vision is null || ids.Count(i => i == vision.ImageToken) != images.Count))
         {
             throw new ArgumentException("the text of a message holds the mark that stands for an image");
         }
-        var prompt = new List<int>(ids.Count + images.Count * vision.SoftTokens);
+        if (clips.Count > 0 && (hearing is null || ids.Count(i => i == hearing.Token) != clips.Count))
+        {
+            throw new ArgumentException("the text of a message holds the mark that stands for audio");
+        }
+        var prompt = new List<int>(ids.Count + images.Count * (vision?.SoftTokens ?? 0));
         var placed = new List<PromptImage>();
+        var heard = new List<PromptAudio>();
         foreach (int id in ids)
         {
-            if (id != vision.ImageToken)
+            if (hearing is not null && clips.Count > 0 && id == hearing.Token)
+            {
+                var clip = Clips.Get(clips[heard.Count].Audio!, file => _batch!.Hear(hearing, Amql.Inference.Audio.AudioFile.Read(file)));
+                heard.Add(new PromptAudio(prompt.Count, clip));
+                prompt.AddRange(Amql.Inference.Audio.AudioPlan.Ids(clip.Features, clip.Rows));
+                continue;
+            }
+            if (vision is null || images.Count == 0 || id != vision.ImageToken)
             {
                 prompt.Add(id);
                 continue;
@@ -1276,7 +1399,7 @@ public sealed class TextGenerator : IDisposable
             placed.Add(new PromptImage(prompt.Count + (vision.BeginToken >= 0 ? 1 : 0), image));
             vision.Expand(prompt, image.Image);
         }
-        return (prompt.ToArray(), placed);
+        return (prompt.ToArray(), placed.Count > 0 ? placed : null, heard.Count > 0 ? heard : null);
     }
 
     /// <summary>Why requests are not batched, when they are not.</summary>
@@ -1600,6 +1723,12 @@ internal sealed partial class GenerationRun
 
     /// <summary>The prompt's images.</summary>
     public IReadOnlyList<PromptImage> Images => _p.Images ?? [];
+
+    /// <summary>The prompt's audio clips.</summary>
+    public IReadOnlyList<PromptAudio> Audio => _p.Audio ?? [];
+
+    /// <summary>What of the model's state the prompt's read keeps (null: nothing).</summary>
+    public ResidualCapture? Residual => _p.Residual;
 
     /// <summary>The finished reply, once <see cref="Next"/> has returned null.</summary>
     public GenerationResult? Result { get; private set; }
@@ -2733,6 +2862,21 @@ internal sealed partial class BatchScheduler : IDisposable
         _log?.Invoke("weights replaced in place: kept prompt states dropped");
     }
 
+    /// <summary>Gives the engine the container's audio encoder.</summary>
+    public void UseAudio(Amql.Inference.Audio.AudioPlan plan, OperandStore store) => Device(() =>
+    {
+        _engine.UseAudio(plan, store);
+        return 0;
+    });
+
+    /// <summary>A clip through the audio encoder, on the device's thread between steps.</summary>
+    public ServedAudio Hear(Amql.Inference.Audio.AudioPlan plan, Amql.Inference.Audio.AudioClip clip)
+    {
+        var samples = plan.Hear(clip);
+        var features = Device(() => _engine.EncodeAudio(samples, out int rows) is var f ? (f, rows) : default);
+        return new ServedAudio(features.f, features.rows);
+    }
+
     /// <summary>Gives the engine the container's vision tower.</summary>
     public void UseVision(VisionPlan plan, OperandStore store) => Device(() =>
     {
@@ -2753,6 +2897,12 @@ internal sealed partial class BatchScheduler : IDisposable
                 : [];
             (spans ??= new()).Add(_visionPlan!.Span(image.Start, image.Image.Image, features));
         }
+        foreach (var clip in run.Audio)
+        {
+            // Audio rows take ordinary positions; the rows already read are not placed again.
+            (spans ??= new()).Add(new ImageSpan(clip.Start, clip.Clip.Rows, clip.Start + clip.Clip.Rows > reused ? clip.Clip.Features : []));
+        }
+        spans?.Sort((a, b) => a.Start.CompareTo(b.Start));
         return spans;
     }
 
@@ -3184,18 +3334,27 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             var seqNow = job.Seq!;
             CaptureBefore(a, active);   // a frequent system block's state, wanted on disk
-            // Up to the mark, save the state there, then the rest of the prompt.
-            if (PrefixReuse && a.Mark > a.Reused)
+            float[] logits;
+            KeepResidual(job.Run.Residual);
+            try
             {
-                Read(job, seqNow, a.Prompt, a.Mark, active);
-                Device(() =>
+                // Up to the mark, save the state there, then the rest of the prompt.
+                if (PrefixReuse && a.Mark > a.Reused)
                 {
-                    _engine.Mark(seqNow);
-                    return 0;
-                });
+                    Read(job, seqNow, a.Prompt, a.Mark, active);
+                    Device(() =>
+                    {
+                        _engine.Mark(seqNow);
+                        return 0;
+                    });
+                }
+                CaptureAt(a);
+                logits = Read(job, seqNow, a.Prompt, a.Prompt.Length, active);
             }
-            CaptureAt(a);
-            var logits = Read(job, seqNow, a.Prompt, a.Prompt.Length, active);
+            finally
+            {
+                KeepResidual(null);
+            }
             Begin(a, logits, active);
         }
         catch (Exception e)
@@ -3203,6 +3362,15 @@ internal sealed partial class BatchScheduler : IDisposable
             Fail(job, e);
         }
     }
+
+    /// <summary>While a prompt is read, hands the engine's residual at the capture's layer to it (null: stops).</summary>
+    private void KeepResidual(ResidualCapture? capture) => Device(() =>
+    {
+        int width = _engine.HiddenWidth;
+        _engine.PrefillResidualLayer = capture?.Layer ?? 0;
+        _engine.PrefillResidualSink = capture is null ? null : (start, rows) => capture.Take(start, rows, width);
+        return 0;
+    });
 
     /// <summary>Several replies that came together: their prompts are read in shared passes
     /// (GpuEngine.PrefillMany), so the experts of a routed model see every prompt's rows at once.
@@ -3218,7 +3386,7 @@ internal sealed partial class BatchScheduler : IDisposable
         var alone = new List<Job>();
         foreach (var job in jobs)
         {
-            if (job.Run.Images.Count > 0 || job.Run.WantsHidden || job.Prefix is { Capture: true })
+            if (job.Run.Images.Count > 0 || job.Run.Audio.Count > 0 || job.Run.WantsHidden || job.Run.Residual is not null || job.Prefix is { Capture: true })
             {
                 alone.Add(job);
             }
@@ -3393,8 +3561,10 @@ internal sealed partial class BatchScheduler : IDisposable
                     }
                 }
                 var lora = job.Run.Lora;
-                var seq = PrefixReuse ? Reusable(prompt, _engine.Extends(plannedLength), lora) : null;
-                if (paged is { } p && lora is null && (seq is null || p.Mark > seq.MarkedAt))
+                // A prompt whose state is kept part way up is read whole: a reused prefix would have none.
+                bool whole = job.Run.Residual is not null;
+                var seq = PrefixReuse && !whole ? Reusable(prompt, _engine.Extends(plannedLength), lora) : null;
+                if (paged is { } p && lora is null && !whole && (seq is null || p.Mark > seq.MarkedAt))
                 {
                     try
                     {
@@ -3435,7 +3605,7 @@ internal sealed partial class BatchScheduler : IDisposable
                         }
                     }
                 }
-                if (!fromDisk && lora is null && RestorePrefix(job, prompt, plannedLength, seq) is { } stored)
+                if (!fromDisk && lora is null && !whole && RestorePrefix(job, prompt, plannedLength, seq) is { } stored)
                 {
                     seq = stored;   // a stored system block that goes further than any kept sequence
                     reused = seq.Position;

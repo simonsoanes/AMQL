@@ -105,7 +105,8 @@ public sealed partial class ModelHost
     private static ModelHost? LoadSynthesizer(string id, string path, Vindex3Container container, OperandStore store, ComponentOpPlan plan,
         HfTokenizer tokenizer, Func<ComponentOpPlan, OperandStore, DecodeSession> session, bool distributed, List<string> notes)
     {
-        if (SpeechPlan.Build(container, store, out _) is not { } speech)
+        // One beside a text model (it reads the text model's state) is that model's voice, not a host of its own.
+        if (SpeechPlan.Build(container, store, out _) is not { Context: null } speech)
         {
             return null;
         }

@@ -34,6 +34,19 @@ public interface IRealtimeBackend
     /// <summary>Says <paramref name="text"/> in a voice, handing mono samples and their rate to <paramref name="onAudio"/>
     /// as they are made; stops at the next frame once <paramref name="cancel"/> is cancelled.</summary>
     Task Speak(string model, Voice voice, string text, string? language, Action<float[], int> onAudio, CancellationToken cancel);
+
+    /// <summary>Whether a chat model hears audio itself (read from its container; no load).</summary>
+    bool Hears(string model) => false;
+
+    /// <summary>The voices a chat model speaks its replies in itself (read from its container; empty: none).</summary>
+    IReadOnlyList<string> OwnVoices(string model) => [];
+
+    /// <summary>A chat reply said in the model's own voice: its text to <paramref name="onText"/> as it is written,
+    /// then its audio to <paramref name="onAudio"/> as it is made; stops at the next token or frame once
+    /// <paramref name="cancel"/> is cancelled.</summary>
+    Task<string> ReplySpoken(string model, IReadOnlyList<ChatMessage> messages, RealtimeReplyOptions options, string voice,
+        Action<string> onText, Action<float[], int> onAudio, CancellationToken cancel) =>
+        throw new ApiException(400, $"model '{model}' does not speak its replies itself", code: "model_not_supported", param: "session.audio.output.model");
 }
 
 /// <summary>How a realtime reply is written: a token limit (null: the model's default) and a temperature (null: its default).</summary>
@@ -108,9 +121,9 @@ public static partial class ServerApp
             throw new ApiException(400, $"{where}: an input_audio part is {{\"input_audio\": {{\"data\": base64, \"format\": \"wav\"}}}}", param: where);
         }
         string format = audio.TryGetProperty("format", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString()! : "wav";
-        if (format is not ("wav" or "flac"))
+        if (format is not ("wav" or "flac" or "mp3"))
         {
-            throw new ApiException(400, $"{where}: audio format '{format}' is not offered: send wav or flac", param: where);
+            throw new ApiException(400, $"{where}: audio format '{format}' is not offered: send wav, flac or mp3", param: where);
         }
         byte[] bytes;
         try
@@ -136,11 +149,11 @@ public static partial class ServerApp
         return new ChatPart(null) { Audio = bytes };
     }
 
-    /// <summary>Refuses audio parts for a model that cannot hear them. A chat model with an audio encoder would take
-    /// them; none is wired to its encoder in the chat path yet, so for now every chat model refuses them, saying which case it is.</summary>
+    /// <summary>Refuses audio parts for a model that cannot hear them: one with no audio encoder, or whose encoder
+    /// is not wired to its chat path (a speech recogniser, a model served across nodes), saying which case it is.</summary>
     private static void RefuseAudio(ModelHost model, IReadOnlyList<ChatMessage> messages)
     {
-        if (!messages.Any(m => m.Parts?.Any(p => p.Audio is not null) == true))
+        if (!messages.Any(m => m.Parts?.Any(p => p.Audio is not null) == true) || model.Generator?.Hearing is not null)
         {
             return;
         }
@@ -152,6 +165,30 @@ public static partial class ServerApp
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> AudioEncoders = new(StringComparer.Ordinal);
+
+    /// <summary>What a container says of a chat model's own hearing and voices, read once per path.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (bool Hears, string[] Voices)> OwnAudio = new(StringComparer.Ordinal);
+
+    private static (bool Hears, string[] Voices) ReadOwnAudio(string path) => OwnAudio.GetOrAdd(path, p =>
+    {
+        try
+        {
+            using var container = Amql.Vindex3.Vindex3Container.Open(p);
+            bool hears = AudioPlan.Build(container, out _) is { Transcription: null };
+            // A speech generator beside the text model (it reads the model's state): its preset voices.
+            var voices = container.Graph?.Components
+                .Select(c => c.Speech)
+                .Where(f => f is { ValueKind: JsonValueKind.Object } x && x.TryGetProperty("context", out _) &&
+                            x.TryGetProperty("prompt", out var pr) && pr.TryGetProperty("speakers", out _))
+                .SelectMany(f => f!.Value.GetProperty("prompt").GetProperty("speakers").EnumerateObject().Select(n => n.Name))
+                .ToArray() ?? [];
+            return (hears, voices);
+        }
+        catch (Exception)
+        {
+            return (false, []);
+        }
+    });
 
     private static bool HasAudioEncoder(string path) => AudioEncoders.GetOrAdd(path, p =>
     {
@@ -239,6 +276,44 @@ public static partial class ServerApp
                 }
             }, cancel, null));
             return reply.Content;
+        }
+
+        public bool Hears(string model) => models.Find(model) is { } m && ReadOwnAudio(m.Spec.Path).Hears;
+
+        public IReadOnlyList<string> OwnVoices(string model) => models.Find(model) is { } m ? ReadOwnAudio(m.Spec.Path).Voices : [];
+
+        public async Task<string> ReplySpoken(string model, IReadOnlyList<ChatMessage> messages, RealtimeReplyOptions options, string voice,
+            Action<string> onText, Action<float[], int> onAudio, CancellationToken cancel)
+        {
+            using var lease = await Lease(model, Capability.SpokenReplies, cancel);
+            var host = lease.Host;
+            var speaker = host.Voice!;
+            var body = new JsonObject { ["model"] = model };
+            if (options.Temperature is { } t)
+            {
+                body["temperature"] = t;
+            }
+            using var doc = JsonDocument.Parse(body.ToJsonString());
+            int maxTokens = options.MaxTokens ?? MaxTokens(host, settings);
+            var turn = Turn(host, doc.RootElement, settings, messages.ToList(), null, maxTokens, "none", null, null);
+            using var dynamicUse = turn.Dynamic;
+            // The prompt's read keeps the model's state where the speech generator reads it.
+            var read = speaker.Capture(turn.Prompt);
+            turn = turn with { Params = turn.Params with { Residual = read } };
+            return await Locked(host, cancel, () =>
+            {
+                var (result, reply) = Run(host, turn, e =>
+                {
+                    if (e is ReplyEvent.Content c)
+                    {
+                        onText(c.Delta);
+                    }
+                }, cancel, null);
+                cancel.ThrowIfCancellationRequested();
+                speaker.Speak(turn.Prompt, read, result.Tokens, voice, speaker.Plan.Sampling with { Seed = Random.Shared.Next() },
+                    a => onAudio(a, speaker.SampleRate), cancel);
+                return reply.Content;
+            });
         }
 
         public async Task Speak(string model, Voice voice, string text, string? language, Action<float[], int> onAudio, CancellationToken cancel)
