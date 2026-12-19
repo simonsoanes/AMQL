@@ -27,6 +27,31 @@ A backup folder holds `amql-manifest.json` beside the files:
 - `files` lists every file with its size and date. It is how a provisioning server knows what to fetch from a plain
   web server, which need not list folders.
 
+## Models built from the Hugging Face Hub
+
+A manifest written by hand may name a Hub model instead of files: give the model an `"hf"` block (a backup never
+writes one).
+
+```json
+{"version": 1, "models": [
+  {"id": "qwen", "path": "qwen3.5-0.8b", "hf": {"repo": "Qwen/Qwen3.5-0.8B"}},
+  {"id": "qwen4", "path": "qwen4-35b-nvfp4", "format": "nvfp4",
+   "hf": {"repo": "owner/name", "revision": "main", "encode_args": [],
+          "quantise": {"format": "nvfp4", "args": ["--rounding", "gptq"]}}}]}
+```
+
+At start, with `amql-cli` (beside the server, `AMQL_CLI` or `PATH`; the Docker image has it):
+
+1. `amql-cli download <repo>` into `.hf/<owner>-<name>` in the provisioning folder (resumable).
+2. `amql-cli encode` into the model's `path`; with `"quantise"`, into `<path>.encoded` instead.
+3. With `"quantise"`, `amql-cli quantise <path>.encoded --out <path> --format <format> <args>` (GPTQ by default,
+   which needs the GPU).
+
+`encode_args` and the quantise `args` are passed to those commands as they are. Each built container gets an
+`.amql-provisioned` file, and a later start skips it. A gated repository needs `HF_TOKEN` in the environment. A step
+that fails stops the start. The other settings (`format`, `think`, …) are `--config` settings as usual: `"format":
+"nvfp4"` alone, without `"quantise"`, also gives a 4-bit model, rounded by the server the first time it loads it.
+
 ## Backup
 
 ```

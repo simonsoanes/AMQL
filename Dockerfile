@@ -42,6 +42,8 @@ WORKDIR /src
 COPY . .
 COPY --from=native /src/native/amql_cuda/bin/libamql_cuda.so native/amql_cuda/bin/
 RUN case "$(uname -m)" in x86_64) rid=linux-x64 ;; aarch64) rid=linux-arm64 ;; *) exit 1 ;; esac \
+ && dotnet publish src/Amql.Cli/Amql.Cli.csproj -c Release -r $rid --self-contained true \
+      -p:PublishSingleFile=false -o /app -nologo \
  && dotnet publish src/Amql.Server/Amql.Server.csproj -c Release -r $rid --self-contained true \
       -p:PublishSingleFile=false -o /app -nologo \
  && rm -f /app/amql_cuda.dll /app/amql_hip.dll \

@@ -291,6 +291,11 @@ public static class Provisioning
         foreach (var m in root["models"] as JsonArray ?? [])
         {
             var o = (JsonObject)m!.DeepClone();
+            if (o["hf"] is JsonObject hf)
+            {
+                await BuildFromHubAsync(hf, folder, SafeRelative(o["path"]?.GetValue<string>()), log, cancel);
+                o.Remove("hf");
+            }
             if (o["wanted"]?.GetValue<bool>() == false)
             {
                 // A model's id, as --config gives it: its "id", else its folder's name.
@@ -308,6 +313,70 @@ public static class Provisioning
             throw new InvalidDataException($"the manifest's server_args may not set {refused}");
         }
         return new Provisioned(serverArgs, config, models.Count, notWanted);
+    }
+
+    /// <summary>The file a container built from the Hub gets once every step has finished: a later start skips it.</summary>
+    public const string BuiltMarker = ".amql-provisioned";
+
+    /// <summary>
+    /// A model the manifest builds from the Hugging Face Hub instead of naming its files (<c>"hf"</c> on a model):
+    /// <code>"hf": {"repo": "owner/name", "revision": "main", "encode_args": [...],
+    ///        "quantise": {"format": "nvfp4", "args": ["--rounding", "gptq"]}}</code>
+    /// downloaded into <c>.hf/</c>, encoded with <c>amql-cli encode</c> and, with <c>"quantise"</c>, rounded with
+    /// <c>amql-cli quantise</c> into the model's <c>path</c> (the plain container then stays beside it as
+    /// <c>&lt;path&gt;.encoded</c>). A gated repository needs <c>HF_TOKEN</c> in the environment. Skipped when the
+    /// container is already built (<see cref="BuiltMarker"/>); a step that fails stops the start.
+    /// </summary>
+    private static async Task BuildFromHubAsync(JsonObject hf, string folder, string rel, Action<string> log, CancellationToken cancel)
+    {
+        string target = Path.Combine(folder, rel.Replace('/', Path.DirectorySeparatorChar));
+        if (File.Exists(Path.Combine(target, BuiltMarker)))
+        {
+            return;
+        }
+        string repo = hf["repo"]?.GetValue<string>() is { Length: > 0 } r && r.Count(c => c == '/') == 1 && !r.Contains("..")
+            ? r : throw new InvalidDataException($"{rel}: \"hf\" needs \"repo\": \"owner/name\"");
+        string? revision = hf["revision"]?.GetValue<string>();
+        List<string> Args(JsonNode? n) => (n as JsonArray ?? []).Select(a => a!.GetValue<string>()).ToList();
+        var quantise = hf["quantise"] ?? hf["quantize"];
+        string cli = TrainingRoutes.FindCli()
+            ?? throw new InvalidOperationException("building a model from the Hub needs amql-cli (beside the server, AMQL_CLI or PATH)");
+
+        string download = Path.Combine(folder, ".hf", repo.Replace('/', '-'));
+        string encoded = quantise is null ? target : target + ".encoded";
+        log($"provision: {rel} from https://huggingface.co/{repo}");
+        await RunAsync(cli, ["download", repo, "--out", download, .. revision is null ? Array.Empty<string>() : ["--revision", revision]], log, cancel);
+        if (!File.Exists(Path.Combine(encoded, BuiltMarker)))
+        {
+            await RunAsync(cli, ["encode", download, "--out", encoded, .. Args(hf["encode_args"])], log, cancel);
+            await File.WriteAllTextAsync(Path.Combine(encoded, BuiltMarker), repo, cancel);
+        }
+        if (quantise is JsonObject q)
+        {
+            string format = q["format"]?.GetValue<string>() ?? "nvfp4";
+            await RunAsync(cli, ["quantise", encoded, "--out", target, "--format", format, .. Args(q["args"])], log, cancel);
+            await File.WriteAllTextAsync(Path.Combine(target, BuiltMarker), repo, cancel);
+        }
+        else if (quantise is not null)
+        {
+            throw new InvalidDataException($"{rel}: \"quantise\" is an object: {{\"format\": \"nvfp4\", \"args\": [...]}}");
+        }
+    }
+
+    private static async Task RunAsync(string cli, IReadOnlyList<string> args, Action<string> log, CancellationToken cancel)
+    {
+        log($"provision: $ amql-cli {string.Join(' ', args)}");
+        var start = new System.Diagnostics.ProcessStartInfo(cli) { UseShellExecute = false };
+        foreach (var a in args)
+        {
+            start.ArgumentList.Add(a);
+        }
+        using var process = System.Diagnostics.Process.Start(start) ?? throw new IOException($"{cli} did not start");
+        await process.WaitForExitAsync(cancel);
+        if (process.ExitCode != 0)
+        {
+            throw new IOException($"amql-cli {args[0]} failed (exit code {process.ExitCode})");
+        }
     }
 
     /// <summary>Downloads to <c>.part</c> beside the target, resuming one already there, a few tries over.</summary>
