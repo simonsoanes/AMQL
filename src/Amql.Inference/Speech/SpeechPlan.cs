@@ -252,6 +252,9 @@ public sealed class SpeechPlan
     /// <summary>Code <paramref name="k"/> + 1's row (k from 0) in the depth module's tables.</summary>
     public ReadOnlySpan<float> CodeRow(int k, int code) => _tables[k].AsSpan(code * Width, Width);
 
+    /// <summary>The depth decoder's code heads (code k + 1 from head k), CodebookSize × Width each, row-major.</summary>
+    public IReadOnlyList<float[]> CodeHeads => _heads;
+
     /// <summary>The logits of code <paramref name="k"/> + 1 from the depth decoder's normed state.</summary>
     public float[] CodeLogits(int k, ReadOnlySpan<float> hidden) => Linear(_heads[k], null, CodebookSize, Width, hidden);
 

@@ -113,7 +113,7 @@ public class SpeechGeneratorCudaTests
         {
             var (rows, trailing) = plan.PromptRows(ids, speaker, run.Language);
             using var main = new GpuRowDecoder(mainSession.DeviceEngine()!);
-            using var depth = new GpuRowDecoder(depthSession.DeviceEngine()!);
+            using var depth = new GpuRowDecoder(depthSession.DeviceEngine()!).UseCodeHeads(plan);
             var frames = new SpeechGenerator(plan, main, depth).Generate(rows, trailing, SpeechSampling.Greedy with { MaxFrames = run.Frames.Length });
             Assert.Equal(run.Frames.Select(f => string.Join(",", f)), frames.Select(f => string.Join(",", f)));
         }

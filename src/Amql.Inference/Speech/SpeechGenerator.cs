@@ -10,6 +10,10 @@ public interface IRowDecoder : IDisposable
 
     /// <summary>Forgets every row fed (a fresh sequence at position 0).</summary>
     void Reset();
+
+    /// <summary>Head <paramref name="k"/> of the plan's code heads over the last row fed, when the decoder holds
+    /// them itself (<see cref="GpuRowDecoder.UseCodeHeads"/>); null for the caller to apply them. Valid until the next call.</summary>
+    float[]? CodeLogits(int k) => null;
 }
 
 /// <summary>The reference's sampling: for the first code, a repetition penalty over the codes said,
@@ -65,7 +69,7 @@ public sealed class CpuRowDecoder(ComponentOpPlan plan, OperandStore store) : IR
 public sealed class GpuRowDecoder : IRowDecoder
 {
     private readonly GpuEngine _engine;
-    private GpuSequence _seq;
+    private readonly GpuSequence _seq;
 
     public GpuRowDecoder(GpuEngine engine)
     {
@@ -88,11 +92,19 @@ public sealed class GpuRowDecoder : IRowDecoder
         return (logits, _engine.HostPrefillHidden().ToArray());
     }
 
-    public void Reset()
+    public void Reset() => _engine.Reset(_seq);
+
+    private bool _heads;
+
+    /// <summary>Puts <paramref name="plan"/>'s code heads on the device, so <see cref="CodeLogits"/> applies them there.</summary>
+    public GpuRowDecoder UseCodeHeads(SpeechPlan plan)
     {
-        _engine.Release(_seq);
-        _seq = _engine.NewSequence();
+        _engine.UseSideHeads(plan.CodeHeads, plan.CodebookSize);
+        _heads = true;
+        return this;
     }
+
+    public float[]? CodeLogits(int k) => _heads ? _engine.PrefillSideHead(k) : null;
 
     public void Dispose() => _engine.Release(_seq);
 }
@@ -141,7 +153,8 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
                 {
                     (_, state) = depth.Feed([plan.CodeRow(k - 1, frame[k]).ToArray()]);
                 }
-                frame[k + 1] = Draw(plan.CodeLogits(k, state), sampling.DepthSample, sampling.DepthTemperature, sampling.DepthTopK, sampling.DepthTopP, random);
+                frame[k + 1] = Draw(depth.CodeLogits(k) ?? plan.CodeLogits(k, state), sampling.DepthSample, sampling.DepthTemperature,
+                    sampling.DepthTopK, sampling.DepthTopP, random);
             }
             frames.Add(frame);
             if (onFrame is not null && !onFrame(frame))
@@ -179,7 +192,7 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
                 {
                     (_, state) = depth.Feed([plan.CodeRow(k - 1, frame[k]).ToArray()]);
                 }
-                var codeLogits = plan.CodeLogits(k, state);
+                var codeLogits = (depth.CodeLogits(k) ?? plan.CodeLogits(k, state)).ToArray();
                 tops.Add(ArgMax(codeLogits));
                 onLogits?.Invoke(codeLogits);
             }
@@ -189,6 +202,49 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
         tops.Add(ArgMax(logits));
         onLogits?.Invoke(logits);
         return tops;
+    }
+
+    /// <summary>The <paramref name="k"/>-th largest of <paramref name="x"/>, ties counted (as a descending sort's
+    /// element k - 1), by selection on a copy.</summary>
+    private static float KthLargest(float[] x, int k)
+    {
+        var a = (float[])x.Clone();
+        int lo = 0, hi = a.Length - 1, want = k - 1;
+        while (lo < hi)
+        {
+            float pivot = a[(lo + hi) >>> 1];
+            int i = lo, j = hi;
+            while (i <= j)
+            {
+                while (a[i] > pivot)
+                {
+                    i++;
+                }
+                while (a[j] < pivot)
+                {
+                    j--;
+                }
+                if (i <= j)
+                {
+                    (a[i], a[j]) = (a[j], a[i]);
+                    i++;
+                    j--;
+                }
+            }
+            if (want <= j)
+            {
+                hi = j;
+            }
+            else if (want >= i)
+            {
+                lo = i;
+            }
+            else
+            {
+                return a[want];
+            }
+        }
+        return a[want];
     }
 
     private static int ArgMax(float[] x)
@@ -239,10 +295,14 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
         {
             return best;
         }
-        var scaled = logits.Select(v => v / temperature).ToArray();
+        var scaled = new float[logits.Length];
+        for (int i = 0; i < scaled.Length; i++)
+        {
+            scaled[i] = logits[i] / temperature;
+        }
         if (topK > 0 && topK < scaled.Length)
         {
-            float kth = scaled.OrderByDescending(v => v).ElementAt(topK - 1);
+            float kth = KthLargest(scaled, topK);
             for (int i = 0; i < scaled.Length; i++)
             {
                 if (scaled[i] < kth)
@@ -251,9 +311,18 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
                 }
             }
         }
-        float max = scaled.Max();
-        var p = scaled.Select(v => float.IsNegativeInfinity(v) ? 0.0 : Math.Exp(v - max)).ToArray();
-        double sum = p.Sum();
+        float max = float.NegativeInfinity;
+        foreach (float v in scaled)
+        {
+            max = Math.Max(max, v);
+        }
+        var p = new double[scaled.Length];
+        double sum = 0;
+        for (int i = 0; i < p.Length; i++)
+        {
+            p[i] = float.IsNegativeInfinity(scaled[i]) ? 0.0 : Math.Exp(scaled[i] - max);
+            sum += p[i];
+        }
         if (topP < 1f)
         {
             var order = Enumerable.Range(0, p.Length).OrderByDescending(i => p[i]).ToArray();
@@ -268,11 +337,12 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
                     break;
                 }
             }
+            sum = 0;
             for (int i = 0; i < p.Length; i++)
             {
                 p[i] = keep[i] ? p[i] : 0;
+                sum += p[i];
             }
-            sum = p.Sum();
         }
         double u = random.NextDouble() * sum;
         for (int i = 0; i < p.Length; i++)

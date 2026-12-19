@@ -222,6 +222,51 @@ public sealed partial class GpuEngine
         sink(seqs[0].Position, host);
     }
 
+    private DeviceMatrix[] _sideHeads = [];
+    private IntPtr _sideLogits;
+    private float[] _sideHost = [];
+
+    /// <summary>Heads of their own beside the engine's (row-major, <paramref name="rows"/> × the hidden width each),
+    /// read from a prefill's kept row by <see cref="PrefillSideHead"/>: a decoder whose next output comes from a
+    /// different head at each step keeps them on the device instead of reading the row back and multiplying on the host.</summary>
+    public void UseSideHeads(IReadOnlyList<float[]> heads, int rows)
+    {
+        if (_sideHeads.Length > 0)
+        {
+            if (_sideHeads.Length != heads.Count || _sideHeads[0].Rows != rows)
+            {
+                throw new InvalidOperationException("other side heads are already on the device");
+            }
+            return;   // a second decoder on the same engine (the same plan's heads)
+        }
+        _sideHeads = heads.Select(h =>
+        {
+            if (h.Length != (long)rows * _hidden)
+            {
+                throw new ArgumentException($"a side head of {h.Length} values, not {rows} x {_hidden}", nameof(heads));
+            }
+            var ptr = Alloc(h.Length * 4L);
+            Upload(ptr, h);
+            return new DeviceMatrix { Ptr = ptr, Type = F32, Rows = rows, Cols = _hidden };
+        }).ToArray();
+        _sideLogits = Alloc(rows * 4L);
+        _sideHost = new float[rows];
+    }
+
+    /// <summary>Side head <paramref name="k"/> (<see cref="UseSideHeads"/>) over the last prefill's kept row
+    /// (<see cref="KeepHidden"/> on); the array is reused by the next call.</summary>
+    public float[] PrefillSideHead(int k)
+    {
+        if (!_prefillKept)
+        {
+            throw new InvalidOperationException("no prefill row was kept");
+        }
+        var head = _sideHeads[k];
+        Linear(head, _keptDevice, _hidden, 1, _sideLogits, head.Rows, IntPtr.Zero, what: "side head");
+        Download(_sideHost, _sideLogits);
+        return _sideHost;
+    }
+
     private void FreeKeptHidden()
     {
         if (_keptHost != IntPtr.Zero)

@@ -182,7 +182,7 @@ public sealed class SpeechSynthesizer : IDisposable
         main.Prefill([0]);
         depth.Prefill([0]);
         _mainRows = new GpuRowDecoder(main.DeviceEngine() ?? throw new InvalidOperationException("speech synthesis needs the device engine"));
-        _depthRows = new GpuRowDecoder(depth.DeviceEngine() ?? throw new InvalidOperationException("speech synthesis needs the device engine"));
+        _depthRows = new GpuRowDecoder(depth.DeviceEngine() ?? throw new InvalidOperationException("speech synthesis needs the device engine")).UseCodeHeads(plan);
     }
 
     public int SampleRate => Codec.SampleRate;

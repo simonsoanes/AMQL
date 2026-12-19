@@ -55,7 +55,7 @@ internal static partial class Program
             mainSession.Prefill([0]);
             depthSession.Prefill([0]);
             main = new GpuRowDecoder(mainSession.DeviceEngine() ?? throw new CliException("speak needs the CUDA engine (or --cpu)"));
-            depth = new GpuRowDecoder(depthSession.DeviceEngine()!);
+            depth = new GpuRowDecoder(depthSession.DeviceEngine()!).UseCodeHeads(plan);
         }
         Console.WriteLine($"loaded in {load.Elapsed.TotalSeconds:F1} s");
         var generator = new SpeechGenerator(plan, main, depth);
