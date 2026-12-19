@@ -52,7 +52,7 @@ $here = $PSScriptRoot
 # The files that go into the library: every .cu on the build lines and the
 # headers they include. Keep in step with build-*.cmd / build-*.sh.
 $Sources = @('amql_cuda.cu', 'amql_depth.cu', 'amql_engine.cu', 'amql_graph.cu', 'amql_hyper.cu',
-             'amql_moe.cu', 'amql_sparse.cu', 'amql_train.cu', 'amql_vision.cu', 'amql_audio.cu', 'amql_memory.cu', 'amql_block_draft.cu', 'amql_lora_train.cu',
+             'amql_moe.cu', 'amql_sparse.cu', 'amql_train.cu', 'amql_vision.cu', 'amql_audio.cu', 'amql_speech.cu', 'amql_memory.cu', 'amql_block_draft.cu', 'amql_lora_train.cu',
              'amql_engine.h', 'amql_gpu.h')
 
 function Get-Sha256Hex([byte[]] $bytes) {

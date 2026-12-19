@@ -126,11 +126,15 @@ public sealed partial class ModelHost
         }
         var speaker = SpeakerEncoderPlan.Build(container, out _);
         var synthesizer = new SpeechSynthesizer(speech, session(plan, store), session(Planner.Plan(container, SpeechPlan.Depth, store), store),
-            new CpuSpeechCodec(codec, store), speaker, store, tokenizer, ContainerKey(path));
+            new GpuSpeechCodec(codec, speaker, store, StreamContext), speaker, store, tokenizer, ContainerKey(path));
         notes.Add($"speech synthesis: /v1/audio/speech ({codec.SampleRate} Hz, {speech.Prompt.Languages.Count} languages named" +
             (speaker is null ? ", no speaker encoder: voices cannot be cloned)" : ")") + "; no chat surface");
         return new ModelHost(id, path, container, store, null, null, null, null, notes) { Synthesizer = synthesizer };
     }
+
+    /// <summary>Frames of left context before each streamed group of frames. The codec's own chunk rule
+    /// (25) leaves audible seams between groups; more context costs little on the device.</summary>
+    public const int StreamContext = 72;
 
     /// <summary>A short key that changes when the container does, for caches derived from it.</summary>
     private static string ContainerKey(string path)
@@ -209,7 +213,8 @@ public sealed class SpeechSynthesizer : IDisposable
             }
             var mono = clip.Mono();
             int most = clip.SampleRate * 30;   // the speaker encoder pools over time; half a minute is plenty
-            row = encoder.Embed(_store, Resampler.Resample(mono.Length > most ? mono[..most] : mono, clip.SampleRate, encoder.FrontEnd.SampleRate));
+            var heard = Resampler.Resample(mono.Length > most ? mono[..most] : mono, clip.SampleRate, encoder.FrontEnd.SampleRate);
+            row = Codec is GpuSpeechCodec { HasSpeaker: true } device ? device.SpeakerEmbedding(heard) : encoder.Embed(_store, heard);
             VoiceStore.Cache(voice, _key, row);
         }
         lock (_speakers)
@@ -307,6 +312,7 @@ public sealed class SpeechSynthesizer : IDisposable
     {
         _mainRows.Dispose();
         _depthRows.Dispose();
+        (Codec as IDisposable)?.Dispose();
         _main.Dispose();
         _depth.Dispose();
     }

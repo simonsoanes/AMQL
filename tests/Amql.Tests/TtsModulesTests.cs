@@ -14,10 +14,10 @@ public class TtsModulesTests
 {
     private static string Fixture => Path.Combine(AppContext.BaseDirectory, "fixtures", "tts-modules-tiny");
 
-    private sealed record Golden(int MelFrames, float[] Mel, float[] Embedding, int Frames, int Codebooks, int[] Codes,
+    internal sealed record Golden(int MelFrames, float[] Mel, float[] Embedding, int Frames, int Codebooks, int[] Codes,
         float[] Quantized, float[] Transformer, float[] Pcm, int ChunkFrames, int LeftContext, float[] PcmChunked);
 
-    private static Golden Read()
+    internal static Golden Read()
     {
         using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Fixture, "golden.json")));
         var r = doc.RootElement;
@@ -28,7 +28,7 @@ public class TtsModulesTests
             I("chunk_frames"), I("left_context"), F("pcm_chunked"));
     }
 
-    private static float[] Clip()
+    internal static float[] Clip()
     {
         var bytes = File.ReadAllBytes(Path.Combine(Fixture, "clip.f32"));
         var samples = new float[bytes.Length / 4];
@@ -43,7 +43,7 @@ public class TtsModulesTests
     }
 
     /// <summary>A container holding the two modules alone, as the import writes them.</summary>
-    private static string Encode(TempDir dir)
+    internal static string Encode(TempDir dir)
     {
         var objects = new List<LogicalObject>();
         var components = new List<Component>();
@@ -66,7 +66,7 @@ public class TtsModulesTests
         return root;
     }
 
-    private static float Worst(float[] a, float[] b)
+    internal static float Worst(float[] a, float[] b)
     {
         Assert.Equal(a.Length, b.Length);
         float worst = 0;

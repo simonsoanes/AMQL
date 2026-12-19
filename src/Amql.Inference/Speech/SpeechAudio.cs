@@ -64,3 +64,36 @@ public sealed class SpeechStream(ISpeechCodec codec, int firstGroup = 3, int gro
         return samples[skip..];
     }
 }
+
+/// <summary>The codec decoder and speaker encoder on a device engine of their own.</summary>
+public sealed class GpuSpeechCodec : ISpeechCodec, IDisposable
+{
+    private readonly GpuEngine _engine;
+    private readonly CodecDecoderPlan _plan;
+
+    /// <param name="leftContext">Frames of context before each streamed group (default: the codec's own chunk rule).</param>
+    public GpuSpeechCodec(CodecDecoderPlan plan, SpeakerEncoderPlan? speaker, OperandStore store, int? leftContext = null)
+    {
+        _engine = GpuEngine.ForSignalPrograms() ?? throw new InvalidOperationException("the codec decoder on the device needs CUDA");
+        _engine.UseSpeechModules(speaker, plan, store);
+        _plan = plan;
+        LeftContext = leftContext ?? plan.LeftContext;
+        HasSpeaker = speaker is not null;
+    }
+
+    public int SampleRate => _plan.SampleRate;
+    public int SamplesPerFrame => _plan.SamplesPerFrame;
+    public int Codebooks => _plan.Codebooks;
+    public int LeftContext { get; }
+    public bool HasSpeaker { get; }
+
+    public float[] Decode(int[] codes, int frames) => _engine.DecodeCodes(codes, frames);
+
+    /// <summary>As the reference decodes a whole utterance: in chunks with left context.</summary>
+    public float[] DecodeChunked(int[] codes, int frames) => _engine.DecodeCodesChunked(codes, frames);
+
+    /// <summary>The speaker row of a recording at the speaker encoder's rate.</summary>
+    public float[] SpeakerEmbedding(float[] samples) => _engine.SpeakerEmbedding(samples);
+
+    public void Dispose() => _engine.Dispose();
+}

@@ -6,7 +6,7 @@
 
 // ── log-mel front end ─────────────────────────────────────────────────────
 // One block per frame: the frame windowed into shared memory (the clip read
-// through a centred, reflected grid of `length` samples, zero past `samples`),
+// through a reflected grid of `length` samples, zero past `samples`),
 // its spectrum by direct DFT against a cos/sin table, then the mel filters and
 // the log. mel is [bins × frames], bin by bin.
 
@@ -19,15 +19,15 @@ __device__ __forceinline__ float audio_sample(const float* clip, int samples, in
 
 __global__ void log_mel_frames_kernel(const float* clip, int samples, int length, int fft, int hop,
     const float* window, const float* cosTab, const float* sinTab, const float* filters, int bins,
-    int frames, float floorV, int natural, int power1, float* mel)
+    int frames, float floorV, int natural, int power1, int start, float specEps, float* mel)
 {
     pdl_enter();
     extern __shared__ float sh[];
     float* frame = sh;                 // [fft]
     float* spec = sh + fft;            // [fft/2 + 1]
-    const int f = blockIdx.x, freqs = fft / 2 + 1, half = fft / 2;
+    const int f = blockIdx.x, freqs = fft / 2 + 1;
     for (int j = threadIdx.x; j < fft; j += blockDim.x)
-        frame[j] = window[j] * audio_sample(clip, samples, length, f * hop - half + j);
+        frame[j] = window[j] * audio_sample(clip, samples, length, f * hop - start + j);
     __syncthreads();
     for (int k = threadIdx.x; k < freqs; k += blockDim.x)
     {
@@ -35,7 +35,7 @@ __global__ void log_mel_frames_kernel(const float* clip, int samples, int length
         const float* s = sinTab + (long long)k * fft;
         double re = 0.0, im = 0.0;
         for (int j = 0; j < fft; j++) { re += (double)(frame[j] * c[j]); im += (double)(frame[j] * s[j]); }
-        double p = re * re + im * im;
+        double p = re * re + im * im + (double)specEps;
         spec[k] = (float)(power1 ? sqrt(p) : p);
     }
     __syncthreads();
@@ -56,7 +56,20 @@ AMQE_EXPORT int amqe_log_mel_frames(Engine* e, const float* clip, int samples, i
     if (frames <= 0) return 0;
     size_t smem = (size_t)(fft + fft / 2 + 1) * sizeof(float);
     launch(log_mel_frames_kernel, frames, 256, smem, e->stream, clip, samples, length, fft, hop, window, cosTab, sinTab,
-        filters, bins, frames, floorV, natural, power1, mel);
+        filters, bins, frames, floorV, natural, power1, fft / 2, 0.f, mel);
+    return ok(cudaGetLastError());
+}
+
+// The same with frame f starting at sample f·hop − start (fft/2 for centred frames,
+// the reflected pad for uncentred ones) and specEps added to re² + im².
+AMQE_EXPORT int amqe_log_mel_frames_at(Engine* e, const float* clip, int samples, int length, int fft, int hop,
+    const float* window, const float* cosTab, const float* sinTab, const float* filters, int bins, int frames,
+    float floorV, int natural, int power1, int start, float specEps, float* mel)
+{ AMQL_BIND_DEVICE();
+    if (frames <= 0) return 0;
+    size_t smem = (size_t)(fft + fft / 2 + 1) * sizeof(float);
+    launch(log_mel_frames_kernel, frames, 256, smem, e->stream, clip, samples, length, fft, hop, window, cosTab, sinTab,
+        filters, bins, frames, floorV, natural, power1, start, specEps, mel);
     return ok(cudaGetLastError());
 }
 
