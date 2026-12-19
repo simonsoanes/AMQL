@@ -4,9 +4,17 @@ using System.Text.RegularExpressions;
 
 namespace Amql.Server;
 
-/// <summary>A named voice: a reference recording, what it says if known, and other names it answers to.</summary>
-public sealed record Voice(string Name, IReadOnlyList<string> Aliases, string? Transcript, string Reference, DateTime Created)
+/// <summary>A named voice: a reference recording, what it says if known, other names it answers to, and the pace it
+/// is spoken at when a request names none (1: as the model says it).</summary>
+public sealed record Voice(string Name, IReadOnlyList<string> Aliases, string? Transcript, string Reference, DateTime Created, double Speed = 1)
 {
+    /// <summary>The paces a voice or a request may ask for.</summary>
+    public const double MinSpeed = 0.25, MaxSpeed = 4;
+
+    public static double CheckSpeed(double speed, string param = "speed") => speed is >= MinSpeed and <= MaxSpeed
+        ? speed
+        : throw new ApiException(400, $"'speed' is {speed}; give {MinSpeed} to {MaxSpeed}", param: param);
+
     public JsonObject ToJson() => new()
     {
         ["id"] = Name,
@@ -14,13 +22,14 @@ public sealed record Voice(string Name, IReadOnlyList<string> Aliases, string? T
         ["name"] = Name,
         ["aliases"] = new JsonArray(Aliases.Select(a => (JsonNode?)a).ToArray()),
         ["transcript"] = Transcript,
+        ["speed"] = Speed,
         ["created"] = new DateTimeOffset(Created).ToUnixTimeSeconds(),
     };
 }
 
 /// <summary>
 /// Voices on disk, one folder each under the store: <c>voice.json</c> (name, aliases, transcript,
-/// created) and the reference recording as it was given. What a model derives from a voice (its
+/// speed, created) and the reference recording as it was given. What a model derives from a voice (its
 /// speaker embedding) is cached beside it under <c>cache/</c>, keyed by the model's container.
 /// </summary>
 public sealed partial class VoiceStore(string root)
@@ -61,8 +70,9 @@ public sealed partial class VoiceStore(string root)
     }
 
     /// <summary>Adds or replaces a voice. An alias already held by another voice is refused.</summary>
-    public Voice Add(string name, byte[] reference, string extension, string? transcript, IReadOnlyList<string> aliases)
+    public Voice Add(string name, byte[] reference, string extension, string? transcript, IReadOnlyList<string> aliases, double speed = 1)
     {
+        Voice.CheckSpeed(speed);
         name = CheckName(name);
         var clean = aliases.Select(a => a.Trim()).Where(a => a.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         foreach (string alias in clean)
@@ -80,17 +90,34 @@ public sealed partial class VoiceStore(string root)
         Directory.CreateDirectory(dir);
         string file = "reference" + extension;
         File.WriteAllBytes(Path.Combine(dir, file), reference);
-        var voice = new Voice(name, clean, transcript, Path.Combine(dir, file), DateTime.UtcNow);
-        File.WriteAllText(Path.Combine(dir, "voice.json"), new JsonObject
-        {
-            ["name"] = name,
-            ["aliases"] = new JsonArray(clean.Select(a => (JsonNode?)a).ToArray()),
-            ["transcript"] = transcript,
-            ["reference"] = file,
-            ["created"] = voice.Created.ToString("O"),
-        }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        var voice = new Voice(name, clean, transcript, Path.Combine(dir, file), DateTime.UtcNow, speed);
+        Write(voice);
         return voice;
     }
+
+    /// <summary>Sets the pace a voice is spoken at by default; null when there is no such voice.</summary>
+    public Voice? SetSpeed(string nameOrAlias, double speed)
+    {
+        Voice.CheckSpeed(speed);
+        if (Resolve(nameOrAlias) is not { } voice)
+        {
+            return null;
+        }
+        voice = voice with { Speed = speed };
+        Write(voice);
+        return voice;
+    }
+
+    private static void Write(Voice voice) =>
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(voice.Reference)!, "voice.json"), new JsonObject
+        {
+            ["name"] = voice.Name,
+            ["aliases"] = new JsonArray(voice.Aliases.Select(a => (JsonNode?)a).ToArray()),
+            ["transcript"] = voice.Transcript,
+            ["reference"] = Path.GetFileName(voice.Reference),
+            ["speed"] = voice.Speed,
+            ["created"] = voice.Created.ToString("O"),
+        }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
     public bool Delete(string name)
     {
@@ -145,7 +172,8 @@ public sealed partial class VoiceStore(string root)
             return new Voice(o["name"]!.GetValue<string>(),
                 o["aliases"]?.AsArray().Select(a => a!.GetValue<string>()).ToList() ?? [],
                 o["transcript"]?.GetValue<string>(), reference,
-                DateTime.Parse(o["created"]!.GetValue<string>(), null, System.Globalization.DateTimeStyles.RoundtripKind));
+                DateTime.Parse(o["created"]!.GetValue<string>(), null, System.Globalization.DateTimeStyles.RoundtripKind),
+                o["speed"]?.GetValue<double>() is double speed and >= Voice.MinSpeed and <= Voice.MaxSpeed ? speed : 1);
         }
         catch (Exception e) when (e is JsonException or NullReferenceException or InvalidOperationException or FormatException)
         {

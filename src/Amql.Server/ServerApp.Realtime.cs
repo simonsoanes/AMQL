@@ -324,7 +324,7 @@ public static partial class ServerApp
             {
                 var speaker = synthesizer.Speaker(voice);
                 return synthesizer.Speak(text, speaker, language, new SpeechSampling { Seed = Random.Shared.Next() },
-                    a => onAudio(a, synthesizer.SampleRate), cancel);
+                    a => onAudio(a, synthesizer.SampleRate), cancel, voice.Speed);
             });
         }
     }

@@ -38,6 +38,9 @@ public sealed record RealtimeConfig
     public string? SpeechModel { get; init; }
     public string? Voice { get; init; }
 
+    /// <summary>The pace replies are spoken at; null: the voice's own.</summary>
+    public double? Speed { get; init; }
+
     public int? MaxOutputTokens { get; init; }
     public float? Temperature { get; init; }
 }
@@ -541,9 +544,9 @@ public sealed class RealtimeSession
         {
             c = c with { SpeechModel = backend.Choose(speech, Capability.Speech) };
         }
-        if (Obj(output, "speed") is { ValueKind: JsonValueKind.Number } speed && Math.Abs(speed.GetDouble() - 1) > 1e-6)
+        if (Obj(output, "speed") is { ValueKind: JsonValueKind.Number } speed)
         {
-            throw new ApiException(400, "a speed other than 1 is not offered yet", param: "session.audio.output.speed");
+            c = c with { Speed = Amql.Server.Voice.CheckSpeed(speed.GetDouble(), "session.audio.output.speed") };
         }
         var most = Obj(s, "max_output_tokens") is { ValueKind: not JsonValueKind.Undefined } mo ? mo : Obj(s, "max_response_output_tokens");
         if (most.ValueKind == JsonValueKind.Number)
@@ -651,7 +654,7 @@ public sealed class RealtimeSession
                 ["output"] = new JsonObject
                 {
                     ["format"] = new JsonObject { ["type"] = "audio/pcm", ["rate"] = OutputRate },
-                    ["voice"] = c.Voice, ["model"] = c.SpeechModel, ["speed"] = 1.0,
+                    ["voice"] = c.Voice, ["model"] = c.SpeechModel, ["speed"] = c.Speed ?? 1.0,
                 },
             },
             ["max_output_tokens"] = c.MaxOutputTokens is { } n ? n : "inf",
@@ -1138,7 +1141,7 @@ public sealed class RealtimeSession
                     string piece = (said.Length > 0 ? " " : "") + sentence;
                     said.Append(piece);
                     Send(Delta("response.output_audio_transcript.delta", piece), responseId);
-                    var speaking = _backend.Speak(speech, voice!, sentence, null, SendAudio, cancel.Token);
+                    var speaking = _backend.Speak(speech, c.Speed is { } pace ? voice! with { Speed = pace } : voice!, sentence, null, SendAudio, cancel.Token);
                     // A cancelled reply ends now: the speech model stops at its next frame on its own time,
                     // still holding its gate, and nothing more it makes is sent.
                     _ = speaking.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);

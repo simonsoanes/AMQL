@@ -43,6 +43,18 @@ public static partial class ServerApp
             ["data"] = new JsonArray(Voices(settings).List().Select(v => (JsonNode?)v.ToJson()).ToArray()),
         }, Json));
         app.MapPost("/amql/voices", (Delegate)((HttpContext ctx) => AddVoice(ctx, settings)));
+        app.MapPatch("/amql/voices/{name}", (Delegate)(async (HttpContext ctx, string name) =>
+        {
+            using var doc = await ReadBody(ctx);
+            if (!doc.RootElement.TryGetProperty("speed", out var given) || given.ValueKind != JsonValueKind.Number)
+            {
+                throw new ApiException(400, "give the voice's 'speed' (0.25 to 4; 1: as the model says it)", param: "speed");
+            }
+            var voice = Voices(settings).SetSpeed(name, given.GetDouble())
+                ?? throw new ApiException(404, $"there is no voice '{name}'", code: "voice_not_found", param: "name");
+            Log($"voice '{voice.Name}' spoken at {voice.Speed:0.###}x");
+            return Results.Json(voice.ToJson(), Json);
+        }));
         app.MapDelete("/amql/voices/{name}", (string name) => Voices(settings).Delete(name)
             ? Results.Json(new JsonObject { ["id"] = name.ToLowerInvariant(), ["object"] = "voice", ["deleted"] = true }, Json)
             : throw new ApiException(404, $"there is no voice '{name}'", code: "voice_not_found", param: "name"));
@@ -85,8 +97,13 @@ public static partial class ServerApp
             [(byte)'O', (byte)'g', (byte)'g', (byte)'S', ..] => ".opus",
             _ => ".wav",
         };
+        double speed = 1;
+        if (Field("speed") is { } given && !double.TryParse(given, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out speed))
+        {
+            throw new ApiException(400, "'speed' is not a number", param: "speed");
+        }
         var voice = store.Add(name, bytes.ToArray(), extension, Field("transcript"),
-            Field("aliases")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? []);
+            Field("aliases")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [], speed);
         Log($"voice '{voice.Name}' stored ({seconds:F1} s)");
         return Results.Json(voice.ToJson(), Json);
     }
@@ -95,7 +112,7 @@ public static partial class ServerApp
     /// <c>POST /v1/audio/speech</c>, OpenAI's form: JSON with <c>model</c>, <c>input</c>, <c>voice</c>,
     /// <c>response_format</c> (<c>pcm</c>: 16-bit mono at the model's rate; <c>wav</c>; <c>flac</c>; <c>mp3</c>: constant
     /// bitrate, 64 kbit/s at 24 kHz; <c>opus</c>: Ogg Opus, CELT at 32 kbit/s, a page every 100 ms),
-    /// <c>speed</c> (1 only, for now) and <c>stream_format</c> (<c>audio</c>: the bytes as they are made;
+    /// <c>speed</c> (0.25 to 4; the voice's own when left out: see <c>PATCH /amql/voices/{name}</c>) and <c>stream_format</c> (<c>audio</c>: the bytes as they are made;
     /// <c>sse</c>: <c>speech.audio.delta</c> events of base64 PCM, then <c>speech.audio.done</c>). Audio is
     /// sent as it is generated either way. AMQL also takes <c>language</c> (a name the model knows) and <c>seed</c>.
     /// </summary>
@@ -129,10 +146,7 @@ public static partial class ServerApp
         {
             throw new ApiException(400, "with stream_format sse the audio is sent as base64 PCM: set response_format to pcm", param: "response_format");
         }
-        if (body.TryGetProperty("speed", out var sp) && sp.ValueKind == JsonValueKind.Number && Math.Abs(sp.GetDouble() - 1) > 1e-6)
-        {
-            throw new ApiException(400, "'speed' other than 1 is not offered yet", param: "speed");
-        }
+        double? askedSpeed = body.TryGetProperty("speed", out var sp) && sp.ValueKind == JsonValueKind.Number ? Voice.CheckSpeed(sp.GetDouble()) : null;
         string? language = Str("language");
         int seed = body.TryGetProperty("seed", out var sd) && sd.TryGetInt32(out int s) ? s : Random.Shared.Next();
 
@@ -158,7 +172,8 @@ public static partial class ServerApp
             try
             {
                 var speaker = synthesizer.Speaker(voice);
-                var spoken = synthesizer.Speak(input, speaker, language, new SpeechSampling { Seed = seed }, a => channel.Writer.TryWrite(a), abort.Token);
+                var spoken = synthesizer.Speak(input, speaker, language, new SpeechSampling { Seed = seed }, a => channel.Writer.TryWrite(a), abort.Token,
+                    askedSpeed ?? voice.Speed);
                 Log($"spoke {spoken.Seconds:F1} s ({spoken.Frames} frames) in {spoken.TotalMs:F0} ms; first audio {spoken.FirstAudioMs:F0} ms; voice {voice.Name}");
                 channel.Writer.TryComplete();
             }

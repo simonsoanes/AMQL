@@ -230,8 +230,10 @@ public sealed class SpeechSynthesizer : IDisposable
     /// time, handing samples to <paramref name="onAudio"/> as they are decoded. Stops early when cancelled.
     /// </summary>
     public SpokenSpeech Speak(string text, float[] speaker, string? language, SpeechSampling sampling, Action<float[]> onAudio,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default, double speed = 1)
     {
+        // A pace other than the model's own: the samples pass through a time-stretch that keeps the pitch.
+        var stretch = TimeStretch.Changes(speed) ? new TimeStretch(Codec.SampleRate, speed) : null;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         double first = 0;
         int frames = 0;
@@ -239,6 +241,10 @@ public sealed class SpeechSynthesizer : IDisposable
         void Emit(float[] audio)
         {
             if (audio.Length == 0)
+            {
+                return;
+            }
+            if (stretch is not null && (audio = stretch.Add(audio)).Length == 0)
             {
                 return;
             }
@@ -268,6 +274,11 @@ public sealed class SpeechSynthesizer : IDisposable
             cancel.ThrowIfCancellationRequested();
             Emit(stream.Flush());
             frames += said.Count;
+        }
+        if (stretch?.Flush() is { Length: > 0 } rest)
+        {
+            samples += rest.Length;
+            onAudio(rest);
         }
         return new SpokenSpeech(frames, samples / (double)Codec.SampleRate, first, clock.Elapsed.TotalMilliseconds);
     }
