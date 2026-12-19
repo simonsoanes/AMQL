@@ -26,6 +26,49 @@ public sealed class SpeechPrompt
     public required int MinFrames { get; init; }
 
     public const string Speaker = "speaker", Language = "language";
+
+    /// <summary>Preset speakers by name: the id whose codec row goes where the speaker row does (empty: none).</summary>
+    public IReadOnlyDictionary<string, int> Speakers { get; init; } = new Dictionary<string, int>();
+}
+
+/// <summary>How a speech generator beside a text model reads a user's turn: its words as text rows, and
+/// its heard or seen rows as the text model's hidden state after <see cref="Layer"/> layers, projected.</summary>
+public sealed class SpeechContext
+{
+    /// <summary>The text model's layers the hidden state has passed (the state entering this layer).</summary>
+    public required int Layer { get; init; }
+
+    /// <summary>The tokens that stand for heard or seen rows (a prompt's own ids below zero stand for them too).</summary>
+    public required IReadOnlySet<int> Tokens { get; init; }
+
+    /// <summary>The token that opens a turn, and the role token after it that makes the turn the user's.</summary>
+    public required int TurnStart { get; init; }
+    public required int User { get; init; }
+
+    /// <summary>Whether a prompt token is a heard or seen row.</summary>
+    public bool IsContext(int token) => token < 0 || Tokens.Contains(token);
+
+    /// <summary>The positions of a prompt that belong to the users' turns, in order: from a turn's opening token
+    /// up to the next turn's.</summary>
+    public List<int> UserPositions(IReadOnlyList<int> prompt)
+    {
+        var positions = new List<int>();
+        int start = -1;
+        for (int i = 0; i < prompt.Count; i++)
+        {
+            if (prompt[i] == TurnStart)
+            {
+                start = i;
+            }
+            // The role is the token after the turn's opening (before any turn, after the first token).
+            int role = Math.Min(Math.Max(start, 0) + 1, prompt.Count - 1);
+            if (prompt[role] == User)
+            {
+                positions.Add(i);
+            }
+        }
+        return positions;
+    }
 }
 
 /// <summary>
@@ -43,9 +86,20 @@ public sealed class SpeechPlan
     public required SpeechPrompt Prompt { get; init; }
     public required string TextActivation { get; init; }
 
+    /// <summary>The main decoder's component: the primary text component, or one beside it.</summary>
+    public string Decoder { get; init; } = "target";
+
+    /// <summary>How a user's turn is read, when the generator sits beside a text model (null: it does not).</summary>
+    public SpeechContext? Context { get; init; }
+
+    /// <summary>The sampling the model is meant to be run with, as its container records it.</summary>
+    public SpeechSampling Sampling { get; init; } = new();
+
     private OperandStore _store = null!;
     private OperandRef _textEmbedding = null!;
     private (float[] W, float[]? B, int Out, int In)[] _projection = [];
+    private (float[] W, float[]? B, int Out, int In)[] _context = [];
+    private string? _contextActivation;
     private float[] _codec = [];
     private float[][] _tables = [];
     private float[][] _heads = [];
@@ -65,6 +119,47 @@ public sealed class SpeechPlan
             .Select(e => e.ValueKind == JsonValueKind.Number ? e.GetInt32().ToString(System.Globalization.CultureInfo.InvariantCulture) : e.GetString()!).ToList();
         int codes = facts.GetProperty("codes_per_frame").GetInt32();
         int layers = facts.GetProperty("text_projection_layers").GetInt32();
+        string decoder = facts.TryGetProperty("decoder", out var d) ? d.GetString()! : "target";
+        (float[], float[]?, int, int)[] Projection(string objectId, int count) => Enumerable.Range(0, count).Select(i =>
+        {
+            var w = store.ResolveWidened(objectId, $"{i}.weight");
+            var b = store.ContainsTensor(objectId, $"{i}.bias") ? store.ResolveWidened(objectId, $"{i}.bias").Values : null;
+            return (w.Values, b, (int)w.Shape[0], (int)w.Shape[1]);
+        }).ToArray();
+        SpeechContext? context = null;
+        if (facts.TryGetProperty("context", out var c))
+        {
+            context = new SpeechContext
+            {
+                Layer = c.GetProperty("layer").GetInt32(),
+                Tokens = c.GetProperty("tokens").EnumerateArray().Select(t => t.GetInt32()).ToHashSet(),
+                TurnStart = c.GetProperty("turn_start").GetInt32(),
+                User = c.GetProperty("user").GetInt32(),
+            };
+        }
+        var sampling = new SpeechSampling();
+        if (facts.TryGetProperty("sampling", out var sp))
+        {
+            float F(JsonElement e, string k, float v) => e.TryGetProperty(k, out var x) ? x.GetSingle() : v;
+            int I(JsonElement e, string k, int v) => e.TryGetProperty(k, out var x) ? x.GetInt32() : v;
+            if (sp.TryGetProperty("decoder", out var m))
+            {
+                sampling = sampling with
+                {
+                    Temperature = F(m, "temperature", sampling.Temperature), TopK = I(m, "top_k", sampling.TopK),
+                    TopP = F(m, "top_p", sampling.TopP), RepetitionPenalty = F(m, "repetition_penalty", sampling.RepetitionPenalty),
+                    MaxFrames = I(m, "max_frames", sampling.MaxFrames),
+                };
+            }
+            if (sp.TryGetProperty("depth", out var dd))
+            {
+                sampling = sampling with
+                {
+                    DepthTemperature = F(dd, "temperature", sampling.DepthTemperature), DepthTopK = I(dd, "top_k", sampling.DepthTopK),
+                    DepthTopP = F(dd, "top_p", sampling.DepthTopP),
+                };
+            }
+        }
         var heads = Enumerable.Range(0, codes - 1).Select(k => store.ResolveWidened("depth.code_heads", $"{k}.weight")).ToArray();
         var plan = new SpeechPlan
         {
@@ -85,11 +180,19 @@ public sealed class SpeechPlan
                 Languages = p.GetProperty("languages").EnumerateObject().ToDictionary(l => l.Name, l => l.Value.GetInt32(), StringComparer.OrdinalIgnoreCase),
                 End = p.GetProperty("end").GetInt32(),
                 MinFrames = p.GetProperty("min_frames").GetInt32(),
+                Speakers = p.TryGetProperty("speakers", out var named)
+                    ? named.EnumerateObject().ToDictionary(n => n.Name, n => n.Value.GetInt32(), StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, int>(),
             },
+            Decoder = decoder,
+            Context = context,
+            Sampling = sampling,
+            _contextActivation = context is null ? null : c.GetProperty("activation").GetString(),
+            _context = context is null ? [] : Projection("speech.context_projection", c.GetProperty("projection_layers").GetInt32()),
             _store = store,
             _heads = heads.Select(h => h.Values).ToArray(),
             _tables = Enumerable.Range(0, codes - 1).Select(k => store.ResolveWidened("depth.code_tables", $"{k}.weight").Values).ToArray(),
-            _codec = store.ResolveWidened("target.embedding", store.TensorNames("target.embedding").Single()).Values,
+            _codec = store.ResolveWidened($"{decoder}.embedding", store.TensorNames($"{decoder}.embedding").Single()).Values,
             _textEmbedding = new OperandRef("speech.text_embedding", "weight"),
             _projection = Enumerable.Range(0, layers).Select(i =>
             {
@@ -107,20 +210,40 @@ public sealed class SpeechPlan
         int width = (int)_store.ShapeOf(_textEmbedding.ObjectId, _textEmbedding.TensorName)[1];
         var x = new float[width];
         _store.ReadRowsWidened(_textEmbedding, [token], x);
-        for (int i = 0; i < _projection.Length; i++)
+        return Project(_projection, TextActivation, x);
+    }
+
+    /// <summary>A heard or seen row of a user's turn: the text model's hidden state through the context projection.</summary>
+    public float[] ContextRow(ReadOnlySpan<float> hidden) => Context is null
+        ? throw new InvalidOperationException("this speech generator does not read a text model's hidden state")
+        : Project(_context, _contextActivation, hidden.ToArray());
+
+    private static float[] Project((float[] W, float[]? B, int Out, int In)[] layers, string? activation, float[] x)
+    {
+        for (int i = 0; i < layers.Length; i++)
         {
-            var (w, b, outs, ins) = _projection[i];
+            var (w, b, outs, ins) = layers[i];
             var y = Linear(w, b, outs, ins, x);
-            if (i < _projection.Length - 1)
+            if (i < layers.Length - 1)
             {
                 for (int j = 0; j < y.Length; j++)
                 {
-                    y[j] = Audio.TowerCpu.Activate(TextActivation, y[j]);
+                    y[j] = Audio.TowerCpu.Activate(activation, y[j]);
                 }
             }
             x = y;
         }
         return x;
+    }
+
+    /// <summary>The rows of the users' turns of a text model's prompt: words as text rows, heard or seen rows
+    /// from the text model's hidden state (<paramref name="hiddenAt"/>, by prompt position).</summary>
+    public List<float[]> UserRows(IReadOnlyList<int> prompt, Func<int, float[]> hiddenAt)
+    {
+        var context = Context ?? throw new InvalidOperationException("this speech generator does not read a user's turn");
+        return context.UserPositions(prompt)
+            .Select(i => context.IsContext(prompt[i]) ? ContextRow(hiddenAt(i)) : TextRow(prompt[i]))
+            .ToList();
     }
 
     /// <summary>A code's row in the main decoder's embedding (code 0's table, and the control ids).</summary>

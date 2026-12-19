@@ -3154,6 +3154,7 @@ public sealed partial class GpuEngine : IDisposable
         if (firstLayer == 0)
         {
             TapResidual(-1, _x, rows);
+            HandResidualRows(-1, seqs, rows);   // a prefill read at the embeddings (GpuEngine.Hidden.cs)
         }
         for (int i = firstLayer; i < _layers.Length; i++)
         {
@@ -3168,6 +3169,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             Layer(_layers[i], i, seqs, rows, null, snap);
             TapResidual(i, _x, rows);
+            HandResidualRows(i, seqs, rows);   // a prefill read at this layer (GpuEngine.Hidden.cs)
             CaptureLeaving(i, rows);   // PrefillCapturing only
             if (_gramLayer == i)
             {

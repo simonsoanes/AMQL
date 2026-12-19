@@ -66,6 +66,7 @@
     <None Update="fixtures\audio-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\omni-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\omni-code2wav-tiny\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\omni-talker-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\tts-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\tts-modules-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen35_chat_template.jinja" CopyToOutputDirectory="PreserveNewest" />

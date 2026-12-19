@@ -107,6 +107,13 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
     /// <summary>Frames of codes (<see cref="SpeechPlan.CodesPerFrame"/> each), handed to
     /// <paramref name="onFrame"/> as each is said; stops at the end code, the frame limit, or when it returns false.</summary>
     public List<int[]> Generate(List<float[]> promptRows, List<float[]> trailing, SpeechSampling sampling, Func<int[], bool>? onFrame = null,
+        CancellationToken cancel = default) =>
+        Generate(promptRows, i => i < trailing.Count ? trailing[i] : null, sampling, onFrame, cancel);
+
+    /// <summary>As above, the text rows riding on the frames given as they are needed: <paramref name="trailingAt"/>(i)
+    /// is the row for the frame after frame i, or null once the text is done (the text pad then). It may wait
+    /// for a text model that is still saying them.</summary>
+    public List<int[]> Generate(List<float[]> promptRows, Func<int, float[]?> trailingAt, SpeechSampling sampling, Func<int[], bool>? onFrame = null,
         CancellationToken cancel = default)
     {
         var random = new Random(sampling.Seed);
@@ -141,7 +148,7 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
             {
                 break;
             }
-            var text = frames.Count - 1 < trailing.Count ? trailing[frames.Count - 1] : pad;
+            var text = trailingAt(frames.Count - 1) ?? pad;
             (logits, hidden) = main.Feed([plan.FrameRow(frame, text)]);
         }
         return frames;
@@ -152,7 +159,8 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
     /// top code of every head's raw logits in the order they are read: per frame the main decoder's,
     /// then the depth decoder's for codes 1 onward; last, the main decoder's after the final frame.
     /// </summary>
-    public List<int> TeacherForced(List<float[]> promptRows, List<float[]> trailing, IReadOnlyList<int[]> frames)
+    public List<int> TeacherForced(List<float[]> promptRows, List<float[]> trailing, IReadOnlyList<int[]> frames,
+        Action<float[]>? onLogits = null)
     {
         var pad = plan.TextRow(plan.Prompt.TextPad);
         var tops = new List<int>();
@@ -162,6 +170,7 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
         {
             var frame = frames[f];
             tops.Add(ArgMax(logits));
+            onLogits?.Invoke(logits);
             depth.Reset();
             var (_, state) = depth.Feed([hidden, plan.CodecRow(frame[0]).ToArray()]);
             for (int k = 0; k < plan.CodesPerFrame - 1; k++)
@@ -170,12 +179,15 @@ public sealed class SpeechGenerator(SpeechPlan plan, IRowDecoder main, IRowDecod
                 {
                     (_, state) = depth.Feed([plan.CodeRow(k - 1, frame[k]).ToArray()]);
                 }
-                tops.Add(ArgMax(plan.CodeLogits(k, state)));
+                var codeLogits = plan.CodeLogits(k, state);
+                tops.Add(ArgMax(codeLogits));
+                onLogits?.Invoke(codeLogits);
             }
             var text = f < trailing.Count ? trailing[f] : pad;
             (logits, hidden) = main.Feed([plan.FrameRow(frame, text)]);
         }
         tops.Add(ArgMax(logits));
+        onLogits?.Invoke(logits);
         return tops;
     }
 

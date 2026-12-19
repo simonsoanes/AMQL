@@ -178,6 +178,30 @@
   "lfm3": { "partial_rotary": "zero_tail" },
   "lfm3_vl": { "partial_rotary": "zero_tail" },
   "qwen3_omni_moe": {
+    "speech_generation": {
+      "beside_text": true,
+      "decoder": { "config": "talker_config.text_config", "prefix": "talker.model",
+                   "embedding": "talker.model.codec_embedding.weight", "head": "talker.codec_head.weight" },
+      "depth": { "config": "talker_config.code_predictor_config", "prefix": "talker.code_predictor.model", "codes_key": "talker_config.num_code_groups",
+                 "embedding": "talker.code_predictor.model.codec_embedding.{k}.weight", "head": "talker.code_predictor.lm_head.{k}.weight" },
+      "text_track": { "embedding": "thinker.model.embed_tokens.weight",
+                      "projection": ["talker.text_projection.linear_fc1", "talker.text_projection.linear_fc2"], "activation": "silu" },
+      "context_track": { "layer_key": "talker_config.accept_hidden_layer",
+                         "projection": ["talker.hidden_projection.linear_fc1", "talker.hidden_projection.linear_fc2"], "activation": "silu",
+                         "tokens": ["talker_config.audio_token_id", "talker_config.image_token_id", "talker_config.video_token_id"],
+                         "turn_start": "im_start_token_id", "user": "user_token_id" },
+      "prompt": {
+        "text": "<|im_start|>assistant\n{text}", "lead_tokens": 3, "trail_tokens": 0,
+        "text_ids": { "pad": "tts_pad_token_id", "bos": "tts_bos_token_id", "eos": "tts_eos_token_id" },
+        "codec_prefix": {
+          "auto": ["talker_config.codec_nothink_id", "talker_config.codec_think_bos_id", "talker_config.codec_think_eos_id", "speaker",
+                   "talker_config.codec_pad_id", "talker_config.codec_bos_id"]
+        },
+        "speakers": "talker_config.speaker_id", "end": "talker_config.codec_eos_token_id", "min_frames": 0
+      },
+      "sampling": { "decoder": { "temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05, "max_frames": 4096 },
+                    "depth": { "temperature": 1.0, "top_k": 50, "top_p": 0.8 } }
+    },
     "codec_decoder": {
       "config": "code2wav_config", "prefix": "code2wav", "codes_key": "num_quantizers",
       "samples_per_frame_product": ["upsample_rates", "upsampling_ratios"], "sample_rate": 24000,

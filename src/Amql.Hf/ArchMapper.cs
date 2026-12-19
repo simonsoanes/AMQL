@@ -40,7 +40,7 @@ public static partial class ArchMapper
         }
 
         bool isNomicBert = facts.ModelType == "nomic_bert";
-        string prefix = DetectTextPrefix(inventory);
+        string prefix = DetectTextPrefix(inventory, facts.WrapperModule);
         if (facts.LayerTypes.Count != facts.NumLayers)
         {
             throw new ModelConfigException(
@@ -793,9 +793,16 @@ public static partial class ArchMapper
     /// <summary>Finds the tensor prefix the text decoder actually lives
     /// under ("model.language_model" for multimodal wrappers, "model" for
     /// bare text checkpoints). Never assumed.</summary>
-    public static string DetectTextPrefix(HfInventory inventory)
+    public static string DetectTextPrefix(HfInventory inventory, string? module = null)
     {
-        foreach (var candidate in new[] { "model.language_model", "model", "language_model", "encoder" })
+        // A wrapper that is one of the root's modules (its config is the root's <module>_config) keeps its
+        // text stack under that module's name: look there first.
+        var candidates = new[] { "model.language_model", "model", "language_model", "encoder" };
+        if (module is not null)
+        {
+            candidates = [$"{module}.model.language_model", $"{module}.model", $"{module}.language_model", .. candidates];
+        }
+        foreach (var candidate in candidates)
         {
             if (inventory.CountUnder(candidate + ".layers.") > 0)
             {

@@ -193,6 +193,35 @@ public sealed partial class GpuEngine
         _allHiddenAt += rows;
     }
 
+    /// <summary>
+    /// When set, every chunk a prefill reads hands its rows' residual entering layer
+    /// <see cref="PrefillResidualLayer"/> (0: the embeddings, as placed: an image's or a clip's rows are
+    /// there) to this sink, with the chunk's first position: rows × <see cref="HiddenWidth"/>, raw, not
+    /// normed. For a module that reads the text model's state part way up (a speech generator beside
+    /// it). Decode steps hand nothing; off (null), nothing is copied.
+    /// </summary>
+    public Action<int, float[]>? PrefillResidualSink { get; set; }
+
+    /// <summary>The layer whose entering residual <see cref="PrefillResidualSink"/> receives.</summary>
+    public int PrefillResidualLayer { get; set; }
+
+    /// <summary>In <see cref="Forward"/> after layer <paramref name="leaving"/> (−1: after the embedding).</summary>
+    private void HandResidualRows(int leaving, GpuSequence[] seqs, int rows)
+    {
+        if (PrefillResidualSink is not { } sink || !_inPrefill || leaving != PrefillResidualLayer - 1)
+        {
+            return;
+        }
+        if (_streams > 1)
+        {
+            throw new UnsupportedOperatorException("reading a multi-stream residual part way up");
+        }
+        Check(Native.amqe_sync(_engine), "residual rows");
+        var host = new float[(long)rows * _hidden];
+        Download(host, _x);
+        sink(seqs[0].Position, host);
+    }
+
     private void FreeKeptHidden()
     {
         if (_keptHost != IntPtr.Zero)

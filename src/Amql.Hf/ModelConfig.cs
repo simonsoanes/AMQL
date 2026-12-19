@@ -107,6 +107,10 @@ public sealed record TextArchitectureFacts(
     /// export can be rebuilt; null for a plain text config.</summary>
     public JsonElement? WrapperConfig { get; init; }
 
+    /// <summary>The module the wrapper names when it is one of the root's sub-configs (<c>x_config</c> holds
+    /// the module <c>x</c>), so the text stack is looked for under it first; null otherwise.</summary>
+    public string? WrapperModule { get; init; }
+
     /// <summary>The first <c>architectures</c> entry, e.g. <c>A2DQwen3LMHeadModel</c>.</summary>
     public string? Architecture { get; init; }
 
@@ -200,6 +204,7 @@ public static class ModelConfig
                 root = JsonDocument.Parse(node.ToJsonString()).RootElement.Clone();
             }
 
+            string? wrapperModule = null;
             // A wrapper one level down (the root's one sub-config that holds
             // text_config, beside its own perception configs): that sub-config
             // is the wrapper.
@@ -209,9 +214,19 @@ public static class ModelConfig
                     .Where(p => p.Value.ValueKind == JsonValueKind.Object &&
                                 p.Value.TryGetProperty("text_config", out var t) && t.ValueKind == JsonValueKind.Object)
                     .ToList();
+                // Where more than one holds a text_config (a text model beside a speech decoder of
+                // its own), the wrapper is the one whose text model hears or sees.
+                if (inner.Count > 1)
+                {
+                    inner = inner.Where(p => p.Value.TryGetProperty("audio_config", out _) || p.Value.TryGetProperty("vision_config", out _)).ToList();
+                }
                 if (inner.Count == 1)
                 {
                     root = inner[0].Value;
+                    if (inner[0].Name.EndsWith("_config", StringComparison.Ordinal))
+                    {
+                        wrapperModule = inner[0].Name[..^"_config".Length];
+                    }
                 }
             }
 
@@ -434,6 +449,7 @@ public static class ModelConfig
                 UseSandwichNorm = text.TryGetProperty("use_sandwich_norm", out var sn) && sn.ValueKind == JsonValueKind.True,
                 WrapperModelType = wrapped && root.TryGetProperty("model_type", out var wmt) ? wmt.GetString() : null,
                 WrapperConfig = wrapped ? WithoutTextConfig(root) : null,
+                WrapperModule = wrapperModule,
                 Architecture = root.TryGetProperty("architectures", out var archs) &&
                                archs.ValueKind == JsonValueKind.Array && archs.GetArrayLength() > 0
                     ? archs[0].GetString()

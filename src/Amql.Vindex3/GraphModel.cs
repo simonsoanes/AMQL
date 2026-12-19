@@ -19,6 +19,10 @@ public enum ComponentRole
     /// <summary>A small decoder another component's generation drives row by row (a speech generator's
     /// depth module, which says the rest of a frame's codes from the main decoder's state).</summary>
     Depth,
+
+    /// <summary>A speech generator's decoder over codec codes that sits beside the primary text model
+    /// and reads its words (and, for heard or seen rows, its hidden state) as it speaks them.</summary>
+    SpeechDecoder,
 }
 
 /// <summary>The architectural vocabulary of logical objects. Identity is

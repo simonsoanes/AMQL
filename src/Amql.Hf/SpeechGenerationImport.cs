@@ -20,6 +20,10 @@ public static class SpeechGenerationImport
     public const string TextProjection = "speech.text_projection";
     public const string CodeTables = "depth.code_tables";
     public const string CodeHeads = "depth.code_heads";
+    public const string ContextProjection = "speech.context_projection";
+
+    /// <summary>The main decoder's component when the generator sits beside a text model.</summary>
+    public const string Beside = "talker";
 
     /// <summary>The conventions entry when the config at <paramref name="configPath"/> is a speech generator's.</summary>
     public static JsonElement? Conventions(string configPath)
@@ -30,7 +34,66 @@ public static class SpeechGenerationImport
         }
         using var doc = JsonDocument.Parse(File.ReadAllBytes(configPath));
         return doc.RootElement.TryGetProperty("model_type", out var t) && t.ValueKind == JsonValueKind.String &&
-               FamilyConventions.For(t.GetString()!).SpeechGeneration is { } speech ? speech : null;
+               FamilyConventions.For(t.GetString()!).SpeechGeneration is { } speech && !IsBeside(speech) ? speech : null;
+    }
+
+    /// <summary>The conventions entry when the config at <paramref name="configPath"/> holds a speech
+    /// generator beside its text model (the text model is imported as usual; the generator joins it).</summary>
+    public static JsonElement? BesideConventions(string configPath)
+    {
+        if (!File.Exists(configPath))
+        {
+            return null;
+        }
+        string text = File.ReadAllText(configPath);
+        using var doc = JsonDocument.Parse(text);
+        if (!doc.RootElement.TryGetProperty("model_type", out var t) || t.ValueKind != JsonValueKind.String ||
+            FamilyConventions.For(t.GetString()!).SpeechGeneration is not { } speech || !IsBeside(speech))
+        {
+            return null;
+        }
+        // A checkpoint of the text model alone (its speech decoder's section absent) has nothing to put beside it.
+        string decoder = speech.GetProperty("decoder").GetProperty("config").GetString()!;
+        return At(JsonNode.Parse(text)!.AsObject(), decoder) is JsonObject ? speech : null;
+    }
+
+    private static bool IsBeside(JsonElement conventions) =>
+        conventions.TryGetProperty("beside_text", out var b) && b.ValueKind == JsonValueKind.True;
+
+    /// <summary>A config section by a dotted path from the root.</summary>
+    private static JsonNode? At(JsonObject root, string path)
+    {
+        JsonNode? node = root;
+        foreach (var part in path.Split('.'))
+        {
+            node = node is JsonObject o ? o[part] : null;
+        }
+        return node;
+    }
+
+    /// <summary>The speech generator's components and objects added beside <paramref name="text"/>, the
+    /// container's primary text model, whose embedding the generator's text track shares.</summary>
+    public static (ContainerSpec Spec, List<IDisposable> Open) AddBeside(ContainerSpec text, string modelId, string modelDir,
+        JsonElement conventions, ArchMapper.EncodeOptions options)
+    {
+        var (main, _, components, objects, reps, open) = Build(modelId, modelDir, conventions, options, Beside);
+        var spec = new ContainerSpec
+        {
+            Model = text.Model,
+            Family = text.Family,
+            HiddenSize = text.HiddenSize,
+            NumLayers = text.NumLayers,
+            SystemGraph = new SystemGraph
+            {
+                Schema = text.SystemGraph.Schema,
+                Components = [.. text.SystemGraph.Components, .. components],
+                Objects = [.. text.SystemGraph.Objects, .. objects],
+                Edges = text.SystemGraph.Edges,
+            },
+            Representations = [.. text.Representations, .. reps],
+            PrecisionMap = text.PrecisionMap,
+        };
+        return (spec, open);
     }
 
     /// <summary>The container spec: the main decoder as the primary text component, the depth
@@ -39,18 +102,55 @@ public static class SpeechGenerationImport
     public static (ContainerSpec Spec, TextArchitectureFacts Facts, List<IDisposable> Open) Map(string modelId, string modelDir,
         JsonElement conventions, ArchMapper.EncodeOptions options)
     {
+        var (main, mainFacts, components, objects, reps, open) = Build(modelId, modelDir, conventions, options, "target");
+        var root = JsonNode.Parse(File.ReadAllText(Path.Combine(modelDir, "config.json")))!.AsObject();
+        var spec = new ContainerSpec
+        {
+            Model = main.Model,
+            Family = root["model_type"]!.GetValue<string>(),
+            HiddenSize = main.HiddenSize,
+            NumLayers = main.NumLayers,
+            SystemGraph = new SystemGraph
+            {
+                Schema = main.SystemGraph.Schema,
+                Components = components,
+                Objects = objects,
+                Edges = main.SystemGraph.Edges,
+            },
+            Representations = reps,
+            PrecisionMap = main.PrecisionMap,
+        };
+        return (spec, mainFacts with { SourceConfig = JsonDocument.Parse(root.ToJsonString()).RootElement.Clone() }, open);
+    }
+
+    /// <summary>The generator's components (the main decoder as <paramref name="mainId"/>, the depth decoder),
+    /// the text track, the depth module's tables and heads, and the modules beside them.</summary>
+    private static (ContainerSpec Main, TextArchitectureFacts MainFacts, List<Component> Components, List<LogicalObject> Objects,
+        List<RepresentationSpec> Reps, List<IDisposable> Open) Build(string modelId, string modelDir, JsonElement conventions,
+        ArchMapper.EncodeOptions options, string mainId)
+    {
         var open = new List<IDisposable>();
         string configPath = Path.Combine(modelDir, "config.json");
         var root = JsonNode.Parse(File.ReadAllText(configPath))!.AsObject();
         var decoderConv = conventions.GetProperty("decoder");
         var depthConv = conventions.GetProperty("depth");
         string decoderKey = decoderConv.GetProperty("config").GetString()!;
-        var decoderConfig = root[decoderKey]?.AsObject().DeepClone().AsObject()
+        var decoderConfig = At(root, decoderKey)?.AsObject().DeepClone().AsObject()
             ?? throw new ModelConfigException($"{configPath}: no '{decoderKey}'");
+        // A section that states no model_type takes the one of the section around it.
+        if (decoderConfig["model_type"] is null && decoderKey.Contains('.') &&
+            At(root, decoderKey[..decoderKey.LastIndexOf('.')]) is JsonObject outer && outer["model_type"] is { } outerType)
+        {
+            decoderConfig["model_type"] = outerType.DeepClone();
+        }
+        // The depth decoder's section: a dotted path from the root, or a key inside the decoder's.
         string depthKey = depthConv.GetProperty("config").GetString()!;
-        var depthConfig = decoderConfig[depthKey]?.AsObject().DeepClone().AsObject()
-            ?? throw new ModelConfigException($"{configPath}: no '{decoderKey}.{depthKey}'");
+        var depthConfig = (depthKey.Contains('.') ? At(root, depthKey) : decoderConfig[depthKey])?.AsObject().DeepClone().AsObject()
+            ?? throw new ModelConfigException($"{configPath}: no '{depthKey}'");
         decoderConfig.Remove(depthKey);
+        string codesKey = depthConv.GetProperty("codes_key").GetString()!;
+        int codes = (codesKey.Contains('.') ? At(root, codesKey) : decoderConfig[codesKey])?.GetValue<int>()
+            ?? throw new ModelConfigException($"{configPath}: no '{codesKey}'");
 
         string scratch = Path.Combine(Path.GetTempPath(), "amql-speech-import-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(scratch);
@@ -88,54 +188,70 @@ public static class SpeechGenerationImport
             var (main, mainFacts) = Decoder(decoderConfig, decoderConv, "decoder.json");
             var (depth, _) = Decoder(depthConfig, depthConv, "depth.json");
 
-            var components = main.SystemGraph.Components.ToList();
-            var objects = main.SystemGraph.Objects.ToList();
-            var reps = main.Representations.ToList();
-            string Moved(string id) => id.StartsWith("target.", StringComparison.Ordinal) ? Depth + id["target".Length..] : id;
-            var depthComponent = depth.SystemGraph.Component("target");
-            string encoding = reps.First().Encoding;
+            var components = new List<Component>();
+            var objects = new List<LogicalObject>();
+            var reps = new List<RepresentationSpec>();
+            string Moved(string id, string to) => id.StartsWith("target.", StringComparison.Ordinal) ? to + id["target".Length..] : id;
+            void Join(ContainerSpec part, string id, ComponentRole role, JsonElement? speech, string artifact)
+            {
+                var c = part.SystemGraph.Component("target");
+                components.Add(id == "target" && role == c.Role && speech is null ? c : new Component
+                {
+                    Id = id,
+                    Role = role,
+                    SourceArtifact = id == "target" ? c.SourceArtifact : artifact,
+                    NumLayers = c.NumLayers,
+                    HiddenSize = c.HiddenSize,
+                    Attention = c.Attention,
+                    Execution = c.Execution,
+                    Speech = speech,
+                });
+                foreach (var o in part.SystemGraph.Objects.Where(o => o.Component == "target"))
+                {
+                    objects.Add(new LogicalObject
+                    {
+                        Id = Moved(o.Id, id),
+                        Component = id,
+                        Kind = o.Kind,
+                        SourceBindings = o.SourceBindings,
+                        Representations = o.Representations,
+                    });
+                }
+                reps.AddRange(part.Representations
+                    .Where(r => part.SystemGraph.Objects.Any(o => o.Id == r.ObjectId && o.Component == "target"))
+                    .Select(r => new RepresentationSpec { ObjectId = Moved(r.ObjectId, id), Encoding = r.Encoding, Tensors = r.Tensors }));
+            }
+            string encoding = main.Representations.First().Encoding;
 
             // The text track and the depth module's tables and heads, bound by name.
             var textConv = conventions.GetProperty("text_track");
             string textEmbedding = textConv.GetProperty("embedding").GetString()!;
             var projections = textConv.GetProperty("projection").EnumerateArray().Select(p => p.GetString()!).ToList();
-            int codes = decoderConfig[depthConv.GetProperty("codes_key").GetString()!]!.GetValue<int>();
             string tables = depthConv.GetProperty("embedding").GetString()!, heads = depthConv.GetProperty("head").GetString()!;
+            List<NamedTensorData> Projection(IEnumerable<string> stems) => Tensors(plain, open, modelDir,
+                stems.SelectMany((p, i) => new[] { ($"{p}.weight", $"{i}.weight"), ($"{p}.bias", $"{i}.bias") })
+                    .Where(t => plain.TryGet(t.Item1, out _)).ToList());
             var extra = new List<(string Id, string Component, ObjectKind Kind, List<NamedTensorData> Tensors)>
             {
-                (TextEmbedding, "target", ObjectKind.Embedding, Tensors(plain, open, modelDir, [(textEmbedding, "weight")])),
-                (TextProjection, "target", ObjectKind.FeatureProjector, Tensors(plain, open, modelDir,
-                    projections.SelectMany((p, i) => new[] { ($"{p}.weight", $"{i}.weight"), ($"{p}.bias", $"{i}.bias") })
-                        .Where(t => plain.TryGet(t.Item1, out _)).ToList())),
+                (TextEmbedding, mainId, ObjectKind.Embedding, Tensors(plain, open, modelDir, [(textEmbedding, "weight")])),
+                (TextProjection, mainId, ObjectKind.FeatureProjector, Projection(projections)),
                 (CodeTables, Depth, ObjectKind.Embedding, Tensors(plain, open, modelDir,
                     Enumerable.Range(0, codes - 1).Select(k => (tables.Replace("{k}", $"{k}"), $"{k}.weight")).ToList())),
                 (CodeHeads, Depth, ObjectKind.OutputHead, Tensors(plain, open, modelDir,
                     Enumerable.Range(0, codes - 1).Select(k => (heads.Replace("{k}", $"{k}"), $"{k}.weight")).ToList())),
             };
-
-            components.Add(new Component
+            int contextLayers = 0;
+            if (conventions.TryGetProperty("context_track", out var contextConv))
             {
-                Id = Depth,
-                Role = ComponentRole.Depth,
-                SourceArtifact = depthConv.GetProperty("prefix").GetString()!,
-                NumLayers = depthComponent.NumLayers,
-                HiddenSize = depthComponent.HiddenSize,
-                Attention = depthComponent.Attention,
-                Execution = depthComponent.Execution,
-                Speech = Facts(root, decoderConfig, conventions, codes, projections.Count, textConv),
-            });
-            foreach (var o in depth.SystemGraph.Objects.Where(o => o.Component == "target"))
-            {
-                objects.Add(new LogicalObject
-                {
-                    Id = Moved(o.Id),
-                    Component = Depth,
-                    Kind = o.Kind,
-                    SourceBindings = o.SourceBindings,
-                    Representations = o.Representations,
-                });
+                var stems = contextConv.GetProperty("projection").EnumerateArray().Select(p => p.GetString()!).ToList();
+                extra.Add((ContextProjection, mainId, ObjectKind.FeatureProjector, Projection(stems)));
+                contextLayers = stems.Count;
             }
-            reps.AddRange(depth.Representations.Select(r => new RepresentationSpec { ObjectId = Moved(r.ObjectId), Encoding = r.Encoding, Tensors = r.Tensors }));
+
+            var speech = Facts(root, decoderConfig, conventions, codes, projections.Count, textConv, mainId, contextLayers);
+            Join(main, mainId, mainId == "target" ? main.SystemGraph.Component("target").Role : ComponentRole.SpeechDecoder, null,
+                decoderConv.GetProperty("prefix").GetString()!);
+            Join(depth, Depth, ComponentRole.Depth, speech, depthConv.GetProperty("prefix").GetString()!);
             foreach (var (id, component, kind, tensors) in extra)
             {
                 objects.Add(new LogicalObject
@@ -149,40 +265,30 @@ public static class SpeechGenerationImport
             }
 
             // The speaker encoder (from the main checkpoint) and the codec decoder (from the codec's own,
-            // in a folder beside it), when the conventions know them.
+            // in a folder beside it, or from the main checkpoint when the root's conventions place it there).
             using (var rootDoc = JsonDocument.Parse(File.ReadAllBytes(configPath)))
             {
                 var speakerInventory = HfInventory.Open(modelDir);
                 open.Add(speakerInventory);
                 SpeechModulesImport.AddSpeakerEncoder(rootDoc.RootElement, speakerInventory, objects, components, reps);
-            }
-            string codecDir = Path.Combine(modelDir, conventions.TryGetProperty("codec_folder", out var cf) ? cf.GetString()! : "speech_tokenizer");
-            if (File.Exists(Path.Combine(codecDir, "config.json")))
-            {
-                using var codecDoc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(codecDir, "config.json")));
-                var codecInventory = HfInventory.Open(codecDir);
-                open.Add(codecInventory);
-                SpeechModulesImport.AddCodecDecoder(codecDoc.RootElement, codecInventory, objects, components, reps,
-                    Path.GetFileName(codecDir) + "/model.safetensors");
-            }
-
-            var spec = new ContainerSpec
-            {
-                Model = main.Model,
-                Family = root["model_type"]!.GetValue<string>(),
-                HiddenSize = main.HiddenSize,
-                NumLayers = main.NumLayers,
-                SystemGraph = new SystemGraph
+                if (!conventions.TryGetProperty("codec_folder", out _))
                 {
-                    Schema = main.SystemGraph.Schema,
-                    Components = components,
-                    Objects = objects,
-                    Edges = main.SystemGraph.Edges,
-                },
-                Representations = reps,
-                PrecisionMap = main.PrecisionMap,
-            };
-            return (spec, mainFacts with { SourceConfig = JsonDocument.Parse(root.ToJsonString()).RootElement.Clone() }, open);
+                    SpeechModulesImport.AddCodecDecoder(rootDoc.RootElement, speakerInventory, objects, components, reps, "model.safetensors");
+                }
+            }
+            if (conventions.TryGetProperty("codec_folder", out var cf))
+            {
+                string codecDir = Path.Combine(modelDir, cf.GetString()!);
+                if (File.Exists(Path.Combine(codecDir, "config.json")))
+                {
+                    using var codecDoc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(codecDir, "config.json")));
+                    var codecInventory = HfInventory.Open(codecDir);
+                    open.Add(codecInventory);
+                    SpeechModulesImport.AddCodecDecoder(codecDoc.RootElement, codecInventory, objects, components, reps,
+                        Path.GetFileName(codecDir) + "/model.safetensors");
+                }
+            }
+            return (main, mainFacts, components, objects, reps, open);
         }
         catch
         {
@@ -210,42 +316,77 @@ public static class SpeechGenerationImport
     }
 
     /// <summary>The facts a generation loop reads: ids resolved from the config.</summary>
-    private static JsonElement Facts(JsonObject root, JsonObject decoder, JsonElement conventions, int codes, int projections, JsonElement textConv)
+    private static JsonElement Facts(JsonObject root, JsonObject decoder, JsonElement conventions, int codes, int projections,
+        JsonElement textConv, string mainId, int contextLayers)
     {
         var prompt = conventions.GetProperty("prompt");
-        int Id(string key) => (root[key] ?? decoder[key])?.GetValue<int>()
+        // A key at the root or in the decoder's section, or a dotted path from the root.
+        JsonNode? Find(string key) => key.Contains('.') ? At(root, key) : root[key] ?? decoder[key];
+        int Id(string key) => Find(key)?.GetValue<int>()
             ?? throw new ModelConfigException($"the speech prompt names '{key}', which the config does not have");
-        JsonArray Prefix(string which) => new(prompt.GetProperty("codec_prefix").GetProperty(which).EnumerateArray()
-            .Select(e => e.GetString()! is "speaker" or "language" ? (JsonNode)e.GetString()! : Id(e.GetString()!)).ToArray());
-        var languages = new JsonObject();
-        if (decoder[prompt.GetProperty("languages").GetString()!] is JsonObject named)
+        JsonArray Prefix(string which) => prompt.GetProperty("codec_prefix").TryGetProperty(which, out var list)
+            ? new(list.EnumerateArray().Select(e => e.GetString()! is "speaker" or "language" ? (JsonNode)e.GetString()! : Id(e.GetString()!)).ToArray())
+            : [];
+        JsonObject Named(string? key)
         {
-            foreach (var (name, id) in named)
+            var map = new JsonObject();
+            if (key is not null && Find(key) is JsonObject named)
             {
-                languages[name] = id!.GetValue<int>();
+                foreach (var (name, id) in named)
+                {
+                    map[name] = id!.GetValue<int>();
+                }
             }
+            return map;
         }
+        string? Str(JsonElement e, string key) => e.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         var ids = prompt.GetProperty("text_ids");
+        var p = new JsonObject
+        {
+            ["text"] = prompt.GetProperty("text").GetString(),
+            ["lead_tokens"] = prompt.GetProperty("lead_tokens").GetInt32(),
+            ["trail_tokens"] = prompt.GetProperty("trail_tokens").GetInt32(),
+            ["text_pad"] = Id(ids.GetProperty("pad").GetString()!),
+            ["text_bos"] = Id(ids.GetProperty("bos").GetString()!),
+            ["text_eos"] = Id(ids.GetProperty("eos").GetString()!),
+            ["codec_prefix_auto"] = Prefix("auto"),
+            ["codec_prefix_language"] = Prefix("language"),
+            ["languages"] = Named(Str(prompt, "languages")),
+            ["end"] = Id(prompt.GetProperty("end").GetString()!),
+            ["min_frames"] = prompt.GetProperty("min_frames").GetInt32(),
+        };
+        if (Str(prompt, "speakers") is { } speakers)
+        {
+            p["speakers"] = Named(speakers);
+        }
         var facts = new JsonObject
         {
             ["codes_per_frame"] = codes,
             ["text_projection_layers"] = projections,
             ["text_activation"] = textConv.GetProperty("activation").GetString(),
-            ["prompt"] = new JsonObject
-            {
-                ["text"] = prompt.GetProperty("text").GetString(),
-                ["lead_tokens"] = prompt.GetProperty("lead_tokens").GetInt32(),
-                ["trail_tokens"] = prompt.GetProperty("trail_tokens").GetInt32(),
-                ["text_pad"] = Id(ids.GetProperty("pad").GetString()!),
-                ["text_bos"] = Id(ids.GetProperty("bos").GetString()!),
-                ["text_eos"] = Id(ids.GetProperty("eos").GetString()!),
-                ["codec_prefix_auto"] = Prefix("auto"),
-                ["codec_prefix_language"] = Prefix("language"),
-                ["languages"] = languages,
-                ["end"] = Id(prompt.GetProperty("end").GetString()!),
-                ["min_frames"] = prompt.GetProperty("min_frames").GetInt32(),
-            },
+            ["prompt"] = p,
         };
+        if (mainId != "target")
+        {
+            facts["decoder"] = mainId;
+        }
+        if (conventions.TryGetProperty("context_track", out var context))
+        {
+            // Heard or seen rows of a user's turn enter as the text model's hidden state after a layer.
+            facts["context"] = new JsonObject
+            {
+                ["layer"] = Id(context.GetProperty("layer_key").GetString()!),
+                ["projection_layers"] = contextLayers,
+                ["activation"] = context.GetProperty("activation").GetString(),
+                ["tokens"] = new JsonArray(context.GetProperty("tokens").EnumerateArray().Select(t => (JsonNode)Id(t.GetString()!)).ToArray()),
+                ["turn_start"] = Id(context.GetProperty("turn_start").GetString()!),
+                ["user"] = Id(context.GetProperty("user").GetString()!),
+            };
+        }
+        if (conventions.TryGetProperty("sampling", out var sampling))
+        {
+            facts["sampling"] = JsonNode.Parse(sampling.GetRawText());
+        }
         return JsonDocument.Parse(facts.ToJsonString()).RootElement.Clone();
     }
 }

@@ -86,6 +86,11 @@ public static class ModelToContainer
                 ? ConfigAdapters.Map(modelName, configPath, inventory!, options ?? new ArchMapper.EncodeOptions())
                 : ArchMapper.MapToContainerSpec(modelName, facts!, inventory!, options ?? new ArchMapper.EncodeOptions(),
                     classification);
+            // A speech generator beside the text model (a talker that speaks the text model's words).
+            if (!adapted && architecture is null && SpeechGenerationImport.BesideConventions(configPath) is { } beside)
+            {
+                (spec, speechOpen) = SpeechGenerationImport.AddBeside(spec, modelName, modelDir, beside, options ?? new ArchMapper.EncodeOptions());
+            }
         }
         EncodeResult result;
         try
