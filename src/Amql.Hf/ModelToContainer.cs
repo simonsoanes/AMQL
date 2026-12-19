@@ -53,7 +53,9 @@ public static class ModelToContainer
             using var pre = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(preprocessorPath));
             options = options with { Preprocessor = pre.RootElement.Clone() };
         }
-        var facts = adapted ? null : ModelConfig.ReadTextFacts(configPath, architecture);
+        // A speech generator: two decoders and a text track, imported through views of the checkpoint.
+        var speech = adapted || architecture is not null ? null : SpeechGenerationImport.Conventions(configPath);
+        var facts = adapted || speech is not null ? null : ModelConfig.ReadTextFacts(configPath, architecture);
         if (architecture is not null)
         {
             // Against the config as written: under computed_as the facts already carry the other family's name.
@@ -68,15 +70,32 @@ public static class ModelToContainer
                     $"the architecture definition is for model_type '{architecture.ModelType}', the checkpoint is '{textType ?? Type(root)}'");
             }
         }
-        using var inventory = architecture?.Tensors is null
+        using var inventory = speech is not null ? null : architecture?.Tensors is null
             ? HfInventory.Open(modelDir)
             : HfInventory.Open(modelDir, RenamesFor(modelDir, architecture));
-        var classification = adapted ? null : ModelConfig.ReadClassificationFacts(configPath, inventory);
-        var spec = adapted
-            ? ConfigAdapters.Map(modelName, configPath, inventory, options ?? new ArchMapper.EncodeOptions())
-            : ArchMapper.MapToContainerSpec(modelName, facts!, inventory, options ?? new ArchMapper.EncodeOptions(),
-                classification);
-        var result = ContainerEncoder.Encode(containerOut, spec);
+        var classification = adapted || inventory is null ? null : ModelConfig.ReadClassificationFacts(configPath, inventory);
+        var speechOpen = new List<IDisposable>();
+        ContainerSpec spec;
+        if (speech is { } speechConventions)
+        {
+            (spec, facts, speechOpen) = SpeechGenerationImport.Map(modelName, modelDir, speechConventions, options);
+        }
+        else
+        {
+            spec = adapted
+                ? ConfigAdapters.Map(modelName, configPath, inventory!, options ?? new ArchMapper.EncodeOptions())
+                : ArchMapper.MapToContainerSpec(modelName, facts!, inventory!, options ?? new ArchMapper.EncodeOptions(),
+                    classification);
+        }
+        EncodeResult result;
+        try
+        {
+            result = ContainerEncoder.Encode(containerOut, spec);
+        }
+        finally
+        {
+            speechOpen.ForEach(o => o.Dispose());
+        }
 
         // The tokenizer travels with the container: if the checkpoint ships
         // tokenizer.json it is copied into the container root, so text

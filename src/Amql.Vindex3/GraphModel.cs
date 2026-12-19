@@ -15,6 +15,10 @@ public enum ComponentRole
     PrimaryText,
     Perception,
     Drafter,
+
+    /// <summary>A small decoder another component's generation drives row by row (a speech generator's
+    /// depth module, which says the rest of a frame's codes from the main decoder's state).</summary>
+    Depth,
 }
 
 /// <summary>The architectural vocabulary of logical objects. Identity is
@@ -127,6 +131,10 @@ public sealed class Component
     /// opaque JSON; not executed by this build.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public JsonElement? Perception { get; init; }
+
+    /// <summary>A speech generator's facts (tracks, prompt layout, codes per frame); null otherwise.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? Speech { get; init; }
 
     /// <summary>A block drafter's facts (null for any other component).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

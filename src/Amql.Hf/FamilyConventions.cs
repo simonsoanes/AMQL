@@ -26,10 +26,18 @@ public sealed record FamilyConventions
     /// <summary>The expert router reads its input RMS-normalised, with no weight (Gemma 4).</summary>
     public bool RouterInputRmsNorm { get; init; }
 
-    /// <summary>Which of the facts above came from an entry (fact → source).</summary>
     /// <summary>An audio encoder's unstated facts (<c>audio_tower</c>), read by the audio tower's import.</summary>
     public JsonElement? AudioTower { get; init; }
 
+    /// <summary>A speech generator's unstated facts (<c>speech_generation</c>), read by its import.</summary>
+    public JsonElement? SpeechGeneration { get; init; }
+
+    /// <summary>A speaker encoder's unstated facts (<c>speaker_encoder</c>) and a codec decoder's
+    /// (<c>codec_decoder</c>): read by <see cref="SpeechModulesImport"/>.</summary>
+    public JsonElement? SpeakerEncoder { get; init; }
+    public JsonElement? CodecDecoder { get; init; }
+
+    /// <summary>Which of the facts above came from an entry (fact → source).</summary>
     public Dictionary<string, string> Provenance { get; init; } = new(StringComparer.Ordinal);
 
     public static readonly FamilyConventions None = new();
@@ -59,7 +67,8 @@ public sealed record FamilyConventions
         float offset = 0f;
         bool sqrtHidden = false, interleaved = false, zeroTail = false, ropeOnFull = true, valueNorm = false, routerNorm = false;
         double? attentionScale = null;
-        JsonElement? audioTower = null;
+        JsonElement? audioTower = null, speechGeneration = null;
+        JsonElement? speakerEncoder = null, codecDecoder = null;
         foreach (var fact in entry.EnumerateObject())
         {
             switch (fact.Name)
@@ -96,6 +105,26 @@ public sealed record FamilyConventions
                         ? true
                         : throw new ModelConfigException($"{source}: router_input_norm '{fact.Value}' is not a known convention");
                     break;
+                case "speech_generation":
+                    speechGeneration = fact.Value.ValueKind == JsonValueKind.Object
+                        ? fact.Value.Clone()
+                        : throw new ModelConfigException($"{source}: speech_generation is not an object");
+                    break;
+                case "speaker_encoder":
+                case "codec_decoder":
+                    if (fact.Value.ValueKind != JsonValueKind.Object)
+                    {
+                        throw new ModelConfigException($"{source}: {fact.Name} is not an object");
+                    }
+                    if (fact.Name == "speaker_encoder")
+                    {
+                        speakerEncoder = fact.Value.Clone();
+                    }
+                    else
+                    {
+                        codecDecoder = fact.Value.Clone();
+                    }
+                    break;
                 case "audio_tower":
                     audioTower = fact.Value.ValueKind == JsonValueKind.Object
                         ? fact.Value.Clone()
@@ -117,6 +146,9 @@ public sealed record FamilyConventions
             ValueRmsNorm = valueNorm,
             RouterInputRmsNorm = routerNorm,
             AudioTower = audioTower,
+            SpeechGeneration = speechGeneration,
+            SpeakerEncoder = speakerEncoder,
+            CodecDecoder = codecDecoder,
             Provenance = provenance,
         };
     }

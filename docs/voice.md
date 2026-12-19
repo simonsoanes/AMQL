@@ -62,6 +62,24 @@ So the graph holds a small op program for the tower (`chunk_frames`, `conv2d`, `
 
 Setup note: the published repository has no `tokenizer.json`, only `vocab.json` and `merges.txt`. Generate one once with `AutoTokenizer.from_pretrained(dir).save_pretrained(dir)` (transformers as a setup tool only) before `amql-cli encode`.
 
+### What the TTS weights hold (as built)
+
+Read from `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (and its `speech_tokenizer` folder) and the `qwen-tts` 0.1.1 source; where this differs from the plan above, the weights won.
+
+- **Main decoder (the "talker").** A Qwen3-shaped decoder: 28 layers, width 1024, 16 query and 8 KV heads of 128, q/k RMSNorm before rope, SwiGLU, rope θ 1e6. Its declared multimodal rope (sections 24/20/20, interleaved) degenerates to ordinary rope because all three position streams are equal for speech. Its embedding (`codec_embedding`, 3072 rows) holds codebook 0's 2048 codes and the control ids above them; its head (`codec_head`) says codebook 0. Imported through the ordinary text path from a view of the checkpoint that shows it under plain decoder names.
+- **Text track.** A separate text embedding (151,936 × 2048) and a two-layer projection (fc1, SiLU, fc2, with biases) into width 1024. Every input row is a text-track row plus a codec-track row.
+- **Depth module (the "code predictor").** A second, 5-layer decoder of the same shape, imported the same way as a component of role `Depth`. For each frame it restarts at position 0 on two rows (the main decoder's final-normed state and codebook 0's row), then says codebooks 1–15, one per step, each with its own table and head (`codec_embedding.{k}`, `lm_head.{k}`, stored as `depth.code_tables` / `depth.code_heads`).
+- **Next input row** = codebook 0's row + the sum of codebooks 1–15's rows from the depth tables + the next text-track row (the words after the first, then the text end, then the text pad).
+- **Prompt.** Text `<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n`: its first 3 tokens are text-only rows, its last 5 are dropped. A codec prefix (`nothink, think_bos, think_eos, SPEAKER, pad, bos`, or with a language `think, think_bos, LANG, think_eos, SPEAKER, pad, bos`) is paired with text pads, then the text start, then the first word. The conventions entry names the config keys; the importer resolves them to ids in the container's facts.
+- **Sampling** (reference defaults): codebook 0 with repetition penalty 1.05 over codes said, the end code held back for the first 2 frames and all control ids but the end suppressed, temperature 0.9, top-k 50; codebooks 1–15 temperature 0.9, top-k 50. Greedy decoding on the real model does not end (it loops); use sampling.
+- **Cloning.** The checkpoint's default reference mode feeds the reference clip's codec codes in-context, which needs the codec *encoder*. Built first: x-vector-only cloning, where a speaker embedding from the speaker encoder stands in the prefix. The codec encoder is not built.
+- **Speaker encoder.** ECAPA-TDNN (no BatchNorm) over a 24 kHz log-mel: n_fft 1024, hop 256, 128 Slaney bins 0–12 kHz, reflect pad 384, uncentred, ln with floor 1e-5. Out: 1024 values.
+- **Codec decoder.** Residual VQ lookup (`embedding_sum / max(cluster_usage, eps)`, 16 codebooks), causal pre-conv, an 8-layer causal transformer with a 72-row window, layer scale and rope θ 1e4, transposed-conv upsampling with ConvNeXt blocks, then SnakeBeta decoder blocks at rates 8, 5, 4, 3: 1920 samples a frame at 24 kHz (12.5 frames a second). The reference decodes in chunks of 300 frames with 25 frames of left context.
+
+Both signal modules are op programs in the graph (`conv1d`, `conv_transpose1d`, `chained_split_conv1d`, `snake_beta`, `codebook_sum`, `pool_stats`, causal windowed `attention` with rope, and the rest; see `AudioGraph.cs`), written by `SpeechModulesImport` from templates in the conventions entries `qwen3_tts` (`speaker_encoder`) and `qwen3_tts_tokenizer_12hz` (`codec_decoder`), with every width checked against the tensors. The two decoders run on the CPU runtime and on CUDA (`CpuRowDecoder`, `GpuRowDecoder`: rows go in as given vectors, like image rows). The speaker encoder and codec decoder run on the CPU runtime only so far.
+
+Setup note: as for the ASR model, generate `tokenizer.json` once with `AutoTokenizer.from_pretrained(dir).save_pretrained(dir)` before `amql-cli encode`.
+
 ## Server
 
 New capabilities `Transcription` and `Speech`, chosen from container facts like the existing ones.
@@ -95,6 +113,7 @@ Each is committed on `main` when its tests pass. Goldens come from the reference
 2. **ASR model.** New ops, encoder plan, import, audio spans into the prompt. Done: tiny-model goldens match; the real 0.6B checkpoint gives the same tokens as the reference on a set of clips; word error rate on a fixed English set is recorded.
 3. **ASR serving.** `/v1/audio/transcriptions` with streaming, on-demand load and idle release, Studio entry. Done: server tests pass; latency for a 5-second utterance is recorded on the 5090.
 4. **TTS model.** Dual-track model, depth module, codec decoder with streaming state, cloning path, import. Done: tiny-model goldens match; with a fixed seed the real checkpoint produces the same codes as the reference; decoded audio matches within tolerance.
+   *Changed when built:* torch's sampler cannot be reproduced, so "the same codes with a fixed seed" is checked as greedy goldens on the tiny model and, on the real checkpoint, teacher-forced: the reference's sampled frames are run through AMQL and every head's top code is compared with the reference's.
 5. **TTS serving and voices.** `/v1/audio/speech` with chunked streaming, the voice store, the cori voice from reference recordings. Done: time to first audio is recorded; a round trip (synthesise, then transcribe with milestone 3) has a low word error rate; speaker similarity to real cori recordings is recorded; sample files are written for a listening test.
 6. **Realtime.** The WebSocket, transcription sessions first, then composed speech-to-speech sessions with barge-in. Audio content parts in chat completions are accepted for models that have an audio tower.
 7. **Later, each on its own go-ahead:** cori fine-tune if cloning is not close enough; Qwen3-Omni; batching across streams; MP3 and Opus.
@@ -151,3 +170,12 @@ As built, and where it adds to the shapes above:
 - Idle release on a server without the manager: a model entry's `"idle_minutes"` (in `--config` or `PUT /v1/models/{id}`) unloads it after that long without a request; the next request loads it again. Under the manager its existing `idle_minutes` and `start_on_demand` do the same, and `/v1/audio/transcriptions` and `/v1/audio/speech` are now forwarded (multipart bodies keep their content type).
 - `/v1/audio/` and `/v1/realtime` count as inference paths for the self-update drain.
 - Studio: the playground has a Speech tab that transcribes a WAV or FLAC file with the selected model, the text streaming in. Recording from a microphone is not there yet.
+
+### Speech generation, Qwen3-TTS-12Hz-0.6B-Base (milestone 4), RTX 5090, 2026-12-19
+
+- **Tiny model** (`fixtures/make_tts_lm_tiny.py`, the reference classes): prompt rows, first logits and all 23 greedy frames match, with and without a forced language, on the CPU runtime and on CUDA. Speaker encoder and codec decoder (`fixtures/make_tts_modules_tiny.py`): mel within 1e-3, embedding within 2e-3, PCM within 5e-6, whole and chunked.
+- **Real checkpoint, teacher-forced** (`scripts/voice/tts_reference.py`: 4 sentences sampled by the reference, 197 frames, 3,156 heads; `amql-cli speak <container> --reference reference.json`, BF16 weights on CUDA): top code agrees on 3,141 of 3,156 heads (99.52%), and on 1,372 of 1,372 (100%) where the reference's top two logits are at least 0.5 apart. The 15 misses are near-ties.
+- **Speaker encoder, real checkpoint**: cosine 1.0000000 with the reference in f32 (max difference 1.9e-6), 0.9999983 with the reference run in bf16.
+- **Codec decoder, real checkpoint**: 40 frames of the reference encoder's codes decode to within 4.4e-6 of the reference (SNR 115.7 dB).
+- **End to end** (`amql-cli speak --voice <clip> --out x.wav`): "The quick brown fox jumps over the lazy dog." gives 38 frames (3.0 s) in 1.08 s on CUDA (2.8× real time, first frame 235 ms, with depth heads on the host); the codec decode on the CPU took 2.6 s. The milestone-2 recogniser reads it back word for word.
+

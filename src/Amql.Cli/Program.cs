@@ -283,6 +283,7 @@ internal static partial class Program
                 "generate" or "bench" when TensorParallelRequested(args) => WithTensorParallel(args),
                 "generate" => Generate(args[1..]),
                 "transcribe" => Transcribe(args[1..]),
+                "speak" => Speak(args[1..]),
                 "bench" => Bench(args[1..]),
                 "tp-worker" => TpWorker(args[1..]),
                 "gpus" => Gpus(args[1..]),

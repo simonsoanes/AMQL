@@ -1017,6 +1017,9 @@ public static partial class ArchMapper
     /// the vision tower's <c>model.visual.</c> stem) verbatim: every tensor
     /// under the stem, as object-relative names — the stem IS the binding's
     /// tensor prefix, so export rebuilds the original checkpoint names.</summary>
+    /// <summary>Every tensor whose name starts with <paramref name="stem"/>, named after it.</summary>
+    internal static List<NamedTensorData> BindStem(HfInventory inventory, string stem) => BindUnder(inventory, stem);
+
     private static List<NamedTensorData> BindUnder(HfInventory inventory, string stem) =>
         inventory.TensorNames
             .Where(n => n.StartsWith(stem, StringComparison.Ordinal))

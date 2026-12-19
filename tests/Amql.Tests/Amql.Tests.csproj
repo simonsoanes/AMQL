@@ -62,6 +62,8 @@
     <None Update="fixtures\log-mel\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\audio\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\audio-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\tts-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\tts-modules-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen35_chat_template.jinja" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\qwen35_tool_chat_golden.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\train-local-identity.json" CopyToOutputDirectory="PreserveNewest" />

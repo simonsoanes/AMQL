@@ -38,6 +38,13 @@ public sealed class LogMelSpec
     /// <summary>Frames are centred on multiples of the hop, the signal reflected at its ends.</summary>
     public bool Center { get; init; } = true;
 
+    /// <summary>Without centred frames: samples reflected onto each end of the signal before framing
+    /// (frame f starts at sample f·hop − this). Zero when frames are centred.</summary>
+    public int ReflectPad { get; init; }
+
+    /// <summary>Added to re² + im² before the exponent is taken (a magnitude's guard against sqrt(0)).</summary>
+    public double SpectrumEps { get; init; }
+
     /// <summary>The last frame of the transform is dropped.</summary>
     public bool DropLastFrame { get; init; }
 
@@ -79,9 +86,9 @@ public sealed class LogMelSpec
         {
             throw new ContainerException($"a window of {WindowLength} in an FFT of {FftSize} is not run");
         }
-        if (!Center)
+        if (ReflectPad < 0 || (Center && ReflectPad != 0) || SpectrumEps < 0)
         {
-            throw new ContainerException("an audio front end without centred frames is not run");
+            throw new ContainerException("the audio front end's padding is not valid: a reflected pad is for uncentred frames only");
         }
         if (Window is not ("hann_periodic" or "hann_symmetric") || MelScale is not ("slaney" or "htk") ||
             MelNorm is not ("slaney" or "none") || Log is not ("log10" or "ln") || Power is not (1 or 2))
@@ -150,11 +157,68 @@ public sealed class TowerStep
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Name { get; init; }
 
-    /// <summary><see cref="Ops.Repeat"/>.</summary>
+    /// <summary><see cref="Ops.Repeat"/>: repetitions; <see cref="Ops.CodebookSum"/>: codebooks summed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int Count { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<TowerStep>? Steps { get; init; }
+
+    /// <summary><see cref="Ops.Conv1d"/> and <see cref="Ops.ChainedSplitConv1d"/>: the spacing of the kernel's taps (0 or 1: adjacent).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Dilation { get; init; }
+
+    /// <summary><see cref="Ops.Conv1d"/>: channel groups (0 or 1: one; the channel count: depthwise).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Groups { get; init; }
+
+    /// <summary><see cref="Ops.Conv1d"/> and <see cref="Ops.ChainedSplitConv1d"/>: how time is padded.
+    /// <c>causal</c>: zeros on the left, (k−1)·d + 1 − stride of them, and on the right as many as make the
+    /// last stride whole; <c>reflect_same</c>: d·(k−1) rows reflected, half (rounded down) on the left,
+    /// stride 1; <c>none</c>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PadMode { get; init; }
+
+    /// <summary><see cref="Ops.ConvTranspose1d"/>: rows dropped from the end of the full output.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Trim { get; init; }
+
+    /// <summary><see cref="Ops.Scale"/>: the full name of the per-channel vector.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Param { get; init; }
+
+    /// <summary><see cref="Ops.ConcatColumns"/>: the registers, in order.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? Names { get; init; }
+
+    /// <summary><see cref="Ops.SliceColumns"/>: the first column and how many.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Start { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Width { get; init; }
+
+    /// <summary><see cref="Ops.CodebookSum"/>: the column of the codes holding the first codebook's.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int First { get; init; }
+
+    /// <summary><see cref="Ops.ChainedSplitConv1d"/>: the equal parts the channels are split into.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Parts { get; init; }
+
+    /// <summary><see cref="Ops.Attention"/>: each row sees itself and the rows before it only; with a
+    /// <see cref="Window"/>, the last <c>window</c> rows up to itself.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Causal { get; init; }
+
+    /// <summary><see cref="Ops.Attention"/>: rotary positions on q and k (pairs i, i + d/2, the row's index
+    /// as position), with this base; 0 for none.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public double RopeTheta { get; init; }
+
+    /// <summary><see cref="Ops.Clamp"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public double Min { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public double Max { get; init; }
 
     public static class Ops
     {
@@ -180,8 +244,75 @@ public sealed class TowerStep
         public const string Add = "add";
         public const string Repeat = "repeat";
 
+        // ── ops on rows [time × channels], for convolutional signal stacks ──
+
+        /// <summary>[t, c] → [t', c'] with the stem's [c', c / groups, k] weight, bias if stored, then the
+        /// activation. Runs as im2col (rows × k·c/groups) and a linear; depthwise as a k-tap kernel.</summary>
+        public const string Conv1d = "conv1d";
+
+        /// <summary>[t, c] → [(t − 1)·stride + k − trim, c'] with the stem's [c, c', k] weight (one group): each
+        /// input row adds its k·c' products at rows t·stride … t·stride + k − 1. Runs as a linear to k·c'
+        /// columns, then an overlap-add.</summary>
+        public const string ConvTranspose1d = "conv_transpose1d";
+
+        /// <summary>The step's <see cref="Activation"/> on every value.</summary>
+        public const string Activate = "activate";
+
+        /// <summary>Per channel: y = x + sin²(x·e^α) / (e^β + eps), with α and β the stem's <c>alpha</c> and
+        /// <c>beta</c> vectors (stored as logs).</summary>
+        public const string SnakeBeta = "snake_beta";
+
+        /// <summary>Each row times the <see cref="Param"/> vector, channel by channel.</summary>
+        public const string Scale = "scale";
+
+        /// <summary>x / sqrt(mean(x²) + eps) · weight, row by row.</summary>
+        public const string RmsNorm = "rms_norm";
+
+        /// <summary>The register <see cref="Name"/> becomes the current tensor.</summary>
+        public const string Load = "load";
+
+        /// <summary>Elementwise product with the register <see cref="Name"/>; a one-row operand is broadcast over rows.</summary>
+        public const string Mul = "mul";
+
+        /// <summary>Columns <see cref="Start"/> … Start + Width − 1.</summary>
+        public const string SliceColumns = "slice_columns";
+
+        /// <summary>The registers <see cref="Names"/> side by side; a one-row register is repeated to the others' rows.</summary>
+        public const string ConcatColumns = "concat_columns";
+
+        /// <summary>[t, c] → [1, c]: the mean over rows.</summary>
+        public const string MeanRows = "mean_rows";
+
+        /// <summary>A softmax over rows, column by column.</summary>
+        public const string SoftmaxRows = "softmax_rows";
+
+        /// <summary>[t, c] → [1, 2c]: weighted mean μ = Σ w·x and deviation sqrt(max(Σ w·(x − μ)², eps)) per
+        /// column, the weights being the register <see cref="Name"/> ([t, c]) or, without one, 1/t.</summary>
+        public const string PoolStats = "pool_stats";
+
+        /// <summary>Codes [t, q] (integers held as floats) → [t, d]: for j &lt; <see cref="Count"/>, row
+        /// code[t, First + j] of table j summed, where table j is the stem's <c>embedding_sum</c> [n, d] divided
+        /// row by row by max(<c>cluster_usage</c> [n], eps); <c>{j}</c> in the stem is the codebook's index.</summary>
+        public const string CodebookSum = "codebook_sum";
+
+        /// <summary>Channels split into <see cref="Parts"/> equal parts x₀ … xₙ: y₀ = x₀, y₁ = f₀(x₁),
+        /// yᵢ = fᵢ₋₁(xᵢ + yᵢ₋₁), joined again; fₖ is a <see cref="Conv1d"/> of the stem with <c>{k}</c> = k
+        /// (same dilation, padding and activation for each).</summary>
+        public const string ChainedSplitConv1d = "chained_split_conv1d";
+
+        /// <summary>Every value limited to [<see cref="Min"/>, <see cref="Max"/>].</summary>
+        public const string Clamp = "clamp";
+
         public static readonly string[] Known =
-            [ChunkFrames, Conv2d, FlattenChunks, Linear, Positions, KeepHeard, LayerNorm, Attention, Save, Add, Repeat];
+            [ChunkFrames, Conv2d, FlattenChunks, Linear, Positions, KeepHeard, LayerNorm, Attention, Save, Add, Repeat,
+             Conv1d, ConvTranspose1d, Activate, SnakeBeta, Scale, RmsNorm, Load, Mul, SliceColumns, ConcatColumns,
+             MeanRows, SoftmaxRows, PoolStats, CodebookSum, ChainedSplitConv1d, Clamp];
+
+        /// <summary>The activations a step may name.</summary>
+        public static readonly string[] Activations = ["gelu_erf", "gelu_tanh", "silu", "relu", "tanh", "sigmoid", "elu"];
+
+        /// <summary>The ways a <see cref="Conv1d"/> pads time.</summary>
+        public static readonly string[] PadModes = ["causal", "reflect_same", "none"];
     }
 
     public TowerStep At(int i)
@@ -191,7 +322,9 @@ public sealed class TowerStep
         {
             Op = Op, Tensor = S(Tensor), Size = Size, Stride = Stride, Padding = Padding, Activation = Activation, Kind = Kind,
             MaxTimescale = MaxTimescale, Eps = Eps, Q = S(Q), K = S(K), V = S(V), O = S(O), Heads = Heads, Window = Window,
-            Name = Name, Count = Count, Steps = Steps,
+            Name = Name, Count = Count, Steps = Steps, Dilation = Dilation, Groups = Groups, PadMode = PadMode, Trim = Trim,
+            Param = S(Param), Names = Names?.Select(n => S(n)!).ToList(), Start = Start, Width = Width, First = First, Parts = Parts,
+            Causal = Causal, RopeTheta = RopeTheta, Min = Min, Max = Max,
         };
     }
 }
@@ -203,6 +336,11 @@ public sealed class TowerProgram
 
     /// <summary>The width of what the program puts out: the text model's hidden size.</summary>
     public required int OutWidth { get; init; }
+
+    /// <summary>For a program over rows: the columns of what it takes (mel bins, codebooks); 0 for one
+    /// that starts from features with <see cref="TowerStep.Ops.ChunkFrames"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int InWidth { get; init; }
 
     /// <summary>The steps with every repetition written out, as the executors run them.</summary>
     public IEnumerable<TowerStep> Flat() => Expand(Steps);
@@ -240,7 +378,7 @@ public sealed class TowerProgram
             {
                 throw new ContainerException($"the tower's program has a step '{step.Op}' this build does not run");
             }
-            if (step.Activation is not (null or "gelu_erf" or "gelu_tanh" or "silu" or "relu"))
+            if (step.Activation is not null && !TowerStep.Ops.Activations.Contains(step.Activation))
             {
                 throw new ContainerException($"the tower's program has an activation '{step.Activation}' this build does not run");
             }
@@ -248,7 +386,90 @@ public sealed class TowerProgram
             {
                 throw new ContainerException($"the tower's program has positions '{step.Kind}' this build does not run");
             }
+            CheckFields(step);
         }
+    }
+
+    private static void CheckFields(TowerStep s)
+    {
+        void Need(bool ok, string what)
+        {
+            if (!ok)
+            {
+                throw new ContainerException($"the tower's program has a '{s.Op}' step {what}");
+            }
+        }
+        switch (s.Op)
+        {
+            case TowerStep.Ops.Conv1d:
+            case TowerStep.Ops.ChainedSplitConv1d:
+                Need(s.Tensor is not null, "with no tensor");
+                Need(s.PadMode is not null && TowerStep.Ops.PadModes.Contains(s.PadMode), $"with padding '{s.PadMode}' this build does not run");
+                Need(s.Stride >= 0 && s.Dilation >= 0 && s.Groups >= 0, "with a negative stride, dilation or group count");
+                Need(s.PadMode != "reflect_same" || s.Stride <= 1, "with reflected 'same' padding and a stride");
+                if (s.Op == TowerStep.Ops.ChainedSplitConv1d)
+                {
+                    Need(s.Tensor!.Contains("{k}", StringComparison.Ordinal), "whose stem has no {k}");
+                    Need(s.Parts >= 2 && s.Stride <= 1 && s.Groups <= 1, "with fewer than two parts, a stride or groups");
+                }
+                break;
+            case TowerStep.Ops.ConvTranspose1d:
+                Need(s.Tensor is not null, "with no tensor");
+                Need(s.Stride >= 1 && s.Trim >= 0 && s.Groups <= 1, "without a stride, with a negative trim, or with groups");
+                break;
+            case TowerStep.Ops.Activate:
+                Need(s.Activation is not null, "with no activation");
+                break;
+            case TowerStep.Ops.SnakeBeta:
+            case TowerStep.Ops.Linear:
+            case TowerStep.Ops.LayerNorm:
+            case TowerStep.Ops.Conv2d:
+                Need(s.Tensor is not null, "with no tensor");
+                break;
+            case TowerStep.Ops.RmsNorm:
+                Need(s.Tensor is not null && s.Eps > 0, "with no tensor or no epsilon");
+                break;
+            case TowerStep.Ops.Scale:
+                Need(s.Param is not null, "with no vector");
+                break;
+            case TowerStep.Ops.Save:
+            case TowerStep.Ops.Add:
+            case TowerStep.Ops.Load:
+            case TowerStep.Ops.Mul:
+                Need(s.Name is not null, "with no register");
+                break;
+            case TowerStep.Ops.SliceColumns:
+                Need(s.Start >= 0 && s.Width > 0, "with no columns");
+                break;
+            case TowerStep.Ops.ConcatColumns:
+                Need(s.Names is { Count: > 0 }, "with no registers");
+                break;
+            case TowerStep.Ops.PoolStats:
+                Need(s.Eps > 0, "with no epsilon");
+                break;
+            case TowerStep.Ops.CodebookSum:
+                Need(s.Tensor is not null && s.Tensor.Contains("{j}", StringComparison.Ordinal), "whose stem has no {j}");
+                Need(s.Count >= 1 && s.First >= 0 && s.Eps > 0, "with no codebooks or no epsilon");
+                break;
+            case TowerStep.Ops.Clamp:
+                Need(s.Min < s.Max, "whose range is empty");
+                break;
+            case TowerStep.Ops.Attention:
+                Need(s.Q is not null && s.K is not null && s.V is not null && s.O is not null && s.Heads > 0, "without its projections or heads");
+                Need(s.RopeTheta >= 0 && s.Window >= 0, "with a negative window or rotary base");
+                break;
+        }
+    }
+
+    /// <summary>A causal conv1d's padding: zeros on the left, and on the right as many as make the last
+    /// stride whole (0 at stride 1).</summary>
+    public static (int Left, int Right) CausalPad(int length, int kernel, int stride, int dilation)
+    {
+        int effective = (kernel - 1) * dilation + 1;
+        int left = effective - stride;
+        double frames = (length - effective + left) / (double)stride + 1;
+        int ideal = ((int)Math.Ceiling(frames) - 1) * stride + (effective - left);
+        return (left, Math.Max(0, ideal - length));
     }
 
     /// <summary>The sinusoid added to row t of a chunk: sines of the first half of the channels, cosines of the second.</summary>

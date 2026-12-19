@@ -12,6 +12,13 @@ public readonly record struct LogMelLayout(int Heard, int Length, int TotalFrame
 {
     public static LogMelLayout Of(LogMelSpec s, int samples)
     {
+        if (!s.Center)
+        {
+            // Uncentred: the signal with ReflectPad reflected onto each end, whole windows only.
+            int span = samples + 2 * s.ReflectPad;
+            int count = span < s.FftSize ? 0 : (span - s.FftSize) / s.Hop + 1;
+            return new LogMelLayout(samples, samples, count, count, count, count);
+        }
         int heard = Math.Max(samples, s.MinSamples);
         int length = Math.Max(heard, s.PadToSamples);
         int total = length / s.Hop + (s.DropLastFrame ? 0 : 1);
@@ -123,6 +130,12 @@ public static class LogMel
             }
         }
         int computed = layout.MaxFrames;
+        int start = s.Center ? half : s.ReflectPad;
+        if (!s.Center && s.ReflectPad >= clip.Length && s.ReflectPad > 0)
+        {
+            throw new ArgumentException($"a clip of {clip.Length} samples is too short to reflect {s.ReflectPad} onto its ends");
+        }
+        double eps = s.SpectrumEps;
         var mel = new float[bins * computed];
         bool ln = s.Log == "ln";
         Parallel.For(0, computed, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Math.Min(4, Environment.ProcessorCount / 4)) }, f =>
@@ -131,7 +144,7 @@ public static class LogMel
             var spectrum = new double[freqs];
             for (int j = 0; j < n; j++)
             {
-                frame[j] = window[j] * Sample(clip, layout.Length, f * s.Hop - half + j);
+                frame[j] = window[j] * Sample(clip, layout.Length, f * s.Hop - start + j);
             }
             for (int k = 0; k < freqs; k++)
             {
@@ -142,7 +155,7 @@ public static class LogMel
                     re += frame[j] * cos[row + j];
                     im += frame[j] * sin[row + j];
                 }
-                double p = re * re + im * im;
+                double p = re * re + im * im + eps;
                 spectrum[k] = s.Power == 2 ? p : Math.Sqrt(p);
             }
             for (int b = 0; b < bins; b++)

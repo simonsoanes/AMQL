@@ -1,0 +1,10 @@
+{
+ "architectures": [
+  "Qwen3TTSForConditionalGeneration"
+ ],
+ "model_type": "qwen3_tts",
+ "speaker_encoder_config": {
+  "enc_dim": 24,
+  "sample_rate": 24000
+ }
+}
