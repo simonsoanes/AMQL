@@ -1,0 +1,41 @@
+{
+ "extractor": {
+  "feature_size": 128,
+  "sampling_rate": 16000,
+  "hop_length": 160,
+  "n_fft": 400,
+  "n_samples": 480000,
+  "min_length": 8000,
+  "n_window": 50
+ },
+ "clips": [
+  {
+   "name": "short",
+   "samples": 4800,
+   "bins": 128,
+   "frames": 100,
+   "valid_frames": 50
+  },
+  {
+   "name": "plain",
+   "samples": 32800,
+   "bins": 128,
+   "frames": 300,
+   "valid_frames": 205
+  },
+  {
+   "name": "edge",
+   "samples": 25600,
+   "bins": 128,
+   "frames": 200,
+   "valid_frames": 160
+  },
+  {
+   "name": "uneven",
+   "samples": 51499,
+   "bins": 128,
+   "frames": 400,
+   "valid_frames": 322
+  }
+ ]
+}
