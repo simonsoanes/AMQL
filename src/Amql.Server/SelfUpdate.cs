@@ -729,8 +729,9 @@ internal sealed record UpdateRequest(string Mode, string Ref, string? Repo, stri
                 }
             }
         }
-        // The body gives none: the server's peers (--peers) are the nodes to update first.
-        if (nodes.Count == 0 && defaultNodes is { Count: > 0 })
+        // The body gives none: a full update takes the server's peers as the nodes to update first. A replace is this
+        // server alone: it is what a coordinator sends a node, and two peers naming each other would each send it back.
+        if (nodes.Count == 0 && mode == "full" && defaultNodes is { Count: > 0 })
         {
             nodes.AddRange(defaultNodes);
         }

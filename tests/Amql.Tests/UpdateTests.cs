@@ -13,6 +13,16 @@ public sealed class UpdateTests
     private static JsonElement Json(string s) => JsonDocument.Parse(s).RootElement.Clone();
 
     [Fact]
+    public void A_Replace_Is_This_Server_Alone_Whatever_Its_Peers()
+    {
+        var peers = new[] { "http://10.0.0.3:8010" };
+        Assert.Empty(UpdateRequest.Parse(Json("""{"mode":"replace","stage":"/s"}"""), null, peers).Nodes);
+        Assert.Equal(peers, UpdateRequest.Parse(Json("""{"mode":"full","stage":"/s"}"""), null, peers).Nodes);
+        Assert.Equal(new[] { "http://10.0.0.9:8010" },
+            UpdateRequest.Parse(Json("""{"mode":"replace","stage":"/s","nodes":["http://10.0.0.9:8010"]}"""), null, peers).Nodes);
+    }
+
+    [Fact]
     public void Parse_Defaults()
     {
         var req = UpdateRequest.Parse(Json("{}"), null);

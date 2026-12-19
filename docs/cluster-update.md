@@ -84,7 +84,7 @@ request answers.
 - **`stage`** — the directory the new binaries are built into and read from. **Every node
   must be able to read it** — on the DGX cluster it is a folder on the shared NAS mount.
 - **`nodes`** — the other servers' base URLs, updated **first, in order, one at a time**;
-  the server you call replaces itself **last**. Omit it (or give an empty list) to use the
+  the server you call replaces itself **last**. In a `full` update, omit it (or give an empty list) to use the
   server's **peers** (`--peers URL,…`, also `AMQL_PEERS`, `"peers": [...]` at the top of
   `--config`, or the list set at run time with `PUT /amql/peers` and kept in the server's
   `--state` file, which wins over the others — see [Peers](server.md#peers)); with no peers
