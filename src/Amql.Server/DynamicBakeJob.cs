@@ -29,7 +29,7 @@ public sealed record DynamicBakeOptions
     public double Alpha { get; init; } = 16;
     public double LearningRate { get; init; } = 2e-3;
     public int Steps { get; init; } = 120;
-    public int BatchSize { get; init; }
+    public int BatchSize { get; init; } = 24;
     public int EvalEvery { get; init; } = 10;
     public double StopMargin { get; init; } = 0.03;
     public bool EarlyStop { get; init; } = true;
