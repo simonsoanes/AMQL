@@ -2513,7 +2513,7 @@ internal sealed partial class BatchScheduler : IDisposable
     public BatchScheduler(GpuEngine engine, TextGenerator g, LiveAdapters adapters, Func<int[], int[]?>? priorPrompt)
     {
         _engine = engine;
-        _freeAfterLoad = CudaShim.Enabled ? GpuEngine.DeviceMemory().Free : long.MaxValue;
+        _freeAfterLoad = CudaShim.Enabled ? GpuEngine.DeviceMemoryAvailable() : long.MaxValue;
         _g = g;
         _adapters = adapters;
         _priorPrompt = priorPrompt;
@@ -3633,7 +3633,7 @@ internal sealed partial class BatchScheduler : IDisposable
         long total = cap > 0 ? _free.Sum(_engine.DeviceBytes) : 0;
         // The dynamic free-memory check is a GPU one; a CPU server keeps to the hard cap and idle.
         bool gpu = CudaShim.Enabled;
-        long free = gpu ? GpuEngine.DeviceMemory().Free : long.MaxValue;
+        long free = gpu ? GpuEngine.DeviceMemoryAvailable() : long.MaxValue;
         long reserve = _paging.ReserveFor(_freeAfterLoad);
         int working = Volatile.Read(ref s_working);
         while (_free.Count > 0 && ((cap > 0 && total > cap) || (gpu && KvPaging.GivesBack(free, reserve, working))))

@@ -308,6 +308,16 @@ public sealed partial class GpuEngine
         _ngPinned.Clear();
     }
 
+    /// <summary>Device memory a cache may grow into. On a machine whose device memory is the host's (unified
+    /// memory), what the driver calls free leaves out the page cache, which the system gives up on demand: after
+    /// a model loads, tens of gigabytes of its files sit there and "free" is a few. Available memory is the
+    /// measure there, as it is for placing the n-gram table.</summary>
+    public static long DeviceMemoryAvailable()
+    {
+        long free = DeviceMemory().Free;
+        return NgramNative.amqe_device_integrated() != 0 ? Math.Max(free, HostMemory().Available) : free;
+    }
+
     /// <summary>The host's available and total physical memory, in bytes.</summary>
     internal static (long Available, long Total) HostMemory()
     {

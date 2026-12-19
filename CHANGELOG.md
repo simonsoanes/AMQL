@@ -293,6 +293,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **server:** on a machine whose GPU memory is the host's (a DGX Spark), the prefix cache measured free memory by the driver's figure, which leaves out the page cache. After a model loaded, that was a few gigabytes with tens available, so kept conversations were released whenever another reply started and nothing was reused. Available memory is the measure there now.
 - **inference:** a model with a drafter ran on an FP16 KV cache whatever its container recorded: the plan is copied when its drafter (or its loop) is attached, and the copy dropped `kv_format`. Qwen4-35B-A3B, tuned for an NVFP4 cache, was served on FP16 by every build since the record was added. The copies keep it now.
 - **cli:** `amql-cli quantise --kv-format` recorded nothing: the global option of the same name took the value before the command read it. The command now records the format the global option set.
 - The server released a long conversation's cached state after every reply when it had taken free GPU memory below the reserve, though nothing else was running, and read the whole conversation again on the next turn. The reserve now applies only while a reply is running; what is kept gives way when another conversation starts.
