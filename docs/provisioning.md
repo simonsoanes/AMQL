@@ -14,8 +14,8 @@ A backup folder holds `amql-manifest.json` beside the files:
   "version": 1,
   "created": "2026-12-19T18:33:50Z",
   "server_args": ["--kv-format", "nvfp4"],
-  "models": [{"id": "qwen", "path": "models/qwen4-35b", "think": true, "wanted": true}],
-  "files": [{"path": "models/qwen4-35b/index.json", "size": 1342, "modified": "2026-12-05T15:32:56Z"}]
+  "models": [{"id": "qwen", "path": "qwen4-35b", "think": true, "wanted": true}],
+  "files": [{"path": "qwen4-35b/index.json", "size": 1342, "modified": "2026-12-05T15:32:56Z"}]
 }
 ```
 
@@ -34,7 +34,9 @@ POST /amql/backup        {"to": "/srv/backup"}      -> 202, runs in the backgrou
 GET  /amql/backup                                    -> {"state": "running" | "done" | "failed", "copied": …, "bytes_copied": …}
 ```
 
-Each model's container (and each adapter or LoRA outside one) is copied under `models/`, `adapters/` or `loras/`.
+Each model's container is copied to the folder's top level, as a model store holds them, so the folder can also be
+used as `--model-store` and containers already there are updated in place; an adapter or LoRA outside a container goes
+under `adapters/` or `loras/`.
 **Files are compared by size and date only, never hashed**: a file is copied when the copy is missing, a different
 size, or older than the source (2 s slack), and its date is set to the source's. A second backup of unchanged models
 copies nothing. Nothing in the folder is deleted; files the manifest no longer names stay. Each file is written to

@@ -39,17 +39,17 @@ public sealed class ProvisioningTests : IDisposable
         Write(At("src", "m1", "segments", "a.bin"), "BBBB", old.AddDays(1));
         var again = Provisioning.Backup([(spec, true)], ["--kv-format", "nvfp4"], At("bk"));
         Assert.Equal(1, again.Copied);
-        Assert.Equal("BBBB", File.ReadAllText(At("bk", "models", "m1", "segments", "a.bin")));
+        Assert.Equal("BBBB", File.ReadAllText(At("bk", "m1", "segments", "a.bin")));
         Assert.True(File.Exists(At("bk", "stray.txt")));
 
         var got = await Provisioning.ProvisionAsync(At("bk"), null, At("node"), _ => { });
         Assert.Equal(["--kv-format", "nvfp4"], got.ServerArgs);
         var models = ServerConfig.Read(got.ConfigFile);
         Assert.Equal("m1", Assert.Single(models).Id);
-        Assert.Equal(Path.GetFullPath(At("node", "models", "m1")), models[0].Path);
+        Assert.Equal(Path.GetFullPath(At("node", "m1")), models[0].Path);
         Assert.True(models[0].Defaults.Think);
-        Assert.Equal("BBBB", File.ReadAllText(At("node", "models", "m1", "segments", "a.bin")));
-        Assert.Equal(old.AddDays(1), File.GetLastWriteTimeUtc(At("node", "models", "m1", "segments", "a.bin")));
+        Assert.Equal("BBBB", File.ReadAllText(At("node", "m1", "segments", "a.bin")));
+        Assert.Equal(old.AddDays(1), File.GetLastWriteTimeUtc(At("node", "m1", "segments", "a.bin")));
     }
 
     [Fact]

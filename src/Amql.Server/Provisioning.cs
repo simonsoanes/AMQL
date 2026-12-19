@@ -14,8 +14,8 @@ namespace Amql.Server;
 /// which brings the files down and serves the models.
 /// <code>
 /// {"version": 1, "created": "…", "server_args": ["--kv-format", "nvfp4"],
-///  "models": [{"id": "qwen", "path": "models/qwen4-35b", "wanted": true, …any --config setting…}],
-///  "files":  [{"path": "models/qwen4-35b/index.json", "size": 1234, "modified": "2026-12-19T10:00:00Z"}]}
+///  "models": [{"id": "qwen", "path": "qwen4-35b", "wanted": true, …any --config setting…}],
+///  "files":  [{"path": "qwen4-35b/index.json", "size": 1234, "modified": "2026-12-19T10:00:00Z"}]}
 /// </code>
 /// Paths are relative to the manifest's folder (or URL), always with forward slashes. A file is brought over when the
 /// copy is missing, a different size, or older than the manifest says: nothing is hashed or verified, since the
@@ -64,8 +64,9 @@ public static class Provisioning
     public sealed record BackupResult(int Models, int Files, int Copied, long BytesCopied, string Manifest);
 
     /// <summary>
-    /// Writes <paramref name="models"/> into <paramref name="folder"/>: each container (and each adapter or LoRA outside
-    /// one) is copied under it where the copy is missing, a different size or older than the source, then the manifest
+    /// Writes <paramref name="models"/> into <paramref name="folder"/>: each container is copied to its top level (so the
+    /// folder is also a model store, and containers already there are updated in place), each adapter or LoRA outside
+    /// one under adapters/ or loras/, where the copy is missing, a different size or older than the source, then the manifest
     /// is written (last, atomically, so that a reader never sees one naming files not yet there). Files already in the
     /// folder that the manifest no longer names are left alone.
     /// </summary>
@@ -93,12 +94,12 @@ public static class Provisioning
                 }
             }
             string name = Path.GetFileName(source);
-            string place = $"{under}/{name}";
+            string place = under.Length > 0 ? $"{under}/{name}" : name;
             if (!taken.Add(place))
             {
                 // Another source of that name: a suffix from the source's path, the same at every backup.
                 string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)))[..8].ToLowerInvariant();
-                place = $"{under}/{name}-{hash}";
+                place = under.Length > 0 ? $"{under}/{name}-{hash}" : $"{name}-{hash}";
                 taken.Add(place);
             }
             return places[source] = place;
@@ -108,7 +109,7 @@ public static class Provisioning
         foreach (var (spec, wanted) in models)
         {
             var o = ServerConfig.ToJson(spec, out _);
-            o["path"] = Place(spec.Path, "models");
+            o["path"] = Place(spec.Path, "");   // at the top, as a model store holds them
             if (o["adapters"] is JsonArray adapters)
             {
                 o["adapters"] = new JsonArray(adapters.Select(a => (JsonNode?)Place(a!.GetValue<string>(), "adapters")).ToArray());
