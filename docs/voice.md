@@ -1,0 +1,103 @@
+# Voice: speech recognition and synthesis in AMQL
+
+Status: design, 2026-12-19. Nothing here is built yet. Each milestone below says what "done" means.
+
+## Goal
+
+AMQL serves speech recognition (ASR) and speech synthesis (TTS) on the GPU as ordinary models: encoded into a container, loaded on first request, released when idle, sharing memory with the text models. This replaces the faster-whisper and Piper containers on the DGX cluster. The Ariadne speech server stays as the session tier (VAD, endpointing, barge-in, speaker clustering, AVSP) and reaches AMQL over OpenAI-compatible audio endpoints.
+
+The voice does not change: the primary voice remains cori (Piper name `en_GB-cori-medium`). The model underneath it does.
+
+## Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| ASR model | Qwen3-ASR, 0.6B by default, 1.7B as an option (Apache-2.0) | Its decoder is a plain Qwen3 language model, which AMQL already runs. The only new part is the audio encoder. Top-tier English accuracy. The same encoder family feeds Qwen3-Omni. |
+| TTS model | Qwen3-TTS-12Hz Base, 0.6B by default (Apache-2.0) | A language model over codec tokens, a small depth module for the residual codebooks, and a causal convolutional decoder. No diffusion, no flow matching, no phonemiser (so no GPL espeak-ng). First packet around 100 ms in the authors' figures. |
+| Keeping the cori voice | Stage 1: clone from cori reference recordings. Stage 2, only if stage 1 is not close enough: single-speaker fine-tune on the cori source data | The source data is public and CC BY 4.0 (OpenSLR 109, Hi-Fi TTS reader 92, 27 hours). |
+| Piper VITS port | Not done | It would need espeak-ng and several ops used by nothing else. The Piper container stays up until the new voice passes a listening test, then goes. |
+| Unified model | Qwen3-Omni later, not now | Its audio encoder, talker, depth module and codec decoder are the same parts as the two models above, so this work carries over. The graph roles below are chosen so it fits without a redesign. |
+| Protocol | OpenAI-compatible audio endpoints, plus a realtime WebSocket | Standard clients work. |
+| Wyoming | Not in AMQL. A bridge in Ariadne.SpeechServer listens on the Wyoming ports and calls the OpenAI endpoints | AMQL stays free of a protocol only legacy clients need. |
+| Ariadne ASR service | Kept as the session tier; its Whisper and Piper adapters are replaced by OpenAI clients | VAD, endpointing, barge-in and diarisation live there and its clients (SIP, Discord, Matrix, Teams, satellites) depend on AVSP. |
+
+## What the surveys found
+
+AMQL has no audio code. The server refuses audio content parts (`ServerApp.cs:820`). There is no WAV reader, resampler or mel code, and no WebSocket anywhere (streaming is SSE). Missing in both the CPU runtime and CUDA: a general conv1d (stride, padding, dilation, groups), transposed conv1d, GroupNorm, sinusoidal and learned absolute positions in the generic graph, an audio front end, and sampling from a normal distribution. Cross-attention is also missing but neither chosen model needs it.
+
+Vision is the nearest precedent for audio input (`VisionPlan.cs`, `GpuEngine.Vision.cs`, `ArchMapper.cs:399-470`), but it is written as two hand-coded tower forms with fixed tensor names. Do not copy that shape. Audio is done in the graph with generic ops, per the standing rule: no model-family names in kernels, paths, environment variables or code branches.
+
+Embeddings and decisions are the precedent for a non-chat endpoint: a `Capability` flag, an engine slot on `ModelHost`, a route in `ServerApp` (`ModelHost.cs:15-23`, `:239-441`).
+
+With CUDA, all non-batching models share one global `DeviceGate` (`ModelHost.cs:49`). Speech must not wait behind a long chat generation, so this needs attention (see Resource use).
+
+## Model structure in the container
+
+Three new things in the graph, each described by properties, none by family name.
+
+1. **Audio front end** (a perception transform, modality `audio`). Properties: sample rate, window length and type, hop, FFT size, mel bin count and scale, log and normalisation rule. Executed on the GPU; a CPU reference exists for tests. Verify every property against the reference implementation's feature extractor with goldens; do not assume Whisper's values.
+2. **Audio encoder** (a `PerceptionTower` with a generic op plan). Conv downsampling, then a bidirectional or windowed transformer (the existing `AttentionOp` with `Causal=false` and a window), then a projector into the language model's embedding space. Audio spans enter the prompt as placeholder ids replaced by encoder output, the same mechanism images use.
+3. **Speech generation** (new role, for TTS and later the Omni talker):
+   - a language model whose input embedding at each frame is the sum of a text track and the codec tracks, and whose output is codebook 0;
+   - a depth module that predicts the remaining codebooks of a frame from the model's hidden state;
+   - a codec decoder: codebook lookup and sum, then causal conv1d and transposed conv1d stages to PCM. It keeps per-stream state so it can decode frame by frame;
+   - for cloning, whatever the reference path needs (speaker encoder and, if the model uses in-context codes, the codec encoder).
+
+New generic ops, each on CPU and CUDA with a gradient-free forward only: general conv1d, transposed conv1d, GroupNorm if the checkpoints use it, the activations the codec decoder uses, sinusoidal and learned absolute positions, the mel front end. Read the actual checkpoints and reference source before fixing this list; the above is from papers and a survey, not from the weights.
+
+Import: `amql-cli encode <repo>` must produce the container from the published safetensors through the property-driven path (`docs/property-driven-models.md`, `family-conventions.json`). Extend the conventions; do not add a family branch.
+
+## Server
+
+New capabilities `Transcription` and `Speech`, chosen from container facts like the existing ones.
+
+**`POST /v1/audio/transcriptions`** (multipart). Fields: `file`, `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`), `stream`. With `stream` it sends SSE `transcript.text.delta` and `transcript.text.done`. Input decoding in-house: WAV (PCM 8/16/24/32-bit and float, any rate, any channel count, downmixed) and FLAC first; MP3 and Ogg Opus after. Resampling to the model's rate with a proper band-limited resampler, not linear interpolation.
+
+**`POST /v1/audio/speech`** (JSON). Fields: `model`, `input`, `voice`, `response_format` (`pcm`, `wav`, `flac` first; `opus` and `mp3` after), `speed`, `stream_format` (`audio` for chunked bytes, `sse` for `speech.audio.delta` / `speech.audio.done`). Audio is sent as it is generated; the first chunk must not wait for the whole clip.
+
+**`GET /v1/realtime`** (WebSocket), OpenAI Realtime event names.
+- First: `transcription` sessions (`input_audio_buffer.append/commit/clear`, `conversation.item.input_audio_transcription.delta/.completed`), with `turn_detection: null` (the client commits; this is what Ariadne's session tier will do) and a simple `server_vad`.
+- Then: `realtime` sessions that compose ASR, a chat model and TTS inside the server, with `response.output_audio.delta`, `response.cancel` for barge-in, and text streamed into TTS sentence by sentence as the chat model produces it. A unified model later serves the same session type directly.
+
+**Partial transcripts** without re-decoding everything: the encoder runs in windows, so earlier windows' outputs are stable and cached; the decoder prompt up to the last stable window reuses its KV prefix. A partial then costs one new window and a short decode.
+
+**Voices.** A voice is a named entry in a voice store beside the model store: reference audio, its transcript, and derived data (speaker embedding, reference codes) cached per model. Later a voice may also name a fine-tuned adapter. Endpoints: `GET /v1/audio/voices`, `POST /amql/voices` (upload), `DELETE /amql/voices/{name}`. Aliases are supported so `en_GB-cori-medium` resolves to cori and existing callers need no change. An unknown voice is an error, never a silent fallback to another voice.
+
+Also needed: `app.UseWebSockets()`, the new paths in `SelfUpdate.IsInferencePath` and the manager's `Forwarded` list, `/v1/models` reporting the new capabilities, and Studio playground entries (record or pick a file to transcribe; type text and play it).
+
+## Resource use
+
+- Speech models are ordinary registry models: loaded by the first request that names them, released after an idle period, reloaded on demand. Find out how the DGX nodes run today (server alone or under the manager) and make idle release work in that arrangement. A model may be marked to stay warm; the default voice model should, since a cold load would be heard as a delay.
+- Memory follows the existing rules: honour `--gpu-memory`, free unified memory properly on release, and encode weights in the same low-bit formats the text models use where quality allows. Measure before choosing; a 0.6B model may not need it.
+- Latency while a chat model is generating: a speech request must be able to interleave with a running decode at step boundaries instead of waiting for the whole generation behind `DeviceGate`. Measure the wait first, then fix it in the least invasive way.
+- Several streams at once: the encoder, the codec decoder and the depth module batch across streams where the engine already supports batching. Not required for the first milestone.
+
+## Milestones
+
+Each is committed on `main` when its tests pass. Goldens come from the reference Python implementations on tiny random models (CPU torch, fixtures under `tests/Amql.Tests/fixtures/`), plus one check against the real checkpoint.
+
+1. **Audio in.** WAV and FLAC readers, resampler, mel front end on CPU and CUDA. Done: features match the reference extractor within float tolerance.
+2. **ASR model.** New ops, encoder plan, import, audio spans into the prompt. Done: tiny-model goldens match; the real 0.6B checkpoint gives the same tokens as the reference on a set of clips; word error rate on a fixed English set is recorded.
+3. **ASR serving.** `/v1/audio/transcriptions` with streaming, on-demand load and idle release, Studio entry. Done: server tests pass; latency for a 5-second utterance is recorded on the 5090.
+4. **TTS model.** Dual-track model, depth module, codec decoder with streaming state, cloning path, import. Done: tiny-model goldens match; with a fixed seed the real checkpoint produces the same codes as the reference; decoded audio matches within tolerance.
+5. **TTS serving and voices.** `/v1/audio/speech` with chunked streaming, the voice store, the cori voice from reference recordings. Done: time to first audio is recorded; a round trip (synthesise, then transcribe with milestone 3) has a low word error rate; speaker similarity to real cori recordings is recorded; sample files are written for a listening test.
+6. **Realtime.** The WebSocket, transcription sessions first, then composed speech-to-speech sessions with barge-in. Audio content parts in chat completions are accepted for models that have an audio tower.
+7. **Later, each on its own go-ahead:** cori fine-tune if cloning is not close enough; Qwen3-Omni; batching across streams; MP3 and Opus.
+
+Cutover on the cluster happens only when Simon says so: point the Ariadne Router's `asr` and `tts` host rows at AMQL, listen to it for a while, then remove the faster-whisper and Piper services from the compose file.
+
+## Ariadne side (separate repository)
+
+In `Ariadne.SpeechServer`:
+- OpenAI-compatible ASR and TTS backends beside the Wyoming ones, chosen by config, so sessions and the `/v1/audio/*` routes can use AMQL. TTS should stream through instead of buffering the clip.
+- A Wyoming front end: listeners on the ASR and TTS ports that answer `describe`, `transcribe` and `synthesize` (including the streaming events) by calling the OpenAI endpoints. This serves the clients that still speak raw `wyoming://` (console satellites, the Matrix bot, the Router's Wyoming fallback).
+
+Faults found in the survey, not part of this work unless asked: enrolled voiceprints are never loaded into sessions (`OnlineSpeakerClusterer.LoadEnrolled` has no caller); 8 kHz AVSP streams are passed to VAD as 16 kHz (`AvspConnectionHandler.cs:259-271`); two replicas behind one port break session resume; `--role` is ignored.
+
+## Rules for whoever builds this
+
+- No model-family names in code, kernels, paths or environment variables. Structure goes in the graph.
+- transformers and the reference packages are for goldens only, never a dependency.
+- One model load on the GPU at a time, with `--gpu-memory` capped. Low priority and limited cores for CPU work. Stop GPU work if Simon says he is gaming.
+- Work on `main`, commit finished pieces, do not push, do not deploy to the DGX nodes.
+- Report measurements as measured. A milestone with a failing check is not done.
