@@ -63,6 +63,9 @@ public sealed class FfnCaptured
 
     /// <summary>The residual after the last layer, before the final norm or read: rows × (streams · hidden).</summary>
     public float[] Final { get; internal set; } = [];
+
+    /// <summary>By layer asked for (<c>leaving</c>): the residual as that layer leaves it, rows × (streams · hidden).</summary>
+    public Dictionary<int, float[]> Leaving { get; } = new();
 }
 
 public sealed partial class GpuEngine
@@ -249,7 +252,7 @@ public sealed partial class GpuEngine
     {
         public required HashSet<int> Layers;
         public int From, Rows;        // sequence positions
-        public readonly Dictionary<int, (IntPtr Ptr, int Width)> Acts = new(), Inputs = new(), Gates = new();
+        public readonly Dictionary<int, (IntPtr Ptr, int Width)> Acts = new(), Inputs = new(), Gates = new(), Leaving = new();
         public IntPtr Final;
     }
 
@@ -259,10 +262,12 @@ public sealed partial class GpuEngine
     /// <see cref="Prefill(GpuSequence, ReadOnlySpan{int})"/>, keeping for the prompt's rows
     /// <c>[from, from + rows)</c> (counted from the prompt's first token) what a LoRA's gradient at
     /// <paramref name="layers"/> reads: each layer's down-projection input, its FFN input where a shared
-    /// expert's gate reads it, its write gates in a multi-stream residual, and the residual after the last layer.
-    /// They are copied device to device as the pass runs and read back once at its end.
+    /// expert's gate reads it, its write gates in a multi-stream residual, and the residual after the last layer;
+    /// and the residual as each layer of <paramref name="leaving"/> leaves it. They are copied device to device as
+    /// the pass runs and read back once at its end.
     /// </summary>
-    public FfnCaptured PrefillCapturing(GpuSequence seq, ReadOnlySpan<int> tokens, IReadOnlyCollection<int> layers, int from, int rows)
+    public FfnCaptured PrefillCapturing(GpuSequence seq, ReadOnlySpan<int> tokens, IReadOnlyCollection<int> layers, int from, int rows,
+        IReadOnlyCollection<int>? leaving = null)
     {
         if (RowLoraRefusal is { } refusal)
         {
@@ -296,6 +301,14 @@ public sealed partial class GpuEngine
                     state.Gates[at] = (Take((long)rows * _streams), _streams);
                 }
             }
+            foreach (int at in leaving ?? [])
+            {
+                if (at < 0 || at >= _layers.Length)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(leaving), $"no layer {at}");
+                }
+                state.Leaving[at] = (Take((long)rows * _resWidth), _resWidth);
+            }
             state.Final = Take((long)rows * _resWidth);
             _capture = state;
             try
@@ -324,6 +337,10 @@ public sealed partial class GpuEngine
             foreach (var (at, b) in state.Gates)
             {
                 kept.WriteGates[at] = Read(b);
+            }
+            foreach (var (at, b) in state.Leaving)
+            {
+                kept.Leaving[at] = Read(b);
             }
             kept.Final = Read((state.Final, _resWidth));
             return kept;
@@ -374,6 +391,28 @@ public sealed partial class GpuEngine
         if (_capture is { } c && c.Gates.TryGetValue(_loraLayer, out var b))
         {
             CaptureRows(b, gates, rows);
+        }
+    }
+
+    /// <summary>A shared expert's gate vector at <paramref name="layer"/> as the engine holds it (hidden floats; the
+    /// row's scale is sigmoid(gate · FFN input), GenericRuntime.SharedExpertScale), or null when it has none.</summary>
+    public float[]? SharedGateVector(int layer)
+    {
+        if (_layers[layer].Moe?.SharedGateW is not { } gw || gw == IntPtr.Zero)
+        {
+            return null;
+        }
+        var host = new float[_hidden];
+        Download(host, gw);
+        return host;
+    }
+
+    // The residual as layer `i` leaves it, where the capture asks for that layer's.
+    private void CaptureLeaving(int i, int rows)
+    {
+        if (_capture is { } c && c.Leaving.TryGetValue(i, out var b))
+        {
+            CaptureRows(b, _x, rows);
         }
     }
 

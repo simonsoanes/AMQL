@@ -691,6 +691,17 @@ on the tiny fixture (loss 3e-2), as serving's own reuse does; peers were tested 
 three servers in one process on the tiny fixture, not across machines; a real attached
 drafter with the kept lower layers is untested.
 
+One-shot solve, an experiment that is off (`--solve layers|local` on the offline bake,
+`LoraTrainOptions.Solve`, `LoraTrainer.Solve.cs`): each LoRA layer solved in closed form
+as reduced-rank ridge regression of the student's residual onto the full-prompt
+model's, then truncated to the rank. It recovers a known low-rank update on a
+synthetic teacher to rounding, and does not help the bake. On this model with no
+gradient steps the head reaches 57% right scenario (38% with no adapter, the gate
+needs 90%; 67% at rank 64); as a start it stops at step 50, not 70, but the solve
+takes 61 s, so training is 159 s against 104 s and ends at 93% against 95%. The best
+linear update removes 13 to 20% of the gap at full rank and rank 8 keeps 19 to 47% of
+that. Each variant ran once; matching logits, not residuals, was not built.
+
 Next stage, not started: training that changes any weight or embedding, from an empty
 model too, in the serving process on the loaded weights. Today that is `amql-cli
 train` in its own process with its own copy. Sharing the engine needs the trained

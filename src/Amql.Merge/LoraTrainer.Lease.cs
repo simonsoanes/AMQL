@@ -62,7 +62,7 @@ public static partial class LoraTrainer
         loras.Select(l => new LoraTargetWeights(l.Down.ObjectId, l.Down.TensorName, l.Hidden, l.Inter, l.Rank, l.Scale, l.A, l.B)).ToList();
 
     /// <summary>The passes on a device engine, each through the lease's turn.</summary>
-    private sealed class DevicePasses : Passes, IDisposable
+    private sealed partial class DevicePasses : Passes, IDisposable
     {
         private readonly LoraEngineLease _lease;
         private readonly GpuEngine _engine;

@@ -115,6 +115,11 @@ public sealed record LoraTrainOptions
     /// The managed runtime is not opened. Off, the managed runtime runs it all (exact, cached below the first LoRA
     /// layer).</summary>
     public bool DeviceForward { get; init; }
+
+    /// <summary>EXPERIMENT (LoraTrainer.Solve.cs), device mode only: before the first step, the factors are solved in
+    /// closed form against a teacher (ridge regression per site, truncated to the rank), and the steps start from
+    /// there. Null, the default, starts from the usual zero update.</summary>
+    public LoraSolveOptions? Solve { get; init; }
 }
 
 /// <summary>A rank-r update ΔW = scale · B · A on one down-projection.</summary>
@@ -410,7 +415,68 @@ public static partial class LoraTrainer
         bool evaluatedNow = true;
         List<(float[] A, float[] B)>? snapshot = null;
         List<LoraEvalCase> trainAfter = trainBefore, evalAfter = evalBefore;
-        for (step = 1; step <= options.Steps; step++)
+
+        // An evaluation after step `at` (0: after a closed-form solve) with the training loss `loss`: the best kept,
+        // the stop check asked. True when the run stops there.
+        bool EvaluateAt(int at, double loss)
+        {
+            trainAfter = passes.Evaluate(trainView, false, false);
+            evalAfter = passes.Evaluate(eval, true, false);
+            lastEval = at;
+            evaluatedNow = true;
+            LogEval(log, at, "train", trainAfter);
+            LogEval(log, at, "eval", evalAfter);
+            if (options.KeepBest && evalAfter.Count > 0 && evalAfter.Average(c => c.Loss) < bestEval)
+            {
+                bestEval = evalAfter.Average(c => c.Loss);
+                best = (at, loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList(), trainAfter, evalAfter);
+            }
+            if (options.StopWhen is { } stopWhen && eval.Count > 0)
+            {
+                // Misses decoded on the check's asking, with the factors this evaluation read, are kept.
+                var decoded = new Dictionary<int, int[]>();
+                var cases = evalAfter;
+                int[] Output(int i)
+                {
+                    if (cases[i].Exact || cases[i].Output.Length > 0 || !passes.DecodesMissesLater || !options.Decode || !options.DecodeMisses)
+                        return cases[i].Output;
+                    if (!decoded.TryGetValue(i, out var o))
+                        decoded[i] = o = passes.Greedy(eval[i].Prompt, eval[i].Completion.Length + options.ExtraDecodeTokens, options.StopTokens);
+                    return o;
+                }
+                var check = new LoraStopCheck(at, loss, eval, cases, Output);
+                bool stop = stopWhen(check);
+                if (decoded.Count > 0)
+                {
+                    evalAfter = cases.Select((c, i) => decoded.TryGetValue(i, out var o) ? c with { Output = o } : c).ToList();
+                    if (best is { } b && b.Step == at)
+                        best = b with { Eval = evalAfter };
+                }
+                if (stop)
+                {
+                    stopReason = check.Reason ?? "the stop check was met";
+                    log(new { kind = "stop", step = at, reason = stopReason, decodes = decoded.Count });
+                    return true;
+                }
+            }
+            if (loss < options.TargetLoss && trainAfter.Count > 0 && trainAfter.All(c => c.Exact))
+            {
+                log(new { kind = "stop", step = at, reason = "target loss reached and every training example decodes exactly" });
+                return true;
+            }
+            return false;
+        }
+
+        // EXPERIMENT: the factors solved in closed form first (LoraTrainer.Solve.cs), evaluated as step 0.
+        bool stopped = false;
+        if (options.Solve is { } solve)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            passes.Solve(train, loras, solve, log);
+            log(new { kind = "solved", seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds });
+            stopped = EvaluateAt(0, double.NaN);
+        }
+        for (step = stopped ? 0 : 1; !stopped && step <= options.Steps; step++)
         {
             cancel.ThrowIfCancellationRequested();
             var t0 = Stopwatch.GetTimestamp();
@@ -482,53 +548,8 @@ public static partial class LoraTrainer
             // Under the target, at most every TargetEvalGap steps: each evaluation reads every example again.
             bool evalNow = step % options.EvalEvery == 0 || step == options.Steps
                 || (loss < options.TargetLoss && step - lastEval >= Math.Max(1, options.TargetEvalGap));
-            if (evalNow)
-            {
-                trainAfter = passes.Evaluate(trainView, false, false);
-                evalAfter = passes.Evaluate(eval, true, false);
-                lastEval = step;
-                evaluatedNow = true;
-                LogEval(log, step, "train", trainAfter);
-                LogEval(log, step, "eval", evalAfter);
-                if (options.KeepBest && evalAfter.Count > 0 && evalAfter.Average(c => c.Loss) < bestEval)
-                {
-                    bestEval = evalAfter.Average(c => c.Loss);
-                    best = (step, loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList(), trainAfter, evalAfter);
-                }
-                if (options.StopWhen is { } stopWhen && eval.Count > 0)
-                {
-                    // Misses decoded on the check's asking, with the factors this evaluation read, are kept.
-                    var decoded = new Dictionary<int, int[]>();
-                    var cases = evalAfter;
-                    int[] Output(int i)
-                    {
-                        if (cases[i].Exact || cases[i].Output.Length > 0 || !passes.DecodesMissesLater || !options.Decode || !options.DecodeMisses)
-                            return cases[i].Output;
-                        if (!decoded.TryGetValue(i, out var o))
-                            decoded[i] = o = passes.Greedy(eval[i].Prompt, eval[i].Completion.Length + options.ExtraDecodeTokens, options.StopTokens);
-                        return o;
-                    }
-                    var check = new LoraStopCheck(step, loss, eval, cases, Output);
-                    bool stop = stopWhen(check);
-                    if (decoded.Count > 0)
-                    {
-                        evalAfter = cases.Select((c, i) => decoded.TryGetValue(i, out var o) ? c with { Output = o } : c).ToList();
-                        if (best is { } b && b.Step == step)
-                            best = b with { Eval = evalAfter };
-                    }
-                    if (stop)
-                    {
-                        stopReason = check.Reason ?? "the stop check was met";
-                        log(new { kind = "stop", step, reason = stopReason, decodes = decoded.Count });
-                        break;
-                    }
-                }
-                if (loss < options.TargetLoss && trainAfter.Count > 0 && trainAfter.All(c => c.Exact))
-                {
-                    log(new { kind = "stop", step, reason = "target loss reached and every training example decodes exactly" });
-                    break;
-                }
-            }
+            if (evalNow && EvaluateAt(step, loss))
+                break;
         }
         int stepsRun = Math.Min(step, options.Steps);
         // A run the stop check ended keeps what it judged good enough, not an earlier best.

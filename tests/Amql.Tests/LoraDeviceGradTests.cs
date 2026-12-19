@@ -1499,4 +1499,183 @@ public sealed class LoraDeviceGradTests : IDisposable
         Assert.False(refused.GetProperty("kept").GetBoolean());
         Assert.Contains("no layer below", refused.GetProperty("reason").GetString());
     }
+
+    // ── 8. EXPERIMENT: the factors solved in closed form against a teacher (LoraTrainer.Solve.cs) ─────────────
+
+    /// <summary>
+    /// The synthetic case: the teacher is the same model on the same prompts running a known rank-2 update at the last
+    /// two layers, and the student solves a rank-4 one ("layers": the lower layer first, then the upper against what
+    /// the lower left), ridge λ near zero, fitting every row after the shared prefix. With the data spanning each
+    /// site's inputs the solve recovers the update, so the student's final residual equals the teacher's to rounding:
+    /// measured against how far the base model is from the teacher. "local" (one pass, each layer against the gap it
+    /// adds) is measured too; it is not exact by construction (the upper layer's inputs are the unadapted model's).
+    /// </summary>
+    [Theory]
+    [InlineData("shared")]
+    [InlineData("dense")]
+    public void A_Solve_Against_A_Teacher_Running_A_Known_Update_Finds_It(string kind)
+    {
+        if (!Gpu())
+            return;
+        using var m = Open(kind);
+        var train = LongExamples("t", 32, 0).Append(Lone(1)).Append(Lone(2)).ToList();
+        int[] layers = [m.Last - 1, m.Last];
+        var truth = Loras(m, layers, seed: 3, bSize: 0.05, rank: 2, alpha: 4);
+        GpuEngine.RequestedKvFormat = "f32";
+        using var engine = GpuEngine.TryCreate(m.Plan, new WeightLoader(m.Store, null), out var why) ?? throw new InvalidOperationException(why);
+        engine.ExactPrefill = true;
+        _out.WriteLine($"{kind}: inter {truth[0].Inter}, hidden {truth[0].Hidden}, residual width {engine.ResidualWidth}");
+
+        // Each example's final residual over its whole prompt and completion, with an adapter or none.
+        List<float[]> Finals(IReadOnlyList<LoraLayer>? loras)
+        {
+            var lora = loras is null ? null : engine.LoadLora("solve-check-" + Guid.NewGuid().ToString("N"), LoraTrainer.DeviceTargets(loras));
+            var seq = engine.NewSequence();
+            engine.SetLora(seq, lora);
+            var finals = train.Select(e =>
+            {
+                engine.Reset(seq);
+                var tokens = LoraTrainer.Tokens(e);
+                return engine.PrefillCapturing(seq, tokens, [], 0, tokens.Length).Final;
+            }).ToList();
+            engine.SetLora(seq, null);
+            engine.Release(seq);
+            if (lora is not null)
+                engine.FreeLora(lora);
+            return finals;
+        }
+        var teacher = Finals(truth);
+        var baseline = Finals(null);
+        static double MaxDiff(List<float[]> x, List<float[]> y) => x.Zip(y).Max(p => p.First.Zip(p.Second).Max(q => (double)Math.Abs(q.First - q.Second)));
+        double gap = MaxDiff(baseline, teacher);
+
+        foreach (string mode in new[] { "layers", "local" })
+        {
+            var options = new LoraTrainOptions
+            {
+                Layers = layers, Rank = 4, Alpha = 8, Steps = 0, GradChecks = 0, TrainView = 0, Decode = false, Seed = 5,
+                Solve = new LoraSolveOptions
+                {
+                    Teacher = e => e.Prompt, TeacherAdapter = LoraTrainer.DeviceTargets(truth), Lambda = 1e-10, SuffixRows = true, Mode = mode,
+                },
+            };
+            var lease = new LoraEngineLease(engine, m.Plan, work => work());
+            var (report, log) = TrainLent(lease, options, train, []);
+            foreach (var s in log.Where(e => e.GetProperty("kind").GetString() is "solve" or "solve-teacher"))
+                _out.WriteLine($"{kind} {mode}: {s}");
+            double off = MaxDiff(Finals(report.Layers), teacher);
+            _out.WriteLine($"{kind} {mode}: final residual vs the teacher's, worst |diff| {off:E3} against the base model's {gap:E3} ({off / gap:E3} of it)");
+            if (mode == "layers")
+            {
+                foreach (var s in log.Where(e => e.GetProperty("kind").GetString() == "solve"))
+                    Assert.True(s.GetProperty("rankRemoves").GetDouble() > 1 - 1e-6, $"{kind}: {s}");
+                Assert.True(off < 1e-3 * gap, $"{kind}: the solved update leaves {off:E3} of the teacher's {gap:E3}");
+            }
+            Assert.Equal(0, engine.LowerRowsHeld);
+        }
+        AskedKvField.SetValue(null, null);
+    }
+
+    /// <summary>The solve's algebra on random data, against direct evaluation: the full solution satisfies the normal
+    /// equations, the eigen decomposition reconstructs its matrix, and the rank-r factors' objective is the one the
+    /// singular values predict and no larger than nearby rank-r updates'.</summary>
+    [Fact]
+    public void The_Reduced_Rank_Ridge_Solve_Is_What_It_Claims()
+    {
+        var rng = new Random(11);
+        int n = 300, inter = 24, hidden = 40, rank = 3;
+        double scale = 2.0;
+        var x = new double[n * inter];
+        var t = new double[n * hidden];
+        for (int i = 0; i < x.Length; i++) x[i] = rng.NextDouble() * 2 - 1;
+        for (int i = 0; i < t.Length; i++) t[i] = rng.NextDouble() * 2 - 1;
+        var g = new double[inter * inter];
+        var c = new double[hidden * inter];
+        LoraSolveMath.AddAtB(g, x, x, n, inter, inter);
+        LoraSolveMath.AddAtB(c, t, x, n, hidden, inter);
+        double j0 = t.Sum(v => v * v);
+        var solved = LoraSolveMath.Solve(g, c, j0, hidden, inter, rank, scale, 1e-2);
+        double lambda = solved.Lambda;
+
+        // J(ΔW) = Σ_r ‖ΔW x_r − t_r‖² + λ‖ΔW‖², evaluated directly.
+        double J(double[] w)
+        {
+            double sum = 0;
+            for (int r = 0; r < n; r++)
+                for (int h = 0; h < hidden; h++)
+                {
+                    double y = 0;
+                    for (int k = 0; k < inter; k++)
+                        y += w[h * inter + k] * x[r * inter + k];
+                    sum += (y - t[r * hidden + h]) * (y - t[r * hidden + h]);
+                }
+            return sum + lambda * w.Sum(v => v * v);
+        }
+        // Normal equations: ΔW* (G + λI) = C.
+        double worst = 0;
+        for (int h = 0; h < hidden; h++)
+            for (int j = 0; j < inter; j++)
+            {
+                double s = lambda * solved.Full[h * inter + j];
+                for (int k = 0; k < inter; k++)
+                    s += solved.Full[h * inter + k] * g[k * inter + j];
+                worst = Math.Max(worst, Math.Abs(s - c[h * inter + j]));
+            }
+        Assert.True(worst < 1e-8, $"normal equations off by {worst}");
+        Assert.True(Math.Abs(J(solved.Full) - solved.JFull) < 1e-8 * j0, $"J full {J(solved.Full)} vs {solved.JFull}");
+
+        // The rank-r factors: scale · B · A, and its objective as the singular values predict.
+        var w = new double[hidden * inter];
+        for (int h = 0; h < hidden; h++)
+            for (int k = 0; k < rank; k++)
+                for (int j = 0; j < inter; j++)
+                    w[h * inter + j] += scale * solved.B[h * rank + k] * solved.A[k * inter + j];
+        double jr = J(w);
+        _out.WriteLine($"J0 {j0:F4}, full {solved.JFull:F4} (direct {J(solved.Full):F4}), rank {rank} {solved.JRank:F4} (direct {jr:F4}); singular [{string.Join(", ", solved.Singular.Take(6).Select(s => s.ToString("G4")))}]");
+        Assert.True(Math.Abs(jr - solved.JRank) < 1e-5 * j0, $"J rank {jr} vs {solved.JRank}");   // the factors are float
+
+        // The other split of σ between the factors gives the same update.
+        var unit = LoraSolveMath.Solve(g, c, j0, hidden, inter, rank, scale, 1e-2, unitA: true);
+        double splitDiff = 0;
+        for (int h = 0; h < hidden; h++)
+            for (int j = 0; j < inter; j++)
+            {
+                double u = 0;
+                for (int k = 0; k < rank; k++)
+                    u += scale * unit.B[h * rank + k] * unit.A[k * inter + j];
+                splitDiff = Math.Max(splitDiff, Math.Abs(u - w[h * inter + j]));
+            }
+        Assert.True(splitDiff < 1e-5 * w.Max(Math.Abs), $"unit-A split differs by {splitDiff}");
+        for (int k = 0; k < rank; k++)
+            Assert.True(Math.Abs(Math.Sqrt(unit.A.Skip(k * inter).Take(inter).Sum(v => (double)v * v)) - 1) < 1e-5);
+
+        // No nearby rank-r update does better: perturb the factors.
+        for (int trial = 0; trial < 20; trial++)
+        {
+            var a = solved.A.Select(v => v + (float)((rng.NextDouble() * 2 - 1) * 1e-2)).ToArray();
+            var b = solved.B.Select(v => v + (float)((rng.NextDouble() * 2 - 1) * 1e-2)).ToArray();
+            var p = new double[hidden * inter];
+            for (int h = 0; h < hidden; h++)
+                for (int k = 0; k < rank; k++)
+                    for (int j = 0; j < inter; j++)
+                        p[h * inter + j] += scale * b[h * rank + k] * a[k * inter + j];
+            Assert.True(J(p) >= jr - 1e-6 * j0, $"a perturbed rank-{rank} update has J {J(p)} < {jr}");
+        }
+
+        // The eigen decomposition of a symmetric matrix reconstructs it.
+        var sym = new double[inter * inter];
+        LoraSolveMath.AddAtB(sym, x, x, n, inter, inter);
+        var (values, v) = LoraSolveMath.SymmetricEigen(sym, inter);
+        double err = 0;
+        for (int i = 0; i < inter; i++)
+            for (int j = 0; j < inter; j++)
+            {
+                double s = 0;
+                for (int k = 0; k < inter; k++)
+                    s += v[i * inter + k] * values[k] * v[j * inter + k];
+                err = Math.Max(err, Math.Abs(s - sym[i * inter + j]));
+            }
+        Assert.True(err < 1e-9 * values[0], $"eigen reconstruction off by {err}");
+        Assert.True(values.Zip(values.Skip(1)).All(p => p.First >= p.Second));
+    }
 }

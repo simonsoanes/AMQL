@@ -58,6 +58,11 @@ public static partial class LoraTrainer
         public virtual List<LoraEvalCase> DecodeMisses(IReadOnlyList<LoraExample> examples, List<LoraEvalCase> cases) => cases;
 
         public abstract int[] Greedy(int[] prompt, int max, IReadOnlySet<int>? stop);
+
+        /// <summary>EXPERIMENT: sets <paramref name="loras"/>' factors in closed form against a teacher
+        /// (LoraTrainer.Solve.cs). Device passes only.</summary>
+        public virtual void Solve(IReadOnlyList<LoraExample> train, List<LoraLayer> loras, LoraSolveOptions solve, Action<object> log) =>
+            throw new MergeException("a closed-form solve runs on a device engine only (DeviceForward, or a lent engine)");
     }
 
     /// <summary>

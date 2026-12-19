@@ -3130,6 +3130,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             Layer(_layers[i], i, seqs, rows, null, snap);
             TapResidual(i, _x, rows);
+            CaptureLeaving(i, rows);   // PrefillCapturing only
             if (_gramLayer == i)
             {
                 head = hidden = false;   // calibrating: nothing past this layer is read

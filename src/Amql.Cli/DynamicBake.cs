@@ -57,6 +57,14 @@ public sealed record DynamicBakeSettings
     /// <summary>The most device memory the trainer's cache of lower-layer rows may take (null: the trainer's default);
     /// past it the rows are kept in host memory. A bake on a server that is short of device memory passes less.</summary>
     public long? LowerCacheDeviceBytes { get; init; }
+
+    /// <summary>EXPERIMENT (LoraTrainer.Solve.cs): solve the adapter in closed form against the full-prompt model
+    /// before the steps, "layers" or "local"; null (the default) does not.</summary>
+    public string? SolveMode { get; init; }
+    public double SolveLambda { get; init; } = 1e-3;
+    public double SolveReplyWeight { get; init; } = 1.0;
+    public bool SolveSuffixRows { get; init; }
+    public bool SolveUnitA { get; init; }
     public int Seed { get; init; } = 1234;
     public bool Device { get; init; }
     public double MinPass { get; init; } = 0.9;
@@ -534,12 +542,17 @@ public static class DynamicBake
         var skipped = new Dictionary<string, int>(StringComparer.Ordinal);
         var train = new List<LoraExample>();
         var held = new List<(DynamicCandidate Candidate, LoraExample Example, bool Head, bool Opened)>();
+        var teachers = new Dictionary<string, int[]>(StringComparer.Ordinal);   // the full prompt, for a solve
         int n = 0;
         foreach (var c in trainSet)
         {
             if (prompts.Example($"t{n++:D4}-{c.Scenario[..8]}", c, s.MaxTokens, out string? why) is { } e)
             {
                 train.Add(e);
+                if (s.SolveMode is not null)
+                {
+                    teachers[e.Id] = prompts.Prompt(c.Messages, DynamicPrompts.Thinking(c), DynamicPrompts.VariablesOf(c), shrunk: false);
+                }
             }
             else
             {
@@ -585,6 +598,18 @@ public static class DynamicBake
         o.WriteLine($"  training {version}: layers {string.Join(",", layers)}, rank {s.Rank}, alpha {s.Alpha}, lr {s.LearningRate}, up to {s.Steps} steps, " +
                     model.Trainer.Describe);
         var options = TrainOptions(s, layers, model.StopTokens);
+        if (s.SolveMode is { } mode)
+        {
+            options = options with
+            {
+                Solve = new LoraSolveOptions
+                {
+                    Teacher = e => teachers.GetValueOrDefault(e.Id), Mode = mode, Lambda = s.SolveLambda,
+                    ReplyWeight = s.SolveReplyWeight, SuffixRows = s.SolveSuffixRows, UnitA = s.SolveUnitA,
+                },
+            };
+            o.WriteLine($"  solve first (experiment): {mode}, lambda {s.SolveLambda}, reply weight {s.SolveReplyWeight}, {(s.SolveSuffixRows ? "request and reply rows" : "reply rows")}");
+        }
         if (s.EarlyStop)
         {
             var heads = held.Select(h => h.Head).ToList();
@@ -789,6 +814,14 @@ public static class DynamicBake
                     o.WriteLine($"    eval @{node["step"]} {node["set"],-5}: {node["exact"]}/{node["of"]} exact, loss {(double)node["loss"]!:F4}");
                     break;
                 case "stop" or "best" or "spike":
+                    o.WriteLine($"    {line}");
+                    break;
+                case "solve":
+                    o.WriteLine($"    solve layer {node["layer"]}: removes {(double)node["fullRemoves"]!:P2} of the gap at full rank, {(double)node["rankRemoves"]!:P2} at rank {node["rank"]} " +
+                                $"(energy {(double)node["energyAtRank"]!:P2}), lambda {(double)node["lambda"]!:G4}, collect {(double)node["collectSeconds"]!:F1}s, solve {(double)node["solveSeconds"]!:F1}s; " +
+                                $"singular [{string.Join(", ", node["singular"]!.AsArray().Take(12).Select(x => ((double)x!).ToString("G3", CultureInfo.InvariantCulture)))}]");
+                    break;
+                case "solve-teacher" or "solve-done" or "solved":
                     o.WriteLine($"    {line}");
                     break;
                 case "lower":
