@@ -283,6 +283,15 @@ public sealed partial class GpuEngine
         int row = 0, next = 0;
         foreach (var image in sorted)
         {
+            if (image.Across == 0 && image.Down == 0)
+            {
+                // Rows on no grid (an audio clip's): one position each, on every axis, as text has.
+                for (; row < image.Start + image.Tokens; row++, next++)
+                {
+                    axes[3 * row] = axes[3 * row + 1] = axes[3 * row + 2] = next;
+                }
+                continue;
+            }
             if (image.Across <= 0 || image.Down <= 0 || image.Across * image.Down != image.Tokens)
             {
                 throw new ArgumentException("an image in a prompt with multi-axis positions needs the grid its tokens lie on");

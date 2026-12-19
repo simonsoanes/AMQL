@@ -13,7 +13,14 @@
     "  rope_on_full_layers false when, in a stack with sliding layers, the full-attention layers use no position encoding.",
     "  attention_scale     the factor on q·k when the config states none (the default is 1/sqrt(head_dim)).",
     "  value_norm          'rms' when each head's value is RMS-normalised without a weight.",
-    "  router_input_norm   'rms' when the expert router reads its input RMS-normalised without a weight."
+    "  router_input_norm   'rms' when the expert router reads its input RMS-normalised without a weight.",
+    "  audio_tower         keyed by an audio encoder's own model_type: what its config and tensors leave unstated.",
+    "                      front_end: the log-mel rule beside the preprocessor config's sizes; chunk_frames: the frames",
+    "                      a chunk holds, as a config key times a factor; conv: stride, zero padding and activation of",
+    "                      the downsampling convolutions; positions: what is added after them; window_frames: the",
+    "                      config key giving the frames whose encoder rows attend to each other; layer_norm_eps;",
+    "                      transcription: what the reply holds before its transcript (marker) and the text that,",
+    "                      written after the generation prompt, fixes the language ({language} is its name)."
   ],
   "gemma": { "norm_weight_offset": 1, "embed_scale": "sqrt_hidden" },
   "gemma2": { "norm_weight_offset": 1, "embed_scale": "sqrt_hidden" },
@@ -37,5 +44,20 @@
   "helium": { "rope_interleaved": true },
   "exaone4": { "rope_on_full_layers": false },
   "lfm3": { "partial_rotary": "zero_tail" },
-  "lfm3_vl": { "partial_rotary": "zero_tail" }
+  "lfm3_vl": { "partial_rotary": "zero_tail" },
+  "qwen3_asr_audio_encoder": { "audio_tower": {
+    "front_end": { "sample_rate": 16000, "window": "hann_periodic", "mel_scale": "slaney", "mel_norm": "slaney",
+                   "f_min": 0, "f_max": 8000, "power": 2, "center": true, "drop_last_frame": true, "log": "log10",
+                   "floor": 1e-10, "dynamic_range": 8, "offset": 4, "divisor": 4, "min_samples": 8000 },
+    "chunk_frames": { "config_key": "n_window", "times": 2 },
+    "conv": { "stride": 2, "padding": 1, "activation": "gelu_erf" },
+    "positions": { "kind": "sinusoidal", "max_timescale": 10000, "restart": "chunk" },
+    "window_frames": { "config_key": "n_window_infer" },
+    "layer_norm_eps": 1e-5,
+    "transcription": { "marker": "<asr_text>", "language_prefix": "language ", "forced": "language {language}<asr_text>",
+      "languages": { "ar": "Arabic", "yue": "Cantonese", "zh": "Chinese", "cs": "Czech", "da": "Danish", "nl": "Dutch",
+        "en": "English", "fil": "Filipino", "fi": "Finnish", "fr": "French", "de": "German", "el": "Greek", "hi": "Hindi",
+        "hu": "Hungarian", "id": "Indonesian", "it": "Italian", "ja": "Japanese", "ko": "Korean", "mk": "Macedonian",
+        "ms": "Malay", "fa": "Persian", "pl": "Polish", "pt": "Portuguese", "ro": "Romanian", "ru": "Russian",
+        "es": "Spanish", "sv": "Swedish", "th": "Thai", "tr": "Turkish", "vi": "Vietnamese" } } } }
 }

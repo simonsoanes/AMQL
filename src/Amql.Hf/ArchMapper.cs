@@ -23,6 +23,10 @@ public static partial class ArchMapper
         /// <summary>A definition of what the checkpoint leaves unstated (<c>amql-cli bootstrap</c>).
         /// Null reads <c>amql-architecture.json</c> beside the config when there is one.</summary>
         public Bootstrap.ArchitectureDefinition? Architecture { get; init; }
+
+        /// <summary>The checkpoint's <c>preprocessor_config.json</c>, when it has one: an audio
+        /// front end's sizes are read from it.</summary>
+        public JsonElement? Preprocessor { get; init; }
     }
 
     public static ContainerSpec MapToContainerSpec(string modelId, TextArchitectureFacts facts, HfInventory inventory, EncodeOptions options,
@@ -561,6 +565,8 @@ public static partial class ArchMapper
         {
             reps.Add(Rep("vision.projector", encoding, BindUnder(inventory, ProjectorPrefix(inventory) + ".")));
         }
+        AudioTowerImport.Add(facts, inventory, prefix, encoding, options.Preprocessor, objects, components, reps,
+            stem => BindUnder(inventory, stem));
 
         // Stored-precision policy: the canonical encoding is the stack
         // majority; tensors deliberately kept in another dtype (Qwen3.5
@@ -809,7 +815,7 @@ public static partial class ArchMapper
             .Where(m => m.Success)
             .Select(m => m.Groups[1].Value)
             .Where(p => !p.Contains("vision", StringComparison.Ordinal) && !p.Contains("visual", StringComparison.Ordinal) &&
-                        !p.StartsWith("mtp", StringComparison.Ordinal))
+                        !p.Contains("audio", StringComparison.Ordinal) && !p.StartsWith("mtp", StringComparison.Ordinal))
             .GroupBy(p => p)
             .OrderByDescending(g => g.Count())
             .FirstOrDefault();

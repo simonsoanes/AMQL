@@ -47,6 +47,21 @@ New generic ops, each on CPU and CUDA with a gradient-free forward only: general
 
 Import: `amql-cli encode <repo>` must produce the container from the published safetensors through the property-driven path (`docs/property-driven-models.md`, `family-conventions.json`). Extend the conventions; do not add a family branch.
 
+### What the ASR weights hold (as built)
+
+Read from `Qwen/Qwen3-ASR-0.6B`'s safetensors and the reference source; where this differs from the plan above, the weights won.
+
+- **The downsampling is conv2d, not conv1d.** `conv2d1..3` are 3×3, stride 2, padding 1, 480 channels, over (mel bins × frames), each followed by exact (erf) GELU. The 128 mel bins become 16 after three halvings, so `conv_out` maps 480×16 = 7680 to the model width (896), with no bias.
+- **Chunks.** The features are cut into chunks of 100 frames (twice `n_window`); each chunk goes through the convolutions alone and gives 13 rows. Sinusoidal positions (timescale 10000) restart in every chunk. Only the rows the clip actually covers are kept (the post-conv length of the heard frames, `(L − 1) / 2 + 1` three times).
+- **Encoder.** 18 pre-norm layers (LayerNorm with bias, attention with biased q/k/v/out, fc1 → GELU → fc2), 14 heads of 64. Attention is bidirectional inside windows of `n_window_infer / 100 × 13` = 104 rows and blind across them. Then `ln_post` and a two-layer projector (896 → 896, GELU, → 1024) into the text model.
+- **Decoder.** A plain Qwen3 text model (28 layers, width 1024, tied head). Its multimodal rope degenerates to ordinary rope for this model, because audio rows take positions in sequence like text.
+- **Prompt.** The chat template (in `chat_template.json`) puts `<|audio_start|><|audio_pad|><|audio_end|>` in the user turn; the pad is replaced by the clip's rows. The reply is `language English<asr_text>…`. A language is forced by writing `language {Name}<asr_text>` after the generation prompt.
+- **Front end.** Whisper-like log-mel: 16 kHz, n_fft 400, periodic Hann, hop 160, 128 Slaney mel bins 0–8000 Hz, power 2, centred with reflection, last frame dropped, log10 floored at 1e-10, clamped to 8 below the maximum, then (x + 4) / 4. A clip shorter than 0.5 s is zero-padded to 0.5 s and the padding counts as heard.
+
+So the graph holds a small op program for the tower (`chunk_frames`, `conv2d`, `flatten_chunks`, `linear`, `positions`, `keep_heard`, `layer_norm`, `attention` with a window, `save`/`add`, `repeat`), written by the importer from the tensor shapes and the conventions entry for the audio config's `model_type`; the CPU runtime (`TowerCpu`) and CUDA (`GpuEngine.Audio.cs`, `amql_audio.cu`) both execute that program. Conv2d runs as an NHWC im2col plus the engine's ordinary linear.
+
+Setup note: the published repository has no `tokenizer.json`, only `vocab.json` and `merges.txt`. Generate one once with `AutoTokenizer.from_pretrained(dir).save_pretrained(dir)` (transformers as a setup tool only) before `amql-cli encode`.
+
 ## Server
 
 New capabilities `Transcription` and `Speech`, chosen from container facts like the existing ones.
@@ -101,3 +116,20 @@ Faults found in the survey, not part of this work unless asked: enrolled voicepr
 - One model load on the GPU at a time, with `--gpu-memory` capped. Low priority and limited cores for CPU work. Stop GPU work if Simon says he is gaming.
 - Work on `main`, commit finished pieces, do not push, do not deploy to the DGX nodes.
 - Report measurements as measured. A milestone with a failing check is not done.
+
+## Measurements (as measured)
+
+### Speech recognition, Qwen3-ASR-0.6B (milestone 2), RTX 5090, 2026-12-19
+
+Set: the 73 clips of `hf-internal-testing/librispeech_asr_dummy` (LibriSpeech clean, 481 s, 1,150 words), kept at `D:\Models\Voice\eval\librispeech-dummy`. Reference: transformers 5.24.1's `Qwen3ASRForConditionalGeneration` on the CPU in f32 with the checkpoint's weights, greedy, 256 tokens at most (`scripts/voice/asr_reference.py`). AMQL: `amql-cli transcribe <container> <folder> --reference <ref.json>`, BF16 weights, one model on the GPU, `--gpu-memory 6`.
+
+| Check | Result |
+|---|---|
+| Tokens said, against the reference | 73 of 73 clips identical, token for token |
+| Word error rate (lower case, punctuation dropped, Mr./Mrs./Dr. spoken out) | 47 / 1,150 = 4.09% (the reference's text is the same, so the same) |
+| 5-second utterance (15 clips of 4.5–5.5 s) | 71–84 ms end to end: encoder 27–43 ms, prompt 9–12 ms, first transcript token at 37–52 ms |
+| Whole set | 481 s of audio in 7.6 s (64× real time), clip by clip |
+
+The tiny-model goldens (`fixtures/audio-lm-tiny`, from the reference classes on random weights) match on the CPU (encoder rows within 2e-3, logits with audio rows within 5e-3) and on CUDA (projected rows within 1% relative, logits after the prompt within 1%); the log-mel features match the reference extractor within 2e-4 on both.
+
+Since the tokens are identical, every word error is the model's own, not AMQL's; most are proper names in the story clips. The encoder is the larger share of the latency and is not tuned yet: one attention call per 104-row window and positions added from the host.

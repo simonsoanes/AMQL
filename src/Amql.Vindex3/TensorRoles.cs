@@ -165,8 +165,8 @@ public static class TensorRoles
         [QNorm] = new[] { "self_attn.q_norm", "self_attn.q_layernorm", "attention.q_norm", "attn.q_norm" },
         [KNorm] = new[] { "self_attn.k_norm", "self_attn.k_layernorm", "attention.k_norm", "attn.k_norm" },
         [Gate] = new[] { "mlp.gate_proj", "feed_forward.w1", "mlp.w1", "feed_forward.gate_proj" },
-        [Up] = new[] { "mlp.up_proj", "feed_forward.w3", "mlp.w3", "feed_forward.up_proj", "mlp.c_fc", "mlp.fc1", "mlp.dense_h_to_4h" },
-        [Down] = new[] { "mlp.down_proj", "feed_forward.w2", "mlp.w2", "feed_forward.down_proj", "mlp.c_proj", "mlp.fc2", "mlp.dense_4h_to_h" },
+        [Up] = new[] { "mlp.up_proj", "feed_forward.w3", "mlp.w3", "feed_forward.up_proj", "mlp.c_fc", "mlp.fc1", "mlp.dense_h_to_4h", "fc1" },
+        [Down] = new[] { "mlp.down_proj", "feed_forward.w2", "mlp.w2", "feed_forward.down_proj", "mlp.c_proj", "mlp.fc2", "mlp.dense_4h_to_h", "fc2" },
         [Router] = new[] { "mlp.gate", "mlp.router", "router.proj", "block_sparse_moe.gate", "feed_forward.router", "feed_forward.gate" },
         [SharedGate] = new[] { "mlp.shared_expert.gate_proj", "mlp.shared_experts.gate_proj", "feed_forward.shared_expert.gate_proj" },
         [SharedUp] = new[] { "mlp.shared_expert.up_proj", "mlp.shared_experts.up_proj", "feed_forward.shared_expert.up_proj" },
@@ -192,7 +192,7 @@ public static class TensorRoles
         "attention.query_key_value", "self_attention.query_key_value", "attn.c_attn", "attn.Wqkv",
     };
 
-    private static readonly string[] AttnInNorms = { "input_layernorm", "operator_norm", "attention_norm", "ln_1", "ln_attn" };
+    private static readonly string[] AttnInNorms = { "input_layernorm", "operator_norm", "attention_norm", "ln_1", "ln_attn", "self_attn_layer_norm" };
 
     /// <summary>
     /// Judges the role map from the stack's layer-relative tensor names
@@ -302,7 +302,7 @@ public static class TensorRoles
         }
         else
         {
-            Bind(FfnIn, new[] { "post_attention_layernorm", "ffn_norm", "ln_2", "ln_mlp" }.FirstOrDefault(Has));
+            Bind(FfnIn, new[] { "post_attention_layernorm", "ffn_norm", "ln_2", "ln_mlp", "final_layer_norm" }.FirstOrDefault(Has));
         }
 
         // A second set of FFN norms belongs to experts that run beside the dense FFN.

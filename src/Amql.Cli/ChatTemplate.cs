@@ -19,6 +19,9 @@ public sealed record ChatPart(string? Text)
     public byte[]? Image { get; init; }
 
     public string? ImageDetail { get; init; }
+
+    /// <summary>An audio clip's file, for a model with an audio encoder (rendered as an <c>audio</c> part).</summary>
+    public byte[]? Audio { get; init; }
 }
 
 /// <summary>One chat turn, already flattened to text. An assistant turn may
@@ -127,6 +130,16 @@ public sealed class ChatTemplate
                 response = r.Clone();
             }
         }
+        string json = Path.Combine(dir, "chat_template.json");
+        if (source is null && File.Exists(json))
+        {
+            // The processor's own file: {"chat_template": "..."}.
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(json));
+            if (doc.RootElement.TryGetProperty("chat_template", out var t) && t.ValueKind == JsonValueKind.String)
+            {
+                source = t.GetString();
+            }
+        }
         return source is null ? null : new ChatTemplate(source, tokens, response);
 
         static string? Content(JsonElement e) => e.ValueKind == JsonValueKind.String ? e.GetString()
@@ -169,7 +182,7 @@ public sealed class ChatTemplate
             {
                 throw new ChatTemplateException("this model's chat template does not render tool results");
             }
-            if (m.Parts?.Any(p => p.Text is null) == true)
+            if (m.Parts?.Any(p => p.Text is null && p.Audio is null) == true)
             {
                 if (dialect.Image is null)
                 {
@@ -257,7 +270,7 @@ public sealed class ChatTemplate
                 ? new JList(m.Parts.Select(p =>
                 {
                     var part = new JDict();
-                    part.Set("type", p.Text is null ? "image" : "text");
+                    part.Set("type", p.Audio is not null ? "audio" : p.Text is null ? "image" : "text");
                     if (p.Text is not null)
                     {
                         part.Set("text", p.Text);

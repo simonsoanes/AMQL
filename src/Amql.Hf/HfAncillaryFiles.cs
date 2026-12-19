@@ -27,6 +27,7 @@ public static class HfAncillaryFiles
     public static readonly IReadOnlyList<string> Names = new[]
     {
         "chat_template.jinja",
+        "chat_template.json",
         "tokenizer_config.json",
         "special_tokens_map.json",
         "added_tokens.json",

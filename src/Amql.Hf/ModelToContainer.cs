@@ -47,6 +47,12 @@ public static class ModelToContainer
                 string.Join("; ", architecture.Unserved));
         }
         options = options with { Architecture = architecture };
+        string preprocessorPath = Path.Combine(modelDir, "preprocessor_config.json");
+        if (options.Preprocessor is null && File.Exists(preprocessorPath))
+        {
+            using var pre = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(preprocessorPath));
+            options = options with { Preprocessor = pre.RootElement.Clone() };
+        }
         var facts = adapted ? null : ModelConfig.ReadTextFacts(configPath, architecture);
         if (architecture is not null)
         {

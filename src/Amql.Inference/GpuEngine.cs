@@ -5158,6 +5158,7 @@ public sealed partial class GpuEngine : IDisposable
             DropPasses();
             FreeTpSchedule();   // a distributed engine's captured segments (GpuEngine.Shard.cs); none otherwise
         }
+        FreeAudio();
         FreeVocabulary();       // a distributed coordinator's host lookups (GpuEngine.Vocabulary.cs); none otherwise
         if (_visits is { } visits)
         {

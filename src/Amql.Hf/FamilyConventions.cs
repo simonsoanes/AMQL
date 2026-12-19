@@ -27,6 +27,9 @@ public sealed record FamilyConventions
     public bool RouterInputRmsNorm { get; init; }
 
     /// <summary>Which of the facts above came from an entry (fact → source).</summary>
+    /// <summary>An audio encoder's unstated facts (<c>audio_tower</c>), read by the audio tower's import.</summary>
+    public JsonElement? AudioTower { get; init; }
+
     public Dictionary<string, string> Provenance { get; init; } = new(StringComparer.Ordinal);
 
     public static readonly FamilyConventions None = new();
@@ -56,6 +59,7 @@ public sealed record FamilyConventions
         float offset = 0f;
         bool sqrtHidden = false, interleaved = false, zeroTail = false, ropeOnFull = true, valueNorm = false, routerNorm = false;
         double? attentionScale = null;
+        JsonElement? audioTower = null;
         foreach (var fact in entry.EnumerateObject())
         {
             switch (fact.Name)
@@ -92,6 +96,11 @@ public sealed record FamilyConventions
                         ? true
                         : throw new ModelConfigException($"{source}: router_input_norm '{fact.Value}' is not a known convention");
                     break;
+                case "audio_tower":
+                    audioTower = fact.Value.ValueKind == JsonValueKind.Object
+                        ? fact.Value.Clone()
+                        : throw new ModelConfigException($"{source}: audio_tower is not an object");
+                    break;
                 default:
                     throw new ModelConfigException($"{source}: unknown convention '{fact.Name}' — refusing rather than ignoring it");
             }
@@ -107,6 +116,7 @@ public sealed record FamilyConventions
             AttentionScale = attentionScale,
             ValueRmsNorm = valueNorm,
             RouterInputRmsNorm = routerNorm,
+            AudioTower = audioTower,
             Provenance = provenance,
         };
     }

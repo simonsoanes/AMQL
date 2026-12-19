@@ -200,6 +200,21 @@ public static class ModelConfig
                 root = JsonDocument.Parse(node.ToJsonString()).RootElement.Clone();
             }
 
+            // A wrapper one level down (the root's one sub-config that holds
+            // text_config, beside its own perception configs): that sub-config
+            // is the wrapper.
+            if (!root.TryGetProperty("text_config", out _))
+            {
+                var inner = root.EnumerateObject()
+                    .Where(p => p.Value.ValueKind == JsonValueKind.Object &&
+                                p.Value.TryGetProperty("text_config", out var t) && t.ValueKind == JsonValueKind.Object)
+                    .ToList();
+                if (inner.Count == 1)
+                {
+                    root = inner[0].Value;
+                }
+            }
+
             // Unwrap a multimodal wrapper: the text stack always lives in
             // text_config; a plain text config IS the text config.
             bool wrapped = root.TryGetProperty("text_config", out var nested) && nested.ValueKind == JsonValueKind.Object;
