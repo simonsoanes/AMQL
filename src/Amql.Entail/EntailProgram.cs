@@ -191,10 +191,13 @@ public static class EntailCompiler
 
     /// <summary>Compiles and schedules a program: at most
     /// <paramref name="neuronsPerLayer"/> neurons and <paramref name="headsPerLayer"/>
-    /// heads in any block layer (a graft passes its host's).</summary>
-    public static EntailProgram Compile(string source, int neuronsPerLayer = 3584, int headsPerLayer = EntailProgram.HeadsPerLayer)
+    /// heads in any block layer (a graft passes its host's). <paramref name="vocabulary"/> is the
+    /// partner's tokens, which <c>for token … matching</c> and <c>only/forbid matching</c> find their
+    /// tokens in; with none, the single printable characters.</summary>
+    public static EntailProgram Compile(string source, int neuronsPerLayer = 3584, int headsPerLayer = EntailProgram.HeadsPerLayer,
+        EntailVocabulary? vocabulary = null)
     {
-        var expander = new Expander();
+        var expander = new Expander(vocabulary ?? EntailVocabulary.Characters);
         expander.Run(EntailParser.Parse(source));
         var program = expander.Program;
         Schedule(program, neuronsPerLayer, headsPerLayer);
@@ -280,6 +283,10 @@ public static class EntailCompiler
     {
         public EntailProgram Program { get; } = new();
 
+        private readonly EntailVocabulary _vocabulary;
+
+        public Expander(EntailVocabulary vocabulary) => _vocabulary = vocabulary;
+
         private readonly Dictionary<string, double> _consts = new();
         private readonly Dictionary<string, string> _texts = new(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _lanes = new();
@@ -309,6 +316,7 @@ public static class EntailCompiler
         {
             CarryStmt or RepeatStmt or RepeatBanStmt => true,
             ForStmt f => Folds(f.Body),
+            ForTokenStmt f => Folds(f.Body),
             IfStmt i => Folds(i.Then) || Folds(i.Else),
             DefStmt d => Folds(d.Body),
             _ => false,
@@ -419,6 +427,8 @@ public static class EntailCompiler
                     return Lin.Of(Math.Min(Int(m.Left), Int(m.Right)));
                 case FloorExpr f:
                     return Lin.Of(Math.Floor(Eval(f.Inner).Const));
+                case TextFnExpr f:
+                    return Lin.Of(TextFunction(f));
                 case SumExpr s:
                     {
                         int from = Int(s.From), to = Int(s.To);
@@ -552,6 +562,40 @@ public static class EntailCompiler
                         _env = saved;
                     }
                     break;
+                case ForTokenStmt s:
+                    {
+                        // The body once for each token of the partner's that the pattern matches, with the
+                        // token's text as VAR, the text of each group as VAR_1, VAR_2 … (or VAR_name), and
+                        // its place in the order as INDEX.
+                        string pattern = PatternText(s.Pattern);
+                        var regex = EntailVocabulary.Anchored(pattern);
+                        var saved = _env;
+                        int at = 0;
+                        foreach (var text in _vocabulary.Matching(pattern, s.Longest))
+                        {
+                            var env = new Dictionary<string, object>(saved) { [s.Var] = text };
+                            var m = regex.Match(text);
+                            foreach (var name in regex.GetGroupNames())
+                            {
+                                if (name != "0")
+                                {
+                                    env[$"{s.Var}_{name}"] = m.Groups[name].Value;
+                                }
+                            }
+                            if (s.Index is { } index)
+                            {
+                                env[index] = (double)at;
+                            }
+                            at++;
+                            _env = env;
+                            foreach (var inner in s.Body)
+                            {
+                                Exec(inner);
+                            }
+                        }
+                        _env = saved;
+                    }
+                    break;
                 case IfStmt s:
                     foreach (var inner in Holds(Eval(s.Left).Const, s.Compare, Eval(s.Right).Const) ? s.Then : s.Else)
                     {
@@ -597,7 +641,9 @@ public static class EntailCompiler
                     {
                         int lane = LaneFor(s.Lane);
                         Program.Lanes[lane].Emits = true;
-                        Program.Masks.Add((s.Allow, s.Texts.Select(t => Literal(Name(t))).ToList(), lane));
+                        Program.Masks.Add((s.Allow, s.Matching
+                            ? s.Texts.SelectMany(t => _vocabulary.Matching(PatternText(t))).Distinct().ToList()
+                            : s.Texts.Select(t => Literal(Name(t))).ToList(), lane));
                     }
                     break;
                 case PreferStmt s:
@@ -667,6 +713,106 @@ public static class EntailCompiler
         }
 
         private static string Literal(string text) => text.Replace(EntailLexer.Brace, '{');
+
+        /// <summary>A pattern as written, with each <c>{NAME}</c> that names a constant, a loop's
+        /// variable or a text set to what it stands for (<c>{1,5}</c> and the like are left to the
+        /// pattern), and an escaped brace (<c>\{</c>) a literal one.</summary>
+        private string PatternText(string pattern)
+        {
+            var sb = new StringBuilder();
+            for (int i = 0; i < pattern.Length; i++)
+            {
+                char c = pattern[i];
+                if (c == EntailLexer.Brace)
+                {
+                    sb.Append(@"\{");
+                    continue;
+                }
+                int end = c == '{' ? pattern.IndexOf('}', i + 1) : -1;
+                if (end > i + 1)
+                {
+                    var key = pattern[(i + 1)..end];
+                    string? value = _env.TryGetValue(key, out var v) ? Convert.ToString(v, CultureInfo.InvariantCulture)
+                        : _texts.TryGetValue(key, out var text) ? text
+                        : _consts.TryGetValue(key, out var number) ? number.ToString(CultureInfo.InvariantCulture)
+                        : null;
+                    if (value is not null)
+                    {
+                        // a text set inside a pattern is a pattern too, and may name others
+                        sb.Append(_texts.ContainsKey(key) && !_env.ContainsKey(key) ? PatternText(value) : value);
+                        i = end;
+                        continue;
+                    }
+                }
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>The text a text function is given: a quoted one, or a loop's token, one of its
+        /// groups or a text constant by name.</summary>
+        private string TextOf(TextArg a, int line)
+        {
+            if (a.Quoted is { } quoted)
+            {
+                return Literal(Name(quoted));
+            }
+            return _env.TryGetValue(a.Name!, out var v) && v is string s ? s
+                : _texts.TryGetValue(a.Name!, out var text) ? Literal(text)
+                : throw new EntailException(line, $"'{a.Name}' is not a text");
+        }
+
+        private double TextFunction(TextFnExpr f)
+        {
+            int At(string text, int i)
+            {
+                int at = i < 0 ? text.Length + i : i;
+                return at >= 0 && at < text.Length
+                    ? at
+                    : throw new EntailException(f.Line, $"{f.Fn}: no character {i} in \"{text}\"");
+            }
+            static int Digit(char c, int line) => Uri.IsHexDigit(c)
+                ? Convert.ToInt32(c.ToString(), 16)
+                : throw new EntailException(line, $"hex: '{c}' is no hexadecimal digit");
+            switch (f.Fn)
+            {
+                case "len":
+                    return TextOf(f.Texts[0], f.Line).Length;
+                case "code":
+                    {
+                        var text = TextOf(f.Texts[0], f.Line);
+                        return text[At(text, Int(f.Numbers[0]))];
+                    }
+                case "find":
+                    {
+                        // where in the first text the second's character stands, from 1; 0 if it is not there
+                        var set = TextOf(f.Texts[0], f.Line);
+                        var text = TextOf(f.Texts[1], f.Line);
+                        return set.IndexOf(text[At(text, Int(f.Numbers[0]))]) + 1;
+                    }
+                case "hex":
+                    {
+                        var text = TextOf(f.Texts[0], f.Line);
+                        if (f.Numbers.Count == 1)
+                        {
+                            return Digit(text[At(text, Int(f.Numbers[0]))], f.Line);
+                        }
+                        double value = 0;
+                        foreach (char c in text)
+                        {
+                            value = value * 16 + Digit(c, f.Line);
+                        }
+                        return value;
+                    }
+                case "matches":
+                    return EntailVocabulary.Anchored(PatternText(f.Texts[1].Quoted ?? TextOf(f.Texts[1], f.Line)))
+                        .IsMatch(TextOf(f.Texts[0], f.Line)) ? 1 : 0;
+                case "count":
+                    return _vocabulary.Matching(PatternText(f.Texts[0].Quoted ?? TextOf(f.Texts[0], f.Line))).Count;
+                default:
+                    throw new EntailException(f.Line, $"unknown function '{f.Fn}'");
+            }
+        }
 
         private void Call(CallStmt s)
         {
@@ -784,16 +930,38 @@ public static class EntailCompiler
         private void Entail(EntailStmt s)
         {
             int dest = LaneFor(s.Target);
-            if (s.Value is null && s.When.Count == 1 && s.When[0] is { Compare: { } compare, Negated: false } only)
+            if (s.Value is null && s.When.Count == 1 && s.When[0] is { Compare: { } compare, Negated: false, Each: null } only)
             {
                 Threshold(Eval(only.Value).Add(Eval(only.Bound!), -1), compare, 0, dest, 1);
                 return;
             }
             var value = s.Value is null ? Lin.Of(1) : Eval(s.Value);
-            var gate = Lin.Of(1 - 2.0 * s.When.Count);
+            // Each item that is one for each value of a variable, as the facts it stands for.
+            var facts = new List<Lin>();
             foreach (var c in s.When)
             {
-                gate = gate.Add(Fact(c), 2);
+                if (c.Each is not { } each)
+                {
+                    facts.Add(Fact(c));
+                    continue;
+                }
+                int from = Int(each.From), to = Int(each.To);
+                var saved = _env;
+                for (int i = from; i <= to; i++)
+                {
+                    _env = new Dictionary<string, object>(saved) { [each.Var] = (double)i };
+                    facts.Add(Fact(c));
+                }
+                _env = saved;
+            }
+            if (facts.Count == 0 && s.When.Count > 0)
+            {
+                throw new EntailException(s.Line, "a 'for' in this when list stands for no item: nothing to entail on");
+            }
+            var gate = Lin.Of(1 - 2.0 * facts.Count);
+            foreach (var fact in facts)
+            {
+                gate = gate.Add(fact, 2);
             }
             var high = gate.Scaled(_gateLevel * Lift);
             Program.Ops.Add(new Neuron(high, value.Scaled(1 / _gateLevel), dest, 1));

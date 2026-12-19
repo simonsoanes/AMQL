@@ -10,8 +10,10 @@ public partial class EntailBracketsTests
 {
     private static readonly Lazy<EntailProgram> Brackets = new(() =>
         // SAY = 1: with no model beside it the program says its answer outright.
+        // Its bracket tokens are those the tests cut their texts into, and those a case lists.
         EntailCompiler.Compile(EntailConstants.Set(
-            File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "brackets.entail.txt")), "SAY=1")));
+            File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "brackets.entail.txt")), "SAY=1"),
+            vocabulary: EntailTestVocabulary.Of(typeof(EntailBracketsTests), Cut)));
 
     /// <summary>A word takes the blank before it, and anything else stands alone: a bracket a token.</summary>
     private static List<string> Cut(string text) => [.. Pieces().Matches(text).Select(m => m.Value)];

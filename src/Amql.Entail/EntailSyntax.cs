@@ -111,9 +111,20 @@ internal sealed record SumExpr(string Var, Expr From, Expr To, Expr Body, int Li
 internal sealed record MinExpr(Expr Left, Expr Right, int Line) : Expr(Line);
 internal sealed record FloorExpr(Expr Inner, int Line) : Expr(Line);
 
+/// <summary>An argument of a text function: a quoted text, or the name of one (a loop's token,
+/// one of its groups, or a text constant).</summary>
+internal sealed record TextArg(string? Quoted, string? Name);
+
+/// <summary>A number read from a text, while the program expands: <c>len</c>, <c>code</c>,
+/// <c>find</c>, <c>hex</c>, <c>matches</c>, or <c>count</c> of the vocabulary's tokens that match.</summary>
+internal sealed record TextFnExpr(string Fn, IReadOnlyList<TextArg> Texts, IReadOnlyList<Expr> Numbers, int Line) : Expr(Line);
+
+/// <summary><c>for VAR in FROM to TO:</c> in front of a <c>when</c> item: the item once for each value.</summary>
+internal sealed record CondEach(string Var, Expr From, Expr To);
+
 /// <summary>One item of a <c>when</c> list: a fact, its negation, or a
-/// threshold on a whole-number sum.</summary>
-internal sealed record Cond(Expr Value, string? Compare, Expr? Bound, bool Negated, int Line);
+/// threshold on a whole-number sum, or, with <c>Each</c>, one of those for each value of a variable.</summary>
+internal sealed record Cond(Expr Value, string? Compare, Expr? Bound, bool Negated, int Line, CondEach? Each = null);
 
 internal abstract record Stmt(int Line);
 internal sealed record ProgramStmt(string Name, int Line) : Stmt(Line);
@@ -125,6 +136,9 @@ internal sealed record StateStmt(IReadOnlyList<StateDecl> Decls, int Line) : Stm
 internal sealed record LetStmt(RefExpr Target, Expr Value, int Line) : Stmt(Line);
 internal sealed record TokenStmt(IReadOnlyList<string> Texts, IReadOnlyList<(RefExpr Lane, Expr Value)> Means, int Line) : Stmt(Line);
 internal sealed record ForStmt(string Var, Expr From, Expr To, IReadOnlyList<Stmt> Body, int Line) : Stmt(Line);
+/// <summary><c>for token VAR matching "PATTERN" [longest first] [at INDEX]</c>: the body once for
+/// each token of the partner's vocabulary whose whole text the pattern matches.</summary>
+internal sealed record ForTokenStmt(string Var, string Pattern, bool Longest, string? Index, IReadOnlyList<Stmt> Body, int Line) : Stmt(Line);
 internal sealed record IfStmt(Expr Left, string Compare, Expr Right, IReadOnlyList<Stmt> Then, IReadOnlyList<Stmt> Else, int Line) : Stmt(Line);
 internal sealed record DefStmt(string Name, IReadOnlyList<string> Params, IReadOnlyList<Stmt> Body, int Line) : Stmt(Line);
 internal sealed record CallStmt(string Name, IReadOnlyList<Expr> Args, int Line) : Stmt(Line);
@@ -134,7 +148,9 @@ internal sealed record EntailStmt(RefExpr Target, Expr? Value, IReadOnlyList<Con
 /// <summary><c>emit</c>: one token, the end of the answer (a null text), or, with <c>Phrase</c>, a
 /// text of any length, said token after token in the partner's own spelling.</summary>
 internal sealed record EmitStmt(string? Text, RefExpr Lane, int Line, bool Phrase = false) : Stmt(Line);
-internal sealed record MaskStmt(bool Allow, IReadOnlyList<string> Texts, RefExpr Lane, int Line) : Stmt(Line);
+/// <summary><c>only</c> or <c>forbid</c>: the texts listed, or with <c>Matching</c> every token of the
+/// partner's vocabulary that one of the patterns listed matches.</summary>
+internal sealed record MaskStmt(bool Allow, IReadOnlyList<string> Texts, RefExpr Lane, int Line, bool Matching = false) : Stmt(Line);
 internal sealed record VoteStmt(string Text, Expr Value, int Line) : Stmt(Line);
 internal sealed record PreferStmt(string Text, Expr Threshold, bool TimesPrior, bool Strict, RefExpr Lane, int Line) : Stmt(Line);
 internal sealed record CarryStmt(RefExpr Target, RefExpr Source, int Line) : Stmt(Line);
@@ -320,6 +336,31 @@ internal sealed class EntailParser
             EndOfLine();
             return new TokenStmt(texts, means, line);
         }
+        // for token VAR matching "PATTERN" [longest first] [at INDEX]. A loop variable may itself be
+        // called token, so this is one only when a name and `matching` follow.
+        if (IsWord("for") && _tokens[_at + 1] is { Kind: Tok.Id, Text: "token" } &&
+            _tokens[_at + 2].Kind == Tok.Id && _tokens[_at + 3] is { Kind: Tok.Id, Text: "matching" })
+        {
+            _at += 2;
+            var name = Identifier();
+            ExpectWord("matching");
+            if (Peek.Kind != Tok.Str)
+            {
+                throw new EntailException(line, "for token ... matching expects a quoted pattern");
+            }
+            var pattern = Next().Text;
+            bool longest = false;
+            if (AcceptWord("longest"))
+            {
+                ExpectWord("first");
+                longest = true;
+            }
+            string? index = AcceptWord("at") ? Identifier() : null;
+            EndOfLine();
+            var body = Block();
+            ExpectWord("end");
+            return new ForTokenStmt(name, pattern, longest, index, body, line);
+        }
         if (AcceptWord("for"))
         {
             var name = Identifier();
@@ -335,12 +376,18 @@ internal sealed class EntailParser
         if (AcceptWord("if"))
         {
             var left = Expression();
-            if (Peek.Kind != Tok.Sym || Peek.Text is not ("<" or ">" or "<=" or ">=" or "==" or "!="))
+            // A value alone (`if matches(T, "x")`) is a comparison with 0: it holds unless it is 0.
+            string compare = "!=";
+            Expr right = new NumExpr(0, line);
+            if (Peek.Kind == Tok.Sym && Peek.Text is "<" or ">" or "<=" or ">=" or "==" or "!=")
+            {
+                compare = Next().Text;
+                right = Expression();
+            }
+            else if (Peek.Kind != Tok.Newline)
             {
                 throw new EntailException(line, "if expects a comparison");
             }
-            var compare = Next().Text;
-            var right = Expression();
             EndOfLine();
             var then = Block(stopAtElse: true);
             var otherwise = new List<Stmt>();
@@ -464,13 +511,19 @@ internal sealed class EntailParser
         bool only = AcceptWord("only");
         if (only || AcceptWord("forbid"))
         {
+            // only/forbid matching "PATTERN", ...: every token of the vocabulary a pattern matches.
+            bool matching = IsWord("matching") && _tokens[_at + 1].Kind == Tok.Str;
+            if (matching)
+            {
+                _at++;
+            }
             var texts = new List<string>();
             do
             {
                 SkipNewlines();
                 if (Peek.Kind != Tok.Str)
                 {
-                    throw new EntailException(line, "only and forbid expect quoted tokens");
+                    throw new EntailException(line, matching ? "only/forbid matching expect quoted patterns" : "only and forbid expect quoted tokens");
                 }
                 texts.Add(Next().Text);
             }
@@ -478,7 +531,7 @@ internal sealed class EntailParser
             ExpectWord("when");
             var lane = Reference();
             EndOfLine();
-            return new MaskStmt(only, texts, lane, line);
+            return new MaskStmt(only, texts, lane, line, matching);
         }
 
         // carry DEST from SOURCE: DEST starts each token at SOURCE's final
@@ -557,6 +610,23 @@ internal sealed class EntailParser
     private Cond Condition()
     {
         int line = Peek.Line;
+        // for VAR in FROM to TO: ITEM, the item once for each value
+        if (IsWord("for") && _tokens[_at + 1].Kind == Tok.Id && _tokens[_at + 2] is { Kind: Tok.Id, Text: "in" })
+        {
+            _at++;
+            var name = Identifier();
+            ExpectWord("in");
+            var from = Expression();
+            ExpectWord("to");
+            var to = Expression();
+            ExpectSym(":");
+            var inner = Condition();
+            if (inner.Each is not null)
+            {
+                throw new EntailException(line, "a when item takes one 'for'");
+            }
+            return inner with { Each = new CondEach(name, from, to) };
+        }
         bool negated = AcceptWord("not");
         var value = Expression();
         if (Peek.Kind == Tok.Sym && Peek.Text is ">=" or "<=" or "==" or "<" or ">")
@@ -667,6 +737,41 @@ internal sealed class EntailParser
             ExpectSym(")");
             return new FloorExpr(inner, line);
         }
+        // A name followed by a bracket is a function: a state is never called.
+        if (Peek.Kind == Tok.Id && _tokens[_at + 1] is { Kind: Tok.Sym, Text: "(" } && TextFunctions.TryGetValue(Peek.Text, out var shape))
+        {
+            var fn = Next().Text;
+            ExpectSym("(");
+            var texts = new List<TextArg>();
+            var numbers = new List<Expr>();
+            for (int i = 0; i < shape.Length; i++)
+            {
+                if (i > 0)
+                {
+                    if (shape[i] == '?' && IsSym(")"))
+                    {
+                        break;
+                    }
+                    ExpectSym(",");
+                }
+                if (shape[i] == 't')
+                {
+                    texts.Add(Peek.Kind == Tok.Str ? new TextArg(Next().Text, null) : new TextArg(null, Identifier()));
+                }
+                else
+                {
+                    numbers.Add(Expression());
+                }
+            }
+            ExpectSym(")");
+            return new TextFnExpr(fn, texts, numbers, line);
+        }
         return Reference();
     }
+
+    /// <summary>The text functions and their arguments: t a text, n a number, ? a number that may be left out.</summary>
+    private static readonly Dictionary<string, string> TextFunctions = new(StringComparer.Ordinal)
+    {
+        ["len"] = "t", ["code"] = "tn", ["find"] = "ttn", ["hex"] = "t?", ["matches"] = "tt", ["count"] = "t",
+    };
 }

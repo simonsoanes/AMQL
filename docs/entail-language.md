@@ -75,6 +75,9 @@ leading space: see [The start of the text](#the-start-of-the-text).
 
 Reserved words: `program const state scale let token means for in to if else end
 def call attend back by entail when not emit only forbid vote sum min floor`.
+`len code find hex matches count` are functions only when a bracket follows them, and
+`for token NAME matching` is a token loop only in that shape, so a state may still be called
+`code` or a loop variable `token`.
 `carry` starts a carry statement only when a name follows it, so a state may still be
 called `carry`. Likewise `prefer` and `decide` start an output only when a quoted token
 follows them.
@@ -91,6 +94,7 @@ An expression is a *linear form*: a constant plus lanes multiplied by constants.
 | `2 ^ k` | power, of constants only |
 | `(sum i in 0 to n-1 : 10^i * d[i])` | sum over a range; the brackets are required |
 | `min(a, b)`, `floor(a)` | of constants only |
+| `len(T)`, `code(T, i)`, `find(S, T, i)`, `hex(T)`, `hex(T, i)`, `matches(T, P)`, `count(P)` | numbers read from a text, see [Token loops](#token-loops-the-tokens-of-the-model-it-is-built-for) |
 | `x`, `x[i]`, `x[i][j]` | a constant, loop variable, `let` or state |
 
 A product of two states is refused, because it is not linear. Gate one by the
@@ -156,7 +160,7 @@ else
 end
 ```
 A compile-time choice between constants. `OP` is one of `< > <= >= == !=`, and
-`else` is optional. This is not a runtime branch: a condition on a state belongs
+`else` is optional. A value alone (`if matches(T, "x")`) holds unless it is 0. This is not a runtime branch: a condition on a state belongs
 in `when`.
 
 ```
@@ -177,6 +181,75 @@ def chain(p, n)
 end
 call chain(add, ADD)        # declares and defines add_c
 ```
+
+## Token loops: the tokens of the model it is built for
+
+A tokenizer joins characters as it likes: brackets as `((` or `})`, hexadecimal as `xDE`
+or `ADB`, a word as ` strawberry`. A program that works on characters has to know what
+every such token holds, and which tokens there are is the model's business, not the
+program's. So a program says what *shape* of token it reads, and the compiler finds the
+tokens of that shape in the vocabulary of the model the program is built for
+(`entail adapter --tokenizer`, `entail graft --host`, and a server loading an adapter).
+One program then serves every model, with no table written for any of them.
+
+```
+for token T matching "PATTERN" [longest first] [at I]
+    ...
+end
+```
+The body once for each token whose whole text `PATTERN` matches (a .NET regular expression).
+`{T}` in a string or a name is the token's text, `T_1`, `T_2` … the text of each group
+(`T_name` for a named group, empty for one that took no part) and `I` the token's place in
+the order, from 0. The order is the shortest first, and by character code among tokens of one
+length, or with `longest first` the longest first. Inside a pattern `{NAME}` is a constant
+(number or text, and a text may itself name others), so a pattern can be written once:
+
+```
+const BRACKETS = "( ?)([`\q']?)([()\[\]\{}]{1,{K}})([`\q'?.,:;! \n]*)"
+for token T matching "{BRACKETS}"
+    token "{T}" means isB = 1, bn = len(T_3)
+    for j in 1 to len(T_3)
+        if find("([\{", T_3, j - 1)
+            token "{T}" means o[j] = 1, to[j] = find("([\{", T_3, j - 1)
+        else
+            token "{T}" means c[j] = 1, tc[j] = find(")]}", T_3, j - 1)
+        end
+    end
+end
+```
+A `{` that is not a name in braces (`{1,5}`) is left to the pattern, and `\{` is a literal
+brace. A token declared again means more, so a body may say a token's lanes over several
+`token` statements.
+
+```
+only matching "PATTERN", "PATTERN" when LANE
+forbid matching "PATTERN" when LANE
+```
+`only` or `forbid` over every token one of the patterns matches.
+
+The functions read a text: a quoted one, or `T`, a group or a text constant by name.
+
+| Function | Value |
+|---|---|
+| `len(T)` | how many characters |
+| `code(T, i)` | the code of character `i`, from 0; `-1` is the last |
+| `find(S, T, i)` | where character `i` of `T` stands in `S`, from 1; 0 if it is not there |
+| `hex(T)`, `hex(T, i)` | `T` read as hexadecimal digits, or its character `i` as one |
+| `matches(T, P)` | 1 if pattern `P` matches all of `T`, else 0 |
+| `count(P)` | how many tokens of the vocabulary `P` matches (to size a state) |
+
+A `when` item may stand for several, one for each value of a variable, which is what a
+condition on each character of a token needs:
+
+```
+entail tk[I] when gAny, for j in 0 to len(T) - 1: ch[j * 96 + code(T, j) - 31]
+```
+
+The vocabulary is the model's own pieces read as text: a byte-level piece as its bytes in
+UTF-8, a SentencePiece one with `▁` as a blank, a byte-fallback piece (`<0x41>`) as the
+character it stands for. The single printable characters are always in it, so with no model
+(`entail run`, an empty model of characters) a loop still runs over those. Added tokens
+(`<|im_start|>` and the like) are not: name those one by one.
 
 ## Attention
 
@@ -430,9 +503,9 @@ the arithmetic that stands next to code: numbers in decimal, `0x` hexadecimal an
 binary, the operators `& | ^ << >> ~` with `+ - *` and `%`, `N bytes after ADDRESS`, sizes
 in `KiB`/`MiB`/`GiB`, the sum or XOR of a list of bytes, and one number asked for in
 another base. Three things in it are worth copying. A tokenizer joins hexadecimal letters
-as it pleases (`xDE`, `ADB`, ` FF`), so the token table is generated from the tokenizers
-by [`make_hex_tokens.py`](../scripts/entail/make_hex_tokens.py), each token with its
-length and value, and the same script writes the offers of the joined tokens: a model
+as it pleases (`xDE`, `ADB`, ` FF`), so a [token loop](#token-loops-the-tokens-of-the-model-it-is-built-for)
+finds every such token in the model's vocabulary, each with its length and value, and two
+more offer the joined tokens: a model
 that has written one letter gives the next letter no probability at all, because its
 tokenizer would have joined them. A reply that starts with a number may be the question
 written out again, so the first digit of the expression's first and last number is kept,
@@ -471,16 +544,14 @@ they are at rest everywhere else and the adapter does not run them.
 `( ) [ ] { }` pushes and pops the kinds of bracket on a stack 48 deep, and when the run ends
 three things are kept, whether it was balanced, how deep it went and the stack itself, which
 read from the top is what would close the string. The question's words pick one. A tokenizer
-joins brackets (`((`, `)]}`, `}).`), so the machine takes up to five steps a token and
-[`make_bracket_tokens.py`](../scripts/entail/make_bracket_tokens.py) writes what each such
-token holds. Two rules keep it honest: a question that turns the sense round (`unbalanced`,
+joins brackets (`((`, `)]}`, `}).`), so the machine takes up to five steps a token and a
+token loop says what each such token in the model's vocabulary holds. Two rules keep it honest: a question that turns the sense round (`unbalanced`,
 `invalid`, `not`) is left to the model, and so is a text with two strings in it.
 
 [`reverse.entail.txt`](../scripts/entail/reverse.entail.txt) writes a string backwards, and
-shows what a program needs to work on characters when the model works in tokens.
-[`make_text_tokens.py`](../scripts/entail/make_text_tokens.py) gives it the spelling of every
-token of printable characters, some 120,000 for a large tokenizer, as embedding rows: its
-length and its characters, last first. The string is a stack of characters with the last read
+shows what a program needs to work on characters when the model works in tokens. A token
+loop gives it the spelling of every token of printable characters, some 120,000 for a large
+tokenizer, as embedding rows: its length and its characters, last first. The string is a stack of characters with the last read
 at the bottom cell, so a token pushes all its characters in one step and the stack read from
 the top is the answer. The other direction matters as much. A model writes a string in the
 tokens its tokenizer would cut it into and gives a lone letter next to no probability where
@@ -491,8 +562,8 @@ token's characters with the top of the stack as one number in base 128, six char
 time, so a token of any length is taken if it is right. Once a reply has begun with the
 string's first characters the rest is asked for at a probability of 1e-200: the answer is
 finished whatever the model thinks, which is what a reversal needs, because the model's own
-next token is confidently wrong. A table that large lives in a copy of the program, written
-for one tokenizer; the file in the repository holds the single characters.
+next token is confidently wrong. The table is written by nobody: the compiler expands the
+loop over the vocabulary of the model the adapter is built for, in about a second and a half.
 
 Ask the question before the text where you can. A fold that knows the question keeps one
 answer. Asked afterwards, it has to keep the answer to every question it might be asked:

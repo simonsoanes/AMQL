@@ -1618,7 +1618,7 @@ public static class EntailWeights
         var byteMap = ByteLevelMap();
         // A byte-level vocabulary spells a space Ġ; a SentencePiece-style one spells it ▁ and
         // may hold Ġ, Ċ and the like as letters of their own, so the style is the tokenizer's, not a guess.
-        bool byteLevel = ByteLevel(root["pre_tokenizer"]) || ByteLevel(root["decoder"]);
+        bool byteLevel = IsByteLevel(root);
         var added = (root["added_tokens"]?.AsArray() ?? new JsonArray()).ToDictionary(
             t => t!["content"]!.GetValue<string>(), t => t!["id"]!.GetValue<int>(), StringComparer.Ordinal);
         var ids = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1650,6 +1650,21 @@ public static class EntailWeights
             }
         }
         return (ids, missing);
+    }
+
+    /// <summary>Whether a tokenizer spells its pieces in bytes (Ġ for a blank), not SentencePiece-style.</summary>
+    internal static bool IsByteLevel(JsonObject tokenizer) => ByteLevel(tokenizer["pre_tokenizer"]) || ByteLevel(tokenizer["decoder"]);
+
+    /// <summary>The byte each letter of a byte-level piece stands for.</summary>
+    internal static Dictionary<char, byte> ByteLevelBytes()
+    {
+        var map = ByteLevelMap();
+        var bytes = new Dictionary<char, byte>(256);
+        for (int b = 0; b < 256; b++)
+        {
+            bytes[map[b]] = (byte)b;
+        }
+        return bytes;
     }
 
     /// <summary>Whether a pre-tokenizer or decoder, or one in its sequence, is ByteLevel.</summary>

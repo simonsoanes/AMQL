@@ -5,8 +5,8 @@ using Xunit;
 namespace Amql.Tests;
 
 /// <summary>scripts/entail/reverse.entail.txt: a string kept as a stack of characters and written
-/// backwards. The file holds the table of single characters, so the texts here are cut into
-/// characters, but for the words the program names.</summary>
+/// backwards. With no partner the program spells the single characters alone, so the texts here
+/// are cut into characters, but for the words the program names.</summary>
 public partial class EntailReverseTests
 {
     private static readonly Lazy<EntailProgram> Reverse = new(() =>

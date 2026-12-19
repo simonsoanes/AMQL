@@ -126,7 +126,9 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     public static EntailAdapterManifest Write(string source, string partnerTokenizerDir, string outDir)
     {
         Directory.CreateDirectory(outDir);
-        var binding = EntailWeights.BindAdapter(EntailCompiler.Compile(source), partnerTokenizerDir);
+        // The program's token loops are expanded over the partner's own vocabulary.
+        var binding = EntailWeights.BindAdapter(
+            EntailCompiler.Compile(source, vocabulary: EntailVocabulary.FromTokenizer(partnerTokenizerDir)), partnerTokenizerDir);
         File.WriteAllText(Path.Combine(outDir, ProgramFile), source);
         binding.Manifest.Save(outDir);
         return binding.Manifest;
@@ -138,7 +140,8 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     public static EntailSparseAdapter Open(string dir, string partnerTokenizerDir, bool changesOnly = true)
     {
         EntailAdapterManifest.Load(dir).RequirePartner(partnerTokenizerDir);
-        var program = EntailCompiler.Compile(File.ReadAllText(Path.Combine(dir, ProgramFile)));
+        var program = EntailCompiler.Compile(File.ReadAllText(Path.Combine(dir, ProgramFile)),
+            vocabulary: EntailVocabulary.FromTokenizer(partnerTokenizerDir));
         return new EntailSparseAdapter(new Compiled(program, EntailWeights.BindAdapter(program, partnerTokenizerDir)), changesOnly);
     }
 

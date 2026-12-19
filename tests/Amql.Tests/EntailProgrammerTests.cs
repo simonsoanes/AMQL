@@ -12,8 +12,10 @@ public partial class EntailProgrammerTests
     private static readonly Lazy<EntailProgram> Programmer = new(() =>
         // SAY = 1: beside a model the program prefers its answer, and asks the model how likely each
         // token is; with no model to ask it says the answer outright.
+        // Its hexadecimal tokens are those of the tokenizer the tests cut their texts with.
         EntailCompiler.Compile(EntailConstants.Set(
-            File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "programmer.entail.txt")), "SAY=1")));
+            File.ReadAllText(EntailTests.RepoFile("scripts", "entail", "programmer.entail.txt")), "SAY=1"),
+            vocabulary: EntailTestVocabulary.Of(typeof(EntailProgrammerTests), text => Cut(text).Concat(Cut(" " + text)))));
 
     /// <summary>Cuts a text the way a tokenizer with single-digit tokens does: a digit is a token, a
     /// word takes the blank before it, and so do the operators; the x of a prefix takes the letters

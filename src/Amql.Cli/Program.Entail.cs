@@ -52,7 +52,10 @@ internal static partial class Program
         {
             // With a partner, the chat marks a program names are spelt in its tokens.
             source ??= OptionValue(args, "--tokenizer") is { } partner ? EntailMarks.Fill(File.ReadAllText(path), partner) : File.ReadAllText(path);
-            return EntailCompiler.Compile(source, IntOption(args, "--neurons-per-layer", neuronsPerLayer ?? 3584), headsPerLayer);
+            // With a partner (or a host to graft into), its token loops find their tokens in its vocabulary.
+            var vocabulary = (OptionValue(args, "--tokenizer") ?? OptionValue(args, "--host")) is { } dir
+                ? EntailVocabulary.FromTokenizer(dir) : null;
+            return EntailCompiler.Compile(source, IntOption(args, "--neurons-per-layer", neuronsPerLayer ?? 3584), headsPerLayer, vocabulary);
         }
         catch (EntailException e)
         {
