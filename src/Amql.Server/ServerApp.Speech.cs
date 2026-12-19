@@ -11,10 +11,24 @@ namespace Amql.Server;
 public static partial class ServerApp
 {
     /// <summary>The voice store: <c>--voice-store</c>, else a <c>voices</c> folder beside the model store; null without either.</summary>
-    public static string? VoiceStoreRoot(ServerSettings settings) =>
-        settings.VoiceStore ?? (settings.ModelStore is { } store
-            ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(store).TrimEnd('/', '\\')) ?? store, "voices")
-            : null);
+    public static string? VoiceStoreRoot(ServerSettings settings)
+    {
+        if (settings.VoiceStore is { } voices)
+        {
+            return voices;
+        }
+        if (settings.ModelStore is not { } store)
+        {
+            return null;
+        }
+        string full = Path.GetFullPath(store).TrimEnd('/', '\\');
+        string? parent = Path.GetDirectoryName(full);
+        // A model store at the top of a drive (/models) has no parent a service may write to: voices go inside it,
+        // in a folder the store's listing does not show, as dynamic adapters do.
+        return parent is null || Path.GetPathRoot(full) == parent
+            ? Path.Combine(full, ".voices")
+            : Path.Combine(parent, "voices");
+    }
 
     private static VoiceStore Voices(ServerSettings settings) =>
         VoiceStoreRoot(settings) is { } root ? new VoiceStore(root)
