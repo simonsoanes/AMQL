@@ -66,9 +66,9 @@ public sealed class DynamicAdapterMemoryTests
         "Cancels a qxorder", "Prudence Quillfeather", "QXVAL31337", "Certainly Prudence",
     ];
 
-    private static DynamicPrefix Prefix() => ScenarioHash.Prefix(System, (JsonArray)JsonNode.Parse(ToolsJson)!);
+    internal static DynamicPrefix Prefix() => ScenarioHash.Prefix(System, (JsonArray)JsonNode.Parse(ToolsJson)!);
 
-    private static DynamicCandidate Call(DynamicPrefix prefix, int i, string tool = "lookup_qxparcel")
+    internal static DynamicCandidate Call(DynamicPrefix prefix, int i, string tool = "lookup_qxparcel")
     {
         var args = tool == "lookup_qxparcel" ? new JsonObject { ["qx_tracking_code"] = $"QXVAL31337-{i}" } : new JsonObject { ["qx_order_ref"] = $"QXVAL31337-{i}" };
         var (hash, label) = ScenarioHash.Scenario(prefix.Hash, [(tool, args)]);
@@ -86,7 +86,7 @@ public sealed class DynamicAdapterMemoryTests
             "Certainly Prudence.", [4], new JsonArray(), 40, 1);
     }
 
-    private static DynamicAdapterLimits Memory(int collectAfter = 1) => new()
+    internal static DynamicAdapterLimits Memory(int collectAfter = 1) => new()
     {
         Storage = DynamicCandidateStorage.Memory,
         CollectAfter = collectAfter,

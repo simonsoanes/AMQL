@@ -9,13 +9,14 @@ internal static partial class Program
 {
     private static int DynamicAdaptersCommand(string[] args)
     {
-        string sub = Arg(args, 0) ?? throw new CliException("dynamic-adapters needs a subcommand: status or bake");
+        string sub = Arg(args, 0) ?? throw new CliException("dynamic-adapters needs a subcommand: status, bake, activate or delete");
         return sub switch
         {
             "status" => DynamicAdaptersStatus(args[1..]),
             "bake" => DynamicAdaptersBake(args[1..]),
             "activate" => DynamicAdaptersActivate(args[1..]),
-            _ => throw new CliException($"unknown dynamic-adapters subcommand '{sub}' (status, bake, activate)"),
+            "delete" => DynamicAdaptersDelete(args[1..]),
+            _ => throw new CliException($"unknown dynamic-adapters subcommand '{sub}' (status, bake, activate, delete)"),
         };
     }
 
@@ -192,6 +193,17 @@ internal static partial class Program
         string prefix = OptionValue(args, "--prefix") ?? throw new CliException("dynamic-adapters activate needs --prefix <hash>");
         using var http = DynamicBakeClient.Http(server, OptionValue(args, "--api-key") ?? Environment.GetEnvironmentVariable("AMQL_API_KEY"));
         return DynamicBakeClient.Activate(http, ServerModel(args, "activate"), prefix, OptionValue(args, "--version"), Console.Out);
+    }
+
+    // A prefix left unserved on a server, or with --purge every trace of it removed.
+    private static int DynamicAdaptersDelete(string[] args)
+    {
+        string server = OptionValue(args, "--server")
+            ?? throw new CliException("dynamic-adapters delete needs --server <url> --model <id> --prefix <hash> [--purge]");
+        string prefix = OptionValue(args, "--prefix") ?? throw new CliException("dynamic-adapters delete needs --prefix <hash>");
+        using var http = DynamicBakeClient.Http(server, OptionValue(args, "--api-key") ?? Environment.GetEnvironmentVariable("AMQL_API_KEY"));
+        return DynamicBakeClient.Delete(http, ServerModel(args, "delete"), prefix, HasOption(args, "--purge"), HasOption(args, "--candidates"),
+            HasOption(args, "--local"), Console.Out);
     }
 
     private static string ServerModel(string[] args, string sub) => OptionValue(args, "--model")

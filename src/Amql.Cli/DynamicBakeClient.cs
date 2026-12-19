@@ -108,6 +108,56 @@ public static class DynamicBakeClient
         return 0;
     }
 
+    /// <summary>
+    /// Leaves a prefix unserved on the server (<c>DELETE …/dynamic-adapters/{prefix}</c>), with <paramref name="candidates"/>
+    /// its candidates deleted too; with <paramref name="purge"/> everything of it removed (<c>?purge=true</c>). The server
+    /// repeats it on its peers unless <paramref name="local"/>. A purge of a prefix nothing holds is not an error.
+    /// </summary>
+    public static int Delete(HttpClient http, string model, string prefix, bool purge, bool candidates, bool local, TextWriter o)
+    {
+        var query = new List<string>();
+        if (purge)
+        {
+            query.Add("purge=true");
+        }
+        else if (candidates)
+        {
+            query.Add("candidates=true");
+        }
+        if (local)
+        {
+            query.Add("peers=none");
+        }
+        string route = $"v1/models/{Uri.EscapeDataString(model)}/dynamic-adapters/{Uri.EscapeDataString(prefix)}" + (query.Count > 0 ? "?" + string.Join("&", query) : "");
+        var status = Send(http, HttpMethod.Delete, route, null, notFound: purge);
+        if (status is null)
+        {
+            o.WriteLine($"prefix {prefix}: nothing of it was held{(local ? "" : " here or on the peers")}; it is marked purged");
+            return 0;
+        }
+        var changed = status["changed"];
+        if (purge)
+        {
+            int unloading = (int?)changed?["unloading"] ?? 0;
+            o.WriteLine($"prefix {prefix}: purged ({changed?["versions_removed"]} version(s) removed" +
+                        (changed?["was_active"]?.GetValue<bool>() == true ? ", the active one included" : "") +
+                        (changed?["candidates_deleted"]?.GetValue<bool>() == true ? ", candidates and counts deleted" : "") +
+                        (changed?["bake_cancelled"] is { } bake ? $", bake {bake} cancelled" : "") +
+                        (unloading > 0 ? $"; its LoRA leaves the device when {unloading} request(s) in flight end" : "") + ")");
+        }
+        else
+        {
+            o.WriteLine($"prefix {prefix}: " + (changed?["deactivated"]?.GetValue<bool>() == true ? "no longer served" : "had no active version") +
+                        (changed?["candidates_deleted"]?.GetValue<bool>() == true ? ", its candidates deleted" : ""));
+        }
+        foreach (var peer in (status["peers"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            o.WriteLine($"  peer {peer["address"]} {peer["model"]}: {peer["state"]}{(peer["detail"] is { } d ? $" ({d})" : "")}");
+        }
+        o.WriteLine($"loaded LoRAs on the device: {status["stats"]?["loaded_loras"]}");
+        return 0;
+    }
+
     /// <summary>The server's state of a model's dynamic adapters, as JSON or as the offline status prints it.</summary>
     public static int Status(HttpClient http, string model, bool asJson, TextWriter o)
     {
@@ -162,7 +212,11 @@ public static class DynamicBakeClient
         return 0;
     }
 
-    private static JsonObject Send(HttpClient http, HttpMethod method, string route, JsonObject? body, CancellationToken cancel = default)
+    private static JsonObject Send(HttpClient http, HttpMethod method, string route, JsonObject? body, CancellationToken cancel = default) =>
+        Send(http, method, route, body, notFound: false, cancel)!;
+
+    // With notFound, a 404 answers null.
+    private static JsonObject? Send(HttpClient http, HttpMethod method, string route, JsonObject? body, bool notFound, CancellationToken cancel = default)
     {
         using var request = new HttpRequestMessage(method, route);
         if (body is not null)
@@ -188,6 +242,10 @@ public static class DynamicBakeClient
             }
             catch (JsonException)
             {
+            }
+            if (notFound && response.StatusCode == HttpStatusCode.NotFound && (string?)json?["error"]?["code"] == "dynamic_adapter_not_found")
+            {
+                return null;
             }
             if (!response.IsSuccessStatusCode)
             {

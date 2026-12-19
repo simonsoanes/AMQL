@@ -1,3 +1,5 @@
+using Amql.Inference;
+
 namespace Amql.Server;
 
 // ── Guest turns: device work of another kind (a bake's training) between the batch's iterations ──────────
@@ -41,7 +43,62 @@ internal sealed partial class BatchScheduler
     /// after it, so a caller that takes turn after turn gives the batch every other one. Throws
     /// <see cref="ObjectDisposedException"/> once the scheduler has stopped.
     /// </summary>
-    internal void GuestTurn(Action work, double share = 1.0)
+    internal void GuestTurn(Action work, double share = 1.0) => Guest(() => Device(() =>
+    {
+        work();
+        return 0;
+    }), share);
+
+    /// <summary>
+    /// Frees a LoRA loaded beside the weights once nothing runs it, between two of the batch's iterations: the kept
+    /// sequences that ran it are released first (they are kept for the same LoRA only, so no later request takes
+    /// them); a reply running or waiting with it, or any other sequence the engine holds with it, leaves it loaded and
+    /// the answer false, to be asked again once that reply has ended. True when it is freed, or the scheduler has
+    /// stopped (the engine goes with the model).
+    /// </summary>
+    internal bool UnloadLora(DeviceLora lora)
+    {
+        if (_waiting.IsAddingCompleted)
+        {
+            return true;
+        }
+        bool freed = false;
+        try
+        {
+            Guest(() =>
+            {
+                foreach (var seq in _free.Where(s => ReferenceEquals(GpuEngine.LoraOf(s), lora)).ToList())
+                {
+                    Evict(seq, "its dynamic adapter is unloaded", page: false);
+                }
+                bool used = (_running ?? []).Concat(_awaitingRoom).Append(_deferred).Concat(_waiting)
+                    .Any(j => j is not null && ReferenceEquals(j.Run.Lora, lora));
+                if (!used)
+                {
+                    freed = Device(() =>
+                    {
+                        try
+                        {
+                            _engine.FreeLora(lora);
+                            return true;
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            return false;   // a sequence still runs it
+                        }
+                    });
+                }
+            }, 1.0);
+        }
+        catch (ObjectDisposedException)
+        {
+            return true;
+        }
+        return freed;
+    }
+
+    // A guest's turn: work (which takes the device gate itself, around each device call) under the iteration lock.
+    private void Guest(Action work, double share)
     {
         if (_waiting.IsAddingCompleted)
         {
@@ -65,11 +122,7 @@ internal sealed partial class BatchScheduler
         try
         {
             DetachReplies();
-            Device(() =>
-            {
-                work();
-                return 0;
-            });
+            work();
         }
         finally
         {

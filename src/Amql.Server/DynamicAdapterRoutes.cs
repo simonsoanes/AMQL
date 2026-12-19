@@ -15,7 +15,9 @@ namespace Amql.Server;
 /// <item><c>POST /v1/models/{id}/dynamic-adapters/refresh</c>: reads the registry now (after an offline bake) and
 /// loads or stops serving versions to match; answers as GET.</item>
 /// <item><c>DELETE /v1/models/{id}/dynamic-adapters/{prefix}</c>: leaves the prefix with no active version
-/// (<c>?candidates=true</c> also deletes its candidates); answers as GET.</item>
+/// (<c>?candidates=true</c> also deletes its candidates); <c>?purge=true</c> removes everything of it: every version,
+/// its folders, candidates, text and counts, its LoRAs from the device (a bake of it is cancelled first); answers as
+/// GET.</item>
 /// <item><c>POST /v1/models/{id}/dynamic-adapters/bake</c>: bakes one prefix (named by <c>prefix</c>, or by the
 /// <c>system</c> or <c>messages</c> and <c>tools</c> a request sends; <c>"prefix": "all"</c> for every prefix with
 /// something to promote) on the serving engine, between requests; a version that passes is kept ready, not served,
@@ -238,8 +240,35 @@ internal static class DynamicAdapterRoutes
                 throw new ApiException(409, $"{id} has no dynamic adapters now (it is not loaded, or their mode is off)", code: "dynamic_adapters_off");
             }
             bool propagate = AdapterRoutes.Propagate(ctx, settings);
-            bool candidates = ctx.Request.Query["candidates"].FirstOrDefault() is { } c &&
-                (c.Equals("true", StringComparison.OrdinalIgnoreCase) || c == "1");
+            bool candidates = QueryFlag(ctx, "candidates");
+            if (QueryFlag(ctx, "purge"))
+            {
+                // Everything of the prefix, here and on every peer; 404 only when none of them held anything of it.
+                JsonObject purged;
+                try
+                {
+                    purged = await dynamic.PurgeAsync(prefix);
+                }
+                catch (ArgumentException e)
+                {
+                    throw new ApiException(400, e.Message, param: "prefix");
+                }
+                JsonArray? peers = propagate && host is not null ? await DynamicAdapterPeers.PurgeAsync(settings, host, prefix) : null;
+                bool anywhere = (bool?)purged["existed"] == true ||
+                                (peers ?? []).OfType<JsonObject>().Any(r => (string?)r["state"] == "changed");
+                if (!anywhere)
+                {
+                    throw new ApiException(404, $"{id} has nothing of prefix '{prefix}'{(peers is null ? "" : ", nor have its peers")} (it is marked purged all the same)",
+                        code: "dynamic_adapter_not_found", param: "prefix");
+                }
+                var purgedAnswer = dynamic.Status();
+                purgedAnswer["changed"] = purged;
+                if (peers is not null)
+                {
+                    purgedAnswer["peers"] = peers;
+                }
+                return Results.Json(purgedAnswer, Json);
+            }
             bool deactivated, deleted = false;
             try
             {
@@ -273,6 +302,10 @@ internal static class DynamicAdapterRoutes
     }
 
     private static readonly JsonElement EmptyBody = JsonDocument.Parse("{}").RootElement.Clone();
+
+    // A query flag: true or 1.
+    private static bool QueryFlag(HttpContext ctx, string name) =>
+        ctx.Request.Query[name].FirstOrDefault() is { } v && (v.Equals("true", StringComparison.OrdinalIgnoreCase) || v == "1");
 
     // The model's dynamic adapters, or a 409 when it has none now.
     private static DynamicAdapterHost Dynamic(ModelRegistry registry, ServerSettings settings, string id) =>

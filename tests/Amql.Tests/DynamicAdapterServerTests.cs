@@ -24,7 +24,7 @@ namespace Amql.Tests;
 /// baked tools' schemas out of the prompt, its LoRA run on its own sequence and its KV state kept apart.
 /// </summary>
 [Collection("gpu")]
-public sealed class DynamicAdapterServerTests : IDisposable
+public sealed partial class DynamicAdapterServerTests : IDisposable
 {
     private readonly TempDir _dir = new();
     private readonly ITestOutputHelper _out;

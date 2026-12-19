@@ -716,6 +716,18 @@ public static class CommandCatalog
             Opt("version", "--version", EditorKind.Text, "", "The version (vNNNN). Empty = the newest ready one."),
             Opt("apiKey", "--api-key", EditorKind.Text, "", "The server's API key, when it has one."),
         }),
+        new("dynamic-adapters delete", CatTraining,
+            "Stop serving a prefix's dynamic adapter on a running server (and its peers); with --purge, remove everything of the prefix: " +
+            "every version and its files, its candidates and counts, and its LoRAs from the device.", new[]
+        {
+            Opt("server", "--server", EditorKind.Text, "", "The running server's URL (http://host:port).", required: true),
+            Opt("model", "--model", EditorKind.Text, "", "The model's id on the server.", required: true),
+            Opt("prefix", "--prefix", EditorKind.Text, "", "The prefix's hash.", required: true),
+            Flag("purge", "--purge", "Remove everything of the prefix, not only its active version; a bake of it is cancelled first."),
+            Flag("candidates", "--candidates", "Without --purge: also delete its candidates and counts."),
+            Flag("local", "--local", "Change this server only, not its peers."),
+            Opt("apiKey", "--api-key", EditorKind.Text, "", "The server's API key, when it has one."),
+        }),
         new("train", CatTraining,
             "Full-parameter training with autograd (CUDA when present, else the CPU): checkpoints, pause and resume, a weight patch at the end.", new[]
         {

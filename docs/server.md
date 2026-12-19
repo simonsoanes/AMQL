@@ -1863,14 +1863,21 @@ it is never reused by a request without it, never paged to disk, and never share
 an adapted request never takes a stored state. Contrastive decoding is not combined with it. Serving needs the
 batch scheduler on a CUDA engine whose sites can take a per-sequence LoRA (`serving_refusal` says why not); a
 version is loaded on the device when the registry names it (read every 30 seconds, or at once by the refresh route),
-at most 64 per load of the model; one that fails to load is reported in `error` and not tried again until the
-registry changes. After a container update or a LoRA change to the weights, serving pauses until the next refresh.
+at most 64 on the device at once; one that fails to load is reported in `error` and not tried again until the
+registry changes. A version no longer served (deactivated, rolled back, replaced by another, purged) is freed from
+the device once no request runs it: a request counts as running the version from its plan until its answer ends, a
+request planned after the change is served without it, and the kept sequences that ran it are released with it
+(between two of the batch's iterations). `stats.loaded_loras` counts the dynamic LoRAs on the device now (the
+active ones loaded, and those waiting for requests in flight, which `unloading_loras` counts);
+`loaded_since_load` counts every load since the model was loaded. After a container update or a LoRA change to the
+weights, serving pauses until the next refresh.
 
 | Route | Answer |
 |---|---|
-| `GET /v1/models/{id}/dynamic-adapters` | `mode`, `serving` and `serving_refusal`, `root`, `candidates` (`memory` or `disk`), `candidate_bytes`, `control`, `limits` (with `collect_after`, and in memory `candidate_minutes` and `prefix_minutes`), `stats` (`recorded`, `skipped` by reason, `not_collecting` among them, `adapted`, `control`, `saved_tokens`, `loaded_loras`), `bake`, and `prefixes` with each one's `seen` and `last_seen` (its requests), `collecting`, `text_held`, `candidates_held` (in memory), `active` version (`version`, `baked_tools`, `baked_tool_hashes`, `loaded`, `saved_tokens`, `error`, `info`), `versions` (each one kept: `version`, `state`, `sha256` of its LoRA, `tools`, `tool_hashes`, `at`, `reason`, `gate`, `forced`), `since_bake_attempt` and `scenarios` (`hash`, `seen`, `stored`, `last_seen`, and on disk `label`); in memory no text is shown: no `tools`, `system_chars` or labels, and baked tools by hash only. A model not loaded or with the mode off answers `{model, loaded, mode, serving: false, serving_refusal}` |
+| `GET /v1/models/{id}/dynamic-adapters` | `mode`, `serving` and `serving_refusal`, `root`, `candidates` (`memory` or `disk`), `candidate_bytes`, `control`, `limits` (with `collect_after`, and in memory `candidate_minutes` and `prefix_minutes`), `stats` (`recorded`, `skipped` by reason, `not_collecting` among them, `adapted`, `control`, `saved_tokens`, `loaded_loras`, `unloading_loras`, `loaded_since_load`), `bake`, `purged` (each prefix purged and given no version since: `hash`, `at`), and `prefixes` with each one's `seen` and `last_seen` (its requests), `collecting`, `text_held`, `candidates_held` (in memory), `active` version (`version`, `baked_tools`, `baked_tool_hashes`, `loaded`, `saved_tokens`, `error`, `info`), `versions` (each one kept: `version`, `state`, `sha256` of its LoRA, `tools`, `tool_hashes`, `at`, `reason`, `gate`, `forced`), `since_bake_attempt` and `scenarios` (`hash`, `seen`, `stored`, `last_seen`, and on disk `label`); in memory no text is shown: no `tools`, `system_chars` or labels, and baked tools by hash only. A model not loaded or with the mode off answers `{model, loaded, mode, serving: false, serving_refusal}` |
 | `POST /v1/models/{id}/dynamic-adapters/refresh` | reads the registry now and loads or stops serving versions to match; answers as GET |
-| `DELETE /v1/models/{id}/dynamic-adapters/{prefix}` | the prefix has no active version from now on (`?candidates=true` also deletes its candidates); answers as GET with `changed`; 404 when there was neither; 409 `dynamic_adapters_off` when the mode is off |
+| `DELETE /v1/models/{id}/dynamic-adapters/{prefix}` | the prefix has no active version from now on (`?candidates=true` also deletes its candidates and counts); its versions stay on disk as `previous`, and its LoRA leaves the device once no request runs it; answers as GET with `changed`; 404 when there was neither; 409 `dynamic_adapters_off` when the mode is off |
+| `DELETE /v1/models/{id}/dynamic-adapters/{prefix}?purge=true` | removes everything of the prefix (below, "Purging a prefix"): a bake that trains it is cancelled and waited for, then every version (`active`, `ready`, `previous`, `rejected`) leaves the registry and its folder leaves `adapters/` (with a kept rejected run's files), its candidates, record, held text and counts file go (`candidates` is implied), and its LoRAs leave the device, at once or when the requests in flight on them end; repeated on every peer; answers as GET with `changed` (`existed`, `versions_removed`, `was_active`, `candidates_deleted`, `bake_cancelled`, `unloading`: the requests still running it, `purged_at`) and `peers`; 404 `dynamic_adapter_not_found` only when neither this server nor any peer held anything of it (the purge is marked all the same); 409 `dynamic_bake_stopping` when a cancelled bake of it has not stopped within 60 seconds |
 | `POST /v1/models/{id}/dynamic-adapters/bake` | starts a bake on the server (below); 202 with the job, or 200 with it once it has ended when the body has `"wait": true`; 400 without a scope, 404 for a prefix not seen (in memory) or with no candidates (on disk), 409 `dynamic_bake_running` while one runs, 409 `dynamic_bake_refused` when no LoRA can run beside the weights |
 | `GET /v1/models/{id}/dynamic-adapters/bake` | the running or last bake since the model was loaded (`?since=N`: its log lines from the Nth on, else the last 40); 404 when there was none |
 | `DELETE /v1/models/{id}/dynamic-adapters/bake` | cancels the running bake and answers the job once it has stopped (within a minute); 404 when none runs |
@@ -2007,6 +2014,7 @@ own engine. What travels:
   receiver takes the prefix's hash as given. A receiver that keeps candidates in memory stores no `prefix.json` and
   registers hashes, whatever it was sent.
 - a prefix left with no active version (`DELETE …/dynamic-adapters/{prefix}`): the peers leave it unserved too.
+- a purged prefix (`DELETE …/dynamic-adapters/{prefix}?purge=true`): the peers purge it too, candidates and all.
 
 A rejected version is not sent (the peers keep what they serve, as here). Candidates never travel: each server
 records its own traffic, so a bake on one server reads that server's candidates; nor does anything of a bake in
@@ -2018,7 +2026,26 @@ serve it, and says so in `detail`. A peer whose mode is `off` answers 409 `dynam
 
 `POST /v1/models/{id}/dynamic-adapters/sync` repairs a peer that missed changes (it was down, or a change went with
 `?peers=none`): every peer model of the same container gets each `ready` and `active` version it lacks or holds with
-other bytes or in another state, and a prefix active there but not here is deactivated. It is never run at load.
+other bytes or in another state, a prefix purged here is purged there unless the peer has a version of it made after
+the purge, and a prefix active there but not here is deactivated. It is never run at load.
+
+#### Purging a prefix
+
+`DELETE …/dynamic-adapters/{prefix}?purge=true` (`amql-cli dynamic-adapters delete --server … --model … --prefix …
+--purge`) leaves nothing of the prefix: no version, no folder, no candidate, text or count, no LoRA on the device
+once the requests in flight on it have ended, and nothing for it in `prefixes`. Its next request is served
+unadapted with its full prompt, and counted from one again. A bake that trains the prefix is cancelled first, since it
+reads the candidates being deleted and would register a version after the purge (a bake of several prefixes stops for
+all of them). Purging both memory and disk stores the same way. Purging again is harmless.
+
+The registry keeps one mark of the purge: when, and the highest version number the prefix had (so a later version
+never takes a purged one's name); `purged` lists it while the prefix has no version, and the mark stays after. A version of that prefix sent by
+a peer is refused with 409 `dynamic_prefix_purged` when it was made ready or active (its `dynamic.json` `ready_at` or
+`activated_at`) at or before the purge, so a peer that was down during the purge, and so still holds the prefix,
+does not bring it back with a sync of its own (`sync` counts such versions as refused, not failed); a sync from this
+server purges it on that peer. A version baked or activated after the purge, here or on a peer, is taken; an older
+one is refused for as long as the mark stays, even once newer versions are kept. The times compared are each node's own clock. The registry keeps the latest 1,024
+marks.
 
 ### Exploring a model
 

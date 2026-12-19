@@ -90,8 +90,8 @@ public sealed record DynamicAdapterSettings
 /// </summary>
 public sealed partial class DynamicAdapterHost : IDisposable
 {
-    /// <summary>The most LoRAs ever loaded beside one model's weights: superseded ones stay on the device while
-    /// the model is loaded (a kept sequence or a running reply may still run them).</summary>
+    /// <summary>The most LoRAs on the device beside one model's weights at once: the active versions, and those no
+    /// longer served that a reply in flight still runs (each is freed once the last such reply has ended).</summary>
     public const int MaxLoaded = 64;
 
     /// <summary>How often request planning looks for a changed registry.</summary>
@@ -101,6 +101,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
     private readonly object _refreshLock = new();
     private volatile Dictionary<string, Loaded> _active = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (string Version, string Error)> _failed = new(StringComparer.Ordinal);
+    private readonly List<Loaded> _retiring = [];   // no longer served, on the device until no reply runs them
     private int _loadedEver;
     private bool _capLogged;
     private volatile bool _paused;
@@ -259,6 +260,11 @@ public sealed partial class DynamicAdapterHost : IDisposable
             }
             var current = _active;
             var next = new Dictionary<string, Loaded>(StringComparer.Ordinal);
+            int retiring;
+            lock (_retiring)
+            {
+                retiring = _retiring.Count;
+            }
             foreach (var entry in Store.ActiveAdapters())
             {
                 if (current.TryGetValue(entry.PrefixHash, out var have) && have.Entry.Version == entry.Version && have.Entry.Dir == entry.Dir)
@@ -270,12 +276,12 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 {
                     continue;
                 }
-                if (_loadedEver >= MaxLoaded)
+                if (next.Count + retiring >= MaxLoaded)
                 {
                     if (!_capLogged)
                     {
                         _capLogged = true;
-                        Log($"dynamic adapters: {MaxLoaded} LoRAs have been loaded beside the weights; no more are loaded until the model is loaded again");
+                        Log($"dynamic adapters: {MaxLoaded} LoRAs are on the device beside the weights; no more are loaded until some are freed");
                     }
                     continue;
                 }
@@ -296,6 +302,224 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 Log($"dynamic adapters: prefix {gone} is no longer adapted");
             }
             _active = next;
+            // A version no longer served (deactivated, rolled back, replaced, purged) leaves the device once no reply
+            // runs it: a request planned from here on does not take it.
+            foreach (var old in current.Values.Where(l => !next.Values.Contains(l)))
+            {
+                old.Retire();
+                lock (_retiring)
+                {
+                    _retiring.Add(old);
+                }
+            }
+            if (next.Count + retiring < MaxLoaded)
+            {
+                _capLogged = false;
+            }
+        }
+        if (asked)
+        {
+            FreeUnused();
+        }
+        else
+        {
+            FreeUnusedLater();
+        }
+    }
+
+    /// <summary>
+    /// Frees from the device each LoRA no longer served that no reply runs now, between two of the batch's
+    /// iterations (the kept sequences that ran it are released with it). One a reply still runs is freed when that
+    /// reply ends. Returns how many were freed.
+    /// </summary>
+    internal int FreeUnused()
+    {
+        List<Loaded> due;
+        lock (_retiring)
+        {
+            due = _retiring.Where(l => l.Unused).ToList();
+        }
+        if (due.Count == 0)
+        {
+            return 0;
+        }
+        var batch = _model.Generator?.Batch;
+        int freed = 0;
+        foreach (var l in due)
+        {
+            bool done;
+            try
+            {
+                done = batch is null || batch.UnloadLora(l.Lora);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                Log($"dynamic adapters: {l.Lora.Name} could not be freed yet: {e.Message}");
+                continue;
+            }
+            if (done)
+            {
+                bool removed;
+                lock (_retiring)
+                {
+                    removed = _retiring.Remove(l);
+                }
+                if (removed)
+                {
+                    freed++;
+                    Log($"dynamic adapters: {l.Lora.Name} freed from the device");
+                }
+            }
+        }
+        return freed;
+    }
+
+    // On a thread of its own, one at a time. A LoRA that a reply which has not given its sequence back yet still runs
+    // (its request went before the reply ended) is asked again each second, for as long as FreeRetries allows.
+    private void FreeUnusedLater()
+    {
+        if (!AnyUnused() || Interlocked.CompareExchange(ref _freeing, 1, 0) != 0)
+        {
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            bool exhausted = false;
+            for (int attempt = 0; ; attempt++)
+            {
+                if (attempt > 0)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1));
+                }
+                try
+                {
+                    FreeUnused();
+                }
+                catch (Exception e)
+                {
+                    Log($"dynamic adapters: freeing unused LoRAs failed: {e.Message}");
+                }
+                if (!AnyUnused())
+                {
+                    break;
+                }
+                if (attempt >= FreeRetries)
+                {
+                    exhausted = true;
+                    break;
+                }
+            }
+            Volatile.Write(ref _freeing, 0);
+            if (!exhausted)
+            {
+                FreeUnusedLater();   // one retired while this one was ending
+            }
+        });
+    }
+
+    private bool AnyUnused()
+    {
+        lock (_retiring)
+        {
+            return _retiring.Any(l => l.Unused);
+        }
+    }
+
+    // The seconds a LoRA no longer served that no request runs may wait for a reply's sequence before it is left
+    // for the next request or refresh to free.
+    private const int FreeRetries = 600;
+    private int _freeing;
+
+    // A request that ran a version has ended: a version no longer served is freed once its last such request has.
+    internal void Released(Loaded loaded)
+    {
+        if (loaded.Release())
+        {
+            FreeUnusedLater();
+        }
+    }
+
+    /// <summary>The longest a purge waits for a bake of its prefix to stop once cancelled.</summary>
+    public static readonly TimeSpan PurgeBakeWait = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Removes everything of a prefix (<c>DELETE …/dynamic-adapters/{prefix}?purge=true</c>): a bake that trains it is
+    /// cancelled and waited for first (it reads the candidates and would register a version after the purge; a 409
+    /// <see cref="ApiException"/> when it has not stopped within <see cref="PurgeBakeWait"/>); then the store forgets
+    /// every version, its folders, the candidates, text and counts (<see cref="DynamicAdapterStore.Purge"/>); the
+    /// prefix is no longer served, and its LoRAs leave the device at once, or for one a request in flight runs,
+    /// when the last such request ends. Returns the answer's <c>changed</c> object; <c>existed</c> is false when
+    /// nothing of the prefix was held.
+    /// </summary>
+    internal async Task<JsonObject> PurgeAsync(string prefixHash)
+    {
+        DynamicBakeJob? bake;
+        lock (_bakeLock)
+        {
+            bake = _bake is { Running: true } b && b.Prefixes.Contains(prefixHash, StringComparer.Ordinal) ? b : null;
+        }
+        string? cancelled = null;
+        if (bake is not null)
+        {
+            bake.Cancel($"prefix {prefixHash} is being purged");
+            Log($"dynamic bake {bake.Id} cancelled: prefix {prefixHash} is being purged");
+            try
+            {
+                await bake.Done.WaitAsync(PurgeBakeWait);
+            }
+            catch (TimeoutException)
+            {
+                throw new ApiException(409, $"bake {bake.Id} of prefix {prefixHash} was cancelled but has not stopped yet; purge again once it has",
+                    code: "dynamic_bake_stopping", param: "prefix");
+            }
+            cancelled = bake.Id;
+        }
+        var report = await Task.Run(() => Store.Purge(prefixHash));
+        lock (_bakeLock)
+        {
+            _sinceAttempt.Remove(prefixHash);
+        }
+        lock (_refreshLock)
+        {
+            _failed.Remove(prefixHash);
+        }
+        bool wasLoaded = _active.ContainsKey(prefixHash);
+        await Task.Run(() => Refresh(asked: true));
+        int waiting;
+        lock (_retiring)
+        {
+            waiting = _retiring.Where(l => l.Entry.PrefixHash == prefixHash).Sum(l => l.Running);
+        }
+        bool existed = report.Existed || wasLoaded || cancelled is not null;
+        Log($"dynamic adapters: prefix {prefixHash} purged: " + (existed
+            ? $"{report.Versions} version(s){(report.WasActive ? ", the active one included" : "")}, " +
+              (report.Candidates ? "its candidates and counts, " : "") + (cancelled is null ? "" : $"bake {cancelled} cancelled, ") +
+              (waiting > 0 ? $"its LoRA freed once {waiting} request(s) in flight end" : "nothing of it left on the device")
+            : "nothing of it was held"));
+        return new JsonObject
+        {
+            ["prefix"] = prefixHash,
+            ["purged"] = true,
+            ["existed"] = existed,
+            ["versions_removed"] = report.Versions,
+            ["was_active"] = report.WasActive,
+            ["candidates_deleted"] = report.Candidates,
+            ["bake_cancelled"] = cancelled,
+            ["unloading"] = waiting,
+            ["purged_at"] = Store.PurgedAt(prefixHash)?.ToString("o", CultureInfo.InvariantCulture),
+        };
+    }
+
+    /// <summary>The dynamic LoRAs on the device now: the active versions loaded, and of them and beside them, those no
+    /// longer served that a reply in flight still runs.</summary>
+    public (int Loaded, int Unloading) OnDevice
+    {
+        get
+        {
+            lock (_retiring)
+            {
+                return (_active.Count + _retiring.Count, _retiring.Count);
+            }
         }
     }
 
@@ -360,7 +584,8 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 control = true;
                 Interlocked.Increment(ref _controls);
             }
-            else
+            // A version being taken off the device as this request was planned: the request is served without it.
+            else if (loaded.TryAcquire())
             {
                 adapter = loaded;
                 renderTools = Loaded.Shrink(prefix, loaded.Entry);
@@ -393,6 +618,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
     {
         var limits = Store.Limits;
         var active = _active;
+        var onDevice = OnDevice;
         var registry = Store.ActiveAdapters().ToDictionary(e => e.PrefixHash, StringComparer.Ordinal);
         bool redact = Store.InMemory;
         var hashes = Store.Prefixes().Concat(Store.CountedPrefixes()).Concat(registry.Keys).Distinct().Order(StringComparer.Ordinal).ToList();
@@ -480,9 +706,17 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 ["adapted"] = Interlocked.Read(ref _adapted),
                 ["control"] = Interlocked.Read(ref _controls),
                 ["saved_tokens"] = Interlocked.Read(ref _saved),
-                ["loaded_loras"] = _loadedEver,
+                ["loaded_loras"] = onDevice.Loaded,
+                ["unloading_loras"] = onDevice.Unloading,
+                ["loaded_since_load"] = _loadedEver,
             },
             ["prefixes"] = prefixes,
+            // Purged prefixes with no version since (a peer's version made before the purge is refused: DynamicAdapterPeers).
+            ["purged"] = new JsonArray(Store.Purged().Select(x => (JsonNode?)new JsonObject
+            {
+                ["hash"] = x.Prefix,
+                ["at"] = x.At.ToString("o", CultureInfo.InvariantCulture),
+            }).ToArray()),
             ["bake"] = BakeSummary(),
         };
     }
@@ -511,10 +745,72 @@ public sealed partial class DynamicAdapterHost : IDisposable
     }
 
     /// <summary>An active version loaded beside the weights: its entry, its LoRA on the device, and the prompt tokens
-    /// its shrunk tools save (-1 until a request has measured it). It keeps none of its prefix's text.</summary>
+    /// its shrunk tools save (-1 until a request has measured it). It keeps none of its prefix's text. It counts the
+    /// requests that run it, from their plan to their end; once it is no longer served (retired) and none does, its
+    /// LoRA may be freed.</summary>
     internal sealed class Loaded(DynamicAdapterEntry entry, DeviceLora lora)
     {
         private int _saved = -1;
+        private readonly object _users = new();
+        private int _running;
+        private bool _retired;
+
+        /// <summary>Counts a request that runs it; false when it is no longer served.</summary>
+        public bool TryAcquire()
+        {
+            lock (_users)
+            {
+                if (_retired)
+                {
+                    return false;
+                }
+                _running++;
+                return true;
+            }
+        }
+
+        /// <summary>A request that ran it has ended; true when it is no longer served and none runs it now.</summary>
+        public bool Release()
+        {
+            lock (_users)
+            {
+                _running = Math.Max(0, _running - 1);
+                return _retired && _running == 0;
+            }
+        }
+
+        /// <summary>No request planned from now on takes it.</summary>
+        public void Retire()
+        {
+            lock (_users)
+            {
+                _retired = true;
+            }
+        }
+
+        /// <summary>Whether it is no longer served and no request runs it.</summary>
+        public bool Unused
+        {
+            get
+            {
+                lock (_users)
+                {
+                    return _retired && _running == 0;
+                }
+            }
+        }
+
+        /// <summary>The requests running it now.</summary>
+        public int Running
+        {
+            get
+            {
+                lock (_users)
+                {
+                    return _running;
+                }
+            }
+        }
 
         public DynamicAdapterEntry Entry { get; } = entry;
 
@@ -535,7 +831,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
 /// One request's part in the dynamic adapters: its prefix, the version it runs (null: none) or whether it was a
 /// control, and, once its reply has ended, the candidate it records.
 /// </summary>
-public sealed class DynamicTurn
+public sealed class DynamicTurn : IDisposable
 {
     private readonly DynamicAdapterHost _host;
     private readonly JsonArray _tools;
@@ -544,6 +840,7 @@ public sealed class DynamicTurn
     private readonly IReadOnlyDictionary<string, JsonElement> _variables;
     private readonly DynamicAdapterHost.Loaded? _adapter;
     private readonly int _stopStrings;
+    private int _disposed;
 
     internal DynamicTurn(DynamicAdapterHost host, DynamicPrefix prefix, JsonArray tools, List<ChatMessage> messages, bool thinking,
         IReadOnlyDictionary<string, JsonElement> variables, DynamicAdapterHost.Loaded? adapter, IReadOnlyList<JsonElement>? renderTools,
@@ -588,6 +885,16 @@ public sealed class DynamicTurn
 
     /// <summary>The prompt tokens the shrunk tools saved this request (0 when not adapted).</summary>
     public int SavedTokens { get; private set; }
+
+    /// <summary>The request has ended (answered, failed or cancelled): the version it ran may be freed once no other
+    /// request runs it. Once only; the reply's sequence has been given back before.</summary>
+    public void Dispose()
+    {
+        if (_adapter is { } a && Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _host.Released(a);
+        }
+    }
 
     /// <summary>
     /// The prompt's length as rendered. An adapted request's saving is measured on the first request of its

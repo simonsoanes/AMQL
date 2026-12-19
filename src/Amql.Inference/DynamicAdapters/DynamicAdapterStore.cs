@@ -324,17 +324,22 @@ public sealed partial class DynamicAdapterStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            bool had = ForgetCounts(prefixHash);
-            if (_prefixes.TryGetValue(prefixHash, out var p))
-            {
-                DeletePrefix(p, new TrimCounter());
-                return true;
-            }
-            string dir = Path.Combine(CandidatesRoot, prefixHash);
-            had |= Directory.Exists(dir);
-            TryDeleteDirectory(dir);
-            return had;
+            return DeleteCandidatesLocked(prefixHash);
         }
+    }
+
+    private bool DeleteCandidatesLocked(string prefixHash)
+    {
+        bool had = ForgetCounts(prefixHash);
+        if (_prefixes.TryGetValue(prefixHash, out var p))
+        {
+            DeletePrefix(p, new TrimCounter());
+            had = true;
+        }
+        string dir = Path.Combine(CandidatesRoot, prefixHash);
+        had |= Directory.Exists(dir);
+        TryDeleteDirectory(dir);
+        return had;
     }
 
     private void TrimScenario(ScenarioState s, TrimCounter r)

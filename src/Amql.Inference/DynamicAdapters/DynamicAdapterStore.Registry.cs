@@ -52,6 +52,7 @@ public sealed partial class DynamicAdapterStore
             }
             if (_registry.TryGetValue(prefixHash, out var reg))
             {
+                highest = Math.Max(highest, reg.Highest);
                 foreach (var v in reg.Versions)
                 {
                     highest = Math.Max(highest, VersionNumber(v.Version));
@@ -298,6 +299,80 @@ public sealed partial class DynamicAdapterStore
         }
     }
 
+    /// <summary>The most purge marks the registry keeps: past it, the oldest go.</summary>
+    public const int KeepPurged = 1024;
+
+    /// <summary>
+    /// Removes everything the store holds of a prefix: every version (active, previous, ready, rejected) from the
+    /// registry, its folder under <c>adapters/</c> with every version's files, a kept rejected run's files
+    /// (<c>rejected-runs/&lt;hash&gt;</c>), its candidates and record, its counts file, and in memory its text and held
+    /// candidates. The registry keeps only a mark of when it was purged (<see cref="PurgedAt"/>), so a version made
+    /// before then that a peer sends is refused; it stays when versions are kept after it (it is listed by
+    /// <see cref="Purged"/> only while there are none). The mark is written even when nothing was held, and a purge
+    /// again moves it to now. Version numbers go on from the highest the prefix had, so no later version takes the
+    /// name of a purged one. What existed is returned; a file another process holds is left for the next trim.
+    /// </summary>
+    public DynamicPurgeReport Purge(string prefixHash)
+    {
+        RequireName(prefixHash, nameof(prefixHash));
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            RefreshLocked();
+            int versions = 0, highest = 0;
+            bool active = false;
+            if (_registry.TryGetValue(prefixHash, out var reg))
+            {
+                versions = reg.Versions.Count;
+                active = reg.Active is not null;
+                highest = Math.Max(reg.Highest, reg.Versions.Select(v => VersionNumber(v.Version)).DefaultIfEmpty(0).Max());
+            }
+            string adapters = Path.Combine(Root, AdaptersFolder, prefixHash);
+            bool folders = Directory.Exists(adapters);
+            if (folders)
+            {
+                highest = Math.Max(highest, Directory.EnumerateDirectories(adapters).Select(d => VersionNumber(Path.GetFileName(d))).DefaultIfEmpty(0).Max());
+            }
+            TryDeleteDirectory(adapters);
+            string rejectedRuns = Path.Combine(Root, RejectedRunsFolder, prefixHash);
+            folders |= Directory.Exists(rejectedRuns);
+            TryDeleteDirectory(rejectedRuns);
+            bool candidates = DeleteCandidatesLocked(prefixHash);
+            _registry[prefixHash] = new PrefixRegistry { Purged = DateTime.UtcNow, Highest = highest };
+            var marks = _registry.Where(r => r.Value.Purged is not null && r.Value.Versions.Count == 0)
+                .OrderByDescending(r => r.Value.Purged).Skip(KeepPurged).Select(r => r.Key).ToList();
+            foreach (string old in marks)
+            {
+                _registry.Remove(old);
+            }
+            SaveRegistry();
+            return new DynamicPurgeReport(prefixHash, versions, active, folders, candidates);
+        }
+    }
+
+    /// <summary>When the prefix was last purged, or null when it never was.</summary>
+    public DateTime? PurgedAt(string prefixHash)
+    {
+        lock (_gate)
+        {
+            RefreshLocked();
+            return _registry.TryGetValue(prefixHash, out var reg) ? reg.Purged : null;
+        }
+    }
+
+    /// <summary>Every purged prefix that has had no version since, with when.</summary>
+    public IReadOnlyList<(string Prefix, DateTime At)> Purged()
+    {
+        lock (_gate)
+        {
+            return _registry.Where(r => r.Value.Purged is not null && r.Value.Versions.Count == 0)
+                .OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => (r.Key, r.Value.Purged!.Value)).ToList();
+        }
+    }
+
+    /// <summary>The folder under the root where a bake keeps a rejected run's files, by prefix and version.</summary>
+    public const string RejectedRunsFolder = "rejected-runs";
+
     /// <summary>A prefix's active version, or null.</summary>
     public DynamicAdapterEntry? Active(string prefixHash)
     {
@@ -385,7 +460,14 @@ public sealed partial class DynamicAdapterStore
                 {
                     continue;
                 }
-                var reg = new PrefixRegistry { Active = p["active"]?.GetValue<string>() };
+                var reg = new PrefixRegistry
+                {
+                    Active = p["active"]?.GetValue<string>(),
+                    Purged = p["purged"]?.GetValue<string>() is { } purged
+                        ? DateTime.Parse(purged, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime()
+                        : null,
+                    Highest = p["highest"]?.GetValue<int>() ?? 0,
+                };
                 if (p["versions"] is JsonArray versions)
                 {
                     foreach (var vn in versions.OfType<JsonObject>())
@@ -442,11 +524,18 @@ public sealed partial class DynamicAdapterStore
                 }
                 versions.Add(obj);
             }
-            prefixes[hash] = new JsonObject
+            var entry = new JsonObject
             {
                 ["active"] = reg.Active,
                 ["versions"] = versions,
             };
+            // A purged prefix's mark: when, and the highest version number it had then.
+            if (reg.Purged is { } purged)
+            {
+                entry["purged"] = purged.ToString("o", CultureInfo.InvariantCulture);
+                entry["highest"] = reg.Highest;
+            }
+            prefixes[hash] = entry;
         }
         var root = new JsonObject
         {
@@ -480,6 +569,8 @@ public sealed partial class DynamicAdapterStore
     {
         public string? Active { get; set; }
         public List<VersionEntry> Versions { get; } = [];
+        public DateTime? Purged { get; set; }
+        public int Highest { get; set; }
     }
 
     private sealed class VersionEntry
@@ -497,3 +588,11 @@ public sealed partial class DynamicAdapterStore
 /// <c>rejected</c>), when it got it, the tools it bakes (names, or <see cref="BakedTools"/> hash tokens), what its bake
 /// recorded, why it was rejected, and its folder.</summary>
 public sealed record DynamicVersionInfo(string Version, string State, DateTime At, IReadOnlyList<string> Tools, JsonObject? Info, string? Reason, string Dir);
+
+/// <summary>What a purge found of a prefix: how many versions were registered, whether one was active, whether
+/// version folders were on disk, and whether candidates or counts were held.</summary>
+public sealed record DynamicPurgeReport(string Prefix, int Versions, bool WasActive, bool Folders, bool Candidates)
+{
+    /// <summary>Whether anything at all of the prefix was held.</summary>
+    public bool Existed => Versions > 0 || WasActive || Folders || Candidates;
+}

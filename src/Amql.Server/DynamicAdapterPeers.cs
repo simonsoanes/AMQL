@@ -13,11 +13,16 @@ namespace Amql.Server;
 /// container, as <see cref="AdapterPeers"/> does for the adapters people maintain: a version that becomes ready or
 /// active is sent whole (<c>PUT …/dynamic-adapters/{prefix}/versions/{version}</c>, its folder as a zip, with the
 /// prefix's record only from a store that keeps text on disk; from one that keeps none, the version names its prefix
-/// and its baked tools by hash), a prefix left with no active version is deactivated there. Each peer serves its own copy; the model need
+/// and its baked tools by hash), a prefix left with no active version is deactivated there, and a purged prefix is
+/// purged there. Each peer serves its own copy; the model need
 /// not be spread across nodes. Candidates never travel, nor anything of a bake in progress. Every call carries
 /// <c>?peers=none</c>, under this server's API key; a peer that fails is reported in the answer's <c>peers</c> and
 /// the log, and the local change stands. <c>POST …/dynamic-adapters/sync</c> makes every peer carry exactly this
-/// model's ready and active versions.
+/// model's ready and active versions, and purges there what was purged here.
+/// <para>A purge leaves a mark in the registry (when; <see cref="DynamicAdapterStore.PurgedAt"/>): a version of that
+/// prefix sent by a peer is refused (409 <c>dynamic_prefix_purged</c>) when it was made ready or active before the
+/// purge, so a peer that was down during the purge does not bring it back by a sync of its own, even once newer
+/// versions are kept. One made or activated after the purge is taken. The times are each node's own clock.</para>
 /// </summary>
 internal static class DynamicAdapterPeers
 {
@@ -80,7 +85,9 @@ internal static class DynamicAdapterPeers
                     return AdapterPeers.Result(address, model, "unchanged");
                 }
                 var changed = await Put(http, baseUrl, model, prefix, version, state, host.ContainerIdentity, zip);
-                return AdapterPeers.Result(address, model, "changed", detail: (string?)changed["detail"]);
+                return changed is null
+                    ? AdapterPeers.Result(address, model, "refused", detail: $"prefix {prefix} was purged there after {version} was made")
+                    : AdapterPeers.Result(address, model, "changed", detail: (string?)changed["detail"]);
             });
         }
         finally
@@ -96,10 +103,20 @@ internal static class DynamicAdapterPeers
                 ? AdapterPeers.Result(address, model, "changed")
                 : AdapterPeers.Result(address, model, "unchanged"));
 
+    /// <summary>Purges <paramref name="prefix"/> on every peer model of this model's container: <c>changed</c> where the
+    /// peer held anything of it, <c>unchanged</c> where it held nothing (it is marked purged there all the same).</summary>
+    public static Task<JsonArray> PurgeAsync(ServerSettings settings, ModelHost host, string prefix) =>
+        AdapterPeers.OnEveryPeer(settings, host, TimeSpan.Zero, async (http, baseUrl, address, model) =>
+            await Purge(http, baseUrl, model, prefix)
+                ? AdapterPeers.Result(address, model, "changed")
+                : AdapterPeers.Result(address, model, "unchanged"));
+
     /// <summary>
     /// Makes every peer model of this model's container carry exactly this model's finished versions: each ready
-    /// and active one sent where the peer lacks it, holds other bytes (by SHA-256) or holds it in another state, and
-    /// a prefix this model serves nothing for left with no active version there.
+    /// and active one sent where the peer lacks it, holds other bytes (by SHA-256) or holds it in another state, a
+    /// prefix purged here purged there unless the peer has a version of it made after the purge, and a prefix this
+    /// model serves nothing for left with no active version there. A version the peer refuses because it purged the
+    /// prefix after that version was made is counted as refused, not as a failure.
     /// </summary>
     public static async Task<JsonArray> SyncAsync(ServerSettings settings, ModelHost host, DynamicAdapterHost dynamic)
     {
@@ -109,6 +126,7 @@ internal static class DynamicAdapterPeers
                 .Select(v => (Prefix: p, v.Version, v.State, Sha: Sha256(v.Dir))))
             .Where(v => v.Sha is not null).ToList();
         var activeHere = wanted.Where(v => v.State == "active").Select(v => v.Prefix).ToHashSet(StringComparer.Ordinal);
+        var purgedHere = dynamic.Store.Purged();
         var zips = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         string Zip(string prefix, string version) => zips.GetOrAdd(prefix + "/" + version, _ => ZipOf(dynamic, prefix, version));
         try
@@ -116,7 +134,7 @@ internal static class DynamicAdapterPeers
             return await AdapterPeers.OnEveryPeer(settings, host, TimeSpan.Zero, async (http, baseUrl, address, model) =>
             {
                 var status = await StatusOf(http, baseUrl, model);
-                int sent = 0, deactivated = 0;
+                int sent = 0, deactivated = 0, purged = 0, refused = 0;
                 // Ready ones first, so the active one is the last thing a prefix changes to.
                 foreach (var v in wanted.OrderBy(v => v.State == "active"))
                 {
@@ -125,20 +143,37 @@ internal static class DynamicAdapterPeers
                     {
                         continue;
                     }
-                    await Put(http, baseUrl, model, v.Prefix, v.Version, v.State, host.ContainerIdentity, Zip(v.Prefix, v.Version));
+                    if (await Put(http, baseUrl, model, v.Prefix, v.Version, v.State, host.ContainerIdentity, Zip(v.Prefix, v.Version)) is null)
+                    {
+                        refused++;
+                        continue;
+                    }
                     sent++;
+                }
+                var gone = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var (hash, at) in purgedHere)
+                {
+                    // Only what the peer made before the purge here goes; a version it made since stays.
+                    if (Prefix(status, hash) is { } there && !(there["versions"] as JsonArray ?? []).OfType<JsonObject>().Any(v => Time(v["at"]) > at) &&
+                        await Purge(http, baseUrl, model, hash))
+                    {
+                        purged++;
+                        gone.Add(hash);
+                    }
                 }
                 foreach (var p in (status["prefixes"] as JsonArray ?? []).OfType<JsonObject>())
                 {
                     string? hash = (string?)p["hash"];
-                    if (hash is not null && p["active"] is JsonObject && !activeHere.Contains(hash) && await Deactivate(http, baseUrl, model, hash))
+                    if (hash is not null && !gone.Contains(hash) && p["active"] is JsonObject && !activeHere.Contains(hash) && await Deactivate(http, baseUrl, model, hash))
                     {
                         deactivated++;
                     }
                 }
-                return sent + deactivated == 0
-                    ? AdapterPeers.Result(address, model, "unchanged")
-                    : AdapterPeers.Result(address, model, "changed", detail: $"{sent} version(s) sent, {deactivated} prefix(es) deactivated");
+                string detail = $"{sent} version(s) sent, {deactivated} prefix(es) deactivated, {purged} purged" +
+                                (refused > 0 ? $", {refused} version(s) refused (the prefix was purged there after they were made)" : "");
+                return sent + deactivated + purged == 0
+                    ? AdapterPeers.Result(address, model, "unchanged", detail: refused > 0 ? detail : null)
+                    : AdapterPeers.Result(address, model, "changed", detail: detail);
             });
         }
         finally
@@ -192,12 +227,22 @@ internal static class DynamicAdapterPeers
         return status;
     }
 
+    private static JsonObject? Prefix(JsonObject status, string prefix) =>
+        (status["prefixes"] as JsonArray ?? []).OfType<JsonObject>().FirstOrDefault(p => (string?)p["hash"] == prefix);
+
+    private static DateTime? Time(JsonNode? node) =>
+        node is JsonValue v && v.TryGetValue(out string? text) &&
+        DateTime.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var t)
+            ? t.ToUniversalTime()
+            : null;
+
     private static JsonObject? Version(JsonObject status, string prefix, string version) =>
         (status["prefixes"] as JsonArray ?? []).OfType<JsonObject>().FirstOrDefault(p => (string?)p["hash"] == prefix)?["versions"] is JsonArray versions
             ? versions.OfType<JsonObject>().FirstOrDefault(v => (string?)v["version"] == version)
             : null;
 
-    private static async Task<JsonObject> Put(HttpClient http, string baseUrl, string model, string prefix, string version, string state,
+    // The answer's changed object, or null when the peer refused the version because it purged the prefix after it was made.
+    private static async Task<JsonObject?> Put(HttpClient http, string baseUrl, string model, string prefix, string version, string state,
         string container, string zip)
     {
         using var body = new StreamContent(File.OpenRead(zip));
@@ -206,11 +251,31 @@ internal static class DynamicAdapterPeers
                      $"?peers=none&state={state}&container={Uri.EscapeDataString(container)}";
         using var resp = await http.PutAsync(url, body);
         string text = await resp.Content.ReadAsStringAsync();
+        if (resp.StatusCode == HttpStatusCode.Conflict && text.Contains("\"dynamic_prefix_purged\"", StringComparison.Ordinal))
+        {
+            return null;
+        }
         if (!resp.IsSuccessStatusCode)
         {
             throw new InvalidOperationException($"PUT {prefix}/{version} answered {(int)resp.StatusCode}: {text}");
         }
         return JsonNode.Parse(text)!["changed"] as JsonObject ?? new JsonObject();
+    }
+
+    // True when the peer held anything of the prefix and holds nothing now.
+    private static async Task<bool> Purge(HttpClient http, string baseUrl, string model, string prefix)
+    {
+        using var resp = await http.DeleteAsync($"{baseUrl}/v1/models/{Uri.EscapeDataString(model)}/dynamic-adapters/{Uri.EscapeDataString(prefix)}?purge=true&peers=none");
+        string text = await resp.Content.ReadAsStringAsync();
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"DELETE {prefix}?purge=true answered {(int)resp.StatusCode}: {text}");
+        }
+        return true;
     }
 
     // True when the peer had an active version for the prefix and has none now.
@@ -261,6 +326,17 @@ internal static class DynamicAdapterPeers
         var tools = BakedTools.Read(registration, "baked_tools", "baked_tool_hashes")
             ?? throw new ApiException(400, $"the zip has no {DynamicAdapterStore.DynamicFile} naming the version's baked tools or their hashes");
         var info = registration!["info"] as JsonObject;
+        // A prefix purged here takes back no version made before the purge (a peer that was down then still has it).
+        if (dynamic.Store.PurgedAt(prefixHash) is { } purgedAt)
+        {
+            var made = new[] { Time(registration["ready_at"]), Time(registration["activated_at"]) }.Max();
+            if (made is null || made <= purgedAt)
+            {
+                throw new ApiException(409, $"prefix {prefixHash} was purged here at {purgedAt.ToString("o", System.Globalization.CultureInfo.InvariantCulture)}; " +
+                    $"{version} was made {(made is null ? "at a time it does not give" : "before, at " + made.Value.ToString("o", System.Globalization.CultureInfo.InvariantCulture))}, so it is not taken back",
+                    code: "dynamic_prefix_purged", param: "prefix");
+            }
+        }
         string? sha = Sha256(dir) ?? throw new ApiException(400, $"the zip holds no LoRA ({string.Join(", ", AdapterFiles)})");
         try
         {

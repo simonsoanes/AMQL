@@ -849,6 +849,7 @@ public static class ServerApp
 
         var tools = ChatTools(body, model);
         var turn = Turn(model, body, settings, messages, tools, maxTokens, ChatEffort(body), format);
+        using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
 
         string id = "chatcmpl-" + Guid.NewGuid().ToString("N");
         long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1066,6 +1067,7 @@ public static class ServerApp
         string? effort = body.TryGetProperty("reasoning", out var reasoningOpt) && reasoningOpt.ValueKind == JsonValueKind.Object
             && reasoningOpt.TryGetProperty("effort", out var eff) && eff.ValueKind == JsonValueKind.String ? eff.GetString() : null;
         var turn = Turn(model, body, settings, conversation, tools, maxTokens, effort, format);
+        using var dynamicUse = turn.Dynamic;   // the version it runs is freed once no request runs it
         bool keep = !(body.TryGetProperty("store", out var st) && st.ValueKind == JsonValueKind.False);
 
         string id = "resp_" + Guid.NewGuid().ToString("N");
@@ -1745,51 +1747,61 @@ public static class ServerApp
         {
             dynamic = dynamicHost.Plan(messages, tools, thinking, variables, Sampling(body, maxTokens, settings, model.Defaults).Stop.Count);
         }
-        IReadOnlyList<JsonElement>? renderTools = dynamic?.RenderTools ?? tools;
-
-        int[] prompt;
-        IReadOnlyList<PromptImage>? images;
-        bool thinkOpened;
-        bool rendersThinking = thinking;
+        // A request planned to run a version counts as running it until it ends (ChatTurn.Dynamic is disposed then);
+        // one that fails before it is sent releases it here.
         try
         {
-            string rendered = generator.Template.Apply(messages, thinking, renderTools, variables);
-            thinkOpened = format is null && generator.Dialect.OpensThinking(rendered);
-            // Where there is no switch, the prompt or the model may open a block all the same.
-            thinking |= thinkOpened || (format is null && forced is null && !generator.Thinks && generator.Dialect.ThinkOpen is not null);
-            var pictures = messages.SelectMany(m => m.Parts ?? []).Where(x => x.Text is null).ToList();
-            if (pictures.Count > 0 && generator.Vision is null)
+            IReadOnlyList<JsonElement>? renderTools = dynamic?.RenderTools ?? tools;
+
+            int[] prompt;
+            IReadOnlyList<PromptImage>? images;
+            bool thinkOpened;
+            bool rendersThinking = thinking;
+            try
             {
-                throw new ApiException(400, $"model '{model.Id}' does not read images", param: "messages");
+                string rendered = generator.Template.Apply(messages, thinking, renderTools, variables);
+                thinkOpened = format is null && generator.Dialect.OpensThinking(rendered);
+                // Where there is no switch, the prompt or the model may open a block all the same.
+                thinking |= thinkOpened || (format is null && forced is null && !generator.Thinks && generator.Dialect.ThinkOpen is not null);
+                var pictures = messages.SelectMany(m => m.Parts ?? []).Where(x => x.Text is null).ToList();
+                if (pictures.Count > 0 && generator.Vision is null)
+                {
+                    throw new ApiException(400, $"model '{model.Id}' does not read images", param: "messages");
+                }
+                (prompt, images) = generator.EncodeWithImages(rendered + prefill, pictures);
+                dynamic?.Measured(prompt.Length, () => generator.EncodeWithImages(generator.Template.Apply(messages, rendersThinking, tools, variables), []).Item1.Length);
             }
-            (prompt, images) = generator.EncodeWithImages(rendered + prefill, pictures);
-            dynamic?.Measured(prompt.Length, () => generator.EncodeWithImages(generator.Template.Apply(messages, rendersThinking, tools, variables), []).Item1.Length);
+            catch (Exception e) when (e is ChatTemplateException or ImageException or ArgumentException)
+            {
+                throw new ApiException(400, e.Message, param: "messages");
+            }
+            // The current task, for the mentioned-parameter rule: the user's latest message and every
+            // tool result since (a harness's hint such as "pass overwrite: true" may be a few calls back).
+            int lastUser = TurnStart(messages);
+            var since = messages.Skip(Math.Max(lastUser, 0)).ToList();
+            string recent = string.Join("\n", since.Where(m => m.Role is "user" or "tool").Select(m => m.Content));
+            var p = Sampling(body, maxTokens, settings, model.Defaults) with
+            {
+                Forced = forced, Thinking = thinking, ThinkOpened = thinkOpened, Images = images, Json = format?.Schema, Tools = tools,
+                Recent = string.Join("\n", since.Where(m => m.Role == "user").Select(m => m.Content)),
+                RecentResults = string.Join("\n", since.Where(m => m.Role == "tool").Select(m => m.Content)),
+                Task = lastUser >= 0 ? messages[lastUser].Content : null,
+                CalledSince = since.SelectMany(m => m.ToolCalls ?? []).Select(c => c.Name).ToHashSet(StringComparer.Ordinal),
+                NGram = Packs(body, model, settings, recent), Prefill = prefill, Vote = AnswerVote.Read(body, settings.Vote),
+                Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
+                Memory = settings.Memory.For(body, model),
+                Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
+                    without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
+                Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
+                Lora = dynamic?.Lora,
+            };
+            return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic);
         }
-        catch (Exception e) when (e is ChatTemplateException or ImageException or ArgumentException)
+        catch
         {
-            throw new ApiException(400, e.Message, param: "messages");
+            dynamic?.Dispose();
+            throw;
         }
-        // The current task, for the mentioned-parameter rule: the user's latest message and every
-        // tool result since (a harness's hint such as "pass overwrite: true" may be a few calls back).
-        int lastUser = TurnStart(messages);
-        var since = messages.Skip(Math.Max(lastUser, 0)).ToList();
-        string recent = string.Join("\n", since.Where(m => m.Role is "user" or "tool").Select(m => m.Content));
-        var p = Sampling(body, maxTokens, settings, model.Defaults) with
-        {
-            Forced = forced, Thinking = thinking, ThinkOpened = thinkOpened, Images = images, Json = format?.Schema, Tools = tools,
-            Recent = string.Join("\n", since.Where(m => m.Role == "user").Select(m => m.Content)),
-            RecentResults = string.Join("\n", since.Where(m => m.Role == "tool").Select(m => m.Content)),
-            Task = lastUser >= 0 ? messages[lastUser].Content : null,
-            CalledSince = since.SelectMany(m => m.ToolCalls ?? []).Select(c => c.Name).ToHashSet(StringComparer.Ordinal),
-            NGram = Packs(body, model, settings, recent), Prefill = prefill, Vote = AnswerVote.Read(body, settings.Vote),
-            Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
-            Memory = settings.Memory.For(body, model),
-            Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
-                without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
-            Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
-            Lora = dynamic?.Lora,
-        };
-        return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic);
     }
 
     /// <summary>

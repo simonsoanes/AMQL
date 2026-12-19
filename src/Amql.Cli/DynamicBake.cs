@@ -747,7 +747,7 @@ public static class DynamicBake
         }
         if (s.KeepRun)
         {
-            string keep = Path.Combine(store.Root, "rejected-runs", hash, version);
+            string keep = Path.Combine(store.Root, DynamicAdapterStore.RejectedRunsFolder, hash, version);
             Directory.CreateDirectory(keep);
             foreach (string f in Directory.EnumerateFiles(versionDir))
             {

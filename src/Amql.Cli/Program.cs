@@ -3475,6 +3475,10 @@ internal static partial class Program
                               followed until it ends, Ctrl+C cancels it; a finished version goes to the server's peers)
               amql-cli dynamic-adapters activate --server <url> --model <id> --prefix <hash> [--version vNNNN] [--api-key <key>]
                               (serve a ready version, by default the newest; one whose verification failed only if it was baked with --force)
+              amql-cli dynamic-adapters delete --server <url> --model <id> --prefix <hash> [--purge | --candidates] [--local] [--api-key <key>]
+                              (stop serving the prefix's active version, here and on the server's peers (--local: here only); --candidates also
+                              deletes its candidates and counts; --purge removes everything of it: every version and its files, candidates, text and
+                              counts, its LoRAs from the device once requests in flight end; a bake of it is cancelled first)
               amql-cli adapter-run <run-dir>   (an amql-server adapter build run, as its spec.json describes it; the server launches it)
               amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
