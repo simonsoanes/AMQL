@@ -422,6 +422,14 @@ for (int i = 0; i < args.Length; i++)
             }
             dynamicAdapters = dynamicAdapters with { BakeAfter = bakeAfter };
             break;
+        case "--dynamic-bake-share":
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double bakeShare) || bakeShare is <= 0 or > 1)
+            {
+                Console.Error.WriteLine("--dynamic-bake-share needs a fraction above 0, at most 1");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { BakeShare = bakeShare };
+            break;
         case "--vote":
             if (!int.TryParse(Next(), out voteAnswers) || voteAnswers < 0)
             {
@@ -540,6 +548,8 @@ for (int i = 0; i < args.Length; i++)
                                 (default 0.05): fresh candidates of the model alone, and a comparison
                   --dynamic-bake-after N  in auto mode, the candidates a prefix records between two bakes the server
                                 starts by itself (default 200); one bake at a time
+                  --dynamic-bake-share F  the most of the device's time a bake takes while requests run or wait
+                                (default 0.2; 1 alternates a training piece with each batch iteration); idle, it runs back to back
                   --max-tokens  default token limit per reply: 1024, or 4096 with --think
                   --temperature, --top-p, --top-k   sampling defaults for requests that leave them out
                   --no-batch    one request at a time per model, even on the GPU engine (which otherwise

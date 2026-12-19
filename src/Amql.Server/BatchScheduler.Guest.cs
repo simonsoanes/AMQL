@@ -14,8 +14,10 @@ namespace Amql.Server;
 // its next token is chosen from exactly what its own step gave.
 //
 // Neither starves the other: when a guest is waiting, the batch thread lets it in before its next iteration; when
-// the scheduler has work, a guest waits after its turn until the batch has run one more iteration. Under load the
-// two alternate one for one (a decode step, then a training piece); idle, the guest runs back to back.
+// the scheduler has work, a guest waits after its turn until the batch has run at least one more iteration and for
+// long enough that the guest's share of the device time stays at most its share (GuestTurn's share; a bake's is
+// --dynamic-bake-share, 0.2 by default): a turn of t seconds is followed by t × (1 − share) / share of the batch's.
+// Idle, the guest runs back to back.
 
 internal sealed partial class BatchScheduler
 {
@@ -39,7 +41,7 @@ internal sealed partial class BatchScheduler
     /// after it, so a caller that takes turn after turn gives the batch every other one. Throws
     /// <see cref="ObjectDisposedException"/> once the scheduler has stopped.
     /// </summary>
-    internal void GuestTurn(Action work)
+    internal void GuestTurn(Action work, double share = 1.0)
     {
         if (_waiting.IsAddingCompleted)
         {
@@ -59,6 +61,7 @@ internal sealed partial class BatchScheduler
                 Interlocked.Decrement(ref _guestsWaiting);
             }
         }
+        var took = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             DetachReplies();
@@ -78,19 +81,22 @@ internal sealed partial class BatchScheduler
                 Monitor.PulseAll(_turns);
             }
         }
-        // The batch's turn: one iteration, when it has anything to run.
+        // The batch's turn, when it has anything to run: one iteration at least, and the time the share leaves it.
+        var owed = share >= 1.0 ? TimeSpan.Zero : took.Elapsed * ((1.0 - share) / Math.Max(share, 0.01));
+        var since = System.Diagnostics.Stopwatch.StartNew();
         lock (_turns)
         {
             long seen = Interlocked.Read(ref _iterations);
-            var until = DateTime.UtcNow + TurnPatience;
-            while (Busy && Interlocked.Read(ref _iterations) == seen && !_waiting.IsAddingCompleted)
+            var patience = TurnPatience + owed;
+            while (Busy && !_waiting.IsAddingCompleted && (Interlocked.Read(ref _iterations) == seen || since.Elapsed < owed))
             {
-                var left = until - DateTime.UtcNow;
+                var left = patience - since.Elapsed;
                 if (left <= TimeSpan.Zero)
                 {
                     break;
                 }
-                Monitor.Wait(_turns, left < TimeSpan.FromMilliseconds(100) ? left : TimeSpan.FromMilliseconds(100));
+                var wait = Interlocked.Read(ref _iterations) == seen ? left : owed - since.Elapsed;
+                Monitor.Wait(_turns, wait < TimeSpan.FromMilliseconds(20) ? (wait > TimeSpan.Zero ? wait : TimeSpan.FromMilliseconds(1)) : TimeSpan.FromMilliseconds(20));
             }
         }
     }

@@ -54,6 +54,11 @@ public sealed record DynamicAdapterSettings
     /// it again (<c>--dynamic-bake-after</c>).</summary>
     public int BakeAfter { get; init; } = 200;
 
+    /// <summary>The most of the device's time a bake takes while requests are running or waiting
+    /// (<c>--dynamic-bake-share</c>, above 0 and at most 1; 1 alternates a training piece with each batch
+    /// iteration). Idle, a bake runs back to back.</summary>
+    public double BakeShare { get; init; } = 0.2;
+
     /// <summary>The options of a bake the server starts by itself in auto mode.</summary>
     public DynamicBakeOptions AutoBake { get; init; } = new();
 }
@@ -98,6 +103,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
         Mode = mode;
         Control = Math.Clamp(settings.Control, 0, 1);
         BakeAfter = Math.Max(1, settings.BakeAfter);
+        BakeShare = Math.Clamp(settings.BakeShare, 0.01, 1.0);
         AutoBake = settings.AutoBake;
         Store = new DynamicAdapterStore(root, new DynamicAdapterLimits { MaxCandidateBytes = Math.Max(1, settings.CandidateBytes) });
         Log($"dynamic adapters {ModeName(mode)} in {Store.Root}");
@@ -119,6 +125,9 @@ public sealed partial class DynamicAdapterHost : IDisposable
 
     /// <summary>In auto mode, the candidates a prefix records between two bake attempts.</summary>
     public int BakeAfter { get; }
+
+    /// <summary>The most of the device's time a bake takes while requests are running or waiting.</summary>
+    public double BakeShare { get; }
 
     /// <summary>The options of a bake started in auto mode.</summary>
     public DynamicBakeOptions AutoBake { get; }

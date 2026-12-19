@@ -1758,6 +1758,7 @@ It is off by default, and the adapters people maintain (`adapters`, `loras`, the
 | `--dynamic-candidates-mb N` | 256 | the most a model's candidates may take on disk |
 | `--dynamic-control F` | 0.05 | the fraction of requests on a prefix with an active version served without it, as a control |
 | `--dynamic-bake-after N` | 200 | in `auto` mode, the candidates a prefix records between two bakes the server starts by itself |
+| `--dynamic-bake-share F` | 0.2 | the most of the device's time a bake on the server takes while requests are running or waiting (above 0, at most 1); idle, it runs back to back |
 
 **Where it is kept.** A model's store is `DIR/{id}` with `--dynamic-adapters-dir`; else, with a model store,
 `.adapters/{id}/dynamic-adapters` beside the uploaded adapters (the adapter routes never list or sweep it); else
@@ -1847,9 +1848,12 @@ tools to promote; `"prefix": "all"` (for operators) bakes each of those in turn.
 work (one example's pass, one piece of an evaluation, loading and freeing its LoRA) is a guest turn of the model's
 batch scheduler: it runs between two iterations of the batch loop, never between two device calls of one, under
 the device gate. When a guest is waiting, the batch lets it in before its next iteration; when requests are running
-or waiting, a guest waits after its turn until the batch has run one more. Under load the two alternate one for one
-(a decode step, then a training piece), so requests keep being admitted and decoded while it trains, each step
-slower by about one training piece; idle, the bake runs back to back. The trained LoRA is loaded beside the weights
+or waiting, a guest waits after its turn until the batch has run at least one more iteration and for as long as
+`--dynamic-bake-share` leaves it: a turn of t seconds is followed by t × (1 − share) / share of the batch's, so at the
+default 0.2 the bake takes at most a fifth of the device's time. A training piece (one example's pass) is far longer
+than a decode iteration, so the share matters: on a 35B MoE model (one request at a time, 2.2-2.3 requests/s idle)
+requests ran at 0.95/s during a bake at a share of 1 (one for one), which took 2 minutes, and at 1.84/s at 0.2, which
+took 3.7; two at a time, 3.5/s idle and 3.2/s during a bake at 0.2. Idle, the bake runs back to back. The trained LoRA is loaded beside the weights
 under a private name on the trainer's own sequence, and freed when it ends; the version that results is loaded for
 requests only once it is activated. So a bake changes no other request's result, only how long it takes: requests on
 other prefixes, and on this one until its version is activated (they keep the version that was active, or none), are

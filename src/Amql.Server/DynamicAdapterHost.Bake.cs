@@ -63,7 +63,7 @@ public sealed partial class DynamicAdapterHost
             {
                 _sinceAttempt[p] = 0;
             }
-            var lease = new LoraEngineLease(batch.Engine, generator.Plan, work => job.Turn(batch.GuestTurn, work));
+            var lease = new LoraEngineLease(batch.Engine, generator.Plan, work => job.Turn(w => batch.GuestTurn(w, BakeShare), work));
             var model = new DynamicBakeModel(generator.Template, generator.Tokenizer, generator.StopTokenIds, new LeaseBakeTrainer(lease, _model.ContainerModel));
             var settings = options.Settings(_model.Path, Store.Root);
             var thread = new Thread(() =>
@@ -219,6 +219,7 @@ public sealed partial class DynamicAdapterHost
         var o = new JsonObject
         {
             ["refusal"] = BakeRefusal,
+            ["share"] = BakeShare,
             ["auto"] = Mode == DynamicAdapterMode.Auto ? new JsonObject { ["bake_after"] = BakeAfter, ["options"] = AutoBake.ToJson() } : null,
         };
         if (job is not null)
