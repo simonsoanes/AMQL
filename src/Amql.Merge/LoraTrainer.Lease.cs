@@ -1,0 +1,245 @@
+using Amql.Inference;
+
+namespace Amql.Merge;
+
+// ── Training on a device engine, the trainer's own or one lent by its owner (docs/dynamic-prefix-learning-adapters.md,
+// "GPU training") ───────────────────────────────────────────────────────────────────────────────────────────────
+//
+// The LoRAs being trained are loaded beside the engine's weights under a private name and run by a sequence of the
+// trainer's own. Each example is one capturing pass on that sequence (GpuEngine.LoraPass): the forward pass, the
+// head at f32, the loss and each row's argmax, and with a gradient asked for, the backward pass into the LoRA's
+// device gradient buffers. Only each row's loss and argmax come back per pass, and the summed gradients once a
+// step; Adam runs on the host (the factors are small) and UpdateLora writes the factors back before the next pass.
+//
+// An evaluation reads the same pass: a greedy decode reproduces the completion exactly when each row's argmax is
+// its target (the decode's first steps are those rows' picks), and the first row where it is not is where the
+// decode would go wrong. The decode itself runs only for a case that is not exact, and only where its output is
+// wanted (LoraTrainOptions.DecodeMisses).
+//
+// Every piece of device work goes through the lease's Turn: one example's pass, one decode step, one read of the
+// gradients. Between turns the engine is its owner's; nothing of the owner's is touched but the graphs SetLora drops.
+
+/// <summary>An engine its owner serves from, lent to the trainer: every piece of device work goes through
+/// <see cref="Turn"/>, one short piece at a time (one example's pass, one batch of evaluation rows), so the
+/// owner's own work runs between them.</summary>
+public sealed record LoraEngineLease(GpuEngine Engine, ComponentOpPlan Plan, Action<Action> Turn);
+
+public static partial class LoraTrainer
+{
+    /// <summary>Train on a lent engine: no weights are loaded, nothing of the engine's is changed but the
+    /// LoRA being trained (loaded beside the weights under a private name, on the trainer's own sequence,
+    /// freed at the end) and that sequence.</summary>
+    /// <remarks>Anchors are taken by the container path only (the other <c>Train</c> with
+    /// <see cref="LoraTrainOptions.DeviceForward"/>), which runs the same code. Cancellation is
+    /// checked before each turn and throws <see cref="OperationCanceledException"/>; the LoRA and the sequence are
+    /// freed on every way out.</remarks>
+    public static LoraTrainReport Train(LoraEngineLease lease, IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval,
+        LoraTrainOptions options, Action<object> log, CancellationToken cancel = default)
+    {
+        if (train.Count == 0)
+            throw new MergeException("LoRA training needs at least one example");
+        var layerIds = CheckPlan(lease.Plan, options, device: true);
+        return TrainOnEngine(lease, layerIds, train, eval, options, log, null, new List<string>(), cancel);
+    }
+
+    private static LoraTrainReport TrainOnEngine(LoraEngineLease lease, List<int> layerIds, IReadOnlyList<LoraExample> train,
+        IReadOnlyList<LoraExample> eval, LoraTrainOptions options, Action<object> log, IReadOnlyList<LoraExample>? anchors,
+        List<string> notes, CancellationToken cancel)
+    {
+        if (lease.Engine.LoraTrainingRefusal is { } refusal)
+            throw new MergeException($"the device engine cannot train a LoRA beside this model's weights: {refusal}");
+        var rng = new Random(options.Seed);
+        var loras = NewLoras(lease.Plan, layerIds, options, rng);
+        notes.Add("the forward pass ran on the device engine, the LoRAs beside its weights as a server runs them, and the head, the loss and " +
+                  "the backward pass on the device after it; losses are the engine's own, with the head at f32");
+        log(new { kind = "device", gpu = true, engine = true,
+            note = "forward and backward passes on the device engine, the LoRAs beside its weights; Adam on the host" });
+        using var passes = new DevicePasses(lease, loras, options, cancel);
+        return RunTraining(passes, loras, train, eval, anchors, options, log, rng, notes, cancel);
+    }
+
+    internal static List<LoraTargetWeights> DeviceTargets(IReadOnlyList<LoraLayer> loras) =>
+        loras.Select(l => new LoraTargetWeights(l.Down.ObjectId, l.Down.TensorName, l.Hidden, l.Inter, l.Rank, l.Scale, l.A, l.B)).ToList();
+
+    /// <summary>The passes on a device engine, each through the lease's turn.</summary>
+    private sealed class DevicePasses : Passes, IDisposable
+    {
+        private readonly LoraEngineLease _lease;
+        private readonly GpuEngine _engine;
+        private readonly List<LoraLayer> _loras;
+        private readonly LoraTrainOptions _options;
+        private readonly CancellationToken _cancel;
+        private DeviceLora? _lora;
+        private GpuSequence? _seq;
+        private LoraTraining? _work;
+        private bool _pending;
+
+        public DevicePasses(LoraEngineLease lease, List<LoraLayer> loras, LoraTrainOptions options, CancellationToken cancel)
+        {
+            _lease = lease;
+            _engine = lease.Engine;
+            _loras = loras;
+            _options = options;
+            _cancel = cancel;
+            try
+            {
+                Turn(() =>
+                {
+                    _lora = _engine.LoadLora("lora-training-" + Guid.NewGuid().ToString("N"), DeviceTargets(loras));
+                    _seq = _engine.NewSequence();
+                    _engine.SetLora(_seq, _lora);
+                    _work = _engine.BeginLoraTraining(_lora);
+                    return 0;
+                });
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        private T Turn<T>(Func<T> work)
+        {
+            _cancel.ThrowIfCancellationRequested();
+            T result = default!;
+            _lease.Turn(() => result = work());
+            return result;
+        }
+
+        // The factors as they are now: a step, a spike's undo, a gradient check and the best's restore all write
+        // them in place on the host. A few hundred KiB at most, written before every pass.
+        private void Sync() => _engine.UpdateLora(_lora!, DeviceTargets(_loras));
+
+        private LoraPassResult Pass(LoraExample e, double weight, bool grad) => Turn(() =>
+        {
+            Sync();
+            _engine.Reset(_seq!);
+            return _engine.LoraPass(_seq!, _work!, Tokens(e), e.Prompt.Length - 1, e.Completion, weight, grad);
+        });
+
+        public override void Prepare(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, Action<object> log, System.Diagnostics.Stopwatch sw) =>
+            log(new { kind = "prefix", layers = 0, examples = train.Count + eval.Count, seconds = sw.Elapsed.TotalSeconds });
+
+        public override (double Loss, int Rows) LossAndGrad(bool evalSet, int index, LoraExample e, List<(float[] A, float[] B)>? grads, double weight)
+        {
+            var result = Pass(e, weight, grads is not null);
+            _pending |= grads is not null;
+            return (result.Loss, e.Completion.Length);
+        }
+
+        public override void EndGrads(List<(float[] A, float[] B)> grads)
+        {
+            if (!_pending)
+                return;
+            var device = Turn(() =>
+            {
+                var read = _engine.ReadLoraGrads(_work!);
+                _engine.ClearLoraGrads(_work!);
+                return read;
+            });
+            _pending = false;
+            for (int i = 0; i < _loras.Count; i++)
+            {
+                var (a, b) = device[_loras[i].Layer];
+                for (int j = 0; j < a.Length; j++)
+                    grads[i].A[j] += a[j];
+                for (int j = 0; j < b.Length; j++)
+                    grads[i].B[j] += b[j];
+            }
+        }
+
+        public override List<LoraEvalCase> Evaluate(IReadOnlyList<LoraExample> examples, bool evalSet, bool decodeMisses)
+        {
+            var cases = new List<LoraEvalCase>(examples.Count);
+            foreach (var e in examples)
+            {
+                var result = Pass(e, 1.0, false);
+                Evaluations++;
+                double loss = result.Loss / e.Completion.Length;
+                if (!_options.Decode)
+                {
+                    cases.Add(new LoraEvalCase(e.Id, false, loss, 0, []));   // the loss alone, as managed mode reports it
+                    continue;
+                }
+                int firstWrong = result.FirstWrong(e.Completion);
+                var output = firstWrong < 0 ? e.Completion.ToArray()
+                    : decodeMisses && _options.DecodeMisses ? Greedy(e.Prompt, e.Completion.Length + _options.ExtraDecodeTokens, _options.StopTokens)
+                    : [];
+                cases.Add(new LoraEvalCase(e.Id, firstWrong < 0, loss, firstWrong, output));
+            }
+            return cases;
+        }
+
+        public override bool DecodesMissesLater => true;
+
+        public override List<LoraEvalCase> DecodeMisses(IReadOnlyList<LoraExample> examples, List<LoraEvalCase> cases)
+        {
+            if (!_options.Decode || !_options.DecodeMisses)
+                return cases;
+            return cases.Select((c, i) => c.Exact || c.Output.Length > 0 ? c
+                : c with { Output = Greedy(examples[i].Prompt, examples[i].Completion.Length + _options.ExtraDecodeTokens, _options.StopTokens) }).ToList();
+        }
+
+        /// <summary>A greedy decode on the trainer's sequence with the LoRAs as they are now: the prompt in one
+        /// turn, each token after in one.</summary>
+        public override int[] Greedy(int[] prompt, int max, IReadOnlySet<int>? stop)
+        {
+            Decodes++;
+            var output = new List<int>(max);
+            var logits = Turn(() =>
+            {
+                Sync();
+                _engine.Reset(_seq!);
+                return _engine.Prefill(_seq!, prompt);
+            });
+            while (output.Count < max)
+            {
+                int next = ArgMax(logits);
+                output.Add(next);
+                if (stop is not null && stop.Contains(next))
+                    break;
+                if (output.Count < max)
+                    logits = Turn(() => _engine.Step(new[] { _seq! }, new[] { next })[0]);
+            }
+            return output.ToArray();
+        }
+
+        /// <summary>Leaves the engine as it was found: the sequence released, the training scratch and the LoRA
+        /// freed. Not cancellable.</summary>
+        public void Dispose()
+        {
+            if (_lora is null && _seq is null && _work is null)
+                return;
+            var errors = new List<Exception>();
+            _lease.Turn(() =>
+            {
+                void Try(Action a)
+                {
+                    try
+                    {
+                        a();
+                    }
+                    catch (Exception e)
+                    {
+                        errors.Add(e);
+                    }
+                }
+                if (_seq is { } seq)
+                {
+                    Try(() => _engine.SetLora(seq, null));
+                    Try(() => _engine.Release(seq));
+                }
+                if (_work is { } work)
+                    Try(() => _engine.EndLoraTraining(work));
+                if (_lora is { } lora)
+                    Try(() => _engine.FreeLora(lora));
+            });
+            _seq = null;
+            _work = null;
+            _lora = null;
+            if (errors.Count > 0)
+                throw new AggregateException("freeing the trainer's LoRA and sequence on the engine", errors);
+        }
+    }
+}

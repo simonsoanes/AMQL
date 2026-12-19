@@ -19,6 +19,12 @@ public sealed record LoraTrainOptions
     public double LearningRate { get; init; } = 2e-3;
     public int Steps { get; init; } = 60;
     public int EvalEvery { get; init; } = 10;
+
+    /// <summary>Once the training loss is under <see cref="TargetLoss"/>, an evaluation (which can stop the run)
+    /// happens at most every this many steps, besides those every <see cref="EvalEvery"/> and at the last step. 1,
+    /// the default, evaluates after every step under the target; a large set wants more, since each evaluation reads
+    /// every example again.</summary>
+    public int TargetEvalGap { get; init; } = 1;
     public double ClipNorm { get; init; } = 1.0;
     public double WeightDecay { get; init; }
     public int Seed { get; init; } = 1234;
@@ -48,6 +54,16 @@ public sealed record LoraTrainOptions
     /// on long general-text completions where exactness is not the aim.</summary>
     public bool Decode { get; init; } = true;
 
+    /// <summary>Device mode (<see cref="DeviceForward"/>, or a lent engine): exactness and the first wrong token come
+    /// from the teacher-forced pass that gives the loss (each row's argmax is what a greedy decode would pick there,
+    /// so the decode reproduces the completion exactly when every row's is its target), with no decode at all. A case
+    /// that is exact reports the completion as its output. With this on (the default), a case that is not exact is
+    /// greedy-decoded for its output at the evaluations a report keeps (before training, and the last one, or the
+    /// kept best); the evaluations between decode nothing and report an empty output. Off, nothing is decoded.
+    /// With <see cref="Decode"/> off nothing is checked, as in managed mode. Managed mode ignores it: there
+    /// <see cref="Decode"/> decodes every case at every evaluation.</summary>
+    public bool DecodeMisses { get; init; } = true;
+
     public IReadOnlySet<int>? StopTokens { get; init; }
     public int ExtraDecodeTokens { get; init; } = 8;
 
@@ -63,10 +79,11 @@ public sealed record LoraTrainOptions
     /// refused when it does not fit.</summary>
     public WeightWorkingSet? WorkingSet { get; init; }
 
-    /// <summary>Run the forward pass on the device engine, with the LoRAs beside its weights as a server
-    /// runs them (LoraTrainer.Device.cs): the whole stack each step, at the engine's precision, far faster on a
-    /// large model. The backward pass is the same. Off, the managed runtime runs it (exact, cached below the
-    /// first LoRA layer).</summary>
+    /// <summary>Train on the device engine, with the LoRAs beside its weights as a server runs them
+    /// (LoraTrainer.Lease.cs): the forward pass at the engine's precision, then the head at f32, the loss, and the
+    /// backward pass to each LoRA's gradient on the device too (GpuEngine.LoraGrad.cs), far faster on a large model.
+    /// The managed runtime is not opened. Off, the managed runtime runs it all (exact, cached below the first LoRA
+    /// layer).</summary>
     public bool DeviceForward { get; init; }
 }
 
@@ -163,8 +180,73 @@ public static partial class LoraTrainer
         using var store = container.CreateOperandStore();
         var overPatch = OverPatch(over, store);
         var plan = Planner.Plan(container, componentId, store);
+        var layerIds = CheckPlan(plan, options, options.DeviceForward);
+        var notes = new List<string>();
+        if (over is { Count: > 0 })
+        {
+            log(new { kind = "over", loras = over.Select(o => new { o.Name, o.Dir, targets = o.Targets.Select(t => t.Key).ToArray() }).ToArray() });
+            notes.Add($"trained over {string.Join(", ", over.Select(o => o.Name))}, each at weight 1, merged into the weights as serving merges them");
+        }
+
+        if (options.DeviceForward)
+        {
+            // The engine alone: the stored weights with the over-LoRAs merged as serving merges them, and no managed
+            // runtime beside it.
+            using var engine = GpuEngine.TryCreate(plan, new WeightLoader(store, overPatch), out var why)
+                ?? throw new MergeException($"the device engine does not run this model here ({why}): train without --device");
+            if (over is { Count: > 0 })
+                notes.Add("device mode: the engine loads every weight at its start, so whether the forward pass reads each over-LoRA target is not checked");
+            return TrainOnEngine(new LoraEngineLease(engine, plan, a => a()), layerIds, train, eval, options, log, anchors, notes, CancellationToken.None);
+        }
+
+        var workingSet = ChooseWorkingSet(container, plan, train.Concat(eval), anchors, options, ComputeBudget.MemoryBudgetBytes, log);
+        var rng = new Random(options.Seed);
+        var loras = NewLoras(plan, layerIds, options, rng);
+        var session = OpenSession(plan, store, overPatch, loras, workingSet);
+        var rt = session.Runtime;
+        log(new { kind = "device", gpu = CudaShim.Enabled, engine = false, note = CudaShim.Enabled
+            ? "managed path, GEMMs on the GPU; the LoRA path in f32"
+            : "managed path on the CPU" });
+        // Every tensor an over-LoRA updates must be one the forward pass reads; one it never
+        // reads would be left out of training without a word. Decided at the end over the whole run.
+        var read = new HashSet<string>(StringComparer.Ordinal);
+        if (overPatch is not null)
+            rt.Weights.LoadTrace = (objectId, tensor, _, _) =>
+            {
+                lock (read)
+                    read.Add(objectId + "/" + tensor);
+            };
+        try
+        {
+            var passes = new ManagedPasses(session, plan, layerIds[0], loras, options);
+            var report = RunTraining(passes, loras, train, eval, anchors, options, log, rng, notes, CancellationToken.None);
+            if (overPatch is not null)
+            {
+                // Over everything the run read (prefix, every step, every evaluation): an over-LoRA target the forward
+                // pass never reads is refused, never silently left out.
+                var unread = overPatch.Entries.Select(e => e.Key).Where(k => !read.Contains(k)).ToList();
+                if (unread.Count > 0)
+                    throw new MergeException("--over: the forward pass never reads " + string.Join(", ", unread) +
+                        ", so training cannot include that update (" + string.Join(", ", over!.Where(o => o.Targets.Any(t => unread.Contains(t.Key))).Select(o => o.Name)) + ")");
+            }
+            return report;
+        }
+        finally
+        {
+            rt.FfnAdapter = null;
+            rt.Weights.LoadTrace = null;
+            session.Dispose();
+        }
+    }
+
+    /// <summary>The LoRA layers <paramref name="options"/> asks for, checked against the plan: an output head
+    /// without softcapping, an RMSNorm final norm (or a multi-stream final read), a site at each layer, and for the
+    /// managed pass, which restarts from a cached residual without the token ids, no n-gram embedding at or above
+    /// the first LoRA layer.</summary>
+    internal static List<int> CheckPlan(ComponentOpPlan plan, LoraTrainOptions options, bool device)
+    {
         if (plan.Output is not { } output)
-            throw new MergeException($"component '{componentId}' has no output head");
+            throw new MergeException("the model has no output head");
         if (output.LogitSoftcapping is not null)
             throw new MergeException("logit softcapping is not supported by the LoRA trainer's backward pass");
         if (plan.FinalMixer is null && plan.RequireFinalNorm("LoRA training").Kind != NormType.RmsNorm)
@@ -180,21 +262,24 @@ public static partial class LoraTrainer
                 throw new MergeException($"layer {l} has no dense FFN or shared expert reaching the residual directly: {why}");
         }
         // The layers from the first LoRA layer up run again on each step from the cached residual, without the
-        // token ids an n-gram embedding reads.
-        // (The device engine reads every example whole, ids and all, so this holds for the managed pass only.)
-        for (int l = layerIds[0]; l < n && !options.DeviceForward; l++)
+        // token ids an n-gram embedding reads. (The device engine reads every example whole, ids and all.)
+        for (int l = layerIds[0]; l < n && !device; l++)
             if (plan.Layers[l].Ngram is not null)
                 throw new MergeException($"layer {l} reads token ids (an n-gram embedding), which the trainer does not give the " +
                     $"layers it runs again from layer {layerIds[0]}: put every LoRA above layer {l}");
-        var workingSet = ChooseWorkingSet(container, plan, train.Concat(eval), anchors, options, ComputeBudget.MemoryBudgetBytes, log);
+        return layerIds;
+    }
+
+    /// <summary>The LoRAs as training starts them: Kaiming-uniform A from <paramref name="rng"/>, zero B, so each
+    /// adapter starts as the identity.</summary>
+    internal static List<LoraLayer> NewLoras(ComponentOpPlan plan, IReadOnlyList<int> layerIds, LoraTrainOptions options, Random rng)
+    {
         int hidden = plan.HiddenSize;
-        var rng = new Random(options.Seed);
-        var loras = layerIds.Select(l =>
+        return layerIds.Select(l =>
         {
             var dense = Site(plan, l).Ffn;
             int inter = dense.IntermediateSize;
             var a = new float[options.Rank * inter];
-            // Kaiming-uniform A, zero B: the adapter starts as the identity.
             double bound = Math.Sqrt(3.0 / inter);
             for (int i = 0; i < a.Length; i++)
                 a[i] = (float)((rng.NextDouble() * 2 - 1) * bound);
@@ -204,224 +289,188 @@ public static partial class LoraTrainer
                 Scale = options.Alpha / options.Rank, A = a, B = new float[hidden * options.Rank],
             };
         }).ToList();
+    }
 
-        var session = OpenSession(plan, store, overPatch, loras, workingSet);
-        var rt = session.Runtime;
-        var notes = new List<string>();
-        int first = layerIds[0];
-        DeviceForward? device = null;
-        if (options.DeviceForward)
+    /// <summary>
+    /// The training run itself, over whichever passes run it (managed or on a device engine): anchors, the
+    /// evaluations before, the steps (minibatches, the spike guard, the gradient check at step 1, Adam), the
+    /// evaluations between and the stop, and the adapter kept at its best evaluation where asked.
+    /// </summary>
+    private static LoraTrainReport RunTraining(Passes passes, List<LoraLayer> loras, IReadOnlyList<LoraExample> train,
+        IReadOnlyList<LoraExample> eval, IReadOnlyList<LoraExample>? anchors, LoraTrainOptions options, Action<object> log,
+        Random rng, List<string> notes, CancellationToken cancel)
+    {
+        var sw = Stopwatch.StartNew();
+        // Anchors: the base model's own replies become targets, so the
+        // adapter learns the new behaviour without unlearning the old.
+        var weights = Enumerable.Repeat(1.0, train.Count).ToList();
+        if (anchors is { Count: > 0 })
         {
-            try
-            {
-                device = DeviceForward.Open(plan, store, overPatch, loras);
-            }
-            catch
-            {
-                session.Dispose();
-                throw;
-            }
-            notes.Add("the forward pass ran on the device engine, the LoRAs beside its weights as a server runs them; losses are the engine's own");
+            var own = anchors.Select(a => new LoraExample("anchor:" + a.Id, a.Prompt,
+                passes.Greedy(a.Prompt, options.AnchorTokens, options.StopTokens))).ToList();
+            foreach (var a in own)
+                log(new { kind = "anchor", id = a.Id, tokens = a.Completion.Length });
+            train = train.Concat(own).ToList();
+            weights.AddRange(own.Select(_ => options.AnchorWeight));
+            log(new { kind = "anchors", count = own.Count, seconds = sw.Elapsed.TotalSeconds });
         }
-        log(new { kind = "device", gpu = CudaShim.Enabled, engine = device is not null, note = device is not null
-            ? "forward pass on the device engine, the LoRAs beside its weights; backward pass on the host"
-            : CudaShim.Enabled
-            ? "managed path, GEMMs on the GPU; the LoRA path in f32"
-            : "managed path on the CPU" });
-        if (over is { Count: > 0 })
-        {
-            log(new { kind = "over", loras = over.Select(o => new { o.Name, o.Dir, targets = o.Targets.Select(t => t.Key).ToArray() }).ToArray() });
-            notes.Add($"trained over {string.Join(", ", over.Select(o => o.Name))}, each at weight 1, merged into the weights as serving merges them");
-        }
-        // Every tensor an over-LoRA updates must be one the forward pass reads; one it never
-        // reads would be left out of training without a word. Decided at the end over the whole run.
-        var read = new HashSet<string>(StringComparer.Ordinal);
-        if (overPatch is not null)
-            rt.Weights.LoadTrace = (objectId, tensor, _, _) =>
-            {
-                lock (read)
-                    read.Add(objectId + "/" + tensor);
-            };
+        passes.Prepare(train, eval, log, sw);
 
-        // The LoRA path reads A and B as they are, so there is nothing to apply.
-        static void Apply()
-        {
-        }
+        // With minibatches the train set can be large; the train-side evaluation then
+        // reads its first 64 examples only.
+        var trainView = options.BatchSize > 0 ? train.Take(64).ToList() : train.ToList();
+        bool decodeKept = options.DecodeMisses;
+        var trainBefore = passes.Evaluate(trainView, false, decodeKept);
+        var evalBefore = passes.Evaluate(eval, true, decodeKept);
+        // LoadTrace stays on across the whole run: an over-LoRA's target may be read only by some steps (a routed
+        // expert, say), so the "never reads" decision is made at the end over everything training read, not here.
+        LogEval(log, 0, "train", trainBefore);
+        LogEval(log, 0, "eval", evalBefore);
 
-        try
+        double bestEval = double.PositiveInfinity;
+        (int Step, List<(float[] A, float[] B)> Weights, List<LoraEvalCase> Train, List<LoraEvalCase> Eval)? best = null;
+        var order = Enumerable.Range(0, train.Count).ToArray();
+        int cursor = order.Length;
+        IEnumerable<int> NextBatch()
         {
-            var sw = Stopwatch.StartNew();
-            // Anchors: the base model's own replies become targets, so the
-            // adapter learns the new behaviour without unlearning the old.
-            var weights = Enumerable.Repeat(1.0, train.Count).ToList();
-            if (anchors is { Count: > 0 })
+            if (options.BatchSize <= 0 || options.BatchSize >= train.Count)
+                return order.OrderBy(i => i).ToArray();
+            var batch = new int[options.BatchSize];
+            for (int b = 0; b < batch.Length; b++)
             {
-                var own = anchors.Select(a => new LoraExample("anchor:" + a.Id, a.Prompt,
-                    device?.Greedy(a.Prompt, options.AnchorTokens, options.StopTokens)
-                    ?? Greedy(session, a.Prompt, options.AnchorTokens, options.StopTokens))).ToList();
-                foreach (var a in own)
-                    log(new { kind = "anchor", id = a.Id, tokens = a.Completion.Length });
-                train = train.Concat(own).ToList();
-                weights.AddRange(own.Select(_ => options.AnchorWeight));
-                log(new { kind = "anchors", count = own.Count, seconds = sw.Elapsed.TotalSeconds });
+                if (cursor >= order.Length)
+                {
+                    rng.Shuffle(order);
+                    cursor = 0;
+                }
+                batch[b] = order[cursor++];
             }
-            // The device engine reads each example whole every time: nothing is cached for it.
-            var none = new Tensor2D([], 0, 0);
-            var trainCache = train.Select(e => device is null ? Prefix(rt, e, first) : none).ToList();
-            var evalCache = eval.Select(e => device is null ? Prefix(rt, e, first) : none).ToList();
-            log(new { kind = "prefix", layers = device is null ? first : 0, examples = train.Count + eval.Count, seconds = sw.Elapsed.TotalSeconds });
-
-            int viewCount = options.BatchSize > 0 ? Math.Min(64, train.Count) : train.Count;
-            var trainBefore = Evaluate(session, device, train.Take(viewCount).ToList(), trainCache.Take(viewCount).ToList(), first, options);
-            var evalBefore = Evaluate(session, device, eval, evalCache, first, options);
-            // LoadTrace stays on across the whole run: an over-LoRA's target may be read only by some steps (a routed
-            // expert, say), so the "never reads" decision is made at the end over everything training read, not here.
-            LogEval(log, 0, "train", trainBefore);
-            LogEval(log, 0, "eval", evalBefore);
-
-            // With minibatches the train set can be large; the train-side evaluation then
-            // reads its first 64 examples only.
-            var trainView = options.BatchSize > 0 ? train.Take(64).ToList() : train.ToList();
-            var trainViewCache = trainCache.Take(trainView.Count).ToList();
-            double bestEval = double.PositiveInfinity;
-            (int Step, List<(float[] A, float[] B)> Weights, List<LoraEvalCase> Train, List<LoraEvalCase> Eval)? best = null;
-            var order = Enumerable.Range(0, train.Count).ToArray();
-            int cursor = order.Length;
-            IEnumerable<int> NextBatch()
+            return batch;
+        }
+        var adamM = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
+        var adamV = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
+        double lr = options.LearningRate;
+        double initialLoss = double.NaN, lastLoss = double.NaN;
+        int step = 0, adamT = 0, lastEval = 0;
+        // Whether trainAfter and evalAfter were taken with the factors as they are now.
+        bool evaluatedNow = true;
+        List<(float[] A, float[] B)>? snapshot = null;
+        List<LoraEvalCase> trainAfter = trainBefore, evalAfter = evalBefore;
+        for (step = 1; step <= options.Steps; step++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            var t0 = Stopwatch.GetTimestamp();
+            var grads = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
+            double loss = 0;
+            double rowsTotal = 0;
+            var perExample = new List<double>();
+            foreach (int e in NextBatch())
             {
-                if (options.BatchSize <= 0 || options.BatchSize >= train.Count)
-                    return order.OrderBy(i => i).ToArray();
-                var batch = new int[options.BatchSize];
-                for (int b = 0; b < batch.Length; b++)
-                {
-                    if (cursor >= order.Length)
-                    {
-                        rng.Shuffle(order);
-                        cursor = 0;
-                    }
-                    batch[b] = order[cursor++];
-                }
-                return batch;
+                var (exLoss, rows) = passes.LossAndGrad(false, e, train[e], grads, weights[e]);
+                loss += exLoss * weights[e];
+                rowsTotal += rows * weights[e];
+                perExample.Add(exLoss / rows);
             }
-            var adamM = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
-            var adamV = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
-            double lr = options.LearningRate;
-            double initialLoss = double.NaN, lastLoss = double.NaN;
-            int step = 0, adamT = 0;
-            List<(float[] A, float[] B)>? snapshot = null;
-            List<LoraEvalCase> trainAfter = trainBefore, evalAfter = evalBefore;
-            for (step = 1; step <= options.Steps; step++)
+            passes.EndGrads(grads);
+            loss /= rowsTotal;
+            foreach (var g in grads)
             {
-                var t0 = Stopwatch.GetTimestamp();
-                var grads = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
-                double loss = 0;
-                double rowsTotal = 0;
-                var perExample = new List<double>();
-                foreach (int e in NextBatch())
-                {
-                    var (exLoss, rows) = LossAndGrad(rt, plan, train[e], trainCache[e], first, loras, grads, weights[e], device);
-                    loss += exLoss * weights[e];
-                    rowsTotal += rows * weights[e];
-                    perExample.Add(exLoss / rows);
-                }
-                loss /= rowsTotal;
-                foreach (var g in grads)
-                {
-                    Scale(g.A, 1.0 / rowsTotal);
-                    Scale(g.B, 1.0 / rowsTotal);
-                }
-                if (step == 1)
-                    initialLoss = loss;
+                Scale(g.A, 1.0 / rowsTotal);
+                Scale(g.B, 1.0 / rowsTotal);
+            }
+            if (step == 1)
+                initialLoss = loss;
 
-                // A step that made things much worse is undone, and the rate halved.
-                // Minibatch losses vary batch to batch, so the spike guard is for full batches only.
-                if (options.BatchSize <= 0 && !double.IsNaN(lastLoss) && loss > lastLoss * options.SpikeFactor && snapshot is not null)
-                {
-                    lr /= 2;
-                    for (int i = 0; i < loras.Count; i++)
-                    {
-                        Array.Copy(snapshot[i].A, loras[i].A, loras[i].A.Length);
-                        Array.Copy(snapshot[i].B, loras[i].B, loras[i].B.Length);
-                    }
-                    Apply();
-                    snapshot = null;
-                    log(new { kind = "spike", step, loss, previous = lastLoss, lr, action = "undone, rate halved" });
-                    continue;
-                }
-                snapshot = loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList();
-
-                if (step == 1 && options.GradChecks > 0)
-                    GradCheck(rt, plan, train, trainCache, first, loras, grads, options.GradChecks, rng, Apply, log, device);
-
-                double gradNorm = Math.Sqrt(grads.Sum(g => SumSq(g.A) + SumSq(g.B)));
-                double clip = gradNorm > options.ClipNorm ? options.ClipNorm / gradNorm : 1.0;
-                adamT++;
-                double b1 = 0.9, b2 = 0.999, eps = 1e-8;
-                double c1 = 1 - Math.Pow(b1, adamT), c2 = 1 - Math.Pow(b2, adamT);
+            // A step that made things much worse is undone, and the rate halved.
+            // Minibatch losses vary batch to batch, so the spike guard is for full batches only.
+            if (options.BatchSize <= 0 && !double.IsNaN(lastLoss) && loss > lastLoss * options.SpikeFactor && snapshot is not null)
+            {
+                lr /= 2;
                 for (int i = 0; i < loras.Count; i++)
                 {
-                    AdamStep(loras[i].A, grads[i].A, adamM[i].A, adamV[i].A, lr, clip, b1, b2, eps, c1, c2, options.WeightDecay);
-                    AdamStep(loras[i].B, grads[i].B, adamM[i].B, adamV[i].B, lr, clip, b1, b2, eps, c1, c2, options.WeightDecay);
+                    Array.Copy(snapshot[i].A, loras[i].A, loras[i].A.Length);
+                    Array.Copy(snapshot[i].B, loras[i].B, loras[i].B.Length);
                 }
-                Apply();
-                lastLoss = loss;
-                double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
-                log(new
-                {
-                    kind = "step", step, loss, lr, gradNorm, clipped = clip < 1,
-                    deltaNorm = loras.Select(l => Math.Sqrt(SumSq(l.Delta()))).ToArray(),
-                    perExample, seconds,
-                });
+                evaluatedNow = false;
+                snapshot = null;
+                log(new { kind = "spike", step, loss, previous = lastLoss, lr, action = "undone, rate halved" });
+                continue;
+            }
+            snapshot = loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList();
 
-                bool evalNow = step % options.EvalEvery == 0 || step == options.Steps || loss < options.TargetLoss;
-                if (evalNow)
+            if (step == 1 && options.GradChecks > 0)
+                GradCheck(passes, train, loras, grads, options.GradChecks, rng, log);
+
+            double gradNorm = Math.Sqrt(grads.Sum(g => SumSq(g.A) + SumSq(g.B)));
+            double clip = gradNorm > options.ClipNorm ? options.ClipNorm / gradNorm : 1.0;
+            adamT++;
+            double b1 = 0.9, b2 = 0.999, eps = 1e-8;
+            double c1 = 1 - Math.Pow(b1, adamT), c2 = 1 - Math.Pow(b2, adamT);
+            for (int i = 0; i < loras.Count; i++)
+            {
+                AdamStep(loras[i].A, grads[i].A, adamM[i].A, adamV[i].A, lr, clip, b1, b2, eps, c1, c2, options.WeightDecay);
+                AdamStep(loras[i].B, grads[i].B, adamM[i].B, adamV[i].B, lr, clip, b1, b2, eps, c1, c2, options.WeightDecay);
+            }
+            evaluatedNow = false;
+            lastLoss = loss;
+            double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
+            log(new
+            {
+                kind = "step", step, loss, lr, gradNorm, clipped = clip < 1,
+                deltaNorm = loras.Select(l => Math.Sqrt(SumSq(l.Delta()))).ToArray(),
+                perExample, seconds,
+            });
+
+            // Under the target, at most every TargetEvalGap steps: each evaluation reads every example again.
+            bool evalNow = step % options.EvalEvery == 0 || step == options.Steps
+                || (loss < options.TargetLoss && step - lastEval >= Math.Max(1, options.TargetEvalGap));
+            if (evalNow)
+            {
+                trainAfter = passes.Evaluate(trainView, false, false);
+                evalAfter = passes.Evaluate(eval, true, false);
+                lastEval = step;
+                evaluatedNow = true;
+                LogEval(log, step, "train", trainAfter);
+                LogEval(log, step, "eval", evalAfter);
+                if (options.KeepBest && evalAfter.Count > 0 && evalAfter.Average(c => c.Loss) < bestEval)
                 {
-                    trainAfter = Evaluate(session, device, trainView, trainViewCache, first, options);
-                    evalAfter = Evaluate(session, device, eval, evalCache, first, options);
-                    LogEval(log, step, "train", trainAfter);
-                    LogEval(log, step, "eval", evalAfter);
-                    if (options.KeepBest && evalAfter.Count > 0 && evalAfter.Average(c => c.Loss) < bestEval)
-                    {
-                        bestEval = evalAfter.Average(c => c.Loss);
-                        best = (step, loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList(), trainAfter, evalAfter);
-                    }
-                    if (loss < options.TargetLoss && trainAfter.All(c => c.Exact))
-                    {
-                        log(new { kind = "stop", step, reason = "target loss reached and every training example decodes exactly" });
-                        break;
-                    }
+                    bestEval = evalAfter.Average(c => c.Loss);
+                    best = (step, loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList(), trainAfter, evalAfter);
+                }
+                if (loss < options.TargetLoss && trainAfter.All(c => c.Exact))
+                {
+                    log(new { kind = "stop", step, reason = "target loss reached and every training example decodes exactly" });
+                    break;
                 }
             }
-            int stepsRun = Math.Min(step, options.Steps);
-            if (best is { } kept && kept.Step != stepsRun)
-            {
-                for (int i = 0; i < loras.Count; i++)
-                {
-                    Array.Copy(kept.Weights[i].A, loras[i].A, loras[i].A.Length);
-                    Array.Copy(kept.Weights[i].B, loras[i].B, loras[i].B.Length);
-                }
-                (trainAfter, evalAfter) = (kept.Train, kept.Eval);
-                log(new { kind = "best", step = kept.Step, evalLoss = bestEval, note = "the adapter is returned as it was at this step" });
-            }
-            double finalLoss = trainAfter.Average(c => c.Loss);
-            if (overPatch is not null)
-            {
-                // Over everything the run read (prefix, every step, every evaluation): an over-LoRA target the forward
-                // pass never reads is refused, never silently left out.
-                var unread = overPatch.Entries.Select(e => e.Key).Where(k => !read.Contains(k)).ToList();
-                if (unread.Count > 0)
-                    throw new MergeException("--over: the forward pass never reads " + string.Join(", ", unread) +
-                        ", so training cannot include that update (" + string.Join(", ", over!.Where(o => o.Targets.Any(t => unread.Contains(t.Key))).Select(o => o.Name)) + ")");
-            }
-            return new LoraTrainReport(loras, stepsRun, initialLoss, finalLoss, trainBefore, trainAfter, evalBefore, evalAfter, notes);
         }
-        finally
+        int stepsRun = Math.Min(step, options.Steps);
+        if (best is { } kept && kept.Step != stepsRun)
         {
-            rt.FfnAdapter = null;
-            rt.Weights.LoadTrace = null;
-            device?.Dispose();
-            session.Dispose();
+            for (int i = 0; i < loras.Count; i++)
+            {
+                Array.Copy(kept.Weights[i].A, loras[i].A, loras[i].A.Length);
+                Array.Copy(kept.Weights[i].B, loras[i].B, loras[i].B.Length);
+            }
+            (trainAfter, evalAfter) = (kept.Train, kept.Eval);
+            evaluatedNow = true;
+            log(new { kind = "best", step = kept.Step, evalLoss = bestEval, note = "the adapter is returned as it was at this step" });
         }
+        if (decodeKept && passes.DecodesMissesLater)
+        {
+            // What the kept evaluation's misses say instead, decoded with the factors that evaluation read (evaluated
+            // again first when a spike's undo left them otherwise).
+            if (!evaluatedNow)
+            {
+                trainAfter = passes.Evaluate(trainView, false, false);
+                evalAfter = passes.Evaluate(eval, true, false);
+            }
+            trainAfter = passes.DecodeMisses(trainView, trainAfter);
+            evalAfter = passes.DecodeMisses(eval, evalAfter);
+        }
+        double finalLoss = trainAfter.Average(c => c.Loss);
+        log(new { kind = "evaluations", passes = passes.Evaluations, decodes = passes.Decodes, seconds = sw.Elapsed.TotalSeconds });
+        return new LoraTrainReport(loras, stepsRun, initialLoss, finalLoss, trainBefore, trainAfter, evalBefore, evalAfter, notes);
     }
 
     /// <summary>The frozen LoRAs as serving composes them (<see cref="LoraAdapter.Compose"/>, each at weight 1,
@@ -675,17 +724,17 @@ public static partial class LoraTrainer
 
     /// <summary>For each LoRA layer, compares the gradient's prediction along a
     /// random direction with the exact central difference of the loss.</summary>
-    private static void GradCheck(GenericRuntime rt, ComponentOpPlan plan, IReadOnlyList<LoraExample> train,
-        List<Tensor2D> cache, int first, List<LoraLayer> loras, List<(float[] A, float[] B)> grads, int checks,
-        Random rng, Action apply, Action<object> log, DeviceForward? device = null)
+    /// <remarks>On a device engine the loss is the engine's own pass with the head at f32, so the central
+    /// difference is not rounded to a 16-bit head's precision.</remarks>
+    private static void GradCheck(Passes passes, IReadOnlyList<LoraExample> train, List<LoraLayer> loras,
+        List<(float[] A, float[] B)> grads, int checks, Random rng, Action<object> log)
     {
         int rowsTotal = train.Sum(e => e.Completion.Length);
         double TotalLoss()
         {
-            apply();
             double s = 0;
             for (int e = 0; e < train.Count; e++)
-                s += LossAndGrad(rt, plan, train[e], cache[e], first, loras, null, 1.0, device).Loss;
+                s += passes.LossAndGrad(false, e, train[e], null, 1.0).Loss;
             return s / rowsTotal;
         }
         for (int i = 0; i < loras.Count; i++)
@@ -721,7 +770,6 @@ public static partial class LoraTrainer
                     l.B[j] = saved[j] - (float)(h * dirB[j]);
                 double minus = TotalLoss();
                 Array.Copy(saved, l.B, saved.Length);
-                apply();
                 double measured = (plus - minus) / (2 * h);
                 log(new
                 {

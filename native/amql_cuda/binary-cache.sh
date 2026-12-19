@@ -27,7 +27,7 @@ if [ "${AMQL_CACHE:-1}" = "0" ] && [ "$action" != key ]; then echo "$tag AMQL_CA
 miss() { echo "$tag $1"; [ "$action" = fetch ] && exit 2; exit 0; }
 
 # Keep in step with the build lines (and $Sources in binary-cache.ps1).
-sources="amql_cuda.cu amql_depth.cu amql_engine.cu amql_graph.cu amql_hyper.cu amql_moe.cu amql_sparse.cu amql_train.cu amql_vision.cu amql_memory.cu amql_block_draft.cu amql_engine.h amql_gpu.h"
+sources="amql_cuda.cu amql_depth.cu amql_engine.cu amql_graph.cu amql_hyper.cu amql_moe.cu amql_sparse.cu amql_train.cu amql_vision.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu amql_engine.h amql_gpu.h"
 
 source_hash() {
     local f

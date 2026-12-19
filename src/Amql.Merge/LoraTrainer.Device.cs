@@ -5,14 +5,13 @@ namespace Amql.Merge;
 
 // ── The forward pass on the device engine (docs/dynamic-prefix-learning-adapters.md, "GPU training") ──────
 //
-// The managed forward pass (RunUpper) is exact but slow on a large model: attention and the recurrent mixers
-// run on the CPU. With LoraTrainOptions.DeviceForward the trainer reads each example through the engine a
-// server runs, with the LoRAs being trained loaded beside its weights (GpuEngine.LoadLora) and written over
-// in place after every step. The engine keeps, for the completion's rows, what the backward pass reads (each
+// The engine's forward pass with the backward pass on the host: the engine reads each example with the LoRAs
+// beside its weights (GpuEngine.LoadLora) and keeps, for the completion's rows, what the backward pass reads (each
 // LoRA layer's down-projection input, the FFN input its shared-expert gate reads, a gated residual's write
-// gates, and the residual before the final norm) and hands them back in one read
-// (GpuEngine.PrefillCapturing). The backward pass itself is unchanged: the same formulas over those values,
-// on the host. The loss the trainer reports is then the serving engine's own, at its precision.
+// gates, and the residual before the final norm), handed back in one read (GpuEngine.PrefillCapturing); the
+// host's HeadLossGrad and LoraGrads run over those values. The trainer's device mode no longer runs it (the
+// backward pass is on the device too: LoraTrainer.Lease.cs, GpuEngine.LoraGrad.cs); it stays as the reference
+// the device's backward pass is checked against, the same capture with the host's formulas.
 
 public static partial class LoraTrainer
 {
