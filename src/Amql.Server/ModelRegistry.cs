@@ -205,7 +205,7 @@ public sealed class ModelLease : IDisposable
 /// 30 s, with jitter; a refusal that waiting cannot heal at 30 s); a cluster that ends puts it back to
 /// waiting, and the retry forms it again without any request.</para>
 /// </summary>
-public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
+public sealed partial class ModelRegistry : IClusterHost, IAsyncDisposable
 {
     private readonly List<ServedModel> _models = new();
     private readonly IModelLoader _loader;
@@ -218,6 +218,7 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         _loader = loader;
         Backend = backend ?? ClusterBackends.Create();
         Keys = keys ?? new ClusterKeyRing();
+        _idleTimer = new Timer(_ => _ = ReleaseIdleAsync(), null, IdleCheck, IdleCheck);
     }
 
     public IClusterBackend Backend { get; }
@@ -844,6 +845,7 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
         lock (m.Sync)
         {
             m.InFlight--;
+            m.LastUsedUtc = DateTime.UtcNow;
             if (m.InFlight == 0)
             {
                 m.Drained?.TrySetResult();
@@ -1398,6 +1400,7 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
     {
         SaveState();
         _disposing = true;
+        _idleTimer.Dispose();
         foreach (var m in Models)
         {
             lock (m.Sync)

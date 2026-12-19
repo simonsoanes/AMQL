@@ -127,12 +127,13 @@ public sealed class ResponseStore
 /// <item><c>POST /v1/decisions</c>, <c>/v1/systemone</c> — TypeSafe / OpenJEV decisions (Von);
 /// <c>POST /api/v1/decisions</c> — the same in jevai.org's <c>{ code, message, data }</c> envelope.</item>
 /// <item><c>POST /v1/embeddings</c> — OpenAI embeddings (embedding containers).</item>
+/// <item><c>POST /v1/audio/transcriptions</c> — OpenAI speech to text (containers with an audio encoder that say transcripts).</item>
 /// <item><c>POST /v1/chat/completions</c>, <c>POST /v1/responses</c> — OpenAI chat and
 /// Responses, streaming or not (generative decoders with a chat template).</item>
 /// <item><c>GET /v1/models</c>, <c>GET /health</c>.</item>
 /// </list>
 /// </summary>
-public static class ServerApp
+public static partial class ServerApp
 {
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -300,6 +301,7 @@ public static class ServerApp
         app.MapPost("/api/v1/decisions", (Delegate)((HttpContext ctx) => Decisions(ctx, models, envelope: true)));
         app.MapPost("/v1/embeddings", (Delegate)((HttpContext ctx) => Embeddings(ctx, models)));
         app.MapPost("/v1/classify", (Delegate)((HttpContext ctx) => Classify(ctx, models)));
+        app.MapPost("/v1/audio/transcriptions", (Delegate)((HttpContext ctx) => Transcriptions(ctx, models)));
         app.MapPost("/v1/chat/completions", (HttpContext ctx) => ChatCompletions(ctx, models, settings));
         var responses = new ResponseStore();
         app.MapPost("/v1/responses", (HttpContext ctx) => Responses(ctx, models, settings, responses));
@@ -507,6 +509,14 @@ public static class ServerApp
         if (c.HasFlag(Capability.Classification))
         {
             yield return "classification";
+        }
+        if (c.HasFlag(Capability.Transcription))
+        {
+            yield return "transcription";
+        }
+        if (c.HasFlag(Capability.Speech))
+        {
+            yield return "speech";
         }
     }
 

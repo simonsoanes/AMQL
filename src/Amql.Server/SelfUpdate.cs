@@ -70,7 +70,9 @@ internal static class SelfUpdate
         path.StartsWith("/v1/systemone", StringComparison.Ordinal) ||
         path.StartsWith("/api/v1/decisions", StringComparison.Ordinal) ||
         path.StartsWith("/v1/embeddings", StringComparison.Ordinal) ||
-        path.StartsWith("/v1/classify", StringComparison.Ordinal);
+        path.StartsWith("/v1/classify", StringComparison.Ordinal) ||
+        path.StartsWith("/v1/audio/", StringComparison.Ordinal) ||
+        path.StartsWith("/v1/realtime", StringComparison.Ordinal);
 
     /// <summary>Counts an inference request for the drain to wait on (the request middleware).</summary>
     public static void EnterInference() => Interlocked.Increment(ref _inference);

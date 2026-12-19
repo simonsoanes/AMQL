@@ -20,6 +20,8 @@ public enum Capability
     Chat = 2,
     Embeddings = 4,
     Classification = 8,
+    Transcription = 16,
+    Speech = 32,
 }
 
 /// <summary>
@@ -34,7 +36,7 @@ public sealed partial class ModelHost : IDisposable
 
     public string Id { get; }
     public string Path { get; }
-    public Capability Capabilities { get; }
+    public Capability Capabilities { get; private set; }
     public long Created { get; }
     public SemaphoreSlim Gate { get; }
 
@@ -234,6 +236,7 @@ public sealed partial class ModelHost : IDisposable
         Defaults = defaults;
         _loadedAdapterNames = loaded.Generator is null ? Array.Empty<string>() : adapterNames;
         _loras = loaded._loras;
+        Recognizer = loaded.Recognizer;
     }
 
     private static ModelHost LoadEngines(string id, string path, IReadOnlyList<string>? adapters, ContextExtension? context,
@@ -386,6 +389,10 @@ public sealed partial class ModelHost : IDisposable
                 notes.Add($"chat template not rendered by this build: {e.Message}");
                 return new ModelHost(id, path, container, store, null, null, null, null, notes);
             }
+            if (LoadRecognizer(id, path, container, store, plan, tokenizer, template, Session, sessions is not null, notes) is { } recognizer)
+            {
+                return recognizer;
+            }
             // A generative decision model (Tev1): the same engine a chat model
             // runs on, but only the decisions endpoint serves it — each
             // question is one greedy pass scored over the option letters.
@@ -452,6 +459,7 @@ public sealed partial class ModelHost : IDisposable
     {
         Generator?.Warm();
         Embedder?.Warm();
+        Recognizer?.Warm();
     }
 
     /// <summary>Whether <see cref="Dispose"/> has run: the engines are gone.</summary>
@@ -553,6 +561,7 @@ public sealed partial class ModelHost : IDisposable
         Free(() => _dynamic?.Dispose());
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());
+        Free(() => Recognizer?.Dispose());
         Free(() => (Decisions as IDisposable)?.Dispose());
         if (Generator?.Live is { } live)
         {

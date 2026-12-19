@@ -79,7 +79,7 @@ namespace Amql.Manager
             Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower) },
         };
 
-        private static readonly string[] Forwarded = { "chat/completions", "completions", "responses", "embeddings", "decisions" };
+        private static readonly string[] Forwarded = { "chat/completions", "completions", "responses", "embeddings", "decisions", "audio/transcriptions", "audio/speech" };
 
         /// <summary>Set on a request authorised by one instance's own key.</summary>
         private const string InstanceKey = "amql.instance";
@@ -325,16 +325,28 @@ namespace Amql.Manager
             using var buffer = new MemoryStream();
             await ctx.Request.Body.CopyToAsync(buffer, ctx.RequestAborted);
             string? model = null;
-            try
+            string contentType = ctx.Request.ContentType ?? "application/json";
+            if (ctx.Request.HasFormContentType)
             {
-                using var doc = JsonDocument.Parse(buffer.ToArray());
-                if (doc.RootElement.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String)
-                {
-                    model = m.GetString();
-                }
+                // A multipart request (an audio upload) names its model in a form field.
+                buffer.Position = 0;
+                ctx.Request.Body = buffer;
+                var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+                model = form.TryGetValue("model", out var named) && named.Count > 0 && !string.IsNullOrEmpty(named[0]) ? named[0] : null;
             }
-            catch (JsonException)
+            else
             {
+                try
+                {
+                    using var doc = JsonDocument.Parse(buffer.ToArray());
+                    if (doc.RootElement.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String)
+                    {
+                        model = m.GetString();
+                    }
+                }
+                catch (JsonException)
+                {
+                }
             }
             var keyed = ctx.Items[InstanceKey] as ModelInstance;
             var instance = model is null ? keyed ?? (pool.All.Count == 1 ? pool.All.First() : null) : pool.Resolve(model);
@@ -371,7 +383,7 @@ namespace Amql.Manager
             {
                 Content = new ByteArrayContent(buffer.ToArray()),
             };
-            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
             ctx.Response.StatusCode = (int)response.StatusCode;
             foreach (var h in response.Content.Headers.Concat(response.Headers))

@@ -133,3 +133,21 @@ Set: the 73 clips of `hf-internal-testing/librispeech_asr_dummy` (LibriSpeech cl
 The tiny-model goldens (`fixtures/audio-lm-tiny`, from the reference classes on random weights) match on the CPU (encoder rows within 2e-3, logits with audio rows within 5e-3) and on CUDA (projected rows within 1% relative, logits after the prompt within 1%); the log-mel features match the reference extractor within 2e-4 on both.
 
 Since the tokens are identical, every word error is the model's own, not AMQL's; most are proper names in the story clips. The encoder is the larger share of the latency and is not tuned yet: one attention call per 104-row window and positions added from the host.
+
+### Transcription endpoint (milestone 3), RTX 5090, 2026-12-19
+
+`amql-server --model asr=<container> --gpu-memory 6`, requests from Python on the same machine, after one warm-up request.
+
+| Check | Result |
+|---|---|
+| Same transcript as `amql-cli transcribe` | 73 of 73 clips |
+| 5-second utterance (15 clips of 4.5–5.5 s), whole response | 75–111 ms |
+| Same, `stream=true`: first `transcript.text.delta` | 48–84 ms |
+| Unload, then a request | 1.8 GiB of device memory freed; the next request loads it again (1.3 s, of which the transcription 76 ms) |
+
+As built, and where it adds to the shapes above:
+- A container whose audio encoder's facts say how a reply holds its transcript is served as a speech recogniser: capability `transcription` in `/v1/models`, no chat surface (its chat template has no place for the user's text). It runs on the CUDA engine only.
+- `json` answers `{"text", "usage": {"type": "duration", "seconds"}}`; `verbose_json` adds `task`, `language` (lower case), `duration` and one segment for the whole clip; `text` is the bare transcript. `temperature` other than 0 is refused (transcripts are said greedily). Clips up to 20 minutes are taken. An unknown `language` is a 400 naming it.
+- Idle release on a server without the manager: a model entry's `"idle_minutes"` (in `--config` or `PUT /v1/models/{id}`) unloads it after that long without a request; the next request loads it again. Under the manager its existing `idle_minutes` and `start_on_demand` do the same, and `/v1/audio/transcriptions` and `/v1/audio/speech` are now forwarded (multipart bodies keep their content type).
+- `/v1/audio/` and `/v1/realtime` count as inference paths for the self-update drain.
+- Studio: the playground has a Speech tab that transcribes a WAV or FLAC file with the selected model, the text streaming in. Recording from a microphone is not there yet.

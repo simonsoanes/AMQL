@@ -31,6 +31,10 @@ public sealed record ConfiguredModel(string Id, string Path, IReadOnlyList<strin
     /// <summary><see cref="Adapters"/> is the whole list (<c>"adapters_exact"</c>, written once adapters were changed
     /// while it served): <c>--adapter</c>'s are not added to it.</summary>
     public bool ExactAdapters { get; init; }
+
+    /// <summary>Unloaded after this many minutes without a request (<c>"idle_minutes"</c>), and loaded again by the
+    /// next one; null or 0 keeps it loaded.</summary>
+    public double? IdleMinutes { get; init; }
 }
 
 /// <summary>A model's distribution: the other nodes, what each gives it, the context to plan for, and the
@@ -200,7 +204,7 @@ public static class ServerConfig
     {
         "id", "path", "adapters", "think", "max_tokens", "temperature", "top_p", "top_k", "ngram_packs", "format", "kv_dir",
         "max_context", "rope_extend", "thinking_budget", "cluster", "loras", "adapters_exact", "dynamic_adapters",
-        "dynamic_candidates", "dynamic_collect_after",
+        "dynamic_candidates", "dynamic_collect_after", "idle_minutes",
     };
 
     /// <summary>A model's settings as a <c>--config</c> entry (absolute paths), which <see cref="ParseModel"/> reads
@@ -235,6 +239,7 @@ public static class ServerConfig
         if (d.NGramPacks is { } packs) o["ngram_packs"] = new JsonArray(packs.Select(p => (JsonNode?)p).ToArray());
         if (spec.Format is { } f) o["format"] = f;
         if (spec.KvDir is { } kv) o["kv_dir"] = Path.GetFullPath(kv);
+        if (spec.IdleMinutes is { } idle) o["idle_minutes"] = idle;
         if (spec.Context is { } ctx)
         {
             o["max_context"] = ctx.Length.ToString(CultureInfo.InvariantCulture);
@@ -393,6 +398,9 @@ public static class ServerConfig
             Distribution = distribution,
             Loras = loras,
             ExactAdapters = exact,
+            IdleMinutes = m.TryGetProperty("idle_minutes", out var idle) && idle.ValueKind == JsonValueKind.Number
+                ? idle.GetDouble() >= 0 ? idle.GetDouble() : throw new InvalidDataException($"{where}: idle_minutes is 0 or more")
+                : null,
         };
     }
 }

@@ -199,6 +199,14 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
             return (response.StatusCode, text.Length == 0 ? new JsonObject() : JsonNode.Parse(text)!.AsObject());
         }
 
+        /// <summary>Posts a file to /v1/audio/transcriptions as a multipart form.</summary>
+        public async Task<HttpStatusCode> Upload(byte[] file, string model)
+        {
+            using var form = new MultipartFormDataContent { { new ByteArrayContent(file), "file", "clip.wav" }, { new StringContent(model), "model" } };
+            using var response = await Client.PostAsync("/v1/audio/transcriptions", form);
+            return response.StatusCode;
+        }
+
         public async Task<string> State(string id) => (await Send(HttpMethod.Get, $"/v1/models/{id}")).Body["state"]!.GetValue<string>();
     }
 
@@ -254,6 +262,53 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         Assert.True(loader.Hosts.All(h => h.Disposed));
         Assert.Equal(HttpStatusCode.NotFound, (await s.Send(HttpMethod.Get, "/v1/models/emb")).Status);
         Assert.Equal(HttpStatusCode.NotFound, (await s.Send(HttpMethod.Post, "/v1/embeddings", Embed)).Status);
+    }
+
+    [Fact]
+    public async Task A_Model_With_Idle_Minutes_Is_Unloaded_After_Them_And_Loaded_Again_By_The_Next_Request()
+    {
+        var loader = new CountingLoader();
+        var registry = new ModelRegistry(loader);
+        await using var s = await Start(registry);
+        await s.Send(HttpMethod.Put, "/v1/models/emb", Put(_c.Emb, """, "idle_minutes": 5"""));
+        await s.Send(HttpMethod.Put, "/v1/models/lm", Put(_c.Lm, """, "load": true"""));
+        Assert.Equal(HttpStatusCode.OK, (await s.Send(HttpMethod.Post, "/v1/embeddings", Embed)).Status);
+        Assert.Equal(2, loader.Loads);
+
+        Assert.Empty(await registry.ReleaseIdleAsync(DateTime.UtcNow.AddMinutes(4)));
+        Assert.Equal(["emb"], await registry.ReleaseIdleAsync(DateTime.UtcNow.AddMinutes(6)));
+        Assert.Equal("unloaded", await s.State("emb"));
+        Assert.Equal("loaded", await s.State("lm"));   // no idle_minutes: kept
+        Assert.True(loader.Hosts.First(h => h.Embedder is not null).Disposed);
+
+        Assert.Equal(HttpStatusCode.OK, (await s.Send(HttpMethod.Post, "/v1/embeddings", Embed)).Status);
+        Assert.Equal(3, loader.Loads);
+    }
+
+    [Fact]
+    public void Idle_Minutes_Are_Read_From_And_Written_To_A_Model_Entry()
+    {
+        using var doc = JsonDocument.Parse("""{"id": "asr", "path": "x", "idle_minutes": 2.5}""");
+        var spec = ServerConfig.ParseModel(doc.RootElement, "test", Directory.GetCurrentDirectory(), null);
+        Assert.Equal(2.5, spec.IdleMinutes);
+        Assert.Equal(2.5, ServerConfig.ToJson(spec, out _)["idle_minutes"]!.GetValue<double>());
+        using var bad = JsonDocument.Parse("""{"id": "asr", "path": "x", "idle_minutes": -1}""");
+        Assert.Throws<InvalidDataException>(() => ServerConfig.ParseModel(bad.RootElement, "test", Directory.GetCurrentDirectory(), null));
+    }
+
+    [Fact]
+    public async Task Transcription_Is_Refused_Clearly_When_No_Model_Serves_It()
+    {
+        await using var s = await Start(new ModelRegistry(new CountingLoader()));
+        await s.Send(HttpMethod.Put, "/v1/models/emb", Put(_c.Emb, """, "load": true"""));
+        // Not multipart.
+        var (status, body) = await s.Send(HttpMethod.Post, "/v1/audio/transcriptions", """{"model":"emb"}""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("file", body["error"]!["param"]!.GetValue<string>());
+        // A model that does not transcribe, and an unreadable file.
+        var wav = Amql.Inference.Audio.AudioFile.WriteWav(new float[1600], 16000, 1);
+        Assert.Equal(HttpStatusCode.BadRequest, await s.Upload(wav, "emb"));
+        Assert.Equal(HttpStatusCode.BadRequest, await s.Upload("not audio"u8.ToArray(), "emb"));
     }
 
     [Fact]
