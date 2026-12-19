@@ -106,10 +106,10 @@ public class AudioFileTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Ogg_opus_is_named()
+    public void Ogg_vorbis_is_named()
     {
-        var file = "OggS"u8.ToArray().Concat(new byte[24]).Concat("OpusHead"u8.ToArray()).ToArray();
-        Assert.Contains("Ogg Opus", Assert.Throws<AudioException>(() => AudioFile.Read(file)).Message);
+        var file = "OggS"u8.ToArray().Concat(new byte[24]).Concat("\u0001vorbis"u8.ToArray()).ToArray();
+        Assert.Contains("Ogg Vorbis", Assert.Throws<AudioException>(() => AudioFile.Read(file)).Message);
     }
 
     [Fact]
