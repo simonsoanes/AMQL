@@ -221,7 +221,8 @@ public static class Provisioning
 
     /// <summary>What provisioning gives the start: the server flags the manifest carries and a <c>--config</c> file
     /// of its models, at their local paths.</summary>
-    public sealed record Provisioned(IReadOnlyList<string> ServerArgs, string ConfigFile, int Models);
+    /// <param name="NotWanted">The models the manifest marks <c>"wanted": false</c>: listed, not loaded at start.</param>
+    public sealed record Provisioned(IReadOnlyList<string> ServerArgs, string ConfigFile, int Models, IReadOnlyList<string> NotWanted);
 
     /// <summary>
     /// Reads the manifest at <paramref name="source"/> (a URL or folder holding <see cref="ManifestName"/>, or the
@@ -286,9 +287,15 @@ public static class Provisioning
 
         // The models as a --config file in the folder: their paths are relative to it, as written.
         var models = new JsonArray();
+        var notWanted = new List<string>();
         foreach (var m in root["models"] as JsonArray ?? [])
         {
             var o = (JsonObject)m!.DeepClone();
+            if (o["wanted"]?.GetValue<bool>() == false)
+            {
+                // A model's id, as --config gives it: its "id", else its folder's name.
+                notWanted.Add(o["id"]?.GetValue<string>() ?? Path.GetFileName(o["path"]!.GetValue<string>()));
+            }
             o.Remove("wanted");
             SafeRelative(o["path"]?.GetValue<string>());
             models.Add(o);
@@ -300,7 +307,7 @@ public static class Provisioning
         {
             throw new InvalidDataException($"the manifest's server_args may not set {refused}");
         }
-        return new Provisioned(serverArgs, config, models.Count);
+        return new Provisioned(serverArgs, config, models.Count, notWanted);
     }
 
     /// <summary>Downloads to <c>.part</c> beside the target, resuming one already there, a few tries over.</summary>

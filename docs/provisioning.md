@@ -58,7 +58,8 @@ The server reads the manifest, brings each file into the provisioning folder (de
 `./provisioned`) by the same rule as a backup (missing, a different size, or older), resumes a broken download with a
 range request, tries each file up to five times, and sets each file's date to the manifest's. It then writes
 `amql-provisioned-config.json` there and starts as if given `<server_args> --config amql-provisioned-config.json
-<your flags>`: your own flags come later, so they win. A restart with the folder kept fetches only what changed.
+<your flags>`: your own flags come later, so they win. Models marked `"wanted": false` (unloaded on the backed-up
+server) are listed but not loaded; `POST /v1/models/{id}/load` loads one. With `--state`, the state file's record wins. A restart with the folder kept fetches only what changed.
 
 A failure (unreachable, 401, bad manifest) stops the start with exit code 2.
 

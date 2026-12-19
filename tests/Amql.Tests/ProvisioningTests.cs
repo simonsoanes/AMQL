@@ -44,6 +44,9 @@ public sealed class ProvisioningTests : IDisposable
 
         var got = await Provisioning.ProvisionAsync(At("bk"), null, At("node"), _ => { });
         Assert.Equal(["--kv-format", "nvfp4"], got.ServerArgs);
+        Assert.Empty(got.NotWanted);
+        Provisioning.Backup([(spec, false)], [], At("bk"));
+        Assert.Equal(["m1"], (await Provisioning.ProvisionAsync(At("bk"), null, At("node"), _ => { })).NotWanted);
         var models = ServerConfig.Read(got.ConfigFile);
         Assert.Equal("m1", Assert.Single(models).Id);
         Assert.Equal(Path.GetFullPath(At("node", "m1")), models[0].Path);

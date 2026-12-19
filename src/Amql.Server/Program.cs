@@ -15,6 +15,8 @@ string[] startArgs = args;
 string? provisionFrom = Environment.GetEnvironmentVariable("AMQL_PROVISION_URL") is { Length: > 0 } pu ? pu : null;
 string? provisionKey = Environment.GetEnvironmentVariable("AMQL_PROVISION_KEY") is { Length: > 0 } pk ? pk : null;
 string? provisionDir = Environment.GetEnvironmentVariable("AMQL_PROVISION_DIR") is { Length: > 0 } pd ? pd : null;
+// Models the manifest lists but marks not wanted: listed at start, not loaded (the state file's word wins).
+var provisionedNotWanted = new HashSet<string>(StringComparer.Ordinal);
 string? provisionServe = Environment.GetEnvironmentVariable("AMQL_PROVISION_SERVE") is { Length: > 0 } ps ? ps : null;
 {
     var rest = new List<string>();
@@ -41,6 +43,7 @@ string? provisionServe = Environment.GetEnvironmentVariable("AMQL_PROVISION_SERV
                 line => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {line}"));
             Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} provision: {got.Models} models, flags: {string.Join(' ', got.ServerArgs)}");
             rest = [.. got.ServerArgs, "--config", got.ConfigFile, .. rest];
+            provisionedNotWanted.UnionWith(got.NotWanted);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or JsonException or
                                        UnauthorizedAccessException or FormatException or InvalidOperationException)
@@ -122,6 +125,11 @@ string? ContrastOption(string name, string value)
     {
         return e.Message;
     }
+}
+// --cpu before any other flag: some (--kv-format, …) look at the GPU as they are read, and --cpu must come first.
+if (args.Contains("--cpu"))
+{
+    Amql.Inference.CudaShim.ForceDisable();
 }
 for (int i = 0; i < args.Length; i++)
 {
@@ -222,8 +230,7 @@ for (int i = 0; i < args.Length; i++)
             break;
         }
         case "--cpu":
-            Amql.Inference.CudaShim.ForceDisable();
-            break;
+            break;   // taken before the loop
         case "--gpu-device":
             // nvidia, amd, or an id from amql-cli gpus (amd:1); fails the start rather than fall back
             Amql.Inference.GpuRuntime.Requested = Next();
@@ -945,7 +952,7 @@ foreach (var spec in containers)
     {
         registry.Respec(served, changed);
     }
-    startOrder.Add((served, entry?.Spec is null, entry?.Wanted ?? true));
+    startOrder.Add((served, entry?.Spec is null, entry?.Wanted ?? !provisionedNotWanted.Contains(spec.Id)));
 }
 foreach (var entry in state?.Models ?? [])
 {
@@ -969,7 +976,9 @@ foreach (var (served, fromStart, load) in startOrder)
 {
     if (!load)
     {
-        Console.WriteLine($"  {served.Id}: listed, not loaded (unloaded at run time before the last stop)");
+        Console.WriteLine(provisionedNotWanted.Contains(served.Id)
+            ? $"  {served.Id}: listed, not loaded (not wanted in the provisioning manifest; POST /v1/models/{served.Id}/load)"
+            : $"  {served.Id}: listed, not loaded (unloaded at run time before the last stop)");
         continue;
     }
     try
