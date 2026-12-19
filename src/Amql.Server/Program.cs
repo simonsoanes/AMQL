@@ -990,7 +990,8 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
 });
 if (dynamicAdapters.Mode != DynamicAdapterMode.Off)
 {
-    Console.WriteLine($"dynamic:   adapters {DynamicAdapterHost.ModeName(dynamicAdapters.Mode)}; candidates (request and reply text) kept on disk, " +
+    Console.WriteLine($"dynamic:   adapters {DynamicAdapterHost.ModeName(dynamicAdapters.Mode)}; " +
+                      (dynamicAdapters.Candidates == Amql.Inference.DynamicAdapters.DynamicCandidateStorage.Memory ? "request and reply text in memory only, " : "request and reply text kept on disk, ") +
                       $"up to {dynamicAdapters.CandidateBytes >> 20} MiB per model; control fraction {dynamicAdapters.Control:0.###}" +
                       (dynamicAdapters.Mode == DynamicAdapterMode.Auto ? $"; a prefix is baked again after {dynamicAdapters.BakeAfter} new candidates" : ""));
 }

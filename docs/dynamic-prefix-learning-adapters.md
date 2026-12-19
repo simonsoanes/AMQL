@@ -495,6 +495,17 @@ dynamic-adapters/
   candidates/<prefix>/<scenario>/       scenario.json + <time>-<seq>.jsonl segments, one request a line
 ```
 
+That is the store with `--dynamic-candidates disk`, which offline bakes use. A server
+keeps candidates in memory by default and writes no text a client sent or the model
+replied: `candidates/` does not exist, `counts/<prefix>.json` holds the prefix's hash,
+its count and its scenarios' hashes and counts, and a version's record names its tools
+by hash. A prefix is only a hash and a count until it has been seen
+`--dynamic-collect-after` times (20). From then its system prompt, tools and requests
+are held in memory: a request for `--dynamic-candidate-minutes` (30), and all of a
+prefix's text until it has not arrived for `--dynamic-prefix-minutes` (10), when it
+goes back to its counts. A bake reads what is held. `docs/server.md` has the detail
+under "What is kept, and where". An adapter's weights are trained on those requests.
+
 A prefix is the hash of the system prompt and the tools (canonical JSON, sorted by
 name). A scenario is the prefix plus the tools called and the names and types of
 their arguments, not their values. A candidate holds the request's messages, the
@@ -642,6 +653,13 @@ What it costs and what is not shown:
 | restart to serve | ~50 s | none | none |
 | total | 2 h 7 min | 6 min 33 s | 2 min 22 s |
 
+Keeping the output of the layers below the lowest LoRA layer for the run (36 of 40
+here) made the same bake 1 min 22 s: training 50 s (a step 1.41 s -> 0.62 s once an
+example's rows are kept), evaluation 31 s, with the same losses, stop and gate. It
+kept 894 MiB (511 on the device, the rest in host memory); device memory peaked at
+30.8 of 32.6 GB with requests running. The estimate had been ten times less forward
+work; the step is 2.3 times faster because the loss and backward work remain.
+
 The last column is an idle server; the middle one had requests running for half of
 it. The last bake stopped itself at step 70 of up to 120, when the held-out head
 passed the gate by the margin (95% right scenario, tail 5 of 5). Activated by the
@@ -657,13 +675,28 @@ which is batch composition and not the bake. Throughput during a bake at the def
 share: 2.29 -> 1.84 requests a second one at a time, 3.50 -> 3.21 two at a time; the
 bake then takes about twice as long.
 
-Not done or not shown: the layers below the lowest LoRA layer are still re-run every
-pass (keeping their output for the run would cut a pass by about ten times, an
-estimate); examples are one a pass; with a quantised KV cache and a recurrent mixer
-the pass after a reused prefix differs measurably from the whole pass on the tiny
-fixture (loss 3e-2), as serving's own reuse does; peers were tested as three servers
-in one process on the tiny fixture, not across machines; auto mode was tested on the
-tiny fixture only.
+Auto mode on this model, candidates in memory: 750 requests at four at a time, the
+server started a bake by itself at 200 held candidates, passed the gate (held-out
+head 37% -> 95% exact, tail 3 of 3) and served the version with no call from outside;
+the store then held the registry, one counts file and the adapter, and none of them
+contains a tool name or request text. That bake took 6 min 50 s: it ran beside the
+requests, and the server's default batch is every example a step where the runs above
+used 24. Served afterwards: 96 of 96 adapted, 93 right tool, 82 exact, against 90 to
+92 exact for the version baked from 400 candidates, so 200 is a low trigger for this
+workload.
+
+Not done or not shown: examples are one a pass; with a quantised KV cache and a
+recurrent mixer the pass after a reused prefix differs measurably from the whole pass
+on the tiny fixture (loss 3e-2), as serving's own reuse does; peers were tested as
+three servers in one process on the tiny fixture, not across machines; a real attached
+drafter with the kept lower layers is untested.
+
+Next stage, not started: training that changes any weight or embedding, from an empty
+model too, in the serving process on the loaded weights. Today that is `amql-cli
+train` in its own process with its own copy. Sharing the engine needs the trained
+tensors kept beside the served ones until an explicit switch, as ready and activate do
+for an adapter; the kept lower layers do not apply once a lower weight can change, and
+the trainer already refuses them then.
 
 ## Reproducing the groundwork
 
