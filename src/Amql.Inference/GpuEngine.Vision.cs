@@ -319,7 +319,38 @@ public sealed partial class GpuEngine
         {
             return;
         }
-        if (!ReferenceEquals(seq.RopeImages, seq.Images))
+        PrepareRopeAxes(seq);
+        if (seq.RopeAxes != IntPtr.Zero && at < seq.RopeAxesRows)
+        {
+            if (_ropePairAxisDevice == IntPtr.Zero)
+            {
+                _ropePairAxisDevice = Alloc(_ropePairAxis.Length);
+                Upload(_ropePairAxisDevice, _ropePairAxis);
+            }
+            Check(Native.amqe_rope_axes(_engine, seq.RopeAxes, _ropePairAxisDevice, 0, seq.RopeAxesRows), "rope axes");
+        }
+        else
+        {
+            Check(Native.amqe_rope_axes(_engine, IntPtr.Zero, IntPtr.Zero, 0, 0), "rope axes");
+        }
+    }
+
+    /// <summary>Rebuilds a sequence's axis table when its images changed. It synchronises, allocates
+    /// and uploads, none of which a stream may do while it is being captured into a graph, so the
+    /// captured decode step calls this first (status 900, cudaErrorStreamCaptureUnsupported, was
+    /// "rope axes failed" on the first decode after a sequence's image list was replaced).
+    /// Returns whether the table changed, which makes any graph that baked the old one stale.</summary>
+    private bool PrepareRopeAxes(GpuSequence seq)
+    {
+        if (_ropePairAxis is null || ReferenceEquals(seq.RopeImages, seq.Images))
+        {
+            return false;
+        }
+        if (_ropePairAxisDevice == IntPtr.Zero)
+        {
+            _ropePairAxisDevice = Alloc(_ropePairAxis.Length);
+            Upload(_ropePairAxisDevice, _ropePairAxis);
+        }
         {
             seq.RopeImages = seq.Images;
             if (seq.RopeAxes != IntPtr.Zero)
@@ -348,18 +379,6 @@ public sealed partial class GpuEngine
                 }
             }
         }
-        if (seq.RopeAxes != IntPtr.Zero && at < seq.RopeAxesRows)
-        {
-            if (_ropePairAxisDevice == IntPtr.Zero)
-            {
-                _ropePairAxisDevice = Alloc(_ropePairAxis.Length);
-                Upload(_ropePairAxisDevice, _ropePairAxis);
-            }
-            Check(Native.amqe_rope_axes(_engine, seq.RopeAxes, _ropePairAxisDevice, 0, seq.RopeAxesRows), "rope axes");
-        }
-        else
-        {
-            Check(Native.amqe_rope_axes(_engine, IntPtr.Zero, IntPtr.Zero, 0, 0), "rope axes");
-        }
+        return true;
     }
 }

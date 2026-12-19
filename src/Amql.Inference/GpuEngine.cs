@@ -2716,6 +2716,15 @@ public sealed partial class GpuEngine : IDisposable
         {
             _graphReady = false;
         }
+        // Outside any capture: a changed image list rebuilds its axis table here (it syncs and
+        // allocates), and a graph captured with the old table's address must not be replayed.
+        foreach (var seq in batch)
+        {
+            if (PrepareRopeAxes(seq))
+            {
+                _graphReady = false;
+            }
+        }
         for (int i = 0; i < b; i++)
         {
             Marshal.WriteInt32(_hostToken, i * 4, tokens[i]);
