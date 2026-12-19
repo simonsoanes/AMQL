@@ -1817,7 +1817,7 @@ It is off by default, and the adapters people maintain (`adapters`, `loras`, the
 | `--dynamic-candidate-minutes M` | 30 | in memory, how long a candidate is kept after it was recorded |
 | `--dynamic-prefix-minutes M` | 10 | in memory, how long a prefix's text and candidates are kept after its last request |
 | `--dynamic-candidates-mb N` | 256 | the most a model's candidates may take, in memory or on disk |
-| `--dynamic-control F` | 0.05 | the fraction of requests on a prefix with an active version served without it, as a control |
+| `--dynamic-control F` | 0.05 | the control fraction for an active prefix, by session when available |
 | `--dynamic-bake-after N` | 200 | in `auto` mode, the candidates a prefix records (and in memory holds) between two bakes the server starts by itself |
 | `--dynamic-bake-share F` | 0.2 | the most of the device's time a bake on the server takes while requests are running or waiting (above 0, at most 1); idle, it runs back to back |
 
@@ -1854,8 +1854,10 @@ sentence of their description (at most 160 characters); every other tool is rend
 the request keeps the full tools: the call grammar, the check of a call against its schema, the agent rules and the
 reading of the reply. The answer says so: `usage.prompt_tokens_details.dynamic_saved_tokens` (the prompt tokens the
 full schemas would have added) and a top-level `dynamic_adapter: {prefix, version}`, in a non-streamed answer and in
-a stream's usage chunk. `--dynamic-control` of the requests on such a prefix are served without it, and recorded
-as controls, so the bake can compare.
+a stream's usage chunk. For both Chat Completions and Responses, `--dynamic-control` selects a
+control group served without the adapter. With `X-Session-Affinity`, the same session and prefix
+stay in the same cohort across replicas and adapter promotions. The fraction applies to sessions,
+so the fraction of requests can differ. Missing or blank headers retain per-request sampling.
 
 The LoRA runs on the reply's own sequence beside the weights (the weights are not changed): replies in the same
 batch run their own adapters or none. A sequence that ran a LoRA is kept for the same prefix and version only:

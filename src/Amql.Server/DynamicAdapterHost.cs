@@ -556,7 +556,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
     /// as the template renders them.
     /// </summary>
     internal DynamicTurn Plan(IReadOnlyList<ChatMessage> messages, IReadOnlyList<JsonElement> tools, bool thinking,
-        IReadOnlyDictionary<string, JsonElement> variables, int stopStrings)
+        IReadOnlyDictionary<string, JsonElement> variables, int stopStrings, string? affinity = null)
     {
         if (Environment.TickCount64 - Interlocked.Read(ref _lastRefresh) > RefreshEvery.TotalMilliseconds)
         {
@@ -579,7 +579,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
         bool control = false;
         if (ServingRefusal is null && _active.TryGetValue(prefix.Hash, out var loaded))
         {
-            if (Control > 0 && Random.Shared.NextDouble() < Control)
+            if (IsControl(Control, prefix.Hash, affinity))
             {
                 control = true;
                 Interlocked.Increment(ref _controls);
@@ -593,6 +593,18 @@ public sealed partial class DynamicAdapterHost : IDisposable
             }
         }
         return new DynamicTurn(this, prefix, toolArray, messages.ToList(), thinking, variables, adapter, renderTools, control, stopStrings, collect);
+    }
+
+    // Stable across replicas, restarts and promotions of the same prefix. No session identifier is retained.
+    internal static bool IsControl(double fraction, string prefix, string? affinity)
+    {
+        if (fraction <= 0) return false;
+        if (fraction >= 1) return true;
+        if (string.IsNullOrWhiteSpace(affinity)) return Random.Shared.NextDouble() < fraction;
+        byte[] digest = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes($"amql-control-v1\n{prefix}\n{affinity.Trim()}"));
+        ulong bucket = System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(digest) >> 11;
+        return bucket < fraction * (1UL << 53);
     }
 
     internal void Recorded(DynamicPrefix prefix, DynamicCandidate candidate)
