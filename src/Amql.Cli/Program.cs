@@ -315,6 +315,7 @@ internal static partial class Program
                 "train-block" => TrainBlock(args[1..]),
                 "bake-patch" => BakePatch(args[1..]),
                 "lora-train" => LoraTrain(args[1..]),
+                "dynamic-adapters" => DynamicAdaptersCommand(args[1..]),
                 "train" => Train(args[1..]),
                 "tool-trace" => ToolTrace(args[1..]),
                 "kv-probe" => KvProbe(args[1..]),
@@ -387,7 +388,7 @@ internal static partial class Program
     private static readonly HashSet<string> Builders = new(StringComparer.Ordinal)
     {
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
-        "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "convert-to-classifier",
+        "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "dynamic-adapters", "convert-to-classifier",
         "convert-to-embedding", "export-onnx", "create-model", "strip", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
     };
     private static System.Threading.Timer? _watchdog;
@@ -3452,6 +3453,15 @@ internal static partial class Program
                               [--over <lora-dir>[,<lora-dir>…]: train a further delta over these LoRAs, frozen at weight 1 and merged as the server merges them]
                               (each --layers layer's dense FFN down-projection, or its routed FFN's shared expert's; default the last layer)
                               [--weights f32|stored: the frozen weights resident in f32, or as stored (lean); by default f32 when it fits the memory budget]
+                              [--device: the forward pass on the device engine, as a server runs it]
+              amql-cli dynamic-adapters status <dynamic-adapters-dir> [--json]
+                              (each prefix's tools, active version and scenarios seen; the folder is the one the server prints, <model-store>/.adapters/<model>/dynamic-adapters)
+              amql-cli dynamic-adapters bake <container-dir> --root <dynamic-adapters-dir> [--prefix <hash>] [--min-seen 20] [--holdout 0.2]
+                              [--max-per-scenario 24] [--max-tokens 4096] [--layers a,b,c (default the last 4 that take a LoRA)] [--rank 8] [--alpha 16]
+                              [--lr 2e-3] [--steps 60] [--batch 0] [--grad-checks 0] [--device] [--min-pass 0.9] [--min-tail 0.9]
+                              [--dry-run] [--force] [--keep-run] [--tokenizer <dir>] [--component target] [--weights f32|stored]
+                              (promote the tools whose single calls were seen --min-seen times, train a LoRA that writes their calls with their
+                              schemas shrunk out of the prompt, verify it on held-out calls, keep it or roll it back; exit 2 when one is rolled back)
               amql-cli adapter-run <run-dir>   (an amql-server adapter build run, as its spec.json describes it; the server launches it)
               amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]

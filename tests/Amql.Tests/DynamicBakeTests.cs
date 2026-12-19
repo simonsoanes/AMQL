@@ -1,0 +1,555 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Cli;
+using Amql.Hf;
+using Amql.Inference.DynamicAdapters;
+using Amql.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// <c>amql-cli dynamic-adapters bake</c> (docs/dynamic-prefix-learning-adapters.md, §4): promotion by a frequency
+/// threshold, the deterministic hold-out, training prompts rendered with the shrunk tools as the server renders
+/// them, the independent reading and scoring of decoded calls, the keep-or-roll-back gate, and one bake end to end
+/// on a tiny model on the managed (CPU) path.
+/// </summary>
+[Collection("gpu")]
+public sealed class DynamicBakeTests : IDisposable
+{
+    private readonly TempDir _dir = new();
+    private readonly ITestOutputHelper _out;
+
+    public DynamicBakeTests(ITestOutputHelper output) => _out = output;
+
+    public void Dispose() => _dir.Dispose();
+
+    private const string System = "You are a test assistant. Answer briefly.";
+
+    private const int End = 349;   // <|im_end|> in the tiny fixture's tokenizer
+
+    private static JsonArray Tools() => JsonNode.Parse("""
+        [{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city. It reads a live service.",
+          "parameters":{"type":"object","properties":{
+            "city":{"type":"string","description":"The town, as people write it."},
+            "days":{"type":"integer","minimum":1,"maximum":7,"description":"How many days of forecast."}},
+           "required":["city"],"additionalProperties":false}}},
+         {"type":"function","function":{"name":"search","description":"Search the web.",
+          "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}]
+        """)!.AsArray();
+
+    private static string Tiny => Path.Combine(ServerTests.Hosts.Fixtures, "qwen-lm-tiny");
+
+    private static readonly Lazy<(ChatTemplate Template, HfTokenizer Tokenizer)> Model = new(() =>
+        (ChatTemplate.Load(Tiny)!, HfTokenizer.FromTokenizerFile(Path.Combine(Tiny, "tokenizer.json"))));
+
+    private static DynamicPrefix Prefix() => ScenarioHash.Prefix(System, Tools());
+
+    private static JsonObject Args(string city, int? days = null)
+    {
+        var o = new JsonObject { ["city"] = city };
+        if (days is { } d)
+        {
+            o["days"] = d;
+        }
+        return o;
+    }
+
+    private static string CallText(string name, JsonObject args) =>
+        $"<tool_call>\n<function={name}>\n" +
+        string.Concat(args.Select(p => $"<parameter={p.Key}>\n{(p.Value is JsonValue v && v.TryGetValue(out string? s) ? s : p.Value!.ToJsonString())}\n</parameter>\n")) +
+        "</function>\n</tool_call>";
+
+    private static DynamicCandidate Candidate(DynamicPrefix prefix, (string Name, JsonObject Args)[] calls, int i, DateTime at,
+        string? reply = null, int[]? tokens = null, bool adapted = false, int? stop = End, string user = "Question")
+    {
+        var (hash, label) = ScenarioHash.Scenario(prefix.Hash, calls.Select(c => (c.Name, (JsonNode?)c.Args)).ToList());
+        var extra = new JsonObject
+        {
+            ["thinking"] = false,
+            ["variables"] = new JsonObject { ["enable_thinking"] = false },
+            ["adapted"] = adapted,
+            ["control"] = false,
+        };
+        if (stop is { } s)
+        {
+            extra["stop_token"] = s;
+        }
+        return new DynamicCandidate(at, hash, label,
+            new JsonArray(new JsonObject { ["role"] = "user", ["content"] = $"{user} {i}" }),
+            reply ?? string.Join("\n", calls.Select(c => CallText(c.Name, c.Args))),
+            tokens,
+            new JsonArray(calls.Select(c => (JsonNode?)new JsonObject { ["name"] = c.Name, ["arguments"] = c.Args.DeepClone() }).ToArray()),
+            100, 10, extra);
+    }
+
+    private static DynamicScenarioInfo Info(DynamicPrefix prefix, long seen, params (string Name, JsonObject Args)[] calls)
+    {
+        var (hash, label) = ScenarioHash.Scenario(prefix.Hash, calls.Select(c => (c.Name, (JsonNode?)c.Args)).ToList());
+        return new DynamicScenarioInfo(hash, label, seen, (int)Math.Min(seen, 24), DateTime.UtcNow);
+    }
+
+    // ── 1. promotion ─────────────────────────────────────────────────
+
+    [Fact]
+    public void A_tool_is_promoted_when_its_single_calls_together_reach_the_threshold()
+    {
+        var prefix = Prefix();
+        var scenarios = new List<DynamicScenarioInfo>
+        {
+            Info(prefix, 15, ("get_weather", Args("Leeds"))),
+            Info(prefix, 6, ("get_weather", Args("Leeds", 3))),             // another shape of the same tool
+            Info(prefix, 19, ("search", new JsonObject { ["query"] = "x" })),  // one short
+            Info(prefix, 500, ("search", new JsonObject { ["query"] = "x" }), ("get_weather", Args("Leeds"))),   // several calls: no tool's
+            Info(prefix, 300),                                                // a plain reply
+            Info(prefix, 900, ("not_offered", new JsonObject())),
+        };
+        foreach (var calls in new[] { null, scenarios.ToDictionary(s => s.Hash, s => (JsonArray?)null) })
+        {
+            var p = DynamicBake.Promote(prefix, scenarios, calls, minSeen: 20);
+            Assert.Equal(["get_weather"], p.Baked);
+            Assert.Equal(21, p.SeenByTool["get_weather"]);
+            Assert.Equal(19, p.SeenByTool["search"]);
+            Assert.False(p.SeenByTool.ContainsKey("not_offered"));
+            Assert.Equal(new[] { scenarios[0].Hash, scenarios[1].Hash }.Order(), p.HeadScenarios.Order());
+        }
+        Assert.Empty(DynamicBake.Promote(prefix, scenarios, null, minSeen: 22).Baked);
+        Assert.Equal(["get_weather", "search"], DynamicBake.Promote(prefix, scenarios, null, minSeen: 19).Baked);
+    }
+
+    [Fact]
+    public void A_scenarios_tool_comes_from_its_calls_or_its_label()
+    {
+        Assert.Equal("get_weather", DynamicBake.SingleCallTool("get_weather{city:string}", null));
+        Assert.Null(DynamicBake.SingleCallTool("a{} + b{}", null));
+        Assert.Null(DynamicBake.SingleCallTool(ScenarioHash.ReplyLabel, null));
+        Assert.Equal("b", DynamicBake.SingleCallTool("misleading{}", new JsonArray(new JsonObject { ["name"] = "b" })));
+        Assert.Null(DynamicBake.SingleCallTool("a{}", new JsonArray(new JsonObject { ["name"] = "a" }, new JsonObject { ["name"] = "a" })));
+    }
+
+    [Fact]
+    public void A_prefix_whose_active_version_bakes_the_same_tools_is_up_to_date()
+    {
+        var entry = new DynamicAdapterEntry("p", "v0001", "dir", ["get_weather", "search"], null);
+        Assert.True(DynamicBake.UpToDate(entry, ["search", "get_weather"]));
+        Assert.False(DynamicBake.UpToDate(entry, ["get_weather"]));
+        Assert.False(DynamicBake.UpToDate(null, ["get_weather"]));
+    }
+
+    // ── 3. the hold-out ──────────────────────────────────────────────
+
+    [Fact]
+    public void The_holdout_is_per_scenario_deterministic_and_leaves_small_scenarios_whole()
+    {
+        var prefix = Prefix();
+        var t0 = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var all = new List<DynamicCandidate>();
+        for (int i = 0; i < 10; i++)
+        {
+            all.Add(Candidate(prefix, [("get_weather", Args($"Town {i}"))], i, t0.AddMinutes(i), adapted: i == 9));
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            all.Add(Candidate(prefix, [("search", new JsonObject { ["query"] = $"q{i}" })], i, t0.AddMinutes(i)));
+        }
+        for (int i = 0; i < 30; i++)
+        {
+            all.Add(Candidate(prefix, [], i, t0.AddMinutes(i), reply: $"Hello {i}."));
+        }
+        var (train, held) = DynamicBake.Split(all, 0.2, 24);
+        string weather = all[0].Scenario, search = all[10].Scenario, reply = all[12].Scenario;
+
+        Assert.DoesNotContain(all[9], train.Concat(held));                     // generated with an adapter
+        Assert.Equal(2, held.Count(c => c.Scenario == weather));               // ceil(0.2 x 9)
+        Assert.Equal(7, train.Count(c => c.Scenario == weather));
+        Assert.Equal(2, train.Count(c => c.Scenario == search));               // under three: all trained on
+        Assert.DoesNotContain(held, c => c.Scenario == search);
+        Assert.Equal(5, held.Count(c => c.Scenario == reply));                 // ceil(0.2 x 24) of the newest 24
+        Assert.Equal(19, train.Count(c => c.Scenario == reply));
+        Assert.All(train.Concat(held).Where(c => c.Scenario == reply), c => Assert.True(c.At >= t0.AddMinutes(6)));
+
+        var shuffled = all.OrderBy(c => DynamicBake.LineHash(c)).ToList();
+        var (train2, held2) = DynamicBake.Split(shuffled, 0.2, 24);
+        Assert.Equal(held.Select(c => c.ToJsonLine()), held2.Select(c => c.ToJsonLine()));
+        Assert.Equal(train.Select(c => c.ToJsonLine()), train2.Select(c => c.ToJsonLine()));
+    }
+
+    // ── 4. examples ──────────────────────────────────────────────────
+
+    [Fact]
+    public void Examples_are_rendered_with_the_baked_tools_shrunk_and_the_recorded_reply_tokens()
+    {
+        var (template, tokenizer) = Model.Value;
+        var prefix = Prefix();
+        var prompts = new DynamicPrompts(template, tokenizer, prefix, ["get_weather"]);
+        var c = Candidate(prefix, [("get_weather", Args("Leeds"))], 1, DateTime.UtcNow, tokens: [5, 6, 7]);
+
+        string shrunk = prompts.Render(c.Messages, false, DynamicPrompts.VariablesOf(c));
+        string full = prompts.Render(c.Messages, false, DynamicPrompts.VariablesOf(c), shrunk: false);
+        Assert.Contains("get_weather", shrunk);                 // the baked tool is still named
+        Assert.Contains("Get the weather for a city.", shrunk); // with its first sentence
+        Assert.DoesNotContain("\"city\"", shrunk);              // but none of its parameters
+        Assert.DoesNotContain("\"days\"", shrunk);
+        Assert.DoesNotContain("It reads a live service", shrunk);
+        Assert.Contains("\"query\"", shrunk);                   // the tool not baked keeps its schema
+        Assert.Contains("\"city\"", full);
+        Assert.Contains("\"days\"", full);
+        Assert.StartsWith(template.Apply([new ChatMessage("system", System), new ChatMessage("user", "Question 1")], false,
+            prompts.FullTools)[..20], full);
+        Assert.True(prompts.SavedTokensPerRequest() > 0);
+
+        var example = prompts.Example("x", c, 4096, out string? why)!;
+        Assert.Null(why);
+        Assert.Equal(tokenizer.EncodeToIds(shrunk).ToArray(), example.Prompt);
+        Assert.Equal([5, 6, 7, End], example.Completion);       // as recorded, then its stop token
+
+        var ended = c with { ReplyTokens = [5, 6, End] };
+        Assert.Equal([5, 6, End], prompts.Example("x", ended, 4096, out _)!.Completion);   // not twice
+        var noStop = c with { Extra = new JsonObject { ["thinking"] = false } };
+        Assert.Equal([5, 6, 7], prompts.Example("x", noStop, 4096, out _)!.Completion);
+        var text = c with { ReplyTokens = null };
+        Assert.Equal(tokenizer.EncodeToIds(c.Reply).Append(End).ToArray(), prompts.Example("x", text, 4096, out _)!.Completion);
+
+        Assert.Null(prompts.Example("x", c, example.Prompt.Length + 3, out why));
+        Assert.Contains("over", why);
+        Assert.Null(prompts.Example("x", c with { ReplyTokens = [], Extra = null }, 4096, out why));
+        Assert.Equal("empty reply", why);
+        Assert.Null(prompts.Example("x", c with { Messages = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = new JsonArray(new JsonObject { ["type"] = "image_url" }) }) }, 4096, out why));
+        Assert.StartsWith("does not render", why);
+    }
+
+    /// <summary>The bake reads recorded messages as the server reads a request's, so the two render the same text.</summary>
+    [Fact]
+    public void Recorded_messages_render_as_the_server_renders_the_request()
+    {
+        var (template, tokenizer) = Model.Value;
+        var prefix = Prefix();
+        var messages = JsonNode.Parse("""
+            [{"role":"user","content":[{"type":"text","text":"weather in "},{"type":"text","text":"Leeds?"}]},
+             {"role":"assistant","content":"","reasoning_content":"look it up","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Leeds\",\"days\":2}"}}]},
+             {"role":"tool","content":"rain","tool_call_id":"call_1","name":"get_weather"},
+             {"role":"assistant","content":"It rains."},
+             {"role":"user","content":"And search for umbrellas."}]
+            """)!.AsArray();
+        var variables = new JsonObject { ["enable_thinking"] = true };
+        var baked = new[] { "get_weather" };
+
+        using var doc = JsonDocument.Parse(messages.ToJsonString());
+        var server = doc.RootElement.EnumerateArray().Select((m, i) => ServerApp.ChatMessageFrom(m, $"m[{i}]")).Prepend(new ChatMessage("system", System)).ToList();
+        var serverTools = PrefixShrink.Tools(prefix.Tools, baked).Select(t => JsonSerializer.SerializeToElement(t)).ToList();
+        var serverVariables = variables.ToDictionary(p => p.Key, p => JsonSerializer.SerializeToElement(p.Value));
+        string expected = template.Apply(server, true, serverTools, serverVariables);
+
+        var prompts = new DynamicPrompts(template, tokenizer, prefix, baked);
+        Assert.Equal(expected, prompts.Render(messages, true, variables));
+        // And as the server records them (arguments as objects).
+        Assert.Equal(expected, prompts.Render(DynamicTurn.MessagesJson(server.Skip(1)), true, variables));
+    }
+
+    /// <summary>
+    /// The cross-check with the server: for the same request the bake's prompt has the token count the server's
+    /// has, with the full tools and with the shrunk ones a request sends. (An adapted request renders with the
+    /// shrunk tools, and is checked to give the same prompt as sending them in DynamicAdapterServerTests, on the
+    /// GPU; serving one adapted needs the device seam, so it is not repeated here.)
+    /// </summary>
+    [Fact]
+    public async Task The_bakes_prompts_have_the_servers_token_counts()
+    {
+        var (template, tokenizer) = Model.Value;
+        string lm = Container();
+        var settings = new ServerSettings(DefaultMaxTokens: 1) { ModelStore = Path.Combine(_dir.Path, "store") };
+        await using var registry = new ModelRegistry(new LocalModelLoader(warm: false));
+        await using var app = ServerApp.Build(registry, settings);
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        string url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        using var http = new HttpClient { BaseAddress = new Uri(url) };
+        var spec = new JsonObject { ["path"] = lm, ["adapters"] = new JsonArray(), ["load"] = true };
+        using (var put = await http.PutAsync("/v1/models/tiny", new StringContent(spec.ToJsonString(), Encoding.UTF8, "application/json")))
+        {
+            Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+        }
+
+        var prefix = Prefix();
+        var baked = new[] { "get_weather" };
+        var prompts = new DynamicPrompts(template, tokenizer, prefix, baked);
+        var messages = JsonNode.Parse("""
+            [{"role":"user","content":"weather in Leeds?"},
+             {"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Leeds\"}"}}]},
+             {"role":"tool","content":"rain","tool_call_id":"call_1"},
+             {"role":"user","content":"Thanks."}]
+            """)!.AsArray();
+        foreach (bool shrunk in new[] { false, true })
+        {
+            var tools = shrunk ? PrefixShrink.Tools(prefix.Tools, baked) : Tools();
+            var request = new JsonObject
+            {
+                ["model"] = "tiny",
+                ["max_tokens"] = 1,
+                ["temperature"] = 0,
+                ["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = false },
+                ["messages"] = new JsonArray(new JsonNode?[] { new JsonObject { ["role"] = "system", ["content"] = System } }
+                    .Concat(messages.Select(m => m!.DeepClone())).ToArray()),
+                ["tools"] = tools,
+            };
+            using var r = await http.PostAsync("/v1/chat/completions", new StringContent(request.ToJsonString(), Encoding.UTF8, "application/json"));
+            string text = await r.Content.ReadAsStringAsync();
+            Assert.True(r.StatusCode == HttpStatusCode.OK, text);
+            int served = JsonNode.Parse(text)!["usage"]!["prompt_tokens"]!.GetValue<int>();
+            Assert.Equal(served, prompts.Prompt(messages, false, new JsonObject { ["enable_thinking"] = false }, shrunk).Length);
+        }
+    }
+
+    // ── 6. scoring ───────────────────────────────────────────────────
+
+    [Fact]
+    public void Decoded_replies_are_scored_against_the_recorded_calls()
+    {
+        var dialect = Model.Value.Template.Dialect;
+        var prefix = Prefix();
+        var expected = Candidate(prefix, [("get_weather", Args("Paris", 3))], 0, DateTime.UtcNow);
+
+        DynamicCallScore Score(string reply, DynamicCandidate? c = null) => DynamicCalls.Score(reply, prefix, c ?? expected, dialect, false);
+
+        Assert.Equal(new DynamicCallScore(true, true, true, 1), Score(CallText("get_weather", Args("Paris", 3)) + "<|im_end|>"));
+        Assert.Equal(new DynamicCallScore(true, true, false, 1), Score(CallText("get_weather", Args("Rome", 5))));
+        // days is an integer: "three" stays text, which the schema refuses and which is another shape.
+        Assert.Equal(new DynamicCallScore(false, false, false, 1),
+            Score(CallText("get_weather", new JsonObject { ["city"] = "Paris", ["days"] = "three" })));
+        Assert.Equal(new DynamicCallScore(false, true, false, 1), Score(CallText("get_weather", Args("Paris", 9))));   // above its maximum
+        Assert.Equal(new DynamicCallScore(false, false, false, 0), Score("It is sunny in Paris."));
+        Assert.Equal(new DynamicCallScore(true, false, false, 1), Score(CallText("search", new JsonObject { ["query"] = "Paris" })));
+        Assert.Equal(new DynamicCallScore(true, false, false, 2),
+            Score(CallText("get_weather", Args("Paris", 3)) + "\n" + CallText("get_weather", Args("Paris", 3))));
+        // A call inside the reasoning is no call.
+        Assert.Equal(0, Score("<think>\n" + CallText("get_weather", Args("Paris", 3)) + "\n</think>\n\nNo.").Calls);
+        Assert.Equal(1, DynamicCalls.Score("thinking on\n</think>\n" + CallText("get_weather", Args("Paris", 3)), prefix, expected, dialect, true).Calls);
+
+        var plain = Candidate(prefix, [], 0, DateTime.UtcNow, reply: "Hello.");
+        Assert.Equal(new DynamicCallScore(true, true, true, 0), Score("Hello there.", plain));
+        Assert.Equal(new DynamicCallScore(true, false, false, 1), Score(CallText("get_weather", Args("Paris")), plain));
+    }
+
+    [Fact]
+    public void The_bakes_call_reader_reads_what_the_servers_reads()
+    {
+        var dialect = Templates.Qwen.Dialect;
+        var tools = Tools();
+        var elements = tools.Select(t => JsonSerializer.SerializeToElement(t)).ToList();
+        string[] replies =
+        [
+            CallText("get_weather", Args("Paris", 3)),
+            "Let me look.\n\n" + CallText("get_weather", Args("New York")) + "\n" + CallText("search", new JsonObject { ["query"] = "a <b> & \"c\"\nline two" }),
+            CallText("get_weather", new JsonObject { ["city"] = "Paris", ["days"] = "three" }),
+            "No call here.",
+        ];
+        foreach (string reply in replies)
+        {
+            var mine = DynamicCalls.Read(reply, dialect, false, tools);
+            var server = ReplyParser.Parse(reply, false, elements, syntax: Templates.QwenCalls).ToolCalls;
+            Assert.Equal(server.Count, mine.Count);
+            for (int i = 0; i < server.Count; i++)
+            {
+                Assert.Equal(server[i].Name, mine[i].Name);
+                Assert.True(JsonNode.DeepEquals(JsonNode.Parse(server[i].Arguments), mine[i].Arguments),
+                    $"{server[i].Arguments} vs {mine[i].Arguments.ToJsonString()}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Calls_written_as_json_objects_are_read_too()
+    {
+        var hermes = ChatTemplate.Parse(
+            "{% if tools %}{{ '<|s|>system\\n' + (tools | tojson) + '<|e|>\\n' }}{% endif %}{% for m in messages %}{{ '<|s|>' + m.role + '\\n' }}" +
+            "{{ m.content }}{% if m.tool_calls %}{% for c in m.tool_calls %}{{ '<tool_call>\\n{\"name\": \"' + c.function.name + '\", \"arguments\": ' + (c.function.arguments | tojson) + '}\\n</tool_call>' }}{% if not loop.last %}{{ '\\n' }}{% endif %}{% endfor %}{% endif %}" +
+            "{{ '<|e|>\\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|s|>assistant\\n' }}{% endif %}");
+        Assert.Equal(ArgumentStyle.Json, hermes.Dialect.Calls!.Style);
+        var calls = DynamicCalls.Read("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"a </tool_call> b\", \"days\": 2}}\n</tool_call>\n" +
+                                      "<tool_call>\n{\"name\": \"search\", \"arguments\": \"{\\\"query\\\": \\\"x\\\"}\"}\n</tool_call>", hermes.Dialect, false, Tools());
+        Assert.Equal(2, calls.Count);
+        Assert.Equal("get_weather", calls[0].Name);
+        Assert.Equal("a </tool_call> b", calls[0].Arguments["city"]!.GetValue<string>());
+        Assert.Equal(2, calls[0].Arguments["days"]!.GetValue<int>());
+        Assert.Equal("x", calls[1].Arguments["query"]!.GetValue<string>());
+    }
+
+    // ── 6. the gate ──────────────────────────────────────────────────
+
+    [Fact]
+    public void The_gate_holds_the_head_and_the_tail_to_their_thresholds()
+    {
+        var good = new DynamicRates(10, 1.0, 0.9, 0.5);
+        var none = new DynamicRates(0, 0, 0, 0);
+        var g = DynamicBake.Gate(good, none, 0.9, 0.9);
+        Assert.True(g.Passed);
+        Assert.False(g.TailMeasured);
+        Assert.Contains("tail not measured", g.Reason);
+
+        Assert.True(DynamicBake.Gate(good, new DynamicRates(4, 0.5, 0.9, 0), 0.9, 0.9).Passed);   // the tail is held to its scenario only
+        Assert.False(DynamicBake.Gate(good with { SameScenario = 0.8 }, none, 0.9, 0.9).Passed);
+        Assert.False(DynamicBake.Gate(good with { Valid = 0.85 }, none, 0.9, 0.9).Passed);
+        var tail = DynamicBake.Gate(good, new DynamicRates(4, 1, 0.75, 1), 0.9, 0.9);
+        Assert.False(tail.Passed);
+        Assert.Contains("tail same_scenario 75%", tail.Reason);
+        Assert.True(DynamicBake.Gate(good, new DynamicRates(4, 1, 0.75, 1), 0.9, 0.75).Passed);
+
+        var head = DynamicBake.Gate(none, good, 0.9, 0.9);
+        Assert.False(head.Passed);
+        Assert.False(head.HeadMeasured);
+        Assert.Contains("nothing verified", head.Reason);
+
+        var rates = DynamicRates.Of([new DynamicCallScore(true, true, false, 1), new DynamicCallScore(false, true, false, 1),
+            new DynamicCallScore(true, false, false, 0), new DynamicCallScore(true, true, true, 1)]);
+        Assert.Equal(new DynamicRates(4, 0.75, 0.75, 0.25), rates);
+    }
+
+    // ── end to end ───────────────────────────────────────────────────
+
+    // The tiny fixture with room for a prompt with tools (its config says 512 positions).
+    private string Container()
+    {
+        string lm = Path.Combine(_dir.Path, "tiny");
+        if (Directory.Exists(lm))
+        {
+            return lm;
+        }
+        string source = Path.Combine(_dir.Path, "src");
+        Directory.CreateDirectory(source);
+        foreach (string f in Directory.GetFiles(Tiny))
+        {
+            File.Copy(f, Path.Combine(source, Path.GetFileName(f)));
+        }
+        string config = Path.Combine(source, "config.json");
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"max_position_embeddings\": 512", "\"max_position_embeddings\": 4096"));
+        ModelToContainer.Encode(source, lm, "qwen-lm-tiny");
+        return lm;
+    }
+
+    [Fact]
+    public void A_bake_writes_a_version_keeps_or_rolls_it_back_by_its_gate_and_is_then_up_to_date()
+    {
+        string lm = Container();
+        var (_, tokenizer) = Model.Value;
+        string root = Path.Combine(_dir.Path, "store", ".adapters", "tiny", DynamicAdapterStore.Folder);
+        var prefix = Prefix();
+        var t0 = DateTime.UtcNow.AddHours(-1);
+        using (var store = new DynamicAdapterStore(root))
+        {
+            // The head: 20 calls of get_weather, each the same short reply a tiny model can learn. The tail: three
+            // searches and three plain replies.
+            string weather = CallText("get_weather", Args("Paris"));
+            for (int i = 0; i < 20; i++)
+            {
+                store.Record(prefix, Candidate(prefix, [("get_weather", Args("Paris"))], i, t0.AddSeconds(i),
+                    tokens: tokenizer.EncodeToIds(weather).ToArray(), user: "Weather please"));
+            }
+            string search = CallText("search", new JsonObject { ["query"] = "cats" });
+            for (int i = 0; i < 3; i++)
+            {
+                store.Record(prefix, Candidate(prefix, [("search", new JsonObject { ["query"] = "cats" })], i, t0.AddSeconds(30 + i),
+                    tokens: tokenizer.EncodeToIds(search).ToArray(), user: "Find cats"));
+            }
+            for (int i = 0; i < 3; i++)
+            {
+                store.Record(prefix, Candidate(prefix, [], i, t0.AddSeconds(40 + i), reply: "Hi.", tokens: tokenizer.EncodeToIds("Hi.").ToArray(), user: "Hello"));
+            }
+            // A reply generated with an adapter is never trained on.
+            store.Record(prefix, Candidate(prefix, [("get_weather", Args("Oslo"))], 99, t0.AddSeconds(50), adapted: true, user: "Weather please"));
+        }
+
+        var settings = new DynamicBakeSettings
+        {
+            ContainerDir = lm,
+            Root = root,
+            StopTokens = new HashSet<int> { End },
+            Steps = 12,
+            EvalEvery = 6,
+            LearningRate = 2e-2,
+            ExtraDecodeTokens = 2,
+        };
+        (int Code, string Text) Run(DynamicBakeSettings s)
+        {
+            var o = new StringWriter();
+            int code = DynamicBake.Bake(s, o);
+            _out.WriteLine(o.ToString());
+            return (code, o.ToString());
+        }
+
+        var status = new StringWriter();
+        DynamicBake.Status(root, false, status);
+        _out.WriteLine(status.ToString());
+        Assert.Contains("get_weather{city:string}", status.ToString());
+        Assert.Contains("no active version", status.ToString());
+
+        var dry = Run(settings with { DryRun = true });
+        Assert.Equal(0, dry.Code);
+        Assert.Contains("dry run: would bake get_weather", dry.Text);
+        Assert.False(Directory.Exists(Path.Combine(root, DynamicAdapterStore.AdaptersFolder, prefix.Hash)));
+
+        var first = Run(settings);
+        string registry = File.ReadAllText(Path.Combine(root, DynamicAdapterStore.RegistryFile));
+        var entry = JsonNode.Parse(registry)!["prefixes"]![prefix.Hash]!;
+        Assert.Contains("held out", first.Text);
+        Assert.Contains("    head    4", first.Text);   // ceil(0.2 x 20) head cases held out
+        if (first.Text.Contains("gate: passed"))
+        {
+            Assert.Equal(0, first.Code);
+            Assert.Equal("v0001", entry["active"]!.GetValue<string>());
+            Assert.Contains("refresh the server: POST /v1/models/tiny/dynamic-adapters/refresh", first.Text);
+        }
+        else
+        {
+            Assert.Contains("gate: failed", first.Text);
+            Assert.Equal(2, first.Code);
+            Assert.Null(entry["active"]);
+            Assert.Equal("rejected", entry["versions"]![0]!["state"]!.GetValue<string>());
+            Assert.False(Directory.Exists(Path.Combine(root, DynamicAdapterStore.AdaptersFolder, prefix.Hash, "v0001")));
+
+            var forced = Run(settings with { Force = true, KeepRun = true });
+            Assert.Equal(0, forced.Code);
+            Assert.Contains("activated anyway (--force)", forced.Text);
+            Assert.Contains("refresh the server: POST /v1/models/tiny/dynamic-adapters/refresh", forced.Text);
+            Assert.True(File.Exists(Path.Combine(root, DynamicAdapterStore.AdaptersFolder, prefix.Hash, "v0002", "train.log.jsonl")));
+            entry = JsonNode.Parse(File.ReadAllText(Path.Combine(root, DynamicAdapterStore.RegistryFile)))!["prefixes"]![prefix.Hash]!;
+            Assert.True(entry["versions"]!.AsArray().Single(v => v!["state"]!.GetValue<string>() == "active")!["info"]!["forced"]!.GetValue<bool>());
+        }
+
+        using (var store = DynamicBake.Open(root))
+        {
+            var active = store.Active(prefix.Hash)!;
+            Assert.Equal(["get_weather"], active.BakedTools);
+            Assert.True(File.Exists(Path.Combine(active.Dir, "adapter_config.json")));
+            Assert.True(File.Exists(Path.Combine(active.Dir, "adapter_model.safetensors")));
+            Assert.True(File.Exists(Path.Combine(active.Dir, DynamicAdapterStore.DynamicFile)));
+            var info = active.Info!;
+            Assert.Equal(16 + 2 + 2, info["trained_on"]!.GetValue<int>());   // of three searches and three replies, one each is held out
+            Assert.Equal(4 + 1 + 1, info["held_out"]!.GetValue<int>());
+            Assert.True(info["saved_tokens_per_request"]!.GetValue<int>() > 0);
+            Assert.Equal(info["saved_tokens_per_request"]!.GetValue<long>() * 27, info["saved_tokens_seen"]!.GetValue<long>());
+            Assert.Equal(4, info["head"]!["after"]!["n"]!.GetValue<int>());
+            Assert.Equal(2, info["tail"]!["after"]!["n"]!.GetValue<int>());
+            using var lora = File.OpenRead(Path.Combine(active.Dir, "adapter_config.json"));
+            Assert.Equal(4, JsonNode.Parse(lora)!["targets"]!.AsArray().Count);   // the last four layers that take one
+        }
+
+        var again = Run(settings);
+        Assert.Equal(0, again.Code);
+        Assert.Contains("up to date", again.Text);
+
+        status = new StringWriter();
+        DynamicBake.Status(root, false, status);
+        _out.WriteLine(status.ToString());
+        Assert.Contains("bakes get_weather", status.ToString());
+        var json = new StringWriter();
+        DynamicBake.Status(root, true, json);
+        Assert.Equal(["get_weather"], JsonNode.Parse(json.ToString())!["prefixes"]![0]!["active"]!["baked_tools"]!.AsArray().Select(t => t!.GetValue<string>()));
+    }
+}

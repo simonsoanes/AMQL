@@ -1,7 +1,10 @@
 # Dynamic Prefix Learning Adapters (DPLA)
 
-Status: **design / proposed** (2026-12-18). Nothing here is built yet; the phases
-table marks what exists today and what each phase adds. Target model:
+Status: **first slice built and measured** (2026-12-19): the per-sequence seam on the
+device engine, recording and serving in the server, the offline bake with its
+verification gate, and the candidate store with its clean-up. See
+[As built](#as-built-2026-12-19) for what exists, where it departs from the design
+below, and the measurement; the phases table marks each phase. Target model:
 `containers/Qwen4-35B-A3B-nvfp4-gptq` (40 layers, hidden 2048, NVFP4-GPTQ routed
 experts and dense projections, BF16 shared expert / embedding / head), RTX 5090
 32 GB. Companions: [entail-adapter.md](entail-adapter.md),
@@ -406,13 +409,13 @@ execution round-trip.
 | # | Phase | Status |
 |---|-------|--------|
 | 0 | This design doc | **done** |
-| 1 | Per-row additive seam, **managed path** (extend `FfnAdapter` per-row) + parity tests vs compose-merge | proposed |
-| 2 | **Device** seam (`amqe_lora_add` row-indexed) + resident factor cache + per-pass adapter-id table; parity vs managed | proposed |
-| 3 | Zero-copy factor load (`SafetensorsFile` span API + storage-engine/GDS upload); mmap for host reads | proposed |
-| 4 | **GPU training** seam (device-resident captures + reuse `amqt_*` kernels + context bridge); grad-check + exact-decode parity; measure speedup | proposed |
-| 5 | Scenario registry + tracking + simple frequency promotion + independent tail eval + rollback | proposed |
-| 6 | Per-request selection API + JIT reveal + prefix shrink | proposed |
-| 7 | Cluster/TP per-sequence seam (per-node adapter tables, coordinator adapter-id broadcast) | proposed |
+| 1 | Per-row additive seam, **managed path** (`RowLoraPath`, on `FfnAdapter`) | **done** (the reference the device seam is tested against) |
+| 2 | **Device** seam (`amqe_lora_add`) + factors held on the device; parity vs managed and vs the merge | **done**; one launch per run of rows with the same adapter instead of an id table |
+| 3 | Zero-copy factor load | **not built**: a rank-8 adapter over four layers is about 0.5 MB, loaded once per version; nothing to gain yet |
+| 4 | **GPU training** | **partly**: the forward pass runs on the device engine (`lora-train --device`, the bake's `--device`); the backward pass is still on the host |
+| 5 | Scenario registry + tracking + frequency promotion + independent held-out eval + rollback | **done** (`DynamicAdapterStore`, `amql-cli dynamic-adapters bake`) |
+| 6 | Per-request selection + prefix shrink | **done** in the server (`--dynamic-adapters on`); JIT reveal of a schema is not built |
+| 7 | Cluster/TP per-sequence seam | not built; a distributed engine refuses a LoRA beside the weights |
 | 8 | Classification system / online promotion | **future work** (§6) |
 
 Each phase is independently useful and independently testable; 1–4 are the
@@ -469,10 +472,135 @@ mechanical core, 5–6 the loop, 7 the distributed case.
   tolerance; step time measured against the ~1 s CPU baseline.
 - **Promotion (phase 5):** held-out call-success + schema validation **including the
   tail**; rollback fires on a deliberately regressing bake; scenario-hash
-  canonicalization fuzz (formatting variants hit, arg-value variants miss).
+  canonicalization fuzz (formatting variants and other argument values give the
+  same hash; another tool or another set of argument names gives another).
 - **End-to-end (phase 6):** a static-toolset deployment shrinks its context prefix
   as the head is baked, with no tail regression and no client schema round-trip;
   measure decode tok/s and KV memory before/after.
+
+## As built (2026-12-19)
+
+### Where things are
+
+Dynamic adapters and their candidates live apart from the adapters people make and
+maintain (`<container>/adapters`, uploads under `<model store>/.adapters/<model>/<name>@<time>`),
+which stay where they are. Each model has one folder, by default
+`<model store>/.adapters/<model>/dynamic-adapters` (`--dynamic-adapters-dir` moves it):
+
+```
+dynamic-adapters/
+  registry.json                         which version each prefix serves, and the one before it
+  adapters/<prefix>/<vNNNN>/            amql-lora-v1 adapter + dynamic.json (what it bakes, how it verified)
+  candidates/<prefix>/prefix.json       the system prompt and tools the hash stands for
+  candidates/<prefix>/<scenario>/       scenario.json + <time>-<seq>.jsonl segments, one request a line
+```
+
+A prefix is the hash of the system prompt and the tools (canonical JSON, sorted by
+name). A scenario is the prefix plus the tools called and the names and types of
+their arguments, not their values. A candidate holds the request's messages, the
+reply as generated and its token ids, the calls, and what the prompt was rendered
+with.
+
+**Clean-up.** The store trims as it writes (`DynamicAdapterLimits`): at most
+`--dynamic-candidates-mb` (256) of candidates for a model, 512 a scenario, 256
+scenarios a prefix, 32 prefixes; the oldest segments and the scenarios and prefixes
+longest unseen go first. Two versions are kept for a prefix (the active one and the
+one to roll back to). Run on the real model with a 1 MiB limit: 1,400 requests
+recorded, 1,016 kept, 1.03 MB on disk.
+
+### The loop
+
+1. `amql-server --dynamic-adapters record` keeps each finished tool request as a
+   candidate. Replies that were cut short, cancelled, redone, or whose call fails the
+   schema check (`ToolCallCheck`) are not kept.
+2. `amql-cli dynamic-adapters bake <container> --root <folder> [--device]`, run while
+   the model is not being served (the trainer and the server do not both fit on one
+   32 GB card): tools called alone at least `--min-seen` times are the head; the
+   training prompts are rendered with the head's schemas cut to a name and one line
+   (`PrefixShrink`), the targets are the model's own full-prompt replies, and every
+   scenario of the prefix takes part so that the tail is held where it was. A
+   fifth of each scenario is held out. The gate reads the calls out of the greedy
+   decode on the held-out requests and checks them against the full schemas and the
+   recorded scenario, for the head and the tail apart; a bake that fails is rejected
+   and the version before it stays active.
+3. `POST /v1/models/{id}/dynamic-adapters/refresh` (or a restart) with
+   `--dynamic-adapters on`: a request whose prefix has an active version is rendered
+   with the shrunk tools and its sequence runs the adapter beside the weights. The
+   decode-time grammar and the call parser still use the full schemas. Usage reports
+   `dynamic_saved_tokens`; `--dynamic-control F` serves a fraction as before.
+
+### Departures from the design above
+
+- **No adapter-id table.** Rows of a pass that run the same adapter get one launch
+  of `amqe_lora_add`; which rows run which adapter is frozen into a captured pass and
+  `SetLora` drops the graphs. With one adapter per prefix that is one launch a site.
+- **KV state is per adapter.** A kept sequence is reused only by a request that runs
+  the same adapter, and an adapted sequence is never paged to disk or published as a
+  shared prefix: its state is not the weights' alone.
+- **The bake is offline**, a CLI command, not a background job in the server.
+- **GPU training is half done**: the device engine runs the forward pass and hands
+  the trainer the activations; gradients are computed on the host as before (exact
+  for the last layer, the direct-residual approximation below it).
+- **No zero-copy load, no JIT reveal, no cluster seam** (see the phases table).
+- Superseded adapters stay on the device until the model is unloaded (at most 64
+  loads a model load).
+
+### Measured (Qwen4-35B-A3B-nvfp4-gptq, RTX 5090)
+
+A made-up depot assistant: one system prompt, eight tools with full schemas, 1,909
+prompt tokens. 400 recorded requests, five tools promoted, rank 8 on the last four
+layers, 80 steps over 231 examples, 63 held out.
+
+Seam on the tiny fixtures (`RowLoraSeamTests`): against the same update merged at
+f32, logits agree to 5.7e-6 where the update moves them by 0.5 to 7; a row in a mixed
+batch of 8 is bit-identical to the same adapter alone, and a row with no adapter to
+an engine with none loaded.
+
+Bake gate, held out, greedy decode without the grammar (before = shrunk prompt
+alone, after = with the adapter):
+
+| group | n | valid call | same scenario | exact arguments |
+|---|---|---|---|---|
+| head | 58 | 60% -> 98% | 38% -> 93% | 36% -> 93% |
+| tail | 5 | 100% -> 100% | 100% -> 100% | 100% -> 100% |
+
+Served, 96 fresh requests (temperature 0, thinking off), each condition at 1, 4 and
+8 requests at a time:
+
+| prompt | prompt tokens | exact calls of 96 (1 / 4 / 8) | requests a second (1 / 4 / 8) |
+|---|---|---|---|
+| full | 1,909 | 92 / 91 / 93 | 2.09 / 3.72 / 3.92 |
+| shrunk by the client, no adapter | 967 | 5 / 5 / 5 | 3.16 / 5.34 / 5.74 |
+| shrunk by the server, adapter | 967 | 87 / 89 / 89 | 2.62 / 4.83 / 5.10 |
+
+So each adapted request holds 939 fewer tokens of context (49%), which is KV memory
+saved once per request in flight, and the server answers 26 to 30% more requests a
+second. With the prefix already cached the saving is not in prefill (all but 34 to 110
+prompt tokens were reused in every condition) but in decoding over a shorter context.
+
+What it costs and what is not shown:
+
+- **Accuracy is a little lower, not equal.** The adapted misses are mostly
+  `reschedule_delivery` requests answered with another tool (4 to 6 of 27); the full
+  prompt gets 26 of 27 right. The gate passed at 93% and the served rate is 91 to 93%.
+- **The bake took 2 h 7 min**, about 26 s a step with the backward pass on the host,
+  plus an exact-decode evaluation at every step late in the run. That is the case for
+  finishing phase 4.
+- **The tail is 5 held-out requests**: enough to catch a collapse, not a small
+  regression.
+- **The gradient check on the real model is loose** (last layer 0.72 and 1.37 where
+  1.0 is expected, at a loss of 0.06). On the tiny fixtures the device forward pass
+  gives 1.0000 on the last layer in every precision tried, and its losses and
+  gradients match the managed trainer's (to 2e-6 at f32, to 2e-2 with BF16 prompt
+  activations; `LoraTrainerDeviceTests`). The likely cause on the large model is the
+  finite difference itself, taken through a head held at FP16; emulating that on the
+  fixtures gives ratios as loose. That explanation has not been confirmed on the
+  35B model. Below the last layer an NVFP4 KV cache makes the check too noisy to
+  read, and the gradient there is the direct-residual approximation in both modes.
+- One workload, one model, one seed of requests; no multi-turn conversations, no
+  thinking, no streaming. Other adapters (the entail ones) were loaded throughout.
+- The hold-out also picks the step that is kept, so it is not fully independent of
+  training; the served measurement above is.
 
 ## Reproducing the groundwork
 
