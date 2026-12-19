@@ -11,9 +11,12 @@ namespace Amql.Server;
 // ── Dynamic adapters (docs/server.md, "Dynamic adapters"; docs/dynamic-prefix-learning-adapters.md) ──────────
 //
 // A deployment sends the same system prompt and tools with every request. With dynamic adapters recording, each
-// tool request whose reply ends of its own accord with calls its tools' schemas allow is kept on disk as a
-// candidate, under the hash of its prefix (system prompt and tools) and of its scenario (the calls it made, by
-// tool and argument shape). An offline bake (amql-cli dynamic-adapters bake) trains a LoRA from them and makes it
+// request counts a sighting of its prefix (system prompt and tools, by hash). Once a prefix has been seen
+// --dynamic-collect-after times it is collecting: each tool request whose reply ends of its own accord with calls
+// its tools' schemas allow is kept as a candidate, under the hash of its prefix and of its scenario (the calls it
+// made, by tool and argument shape). By default (--dynamic-candidates memory) the prefix's text and the candidates
+// are held in memory only, for limited times, and the disk holds hashes, counts and adapter weights; with disk,
+// they are written beside the adapters. An offline bake (amql-cli dynamic-adapters bake) trains a LoRA from them and makes it
 // the prefix's active version. Serving, a request on that prefix runs the LoRA beside the weights on its own
 // sequence (GpuEngine.LoadLora / SetLora), and its prompt is rendered with the baked tools' schemas left out
 // (PrefixShrink); the decode-time tool grammar and the reply's reading still hold calls to the full schemas. A
@@ -47,11 +50,26 @@ public sealed record DynamicAdapterSettings
     /// <summary>The most bytes of candidates kept per model (<c>--dynamic-candidates-mb</c>).</summary>
     public long CandidateBytes { get; init; } = 256L << 20;
 
+    /// <summary>Where candidates and the prefixes' text are kept (<c>--dynamic-candidates</c>, <c>"dynamic_candidates"</c>
+    /// per model): in memory only by default, so nothing a client sent or the model replied is written to disk.</summary>
+    public DynamicCandidateStorage Candidates { get; init; } = DynamicCandidateStorage.Memory;
+
+    /// <summary>The requests a prefix is seen in before anything of it is kept beyond its hash and count
+    /// (<c>--dynamic-collect-after</c>, <c>"dynamic_collect_after"</c> per model).</summary>
+    public int CollectAfter { get; init; } = 20;
+
+    /// <summary>In memory, the minutes a candidate is kept after it was recorded (<c>--dynamic-candidate-minutes</c>).</summary>
+    public double CandidateMinutes { get; init; } = 30;
+
+    /// <summary>In memory, the minutes a prefix's text and candidates are kept after its last request
+    /// (<c>--dynamic-prefix-minutes</c>).</summary>
+    public double PrefixMinutes { get; init; } = 10;
+
     /// <summary>The fraction of requests that could be adapted that are served as before (<c>--dynamic-control</c>).</summary>
     public double Control { get; init; } = 0.05;
 
     /// <summary>In auto mode, the candidates a prefix must record since its last bake attempt before the server bakes
-    /// it again (<c>--dynamic-bake-after</c>).</summary>
+    /// it again (<c>--dynamic-bake-after</c>); in memory, as many must be held too.</summary>
     public int BakeAfter { get; init; } = 200;
 
     /// <summary>The most of the device's time a bake takes while requests are running or waiting
@@ -61,6 +79,9 @@ public sealed record DynamicAdapterSettings
 
     /// <summary>The options of a bake the server starts by itself in auto mode.</summary>
     public DynamicBakeOptions AutoBake { get; init; } = new();
+
+    /// <summary>The time the in-memory limits go by (UTC); null: the system's. Tests set their own.</summary>
+    public Func<DateTime>? Clock { get; init; }
 }
 
 /// <summary>
@@ -105,8 +126,17 @@ public sealed partial class DynamicAdapterHost : IDisposable
         BakeAfter = Math.Max(1, settings.BakeAfter);
         BakeShare = Math.Clamp(settings.BakeShare, 0.01, 1.0);
         AutoBake = settings.AutoBake;
-        Store = new DynamicAdapterStore(root, new DynamicAdapterLimits { MaxCandidateBytes = Math.Max(1, settings.CandidateBytes) });
-        Log($"dynamic adapters {ModeName(mode)} in {Store.Root}");
+        Store = new DynamicAdapterStore(root, new DynamicAdapterLimits
+        {
+            MaxCandidateBytes = Math.Max(1, settings.CandidateBytes),
+            Storage = settings.Candidates,
+            CollectAfter = Math.Max(1, settings.CollectAfter),
+            CandidateLifetime = TimeSpan.FromMinutes(Math.Max(0, settings.CandidateMinutes)),
+            PrefixIdle = TimeSpan.FromMinutes(Math.Max(0, settings.PrefixMinutes)),
+        }, settings.Clock);
+        Log($"dynamic adapters {ModeName(mode)} in {Store.Root}: candidates {CandidatesName(settings.Candidates)}" +
+            (Store.InMemory ? $" ({settings.CandidateMinutes:0.#} min each, a prefix's {settings.PrefixMinutes:0.#} min after its last request)" : " (request and reply text on disk)") +
+            $", collected from a prefix's request {Store.Limits.CollectAfter}");
         try
         {
             Refresh(asked: true);
@@ -147,6 +177,17 @@ public sealed partial class DynamicAdapterHost : IDisposable
         "auto" => DynamicAdapterMode.Auto,
         _ => null,
     };
+
+    /// <summary>A candidate storage from its name (<c>memory</c>, <c>disk</c>, any case), or null for another.</summary>
+    public static DynamicCandidateStorage? CandidatesOf(string? name) => name?.Trim().ToLowerInvariant() switch
+    {
+        "memory" => DynamicCandidateStorage.Memory,
+        "disk" => DynamicCandidateStorage.Disk,
+        _ => null,
+    };
+
+    /// <summary>A candidate storage's name.</summary>
+    public static string CandidatesName(DynamicCandidateStorage storage) => storage == DynamicCandidateStorage.Disk ? "disk" : "memory";
 
     /// <summary>A mode's name.</summary>
     public static string ModeName(DynamicAdapterMode mode) => mode switch
@@ -242,7 +283,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 {
                     next[entry.PrefixHash] = Load(entry);
                     _failed.Remove(entry.PrefixHash);
-                    Log($"dynamic adapters: prefix {entry.PrefixHash} serves {entry.Version} (baked: {string.Join(", ", entry.BakedTools)})");
+                    Log($"dynamic adapters: prefix {entry.PrefixHash} serves {entry.Version} (baked: {string.Join(", ", Store.InMemory ? BakedTools.Tokens(entry.PrefixHash, entry.BakedTools) : entry.BakedTools)})");
                 }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
@@ -285,8 +326,10 @@ public sealed partial class DynamicAdapterHost : IDisposable
 
     /// <summary>
     /// The plan for a tool request (the caller has checked it is one a dynamic adapter may serve: tools, no forced
-    /// call, no output format, no prefill, contrast, vote or image): its prefix, and the active version it runs
-    /// unless it was drawn as a control. <paramref name="messages"/> are as the template renders them.
+    /// call, no output format, no prefill, contrast, vote or image): its prefix, counted as a sighting (and whether
+    /// it is collected), and the active version it runs unless it was drawn as a control, with the tools its prompt
+    /// renders (the baked ones, resolved by hash against the request's own, shrunk). <paramref name="messages"/> are
+    /// as the template renders them.
     /// </summary>
     internal DynamicTurn Plan(IReadOnlyList<ChatMessage> messages, IReadOnlyList<JsonElement> tools, bool thinking,
         IReadOnlyDictionary<string, JsonElement> variables, int stopStrings)
@@ -306,7 +349,9 @@ public sealed partial class DynamicAdapterHost : IDisposable
         string system = messages.Count > 0 && messages[0].Role == "system" ? messages[0].Content : "";
         var toolArray = new JsonArray(tools.Select(t => JsonNode.Parse(t.GetRawText())).ToArray());
         var prefix = ScenarioHash.Prefix(system, toolArray);
+        bool collect = Store.Sighted(prefix);
         Loaded? adapter = null;
+        IReadOnlyList<JsonElement>? renderTools = null;
         bool control = false;
         if (ServingRefusal is null && _active.TryGetValue(prefix.Hash, out var loaded))
         {
@@ -318,16 +363,20 @@ public sealed partial class DynamicAdapterHost : IDisposable
             else
             {
                 adapter = loaded;
-                loaded.Shrink(prefix);
+                renderTools = Loaded.Shrink(prefix, loaded.Entry);
                 Interlocked.Increment(ref _adapted);
             }
         }
-        return new DynamicTurn(this, prefix, toolArray, messages.ToList(), thinking, variables, adapter, control, stopStrings);
+        return new DynamicTurn(this, prefix, toolArray, messages.ToList(), thinking, variables, adapter, renderTools, control, stopStrings, collect);
     }
 
     internal void Recorded(DynamicPrefix prefix, DynamicCandidate candidate)
     {
-        Store.Record(prefix, candidate);
+        if (!Store.Record(prefix, candidate))
+        {
+            Skipped("not_collecting");
+            return;
+        }
         Interlocked.Increment(ref _recorded);
         if (Mode == DynamicAdapterMode.Auto)
         {
@@ -345,18 +394,22 @@ public sealed partial class DynamicAdapterHost : IDisposable
         var limits = Store.Limits;
         var active = _active;
         var registry = Store.ActiveAdapters().ToDictionary(e => e.PrefixHash, StringComparer.Ordinal);
-        var hashes = Store.Prefixes().Concat(registry.Keys).Distinct().Order(StringComparer.Ordinal).ToList();
+        bool redact = Store.InMemory;
+        var hashes = Store.Prefixes().Concat(Store.CountedPrefixes()).Concat(registry.Keys).Distinct().Order(StringComparer.Ordinal).ToList();
         var prefixes = new JsonArray();
         foreach (string hash in hashes)
         {
-            var known = Store.ReadPrefix(hash);
+            var known = redact ? null : Store.ReadPrefix(hash);
+            var counts = Store.Counts(hash);
             JsonObject? activeJson = null;
             if (registry.TryGetValue(hash, out var entry))
             {
+                var (bakedNames, bakedHashes) = BakedTools.ToJson(hash, entry.BakedTools);
                 activeJson = new JsonObject
                 {
                     ["version"] = entry.Version,
-                    ["baked_tools"] = new JsonArray(entry.BakedTools.Select(t => (JsonNode?)t).ToArray()),
+                    ["baked_tools"] = bakedNames,
+                    ["baked_tool_hashes"] = bakedHashes,
                     ["loaded"] = active.TryGetValue(hash, out var l) && l.Entry.Version == entry.Version,
                     ["saved_tokens"] = active.TryGetValue(hash, out var s) && s.SavedTokens >= 0 ? s.SavedTokens : null,
                     ["error"] = _failed.TryGetValue(hash, out var f) && f.Version == entry.Version ? f.Error : null,
@@ -366,6 +419,11 @@ public sealed partial class DynamicAdapterHost : IDisposable
             prefixes.Add(new JsonObject
             {
                 ["hash"] = hash,
+                ["seen"] = counts?.Seen,
+                ["last_seen"] = counts is null || counts.LastSeen == DateTime.MinValue ? null : counts.LastSeen.ToString("o", CultureInfo.InvariantCulture),
+                ["collecting"] = counts?.Collecting ?? false,
+                ["text_held"] = redact ? counts?.TextHeld ?? false : known is not null,
+                ["candidates_held"] = redact ? counts?.Held ?? 0 : null,
                 ["system_chars"] = known?.System.Length,
                 ["tools"] = known is null ? null : new JsonArray(known.ToolNames.Select(n => (JsonNode?)n).ToArray()),
                 ["active"] = activeJson,
@@ -374,7 +432,8 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 {
                     ["version"] = v.Version,
                     ["state"] = v.State,
-                    ["tools"] = new JsonArray(v.Tools.Select(t => (JsonNode?)t).ToArray()),
+                    ["tools"] = BakedTools.ToJson(hash, v.Tools).Names,
+                    ["tool_hashes"] = BakedTools.ToJson(hash, v.Tools).Hashes,
                     ["at"] = v.At.ToString("o", CultureInfo.InvariantCulture),
                     ["reason"] = v.Reason,
                     ["sha256"] = DynamicAdapterPeers.Sha256(v.Dir),
@@ -384,7 +443,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 ["scenarios"] = new JsonArray(Store.Scenarios(hash).Select(sc => (JsonNode?)new JsonObject
                 {
                     ["hash"] = sc.Hash,
-                    ["label"] = sc.Label,
+                    ["label"] = redact ? null : sc.Label,
                     ["seen"] = sc.Seen,
                     ["stored"] = sc.Stored,
                     ["last_seen"] = sc.LastSeen == DateTime.MinValue ? null : sc.LastSeen.ToString("o", CultureInfo.InvariantCulture),
@@ -398,6 +457,7 @@ public sealed partial class DynamicAdapterHost : IDisposable
             ["serving"] = ServingRefusal is null,
             ["serving_refusal"] = ServingRefusal,
             ["root"] = Store.Root,
+            ["candidates"] = CandidatesName(Store.Storage),
             ["candidate_bytes"] = Store.CandidateBytes,
             ["control"] = Control,
             ["limits"] = new JsonObject
@@ -407,6 +467,9 @@ public sealed partial class DynamicAdapterHost : IDisposable
                 ["max_scenarios_per_prefix"] = limits.MaxScenariosPerPrefix,
                 ["max_prefixes"] = limits.MaxPrefixes,
                 ["keep_versions"] = limits.KeepVersions,
+                ["collect_after"] = limits.CollectAfter,
+                ["candidate_minutes"] = redact ? limits.CandidateLifetime.TotalMinutes : null,
+                ["prefix_minutes"] = redact ? limits.PrefixIdle.TotalMinutes : null,
                 ["max_loaded"] = MaxLoaded,
             },
             ["stats"] = new JsonObject
@@ -447,8 +510,8 @@ public sealed partial class DynamicAdapterHost : IDisposable
         Store.Dispose();
     }
 
-    /// <summary>An active version loaded beside the weights: its entry, its LoRA on the device, the shrunk tools
-    /// its prefix renders with, and the prompt tokens they save (-1 until a request has measured it).</summary>
+    /// <summary>An active version loaded beside the weights: its entry, its LoRA on the device, and the prompt tokens
+    /// its shrunk tools save (-1 until a request has measured it). It keeps none of its prefix's text.</summary>
     internal sealed class Loaded(DynamicAdapterEntry entry, DeviceLora lora)
     {
         private int _saved = -1;
@@ -457,19 +520,12 @@ public sealed partial class DynamicAdapterHost : IDisposable
 
         public DeviceLora Lora { get; } = lora;
 
-        public IReadOnlyList<JsonElement>? Tools { get; private set; }
-
         public int SavedTokens => Volatile.Read(ref _saved);
 
-        public void Shrink(DynamicPrefix prefix)
-        {
-            if (Tools is not null)
-            {
-                return;
-            }
-            var shrunk = PrefixShrink.Tools(prefix.Tools, Entry.BakedTools.ToList());
-            Tools = shrunk.Select(t => JsonSerializer.SerializeToElement(t)).ToList();
-        }
+        /// <summary>The tools a request on the version's prefix renders with: its own, the baked ones (named, or matched by
+        /// the hash of their names) shrunk.</summary>
+        public static IReadOnlyList<JsonElement> Shrink(DynamicPrefix prefix, DynamicAdapterEntry entry) =>
+            PrefixShrink.Tools(prefix.Tools, BakedTools.Names(prefix, entry.BakedTools)).Select(t => JsonSerializer.SerializeToElement(t)).ToList();
 
         public void Measured(int saved) => Interlocked.CompareExchange(ref _saved, saved, -1);
     }
@@ -490,8 +546,11 @@ public sealed class DynamicTurn
     private readonly int _stopStrings;
 
     internal DynamicTurn(DynamicAdapterHost host, DynamicPrefix prefix, JsonArray tools, List<ChatMessage> messages, bool thinking,
-        IReadOnlyDictionary<string, JsonElement> variables, DynamicAdapterHost.Loaded? adapter, bool control, int stopStrings)
+        IReadOnlyDictionary<string, JsonElement> variables, DynamicAdapterHost.Loaded? adapter, IReadOnlyList<JsonElement>? renderTools,
+        bool control, int stopStrings, bool collect)
     {
+        RenderTools = renderTools;
+        Collect = collect;
         _host = host;
         Prefix = prefix;
         _tools = tools;
@@ -519,7 +578,10 @@ public sealed class DynamicTurn
     public DeviceLora? Lora => _adapter?.Lora;
 
     /// <summary>The tools its prompt is rendered with when adapted (the baked ones shrunk, in canonical order), else null.</summary>
-    public IReadOnlyList<JsonElement>? RenderTools => _adapter?.Tools;
+    public IReadOnlyList<JsonElement>? RenderTools { get; }
+
+    /// <summary>Whether its prefix is collecting, so its reply may be recorded as a candidate.</summary>
+    public bool Collect { get; }
 
     /// <summary>The tokens the full prompt would have had (the prompt's own when not adapted), once known.</summary>
     public int? FullPromptTokens { get; private set; }
@@ -561,6 +623,11 @@ public sealed class DynamicTurn
     {
         try
         {
+            if (!Collect)
+            {
+                _host.Skipped("not_collecting");
+                return;
+            }
             string finish = reply.ToolCalls.Count > 0 ? "tool_calls" : result.FinishReason;
             string? skip = redone ? "redone"
                 : cancelled || finish == "cancelled" ? "cancelled"
@@ -575,7 +642,9 @@ public sealed class DynamicTurn
                     if (ToolCallCheck.Problem(_tools, call.Name, call.Arguments) is { } problem)
                     {
                         skip = "invalid_call";
-                        ServerApp.Log($"dynamic adapters: a {call.Name} call is not recorded: {problem}");
+                        ServerApp.Log(_host.Store.InMemory
+                            ? "dynamic adapters: a call is not recorded: its arguments do not fit its tool's schema"
+                            : $"dynamic adapters: a {call.Name} call is not recorded: {problem}");
                         break;
                     }
                 }

@@ -406,6 +406,38 @@ for (int i = 0; i < args.Length; i++)
             }
             dynamicAdapters = dynamicAdapters with { CandidateBytes = candidateMb << 20 };
             break;
+        case "--dynamic-candidates":
+            if (DynamicAdapterHost.CandidatesOf(Next()) is not { } candidateStorage)
+            {
+                Console.Error.WriteLine("--dynamic-candidates is memory or disk");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { Candidates = candidateStorage };
+            break;
+        case "--dynamic-collect-after":
+            if (!int.TryParse(Next(), NumberStyles.None, CultureInfo.InvariantCulture, out int collectAfter) || collectAfter < 1)
+            {
+                Console.Error.WriteLine("--dynamic-collect-after needs a number of requests (1 or more)");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { CollectAfter = collectAfter };
+            break;
+        case "--dynamic-candidate-minutes":
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double candidateMinutes) || candidateMinutes <= 0)
+            {
+                Console.Error.WriteLine("--dynamic-candidate-minutes needs a number of minutes above 0");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { CandidateMinutes = candidateMinutes };
+            break;
+        case "--dynamic-prefix-minutes":
+            if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double prefixMinutes) || prefixMinutes <= 0)
+            {
+                Console.Error.WriteLine("--dynamic-prefix-minutes needs a number of minutes above 0");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { PrefixMinutes = prefixMinutes };
+            break;
         case "--dynamic-control":
             if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out double control) || control is < 0 or > 1)
             {
@@ -534,20 +566,28 @@ for (int i = 0; i < args.Length; i++)
                   --vote-temperature T  the sampled answers' temperature (default 0.6; top-p 0.95 and top-k 20
                                 unless the request narrows its own)
                   --dynamic-adapters off|record|on|auto  dynamic adapters (default off): record keeps tool requests and
-                                their validated replies on disk as candidates for a bake (POST
-                                /v1/models/{id}/dynamic-adapters/bake, on the serving engine between requests, or
-                                amql-cli dynamic-adapters bake offline); on also serves the active baked adapter of a
-                                request's system prompt and tools, with those tools' schemas left out of its prompt;
-                                auto also bakes a prefix by itself when its traffic promotes tools its active version
-                                does not bake ("dynamic_adapters" per model in --config). Candidates hold request and reply text
+                                their validated replies as candidates for a bake (POST
+                                /v1/models/{id}/dynamic-adapters/bake, on the serving engine between requests);
+                                on also serves the active baked adapter of a request's system prompt and tools, with
+                                those tools' schemas left out of its prompt; auto also bakes a prefix by itself when its
+                                traffic promotes tools its active version does not bake ("dynamic_adapters" per model)
+                  --dynamic-candidates memory|disk  where candidates and the prompts they came with are kept
+                                (default memory: in memory only, for the minutes below; on disk only hashes, counts
+                                and adapter weights). disk writes request and reply text beside the adapters, which
+                                amql-cli dynamic-adapters bake reads offline ("dynamic_candidates" per model)
+                  --dynamic-collect-after N  the requests a system prompt and toolset are seen in before anything of
+                                them is kept beyond a hash and a count (default 20; "dynamic_collect_after" per model)
+                  --dynamic-candidate-minutes M  in memory, how long a candidate is kept (default 30)
+                  --dynamic-prefix-minutes M  in memory, how long a prompt and its candidates are kept after its last
+                                request (default 10); each request keeps it longer
                   --dynamic-adapters-dir DIR  where (DIR/<model id>; default: the model store's
                                 .adapters/<model id>/dynamic-adapters, else dynamic-adapters beside --state, else
                                 %LOCALAPPDATA%/amql/dynamic-adapters)
                   --dynamic-candidates-mb N  the most candidate bytes kept per model (default 256); the oldest go first
                   --dynamic-control F  the fraction of requests that could be adapted served as before instead
                                 (default 0.05): fresh candidates of the model alone, and a comparison
-                  --dynamic-bake-after N  in auto mode, the candidates a prefix records between two bakes the server
-                                starts by itself (default 200); one bake at a time
+                  --dynamic-bake-after N  in auto mode, the candidates a prefix records (and in memory holds) between
+                                two bakes the server starts by itself (default 200); one bake at a time
                   --dynamic-bake-share F  the most of the device's time a bake takes while requests run or wait
                                 (default 0.2; 1 alternates a training piece with each batch iteration); idle, it runs back to back
                   --max-tokens  default token limit per reply: 1024, or 4096 with --think

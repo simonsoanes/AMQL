@@ -575,7 +575,7 @@ public sealed class DynamicBakeTests : IDisposable
         Assert.True(settings.Activate);
         Assert.Equal(3, DynamicBake.TrainOptions(settings, [1], null).TargetEvalGap);
         Assert.False(DynamicBakeOptions.From(JsonDocument.Parse("{}").RootElement).Activate);   // a caller's bake keeps its version ready
-        Assert.Equal(20, new DynamicBakeOptions().EvalEvery);
+        Assert.Equal(10, new DynamicBakeOptions().EvalEvery);
         foreach (string bad in new[] { """{"holdout":1}""", """{"steps":0}""", """{"rank":"8"}""", """{"layers":[]}""", """{"min_pass":1.2}""", """{"force":1}""" })
         {
             using var d = JsonDocument.Parse(bad);

@@ -165,6 +165,24 @@ public sealed class DynamicAdapterServerTests : IDisposable
     }
 
     [Fact]
+    public void A_models_candidate_storage_and_collect_threshold_go_through_its_settings()
+    {
+        Assert.Equal(DynamicCandidateStorage.Memory, new DynamicAdapterSettings().Candidates);   // nothing written by default
+        Assert.Equal(20, new DynamicAdapterSettings().CollectAfter);
+        var spec = new ConfiguredModel("m", "/models/m", null, new ModelDefaults { DynamicCandidates = "disk", DynamicCollectAfter = 5 });
+        using var doc = JsonDocument.Parse(ServerConfig.ToJson(spec, out _).ToJsonString());
+        var defaults = ServerConfig.ParseModel(doc.RootElement, "test", "/", null).Defaults;
+        Assert.Equal("disk", defaults.DynamicCandidates);
+        Assert.Equal(5, defaults.DynamicCollectAfter);
+        using var bad = JsonDocument.Parse("""{"path":"/m","dynamic_candidates":"cloud"}""");
+        Assert.Throws<InvalidDataException>(() => ServerConfig.ParseModel(bad.RootElement, "test", "/", null));
+        using var zero = JsonDocument.Parse("""{"path":"/m","dynamic_collect_after":0}""");
+        Assert.Throws<InvalidDataException>(() => ServerConfig.ParseModel(zero.RootElement, "test", "/", null));
+        Assert.Equal(DynamicCandidateStorage.Disk, DynamicAdapterHost.CandidatesOf("DISK"));
+        Assert.Null(DynamicAdapterHost.CandidatesOf("cloud"));
+    }
+
+    [Fact]
     public void A_models_store_is_beside_its_adapters_or_where_the_settings_say()
     {
         string store = Path.Combine(_dir.Path, "store");
@@ -324,7 +342,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
     [Fact]
     public async Task A_tool_request_is_recorded_as_a_candidate_and_one_that_cannot_be_served_adapted_is_not()
     {
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record }, ("rec", null));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.Record }, ("rec", null));
         string root = Root("rec");
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
 
@@ -389,7 +407,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
     [Fact]
     public async Task The_manual_adapters_list_and_sweep_leave_the_dynamic_folder_alone()
     {
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record }, ("rec", null));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.Record }, ("rec", null));
         string root = Root("rec");
         await Chat(s, Ask("rec", Tools()));   // opens the store
         Assert.True(Directory.Exists(root));
@@ -450,7 +468,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
         }
         // A native build without the seam fails here rather than passing without its assertions.
         Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record, Control = 0 }, ("on", "on"), ("off", "off"));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.Record, Control = 0 }, ("on", "on"), ("off", "off"));
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
         Activate(Root("on"), prefix);
         using (var refresh = await s.Http.PostAsync("/v1/models/on/dynamic-adapters/refresh", null))
@@ -530,7 +548,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
         {
             return;
         }
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.On }, ("on", null));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.On }, ("on", null));
         var before = await Status(s, "on");
         Assert.True(before["serving"]!.GetValue<bool>(), before.ToJsonString());
         Assert.Empty(before["prefixes"]!.AsArray());
@@ -578,7 +596,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
         {
             return;
         }
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.On, Control = 1.0 }, ("on", null));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.On, Control = 1.0 }, ("on", null));
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
         Activate(Root("on"), prefix);
         using (var refresh = await s.Http.PostAsync("/v1/models/on/dynamic-adapters/refresh", null))
@@ -598,7 +616,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
     [Fact]
     public async Task A_model_with_its_mode_off_answers_a_short_state_and_records_nothing()
     {
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record }, ("quiet", "off"));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.Record }, ("quiet", "off"));
         await Chat(s, Ask("quiet", Tools()));
         var status = await Status(s, "quiet");
         Assert.Equal("off", status["mode"]!.GetValue<string>());
@@ -693,7 +711,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
             return;
         }
         Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record, Control = 0 }, ("on", "on"));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.Record, Control = 0 }, ("on", "on"));
         var host = s.Registry.Find("on")!.Host!;
         var engine = host.Generator!.Batch!.Engine;
         var tokenizer = host.Generator.Tokenizer;
@@ -820,7 +838,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
             return;
         }
         Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.On, Control = 0 }, ("on", null));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.On, Control = 0 }, ("on", null));
         var host = s.Registry.Find("on")!.Host!;
         var engine = host.Generator!.Batch!.Engine;
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
@@ -883,6 +901,8 @@ public sealed class DynamicAdapterServerTests : IDisposable
         // A gate no bake can pass, so each one is rejected.
         var settings = new DynamicAdapterSettings
         {
+            Candidates = DynamicCandidateStorage.Disk,
+            CollectAfter = 1,
             Mode = DynamicAdapterMode.Auto,
             Control = 0,
             BakeAfter = 4,
@@ -942,6 +962,8 @@ public sealed class DynamicAdapterServerTests : IDisposable
         // A gate every measured bake passes, so the automatic bake's activation is what is tested.
         var settings = new DynamicAdapterSettings
         {
+            Candidates = DynamicCandidateStorage.Disk,
+            CollectAfter = 1,
             Mode = DynamicAdapterMode.Auto,
             Control = 0,
             BakeAfter = 2,
@@ -973,7 +995,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
     [Fact]
     public async Task A_bake_is_scoped_to_the_prefix_the_caller_names_or_sends()
     {
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record }, ("on", "record"));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.Record }, ("on", "record"));
         var host = s.Registry.Find("on")!.Host!;
         var dynamic = host.DynamicAdapters(s.Settings)!;
         var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
@@ -1061,7 +1083,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
             File.Copy(file, dest);
         }
         File.AppendAllText(Path.Combine(other, "index.json"), " ");   // the same weights under another identity
-        var settings = new DynamicAdapterSettings { Mode = DynamicAdapterMode.On, Control = 0 };
+        var settings = new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.On, Control = 0 };
         await using var peer = await Start(settings, Path.Combine(_dir.Path, "peer"), null, lm, ("on", null));
         await using var stranger = await Start(settings, Path.Combine(_dir.Path, "stranger"), null, other, ("on", null));
         await using var head = await Start(settings, Path.Combine(_dir.Path, "head"), [peer.Http.BaseAddress!.ToString().TrimEnd('/'), stranger.Http.BaseAddress!.ToString().TrimEnd('/')], lm, ("on", null));
@@ -1146,7 +1168,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
         {
             return;
         }
-        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.On, Control = 0 }, ("on", null));
+        await using var s = await Start(new DynamicAdapterSettings { Candidates = DynamicCandidateStorage.Disk, CollectAfter = 1, Mode = DynamicAdapterMode.On, Control = 0 }, ("on", null));
         var batch = s.Registry.Find("on")!.Host!.Generator!.Batch!;
         var engine = batch.Engine;
         var other = Ask("on", Tools(), system: "You are another assistant entirely.", user: "Add 2 and 3.");
@@ -1191,5 +1213,253 @@ public sealed class DynamicAdapterServerTests : IDisposable
             batch.GuestTurn(() => engine.Release(seq!));
         }
         Assert.True(turns > 40, $"only {turns} guest turns ran beside the requests");
+    }
+
+    // ── candidates in memory (the default) ───────────────────────────
+
+    private static JsonArray SecretTools() => JsonNode.Parse(DynamicAdapterMemoryTests.ToolsJson)!.AsArray();
+
+    private static JsonObject AskSecret(string model, string user, int maxTokens = 8, double temperature = 0, int seed = 1) =>
+        Ask(model, SecretTools(), system: DynamicAdapterMemoryTests.System, user: user, maxTokens: maxTokens, temperature: temperature, seed: seed);
+
+    private static DynamicAdapterSettings InMemory(DynamicAdapterMode mode, int collectAfter) => new()
+    {
+        Mode = mode,
+        Control = 0,
+        Candidates = DynamicCandidateStorage.Memory,
+        CollectAfter = collectAfter,
+    };
+
+    // The head of an agent's traffic on the secret prefix, written into the store as the server records it: twenty calls
+    // of lookup_qxparcel, three of cancel_qxorder and three plain replies, every one naming the client.
+    private static void SeedSecret(DynamicAdapterHost dynamic, DynamicPrefix prefix, HfTokenizer tokenizer)
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.True(dynamic.Store.Record(prefix, Candidate(prefix, tokenizer, $"Prudence Quillfeather asks after parcel {i}",
+                [("lookup_qxparcel", new JsonObject { ["qx_tracking_code"] = "QXVAL31337" })])));
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            dynamic.Store.Record(prefix, Candidate(prefix, tokenizer, $"Prudence Quillfeather cancels {i}", [("cancel_qxorder", new JsonObject { ["qx_order_ref"] = "QXVAL31337" })]));
+            dynamic.Store.Record(prefix, Candidate(prefix, tokenizer, $"Prudence Quillfeather says hello {i}", [], reply: "Certainly Prudence."));
+        }
+    }
+
+    // Everything under the roots and everything logged, scanned for the secret traffic's text.
+    private static void NoLeak(string where, StringWriter log, IEnumerable<string> extra, params string[] roots)
+    {
+        var secrets = DynamicAdapterMemoryTests.Secrets.Concat(extra.Select(x => x.Trim())).Where(x => x.Length >= 8).Distinct().ToList();
+        var found = roots.SelectMany(r => LeakScan.Files(r, secrets)).ToList();
+        string logged;
+        lock (log)
+        {
+            logged = log.ToString();
+        }
+        found.AddRange(LeakScan.Text(logged, secrets).Select(x => "log: " + x));
+        Assert.True(found.Count == 0, $"{where}: {string.Join("; ", found)}");
+    }
+
+    private static StringWriter CaptureLog(out TextWriter was)
+    {
+        was = Console.Error;
+        var log = new StringWriter();
+        Console.SetError(TextWriter.Synchronized(log));
+        return log;
+    }
+
+    [Fact]
+    public async Task In_memory_a_prefix_is_a_hash_and_a_count_until_its_threshold_then_its_text_is_held_and_never_written()
+    {
+        var log = CaptureLog(out var was);
+        try
+        {
+            await using var s = await Start(InMemory(DynamicAdapterMode.Record, collectAfter: 3), ("rec", null));
+            string root = Root("rec");
+            var dynamic = s.Registry.Find("rec")!.Host!.DynamicAdapters(s.Settings)!;
+            var prefix = ScenarioHash.Prefix(DynamicAdapterMemoryTests.System, SecretTools());
+            var replies = new List<string>();
+            void Heard(JsonObject r)
+            {
+                var message = r["choices"]![0]!["message"]!;
+                replies.Add((string?)message["content"] ?? "");
+                foreach (var call in message["tool_calls"]?.AsArray() ?? [])
+                {
+                    replies.Add(call!["function"]!["arguments"]!.GetValue<string>());
+                }
+            }
+
+            // Two requests: below the threshold, a hash and a count, in memory and on disk.
+            for (int i = 0; i < 2; i++)
+            {
+                Heard(await Chat(s, AskSecret("rec", $"Prudence Quillfeather asks after parcel {i}", maxTokens: 300, temperature: 1, seed: i)));
+            }
+            var counts = dynamic.Store.Counts(prefix.Hash)!;
+            Assert.Equal(2, counts.Seen);
+            Assert.False(counts.Collecting);
+            Assert.False(counts.TextHeld);
+            Assert.Equal(0, counts.Held);
+            Assert.Equal(0, counts.LabelsHeld);
+            Assert.Null(dynamic.Store.ReadPrefix(prefix.Hash));
+            var status = await Status(s, "rec");
+            Assert.Equal("memory", status["candidates"]!.GetValue<string>());
+            var listed = status["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!;
+            Assert.Equal(2, listed["seen"]!.GetValue<long>());
+            Assert.False(listed["collecting"]!.GetValue<bool>());
+            Assert.False(listed["text_held"]!.GetValue<bool>());
+            Assert.Equal(0, listed["candidates_held"]!.GetValue<int>());
+            Assert.Equal(0, status["stats"]!["recorded"]!.GetValue<long>());
+            dynamic.Store.FlushCounts();
+            Assert.Equal([Path.Combine(root, "counts", prefix.Hash + ".json")], Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+            NoLeak("below the threshold", log, replies, root);
+
+            // The third request starts collection; replies that end of their own accord are held from then on.
+            for (int seed = 2; seed < 42 && dynamic.Store.Counts(prefix.Hash)!.Held == 0; seed++)
+            {
+                Heard(await Chat(s, AskSecret("rec", $"Prudence Quillfeather asks after parcel {seed}", maxTokens: 300, temperature: 1, seed: seed)));
+                Assert.True(dynamic.Store.Counts(prefix.Hash)!.Collecting);
+            }
+            counts = dynamic.Store.Counts(prefix.Hash)!;
+            Assert.True(counts.TextHeld);
+            Assert.True(counts.Held > 0, "no reply ended of its own accord in 40 tries");
+            status = await Status(s, "rec");
+            listed = status["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!;
+            Assert.True(listed["collecting"]!.GetValue<bool>());
+            Assert.True(listed["text_held"]!.GetValue<bool>());
+            Assert.Equal(counts.Held, listed["candidates_held"]!.GetValue<int>());
+            Assert.Null(listed["tools"]);
+            Assert.Null(listed["system_chars"]);
+            Assert.All(listed["scenarios"]!.AsArray(), sc => Assert.Null(sc!["label"]));
+            Assert.Empty(LeakScan.Text(status.ToJsonString(), DynamicAdapterMemoryTests.Secrets));   // the status shows no text either
+            dynamic.Store.FlushCounts();
+            NoLeak("collecting", log, replies, root);
+            Assert.False(Directory.Exists(Path.Combine(root, "candidates")));
+        }
+        finally
+        {
+            Console.SetError(was);
+        }
+    }
+
+    [Fact]
+    public async Task In_memory_a_bake_reads_the_held_candidates_and_no_bake_peer_or_restart_writes_their_text()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
+        var log = CaptureLog(out var was);
+        try
+        {
+            string lm = Engine();
+            string headStore = Path.Combine(_dir.Path, "head"), memStore = Path.Combine(_dir.Path, "peer-memory"), diskStore = Path.Combine(_dir.Path, "peer-disk");
+            await using var peerMem = await Start(InMemory(DynamicAdapterMode.On, collectAfter: 2), memStore, null, lm, ("on", null));
+            // A peer that keeps text on disk takes a version with hashes, and records nothing of these requests.
+            await using var peerDisk = await Start(InMemory(DynamicAdapterMode.On, collectAfter: 1000) with { Candidates = DynamicCandidateStorage.Disk }, diskStore, null, lm, ("on", null));
+            Served? head = await Start(InMemory(DynamicAdapterMode.On, collectAfter: 2), headStore,
+                [peerMem.Http.BaseAddress!.ToString().TrimEnd('/'), peerDisk.Http.BaseAddress!.ToString().TrimEnd('/')], lm, ("on", null));
+            try
+            {
+                string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on");
+                string memRoot = DynamicAdapterHost.RootFor(peerMem.Settings, "on");
+                string diskRoot = DynamicAdapterHost.RootFor(peerDisk.Settings, "on");
+                var host = head.Registry.Find("on")!.Host!;
+                var dynamic = host.DynamicAdapters(head.Settings)!;
+                var prefix = ScenarioHash.Prefix(DynamicAdapterMemoryTests.System, SecretTools());
+                var mine = AskSecret("on", "Prudence Quillfeather asks after parcel 99");
+                string[] roots = [headRoot, memRoot, diskRoot];
+
+                // Nothing to bake before the prefix is collecting.
+                await Chat(head, mine);
+                var (code, job) = await Send(head, HttpMethod.Post, BakeRoute, new JsonObject { ["prefix"] = prefix.Hash, ["wait"] = true });
+                Assert.True(code == HttpStatusCode.OK, job.ToJsonString());
+                Assert.Equal("nothing_to_bake", job["state"]!.GetValue<string>());
+                Assert.Contains("not collecting yet", job.ToJsonString());
+                var idleMine = await Chat(head, mine);   // the second request: collecting
+                SeedSecret(dynamic, prefix, host.Generator!.Tokenizer);
+
+                // A bake that cannot pass its gate is rejected ...
+                (code, job) = await Send(head, HttpMethod.Post, BakeRoute, new JsonObject
+                {
+                    ["prefix"] = prefix.Hash, ["steps"] = 1, ["lr"] = 1e-9, ["early_stop"] = false, ["min_pass"] = 1.0, ["min_tail"] = 1.0, ["wait"] = true,
+                });
+                Assert.True(code == HttpStatusCode.OK, job.ToJsonString());
+                _out.WriteLine(string.Join("\n", job["log"]!.AsArray().Select(l => l!.GetValue<string>())));
+                Assert.Equal("rejected", job["state"]!.GetValue<string>());
+                Assert.Empty(LeakScan.Text(job.ToJsonString(), DynamicAdapterMemoryTests.Secrets));   // nor does the job hold any
+                NoLeak("after a rejected bake", log, [], roots);
+
+                // ... a forced one is kept ready and goes to the peers ...
+                (code, job) = await Send(head, HttpMethod.Post, BakeRoute, new JsonObject
+                {
+                    ["prefix"] = prefix.Hash, ["steps"] = 40, ["lr"] = 2e-2, ["eval_every"] = 10, ["force"] = true, ["wait"] = true,
+                });
+                Assert.True(code == HttpStatusCode.OK, job.ToJsonString());
+                _out.WriteLine(string.Join("\n", job["log"]!.AsArray().Select(l => l!.GetValue<string>())));
+                Assert.Equal("ready", job["state"]!.GetValue<string>());
+                string version = job["version"]!.GetValue<string>();
+                Assert.Equal(["#" + ScenarioHash.ToolHash(prefix.Hash, "lookup_qxparcel")], job["baked_tools"]!.AsArray().Select(t => t!.GetValue<string>()));
+                Assert.Empty(LeakScan.Text(job.ToJsonString(), DynamicAdapterMemoryTests.Secrets));
+                NoLeak("after a forced bake", log, [], roots);
+
+                // ... and activated, it serves the prefix here and on both peers alike, its tools found by hash.
+                (code, var activated) = await Send(head, HttpMethod.Post, $"/v1/models/on/dynamic-adapters/{prefix.Hash}/activate", new JsonObject());
+                Assert.True(code == HttpStatusCode.OK, activated.ToJsonString());
+                _out.WriteLine(activated["peers"]!.ToJsonString());
+                Assert.All(activated["peers"]!.AsArray(), p => Assert.Equal("changed", p!["state"]!.GetValue<string>()));
+                NoLeak("after replication", log, [], roots);
+                var adapted = await Chat(head, mine);
+                Assert.Equal(version, adapted["dynamic_adapter"]!["version"]!.GetValue<string>());
+                int saved = adapted["usage"]!["prompt_tokens_details"]!["dynamic_saved_tokens"]!.GetValue<int>();
+                Assert.True(saved > 0);
+                Assert.Equal(PromptTokens(idleMine), PromptTokens(adapted) + saved);
+                foreach (var peer in new[] { peerMem, peerDisk })
+                {
+                    var there = await Chat(peer, mine);
+                    Assert.Equal(version, there["dynamic_adapter"]!["version"]!.GetValue<string>());
+                    Assert.Equal(saved, there["usage"]!["prompt_tokens_details"]!["dynamic_saved_tokens"]!.GetValue<int>());
+                    Assert.Equal(Logprobs(adapted), Logprobs(there));
+                }
+                dynamic.Store.FlushCounts();
+                NoLeak("after serving", log, [], roots);
+                var registry = JsonNode.Parse(File.ReadAllText(Path.Combine(headRoot, "registry.json")))!;
+                _out.WriteLine(registry.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                _out.WriteLine(File.ReadAllText(Path.Combine(headRoot, "counts", prefix.Hash + ".json")));
+                _out.WriteLine(File.ReadAllText(Path.Combine(headRoot, "adapters", prefix.Hash, version, DynamicAdapterStore.DynamicFile)));
+                _out.WriteLine(string.Join("\n", Directory.GetFiles(headRoot, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(headRoot, f))));
+
+                // After a restart, with no text on disk, the first request on the prefix is served adapted ...
+                await head.DisposeAsync();
+                head = null;
+                head = await Start(InMemory(DynamicAdapterMode.On, collectAfter: 2), headStore, null, lm, ("on", null));
+                var first = await Chat(head, mine);
+                Assert.Equal(version, first["dynamic_adapter"]!["version"]!.GetValue<string>());
+                Assert.Equal(saved, first["usage"]!["prompt_tokens_details"]!["dynamic_saved_tokens"]!.GetValue<int>());
+                Assert.Equal(Logprobs(adapted), Logprobs(first));
+                // ... its counts came back, and a bake waits for fresh candidates.
+                var restarted = head.Registry.Find("on")!.Host!.DynamicAdapters(head.Settings)!;
+                Assert.True(restarted.Store.Counts(prefix.Hash)!.Seen >= 3);
+                Assert.True(restarted.Store.Scenarios(prefix.Hash).Sum(x => x.Seen) >= 26);
+                (code, job) = await Send(head, HttpMethod.Post, BakeRoute, new JsonObject { ["prefix"] = prefix.Hash, ["force"] = true, ["wait"] = true });
+                Assert.True(code == HttpStatusCode.OK, job.ToJsonString());
+                _out.WriteLine(string.Join("\n", job["log"]!.AsArray().Select(l => l!.GetValue<string>())));
+                Assert.Equal("nothing_to_bake", job["state"]!.GetValue<string>());
+                Assert.Contains("not enough candidates held", job.ToJsonString());
+                restarted.Store.FlushCounts();
+                NoLeak("after a restart", log, [], roots);
+            }
+            finally
+            {
+                if (head is not null)
+                {
+                    await head.DisposeAsync();
+                }
+            }
+        }
+        finally
+        {
+            Console.SetError(was);
+        }
     }
 }

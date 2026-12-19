@@ -146,14 +146,53 @@ public sealed record DynamicAdapterLimits
 
     /// <summary>The lines at which a segment closes.</summary>
     public int SegmentLines => Math.Max(1, MaxPerScenario / 4);
+
+    /// <summary>Where candidates and the prefix's text are kept: on disk (the store's default, which the offline
+    /// tools read), or in memory only (the server's default, <c>--dynamic-candidates</c>).</summary>
+    public DynamicCandidateStorage Storage { get; init; } = DynamicCandidateStorage.Disk;
+
+    /// <summary>The sightings of a prefix (requests made against it) before anything of it is collected: below this,
+    /// only its hash, its count and when it was last seen are kept. 1 collects from the first request.</summary>
+    public int CollectAfter { get; init; } = 20;
+
+    /// <summary>In memory, how long a candidate is kept after it was recorded.</summary>
+    public TimeSpan CandidateLifetime { get; init; } = TimeSpan.FromMinutes(30);
+
+    /// <summary>In memory, how long a prefix's text and candidates are kept after its last request.</summary>
+    public TimeSpan PrefixIdle { get; init; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>The most prefixes whose counts are kept; the least recently seen that are not collecting go first.</summary>
+    public int MaxCountedPrefixes { get; init; } = 4096;
 }
+
+/// <summary>Where a store keeps candidates and the text of the prefixes they were recorded under.</summary>
+public enum DynamicCandidateStorage
+{
+    /// <summary>In memory only, for limited times (<see cref="DynamicAdapterLimits.CandidateLifetime"/>,
+    /// <see cref="DynamicAdapterLimits.PrefixIdle"/>); on disk, hashes and counts only.</summary>
+    Memory,
+
+    /// <summary>On disk: <c>prefix.json</c> with the system prompt and tools, and the requests and replies in segments.</summary>
+    Disk,
+}
+
+/// <summary>
+/// A prefix's counts as the store holds them: how often it was seen and when last, whether it is collecting (its text
+/// and candidates are kept), the candidates held and their bytes, its scenarios, and how many of their labels (text)
+/// are held. For the status and for tests that look into what is kept.
+/// </summary>
+public sealed record DynamicPrefixCounts(string Hash, long Seen, DateTime LastSeen, bool Collecting, bool TextHeld, int Held,
+    long HeldBytes, int Scenarios, int LabelsHeld);
 
 /// <summary>What a trim deleted.</summary>
 public sealed record TrimReport(int SegmentsDeleted, int ScenariosDeleted, int PrefixesDeleted, long BytesFreed);
 
 /// <summary>A scenario's accounting: <see cref="Seen"/> counts every candidate ever recorded (it survives
-/// trimming); <see cref="Stored"/> is the lines on disk.</summary>
-public sealed record DynamicScenarioInfo(string Hash, string Label, long Seen, int Stored, DateTime LastSeen);
+/// trimming); <see cref="Stored"/> is the candidates kept (lines on disk, or held in memory). <see cref="Label"/> is
+/// empty when its text is not held; <see cref="Tool"/> is the tool of a scenario that is exactly one call, when the
+/// store knows it without a label (resolved from its hash against the prefix's held tools).</summary>
+public sealed record DynamicScenarioInfo(string Hash, string Label, long Seen, int Stored, DateTime LastSeen, string? Tool = null);
 
-/// <summary>An active dynamic adapter: its prefix, version, folder, the tools baked into it and its info.</summary>
+/// <summary>An active dynamic adapter: its prefix, version, folder, the tools baked into it (names, or
+/// <see cref="BakedTools"/> hash tokens) and its info.</summary>
 public sealed record DynamicAdapterEntry(string PrefixHash, string Version, string Dir, IReadOnlyList<string> BakedTools, JsonObject? Info);

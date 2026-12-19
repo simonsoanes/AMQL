@@ -200,6 +200,7 @@ public static class ServerConfig
     {
         "id", "path", "adapters", "think", "max_tokens", "temperature", "top_p", "top_k", "ngram_packs", "format", "kv_dir",
         "max_context", "rope_extend", "thinking_budget", "cluster", "loras", "adapters_exact", "dynamic_adapters",
+        "dynamic_candidates", "dynamic_collect_after",
     };
 
     /// <summary>A model's settings as a <c>--config</c> entry (absolute paths), which <see cref="ParseModel"/> reads
@@ -229,6 +230,8 @@ public static class ServerConfig
         if (d.TopK is { } tk) o["top_k"] = tk;
         if (d.ThinkingBudget is { } tb) o["thinking_budget"] = tb;
         if (d.DynamicAdapters is { } da) o["dynamic_adapters"] = da;
+        if (d.DynamicCandidates is { } dc) o["dynamic_candidates"] = dc;
+        if (d.DynamicCollectAfter is { } dca) o["dynamic_collect_after"] = dca;
         if (d.NGramPacks is { } packs) o["ngram_packs"] = new JsonArray(packs.Select(p => (JsonNode?)p).ToArray());
         if (spec.Format is { } f) o["format"] = f;
         if (spec.KvDir is { } kv) o["kv_dir"] = Path.GetFullPath(kv);
@@ -377,6 +380,11 @@ public static class ServerConfig
                 ? dv.ValueKind == JsonValueKind.String && DynamicAdapterHost.ModeOf(dv.GetString()) is not null ? dv.GetString()!.ToLowerInvariant()
                     : throw new InvalidDataException($"{where}: dynamic_adapters is off, record, on or auto")
                 : null,
+            DynamicCandidates = m.TryGetProperty("dynamic_candidates", out var dcv) && dcv.ValueKind != JsonValueKind.Null
+                ? dcv.ValueKind == JsonValueKind.String && DynamicAdapterHost.CandidatesOf(dcv.GetString()) is not null ? dcv.GetString()!.Trim().ToLowerInvariant()
+                    : throw new InvalidDataException($"{where}: dynamic_candidates is memory or disk")
+                : null,
+            DynamicCollectAfter = Int("dynamic_collect_after") is { } dca ? dca >= 1 ? dca : throw new InvalidDataException($"{where}: dynamic_collect_after is 1 or more") : null,
         })
         {
             Format = format,

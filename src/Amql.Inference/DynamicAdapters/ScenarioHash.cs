@@ -200,6 +200,13 @@ public static class ScenarioHash
         return (Hash(prefixHash + "\n" + label), label);
     }
 
+    /// <summary>
+    /// A tool's name as a hash under a prefix: what a store that keeps no text (<see cref="DynamicCandidateStorage.Memory"/>)
+    /// writes in its place. It is resolved against the tools of a request on the same prefix, so the name itself is
+    /// never needed on disk; a name is the same tool under every prefix, but not the same hash.
+    /// </summary>
+    public static string ToolHash(string prefixHash, string toolName) => Hash(prefixHash + "\ntool\n" + toolName);
+
     private static string Hash(string text) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..HashLength];
 }

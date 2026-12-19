@@ -53,6 +53,10 @@ public sealed record DynamicBakeSettings
     public bool EarlyStop { get; init; } = true;
     public int GradChecks { get; init; }
     public int ExtraDecodeTokens { get; init; } = 8;
+
+    /// <summary>The most device memory the trainer's cache of lower-layer rows may take (null: the trainer's default);
+    /// past it the rows are kept in host memory. A bake on a server that is short of device memory passes less.</summary>
+    public long? LowerCacheDeviceBytes { get; init; }
     public int Seed { get; init; } = 1234;
     public bool Device { get; init; }
     public double MinPass { get; init; } = 0.9;
@@ -134,7 +138,7 @@ public static class DynamicBake
         foreach (var s in scenarios)
         {
             JsonArray? calls = callsByScenario is not null && callsByScenario.TryGetValue(s.Hash, out var c) ? c : null;
-            if (SingleCallTool(s.Label, calls) is { } tool && offered.Contains(tool))
+            if ((calls is null && s.Tool is { } known ? known : SingleCallTool(s.Label, calls)) is { } tool && offered.Contains(tool))
             {
                 seen[tool] = seen.GetValueOrDefault(tool) + s.Seen;
                 tools[s.Hash] = tool;
@@ -145,9 +149,14 @@ public static class DynamicBake
         return new DynamicPromotion(baked, seen, head);
     }
 
-    /// <summary>Whether the prefix's active version already bakes exactly these tools.</summary>
+    /// <summary>Whether the prefix's active version already bakes exactly these tools (compared by hash: a store that
+    /// keeps no text registers hashes only).</summary>
     public static bool UpToDate(DynamicAdapterEntry? active, IReadOnlyList<string> baked) =>
-        active is not null && active.BakedTools.ToHashSet(StringComparer.Ordinal).SetEquals(baked);
+        active is not null && BakedTools.Same(active.PrefixHash, active.BakedTools, baked);
+
+    /// <summary>In a store that keeps no text, the candidates of the head a bake needs held: fewer, and it waits
+    /// for more (after a restart, or when they have expired).</summary>
+    public const int MinHeld = 3;
 
     // ── 3. select ────────────────────────────────────────────────────────
 
@@ -284,6 +293,12 @@ public static class DynamicBake
         {
             throw new CliException($"no dynamic-adapters folder at {s.Root}: give the folder the server prints for the model");
         }
+        if (KeepsNoCandidates(s.Root))
+        {
+            throw new CliException($"{Path.GetFullPath(s.Root)} keeps no candidates on disk: the server held them in memory (--dynamic-candidates memory, " +
+                                   "its default). Bake on the server (amql-cli dynamic-adapters bake --server <url> --model <id>), or record with " +
+                                   "--dynamic-candidates disk to bake offline");
+        }
         if (!Directory.Exists(s.ContainerDir))
         {
             throw new CliException($"no container at {s.ContainerDir}");
@@ -329,6 +344,15 @@ public static class DynamicBake
             o.WriteLine($"refresh the server: POST /v1/models/{ModelId(store.Root)}/dynamic-adapters/refresh");
         }
         return outcomes.Any(x => x.Kind == "rejected") ? 2 : 0;
+    }
+
+    /// <summary>Whether a store root holds counts but no candidates: a server that kept its candidates in memory wrote it.</summary>
+    public static bool KeepsNoCandidates(string root)
+    {
+        string counts = Path.Combine(root, DynamicAdapterStore.CountsFolder);
+        string candidates = Path.Combine(root, DynamicAdapterStore.CandidatesFolder);
+        return Directory.Exists(counts) && Directory.EnumerateFiles(counts, "*.json").Any() &&
+               !(Directory.Exists(candidates) && Directory.EnumerateFiles(candidates, DynamicAdapterStore.PrefixFile, SearchOption.AllDirectories).Any());
     }
 
     /// <summary>The bake's closing summary: one line per prefix.</summary>
@@ -382,6 +406,7 @@ public static class DynamicBake
         Decode = true,
         ExtraDecodeTokens = s.ExtraDecodeTokens,
         StopTokens = stopTokens,
+        LowerCacheDeviceBytes = s.LowerCacheDeviceBytes ?? new LoraTrainOptions().LowerCacheDeviceBytes,
     };
 
     /// <summary>
@@ -406,9 +431,23 @@ public static class DynamicBake
         var template = model.Template;
         var tokenizer = model.Tokenizer;
         Phase("select");
+        // A store that keeps no text has its log, its outcome and what a job keeps of them name tools by hash, and
+        // print no scenario labels: they outlive the text they came from.
+        bool redact = store.InMemory;
+        string Show(string tool) => redact ? BakedTools.Token(hash, tool) : tool;
+        string ShowAll(IEnumerable<string> tools) => string.Join(", ", tools.Select(Show));
         var prefix = store.ReadPrefix(hash);
         if (prefix is null)
         {
+            if (redact)
+            {
+                var counts = store.Counts(hash);
+                string why = counts is null ? "the prefix has not been seen"
+                    : counts.Seen < store.Limits.CollectAfter ? $"the prefix is not collecting yet (seen {counts.Seen} of {store.Limits.CollectAfter} times)"
+                    : $"the prefix's text is not held: it expired (not seen for {store.Limits.PrefixIdle.TotalMinutes:0.#} minutes) and comes back with its next request";
+                o.WriteLine($"prefix {hash}: nothing to bake: {why}");
+                return Outcome("nothing_to_bake", $"nothing to bake: {why}");
+            }
             o.WriteLine($"prefix {hash}: no readable prefix.json, skipped");
             return Outcome("skipped", "skipped: no prefix.json");
         }
@@ -416,24 +455,39 @@ public static class DynamicBake
         var candidates = store.Read(hash).ToList();
         var calls = candidates.GroupBy(c => c.Scenario).ToDictionary(g => g.Key, g => g.Last().Calls, StringComparer.Ordinal);
         long seenTotal = scenarios.Sum(x => x.Seen);
-        o.WriteLine($"prefix {hash}   tools: {string.Join(", ", prefix.ToolNames)}   system: {prefix.System.Length} chars   seen: {seenTotal}");
+        o.WriteLine(redact
+            ? $"prefix {hash}   tools: {prefix.ToolNames.Count}   system: {prefix.System.Length} chars   seen: {seenTotal}   held: {candidates.Count}"
+            : $"prefix {hash}   tools: {string.Join(", ", prefix.ToolNames)}   system: {prefix.System.Length} chars   seen: {seenTotal}");
 
         // 1. promote
         var promotion = Promote(prefix, scenarios, calls, s.MinSeen);
-        o.WriteLine($"  single calls seen: {(promotion.SeenByTool.Count == 0 ? "none" : string.Join(", ", promotion.SeenByTool.OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{p.Key} {p.Value}")))}");
+        var shown = redact ? BakedTools.Tokens(hash, promotion.Baked) : promotion.Baked;
+        o.WriteLine($"  single calls seen: {(promotion.SeenByTool.Count == 0 ? "none" : string.Join(", ", promotion.SeenByTool.OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{Show(p.Key)} {p.Value}")))}");
         if (promotion.Baked.Count == 0)
         {
             o.WriteLine($"  nothing in the head: no tool's single calls were seen {s.MinSeen} times (--min-seen)");
             Took("select");
             return Outcome("nothing_to_bake", "nothing to bake: no tool in the head");
         }
-        o.WriteLine($"  head (seen >= {s.MinSeen}): {string.Join(", ", promotion.Baked)}");
+        o.WriteLine($"  head (seen >= {s.MinSeen}): {ShowAll(promotion.Baked)}");
         var active = store.Active(hash);
         if (UpToDate(active, promotion.Baked) && !s.Force)
         {
-            o.WriteLine($"  up to date: {active!.Version} already bakes {string.Join(", ", promotion.Baked)}");
+            o.WriteLine($"  up to date: {active!.Version} already bakes {ShowAll(promotion.Baked)}");
             Took("select");
-            return Outcome("up_to_date", $"up to date ({active.Version})") with { Version = active.Version, Baked = promotion.Baked };
+            return Outcome("up_to_date", $"up to date ({active.Version})") with { Version = active.Version, Baked = shown };
+        }
+        if (redact)
+        {
+            int heldHead = candidates.Count(c => promotion.HeadScenarios.Contains(c.Scenario) && !DynamicPrompts.Adapted(c));
+            if (heldHead < MinHeld)
+            {
+                string why = $"not enough candidates held ({heldHead} of the head's, at least {MinHeld}): they are held in memory for " +
+                             $"{store.Limits.CandidateLifetime.TotalMinutes:0.#} minutes and none survive a restart";
+                o.WriteLine($"  nothing to bake: {why}");
+                Took("select");
+                return Outcome("nothing_to_bake", $"nothing to bake: {why}");
+            }
         }
 
         // 2. estimate the saving
@@ -449,7 +503,7 @@ public static class DynamicBake
             Took("select");
             return Outcome("skipped", "skipped: the prefix does not render");
         }
-        long savedSeen = saved * seenTotal;
+        long savedSeen = (long)saved * seenTotal;
         o.WriteLine($"  saving: {saved} tokens per request, {savedSeen} over the {seenTotal} seen");
         if (saved <= 0)
         {
@@ -465,14 +519,15 @@ public static class DynamicBake
         foreach (var g in trainSet.Concat(holdSet).GroupBy(c => c.Scenario).OrderByDescending(g => byScenario.GetValueOrDefault(g.Key)?.Seen ?? 0))
         {
             string group = promotion.HeadScenarios.Contains(g.Key) ? "head" : "tail";
-            o.WriteLine($"    {group}  {g.Key}  seen {byScenario.GetValueOrDefault(g.Key)?.Seen ?? 0,5}  train {g.Count(c => !holdSet.Contains(c)),3}  held {g.Count(holdSet.Contains),3}  {byScenario.GetValueOrDefault(g.Key)?.Label ?? g.First().Label}");
+            o.WriteLine($"    {group}  {g.Key}  seen {byScenario.GetValueOrDefault(g.Key)?.Seen ?? 0,5}  train {g.Count(c => !holdSet.Contains(c)),3}  held {g.Count(holdSet.Contains),3}" +
+                        (redact ? "" : $"  {byScenario.GetValueOrDefault(g.Key)?.Label ?? g.First().Label}"));
         }
-        var planned = new DynamicBakeOutcome(hash, "", "") { Baked = promotion.Baked, SavedPerRequest = saved, SavedSeen = savedSeen, Seconds = seconds };
+        var planned = new DynamicBakeOutcome(hash, "", "") { Baked = shown, SavedPerRequest = saved, SavedSeen = savedSeen, Seconds = seconds };
         if (s.DryRun)
         {
             o.WriteLine($"  dry run: would train {promotion.Baked.Count} baked tool(s) on {trainSet.Count} examples and verify on {holdSet.Count}");
             Took("select");
-            return planned with { Kind = "dry_run", Summary = $"dry run: would bake {string.Join(", ", promotion.Baked)}" };
+            return planned with { Kind = "dry_run", Summary = $"dry run: would bake {ShowAll(promotion.Baked)}" };
         }
 
         // 4. build
@@ -546,7 +601,8 @@ public static class DynamicBake
         string logPath = Path.Combine(versionDir, "train.log.jsonl");
         try
         {
-            using (var log = new StreamWriter(logPath) { AutoFlush = true })
+            // The training log holds the examples' ids and outputs: a store that keeps no text writes none.
+            using (var log = redact ? new StreamWriter(Stream.Null) : new StreamWriter(logPath) { AutoFlush = true })
             {
                 report = model.Trainer.Train(train, held.Select(h => h.Example).ToList(), options, Printer(log, o, entry =>
                 {
@@ -650,7 +706,7 @@ public static class DynamicBake
             return trained with
             {
                 Kind = "ready",
-                Summary = $"ready {version}{(forced ? " (forced)" : "")}: bakes {string.Join(", ", promotion.Baked)}, saves {saved} tokens per request once activated",
+                Summary = $"ready {version}{(forced ? " (forced)" : "")}: bakes {ShowAll(promotion.Baked)}, saves {saved} tokens per request once activated",
             };
         }
         if (gate.Passed || s.Force)
@@ -661,7 +717,7 @@ public static class DynamicBake
             return trained with
             {
                 Kind = "activated",
-                Summary = $"activated {version}{(forced ? " (forced)" : "")}: bakes {string.Join(", ", promotion.Baked)}, saves {saved} tokens per request",
+                Summary = $"activated {version}{(forced ? " (forced)" : "")}: bakes {ShowAll(promotion.Baked)}, saves {saved} tokens per request",
             };
         }
         if (s.KeepRun)
@@ -701,6 +757,8 @@ public static class DynamicBake
 
     private static JsonNode? Finite(double x) => double.IsFinite(x) ? JsonValue.Create(Math.Round(x, 6)) : null;
 
+    private static string Mib(long bytes) => (bytes / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture);
+
     private static string Pct(double x) => (x * 100).ToString("0", CultureInfo.InvariantCulture) + "%";
 
     private static string RatesLine(string name, DynamicRates before, DynamicRates after) => after.Measured
@@ -732,6 +790,16 @@ public static class DynamicBake
                     break;
                 case "stop" or "best" or "spike":
                     o.WriteLine($"    {line}");
+                    break;
+                case "lower":
+                    o.WriteLine((bool?)node["kept"] == true
+                        ? $"    lower layers: kept, passes start at layer {node["layer"]}"
+                        : $"    lower layers: not kept (lowest LoRA layer {node["layer"]}): {(string?)node["reason"] ?? "off"}");
+                    break;
+                case "evaluations" when node["lower"] is JsonObject lower:
+                    long bytes = (long?)lower["bytes"] ?? 0, device = (long?)lower["deviceBytes"] ?? 0;
+                    o.WriteLine($"    lower layers: {lower["starts"]} passes from layer {lower["layer"]}, {lower["upperPrefixReads"]} prefix re-reads from it; " +
+                        $"{lower["rows"]} stretches kept, {Mib(bytes)} MiB ({Mib(device)} on the device, {Mib(bytes - device)} in host memory), {lower["over"]} over the cap");
                     break;
             }
         };

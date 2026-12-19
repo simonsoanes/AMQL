@@ -6,7 +6,7 @@ namespace Amql.Inference.DynamicAdapters;
 
 /// <summary>
 /// The adapter versions and <c>registry.json</c>:
-/// <c>{"format":"amql-dynamic-adapters-v1","prefixes":{"&lt;hash&gt;":{"active":"v0002","versions":[{"version","state","tools","at","info"|"reason"}]}}}</c>,
+/// <c>{"format":"amql-dynamic-adapters-v1","prefixes":{"&lt;hash&gt;":{"active":"v0002","versions":[{"version","state","tools"|"tool_hashes","at","info"|"reason"}]}}}</c>,
 /// where a version's state is <c>active</c>, <c>previous</c>, <c>ready</c> (baked and verified, not served until it is
 /// activated) or <c>rejected</c>. The registry is written
 /// atomically and re-read when another process (the bake command) has changed it; a missing or corrupt one
@@ -85,10 +85,10 @@ public sealed partial class DynamicAdapterStore
             {
                 ["prefix"] = prefixHash,
                 ["version"] = version,
-                ["baked_tools"] = ToArray(bakedTools),
-                ["activated_at"] = now.ToString("o", CultureInfo.InvariantCulture),
-                ["info"] = info?.DeepClone(),
             };
+            BakedTools.Write(dynamic, "baked_tools", "baked_tool_hashes", prefixHash, bakedTools, InMemory);
+            dynamic["activated_at"] = now.ToString("o", CultureInfo.InvariantCulture);
+            dynamic["info"] = info?.DeepClone();
             WriteAtomic(Path.Combine(dir, DynamicFile), dynamic.ToJsonString(Indented));
 
             var reg = GetOrAddRegistry(prefixHash);
@@ -101,7 +101,7 @@ public sealed partial class DynamicAdapterStore
             {
                 Version = version,
                 State = StateActive,
-                Tools = bakedTools.ToList(),
+                Tools = Kept(prefixHash, bakedTools),
                 At = now,
                 Info = (JsonObject?)info?.DeepClone(),
             });
@@ -153,10 +153,10 @@ public sealed partial class DynamicAdapterStore
             {
                 ["prefix"] = prefixHash,
                 ["version"] = version,
-                ["baked_tools"] = ToArray(bakedTools),
-                ["ready_at"] = now.ToString("o", CultureInfo.InvariantCulture),
-                ["info"] = info?.DeepClone(),
             };
+            BakedTools.Write(dynamic, "baked_tools", "baked_tool_hashes", prefixHash, bakedTools, InMemory);
+            dynamic["ready_at"] = now.ToString("o", CultureInfo.InvariantCulture);
+            dynamic["info"] = info?.DeepClone();
             WriteAtomic(Path.Combine(dir, DynamicFile), dynamic.ToJsonString(Indented));
             var reg = GetOrAddRegistry(prefixHash);
             reg.Versions.RemoveAll(v => v.Version == version);
@@ -164,7 +164,7 @@ public sealed partial class DynamicAdapterStore
             {
                 Version = version,
                 State = StateReady,
-                Tools = bakedTools.ToList(),
+                Tools = Kept(prefixHash, bakedTools),
                 At = now,
                 Info = (JsonObject?)info?.DeepClone(),
             });
@@ -182,25 +182,36 @@ public sealed partial class DynamicAdapterStore
 
     /// <summary>
     /// Puts the files of a version baked elsewhere (a peer's: <c>adapter_config.json</c>, <c>adapter_model.safetensors</c>
-    /// and the rest) in its folder, replacing what a version of that name held, and keeps the prefix's record
-    /// (<c>prefix.json</c>) so it is listed and can be baked again here. Registers nothing: <see cref="SaveReady"/> or
-    /// <see cref="Activate"/> does that.
+    /// and the rest, no <c>.jsonl</c> logs) in its folder, replacing what a version of that name held. On disk, the
+    /// prefix's record (<c>prefix.json</c>), when the peer sent one, is kept too, so it is listed and can be baked again
+    /// here; a store that keeps no text keeps none. Registers nothing: <see cref="SaveReady"/> or <see cref="Activate"/>
+    /// does that.
     /// </summary>
-    public string ImportVersion(DynamicPrefix prefix, string version, string sourceDir)
+    public string ImportVersion(string prefixHash, DynamicPrefix? prefix, string version, string sourceDir)
     {
-        RequireName(prefix.Hash, nameof(prefix));
+        RequireName(prefixHash, nameof(prefixHash));
         RequireName(version, nameof(version));
+        if (prefix is not null && prefix.Hash != prefixHash)
+        {
+            throw new ArgumentException($"The record is of prefix {prefix.Hash}, not {prefixHash}.", nameof(prefix));
+        }
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            GetOrAddPrefix(prefix);
-            string dir = VersionDir(prefix.Hash, version);
+            if (prefix is not null && !InMemory)
+            {
+                GetOrAddPrefix(prefix);
+            }
+            string dir = VersionDir(prefixHash, version);
             if (Directory.Exists(dir))
             {
                 Directory.Delete(dir, recursive: true);
             }
             Directory.CreateDirectory(dir);
-            foreach (string file in Directory.EnumerateFiles(sourceDir))
+            // The registration (dynamic.json) is written again by SaveReady or Activate; one from a store that keeps names
+            // is not copied into one that keeps none, nor is a prefix record.
+            foreach (string file in Directory.EnumerateFiles(sourceDir).Where(f => !f.EndsWith(SegmentExtension, StringComparison.OrdinalIgnoreCase) &&
+                         Path.GetFileName(f) != PrefixFile && !(InMemory && Path.GetFileName(f) == DynamicFile)))
             {
                 File.Copy(file, Path.Combine(dir, Path.GetFileName(file)), overwrite: true);
             }
@@ -383,7 +394,7 @@ public sealed partial class DynamicAdapterStore
                         {
                             Version = vn["version"]?.GetValue<string>() ?? "",
                             State = vn["state"]?.GetValue<string>() ?? StatePrevious,
-                            Tools = vn["tools"] is JsonArray t ? t.Select(x => x?.GetValue<string>() ?? "").ToList() : [],
+                            Tools = BakedTools.Read(vn, "tools", "tool_hashes") ?? [],
                             At = vn["at"]?.GetValue<string>() is { } at
                                 ? DateTime.Parse(at, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime()
                                 : default,
@@ -418,9 +429,9 @@ public sealed partial class DynamicAdapterStore
                 {
                     ["version"] = v.Version,
                     ["state"] = v.State,
-                    ["tools"] = ToArray(v.Tools),
-                    ["at"] = v.At.ToString("o", CultureInfo.InvariantCulture),
                 };
+                BakedTools.Write(obj, "tools", "tool_hashes", hash, v.Tools, InMemory);
+                obj["at"] = v.At.ToString("o", CultureInfo.InvariantCulture);
                 if (v.State == StateRejected)
                 {
                     obj["reason"] = v.Reason;
@@ -448,8 +459,9 @@ public sealed partial class DynamicAdapterStore
         _registryLength = info.Length;
     }
 
-    private static JsonArray ToArray(IEnumerable<string> items) =>
-        new(items.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
+    // The baked tools as the registry keeps them: as given on disk, as hash tokens in a store that keeps no text.
+    private List<string> Kept(string prefixHash, IReadOnlyList<string> tools) =>
+        InMemory ? BakedTools.Tokens(prefixHash, tools) : tools.ToList();
 
     private static string VersionName(int n) => "v" + n.ToString("D4", CultureInfo.InvariantCulture);
 
@@ -482,5 +494,6 @@ public sealed partial class DynamicAdapterStore
 }
 
 /// <summary>A registered version of a prefix's adapter: its state (<c>active</c>, <c>previous</c>, <c>ready</c> or
-/// <c>rejected</c>), when it got it, the tools it bakes, what its bake recorded, why it was rejected, and its folder.</summary>
+/// <c>rejected</c>), when it got it, the tools it bakes (names, or <see cref="BakedTools"/> hash tokens), what its bake
+/// recorded, why it was rejected, and its folder.</summary>
 public sealed record DynamicVersionInfo(string Version, string State, DateTime At, IReadOnlyList<string> Tools, JsonObject? Info, string? Reason, string Dir);

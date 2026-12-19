@@ -271,7 +271,12 @@ public sealed partial class ModelHost
                 var mode = DynamicAdapterHost.ModeOf(Defaults.DynamicAdapters) ?? settings.DynamicAdapters.Mode;
                 if (mode != DynamicAdapterMode.Off && Generator is not null)
                 {
-                    _dynamic = new DynamicAdapterHost(this, mode, settings.DynamicAdapters, DynamicAdapterHost.RootFor(settings, Id), settings);
+                    var dynamic = settings.DynamicAdapters with
+                    {
+                        Candidates = DynamicAdapterHost.CandidatesOf(Defaults.DynamicCandidates) ?? settings.DynamicAdapters.Candidates,
+                        CollectAfter = Defaults.DynamicCollectAfter ?? settings.DynamicAdapters.CollectAfter,
+                    };
+                    _dynamic = new DynamicAdapterHost(this, mode, dynamic, DynamicAdapterHost.RootFor(settings, Id), settings);
                 }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)

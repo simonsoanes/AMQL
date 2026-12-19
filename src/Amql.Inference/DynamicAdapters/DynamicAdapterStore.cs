@@ -6,18 +6,21 @@ using System.Text.Json.Nodes;
 namespace Amql.Inference.DynamicAdapters;
 
 /// <summary>
-/// The on-disk store of dynamically learned adapters and of the candidates (recorded requests and replies)
-/// they are trained from, under one root (the server's is <c>&lt;model-store&gt;/.adapters/&lt;model&gt;/dynamic-adapters</c>):
+/// The store of dynamically learned adapters and of the candidates (recorded requests and replies) they are trained
+/// from, under one root (the server's is <c>&lt;model-store&gt;/.adapters/&lt;model&gt;/dynamic-adapters</c>):
 /// <code>
 /// registry.json
 /// adapters/&lt;prefix&gt;/&lt;version&gt;/                     an amql-lora-v1 folder + dynamic.json
-/// candidates/&lt;prefix&gt;/prefix.json                   the canonical prefix
-/// candidates/&lt;prefix&gt;/&lt;scenario&gt;/scenario.json        label, seen, last_seen
-/// candidates/&lt;prefix&gt;/&lt;scenario&gt;/&lt;yyyyMMddHHmmssfff&gt;-&lt;seq&gt;.jsonl   segments, one candidate per line
+/// counts/&lt;prefix&gt;.json                             the prefix's sightings (and, in memory mode, its scenarios' counts)
+/// candidates/&lt;prefix&gt;/prefix.json                   the canonical prefix                     (disk mode only)
+/// candidates/&lt;prefix&gt;/&lt;scenario&gt;/scenario.json        label, seen, last_seen                   (disk mode only)
+/// candidates/&lt;prefix&gt;/&lt;scenario&gt;/&lt;yyyyMMddHHmmssfff&gt;-&lt;seq&gt;.jsonl   segments, one candidate per line (disk mode only)
 /// </code>
-/// The store trims itself as it records, so recording forever keeps the candidates within
-/// <see cref="DynamicAdapterLimits"/> (give or take one open segment per scenario). One lock guards all state;
-/// other processes may read the files while this one writes.
+/// With <see cref="DynamicCandidateStorage.Memory"/> nothing a client sent or the model replied is written: the
+/// prefix's text and its candidates are held in memory for limited times (DynamicAdapterStore.Memory.cs), and the
+/// files hold hashes, counts, times and adapter weights only. On disk, the store trims itself as it records, so
+/// recording forever keeps the candidates within <see cref="DynamicAdapterLimits"/> (give or take one open segment
+/// per scenario). One lock guards all state; other processes may read the files while this one writes.
 /// </summary>
 public sealed partial class DynamicAdapterStore : IDisposable
 {
@@ -54,16 +57,26 @@ public sealed partial class DynamicAdapterStore : IDisposable
     private int _seq;
     private bool _disposed;
 
-    /// <summary>Opens the store on a root, creating its folders, reading the candidates' accounting and trimming.</summary>
-    public DynamicAdapterStore(string root, DynamicAdapterLimits? limits = null)
+    /// <summary>Opens the store on a root, creating its folders, reading the candidates' accounting and the counts, and
+    /// trimming. <paramref name="clock"/> is the time the memory limits go by (UTC; tests set their own).</summary>
+    public DynamicAdapterStore(string root, DynamicAdapterLimits? limits = null, Func<DateTime>? clock = null)
     {
         Root = Path.GetFullPath(root);
         Limits = limits ?? new DynamicAdapterLimits();
+        _clock = clock ?? (() => DateTime.UtcNow);
         Directory.CreateDirectory(Path.Combine(Root, AdaptersFolder));
-        Directory.CreateDirectory(CandidatesRoot);
-        Scan();
+        if (!InMemory)
+        {
+            Directory.CreateDirectory(CandidatesRoot);
+            Scan();
+        }
         LoadRegistry();
-        Trim();
+        LoadCounts();
+        if (!InMemory)
+        {
+            Trim();
+        }
+        _timer = new Timer(_ => Tick(), null, TickEvery, TickEvery);
     }
 
     /// <summary>The store's root folder.</summary>
@@ -72,14 +85,14 @@ public sealed partial class DynamicAdapterStore : IDisposable
     /// <summary>The limits the store keeps to.</summary>
     public DynamicAdapterLimits Limits { get; }
 
-    /// <summary>The bytes of candidate segments on disk, as accounted.</summary>
+    /// <summary>The bytes of candidates kept: segments on disk as accounted, or held in memory.</summary>
     public long CandidateBytes
     {
         get
         {
             lock (_gate)
             {
-                return _bytes;
+                return InMemory ? _heldBytes : _bytes;
             }
         }
     }
@@ -89,13 +102,18 @@ public sealed partial class DynamicAdapterStore : IDisposable
     // ---- recording ----------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Appends a candidate to its scenario under a prefix: writes <c>prefix.json</c> when absent, appends the
-    /// line to the scenario's open segment (rolling it at the segment limits) and trims when due.
+    /// Keeps a candidate under its prefix and scenario. On disk: writes <c>prefix.json</c> when absent, appends the
+    /// line to the scenario's open segment (rolling it at the segment limits) and trims when due. In memory: holds it
+    /// when the prefix is collecting (<see cref="Sighted"/>), else keeps nothing; false then.
     /// </summary>
-    public void Record(DynamicPrefix prefix, DynamicCandidate candidate)
+    public bool Record(DynamicPrefix prefix, DynamicCandidate candidate)
     {
         RequireName(prefix.Hash, nameof(prefix));
         RequireName(candidate.Scenario, nameof(candidate));
+        if (InMemory)
+        {
+            return Hold(prefix, candidate);
+        }
         byte[] line = Encoding.UTF8.GetBytes(candidate.ToJsonLine() + "\n");
         DateTime at = candidate.At == default ? DateTime.UtcNow : candidate.At.ToUniversalTime();
         lock (_gate)
@@ -144,6 +162,7 @@ public sealed partial class DynamicAdapterStore : IDisposable
                 TrimLocked();
             }
         }
+        return true;
     }
 
     private PrefixState GetOrAddPrefix(DynamicPrefix prefix)
@@ -219,6 +238,11 @@ public sealed partial class DynamicAdapterStore : IDisposable
     {
         lock (_gate)
         {
+            if (InMemory)
+            {
+                ExpireLocked(_clock());
+                return TrimHeldLocked();
+            }
             return TrimLocked();
         }
     }
@@ -290,9 +314,9 @@ public sealed partial class DynamicAdapterStore : IDisposable
     }
 
     /// <summary>
-    /// Deletes a prefix's candidates (its folder under <c>candidates/</c>, <c>prefix.json</c> included); its adapter
-    /// versions and registry entry are left as they are. False when it had none; a file another process holds is
-    /// left for the next trim.
+    /// Deletes a prefix's candidates and counts: its folder under <c>candidates/</c> (<c>prefix.json</c> included), its
+    /// counts file, and in memory its text and held candidates; its adapter versions and registry entry are left as
+    /// they are. False when it had none; a file another process holds is left for the next trim.
     /// </summary>
     public bool DeleteCandidates(string prefixHash)
     {
@@ -300,13 +324,14 @@ public sealed partial class DynamicAdapterStore : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            bool had = ForgetCounts(prefixHash);
             if (_prefixes.TryGetValue(prefixHash, out var p))
             {
                 DeletePrefix(p, new TrimCounter());
                 return true;
             }
             string dir = Path.Combine(CandidatesRoot, prefixHash);
-            bool had = Directory.Exists(dir);
+            had |= Directory.Exists(dir);
             TryDeleteDirectory(dir);
             return had;
         }
@@ -406,19 +431,27 @@ public sealed partial class DynamicAdapterStore : IDisposable
 
     // ---- reading ------------------------------------------------------------------------------------------
 
-    /// <summary>The prefixes that have candidates, sorted.</summary>
+    /// <summary>The prefixes that have candidates on disk, or in memory those counted, sorted.</summary>
     public IReadOnlyList<string> Prefixes()
     {
         lock (_gate)
         {
-            return _prefixes.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
+            return (InMemory ? _counted.Keys : (IEnumerable<string>)_prefixes.Keys).OrderBy(k => k, StringComparer.Ordinal).ToList();
         }
     }
 
-    /// <summary>A prefix's canonical prompt and tools from its <c>prefix.json</c>, or null.</summary>
+    /// <summary>A prefix's canonical prompt and tools: from its <c>prefix.json</c>, or in memory the text held while it
+    /// is collecting; else null.</summary>
     public DynamicPrefix? ReadPrefix(string prefixHash)
     {
         RequireName(prefixHash, nameof(prefixHash));
+        if (InMemory)
+        {
+            lock (_gate)
+            {
+                return _counted.TryGetValue(prefixHash, out var c) ? c.Text : null;
+            }
+        }
         string file = Path.Combine(CandidatesRoot, prefixHash, PrefixFile);
         try
         {
@@ -435,6 +468,10 @@ public sealed partial class DynamicAdapterStore : IDisposable
     {
         lock (_gate)
         {
+            if (InMemory)
+            {
+                return HeldScenarios(prefixHash);
+            }
             if (!_prefixes.TryGetValue(prefixHash, out var p))
             {
                 return [];
@@ -446,9 +483,10 @@ public sealed partial class DynamicAdapterStore : IDisposable
         }
     }
 
-    /// <summary>A prefix's candidates (one scenario's when given), oldest first; unparsable lines are skipped.</summary>
+    /// <summary>A prefix's candidates (one scenario's when given), oldest first: on disk with unparsable lines skipped,
+    /// or those held in memory.</summary>
     public IEnumerable<DynamicCandidate> Read(string prefixHash, string? scenarioHash = null) =>
-        ReadFrom(Root, prefixHash, scenarioHash);
+        InMemory ? ReadHeld(prefixHash, scenarioHash) : ReadFrom(Root, prefixHash, scenarioHash);
 
     /// <summary>
     /// A prefix's candidates (one scenario's when given) read straight from a store root, oldest first, with no
@@ -651,9 +689,11 @@ public sealed partial class DynamicAdapterStore : IDisposable
         }
     }
 
-    /// <summary>Closes the open segments and writes the scenario files still pending.</summary>
+    /// <summary>Closes the open segments, writes the scenario and counts files still pending, and lets go of every
+    /// text and candidate held in memory.</summary>
     public void Dispose()
     {
+        _timer.Dispose();
         lock (_gate)
         {
             if (_disposed)
@@ -661,6 +701,8 @@ public sealed partial class DynamicAdapterStore : IDisposable
                 return;
             }
             _disposed = true;
+            FlushCountsLocked();
+            ClearHeldLocked();
             foreach (var s in _prefixes.Values.SelectMany(p => p.Scenarios.Values))
             {
                 CloseSegment(s);

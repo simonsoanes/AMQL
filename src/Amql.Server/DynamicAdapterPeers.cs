@@ -11,8 +11,9 @@ namespace Amql.Server;
 /// Dynamic adapters on every peer (docs/server.md, "Dynamic adapters", "On every peer"). A server with peers
 /// (<c>--peers</c>) repeats each change to a finished version on every model of every peer that serves the same
 /// container, as <see cref="AdapterPeers"/> does for the adapters people maintain: a version that becomes ready or
-/// active is sent whole (<c>PUT …/dynamic-adapters/{prefix}/versions/{version}</c>, its folder and the prefix's record
-/// as a zip), a prefix left with no active version is deactivated there. Each peer serves its own copy; the model need
+/// active is sent whole (<c>PUT …/dynamic-adapters/{prefix}/versions/{version}</c>, its folder as a zip, with the
+/// prefix's record only from a store that keeps text on disk; from one that keeps none, the version names its prefix
+/// and its baked tools by hash), a prefix left with no active version is deactivated there. Each peer serves its own copy; the model need
 /// not be spread across nodes. Candidates never travel, nor anything of a bake in progress. Every call carries
 /// <c>?peers=none</c>, under this server's API key; a peer that fails is reported in the answer's <c>peers</c> and
 /// the log, and the local change stands. <c>POST …/dynamic-adapters/sync</c> makes every peer carry exactly this
@@ -23,7 +24,8 @@ internal static class DynamicAdapterPeers
     /// <summary>The files a version's identity is the hash of: the LoRA itself, not its registration.</summary>
     public static readonly string[] AdapterFiles = ["adapter_config.json", "adapter_model.safetensors"];
 
-    /// <summary>The file in a sent zip holding the prefix's record (its system prompt and tools).</summary>
+    /// <summary>The file in a sent zip holding the prefix's record (its system prompt and tools), sent only by a store
+    /// that keeps text on disk.</summary>
     public const string PrefixEntry = "prefix.json";
 
     private static readonly ConcurrentDictionary<string, (DateTime Write, long Length, string Sha)> Hashes = new(StringComparer.OrdinalIgnoreCase);
@@ -148,12 +150,12 @@ internal static class DynamicAdapterPeers
         }
     }
 
-    // The version's folder and the prefix's record, as one zip.
+    // The version's folder, and on disk the prefix's record, as one zip.
     private static string ZipOf(DynamicAdapterHost dynamic, string prefix, string version)
     {
         var info = dynamic.Store.Versions(prefix).FirstOrDefault(v => v.Version == version)
             ?? throw new InvalidOperationException($"prefix {prefix} has no version {version}");
-        var record = dynamic.Store.ReadPrefix(prefix) ?? throw new InvalidOperationException($"prefix {prefix} has no record (prefix.json)");
+        var record = dynamic.Store.InMemory ? null : dynamic.Store.ReadPrefix(prefix);
         string staging = Path.Combine(Path.GetTempPath(), $"amql-dynamic-peer-{Guid.NewGuid():N}");
         Directory.CreateDirectory(staging);
         try
@@ -162,7 +164,10 @@ internal static class DynamicAdapterPeers
             {
                 File.Copy(file, Path.Combine(staging, Path.GetFileName(file)));
             }
-            File.WriteAllText(Path.Combine(staging, PrefixEntry), record.ToJson().ToJsonString());
+            if (record is not null)
+            {
+                File.WriteAllText(Path.Combine(staging, PrefixEntry), record.ToJson().ToJsonString());
+            }
             return AdapterPeers.ZipOf(staging);
         }
         finally
@@ -226,31 +231,36 @@ internal static class DynamicAdapterPeers
 
     /// <summary>
     /// A version sent by a peer, received into <paramref name="dynamic"/>'s store from the unpacked zip in
-    /// <paramref name="dir"/>: checked (the prefix record hashes to <paramref name="prefixHash"/>, the LoRA fits this
-    /// model's weights, <c>dynamic.json</c> names its baked tools), stored under the same prefix and version, and
+    /// <paramref name="dir"/>: checked (a prefix record, when sent, hashes to <paramref name="prefixHash"/>, and without
+    /// one the hash is taken as given; the LoRA fits this model's weights; <c>dynamic.json</c> names its baked tools or
+    /// their hashes), stored under the same prefix and version (the record kept only by a store that keeps text), and
     /// kept as <paramref name="state"/>; an active one is loaded and served when the mode serves. The same bytes in the
     /// same state already here change nothing. Returns the <c>changed</c> object of the answer.
     /// </summary>
     public static JsonObject Receive(ModelHost host, DynamicAdapterHost dynamic, string prefixHash, string version, string state, string dir)
     {
         string prefixFile = Path.Combine(dir, PrefixEntry);
-        if (!File.Exists(prefixFile))
+        DynamicPrefix? prefix = null;
+        if (File.Exists(prefixFile))
         {
-            throw new ApiException(400, $"the zip has no {PrefixEntry} (the prefix's system prompt and tools)");
+            var record = JsonNode.Parse(File.ReadAllText(prefixFile)) as JsonObject ?? throw new ApiException(400, $"{PrefixEntry} is not a JSON object");
+            prefix = ScenarioHash.Prefix((string?)record["system"] ?? "", record["tools"] as JsonArray ?? []);
+            if (prefix.Hash != prefixHash)
+            {
+                throw new ApiException(400, $"{PrefixEntry} is the record of prefix {prefix.Hash}, not {prefixHash}", param: "prefix");
+            }
+            File.Delete(prefixFile);
         }
-        var record = JsonNode.Parse(File.ReadAllText(prefixFile)) as JsonObject ?? throw new ApiException(400, $"{PrefixEntry} is not a JSON object");
-        var prefix = ScenarioHash.Prefix((string?)record["system"] ?? "", record["tools"] as JsonArray ?? []);
-        if (prefix.Hash != prefixHash)
-        {
-            throw new ApiException(400, $"{PrefixEntry} is the record of prefix {prefix.Hash}, not {prefixHash}", param: "prefix");
-        }
-        File.Delete(prefixFile);
         var registration = File.Exists(Path.Combine(dir, DynamicAdapterStore.DynamicFile))
             ? JsonNode.Parse(File.ReadAllText(Path.Combine(dir, DynamicAdapterStore.DynamicFile))) as JsonObject
             : null;
-        var tools = (registration?["baked_tools"] as JsonArray)?.Select(t => (string?)t).OfType<string>().ToList()
-            ?? throw new ApiException(400, $"the zip has no {DynamicAdapterStore.DynamicFile} naming the version's baked tools");
-        var info = registration["info"] as JsonObject;
+        if (registration?["prefix"] is JsonValue named && named.TryGetValue(out string? namedPrefix) && namedPrefix != prefixHash)
+        {
+            throw new ApiException(400, $"{DynamicAdapterStore.DynamicFile} is of prefix {namedPrefix}, not {prefixHash}", param: "prefix");
+        }
+        var tools = BakedTools.Read(registration, "baked_tools", "baked_tool_hashes")
+            ?? throw new ApiException(400, $"the zip has no {DynamicAdapterStore.DynamicFile} naming the version's baked tools or their hashes");
+        var info = registration!["info"] as JsonObject;
         string? sha = Sha256(dir) ?? throw new ApiException(400, $"the zip holds no LoRA ({string.Join(", ", AdapterFiles)})");
         try
         {
@@ -273,7 +283,7 @@ internal static class DynamicAdapterPeers
         {
             if (!same)
             {
-                dynamic.Store.ImportVersion(prefix, version, dir);
+                dynamic.Store.ImportVersion(prefixHash, prefix, version, dir);
             }
             if (state == "active")
             {

@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Amql.Cli;
+using Amql.Inference;
 using Amql.Inference.DynamicAdapters;
 using Amql.Merge;
 
@@ -9,8 +10,8 @@ namespace Amql.Server;
 //
 // One bake at a time per model, on the engine and weights the model serves from (DynamicBakeJob). It starts when a
 // caller asks (POST …/dynamic-adapters/bake), or in auto mode when a prefix's traffic promotes tools its active
-// version does not bake and enough candidates have come in since its last attempt (AutoBakeIfDue: the one trigger,
-// and the hook a feedback loop will call).
+// version does not bake and enough candidates have come in since its last attempt, and in memory are held
+// (AutoBakeIfDue: the one trigger, and the hook a feedback loop will call).
 
 public sealed partial class DynamicAdapterHost
 {
@@ -65,7 +66,7 @@ public sealed partial class DynamicAdapterHost
             }
             var lease = new LoraEngineLease(batch.Engine, generator.Plan, work => job.Turn(w => batch.GuestTurn(w, BakeShare), work));
             var model = new DynamicBakeModel(generator.Template, generator.Tokenizer, generator.StopTokenIds, new LeaseBakeTrainer(lease, _model.ContainerModel));
-            var settings = options.Settings(_model.Path, Store.Root);
+            var settings = options.Settings(_model.Path, Store.Root) with { LowerCacheDeviceBytes = LowerCacheBudget() };
             var thread = new Thread(() =>
             {
                 job.Run((hash, o, progress, cancel) => DynamicBake.BakePrefix(settings, Store, hash, model, o, progress, cancel),
@@ -81,6 +82,25 @@ public sealed partial class DynamicAdapterHost
             Log($"dynamic bake {job.Id} started ({trigger}) for prefix{(prefixes.Count == 1 ? "" : "es")} {string.Join(", ", prefixes)}");
             thread.Start();
             return job;
+        }
+    }
+
+    /// <summary>The device memory the device's spare room should keep free of a bake's cache of lower-layer rows.</summary>
+    public const long DeviceReserve = 1L << 30;
+
+    // The trainer's lower-layer cache on the device: its default, but no more than the device has free at the bake's
+    // start less a reserve for the requests served meanwhile (past it, the rows are kept in host memory).
+    private static long LowerCacheBudget()
+    {
+        long most = new LoraTrainOptions().LowerCacheDeviceBytes;
+        try
+        {
+            var (free, _) = GpuEngine.DeviceMemory();
+            return Math.Clamp(free - DeviceReserve, 0, most);
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or CudaException)
+        {
+            return most;
         }
     }
 
@@ -179,12 +199,17 @@ public sealed partial class DynamicAdapterHost
                 {
                     return null;
                 }
+                // In memory the bake trains on what is held: as many must be held as came in.
+                if (Store.InMemory && (Store.Counts(prefixHash)?.Held ?? 0) < BakeAfter)
+                {
+                    return null;
+                }
                 var head = DynamicBake.Promote(prefix, Store.Scenarios(prefixHash), null, AutoBake.MinSeen).Baked;
                 if (!AutoBakeDue(since, BakeAfter, head, Store.Active(prefixHash), running))
                 {
                     return null;
                 }
-                Log($"dynamic adapters: prefix {prefixHash} promotes {string.Join(", ", head)} after {since} candidates: baking it");
+                Log($"dynamic adapters: prefix {prefixHash} promotes {string.Join(", ", Store.InMemory ? BakedTools.Tokens(prefixHash, head) : head)} after {since} candidates: baking it");
                 // Auto mode serves what passes its gate at once: the version is the prefix's, nobody else's.
                 return StartBake(AutoBake with { Force = false, DryRun = false, Activate = true }, [prefixHash], "auto");
             }

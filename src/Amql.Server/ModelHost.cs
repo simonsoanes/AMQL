@@ -685,6 +685,14 @@ public sealed record ModelDefaults(bool? Think = null, int? MaxTokens = null, fl
     /// <summary>Dynamic adapters for this model: <c>off</c>, <c>record</c> or <c>on</c> (null: the server's
     /// <c>--dynamic-adapters</c>). See <see cref="DynamicAdapterHost"/>.</summary>
     public string? DynamicAdapters { get; init; }
+
+    /// <summary>Where this model's dynamic adapter candidates are kept: <c>memory</c> or <c>disk</c> (null: the server's
+    /// <c>--dynamic-candidates</c>).</summary>
+    public string? DynamicCandidates { get; init; }
+
+    /// <summary>The requests a prefix is seen in before its candidates are collected (null: the server's
+    /// <c>--dynamic-collect-after</c>).</summary>
+    public int? DynamicCollectAfter { get; init; }
 }
 
 /// <summary>Where a reply with a thinking budget closes its block.</summary>
