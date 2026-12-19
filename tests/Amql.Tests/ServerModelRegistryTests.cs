@@ -210,9 +210,9 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         public async Task<string> State(string id) => (await Send(HttpMethod.Get, $"/v1/models/{id}")).Body["state"]!.GetValue<string>();
     }
 
-    private static async Task<Server> Start(ModelRegistry registry, string? apiKey = null)
+    private static async Task<Server> Start(ModelRegistry registry, string? apiKey = null, string? voiceStore = null)
     {
-        var app = ServerApp.Build(registry, new ServerSettings(ApiKey: apiKey, DefaultMaxTokens: 2));
+        var app = ServerApp.Build(registry, new ServerSettings(ApiKey: apiKey, DefaultMaxTokens: 2) { VoiceStore = voiceStore });
         app.Urls.Add("http://127.0.0.1:0");
         await app.StartAsync();
         string address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
@@ -309,6 +309,51 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         var wav = Amql.Inference.Audio.AudioFile.WriteWav(new float[1600], 16000, 1);
         Assert.Equal(HttpStatusCode.BadRequest, await s.Upload(wav, "emb"));
         Assert.Equal(HttpStatusCode.BadRequest, await s.Upload("not audio"u8.ToArray(), "emb"));
+    }
+
+    [Fact]
+    public async Task Voices_Are_Stored_Listed_Found_By_Alias_And_Deleted()
+    {
+        using var dir = new TempDir();
+        await using var s = await Start(new ModelRegistry(new CountingLoader()), voiceStore: dir.Path);
+        var clip = Amql.Inference.Audio.AudioFile.WriteWav(Enumerable.Range(0, 48000).Select(i => 0.3f * MathF.Sin(i * 0.05f)).ToArray(), 24000, 1);
+        async Task<(HttpStatusCode, JsonObject)> AddVoice(string name, string aliases)
+        {
+            using var form = new MultipartFormDataContent
+            {
+                { new ByteArrayContent(clip), "file", "ref.wav" }, { new StringContent(name), "name" }, { new StringContent(aliases), "aliases" },
+            };
+            using var response = await s.Client.PostAsync("/amql/voices", form);
+            return (response.StatusCode, JsonNode.Parse(await response.Content.ReadAsStringAsync())!.AsObject());
+        }
+        var (status, voice) = await AddVoice("Cori", "en_GB-cori-medium, en_GB-cori-high");
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal("cori", voice["id"]!.GetValue<string>());
+        // An alias another voice holds is refused.
+        Assert.Equal(HttpStatusCode.Conflict, (await AddVoice("other", "en_GB-cori-medium")).Item1);
+        Assert.Equal(HttpStatusCode.BadRequest, (await AddVoice("no spaces", "")).Item1);
+
+        var (_, list) = await s.Send(HttpMethod.Get, "/v1/audio/voices");
+        Assert.Equal(["cori"], list["data"]!.AsArray().Select(v => v!["id"]!.GetValue<string>()));
+        Assert.Equal("cori", new VoiceStore(dir.Path).Resolve("en_GB-cori-medium")!.Name);
+
+        // Speech: an unknown voice is an error, never another voice; formats are checked before any work.
+        (status, var body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"tts","input":"hi","voice":"alloy"}""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("voice_not_found", body["error"]!["code"]!.GetValue<string>());
+        (status, body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"tts","input":"hi","voice":"cori","response_format":"mp3"}""");
+        Assert.Equal("response_format", body["error"]!["param"]!.GetValue<string>());
+        (status, body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"tts","input":"hi","voice":"cori","stream_format":"sse","response_format":"wav"}""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        // A known voice and no model that speaks.
+        await s.Send(HttpMethod.Put, "/v1/models/emb", Put(_c.Emb, """, "load": true"""));
+        (status, _) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"emb","input":"hi","voice":"en_GB-cori-medium"}""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+
+        (status, _) = await s.Send(HttpMethod.Delete, "/amql/voices/cori");
+        Assert.Equal(HttpStatusCode.OK, status);
+        (status, _) = await s.Send(HttpMethod.Delete, "/amql/voices/cori");
+        Assert.Equal(HttpStatusCode.NotFound, status);
     }
 
     [Fact]

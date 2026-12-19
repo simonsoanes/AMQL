@@ -1,0 +1,239 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using Amql.Inference.Audio;
+using Amql.Inference.Speech;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+
+namespace Amql.Server;
+
+public static partial class ServerApp
+{
+    /// <summary>The voice store: <c>--voice-store</c>, else a <c>voices</c> folder beside the model store; null without either.</summary>
+    public static string? VoiceStoreRoot(ServerSettings settings) =>
+        settings.VoiceStore ?? (settings.ModelStore is { } store
+            ? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(store).TrimEnd('/', '\\')) ?? store, "voices")
+            : null);
+
+    private static VoiceStore Voices(ServerSettings settings) =>
+        VoiceStoreRoot(settings) is { } root ? new VoiceStore(root)
+            : throw new ApiException(501, "this server has no voice store: start it with --voice-store <folder> (or --model-store)", type: "server_error");
+
+    private static void MapSpeech(WebApplication app, ModelRegistry models, ServerSettings settings)
+    {
+        app.MapPost("/v1/audio/speech", (Delegate)((HttpContext ctx) => Speech(ctx, models, settings)));
+        app.MapGet("/v1/audio/voices", () => Results.Json(new JsonObject
+        {
+            ["object"] = "list",
+            ["data"] = new JsonArray(Voices(settings).List().Select(v => (JsonNode?)v.ToJson()).ToArray()),
+        }, Json));
+        app.MapPost("/amql/voices", (Delegate)((HttpContext ctx) => AddVoice(ctx, settings)));
+        app.MapDelete("/amql/voices/{name}", (string name) => Voices(settings).Delete(name)
+            ? Results.Json(new JsonObject { ["id"] = name.ToLowerInvariant(), ["object"] = "voice", ["deleted"] = true }, Json)
+            : throw new ApiException(404, $"there is no voice '{name}'", code: "voice_not_found", param: "name"));
+    }
+
+    /// <summary><c>POST /amql/voices</c>: multipart with <c>name</c>, <c>file</c> (WAV or FLAC, a few seconds to a
+    /// minute of one speaker), optional <c>transcript</c> and <c>aliases</c> (comma separated). Replaces a voice of that name.</summary>
+    private static async Task<IResult> AddVoice(HttpContext ctx, ServerSettings settings)
+    {
+        var store = Voices(settings);
+        if (!ctx.Request.HasFormContentType)
+        {
+            throw new ApiException(400, "send the voice as multipart/form-data with 'name' and 'file' fields", param: "file");
+        }
+        var form = await ctx.Request.ReadFormAsync(ctx.RequestAborted);
+        string? Field(string n) => form.TryGetValue(n, out var v) && v.Count > 0 && !string.IsNullOrWhiteSpace(v[0]) ? v[0] : null;
+        string name = Field("name") ?? throw new ApiException(400, "'name' is required", param: "name");
+        var file = form.Files.GetFile("file") ?? throw new ApiException(400, "'file' is required", param: "file");
+        using var bytes = new MemoryStream();
+        await file.CopyToAsync(bytes, ctx.RequestAborted);
+        AudioClip clip;
+        try
+        {
+            clip = AudioFile.Read(bytes.ToArray());
+        }
+        catch (AudioException e)
+        {
+            throw new ApiException(400, e.Message, param: "file");
+        }
+        double seconds = clip.Frames / (double)clip.SampleRate;
+        if (seconds < 1 || seconds > 10 * 60)
+        {
+            throw new ApiException(400, $"the recording is {seconds:F1} s long; give between 1 s and 10 minutes of one speaker", param: "file");
+        }
+        string extension = bytes.ToArray() is [(byte)'f', (byte)'L', (byte)'a', (byte)'C', ..] ? ".flac" : ".wav";
+        var voice = store.Add(name, bytes.ToArray(), extension, Field("transcript"),
+            Field("aliases")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? []);
+        Log($"voice '{voice.Name}' stored ({seconds:F1} s)");
+        return Results.Json(voice.ToJson(), Json);
+    }
+
+    /// <summary>
+    /// <c>POST /v1/audio/speech</c>, OpenAI's form: JSON with <c>model</c>, <c>input</c>, <c>voice</c>,
+    /// <c>response_format</c> (<c>pcm</c>: 16-bit mono at the model's rate; <c>wav</c>; <c>flac</c>),
+    /// <c>speed</c> (1 only, for now) and <c>stream_format</c> (<c>audio</c>: the bytes as they are made;
+    /// <c>sse</c>: <c>speech.audio.delta</c> events of base64 PCM, then <c>speech.audio.done</c>). Audio is
+    /// sent as it is generated either way. AMQL also takes <c>language</c> (a name the model knows) and <c>seed</c>.
+    /// </summary>
+    private static async Task<IResult> Speech(HttpContext ctx, ModelRegistry models, ServerSettings settings)
+    {
+        using var doc = await ReadBody(ctx);
+        var body = doc.RootElement;
+        string? Str(string n) => body.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        string input = Str("input") ?? throw new ApiException(400, "'input' is required", param: "input");
+        if (input.Trim().Length == 0)
+        {
+            throw new ApiException(400, "'input' is empty", param: "input");
+        }
+        if (input.Length > SpeechSynthesizer.MaxInput)
+        {
+            throw new ApiException(400, $"'input' is {input.Length} characters; at most {SpeechSynthesizer.MaxInput} are taken", param: "input");
+        }
+        string voiceName = Str("voice") ?? (body.TryGetProperty("voice", out var vo) && vo.ValueKind == JsonValueKind.Object &&
+            vo.TryGetProperty("id", out var vid) ? vid.GetString() : null) ?? throw new ApiException(400, "'voice' is required", param: "voice");
+        string format = Str("response_format") ?? "wav";
+        if (format is not ("pcm" or "wav" or "flac"))
+        {
+            throw new ApiException(400, $"'response_format' {format} is not offered: use pcm, wav or flac", param: "response_format");
+        }
+        string streamFormat = Str("stream_format") ?? "audio";
+        if (streamFormat is not ("audio" or "sse"))
+        {
+            throw new ApiException(400, $"'stream_format' {streamFormat} is not offered: use audio or sse", param: "stream_format");
+        }
+        if (streamFormat == "sse" && format != "pcm")
+        {
+            throw new ApiException(400, "with stream_format sse the audio is sent as base64 PCM: set response_format to pcm", param: "response_format");
+        }
+        if (body.TryGetProperty("speed", out var sp) && sp.ValueKind == JsonValueKind.Number && Math.Abs(sp.GetDouble() - 1) > 1e-6)
+        {
+            throw new ApiException(400, "'speed' other than 1 is not offered yet", param: "speed");
+        }
+        string? language = Str("language");
+        int seed = body.TryGetProperty("seed", out var sd) && sd.TryGetInt32(out int s) ? s : Random.Shared.Next();
+
+        var voice = Voices(settings).Resolve(voiceName)
+            ?? throw new ApiException(400, $"there is no voice '{voiceName}' (GET /v1/audio/voices lists them)", code: "voice_not_found", param: "voice");
+        var model = await Route(ctx, models, body, Capability.Speech);
+        var synthesizer = model.Synthesizer!;
+        int rate = synthesizer.SampleRate;
+
+        var channel = Channel.CreateUnbounded<float[]>();
+        var abort = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+        var running = Task.Run(async () =>
+        {
+            await model.Gate.WaitAsync(abort.Token);
+            try
+            {
+                var speaker = synthesizer.Speaker(voice);
+                var spoken = synthesizer.Speak(input, speaker, language, new SpeechSampling { Seed = seed }, a => channel.Writer.TryWrite(a), abort.Token);
+                Log($"spoke {spoken.Seconds:F1} s ({spoken.Frames} frames) in {spoken.TotalMs:F0} ms; first audio {spoken.FirstAudioMs:F0} ms; voice {voice.Name}");
+                channel.Writer.TryComplete();
+            }
+            catch (Exception e)
+            {
+                channel.Writer.TryComplete(e);
+            }
+            finally
+            {
+                model.Gate.Release();
+            }
+        });
+
+        var flac = format == "flac" ? new FlacWriter(rate) : null;
+        bool started = false;
+        async Task Send(byte[] bytes)
+        {
+            if (bytes.Length > 0)
+            {
+                await ctx.Response.Body.WriteAsync(bytes, ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+            }
+        }
+        string Event(JsonObject e) => $"data: {e.ToJsonString(Json)}\n\n";
+        try
+        {
+            await foreach (var audio in channel.Reader.ReadAllAsync(ctx.RequestAborted))
+            {
+                if (!started)
+                {
+                    started = true;
+                    ctx.Response.ContentType = streamFormat == "sse" ? "text/event-stream" : format switch
+                    {
+                        "pcm" => "audio/pcm",
+                        "flac" => "audio/flac",
+                        _ => "audio/wav",
+                    };
+                    ctx.Response.Headers.CacheControl = "no-cache";
+                    ctx.Response.Headers["X-Sample-Rate"] = rate.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    await Send(streamFormat == "sse" ? [] : format == "wav" ? StreamingWavHeader(rate) : flac?.Header() ?? []);
+                }
+                if (streamFormat == "sse")
+                {
+                    var pcm = new byte[audio.Length * 2];
+                    AudioFile.Pcm16(audio, pcm);
+                    await Send(System.Text.Encoding.UTF8.GetBytes(Event(new JsonObject { ["type"] = "speech.audio.delta", ["audio"] = Convert.ToBase64String(pcm) })));
+                }
+                else if (flac is not null)
+                {
+                    await Send(flac.Write(audio));
+                }
+                else
+                {
+                    var pcm = new byte[audio.Length * 2];
+                    AudioFile.Pcm16(audio, pcm);
+                    await Send(pcm);
+                }
+            }
+            if (!started)
+            {
+                await running;   // nothing was said: an error before any audio is an ordinary error reply
+            }
+            if (streamFormat == "sse")
+            {
+                await Send(System.Text.Encoding.UTF8.GetBytes(Event(new JsonObject
+                {
+                    ["type"] = "speech.audio.done",
+                    ["usage"] = new JsonObject { ["input_tokens"] = input.Length, ["output_tokens"] = 0, ["total_tokens"] = input.Length },
+                })));
+            }
+            else if (flac is not null)
+            {
+                await Send(flac.Finish());
+            }
+        }
+        catch (Exception e) when (started && e is not OperationCanceledException)
+        {
+            // The status is sent; the client sees the stream end early (in SSE, an error event).
+            Log($"{ctx.Request.Method} {ctx.Request.Path} -> failed while streaming{Environment.NewLine}{e}");
+            if (streamFormat == "sse")
+            {
+                var error = new JsonObject { ["type"] = "error", ["error"] = new JsonObject { ["message"] = e.Message, ["type"] = "server_error" } };
+                await ctx.Response.WriteAsync(Event(error));
+            }
+        }
+        finally
+        {
+            abort.Cancel();
+            try
+            {
+                await running;
+            }
+            catch (Exception) when (started || ctx.RequestAborted.IsCancellationRequested)
+            {
+            }
+        }
+        return Results.Empty;
+    }
+
+    /// <summary>A 16-bit mono WAV header whose lengths say "as long as the stream", for audio sent as it is made.</summary>
+    private static byte[] StreamingWavHeader(int rate)
+    {
+        var header = AudioFile.WriteWav([], rate, 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4), 0xFFFFFFFF);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(40), 0xFFFFFFFF - 36);
+        return header;
+    }
+}

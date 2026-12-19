@@ -61,6 +61,10 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// Null: no store (those routes answer 501).</summary>
     public string? ModelStore { get; init; }
 
+    /// <summary>The voice store (<c>--voice-store</c>): named voices for <c>/v1/audio/speech</c>, listed at
+    /// <c>/v1/audio/voices</c> and changed over <c>/amql/voices</c>. Null: a <c>voices</c> folder beside the model store.</summary>
+    public string? VoiceStore { get; init; }
+
     /// <summary>The folder training runs live in (<c>--train-runs</c>), one folder each, launched over
     /// <c>/amql/training</c>. Null: those routes answer 501.</summary>
     public string? TrainRuns { get; init; }
@@ -302,6 +306,7 @@ public static partial class ServerApp
         app.MapPost("/v1/embeddings", (Delegate)((HttpContext ctx) => Embeddings(ctx, models)));
         app.MapPost("/v1/classify", (Delegate)((HttpContext ctx) => Classify(ctx, models)));
         app.MapPost("/v1/audio/transcriptions", (Delegate)((HttpContext ctx) => Transcriptions(ctx, models)));
+        MapSpeech(app, models, settings);
         app.MapPost("/v1/chat/completions", (HttpContext ctx) => ChatCompletions(ctx, models, settings));
         var responses = new ResponseStore();
         app.MapPost("/v1/responses", (HttpContext ctx) => Responses(ctx, models, settings, responses));

@@ -135,6 +135,8 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
                         <Button Click="OnTranscribeFile" Style="{DynamicResource AccentButtonStyle}" Padding="14,6"
@@ -150,6 +152,24 @@
                         <TextBlock x:Name="SpeechStatsText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="16,0,0,0"/>
                     </StackPanel>
                     <TextBox Grid.Row="1" x:Name="SpeechOutputBox" Style="{StaticResource OutputBox}"/>
+                    <TextBox Grid.Row="2" x:Name="SpeakTextBox" Margin="0,14,0,8" MinHeight="60" TextWrapping="Wrap" AcceptsReturn="True"
+                             VerticalContentAlignment="Top" ToolTip="Text to say with a model that serves /v1/audio/speech"/>
+                    <StackPanel Grid.Row="3" Orientation="Horizontal">
+                        <Button Click="OnSpeak" Style="{DynamicResource AccentButtonStyle}" Padding="14,6"
+                                ToolTip="Say the text above with the selected model and voice, and play it">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource Icon}" Text="&#xE767;" Margin="0,0,8,0"/>
+                                <TextBlock Text="Speak"/>
+                            </StackPanel>
+                        </Button>
+                        <TextBlock Text="Voice" VerticalAlignment="Center" Margin="16,0,8,0"/>
+                        <ComboBox x:Name="SpeakVoiceBox" MinWidth="140" IsEditable="True" DropDownOpened="OnSpeakVoicesOpened"
+                                  ToolTip="A voice from the server's voice store (GET /v1/audio/voices)"/>
+                        <Button Click="OnSaveSpeech" Padding="14,6" Margin="8,0,0,0" ToolTip="Save the last speech as a WAV file">
+                            <TextBlock Text="Save…"/>
+                        </Button>
+                        <TextBlock x:Name="SpeakStatsText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="16,0,0,0"/>
+                    </StackPanel>
                 </Grid>
             </TabItem>
         </TabControl>

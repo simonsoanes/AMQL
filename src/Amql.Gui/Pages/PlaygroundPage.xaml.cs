@@ -148,10 +148,10 @@ public partial class PlaygroundPage : UserControl
         {
             Settings.Model = id;
             AppSettings.Current.Save();
-            // A model that does not chat is tried from the API tab, or the speech tab if it hears.
+            // A model that does not chat is tried from the API tab, or the speech tab if it hears or speaks.
             if (!IsChat(id) && Tabs.SelectedIndex == 0)
             {
-                Tabs.SelectedIndex = Hears(id) ? 2 : 1;
+                Tabs.SelectedIndex = Hears(id) || Speaks(id) ? 2 : 1;
             }
             FillExample();
         }

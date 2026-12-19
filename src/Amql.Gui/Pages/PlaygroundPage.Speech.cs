@@ -49,4 +49,76 @@ public partial class PlaygroundPage
             SpeechOutputBox.Text = ex.Message;
         }
     }
+
+    private bool Speaks(string id) => _models.Any(m => m.Id == id && m.Capabilities.Contains("speech"));
+
+    private byte[]? _lastSpeech;
+
+    private async void OnSpeakVoicesOpened(object? sender, EventArgs e)
+    {
+        if (!TargetReady)
+        {
+            return;
+        }
+        try
+        {
+            var voices = await TargetClient().VoicesAsync(CancellationToken.None);
+            string typed = SpeakVoiceBox.Text;
+            SpeakVoiceBox.ItemsSource = voices;
+            SpeakVoiceBox.Text = typed;
+        }
+        catch (Exception ex)
+        {
+            SpeakStatsText.Text = ex.Message;
+        }
+    }
+
+    private async void OnSpeak(object sender, RoutedEventArgs e)
+    {
+        if (!TargetReady)
+        {
+            SpeakStatsText.Text = "The server isn't running.";
+            return;
+        }
+        string? model = SelectedModel is { } id && Speaks(id) ? id : _models.FirstOrDefault(m => m.Capabilities.Contains("speech")).Id;
+        if (model is null)
+        {
+            SpeakStatsText.Text = "No model on this server speaks.";
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(SpeakTextBox.Text) || string.IsNullOrWhiteSpace(SpeakVoiceBox.Text))
+        {
+            SpeakStatsText.Text = "Type some text and name a voice.";
+            return;
+        }
+        SpeakStatsText.Text = $"{model}: speaking…";
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            var (wav, first) = await TargetClient().SpeakAsync(SpeakTextBox.Text, model, SpeakVoiceBox.Text.Trim(), CancellationToken.None);
+            _lastSpeech = wav;
+            double seconds = (wav.Length - 44) / 2.0 / BitConverter.ToInt32(wav, 24);
+            SpeakStatsText.Text = $"{model}: {seconds:0.0} s of speech in {clock.Elapsed.TotalSeconds:0.00} s, first audio after {first:0.00} s";
+            using var player = new System.Media.SoundPlayer(new System.IO.MemoryStream(wav));
+            player.Play();
+        }
+        catch (Exception ex)
+        {
+            SpeakStatsText.Text = ex.Message;
+        }
+    }
+
+    private void OnSaveSpeech(object sender, RoutedEventArgs e)
+    {
+        if (_lastSpeech is null)
+        {
+            SpeakStatsText.Text = "Nothing has been said yet.";
+            return;
+        }
+        var save = new SaveFileDialog { Filter = "WAV (*.wav)|*.wav", FileName = "speech.wav" };
+        if (save.ShowDialog() == true)
+        {
+            System.IO.File.WriteAllBytes(save.FileName, _lastSpeech);
+        }
+    }
 }

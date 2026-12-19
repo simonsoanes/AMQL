@@ -14,6 +14,9 @@ internal static partial class Program
     ///   [--language L] [--seed N] [--greedy] [--max-frames N] [--cpu] [--codes out.json] [--out speech.wav]
     /// --voice takes the speaker from a recording through the container's speaker encoder; --out
     /// decodes the frames to audio through its codec decoder.
+    /// speak &lt;container&gt; --similarity a.wav b.wav ... : the cosine between every pair of recordings'
+    /// speaker embeddings (the container's speaker encoder), and each file's mean against the first
+    /// --group files (default 1).
     /// Text to codec frames with a container that has a speech generator. --reference reads another
     /// implementation's output (scripts/voice/tts_reference.py): its prompt ids, speaker row and frames,
     /// runs those frames through both decoders teacher-forced and says how often the top code of every
@@ -22,6 +25,10 @@ internal static partial class Program
     private static int Speak(string[] args)
     {
         string containerDir = Arg(args, 0) ?? throw new CliException("speak needs a container directory");
+        if (args.Contains("--similarity"))
+        {
+            return SpeakerSimilarity(containerDir, args);
+        }
         string? text = OptionValue(args, "--text");
         string? referencePath = OptionValue(args, "--reference");
         if (text is null && referencePath is null)
@@ -113,6 +120,31 @@ internal static partial class Program
             mainSession?.Dispose();
             depthSession?.Dispose();
         }
+    }
+
+    private static int SpeakerSimilarity(string containerDir, string[] args)
+    {
+        var files = args.SkipWhile(a => a != "--similarity").Skip(1).TakeWhile(a => !a.StartsWith("--", StringComparison.Ordinal))
+            .SelectMany(a => Directory.Exists(a) ? Directory.EnumerateFiles(a, "*.wav").Order() : (IEnumerable<string>)[a]).ToList();
+        int group = IntOption(args, "--group", 1);
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var encoder = SpeakerEncoderPlan.Build(container, out string? why) ?? throw new CliException(why!);
+        var rows = files.Select(f =>
+        {
+            var clip = AudioFile.Read(File.ReadAllBytes(f));
+            var e = encoder.Embed(store, Resampler.Resample(clip.Mono(), clip.SampleRate, encoder.FrontEnd.SampleRate));
+            double n = Math.Sqrt(e.Sum(v => (double)v * v));
+            return e.Select(v => v / n).ToArray();
+        }).ToList();
+        double Cos(int a, int b) => rows[a].Zip(rows[b]).Sum(p => p.First * p.Second);
+        for (int i = 0; i < files.Count; i++)
+        {
+            var against = Enumerable.Range(0, Math.Min(group, files.Count)).Where(j => j != i).ToList();
+            string mean = against.Count == 0 ? "" : $"  mean vs first {group}: {against.Average(j => Cos(i, j)):F3}";
+            Console.WriteLine($"{Path.GetFileName(files[i]),-28} " + string.Join(" ", Enumerable.Range(0, files.Count).Select(j => $"{Cos(i, j):F3}")) + mean);
+        }
+        return 0;
     }
 
     private static int CompareSpeech(SpeechPlan plan, SpeechGenerator generator, string referencePath, string? language)

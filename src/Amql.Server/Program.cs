@@ -11,6 +11,7 @@ var containers = new List<ConfiguredModel>();
 string? clusterListen = null;
 string? clusterName = null;
 string? statePath = null;
+string? voiceStore = null;
 string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
 string? trainRuns = null;
 // Training runs are on by default (a folder chosen below when --train-runs is not given); --no-train turns them off.
@@ -95,6 +96,7 @@ for (int i = 0; i < args.Length; i++)
         case "--cluster-name": clusterName = Next(); break;
         case "--state": statePath = Next(); break;
         case "--model-store": modelStore = Path.GetFullPath(Next()); break;
+        case "--voice-store": voiceStore = Path.GetFullPath(Next()); break;
         case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
         case "--no-train": trainEnabled = false; break;
         case "--peers":
@@ -524,6 +526,8 @@ for (int i = 0; i < args.Length; i++)
                   --model-store DIR         a folder of containers other machines can list, send and delete over
                                             /amql/containers (also AMQL_MODEL_STORE); as a cluster node, a
                                             coordinator's container is looked for here by its folder name
+                  --voice-store DIR         named voices for /v1/audio/speech (GET /v1/audio/voices, POST and DELETE
+                                            /amql/voices); default: a voices folder beside --model-store
                   --train-runs DIR          run amql-cli train for a remote client over /amql/training, one run at a
                                             time, each in DIR/<name>/ (containers from --model-store). On by
                                             default: DIR is train-runs beside --state, else
@@ -999,6 +1003,7 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     ThinkingBudget = thinkingBudget,
     Vote = vote,
     ModelStore = modelStore,
+    VoiceStore = voiceStore,
     TrainRuns = trainRuns,
     PeerList = peerList,
     DynamicAdapters = dynamicAdapters,

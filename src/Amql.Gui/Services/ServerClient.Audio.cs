@@ -57,4 +57,43 @@ public sealed partial class ServerClient
         }
         return text;
     }
+
+    /// <summary>The voices of <c>/v1/audio/voices</c>, by name.</summary>
+    public async Task<List<string>> VoicesAsync(CancellationToken cancel)
+    {
+        using var response = await _http.SendAsync(Request(HttpMethod.Get, "/v1/audio/voices"), cancel);
+        string body = await response.Content.ReadAsStringAsync(cancel);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"HTTP {(int)response.StatusCode}: {JsonNode.Parse(body)?["error"]?["message"]?.GetValue<string>() ?? body}");
+        }
+        return JsonNode.Parse(body)!["data"]!.AsArray().Select(v => v!["id"]!.GetValue<string>()).ToList();
+    }
+
+    /// <summary>Says <paramref name="text"/> through <c>/v1/audio/speech</c> as a streamed WAV, read to the end;
+    /// returns the WAV (its lengths filled in) and the seconds until the first audio came.</summary>
+    public async Task<(byte[] Wav, double FirstAudio)> SpeakAsync(string text, string model, string voice, CancellationToken cancel)
+    {
+        var request = Request(HttpMethod.Post, "/v1/audio/speech");
+        request.Content = new StringContent(new JsonObject { ["model"] = model, ["input"] = text, ["voice"] = voice, ["response_format"] = "wav" }.ToJsonString(),
+            System.Text.Encoding.UTF8, "application/json");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel);
+        if (!response.IsSuccessStatusCode)
+        {
+            string error = await response.Content.ReadAsStringAsync(cancel);
+            throw new HttpRequestException($"HTTP {(int)response.StatusCode}: {JsonNode.Parse(error)?["error"]?["message"]?.GetValue<string>() ?? error}");
+        }
+        double first = clock.Elapsed.TotalSeconds;
+        using var stream = await response.Content.ReadAsStreamAsync(cancel);
+        using var all = new MemoryStream();
+        await stream.CopyToAsync(all, cancel);
+        var wav = all.ToArray();
+        if (wav.Length >= 44)
+        {
+            BitConverter.TryWriteBytes(wav.AsSpan(4), wav.Length - 8);
+            BitConverter.TryWriteBytes(wav.AsSpan(40), wav.Length - 44);
+        }
+        return (wav, first);
+    }
 }

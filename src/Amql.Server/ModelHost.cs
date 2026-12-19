@@ -237,6 +237,7 @@ public sealed partial class ModelHost : IDisposable
         _loadedAdapterNames = loaded.Generator is null ? Array.Empty<string>() : adapterNames;
         _loras = loaded._loras;
         Recognizer = loaded.Recognizer;
+        Synthesizer = loaded.Synthesizer;
     }
 
     private static ModelHost LoadEngines(string id, string path, IReadOnlyList<string>? adapters, ContextExtension? context,
@@ -365,6 +366,10 @@ public sealed partial class ModelHost : IDisposable
                 notes.Add("the plan has no output head, so it cannot generate");
                 return new ModelHost(id, path, container, store, null, null, null, null, notes);
             }
+            if (LoadSynthesizer(id, path, container, store, plan, tokenizer, Session, sessions is not null, notes) is { } synthesizer)
+            {
+                return synthesizer;
+            }
             ChatTemplate? template;
             try
             {
@@ -460,6 +465,7 @@ public sealed partial class ModelHost : IDisposable
         Generator?.Warm();
         Embedder?.Warm();
         Recognizer?.Warm();
+        Synthesizer?.Warm();
     }
 
     /// <summary>Whether <see cref="Dispose"/> has run: the engines are gone.</summary>
@@ -562,6 +568,7 @@ public sealed partial class ModelHost : IDisposable
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());
         Free(() => Recognizer?.Dispose());
+        Free(() => Synthesizer?.Dispose());
         Free(() => (Decisions as IDisposable)?.Dispose());
         if (Generator?.Live is { } live)
         {
