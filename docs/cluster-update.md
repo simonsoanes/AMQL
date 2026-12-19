@@ -86,8 +86,13 @@ request answers.
 - **`nodes`** — the other servers' base URLs, updated **first, in order, one at a time**;
   the server you call replaces itself **last**. Omit it (or give an empty list) to use the
   server's **peers** (`--peers URL,…`, also `AMQL_PEERS`, `"peers": [...]` at the top of
-  `--config`); with no peers configured, only this server is updated. The same list carries
-  adapter changes to every peer ([Adapters on every peer](server.md#adapters-on-every-peer)).
+  `--config`, or the list set at run time with `PUT /amql/peers` and kept in the server's
+  `--state` file, which wins over the others — see [Peers](server.md#peers)); with no peers
+  configured, only this server is updated. The list is read when the update starts, so a
+  change made with `PUT /amql/peers` needs no restart. The same list carries adapter changes
+  to every peer ([Adapters on every peer](server.md#adapters-on-every-peer)). On a service
+  install (whose arguments are in a root-only file) this is the way to set the peers without
+  `sudo`: from AMQL Studio's Peers card or `curl -X PUT …/amql/peers`.
 - **`drain_minutes`** — how long to wait for requests in flight before replacing (default 10).
 - **`dotnet`** — the SDK to publish with (or `AMQL_DOTNET`; default `dotnet` on `PATH`).
 

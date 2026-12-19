@@ -105,7 +105,7 @@ internal sealed partial class ServerPageTui : ITuiPage
         _outputTab.Add(TuiKit.Button("Copy", () => TuiKit.Copy(_console.Text), Pos.AnchorEnd(8), 6));
         _outputTab.Add(_console);
 
-        _tabs.Add(models, BuildClustersTab(), memory, advanced, _outputTab);
+        _tabs.Add(models, BuildClustersTab(), BuildPeersTab(), memory, advanced, _outputTab);
         _root.Add(_tabs);
 
         BuildMemoryFields();

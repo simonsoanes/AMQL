@@ -805,7 +805,10 @@ applied at the next start, after the start settings:
 - a start model whose settings changed at run time (a distribution set or removed): its new settings;
 - a start model deleted at run time: not listed at the next start (`PUT` it again to bring it back);
 - whether each model is wanted loaded: a model loaded when the server stopped loads again, one unloaded stays
-  unloaded (a start model too), a distributed one waits for its nodes as above.
+  unloaded (a start model too), a distributed one waits for its nodes as above;
+- the peer list set at run time (`PUT /amql/peers`, [Peers](#peers)): an optional top-level `"peers"` array, written
+  only once a list is saved and removed again by `DELETE /amql/peers`. When present it wins over `--peers`,
+  `AMQL_PEERS` and `"peers"` in `--config`.
 
 Keys are never written: a key comes from the start settings (`--cluster-key`, `AMQL_CLUSTER_KEY`). A distribution
 that had its own key (`"key"`) is written without it and waits after a restart, refused, until it is given again
@@ -824,9 +827,14 @@ stops the start.
       "model": { "id": "big", "path": "D:\\models\\qwen3.5-4b",
                  "cluster": { "nodes": ["10.0.0.2:7100"], "capacity": 8589934592, "context": 32768 } } }
   ],
-  "removed": []
+  "removed": [],
+  "peers": ["http://10.0.0.3:8010"]   // only when a list was saved through PUT /amql/peers
 }
 ```
+
+A state file written before `"peers"` existed loads as before (no saved list: the start settings' list applies). One
+written by this build loads in an earlier one, which ignores the field, but an earlier build that rewrites the file
+drops it.
 
 ### The seam
 
@@ -1714,8 +1722,8 @@ behaves exactly as before.
 
 ### Adapters on every peer
 
-`--peers URL,…` (also `AMQL_PEERS`, `"peers": [...]` at the top of `--config`) names the other servers of a
-cluster. A successful `PUT` or `DELETE /v1/models/{id}/adapters/{name}` on a server with peers is repeated on
+`--peers URL,…` (also `AMQL_PEERS`, `"peers": [...]` at the top of `--config`, or set at run time with
+`PUT /amql/peers`, see [Peers](#peers)) names the other servers of a cluster. A successful `PUT` or `DELETE /v1/models/{id}/adapters/{name}` on a server with peers is repeated on
 every model of every peer whose `container` equals this model's — the container identity the fingerprint
 rests on, reported by `GET /v1/models/{id}` and each entry of `GET /v1/models` (an unloaded model's is read
 from its path; null when that cannot be read). Two models serve the same container exactly when these are
@@ -1741,6 +1749,55 @@ peers}` with the same list (`[]` with no peers). This is how a peer that was dow
 adapters, catches up. It runs only on request, never at load, so a restarted head does not wipe its peers.
 Adapters given at load (`adapters`, `loras`) are not propagated: only changes through the routes and sync.
 The peer list is also the default `nodes` of `POST /amql/update` ([Updating a running cluster](cluster-update.md)).
+
+### Peers
+
+The peers are one list that every feature above reads (adapter repeat and sync, dynamic adapters, the default
+`nodes` of `POST /amql/update`). It comes from the start settings — `--peers`, else `AMQL_PEERS`, else `"peers"` at
+the top of `--config` — or from a list set at run time and saved in the state file, which wins whenever there is one
+(an empty one included: no peers). A change is seen by the next repeat without a restart; a repeat already under way
+keeps the list it started with. The routes are management routes (the API key; with none set, a caller on this
+machine). A peer's key is never part of the list: peers are called under this server's own API key, as above.
+
+| Route | |
+|---|---|
+| `GET /amql/peers` | the list as the server holds it, each peer probed (`?probe=false` skips that) |
+| `PUT /amql/peers` | `{"peers": ["http://10.0.0.3:8010", …]}` replaces the list and saves it in the state file; answers as GET |
+| `DELETE /amql/peers` | forgets the saved list: the start settings' list applies again; answers as GET |
+
+```jsonc
+// GET /amql/peers
+{
+  "peers": [
+    { "url": "http://10.0.0.3:8010", "source": "state", "reachable": true, "build": "1.0.0+0c53da4",
+      "models": ["qwen4"], "error": null },
+    { "url": "http://10.0.0.4:8010", "source": "state", "reachable": false, "build": null, "models": null,
+      "error": "no answer within 4 s" }
+  ],
+  "source": "state",                                       // state, flag, env, config, or none
+  "start": { "peers": ["http://10.0.0.9:8010"], "source": "flag" },   // what DELETE returns to
+  "can_change": true, "reason": null, "max": 64,
+  "self": { "build": "1.0.0+0c53da4", "urls": ["http://0.0.0.0:8010"] }
+}
+```
+
+Each peer is probed with `GET {url}/health` (no key sent: that route needs none), all at once, 4 s each:
+`reachable`, its `build` and `models`, or the `error`. With `?probe=false` those fields are left out.
+
+`PUT` takes absolute `http`/`https` base URLs (a trailing `/` is dropped) with no user or password, query or
+fragment, no duplicates (compared without case), at most 64, none of them this server (the host and port the
+request was made to, or one it listens on; a wildcard listener counts as `localhost`, `127.0.0.1` and `[::1]`).
+Anything else is 400 (`invalid_peer`, `duplicate_peer`, `peer_is_self`, `too_many_peers`) naming the entry, and
+nothing changes. A server started without `--state` answers 409 `peers_not_persisted`: a list set there would be
+lost at the next restart without anyone noticing, so its peers change only through its start settings (GET says so
+in `can_change` and `reason`). A state file that cannot be written is 500 `state_not_written`, and the list stays
+as it was. Each change is logged (`peers: set to …`).
+
+AMQL Studio shows the list on the Server page and on a remote server's page (the Peers card; the terminal view's
+Server page has a Peers tab): what the server answers, each peer's reachability and build; Add and Remove edit
+the list, Save sends it with `PUT` and reads it back, Use start settings sends `DELETE`. Nothing is kept on the
+computer running Studio. This list is not the Clusters card's list of other servers: those are cluster node
+endpoints (`host:7100`, `--cluster-listen`) a model can be run across, kept in Studio's own settings.
 
 ### Dynamic adapters
 

@@ -27,6 +27,8 @@ catch (ArgumentException e)
     return 2;
 }
 bool peersGiven = peers.Count > 0;
+// Where the start list came from, as GET /amql/peers reports it (a list saved through PUT /amql/peers wins over it).
+string peersSource = peersGiven ? "env" : "none";
 long? clusterCapacity = null;
 string? clusterKey = Environment.GetEnvironmentVariable("AMQL_CLUSTER_KEY");
 string? maxContext = null, ropeExtend = null;
@@ -100,6 +102,7 @@ for (int i = 0; i < args.Length; i++)
             {
                 peers = AdapterPeers.ParseList(Next());
                 peersGiven = true;
+                peersSource = "flag";
             }
             catch (ArgumentException e)
             {
@@ -125,6 +128,7 @@ for (int i = 0; i < args.Length; i++)
                 if (!peersGiven && configPeers.Count > 0)
                 {
                     peers = peers.Concat(configPeers).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    peersSource = "config";
                 }
             }
             catch (Exception e) when (e is JsonException or InvalidDataException or IOException)
@@ -532,7 +536,9 @@ for (int i = 0; i < args.Length; i++)
                                             of the same container (?peers=none changes only this server), and
                                             POST /v1/models/{id}/adapters/sync makes them carry exactly this
                                             model's adapters; also the default "nodes" of POST /amql/update.
-                                            Off by default: a server with no peers behaves as before
+                                            Off by default: a server with no peers behaves as before.
+                                            PUT /amql/peers changes them at run time (with --state, which keeps
+                                            them and then wins over this flag); DELETE /amql/peers returns here
                 A distributed model never stops the start: while its nodes cannot be reached or refuse it waits
                 (state "waiting", requests get 503 model_waiting_for_cluster with Retry-After) and is tried again
                 in the background; a cluster that ends goes back to waiting and forms again by itself.
@@ -855,6 +861,14 @@ if (statePath is not null)
     }
     registry.StateFile = file;
 }
+// One peer list for the server's life: the start settings', or the one saved at run time in the state file.
+var peerList = PeerList.AtStart(peers, peersSource, state);
+if (state?.Peers is { } savedPeers)
+{
+    Console.WriteLine($"state:     peers saved at run time: {(savedPeers.Count == 0 ? "none" : string.Join(", ", savedPeers))} " +
+                      $"(over the start list{(peers.Count == 0 ? "" : $" {string.Join(", ", peers)}, {peersSource}")}; DELETE /amql/peers returns to it)");
+}
+registry.Peers = peerList;
 var startOrder = new List<(ServedModel Model, bool FromStart, bool Load)>();
 foreach (var spec in containers)
 {
@@ -985,7 +999,7 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     Vote = vote,
     ModelStore = modelStore,
     TrainRuns = trainRuns,
-    Peers = peers,
+    PeerList = peerList,
     DynamicAdapters = dynamicAdapters,
 });
 if (dynamicAdapters.Mode != DynamicAdapterMode.Off)
@@ -1003,9 +1017,9 @@ if (trainRuns is not null)
 {
     Console.WriteLine($"training:  runs go in {trainRuns} (/amql/training; --no-train turns this off)");
 }
-if (peers.Count > 0)
+if (peerList.Current.Count > 0)
 {
-    Console.WriteLine($"peers:     adapter changes are repeated on {string.Join(", ", peers)} (?peers=none changes only this server)");
+    Console.WriteLine($"peers:     adapter changes are repeated on {string.Join(", ", peerList.Current)} ({peerList.Source}; ?peers=none changes only this server)");
 }
 if (vote is not null)
 {

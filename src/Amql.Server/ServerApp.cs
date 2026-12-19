@@ -65,10 +65,19 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <c>/amql/training</c>. Null: those routes answer 501.</summary>
     public string? TrainRuns { get; init; }
 
-    /// <summary>The other servers' base URLs (<c>--peers</c>, <c>AMQL_PEERS</c>, <c>"peers"</c> at the top of
-    /// <c>--config</c>): an adapter change is repeated on every peer model of the same container, and they are
-    /// the default <c>nodes</c> of <c>POST /amql/update</c>. Empty (the default): off, the server behaves as before.</summary>
-    public IReadOnlyList<string> Peers { get; init; } = [];
+    /// <summary>The other servers' base URLs now (<c>--peers</c>, <c>AMQL_PEERS</c>, <c>"peers"</c> at the top of
+    /// <c>--config</c>, or the list saved through <c>PUT /amql/peers</c>): an adapter change is repeated on every peer
+    /// model of the same container, and they are the default <c>nodes</c> of <c>POST /amql/update</c>. Empty (the
+    /// default): off, the server behaves as before. Each read is a snapshot of <see cref="PeerList"/>; setting it
+    /// gives a new list whose start list it is.</summary>
+    public IReadOnlyList<string> Peers
+    {
+        get => PeerList.Current;
+        init => PeerList = new PeerList(value);
+    }
+
+    /// <summary>The one peer list every reader goes through, changed at run time by <c>/amql/peers</c>.</summary>
+    public PeerList PeerList { get; init; } = new([]);
 
     /// <summary>Creates the HTTP handler the peer calls go through; null uses the default. A test seam:
     /// tests stand two in-process servers side by side, or record what a server sends.</summary>
@@ -145,6 +154,8 @@ public static class ServerApp
 
     public static WebApplication Build(ModelRegistry models, ServerSettings settings, string[]? args = null)
     {
+        // The state file records the peer list saved at run time: the registry writes the list the server reads.
+        models.Peers = settings.PeerList;
         var builder = WebApplication.CreateSlimBuilder(args ?? Array.Empty<string>());
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         // Under systemd (Type=notify, scripts/service/install-server-linux.sh): READY=1 once listening,
@@ -275,6 +286,7 @@ public static class ServerApp
         DynamicAdapterRoutes.Map(app, models, settings);
         ExploreRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
+        PeerRoutes.Map(app, models, settings);
         VersionRoutes.Map(app, settings);
         TrainingRoutes.Map(app, models, settings);
 

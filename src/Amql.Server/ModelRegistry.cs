@@ -231,6 +231,10 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
     /// <summary>Where run-time changes are kept across restarts (<c>--state</c>); null: nowhere.</summary>
     public ServerStateFile? StateFile { get; set; }
 
+    /// <summary>The server's peers (<see cref="PeerList"/>): the list saved at run time goes in the state file with the
+    /// models. Null: no peers recorded.</summary>
+    public PeerList? Peers { get; set; }
+
     /// <summary>The retry's first wait and its longest (tests shorten them).</summary>
     public TimeSpan RetryFirst { get; set; } = TimeSpan.FromSeconds(1);
     public TimeSpan RetryLongest { get; set; } = TimeSpan.FromSeconds(30);
@@ -1343,27 +1347,29 @@ public sealed class ModelRegistry : IClusterHost, IAsyncDisposable
             bool changed = !fromStart || Same(given!, spec) is false;
             entries.Add(new StateEntry(m.Id, fromStart, changed ? spec : null, wanted));
         }
-        return new ServerState(entries, removed);
+        return new ServerState(entries, removed, Peers?.Saved);
 
         static bool Same(ConfiguredModel a, ConfiguredModel b) =>
             ServerConfig.ToJson(a, out bool ka).ToJsonString() == ServerConfig.ToJson(b, out bool kb).ToJsonString() &&
             ka == kb && ReferenceEquals(a.Distribution?.Key, b.Distribution?.Key);
     }
 
-    /// <summary>Writes the state file (when there is one and something changed). Never throws.</summary>
-    public void SaveState()
+    /// <summary>Writes the state file (when there is one and something changed). Never throws: false when it could
+    /// not be written (logged), true otherwise.</summary>
+    public bool SaveState()
     {
         if (StateFile is not { } file || _disposing)
         {
-            return;
+            return true;
         }
         try
         {
-            file.Write(CurrentState());
+            return file.Write(CurrentState());
         }
         catch (Exception e)
         {
             Log($"state file {file.Path}: not written: {e.Message}");
+            return false;
         }
     }
 

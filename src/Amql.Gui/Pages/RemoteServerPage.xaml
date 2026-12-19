@@ -104,6 +104,14 @@
                 </StackPanel>
             </Border>
 
+            <!-- Peers: the server's own list, read from it and saved by it -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="Peers" Style="{StaticResource SectionTitle}" Margin="0,0,0,6"/>
+                    <ContentControl x:Name="PeersHost"/>
+                </StackPanel>
+            </Border>
+
             <!-- Clusters, as on the Server page, over this server -->
             <local:ClusterCard x:Name="ClusterCard"/>
         </StackPanel>

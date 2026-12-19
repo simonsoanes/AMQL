@@ -25,6 +25,7 @@ public partial class RemoteServerPage : UserControl
     private string _storeShown = "";
     private StoreListing? _store;
     private readonly ServerVersionPanel _version;
+    private readonly ServerPeersPanel _peers;
 
     public RemoteServerPage(MainWindow shell, RemoteServer server)
     {
@@ -34,6 +35,8 @@ public partial class RemoteServerPage : UserControl
         WheelScrolling.Attach(PageScroll);
         _version = new ServerVersionPanel(() => _server.Client, server.Label);
         VersionHost.Content = _version;
+        _peers = new ServerPeersPanel(() => _server.Client);
+        PeersHost.Content = _peers;
         ShowTitle();
         ClusterCard.Attach(server.Cluster, () => _answers, null,
             "Run a chat model across the GPUs of several AMQL servers, coordinated by this one, with the network button beside it above. " +
@@ -99,6 +102,8 @@ public partial class RemoteServerPage : UserControl
                 if (_tick % 5 == 0)
                 {
                     await _version.RefreshAsync();
+                    // The peers as the server holds them (each peer's /health probed by the server).
+                    await _peers.RefreshAsync();
                 }
                 if (_tick++ % 3 == 0)
                 {

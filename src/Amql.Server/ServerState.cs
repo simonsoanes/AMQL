@@ -12,13 +12,15 @@ namespace Amql.Server;
 /// <param name="Wanted">Whether it was asked to be loaded (and not unloaded since).</param>
 public sealed record StateEntry(string Id, bool FromConfig, ConfiguredModel? Spec, bool Wanted);
 
-/// <summary>What a state file holds: the models in order, and the start models deleted at run time.</summary>
-public sealed record ServerState(IReadOnlyList<StateEntry> Models, IReadOnlyList<string> RemovedConfig);
+/// <summary>What a state file holds: the models in order, the start models deleted at run time, and the peer list
+/// saved at run time (<c>PUT /amql/peers</c>; null: none saved, the start settings' list applies).</summary>
+public sealed record ServerState(IReadOnlyList<StateEntry> Models, IReadOnlyList<string> RemovedConfig, IReadOnlyList<string>? Peers = null);
 
 /// <summary>
 /// The server's state file (<c>--state &lt;file&gt;</c>; docs/server.md, "Settings that survive a restart"):
 /// models added at run time, distributions set or removed, start models deleted, and which models are
-/// wanted loaded. It is applied at the next start, after the start settings. Keys are never written: a
+/// wanted loaded, and the peer list saved at run time (an optional top-level <c>"peers"</c> array, written only once
+/// one is saved; it wins over <c>--peers</c>, <c>AMQL_PEERS</c> and <c>--config</c>). It is applied at the next start, after the start settings. Keys are never written: a
 /// distribution with its own key is written without it (and waits for it after a restart).
 /// <para>Writes are atomic: a temporary file beside it, flushed, then moved over it. A file that cannot
 /// be read is reported and ignored (and kept beside it as <c>.unreadable</c>); it never stops the start.</para>
@@ -100,7 +102,14 @@ public sealed class ServerStateFile
             models.Add(new StateEntry(id, fromConfig, spec, o["wanted"]?.GetValue<bool>() ?? false));
         }
         var removed = (root["removed"] as JsonArray ?? []).Select(n => n!.GetValue<string>()).ToList();
-        return new ServerState(models, removed);
+        // "peers" is optional: a file written before it existed has none (the start settings' list applies).
+        List<string>? peers = null;
+        if (root["peers"] is { } peersNode)
+        {
+            peers = (peersNode as JsonArray ?? throw new InvalidDataException("the state file's \"peers\" is not an array"))
+                .Select((n, k) => AdapterPeers.CheckAddress(n?.GetValue<string>() ?? "", $"state peers[{k}]")).ToList();
+        }
+        return new ServerState(models, removed, peers);
     }
 
     /// <summary>The document for <paramref name="state"/>.</summary>
@@ -121,24 +130,29 @@ public sealed class ServerStateFile
             o["wanted"] = m.Wanted;
             models.Add(o);
         }
-        return new JsonObject
+        var root = new JsonObject
         {
             ["version"] = Version,
             ["models"] = models,
             ["removed"] = new JsonArray(state.RemovedConfig.Select(r => (JsonNode?)r).ToArray()),
-        }.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        };
+        if (state.Peers is { } peers)
+        {
+            root["peers"] = new JsonArray(peers.Select(p => (JsonNode?)p).ToArray());
+        }
+        return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
     }
 
     /// <summary>Writes <paramref name="state"/> when it differs from what was last written: a temporary file
-    /// beside the state file, flushed to disk, then moved over it. A failure is logged, never thrown.</summary>
-    public void Write(ServerState state)
+    /// beside the state file, flushed to disk, then moved over it. A failure is logged, never thrown: false then.</summary>
+    public bool Write(ServerState state)
     {
         string text = Format(state);
         lock (_write)
         {
             if (text == _last)
             {
-                return;
+                return true;
             }
             string temp = Path + ".tmp";
             try
@@ -156,10 +170,12 @@ public sealed class ServerStateFile
                 }
                 File.Move(temp, Path, overwrite: true);
                 _last = text;
+                return true;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss.fff} state file {Path}: not written: {e.Message}");
+                return false;
             }
         }
     }

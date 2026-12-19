@@ -27,6 +27,7 @@ public partial class ServerPage : UserControl
     private double _gpuTotalGb;
     private ServerState _lastState;
     private readonly ServerVersionPanel _version;
+    private readonly ServerPeersPanel _peers;
     private bool _versionShown;
 
     private static AppSettings Settings => AppSettings.Current;
@@ -51,6 +52,8 @@ public partial class ServerPage : UserControl
         InitClusters();
         _version = new ServerVersionPanel(() => ServerController.Instance.IsRunning ? ServerClient.ForRunningServer() : null, "this computer's server");
         VersionHost.Content = _version;
+        _peers = new ServerPeersPanel(() => ServerController.Instance.IsRunning ? ServerClient.ForRunningServer() : null);
+        PeersHost.Content = _peers;
 
         ServerController.Instance.PropertyChanged += OnServerChanged;
         ServerController.Instance.ConsoleLine += OnConsoleLine;
@@ -818,6 +821,8 @@ public partial class ServerPage : UserControl
             {
                 _version.Clear();
             }
+            // The peers as the server holds them, read again each time it comes up (and stopped: says so).
+            _ = _peers.RefreshAsync();
         }
         if (!server.IsRunning && server.State != ServerState.Starting)
         {
