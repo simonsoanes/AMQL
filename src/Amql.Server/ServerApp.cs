@@ -307,6 +307,7 @@ public static partial class ServerApp
         app.MapPost("/v1/classify", (Delegate)((HttpContext ctx) => Classify(ctx, models)));
         app.MapPost("/v1/audio/transcriptions", (Delegate)((HttpContext ctx) => Transcriptions(ctx, models)));
         MapSpeech(app, models, settings);
+        MapRealtime(app, models, settings);
         app.MapPost("/v1/chat/completions", (HttpContext ctx) => ChatCompletions(ctx, models, settings));
         var responses = new ResponseStore();
         app.MapPost("/v1/responses", (HttpContext ctx) => Responses(ctx, models, settings, responses));
@@ -1785,6 +1786,7 @@ public static partial class ServerApp
             bool rendersThinking = thinking;
             try
             {
+                RefuseAudio(model, messages);
                 string rendered = generator.Template.Apply(messages, thinking, renderTools, variables);
                 thinkOpened = format is null && generator.Dialect.OpensThinking(rendered);
                 // Where there is no switch, the prompt or the model may open a block all the same.
@@ -2372,6 +2374,7 @@ public static partial class ServerApp
                 continue;
             }
             string type = part.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "";
+            if (type == "input_audio") { list.Add(InputAudio(part, where)); continue; }
             if (type is "image_url" or "input_image" && part.TryGetProperty("image_url", out var image))
             {
                 // {"image_url": {"url", "detail"}} in chat, {"image_url": url, "detail"} in Responses.

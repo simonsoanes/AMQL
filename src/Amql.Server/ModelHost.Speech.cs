@@ -250,7 +250,16 @@ public sealed class SpeechSynthesizer : IDisposable
             // About 12 frames a second of speech; four times a slow reading of the text is plenty.
             int most = Math.Min(sampling.MaxFrames, 40 + part.Length * 2);
             var said = generator.Generate(rows, trailing, sampling with { MaxFrames = most, Seed = sampling.Seed + frames },
-                frame => { Emit(stream.Add(frame)); return !cancel.IsCancellationRequested; }, cancel);
+                frame =>
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        return false;   // no codec work for a reply nobody will hear
+                    }
+                    Emit(stream.Add(frame));
+                    return true;
+                }, cancel);
+            cancel.ThrowIfCancellationRequested();
             Emit(stream.Flush());
             frames += said.Count;
         }

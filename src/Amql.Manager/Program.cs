@@ -138,7 +138,7 @@ namespace Amql.Manager
                 bool admin = config.ApiKey is not { Length: > 0 } key || Same(presented, key);
                 if (!admin)
                 {
-                    bool modelEndpoint = path == "/v1/models" || Forwarded.Any(f => path == "/v1/" + f);
+                    bool modelEndpoint = path is "/v1/models" or "/v1/realtime" || Forwarded.Any(f => path == "/v1/" + f);
                     var instance = modelEndpoint ? pool.All.FirstOrDefault(m => m.ApiKey is { } k && Same(presented, k)) : null;
                     if (instance is null)
                     {
@@ -154,6 +154,7 @@ namespace Amql.Manager
             app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
             ModelHostApi.Map(app, config, pool, jobs, updater, release => ApplyAndRestart(release));
             ManagementForwarding.Map(app, pool);
+            RealtimeForwarding.Map(app, pool, InstanceKey);
 
             // ── status ──────────────────────────────────────────────────────
             var manage = app.MapGroup("/v1/manage");
