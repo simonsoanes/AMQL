@@ -37,10 +37,16 @@ public partial class EntailBracketsTests
     [InlineData("How deeply nested is this at its deepest point? ()()()()\n", "1")]
     [InlineData("Which closing brackets must be appended to {[(()[ to balance it?", "])]}")]
     [InlineData("Complete this bracket sequence so that every bracket is closed: {}[(((){}\nGive only the characters to append.", "))]")]
+    [InlineData("Is `(()` a valid bracket sequence?", "No")]                                                     // three brackets are a string
+    [InlineData("Complete this so every bracket is closed. Reply with only the closing brackets: (a[b{c\n", "}])")] // letters among them
+    [InlineData("Which closing brackets must be appended to f(x[i]{key to balance it?", "})")]
+    [InlineData("Which closing brackets must be appended to k[g{key to balance it?", "}]")]                    // two, with letters
+    [InlineData("Which closing bracket(s) must be appended to {[(()[ to balance it?", "])]}")]                  // `(s)` in the words is no string
     public void ReadsAStringOfBrackets(string text, string answer) => Assert.Equal(answer, Answer(text));
 
     [Theory]
-    [InlineData("Is `(()` a valid bracket sequence?")]                                    // three brackets are not taken for a string
+    [InlineData("Is `()` a valid bracket sequence?")]                                     // two brackets are not taken for a string
+    [InlineData("Close every bracket in f(x) + g(y[i, j]) + h({k: 1}). Reply with the closing brackets.")]    // code that blanks cut
     [InlineData("Is ((())) unbalanced?")]                                                 // the sense turned round
     [InlineData("Are ((())) and (()))( balanced?")]                                       // two strings
     [InlineData("What is the maximum nesting depth of {[()()]}[?")]                       // no depth of a string that is not balanced
@@ -56,6 +62,7 @@ public partial class EntailBracketsTests
     [InlineData("No", " Is", " ((", "({", "]", "))", ")", " balanced", "?")]
     [InlineData("4", " The", " depth", " of", " (((", "()", "[]", ")))", " is", "?")]
     [InlineData(")))", " Which", " closing", " brackets", " complete", " ((", "({", "}", ".", "\n")]   // `}` and the full stop apart
+    [InlineData("}])", " Reply", " with", " the", " closing", " brackets", ":", " ", "(a", "[b", "{", "c", "\n")] // letters in the bracket's token
     public void ReadsJoinedBrackets(string answer, params string[] tokens) =>
         Assert.Equal(answer, new EntailStream(Brackets.Value).Answer([.. tokens], limit: 20));
 

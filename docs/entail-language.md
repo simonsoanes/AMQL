@@ -544,9 +544,13 @@ they are at rest everywhere else and the adapter does not run them.
 `( ) [ ] { }` pushes and pops the kinds of bracket on a stack 48 deep, and when the run ends
 three things are kept, whether it was balanced, how deep it went and the stack itself, which
 read from the top is what would close the string. The question's words pick one. A tokenizer
-joins brackets (`((`, `)]}`, `}).`), so the machine takes up to five steps a token and a
-token loop says what each such token in the model's vocabulary holds. Two rules keep it honest: a question that turns the sense round (`unbalanced`,
-`invalid`, `not`) is left to the model, and so is a text with two strings in it.
+joins brackets (`((`, `)]}`, `}).`), and joins them to letters (`(a`, `[i`, `(self`), so the
+machine takes up to five steps a token and a token loop says what each such token in the
+model's vocabulary holds; letters, digits and `_` with no blank before them carry a run on,
+so `(a[b{c` and `f(x[i]{key` are strings. Three rules keep it honest: a question that turns
+the sense round (`unbalanced`, `invalid`, `not`) is left to the model, so is a text with two
+strings in it, and a short piece with letters left open or wrong counts as a string of its
+own, so code that blanks and commas cut (`foo(bar(1), [2, 3])`) is left alone too.
 
 [`reverse.entail.txt`](../scripts/entail/reverse.entail.txt) writes a string backwards, and
 shows what a program needs to work on characters when the model works in tokens. A token

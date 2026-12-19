@@ -7,11 +7,12 @@ program brackets
 #   What is the maximum nesting depth of {[()()]}[]?                   -> 3
 #   Which closing brackets must be appended to {[(()[ to balance it?   -> ])]}
 #
-# The string is a run of ( ) [ ] { }: tokens that are nothing but brackets,
-# with blanks between them if there are any. A tokenizer joins brackets as it
-# likes (`((`, `)]}`, `}).`), so the compiler finds every bracket token in the
-# vocabulary of the model the program is built for (BRACKETS below), each token
-# with its brackets in order, and the machine takes up to K steps a token. A step pushes an opening bracket's kind on a stack or pops it for the
+# The string is a run of ( ) [ ] { }, with blanks between them if there are
+# any, and letters, digits or `_` joined to them (`(a[b{c`, `f(x[i]`). A
+# tokenizer joins brackets as it likes (`((`, `)]}`, `}).`, `(a`), so the
+# compiler finds every bracket token in the vocabulary of the model the program
+# is built for (MIXED below), each token with its brackets in order, and the
+# machine takes up to K steps a token. A step pushes an opening bracket's kind on a stack or pops it for the
 # closing bracket of the same kind; a closing bracket that finds the stack
 # empty or another kind on top is an error. The stack is DEPTH deep; a string
 # nested deeper is not judged at all.
@@ -33,7 +34,7 @@ program brackets
 const K        = 5         # brackets in one token at most
 const DEPTH    = 48        # the deepest nesting followed
 const CD       = 16        # the most brackets left open that are closed for the model
-const MINB     = 4         # the shortest string taken
+const MINB     = 3         # the shortest string taken (`(s)` in prose is not one)
 const KEY      = 12        # tokens from `depth` to its number
 const ASK_V    = 0.002     # the least the model must think of Yes or No where a verdict may stand
 const ASK_W    = 0.03      # and of `not` or `balanced` after a bold mark
@@ -44,7 +45,8 @@ const ASK_CS   = 0.01      # and of the first closing bracket at the start of a 
 const ASK_CM   = 0.05      # and later in it, where the reply may be naming a bracket of the string instead
 const ASK_CO   = 0.001     # and of each closing bracket after it
 const ASK_C2   = 0.2       # and of two closing brackets in one token
-const ASK_CF   = 0.000001  # and of each closing bracket after the first where they open the reply: the answer has begun
+const ASK_CF   = 2 ^ -100  # and of each closing bracket after the first where they open the reply: the answer has begun,
+                           # so the rest is said however sure the model is of another (it may give `)` less than 1e-6 after `}`)
 const ASK_MAX  = 0.0003    # and of the depth's first digit after the reply names the deepest or the maximum
 const SAY      = 0         # 1: say the answer outright (with no model beside it, as in `entail run`)
 
@@ -53,24 +55,40 @@ const SAY      = 0         # 1: say the answer outright (with no model beside it
 # (1 round, 2 square, 3 curly) on the side it is on. bn: how many brackets.
 # bEnd: something that is no bracket follows them in the same token.
 
-state isB, bEnd, bn, o[K + 1], c[K + 1], to[K + 1], tc[K + 1]
+state isB, bEnd, bn, o[K + 1], c[K + 1], to[K + 1], tc[K + 1], glue, wl
 
 # Every token that is one to K brackets, with at most a blank or a quotation mark
-# in front and punctuation behind: T_1 the blank, T_2 the mark, T_3 the brackets,
-# T_4 what follows them.
+# in front and punctuation behind: T_1 the blank, T_2 the mark, T_3 the brackets
+# (with any letters, digits or `_` among them, as in `(a`, `[i`, `(self`), T_4
+# what follows them. BRACKETS: the tokens that are brackets alone.
+const WORD     = "[A-Za-z0-9_]"
 const BRACKETS = "( ?)([`\q']?)([()\[\]\{}]{1,{K}})([`\q'?.,:;! \n]*)"
-for token T matching "{BRACKETS}"
-    token "{T}" means isB = 1, bn = len(T_3)
+const MIXED    = "( ?)([`\q']?)((?:{WORD}*[()\[\]\{}]){1,{K}}{WORD}*)([`\q'?.,:;! \n]*)"
+for token T matching "{MIXED}"
+    token "{T}" means isB = 1, bn = (sum k in 0 to len(T_3) - 1 : min(1, find("()[]\{}", T_3, k)))
     if len(T_4) > 0
         token "{T}" means bEnd = 1
     end
-    for j in 1 to len(T_3)
-        if find("([\{", T_3, j - 1) > 0
-            token "{T}" means o[j] = 1, to[j] = find("([\{", T_3, j - 1)
-        else
-            token "{T}" means c[j] = 1, tc[j] = find(")]}", T_3, j - 1)
+    if matches(T_3, ".*{WORD}.*")
+        token "{T}" means wl = 1
+    end
+    for i in 0 to len(T_3) - 1
+        # j: which bracket of the token character i is, from 1
+        for j in 1 + (sum k in 0 to i - 1 : min(1, find("()[]\{}", T_3, k))) to 1 + (sum k in 0 to i - 1 : min(1, find("()[]\{}", T_3, k)))
+            if find("([\{", T_3, i) > 0
+                token "{T}" means o[j] = 1, to[j] = find("([\{", T_3, i)
+            end
+            if find(")]}", T_3, i) > 0
+                token "{T}" means c[j] = 1, tc[j] = find(")]}", T_3, i)
+            end
         end
     end
+end
+
+# Letters, digits and `_` joined to the brackets before them (the `c` of
+# `(a[b{c`): the string goes on through them.
+for token G matching "{WORD}+"
+    token "{G}" means glue = 1
 end
 
 state tSp, tIms, tAsst, tThink, tNL, tWrap, tColon, tQ, tPre, isD, val
@@ -116,6 +134,15 @@ state lin, lpend, lD, lerr, lbad, ln, lmx, lT[DEPTH]
 state cont
 entail cont when isB
 entail cont when tSp, lin
+entail cont when glue, lin
+
+# lt: the run has letters in it, so it may be a piece of code that blanks or
+# commas cut (`foo(bar(1), [2, 3])`).
+# (one rule at most holds, so it stays 0 or 1)
+state llt, lt
+entail lt when cont, wl
+entail lt when cont, glue, lin
+entail lt when cont, llt, lin, not wl, not glue
 
 # where a run stands before this token: what the token before left, or nothing
 state d0, e0, x0, n0, m0, T[(K + 1) * DEPTH]
@@ -172,6 +199,12 @@ state take, tk
 entail take when lpend, not lin
 entail take when lin, not cont
 entail tk when take, ln >= MINB, not asst
+# a shorter piece with letters is taken too where it is left open or wrong
+# (`k[g{key`, `f(x`), and `(s)` in the words is not: code that blanks and
+# commas cut into pieces (`foo(bar(1), [2, 3])`) is then two strings or more,
+# which leaves the question to the model
+entail tk when take, llt, ln <= MINB - 1, lD >= 1, not asst
+entail tk when take, llt, ln <= MINB - 1, lerr, lD <= 0, not asst
 
 state lhHave, lhBal, lhOpen, lhBad, lhMx, lnrun, lhT[CD]
 state hHave, hBal, hOpen, hBad, hMx, nrun, hT[CD]
@@ -419,26 +452,75 @@ else
     prefer " )" at ASK_CM when ocM[1]
     prefer ")" at ASK_CO when ocO[1]
     prefer " )" at ASK_CO when ocO[1]
+    # (where the closing brackets open the reply, one after another with no blank)
     prefer ")" at ASK_CF when ocF[1]
-    prefer " )" at ASK_CF when ocF[1]
     prefer "]" at ASK_CS when ocS[2]
     prefer "]" at ASK_CM when ocM[2]
     prefer " ]" at ASK_CM when ocM[2]
     prefer "]" at ASK_CO when ocO[2]
     prefer " ]" at ASK_CO when ocO[2]
     prefer "]" at ASK_CF when ocF[2]
-    prefer " ]" at ASK_CF when ocF[2]
     prefer "}" at ASK_CS when ocS[3]
     prefer "}" at ASK_CM when ocM[3]
     prefer " }" at ASK_CM when ocM[3]
     prefer "}" at ASK_CO when ocO[3]
     prefer " }" at ASK_CO when ocO[3]
     prefer "}" at ASK_CF when ocF[3]
-    prefer " }" at ASK_CF when ocF[3]
 end
 
 if SAY == 0
     forbid matching "{BRACKETS}" when cstop
+end
+
+# Where the answer starts or goes on, a closing bracket of another kind is not
+# written: the model may not be sure enough of the right one for it to be
+# said (`)` first for `arr[idx(f{g`), but it is not left to write a wrong one.
+const TAIL   = "[()\[\]\{}]{0,4}([`\q'?.,:;! \n]*)"
+const WRONG1 = "( ?)([`\q']?)[\]}]{TAIL}"
+const WRONG2 = "( ?)([`\q']?)[)}]{TAIL}"
+const WRONG3 = "( ?)([`\q']?)[)\]]{TAIL}"
+state wr[4]
+for a in 1 to 3
+    # (one of the three at most: offS, offO and offF exclude each other)
+    entail wr[a] when ocS[a]
+    entail wr[a] when ocO[a]
+    entail wr[a] when ocF[a]
+end
+if SAY == 0
+    forbid matching "{WRONG1}" when wr[1]
+    forbid matching "{WRONG2}" when wr[2]
+    forbid matching "{WRONG3}" when wr[3]
+end
+
+# Nor a joined token whose first bracket is right and second wrong (`)]` where
+# `))` is due): wr2[4a + b], the first due a and the second b (0: none due).
+const CL1 = "\)"
+const CL2 = "\]"
+const CL3 = "}"
+const NOT0 = "[()\[\]\{}]"
+const NOT1 = "[(\[\]\{}]"
+const NOT2 = "[()\[\{}]"
+const NOT3 = "[()\[\]\{]"
+const LEAD = "( ?)([`\q']?)"
+state wr2[16]
+for a in 1 to 3
+    for b in 0 to 3
+        entail wr2[4 * a + b] when wr[a], ot2 == b
+    end
+end
+if SAY == 0
+    forbid matching "{LEAD}{CL1}{NOT0}{TAIL}" when wr2[4]
+    forbid matching "{LEAD}{CL1}{NOT1}{TAIL}" when wr2[5]
+    forbid matching "{LEAD}{CL1}{NOT2}{TAIL}" when wr2[6]
+    forbid matching "{LEAD}{CL1}{NOT3}{TAIL}" when wr2[7]
+    forbid matching "{LEAD}{CL2}{NOT0}{TAIL}" when wr2[8]
+    forbid matching "{LEAD}{CL2}{NOT1}{TAIL}" when wr2[9]
+    forbid matching "{LEAD}{CL2}{NOT2}{TAIL}" when wr2[10]
+    forbid matching "{LEAD}{CL2}{NOT3}{TAIL}" when wr2[11]
+    forbid matching "{LEAD}{CL3}{NOT0}{TAIL}" when wr2[12]
+    forbid matching "{LEAD}{CL3}{NOT1}{TAIL}" when wr2[13]
+    forbid matching "{LEAD}{CL3}{NOT2}{TAIL}" when wr2[14]
+    forbid matching "{LEAD}{CL3}{NOT3}{TAIL}" when wr2[15]
 end
 
 if SAY == 1
@@ -454,6 +536,7 @@ carry lims from tIms
 carry lasst from asst
 carry lin from in
 carry lpend from pend
+carry llt from lt
 carry lD from D
 carry lerr from err
 carry lbad from bad
