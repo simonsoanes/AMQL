@@ -177,6 +177,68 @@
   "exaone4": { "rope_on_full_layers": false },
   "lfm3": { "partial_rotary": "zero_tail" },
   "lfm3_vl": { "partial_rotary": "zero_tail" },
+  "qwen3_omni_moe": {
+    "codec_decoder": {
+      "config": "code2wav_config", "prefix": "code2wav", "codes_key": "num_quantizers",
+      "samples_per_frame_product": ["upsample_rates", "upsampling_ratios"], "sample_rate": 24000,
+      "decode_chunk": { "frames": 300, "left_context": 25 },
+      "program": [
+        { "op": "code_embedding", "tensor": "code_embedding", "count": "$num_quantizers", "stride": "$codebook_size", "mean": true },
+        { "for": "i", "in": "pre_transformer.layers.{i}", "steps": [
+          { "op": "save", "name": "residual" },
+          { "op": "rms_norm", "tensor": "pre_transformer.layers.{i}.input_layernorm", "eps": "$rms_norm_eps" },
+          { "op": "attention", "q": "pre_transformer.layers.{i}.self_attn.q_proj", "k": "pre_transformer.layers.{i}.self_attn.k_proj",
+            "v": "pre_transformer.layers.{i}.self_attn.v_proj", "o": "pre_transformer.layers.{i}.self_attn.o_proj",
+            "heads": "$num_attention_heads", "causal": true, "window": "$sliding_window", "rope_theta": "$rope_theta" },
+          { "op": "scale", "param": "pre_transformer.layers.{i}.self_attn_layer_scale.scale" },
+          { "op": "add", "name": "residual" },
+          { "op": "save", "name": "residual" },
+          { "op": "rms_norm", "tensor": "pre_transformer.layers.{i}.post_attention_layernorm", "eps": "$rms_norm_eps" },
+          { "op": "save", "name": "normed" },
+          { "op": "linear", "tensor": "pre_transformer.layers.{i}.mlp.gate_proj", "activation": "$hidden_act" },
+          { "op": "save", "name": "gate" },
+          { "op": "load", "name": "normed" },
+          { "op": "linear", "tensor": "pre_transformer.layers.{i}.mlp.up_proj" },
+          { "op": "mul", "name": "gate" },
+          { "op": "linear", "tensor": "pre_transformer.layers.{i}.mlp.down_proj" },
+          { "op": "scale", "param": "pre_transformer.layers.{i}.mlp_layer_scale.scale" },
+          { "op": "add", "name": "residual" } ] },
+        { "op": "rms_norm", "tensor": "pre_transformer.norm", "eps": "$rms_norm_eps" },
+        { "for": "n", "in": "upsample.{n}.0.conv", "with": { "r": "$upsampling_ratios" }, "steps": [
+          { "op": "conv_transpose1d", "tensor": "upsample.{n}.0.conv", "stride": "{r}", "trim": "kernel_minus_stride", "trim_start": "kernel_minus_stride" },
+          { "op": "save", "name": "residual" },
+          { "op": "conv1d", "tensor": "upsample.{n}.1.dwconv.conv", "groups": "depthwise", "pad_mode": "causal" },
+          { "op": "layer_norm", "tensor": "upsample.{n}.1.norm", "eps": 1e-6 },
+          { "op": "linear", "tensor": "upsample.{n}.1.pwconv1", "activation": "gelu_erf" },
+          { "op": "linear", "tensor": "upsample.{n}.1.pwconv2" },
+          { "op": "scale", "param": "upsample.{n}.1.gamma" },
+          { "op": "add", "name": "residual" } ] },
+        { "op": "conv1d", "tensor": "decoder.0.conv", "pad_mode": "causal" },
+        { "for": "b", "in": "decoder.{b}.block.1.conv", "with": { "r": "$upsample_rates" }, "steps": [
+          { "op": "snake_beta", "tensor": "decoder.{b}.block.0", "eps": 1e-9 },
+          { "op": "conv_transpose1d", "tensor": "decoder.{b}.block.1.conv", "stride": "{r}", "trim": "kernel_minus_stride", "trim_start": "kernel_minus_stride" },
+          { "for": "u", "in": "decoder.{b}.block.{u}.conv1.conv", "with": { "d": [1, 3, 9] }, "steps": [
+            { "op": "save", "name": "residual" },
+            { "op": "snake_beta", "tensor": "decoder.{b}.block.{u}.act1", "eps": 1e-9 },
+            { "op": "conv1d", "tensor": "decoder.{b}.block.{u}.conv1.conv", "dilation": "{d}", "pad_mode": "causal" },
+            { "op": "snake_beta", "tensor": "decoder.{b}.block.{u}.act2", "eps": 1e-9 },
+            { "op": "conv1d", "tensor": "decoder.{b}.block.{u}.conv2.conv", "pad_mode": "causal" },
+            { "op": "add", "name": "residual" } ] } ] },
+        { "op": "snake_beta", "tensor": "decoder.{len:upsample_rates+1}", "eps": 1e-9 },
+        { "op": "conv1d", "tensor": "decoder.{len:upsample_rates+2}.conv", "pad_mode": "causal" },
+        { "op": "clamp", "min": -1, "max": 1 }
+      ]
+    }
+  },
+  "qwen3_omni_moe_audio_encoder": { "audio_tower": {
+    "front_end": { "sample_rate": 16000, "window": "hann_periodic", "mel_scale": "slaney", "mel_norm": "slaney",
+                   "f_min": 0, "f_max": 8000, "power": 2, "center": true, "drop_last_frame": true, "log": "log10",
+                   "floor": 1e-10, "dynamic_range": 8, "offset": 4, "divisor": 4 },
+    "chunk_frames": { "config_key": "n_window", "times": 2 },
+    "conv": { "stride": 2, "padding": 1, "activation": "gelu_erf" },
+    "positions": { "kind": "sinusoidal", "max_timescale": 10000, "restart": "chunk" },
+    "window_frames": { "config_key": "n_window_infer" },
+    "layer_norm_eps": 1e-5 } },
   "qwen3_asr_audio_encoder": { "audio_tower": {
     "front_end": { "sample_rate": 16000, "window": "hann_periodic", "mel_scale": "slaney", "mel_norm": "slaney",
                    "f_min": 0, "f_max": 8000, "power": 2, "center": true, "drop_last_frame": true, "log": "log10",

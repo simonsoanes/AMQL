@@ -601,13 +601,30 @@ public sealed partial class GpuEngine
                             throw new ContainerException($"the tower's '{step.Tensor}' does not take {cols} channels");
                         }
                         int co = (int)shape[1], kernel = (int)shape[2], stride = step.Stride;
-                        int outRows = Math.Max(0, (rows - 1) * stride + kernel - step.Trim);
+                        int kept = Math.Max(0, (rows - 1) * stride + kernel - step.Trim);
+                        int outRows = Math.Max(0, kept - step.TrimStart);
                         var w = TransposedTaps(src, step.Tensor + ".weight", cols, co, kernel);
                         IntPtr taps = scratch.Take(4L * rows * kernel * co);
                         TowerLinear(w, IntPtr.Zero, kernel * co, cols, cur, rows, taps, null, scratch, $"tower '{step.Tensor}'");
                         IntPtr y = Out((long)outRows * co);
-                        Check(AudioNative.amqe_overlap_add(_engine, taps, rows, co, kernel, stride, outRows, TowerBias(src, step.Tensor!),
-                            SpeechAct(step.Activation), y), "tower overlap-add");
+                        if (step.TrimStart == 0)
+                        {
+                            Check(AudioNative.amqe_overlap_add(_engine, taps, rows, co, kernel, stride, outRows, TowerBias(src, step.Tensor!),
+                                SpeechAct(step.Activation), y), "tower overlap-add");
+                        }
+                        else
+                        {
+                            // The rows from the start on, then the rows kept after the dropped ones.
+                            IntPtr whole = scratch.Take(4L * Math.Max(1, kept) * co);
+                            Check(AudioNative.amqe_overlap_add(_engine, taps, rows, co, kernel, stride, kept, TowerBias(src, step.Tensor!),
+                                SpeechAct(step.Activation), whole), "tower overlap-add");
+                            if (outRows > 0)
+                            {
+                                Check(Native.amqe_copy_rows(_engine, y, (nuint)(4L * co), whole + (nint)(4L * step.TrimStart * co), (nuint)(4L * co),
+                                    (nuint)(4L * co), outRows), "tower trim");
+                            }
+                            scratch.Release(whole);
+                        }
                         scratch.Release(taps);
                         s.Ptr = y;
                         s.Rows = outRows;
@@ -743,6 +760,20 @@ public sealed partial class GpuEngine
                         {
                             s.Cols = 2 * cols;
                         }
+                        break;
+                    }
+                    case TowerStep.Ops.CodeEmbedding:
+                    {
+                        if (step.First + step.Count > cols)
+                        {
+                            throw new ContainerException($"the tower reads codebooks {step.First}..{step.First + step.Count - 1} of {cols} columns of codes");
+                        }
+                        // The table's codebooks one after another, each a table of the codebook sum (scaled when averaged).
+                        var (tables, dim) = CodeTable(src, step);
+                        IntPtr y = Out((long)rows * dim);
+                        Check(AudioNative.amqe_codebook_sum(_engine, cur, cols, step.First, step.Count, tables, step.Stride, dim, rows, y), "tower codes");
+                        s.Ptr = y;
+                        s.Cols = dim;
                         break;
                     }
                     case TowerStep.Ops.CodebookSum:
@@ -894,6 +925,26 @@ public sealed partial class GpuEngine
     }
 
     /// <summary>A codebook step's tables, each divided row by row by its clamped usage, side by side: [count × entries × dim].</summary>
+    private (IntPtr Tables, int Dim) CodeTable(TowerSource src, TowerStep step)
+    {
+        string key = $"{step.Tensor}#codes#{step.Count}#{step.Stride}#{step.Mean}";
+        var shape = src.Shape(step.Tensor + ".weight");
+        int dim = (int)shape[1];
+        if (CachedWeight(src, key) is { } w)
+        {
+            return (w.Ptr, dim);
+        }
+        var table = src.Widened(step.Tensor + ".weight");
+        long used = (long)step.Count * step.Stride * dim;
+        var tables = new float[used];
+        float scale = step.Mean ? 1f / step.Count : 1f;
+        for (long i = 0; i < used; i++)
+        {
+            tables[i] = table[i] * scale;
+        }
+        return (KeepWeight(src, key, tables, F32).Ptr, dim);
+    }
+
     private (IntPtr Tables, int Entries, int Dim) CodebookTables(TowerSource src, TowerStep step)
     {
         string key = $"{step.Tensor}#{step.Count}#{step.Eps}";
@@ -1051,7 +1102,8 @@ public sealed partial class GpuEngine
     {
         var plan = _codecPlan ?? throw new InvalidOperationException("the engine has no codec decoder");
         using var scratch = new AudioScratch(this);
-        return DownloadFloats(DecodeOnDevice(plan, codes, 0, frames, scratch, out _), (long)frames * plan.SamplesPerFrame);
+        IntPtr y = DecodeOnDevice(plan, codes, 0, frames, scratch, out int samples);
+        return DownloadFloats(y, samples);
     }
 
     /// <summary>As the reference decodes: chunks of <paramref name="chunkFrames"/> frames, each with up to
@@ -1064,18 +1116,17 @@ public sealed partial class GpuEngine
         {
             throw new ArgumentException("a chunk holds at least one frame and the left context is not negative");
         }
-        var pcm = new float[(long)frames * plan.SamplesPerFrame];
+        var pcm = new List<float>(frames * plan.SamplesPerFrame);
         for (int start = 0; start < frames;)
         {
             int end = Math.Min(start + size, frames);
             int ctx = start - context > 0 ? context : start;
             using var scratch = new AudioScratch(this);
-            IntPtr out0 = DecodeOnDevice(plan, codes, start - ctx, end - start + ctx, scratch, out _);
-            var part = DownloadFloats(out0 + (nint)(4L * ctx * plan.SamplesPerFrame), (long)(end - start) * plan.SamplesPerFrame);
-            Array.Copy(part, 0, pcm, (long)start * plan.SamplesPerFrame, part.Length);
+            IntPtr out0 = DecodeOnDevice(plan, codes, start - ctx, end - start + ctx, scratch, out int samples);
+            pcm.AddRange(DownloadFloats(out0 + (nint)(4L * ctx * plan.SamplesPerFrame), samples - (long)ctx * plan.SamplesPerFrame));
             start = end;
         }
-        return pcm;
+        return [.. pcm];
     }
 
     /// <summary>The samples of <paramref name="count"/> frames from <paramref name="from"/>, decoded alone, on the device.</summary>
@@ -1094,7 +1145,7 @@ public sealed partial class GpuEngine
         var result = RunRowSteps(plan.Program.Flat(), new TowerSource(_speechStore!, CodecDecoderPlan.Tower), new RowState(scratch.Put(input), count, q),
             scratch, ExactSignalPrograms);
         samples = result.Rows;
-        if (result.Cols != 1 || result.Rows != (long)count * plan.SamplesPerFrame)
+        if (result.Cols != 1 || result.Rows > (long)count * plan.SamplesPerFrame || result.Rows <= (long)(count - 1) * plan.SamplesPerFrame)
         {
             throw new ContainerException($"the codec decoder put out [{result.Rows}×{result.Cols}] for {count} frames");
         }

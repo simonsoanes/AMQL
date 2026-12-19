@@ -119,9 +119,10 @@ public sealed class CodecDecoderPlan
             input[i] = Math.Max(0, codes[i]);
         }
         var output = new TowerCpu(Program, store, Tower).RunRows(input, frames, Codebooks, out int rows);
-        if (rows != (long)frames * SamplesPerFrame)
+        // A codec whose last samples need the frame after them ends short by less than a frame.
+        if (rows > (long)frames * SamplesPerFrame || rows <= (long)(frames - 1) * SamplesPerFrame)
         {
-            throw new ContainerException($"the codec decoder put out {rows} samples for {frames} frames; {frames * SamplesPerFrame} were expected");
+            throw new ContainerException($"the codec decoder put out {rows} samples for {frames} frames of {SamplesPerFrame}");
         }
         return output;
     }
@@ -136,18 +137,19 @@ public sealed class CodecDecoderPlan
         {
             throw new ArgumentException("a chunk holds at least one frame and the left context is not negative");
         }
-        var pcm = new float[(long)frames * SamplesPerFrame];
+        var pcm = new List<float>(frames * SamplesPerFrame);
         for (int start = 0; start < frames;)
         {
             int end = Math.Min(start + size, frames);
-            // As the reference: the whole context when there are more frames before the chunk than it, else all of them.
+            // As the reference: the whole context when there are more frames before the chunk than it, else all of them;
+            // each chunk's samples from its own first frame on (all of them, short of any tail the codec holds back).
             int ctx = start - context > 0 ? context : start;
             int from = start - ctx;
             var part = Decode(store, codes[(from * Codebooks)..(end * Codebooks)], end - from);
-            Array.Copy(part, (long)ctx * SamplesPerFrame, pcm, (long)start * SamplesPerFrame, (long)(end - start) * SamplesPerFrame);
+            pcm.AddRange(part.AsSpan(ctx * SamplesPerFrame));
             start = end;
         }
-        return pcm;
+        return [.. pcm];
     }
 }
 

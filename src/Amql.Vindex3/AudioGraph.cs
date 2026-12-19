@@ -182,6 +182,14 @@ public sealed class TowerStep
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int Trim { get; init; }
 
+    /// <summary><see cref="Ops.ConvTranspose1d"/>: rows dropped from the start of the full output.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int TrimStart { get; init; }
+
+    /// <summary><see cref="Ops.CodeEmbedding"/>: the rows of each codebook's codes are averaged, not summed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Mean { get; init; }
+
     /// <summary><see cref="Ops.Scale"/>: the full name of the per-channel vector.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Param { get; init; }
@@ -295,6 +303,10 @@ public sealed class TowerStep
         /// row by row by max(<c>cluster_usage</c> [n], eps); <c>{j}</c> in the stem is the codebook's index.</summary>
         public const string CodebookSum = "codebook_sum";
 
+        /// <summary>Codes [t, q] → [t, d]: for j &lt; <see cref="Count"/>, row code[t, First + j] + j·<see cref="Stride"/>
+        /// of the stem's one table [n, d], summed (or averaged, with <see cref="Mean"/>).</summary>
+        public const string CodeEmbedding = "code_embedding";
+
         /// <summary>Channels split into <see cref="Parts"/> equal parts x₀ … xₙ: y₀ = x₀, y₁ = f₀(x₁),
         /// yᵢ = fᵢ₋₁(xᵢ + yᵢ₋₁), joined again; fₖ is a <see cref="Conv1d"/> of the stem with <c>{k}</c> = k
         /// (same dilation, padding and activation for each).</summary>
@@ -306,7 +318,7 @@ public sealed class TowerStep
         public static readonly string[] Known =
             [ChunkFrames, Conv2d, FlattenChunks, Linear, Positions, KeepHeard, LayerNorm, Attention, Save, Add, Repeat,
              Conv1d, ConvTranspose1d, Activate, SnakeBeta, Scale, RmsNorm, Load, Mul, SliceColumns, ConcatColumns,
-             MeanRows, SoftmaxRows, PoolStats, CodebookSum, ChainedSplitConv1d, Clamp];
+             MeanRows, SoftmaxRows, PoolStats, CodebookSum, CodeEmbedding, ChainedSplitConv1d, Clamp];
 
         /// <summary>The activations a step may name.</summary>
         public static readonly string[] Activations = ["gelu_erf", "gelu_tanh", "silu", "relu", "tanh", "sigmoid", "elu"];
@@ -322,7 +334,7 @@ public sealed class TowerStep
         {
             Op = Op, Tensor = S(Tensor), Size = Size, Stride = Stride, Padding = Padding, Activation = Activation, Kind = Kind,
             MaxTimescale = MaxTimescale, Eps = Eps, Q = S(Q), K = S(K), V = S(V), O = S(O), Heads = Heads, Window = Window,
-            Name = Name, Count = Count, Steps = Steps, Dilation = Dilation, Groups = Groups, PadMode = PadMode, Trim = Trim,
+            Name = Name, Count = Count, Steps = Steps, Dilation = Dilation, Groups = Groups, PadMode = PadMode, Trim = Trim, TrimStart = TrimStart, Mean = Mean,
             Param = S(Param), Names = Names?.Select(n => S(n)!).ToList(), Start = Start, Width = Width, First = First, Parts = Parts,
             Causal = Causal, RopeTheta = RopeTheta, Min = Min, Max = Max,
         };
@@ -415,7 +427,7 @@ public sealed class TowerProgram
                 break;
             case TowerStep.Ops.ConvTranspose1d:
                 Need(s.Tensor is not null, "with no tensor");
-                Need(s.Stride >= 1 && s.Trim >= 0 && s.Groups <= 1, "without a stride, with a negative trim, or with groups");
+                Need(s.Stride >= 1 && s.Trim >= 0 && s.TrimStart >= 0 && s.Groups <= 1, "without a stride, with a negative trim, or with groups");
                 break;
             case TowerStep.Ops.Activate:
                 Need(s.Activation is not null, "with no activation");
@@ -450,6 +462,9 @@ public sealed class TowerProgram
             case TowerStep.Ops.CodebookSum:
                 Need(s.Tensor is not null && s.Tensor.Contains("{j}", StringComparison.Ordinal), "whose stem has no {j}");
                 Need(s.Count >= 1 && s.First >= 0 && s.Eps > 0, "with no codebooks or no epsilon");
+                break;
+            case TowerStep.Ops.CodeEmbedding:
+                Need(s.Tensor is not null && s.Count >= 1 && s.First >= 0 && s.Stride >= 1, "with no table, no codebooks or no offset");
                 break;
             case TowerStep.Ops.Clamp:
                 Need(s.Min < s.Max, "whose range is empty");

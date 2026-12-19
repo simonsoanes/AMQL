@@ -81,7 +81,15 @@ public static class SpeechModulesImport
         var program = BuildProgram(conventions.GetProperty("program"), section, names, codebooks);
         int Root(string key) => Int(codecConfig, conventions.GetProperty(key).GetString()!)
             ?? throw new ModelConfigException($"the codec's config states no '{conventions.GetProperty(key).GetString()}'");
-        int samplesPerFrame = Root("samples_per_frame_key"), sampleRate = Root("sample_rate_key");
+        // Where the config does not state them: samples per frame as the product of the upsampling
+        // factors it lists, and the rate as the conventions record it.
+        int Product(JsonElement keys) => keys.EnumerateArray().Aggregate(1, (n, k) =>
+            Config(section, k.GetString()!) is { ValueKind: JsonValueKind.Array } list
+                ? list.EnumerateArray().Aggregate(n, (m, v) => m * v.GetInt32())
+                : throw new ModelConfigException($"the codec's '{k.GetString()}' is not a list"));
+        int samplesPerFrame = conventions.TryGetProperty("samples_per_frame_product", out var factors)
+            ? Product(factors) : Root("samples_per_frame_key");
+        int sampleRate = conventions.TryGetProperty("sample_rate", out var rate) ? rate.GetInt32() : Root("sample_rate_key");
         var chunk = conventions.GetProperty("decode_chunk");
         var facts = new
         {
@@ -339,7 +347,7 @@ public static class SpeechModulesImport
         {
             return number % 1 == 0 && Math.Abs(number) < int.MaxValue ? JsonValue.Create((long)number) : JsonValue.Create(number);
         }
-        if (field is "groups" or "trim")
+        if (field is "groups" or "trim" or "trim_start")
         {
             // Read from the weight's shape once the step is whole.
             return JsonValue.Create(text == "depthwise" ? -1 : text == "kernel_minus_stride" ? -1
@@ -390,7 +398,7 @@ public static class SpeechModulesImport
     {
         long[] Weight(string stem) => names.TryGetValue(stem + ".weight", out var shape)
             ? shape : throw new ModelConfigException($"the checkpoint has no '{stem}.weight'");
-        int groups = s.Groups, trim = s.Trim, count = s.Count, first = s.First, parts = s.Parts;
+        int groups = s.Groups, trim = s.Trim, trimStart = s.TrimStart, count = s.Count, first = s.First, parts = s.Parts;
         if (s.Op == TowerStep.Ops.Conv1d && s.Groups < 0)
         {
             var w = Weight(s.Tensor!);
@@ -403,6 +411,20 @@ public static class SpeechModulesImport
         if (s.Op == TowerStep.Ops.ConvTranspose1d && s.Trim < 0)
         {
             trim = (int)Weight(s.Tensor!)[2] - s.Stride;
+        }
+        if (s.Op == TowerStep.Ops.ConvTranspose1d && s.TrimStart < 0)
+        {
+            trimStart = (int)Weight(s.Tensor!)[2] - s.Stride;
+        }
+        if (s.Op == TowerStep.Ops.CodeEmbedding)
+        {
+            var table = Weight(s.Tensor!);
+            if (table.Length != 2 || (long)s.Count * s.Stride > table[0])
+            {
+                throw new ModelConfigException($"'{s.Tensor}.weight' has no {s.Count} codebooks of {s.Stride} entries");
+            }
+            first = codesUsed;
+            codesUsed += s.Count;
         }
         if (s.Op == TowerStep.Ops.CodebookSum)
         {
@@ -429,7 +451,7 @@ public static class SpeechModulesImport
             Op = s.Op, Tensor = s.Tensor, Size = s.Size, Stride = s.Stride, Padding = s.Padding, Activation = s.Activation, Kind = s.Kind,
             MaxTimescale = s.MaxTimescale, Eps = s.Eps, Q = s.Q, K = s.K, V = s.V, O = s.O, Heads = s.Heads, Window = s.Window,
             Name = s.Name, Count = count, Steps = s.Steps, Dilation = s.Dilation, Groups = groups, PadMode = s.PadMode, Trim = trim,
-            Param = s.Param, Names = s.Names, Start = s.Start, Width = s.Width, First = first, Parts = parts,
+            TrimStart = trimStart, Mean = s.Mean, Param = s.Param, Names = s.Names, Start = s.Start, Width = s.Width, First = first, Parts = parts,
             Causal = s.Causal, RopeTheta = s.RopeTheta, Min = s.Min, Max = s.Max,
         };
     }
@@ -500,6 +522,10 @@ public static class SpeechModulesImport
                     Expect(q[1] == w && q[0] % s.Heads == 0 && o[1] == q[0] && o[0] == w, s, "does not fit");
                     break;
                 }
+                case TowerStep.Ops.CodeEmbedding:
+                    Expect(s.First + s.Count <= w, s, $"reads codebooks past {w}");
+                    w = (int)Shape(s.Tensor! + ".weight")[1];
+                    break;
                 case TowerStep.Ops.CodebookSum:
                 {
                     Expect(s.First + s.Count <= w, s, $"reads codebooks past {w}");

@@ -487,6 +487,9 @@ public sealed class TowerCpu(TowerProgram program, OperandStore store, string ob
                 case TowerStep.Ops.CodebookSum:
                     x = CodebookSum(x, rows, cols, step, out cols);
                     break;
+                case TowerStep.Ops.CodeEmbedding:
+                    x = CodeEmbedding(x, rows, cols, step, out cols);
+                    break;
                 case TowerStep.Ops.Clamp:
                 {
                     float lo = (float)step.Min, hi = (float)step.Max;
@@ -770,7 +773,8 @@ public sealed class TowerCpu(TowerProgram program, OperandStore store, string ob
         }
         int co = (int)shape[1], kernel = (int)shape[2], stride = step.Stride;
         int full = (rows - 1) * stride + kernel;
-        outRows = Math.Max(0, full - step.Trim);
+        int skip = step.TrimStart;
+        outRows = Math.Max(0, full - step.Trim - skip);
         outCols = co;
         var weight = W(step.Tensor!);
         var bias = B(step.Tensor!);
@@ -798,11 +802,12 @@ public sealed class TowerCpu(TowerProgram program, OperandStore store, string ob
                 {
                     outRow[o] = bias?[o] ?? 0f;
                 }
-                // Rows t with t·stride ≤ p < t·stride + k.
-                int tHi = Math.Min(nRows - 1, p / stride);
-                for (int t = tHi; t >= 0 && p - t * stride < kernel; t--)
+                // Rows t with t·stride ≤ q < t·stride + k, q the row of the full output.
+                int q = p + skip;
+                int tHi = Math.Min(nRows - 1, q / stride);
+                for (int t = tHi; t >= 0 && q - t * stride < kernel; t--)
                 {
-                    int tap = p - t * stride;
+                    int tap = q - t * stride;
                     var inRow = x.AsSpan((int)((long)t * ci), ci);
                     for (int o = 0; o < co; o++)
                     {
@@ -865,6 +870,37 @@ public sealed class TowerCpu(TowerProgram program, OperandStore store, string ob
             }
             previous = output;
         }
+        return y;
+    }
+
+    private float[] CodeEmbedding(float[] codes, int rows, int cols, TowerStep step, out int outCols)
+    {
+        if (step.First + step.Count > cols)
+        {
+            throw new ContainerException($"the tower reads codebooks {step.First}..{step.First + step.Count - 1} of {cols} columns of codes");
+        }
+        var shape = Shape(step.Tensor!);
+        int entries = (int)shape[0], dim = (int)shape[1];
+        var table = W(step.Tensor!);
+        var y = new float[(long)rows * dim];
+        float scale = step.Mean ? 1f / step.Count : 1f;
+        for (int r = 0; r < rows; r++)
+        {
+            for (int j = 0; j < step.Count; j++)
+            {
+                int code = (int)codes[(long)r * cols + step.First + j];
+                if (code < 0 || code >= step.Stride || (long)j * step.Stride + code >= entries)
+                {
+                    throw new ArgumentException($"code {code} at frame {r} is outside codebook {step.First + j}'s {step.Stride} entries");
+                }
+                long at = ((long)j * step.Stride + code) * dim;
+                for (int e = 0; e < dim; e++)
+                {
+                    y[(long)r * dim + e] += table[at + e] * scale;
+                }
+            }
+        }
+        outCols = dim;
         return y;
     }
 

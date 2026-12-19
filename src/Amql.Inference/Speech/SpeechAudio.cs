@@ -36,6 +36,7 @@ public sealed class SpeechStream(ISpeechCodec codec, int firstGroup = 3, int gro
 {
     private readonly List<int[]> _frames = [];
     private int _decoded;
+    private long _emitted;
 
     /// <summary>Frames said so far.</summary>
     public int Frames => _frames.Count;
@@ -59,9 +60,17 @@ public sealed class SpeechStream(ISpeechCodec codec, int firstGroup = 3, int gro
         int start = Math.Max(0, _decoded - codec.LeftContext);
         var codes = _frames.Skip(start).Take(end - start).SelectMany(f => f).ToArray();
         var samples = codec.Decode(codes, end - start);
-        int skip = (_decoded - start) * codec.SamplesPerFrame;
+        // A decode from frame `start` gives samples from start × samples-per-frame on. A codec whose
+        // last samples need the frame after them ends short of its frames; what it held back comes
+        // with the next group, whose context reaches back over it.
+        long skip = _emitted - (long)start * codec.SamplesPerFrame;
+        if (skip < 0)
+        {
+            throw new InvalidOperationException($"the codec's left context of {codec.LeftContext} frames does not reach the {-skip} samples held back");
+        }
         _decoded = end;
-        return samples[skip..];
+        _emitted = Math.Max(_emitted, (long)start * codec.SamplesPerFrame + samples.Length);
+        return skip >= samples.Length ? [] : samples[(int)skip..];
     }
 }
 
