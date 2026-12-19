@@ -222,6 +222,7 @@ As built, and where it adds to the shapes above:
 - **Round trip through the recogniser** (`amql-cli transcribe containers\asr-0.6b`, `--gpu-memory 4`): `00.wav` from the WAV, our 64 kbit/s MP3 and our 32 kbit/s MP3 all give "The birch canoe slid on the smooth planks."; 30 s of the LibriVox MP3 is transcribed word for word.
 - **Speed** (one core): encoding 6 min at 22.05 kHz, 64 kbit/s, takes 2.5 s (141× real time); a 3 s clip about 0.1 s including start-up.
 - **Streaming**: the Info frame goes first; each frame follows once the next one's data no longer reaches back into it (usually one frame, 24 ms at 24 kHz). The encoder delay is 1,057 samples (filterbank 481 + MDCT 576). A streamed reply has no length in its Info frame, so players (mpg123 too) play it whole: 44 ms of lead-in and the last frame's tail. `Mp3Encoder.Encode` (a whole clip) writes the length and padding, so it is trimmed exactly.
+- **Speech endpoint** (`/v1/audio/speech`, `response_format: mp3`, voice `cori`, "Please remind me to call the dentist tomorrow morning at nine.", RTX 5090): `audio/mpeg` in 7 chunks, the first at 150–167 ms at the client (the server's first audio at 125–129 ms), 32 KB for 3.9 s of speech; mpg123 reads it, and the recogniser transcribes it word for word.
 - **Not done**: short blocks in the encoder (a sharp attack may pre-echo; speech at 64 kbit/s was not affected in the round trip), stereo encoding, a listening test, and MP3 in chat `input_audio` parts.
 
 ### Realtime (milestone 6), RTX 5090, 2026-12-19
