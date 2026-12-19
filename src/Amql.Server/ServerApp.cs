@@ -630,7 +630,7 @@ public static partial class ServerApp
 
     private static async Task<T> Locked<T>(ModelHost model, CancellationToken cancel, Func<T> work)
     {
-        await model.Gate.WaitAsync(cancel);
+        await model.EnterAsync(cancel);
         try
         {
             return await Task.Run(work, cancel);

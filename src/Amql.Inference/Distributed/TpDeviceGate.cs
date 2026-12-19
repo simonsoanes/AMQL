@@ -20,12 +20,48 @@ public sealed class TpDeviceGate
     /// <summary>The semaphore underneath (what non-batching models wait on directly).</summary>
     public SemaphoreSlim Semaphore => _lock;
 
-    /// <summary>Takes the lock for device work on this thread.</summary>
+    private int _urgent;        // waiters for whom the lock is a matter of latency (speech, transcription)
+    private long _lastUrgent;   // when one last took it (Stopwatch ticks)
+
+    /// <summary>Takes the lock for device work on this thread. While an urgent waiter is waiting
+    /// (<see cref="EnterUrgentAsync"/>) it lets that one go first: a scheduler that gives the lock up
+    /// between slices of a long prompt would otherwise take it straight back.</summary>
     public void Enter()
     {
+        var since = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (Volatile.Read(ref _urgent) > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(since).TotalSeconds < UrgentPatienceSeconds)
+        {
+            Thread.Sleep(1);
+        }
         _lock.Wait();
         Volatile.Write(ref _holder, Environment.CurrentManagedThreadId);
     }
+
+    /// <summary>How long <see cref="Enter"/> stands aside for urgent waiters at most.</summary>
+    public const double UrgentPatienceSeconds = 10;
+
+    /// <summary>Takes the semaphore for work whose caller is waiting on its latency (speech, a
+    /// transcript): <see cref="Enter"/> stands aside while it waits. Released on the semaphore
+    /// itself, as a model that waits on it directly does.</summary>
+    public async Task EnterUrgentAsync(CancellationToken cancel)
+    {
+        Interlocked.Increment(ref _urgent);
+        try
+        {
+            await _lock.WaitAsync(cancel);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _urgent);
+        }
+        Volatile.Write(ref _lastUrgent, System.Diagnostics.Stopwatch.GetTimestamp());
+    }
+
+    /// <summary>Whether urgent work is waiting, or took the lock within the last <paramref name="seconds"/>:
+    /// while it does, a long prompt is read in shorter turns.</summary>
+    public bool UrgentWithin(double seconds) =>
+        Volatile.Read(ref _urgent) > 0 || (Volatile.Read(ref _lastUrgent) is var t and not 0 &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds < seconds);
 
     /// <summary>Gives the lock back (the thread that entered).</summary>
     public void Exit()

@@ -154,7 +154,7 @@ public static partial class ServerApp
         var abort = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
         var running = Task.Run(async () =>
         {
-            await model.Gate.WaitAsync(abort.Token);
+            await model.EnterAsync(abort.Token);
             try
             {
                 var speaker = synthesizer.Speaker(voice);

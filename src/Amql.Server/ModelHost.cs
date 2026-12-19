@@ -74,6 +74,12 @@ public sealed partial class ModelHost : IDisposable
     /// <summary>Whether this model waits behind the others (see <see cref="DeviceGate"/>).</summary>
     public bool SharesDevice => ReferenceEquals(Gate, DeviceGate);
 
+    /// <summary>Takes <see cref="Gate"/> for one request. A speech or transcription model on the shared device
+    /// goes ahead of models waiting their turn (<see cref="Amql.Inference.Distributed.TpDeviceGate.EnterUrgentAsync"/>):
+    /// someone is listening for it, while a chat model's reply only pauses between its steps or prompt slices.</summary>
+    public Task EnterAsync(CancellationToken cancel) =>
+        SharesDevice && (Recognizer is not null || Synthesizer is not null) ? DeviceTurns.EnterUrgentAsync(cancel) : Gate.WaitAsync(cancel);
+
     /// <summary>This model's own defaults for requests that leave a setting
     /// out; what it leaves unset falls back to the server's.</summary>
     public ModelDefaults Defaults { get; init; } = new();
@@ -3779,6 +3785,9 @@ internal sealed partial class BatchScheduler : IDisposable
     /// turn (whole prompt chunks, so reading in slices changes nothing).</summary>
     private int ReadSlice => (4096 + _engine.PromptChunkRows - 1) / _engine.PromptChunkRows * _engine.PromptChunkRows;
 
+    /// <summary>How long after speech or a transcript last took the device a long prompt is still read a chunk at a time.</summary>
+    private const double UrgentQuietSeconds = 5;
+
     /// <summary>How long the running replies generate between two slices of a long prompt.</summary>
     private const double TurnMilliseconds = 250;
 
@@ -3792,7 +3801,10 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             int at = seq.Position;
             // Slices end where the chunks of one read of the whole would, and cut no image.
-            int n = to - at <= ReadSlice ? to - at : ReadSlice;
+            // While speech or a transcript is being made on the device, in turns of one chunk: each turn is
+            // as long as that work may wait for the device.
+            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? _engine.PromptChunkRows : ReadSlice;
+            int n = to - at <= slice ? to - at : slice;
             if (seq.Images?.FirstOrDefault(i => i.Start > at && i.Start < at + n && i.Start + i.Tokens > at + n) is { } cut)
             {
                 n = cut.Start - at;

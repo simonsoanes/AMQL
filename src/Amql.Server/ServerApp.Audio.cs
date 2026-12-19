@@ -125,7 +125,7 @@ public static partial class ServerApp
         var running = Task.Run(async () =>
         {
             var queued = System.Diagnostics.Stopwatch.StartNew();
-            await model.Gate.WaitAsync(ctx.RequestAborted);
+            await model.EnterAsync(ctx.RequestAborted);
             double gateMs = queued.Elapsed.TotalMilliseconds;
             try
             {
