@@ -191,6 +191,73 @@ public class EntailAdapterTests
         Assert.True(spoke > 40);
     }
 
+    /// <summary>A server keeps a copy of each reader beside a conversation's saved state and reads the next
+    /// turn on from a copy of that. The copy has to go on exactly as the reader it was made from: every lane
+    /// and every verdict, through a rewind, and without either changing the other.</summary>
+    [Theory]
+    [InlineData("mathematics")]
+    [InlineData("calendar")]
+    [InlineData("programmer")]
+    [InlineData("brackets")]
+    [InlineData("reverse")]
+    public void A_Copied_Reader_Reads_On_As_The_One_It_Was_Copied_From(string name)
+    {
+        using var dir = new TempDir();
+        string source = File.ReadAllText(EntailTests.RepoFile("scripts", "entail", name + ".entail.txt"));
+        var (checkpoint, _) = Partner(dir.Path);
+        EntailSparseAdapter.Write(source, checkpoint, Path.Combine(dir.Path, "sparse"));
+        using var straight = EntailSparseAdapter.Open(Path.Combine(dir.Path, "sparse"), checkpoint);
+        var tokenizer = HfTokenizer.FromModelDir(checkpoint);
+        string text = string.Concat(Enumerable.Range(0, 10).Select(i =>
+            $" The sum {i * 37}+{i * 91 + 5}= and 0x{i * 29 + 3:X} ^ 0x{i * 7 + 1:X} = and what day of the week was {i + 1} March 20{i + 10}? " +
+            $"Is ([{{}}]){(i % 2 == 0 ? ")" : "")} balanced? Write the string \"ab{i}c d\" backwards. The sum {i * 37}+{i * 91 + 5}= again, only words after it."));
+        var ids = new List<int>();
+        foreach (Match word in Regex.Matches(text, @" ?\S+"))
+        {
+            try
+            {
+                ids.AddRange(tokenizer.EncodeToIds(word.Value));
+            }
+            catch (TokenizerException)
+            {
+            }
+        }
+        Assert.True(ids.Count > 400);
+
+        static string Said(EntailVerdict v) =>
+            $"{v.Say}|{string.Join(',', (v.Allowed ?? new HashSet<int>()).Order())}|{string.Join(',', v.Banned.Order())}";
+
+        // Read on from a copy made at each of several places, the copy of a copy included.
+        IEntailAdapter reader = straight.Sibling();
+        int rewound = -1;
+        for (int t = 0; t < ids.Count; t++)
+        {
+            if (t % 61 == 60)
+            {
+                var copy = reader.Copy();
+                Assert.NotNull(copy);
+                // The one it was copied from reads something else, and the copy is none the wiser.
+                reader.Step(ids[(t * 7) % ids.Count]);
+                reader.Dispose();
+                reader = copy!;
+            }
+            var a = straight.Step(ids[t]);
+            var b = reader.Step(ids[t]);
+            Assert.True(straight.Row.SequenceEqual(((EntailSparseAdapter)reader).Row), $"token {t}");
+            Assert.True(straight.Outputs.SequenceEqual(((EntailSparseAdapter)reader).Outputs), $"token {t}");
+            Assert.Equal(Said(a), Said(b));
+            Assert.Equal(straight.RewindLimit, reader.RewindLimit);
+            if (t % 97 == 96 && t > rewound && reader.RewindLimit >= 3)
+            {
+                straight.Rewind(3);
+                reader.Rewind(3);
+                rewound = t;
+                t -= 3;
+            }
+        }
+        reader.Dispose();
+    }
+
     /// <summary>A step runs only the neurons whose inputs differ from rest. Every lane has to come
     /// out as it does when every neuron runs, to the last bit, through sums, prose and a rewind.</summary>
     [Theory]

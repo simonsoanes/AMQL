@@ -2418,6 +2418,8 @@ internal sealed partial class BatchScheduler : IDisposable
         public readonly TaskCompletionSource<GenerationResult> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public GpuSequence? Seq;
         public IEntailAdapter[] Adapters = Array.Empty<IEntailAdapter>();
+        /// <summary>The adapters' readers as they were at the mark of the kept sequence this reply took, if it took one.</summary>
+        public KeptReaders? Readers;
         public SharedAdapter[] Held = Array.Empty<SharedAdapter>();   // the live adapters its own copies read through
         public int Token;
         public int Row;     // its row in the last step
@@ -2442,6 +2444,16 @@ internal sealed partial class BatchScheduler : IDisposable
     private readonly List<GpuSequence> _free = new();
     private readonly Dictionary<GpuSequence, int[]> _held = new();
     private readonly Dictionary<GpuSequence, DateTime> _usedAt = new();
+
+    /// <summary>Each adapter's reader as it was after the first <paramref name="At"/> tokens of
+    /// <paramref name="Prompt"/>: where the sequence's own state is saved. An adapter reads every token of a
+    /// conversation, on the processor, while the running replies wait; with its reader kept beside the
+    /// sequence, a turn that finds the sequence reads only what is new, as the model does. A reader is null for
+    /// an adapter that cannot be copied or that reads only as far back as its reach.</summary>
+    private sealed record KeptReaders(int At, int[] Prompt, IEntailAdapter[] Roots, IEntailAdapter?[] States);
+
+    // Beside the sequence for as long as the sequence lives, wherever it is released.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<GpuSequence, KeptReaders> _readers = new();
     private readonly int? _turnStart, _userRole, _resultStart, _replyStart;
     private GpuSequence? _priorSeq;
     private KvPaging _paging = KvPaging.Defaults;
@@ -3314,6 +3326,7 @@ internal sealed partial class BatchScheduler : IDisposable
             job.Paged = null;
             // For the log, when most of a long prompt has to be read: how far the closest kept sequence agreed.
             int keptCount = _free.Count, closest = -1, closestMark = 0;
+            job.Readers = null;
             job.Seq = Device(() =>
             {
                 foreach (var kept in _free)
@@ -3387,6 +3400,9 @@ internal sealed partial class BatchScheduler : IDisposable
                     PublishKept();
                     _engine.Rewind(seq);
                     reused = seq.Position;
+                    // Its adapters' readers, if they were kept at this mark of the prompt it still holds.
+                    job.Readers = _readers.TryGetValue(seq, out var readers) && readers.At == reused
+                        && _held.TryGetValue(seq, out var holds) && ReferenceEquals(holds, readers.Prompt) ? readers : null;
                 }
                 else if (!fromDisk)
                 {
@@ -3467,16 +3483,70 @@ internal sealed partial class BatchScheduler : IDisposable
         // Each reads the whole prompt, on the processor, while every running reply waits: side by side (each
         // is this reply's own reader, and the verdicts merge in the adapters' order whichever finishes first).
         var verdicts = new EntailVerdict[job.Adapters.Length];
+        var kept = job.Readers;
+        job.Readers = null;
+        bool resume = kept is not null && kept.Roots.Length == verdicts.Length;
+        for (int i = 0; resume && i < verdicts.Length; i++)
+        {
+            resume = ReferenceEquals(kept!.Roots[i], job.Held[i].Root);   // the adapters attached now are those read then
+        }
+        // Where the sequence's state is saved: this prompt's mark, or the mark of the sequence it took.
+        int at = PrefixReuse ? Math.Max(a.Mark, reused) : 0;
+        at = at < prompt.Length ? at : 0;
+        var states = new IEntailAdapter?[verdicts.Length];
         Parallel.For(0, verdicts.Length, i =>
         {
-            job.Adapters[i].Reset();
-            verdicts[i] = job.Adapters[i].Prefill(prompt);
+            var adapter = job.Adapters[i];
+            int from = 0;
+            bool resumed = false;
+            if (resume && kept!.States[i]?.Copy() is { } reader)
+            {
+                adapter.Dispose();
+                job.Adapters[i] = adapter = reader;
+                from = kept.At;
+                resumed = true;
+            }
+            else
+            {
+                adapter.Reset();
+            }
+            if (at > 0 && adapter.Reach is null)
+            {
+                if (at > from)
+                {
+                    adapter.Prefill(prompt[from..at]);
+                    from = at;
+                }
+                states[i] = resumed && kept!.At == at ? kept.States[i] : adapter.Copy();
+            }
+            verdicts[i] = from == 0 ? adapter.Prefill(prompt) : adapter.Prefill(prompt[from..]);
         });
+        if (states.Any(s => s is not null))
+        {
+            _readers.AddOrUpdate(seqNow, new KeptReaders(at, prompt, job.Held.Select(h => h.Root).ToArray(), states));
+        }
+        else
+        {
+            _readers.Remove(seqNow);
+        }
         var verdict = EntailVerdict.Merge(verdicts);
         if (Timing)
         {
             double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency;
             Console.Error.WriteLine($"admit: {prompt.Length} prompt tokens, {reused} reused, prefill {ms(a1 - a0):F0} ms, adapters {ms(System.Diagnostics.Stopwatch.GetTimestamp() - a1):F0} ms");
+        }
+        if (Timing && resume)
+        {
+            // The check on reading on from kept readers: fresh readers given the whole prompt must rule alike.
+            static string Rules(EntailVerdict v) =>
+                $"{v.Say}|{string.Join(',', (v.Allowed ?? new HashSet<int>()).Order())}|{string.Join(',', v.Banned.Order())}";
+            int differ = 0;
+            for (int i = 0; i < verdicts.Length; i++)
+            {
+                using var fresh = job.Held[i].Root.Sibling();
+                differ += Rules(fresh.Prefill(prompt)) == Rules(verdicts[i]) ? 0 : 1;
+            }
+            Console.Error.WriteLine($"readers: read on from {kept!.At} of {prompt.Length} tokens; {differ} of {verdicts.Length} adapters rule otherwise than on reading it all");
         }
         AdmitWithout(job, active, plannedLength);
         job.Prior = prior;

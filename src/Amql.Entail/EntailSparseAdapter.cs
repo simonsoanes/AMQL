@@ -27,6 +27,15 @@ public interface IEntailAdapter : IDisposable
     /// <see cref="RewindLimit"/>, as if they had never been read: speculation
     /// steps an adapter through drafts and takes back those not kept.</summary>
     void Rewind(int tokens) => throw new NotSupportedException($"adapter '{Manifest.Program}' cannot rewind");
+
+    /// <summary>How many tokens back what it says can depend on, or null when it can depend on any of them: one
+    /// with a reach reads a long text from where it can see, so it has no use for a state kept from earlier.</summary>
+    int? Reach => null;
+
+    /// <summary>A separate reader that has read what this one has: stepped through the same tokens from here,
+    /// the two say the same, and neither changes the other. Null when it cannot be copied. A server keeps one
+    /// beside a conversation's saved state, so the next turn reads only what is new.</summary>
+    IEntailAdapter? Copy() => null;
 }
 
 /// <summary>
@@ -77,7 +86,7 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     private readonly List<int>[] _toRun;
     private int _step;
 
-    private EntailSparseAdapter(Compiled plan, bool changesOnly)
+    private EntailSparseAdapter(Compiled plan, bool changesOnly, EntailRepeat? repeat = null)
     {
         _plan = plan;
         _changesOnly = changesOnly;
@@ -88,7 +97,7 @@ public sealed class EntailSparseAdapter : IEntailAdapter
         {
             _toRun[i] = new List<int>();
         }
-        _repeat = new EntailRepeat(plan.RepeatSpans, MaxRewind);
+        _repeat = repeat ?? new EntailRepeat(plan.RepeatSpans, MaxRewind);
         // Rows beyond the window let the latest MaxRewind tokens be taken back:
         // their steps overwrite no row a later step at the rewound position reads.
         _ring = new double[plan.Window + 1 + MaxRewind][];
@@ -134,6 +143,28 @@ public sealed class EntailSparseAdapter : IEntailAdapter
     }
 
     public IEntailAdapter Sibling() => new EntailSparseAdapter(_plan, _changesOnly);
+
+    /// <summary>A reader with this one's rows, outputs, phrase and repeat table. What a step marks as touched is
+    /// scratch for that step alone, and is not copied.</summary>
+    public IEntailAdapter Copy()
+    {
+        var copy = new EntailSparseAdapter(_plan, _changesOnly, _repeat.Copy());
+        for (int i = 0; i < _ring.Length; i++)
+        {
+            _ring[i].CopyTo(copy._ring[i], 0);
+        }
+        _first.CopyTo(copy._first, 0);
+        _outputs.CopyTo(copy._outputs, 0);
+        _phrase.CopyTo(copy._phrase, 0);
+        copy._outputTouched = _outputTouched;
+        copy._outputsAtRest = _outputsAtRest;
+        copy._restSilent = _restSilent;
+        copy._restOutputs = _restOutputs;   // written once, then only read
+        copy._position = _position;
+        copy._furthest = _furthest;
+        copy.NeuronsRun = NeuronsRun;
+        return copy;
+    }
 
     /// <summary>The lanes a program's outputs are read from, as the latest step left them.</summary>
     public ReadOnlySpan<float> Outputs => _outputs;

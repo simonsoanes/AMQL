@@ -359,6 +359,31 @@ internal static partial class Program
             Console.WriteLine($"  {Path.GetFileName(name.TrimEnd('/', '\\')),-24} {ms,8:F3} ms a token   spoke at {spoke}, verdicts {print & 0xFFFFFFFF:x8}");
             Console.WriteLine($"    {reach}; a prompt read at once in {slowest:F0} ms at most, " +
                               (differ == 0 ? $"as token by token at all {cuts.Count} cuts" : $"DIFFERENT from token by token at {differ} of {cuts.Count} cuts"));
+            // A server keeps a copy of the reader beside a conversation's saved state: the next turn reads on
+            // from a copy of that, so it costs the copies and the new tokens rather than the whole conversation.
+            if (ids.Length > 128)
+            {
+                adapter.Reset();
+                adapter.Prefill(ids[..^64]);
+                var copying = Stopwatch.StartNew();
+                var kept = adapter.Copy();
+                double copyMs = copying.Elapsed.TotalMilliseconds;
+                if (kept is null)
+                {
+                    Console.WriteLine("    its reader cannot be copied: every turn reads the whole conversation");
+                }
+                else
+                {
+                    var turn = Stopwatch.StartNew();
+                    using var reader = kept.Copy()!;
+                    var onward = reader.Prefill(ids[^64..]);
+                    double turnMs = turn.Elapsed.TotalMilliseconds;
+                    adapter.Reset();
+                    var whole = adapter.Prefill(ids);
+                    Console.WriteLine($"    read on from a reader kept 64 tokens before the end: {turnMs:F1} ms (a copy takes {copyMs:F1} ms), " +
+                        (Fold(17, onward) == Fold(17, whole) ? "the verdict that reading it all gives" : "NOT the verdict that reading it all gives"));
+                }
+            }
             adapter.Dispose();
         }
         Console.WriteLine($"  {"all, one after another",-24} {total,8:F3} ms a token");

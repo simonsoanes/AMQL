@@ -34,6 +34,24 @@ public sealed class EntailRepeat
 
     public bool Any => _spans.Length > 0;
 
+    /// <summary>A table that has read what this one has, and can take back what this one can.</summary>
+    public EntailRepeat Copy()
+    {
+        var copy = new EntailRepeat(_spans, _keep);
+        copy._tokens.AddRange(_tokens);
+        for (int k = 0; k < _seen.Length; k++)
+        {
+            copy._seen[k] = new Dictionary<ulong, (int End, int Count)>(_seen[k]);
+        }
+        _count.CopyTo(copy._count, 0);
+        _continuation.CopyTo(copy._continuation, 0);
+        foreach (var undo in _undo)
+        {
+            copy._undo.AddLast(undo);   // an undo is written when it is made and only read after
+        }
+        return copy;
+    }
+
     /// <summary>How many of the latest pushes <see cref="Rewind"/> can take back.</summary>
     public int Undoable => Any ? _undo.Count : int.MaxValue;
 
