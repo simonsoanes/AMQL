@@ -35,7 +35,7 @@ public sealed record AudioClip(int SampleRate, int Channels, float[] Samples)
 }
 
 /// <summary>
-/// Reads WAV (PCM of 8 to 32 bits, IEEE float, extensible headers, RF64) and FLAC files into
+/// Reads WAV (PCM of 8 to 32 bits, IEEE float, extensible headers, RF64), FLAC and MP3 files into
 /// floats. What a file claims is checked before memory is taken for it, since files come from
 /// clients.
 /// </summary>
@@ -96,7 +96,15 @@ public static class AudioFile
             {
                 return new Flac(file, start + 4).Read();
             }
-            throw new AudioException($"audio is read as WAV or FLAC, not {Kind(file, start)}");
+            if (Opus.OggOpusReader.Sniff(file))
+            {
+                return Opus.OggOpusReader.Read(file);
+            }
+            if (Mp3Decoder.Sniff(file, start))
+            {
+                return Mp3Decoder.Read(file, start);
+            }
+            throw new AudioException($"audio is read as WAV, FLAC or MP3, not {Kind(file, start)}");
         }
         catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException or InvalidDataException or OverflowException or EndOfStreamException)
         {
@@ -150,9 +158,13 @@ public static class AudioFile
         {
             return "AAC";
         }
-        if (s.Length >= 2 && s[0] == 0xFF && (s[1] & 0xE0) == 0xE0 && (s[1] & 0x06) != 0 || start > 0)
+        if (start > 0)
         {
-            return "MP3";
+            return "an ID3 tag with no MP3 audio after it";
+        }
+        if (s.Length >= 2 && s[0] == 0xFF && (s[1] & 0xE0) == 0xE0 && (s[1] & 0x06) != 0)
+        {
+            return "MPEG audio it cannot take (free format, or a damaged header)";
         }
         return "this kind of file";
     }

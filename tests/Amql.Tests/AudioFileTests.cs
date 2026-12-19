@@ -96,14 +96,12 @@ public class AudioFileTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(new byte[] { (byte)'I', (byte)'D', (byte)'3', 3, 0, 0, 0, 0, 0, 0, 0xFF, 0xFB, 0x90, 0x00 }, "MP3")]
-    [InlineData(new byte[] { 0xFF, 0xFB, 0x90, 0x00, 0, 0, 0, 0 }, "MP3")]
     [InlineData(new byte[] { (byte)'f', (byte)'L', (byte)'a', (byte)'X' }, "this kind of file")]
     [InlineData(new byte[] { 0, 0, 0, 0x20, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'M', (byte)'4', (byte)'A', (byte)' ' }, "M4A")]
     public void Other_kinds_of_audio_are_named(byte[] file, string kind)
     {
         var e = Assert.Throws<AudioException>(() => AudioFile.Read(file));
-        Assert.Contains("WAV or FLAC", e.Message);
+        Assert.Contains("audio is read as", e.Message);
         Assert.Contains(kind, e.Message);
     }
 

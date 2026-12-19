@@ -61,6 +61,7 @@
     <None Update="fixtures\mrope-zoo\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\log-mel\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\audio\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\mp3\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\audio-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\omni-lm-tiny\**" CopyToOutputDirectory="PreserveNewest" />
     <None Update="fixtures\omni-code2wav-tiny\**" CopyToOutputDirectory="PreserveNewest" />

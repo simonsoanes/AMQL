@@ -341,7 +341,7 @@ public sealed class ServerModelRegistryTests : IClassFixture<ServerModelRegistry
         (status, var body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"tts","input":"hi","voice":"alloy"}""");
         Assert.Equal(HttpStatusCode.BadRequest, status);
         Assert.Equal("voice_not_found", body["error"]!["code"]!.GetValue<string>());
-        (status, body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"tts","input":"hi","voice":"cori","response_format":"mp3"}""");
+        (status, body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"tts","input":"hi","voice":"cori","response_format":"aac"}""");
         Assert.Equal("response_format", body["error"]!["param"]!.GetValue<string>());
         (status, body) = await s.Send(HttpMethod.Post, "/v1/audio/speech", """{"model":"tts","input":"hi","voice":"cori","stream_format":"sse","response_format":"wav"}""");
         Assert.Equal(HttpStatusCode.BadRequest, status);

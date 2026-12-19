@@ -86,9 +86,9 @@ Setup note: as for the ASR model, generate `tokenizer.json` once with `AutoToken
 
 New capabilities `Transcription` and `Speech`, chosen from container facts like the existing ones.
 
-**`POST /v1/audio/transcriptions`** (multipart). Fields: `file`, `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`), `stream`. With `stream` it sends SSE `transcript.text.delta` and `transcript.text.done`. Input decoding in-house: WAV (PCM 8/16/24/32-bit and float, any rate, any channel count, downmixed) and FLAC first; MP3 and Ogg Opus after. Resampling to the model's rate with a proper band-limited resampler, not linear interpolation.
+**`POST /v1/audio/transcriptions`** (multipart). Fields: `file`, `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`), `stream`. With `stream` it sends SSE `transcript.text.delta` and `transcript.text.done`. Input decoding in-house: WAV (PCM 8/16/24/32-bit and float, any rate, any channel count, downmixed), FLAC and MP3 (MPEG-1, 2 and 2.5 Layer III, CBR or VBR, ID3/APE tags skipped, LAME gapless trimming); Ogg Opus after. Voice uploads (`POST /amql/voices`) take the same formats. Resampling to the model's rate with a proper band-limited resampler, not linear interpolation.
 
-**`POST /v1/audio/speech`** (JSON). Fields: `model`, `input`, `voice`, `response_format` (`pcm`, `wav`, `flac` first; `opus` and `mp3` after), `speed`, `stream_format` (`audio` for chunked bytes, `sse` for `speech.audio.delta` / `speech.audio.done`). Audio is sent as it is generated; the first chunk must not wait for the whole clip.
+**`POST /v1/audio/speech`** (JSON). Fields: `model`, `input`, `voice`, `response_format` (`pcm`, `wav`, `flac`, `mp3`: `audio/mpeg`, constant bitrate, 64 kbit/s mono at the speech model's 24 kHz, frames sent as they are made after an Info frame; `opus` after), `speed`, `stream_format` (`audio` for chunked bytes, `sse` for `speech.audio.delta` / `speech.audio.done`). Audio is sent as it is generated; the first chunk must not wait for the whole clip.
 
 **`GET /v1/realtime`** (WebSocket), OpenAI Realtime event names.
 - First: `transcription` sessions (`input_audio_buffer.append/commit/clear`, `conversation.item.input_audio_transcription.delta/.completed`), with `turn_detection: null` (the client commits; this is what Ariadne's session tier will do) and a simple `server_vad`.
@@ -203,6 +203,26 @@ As built, and where it adds to the shapes above:
 - **Round trip** (`amql-cli speak --text-file … --voice cori-reference --out-dir`, then `amql-cli transcribe` on the folder): 20 sentences, 71 s of speech, word error rate 2/192 = 1.04%. Both errors are numbers the recogniser wrote as digits ("Platform 9 in 20 minutes"), so no word was lost.
 - **Speaker similarity** (cosine of the checkpoint's own speaker encoder, `amql-cli speak --similarity`): synthetic cori against six held-out real cori clips (*War of the Worlds* chapters 3 and 7, *Beyond Good and Evil* chapter 5): 0.985–0.987. On the same scale real cori against real cori is 0.992–0.998 (across the two books, which also shows they are one reader) and a different speaker (LibriSpeech 1272) is 0.93. Caveat: cloning conditions on this same encoder, so it flatters the clone; an independent speaker-verification model would be a fairer judge.
 - **Listening test**: `D:\Models\Voice\samples\cori-roundtrip\00.wav`–`19.wav` (the 20 sentences in `D:\Models\Voice\eval\tts-roundtrip.txt`), with `real-cori-voice-reference.wav` and `real-cori-war-of-the-worlds.wav` beside them. Simon has listened and is happy with the quality.
+
+### MP3 (in-house, no library), 2026-12-19
+
+`Mp3Decoder`, `Mp3Encoder` and `Mp3Tables` in `src/Amql.Inference/Audio`. The reference is mpg123 through libsndfile 1.2.2 (soundfile in `D:\Models\Voice\venv-tts`), which also wrote the LAME files; `tests/Amql.Tests/fixtures/make_mp3_fixtures.py` makes the fixtures (359 KB).
+
+- **Decoder against mpg123**: 16 fixtures (MPEG-1 32/44.1/48, MPEG-2 16/22.05/24, MPEG-2.5 8/11.025 kHz; mono, joint mid/side, plain and intensity stereo; short and mixed blocks; CBR and VBR with Xing; CRC; ID3v2 + APEv2 + ID3v1) all within 0.505 of a 16-bit step of mpg123's output, which is rounding only (as floats, 126–131 dB). LAME never writes intensity stereo, mixed blocks or CRCs: those fixtures are LAME frames with their mode bits changed, or frames from the script's own bitstream writer, decoded by both. A real file (LibriVox, 6 min, MPEG-2 22.05 kHz mono 64 kbit/s with ID3v2 and an Info frame) matches at 129.0 dB and decodes in 0.7 s.
+- **Where it differs from mpg123, on purpose**: intensity stereo in the top short band when that band holds right-channel lines (mpg123 applies it anyway; the standard and FFmpeg do not), and the illegal intensity position in MPEG-2 (the standard's largest value; mpg123 uses 7 as in MPEG-1). The fixtures keep clear of both. Free-format streams are not read. Damaged stretches are skipped by finding the next two frames that agree; a frame whose reservoir is lost plays as silence.
+- **Encoder** (mono, long blocks only, CBR; quality against the input after our decoder; mpg123 decodes every stream the same within 126.8–133.8 dB, and both trim the delay exactly from the Info frame):
+
+| Input | Bitrate | SNR |
+|---|---|---|
+| 1 kHz tone at 0.5, 24 / 22.05 / 16 kHz | 64 kbit/s | 58.7 / 60.7 / 64.1 dB |
+| 1 kHz tone, 44.1 / 48 / 32 kHz | 128 / 128 / 96 kbit/s | 70.1 / 70.7 / 66.9 dB |
+| 1 kHz tone, 8 / 12 kHz | 32 kbit/s | 55.6 / 53.5 dB |
+| speech (`cori-roundtrip\00.wav`, 24 kHz, 3.0 s) | 32 / 64 / 128 kbit/s | 14.6 / 30.8 / 48.2 dB |
+
+- **Round trip through the recogniser** (`amql-cli transcribe containers\asr-0.6b`, `--gpu-memory 4`): `00.wav` from the WAV, our 64 kbit/s MP3 and our 32 kbit/s MP3 all give "The birch canoe slid on the smooth planks."; 30 s of the LibriVox MP3 is transcribed word for word.
+- **Speed** (one core): encoding 6 min at 22.05 kHz, 64 kbit/s, takes 2.5 s (141× real time); a 3 s clip about 0.1 s including start-up.
+- **Streaming**: the Info frame goes first; each frame follows once the next one's data no longer reaches back into it (usually one frame, 24 ms at 24 kHz). The encoder delay is 1,057 samples (filterbank 481 + MDCT 576). A streamed reply has no length in its Info frame, so players (mpg123 too) play it whole: 44 ms of lead-in and the last frame's tail. `Mp3Encoder.Encode` (a whole clip) writes the length and padding, so it is trimmed exactly.
+- **Not done**: short blocks in the encoder (a sharp attack may pre-echo; speech at 64 kbit/s was not affected in the round trip), stereo encoding, a listening test, and MP3 in chat `input_audio` parts.
 
 ### Realtime (milestone 6), RTX 5090, 2026-12-19
 

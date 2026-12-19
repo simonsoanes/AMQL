@@ -34,7 +34,7 @@ public static partial class ServerApp
             : throw new ApiException(404, $"there is no voice '{name}'", code: "voice_not_found", param: "name"));
     }
 
-    /// <summary><c>POST /amql/voices</c>: multipart with <c>name</c>, <c>file</c> (WAV or FLAC, a few seconds to a
+    /// <summary><c>POST /amql/voices</c>: multipart with <c>name</c>, <c>file</c> (WAV, FLAC or MP3, a few seconds to a
     /// minute of one speaker), optional <c>transcript</c> and <c>aliases</c> (comma separated). Replaces a voice of that name.</summary>
     private static async Task<IResult> AddVoice(HttpContext ctx, ServerSettings settings)
     {
@@ -63,7 +63,13 @@ public static partial class ServerApp
         {
             throw new ApiException(400, $"the recording is {seconds:F1} s long; give between 1 s and 10 minutes of one speaker", param: "file");
         }
-        string extension = bytes.ToArray() is [(byte)'f', (byte)'L', (byte)'a', (byte)'C', ..] ? ".flac" : ".wav";
+        string extension = bytes.ToArray() switch
+        {
+            [(byte)'f', (byte)'L', (byte)'a', (byte)'C', ..] => ".flac",
+            [(byte)'R', (byte)'I', (byte)'F', (byte)'F', ..] or [(byte)'R', (byte)'F', (byte)'6', (byte)'4', ..] or [(byte)'B', (byte)'W', (byte)'6', (byte)'4', ..] => ".wav",
+            [(byte)'I', (byte)'D', (byte)'3', ..] or [0xFF, >= 0xE0, ..] => ".mp3",
+            _ => ".wav",
+        };
         var voice = store.Add(name, bytes.ToArray(), extension, Field("transcript"),
             Field("aliases")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? []);
         Log($"voice '{voice.Name}' stored ({seconds:F1} s)");
@@ -72,7 +78,8 @@ public static partial class ServerApp
 
     /// <summary>
     /// <c>POST /v1/audio/speech</c>, OpenAI's form: JSON with <c>model</c>, <c>input</c>, <c>voice</c>,
-    /// <c>response_format</c> (<c>pcm</c>: 16-bit mono at the model's rate; <c>wav</c>; <c>flac</c>),
+    /// <c>response_format</c> (<c>pcm</c>: 16-bit mono at the model's rate; <c>wav</c>; <c>flac</c>; <c>mp3</c>: constant
+    /// bitrate, 64 kbit/s at 24 kHz),
     /// <c>speed</c> (1 only, for now) and <c>stream_format</c> (<c>audio</c>: the bytes as they are made;
     /// <c>sse</c>: <c>speech.audio.delta</c> events of base64 PCM, then <c>speech.audio.done</c>). Audio is
     /// sent as it is generated either way. AMQL also takes <c>language</c> (a name the model knows) and <c>seed</c>.
@@ -94,9 +101,9 @@ public static partial class ServerApp
         string voiceName = Str("voice") ?? (body.TryGetProperty("voice", out var vo) && vo.ValueKind == JsonValueKind.Object &&
             vo.TryGetProperty("id", out var vid) ? vid.GetString() : null) ?? throw new ApiException(400, "'voice' is required", param: "voice");
         string format = Str("response_format") ?? "wav";
-        if (format is not ("pcm" or "wav" or "flac"))
+        if (format is not ("pcm" or "wav" or "flac" or "mp3"))
         {
-            throw new ApiException(400, $"'response_format' {format} is not offered: use pcm, wav or flac", param: "response_format");
+            throw new ApiException(400, $"'response_format' {format} is not offered: use pcm, wav, flac or mp3", param: "response_format");
         }
         string streamFormat = Str("stream_format") ?? "audio";
         if (streamFormat is not ("audio" or "sse"))
@@ -119,6 +126,10 @@ public static partial class ServerApp
         var model = await Route(ctx, models, body, Capability.Speech);
         var synthesizer = model.Synthesizer!;
         int rate = synthesizer.SampleRate;
+        if (format == "mp3" && !Mp3Encoder.MakesRate(rate))
+        {
+            throw new ApiException(400, $"this model speaks at {rate} Hz, which MP3 does not carry: use pcm, wav or flac", param: "response_format");
+        }
 
         var channel = Channel.CreateUnbounded<float[]>();
         var abort = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
@@ -143,6 +154,7 @@ public static partial class ServerApp
         });
 
         var flac = format == "flac" ? new FlacWriter(rate) : null;
+        var mp3 = format == "mp3" ? new Mp3Encoder(rate) : null;
         bool started = false;
         async Task Send(byte[] bytes)
         {
@@ -164,11 +176,12 @@ public static partial class ServerApp
                     {
                         "pcm" => "audio/pcm",
                         "flac" => "audio/flac",
+                        "mp3" => "audio/mpeg",
                         _ => "audio/wav",
                     };
                     ctx.Response.Headers.CacheControl = "no-cache";
                     ctx.Response.Headers["X-Sample-Rate"] = rate.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                    await Send(streamFormat == "sse" ? [] : format == "wav" ? StreamingWavHeader(rate) : flac?.Header() ?? []);
+                    await Send(streamFormat == "sse" ? [] : format == "wav" ? StreamingWavHeader(rate) : flac?.Header() ?? mp3?.Header() ?? []);
                 }
                 if (streamFormat == "sse")
                 {
@@ -179,6 +192,10 @@ public static partial class ServerApp
                 else if (flac is not null)
                 {
                     await Send(flac.Write(audio));
+                }
+                else if (mp3 is not null)
+                {
+                    await Send(mp3.Write(audio));
                 }
                 else
                 {
@@ -202,6 +219,10 @@ public static partial class ServerApp
             else if (flac is not null)
             {
                 await Send(flac.Finish());
+            }
+            else if (mp3 is not null)
+            {
+                await Send(mp3.Finish());
             }
         }
         catch (Exception e) when (started && e is not OperationCanceledException)

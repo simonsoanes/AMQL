@@ -1,0 +1,132 @@
+{
+ "files": [
+  {
+   "file": "mpeg1_44100_joint.mp3",
+   "reference": "mpeg1_44100_joint.ref.flac",
+   "rate": 44100,
+   "channels": 2,
+   "frames": 13230,
+   "note": "MPEG-1 44.1 kHz joint (mid/side) stereo, CBR, short blocks"
+  },
+  {
+   "file": "mpeg1_48000_mono.mp3",
+   "reference": "mpeg1_48000_mono.ref.flac",
+   "rate": 48000,
+   "channels": 1,
+   "frames": 14400,
+   "note": "MPEG-1 48 kHz mono, CBR"
+  },
+  {
+   "file": "mpeg1_32000_vbr.mp3",
+   "reference": "mpeg1_32000_vbr.ref.flac",
+   "rate": 32000,
+   "channels": 2,
+   "frames": 9600,
+   "note": "MPEG-1 32 kHz joint stereo, VBR with a Xing frame"
+  },
+  {
+   "file": "mpeg2_22050_joint.mp3",
+   "reference": "mpeg2_22050_joint.ref.flac",
+   "rate": 22050,
+   "channels": 2,
+   "frames": 6615,
+   "note": "MPEG-2 22.05 kHz joint stereo, CBR"
+  },
+  {
+   "file": "mpeg2_24000_mono.mp3",
+   "reference": "mpeg2_24000_mono.ref.flac",
+   "rate": 24000,
+   "channels": 1,
+   "frames": 7200,
+   "note": "MPEG-2 24 kHz mono, CBR"
+  },
+  {
+   "file": "mpeg2_16000_mono_vbr.mp3",
+   "reference": "mpeg2_16000_mono_vbr.ref.flac",
+   "rate": 16000,
+   "channels": 1,
+   "frames": 4800,
+   "note": "MPEG-2 16 kHz mono, VBR"
+  },
+  {
+   "file": "mpeg25_8000_mono.mp3",
+   "reference": "mpeg25_8000_mono.ref.flac",
+   "rate": 8000,
+   "channels": 1,
+   "frames": 2400,
+   "note": "MPEG-2.5 8 kHz mono, CBR (short blocks switch tables at line 72)"
+  },
+  {
+   "file": "mpeg25_11025_joint.mp3",
+   "reference": "mpeg25_11025_joint.ref.flac",
+   "rate": 11025,
+   "channels": 2,
+   "frames": 3307,
+   "note": "MPEG-2.5 11.025 kHz joint stereo"
+  },
+  {
+   "file": "tagged_24000_mono.mp3",
+   "reference": "mpeg2_24000_mono.ref.flac",
+   "rate": 24000,
+   "channels": 1,
+   "frames": 7200,
+   "note": "ID3v2 + MPEG-2 24 kHz mono + APEv2 + ID3v1"
+  },
+  {
+   "file": "mpeg1_44100_stereo.mp3",
+   "reference": "mpeg1_44100_stereo.ref.flac",
+   "rate": 44100,
+   "channels": 2,
+   "frames": 13230,
+   "note": "plain left/right stereo (mode bits changed)"
+  },
+  {
+   "file": "mpeg1_44100_intensity.mp3",
+   "reference": "mpeg1_44100_intensity.ref.flac",
+   "rate": 44100,
+   "channels": 2,
+   "frames": 13230,
+   "note": "intensity stereo (mode extension changed)"
+  },
+  {
+   "file": "mpeg1_44100_intensity_ms.mp3",
+   "reference": "mpeg1_44100_intensity_ms.ref.flac",
+   "rate": 44100,
+   "channels": 2,
+   "frames": 13230,
+   "note": "intensity and mid/side stereo"
+  },
+  {
+   "file": "synthetic_mpeg1_48000.mp3",
+   "reference": "synthetic_mpeg1_48000.ref.flac",
+   "rate": 48000,
+   "channels": 2,
+   "frames": 13824,
+   "note": "written here: MPEG-1 48 kHz stereo, every block type and mixed blocks, CRC"
+  },
+  {
+   "file": "synthetic_mpeg1_48000_intensity.mp3",
+   "reference": "synthetic_mpeg1_48000_intensity.ref.flac",
+   "rate": 48000,
+   "channels": 2,
+   "frames": 13824,
+   "note": "written here: MPEG-1 intensity + mid/side stereo with mixed and short blocks, illegal positions"
+  },
+  {
+   "file": "synthetic_mpeg2_24000_intensity.mp3",
+   "reference": "synthetic_mpeg2_24000_intensity.ref.flac",
+   "rate": 24000,
+   "channels": 2,
+   "frames": 6912,
+   "note": "written here: MPEG-2 intensity stereo (its own scale factor partitions), short and mixed blocks"
+  },
+  {
+   "file": "synthetic_mpeg2_24000_mixed.mp3",
+   "reference": "synthetic_mpeg2_24000_mixed.ref.flac",
+   "rate": 24000,
+   "channels": 2,
+   "frames": 6912,
+   "note": "written here: MPEG-2 mid/side stereo, every block type and mixed blocks, CRC"
+  }
+ ]
+}
