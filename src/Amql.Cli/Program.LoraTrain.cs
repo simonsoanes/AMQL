@@ -53,6 +53,7 @@ internal static partial class Program
             Decode = !HasOption(args, "--no-decode"),
             BatchSize = IntOption(args, "--batch", 0),
             KeepBest = HasOption(args, "--keep-best"),
+            DeviceForward = HasOption(args, "--device"),
             WorkingSet = OptionValue(args, "--weights") switch
             {
                 null => null,

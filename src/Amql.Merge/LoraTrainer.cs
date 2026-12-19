@@ -62,6 +62,12 @@ public sealed record LoraTrainOptions
     /// resident f32 when it fits the memory budget, else the lean set (weights as stored); a value asks for one,
     /// refused when it does not fit.</summary>
     public WeightWorkingSet? WorkingSet { get; init; }
+
+    /// <summary>Run the forward pass on the device engine, with the LoRAs beside its weights as a server
+    /// runs them (LoraTrainer.Device.cs): the whole stack each step, at the engine's precision, far faster on a
+    /// large model. The backward pass is the same. Off, the managed runtime runs it (exact, cached below the
+    /// first LoRA layer).</summary>
+    public bool DeviceForward { get; init; }
 }
 
 /// <summary>A rank-r update ΔW = scale · B · A on one down-projection.</summary>
@@ -175,7 +181,8 @@ public static partial class LoraTrainer
         }
         // The layers from the first LoRA layer up run again on each step from the cached residual, without the
         // token ids an n-gram embedding reads.
-        for (int l = layerIds[0]; l < n; l++)
+        // (The device engine reads every example whole, ids and all, so this holds for the managed pass only.)
+        for (int l = layerIds[0]; l < n && !options.DeviceForward; l++)
             if (plan.Layers[l].Ngram is not null)
                 throw new MergeException($"layer {l} reads token ids (an n-gram embedding), which the trainer does not give the " +
                     $"layers it runs again from layer {layerIds[0]}: put every LoRA above layer {l}");
@@ -202,7 +209,23 @@ public static partial class LoraTrainer
         var rt = session.Runtime;
         var notes = new List<string>();
         int first = layerIds[0];
-        log(new { kind = "device", gpu = CudaShim.Enabled, note = CudaShim.Enabled
+        DeviceForward? device = null;
+        if (options.DeviceForward)
+        {
+            try
+            {
+                device = DeviceForward.Open(plan, store, overPatch, loras);
+            }
+            catch
+            {
+                session.Dispose();
+                throw;
+            }
+            notes.Add("the forward pass ran on the device engine, the LoRAs beside its weights as a server runs them; losses are the engine's own");
+        }
+        log(new { kind = "device", gpu = CudaShim.Enabled, engine = device is not null, note = device is not null
+            ? "forward pass on the device engine, the LoRAs beside its weights; backward pass on the host"
+            : CudaShim.Enabled
             ? "managed path, GEMMs on the GPU; the LoRA path in f32"
             : "managed path on the CPU" });
         if (over is { Count: > 0 })
@@ -234,20 +257,23 @@ public static partial class LoraTrainer
             if (anchors is { Count: > 0 })
             {
                 var own = anchors.Select(a => new LoraExample("anchor:" + a.Id, a.Prompt,
-                    Greedy(session, a.Prompt, options.AnchorTokens, options.StopTokens))).ToList();
+                    device?.Greedy(a.Prompt, options.AnchorTokens, options.StopTokens)
+                    ?? Greedy(session, a.Prompt, options.AnchorTokens, options.StopTokens))).ToList();
                 foreach (var a in own)
                     log(new { kind = "anchor", id = a.Id, tokens = a.Completion.Length });
                 train = train.Concat(own).ToList();
                 weights.AddRange(own.Select(_ => options.AnchorWeight));
                 log(new { kind = "anchors", count = own.Count, seconds = sw.Elapsed.TotalSeconds });
             }
-            var trainCache = train.Select(e => Prefix(rt, e, first)).ToList();
-            var evalCache = eval.Select(e => Prefix(rt, e, first)).ToList();
-            log(new { kind = "prefix", layers = first, examples = train.Count + eval.Count, seconds = sw.Elapsed.TotalSeconds });
+            // The device engine reads each example whole every time: nothing is cached for it.
+            var none = new Tensor2D([], 0, 0);
+            var trainCache = train.Select(e => device is null ? Prefix(rt, e, first) : none).ToList();
+            var evalCache = eval.Select(e => device is null ? Prefix(rt, e, first) : none).ToList();
+            log(new { kind = "prefix", layers = device is null ? first : 0, examples = train.Count + eval.Count, seconds = sw.Elapsed.TotalSeconds });
 
             int viewCount = options.BatchSize > 0 ? Math.Min(64, train.Count) : train.Count;
-            var trainBefore = Evaluate(session, train.Take(viewCount).ToList(), trainCache.Take(viewCount).ToList(), first, options);
-            var evalBefore = Evaluate(session, eval, evalCache, first, options);
+            var trainBefore = Evaluate(session, device, train.Take(viewCount).ToList(), trainCache.Take(viewCount).ToList(), first, options);
+            var evalBefore = Evaluate(session, device, eval, evalCache, first, options);
             // LoadTrace stays on across the whole run: an over-LoRA's target may be read only by some steps (a routed
             // expert, say), so the "never reads" decision is made at the end over everything training read, not here.
             LogEval(log, 0, "train", trainBefore);
@@ -293,7 +319,7 @@ public static partial class LoraTrainer
                 var perExample = new List<double>();
                 foreach (int e in NextBatch())
                 {
-                    var (exLoss, rows) = LossAndGrad(rt, plan, train[e], trainCache[e], first, loras, grads, weights[e]);
+                    var (exLoss, rows) = LossAndGrad(rt, plan, train[e], trainCache[e], first, loras, grads, weights[e], device);
                     loss += exLoss * weights[e];
                     rowsTotal += rows * weights[e];
                     perExample.Add(exLoss / rows);
@@ -325,7 +351,7 @@ public static partial class LoraTrainer
                 snapshot = loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList();
 
                 if (step == 1 && options.GradChecks > 0)
-                    GradCheck(rt, plan, train, trainCache, first, loras, grads, options.GradChecks, rng, Apply, log);
+                    GradCheck(rt, plan, train, trainCache, first, loras, grads, options.GradChecks, rng, Apply, log, device);
 
                 double gradNorm = Math.Sqrt(grads.Sum(g => SumSq(g.A) + SumSq(g.B)));
                 double clip = gradNorm > options.ClipNorm ? options.ClipNorm / gradNorm : 1.0;
@@ -350,8 +376,8 @@ public static partial class LoraTrainer
                 bool evalNow = step % options.EvalEvery == 0 || step == options.Steps || loss < options.TargetLoss;
                 if (evalNow)
                 {
-                    trainAfter = Evaluate(session, trainView, trainViewCache, first, options);
-                    evalAfter = Evaluate(session, eval, evalCache, first, options);
+                    trainAfter = Evaluate(session, device, trainView, trainViewCache, first, options);
+                    evalAfter = Evaluate(session, device, eval, evalCache, first, options);
                     LogEval(log, step, "train", trainAfter);
                     LogEval(log, step, "eval", evalAfter);
                     if (options.KeepBest && evalAfter.Count > 0 && evalAfter.Average(c => c.Loss) < bestEval)
@@ -393,6 +419,7 @@ public static partial class LoraTrainer
         {
             rt.FfnAdapter = null;
             rt.Weights.LoadTrace = null;
+            device?.Dispose();
             session.Dispose();
         }
     }
@@ -461,7 +488,10 @@ public static partial class LoraTrainer
 
     internal static int[] Tokens(LoraExample e) => e.Prompt.Concat(e.Completion.Take(e.Completion.Length - 1)).ToArray();
 
-    internal sealed record Upper(Tensor2D Final, Dictionary<int, Tensor2D> FfnInputs, Dictionary<int, Tensor2D> WriteGates);
+    /// <param name="Acts">Each layer's down-projection input where the pass kept it (the device engine's);
+    /// null where it is computed again from the FFN input.</param>
+    internal sealed record Upper(Tensor2D Final, Dictionary<int, Tensor2D> FfnInputs, Dictionary<int, Tensor2D> WriteGates,
+        Dictionary<int, Tensor2D>? Acts = null);
 
     /// <summary>Runs the layers from <paramref name="first"/> up and keeps, for
     /// the completion rows, the final residual and each LoRA layer's FFN input
@@ -502,9 +532,10 @@ public static partial class LoraTrainer
     /// <summary>Summed cross-entropy over the completion, and (when
     /// <paramref name="grads"/> is given) the LoRA gradients added into it.</summary>
     internal static (double Loss, int Rows) LossAndGrad(GenericRuntime rt, ComponentOpPlan plan, LoraExample e, Tensor2D prefix,
-        int first, List<LoraLayer> loras, List<(float[] A, float[] B)>? grads, double weight = 1.0)
+        int first, List<LoraLayer> loras, List<(float[] A, float[] B)>? grads, double weight = 1.0, DeviceForward? device = null)
     {
-        var upper = RunUpper(rt, e, prefix, first, loras.Select(l => l.Layer).ToHashSet());
+        var capture = loras.Select(l => l.Layer).ToHashSet();
+        var upper = device is null ? RunUpper(rt, e, prefix, first, capture) : device.Run(e, capture);
         var (loss, dx) = HeadLossGrad(rt, plan, upper.Final, e.Completion, weight, grads is not null);
         int rows = upper.Final.Rows, hidden = plan.HiddenSize;
         if (dx is null)
@@ -598,8 +629,10 @@ public static partial class LoraTrainer
         {
             var l = loras[i];
             var site = Site(plan, l.Layer);
-            var input = upper.FfnInputs[l.Layer];
-            var act = Intermediate(rt, site.Ffn, input, hidden); // rows × inter
+            // The FFN input: what the activation is computed from where the pass did not keep it, and what a
+            // shared expert's gate reads.
+            var input = upper.FfnInputs.GetValueOrDefault(l.Layer);
+            var act = upper.Acts?.GetValueOrDefault(l.Layer) ?? Intermediate(rt, site.Ffn, input!, hidden); // rows × inter
             var writeGates = upper.WriteGates.GetValueOrDefault(l.Layer);
             float[]? gate = site.Gate is { } gateRef ? rt.Weights.Vector(gateRef, hidden) : null;
             var (gA, gB) = grads[i];
@@ -609,7 +642,7 @@ public static partial class LoraTrainer
                 var a = act.Row(r);
                 var residualGrad = dx.AsSpan(r * width, width);
                 ReadOnlySpan<float> g = OutputGrad(residualGrad, hidden, writeGates is null ? default : writeGates.Row(r),
-                    gate is null ? 1f : GenericRuntime.SharedExpertScale(input.Row(r), gate), gate is not null) ?? residualGrad;
+                    gate is null ? 1f : GenericRuntime.SharedExpertScale(input!.Row(r), gate), gate is not null) ?? residualGrad;
                 Span<double> u = stackalloc double[rank];  // A·act
                 Span<double> gu = stackalloc double[rank]; // Bᵀ·g
                 for (int k = 0; k < rank; k++)
@@ -644,7 +677,7 @@ public static partial class LoraTrainer
     /// random direction with the exact central difference of the loss.</summary>
     private static void GradCheck(GenericRuntime rt, ComponentOpPlan plan, IReadOnlyList<LoraExample> train,
         List<Tensor2D> cache, int first, List<LoraLayer> loras, List<(float[] A, float[] B)> grads, int checks,
-        Random rng, Action apply, Action<object> log)
+        Random rng, Action apply, Action<object> log, DeviceForward? device = null)
     {
         int rowsTotal = train.Sum(e => e.Completion.Length);
         double TotalLoss()
@@ -652,7 +685,7 @@ public static partial class LoraTrainer
             apply();
             double s = 0;
             for (int e = 0; e < train.Count; e++)
-                s += LossAndGrad(rt, plan, train[e], cache[e], first, loras, null).Loss;
+                s += LossAndGrad(rt, plan, train[e], cache[e], first, loras, null, 1.0, device).Loss;
             return s / rowsTotal;
         }
         for (int i = 0; i < loras.Count; i++)
@@ -701,7 +734,7 @@ public static partial class LoraTrainer
 
     // ── evaluation ──────────────────────────────────────────────────────
 
-    private static List<LoraEvalCase> Evaluate(DecodeSession session, IReadOnlyList<LoraExample> examples,
+    private static List<LoraEvalCase> Evaluate(DecodeSession session, DeviceForward? device, IReadOnlyList<LoraExample> examples,
         List<Tensor2D> cache, int first, LoraTrainOptions options)
     {
         var rt = session.Runtime;
@@ -709,9 +742,10 @@ public static partial class LoraTrainer
         for (int i = 0; i < examples.Count; i++)
         {
             var e = examples[i];
-            var (loss, rows) = LossAndGrad(rt, rt.Plan, e, cache[i], first, new List<LoraLayer>(), null);
+            var (loss, rows) = LossAndGrad(rt, rt.Plan, e, cache[i], first, new List<LoraLayer>(), null, 1.0, device);
             var output = options.Decode
-                ? Greedy(session, e.Prompt, e.Completion.Length + options.ExtraDecodeTokens, options.StopTokens)
+                ? device?.Greedy(e.Prompt, e.Completion.Length + options.ExtraDecodeTokens, options.StopTokens)
+                  ?? Greedy(session, e.Prompt, e.Completion.Length + options.ExtraDecodeTokens, options.StopTokens)
                 : Array.Empty<int>();
             int firstWrong = options.Decode ? -1 : 0;
             for (int t = 0; options.Decode && t < e.Completion.Length; t++)
@@ -785,17 +819,8 @@ public static partial class LoraTrainer
         return new Tensor2D(output, rows, hidden);
     }
 
-    public static Tensor2D Intermediate(GenericRuntime rt, DenseFfnOp dense, Tensor2D h, int hidden)
-    {
-        var act = Activations.For(dense.Activation, dense.IsGated);
-        var up = TensorOps.MatMulTransposedB(h, rt.Weights.Matrix(dense.Up, dense.IntermediateSize, hidden));
-        var gate = dense.Gate is null
-            ? null
-            : TensorOps.MatMulTransposedB(h, rt.Weights.Matrix(dense.Gate, dense.IntermediateSize, hidden));
-        for (int i = 0; i < up.Data.Length; i++)
-            up.Data[i] = gate is null ? act(up.Data[i]) : act(gate.Data[i]) * up.Data[i];
-        return up;
-    }
+    public static Tensor2D Intermediate(GenericRuntime rt, DenseFfnOp dense, Tensor2D h, int hidden) =>
+        RowLoraPath.Intermediate(rt, dense, h, hidden);
 
     internal static void AdamStep(float[] p, float[] g, float[] m, float[] v, double lr, double clip,
         double b1, double b2, double eps, double c1, double c2, double wd)
