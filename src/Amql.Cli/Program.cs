@@ -3460,15 +3460,16 @@ internal static partial class Program
                               (the same from a running server, with whether it serves each version and its running or last bake)
               amql-cli dynamic-adapters bake <container-dir> --root <dynamic-adapters-dir> [--prefix <hash>] [--min-seen 20] [--holdout 0.2]
                               [--max-per-scenario 24] [--max-tokens 4096] [--layers a,b,c (default the last 4 that take a LoRA)] [--rank 8] [--alpha 16]
-                              [--lr 2e-3] [--steps 60] [--batch 0] [--eval-every 20] [--grad-checks 0] [--device] [--min-pass 0.9] [--min-tail 0.9]
-                              [--dry-run] [--force] [--no-activate] [--keep-run] [--tokenizer <dir>] [--component target] [--weights f32|stored]
+                              [--lr 2e-3] [--steps 120 (the most)] [--batch 0] [--eval-every 10] [--grad-checks 0] [--device] [--min-pass 0.9] [--min-tail 0.9]
+                              [--stop-margin 0.03] [--no-early-stop] [--dry-run] [--force] [--no-activate] [--keep-run] [--tokenizer <dir>] [--component target] [--weights f32|stored]
                               (offline, the server stopped: promote the tools whose single calls were seen --min-seen times, train a LoRA that writes
-                              their calls with their schemas shrunk out of the prompt, verify it on held-out calls, activate it or roll it back; exit 2
+                              their calls with their schemas shrunk out of the prompt, stopping at the first evaluation whose held-out calls pass the
+                              gate by --stop-margin, verify it on held-out calls, activate it or roll it back; exit 2
                               when one is rolled back; --no-activate keeps a version that passes as ready, not served)
               amql-cli dynamic-adapters bake --server <url> --model <id> (--prefix <hash>|all | [--system <text>|--system-file <file>] --tools-file <tools.json>)
                               [--api-key <key>] [--min-seen 20] [--holdout 0.2] [--max-per-scenario 24] [--max-tokens 4096] [--layers a,b,c] [--rank 8]
-                              [--alpha 16] [--lr 2e-3] [--steps 60] [--batch 0] [--eval-every 20] [--min-pass 0.9] [--min-tail 0.9] [--dry-run] [--force]
-                              [--activate]
+                              [--alpha 16] [--lr 2e-3] [--steps 120] [--batch 0] [--eval-every 10] [--min-pass 0.9] [--min-tail 0.9] [--dry-run] [--force]
+                              [--stop-margin 0.03] [--no-early-stop] [--activate]
                               (the same bake run by the server on the engine and weights it serves from, between requests; a version that passes is
                               kept ready, not served, unless --activate; one prefix, named or as a request sends its system prompt and tools;
                               followed until it ends, Ctrl+C cancels it; a finished version goes to the server's peers)

@@ -16,6 +16,15 @@ public static partial class LoraTrainer
         /// <summary>Examples evaluated and greedy decodes run, over the whole run.</summary>
         public int Evaluations, Decodes;
 
+        /// <summary>Shared prefixes read (each once for the examples after it) and the prompt tokens their sharers
+        /// did not read again, over the whole run.</summary>
+        public long PrefixReads, SharedTokens;
+
+        /// <summary>The examples about to be read (a step's batch, a gradient check's set): the order to read them in,
+        /// as indices into <paramref name="examples"/>. The device passes read a prefix they share once and put its
+        /// sharers first; the managed passes read them in order.</summary>
+        public virtual int[] Share(IReadOnlyList<LoraExample> examples) => Enumerable.Range(0, examples.Count).ToArray();
+
         /// <summary>Called once the training set is final (anchors added), before any pass.</summary>
         public virtual void Prepare(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, Action<object> log, Stopwatch sw)
         {
@@ -43,6 +52,50 @@ public static partial class LoraTrainer
 
         public abstract int[] Greedy(int[] prompt, int max, IReadOnlySet<int>? stop);
     }
+
+    /// <summary>
+    /// The prefix the most prompt tokens are saved by reading once: of the prompts' tokens before each one's last
+    /// (the row a completion's first target is read at stays in every example's own pass), the prefix of some
+    /// length h that k+1 of them begin with, for the largest k·h (the sharers' tokens not read again). Null when that
+    /// prefix is shorter than <paramref name="min"/> or no two examples share one. With the prompts sorted, the
+    /// examples that share a prefix of h are a run whose neighbours' common prefixes are all at least h, so this is
+    /// the largest rectangle under those neighbour lengths: O(n log n) comparisons.
+    /// </summary>
+    internal static int[]? SharedPrefix(IReadOnlyList<LoraExample> examples, int min)
+    {
+        if (examples.Count < 2 || min == int.MaxValue)
+            return null;
+        var keys = examples.Select(e => e.Prompt.AsMemory(0, Math.Max(0, e.Prompt.Length - 1))).ToArray();
+        var order = Enumerable.Range(0, keys.Length).ToArray();
+        Array.Sort(order, (a, b) => keys[a].Span.SequenceCompareTo(keys[b].Span));
+        var lcp = new int[order.Length - 1];
+        for (int j = 0; j < lcp.Length; j++)
+            lcp[j] = keys[order[j]].Span.CommonPrefixLength(keys[order[j + 1]].Span);
+        long bestSaving = 0;
+        int bestH = 0, bestAt = -1;
+        var stack = new Stack<(int Start, int H)>();
+        for (int j = 0; j <= lcp.Length; j++)
+        {
+            int h = j < lcp.Length ? lcp[j] : -1;
+            int start = j;
+            while (stack.Count > 0 && stack.Peek().H >= h)
+            {
+                var (s, sh) = stack.Pop();
+                long saving = (long)(j - s) * sh;   // j - s neighbour pairs: j - s + 1 sharers, j - s of them saved
+                if (sh >= Math.Max(1, min) && (saving > bestSaving || saving == bestSaving && sh > bestH))
+                    (bestSaving, bestH, bestAt) = (saving, sh, order[s]);
+                start = s;
+            }
+            if (h >= 0)
+                stack.Push((start, h));
+        }
+        return bestAt < 0 ? null : examples[bestAt].Prompt[..bestH];
+    }
+
+    /// <summary>Whether <paramref name="prompt"/> begins with <paramref name="prefix"/> and goes on past it by
+    /// at least the row its first target is read at.</summary>
+    internal static bool SharesPrefix(int[] prompt, int[] prefix) =>
+        prompt.Length - 1 >= prefix.Length && prompt.AsSpan(0, prefix.Length).SequenceEqual(prefix);
 
     /// <summary>The managed runtime's passes: exact, with the residual entering the first LoRA layer cached per
     /// example.</summary>

@@ -28,9 +28,11 @@ public sealed record DynamicBakeOptions
     public int Rank { get; init; } = 8;
     public double Alpha { get; init; } = 16;
     public double LearningRate { get; init; } = 2e-3;
-    public int Steps { get; init; } = 60;
+    public int Steps { get; init; } = 120;
     public int BatchSize { get; init; }
-    public int EvalEvery { get; init; } = 20;
+    public int EvalEvery { get; init; } = 10;
+    public double StopMargin { get; init; } = 0.03;
+    public bool EarlyStop { get; init; } = true;
     public double MinPass { get; init; } = 0.9;
     public double MinTail { get; init; } = 0.9;
     public bool Force { get; init; }
@@ -59,6 +61,8 @@ public sealed record DynamicBakeOptions
         EvalEvery = EvalEvery,
         MinPass = MinPass,
         MinTail = MinTail,
+        StopMargin = StopMargin,
+        EarlyStop = EarlyStop,
         Force = Force,
         DryRun = DryRun,
         Activate = Activate,
@@ -80,6 +84,8 @@ public sealed record DynamicBakeOptions
         ["eval_every"] = EvalEvery,
         ["min_pass"] = MinPass,
         ["min_tail"] = MinTail,
+        ["stop_margin"] = StopMargin,
+        ["early_stop"] = EarlyStop,
         ["force"] = Force,
         ["dry_run"] = DryRun,
         ["activate"] = Activate,
@@ -133,6 +139,10 @@ public sealed record DynamicBakeOptions
             EvalEvery = Int("eval_every", o.EvalEvery, 1),
             MinPass = Real("min_pass", o.MinPass, 0, 1),
             MinTail = Real("min_tail", o.MinTail, 0, 1),
+            StopMargin = Real("stop_margin", o.StopMargin, 0, 1),
+            EarlyStop = body.TryGetProperty("early_stop", out var es) && es.ValueKind != JsonValueKind.Null
+                ? es.ValueKind is JsonValueKind.True or JsonValueKind.False ? es.GetBoolean() : throw new ApiException(400, "'early_stop' is true or false", param: "early_stop")
+                : o.EarlyStop,
             Force = ManagementRoutes.Flag(body, "force"),
             DryRun = ManagementRoutes.Flag(body, "dry_run"),
             Activate = ManagementRoutes.Flag(body, "activate"),

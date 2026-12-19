@@ -64,6 +64,23 @@ public sealed record LoraTrainOptions
     /// <see cref="Decode"/> decodes every case at every evaluation.</summary>
     public bool DecodeMisses { get; init; } = true;
 
+    /// <summary>How many training examples (the first ones) an evaluation reads besides the held-out set; null reads
+    /// them all, or the first 64 with minibatches. 0 reads none: the run then stops on <see cref="StopWhen"/> or at
+    /// the last step only, and <see cref="LoraTrainReport.FinalLoss"/> is the last step's training loss.</summary>
+    public int? TrainView { get; init; }
+
+    /// <summary>Asked at each evaluation after a step, with the held-out cases as that evaluation found them: true
+    /// ends the run there. The evaluation it stopped at is the one the report keeps and the factors it returns, with
+    /// <see cref="KeepBest"/> or without (it was judged good enough; an earlier best is not gone back to).</summary>
+    public Func<LoraStopCheck, bool>? StopWhen { get; init; }
+
+    /// <summary>Device mode: the examples a step or an evaluation reads, when the tokens they begin with are the same
+    /// for at least this many (and at least two examples share them), read that prefix once with the factors as they
+    /// are and each example's remainder after it, instead of every example whole. <c>int.MaxValue</c> reads every
+    /// example whole. The default, 64, is well below where the remainder's own cost dominates; a shorter shared
+    /// prefix saves too little to be worth the extra pass.</summary>
+    public int SharedPrefixMin { get; init; } = 64;
+
     public IReadOnlySet<int>? StopTokens { get; init; }
     public int ExtraDecodeTokens { get; init; } = 8;
 
@@ -123,6 +140,23 @@ public sealed class LoraLayer
 
 public sealed record LoraEvalCase(string Id, bool Exact, double Loss, int FirstWrong, int[] Output);
 
+/// <summary>What <see cref="LoraTrainOptions.StopWhen"/> is asked about: an evaluation after <see cref="Step"/>, its
+/// held-out cases (<see cref="Cases"/>, in the order of <see cref="Examples"/>), and <see cref="Output"/>, which gives a
+/// case's greedy decode (the completion for an exact case; for a miss, decoded on first asking with the factors the
+/// evaluation read, then kept: the report reuses it).</summary>
+public sealed class LoraStopCheck(int step, double trainLoss, IReadOnlyList<LoraExample> examples, IReadOnlyList<LoraEvalCase> cases,
+    Func<int, int[]> output)
+{
+    public int Step { get; } = step;
+    public double TrainLoss { get; } = trainLoss;
+    public IReadOnlyList<LoraExample> Examples { get; } = examples;
+    public IReadOnlyList<LoraEvalCase> Cases { get; } = cases;
+    public int[] Output(int index) => output(index);
+
+    /// <summary>Set by the check when it returns true: why, for the log and the report.</summary>
+    public string? Reason { get; set; }
+}
+
 public sealed record LoraTrainReport(
     IReadOnlyList<LoraLayer> Layers,
     int StepsRun,
@@ -132,7 +166,11 @@ public sealed record LoraTrainReport(
     IReadOnlyList<LoraEvalCase> TrainAfter,
     IReadOnlyList<LoraEvalCase> EvalBefore,
     IReadOnlyList<LoraEvalCase> EvalAfter,
-    IReadOnlyList<string> Notes);
+    IReadOnlyList<string> Notes)
+{
+    /// <summary>Why <see cref="LoraTrainOptions.StopWhen"/> ended the run (at <see cref="StepsRun"/>), or null.</summary>
+    public string? StopReason { get; init; }
+}
 
 /// <summary>
 /// LoRA training on FFN down-projections, without an autograd engine: a dense
@@ -317,8 +355,9 @@ public static partial class LoraTrainer
         passes.Prepare(train, eval, log, sw);
 
         // With minibatches the train set can be large; the train-side evaluation then
-        // reads its first 64 examples only.
-        var trainView = options.BatchSize > 0 ? train.Take(64).ToList() : train.ToList();
+        // reads its first 64 examples only, unless TrainView says how many.
+        var trainView = options.TrainView is int view ? train.Take(Math.Max(0, view)).ToList()
+            : options.BatchSize > 0 ? train.Take(64).ToList() : train.ToList();
         bool decodeKept = options.DecodeMisses;
         var trainBefore = passes.Evaluate(trainView, false, decodeKept);
         var evalBefore = passes.Evaluate(eval, true, decodeKept);
@@ -351,6 +390,8 @@ public static partial class LoraTrainer
         var adamV = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
         double lr = options.LearningRate;
         double initialLoss = double.NaN, lastLoss = double.NaN;
+        var stepLoss = new Dictionary<int, double>();
+        string? stopReason = null;
         int step = 0, adamT = 0, lastEval = 0;
         // Whether trainAfter and evalAfter were taken with the factors as they are now.
         bool evaluatedNow = true;
@@ -363,13 +404,16 @@ public static partial class LoraTrainer
             var grads = loras.Select(l => (A: new float[l.A.Length], B: new float[l.B.Length])).ToList();
             double loss = 0;
             double rowsTotal = 0;
-            var perExample = new List<double>();
-            foreach (int e in NextBatch())
+            var batch = NextBatch().ToArray();
+            var perExample = new double[batch.Length];
+            // Read in the order the passes ask (a shared prefix's sharers first); logged in the batch's order.
+            foreach (int b in passes.Share(batch.Select(e => train[e]).ToList()))
             {
+                int e = batch[b];
                 var (exLoss, rows) = passes.LossAndGrad(false, e, train[e], grads, weights[e]);
                 loss += exLoss * weights[e];
                 rowsTotal += rows * weights[e];
-                perExample.Add(exLoss / rows);
+                perExample[b] = exLoss / rows;
             }
             passes.EndGrads(grads);
             loss /= rowsTotal;
@@ -413,6 +457,7 @@ public static partial class LoraTrainer
             }
             evaluatedNow = false;
             lastLoss = loss;
+            stepLoss[step] = loss;
             double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
             log(new
             {
@@ -437,7 +482,35 @@ public static partial class LoraTrainer
                     bestEval = evalAfter.Average(c => c.Loss);
                     best = (step, loras.Select(l => (A: (float[])l.A.Clone(), B: (float[])l.B.Clone())).ToList(), trainAfter, evalAfter);
                 }
-                if (loss < options.TargetLoss && trainAfter.All(c => c.Exact))
+                if (options.StopWhen is { } stopWhen && eval.Count > 0)
+                {
+                    // Misses decoded on the check's asking, with the factors this evaluation read, are kept.
+                    var decoded = new Dictionary<int, int[]>();
+                    var cases = evalAfter;
+                    int[] Output(int i)
+                    {
+                        if (cases[i].Exact || cases[i].Output.Length > 0 || !passes.DecodesMissesLater || !options.Decode || !options.DecodeMisses)
+                            return cases[i].Output;
+                        if (!decoded.TryGetValue(i, out var o))
+                            decoded[i] = o = passes.Greedy(eval[i].Prompt, eval[i].Completion.Length + options.ExtraDecodeTokens, options.StopTokens);
+                        return o;
+                    }
+                    var check = new LoraStopCheck(step, loss, eval, cases, Output);
+                    bool stop = stopWhen(check);
+                    if (decoded.Count > 0)
+                    {
+                        evalAfter = cases.Select((c, i) => decoded.TryGetValue(i, out var o) ? c with { Output = o } : c).ToList();
+                        if (best is { } b && b.Step == step)
+                            best = b with { Eval = evalAfter };
+                    }
+                    if (stop)
+                    {
+                        stopReason = check.Reason ?? "the stop check was met";
+                        log(new { kind = "stop", step, reason = stopReason, decodes = decoded.Count });
+                        break;
+                    }
+                }
+                if (loss < options.TargetLoss && trainAfter.Count > 0 && trainAfter.All(c => c.Exact))
                 {
                     log(new { kind = "stop", step, reason = "target loss reached and every training example decodes exactly" });
                     break;
@@ -445,7 +518,9 @@ public static partial class LoraTrainer
             }
         }
         int stepsRun = Math.Min(step, options.Steps);
-        if (best is { } kept && kept.Step != stepsRun)
+        // A run the stop check ended keeps what it judged good enough, not an earlier best.
+        int keptStep = stepsRun;
+        if (stopReason is null && best is { } kept && kept.Step != stepsRun)
         {
             for (int i = 0; i < loras.Count; i++)
             {
@@ -455,6 +530,7 @@ public static partial class LoraTrainer
             (trainAfter, evalAfter) = (kept.Train, kept.Eval);
             evaluatedNow = true;
             log(new { kind = "best", step = kept.Step, evalLoss = bestEval, note = "the adapter is returned as it was at this step" });
+            keptStep = kept.Step;
         }
         if (decodeKept && passes.DecodesMissesLater)
         {
@@ -468,9 +544,17 @@ public static partial class LoraTrainer
             trainAfter = passes.DecodeMisses(trainView, trainAfter);
             evalAfter = passes.DecodeMisses(eval, evalAfter);
         }
-        double finalLoss = trainAfter.Average(c => c.Loss);
-        log(new { kind = "evaluations", passes = passes.Evaluations, decodes = passes.Decodes, seconds = sw.Elapsed.TotalSeconds });
-        return new LoraTrainReport(loras, stepsRun, initialLoss, finalLoss, trainBefore, trainAfter, evalBefore, evalAfter, notes);
+        // With no training example evaluated, the training loss of the step the adapter is returned at.
+        double finalLoss = trainAfter.Count > 0 ? trainAfter.Average(c => c.Loss) : stepLoss.GetValueOrDefault(keptStep, lastLoss);
+        log(new
+        {
+            kind = "evaluations", passes = passes.Evaluations, decodes = passes.Decodes,
+            prefixReads = passes.PrefixReads, sharedTokens = passes.SharedTokens, seconds = sw.Elapsed.TotalSeconds,
+        });
+        return new LoraTrainReport(loras, stepsRun, initialLoss, finalLoss, trainBefore, trainAfter, evalBefore, evalAfter, notes)
+        {
+            StopReason = stopReason,
+        };
     }
 
     /// <summary>The frozen LoRAs as serving composes them (<see cref="LoraAdapter.Compose"/>, each at weight 1,
@@ -733,7 +817,7 @@ public static partial class LoraTrainer
         double TotalLoss()
         {
             double s = 0;
-            for (int e = 0; e < train.Count; e++)
+            foreach (int e in passes.Share(train))
                 s += passes.LossAndGrad(false, e, train[e], null, 1.0).Loss;
             return s / rowsTotal;
         }

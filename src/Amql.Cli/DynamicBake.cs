@@ -38,9 +38,19 @@ public sealed record DynamicBakeSettings
     public int Rank { get; init; } = 8;
     public double Alpha { get; init; } = 16;
     public double LearningRate { get; init; } = 2e-3;
-    public int Steps { get; init; } = 60;
+    /// <summary>The most steps a bake trains for: it stops at the first evaluation where the held-out cases pass the
+    /// gate by <see cref="StopMargin"/> (unless <see cref="EarlyStop"/> is off).</summary>
+    public int Steps { get; init; } = 120;
     public int BatchSize { get; init; }
-    public int EvalEvery { get; init; } = 20;
+    public int EvalEvery { get; init; } = 10;
+
+    /// <summary>How far above <see cref="MinPass"/> and <see cref="MinTail"/> the held-out cases must be at an
+    /// evaluation for training to stop there.</summary>
+    public double StopMargin { get; init; } = 0.03;
+
+    /// <summary>Whether training stops at the first evaluation that passes the gate by <see cref="StopMargin"/>;
+    /// false runs every step.</summary>
+    public bool EarlyStop { get; init; } = true;
     public int GradChecks { get; init; }
     public int ExtraDecodeTokens { get; init; } = 8;
     public int Seed { get; init; } = 1234;
@@ -204,6 +214,57 @@ public static class DynamicBake
         return new DynamicGate(failed.Count == 0, reason, true, tail.Measured);
     }
 
+    /// <summary>How far below the stop bar an exact rate still makes decoding the misses worth it.</summary>
+    public const double DecodeWithin = 0.10;
+
+    /// <summary>
+    /// The bake's stop check at an evaluation: true when the held-out cases pass the gate with each threshold raised
+    /// by <paramref name="margin"/>. Cheap first: the exact cases are scored as they are (an exact case's output is its
+    /// recorded completion, no decode), every miss counted as failing; when that alone passes, nothing is decoded.
+    /// Otherwise, only when the head's exact rate (and the tail's, where there is one) is within
+    /// <see cref="DecodeWithin"/> of the raised bar are the misses decoded (<see cref="LoraStopCheck.Output"/>) and the
+    /// real gate computed. The final verification after training is the gate itself, unraised, on the final factors.
+    /// </summary>
+    /// <param name="head">Per held-out case, in the check's order: whether it is a case of a baked tool.</param>
+    /// <param name="score">A case's score from its output tokens.</param>
+    public static bool GoodEnough(LoraStopCheck check, IReadOnlyList<bool> head, Func<int, int[], DynamicCallScore> score,
+        double minPass, double minTail, double margin)
+    {
+        var cases = check.Cases;
+        var heads = Enumerable.Range(0, cases.Count).Where(i => head[i]).ToList();
+        var tails = Enumerable.Range(0, cases.Count).Where(i => !head[i]).ToList();
+        if (heads.Count == 0)
+        {
+            return false;   // nothing verifies the baked calls: the gate fails whatever is decoded
+        }
+        double barPass = minPass + margin, barTail = minTail + margin;
+        double Exact(List<int> set) => set.Count == 0 ? 1 : (double)set.Count(i => cases[i].Exact) / set.Count;
+        double headExact = Exact(heads), tailExact = Exact(tails);
+        string rates = $"held-out exact: head {Pct(headExact)} of {heads.Count}" + (tails.Count > 0 ? $", tail {Pct(tailExact)} of {tails.Count}" : "");
+
+        // A miss counted as failing (valid, same_scenario and exact all false) gives the rates' lower bound.
+        var failing = new DynamicCallScore(false, false, false, 0);
+        DynamicRates Rates(List<int> set, Func<int, DynamicCallScore> of) => DynamicRates.Of(set.Select(of).ToList());
+        DynamicCallScore Cheap(int i) => cases[i].Exact ? score(i, cases[i].Output) : failing;
+        var cheap = Gate(Rates(heads, Cheap), Rates(tails, Cheap), barPass, barTail);
+        if (cheap.Passed)
+        {
+            check.Reason = $"{rates}: the exact cases alone pass the gate by {Pct(margin)}";
+            return true;
+        }
+        if (headExact < barPass - DecodeWithin || tails.Count > 0 && tailExact < barTail - DecodeWithin)
+        {
+            return false;
+        }
+        DynamicCallScore Full(int i) => score(i, check.Output(i));
+        var full = Gate(Rates(heads, Full), Rates(tails, Full), barPass, barTail);
+        if (full.Passed)
+        {
+            check.Reason = $"{rates}; the misses decoded: the gate passes by {Pct(margin)}";
+        }
+        return full.Passed;
+    }
+
     /// <summary>The layers a bake trains by default: the last <paramref name="count"/> that can carry a LoRA.</summary>
     public static List<int> DefaultLayers(ComponentOpPlan plan, int count = 4) =>
         Enumerable.Range(0, plan.Layers.Count).Reverse()
@@ -302,9 +363,11 @@ public static class DynamicBake
 
     /// <summary>The trainer's options for a bake: the settings' own, keeping the adapter as it was at its best
     /// evaluation, and evaluating every <see cref="DynamicBakeSettings.EvalEvery"/> steps, under the target loss as
-    /// well as above it (each evaluation reads every held-out case again).</summary>
+    /// well as above it (each evaluation reads every held-out case again, and no training example: the gate reads
+    /// only held-out cases). The stop check is the caller's (<see cref="GoodEnough"/>, over the cases it holds).</summary>
     public static LoraTrainOptions TrainOptions(DynamicBakeSettings s, IReadOnlyList<int> layers, IReadOnlySet<int>? stopTokens) => new()
     {
+        TrainView = 0,
         Layers = layers,
         Rank = s.Rank,
         Alpha = s.Alpha,
@@ -467,6 +530,16 @@ public static class DynamicBake
         o.WriteLine($"  training {version}: layers {string.Join(",", layers)}, rank {s.Rank}, alpha {s.Alpha}, lr {s.LearningRate}, up to {s.Steps} steps, " +
                     model.Trainer.Describe);
         var options = TrainOptions(s, layers, model.StopTokens);
+        if (s.EarlyStop)
+        {
+            var heads = held.Select(h => h.Head).ToList();
+            options = options with
+            {
+                StopWhen = check => GoodEnough(check, heads,
+                    (i, output) => DynamicCalls.Score(Decode(tokenizer, output, model.StopTokens), prefix, held[i].Candidate, template.Dialect, held[i].Opened),
+                    s.MinPass, s.MinTail, s.StopMargin),
+            };
+        }
         LoraTrainReport report;
         var sw = Stopwatch.StartNew();
         double stepSeconds = 0;
@@ -502,6 +575,9 @@ public static class DynamicBake
         seconds["train"] = seconds.GetValueOrDefault("train") + Math.Min(stepSeconds, trainerSeconds);
         seconds["evaluate"] = seconds.GetValueOrDefault("evaluate") + Math.Max(0, trainerSeconds - stepSeconds);
         o.WriteLine($"  trained in {trainerSeconds:F1}s: {report.StepsRun} steps, loss {report.InitialLoss:F4} -> {report.FinalLoss:F4}");
+        o.WriteLine(report.StopReason is { } stopped
+            ? $"  stopped at step {report.StepsRun} of up to {s.Steps}: {stopped}"
+            : s.EarlyStop ? $"  ran every step: no evaluation passed the gate by {Pct(s.StopMargin)}" : "  ran every step (--no-early-stop)");
 
         // 6. verify
         Phase("verify");
@@ -533,6 +609,8 @@ public static class DynamicBake
             ["layers"] = new JsonArray(layers.Select(l => (JsonNode?)l).ToArray()),
             ["rank"] = s.Rank,
             ["steps_run"] = report.StepsRun,
+            ["steps_max"] = s.Steps,
+            ["stop_reason"] = report.StopReason,
             ["initial_loss"] = Finite(report.InitialLoss),
             ["final_loss"] = Finite(report.FinalLoss),
             ["trained_on"] = train.Count,
@@ -556,6 +634,7 @@ public static class DynamicBake
         {
             Version = version,
             StepsRun = report.StepsRun,
+            StopReason = report.StopReason,
             InitialLoss = report.InitialLoss,
             FinalLoss = report.FinalLoss,
             Head = head,

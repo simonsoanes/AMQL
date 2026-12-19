@@ -1,3 +1,4 @@
+using Amql.Merge;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -671,5 +672,182 @@ public sealed class DynamicBakeTests : IDisposable
             Assert.Equal("v0001", again.Active(prefix.Hash)!.Version);   // ready ones never change what is served
             Assert.False(Directory.Exists(Path.Combine(root, DynamicAdapterStore.AdaptersFolder, prefix.Hash, "v0002")));
         }
+    }
+
+    // ── stopping when good enough ────────────────────────────────────
+
+    /// <summary>A stop check over held-out cases (true: exact); the misses it decodes are counted.</summary>
+    private static (LoraStopCheck Check, List<int> Decoded) StopCheck(bool[] exact, int step = 10)
+    {
+        var decoded = new List<int>();
+        var examples = exact.Select((_, i) => new LoraExample($"h{i}", [1, 2, 3], [7, 8])).ToList();
+        var cases = exact.Select((x, i) => new LoraEvalCase($"h{i}", x, x ? 0.01 : 1.0, x ? -1 : 0, x ? [7, 8] : [])).ToList();
+        return (new LoraStopCheck(step, 0.5, examples, cases, i =>
+        {
+            if (exact[i])
+                return [7, 8];   // an exact case's output is its completion, as the trainer gives it
+            decoded.Add(i);
+            return [9, 9];
+        }), decoded);
+    }
+
+    [Fact]
+    public void The_stop_check_proves_the_gate_from_exact_cases_and_decodes_misses_only_near_the_bar()
+    {
+        var good = new DynamicCallScore(true, true, true, 1);
+        var bad = new DynamicCallScore(false, false, false, 0);
+        DynamicCallScore Exactly(int i, int[] output) => output.SequenceEqual([7, 8]) ? good : bad;
+        DynamicCallScore MissesRight(int i, int[] output) => output.SequenceEqual([7, 8]) || output.SequenceEqual([9, 9]) ? good : bad;
+        bool[] Cases(int heads, int headExact, int tails, int tailExact) =>
+            Enumerable.Range(0, heads).Select(i => i < headExact).Concat(Enumerable.Range(0, tails).Select(i => i < tailExact)).ToArray();
+        List<bool> Heads(int heads, int tails) => Enumerable.Repeat(true, heads).Concat(Enumerable.Repeat(false, tails)).ToList();
+
+        // Every head case exact and scoring well: the gate (0.9 + 0.03) holds on the exact cases alone, nothing decoded.
+        var (check, decoded) = StopCheck(Cases(20, 20, 4, 4));
+        Assert.True(DynamicBake.GoodEnough(check, Heads(20, 4), Exactly, 0.9, 0.9, 0.03));
+        Assert.Empty(decoded);
+        Assert.Contains("exact cases alone", check.Reason);
+
+        // 19 of 20 exact (95%) clears 93% without decoding; 18 of 20 (90%) does not, but is within 0.10 of the bar:
+        // the two misses are decoded, and pass or fail the raised gate by what they say.
+        (check, decoded) = StopCheck(Cases(20, 19, 0, 0));
+        Assert.True(DynamicBake.GoodEnough(check, Heads(20, 0), Exactly, 0.9, 0.9, 0.03));
+        Assert.Empty(decoded);
+        (check, decoded) = StopCheck(Cases(20, 18, 0, 0));
+        Assert.True(DynamicBake.GoodEnough(check, Heads(20, 0), MissesRight, 0.9, 0.9, 0.03));
+        Assert.Equal([18, 19], decoded.Order());
+        Assert.Contains("misses decoded", check.Reason);
+        (check, decoded) = StopCheck(Cases(20, 18, 0, 0));
+        Assert.False(DynamicBake.GoodEnough(check, Heads(20, 0), Exactly, 0.9, 0.9, 0.03));
+        Assert.Equal(2, decoded.Count);
+        Assert.Null(check.Reason);
+
+        // Far below the bar (80% < 93% - 10%): nothing decoded, no stop.
+        (check, decoded) = StopCheck(Cases(20, 16, 0, 0));
+        Assert.False(DynamicBake.GoodEnough(check, Heads(20, 0), MissesRight, 0.9, 0.9, 0.03));
+        Assert.Empty(decoded);
+
+        // The tail is held to its own bar: 3 of 4 exact (75%) is more than 0.10 under 93%, so no stop and no decode.
+        (check, decoded) = StopCheck(Cases(20, 20, 4, 3));
+        Assert.False(DynamicBake.GoodEnough(check, Heads(20, 4), MissesRight, 0.9, 0.9, 0.03));
+        Assert.Empty(decoded);
+        // With the tail's bar at 0.7 + 0.03 the exact cases prove it.
+        (check, decoded) = StopCheck(Cases(20, 20, 4, 3));
+        Assert.True(DynamicBake.GoodEnough(check, Heads(20, 4), Exactly, 0.9, 0.7, 0.03));
+        Assert.Empty(decoded);
+
+        // An exact case is scored, not assumed: exact but invalid calls count against the gate.
+        (check, decoded) = StopCheck(Cases(20, 20, 0, 0));
+        Assert.False(DynamicBake.GoodEnough(check, Heads(20, 0), (i, o) => i < 3 ? bad : good, 0.9, 0.9, 0.03));
+
+        // No head case: nothing verifies the baked calls, never a stop.
+        (check, decoded) = StopCheck(Cases(0, 0, 4, 4));
+        Assert.False(DynamicBake.GoodEnough(check, Heads(0, 4), Exactly, 0.9, 0.9, 0.03));
+    }
+
+    /// <summary>
+    /// A trainer that runs no model: at each evaluation (every EvalEvery steps) every held-out case says its recorded
+    /// completion from step <paramref name="goodFrom"/> on, and a wrong reply before; it asks the bake's stop check as
+    /// the real trainer does, and stops where it says.
+    /// </summary>
+    private sealed class ScriptedTrainer(int goodFrom, int[] wrong) : IDynamicBakeTrainer
+    {
+        public List<int> Asked { get; } = [];
+        public LoraTrainOptions? Options { get; private set; }
+
+        public string Describe => "scripted";
+        public string ContainerModel => "scripted";
+        public List<int> DefaultLayers() => [0];
+
+        public LoraTrainReport Train(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, LoraTrainOptions options,
+            Action<object> log, CancellationToken cancel)
+        {
+            Options = options;
+            List<LoraEvalCase> At(int step) => eval.Select(e => step >= goodFrom
+                ? new LoraEvalCase(e.Id, true, 0.01, -1, e.Completion.ToArray())
+                : new LoraEvalCase(e.Id, false, 1.0, 0, [])).ToList();
+            var before = At(0).Select(c => c with { Output = wrong }).ToList();
+            int step = options.EvalEvery;
+            List<LoraEvalCase> after = before;
+            string? reason = null;
+            for (; step <= options.Steps; step += options.EvalEvery)
+            {
+                after = At(step);
+                if (options.StopWhen is { } stop)
+                {
+                    var cases = after;
+                    var check = new LoraStopCheck(step, 0.1, eval, cases, i => cases[i].Exact ? cases[i].Output : wrong);
+                    Asked.Add(step);
+                    if (stop(check))
+                    {
+                        reason = check.Reason;
+                        break;
+                    }
+                }
+            }
+            int run = Math.Min(step, options.Steps);
+            after = after.Select(c => c.Exact ? c : c with { Output = wrong }).ToList();
+            var layer = new LoraLayer
+            {
+                Layer = 0, Down = new Amql.Vindex3.OperandRef("o", "model.layers.0.mlp.down_proj.weight"), Hidden = 2, Inter = 2, Rank = 1, Scale = 1,
+                A = [0, 0], B = [0, 0],
+            };
+            return new LoraTrainReport([layer], run, 1.0, 0.1, [], [], before, after, []) { StopReason = reason };
+        }
+    }
+
+    [Fact]
+    public void A_bake_stops_at_the_first_evaluation_that_passes_with_margin_and_verifies_as_before()
+    {
+        var (template, tokenizer) = Model.Value;
+        var prefix = Prefix();
+        var t0 = DateTime.UtcNow.AddHours(-1);
+        string weather = CallText("get_weather", Args("Paris"));
+        int[] wrong = tokenizer.EncodeToIds("Sorry.").ToArray();
+        (DynamicBakeOutcome Outcome, string Text, ScriptedTrainer Trainer) Bake(string name, int goodFrom, bool early)
+        {
+            string root = Path.Combine(_dir.Path, name, ".adapters", "tiny", DynamicAdapterStore.Folder);
+            using (var record = new DynamicAdapterStore(root))
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    record.Record(prefix, Candidate(prefix, [("get_weather", Args("Paris"))], i, t0.AddSeconds(i),
+                        tokens: tokenizer.EncodeToIds(weather).ToArray(), user: "Weather please"));
+                }
+            }
+            var trainer = new ScriptedTrainer(goodFrom, wrong);
+            var settings = new DynamicBakeSettings { ContainerDir = "unused", Root = root, StopTokens = new HashSet<int> { End }, EarlyStop = early };
+            using var store = DynamicBake.Open(root);
+            var o = new StringWriter();
+            var outcome = DynamicBake.BakePrefix(settings, store, prefix.Hash, new DynamicBakeModel(template, tokenizer, settings.StopTokens, trainer), o);
+            _out.WriteLine(o.ToString());
+            return (outcome, o.ToString(), trainer);
+        }
+
+        // Good from step 30: asked at 10, 20 and 30, stopped at 30 of up to 120; the final gate is the plain one.
+        var early = Bake("early", 30, true);
+        Assert.Equal([10, 20, 30], early.Trainer.Asked);
+        Assert.Equal(30, early.Outcome.StepsRun);
+        Assert.Equal(0, early.Trainer.Options!.TrainView);
+        Assert.Contains("stopped at step 30 of up to 120", early.Text);
+        Assert.Contains("gate: passed", early.Text);
+        Assert.Equal("activated", early.Outcome.Kind);
+        Assert.NotNull(early.Outcome.StopReason);
+        Assert.Equal(1.0, early.Outcome.Head!.Value.After.Exact);
+
+        // --no-early-stop: no check, every step run, the same verdict.
+        var all = Bake("all", 30, false);
+        Assert.Null(all.Trainer.Options!.StopWhen);
+        Assert.Equal(120, all.Outcome.StepsRun);
+        Assert.Contains("ran every step (--no-early-stop)", all.Text);
+        Assert.Equal("activated", all.Outcome.Kind);
+
+        // Never good enough: asked at every evaluation, never stopped, and the gate rejects it as before.
+        var never = Bake("never", int.MaxValue, true);
+        Assert.Equal(Enumerable.Range(1, 12).Select(i => i * 10), never.Trainer.Asked);
+        Assert.Equal(120, never.Outcome.StepsRun);
+        Assert.Contains("ran every step: no evaluation passed the gate by 3%", never.Text);
+        Assert.Contains("gate: failed", never.Text);
+        Assert.Equal("rejected", never.Outcome.Kind);
     }
 }

@@ -98,6 +98,9 @@ public sealed record DynamicBakeOutcome(string Prefix, string Kind, string Summa
     public int TrainedOn { get; init; }
     public int HeldOut { get; init; }
     public int StepsRun { get; init; }
+
+    /// <summary>Why training stopped before its last step (it passed the gate with margin at an evaluation), or null.</summary>
+    public string? StopReason { get; init; }
     public double InitialLoss { get; init; } = double.NaN;
     public double FinalLoss { get; init; } = double.NaN;
     public (DynamicRates Before, DynamicRates After)? Head { get; init; }
@@ -125,6 +128,7 @@ public sealed record DynamicBakeOutcome(string Prefix, string Kind, string Summa
             ["trained_on"] = TrainedOn,
             ["held_out"] = HeldOut,
             ["steps_run"] = StepsRun,
+            ["stop_reason"] = StopReason,
             ["initial_loss"] = Finite(InitialLoss),
             ["final_loss"] = Finite(FinalLoss),
             ["verify"] = Head is { } h && Tail is { } t ? new JsonObject

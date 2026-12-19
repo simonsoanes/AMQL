@@ -412,7 +412,7 @@ execution round-trip.
 | 1 | Per-row additive seam, **managed path** (`RowLoraPath`, on `FfnAdapter`) | **done** (the reference the device seam is tested against) |
 | 2 | **Device** seam (`amqe_lora_add`) + factors held on the device; parity vs managed and vs the merge | **done**; one launch per run of rows with the same adapter instead of an id table |
 | 3 | Zero-copy factor load | **not built**: a rank-8 adapter over four layers is about 0.5 MB, loaded once per version; nothing to gain yet |
-| 4 | **GPU training** | **partly**: the forward pass runs on the device engine (`lora-train --device`, the bake's `--device`); the backward pass is still on the host |
+| 4 | **GPU training** | **done** for the LoRA's own passes: forward, head, loss and backward on the device engine (`lora-train --device`, the bake's `--device`, or an engine lent by its owner); Adam on the host |
 | 5 | Scenario registry + tracking + frequency promotion + independent held-out eval + rollback | **done** (`DynamicAdapterStore`, `amql-cli dynamic-adapters bake`) |
 | 6 | Per-request selection + prefix shrink | **done** in the server (`--dynamic-adapters on`); JIT reveal of a schema is not built |
 | 7 | Cluster/TP per-sequence seam | not built; a distributed engine refuses a LoRA beside the weights |
@@ -513,21 +513,38 @@ recorded, 1,016 kept, 1.03 MB on disk.
 1. `amql-server --dynamic-adapters record` keeps each finished tool request as a
    candidate. Replies that were cut short, cancelled, redone, or whose call fails the
    schema check (`ToolCallCheck`) are not kept.
-2. `amql-cli dynamic-adapters bake <container> --root <folder> [--device]`, run while
-   the model is not being served (the trainer and the server do not both fit on one
-   32 GB card): tools called alone at least `--min-seen` times are the head; the
-   training prompts are rendered with the head's schemas cut to a name and one line
-   (`PrefixShrink`), the targets are the model's own full-prompt replies, and every
-   scenario of the prefix takes part so that the tail is held where it was. A
-   fifth of each scenario is held out. The gate reads the calls out of the greedy
-   decode on the held-out requests and checks them against the full schemas and the
-   recorded scenario, for the head and the tail apart; a bake that fails is rejected
-   and the version before it stays active.
-3. `POST /v1/models/{id}/dynamic-adapters/refresh` (or a restart) with
-   `--dynamic-adapters on`: a request whose prefix has an active version is rendered
-   with the shrunk tools and its sequence runs the adapter beside the weights. The
-   decode-time grammar and the call parser still use the full schemas. Usage reports
-   `dynamic_saved_tokens`; `--dynamic-control F` serves a fraction as before.
+2. The bake, in the serving process: `POST /v1/models/{id}/dynamic-adapters/bake`
+   (`amql-cli dynamic-adapters bake --server ...`). The trainer is lent the engine
+   the server decodes with and takes one short turn at a time between the batch's
+   iterations, so there is one copy of the weights and requests keep being answered.
+   Tools called alone at least `--min-seen` times are the head; the training prompts
+   are rendered with the head's schemas cut to a name and one line (`PrefixShrink`),
+   the targets are the model's own full-prompt replies, and every scenario of the
+   prefix takes part so that the tail is held where it was. A fifth of each scenario
+   is held out. Training stops at the first evaluation where the gate passes with a
+   margin (`--stop-margin`), with `--steps` as the ceiling. The gate reads the calls
+   out of the greedy decode on the held-out requests and checks them against the full
+   schemas and the recorded scenario, for the head and the tail apart; a bake that
+   fails is rejected and the version before it stays. The same bake runs offline
+   (`amql-cli dynamic-adapters bake <container> --root <folder> --device`) with the
+   server stopped.
+3. Serving. A bake is for one prefix. One started over the API ends **ready**:
+   saved and verified, not served, until `POST .../{prefix}/activate` (or
+   `"activate": true` on the request). With `--dynamic-adapters auto` the server
+   starts a bake itself for a prefix whose traffic promotes new tools after
+   `--dynamic-bake-after` candidates, and serves it when its gate passes. A request
+   whose prefix has an active version is rendered with the shrunk tools and its
+   sequence runs the adapter beside the weights; the decode-time grammar and the call
+   parser still use the full schemas. Usage reports `dynamic_saved_tokens`;
+   `--dynamic-control F` serves a fraction as before.
+4. Peers. A finished version (ready, active, deactivated) is repeated on every peer
+   that serves the same container, clustered or not, and `.../sync` repairs a peer
+   that missed it. Candidates and a bake in progress stay on the server that has them.
+
+**While a bake runs.** The adapter being trained is on the trainer's own sequence
+under a private name; no request runs it, whatever its prefix. `--dynamic-bake-share`
+(0.2) is the part of the device the bake takes while requests run or wait; an idle
+server bakes back to back.
 
 ### Departures from the design above
 
@@ -537,10 +554,24 @@ recorded, 1,016 kept, 1.03 MB on disk.
 - **KV state is per adapter.** A kept sequence is reused only by a request that runs
   the same adapter, and an adapted sequence is never paged to disk or published as a
   shared prefix: its state is not the weights' alone.
-- **The bake is offline**, a CLI command, not a background job in the server.
-- **GPU training is half done**: the device engine runs the forward pass and hands
-  the trainer the activations; gradients are computed on the host as before (exact
-  for the last layer, the direct-residual approximation below it).
+- **GPU training without the autograd context.** The device engine runs the forward
+  pass with the LoRA beside its weights and keeps the completion's rows on the device;
+  the head (read as stored, multiplied at f32), the cross-entropy, the backward pass
+  through the head and the final norm or multi-stream read, and each site's dA and dB
+  follow on the same stream (`GpuEngine.LoraGrad.cs`, `amql_lora_train.cu`). The same
+  formulas as the host's `HeadLossGrad`/`LoraGrads` (exact for the last layer, the
+  direct-residual approximation below it), which stay the reference the device is
+  tested against. A pass returns each row's loss and argmax; the gradients are read
+  once a step and Adam runs on the host. Device mode opens no managed runtime.
+- **Evaluation from the training pass.** A greedy decode reproduces the completion
+  exactly when every teacher-forced row's argmax is its target, so exactness and the
+  first wrong token come from the pass that gives the loss; only a miss the report
+  keeps is decoded (`LoraTrainOptions.DecodeMisses`), and under the target loss an
+  evaluation comes at most every `TargetEvalGap` steps.
+- **Training on a serving engine.** `LoraTrainer.Train(LoraEngineLease, ...)` trains on
+  an engine its owner keeps serving from: the LoRA is loaded under a private name on
+  a sequence of the trainer's own, every piece of device work is one call of the
+  lease's `Turn`, and both are freed at the end, cancelled or not.
 - **No zero-copy load, no JIT reveal, no cluster seam** (see the phases table).
 - Superseded adapters stay on the device until the model is unloaded (at most 64
   loads a model load).
@@ -583,9 +614,8 @@ What it costs and what is not shown:
 - **Accuracy is a little lower, not equal.** The adapted misses are mostly
   `reschedule_delivery` requests answered with another tool (4 to 6 of 27); the full
   prompt gets 26 of 27 right. The gate passed at 93% and the served rate is 91 to 93%.
-- **The bake took 2 h 7 min**, about 26 s a step with the backward pass on the host,
-  plus an exact-decode evaluation at every step late in the run. That is the case for
-  finishing phase 4.
+- **The first bake took 2 h 7 min** offline, with the backward pass on the host and
+  an evaluation at every step late in the run. See the timings below.
 - **The tail is 5 held-out requests**: enough to catch a collapse, not a small
   regression.
 - **The gradient check on the real model is loose** (last layer 0.72 and 1.37 where
@@ -601,6 +631,39 @@ What it costs and what is not shown:
   thinking, no streaming. Other adapters (the entail ones) were loaded throughout.
 - The hold-out also picks the step that is kept, so it is not fully independent of
   training; the served measurement above is.
+
+### Bake time, and baking while serving (same model, same 400 candidates)
+
+| | offline, host backward | in the server, device backward | + prefix read once, early stop |
+|---|---|---|---|
+| load the model | ~2.5 min | none | none |
+| training | ~48 min (80 steps, 26 s a step, with gradient checks) | 4 min 43 s (80 steps, 3.5 s) | 1 min 38 s (70 steps, 1.4 s) |
+| evaluation | ~77 min (65 points) | 1 min 50 s (5 points) | 43 s (7 points, held-out only) |
+| restart to serve | ~50 s | none | none |
+| total | 2 h 7 min | 6 min 33 s | 2 min 22 s |
+
+The last column is an idle server; the middle one had requests running for half of
+it. The last bake stopped itself at step 70 of up to 120, when the held-out head
+passed the gate by the margin (95% right scenario, tail 5 of 5). Activated by the
+API call and served without a restart: 96 of 96 right tool and 90 to 92 of 96 exact
+at 1, 4 and 8 requests at a time (full prompt: 91 to 93), 967 prompt tokens.
+
+Requests on another prefix during a bake, one at a time, temperature 0: 144 of 144
+identical to idle in this run and 192 of 192 in six earlier ones, with the server's
+device calls (drafter passes, verifies, captured graphs) the same call for call. An
+earlier run of 48 had two differing answers; it did not reproduce and its cause is
+not known. Two at a time, a near-tie request can differ between two idle runs too,
+which is batch composition and not the bake. Throughput during a bake at the default
+share: 2.29 -> 1.84 requests a second one at a time, 3.50 -> 3.21 two at a time; the
+bake then takes about twice as long.
+
+Not done or not shown: the layers below the lowest LoRA layer are still re-run every
+pass (keeping their output for the run would cut a pass by about ten times, an
+estimate); examples are one a pass; with a quantised KV cache and a recurrent mixer
+the pass after a reused prefix differs measurably from the whole pass on the tiny
+fixture (loss 3e-2), as serving's own reuse does; peers were tested as three servers
+in one process on the tiny fixture, not across machines; auto mode was tested on the
+tiny fixture only.
 
 ## Reproducing the groundwork
 

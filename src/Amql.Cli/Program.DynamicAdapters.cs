@@ -64,9 +64,11 @@ internal static partial class Program
             Rank = IntOption(args, "--rank", 8),
             Alpha = DoubleOption(args, "--alpha", 16),
             LearningRate = DoubleOption(args, "--lr", 2e-3),
-            Steps = IntOption(args, "--steps", 60),
+            Steps = IntOption(args, "--steps", 120),
             BatchSize = IntOption(args, "--batch", 0),
-            EvalEvery = IntOption(args, "--eval-every", 20),
+            EvalEvery = IntOption(args, "--eval-every", 10),
+            StopMargin = DoubleOption(args, "--stop-margin", 0.03),
+            EarlyStop = !HasOption(args, "--no-early-stop"),
             GradChecks = IntOption(args, "--grad-checks", 0),
             Seed = IntOption(args, "--seed", 1234),
             Device = HasOption(args, "--device"),
@@ -142,6 +144,11 @@ internal static partial class Program
         Number("--eval-every", "eval_every", true);
         Number("--min-pass", "min_pass", false);
         Number("--min-tail", "min_tail", false);
+        Number("--stop-margin", "stop_margin", false);
+        if (HasOption(args, "--no-early-stop"))
+        {
+            body["early_stop"] = false;
+        }
         if (HasOption(args, "--force"))
         {
             body["force"] = true;

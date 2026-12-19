@@ -108,15 +108,95 @@ public static partial class LoraTrainer
         }
 
         // The factors as they are now: a step, a spike's undo, a gradient check and the best's restore all write
-        // them in place on the host. A few hundred KiB at most, written before every pass.
-        private void Sync() => _engine.UpdateLora(_lora!, DeviceTargets(_loras));
-
-        private LoraPassResult Pass(LoraExample e, double weight, bool grad) => Turn(() =>
+        // them in place on the host. A few hundred KiB at most; written to the device only when they changed since.
+        private float[] Factors()
         {
-            Sync();
-            _engine.Reset(_seq!);
-            return _engine.LoraPass(_seq!, _work!, Tokens(e), e.Prompt.Length - 1, e.Completion, weight, grad);
-        });
+            var all = new float[_loras.Sum(l => l.A.Length + l.B.Length)];
+            int at = 0;
+            foreach (var l in _loras)
+            {
+                l.A.CopyTo(all, at);
+                at += l.A.Length;
+                l.B.CopyTo(all, at);
+                at += l.B.Length;
+            }
+            return all;
+        }
+
+        private void Sync(float[] now)
+        {
+            if (_uploaded is not null && _uploaded.AsSpan().SequenceEqual(now))
+                return;
+            _engine.UpdateLora(_lora!, DeviceTargets(_loras));
+            _uploaded = now;
+        }
+
+        // ── The shared prefix ──
+        //
+        // The examples about to be read (Share) may begin with the same tokens: the system prompt and tools of one
+        // static prefix, say. That prefix is read once on the trainer's sequence, in a turn of its own, with the
+        // factors as they are, and marked (GpuEngine.Mark: the recurrent state copied aside; the KV rows before the
+        // mark stay as they are while the sequence runs past it). Each sharer's pass is then a rewind to the mark
+        // and a capturing pass over its remainder only, which reads the prefix's KV rows as the whole pass would
+        // have written them. The KV of every layer above the lowest LoRA layer depends on the factors, so the prefix
+        // is read again whenever they change (each step, a gradient check's probes): never reused across factors.
+        // A rewind costs the recurrent state's copy; a fork of a prefix sequence would cost the prefix's KV copy and
+        // a sequence per example, so the mark is the cheaper of the two.
+        private int[]? _share;          // the prefix the examples being read share, or null
+        private int[]? _marked;         // the prefix the sequence holds at its mark, or null
+        private float[]? _markedWith;   // the factors that prefix was read with
+        private float[]? _uploaded;     // the factors on the device
+
+        public override int[] Share(IReadOnlyList<LoraExample> examples)
+        {
+            _share = _engine.BatchRefusal is null ? SharedPrefix(examples, _options.SharedPrefixMin) : null;
+            var all = Enumerable.Range(0, examples.Count);
+            return _share is { } s
+                ? all.Where(i => SharesPrefix(examples[i].Prompt, s)).Concat(all.Where(i => !SharesPrefix(examples[i].Prompt, s))).ToArray()
+                : all.ToArray();
+        }
+
+        // The tokens of the shared prefix the prompt begins with (read and marked with the factors as they are now,
+        // if the sequence does not hold it already), or 0 to read the prompt whole.
+        private int Prefix(int[] prompt, float[] now)
+        {
+            if (_share is not { } s || !SharesPrefix(prompt, s))
+                return 0;
+            if (_marked is null || !_marked.AsSpan().SequenceEqual(s) || !_markedWith.AsSpan().SequenceEqual(now))
+            {
+                _marked = null;
+                Turn(() =>
+                {
+                    Sync(now);
+                    _engine.Reset(_seq!);
+                    _engine.Prefill(_seq!, s);
+                    _engine.Mark(_seq!);
+                    return 0;
+                });
+                (_marked, _markedWith) = (s, now);
+                PrefixReads++;
+            }
+            SharedTokens += s.Length;
+            return s.Length;
+        }
+
+        private LoraPassResult Pass(LoraExample e, double weight, bool grad)
+        {
+            var now = Factors();
+            int p = Prefix(e.Prompt, now);
+            return Turn(() =>
+            {
+                Sync(now);
+                if (p > 0)
+                {
+                    _engine.Rewind(_seq!);
+                    return _engine.LoraPass(_seq!, _work!, Tokens(e).AsSpan(p), e.Prompt.Length - 1 - p, e.Completion, weight, grad);
+                }
+                _marked = null;
+                _engine.Reset(_seq!);
+                return _engine.LoraPass(_seq!, _work!, Tokens(e), e.Prompt.Length - 1, e.Completion, weight, grad);
+            });
+        }
 
         public override void Prepare(IReadOnlyList<LoraExample> train, IReadOnlyList<LoraExample> eval, Action<object> log, System.Diagnostics.Stopwatch sw) =>
             log(new { kind = "prefix", layers = 0, examples = train.Count + eval.Count, seconds = sw.Elapsed.TotalSeconds });
@@ -151,24 +231,25 @@ public static partial class LoraTrainer
 
         public override List<LoraEvalCase> Evaluate(IReadOnlyList<LoraExample> examples, bool evalSet, bool decodeMisses)
         {
-            var cases = new List<LoraEvalCase>(examples.Count);
-            foreach (var e in examples)
+            var cases = new LoraEvalCase[examples.Count];
+            foreach (int i in Share(examples))
             {
+                var e = examples[i];
                 var result = Pass(e, 1.0, false);
                 Evaluations++;
                 double loss = result.Loss / e.Completion.Length;
                 if (!_options.Decode)
                 {
-                    cases.Add(new LoraEvalCase(e.Id, false, loss, 0, []));   // the loss alone, as managed mode reports it
+                    cases[i] = new LoraEvalCase(e.Id, false, loss, 0, []);   // the loss alone, as managed mode reports it
                     continue;
                 }
                 int firstWrong = result.FirstWrong(e.Completion);
                 var output = firstWrong < 0 ? e.Completion.ToArray()
                     : decodeMisses && _options.DecodeMisses ? Greedy(e.Prompt, e.Completion.Length + _options.ExtraDecodeTokens, _options.StopTokens)
                     : [];
-                cases.Add(new LoraEvalCase(e.Id, firstWrong < 0, loss, firstWrong, output));
+                cases[i] = new LoraEvalCase(e.Id, firstWrong < 0, loss, firstWrong, output);
             }
-            return cases;
+            return cases.ToList();
         }
 
         public override bool DecodesMissesLater => true;
@@ -187,9 +268,18 @@ public static partial class LoraTrainer
         {
             Decodes++;
             var output = new List<int>(max);
+            // From the shared prefix's mark where the prompt begins with it: the decode's prefill reads the rest.
+            var now = Factors();
+            int p = Prefix(prompt, now);
             var logits = Turn(() =>
             {
-                Sync();
+                Sync(now);
+                if (p > 0)
+                {
+                    _engine.Rewind(_seq!);
+                    return _engine.Prefill(_seq!, prompt.AsSpan(p));
+                }
+                _marked = null;
                 _engine.Reset(_seq!);
                 return _engine.Prefill(_seq!, prompt);
             });

@@ -669,4 +669,422 @@ public sealed class LoraDeviceGradTests : IDisposable
         // The kept evaluation's misses decoded with the kept factors: each output starts where its argmax said.
         Assert.All(report.EvalAfter.Where(c => !c.Exact), c => Assert.NotEmpty(c.Output));
     }
+
+    // ── 6. a prefix the examples share, read once ─────────────────────
+
+    /// <summary>Examples that begin with the same <paramref name="shared"/> tokens (a static prefix's system prompt and
+    /// tools, say), then ten of their own and four to say: every token under 120 for the smaller fixture's vocabulary.</summary>
+    private static List<LoraExample> LongExamples(string id, int count, int offset, int shared = 200)
+    {
+        var head = Enumerable.Range(0, shared).Select(i => 3 + (i * 37 + i / 7) % 110).ToArray();
+        return Enumerable.Range(0, count).Select(i =>
+        {
+            int k = i + offset;
+            int[] tail = [17 + k % 7, 5, 33 + k % 5, 60, 8 + k % 11, 3, 11 + k % 3, 29, 47, 71];
+            return new LoraExample($"{id}{i}", head.Concat(tail).ToArray(), [90, 101 - k % 3, 90, 44]);
+        }).ToList();
+    }
+
+    /// <summary>An engine of its own with the LoRAs beside its weights on one training sequence, the KV cache in
+    /// <paramref name="kv"/> (null: the engine's default), the prompt's rows at f32 where asked.</summary>
+    private sealed class Bench : IDisposable
+    {
+        public required GpuEngine Engine;
+        public required DeviceLora Lora;
+        public required GpuSequence Seq;
+        public required LoraTraining Work;
+        public required List<LoraLayer> Loras;
+
+        public void Dispose()
+        {
+            Engine.SetLora(Seq, null);
+            Engine.Release(Seq);
+            Engine.EndLoraTraining(Work);
+            Engine.FreeLora(Lora);
+            Engine.Dispose();
+        }
+    }
+
+    private Bench OpenBench(Model m, List<LoraLayer> loras, string? kv, bool exactPrefill)
+    {
+        if (kv is null)
+            AskedKvField.SetValue(null, null);
+        else
+            GpuEngine.RequestedKvFormat = kv;
+        var engine = GpuEngine.TryCreate(m.Plan, new WeightLoader(m.Store, null), out var why) ?? throw new InvalidOperationException(why);
+        engine.ExactPrefill = exactPrefill;
+        var lora = engine.LoadLora("bench", LoraTrainer.DeviceTargets(loras));
+        var seq = engine.NewSequence();
+        engine.SetLora(seq, lora);
+        return new Bench { Engine = engine, Lora = lora, Seq = seq, Work = engine.BeginLoraTraining(lora), Loras = loras };
+    }
+
+    private static (LoraPassResult Pass, Dictionary<int, (float[] A, float[] B)> Grads) Read(Bench b, LoraPassResult pass)
+    {
+        var grads = b.Engine.ReadLoraGrads(b.Work);
+        b.Engine.ClearLoraGrads(b.Work);
+        return (pass, grads);
+    }
+
+    /// <summary>
+    /// A shared prefix read once and marked, each example's remainder read from a rewind to the mark, against each
+    /// example read whole: the losses, each row's argmax and dA, dB per example. With f32 KV and f32 prompt rows the two
+    /// differ by rounding only. At lower precision what differs is how the rows are chunked (one prefill or two: a
+    /// recurrent mixer's chunked scan splits at the mark, and rows after the mark read the prefix's KV as stored), so
+    /// both are also measured against the exact pass (f32, read whole), and the shared pass must be no further from
+    /// it than the whole pass at the same precision is, give or take that much again. Also the cost: whole, shared,
+    /// and shared by forking a prefix sequence instead of rewinding (a fork copies the prefix's KV).
+    /// </summary>
+    [Theory]
+    [InlineData("shared", 200)]
+    [InlineData("dense", 200)]
+    [InlineData("dense", 2000)]
+    public void Passes_After_A_Shared_Prefix_Equal_Whole_Passes(string kind, int sharedTokens)
+    {
+        if (!Gpu())
+            return;
+        using var m = Open(kind);
+        var examples = LongExamples("s", 8, 0, sharedTokens);
+        var prefix = LoraTrainer.SharedPrefix(examples, 64)!;
+        Assert.Equal(sharedTokens, prefix.Length);
+        Assert.All(examples, e => Assert.True(LoraTrainer.SharesPrefix(e.Prompt, prefix)));
+        List<(LoraPassResult Pass, Dictionary<int, (float[] A, float[] B)> Grads)>? exact = null;
+        (double Loss, double Grad, int ArgMax) Diff(List<(LoraPassResult Pass, Dictionary<int, (float[] A, float[] B)> Grads)> x,
+            List<(LoraPassResult Pass, Dictionary<int, (float[] A, float[] B)> Grads)> y)
+        {
+            double loss = 0, grad = 0;
+            int same = 0;
+            for (int i = 0; i < x.Count; i++)
+            {
+                loss = Math.Max(loss, Math.Abs(x[i].Pass.Loss - y[i].Pass.Loss) / Math.Abs(y[i].Pass.Loss));
+                same += x[i].Pass.ArgMax.Zip(y[i].Pass.ArgMax).Count(p => p.First == p.Second);
+                foreach (var (layer, g) in y[i].Grads)
+                    grad = Math.Max(grad, Math.Max(RelErr(x[i].Grads[layer].A, g.A), RelErr(x[i].Grads[layer].B, g.B)));
+            }
+            return (loss, grad, same);
+        }
+        // f32 prompt rows and KV first: the reference for the rest.
+        foreach (var (kv, exactPrefill) in new (string?, bool)[] { ("f32", true), ("f32", false), (null, false), ("nvfp4", false) })
+        {
+            string name = $"{kind} kv={kv ?? "default"}{(exactPrefill ? " exact prefill" : "")}";
+            var loras = Loras(m, [1, m.Last], seed: 5, bSize: 0.05);
+            Bench b;
+            try
+            {
+                b = OpenBench(m, loras, kv, exactPrefill);
+            }
+            catch (Exception e) when (kv == "nvfp4")
+            {
+                _out.WriteLine($"{name}: no engine ({e.Message})");
+                continue;
+            }
+            using (b)
+            {
+                var whole = examples.Select(e =>
+                {
+                    b.Engine.Reset(b.Seq);
+                    return Read(b, b.Engine.LoraPass(b.Seq, b.Work, LoraTrainer.Tokens(e), e.Prompt.Length - 1, e.Completion, 1.0, true));
+                }).ToList();
+                b.Engine.Reset(b.Seq);
+                b.Engine.Prefill(b.Seq, prefix);
+                b.Engine.Mark(b.Seq);
+                var shared = examples.Select(e =>
+                {
+                    b.Engine.Rewind(b.Seq);
+                    return Read(b, b.Engine.LoraPass(b.Seq, b.Work, LoraTrainer.Tokens(e).AsSpan(prefix.Length), e.Prompt.Length - 1 - prefix.Length,
+                        e.Completion, 1.0, true));
+                }).ToList();
+                int rows = examples.Sum(e => e.Completion.Length);
+                exact ??= whole;
+                var (lossErr, gradErr, argmaxSame) = Diff(shared, whole);
+                var wholeOff = Diff(whole, exact);
+                var sharedOff = Diff(shared, exact);
+
+                // The cost of a step's passes (gradients kept on the device), warm, best of three.
+                double Time(Action run)
+                {
+                    run();
+                    double best = double.MaxValue;
+                    for (int r = 0; r < 3; r++)
+                    {
+                        var t = System.Diagnostics.Stopwatch.StartNew();
+                        run();
+                        best = Math.Min(best, t.Elapsed.TotalMilliseconds);
+                    }
+                    b.Engine.ClearLoraGrads(b.Work);
+                    return best;
+                }
+                double wholeMs = Time(() =>
+                {
+                    foreach (var e in examples)
+                    {
+                        b.Engine.Reset(b.Seq);
+                        b.Engine.LoraPass(b.Seq, b.Work, LoraTrainer.Tokens(e), e.Prompt.Length - 1, e.Completion, 1.0, true);
+                    }
+                });
+                double rewindMs = Time(() =>
+                {
+                    b.Engine.Reset(b.Seq);
+                    b.Engine.Prefill(b.Seq, prefix);
+                    b.Engine.Mark(b.Seq);
+                    foreach (var e in examples)
+                    {
+                        b.Engine.Rewind(b.Seq);
+                        b.Engine.LoraPass(b.Seq, b.Work, LoraTrainer.Tokens(e).AsSpan(prefix.Length), e.Prompt.Length - 1 - prefix.Length, e.Completion, 1.0, true);
+                    }
+                });
+                double forkMs = Time(() =>
+                {
+                    b.Engine.Reset(b.Seq);
+                    b.Engine.Prefill(b.Seq, prefix);
+                    foreach (var e in examples)
+                    {
+                        var fork = b.Engine.Fork(b.Seq);
+                        try
+                        {
+                            b.Engine.LoraPass(fork, b.Work, LoraTrainer.Tokens(e).AsSpan(prefix.Length), e.Prompt.Length - 1 - prefix.Length, e.Completion, 1.0, true);
+                        }
+                        finally
+                        {
+                            b.Engine.Release(fork);
+                        }
+                    }
+                });
+                _out.WriteLine($"{name}: shared vs whole: loss rel diff max {lossErr:E2}, dA/dB rel L2 max {gradErr:E2}, argmax same {argmaxSame}/{rows}; " +
+                               $"vs the exact pass: whole {wholeOff.Loss:E2} / {wholeOff.Grad:E2} ({wholeOff.ArgMax}/{rows}), " +
+                               $"shared {sharedOff.Loss:E2} / {sharedOff.Grad:E2} ({sharedOff.ArgMax}/{rows})");
+                _out.WriteLine($"{name}: " +
+                               $"8 passes of {examples[0].Prompt.Length + 3} tokens: whole {wholeMs:F2} ms, prefix + rewinds {rewindMs:F2} ms, prefix + forks {forkMs:F2} ms");
+                if (exactPrefill)
+                {
+                    // Rounding: measured 2.6e-7 / 2.9e-6 after 200 shared tokens, 1.2e-6 / 8.3e-6 after 2000.
+                    Assert.True(lossErr <= 1e-5 && gradErr <= 1e-4, $"{name}: {lossErr:E2} / {gradErr:E2}");
+                    Assert.Equal(rows, argmaxSame);
+                }
+                else
+                {
+                    // At BF16 prompt rows both are as far off as each other (shared fixture: loss 2.8e-2, gradient 0.53).
+                    // With NVFP4 KV the rows after the mark read the prefix's KV as stored, at four bits, as serving
+                    // reads a reused prefix; measured 6.7e-2 against the whole pass's 3.5e-2 in the loss (the gradient
+                    // 0.74 either way), so the bound is 2.5 times the whole pass's own distance.
+                    Assert.True(sharedOff.Loss <= 2.5 * wholeOff.Loss + 1e-5, $"{name}: loss {sharedOff.Loss:E2} off the exact pass, whole {wholeOff.Loss:E2}");
+                    Assert.True(sharedOff.Grad <= 2.5 * wholeOff.Grad + 1e-4, $"{name}: gradient {sharedOff.Grad:E2} off the exact pass, whole {wholeOff.Grad:E2}");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void The_shared_prefix_is_the_one_that_saves_the_most_tokens()
+    {
+        LoraExample E(string id, params int[] prompt) => new(id, prompt, [1]);
+        // Three share [1..6]; two of them also share [1..8]: 2 x 6 saved beats 1 x 8.
+        var three = new[] { E("a", 1, 2, 3, 4, 5, 6, 7, 8, 9), E("b", 1, 2, 3, 4, 5, 6, 7, 8, 10), E("c", 1, 2, 3, 4, 5, 6, 0, 0, 0), E("d", 9, 9, 9) };
+        Assert.Equal([1, 2, 3, 4, 5, 6], LoraTrainer.SharedPrefix(three, 1));
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], LoraTrainer.SharedPrefix(three, 7));   // the two, when the three's is shorter than asked
+        Assert.Null(LoraTrainer.SharedPrefix(three, 9));
+        // The row a completion's first target is read at stays in each example's own pass.
+        var whole = new[] { E("a", 1, 2, 3, 4), E("b", 1, 2, 3, 4) };
+        Assert.Equal([1, 2, 3], LoraTrainer.SharedPrefix(whole, 1));
+        Assert.False(LoraTrainer.SharesPrefix([1, 2, 3], [1, 2, 3]));
+        Assert.True(LoraTrainer.SharesPrefix([1, 2, 3, 4], [1, 2, 3]));
+        Assert.Null(LoraTrainer.SharedPrefix([E("a", 1, 2, 3, 4)], 1));   // one example shares with nobody
+        Assert.Null(LoraTrainer.SharedPrefix(three, int.MaxValue));
+        Assert.Equal(200, LoraTrainer.SharedPrefix(LongExamples("x", 8, 0), 64)!.Length);
+    }
+
+    /// <summary>
+    /// A run that reads the shared prefix once per step and per evaluation trains as the run that reads every example
+    /// whole: the same step losses within the rounding of chunking (f32 KV) and as measured otherwise; the prefix is
+    /// read again whenever the factors change (a lower LoRA layer changes the prefix's KV above it, so a stale prefix
+    /// would show in the losses); on a lent engine the owner's steps between the trainer's turns leave the trainer's
+    /// marked sequence as it was (the same losses, bit for bit, as with no owner) and the owner's as it was.
+    /// </summary>
+    [Theory]
+    [InlineData("shared")]
+    [InlineData("dense")]
+    public void A_Run_Reading_The_Shared_Prefix_Once_Trains_As_One_Reading_Every_Example_Whole(string kind)
+    {
+        if (!Gpu())
+            return;
+        using var m = Open(kind);
+        var train = LongExamples("t", 8, 0);
+        var eval = LongExamples("e", 8, 3);
+        var options = new LoraTrainOptions
+        {
+            Steps = 6, Rank = 4, LearningRate = 2e-2, GradChecks = 0, EvalEvery = 3, TargetLoss = 0, Layers = [1, m.Last], Seed = 17,
+            ExtraDecodeTokens = 0, KeepBest = false,
+        };
+        // The exact run (f32 prompt rows and KV, every example whole) is the reference for the run at the trainer's precision.
+        double[]? exactSteps = null, exactEval = null;
+        static double Off(IEnumerable<double> x, IEnumerable<double> y) => x.Zip(y).Max(p => Math.Abs(p.First - p.Second) / Math.Abs(p.Second));
+        foreach (var (kv, exactPrefill) in new (string?, bool)[] { ("f32", true), (null, false) })
+        {
+            string name = $"{kind} kv={kv ?? "default"}";
+            if (kv is null)
+                AskedKvField.SetValue(null, null);
+            else
+                GpuEngine.RequestedKvFormat = kv;
+            using var engine = GpuEngine.TryCreate(m.Plan, new WeightLoader(m.Store, null), out var why) ?? throw new InvalidOperationException(why);
+            engine.ExactPrefill = exactPrefill;
+            (LoraTrainReport Report, List<JsonElement> Log, double Seconds) Run(LoraTrainOptions o, Action? between = null)
+            {
+                var lease = new LoraEngineLease(engine, m.Plan, work =>
+                {
+                    work();
+                    between?.Invoke();
+                });
+                var t = System.Diagnostics.Stopwatch.StartNew();
+                var (report, log) = TrainLent(lease, o, train, eval);
+                return (report, log, t.Elapsed.TotalSeconds);
+            }
+            static double[] StepLosses(List<JsonElement> log) =>
+                log.Where(e => e.GetProperty("kind").GetString() == "step").Select(e => e.GetProperty("loss").GetDouble()).ToArray();
+            static double StepSeconds(List<JsonElement> log) =>
+                log.Where(e => e.GetProperty("kind").GetString() == "step").Average(e => e.GetProperty("seconds").GetDouble());
+            static JsonElement Counts(List<JsonElement> log) => log.Single(e => e.GetProperty("kind").GetString() == "evaluations");
+
+            var unshared = Run(options with { SharedPrefixMin = int.MaxValue });
+            var shared = Run(options);
+            var a = StepLosses(unshared.Log);
+            var s = StepLosses(shared.Log);
+            double worst = Off(s, a);
+            var evalA = unshared.Report.EvalAfter.Select(c => c.Loss).ToArray();
+            var evalS = shared.Report.EvalAfter.Select(c => c.Loss).ToArray();
+            double evalWorst = Off(evalS, evalA);
+            exactSteps ??= a;
+            exactEval ??= evalA;
+            int evaluations = 3;   // at 0, 3 and 6
+            double EvalSeconds((LoraTrainReport, List<JsonElement> Log, double Seconds) r) =>
+                (r.Seconds - StepSeconds(r.Log) * options.Steps) / evaluations;
+            var counts = Counts(shared.Log);
+            _out.WriteLine($"{name}: step losses unshared [{string.Join(", ", a.Select(x => x.ToString("F6")))}]");
+            _out.WriteLine($"{name}: step losses shared   [{string.Join(", ", s.Select(x => x.ToString("F6")))}]; worst rel diff {worst:E2}, final eval losses {evalWorst:E2}");
+            _out.WriteLine($"{name}: step {StepSeconds(unshared.Log) * 1000:F1} -> {StepSeconds(shared.Log) * 1000:F1} ms, " +
+                           $"evaluation (16 cases) {EvalSeconds(unshared) * 1000:F1} -> {EvalSeconds(shared) * 1000:F1} ms, run {unshared.Seconds:F2} -> {shared.Seconds:F2} s; " +
+                           $"prefix reads {counts.GetProperty("prefixReads").GetInt64()}, shared tokens {counts.GetProperty("sharedTokens").GetInt64()}");
+            Assert.Equal(0, Counts(unshared.Log).GetProperty("prefixReads").GetInt64());
+            // Once for each set of factors read: the train and eval sets share the one prefix, an evaluation reads
+            // the factors the next step's passes read, and a decode's prefill starts at the mark too: steps + 1.
+            Assert.Equal(options.Steps + 1, counts.GetProperty("prefixReads").GetInt64());
+            if (exactPrefill)
+            {
+                // Rounding: measured up to 1.1e-7 (steps) and 1.1e-6 (evaluation).
+                Assert.True(worst <= 1e-5, $"{name}: step losses differ by {worst:E2}");
+                Assert.True(evalWorst <= 1e-5, $"{name}: evaluation losses differ by {evalWorst:E2}");
+            }
+            else
+            {
+                // At BF16 prompt rows each run is its own rounding of the exact run: sharing must not put it further off.
+                double stepsOff = Off(a, exactSteps), sharedStepsOff = Off(s, exactSteps);
+                double evalOff = Off(evalA, exactEval), sharedEvalOff = Off(evalS, exactEval);
+                _out.WriteLine($"{name}: off the exact run: steps unshared {stepsOff:E2}, shared {sharedStepsOff:E2}; final eval losses unshared {evalOff:E2}, shared {sharedEvalOff:E2}");
+                Assert.True(sharedStepsOff <= 2 * stepsOff + 1e-5, $"{name}: step losses {sharedStepsOff:E2} off the exact run, unshared {stepsOff:E2}");
+                Assert.True(sharedEvalOff <= 2 * evalOff + 1e-5, $"{name}: evaluation losses {sharedEvalOff:E2} off the exact run, unshared {evalOff:E2}");
+            }
+
+            // Lent, the owner stepping between every two of the trainer's turns: the owner's steps as with no trainer,
+            // and the trainer's run bit for bit the run with no owner.
+            int[] ownerPrompt = [7, 21, 40, 61, 9, 4, 12];
+            var owner = new Owner(engine, ownerPrompt);
+            owner.Start();
+            for (int i = 0; i < 60; i++)
+                owner.Step();
+            var reference = owner.Logits.ToList();
+            owner.Start();
+            var lent = Run(options, () =>
+            {
+                if (owner.Logits.Count < reference.Count)
+                    owner.Step();
+            });
+            while (owner.Logits.Count < reference.Count)
+                owner.Step();
+            for (int i = 0; i < reference.Count; i++)
+                Assert.True(reference[i].AsSpan().SequenceEqual(owner.Logits[i]), $"{name}: the owner's step {i} differs with the trainer in between");
+            Assert.Equal(s, StepLosses(lent.Log));
+            Assert.Equal(shared.Report.EvalAfter.Select(c => c.Loss), lent.Report.EvalAfter.Select(c => c.Loss));
+            owner.Release();
+        }
+    }
+
+    /// <summary>
+    /// StopWhen ends the run at the first evaluation it is true at and keeps that evaluation (not an earlier best);
+    /// a miss it decodes is decoded once, with the factors that evaluation read, and the report keeps it; with
+    /// TrainView 0 no training example is evaluated and the final loss is the stopping step's. Never true, the run goes
+    /// to its last step and KeepBest returns the best as before.
+    /// </summary>
+    [Theory]
+    [InlineData("shared")]
+    [InlineData("dense")]
+    public void StopWhen_Ends_The_Run_At_The_First_Evaluation_It_Holds_At(string kind)
+    {
+        if (!Gpu())
+            return;
+        using var m = Open(kind);
+        AskedKvField.SetValue(null, null);
+        var eval = Examples("e", 3, 3);
+        List<LoraExample> own;
+        using (var bare = OpenPair(m, Loras(m, [m.Last], seed: 1, bSize: 0), exact: false))
+            own = eval.Select(e => new LoraExample("own:" + e.Id, e.Prompt, Greedy(bare, e.Prompt, 6))).ToList();
+        var memo = new LoraExample("memo", [5, 17, 33, 60, 8, 3, 11, 29, 47, 71], [90, 44, 101, 12, 90, 71]);
+        var asked = new List<int>();
+        int[]? decodedOnce = null, decodedAgain = null;
+        int missAt = -1;
+        var options = new LoraTrainOptions
+        {
+            Steps = 30, Rank = 4, LearningRate = 5e-2, GradChecks = 0, EvalEvery = 5, TargetLoss = 0, Layers = [m.Last], Seed = 21,
+            KeepBest = true, ExtraDecodeTokens = 0, DeviceForward = true, TrainView = 0,
+            StopWhen = check =>
+            {
+                asked.Add(check.Step);
+                if (check.Step < 10)
+                    return false;
+                missAt = check.Cases.ToList().FindIndex(c => !c.Exact);
+                if (missAt >= 0)
+                {
+                    decodedOnce = check.Output(missAt);
+                    decodedAgain = check.Output(missAt);
+                }
+                check.Reason = "step ten";
+                return true;
+            },
+        };
+        var log = new List<JsonElement>();
+        var report = LoraTrainer.Train(m.Container, m.Component, [memo], own, options, entry => log.Add(JsonSerializer.SerializeToElement(entry, LogJson)));
+        var counts = log.Single(e => e.GetProperty("kind").GetString() == "evaluations");
+        var evalAt = log.Where(e => e.GetProperty("kind").GetString() == "eval" && e.GetProperty("set").GetString() == "eval")
+            .ToDictionary(e => e.GetProperty("step").GetInt32(), e => e.GetProperty("loss").GetDouble());
+        var stepLoss = log.Where(e => e.GetProperty("kind").GetString() == "step").ToDictionary(e => e.GetProperty("step").GetInt32(), e => e.GetProperty("loss").GetDouble());
+        _out.WriteLine($"{kind}: asked at [{string.Join(", ", asked)}], stopped at {report.StepsRun} ({report.StopReason}); eval losses " +
+                       $"{string.Join(", ", evalAt.Select(p => $"{p.Key}: {p.Value:F4}"))}; miss {missAt}, decodes {counts.GetProperty("decodes").GetInt32()}");
+        Assert.Equal([5, 10], asked);
+        Assert.Equal(10, report.StepsRun);
+        Assert.Equal("step ten", report.StopReason);
+        Assert.Single(log, e => e.GetProperty("kind").GetString() == "stop" && e.GetProperty("step").GetInt32() == 10);
+        Assert.DoesNotContain(log, e => e.GetProperty("kind").GetString() == "best");
+        Assert.Empty(report.TrainBefore);
+        Assert.Empty(report.TrainAfter);
+        Assert.Equal(stepLoss[10], report.FinalLoss);
+        Assert.Equal(evalAt[10], report.EvalAfter.Average(c => c.Loss), 12);
+        using (var q = OpenPair(m, report.Layers.ToList(), exact: false))
+            Assert.Equal(evalAt[10], own.Average(e => DevicePass(q, e, false).Loss / e.Completion.Length), 9);   // the step-10 factors, kept
+        int misses = report.EvalBefore.Concat(report.EvalAfter).Count(c => !c.Exact);
+        Assert.Equal(misses, counts.GetProperty("decodes").GetInt32());   // each miss decoded once, the check's reused
+        if (missAt >= 0)
+        {
+            Assert.Equal(decodedOnce, decodedAgain);
+            Assert.Equal(decodedOnce, report.EvalAfter[missAt].Output);
+        }
+
+        // Never true: every evaluation asked, the run goes on to its last step, and KeepBest returns its best.
+        asked.Clear();
+        log.Clear();
+        report = LoraTrainer.Train(m.Container, m.Component, [memo], own, options with { StopWhen = check => { asked.Add(check.Step); return false; } },
+            entry => log.Add(JsonSerializer.SerializeToElement(entry, LogJson)));
+        _out.WriteLine($"{kind}: never: asked at [{string.Join(", ", asked)}], {report.StepsRun} steps");
+        Assert.Equal([5, 10, 15, 20, 25, 30], asked);
+        Assert.Equal(options.Steps, report.StepsRun);
+        Assert.Null(report.StopReason);
+        Assert.Single(log, e => e.GetProperty("kind").GetString() == "best");
+    }
 }
