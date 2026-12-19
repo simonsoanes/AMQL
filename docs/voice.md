@@ -309,3 +309,27 @@ Deployed at 50ff710 on dgx-01 and dgx-02 (Simon's go-ahead): `asr-0.6b` and `tts
 - Speech in cori, "Please remind me to call the dentist tomorrow morning at nine." (wav): first byte 0.26 s (dgx-01) and 0.29 s (dgx-02), whole 4–5 s clip in 1.7 s and 2.0 s. The recogniser on the same node gives the sentence back word for word, in 0.16 s.
 - Realtime session on dgx-01 with Qwen4 as the chat model, `asr-0.6b` and `tts-0.6b` with cori (client commits; the question "What is the capital of France, and what river runs through it?" spoken in cori at 24 kHz): heard in 0.17 s, first reply text 222 ms and first reply audio 533 ms from the reply's start, 0.71 s from the commit at the client (through an SSH tunnel). Reply: "The capital of France is Paris, and the Seine River runs through it." (5.0 s of audio; transcribed back word for word).
 - Speed after 4c8484d (code heads on the device, the depth sequence reset in place, top-k by selection), deployed at 929000e: a 15.5–16.6 s weather paragraph in cori takes 4.8–5.3 s on either node (3.2x real time, about 25 ms a frame), against 6.1–7.0 s (about 33 ms a frame, 2.4x) at 50ff710; first audio 0.12–0.20 s either way. On the 5090, 10.4 s of speech: 2.31 s -> 1.70 s. What is left per frame is mostly the 14 one-row feeds of the depth decoder through the uncaptured prompt path (about 7.5 ms on the 5090); a captured row step is the next gain.
+
+### Pace, speed and time per sentence (2026-12-19)
+
+Measured on ten conversational sentences (5 to 21 words), voice cori, words per minute over the speech from first to last sound, and the same with pauses of 150 ms or more left out ("articulation"):
+
+| | wpm | articulation wpm | Notes |
+|---|---|---|---|
+| `tts-0.6b`, cori clone, speed 1 | 186-190 | 198-204 | the recogniser reads every sentence back |
+| Piper `en_GB-cori-medium` (length scale 1) | 244 | 263 | the recogniser misreads 4 of 10 ("Seoul's" for "sales") |
+| real cori, 8 audiobook clips (different text) | 140 | 183 | 24% of the time is pauses |
+
+So the clone speaks at about the real speaker's rate and about 24% slower than the Piper voice. `speed` (0.25 to 4) runs the samples through a pitch-keeping time-stretch (WSOLA, 30 ms frames); measured: 190 wpm at 1.0, 197 at 1.05, 211 at 1.1, 219 at 1.15, 224 at 1.2, 242 at 1.3, and the recogniser reads every word at each. A voice carries its own default (`voice.json` `speed`; `PATCH /amql/voices/{name}` with `{"speed": 1.15}`), used when a request or a realtime session names none (`session.audio.output.speed` is taken too).
+
+Time per sentence, `/v1/audio/speech` wav at the client, RTX 5090, warm (before: 929000e; after: f95dd9c, with each frame's one-row feeds as a captured step):
+
+| Sentence | before | after |
+|---|---|---|
+| 5 words (1.7-2.2 s of speech) | 0.33-0.39 s | 0.18-0.24 s |
+| 10-11 words (3.4-4.2 s) | 0.54-0.58 s | 0.36-0.41 s |
+| 20-21 words (5.8-7.8 s) | 1.08-1.19 s | 0.62-0.84 s |
+
+First audio 40-70 ms after. Piper takes 42-112 ms for the same sentences on the CPU. The CLI: 10.7 s of speech in 0.96 s (11x real time), from 1.70 s.
+
+**Beside a chat model.** On dgx-01 (at 929000e) the ten sentences took 13.3 s alone (3.4x real time), 14.0 s while Qwen4 decoded (3.3x), and 38.6 s while Qwen4 read 56K-token prompts (1.2x; 2.5-5 s a sentence). The speech model waited for the process-wide device gate, which the chat scheduler gives up between 4096-token prompt slices and took straight back. From 346ed1e speech and transcription wait as urgent: the scheduler stands aside while one waits, and for 5 s after reads prompts a chunk at a time. On the 5090 with Qwen3.5-4B reading 44K-token prompts: 4.2x before, 5.6x after (idle 5.2-6.1x in the same runs). While a sentence is said the chat model does not step (the gate is held for the sentence); not changed.
