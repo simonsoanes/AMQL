@@ -71,8 +71,10 @@ public sealed partial class ServerClient
     }
 
     /// <summary>Says <paramref name="text"/> through <c>/v1/audio/speech</c> as a streamed WAV, read to the end;
-    /// returns the WAV (its lengths filled in) and the seconds until the first audio came.</summary>
-    public async Task<(byte[] Wav, double FirstAudio)> SpeakAsync(string text, string model, string voice, CancellationToken cancel)
+    /// returns the WAV (its lengths filled in) and the seconds until the first audio came. With
+    /// <paramref name="onAudio"/>, it is handed the sample rate and each piece of 16-bit PCM as it arrives.</summary>
+    public async Task<(byte[] Wav, double FirstAudio)> SpeakAsync(string text, string model, string voice, CancellationToken cancel,
+        Action<int, byte[]>? onAudio = null)
     {
         var request = Request(HttpMethod.Post, "/v1/audio/speech");
         request.Content = new StringContent(new JsonObject { ["model"] = model, ["input"] = text, ["voice"] = voice, ["response_format"] = "wav" }.ToJsonString(),
@@ -87,7 +89,20 @@ public sealed partial class ServerClient
         double first = clock.Elapsed.TotalSeconds;
         using var stream = await response.Content.ReadAsStreamAsync(cancel);
         using var all = new MemoryStream();
-        await stream.CopyToAsync(all, cancel);
+        var buffer = new byte[16384];
+        int read;
+        while ((read = await stream.ReadAsync(buffer, cancel)) > 0)
+        {
+            long before = all.Length;
+            all.Write(buffer, 0, read);
+            // The first 44 bytes are the header (the rate at 24); the rest is PCM, handed on as it comes.
+            if (onAudio is not null && all.Length > 44)
+            {
+                int rate = BitConverter.ToInt32(all.GetBuffer(), 24);
+                long from = Math.Max(before, 44);
+                onAudio(rate, all.GetBuffer().AsSpan((int)from, (int)(all.Length - from)).ToArray());
+            }
+        }
         var wav = all.ToArray();
         if (wav.Length >= 44)
         {

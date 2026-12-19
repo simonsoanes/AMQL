@@ -92,21 +92,43 @@ public partial class PlaygroundPage
             return;
         }
         SpeakStatsText.Text = $"{model}: speaking…";
+        _speechPlayer?.Dispose();   // a reply still playing stops for the new one
+        _speechPlayer = null;
+        PcmPlayer? player = null;
         var clock = Stopwatch.StartNew();
         try
         {
-            var (wav, first) = await TargetClient().SpeakAsync(SpeakTextBox.Text, model, SpeakVoiceBox.Text.Trim(), CancellationToken.None);
+            // Played as it arrives: the server streams the audio while it is still saying the rest.
+            var (wav, first) = await TargetClient().SpeakAsync(SpeakTextBox.Text, model, SpeakVoiceBox.Text.Trim(), CancellationToken.None,
+                (rate, pcm) => Dispatcher.Invoke(() =>
+                {
+                    if (player is not null && !ReferenceEquals(_speechPlayer, player))
+                    {
+                        return;   // a newer reply took over the output
+                    }
+                    player ??= _speechPlayer = new PcmPlayer(rate);
+                    player.Write(pcm);
+                }));
             _lastSpeech = wav;
             double seconds = (wav.Length - 44) / 2.0 / BitConverter.ToInt32(wav, 24);
             SpeakStatsText.Text = $"{model}: {seconds:0.0} s of speech in {clock.Elapsed.TotalSeconds:0.00} s, first audio after {first:0.00} s";
-            using var player = new System.Media.SoundPlayer(new System.IO.MemoryStream(wav));
-            player.Play();
+            if (player is not null)
+            {
+                await player.DrainAsync();
+                if (ReferenceEquals(_speechPlayer, player))
+                {
+                    _speechPlayer = null;
+                    player.Dispose();
+                }
+            }
         }
         catch (Exception ex)
         {
             SpeakStatsText.Text = ex.Message;
         }
     }
+
+    private PcmPlayer? _speechPlayer;
 
     private void OnSaveSpeech(object sender, RoutedEventArgs e)
     {
