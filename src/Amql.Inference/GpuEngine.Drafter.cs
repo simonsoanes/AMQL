@@ -122,6 +122,13 @@ public sealed partial class GpuEngine
     /// segmented verify drops the passes every step) never pays for a capture.</summary>
     private void Pass(GpuSequence seq, int key, Action launch, bool onRepeat = false)
     {
+        // Outside any capture: a changed image list rebuilds its axis table here (it syncs and allocates,
+        // which a capture refuses: "rope axes failed", status -900, on a verify after the images changed),
+        // and the passes captured with the old table's address are not replayed.
+        if (PrepareRopeAxes(seq) && ReferenceEquals(_passesFor, seq))
+        {
+            DropPasses();
+        }
         if (NgramOnHost)
         {
             launch();   // the host reads n-gram rows mid-pass: nothing to capture
