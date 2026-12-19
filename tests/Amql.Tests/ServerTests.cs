@@ -186,6 +186,53 @@ public sealed class ServerTests : IClassFixture<ServerTests.Hosts>
         Assert.Equal(422, bad["code"]!.GetValue<int>());
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task FinalUsageReportsCacheAndTiming(bool chat, bool stream)
+    {
+        var request = JsonNode.Parse(chat
+            ? """{"messages":[{"role":"user","content":"hello"}],"max_tokens":5,"stream_options":{"include_usage":true}}"""
+            : """{"input":"hello","max_output_tokens":5}""")!.AsObject();
+        request["stream"] = stream;
+        request["model"] = "lm";
+        using var response = await _h.Client.PostAsync(chat ? "/v1/chat/completions" : "/v1/responses",
+            new StringContent(request.ToJsonString(), Encoding.UTF8, "application/json"));
+        string text = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, text);
+        var body = JsonNode.Parse(stream
+            ? text.Split('\n').Last(line => line.StartsWith("data: {"))[6..]
+            : text)!;
+        var usage = (stream && !chat ? body["response"]! : body)["usage"]!;
+        var metrics = usage["amql"]!.AsObject();
+        int cached = usage[chat ? "prompt_tokens_details" : "input_tokens_details"]!["cached_tokens"]!.GetValue<int>();
+        int read = usage[chat ? "prompt_tokens" : "input_tokens"]!.GetValue<int>() - cached;
+        Assert.Equal(read, metrics["prefilled_tokens"]!.GetValue<int>());
+        Assert.True(metrics.ContainsKey("ttft_ms"));
+        if (!stream)
+        {
+            Assert.Equal(cached.ToString(), response.Headers.GetValues("X-AMQL-Cached-Tokens").Single());
+            Assert.Equal(read.ToString(), response.Headers.GetValues("X-AMQL-Prefilled-Tokens").Single());
+        }
+    }
+
+    [Fact]
+    public void BatchTimingIsUnavailableUntilTheRelevantPhaseRuns()
+    {
+        var trace = new RequestTrace(1, "POST", "/v1/responses");
+        Assert.Null(trace.QueueMs);
+        Assert.Null(trace.PrefillMs);
+        trace.Queued();
+        trace.Admitted("one");
+        Assert.True(trace.QueueMs >= 0);
+        Assert.Equal("one", trace.CacheGeneration);
+        trace.ReadStarted(50);
+        trace.Read(10);
+        Assert.True(trace.PrefillMs >= 0);
+    }
+
     [Fact]
     public async Task Chat_Completions_Stream_And_Non_Stream_Agree()
     {

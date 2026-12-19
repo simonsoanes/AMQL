@@ -2707,6 +2707,7 @@ internal sealed partial class BatchScheduler : IDisposable
             return;
         }
         _weightsChanged = false;
+        _cacheGeneration = Guid.NewGuid().ToString("N");
         foreach (var seq in _free.ToList())
         {
             Evict(seq, "the weights changed", page: false);
@@ -2748,6 +2749,8 @@ internal sealed partial class BatchScheduler : IDisposable
         return spans;
     }
 
+    private string _cacheGeneration = Guid.NewGuid().ToString("N");
+
     /// <summary>Queues a reply and waits for it.</summary>
     public GenerationResult Run(GenerationRun run)
     {
@@ -2759,6 +2762,7 @@ internal sealed partial class BatchScheduler : IDisposable
             job.Paged = store.Take(run.Prompt);
         }
         PrefixArrived(job);   // BatchScheduler.Prefixes.cs
+        run.Trace?.Queued();
         _waiting.Add(job);
         return job.Done.Task.GetAwaiter().GetResult();
     }
@@ -3333,6 +3337,7 @@ internal sealed partial class BatchScheduler : IDisposable
     /// and its reserved cache; null when it was cancelled or failed (and is finished).</summary>
     private Admission? Prepare(Job job)
     {
+        job.Run.Trace?.Admitted(_cacheGeneration);
         if (job.Run.Cancelled)
         {
             // The client went while the request waited to be admitted: its prompt is not read.

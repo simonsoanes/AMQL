@@ -1087,6 +1087,25 @@ prompt tokens.
 
 ## Chat completions and responses
 
+Final usage includes `amql` alongside the standard counts. Chat streaming requires
+`stream_options.include_usage=true`. Responses streams carry usage on the terminal
+response. Both APIs retain `cached_tokens` in their input or prompt token details
+and include `dynamic_saved_tokens` there for adapted requests.
+
+- `prefilled_tokens` is the reported prompt length less cached tokens.
+- `queue_ms` measures batch queue entry to admission. `prefill_ms` spans the first
+  prompt read through the last read, including intervening work. Neither measures
+  GPU kernel time. `ttft_ms` runs from generation start to the first emitted delta.
+  `decode_tps` measures tokens per second after that delta. Unmeasured fields are null.
+- `cache_generation` identifies the batch scheduler's cache lifetime. It changes
+  on reload or a weight swap. Individual sequences can still be evicted.
+- `adapter_version` identifies the active dynamic adapter used for this reply.
+  `control` indicates selection for the control group. Neither contains the session key.
+
+Non-streaming responses also send `X-AMQL-Cached-Tokens`, `X-AMQL-Prefilled-Tokens`
+and, where available, `X-AMQL-Queue-Ms`, `X-AMQL-Prefill-Ms`,
+`X-AMQL-Cache-Generation` and `X-AMQL-Adapter-Version` (URL-escaped).
+
 Messages are rendered by the container's own chat template ([below](#chat-templates)) and tokenised without extra
 special tokens, as `apply_chat_template` does.
 

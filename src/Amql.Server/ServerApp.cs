@@ -912,6 +912,7 @@ public static partial class ServerApp
             {
                 completion["dynamic_adapter"] = dynamicNote;   // the dynamic adapter that served it (an extension)
             }
+            UsageHeaders(ctx.Response.Headers, result, turn.Dynamic);
             await ctx.Response.WriteAsJsonAsync(completion, Json);
             return;
         }
@@ -983,19 +984,26 @@ public static partial class ServerApp
     private static string FinishReason(GenerationResult result, ReplyParser reply) =>
         reply.ToolCalls.Count > 0 ? "tool_calls" : result.FinishReason;
 
-    private static JsonObject ChatUsage(GenerationResult r, DynamicTurn? dynamic = null)
+    private static JsonObject InputDetails(GenerationResult r, DynamicTurn? dynamic)
     {
         var details = new JsonObject { ["cached_tokens"] = r.CachedTokens };
         if (dynamic is { Adapted: true })
         {
             details["dynamic_saved_tokens"] = dynamic.SavedTokens;   // what the baked tools' schemas would have added
         }
+        return details;
+    }
+
+    private static JsonObject ChatUsage(GenerationResult r, DynamicTurn? dynamic)
+    {
+        var details = InputDetails(r, dynamic);
         return WithVote(new()
         {
             ["prompt_tokens"] = r.PromptTokens,
             ["completion_tokens"] = r.CompletionTokens,
             ["total_tokens"] = r.PromptTokens + r.CompletionTokens,
             ["prompt_tokens_details"] = details,
+            ["amql"] = InferenceMetrics(r, dynamic),
         }, r);
     }
 
@@ -1110,7 +1118,8 @@ public static partial class ServerApp
                 ["input_tokens"] = result.PromptTokens,
                 ["output_tokens"] = result.CompletionTokens,
                 ["total_tokens"] = result.PromptTokens + result.CompletionTokens,
-                ["input_tokens_details"] = new JsonObject { ["cached_tokens"] = result.CachedTokens },
+                ["input_tokens_details"] = InputDetails(result, turn.Dynamic),
+                ["amql"] = InferenceMetrics(result, turn.Dynamic),
             }, result),
         };
         string StatusOf(GenerationResult r, ReplyParser reply) =>
@@ -1132,6 +1141,7 @@ public static partial class ServerApp
             var (result, reply) = await Locked(model, ctx.RequestAborted, () => Run(model, turn, null, ctx.RequestAborted, null));
             output.Complete(reply, StatusOf(result, reply));
             Remember(reply);
+            UsageHeaders(ctx.Response.Headers, result, turn.Dynamic);
             await ctx.Response.WriteAsJsonAsync(Response(StatusOf(result, reply), result), Json);
             return;
         }

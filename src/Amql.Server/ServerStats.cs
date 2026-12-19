@@ -231,6 +231,25 @@ public sealed class RequestTrace
 
     public void GenerateStarted() => _generateStartSeconds ??= _clock.Elapsed.TotalSeconds;
 
+    private double? _queued, _queueSeconds;
+    internal string? CacheGeneration { get; private set; }
+    internal void Queued() => _queued = _clock.Elapsed.TotalSeconds;
+    internal void Admitted(string generation)
+    {
+        CacheGeneration = generation;
+        if (_queued is { } queued)
+        {
+            _queueSeconds = (_queueSeconds ?? 0) + _clock.Elapsed.TotalSeconds - queued;
+            _queued = null;
+        }
+    }
+
+    private static double? Milliseconds(double? seconds) =>
+        seconds is { } s ? Math.Round(s * 1000, 3) : null;
+
+    internal double? QueueMs => Milliseconds(_queueSeconds);
+    internal double? PrefillMs => Milliseconds(_readEndSeconds - _readStartSeconds);
+    internal double? FirstTokenMs => Milliseconds(_firstTokenSeconds - _generateStartSeconds);
     private double? _readStartSeconds, _readEndSeconds;
     private int _promptLength, _promptRead;
 
@@ -317,6 +336,9 @@ public sealed class RequestTrace
             ["ttft_seconds"] = _firstTokenSeconds is { } t && _generateStartSeconds is { } s ? Math.Round(t - s, 3) : null,
             ["decode_tps"] = decodeTps,
             ["prefill_tps"] = prefillTps,
+            ["queue_ms"] = QueueMs,
+            ["prefill_ms"] = PrefillMs,
+            ["cache_generation"] = CacheGeneration,
             ["prompt_length"] = _promptLength > 0 ? _promptLength : null,
             ["prompt_read"] = _promptRead > 0 ? _promptRead : null,
             ["cached_tokens"] = CachedTokens,
