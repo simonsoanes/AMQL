@@ -3788,6 +3788,10 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>How long after speech or a transcript last took the device a long prompt is still read a chunk at a time.</summary>
     private const double UrgentQuietSeconds = 5;
 
+    /// <summary>The most prompt rows read in one turn while speech or a transcript waits: a model with routed experts
+    /// reads 4096-row chunks on a large device, about 2 s at long context on a GB10, which the waiter would sit through.</summary>
+    private const int UrgentSliceRows = 1024;
+
     /// <summary>How long the running replies generate between two slices of a long prompt.</summary>
     private const double TurnMilliseconds = 250;
 
@@ -3803,7 +3807,7 @@ internal sealed partial class BatchScheduler : IDisposable
             // Slices end where the chunks of one read of the whole would, and cut no image.
             // While speech or a transcript is being made on the device, in turns of one chunk: each turn is
             // as long as that work may wait for the device.
-            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? _engine.PromptChunkRows : ReadSlice;
+            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? Math.Min(_engine.PromptChunkRows, UrgentSliceRows) : ReadSlice;
             int n = to - at <= slice ? to - at : slice;
             if (seq.Images?.FirstOrDefault(i => i.Start > at && i.Start < at + n && i.Start + i.Tokens > at + n) is { } cut)
             {
