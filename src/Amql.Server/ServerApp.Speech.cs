@@ -68,6 +68,7 @@ public static partial class ServerApp
             [(byte)'f', (byte)'L', (byte)'a', (byte)'C', ..] => ".flac",
             [(byte)'R', (byte)'I', (byte)'F', (byte)'F', ..] or [(byte)'R', (byte)'F', (byte)'6', (byte)'4', ..] or [(byte)'B', (byte)'W', (byte)'6', (byte)'4', ..] => ".wav",
             [(byte)'I', (byte)'D', (byte)'3', ..] or [0xFF, >= 0xE0, ..] => ".mp3",
+            [(byte)'O', (byte)'g', (byte)'g', (byte)'S', ..] => ".opus",
             _ => ".wav",
         };
         var voice = store.Add(name, bytes.ToArray(), extension, Field("transcript"),
@@ -79,7 +80,7 @@ public static partial class ServerApp
     /// <summary>
     /// <c>POST /v1/audio/speech</c>, OpenAI's form: JSON with <c>model</c>, <c>input</c>, <c>voice</c>,
     /// <c>response_format</c> (<c>pcm</c>: 16-bit mono at the model's rate; <c>wav</c>; <c>flac</c>; <c>mp3</c>: constant
-    /// bitrate, 64 kbit/s at 24 kHz),
+    /// bitrate, 64 kbit/s at 24 kHz; <c>opus</c>: Ogg Opus, CELT at 32 kbit/s, a page every 100 ms),
     /// <c>speed</c> (1 only, for now) and <c>stream_format</c> (<c>audio</c>: the bytes as they are made;
     /// <c>sse</c>: <c>speech.audio.delta</c> events of base64 PCM, then <c>speech.audio.done</c>). Audio is
     /// sent as it is generated either way. AMQL also takes <c>language</c> (a name the model knows) and <c>seed</c>.
@@ -101,9 +102,9 @@ public static partial class ServerApp
         string voiceName = Str("voice") ?? (body.TryGetProperty("voice", out var vo) && vo.ValueKind == JsonValueKind.Object &&
             vo.TryGetProperty("id", out var vid) ? vid.GetString() : null) ?? throw new ApiException(400, "'voice' is required", param: "voice");
         string format = Str("response_format") ?? "wav";
-        if (format is not ("pcm" or "wav" or "flac" or "mp3"))
+        if (format is not ("pcm" or "wav" or "flac" or "mp3" or "opus"))
         {
-            throw new ApiException(400, $"'response_format' {format} is not offered: use pcm, wav, flac or mp3", param: "response_format");
+            throw new ApiException(400, $"'response_format' {format} is not offered: use pcm, wav, flac, mp3 or opus", param: "response_format");
         }
         string streamFormat = Str("stream_format") ?? "audio";
         if (streamFormat is not ("audio" or "sse"))
@@ -126,6 +127,10 @@ public static partial class ServerApp
         var model = await Route(ctx, models, body, Capability.Speech);
         var synthesizer = model.Synthesizer!;
         int rate = synthesizer.SampleRate;
+        if (format == "opus" && rate is not (8000 or 12000 or 16000 or 24000 or 48000))
+        {
+            throw new ApiException(400, $"this model speaks at {rate} Hz, which Opus does not take: use pcm, wav or flac", param: "response_format");
+        }
         if (format == "mp3" && !Mp3Encoder.MakesRate(rate))
         {
             throw new ApiException(400, $"this model speaks at {rate} Hz, which MP3 does not carry: use pcm, wav or flac", param: "response_format");
@@ -155,6 +160,7 @@ public static partial class ServerApp
 
         var flac = format == "flac" ? new FlacWriter(rate) : null;
         var mp3 = format == "mp3" ? new Mp3Encoder(rate) : null;
+        var opus = format == "opus" ? new Amql.Inference.Audio.Opus.OggOpusWriter(rate) : null;
         bool started = false;
         async Task Send(byte[] bytes)
         {
@@ -177,11 +183,12 @@ public static partial class ServerApp
                         "pcm" => "audio/pcm",
                         "flac" => "audio/flac",
                         "mp3" => "audio/mpeg",
+                        "opus" => "audio/ogg",
                         _ => "audio/wav",
                     };
                     ctx.Response.Headers.CacheControl = "no-cache";
                     ctx.Response.Headers["X-Sample-Rate"] = rate.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                    await Send(streamFormat == "sse" ? [] : format == "wav" ? StreamingWavHeader(rate) : flac?.Header() ?? mp3?.Header() ?? []);
+                    await Send(streamFormat == "sse" ? [] : format == "wav" ? StreamingWavHeader(rate) : flac?.Header() ?? mp3?.Header() ?? opus?.Header() ?? []);
                 }
                 if (streamFormat == "sse")
                 {
@@ -196,6 +203,10 @@ public static partial class ServerApp
                 else if (mp3 is not null)
                 {
                     await Send(mp3.Write(audio));
+                }
+                else if (opus is not null)
+                {
+                    await Send(opus.Write(audio));
                 }
                 else
                 {
@@ -223,6 +234,10 @@ public static partial class ServerApp
             else if (mp3 is not null)
             {
                 await Send(mp3.Finish());
+            }
+            else if (opus is not null)
+            {
+                await Send(opus.Finish());
             }
         }
         catch (Exception e) when (started && e is not OperationCanceledException)
