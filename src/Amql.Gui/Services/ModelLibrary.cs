@@ -11,6 +11,8 @@ public enum ModelKind
     Classifier,
     Decision,
     Diffusion,
+    Transcription,
+    Speech,
     Unservable,
 }
 
@@ -36,6 +38,8 @@ public sealed class ModelEntry
         ModelKind.Classifier => "Classifier",
         ModelKind.Decision => "Decisions",
         ModelKind.Diffusion => "Diffusion",
+        ModelKind.Transcription => "Transcription",
+        ModelKind.Speech => "Speech",
         _ => "Not servable",
     };
 
@@ -127,6 +131,10 @@ public static class ModelLibrary
         }
     }
 
+    private static bool SpeaksAlone(SystemGraph graph) =>
+        graph.Components.Any(c => c.Role == ComponentRole.Depth && c.Speech is { ValueKind: System.Text.Json.JsonValueKind.Object } facts &&
+            !facts.TryGetProperty("context", out _));
+
     /// <summary>Reads one container's facts. Never throws: a broken container is listed as not servable.</summary>
     public static ModelEntry Describe(string path)
     {
@@ -146,6 +154,10 @@ public static class ModelLibrary
             bool tokenizer = File.Exists(System.IO.Path.Combine(path, "tokenizer.json"));
             (ModelKind kind, string? problem) = surface switch
             {
+                // A speech recogniser or a standalone speech generator is served for /v1/audio, not chat (as the server's
+                // own load decides: a speech generator that reads a text model's state is part of that chat model).
+                _ when SpeaksAlone(container.Graph!) => (ModelKind.Speech, null),
+                _ when Amql.Inference.Audio.AudioPlan.Build(container, out _) is { Transcription: not null } => (ModelKind.Transcription, null),
                 { Encoder.Architecture: "ModernBertModel", OptionMarker: not null } => (ModelKind.Decision, null),
                 { Encoder.Architecture: "ModernBertModel" } => (ModelKind.Unservable, "encoder without an option-marker head"),
                 { Classifier: not null } => tokenizer ? (ModelKind.Classifier, null) : (ModelKind.Unservable, "no tokenizer.json"),

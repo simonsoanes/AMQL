@@ -583,6 +583,8 @@ public partial class ServerPage : UserControl
             ModelKind.Embedding => Color.FromRgb(0x8B, 0x5C, 0xF6),
             ModelKind.Classifier => Color.FromRgb(0xD9, 0x77, 0x06),
             ModelKind.Decision => Color.FromRgb(0x10, 0x9E, 0x6E),
+            ModelKind.Transcription => Color.FromRgb(0x08, 0x91, 0xB2),
+            ModelKind.Speech => Color.FromRgb(0xDB, 0x27, 0x77),
             _ => Color.FromRgb(0x8A, 0x8F, 0x98),
         };
         return new Border
