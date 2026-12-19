@@ -289,6 +289,29 @@ public sealed partial class DynamicAdapterStore : IDisposable
         return new TrimReport(r.Segments, r.Scenarios, r.Prefixes, r.Bytes);
     }
 
+    /// <summary>
+    /// Deletes a prefix's candidates (its folder under <c>candidates/</c>, <c>prefix.json</c> included); its adapter
+    /// versions and registry entry are left as they are. False when it had none; a file another process holds is
+    /// left for the next trim.
+    /// </summary>
+    public bool DeleteCandidates(string prefixHash)
+    {
+        RequireName(prefixHash, nameof(prefixHash));
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_prefixes.TryGetValue(prefixHash, out var p))
+            {
+                DeletePrefix(p, new TrimCounter());
+                return true;
+            }
+            string dir = Path.Combine(CandidatesRoot, prefixHash);
+            bool had = Directory.Exists(dir);
+            TryDeleteDirectory(dir);
+            return had;
+        }
+    }
+
     private void TrimScenario(ScenarioState s, TrimCounter r)
     {
         int i = 0;

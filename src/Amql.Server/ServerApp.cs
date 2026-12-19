@@ -73,6 +73,10 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <summary>Creates the HTTP handler the peer calls go through; null uses the default. A test seam:
     /// tests stand two in-process servers side by side, or record what a server sends.</summary>
     public Func<HttpMessageHandler>? PeerHandler { get; init; }
+
+    /// <summary>Dynamic adapters (<c>--dynamic-adapters</c> and its companions; off by default). See
+    /// <see cref="DynamicAdapterHost"/>.</summary>
+    public DynamicAdapterSettings DynamicAdapters { get; init; } = new();
 }
 
 /// <summary>Responses kept for <c>previous_response_id</c>: each response's
@@ -268,6 +272,7 @@ public static class ServerApp
         ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
         ModelStoreRoutes.Map(app, models, settings);
         AdapterRoutes.Map(app, models, settings);
+        DynamicAdapterRoutes.Map(app, models, settings);
         ExploreRoutes.Map(app, models, settings);
         UpdateRoutes.Map(app, models, settings);
         VersionRoutes.Map(app, settings);
@@ -387,6 +392,7 @@ public static class ServerApp
                 ["top_p"] = m.Defaults.TopP ?? settings.TopP ?? 1f,
                 ["top_k"] = m.Defaults.TopK ?? settings.TopK ?? 0,
                 ["thinking_budget"] = m.Defaults.ThinkingBudget ?? settings.ThinkingBudget,
+                ["dynamic_adapters"] = DynamicAdapterHost.ModeName(DynamicAdapterHost.ModeOf(m.Defaults.DynamicAdapters) ?? settings.DynamicAdapters.Mode),
                 ["vote"] = settings.Vote?.Answers ?? 0,
             };
         }
@@ -862,7 +868,7 @@ public static class ServerApp
             {
                 message["tool_calls"] = new JsonArray(reply.ToolCalls.Select((c, i) => (JsonNode?)ToolCallJson(c, CallId(i), null)).ToArray());
             }
-            await ctx.Response.WriteAsJsonAsync(new JsonObject
+            var completion = new JsonObject
             {
                 ["id"] = id,
                 ["object"] = "chat.completion",
@@ -877,8 +883,13 @@ public static class ServerApp
                         body.TryGetProperty("return_tokens_as_token_ids", out var ids) && ids.ValueKind == JsonValueKind.True),
                     ["finish_reason"] = FinishReason(result, reply),
                 }),
-                ["usage"] = ChatUsage(result),
-            }, Json);
+                ["usage"] = ChatUsage(result, turn.Dynamic),
+            };
+            if (turn.Dynamic?.ResponseNote() is { } dynamicNote)
+            {
+                completion["dynamic_adapter"] = dynamicNote;   // the dynamic adapter that served it (an extension)
+            }
+            await ctx.Response.WriteAsJsonAsync(completion, Json);
             return;
         }
 
@@ -922,7 +933,11 @@ public static class ServerApp
             {
                 var usage = Chunk(new JsonObject(), null);
                 usage["choices"] = new JsonArray();
-                usage["usage"] = ChatUsage(result);
+                usage["usage"] = ChatUsage(result, turn.Dynamic);
+                if (turn.Dynamic?.ResponseNote() is { } note)
+                {
+                    usage["dynamic_adapter"] = note;
+                }
                 write(null, usage);
             }
             return true;
@@ -945,13 +960,21 @@ public static class ServerApp
     private static string FinishReason(GenerationResult result, ReplyParser reply) =>
         reply.ToolCalls.Count > 0 ? "tool_calls" : result.FinishReason;
 
-    private static JsonObject ChatUsage(GenerationResult r) => WithVote(new()
+    private static JsonObject ChatUsage(GenerationResult r, DynamicTurn? dynamic = null)
     {
-        ["prompt_tokens"] = r.PromptTokens,
-        ["completion_tokens"] = r.CompletionTokens,
-        ["total_tokens"] = r.PromptTokens + r.CompletionTokens,
-        ["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = r.CachedTokens },
-    }, r);
+        var details = new JsonObject { ["cached_tokens"] = r.CachedTokens };
+        if (dynamic is { Adapted: true })
+        {
+            details["dynamic_saved_tokens"] = dynamic.SavedTokens;   // what the baked tools' schemas would have added
+        }
+        return WithVote(new()
+        {
+            ["prompt_tokens"] = r.PromptTokens,
+            ["completion_tokens"] = r.CompletionTokens,
+            ["total_tokens"] = r.PromptTokens + r.CompletionTokens,
+            ["prompt_tokens_details"] = details,
+        }, r);
+    }
 
     /// <summary>Usage with the vote's report, an extension, when one was asked for (see <see cref="AnswerVote"/>).</summary>
     private static JsonObject WithVote(JsonObject usage, GenerationResult r)
@@ -1420,7 +1443,8 @@ public static class ServerApp
     /// <summary>One turn to generate: the prompt, how to sample it, and how to
     /// read the reply.</summary>
     private sealed record ChatTurn(int[] Prompt, GenerationParams Params, IReadOnlyList<JsonElement>? Tools, bool Parallel,
-        LineDecoration? Decoration = null, IReadOnlySet<string>? Stale = null, StallVerdict? Stall = null, CheckRelation? Check = null);
+        LineDecoration? Decoration = null, IReadOnlySet<string>? Stale = null, StallVerdict? Stall = null, CheckRelation? Check = null,
+        DynamicTurn? Dynamic = null);
 
     /// <summary>The stall rule's streak (<c>--stall-rule K</c>): once K calls in a row have brought
     /// nothing new, the tools they used are withheld; at 2K, calls close. 0 (the default) is off.</summary>
@@ -1699,13 +1723,25 @@ public static class ServerApp
             messages = messages.Select(m => m.Role == "tool" ? m with { Content = decoration.Plain(m.Content, out _) } : m).ToList();
         }
 
+        // Dynamic adapters (DynamicAdapterHost): a plain tool request is recorded, and on a prefix with an active
+        // version it may run that version with the baked tools' schemas left out of its prompt. Everything but the
+        // prompt's render keeps the full tools: the call grammar, the reply's reading and the agent rules.
+        DynamicTurn? dynamic = null;
+        if (tools is { Count: > 0 } && format is null && forced is null && prefill is null && contrast is null &&
+            AnswerVote.Read(body, settings.Vote) is null && !messages.Any(m => m.Parts?.Any(x => x.Text is null) == true) &&
+            model.DynamicAdapters(settings) is { } dynamicHost)
+        {
+            dynamic = dynamicHost.Plan(messages, tools, thinking, variables, Sampling(body, maxTokens, settings, model.Defaults).Stop.Count);
+        }
+        IReadOnlyList<JsonElement>? renderTools = dynamic?.RenderTools ?? tools;
+
         int[] prompt;
         IReadOnlyList<PromptImage>? images;
         bool thinkOpened;
         bool rendersThinking = thinking;
         try
         {
-            string rendered = generator.Template.Apply(messages, thinking, tools, variables);
+            string rendered = generator.Template.Apply(messages, thinking, renderTools, variables);
             thinkOpened = format is null && generator.Dialect.OpensThinking(rendered);
             // Where there is no switch, the prompt or the model may open a block all the same.
             thinking |= thinkOpened || (format is null && forced is null && !generator.Thinks && generator.Dialect.ThinkOpen is not null);
@@ -1715,6 +1751,7 @@ public static class ServerApp
                 throw new ApiException(400, $"model '{model.Id}' does not read images", param: "messages");
             }
             (prompt, images) = generator.EncodeWithImages(rendered + prefill, pictures);
+            dynamic?.Measured(prompt.Length, () => generator.EncodeWithImages(generator.Template.Apply(messages, rendersThinking, tools, variables), []).Item1.Length);
         }
         catch (Exception e) when (e is ChatTemplateException or ImageException or ArgumentException)
         {
@@ -1736,10 +1773,11 @@ public static class ServerApp
             Copy = CopyPrior && tools is { Count: > 0 } ? CopyPriorOf(prompt) : null,
             Memory = settings.Memory.For(body, model),
             Contrast = ContrastPrompt.Plan(contrast, messages, prompt, images is { Count: > 0 },
-                without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, tools, variables) + prefill).ToArray()),
+                without => generator.Tokenizer.EncodeToIds(generator.Template.Apply(without, rendersThinking, renderTools, variables) + prefill).ToArray()),
             Seen = tools is { Count: > 0 } ? SeenFor(body, messages) : null,
+            Lora = dynamic?.Lora,
         };
-        return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check);
+        return new ChatTurn(prompt, p, tools, parallel, decoration, stale, stall, check, dynamic);
     }
 
     /// <summary>
@@ -2032,6 +2070,10 @@ public static class ServerApp
         if (reply.Undecorated > 0)
         {
             Log($"{model.Id}: removed the tool results' line decoration /{turn.Decoration!.Pattern}/ from {reply.Undecorated} copied value(s)");
+        }
+        if (turn.Dynamic is { } dynamicTurn)
+        {
+            dynamicTurn.Finished(result, reply, redone: redo is not null, cancelled: cancel.IsCancellationRequested);
         }
         Log($"{model.Id}: {result.CompletionTokens} tokens, {result.FinishReason}, " +
             (result.Vote is { } vote ? (vote.Answers > 1 ? $"vote {vote.Agreed}/{vote.Answers}, " : "vote not run, ") : "") +

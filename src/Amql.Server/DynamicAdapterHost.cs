@@ -1,0 +1,601 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Cli;
+using Amql.Inference;
+using Amql.Inference.DynamicAdapters;
+
+namespace Amql.Server;
+
+// ── Dynamic adapters (docs/server.md, "Dynamic adapters"; docs/dynamic-prefix-learning-adapters.md) ──────────
+//
+// A deployment sends the same system prompt and tools with every request. With dynamic adapters recording, each
+// tool request whose reply ends of its own accord with calls its tools' schemas allow is kept on disk as a
+// candidate, under the hash of its prefix (system prompt and tools) and of its scenario (the calls it made, by
+// tool and argument shape). An offline bake (amql-cli dynamic-adapters bake) trains a LoRA from them and makes it
+// the prefix's active version. Serving, a request on that prefix runs the LoRA beside the weights on its own
+// sequence (GpuEngine.LoadLora / SetLora), and its prompt is rendered with the baked tools' schemas left out
+// (PrefixShrink); the decode-time tool grammar and the reply's reading still hold calls to the full schemas. A
+// small fraction of such requests (the control fraction) is served as before, for fresh candidates of the model
+// alone and a comparison. Manually maintained adapters are untouched by any of this.
+
+/// <summary>What the server does with dynamic adapters: nothing, record candidates, or record and serve.</summary>
+public enum DynamicAdapterMode
+{
+    Off,
+    Record,
+    On,
+}
+
+/// <summary>The server's dynamic adapter settings (<c>--dynamic-adapters</c> and its companions).</summary>
+public sealed record DynamicAdapterSettings
+{
+    /// <summary>The mode for models that do not set their own (<c>"dynamic_adapters"</c>).</summary>
+    public DynamicAdapterMode Mode { get; init; } = DynamicAdapterMode.Off;
+
+    /// <summary>The root over every model's store (<c>--dynamic-adapters-dir</c>): a model's is
+    /// <c>&lt;Dir&gt;/&lt;model id&gt;</c>. Null: beside the model store's adapters, else <see cref="StateRoot"/>.</summary>
+    public string? Dir { get; init; }
+
+    /// <summary>The root used when there is neither <see cref="Dir"/> nor a model store: beside <c>--state</c>, else
+    /// the user's local application data. Null: the user's local application data.</summary>
+    public string? StateRoot { get; init; }
+
+    /// <summary>The most bytes of candidates kept per model (<c>--dynamic-candidates-mb</c>).</summary>
+    public long CandidateBytes { get; init; } = 256L << 20;
+
+    /// <summary>The fraction of requests that could be adapted that are served as before (<c>--dynamic-control</c>).</summary>
+    public double Control { get; init; } = 0.05;
+}
+
+/// <summary>
+/// One model's dynamic adapters: the store of candidates and versions (<see cref="DynamicAdapterStore"/>), the
+/// active versions loaded on the device beside the weights, the plan for each request, and the counts.
+/// </summary>
+public sealed class DynamicAdapterHost : IDisposable
+{
+    /// <summary>The most LoRAs ever loaded beside one model's weights: superseded ones stay on the device while
+    /// the model is loaded (a kept sequence or a running reply may still run them).</summary>
+    public const int MaxLoaded = 64;
+
+    /// <summary>How often request planning looks for a changed registry.</summary>
+    public static readonly TimeSpan RefreshEvery = TimeSpan.FromSeconds(30);
+
+    private readonly ModelHost _model;
+    private readonly object _refreshLock = new();
+    private volatile Dictionary<string, Loaded> _active = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Version, string Error)> _failed = new(StringComparer.Ordinal);
+    private int _loadedEver;
+    private bool _capLogged;
+    private volatile bool _paused;
+    private long _lastRefresh;
+
+    private long _recorded, _adapted, _controls, _saved;
+    private readonly ConcurrentDictionary<string, long> _skipped = new(StringComparer.Ordinal);
+
+    internal DynamicAdapterHost(ModelHost model, DynamicAdapterMode mode, DynamicAdapterSettings settings, string root)
+    {
+        _model = model;
+        Mode = mode;
+        Control = Math.Clamp(settings.Control, 0, 1);
+        Store = new DynamicAdapterStore(root, new DynamicAdapterLimits { MaxCandidateBytes = Math.Max(1, settings.CandidateBytes) });
+        Log($"dynamic adapters {ModeName(mode)} in {Store.Root}");
+        try
+        {
+            Refresh(asked: true);
+        }
+        catch (Exception e)
+        {
+            Log($"dynamic adapters: the registry could not be read ({e.Message}); recording only until a refresh");
+        }
+    }
+
+    /// <summary>Record only, or record and serve.</summary>
+    public DynamicAdapterMode Mode { get; }
+
+    /// <summary>The fraction of requests that could be adapted served as before.</summary>
+    public double Control { get; }
+
+    /// <summary>The model's store of candidates and adapter versions.</summary>
+    public DynamicAdapterStore Store { get; }
+
+    /// <summary>A mode from its name (<c>off</c>, <c>record</c>, <c>on</c>, any case), or null for another.</summary>
+    public static DynamicAdapterMode? ModeOf(string? name) => name?.Trim().ToLowerInvariant() switch
+    {
+        "off" => DynamicAdapterMode.Off,
+        "record" => DynamicAdapterMode.Record,
+        "on" => DynamicAdapterMode.On,
+        _ => null,
+    };
+
+    /// <summary>A mode's name.</summary>
+    public static string ModeName(DynamicAdapterMode mode) => mode switch
+    {
+        DynamicAdapterMode.Record => "record",
+        DynamicAdapterMode.On => "on",
+        _ => "off",
+    };
+
+    /// <summary>
+    /// A model's store root: <c>&lt;--dynamic-adapters-dir&gt;/&lt;id&gt;</c>; else
+    /// <c>&lt;model store&gt;/.adapters/&lt;id&gt;/dynamic-adapters</c>, beside the adapters sent to the server; else
+    /// <c>&lt;state root&gt;/&lt;id&gt;</c> (the model id made safe as a folder name in each).
+    /// </summary>
+    public static string RootFor(ServerSettings settings, string id)
+    {
+        string safe = AdapterRoutes.Safe(id);
+        var d = settings.DynamicAdapters;
+        if (d.Dir is { } dir)
+        {
+            return Path.Combine(Path.GetFullPath(dir), safe);
+        }
+        if (settings.ModelStore is { } store)
+        {
+            return Path.Combine(store, AdapterRoutes.AdaptersFolder, safe, DynamicAdapterStore.Folder);
+        }
+        string root = d.StateRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "amql", DynamicAdapterStore.Folder);
+        return Path.Combine(root, safe);
+    }
+
+    /// <summary>Why the model serves no dynamic adapter now (it records only), or null when it serves them.</summary>
+    public string? ServingRefusal =>
+        Mode != DynamicAdapterMode.On ? "the mode is record: candidates are recorded and nothing is served"
+        : LoadRefusal is { } why ? why
+        : _paused ? "paused: the weights changed since the adapters were baked (a refresh serves them again)"
+        : null;
+
+    // Why no LoRA can be loaded beside this model's weights, or null.
+    private string? LoadRefusal =>
+        _model.Generator?.Batch is not { } batch
+            ? $"requests run one at a time ({_model.Generator?.BatchRefusal ?? "no chat model"}): a LoRA beside the weights runs on the batch scheduler"
+            : batch.Engine.RowLoraRefusal;
+
+    /// <summary>
+    /// Re-reads the registry and reconciles the device with it: each prefix's active version not loaded yet is
+    /// read, checked against the model's weights and loaded beside them in a device turn; a prefix with no active
+    /// version is no longer served. A version that fails to load is logged and its prefix served unadapted (it is
+    /// not tried again until its version changes). <paramref name="asked"/> (the refresh route, or creation) also
+    /// ends a pause after a weight change, as a changed registry does.
+    /// </summary>
+    public void Refresh(bool asked)
+    {
+        lock (_refreshLock)
+        {
+            bool changed = Store.Refresh();
+            Interlocked.Exchange(ref _lastRefresh, Environment.TickCount64);
+            if (asked || changed)
+            {
+                if (_paused)
+                {
+                    Log("dynamic adapters: serving again after the weights changed");
+                }
+                _paused = false;
+            }
+            if (Mode != DynamicAdapterMode.On || LoadRefusal is not null)
+            {
+                return;
+            }
+            var current = _active;
+            var next = new Dictionary<string, Loaded>(StringComparer.Ordinal);
+            foreach (var entry in Store.ActiveAdapters())
+            {
+                if (current.TryGetValue(entry.PrefixHash, out var have) && have.Entry.Version == entry.Version && have.Entry.Dir == entry.Dir)
+                {
+                    next[entry.PrefixHash] = have;
+                    continue;
+                }
+                if (_failed.TryGetValue(entry.PrefixHash, out var failed) && failed.Version == entry.Version)
+                {
+                    continue;
+                }
+                if (_loadedEver >= MaxLoaded)
+                {
+                    if (!_capLogged)
+                    {
+                        _capLogged = true;
+                        Log($"dynamic adapters: {MaxLoaded} LoRAs have been loaded beside the weights; no more are loaded until the model is loaded again");
+                    }
+                    continue;
+                }
+                try
+                {
+                    next[entry.PrefixHash] = Load(entry);
+                    _failed.Remove(entry.PrefixHash);
+                    Log($"dynamic adapters: prefix {entry.PrefixHash} serves {entry.Version} (baked: {string.Join(", ", entry.BakedTools)})");
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    _failed[entry.PrefixHash] = (entry.Version, e.Message);
+                    Log($"dynamic adapters: prefix {entry.PrefixHash} {entry.Version} was not loaded, served without it: {e.Message}");
+                }
+            }
+            foreach (var gone in current.Keys.Where(k => !next.ContainsKey(k)))
+            {
+                Log($"dynamic adapters: prefix {gone} is no longer adapted");
+            }
+            _active = next;
+        }
+    }
+
+    private Loaded Load(DynamicAdapterEntry entry)
+    {
+        var lora = LoraAdapter.Load(entry.Dir, $"dynamic-{entry.PrefixHash}-{entry.Version}");
+        var store = _model.WeightStore ?? throw new InvalidOperationException("the model has no stored weights to check the LoRA against");
+        lora.ValidateAgainst(store);
+        var engine = _model.Generator!.Batch!.Engine;
+        // In a device turn: the batch thread steps only between turns, so it never sees the list half changed.
+        var device = ModelHost.DeviceTurns.Run(() => engine.LoadLora(lora.Name, lora.Targets, 1.0));
+        _loadedEver++;
+        return new Loaded(entry, device);
+    }
+
+    /// <summary>The weights were replaced (a container update or a LoRA merged in): the baked adapters were trained
+    /// over the old ones, so none is served until a refresh or a changed registry. Nothing is unloaded.</summary>
+    public void WeightsChanged()
+    {
+        if (Mode == DynamicAdapterMode.On && !_paused)
+        {
+            _paused = true;
+            Log("dynamic adapters paused: the weights changed");
+        }
+    }
+
+    /// <summary>
+    /// The plan for a tool request (the caller has checked it is one a dynamic adapter may serve: tools, no forced
+    /// call, no output format, no prefill, contrast, vote or image): its prefix, and the active version it runs
+    /// unless it was drawn as a control. <paramref name="messages"/> are as the template renders them.
+    /// </summary>
+    internal DynamicTurn Plan(IReadOnlyList<ChatMessage> messages, IReadOnlyList<JsonElement> tools, bool thinking,
+        IReadOnlyDictionary<string, JsonElement> variables, int stopStrings)
+    {
+        if (Environment.TickCount64 - Interlocked.Read(ref _lastRefresh) > RefreshEvery.TotalMilliseconds)
+        {
+            try
+            {
+                Refresh(asked: false);
+            }
+            catch (Exception e)
+            {
+                Interlocked.Exchange(ref _lastRefresh, Environment.TickCount64);
+                Log($"dynamic adapters: the registry could not be read ({e.Message})");
+            }
+        }
+        string system = messages.Count > 0 && messages[0].Role == "system" ? messages[0].Content : "";
+        var toolArray = new JsonArray(tools.Select(t => JsonNode.Parse(t.GetRawText())).ToArray());
+        var prefix = ScenarioHash.Prefix(system, toolArray);
+        Loaded? adapter = null;
+        bool control = false;
+        if (ServingRefusal is null && _active.TryGetValue(prefix.Hash, out var loaded))
+        {
+            if (Control > 0 && Random.Shared.NextDouble() < Control)
+            {
+                control = true;
+                Interlocked.Increment(ref _controls);
+            }
+            else
+            {
+                adapter = loaded;
+                loaded.Shrink(prefix);
+                Interlocked.Increment(ref _adapted);
+            }
+        }
+        return new DynamicTurn(this, prefix, toolArray, messages.ToList(), thinking, variables, adapter, control, stopStrings);
+    }
+
+    internal void Recorded(DynamicPrefix prefix, DynamicCandidate candidate)
+    {
+        Store.Record(prefix, candidate);
+        Interlocked.Increment(ref _recorded);
+    }
+
+    internal void Skipped(string reason) => _skipped.AddOrUpdate(reason, 1, (_, n) => n + 1);
+
+    internal void Saved(int tokens) => Interlocked.Add(ref _saved, tokens);
+
+    /// <summary>The state for <c>GET /v1/models/{id}/dynamic-adapters</c>.</summary>
+    public JsonObject Status()
+    {
+        var limits = Store.Limits;
+        var active = _active;
+        var registry = Store.ActiveAdapters().ToDictionary(e => e.PrefixHash, StringComparer.Ordinal);
+        var hashes = Store.Prefixes().Concat(registry.Keys).Distinct().Order(StringComparer.Ordinal).ToList();
+        var prefixes = new JsonArray();
+        foreach (string hash in hashes)
+        {
+            var known = Store.ReadPrefix(hash);
+            JsonObject? activeJson = null;
+            if (registry.TryGetValue(hash, out var entry))
+            {
+                activeJson = new JsonObject
+                {
+                    ["version"] = entry.Version,
+                    ["baked_tools"] = new JsonArray(entry.BakedTools.Select(t => (JsonNode?)t).ToArray()),
+                    ["loaded"] = active.TryGetValue(hash, out var l) && l.Entry.Version == entry.Version,
+                    ["saved_tokens"] = active.TryGetValue(hash, out var s) && s.SavedTokens >= 0 ? s.SavedTokens : null,
+                    ["error"] = _failed.TryGetValue(hash, out var f) && f.Version == entry.Version ? f.Error : null,
+                    ["info"] = entry.Info?.DeepClone(),
+                };
+            }
+            prefixes.Add(new JsonObject
+            {
+                ["hash"] = hash,
+                ["system_chars"] = known?.System.Length,
+                ["tools"] = known is null ? null : new JsonArray(known.ToolNames.Select(n => (JsonNode?)n).ToArray()),
+                ["active"] = activeJson,
+                ["scenarios"] = new JsonArray(Store.Scenarios(hash).Select(sc => (JsonNode?)new JsonObject
+                {
+                    ["hash"] = sc.Hash,
+                    ["label"] = sc.Label,
+                    ["seen"] = sc.Seen,
+                    ["stored"] = sc.Stored,
+                    ["last_seen"] = sc.LastSeen == DateTime.MinValue ? null : sc.LastSeen.ToString("o", CultureInfo.InvariantCulture),
+                }).ToArray()),
+            });
+        }
+        return new JsonObject
+        {
+            ["model"] = _model.Id,
+            ["mode"] = ModeName(Mode),
+            ["serving"] = ServingRefusal is null,
+            ["serving_refusal"] = ServingRefusal,
+            ["root"] = Store.Root,
+            ["candidate_bytes"] = Store.CandidateBytes,
+            ["control"] = Control,
+            ["limits"] = new JsonObject
+            {
+                ["max_candidate_bytes"] = limits.MaxCandidateBytes,
+                ["max_per_scenario"] = limits.MaxPerScenario,
+                ["max_scenarios_per_prefix"] = limits.MaxScenariosPerPrefix,
+                ["max_prefixes"] = limits.MaxPrefixes,
+                ["keep_versions"] = limits.KeepVersions,
+                ["max_loaded"] = MaxLoaded,
+            },
+            ["stats"] = new JsonObject
+            {
+                ["recorded"] = Interlocked.Read(ref _recorded),
+                ["skipped"] = new JsonObject(_skipped.OrderBy(k => k.Key, StringComparer.Ordinal)
+                    .Select(k => KeyValuePair.Create(k.Key, (JsonNode?)k.Value))),
+                ["adapted"] = Interlocked.Read(ref _adapted),
+                ["control"] = Interlocked.Read(ref _controls),
+                ["saved_tokens"] = Interlocked.Read(ref _saved),
+                ["loaded_loras"] = _loadedEver,
+            },
+            ["prefixes"] = prefixes,
+        };
+    }
+
+    private void Log(string line) => ServerApp.Log($"{_model.Id}: {line}");
+
+    /// <summary>Closes the store's open candidate files. The LoRAs on the device go with the engine.</summary>
+    public void Dispose() => Store.Dispose();
+
+    /// <summary>An active version loaded beside the weights: its entry, its LoRA on the device, the shrunk tools
+    /// its prefix renders with, and the prompt tokens they save (-1 until a request has measured it).</summary>
+    internal sealed class Loaded(DynamicAdapterEntry entry, DeviceLora lora)
+    {
+        private int _saved = -1;
+
+        public DynamicAdapterEntry Entry { get; } = entry;
+
+        public DeviceLora Lora { get; } = lora;
+
+        public IReadOnlyList<JsonElement>? Tools { get; private set; }
+
+        public int SavedTokens => Volatile.Read(ref _saved);
+
+        public void Shrink(DynamicPrefix prefix)
+        {
+            if (Tools is not null)
+            {
+                return;
+            }
+            var shrunk = PrefixShrink.Tools(prefix.Tools, Entry.BakedTools.ToList());
+            Tools = shrunk.Select(t => JsonSerializer.SerializeToElement(t)).ToList();
+        }
+
+        public void Measured(int saved) => Interlocked.CompareExchange(ref _saved, saved, -1);
+    }
+}
+
+/// <summary>
+/// One request's part in the dynamic adapters: its prefix, the version it runs (null: none) or whether it was a
+/// control, and, once its reply has ended, the candidate it records.
+/// </summary>
+public sealed class DynamicTurn
+{
+    private readonly DynamicAdapterHost _host;
+    private readonly JsonArray _tools;
+    private readonly List<ChatMessage> _messages;
+    private readonly bool _thinking;
+    private readonly IReadOnlyDictionary<string, JsonElement> _variables;
+    private readonly DynamicAdapterHost.Loaded? _adapter;
+    private readonly int _stopStrings;
+
+    internal DynamicTurn(DynamicAdapterHost host, DynamicPrefix prefix, JsonArray tools, List<ChatMessage> messages, bool thinking,
+        IReadOnlyDictionary<string, JsonElement> variables, DynamicAdapterHost.Loaded? adapter, bool control, int stopStrings)
+    {
+        _host = host;
+        Prefix = prefix;
+        _tools = tools;
+        _messages = messages;
+        _thinking = thinking;
+        _variables = variables;
+        _adapter = adapter;
+        Control = control;
+        _stopStrings = stopStrings;
+    }
+
+    /// <summary>The request's canonical prefix.</summary>
+    public DynamicPrefix Prefix { get; }
+
+    /// <summary>Whether it was drawn to be served as before though an adapter was active for its prefix.</summary>
+    public bool Control { get; }
+
+    /// <summary>Whether it runs a dynamic adapter.</summary>
+    public bool Adapted => _adapter is not null;
+
+    /// <summary>The version it runs, or null.</summary>
+    public string? Version => _adapter?.Entry.Version;
+
+    /// <summary>The LoRA it runs beside the weights, or null.</summary>
+    public DeviceLora? Lora => _adapter?.Lora;
+
+    /// <summary>The tools its prompt is rendered with when adapted (the baked ones shrunk, in canonical order), else null.</summary>
+    public IReadOnlyList<JsonElement>? RenderTools => _adapter?.Tools;
+
+    /// <summary>The tokens the full prompt would have had (the prompt's own when not adapted), once known.</summary>
+    public int? FullPromptTokens { get; private set; }
+
+    /// <summary>The prompt tokens the shrunk tools saved this request (0 when not adapted).</summary>
+    public int SavedTokens { get; private set; }
+
+    /// <summary>
+    /// The prompt's length as rendered. An adapted request's saving is measured on the first request of its
+    /// version, from <paramref name="fullTokens"/> (the same request rendered with every schema), and is the same
+    /// for every request of its prefix after.
+    /// </summary>
+    internal void Measured(int promptTokens, Func<int> fullTokens)
+    {
+        if (_adapter is { } a)
+        {
+            if (a.SavedTokens < 0)
+            {
+                a.Measured(fullTokens() - promptTokens);
+            }
+            SavedTokens = Math.Max(0, a.SavedTokens);
+            _host.Saved(SavedTokens);
+        }
+        FullPromptTokens = promptTokens + SavedTokens;
+    }
+
+    /// <summary>The <c>dynamic_adapter</c> object of a response, when adapted.</summary>
+    public JsonObject? ResponseNote() => _adapter is { } a
+        ? new JsonObject { ["prefix"] = Prefix.Hash, ["version"] = a.Entry.Version }
+        : null;
+
+    /// <summary>
+    /// After the reply: records it as a candidate when it ended of its own accord (a stop token or its calls),
+    /// was not generated again by an agent rule, cancelled or stopped by the loop guard or a stop string, and
+    /// every call it made is one its tool's schema allows (<see cref="ToolCallCheck"/>); else counts why not.
+    /// Never throws.
+    /// </summary>
+    internal void Finished(GenerationResult result, ReplyParser reply, bool redone, bool cancelled)
+    {
+        try
+        {
+            string finish = reply.ToolCalls.Count > 0 ? "tool_calls" : result.FinishReason;
+            string? skip = redone ? "redone"
+                : cancelled || finish == "cancelled" ? "cancelled"
+                : result.Looped is not null ? "looped"
+                : finish is not ("stop" or "tool_calls") ? finish
+                : finish == "stop" && result.StopToken is null && _stopStrings > 0 ? "stop_string"
+                : null;
+            if (skip is null)
+            {
+                foreach (var call in reply.ToolCalls)
+                {
+                    if (ToolCallCheck.Problem(_tools, call.Name, call.Arguments) is { } problem)
+                    {
+                        skip = "invalid_call";
+                        ServerApp.Log($"dynamic adapters: a {call.Name} call is not recorded: {problem}");
+                        break;
+                    }
+                }
+            }
+            if (skip is not null)
+            {
+                _host.Skipped(skip);
+                return;
+            }
+            var calls = reply.ToolCalls.Select(c => (c.Name, Arguments: ParseArguments(c.Arguments))).ToList();
+            var (scenario, label) = ScenarioHash.Scenario(Prefix.Hash, calls.Select(c => (c.Name, (JsonNode?)c.Arguments)).ToList());
+            var extra = new JsonObject
+            {
+                ["thinking"] = _thinking,
+                ["variables"] = new JsonObject(_variables.OrderBy(v => v.Key, StringComparer.Ordinal)
+                    .Select(v => KeyValuePair.Create(v.Key, JsonNode.Parse(v.Value.GetRawText())))),
+                ["adapted"] = Adapted,
+            };
+            if (_adapter is { } a)
+            {
+                extra["version"] = a.Entry.Version;
+            }
+            extra["control"] = Control;
+            if (FullPromptTokens is { } full)
+            {
+                extra["full_prompt_tokens"] = full;
+            }
+            if (result.StopToken is { } stop)
+            {
+                extra["stop_token"] = stop;
+            }
+            var candidate = new DynamicCandidate(
+                DateTime.UtcNow,
+                scenario,
+                label,
+                MessagesJson(_messages.Count > 0 && _messages[0].Role == "system" ? _messages.Skip(1) : _messages),
+                result.Text,
+                result.Tokens.ToArray(),
+                new JsonArray(calls.Select(c => (JsonNode?)new JsonObject { ["name"] = c.Name, ["arguments"] = c.Arguments }).ToArray()),
+                result.PromptTokens,
+                result.CompletionTokens,
+                extra);
+            _host.Recorded(Prefix, candidate);
+        }
+        catch (Exception e)
+        {
+            ServerApp.Log($"dynamic adapters: a candidate was not recorded: {e.Message}");
+        }
+    }
+
+    private static JsonNode? ParseArguments(string arguments) =>
+        string.IsNullOrWhiteSpace(arguments) ? new JsonObject() : JsonNode.Parse(arguments);
+
+    /// <summary>
+    /// Messages as an OpenAI chat request writes them, so reading them back (<c>ChatMessageFrom</c>) gives the
+    /// same messages: <c>role</c>, <c>content</c>, an assistant's <c>reasoning_content</c> and <c>tool_calls</c>
+    /// (<c>{"id"?, "type":"function", "function":{"name", "arguments"}}</c>, the arguments a JSON object), a tool
+    /// result's <c>tool_call_id</c> and <c>name</c>.
+    /// </summary>
+    public static JsonArray MessagesJson(IEnumerable<ChatMessage> messages)
+    {
+        var array = new JsonArray();
+        foreach (var m in messages)
+        {
+            var o = new JsonObject { ["role"] = m.Role, ["content"] = m.Content };
+            if (m.Reasoning is { } reasoning)
+            {
+                o["reasoning_content"] = reasoning;
+            }
+            if (m.ToolCalls is { Count: > 0 } calls)
+            {
+                o["tool_calls"] = new JsonArray(calls.Select(c =>
+                {
+                    var call = new JsonObject();
+                    if (c.Id is { } id)
+                    {
+                        call["id"] = id;
+                    }
+                    call["type"] = "function";
+                    call["function"] = new JsonObject
+                    {
+                        ["name"] = c.Name,
+                        ["arguments"] = c.Arguments.ValueKind == JsonValueKind.Undefined ? new JsonObject() : JsonNode.Parse(c.Arguments.GetRawText()),
+                    };
+                    return (JsonNode?)call;
+                }).ToArray());
+            }
+            if (m.CallId is { } callId)
+            {
+                o["tool_call_id"] = callId;
+            }
+            if (m.Name is { } name)
+            {
+                o["name"] = name;
+            }
+            array.Add(o);
+        }
+        return array;
+    }
+}

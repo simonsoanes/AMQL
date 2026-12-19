@@ -69,12 +69,20 @@ internal sealed partial class BatchScheduler
         {
             return;
         }
+        if (job.Run.Lora is not null)
+        {
+            // The second sequence would have to run the reply's LoRA, and a kept base state must never serve it:
+            // a reply with a LoRA beside the weights runs plain.
+            ContrastPrompt.Log("runs plain: the reply runs a LoRA beside the weights");
+            job.Run.DropContrast();
+            return;
+        }
         int[] w = plan.Without;
         try
         {
             var seq = Device(() =>
             {
-                var s = PrefixReuse ? Reusable(w, _engine.Extends(planned)) : null;
+                var s = PrefixReuse ? Reusable(w, _engine.Extends(planned), null) : null;
                 if (s is not null)
                 {
                     _free.Remove(s);

@@ -199,7 +199,7 @@ public static class ServerConfig
     private static readonly HashSet<string> Known = new()
     {
         "id", "path", "adapters", "think", "max_tokens", "temperature", "top_p", "top_k", "ngram_packs", "format", "kv_dir",
-        "max_context", "rope_extend", "thinking_budget", "cluster", "loras", "adapters_exact",
+        "max_context", "rope_extend", "thinking_budget", "cluster", "loras", "adapters_exact", "dynamic_adapters",
     };
 
     /// <summary>A model's settings as a <c>--config</c> entry (absolute paths), which <see cref="ParseModel"/> reads
@@ -228,6 +228,7 @@ public static class ServerConfig
         if (d.TopP is { } tp) o["top_p"] = tp;
         if (d.TopK is { } tk) o["top_k"] = tk;
         if (d.ThinkingBudget is { } tb) o["thinking_budget"] = tb;
+        if (d.DynamicAdapters is { } da) o["dynamic_adapters"] = da;
         if (d.NGramPacks is { } packs) o["ngram_packs"] = new JsonArray(packs.Select(p => (JsonNode?)p).ToArray());
         if (spec.Format is { } f) o["format"] = f;
         if (spec.KvDir is { } kv) o["kv_dir"] = Path.GetFullPath(kv);
@@ -372,6 +373,10 @@ public static class ServerConfig
         {
             NGramPacks = packs,
             ThinkingBudget = Int("thinking_budget") is { } tb ? tb >= 0 ? tb : throw new InvalidDataException($"{where}: thinking_budget is 0 (no limit) or more") : null,
+            DynamicAdapters = m.TryGetProperty("dynamic_adapters", out var dv) && dv.ValueKind != JsonValueKind.Null
+                ? dv.ValueKind == JsonValueKind.String && DynamicAdapterHost.ModeOf(dv.GetString()) is not null ? dv.GetString()!.ToLowerInvariant()
+                    : throw new InvalidDataException($"{where}: dynamic_adapters is off, record or on")
+                : null,
         })
         {
             Format = format,

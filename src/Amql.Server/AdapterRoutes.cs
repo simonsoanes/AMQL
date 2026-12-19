@@ -395,7 +395,8 @@ internal static class AdapterRoutes
         return ("idle", TimeSpan.FromSeconds(seconds));
     }
 
-    private static string Safe(string id) => string.Concat(id.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' ? c : '_'));
+    /// <summary>A model id as a folder name: anything but letters, digits and <c>. _ - +</c> becomes <c>_</c>.</summary>
+    internal static string Safe(string id) => string.Concat(id.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+' ? c : '_'));
 
     /// <summary>Deletes the uploads of <paramref name="name"/> the model no longer runs (as far as the disk lets it:
     /// one whose adapter is still read by a reply in flight stays, for a later sweep).</summary>

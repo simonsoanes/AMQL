@@ -1742,6 +1742,71 @@ adapters, catches up. It runs only on request, never at load, so a restarted hea
 Adapters given at load (`adapters`, `loras`) are not propagated: only changes through the routes and sync.
 The peer list is also the default `nodes` of `POST /amql/update` ([Updating a running cluster](cluster-update.md)).
 
+### Dynamic adapters
+
+A model can learn the long prompt prefixes its clients send again and again (a system prompt with the same tools)
+and serve them shorter: a small LoRA for that prefix, baked offline from replies the server recorded, runs beside
+the weights for those requests alone, and the prompt carries the baked tools' names and one-line descriptions
+instead of their full schemas. The design is [dynamic-prefix-learning-adapters.md](dynamic-prefix-learning-adapters.md).
+It is off by default, and the adapters people maintain (`adapters`, `loras`, the routes above, a container's
+`adapters/`) are not touched by it: they stay where they are and behave as before.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `--dynamic-adapters off\|record\|on` | `off` | `record` keeps candidates; `on` also serves active versions. Per model: `"dynamic_adapters"` in its settings (as `thinking_budget`), which wins over the flag |
+| `--dynamic-adapters-dir DIR` | — | each model's store is `DIR/{id}` |
+| `--dynamic-candidates-mb N` | 256 | the most a model's candidates may take on disk |
+| `--dynamic-control F` | 0.05 | the fraction of requests on a prefix with an active version served without it, as a control |
+
+**Where it is kept.** A model's store is `DIR/{id}` with `--dynamic-adapters-dir`; else, with a model store,
+`.adapters/{id}/dynamic-adapters` beside the uploaded adapters (the adapter routes never list or sweep it); else
+`dynamic-adapters/{id}` beside the state file (or under the user's local application data). In it, `candidates/`
+holds the recorded replies by prefix and scenario, `adapters/{prefix}/v0001…` the baked versions, and
+`registry.json` which version of each prefix is active.
+
+**Candidates hold request and reply text on disk.** With the mode `record` or `on`, every chat request with tools
+that could be served adapted is recorded once its reply has finished: its messages after the system prompt, the
+reply's text and tokens, its calls, and `thinking`, `variables`, `adapted`, `version`, `control`,
+`full_prompt_tokens` and `stop_token` (the token it ended on, which the reply's tokens leave out). The system prompt
+and the tools are kept once per prefix. Requests that could not be served adapted are not recorded: no tools, a
+forced call (`tool_choice` other than `auto`), `response_format`, a prefill, contrastive decoding, fork and vote,
+or images. Nor is a reply that was cut short (`length`), cancelled, redone by the loop guard, ended by a stop
+string, or that made a call its tool's schema does not allow. Each recorded or skipped request is counted (by
+reason) in the status.
+
+**Limits and clean-up.** The store trims itself as it grows: a scenario keeps at most 512 candidates (its oldest
+segments go), a prefix 256 scenarios and a model 32 prefixes (the least recently seen go), and past
+`--dynamic-candidates-mb` the oldest segments go wherever they are. When a version is activated, the active one
+before it is kept as the previous one and older versions are deleted. Nothing else is deleted by the server.
+
+**Serving.** With the mode `on`, a request whose system prompt and tools hash to a prefix with an active version
+is served with that version's LoRA, and its prompt renders the baked tools shrunk to their name and the first
+sentence of their description (at most 160 characters); every other tool is rendered whole. Everything else about
+the request keeps the full tools: the call grammar, the check of a call against its schema, the agent rules and the
+reading of the reply. The answer says so: `usage.prompt_tokens_details.dynamic_saved_tokens` (the prompt tokens the
+full schemas would have added) and a top-level `dynamic_adapter: {prefix, version}`, in a non-streamed answer and in
+a stream's usage chunk. `--dynamic-control` of the requests on such a prefix are served without it, and recorded
+as controls, so the bake can compare.
+
+The LoRA runs on the reply's own sequence beside the weights (the weights are not changed): replies in the same
+batch run their own adapters or none. A sequence that ran a LoRA is kept for the same prefix and version only:
+it is never reused by a request without it, never paged to disk, and never shared through the prefix store, and
+an adapted request never takes a stored state. Contrastive decoding is not combined with it. Serving needs the
+batch scheduler on a CUDA engine whose sites can take a per-sequence LoRA (`serving_refusal` says why not); a
+version is loaded on the device when the registry names it (read every 30 seconds, or at once by the refresh route),
+at most 64 per load of the model; one that fails to load is reported in `error` and not tried again until the
+registry changes. After a container update or a LoRA change to the weights, serving pauses until the next refresh.
+
+| Route | Answer |
+|---|---|
+| `GET /v1/models/{id}/dynamic-adapters` | `mode`, `serving` and `serving_refusal`, `root`, `candidate_bytes`, `control`, `limits`, `stats` (`recorded`, `skipped` by reason, `adapted`, `control`, `saved_tokens`, `loaded_loras`), and `prefixes` with each one's `active` version (`version`, `baked_tools`, `loaded`, `saved_tokens`, `error`, `info`) and `scenarios`; a model not loaded or with the mode off answers `{model, loaded, mode, serving: false, serving_refusal}` |
+| `POST /v1/models/{id}/dynamic-adapters/refresh` | reads the registry now and loads or stops serving versions to match; answers as GET |
+| `DELETE /v1/models/{id}/dynamic-adapters/{prefix}` | the prefix has no active version from now on (`?candidates=true` also deletes its candidates); answers as GET with `changed`; 404 when there was neither; 409 `dynamic_adapters_off` when the mode is off |
+
+The two that change anything are managed as the adapter routes are. Versions are baked offline from the
+candidates with `amql-cli dynamic-adapters bake`, which writes the version and activates it in the registry; a
+refresh (or the next 30-second read) then serves it without a restart.
+
 ### Exploring a model
 
 A client on another machine can look into a model without its files: the server reads its own container and

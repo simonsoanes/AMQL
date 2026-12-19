@@ -97,7 +97,9 @@ internal sealed partial class BatchScheduler
     /// nothing kept in memory or paged out covers it, reads its state (so the batch keeps stepping meanwhile).</summary>
     private void PrefixArrived(Job job)
     {
-        if (_prefixes is not { } store || !PrefixReuse)
+        // A stored system block is the weights' state alone: a reply that runs a LoRA beside them neither
+        // counts, reads nor saves one.
+        if (_prefixes is not { } store || !PrefixReuse || job.Run.Lora is not null)
         {
             return;
         }
@@ -151,7 +153,7 @@ internal sealed partial class BatchScheduler
         {
             return;
         }
-        _keptView = _free.Where(s => _held.ContainsKey(s)).Select(s => new KeptView(_held[s], s.MarkedAt, s.Extended)).ToArray();
+        _keptView = _free.Where(s => _held.ContainsKey(s) && GpuEngine.LoraOf(s) is null).Select(s => new KeptView(_held[s], s.MarkedAt, s.Extended)).ToArray();
     }
 
     /// <summary>On the batch thread, in Prepare: a new sequence from the stored state read for the reply, when
@@ -241,7 +243,7 @@ internal sealed partial class BatchScheduler
     private void Capture(PrefixPlan p, GpuSequence seq, int[] prompt)
     {
         p.Capture = false;
-        if (_prefixes is not { } store)
+        if (_prefixes is not { } store || GpuEngine.LoraOf(seq) is not null)
         {
             return;
         }

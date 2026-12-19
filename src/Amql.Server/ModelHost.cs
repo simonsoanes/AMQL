@@ -508,6 +508,7 @@ public sealed partial class ModelHost : IDisposable
                 _weightStore = store;
                 _loras = next;
             }
+            _dynamic?.WeightsChanged();
             lock (_swapped)
             {
                 _swapped.Add((container, store));
@@ -546,6 +547,7 @@ public sealed partial class ModelHost : IDisposable
             }
         }
         Free(() => NGram?.Dispose());
+        Free(() => _dynamic?.Dispose());
         Free(() => Generator?.Dispose());
         Free(() => Embedder?.Dispose());
         Free(() => (Decisions as IDisposable)?.Dispose());
@@ -676,6 +678,10 @@ public sealed record ModelDefaults(bool? Think = null, int? MaxTokens = null, fl
 
     /// <summary>Thinking tokens after which the block is closed (null: the server's, 0: never).</summary>
     public int? ThinkingBudget { get; init; }
+
+    /// <summary>Dynamic adapters for this model: <c>off</c>, <c>record</c> or <c>on</c> (null: the server's
+    /// <c>--dynamic-adapters</c>). See <see cref="DynamicAdapterHost"/>.</summary>
+    public string? DynamicAdapters { get; init; }
 }
 
 /// <summary>Where a reply with a thinking budget closes its block.</summary>
@@ -767,6 +773,10 @@ public sealed record GenerationParams(
     /// <summary>The tool arguments held to values seen in the conversation, and those values
     /// (<see cref="ToolGrammar.WithSeen"/>); null: none.</summary>
     public SeenArguments? Seen { get; init; }
+
+    /// <summary>A LoRA held on the device beside the weights that this reply's sequence runs (null: the weights
+    /// alone). Only the batch scheduler runs one; its state is never shared with a sequence that runs another.</summary>
+    public DeviceLora? Lora { get; init; }
 }
 
 /// <summary>An image made ready, and what the tower made of it once it has been read.</summary>
@@ -824,6 +834,10 @@ public sealed record GenerationResult(string Text, string FinishReason, int Prom
 
     /// <summary>The generated token ids (stop token excluded).</summary>
     public IReadOnlyList<int> Tokens { get; init; } = Array.Empty<int>();
+
+    /// <summary>The stop token the reply ended on, which <see cref="Tokens"/> leaves out; null when it ended
+    /// otherwise (a stop string, the limit, a closed call).</summary>
+    public int? StopToken { get; init; }
 
     /// <summary>Per-token logprobs for the completion, when requested.</summary>
     public IReadOnlyList<LogprobsResult>? Logprobs { get; init; }
@@ -1362,6 +1376,10 @@ public sealed class TextGenerator : IDisposable
         {
             return _batch.Run(run);
         }
+        if (p.Lora is not null)
+        {
+            throw new InvalidOperationException("a LoRA beside the weights runs only on the batch scheduler");
+        }
         run.DeclineVote($"the model is not served in batches ({BatchRefusal})");
         if (cancel.IsCancellationRequested)
         {
@@ -1540,8 +1558,12 @@ internal sealed partial class GenerationRun
     private bool _blendedNow;
     private EntailVerdict _verdict = EntailVerdict.Silence;
     private IReadOnlyList<double>? _prior;
+    private int? _stopToken;
 
     public int[] Prompt { get; }
+
+    /// <summary>The LoRA beside the weights this reply runs, or null (see <see cref="GenerationParams.Lora"/>).</summary>
+    public DeviceLora? Lora => _p.Lora;
 
     /// <summary>How many of <see cref="Prompt"/>'s tokens were reused rather than prefilled.</summary>
     public int CachedTokens { get; set; }
@@ -1720,6 +1742,7 @@ internal sealed partial class GenerationRun
         }
         if (_g.StopTokenIds.Contains(token))
         {
+            _stopToken = token;
             return Finish("stop");
         }
         if (_generated.Count == 0 && _p.Thinking && !_p.ThinkOpened && _forced.Count == 0 &&
@@ -2301,6 +2324,7 @@ internal sealed partial class GenerationRun
         {
             CachedTokens = CachedTokens,
             Tokens = _generated.ToList(),
+            StopToken = _stopToken,
             Logprobs = _logprobs,
             Perplexity = perplexity,
             MeanEntropy = meanEntropy,
@@ -2532,6 +2556,9 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>Why the engine's weights cannot be swapped in place, or null.</summary>
     public string? WeightSwapRefusal => _engine.WeightRefreshRefusal;
 
+    /// <summary>The device engine the scheduler runs (for LoRAs loaded beside its weights, in a device turn).</summary>
+    internal GpuEngine Engine => _engine;
+
     /// <summary>Why a LoRA cannot be put into or taken out of the weights in place, or null: a local engine's as
     /// <see cref="WeightSwapRefusal"/>; a distributed one's patch changes on every node (GpuEngine.ShardPatch.cs).</summary>
     public string? LoraSwapRefusal => _engine.IsDistributed ? _engine.ClusterPatchRefusal : _engine.WeightRefreshRefusal;
@@ -2689,7 +2716,8 @@ internal sealed partial class BatchScheduler : IDisposable
     {
         var job = new Job(run);
         // Read from disk here, on the request's thread, so the batch keeps stepping meanwhile.
-        if (PrefixReuse && _store is { } store)
+        // A stored state is the weights' alone: a reply that runs a LoRA beside them never takes one.
+        if (PrefixReuse && _store is { } store && run.Lora is null)
         {
             job.Paged = store.Take(run.Prompt);
         }
@@ -3303,8 +3331,9 @@ internal sealed partial class BatchScheduler : IDisposable
                         Console.Error.WriteLine($"reuse: kept sequence marked at {kept.MarkedAt}, agrees for {common} tokens");
                     }
                 }
-                var seq = PrefixReuse ? Reusable(prompt, _engine.Extends(plannedLength)) : null;
-                if (paged is { } p && (seq is null || p.Mark > seq.MarkedAt))
+                var lora = job.Run.Lora;
+                var seq = PrefixReuse ? Reusable(prompt, _engine.Extends(plannedLength), lora) : null;
+                if (paged is { } p && lora is null && (seq is null || p.Mark > seq.MarkedAt))
                 {
                     try
                     {
@@ -3345,7 +3374,7 @@ internal sealed partial class BatchScheduler : IDisposable
                         }
                     }
                 }
-                if (!fromDisk && RestorePrefix(job, prompt, plannedLength, seq) is { } stored)
+                if (!fromDisk && lora is null && RestorePrefix(job, prompt, plannedLength, seq) is { } stored)
                 {
                     seq = stored;   // a stored system block that goes further than any kept sequence
                     reused = seq.Position;
@@ -3364,6 +3393,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     seq = _engine.NewSequence();
                     _engine.SetExactRows(seq, ExactFor(prompt), _paging.ExactF16);
                 }
+                _engine.SetLora(seq!, lora);   // a reused sequence already runs it; a new or restored one runs it from here
                 _held.Remove(seq!);
                 return seq!;
             });
@@ -3532,16 +3562,17 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>How many of a new conversation's first positions stay f32 in an NVFP4 cache.</summary>
     private int ExactFor(int[] prompt) => PromptMark.Exact(prompt, _paging.ExactPrefix, _turnStart, _userRole);
 
-    /// <summary>The kept sequence that the prompt can rewind into: its mark is
-    /// short of the prompt's end and the prompt agrees with what it held up to
-    /// there. The latest mark wins.</summary>
-    private GpuSequence? Reusable(int[] prompt, bool extended)
+    /// <summary>The kept sequence that the prompt can rewind into: it runs the same LoRA beside the weights (or
+    /// none, as the reply does), its mark is short of the prompt's end and the prompt agrees with what it held up
+    /// to there. The latest mark wins.</summary>
+    private GpuSequence? Reusable(int[] prompt, bool extended, DeviceLora? lora)
     {
         GpuSequence? best = null;
         foreach (var seq in _free)
         {
             int at = seq.MarkedAt;
-            if (at > 0 && at < prompt.Length && at > (best?.MarkedAt ?? 0) && seq.Extended == extended && _held.TryGetValue(seq, out var held)
+            if (at > 0 && at < prompt.Length && at > (best?.MarkedAt ?? 0) && seq.Extended == extended &&
+                ReferenceEquals(GpuEngine.LoraOf(seq), lora) && _held.TryGetValue(seq, out var held)
                 && held.Length >= at && held.AsSpan(0, at).SequenceEqual(prompt.AsSpan(0, at)))
             {
                 best = seq;
@@ -3684,7 +3715,9 @@ internal sealed partial class BatchScheduler : IDisposable
         string where = "released";
         try
         {
-            if (page && _store is { } store && held is not null && seq.MarkedAt >= _paging.MinPageTokens && held.Length >= seq.MarkedAt)
+            // A sequence that ran a LoRA beside the weights is released, never paged: stored states are the weights' alone.
+            if (page && _store is { } store && held is not null && GpuEngine.LoraOf(seq) is null &&
+                seq.MarkedAt >= _paging.MinPageTokens && held.Length >= seq.MarkedAt)
             {
                 var state = new ChunkedBuffer();
                 Device(() =>

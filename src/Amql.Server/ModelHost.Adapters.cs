@@ -238,6 +238,48 @@ public sealed partial class ModelHost
         var swap = Generator!.Batch!.SwapWeights(Generator.Weights.Over(store, LoraAdapter.Compose(next)), store,
             () => { _containerIdentity = identity; _fingerprint = fingerprint; });
         _loras = next;
+        _dynamic?.WeightsChanged();
         return swap;
+    }
+
+    /// <summary>The store the weights are built from now (the last update's, else the loaded container's).</summary>
+    internal OperandStore? WeightStore => _weightStore ?? _store;
+
+    private DynamicAdapterHost? _dynamic;
+    private bool _dynamicTried;
+    private readonly object _dynamicLock = new();
+
+    /// <summary>
+    /// The model's dynamic adapters (docs/server.md, "Dynamic adapters"), opened the first time they are asked
+    /// for: null for a model that does not chat, when the mode (its own <c>"dynamic_adapters"</c>, else the
+    /// server's) is off, or when the store could not be opened (logged once).
+    /// </summary>
+    internal DynamicAdapterHost? DynamicAdapters(ServerSettings settings)
+    {
+        if (_dynamicTried || Disposed)
+        {
+            return _dynamic;
+        }
+        lock (_dynamicLock)
+        {
+            if (_dynamicTried || Disposed)
+            {
+                return _dynamic;
+            }
+            try
+            {
+                var mode = DynamicAdapterHost.ModeOf(Defaults.DynamicAdapters) ?? settings.DynamicAdapters.Mode;
+                if (mode != DynamicAdapterMode.Off && Generator is not null)
+                {
+                    _dynamic = new DynamicAdapterHost(this, mode, settings.DynamicAdapters, DynamicAdapterHost.RootFor(settings, Id));
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                ServerApp.Log($"{Id}: dynamic adapters are off: their store could not be opened ({e.Message})");
+            }
+            _dynamicTried = true;
+            return _dynamic;
+        }
     }
 }
