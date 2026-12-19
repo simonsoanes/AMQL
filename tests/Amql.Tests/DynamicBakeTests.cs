@@ -552,4 +552,124 @@ public sealed class DynamicBakeTests : IDisposable
         DynamicBake.Status(root, true, json);
         Assert.Equal(["get_weather"], JsonNode.Parse(json.ToString())!["prefixes"]![0]!["active"]!["baked_tools"]!.AsArray().Select(t => t!.GetValue<string>()));
     }
+
+    // ── baking on a server: options, the auto trigger, the job, ready versions ──
+
+    [Fact]
+    public void A_bakes_options_come_from_a_request_body_and_out_of_range_values_are_refused()
+    {
+        using var doc = JsonDocument.Parse("""{"min_seen":5,"holdout":0.25,"layers":[3,1,3],"rank":4,"lr":0.01,"steps":7,"eval_every":3,"min_pass":0.5,"force":true,"activate":true}""");
+        var o = DynamicBakeOptions.From(doc.RootElement);
+        Assert.Equal(5, o.MinSeen);
+        Assert.Equal(0.25, o.Holdout);
+        Assert.Equal([1, 3], o.Layers);
+        Assert.Equal(4, o.Rank);
+        Assert.Equal(7, o.Steps);
+        Assert.Equal(3, o.EvalEvery);
+        Assert.True(o.Force);
+        Assert.True(o.Activate);
+        Assert.False(o.DryRun);
+        var settings = o.Settings("c", "r");
+        Assert.Equal(3, settings.EvalEvery);
+        Assert.True(settings.Activate);
+        Assert.Equal(3, DynamicBake.TrainOptions(settings, [1], null).TargetEvalGap);
+        Assert.False(DynamicBakeOptions.From(JsonDocument.Parse("{}").RootElement).Activate);   // a caller's bake keeps its version ready
+        Assert.Equal(20, new DynamicBakeOptions().EvalEvery);
+        foreach (string bad in new[] { """{"holdout":1}""", """{"steps":0}""", """{"rank":"8"}""", """{"layers":[]}""", """{"min_pass":1.2}""", """{"force":1}""" })
+        {
+            using var d = JsonDocument.Parse(bad);
+            Assert.Equal(400, Assert.Throws<ApiException>(() => DynamicBakeOptions.From(d.RootElement)).Status);
+        }
+    }
+
+    [Fact]
+    public void Auto_mode_bakes_when_enough_candidates_came_and_the_head_is_not_what_is_served()
+    {
+        var active = new DynamicAdapterEntry("p", "v0001", "dir", ["get_weather"], null);
+        Assert.True(DynamicAdapterHost.AutoBakeDue(200, 200, ["get_weather"], null, running: false));
+        Assert.False(DynamicAdapterHost.AutoBakeDue(199, 200, ["get_weather"], null, running: false));
+        Assert.False(DynamicAdapterHost.AutoBakeDue(500, 200, ["get_weather"], null, running: true));
+        Assert.False(DynamicAdapterHost.AutoBakeDue(500, 200, [], null, running: false));
+        Assert.False(DynamicAdapterHost.AutoBakeDue(500, 200, ["get_weather"], active, running: false));
+        Assert.True(DynamicAdapterHost.AutoBakeDue(500, 200, ["get_weather", "search"], active, running: false));
+        Assert.Equal(DynamicAdapterMode.Auto, DynamicAdapterHost.ModeOf("auto"));
+        Assert.Equal("auto", DynamicAdapterHost.ModeName(DynamicAdapterMode.Auto));
+    }
+
+    [Fact]
+    public void A_job_keeps_its_lines_phases_and_outcomes_and_ends_cancelled_when_asked()
+    {
+        var job = new DynamicBakeJob("bake-0001", "m", "request", new DynamicBakeOptions(), ["p1", "p2"]);
+        Assert.Equal("queued", job.State);
+        job.Run((hash, o, progress, cancel) =>
+        {
+            progress.Phase!("train");
+            progress.Entry!(new JsonObject { ["kind"] = "step", ["step"] = 1, ["loss"] = 0.5 });
+            o.WriteLine($"prefix {hash}");
+            o.Write("two\nparts");
+            o.WriteLine();
+            return new DynamicBakeOutcome(hash, hash == "p1" ? "ready" : "nothing_to_bake", "done")
+            {
+                Version = hash == "p1" ? "v0001" : null,
+                Seconds = new Dictionary<string, double> { ["train"] = 1.5, ["select"] = 0.25 },
+            };
+        }, _ => "", "root", "container");
+        Assert.Equal("ready", job.State);
+        Assert.True(job.Done.IsCompleted);
+        var all = job.ToJson(since: 0);
+        var lines = all["log"]!.AsArray().Select(l => l!.GetValue<string>()).ToList();
+        Assert.Contains("prefix p1", lines);
+        Assert.Contains("two", lines);
+        Assert.Contains("parts", lines);
+        Assert.Contains("summary:", lines);
+        Assert.Contains(lines, l => l.Contains("/v1/models/m/dynamic-adapters/p1/activate"));
+        Assert.Equal(3.0, all["seconds"]!["train"]!.GetValue<double>());
+        Assert.Equal(2, all["losses"]!.AsArray().Count);
+        Assert.Equal("v0001", all["version"]!.GetValue<string>());
+        int next = all["log_next"]!.GetValue<int>();
+        Assert.Equal(lines.Count, next);
+        Assert.Empty(job.ToJson(since: next)["log"]!.AsArray());
+        Assert.Equal(2, job.ToJson(since: next - 2)["log"]!.AsArray().Count);
+
+        var cancelled = new DynamicBakeJob("bake-0002", "m", "request", new DynamicBakeOptions(), ["p1"]);
+        Assert.True(cancelled.Cancel("asked"));
+        cancelled.Run((hash, o, progress, cancel) => { cancel.ThrowIfCancellationRequested(); return null!; }, _ => "", "root", "container");
+        Assert.Equal("cancelled", cancelled.State);
+        Assert.Equal("asked", cancelled.ToJson()["cancelled"]!.GetValue<string>());
+        Assert.False(cancelled.Cancel("again"));
+    }
+
+    [Fact]
+    public void A_ready_version_is_kept_listed_and_served_only_once_activated()
+    {
+        string root = Path.Combine(_dir.Path, "ready");
+        var prefix = Prefix();
+        using (var store = new DynamicAdapterStore(root))
+        {
+            string v1 = Path.GetFileName(store.NewVersion(prefix.Hash));
+            store.SaveReady(prefix.Hash, v1, ["get_weather"], new JsonObject { ["gate"] = "passed" });
+            Assert.Null(store.Active(prefix.Hash));
+            Assert.Empty(store.ActiveAdapters());
+            Assert.Equal("ready", Assert.Single(store.Versions(prefix.Hash)).State);
+            Assert.Equal(v1, store.Servable(prefix.Hash, null)!.Version);
+        }
+        using (var again = new DynamicAdapterStore(root))   // it survives a restart
+        {
+            var ready = again.Servable(prefix.Hash, null)!;
+            Assert.Equal("v0001", ready.Version);
+            Assert.Equal("passed", ready.Info!["gate"]!.GetValue<string>());
+            again.Activate(prefix.Hash, ready.Version, ready.Tools, ready.Info);
+            Assert.Equal("v0001", again.Active(prefix.Hash)!.Version);
+            Assert.Null(again.Servable(prefix.Hash, null));   // no ready one left
+            for (int i = 0; i < 6; i++)
+            {
+                again.SaveReady(prefix.Hash, Path.GetFileName(again.NewVersion(prefix.Hash)), ["get_weather"]);
+            }
+            var listed = again.Versions(prefix.Hash);
+            Assert.Equal(again.Limits.KeepVersions, listed.Count(v => v.State == "ready"));
+            Assert.Equal("v0007", listed.First(v => v.State == "ready").Version);
+            Assert.Equal("v0001", again.Active(prefix.Hash)!.Version);   // ready ones never change what is served
+            Assert.False(Directory.Exists(Path.Combine(root, DynamicAdapterStore.AdaptersFolder, prefix.Hash, "v0002")));
+        }
+    }
 }

@@ -222,6 +222,9 @@ public sealed partial class ModelHost : IDisposable
 
     public string? KvDir { get; private init; }
 
+    /// <summary>The model name the container records (what a LoRA trained on it records as its base).</summary>
+    internal string ContainerModel => _container.Index.Model;
+
     public ContextExtension? Context { get; private init; }
 
     private ModelHost(ModelHost loaded, ModelDefaults defaults, IReadOnlyList<string> adapterNames)
@@ -1187,6 +1190,9 @@ public sealed class TextGenerator : IDisposable
     /// <summary>The weights the device engine was built from.</summary>
     internal WeightLoader Weights => _partner.Weights;
 
+    /// <summary>The plan the model runs (its device engine was built from it).</summary>
+    internal ComponentOpPlan Plan => _partner.Runtime.Plan;
+
     /// <summary>Whether a reply running alone speculates (a drafter, drafting on; batched replies step).</summary>
     public bool Speculates => _batch?.Speculates == true;
 
@@ -1631,6 +1637,7 @@ internal sealed partial class GenerationRun
         _verdict = verdict;
         _prior = prior;
         _without = null;
+        _detached = false;
     }
 
     /// <summary>The logits after the token <see cref="Next"/> returned.</summary>
@@ -1640,6 +1647,7 @@ internal sealed partial class GenerationRun
         _verdict = verdict;
         _without = null;   // the contrast's row comes after, when its sequence stepped too
         _firstHidden = null;   // the step's own row from now on
+        _detached = false;
     }
 
     /// <summary>The next token to run the model on, or null when the reply is over.</summary>
@@ -2745,8 +2753,12 @@ internal sealed partial class BatchScheduler : IDisposable
     private void Loop()
     {
         var active = new List<Job>();
+        _running = active;
         while (!_waiting.IsCompleted)
         {
+            // Each iteration holds the iteration lock, so a guest's device work (BatchScheduler.Guest.cs) runs
+            // only between two of them.
+            EnterIteration();
             try
             {
                 DropAfterWeightSwap();
@@ -2758,7 +2770,7 @@ internal sealed partial class BatchScheduler : IDisposable
                     _deferred = null;
                     Admit(deferred, active);
                 }
-                else if (active.Count == 0 && _waiting.TryTake(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : Timeout.Infinite))
+                else if (active.Count == 0 && TakeIdle(out var first, _free.Count > 0 || !_dropped.IsEmpty ? 1000 : Timeout.Infinite))
                 {
                     // Whatever else is already waiting comes in with it, read in shared passes.
                     var together = new List<Job> { first };
@@ -2808,6 +2820,10 @@ internal sealed partial class BatchScheduler : IDisposable
             catch (Exception e)
             {
                 FailAll(active, e);
+            }
+            finally
+            {
+                ExitIteration(active.Count > 0 || _awaitingRoom.Count > 0 || _deferred is not null);
             }
         }
         foreach (var job in active.Concat(_awaitingRoom).ToList())

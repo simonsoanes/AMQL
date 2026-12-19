@@ -261,7 +261,7 @@ internal static class AdapterRoutes
 
     // Whether a successful change is repeated on the peers: the server has some and the request does not
     // carry ?peers=none. Checked before the change, so a bad value is refused with nothing changed.
-    private static bool Propagate(HttpContext ctx, ServerSettings settings)
+    internal static bool Propagate(HttpContext ctx, ServerSettings settings)
     {
         string? peers = ctx.Request.Query["peers"].FirstOrDefault();
         if (peers is not (null or "" or "none"))

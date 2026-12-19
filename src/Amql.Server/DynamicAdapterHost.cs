@@ -20,12 +20,14 @@ namespace Amql.Server;
 // small fraction of such requests (the control fraction) is served as before, for fresh candidates of the model
 // alone and a comparison. Manually maintained adapters are untouched by any of this.
 
-/// <summary>What the server does with dynamic adapters: nothing, record candidates, or record and serve.</summary>
+/// <summary>What the server does with dynamic adapters: nothing, record candidates, record and serve, or record, serve
+/// and bake by itself when a prefix's traffic promotes tools its active version does not bake.</summary>
 public enum DynamicAdapterMode
 {
     Off,
     Record,
     On,
+    Auto,
 }
 
 /// <summary>The server's dynamic adapter settings (<c>--dynamic-adapters</c> and its companions).</summary>
@@ -47,13 +49,20 @@ public sealed record DynamicAdapterSettings
 
     /// <summary>The fraction of requests that could be adapted that are served as before (<c>--dynamic-control</c>).</summary>
     public double Control { get; init; } = 0.05;
+
+    /// <summary>In auto mode, the candidates a prefix must record since its last bake attempt before the server bakes
+    /// it again (<c>--dynamic-bake-after</c>).</summary>
+    public int BakeAfter { get; init; } = 200;
+
+    /// <summary>The options of a bake the server starts by itself in auto mode.</summary>
+    public DynamicBakeOptions AutoBake { get; init; } = new();
 }
 
 /// <summary>
 /// One model's dynamic adapters: the store of candidates and versions (<see cref="DynamicAdapterStore"/>), the
 /// active versions loaded on the device beside the weights, the plan for each request, and the counts.
 /// </summary>
-public sealed class DynamicAdapterHost : IDisposable
+public sealed partial class DynamicAdapterHost : IDisposable
 {
     /// <summary>The most LoRAs ever loaded beside one model's weights: superseded ones stay on the device while
     /// the model is loaded (a kept sequence or a running reply may still run them).</summary>
@@ -74,11 +83,22 @@ public sealed class DynamicAdapterHost : IDisposable
     private long _recorded, _adapted, _controls, _saved;
     private readonly ConcurrentDictionary<string, long> _skipped = new(StringComparer.Ordinal);
 
-    internal DynamicAdapterHost(ModelHost model, DynamicAdapterMode mode, DynamicAdapterSettings settings, string root)
+    // The bake running or last run, and in auto mode the candidates each prefix recorded since its last attempt.
+    private readonly object _bakeLock = new();
+    private DynamicBakeJob? _bake;
+    private int _bakes;
+    private readonly Dictionary<string, long> _sinceAttempt = new(StringComparer.Ordinal);
+    private bool _disposed;
+    private readonly ServerSettings? _server;   // for the peers a finished version is sent to
+
+    internal DynamicAdapterHost(ModelHost model, DynamicAdapterMode mode, DynamicAdapterSettings settings, string root, ServerSettings? server = null)
     {
         _model = model;
+        _server = server;
         Mode = mode;
         Control = Math.Clamp(settings.Control, 0, 1);
+        BakeAfter = Math.Max(1, settings.BakeAfter);
+        AutoBake = settings.AutoBake;
         Store = new DynamicAdapterStore(root, new DynamicAdapterLimits { MaxCandidateBytes = Math.Max(1, settings.CandidateBytes) });
         Log($"dynamic adapters {ModeName(mode)} in {Store.Root}");
         try
@@ -91,8 +111,17 @@ public sealed class DynamicAdapterHost : IDisposable
         }
     }
 
-    /// <summary>Record only, or record and serve.</summary>
+    /// <summary>Record only, record and serve, or record, serve and bake by itself.</summary>
     public DynamicAdapterMode Mode { get; }
+
+    /// <summary>Whether the mode serves active versions (on or auto).</summary>
+    public bool Serves => Mode is DynamicAdapterMode.On or DynamicAdapterMode.Auto;
+
+    /// <summary>In auto mode, the candidates a prefix records between two bake attempts.</summary>
+    public int BakeAfter { get; }
+
+    /// <summary>The options of a bake started in auto mode.</summary>
+    public DynamicBakeOptions AutoBake { get; }
 
     /// <summary>The fraction of requests that could be adapted served as before.</summary>
     public double Control { get; }
@@ -100,12 +129,13 @@ public sealed class DynamicAdapterHost : IDisposable
     /// <summary>The model's store of candidates and adapter versions.</summary>
     public DynamicAdapterStore Store { get; }
 
-    /// <summary>A mode from its name (<c>off</c>, <c>record</c>, <c>on</c>, any case), or null for another.</summary>
+    /// <summary>A mode from its name (<c>off</c>, <c>record</c>, <c>on</c>, <c>auto</c>, any case), or null for another.</summary>
     public static DynamicAdapterMode? ModeOf(string? name) => name?.Trim().ToLowerInvariant() switch
     {
         "off" => DynamicAdapterMode.Off,
         "record" => DynamicAdapterMode.Record,
         "on" => DynamicAdapterMode.On,
+        "auto" => DynamicAdapterMode.Auto,
         _ => null,
     };
 
@@ -114,6 +144,7 @@ public sealed class DynamicAdapterHost : IDisposable
     {
         DynamicAdapterMode.Record => "record",
         DynamicAdapterMode.On => "on",
+        DynamicAdapterMode.Auto => "auto",
         _ => "off",
     };
 
@@ -140,7 +171,7 @@ public sealed class DynamicAdapterHost : IDisposable
 
     /// <summary>Why the model serves no dynamic adapter now (it records only), or null when it serves them.</summary>
     public string? ServingRefusal =>
-        Mode != DynamicAdapterMode.On ? "the mode is record: candidates are recorded and nothing is served"
+        !Serves ? "the mode is record: candidates are recorded and nothing is served"
         : LoadRefusal is { } why ? why
         : _paused ? "paused: the weights changed since the adapters were baked (a refresh serves them again)"
         : null;
@@ -172,7 +203,7 @@ public sealed class DynamicAdapterHost : IDisposable
                 }
                 _paused = false;
             }
-            if (Mode != DynamicAdapterMode.On || LoadRefusal is not null)
+            if (!Serves || LoadRefusal is not null)
             {
                 return;
             }
@@ -234,11 +265,13 @@ public sealed class DynamicAdapterHost : IDisposable
     /// over the old ones, so none is served until a refresh or a changed registry. Nothing is unloaded.</summary>
     public void WeightsChanged()
     {
-        if (Mode == DynamicAdapterMode.On && !_paused)
+        if (Serves && !_paused)
         {
             _paused = true;
             Log("dynamic adapters paused: the weights changed");
         }
+        // A bake trains over the weights it was lent: the new ones are not those.
+        CancelBake("the weights changed");
     }
 
     /// <summary>
@@ -287,6 +320,10 @@ public sealed class DynamicAdapterHost : IDisposable
     {
         Store.Record(prefix, candidate);
         Interlocked.Increment(ref _recorded);
+        if (Mode == DynamicAdapterMode.Auto)
+        {
+            AutoBakeIfDue(prefix.Hash);
+        }
     }
 
     internal void Skipped(string reason) => _skipped.AddOrUpdate(reason, 1, (_, n) => n + 1);
@@ -323,6 +360,18 @@ public sealed class DynamicAdapterHost : IDisposable
                 ["system_chars"] = known?.System.Length,
                 ["tools"] = known is null ? null : new JsonArray(known.ToolNames.Select(n => (JsonNode?)n).ToArray()),
                 ["active"] = activeJson,
+                ["since_bake_attempt"] = SinceAttempt(hash),
+                ["versions"] = new JsonArray(Store.Versions(hash).Select(v => (JsonNode?)new JsonObject
+                {
+                    ["version"] = v.Version,
+                    ["state"] = v.State,
+                    ["tools"] = new JsonArray(v.Tools.Select(t => (JsonNode?)t).ToArray()),
+                    ["at"] = v.At.ToString("o", CultureInfo.InvariantCulture),
+                    ["reason"] = v.Reason,
+                    ["sha256"] = DynamicAdapterPeers.Sha256(v.Dir),
+                    ["gate"] = v.Info?["gate"]?.DeepClone(),
+                    ["forced"] = v.Info?["forced"]?.DeepClone(),
+                }).ToArray()),
                 ["scenarios"] = new JsonArray(Store.Scenarios(hash).Select(sc => (JsonNode?)new JsonObject
                 {
                     ["hash"] = sc.Hash,
@@ -362,13 +411,32 @@ public sealed class DynamicAdapterHost : IDisposable
                 ["loaded_loras"] = _loadedEver,
             },
             ["prefixes"] = prefixes,
+            ["bake"] = BakeSummary(),
         };
     }
 
     private void Log(string line) => ServerApp.Log($"{_model.Id}: {line}");
 
-    /// <summary>Closes the store's open candidate files. The LoRAs on the device go with the engine.</summary>
-    public void Dispose() => Store.Dispose();
+    /// <summary>Cancels a running bake and waits for it to give its engine back (its LoRA and sequence freed), then
+    /// closes the store's open candidate files. The LoRAs on the device go with the engine.</summary>
+    public void Dispose()
+    {
+        DynamicBakeJob? running;
+        lock (_bakeLock)
+        {
+            _disposed = true;
+            running = _bake is { Running: true } b ? b : null;
+        }
+        if (running is not null)
+        {
+            running.Cancel("the model is being unloaded");
+            if (!running.Done.Wait(TimeSpan.FromMinutes(2)))
+            {
+                Log($"dynamic bake {running.Id} did not stop within two minutes of being cancelled; unloading anyway");
+            }
+        }
+        Store.Dispose();
+    }
 
     /// <summary>An active version loaded beside the weights: its entry, its LoRA on the device, the shrunk tools
     /// its prefix renders with, and the prompt tokens they save (-1 until a request has measured it).</summary>

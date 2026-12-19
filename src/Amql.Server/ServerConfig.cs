@@ -375,7 +375,7 @@ public static class ServerConfig
             ThinkingBudget = Int("thinking_budget") is { } tb ? tb >= 0 ? tb : throw new InvalidDataException($"{where}: thinking_budget is 0 (no limit) or more") : null,
             DynamicAdapters = m.TryGetProperty("dynamic_adapters", out var dv) && dv.ValueKind != JsonValueKind.Null
                 ? dv.ValueKind == JsonValueKind.String && DynamicAdapterHost.ModeOf(dv.GetString()) is not null ? dv.GetString()!.ToLowerInvariant()
-                    : throw new InvalidDataException($"{where}: dynamic_adapters is off, record or on")
+                    : throw new InvalidDataException($"{where}: dynamic_adapters is off, record, on or auto")
                 : null,
         })
         {

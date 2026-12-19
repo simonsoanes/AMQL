@@ -1753,16 +1753,18 @@ It is off by default, and the adapters people maintain (`adapters`, `loras`, the
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `--dynamic-adapters off\|record\|on` | `off` | `record` keeps candidates; `on` also serves active versions. Per model: `"dynamic_adapters"` in its settings (as `thinking_budget`), which wins over the flag |
+| `--dynamic-adapters off\|record\|on\|auto` | `off` | `record` keeps candidates; `on` also serves active versions; `auto` also bakes a prefix by itself (below). Per model: `"dynamic_adapters"` in its settings (as `thinking_budget`), which wins over the flag |
 | `--dynamic-adapters-dir DIR` | — | each model's store is `DIR/{id}` |
 | `--dynamic-candidates-mb N` | 256 | the most a model's candidates may take on disk |
 | `--dynamic-control F` | 0.05 | the fraction of requests on a prefix with an active version served without it, as a control |
+| `--dynamic-bake-after N` | 200 | in `auto` mode, the candidates a prefix records between two bakes the server starts by itself |
 
 **Where it is kept.** A model's store is `DIR/{id}` with `--dynamic-adapters-dir`; else, with a model store,
 `.adapters/{id}/dynamic-adapters` beside the uploaded adapters (the adapter routes never list or sweep it); else
 `dynamic-adapters/{id}` beside the state file (or under the user's local application data). In it, `candidates/`
 holds the recorded replies by prefix and scenario, `adapters/{prefix}/v0001…` the baked versions, and
-`registry.json` which version of each prefix is active.
+`registry.json` the state of each version: `active` (served), `previous` (the active one before it), `ready`
+(verified, kept, not served until activated) or `rejected`.
 
 **Candidates hold request and reply text on disk.** With the mode `record` or `on`, every chat request with tools
 that could be served adapted is recorded once its reply has finished: its messages after the system prompt, the
@@ -1777,7 +1779,9 @@ reason) in the status.
 **Limits and clean-up.** The store trims itself as it grows: a scenario keeps at most 512 candidates (its oldest
 segments go), a prefix 256 scenarios and a model 32 prefixes (the least recently seen go), and past
 `--dynamic-candidates-mb` the oldest segments go wherever they are. When a version is activated, the active one
-before it is kept as the previous one and older versions are deleted. Nothing else is deleted by the server.
+before it is kept as the previous one and older versions are deleted. A prefix keeps at most two `ready` versions
+besides (the oldest goes, folder and all, when a third is saved); they survive a restart. Nothing else is deleted by
+the server.
 
 **Serving.** With the mode `on`, a request whose system prompt and tools hash to a prefix with an active version
 is served with that version's LoRA, and its prompt renders the baked tools shrunk to their name and the first
@@ -1799,13 +1803,102 @@ registry changes. After a container update or a LoRA change to the weights, serv
 
 | Route | Answer |
 |---|---|
-| `GET /v1/models/{id}/dynamic-adapters` | `mode`, `serving` and `serving_refusal`, `root`, `candidate_bytes`, `control`, `limits`, `stats` (`recorded`, `skipped` by reason, `adapted`, `control`, `saved_tokens`, `loaded_loras`), and `prefixes` with each one's `active` version (`version`, `baked_tools`, `loaded`, `saved_tokens`, `error`, `info`) and `scenarios`; a model not loaded or with the mode off answers `{model, loaded, mode, serving: false, serving_refusal}` |
+| `GET /v1/models/{id}/dynamic-adapters` | `mode`, `serving` and `serving_refusal`, `root`, `candidate_bytes`, `control`, `limits`, `stats` (`recorded`, `skipped` by reason, `adapted`, `control`, `saved_tokens`, `loaded_loras`), `bake`, and `prefixes` with each one's `active` version (`version`, `baked_tools`, `loaded`, `saved_tokens`, `error`, `info`), `versions` (each one kept: `version`, `state`, `sha256` of its LoRA, `tools`, `at`, `reason`, `gate`, `forced`), `since_bake_attempt` and `scenarios`; a model not loaded or with the mode off answers `{model, loaded, mode, serving: false, serving_refusal}` |
 | `POST /v1/models/{id}/dynamic-adapters/refresh` | reads the registry now and loads or stops serving versions to match; answers as GET |
 | `DELETE /v1/models/{id}/dynamic-adapters/{prefix}` | the prefix has no active version from now on (`?candidates=true` also deletes its candidates); answers as GET with `changed`; 404 when there was neither; 409 `dynamic_adapters_off` when the mode is off |
+| `POST /v1/models/{id}/dynamic-adapters/bake` | starts a bake on the server (below); 202 with the job, or 200 with it once it has ended when the body has `"wait": true`; 400 without a scope, 404 for a prefix with no candidates, 409 `dynamic_bake_running` while one runs, 409 `dynamic_bake_refused` when no LoRA can run beside the weights |
+| `GET /v1/models/{id}/dynamic-adapters/bake` | the running or last bake since the model was loaded (`?since=N`: its log lines from the Nth on, else the last 40); 404 when there was none |
+| `DELETE /v1/models/{id}/dynamic-adapters/bake` | cancels the running bake and answers the job once it has stopped (within a minute); 404 when none runs |
+| `POST /v1/models/{id}/dynamic-adapters/{prefix}/activate` | serves a kept version from the next request: the body's `version` (`vNNNN`), by default the newest `ready` one; a `previous` one may be named too; answers as GET with `changed`; 404 `dynamic_version_not_found`, 409 `dynamic_version_rejected` for one whose gate failed and that was not baked with `force` |
+| `PUT /v1/models/{id}/dynamic-adapters/{prefix}/versions/{version}?state=ready\|active` | a finished version sent by a peer (below): a zip of its folder and `prefix.json`; answers as GET with `changed` |
+| `POST /v1/models/{id}/dynamic-adapters/sync` | makes every peer model of the same container carry this model's finished versions (below); answers `{model, peers}` |
 
-The two that change anything are managed as the adapter routes are. Versions are baked offline from the
-candidates with `amql-cli dynamic-adapters bake`, which writes the version and activates it in the registry; a
-refresh (or the next 30-second read) then serves it without a restart.
+Those that change anything are managed as the adapter routes are. A version is baked from the candidates either
+on the server, by the routes above, or offline with `amql-cli dynamic-adapters bake`, which loads the weights
+itself (so the server must not be holding them) and writes the version into the registry, activated unless
+`--no-activate` (then `ready`); after an offline bake a refresh (or the next 30-second read) serves it without a
+restart.
+
+#### Baking on the server
+
+`POST /v1/models/{id}/dynamic-adapters/bake` runs the bake of `amql-cli dynamic-adapters bake` inside the server,
+on the engine and weights the model already serves from: no second copy of the weights, no restart. It promotes
+the prefix's head, estimates the saving, selects and holds out candidates, trains the LoRA, verifies it on the
+held-out cases with the same gate, and when the gate passes (or `force`) keeps the version as `ready`: verified,
+saved, and not served. `POST …/dynamic-adapters/{prefix}/activate` serves it from the prefix's next request; a body
+with `"activate": true` does that at the end of the bake instead (state `activated`). A rejected, failed or cancelled
+bake leaves the active version as it was. `amql-cli dynamic-adapters bake --server <url> --model <id> … [--activate]` starts one and follows it,
+printing the lines the offline bake prints; `amql-cli dynamic-adapters activate --server <url> --model <id> --prefix
+<hash> [--version vNNNN]` activates a ready version; `amql-cli dynamic-adapters status --server <url> --model <id>` shows the
+server's state.
+
+The body holds the bake's options, by the CLI's names: `min_seen` (20), `holdout` (0.2), `max_per_scenario` (24),
+`max_tokens` (4096), `layers` (a list; by default the last four that take a LoRA), `rank` (8), `alpha` (16), `lr`
+(2e-3), `steps` (60), `batch` (0: every example each step), `eval_every` (20: the steps between evaluations on the
+held-out cases), `min_pass` and `min_tail` (0.9), `force`, `dry_run`, `activate` (false); and `wait`.
+
+**Scope: one prefix, the caller's.** A bake is for one prefix, which the caller names: `prefix` (its hash, as the
+status lists it), or the `system` prompt (or the `messages`, whose first may be it) and the `tools` its requests
+send, hashed as a request's are. Only that prefix's candidates are read, and the version that results runs only for
+requests with that prefix: nobody else's requests change. A body with neither is a 400 that lists the prefixes with
+tools to promote; `"prefix": "all"` (for operators) bakes each of those in turn.
+
+**Inference during a bake.** The job runs on a thread of its own at below-normal priority. Every piece of its device
+work (one example's pass, one piece of an evaluation, loading and freeing its LoRA) is a guest turn of the model's
+batch scheduler: it runs between two iterations of the batch loop, never between two device calls of one, under
+the device gate. When a guest is waiting, the batch lets it in before its next iteration; when requests are running
+or waiting, a guest waits after its turn until the batch has run one more. Under load the two alternate one for one
+(a decode step, then a training piece), so requests keep being admitted and decoded while it trains, each step
+slower by about one training piece; idle, the bake runs back to back. The trained LoRA is loaded beside the weights
+under a private name on the trainer's own sequence, and freed when it ends; the version that results is loaded for
+requests only once it is activated. So a bake changes no other request's result, only how long it takes: requests on
+other prefixes, and on this one until its version is activated (they keep the version that was active, or none), are
+computed exactly as without a bake, to the bit (the tests compare their logprobs with and without one running). A
+model unload or a change to its weights cancels the bake.
+
+The job (`GET …/bake`) has `id`, `trigger` (`request` or `auto`), `state` (`queued`, `running`, then `activated`, `ready`,
+`rejected`, `nothing_to_bake`, `dry_run`, `failed` or `cancelled`), `phase` (`select`, `train`, `verify`,
+`activate`), `prefix`, `step` of `steps`, `turns`, `options`, `losses` (each step's) and `evals`, the last prefix's
+`version`, `baked_tools`, `saved_tokens_per_request`, `saved_tokens_seen`, `verify` (`head` and `tail`, each
+`before` and `after`: `n`, `valid`, `same_scenario`, `exact`) and `gate`, `results` (one per prefix), `seconds`
+(`select`, `train`: the training steps, `evaluate`: the rest of the trainer's time, `verify`, `activate`: writing
+the registry and loading the version, `total`, `device`: inside its turns, `waiting_for_turns`), and `log` with
+`log_from` and `log_next`, and `peers` (what each peer answered to the finished version, below).
+
+**Auto mode.** With `--dynamic-adapters auto` (or `"dynamic_adapters": "auto"`) a model serves as with `on`, and the
+server starts a bake of a prefix by itself when, after a candidate is recorded, (a) no bake is running, (b) at least
+`--dynamic-bake-after` candidates of that prefix have been recorded since its last bake attempt (or since the model
+was loaded), and (c) its traffic promotes tools (at `min_seen`) other than those its active version bakes. Its
+options are the defaults; it never forces, and a version that passes is activated at once (the only bake that serves
+without being asked to). A rejected bake is therefore tried again only after as many more
+candidates; any bake of a prefix, asked for or automatic, starts its count again. The count per prefix is in the
+status (`since_bake_attempt`), with the job and the threshold under `bake`.
+
+#### On every peer
+
+A server with peers (`--peers`, as in [Adapters on every peer](#adapters-on-every-peer)) sends each finished version
+to every model of every peer that serves the same container (the same `container` identity), whether or not the
+model is spread across them: each peer stores its own copy under the same prefix and version and serves it from its
+own engine. What travels:
+
+- a version that becomes `ready` or `active` (a bake's end, an activation): its folder (`adapter_config.json`,
+  `adapter_model.safetensors`, `dynamic.json`) and the prefix's `prefix.json` (its system prompt and tools) as a zip,
+  to `PUT …/dynamic-adapters/{prefix}/versions/{version}?state=ready|active`, which checks the container and that the
+  LoRA fits the weights, stores it, and with `active` activates it and refreshes. The same bytes (by `sha256`) in the
+  same state change nothing.
+- a prefix left with no active version (`DELETE …/dynamic-adapters/{prefix}`): the peers leave it unserved too.
+
+A rejected version is not sent (the peers keep what they serve, as here). Candidates never travel: each server
+records its own traffic, so a bake on one server reads that server's candidates; nor does anything of a bake in
+progress. Every call carries `?peers=none` under this server's API key, peers are called in parallel, and each
+answers in the job's or route's `peers` list (`{address, model, state, detail}`; `state` is `changed`, `unchanged`,
+`no_model`, `unreachable` or `failed`) and a log line. A peer that fails does not undo the local change.
+A peer whose mode is `record` (or that cannot serve a LoRA beside its weights) stores an active version but does not
+serve it, and says so in `detail`. A peer whose mode is `off` answers 409 `dynamic_adapters_off` (state `failed`).
+
+`POST /v1/models/{id}/dynamic-adapters/sync` repairs a peer that missed changes (it was down, or a change went with
+`?peers=none`): every peer model of the same container gets each `ready` and `active` version it lacks or holds with
+other bytes or in another state, and a prefix active there but not here is deactivated. It is never run at load.
 
 ### Exploring a model
 

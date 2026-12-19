@@ -7,7 +7,8 @@ namespace Amql.Inference.DynamicAdapters;
 /// <summary>
 /// The adapter versions and <c>registry.json</c>:
 /// <c>{"format":"amql-dynamic-adapters-v1","prefixes":{"&lt;hash&gt;":{"active":"v0002","versions":[{"version","state","tools","at","info"|"reason"}]}}}</c>,
-/// where a version's state is <c>active</c>, <c>previous</c> or <c>rejected</c>. The registry is written
+/// where a version's state is <c>active</c>, <c>previous</c>, <c>ready</c> (baked and verified, not served until it is
+/// activated) or <c>rejected</c>. The registry is written
 /// atomically and re-read when another process (the bake command) has changed it; a missing or corrupt one
 /// reads as empty.
 /// </summary>
@@ -19,6 +20,7 @@ public sealed partial class DynamicAdapterStore
     private const string StateActive = "active";
     private const string StatePrevious = "previous";
     private const string StateRejected = "rejected";
+    private const string StateReady = "ready";
     private const int KeepRejected = 8;
 
     private readonly Dictionary<string, PrefixRegistry> _registry = new(StringComparer.Ordinal);
@@ -126,6 +128,97 @@ public sealed partial class DynamicAdapterStore
                 }
             }
             SaveRegistry();
+        }
+    }
+
+    /// <summary>
+    /// Keeps a baked and verified version without serving it: writes its <c>dynamic.json</c> and registers it as
+    /// <c>ready</c>, to be made active later (<see cref="Activate"/>). The active version is unchanged. A prefix keeps
+    /// at most <see cref="DynamicAdapterLimits.KeepVersions"/> ready versions: the oldest go, folders and all.
+    /// </summary>
+    public void SaveReady(string prefixHash, string version, IReadOnlyList<string> bakedTools, JsonObject? info = null)
+    {
+        RequireName(prefixHash, nameof(prefixHash));
+        RequireName(version, nameof(version));
+        lock (_gate)
+        {
+            string dir = VersionDir(prefixHash, version);
+            if (!Directory.Exists(dir))
+            {
+                throw new DirectoryNotFoundException($"No dynamic adapter version folder at {dir}.");
+            }
+            RefreshLocked();
+            DateTime now = DateTime.UtcNow;
+            var dynamic = new JsonObject
+            {
+                ["prefix"] = prefixHash,
+                ["version"] = version,
+                ["baked_tools"] = ToArray(bakedTools),
+                ["ready_at"] = now.ToString("o", CultureInfo.InvariantCulture),
+                ["info"] = info?.DeepClone(),
+            };
+            WriteAtomic(Path.Combine(dir, DynamicFile), dynamic.ToJsonString(Indented));
+            var reg = GetOrAddRegistry(prefixHash);
+            reg.Versions.RemoveAll(v => v.Version == version);
+            reg.Versions.Add(new VersionEntry
+            {
+                Version = version,
+                State = StateReady,
+                Tools = bakedTools.ToList(),
+                At = now,
+                Info = (JsonObject?)info?.DeepClone(),
+            });
+            var drop = reg.Versions.Where(v => v.State == StateReady)
+                .OrderByDescending(v => v.At).ThenByDescending(v => VersionNumber(v.Version))
+                .Skip(Math.Max(1, Limits.KeepVersions)).ToList();
+            foreach (var v in drop)
+            {
+                TryDeleteDirectory(VersionDir(prefixHash, v.Version));
+                reg.Versions.Remove(v);
+            }
+            SaveRegistry();
+        }
+    }
+
+    /// <summary>
+    /// Puts the files of a version baked elsewhere (a peer's: <c>adapter_config.json</c>, <c>adapter_model.safetensors</c>
+    /// and the rest) in its folder, replacing what a version of that name held, and keeps the prefix's record
+    /// (<c>prefix.json</c>) so it is listed and can be baked again here. Registers nothing: <see cref="SaveReady"/> or
+    /// <see cref="Activate"/> does that.
+    /// </summary>
+    public string ImportVersion(DynamicPrefix prefix, string version, string sourceDir)
+    {
+        RequireName(prefix.Hash, nameof(prefix));
+        RequireName(version, nameof(version));
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            GetOrAddPrefix(prefix);
+            string dir = VersionDir(prefix.Hash, version);
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            Directory.CreateDirectory(dir);
+            foreach (string file in Directory.EnumerateFiles(sourceDir))
+            {
+                File.Copy(file, Path.Combine(dir, Path.GetFileName(file)), overwrite: true);
+            }
+            return dir;
+        }
+    }
+
+    /// <summary>A prefix's registered versions (active, previous, ready and rejected), newest first.</summary>
+    public IReadOnlyList<DynamicVersionInfo> Versions(string prefixHash)
+    {
+        lock (_gate)
+        {
+            return _registry.TryGetValue(prefixHash, out var reg)
+                ? reg.Versions.OrderByDescending(v => VersionNumber(v.Version))
+                    .Select(v => new DynamicVersionInfo(v.Version, v.State, v.At, v.Tools.ToList(), (JsonObject?)v.Info?.DeepClone(), v.Reason,
+                        VersionDir(prefixHash, v.Version)))
+                    .ToList()
+                : [];
         }
     }
 
@@ -363,6 +456,14 @@ public sealed partial class DynamicAdapterStore
     private static int VersionNumber(string name) =>
         name.Length > 1 && name[0] == 'v' && int.TryParse(name.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out int n) ? n : 0;
 
+    /// <summary>The ready, active or previous version a prefix could be served from: the named one (null: the newest
+    /// ready one), or null when there is none such.</summary>
+    public DynamicVersionInfo? Servable(string prefixHash, string? version)
+    {
+        var all = Versions(prefixHash).Where(v => v.State is StateReady or StateActive or StatePrevious && Directory.Exists(v.Dir));
+        return version is null ? all.FirstOrDefault(v => v.State == StateReady) : all.FirstOrDefault(v => v.Version == version);
+    }
+
     private sealed class PrefixRegistry
     {
         public string? Active { get; set; }
@@ -379,3 +480,7 @@ public sealed partial class DynamicAdapterStore
         public string? Reason { get; set; }
     }
 }
+
+/// <summary>A registered version of a prefix's adapter: its state (<c>active</c>, <c>previous</c>, <c>ready</c> or
+/// <c>rejected</c>), when it got it, the tools it bakes, what its bake recorded, why it was rejected, and its folder.</summary>
+public sealed record DynamicVersionInfo(string Version, string State, DateTime At, IReadOnlyList<string> Tools, JsonObject? Info, string? Reason, string Dir);

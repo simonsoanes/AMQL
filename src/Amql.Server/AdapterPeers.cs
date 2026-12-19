@@ -171,7 +171,7 @@ internal static class AdapterPeers
 
     // One task per peer; within a peer its models are changed one at a time (the peer's own gate serialises
     // them anyway). Every failure is caught and reported: a peer never fails the local change.
-    private static async Task<JsonArray> OnEveryPeer(ServerSettings settings, ModelHost host, TimeSpan within,
+    internal static async Task<JsonArray> OnEveryPeer(ServerSettings settings, ModelHost host, TimeSpan within,
         Func<HttpClient, string, string, string, Task<JsonObject>> onModel)
     {
         string container = host.ContainerIdentity;
@@ -326,7 +326,7 @@ internal static class AdapterPeers
             : Result(address, model, "failed", peer, $"the fingerprints differ: peer {peer ?? "(none)"}, this {target}");
     }
 
-    private static JsonObject Result(string address, string? model, string state, string? fingerprint = null, string? detail = null) => new()
+    internal static JsonObject Result(string address, string? model, string state, string? fingerprint = null, string? detail = null) => new()
     {
         ["address"] = address,
         ["model"] = model,
@@ -347,7 +347,7 @@ internal static class AdapterPeers
 
     // The adapter's folder as a zip, every file in it (revision.json and unknown files kept); the route's
     // extractor takes entries at the root as well as a single folder.
-    private static string ZipOf(string dir)
+    internal static string ZipOf(string dir)
     {
         string zip = Path.Combine(Path.GetTempPath(), $"amql-peer-{Guid.NewGuid():N}.zip");
         ZipFile.CreateFromDirectory(dir, zip, CompressionLevel.Fastest, includeBaseDirectory: false);

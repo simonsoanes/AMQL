@@ -37,7 +37,11 @@ internal sealed partial class GenerationRun
     public void DropContrast() => _contrastDropped = true;
 
     /// <summary>The second sequence's logits after the same tokens as <see cref="Fed"/>'s (call after it).</summary>
-    public void FedWithout(LogitsRow without) => _without = without;
+    public void FedWithout(LogitsRow without)
+    {
+        _without = without;
+        _detached = false;
+    }
 
     /// <summary>The logits a step starts from: the model's, or contrasted.</summary>
     private ReadOnlySpan<float> Base() => _contrastNow ? _contrasted : _logits();

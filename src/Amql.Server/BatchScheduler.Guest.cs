@@ -1,0 +1,166 @@
+namespace Amql.Server;
+
+// ── Guest turns: device work of another kind (a bake's training) between the batch's iterations ──────────
+//
+// The batch thread takes the device gate around each of its device calls, and between two of them the engine may
+// hold state the next one reads (a step's logits, a batch half built). Work of another owner on the same engine
+// therefore never runs between two of those calls: it runs between two iterations of the batch loop, when the
+// scheduler holds nothing on the device but its sequences. The loop holds the iteration lock for the whole of an
+// iteration (not while it sleeps waiting for a request), and a guest takes the same lock, then the gate.
+//
+// Between two iterations the replies still read the last step in place: its logits (and a memory's hidden state) sit
+// in the engine's host buffers until the next iteration samples from them, and a guest's own step writes the same
+// buffers. So before a guest's work every reply the scheduler holds copies what it reads (GenerationRun.Detach), and
+// its next token is chosen from exactly what its own step gave.
+//
+// Neither starves the other: when a guest is waiting, the batch thread lets it in before its next iteration; when
+// the scheduler has work, a guest waits after its turn until the batch has run one more iteration. Under load the
+// two alternate one for one (a decode step, then a training piece); idle, the guest runs back to back.
+
+internal sealed partial class BatchScheduler
+{
+    // Held by the batch thread for each iteration, and by a guest for its turn.
+    private readonly SemaphoreSlim _iteration = new(1, 1);
+    private readonly object _turns = new();
+    private int _guestsWaiting;
+    private long _guestTurns, _iterations;
+    private volatile bool _busy;
+    private List<Job>? _running;   // the batch loop's active replies, read by a guest only while it holds the iteration lock
+
+    /// <summary>The longest one side waits for the other before it goes on anyway (a guard, never the rule).</summary>
+    internal static readonly TimeSpan TurnPatience = TimeSpan.FromSeconds(30);
+
+    /// <summary>Guest turns run and batch iterations run since the start (for tests and status).</summary>
+    internal (long Guest, long Iterations) TurnCounts => (Interlocked.Read(ref _guestTurns), Interlocked.Read(ref _iterations));
+
+    /// <summary>
+    /// Runs <paramref name="work"/> on the device between two of the batch's iterations, under the device gate, on
+    /// the calling thread. When requests are running or waiting, returns only once the batch has run an iteration
+    /// after it, so a caller that takes turn after turn gives the batch every other one. Throws
+    /// <see cref="ObjectDisposedException"/> once the scheduler has stopped.
+    /// </summary>
+    internal void GuestTurn(Action work)
+    {
+        if (_waiting.IsAddingCompleted)
+        {
+            throw new ObjectDisposedException(nameof(BatchScheduler), "the model's batch scheduler has stopped");
+        }
+        Interlocked.Increment(ref _guestsWaiting);
+        bool entered = false;
+        try
+        {
+            _iteration.Wait();
+            entered = true;
+        }
+        finally
+        {
+            if (!entered)
+            {
+                Interlocked.Decrement(ref _guestsWaiting);
+            }
+        }
+        try
+        {
+            DetachReplies();
+            Device(() =>
+            {
+                work();
+                return 0;
+            });
+        }
+        finally
+        {
+            _iteration.Release();
+            lock (_turns)
+            {
+                Interlocked.Decrement(ref _guestsWaiting);
+                Interlocked.Increment(ref _guestTurns);
+                Monitor.PulseAll(_turns);
+            }
+        }
+        // The batch's turn: one iteration, when it has anything to run.
+        lock (_turns)
+        {
+            long seen = Interlocked.Read(ref _iterations);
+            var until = DateTime.UtcNow + TurnPatience;
+            while (Busy && Interlocked.Read(ref _iterations) == seen && !_waiting.IsAddingCompleted)
+            {
+                var left = until - DateTime.UtcNow;
+                if (left <= TimeSpan.Zero)
+                {
+                    break;
+                }
+                Monitor.Wait(_turns, left < TimeSpan.FromMilliseconds(100) ? left : TimeSpan.FromMilliseconds(100));
+            }
+        }
+    }
+
+    // Under the iteration lock: every reply the scheduler holds keeps its own copy of the step it has not yet read.
+    private void DetachReplies()
+    {
+        foreach (var job in (_running ?? []).Concat(_awaitingRoom).Append(_deferred))
+        {
+            try
+            {
+                job?.Run.Detach();
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                // A row of a step since overwritten by the batch's own: the reply does not read it again.
+            }
+        }
+    }
+
+    // Whether requests are running or waiting.
+    private bool Busy => _busy || _waiting.Count > 0;
+
+    // The batch thread, before an iteration: a waiting guest goes first, then the iteration lock is taken.
+    private void EnterIteration()
+    {
+        if (Volatile.Read(ref _guestsWaiting) > 0)
+        {
+            lock (_turns)
+            {
+                long seen = Interlocked.Read(ref _guestTurns);
+                var until = DateTime.UtcNow + TurnPatience;
+                while (Volatile.Read(ref _guestsWaiting) > 0 && Interlocked.Read(ref _guestTurns) == seen)
+                {
+                    var left = until - DateTime.UtcNow;
+                    if (left <= TimeSpan.Zero)
+                    {
+                        break;
+                    }
+                    Monitor.Wait(_turns, left < TimeSpan.FromMilliseconds(100) ? left : TimeSpan.FromMilliseconds(100));
+                }
+            }
+        }
+        _iteration.Wait();
+    }
+
+    // The batch thread, after an iteration: whether it still has replies running; one more iteration counted.
+    private void ExitIteration(bool running)
+    {
+        _busy = running;
+        _iteration.Release();
+        lock (_turns)
+        {
+            Interlocked.Increment(ref _iterations);
+            Monitor.PulseAll(_turns);
+        }
+    }
+
+    // The batch thread, idle: waits for a request without holding the iteration lock, so a guest runs meanwhile.
+    private bool TakeIdle(out Job job, int timeout)
+    {
+        _busy = false;
+        _iteration.Release();
+        try
+        {
+            return _waiting.TryTake(out job!, timeout);
+        }
+        finally
+        {
+            EnterIteration();
+        }
+    }
+}

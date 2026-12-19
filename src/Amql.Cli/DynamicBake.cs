@@ -40,7 +40,7 @@ public sealed record DynamicBakeSettings
     public double LearningRate { get; init; } = 2e-3;
     public int Steps { get; init; } = 60;
     public int BatchSize { get; init; }
-    public int EvalEvery { get; init; } = 10;
+    public int EvalEvery { get; init; } = 20;
     public int GradChecks { get; init; }
     public int ExtraDecodeTokens { get; init; } = 8;
     public int Seed { get; init; } = 1234;
@@ -49,6 +49,10 @@ public sealed record DynamicBakeSettings
     public double MinTail { get; init; } = 0.9;
     public bool DryRun { get; init; }
     public bool Force { get; init; }
+
+    /// <summary>A version that passes its gate (or is forced) becomes the prefix's active one; false keeps it as
+    /// <c>ready</c> (verified, not served) until it is activated.</summary>
+    public bool Activate { get; init; } = true;
     public bool KeepRun { get; init; }
     public string Component { get; init; } = "target";
     public WeightWorkingSet? WorkingSet { get; init; }
@@ -209,8 +213,9 @@ public static class DynamicBake
     // ── the command ──────────────────────────────────────────────────────
 
     /// <summary>
-    /// Bakes every prefix with something to promote (or the one asked for). Returns 0 when each bake was kept or
-    /// nothing needed one, 2 when a bake was rolled back.
+    /// Bakes every prefix with something to promote (or the one asked for), offline: the container's weights are
+    /// loaded here, so the server must not hold them. Returns 0 when each bake was kept or nothing needed one, 2
+    /// when a bake was rolled back.
     /// </summary>
     public static int Bake(DynamicBakeSettings s, TextWriter o)
     {
@@ -244,41 +249,105 @@ public static class DynamicBake
             return 0;
         }
 
-        Vindex3Container? container = null;
-        try
+        using var trainer = new ContainerBakeTrainer(s.ContainerDir, s.Component, s.Device, s.WorkingSet);
+        var model = new DynamicBakeModel(template, tokenizer, s.StopTokens, trainer);
+        var outcomes = new List<DynamicBakeOutcome>();
+        foreach (string hash in todo)
         {
-            var outcomes = new List<(string Prefix, string Outcome)>();
-            foreach (string hash in todo)
-            {
-                o.WriteLine();
-                outcomes.Add((hash, BakePrefix(s, store, hash, template, tokenizer, ref container, o)));
-            }
             o.WriteLine();
-            o.WriteLine("summary:");
-            foreach (var (hash, outcome) in outcomes)
-            {
-                o.WriteLine($"  {hash}  {outcome}");
-            }
-            if (outcomes.Any(x => x.Outcome.StartsWith("activated", StringComparison.Ordinal)))
-            {
-                o.WriteLine($"refresh the server: POST /v1/models/{ModelId(store.Root)}/dynamic-adapters/refresh");
-            }
-            return outcomes.Any(x => x.Outcome.StartsWith("rejected", StringComparison.Ordinal)) ? 2 : 0;
+            outcomes.Add(BakePrefix(s, store, hash, model, o));
         }
-        finally
+        o.WriteLine();
+        PrintSummary(outcomes, o);
+        if (outcomes.Any(x => x.Kind == "ready"))
         {
-            container?.Dispose();
+            o.WriteLine($"activate a ready version: POST /v1/models/{ModelId(store.Root)}/dynamic-adapters/<prefix>/activate");
+        }
+        if (outcomes.Any(x => x.Kind == "activated"))
+        {
+            o.WriteLine($"refresh the server: POST /v1/models/{ModelId(store.Root)}/dynamic-adapters/refresh");
+        }
+        return outcomes.Any(x => x.Kind == "rejected") ? 2 : 0;
+    }
+
+    /// <summary>The bake's closing summary: one line per prefix.</summary>
+    public static void PrintSummary(IEnumerable<DynamicBakeOutcome> outcomes, TextWriter o)
+    {
+        o.WriteLine("summary:");
+        foreach (var x in outcomes)
+        {
+            o.WriteLine($"  {x.Prefix}  {x.Summary}");
         }
     }
 
-    private static string BakePrefix(DynamicBakeSettings s, DynamicAdapterStore store, string hash, ChatTemplate template, HfTokenizer tokenizer,
-        ref Vindex3Container? container, TextWriter o)
+    /// <summary>The prefixes of <paramref name="store"/> whose traffic promotes a tool the active version does not
+    /// already bake exactly (at <paramref name="minSeen"/>), with the tools they would bake.</summary>
+    public static List<(string Prefix, IReadOnlyList<string> Baked)> Promotable(DynamicAdapterStore store, long minSeen)
     {
+        var list = new List<(string, IReadOnlyList<string>)>();
+        foreach (string hash in store.Prefixes())
+        {
+            if (store.ReadPrefix(hash) is not { } prefix)
+            {
+                continue;
+            }
+            var baked = Promote(prefix, store.Scenarios(hash), null, minSeen).Baked;
+            if (baked.Count > 0 && !UpToDate(store.Active(hash), baked))
+            {
+                list.Add((hash, baked));
+            }
+        }
+        return list;
+    }
+
+    /// <summary>The trainer's options for a bake: the settings' own, keeping the adapter as it was at its best
+    /// evaluation, and evaluating every <see cref="DynamicBakeSettings.EvalEvery"/> steps, under the target loss as
+    /// well as above it (each evaluation reads every held-out case again).</summary>
+    public static LoraTrainOptions TrainOptions(DynamicBakeSettings s, IReadOnlyList<int> layers, IReadOnlySet<int>? stopTokens) => new()
+    {
+        Layers = layers,
+        Rank = s.Rank,
+        Alpha = s.Alpha,
+        LearningRate = s.LearningRate,
+        Steps = s.Steps,
+        EvalEvery = s.EvalEvery,
+        TargetEvalGap = s.EvalEvery,
+        BatchSize = s.BatchSize,
+        GradChecks = s.GradChecks,
+        Seed = s.Seed,
+        KeepBest = true,
+        Decode = true,
+        ExtraDecodeTokens = s.ExtraDecodeTokens,
+        StopTokens = stopTokens,
+    };
+
+    /// <summary>
+    /// Bakes one prefix of <paramref name="store"/> with <paramref name="model"/>: promote, estimate the saving,
+    /// select and split, build the examples, train, verify on the held-out cases, and activate the version or roll
+    /// it back. Prints as it goes to <paramref name="o"/>. A cancelled bake rejects the version it was training
+    /// (the active one stays) and throws <see cref="OperationCanceledException"/>.
+    /// </summary>
+    public static DynamicBakeOutcome BakePrefix(DynamicBakeSettings s, DynamicAdapterStore store, string hash, DynamicBakeModel model, TextWriter o,
+        DynamicBakeProgress? progress = null, CancellationToken cancel = default)
+    {
+        var seconds = new Dictionary<string, double>(StringComparer.Ordinal);
+        var phase = Stopwatch.StartNew();
+        void Phase(string name)
+        {
+            phase.Restart();
+            progress?.Phase?.Invoke(name);
+        }
+        void Took(string name) => seconds[name] = seconds.GetValueOrDefault(name) + phase.Elapsed.TotalSeconds;
+        DynamicBakeOutcome Outcome(string kind, string summary) => new(hash, kind, summary) { Seconds = seconds };
+
+        var template = model.Template;
+        var tokenizer = model.Tokenizer;
+        Phase("select");
         var prefix = store.ReadPrefix(hash);
         if (prefix is null)
         {
             o.WriteLine($"prefix {hash}: no readable prefix.json, skipped");
-            return "skipped: no prefix.json";
+            return Outcome("skipped", "skipped: no prefix.json");
         }
         var scenarios = store.Scenarios(hash);
         var candidates = store.Read(hash).ToList();
@@ -292,14 +361,16 @@ public static class DynamicBake
         if (promotion.Baked.Count == 0)
         {
             o.WriteLine($"  nothing in the head: no tool's single calls were seen {s.MinSeen} times (--min-seen)");
-            return "nothing to bake: no tool in the head";
+            Took("select");
+            return Outcome("nothing_to_bake", "nothing to bake: no tool in the head");
         }
         o.WriteLine($"  head (seen >= {s.MinSeen}): {string.Join(", ", promotion.Baked)}");
         var active = store.Active(hash);
         if (UpToDate(active, promotion.Baked) && !s.Force)
         {
             o.WriteLine($"  up to date: {active!.Version} already bakes {string.Join(", ", promotion.Baked)}");
-            return $"up to date ({active.Version})";
+            Took("select");
+            return Outcome("up_to_date", $"up to date ({active.Version})") with { Version = active.Version, Baked = promotion.Baked };
         }
 
         // 2. estimate the saving
@@ -312,14 +383,16 @@ public static class DynamicBake
         catch (ChatTemplateException e)
         {
             o.WriteLine($"  the prefix does not render: {e.Message}");
-            return "skipped: the prefix does not render";
+            Took("select");
+            return Outcome("skipped", "skipped: the prefix does not render");
         }
         long savedSeen = saved * seenTotal;
         o.WriteLine($"  saving: {saved} tokens per request, {savedSeen} over the {seenTotal} seen");
         if (saved <= 0)
         {
             o.WriteLine("  shrinking the baked tools saves nothing: nothing to bake");
-            return "nothing to bake: no saving";
+            Took("select");
+            return Outcome("nothing_to_bake", "nothing to bake: no saving");
         }
 
         // 3. select
@@ -331,10 +404,12 @@ public static class DynamicBake
             string group = promotion.HeadScenarios.Contains(g.Key) ? "head" : "tail";
             o.WriteLine($"    {group}  {g.Key}  seen {byScenario.GetValueOrDefault(g.Key)?.Seen ?? 0,5}  train {g.Count(c => !holdSet.Contains(c)),3}  held {g.Count(holdSet.Contains),3}  {byScenario.GetValueOrDefault(g.Key)?.Label ?? g.First().Label}");
         }
+        var planned = new DynamicBakeOutcome(hash, "", "") { Baked = promotion.Baked, SavedPerRequest = saved, SavedSeen = savedSeen, Seconds = seconds };
         if (s.DryRun)
         {
             o.WriteLine($"  dry run: would train {promotion.Baked.Count} baked tool(s) on {trainSet.Count} examples and verify on {holdSet.Count}");
-            return $"dry run: would bake {string.Join(", ", promotion.Baked)}";
+            Took("select");
+            return planned with { Kind = "dry_run", Summary = $"dry run: would bake {string.Join(", ", promotion.Baked)}" };
         }
 
         // 4. build
@@ -373,16 +448,16 @@ public static class DynamicBake
         if (train.Count == 0)
         {
             o.WriteLine("  no candidate makes a training example: nothing to bake");
-            return "nothing to bake: no examples";
+            Took("select");
+            return Outcome("nothing_to_bake", "nothing to bake: no examples");
         }
+        planned = planned with { TrainedOn = train.Count, HeldOut = held.Count };
+        Took("select");
+        cancel.ThrowIfCancellationRequested();
 
         // 5. train
-        container ??= Vindex3Container.Open(s.ContainerDir);
-        List<int> layers;
-        using (var operands = container.CreateOperandStore())
-        {
-            layers = s.Layers?.ToList() ?? DefaultLayers(Planner.Plan(container, s.Component, operands));
-        }
+        Phase("train");
+        var layers = s.Layers?.ToList() ?? model.Trainer.DefaultLayers();
         if (layers.Count == 0)
         {
             throw new CliException("no layer of this model can carry a LoRA (a dense FFN's or a shared expert's down-projection)");
@@ -390,49 +465,52 @@ public static class DynamicBake
         string versionDir = store.NewVersion(hash);
         string version = Path.GetFileName(versionDir);
         o.WriteLine($"  training {version}: layers {string.Join(",", layers)}, rank {s.Rank}, alpha {s.Alpha}, lr {s.LearningRate}, up to {s.Steps} steps, " +
-                    $"{(s.Device ? "forward pass on the device engine" : "managed forward pass")}");
-        var options = new LoraTrainOptions
-        {
-            Layers = layers,
-            Rank = s.Rank,
-            Alpha = s.Alpha,
-            LearningRate = s.LearningRate,
-            Steps = s.Steps,
-            EvalEvery = s.EvalEvery,
-            BatchSize = s.BatchSize,
-            GradChecks = s.GradChecks,
-            Seed = s.Seed,
-            KeepBest = true,
-            Decode = true,
-            ExtraDecodeTokens = s.ExtraDecodeTokens,
-            StopTokens = s.StopTokens,
-            DeviceForward = s.Device,
-            WorkingSet = s.WorkingSet,
-        };
+                    model.Trainer.Describe);
+        var options = TrainOptions(s, layers, model.StopTokens);
         LoraTrainReport report;
         var sw = Stopwatch.StartNew();
+        double stepSeconds = 0;
         string logPath = Path.Combine(versionDir, "train.log.jsonl");
         try
         {
             using (var log = new StreamWriter(logPath) { AutoFlush = true })
             {
-                report = LoraTrainer.Train(container, s.Component, train, held.Select(h => h.Example).ToList(), options, Printer(log, o));
+                report = model.Trainer.Train(train, held.Select(h => h.Example).ToList(), options, Printer(log, o, entry =>
+                {
+                    if ((string?)entry["kind"] == "step" && entry["seconds"] is JsonValue v && v.TryGetValue(out double x))
+                    {
+                        stepSeconds += x;
+                    }
+                    progress?.Entry?.Invoke(entry);
+                }), cancel);
             }
-            TrainedLora.Save(versionDir, report.Layers, container.Index.Model);
+            cancel.ThrowIfCancellationRequested();
+            TrainedLora.Save(versionDir, report.Layers, model.Trainer.ContainerModel);
+        }
+        catch (OperationCanceledException)
+        {
+            store.Reject(hash, version, "cancelled");
+            o.WriteLine($"  cancelled {version}{(active is null ? "" : $"; {active.Version} stays active")}");
+            throw;
         }
         catch (Exception e)
         {
             store.Reject(hash, version, "training failed: " + e.Message);
             throw;
         }
-        o.WriteLine($"  trained in {sw.Elapsed.TotalSeconds:F1}s: {report.StepsRun} steps, loss {report.InitialLoss:F4} -> {report.FinalLoss:F4}");
+        double trainerSeconds = sw.Elapsed.TotalSeconds;
+        seconds["train"] = seconds.GetValueOrDefault("train") + Math.Min(stepSeconds, trainerSeconds);
+        seconds["evaluate"] = seconds.GetValueOrDefault("evaluate") + Math.Max(0, trainerSeconds - stepSeconds);
+        o.WriteLine($"  trained in {trainerSeconds:F1}s: {report.StepsRun} steps, loss {report.InitialLoss:F4} -> {report.FinalLoss:F4}");
 
         // 6. verify
+        Phase("verify");
+        var stops = model.StopTokens;
         var scored = held.Select((h, i) =>
         (
             h.Head,
-            Before: DynamicCalls.Score(Decode(tokenizer, report.EvalBefore[i].Output, s.StopTokens), prefix, h.Candidate, template.Dialect, h.Opened),
-            After: DynamicCalls.Score(Decode(tokenizer, report.EvalAfter[i].Output, s.StopTokens), prefix, h.Candidate, template.Dialect, h.Opened)
+            Before: DynamicCalls.Score(Decode(tokenizer, report.EvalBefore[i].Output, stops), prefix, h.Candidate, template.Dialect, h.Opened),
+            After: DynamicCalls.Score(Decode(tokenizer, report.EvalAfter[i].Output, stops), prefix, h.Candidate, template.Dialect, h.Opened)
         )).ToList();
         var head = (Before: DynamicRates.Of(scored.Where(x => x.Head).Select(x => x.Before).ToList()),
                     After: DynamicRates.Of(scored.Where(x => x.Head).Select(x => x.After).ToList()));
@@ -444,12 +522,14 @@ public static class DynamicBake
         o.WriteLine(RatesLine("tail", tail.Before, tail.After));
         var gate = Gate(head.After, tail.After, s.MinPass, s.MinTail);
         bool forced = !gate.Passed && s.Force;
-        o.WriteLine($"  gate: {(gate.Passed ? "passed" : "failed")}: {gate.Reason}{(forced ? " -- activated anyway (--force)" : "")}");
+        o.WriteLine($"  gate: {(gate.Passed ? "passed" : "failed")}: {gate.Reason}{(forced ? s.Activate ? " -- activated anyway (--force)" : " -- kept anyway (--force)" : "")}");
+        Took("verify");
 
         // 7. keep or roll back
+        Phase("activate");
         var info = new JsonObject
         {
-            ["container_model"] = container.Index.Model,
+            ["container_model"] = model.Trainer.ContainerModel,
             ["layers"] = new JsonArray(layers.Select(l => (JsonNode?)l).ToArray()),
             ["rank"] = s.Rank,
             ["steps_run"] = report.StepsRun,
@@ -472,11 +552,38 @@ public static class DynamicBake
         {
             File.Delete(logPath);
         }
+        var trained = planned with
+        {
+            Version = version,
+            StepsRun = report.StepsRun,
+            InitialLoss = report.InitialLoss,
+            FinalLoss = report.FinalLoss,
+            Head = head,
+            Tail = tail,
+            Gate = gate.Reason,
+            Forced = forced,
+        };
+        if ((gate.Passed || s.Force) && !s.Activate)
+        {
+            store.SaveReady(hash, version, promotion.Baked, info);
+            o.WriteLine($"  ready {version}: {(forced ? "kept (forced)" : "verified and kept")}, not served until it is activated: {versionDir}");
+            Took("activate");
+            return trained with
+            {
+                Kind = "ready",
+                Summary = $"ready {version}{(forced ? " (forced)" : "")}: bakes {string.Join(", ", promotion.Baked)}, saves {saved} tokens per request once activated",
+            };
+        }
         if (gate.Passed || s.Force)
         {
             store.Activate(hash, version, promotion.Baked, info);
             o.WriteLine($"  activated {version}: {versionDir}");
-            return $"activated {version}{(forced ? " (forced)" : "")}: bakes {string.Join(", ", promotion.Baked)}, saves {saved} tokens per request";
+            Took("activate");
+            return trained with
+            {
+                Kind = "activated",
+                Summary = $"activated {version}{(forced ? " (forced)" : "")}: bakes {string.Join(", ", promotion.Baked)}, saves {saved} tokens per request",
+            };
         }
         if (s.KeepRun)
         {
@@ -490,7 +597,8 @@ public static class DynamicBake
         }
         store.Reject(hash, version, gate.Reason);
         o.WriteLine($"  rejected {version}{(active is null ? "" : $"; {active.Version} stays active")}");
-        return $"rejected {version}: {gate.Reason}";
+        Took("activate");
+        return trained with { Kind = "rejected", Summary = $"rejected {version}: {gate.Reason}" };
     }
 
     /// <summary>A greedy decode as text: up to its first stop token, special tokens kept (the call marks may be some).</summary>
@@ -520,8 +628,9 @@ public static class DynamicBake
         ? $"    {name}  {after.N,3}   {Pct(before.Valid),4} -> {Pct(after.Valid),-5} {Pct(before.SameScenario),4} -> {Pct(after.SameScenario),-5} {Pct(before.Exact),4} -> {Pct(after.Exact)}"
         : $"    {name}    0   not measured";
 
-    /// <summary>The trainer's log: each entry a JSON line in <paramref name="file"/>, steps and evaluations printed.</summary>
-    private static Action<object> Printer(StreamWriter file, TextWriter o)
+    /// <summary>The trainer's log: each entry a JSON line in <paramref name="file"/>, steps and evaluations printed,
+    /// and each given to <paramref name="each"/>.</summary>
+    private static Action<object> Printer(StreamWriter file, TextWriter o, Action<JsonObject>? each = null)
     {
         var json = new JsonSerializerOptions
         {
@@ -533,6 +642,7 @@ public static class DynamicBake
             string line = JsonSerializer.Serialize(entry, json);
             file.WriteLine(line);
             var node = JsonNode.Parse(line)!.AsObject();
+            each?.Invoke(node);
             switch ((string?)node["kind"])
             {
                 case "step":
@@ -570,6 +680,13 @@ public static class DynamicBake
                     ["baked_tools"] = new JsonArray(active.BakedTools.Select(t => (JsonNode?)t).ToArray()),
                     ["info"] = active.Info?.DeepClone(),
                 },
+                ["versions"] = new JsonArray(store.Versions(hash).Select(v => (JsonNode?)new JsonObject
+                {
+                    ["version"] = v.Version,
+                    ["state"] = v.State,
+                    ["tools"] = new JsonArray(v.Tools.Select(t => (JsonNode?)t).ToArray()),
+                    ["reason"] = v.Reason,
+                }).ToArray()),
                 ["scenarios"] = new JsonArray(store.Scenarios(hash).Select(x => (JsonNode?)new JsonObject
                 {
                     ["hash"] = x.Hash,
@@ -625,6 +742,10 @@ public static class DynamicBake
             else
             {
                 o.WriteLine("  no active version");
+            }
+            foreach (var v in p["versions"]!.AsArray().Where(v => (string?)v!["state"] == "ready"))
+            {
+                o.WriteLine($"  ready {v!["version"]}: bakes {string.Join(", ", v["tools"]!.AsArray().Select(t => (string?)t))} (not served until activated)");
             }
             o.WriteLine("    seen  stored  scenario");
             foreach (var x in p["scenarios"]!.AsArray())

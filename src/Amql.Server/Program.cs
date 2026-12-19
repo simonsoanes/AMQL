@@ -392,7 +392,7 @@ for (int i = 0; i < args.Length; i++)
         case "--dynamic-adapters":
             if (DynamicAdapterHost.ModeOf(Next()) is not { } dynamicMode)
             {
-                Console.Error.WriteLine("--dynamic-adapters is off, record or on");
+                Console.Error.WriteLine("--dynamic-adapters is off, record, on or auto");
                 return 2;
             }
             dynamicAdapters = dynamicAdapters with { Mode = dynamicMode };
@@ -413,6 +413,14 @@ for (int i = 0; i < args.Length; i++)
                 return 2;
             }
             dynamicAdapters = dynamicAdapters with { Control = control };
+            break;
+        case "--dynamic-bake-after":
+            if (!int.TryParse(Next(), NumberStyles.None, CultureInfo.InvariantCulture, out int bakeAfter) || bakeAfter < 1)
+            {
+                Console.Error.WriteLine("--dynamic-bake-after needs a number of candidates (1 or more)");
+                return 2;
+            }
+            dynamicAdapters = dynamicAdapters with { BakeAfter = bakeAfter };
             break;
         case "--vote":
             if (!int.TryParse(Next(), out voteAnswers) || voteAnswers < 0)
@@ -517,17 +525,21 @@ for (int i = 0; i < args.Length; i++)
                                 agree). Usage reports the agreement under "vote"; "vote" per request (K, or 0)
                   --vote-temperature T  the sampled answers' temperature (default 0.6; top-p 0.95 and top-k 20
                                 unless the request narrows its own)
-                  --dynamic-adapters off|record|on  dynamic adapters (default off): record keeps tool requests and
-                                their validated replies on disk as candidates for an offline bake (amql-cli
-                                dynamic-adapters bake); on also serves the active baked adapter of a request's
-                                system prompt and tools, with those tools' schemas left out of its prompt
-                                ("dynamic_adapters" per model in --config). Candidates hold request and reply text
+                  --dynamic-adapters off|record|on|auto  dynamic adapters (default off): record keeps tool requests and
+                                their validated replies on disk as candidates for a bake (POST
+                                /v1/models/{id}/dynamic-adapters/bake, on the serving engine between requests, or
+                                amql-cli dynamic-adapters bake offline); on also serves the active baked adapter of a
+                                request's system prompt and tools, with those tools' schemas left out of its prompt;
+                                auto also bakes a prefix by itself when its traffic promotes tools its active version
+                                does not bake ("dynamic_adapters" per model in --config). Candidates hold request and reply text
                   --dynamic-adapters-dir DIR  where (DIR/<model id>; default: the model store's
                                 .adapters/<model id>/dynamic-adapters, else dynamic-adapters beside --state, else
                                 %LOCALAPPDATA%/amql/dynamic-adapters)
                   --dynamic-candidates-mb N  the most candidate bytes kept per model (default 256); the oldest go first
                   --dynamic-control F  the fraction of requests that could be adapted served as before instead
                                 (default 0.05): fresh candidates of the model alone, and a comparison
+                  --dynamic-bake-after N  in auto mode, the candidates a prefix records between two bakes the server
+                                starts by itself (default 200); one bake at a time
                   --max-tokens  default token limit per reply: 1024, or 4096 with --think
                   --temperature, --top-p, --top-k   sampling defaults for requests that leave them out
                   --no-batch    one request at a time per model, even on the GPU engine (which otherwise
@@ -929,7 +941,8 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
 if (dynamicAdapters.Mode != DynamicAdapterMode.Off)
 {
     Console.WriteLine($"dynamic:   adapters {DynamicAdapterHost.ModeName(dynamicAdapters.Mode)}; candidates (request and reply text) kept on disk, " +
-                      $"up to {dynamicAdapters.CandidateBytes >> 20} MiB per model; control fraction {dynamicAdapters.Control:0.###}");
+                      $"up to {dynamicAdapters.CandidateBytes >> 20} MiB per model; control fraction {dynamicAdapters.Control:0.###}" +
+                      (dynamicAdapters.Mode == DynamicAdapterMode.Auto ? $"; a prefix is baked again after {dynamicAdapters.BakeAfter} new candidates" : ""));
 }
 if (modelStore is not null)
 {

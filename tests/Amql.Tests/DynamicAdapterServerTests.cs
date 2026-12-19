@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.DependencyInjection;
+using Xunit.Abstractions;
 
 namespace Amql.Tests;
 
@@ -26,6 +27,9 @@ namespace Amql.Tests;
 public sealed class DynamicAdapterServerTests : IDisposable
 {
     private readonly TempDir _dir = new();
+    private readonly ITestOutputHelper _out;
+
+    public DynamicAdapterServerTests(ITestOutputHelper output) => _out = output;
 
     public void Dispose() => _dir.Dispose();
 
@@ -234,10 +238,12 @@ public sealed class DynamicAdapterServerTests : IDisposable
 
     private string Store => Path.Combine(_dir.Path, "store");
 
-    private async Task<Served> Start(DynamicAdapterSettings dynamic, params (string Id, string? Mode)[] models)
+    private Task<Served> Start(DynamicAdapterSettings dynamic, params (string Id, string? Mode)[] models) =>
+        Start(dynamic, Store, null, Engine(), models);
+
+    private async Task<Served> Start(DynamicAdapterSettings dynamic, string store, IReadOnlyList<string>? peers, string lm, params (string Id, string? Mode)[] models)
     {
-        string lm = Engine();
-        var settings = new ServerSettings(DefaultMaxTokens: 8) { ModelStore = Store, DynamicAdapters = dynamic };
+        var settings = new ServerSettings(DefaultMaxTokens: 8) { ModelStore = store, DynamicAdapters = dynamic, Peers = peers ?? [] };
         var registry = new ModelRegistry(new LocalModelLoader(warm: false));
         var app = ServerApp.Build(registry, settings);
         app.Urls.Add("http://127.0.0.1:0");
@@ -422,7 +428,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
     }
 
     // Makes a random LoRA over every site of the fixture the active version of the prefix, baking get_weather.
-    private void Activate(string root, DynamicPrefix prefix, double scale = 60)
+    private void Activate(string root, DynamicPrefix prefix, double scale = 60, string[]? tools = null)
     {
         using var container = Vindex3Container.Open(Engine());
         using var operands = container.CreateOperandStore();
@@ -432,7 +438,7 @@ public sealed class DynamicAdapterServerTests : IDisposable
         using var store = new DynamicAdapterStore(root);
         string dir = store.NewVersion(prefix.Hash);
         AdapterHotSwapTests.WriteLora(dir, targets, scale, 11);
-        store.Activate(prefix.Hash, Path.GetFileName(dir), ["get_weather"], new JsonObject { ["note"] = "test" });
+        store.Activate(prefix.Hash, Path.GetFileName(dir), tools ?? ["get_weather"], new JsonObject { ["note"] = "test" });
     }
 
     [Fact]
@@ -601,5 +607,589 @@ public sealed class DynamicAdapterServerTests : IDisposable
         Assert.True(refresh.IsSuccessStatusCode);
         using var delete = await s.Http.DeleteAsync("/v1/models/quiet/dynamic-adapters/abc");
         Assert.Equal(HttpStatusCode.Conflict, delete.StatusCode);
+    }
+
+    // ── baking on the server ─────────────────────────────────────────
+
+    private const int End = 349;   // <|im_end|> in the fixture's tokenizer
+
+    private static string CallText(string name, JsonObject args) =>
+        $"<tool_call>\n<function={name}>\n" +
+        string.Concat(args.Select(p => $"<parameter={p.Key}>\n{(p.Value is JsonValue v && v.TryGetValue(out string? t) ? t : p.Value!.ToJsonString())}\n</parameter>\n")) +
+        "</function>\n</tool_call>";
+
+    private static int _seeded;
+
+    // A candidate as the server records one: a user message, the reply's tokens, its calls, the request's settings.
+    private static DynamicCandidate Candidate(DynamicPrefix prefix, HfTokenizer tokenizer, string user, (string Name, JsonObject Args)[] calls, string? reply = null)
+    {
+        var (hash, label) = ScenarioHash.Scenario(prefix.Hash, calls.Select(c => (c.Name, (JsonNode?)c.Args)).ToList());
+        reply ??= string.Join("\n", calls.Select(c => CallText(c.Name, c.Args)));
+        return new DynamicCandidate(DateTime.UtcNow.AddHours(-1).AddSeconds(Interlocked.Increment(ref _seeded)), hash, label,
+            new JsonArray(new JsonObject { ["role"] = "user", ["content"] = user }),
+            reply, tokenizer.EncodeToIds(reply).ToArray(),
+            new JsonArray(calls.Select(c => (JsonNode?)new JsonObject { ["name"] = c.Name, ["arguments"] = c.Args.DeepClone() }).ToArray()),
+            100, 10, new JsonObject
+            {
+                ["thinking"] = false,
+                ["variables"] = new JsonObject { ["enable_thinking"] = false },
+                ["adapted"] = false,
+                ["control"] = false,
+                ["stop_token"] = End,
+            });
+    }
+
+    private static DynamicCandidate WeatherCall(DynamicPrefix prefix, HfTokenizer tokenizer, int i) =>
+        Candidate(prefix, tokenizer, $"Weather please {i}", [("get_weather", new JsonObject { ["city"] = "Paris" })]);
+
+    // The traffic a client's agent makes on the prefix: twenty calls of get_weather (the same short call, which a tiny
+    // model can learn), three additions and three plain replies, written into the model's own store.
+    private static void Seed(DynamicAdapterHost dynamic, DynamicPrefix prefix, HfTokenizer tokenizer)
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            dynamic.Store.Record(prefix, WeatherCall(prefix, tokenizer, i));
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            dynamic.Store.Record(prefix, Candidate(prefix, tokenizer, $"Add things {i}", [("add", new JsonObject { ["a"] = 2, ["b"] = 3 })]));
+            dynamic.Store.Record(prefix, Candidate(prefix, tokenizer, $"Hello {i}", [], reply: "Hi."));
+        }
+    }
+
+    private const string BakeRoute = "/v1/models/on/dynamic-adapters/bake";
+
+    private static async Task<(HttpStatusCode Code, JsonObject Body)> Send(Served s, HttpMethod method, string route, JsonObject? body = null)
+    {
+        using var request = new HttpRequestMessage(method, route);
+        if (body is not null)
+        {
+            request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+        }
+        using var r = await s.Http.SendAsync(request);
+        string text = await r.Content.ReadAsStringAsync();
+        return (r.StatusCode, JsonNode.Parse(text)!.AsObject());
+    }
+
+    private static async Task<JsonObject> Job(Served s, int? since = null)
+    {
+        var (code, job) = await Send(s, HttpMethod.Get, BakeRoute + (since is { } n ? $"?since={n}" : ""));
+        Assert.True(code == HttpStatusCode.OK, job.ToJsonString());
+        return job;
+    }
+
+    private static bool Running(JsonObject job) => job["state"]!.GetValue<string>() is "queued" or "running";
+
+    // Every generated token and its five most likely, with their logprobs, as they came.
+    private static string Logprobs(JsonObject r) => r["choices"]![0]!["logprobs"]!["content"]!.ToJsonString();
+
+    private static double Median(List<double> xs) => xs.Count == 0 ? double.NaN : xs.Order().ElementAt(xs.Count / 2);
+
+    [Fact]
+    public async Task A_bake_on_the_server_trains_between_requests_and_its_version_serves_the_next_request()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
+        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record, Control = 0 }, ("on", "on"));
+        var host = s.Registry.Find("on")!.Host!;
+        var engine = host.Generator!.Batch!.Engine;
+        var tokenizer = host.Generator.Tokenizer;
+        var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
+
+        // Candidates come over HTTP as requests are served (a random model's reply ends of its own accord now and then) ...
+        for (int seed = 0; seed < 6; seed++)
+        {
+            await Chat(s, Ask("on", Tools(), maxTokens: 48, temperature: 1, seed: seed));
+        }
+        var stats = (await Status(s, "on"))["stats"]!;
+        Assert.Equal(6, stats["recorded"]!.GetValue<long>() + stats["skipped"]!.AsObject().Sum(k => k.Value!.GetValue<long>()));
+        var dynamic = host.DynamicAdapters(s.Settings)!;
+        // ... and the head of an agent's traffic is written into the same store as the server writes candidates.
+        Seed(dynamic, prefix, tokenizer);
+
+        // Idle: a request on another prefix, and one on this prefix, each answered as it will be answered again.
+        var other = Ask("on", Tools(), system: "You are another assistant entirely.", user: "Add 2 and 3.");
+        var mine = Ask("on", Tools(), user: "Weather please 99");
+        await Chat(s, other);
+        await Chat(s, mine);
+        var idleOther = await Chat(s, other);
+        var idleMine = await Chat(s, mine);
+        var idle = new List<double>();
+        for (int i = 0; i < 8; i++)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var r = await Chat(s, other);
+            idle.Add(sw.Elapsed.TotalMilliseconds);
+            Assert.Equal(Logprobs(idleOther), Logprobs(r));
+        }
+
+        // The bake starts, and only one runs at a time.
+        var body = new JsonObject { ["prefix"] = prefix.Hash, ["steps"] = 40, ["lr"] = 2e-2, ["eval_every"] = 10 };
+        var (code, started) = await Send(s, HttpMethod.Post, BakeRoute, body);
+        Assert.True(code == HttpStatusCode.Accepted, started.ToJsonString());
+        Assert.Equal(prefix.Hash, Assert.Single(started["prefixes"]!.AsArray())!.GetValue<string>());
+        Assert.Equal("request", started["trigger"]!.GetValue<string>());
+        var (busy, refused) = await Send(s, HttpMethod.Post, BakeRoute, body);
+        Assert.Equal(HttpStatusCode.Conflict, busy);
+        Assert.Contains("one bake at a time", refused.ToJsonString());
+
+        // While it trains, requests are admitted and decoded between its turns, and answer exactly as when idle.
+        var during = new List<double>();
+        int requestsDuring = 0, mineDuring = 0;
+        var deadline = DateTime.UtcNow.AddMinutes(10);
+        while (Running(await Job(s)) && DateTime.UtcNow < deadline)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var r = await Chat(s, other);
+            during.Add(sw.Elapsed.TotalMilliseconds);
+            Assert.Equal(Logprobs(idleOther), Logprobs(r));
+            // The prefix being baked is served as before (it has no active version) until the bake is over.
+            var m = await Chat(s, mine);
+            Assert.Null(m["dynamic_adapter"]);
+            Assert.Equal(Logprobs(idleMine), Logprobs(m));
+            mineDuring++;
+            requestsDuring++;
+        }
+        var job = await Job(s, since: 0);
+        _out.WriteLine(string.Join("\n", job["log"]!.AsArray().Select(l => l!.GetValue<string>())));
+        _out.WriteLine($"requests on another prefix: idle median {Median(idle):F1} ms (n {idle.Count}), during the bake median {Median(during):F1} ms, " +
+                       $"max {(during.Count == 0 ? 0 : during.Max()):F1} ms (n {during.Count}); {mineDuring} on the baked prefix before activation; " +
+                       $"turns {job["turns"]}, seconds {job["seconds"]!.ToJsonString()}");
+        Assert.True(requestsDuring > 0, "the bake ended before a request ran during it");
+        Assert.False(Running(job), "the bake did not end within ten minutes");
+        string state = job["state"]!.GetValue<string>();
+        // Asked for by a caller, a version that passes is kept ready and not served.
+        Assert.True(state is "ready" or "rejected", job.ToJsonString());
+        foreach (string phase in new[] { "select", "train", "evaluate", "verify", "activate", "total", "device", "waiting_for_turns" })
+        {
+            Assert.True(job["seconds"]![phase]!.GetValue<double>() >= 0, phase);
+        }
+        Assert.True(job["seconds"]!["train"]!.GetValue<double>() > 0);
+        Assert.True(job["turns"]!.GetValue<long>() > 0);
+        Assert.NotEmpty(job["losses"]!.AsArray());
+        Assert.Equal(4, job["verify"]!["head"]!["after"]!["n"]!.GetValue<int>());
+        Assert.True(job["saved_tokens_per_request"]!.GetValue<int>() > 0);
+        Assert.Contains(job["log"]!.AsArray(), l => l!.GetValue<string>().StartsWith("  gate: ", StringComparison.Ordinal));
+        _out.WriteLine($"the gate {(state == "ready" ? "passed" : "failed")}: {job["gate"]}");
+        if (state == "rejected")
+        {
+            var forced = body.DeepClone().AsObject();
+            forced["force"] = true;
+            forced["wait"] = true;
+            (code, job) = await Send(s, HttpMethod.Post, BakeRoute, forced);
+            Assert.True(code == HttpStatusCode.OK, job.ToJsonString());
+            Assert.Equal("ready", job["state"]!.GetValue<string>());
+        }
+        string version = job["version"]!.GetValue<string>();
+        _out.WriteLine(job.ToJsonString());
+        var listed = (await Status(s, "on"))["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!;
+        Assert.Null(listed["active"]);
+        Assert.Equal("ready", listed["versions"]!.AsArray().Single(v => v!["version"]!.GetValue<string>() == version)!["state"]!.GetValue<string>());
+        // Ready is not serving: the prefix's requests are answered as before, and nothing new is beside the weights.
+        Assert.Equal(Logprobs(idleMine), Logprobs(await Chat(s, mine)));
+        Assert.Empty(engine.Loras);
+
+        // An explicit activation serves it.
+        var (activatedCode, activated) = await Send(s, HttpMethod.Post, $"/v1/models/on/dynamic-adapters/{prefix.Hash}/activate", new JsonObject());
+        Assert.True(activatedCode == HttpStatusCode.OK, activated.ToJsonString());
+        Assert.Equal(version, activated["changed"]!["version"]!.GetValue<string>());
+        Assert.True(activated["changed"]!["loaded"]!.GetValue<bool>(), activated.ToJsonString());
+        Assert.Equal(HttpStatusCode.NotFound, (await Send(s, HttpMethod.Post, $"/v1/models/on/dynamic-adapters/{prefix.Hash}/activate", new JsonObject())).Code);
+
+        // The next request on the prefix runs the new version with the shorter prompt, with no restart ...
+        var adapted = await Chat(s, mine);
+        Assert.Equal(prefix.Hash, adapted["dynamic_adapter"]!["prefix"]!.GetValue<string>());
+        Assert.Equal(version, adapted["dynamic_adapter"]!["version"]!.GetValue<string>());
+        int saved = adapted["usage"]!["prompt_tokens_details"]!["dynamic_saved_tokens"]!.GetValue<int>();
+        Assert.Equal(job["saved_tokens_per_request"]!.GetValue<int>(), saved);
+        Assert.Equal(PromptTokens(idleMine), PromptTokens(adapted) + saved);
+        // ... a request on another prefix is answered as before ...
+        Assert.Equal(Logprobs(idleOther), Logprobs(await Chat(s, other)));
+        // ... and the only LoRA beside the weights is the version served: the trainer's is gone.
+        Assert.Equal($"dynamic-{prefix.Hash}-{version}", Assert.Single(engine.Loras).Name);
+    }
+
+    [Fact]
+    public async Task A_cancelled_bake_leaves_the_active_version_serving_and_no_trainer_lora_loaded()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
+        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.On, Control = 0 }, ("on", null));
+        var host = s.Registry.Find("on")!.Host!;
+        var engine = host.Generator!.Batch!.Engine;
+        var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
+        // The active version bakes another tool than the traffic's head, so there is something to bake.
+        Activate(Root("on"), prefix, tools: ["add"]);
+        using (var refresh = await s.Http.PostAsync("/v1/models/on/dynamic-adapters/refresh", null))
+        {
+            Assert.True(refresh.IsSuccessStatusCode, await refresh.Content.ReadAsStringAsync());
+        }
+        var dynamic = host.DynamicAdapters(s.Settings)!;
+        Seed(dynamic, prefix, host.Generator.Tokenizer);
+        var mine = Ask("on", Tools(), user: "Weather please 99");
+        await Chat(s, mine);
+        var before = await Chat(s, mine);
+        Assert.Equal("v0001", before["dynamic_adapter"]!["version"]!.GetValue<string>());
+
+        var (code, started) = await Send(s, HttpMethod.Post, BakeRoute, new JsonObject { ["prefix"] = prefix.Hash, ["steps"] = 100_000, ["eval_every"] = 100_000 });
+        Assert.True(code == HttpStatusCode.Accepted, started.ToJsonString());
+        var deadline = DateTime.UtcNow.AddMinutes(2);
+        JsonObject job;
+        while ((job = await Job(s))["step"]!.GetValue<int>() < 2 && Running(job) && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(50);
+        }
+        Assert.True(Running(job), job.ToJsonString());
+        Assert.Equal("train", job["phase"]!.GetValue<string>());
+        // While it trains, the prefix is served by its active version exactly as before.
+        var during = await Chat(s, mine);
+        Assert.Equal("v0001", during["dynamic_adapter"]!["version"]!.GetValue<string>());
+        Assert.Equal(Logprobs(before), Logprobs(during));
+        Assert.True(Running(await Job(s)), "the bake ended before the request ran during it");
+        var (cancelled, answer) = await Send(s, HttpMethod.Delete, BakeRoute);
+        Assert.True(cancelled == HttpStatusCode.OK, answer.ToJsonString());
+        Assert.Equal("cancelled", answer["state"]!.GetValue<string>());
+        Assert.Equal("cancelled by a caller", answer["cancelled"]!.GetValue<string>());
+        Assert.Equal(HttpStatusCode.NotFound, (await Send(s, HttpMethod.Delete, BakeRoute)).Code);
+
+        // The version it trained is rejected; the one before still serves, and is the only LoRA beside the weights.
+        var status = await Status(s, "on");
+        var active = status["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!["active"]!;
+        Assert.Equal("v0001", active["version"]!.GetValue<string>());
+        Assert.True(active["loaded"]!.GetValue<bool>());
+        var registry = JsonNode.Parse(File.ReadAllText(Path.Combine(Root("on"), DynamicAdapterStore.RegistryFile)))!["prefixes"]![prefix.Hash]!;
+        var trained = registry["versions"]!.AsArray().Single(v => v!["version"]!.GetValue<string>() == "v0002")!;
+        Assert.Equal("rejected", trained["state"]!.GetValue<string>());
+        Assert.Equal("dynamic-" + prefix.Hash + "-v0001", Assert.Single(engine.Loras).Name);
+        var after = await Chat(s, mine);
+        Assert.Equal("v0001", after["dynamic_adapter"]!["version"]!.GetValue<string>());
+        Assert.Equal(Logprobs(before), Logprobs(after));
+    }
+
+    [Fact]
+    public async Task Auto_mode_bakes_a_prefix_once_its_threshold_is_crossed_and_waits_as_long_again_after_a_reject()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
+        // A gate no bake can pass, so each one is rejected.
+        var settings = new DynamicAdapterSettings
+        {
+            Mode = DynamicAdapterMode.Auto,
+            Control = 0,
+            BakeAfter = 4,
+            AutoBake = new DynamicBakeOptions { Steps = 2, EvalEvery = 2, MinPass = 1.5 },
+        };
+        await using var s = await Start(settings, ("on", null));
+        var host = s.Registry.Find("on")!.Host!;
+        var tokenizer = host.Generator!.Tokenizer;
+        var dynamic = host.DynamicAdapters(s.Settings)!;
+        Assert.Equal(DynamicAdapterMode.Auto, dynamic.Mode);
+        var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
+        Seed(dynamic, prefix, tokenizer);   // the head is there, but none of it came as a recorded request
+
+        for (int i = 0; i < 3; i++)
+        {
+            dynamic.Recorded(prefix, WeatherCall(prefix, tokenizer, 100 + i));
+            Assert.Null(dynamic.Bake);
+        }
+        dynamic.Recorded(prefix, WeatherCall(prefix, tokenizer, 103));
+        var first = dynamic.Bake;
+        Assert.NotNull(first);
+        Assert.Equal("auto", first!.Trigger);
+        Assert.Equal([prefix.Hash], first.Prefixes);
+        // While it runs, more candidates start nothing else.
+        dynamic.Recorded(prefix, WeatherCall(prefix, tokenizer, 104));
+        Assert.Same(first, dynamic.Bake);
+        await first.Done.WaitAsync(TimeSpan.FromMinutes(5));
+        Assert.True(first.State == "rejected", first.ToJson(0).ToJsonString());
+
+        // Backed off: as many candidates again before the next attempt (the one recorded while it ran counted).
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Same(first, dynamic.Bake);
+            dynamic.Recorded(prefix, WeatherCall(prefix, tokenizer, 200 + i));
+        }
+        var second = dynamic.Bake;
+        Assert.NotSame(first, second);
+        Assert.Equal("auto", second!.Trigger);
+        await second.Done.WaitAsync(TimeSpan.FromMinutes(5));
+        Assert.Equal("rejected", second.State);
+        var status = await Status(s, "on");
+        Assert.Equal("auto", status["mode"]!.GetValue<string>());
+        Assert.Equal(4, status["bake"]!["auto"]!["bake_after"]!.GetValue<int>());
+        Assert.Equal(second.Id, status["bake"]!["job"]!["id"]!.GetValue<string>());
+        Assert.Equal(0, status["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!["since_bake_attempt"]!.GetValue<long>());
+        Assert.Empty(host.Generator.Batch!.Engine.Loras);   // nothing was served, and the trainer freed its own
+    }
+
+    [Fact]
+    public async Task Auto_mode_serves_a_version_that_passes_its_gate_at_once_and_only_for_its_prefix()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        Assert.True(SeamBuilt(), "amql_cuda.dll has no amqe_lora_add: rebuild native/amql_cuda");
+        // A gate every measured bake passes, so the automatic bake's activation is what is tested.
+        var settings = new DynamicAdapterSettings
+        {
+            Mode = DynamicAdapterMode.Auto,
+            Control = 0,
+            BakeAfter = 2,
+            AutoBake = new DynamicBakeOptions { Steps = 4, EvalEvery = 2, MinPass = 0, MinTail = 0 },
+        };
+        await using var s = await Start(settings, ("on", null));
+        var host = s.Registry.Find("on")!.Host!;
+        var tokenizer = host.Generator!.Tokenizer;
+        var dynamic = host.DynamicAdapters(s.Settings)!;
+        var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
+        Seed(dynamic, prefix, tokenizer);
+        var other = Ask("on", Tools(), system: "You are another assistant entirely.", user: "Add 2 and 3.");
+        var mine = Ask("on", Tools(), user: "Weather please 99");
+        await Chat(s, other);
+        var idleOther = await Chat(s, other);
+        dynamic.Recorded(prefix, WeatherCall(prefix, tokenizer, 100));
+        Assert.Null(dynamic.Bake);
+        dynamic.Recorded(prefix, WeatherCall(prefix, tokenizer, 101));
+        var job = dynamic.Bake!;
+        Assert.True(job.Options.Activate);
+        await job.Done.WaitAsync(TimeSpan.FromMinutes(5));
+        Assert.True(job.State == "activated", job.ToJson(0).ToJsonString());
+        var adapted = await Chat(s, mine);
+        Assert.Equal(job.Results.Single().Version, adapted["dynamic_adapter"]!["version"]!.GetValue<string>());
+        Assert.Equal(Logprobs(idleOther), Logprobs(await Chat(s, other)));
+        Assert.Single(host.Generator.Batch!.Engine.Loras);
+    }
+
+    [Fact]
+    public async Task A_bake_is_scoped_to_the_prefix_the_caller_names_or_sends()
+    {
+        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.Record }, ("on", "record"));
+        var host = s.Registry.Find("on")!.Host!;
+        var dynamic = host.DynamicAdapters(s.Settings)!;
+        var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
+        Seed(dynamic, prefix, host.Generator!.Tokenizer);
+        var options = new DynamicBakeOptions();
+        IReadOnlyList<string> Scope(JsonObject body)
+        {
+            using var doc = JsonDocument.Parse(body.ToJsonString());
+            return DynamicAdapterRoutes.Scope(dynamic, doc.RootElement, options);
+        }
+        ApiException Refused(JsonObject body) => Assert.Throws<ApiException>(() => Scope(body));
+
+        Assert.Equal([prefix.Hash], Scope(new JsonObject { ["prefix"] = prefix.Hash }));
+        Assert.Equal([prefix.Hash], Scope(new JsonObject { ["system"] = SystemPrompt, ["tools"] = Tools() }));
+        var request = Ask("on", Tools());
+        Assert.Equal([prefix.Hash], Scope(new JsonObject { ["messages"] = request["messages"]!.DeepClone(), ["tools"] = Tools() }));
+        Assert.Equal([prefix.Hash], Scope(new JsonObject { ["prefix"] = prefix.Hash, ["system"] = SystemPrompt, ["tools"] = Tools() }));
+        Assert.Equal([prefix.Hash], Scope(new JsonObject { ["prefix"] = "all" }));
+        // The tools in another order are the same prefix, as a request's are.
+        Assert.Equal([prefix.Hash], Scope(new JsonObject { ["system"] = SystemPrompt, ["tools"] = new JsonArray(Tools().Reverse().Select(t => t!.DeepClone()).ToArray()) }));
+
+        var none = Refused(new JsonObject());
+        Assert.Equal(400, none.Status);
+        Assert.Contains($"{prefix.Hash} (get_weather)", none.Message);
+        var elsewhere = Refused(new JsonObject { ["system"] = "Someone else's prompt.", ["tools"] = Tools() });
+        Assert.Equal(404, elsewhere.Status);
+        Assert.Equal(400, Refused(new JsonObject { ["prefix"] = prefix.Hash, ["system"] = "Someone else's prompt.", ["tools"] = Tools() }).Status);
+        Assert.Equal(400, Refused(new JsonObject { ["system"] = SystemPrompt }).Status);
+        Assert.Equal(400, Refused(new JsonObject { ["prefix"] = "all", ["system"] = SystemPrompt, ["tools"] = Tools() }).Status);
+
+        // Over HTTP: no scope is a 400; a body that names one goes as far as the model allows.
+        var (code, error) = await Send(s, HttpMethod.Post, BakeRoute, new JsonObject { ["steps"] = 2 });
+        Assert.Equal(HttpStatusCode.BadRequest, code);
+        Assert.Contains("get_weather", error.ToJsonString());
+        Assert.Equal(HttpStatusCode.BadRequest, (await Send(s, HttpMethod.Post, BakeRoute, new JsonObject { ["prefix"] = prefix.Hash, ["holdout"] = 1 })).Code);
+        Assert.Equal(HttpStatusCode.NotFound, (await Send(s, HttpMethod.Get, BakeRoute)).Code);
+        if (host.Generator.Batch is null)
+        {
+            // On the processor the model runs one request at a time: no LoRA can run beside its weights.
+            var (refusedCode, refused) = await Send(s, HttpMethod.Post, BakeRoute, new JsonObject { ["prefix"] = prefix.Hash, ["dry_run"] = true });
+            Assert.Equal(HttpStatusCode.Conflict, refusedCode);
+            Assert.Contains("cannot bake on the server", refused.ToJsonString());
+        }
+        else
+        {
+            // A dry run says what it would bake and trains nothing.
+            var (dryCode, dry) = await Send(s, HttpMethod.Post, BakeRoute, new JsonObject { ["system"] = SystemPrompt, ["tools"] = Tools(), ["dry_run"] = true, ["wait"] = true });
+            Assert.True(dryCode == HttpStatusCode.OK, dry.ToJsonString());
+            Assert.Equal("dry_run", dry["state"]!.GetValue<string>());
+            Assert.Equal([prefix.Hash], dry["prefixes"]!.AsArray().Select(p => p!.GetValue<string>()));
+            Assert.Contains(dry["log"]!.AsArray(), l => l!.GetValue<string>().Contains("dry run: would bake get_weather"));
+            Assert.Equal(0, dry["turns"]!.GetValue<long>());
+        }
+    }
+
+    // ── on every peer ────────────────────────────────────────────────
+
+    // A random LoRA over the fixture's sites, kept in a store as a ready version of the prefix, baking get_weather.
+    private void Ready(string root, DynamicPrefix prefix, double scale = 60)
+    {
+        using var container = Vindex3Container.Open(Engine());
+        using var operands = container.CreateOperandStore();
+        var plan = Planner.Plan(container, container.Graph!.Components.First(x => x.Role == ComponentRole.PrimaryText).Id, operands);
+        using var store = new DynamicAdapterStore(root);
+        store.ReadPrefix(prefix.Hash);
+        string dir = store.NewVersion(prefix.Hash);
+        AdapterHotSwapTests.WriteLora(dir, AdapterHotSwapTests.Targets(plan, operands), scale, 11);
+        store.SaveReady(prefix.Hash, Path.GetFileName(dir), ["get_weather"], new JsonObject { ["gate"] = "passed", ["forced"] = false });
+    }
+
+    private static JsonObject? Version(JsonObject status, string prefix, string version) =>
+        status["prefixes"]!.AsArray().FirstOrDefault(p => p!["hash"]!.GetValue<string>() == prefix)?["versions"]!.AsArray()
+            .FirstOrDefault(v => v!["version"]!.GetValue<string>() == version)?.AsObject();
+
+    [Fact]
+    public async Task A_finished_version_goes_to_every_peer_of_the_same_container_and_sync_repairs_one_that_missed_it()
+    {
+        bool gpu = Gpu();
+        string lm = Engine();
+        string other = Path.Combine(_dir.Path, "other");
+        foreach (string file in Directory.GetFiles(lm, "*", SearchOption.AllDirectories))
+        {
+            string dest = Path.Combine(other, Path.GetRelativePath(lm, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(file, dest);
+        }
+        File.AppendAllText(Path.Combine(other, "index.json"), " ");   // the same weights under another identity
+        var settings = new DynamicAdapterSettings { Mode = DynamicAdapterMode.On, Control = 0 };
+        await using var peer = await Start(settings, Path.Combine(_dir.Path, "peer"), null, lm, ("on", null));
+        await using var stranger = await Start(settings, Path.Combine(_dir.Path, "stranger"), null, other, ("on", null));
+        await using var head = await Start(settings, Path.Combine(_dir.Path, "head"), [peer.Http.BaseAddress!.ToString().TrimEnd('/'), stranger.Http.BaseAddress!.ToString().TrimEnd('/')], lm, ("on", null));
+        string headRoot = DynamicAdapterHost.RootFor(head.Settings, "on");
+        string peerRoot = DynamicAdapterHost.RootFor(peer.Settings, "on");
+        var prefix = ScenarioHash.Prefix(SystemPrompt, Tools());
+        var tokenizer = head.Registry.Find("on")!.Host!.Generator!.Tokenizer;
+        Seed(head.Registry.Find("on")!.Host!.DynamicAdapters(head.Settings)!, prefix, tokenizer);   // candidates: the head's alone
+        Ready(headRoot, prefix);
+        var mine = Ask("on", Tools(), user: "Weather please 99");
+
+        // Activated on the head: every peer of its container gets the version and serves it; another container does not.
+        var (code, activated) = await Send(head, HttpMethod.Post, $"/v1/models/on/dynamic-adapters/{prefix.Hash}/activate");
+        Assert.True(code == HttpStatusCode.OK, activated.ToJsonString());
+        var peers = activated["peers"]!.AsArray();
+        _out.WriteLine(peers.ToJsonString());
+        Assert.Equal("changed", peers.Single(p => p!["address"]!.GetValue<string>() == peer.Http.BaseAddress!.ToString().TrimEnd('/'))!["state"]!.GetValue<string>());
+        Assert.Equal("no_model", peers.Single(p => p!["address"]!.GetValue<string>() == stranger.Http.BaseAddress!.ToString().TrimEnd('/'))!["state"]!.GetValue<string>());
+        var headStatus = await Status(head, "on");
+        var peerStatus = await Status(peer, "on");
+        Assert.Equal(Version(headStatus, prefix.Hash, "v0001")!["sha256"]!.GetValue<string>(), Version(peerStatus, prefix.Hash, "v0001")!["sha256"]!.GetValue<string>());
+        Assert.Equal("active", Version(peerStatus, prefix.Hash, "v0001")!["state"]!.GetValue<string>());
+        Assert.Empty(DynamicAdapterStore.ReadFrom(peerRoot, prefix.Hash));   // candidates never travel
+        Assert.Empty((await Status(stranger, "on"))["prefixes"]!.AsArray());
+        if (gpu && SeamBuilt())
+        {
+            var a = await Chat(head, mine);
+            var b = await Chat(peer, mine);
+            Assert.Equal("v0001", b["dynamic_adapter"]!["version"]!.GetValue<string>());
+            Assert.Equal(Logprobs(a), Logprobs(b));
+        }
+
+        // Deactivated on the head: on the peer too.
+        (code, var deleted) = await Send(head, HttpMethod.Delete, $"/v1/models/on/dynamic-adapters/{prefix.Hash}");
+        Assert.True(code == HttpStatusCode.OK, deleted.ToJsonString());
+        Assert.Equal("changed", deleted["peers"]!.AsArray().Single(p => p!["model"] is not null)!["state"]!.GetValue<string>());
+        Assert.Null((await Status(peer, "on"))["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!["active"]);
+        if (gpu)
+        {
+            Assert.Null((await Chat(peer, mine))["dynamic_adapter"]);
+        }
+
+        // With ?peers=none the head alone changes; a sync then brings the peer that missed it level.
+        (code, activated) = await Send(head, HttpMethod.Post, $"/v1/models/on/dynamic-adapters/{prefix.Hash}/activate?peers=none", new JsonObject { ["version"] = "v0001" });
+        Assert.True(code == HttpStatusCode.OK, activated.ToJsonString());
+        Assert.False(activated.ContainsKey("peers"));
+        Assert.Null((await Status(peer, "on"))["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!["active"]);
+        Ready(headRoot, prefix, scale: 30);   // and a second version, ready on the head only
+        (code, var synced) = await Send(head, HttpMethod.Post, "/v1/models/on/dynamic-adapters/sync");
+        Assert.True(code == HttpStatusCode.OK, synced.ToJsonString());
+        _out.WriteLine(synced.ToJsonString());
+        Assert.Equal("changed", synced["peers"]!.AsArray().Single(p => p!["model"] is not null)!["state"]!.GetValue<string>());
+        peerStatus = await Status(peer, "on");
+        Assert.Equal("v0001", peerStatus["prefixes"]!.AsArray().Single(p => p!["hash"]!.GetValue<string>() == prefix.Hash)!["active"]!["version"]!.GetValue<string>());
+        Assert.Equal("ready", Version(peerStatus, prefix.Hash, "v0002")!["state"]!.GetValue<string>());
+        (code, synced) = await Send(head, HttpMethod.Post, "/v1/models/on/dynamic-adapters/sync");
+        Assert.Equal("unchanged", synced["peers"]!.AsArray().Single(p => p!["model"] is not null)!["state"]!.GetValue<string>());
+
+        // A version sent to a model of another container is refused.
+        string zip = Path.Combine(_dir.Path, "v.zip");
+        string staging = Path.Combine(_dir.Path, "v");
+        Directory.CreateDirectory(staging);
+        foreach (string f in Directory.GetFiles(Path.Combine(headRoot, DynamicAdapterStore.AdaptersFolder, prefix.Hash, "v0001")))
+        {
+            File.Copy(f, Path.Combine(staging, Path.GetFileName(f)));
+        }
+        File.WriteAllText(Path.Combine(staging, "prefix.json"), prefix.ToJson().ToJsonString());
+        System.IO.Compression.ZipFile.CreateFromDirectory(staging, zip);
+        using var content = new ByteArrayContent(await File.ReadAllBytesAsync(zip));
+        string identity = head.Registry.Find("on")!.Host!.ContainerIdentity;
+        using var refused = await stranger.Http.PutAsync($"/v1/models/on/dynamic-adapters/{prefix.Hash}/versions/v0001?peers=none&state=active&container={Uri.EscapeDataString(identity)}", content);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Contains("different_container", await refused.Content.ReadAsStringAsync());
+    }
+
+    // A guest's own steps write the engine's host logits buffer, which a reply reads at the start of the batch's next
+    // iteration: without GenerationRun.Detach every answer during them came out different (31 distinct in 40).
+    [Fact]
+    public async Task Steps_of_a_guest_between_the_batchs_iterations_leave_every_reply_as_it_was()
+    {
+        if (!Gpu())
+        {
+            return;
+        }
+        await using var s = await Start(new DynamicAdapterSettings { Mode = DynamicAdapterMode.On, Control = 0 }, ("on", null));
+        var batch = s.Registry.Find("on")!.Host!.Generator!.Batch!;
+        var engine = batch.Engine;
+        var other = Ask("on", Tools(), system: "You are another assistant entirely.", user: "Add 2 and 3.");
+        await Chat(s, other);
+        string idle = Logprobs(await Chat(s, other));
+        int[] tokens = Enumerable.Range(0, 60).Select(i => 5 + (i * 7) % 200).ToArray();
+        GpuSequence? seq = null;
+        batch.GuestTurn(() => seq = engine.NewSequence());
+        using var stop = new CancellationTokenSource();
+        int turns = 0;
+        var guest = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                int turn = turns;
+                batch.GuestTurn(() =>
+                {
+                    if (turn % 10 == 0)
+                    {
+                        engine.Reset(seq!);
+                        engine.Prefill(seq!, tokens.AsSpan(0, 20));
+                    }
+                    else
+                    {
+                        engine.Step(new[] { seq! }, new[] { tokens[turn % 60] });
+                    }
+                });
+                turns++;
+            }
+        });
+        try
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                Assert.Equal(idle, Logprobs(await Chat(s, other)));
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            await guest;
+            batch.GuestTurn(() => engine.Release(seq!));
+        }
+        Assert.True(turns > 40, $"only {turns} guest turns ran beside the requests");
     }
 }
