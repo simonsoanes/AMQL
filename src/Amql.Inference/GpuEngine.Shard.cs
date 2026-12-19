@@ -27,6 +27,33 @@ public sealed partial class GpuEngine
     // The coordinator's holders of each layer's mixer and FFN (workers only).
     private int[][] _mixerHolders = [], _ffnHolders = [];
 
+    internal bool NativeTp { get; private set; }
+    internal bool PackTp { get; set; }
+    private bool _packedPass;
+    private IntPtr _packedScratch;
+
+    // All conversions and copies use the engine stream, so a single scratch plane
+    // serves both directions, including replies from multiple holders.
+    private void TpRows(IntPtr dst, IntPtr src, int rows, bool send)
+    {
+        nuint bytes = (nuint)TpWire.RowBytes(rows, _hidden, _packedPass);
+        if (!_packedPass)
+        {
+            Check(Native.amqe_copy_async(_engine, dst, src, bytes, send ? 2 : 1), "tp rows");
+            return;
+        }
+        if (send)
+        {
+            Check(Native.amqe_tp_convert(_engine, _packedScratch, src, rows, _hidden, 1), "tp pack");
+            Check(Native.amqe_copy_async(_engine, dst, _packedScratch, bytes, 2), "tp send");
+        }
+        else
+        {
+            Check(Native.amqe_copy_async(_engine, _packedScratch, src, bytes, 1), "tp receive");
+            Check(Native.amqe_tp_convert(_engine, _packedScratch, dst, rows, _hidden, 0), "tp expand");
+        }
+    }
+
     // A received partial, before it is added.
     private IntPtr _tpScratch;
 
@@ -48,8 +75,8 @@ public sealed partial class GpuEngine
     public ShardPlan? Distribution => _shard?.Plan;
 
     /// <summary>Exact prefill is this distributed engine's default (its cluster chose it, see
-    /// <see cref="ShardPlan.Defaults"/>): a session over it starts with it unless
-    /// <c>AMQL_GPU_PREFILL</c> says otherwise. False on every local engine.</summary>
+    /// <see cref="ShardPlan.Defaults"/>): a session inherits the negotiated mode.
+    /// False on every local engine.</summary>
     internal bool ExactPrefillByDefault { get; set; }
 
     /// <summary>Builds a node's engine over its sliced plan (<see cref="ShardSlicer"/>);
@@ -83,6 +110,11 @@ public sealed partial class GpuEngine
     private void ShardSettle(ShardRole role)
     {
         var full = role.Full;
+        NativeTp = role.Nvfp4 && Native.amqe_tp_nvfp4(_engine, 1) == 1;
+        if (NativeTp && _hidden % 64 == 0)
+        {
+            _packedScratch = Alloc(TpWire.RowBytes(_chunkRows, _hidden, true));
+        }
         _window = 0;
         RopeExtendsBeyond = null;
         foreach (var attn in full.Layers.Select(l => l.Attention).OfType<AttentionOp>())
@@ -434,7 +466,7 @@ public sealed partial class GpuEngine
     // failure here after the call leaves them mid-pass: the links are then marked
     // failed and the engine refuses everything after.
 
-    private float[] ShardPrefill(GpuSequence seq, ReadOnlySpan<int> tokens)
+    private float[] ShardPrefill(GpuSequence seq, ReadOnlySpan<int> tokens, bool produceLogits)
     {
         if (seq.Images is not null)
         {
@@ -448,7 +480,10 @@ public sealed partial class GpuEngine
             }
         }
         var tp = _shard!.Coordinator!;
-        tp.Call(new TpCall(TpCallKind.Prefill, [seq.TpId], tokens.Length));
+        int flags = (produceLogits ? 0 : TpCall.SkipHead) | (PackTp && !_exactPrefill ? TpCall.Packed : 0);
+        var call = new TpCall(TpCallKind.Prefill, [seq.TpId], tokens.Length, flags);
+        tp.Call(call);
+        _packedPass = call.PackedRows;
         try
         {
             ChooseRope(seq, tokens.Length);
@@ -469,7 +504,11 @@ public sealed partial class GpuEngine
                     _tpTokenHost = handle.AddrOfPinnedObject() + start * 4;   // for lookups on the host
                     // The drafter on the coordinator reads the chunk's final-normed rows, as on one engine.
                     bool drafting = _mtp is not null ? seq.MtpValid : _drafter is not null && start + rows == ids.Length;
-                    Forward(new[] { seq }, rows, head: start + rows == ids.Length, hidden: drafting);
+                    Forward(new[] { seq }, rows, head: produceLogits && start + rows == ids.Length, hidden: drafting);
+                    if (!produceLogits && _keepHidden && start + rows == ids.Length)
+                    {
+                        KeepHeadRows(_x + (rows - 1) * _resWidth * 4, 1);
+                    }
                     if (drafting)
                     {
                         CatchUp(seq, seq.Position, rows);
@@ -483,7 +522,7 @@ public sealed partial class GpuEngine
             }
             Check(Native.amqe_sync(_engine), "prefill");
             seq.VerifyRows = 0;
-            return ReadLogits(0, fromDevice: true);
+            return produceLogits ? ReadLogits(0, fromDevice: true) : [];
         }
         catch (Exception e)
         {
@@ -492,6 +531,7 @@ public sealed partial class GpuEngine
         }
         finally
         {
+            _packedPass = false;
             tp.EndPass();
         }
     }
@@ -760,7 +800,7 @@ public sealed partial class GpuEngine
         ShardSlot? slot = null, (IntPtr Ptr, long Bytes)[]? side = null, IntPtr output2 = default)
     {
         var tp = _shard!.Coordinator!;
-        long bytes = (long)rows * _hidden * 4;
+        long bytes = TpWire.RowBytes(rows, _hidden, _packedPass);
         bool two = output2 != IntPtr.Zero;
         long extra = two ? bytes : 0;
         var op = slot ?? (ffn ? ShardSlot.Ffn : ShardSlot.Mixer);
@@ -769,9 +809,16 @@ public sealed partial class GpuEngine
         {
             // The input leaves once the device has it in the send buffer: the launches up to
             // here are a segment of a captured step (StepSegments), the sync and send host work.
-            Check(Native.amqe_copy_async(_engine, tp.SendData, input, (nuint)bytes, 2), "tp input");
+            TpRows(tp.SendData, input, rows, send: true);
             foreach (var (ptr, length) in side ?? [])
             {
+                if (two && sideBytes == 0)
+                {
+                    // Folded FFN: a second activation matrix precedes the unmodified routing data.
+                    TpRows(tp.SendData + (nint)bytes, ptr, rows, send: true);
+                    sideBytes += bytes;
+                    continue;
+                }
                 Check(Native.amqe_copy_async(_engine, tp.SendData + (nint)(bytes + sideBytes), ptr, (nuint)length, 2), "tp side data");
                 sideBytes += length;
             }
@@ -815,11 +862,11 @@ public sealed partial class GpuEngine
                     int k = tp.ReceiveAny(holders, _tpReceived, layer, op, rows, extra);
                     AfterLinkWait();
                     IntPtr to = k < stagedFrom ? output : _tpStaged[k - stagedFrom];
-                    Check(Native.amqe_copy_async(_engine, to, tp.PartialData(holders[k]), (nuint)bytes, 1), "tp partial");
+                    TpRows(to, tp.PartialData(holders[k]), rows, send: false);
                     if (two)
                     {
                         IntPtr to2 = k < stagedFrom ? output2 : _tpStaged2[k - stagedFrom];
-                        Check(Native.amqe_copy_async(_engine, to2, tp.PartialData(holders[k]) + (nint)bytes, (nuint)bytes, 1), "tp partial");
+                        TpRows(to2, tp.PartialData(holders[k]) + (nint)bytes, rows, send: false);
                     }
                 }
                 if (TpTiming)
@@ -856,20 +903,20 @@ public sealed partial class GpuEngine
             });
             if (first)
             {
-                Check(Native.amqe_copy_async(_engine, output, partial, (nuint)bytes, 1), "tp partial");
+                TpRows(output, partial, rows, send: false);
                 if (two)
                 {
-                    Check(Native.amqe_copy_async(_engine, output2, partial + (nint)bytes, (nuint)bytes, 1), "tp partial");
+                    TpRows(output2, partial + (nint)bytes, rows, send: false);
                 }
                 first = false;
             }
             else
             {
-                Check(Native.amqe_copy_async(_engine, _tpScratch, partial, (nuint)bytes, 1), "tp partial");
+                TpRows(_tpScratch, partial, rows, send: false);
                 Check(Native.amqe_add_scaled(_engine, output, _tpScratch, 1f, (long)rows * _hidden), "tp sum");
                 if (two)
                 {
-                    Check(Native.amqe_copy_async(_engine, _tpScratch2, partial + (nint)bytes, (nuint)bytes, 1), "tp partial");
+                    TpRows(_tpScratch2, partial + (nint)bytes, rows, send: false);
                     Check(Native.amqe_add_scaled(_engine, output2, _tpScratch2, 1f, (long)rows * _hidden), "tp sum");
                 }
             }
@@ -1034,7 +1081,19 @@ public sealed partial class GpuEngine
                 RowInvariant = call.A != 0;
                 break;
             case TpCallKind.Prefill:
-                WorkerPrefill(Seq(0), call.A);
+                if (call.PackedRows && (_packedScratch == IntPtr.Zero || _exactPrefill))
+                {
+                    throw new InvalidDataException("packed prefill requested without an eligible NVFP4 shard");
+                }
+                _packedPass = call.PackedRows;
+                try
+                {
+                    WorkerPrefill(Seq(0), call.A, (call.B & TpCall.SkipHead) == 0);
+                }
+                finally
+                {
+                    _packedPass = false;
+                }
                 break;
             case TpCallKind.Step:
                 WorkerStep(Enumerable.Range(0, call.Seqs.Length).Select(Seq).ToArray());
@@ -1074,7 +1133,7 @@ public sealed partial class GpuEngine
     /// <summary>The worker's sequences (for status).</summary>
     internal int ShardSequences => _tpSequences.Count;
 
-    private void WorkerPrefill(GpuSequence seq, int tokens)
+    private void WorkerPrefill(GpuSequence seq, int tokens, bool produceLogits)
     {
         Live(seq);
         ChooseRope(seq, tokens);
@@ -1086,7 +1145,7 @@ public sealed partial class GpuEngine
         {
             rows = Math.Min(_chunkRows, tokens - start);
             Slide(seq, rows);
-            WorkerForward(new[] { seq }, rows, snap: false, headRows: start + rows == tokens ? 1 : 0);
+            WorkerForward(new[] { seq }, rows, snap: false, headRows: produceLogits && start + rows == tokens ? 1 : 0);
             seq.Position += rows;
         }
         Check(Native.amqe_sync(_engine), "prefill");
@@ -1138,7 +1197,7 @@ public sealed partial class GpuEngine
         var shard = _shard!;
         var tp = shard.Worker!;
         bool batch = seqs.Length > 1;
-        long bytes = (long)rows * _hidden * 4;
+        long bytes = TpWire.RowBytes(rows, _hidden, _packedPass);
         Native.amqe_set_pdl(Fp4Matrices == 0 ? 1 : 0);
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1158,13 +1217,13 @@ public sealed partial class GpuEngine
                     _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     _tpStage = _tpSent - t0;
                 });
-                Check(Native.amqe_copy_async(_engine, _hn, input, (nuint)bytes, 1), "tp input");
+                TpRows(_hn, input, rows, send: false);
                 if (lists > 0)
                 {
                     Check(Native.amqe_copy_async(_engine, _ixSel, input + (nint)bytes, (nuint)lists, 1), "tp block lists");
                 }
                 MixerPartial(l, i, seqs, rows, _hn, _branch, snap);
-                Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
+                TpRows(tp.ReplyData, _branch, rows, send: true);
                 TpHost(() => WorkerReply(tp, layer, false, rows, "worker mixer: wait, compute, reply"));
             }
             var ffn = shard.Plan.Ffn(i, shard.Node);
@@ -1190,15 +1249,15 @@ public sealed partial class GpuEngine
             if (l.Moe is { } moe && !shard.Plan.ExpertsDivided(i))
             {
                 // The routed experts whole: the residual in, the branch out (normed, unjoined).
-                Check(Native.amqe_copy_async(_engine, _x, fIn, (nuint)bytes, 1), "tp input");
+                TpRows(_x, fIn, rows, send: false);
                 RoutedFfn(l, moe, rows, (float)_plan.ResidualScale, gram: false, partial: true);
-                Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
+                TpRows(tp.ReplyData, _branch, rows, send: true);
             }
             else
             {
-                Check(Native.amqe_copy_async(_engine, _hn, fIn, (nuint)bytes, 1), "tp input");
+                TpRows(_hn, fIn, rows, send: false);
                 FfnPartial(l, rows, _hn, _branch2);
-                Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch2, (nuint)bytes, 2), "tp partial");
+                TpRows(tp.ReplyData, _branch2, rows, send: true);
             }
             TpHost(() => WorkerReply(tp, layer, true, rows, "worker FFN: wait, compute, reply"));
             WorkerExperts(l, i, rows);
@@ -1228,7 +1287,7 @@ public sealed partial class GpuEngine
         }
         var tp = shard.Worker!;
         var moe = l.Moe ?? throw new InvalidOperationException($"layer {i}: experts held but not uploaded");
-        long bytes = (long)rows * _hidden * 4, pairs = TpWire.SelectionBytes(rows, moe.Op.TopK) / 2;
+        long bytes = TpWire.RowBytes(rows, _hidden, _packedPass), pairs = TpWire.SelectionBytes(rows, moe.Op.TopK) / 2;
         IntPtr input = IntPtr.Zero;
         TpHost(() =>
         {
@@ -1238,11 +1297,11 @@ public sealed partial class GpuEngine
             _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             _tpStage = _tpSent - t0;
         });
-        Check(Native.amqe_copy_async(_engine, _moeIn, input, (nuint)bytes, 1), "tp input");
+        TpRows(_moeIn, input, rows, send: false);
         Check(Native.amqe_copy_async(_engine, _routeIdx, input + (nint)bytes, (nuint)pairs, 1), "tp selection");
         Check(Native.amqe_copy_async(_engine, _routeW, input + (nint)(bytes + pairs), (nuint)pairs, 1), "tp selection");
         ExpertsPartial(l, rows, _moeIn, _routeIdx, _routeW, _branch);
-        Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch, (nuint)bytes, 2), "tp partial");
+        TpRows(tp.ReplyData, _branch, rows, send: true);
         TpHost(() => WorkerReply(tp, i, ShardSlot.Experts, rows, "worker experts: wait, compute, reply"));
     }
 
@@ -1253,7 +1312,7 @@ public sealed partial class GpuEngine
     {
         var tp = _shard!.Worker!;
         var moe = l.Moe ?? throw new InvalidOperationException($"layer {i}: experts held but not uploaded");
-        long bytes = (long)rows * _hidden * 4, pairs = TpWire.SelectionBytes(rows, moe.Op.TopK) / 2;
+        long bytes = TpWire.RowBytes(rows, _hidden, _packedPass), pairs = TpWire.SelectionBytes(rows, moe.Op.TopK) / 2;
         IntPtr input = IntPtr.Zero;
         TpHost(() =>
         {
@@ -1263,14 +1322,14 @@ public sealed partial class GpuEngine
             _tpSent = TpTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             _tpStage = _tpSent - t0;
         });
-        Check(Native.amqe_copy_async(_engine, _hn, input, (nuint)bytes, 1), "tp input");
-        Check(Native.amqe_copy_async(_engine, _moeIn, input + (nint)bytes, (nuint)bytes, 1), "tp input");
+        TpRows(_hn, input, rows, send: false);
+        TpRows(_moeIn, input + (nint)bytes, rows, send: false);
         Check(Native.amqe_copy_async(_engine, _routeIdx, input + (nint)(2 * bytes), (nuint)pairs, 1), "tp selection");
         Check(Native.amqe_copy_async(_engine, _routeW, input + (nint)(2 * bytes + pairs), (nuint)pairs, 1), "tp selection");
         FfnPartial(l, rows, _hn, _branch2);
         ExpertsPartial(l, rows, _moeIn, _routeIdx, _routeW, _branch);
-        Check(Native.amqe_copy_async(_engine, tp.ReplyData, _branch2, (nuint)bytes, 2), "tp partial");
-        Check(Native.amqe_copy_async(_engine, tp.ReplyData + (nint)bytes, _branch, (nuint)bytes, 2), "tp partial");
+        TpRows(tp.ReplyData, _branch2, rows, send: true);
+        TpRows(tp.ReplyData + (nint)bytes, _branch, rows, send: true);
         TpHost(() =>
         {
             Check(Native.amqe_sync(_engine), "tp partial");

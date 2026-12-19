@@ -1257,11 +1257,18 @@ public sealed partial class GpuEngine
     /// stream (a step's are captured into a graph): the last row's logits into the
     /// logits buffer, or every row's into <see cref="VisitDevice.Every"/>. Mirrors
     /// GenericRuntime.StepVisits.</summary>
-    private void DepthRecord(DepthSequence s, int T, bool every, int position)
+    private void DepthRecord(DepthSequence s, int T, bool every, int position, bool score = true)
     {
         var walk = DepthEmbed(s, T);
         DepthVisits(s, walk, T, position, 0, _visits!.Schedule.Count);
-        DepthHead(walk, T, every);
+        if (score)
+        {
+            DepthHead(walk, T, every);
+        }
+        else
+        {
+            Check(DepthNative.amqe_l2_join(_engine), "prefetch");
+        }
     }
 
     /// <summary>Where a walk through the schedule has got to: the device buffers
@@ -1467,7 +1474,7 @@ public sealed partial class GpuEngine
 
     /// <summary>The tokens in chunks of up to <see cref="DepthChunk"/>: the last
     /// position's logits, or with <paramref name="every"/> each position's.</summary>
-    private float[][] DepthPrefill(GpuSequence seq, ReadOnlySpan<int> tokens, bool every)
+    private float[][] DepthPrefill(GpuSequence seq, ReadOnlySpan<int> tokens, bool every, bool produceLogits = true)
     {
         var s = seq.Depth!;
         var vd = _visits!;
@@ -1484,7 +1491,7 @@ public sealed partial class GpuEngine
         LastPromptChunk = borrowed?.Rows ?? vd.Base.Rows;
         try
         {
-            DepthChunks(seq, tokens, every, borrowed, result);
+            DepthChunks(seq, tokens, every, borrowed, result, produceLogits);
         }
         finally
         {
@@ -1500,7 +1507,7 @@ public sealed partial class GpuEngine
     // Whether the last prompt ran in a borrowed chunk (its visit outputs are freed).
     private bool _lastChunkBorrowed;
 
-    private void DepthChunks(GpuSequence seq, ReadOnlySpan<int> tokens, bool every, DepthScratch? borrowed, float[][] result)
+    private void DepthChunks(GpuSequence seq, ReadOnlySpan<int> tokens, bool every, DepthScratch? borrowed, float[][] result, bool produceLogits)
     {
         var s = seq.Depth!;
         var vd = _visits!;
@@ -1509,7 +1516,7 @@ public sealed partial class GpuEngine
         for (int done = 0; done < tokens.Length;)
         {
             int T = Math.Min(rows, tokens.Length - done);
-            bool last = done + T == tokens.Length;
+            bool last = produceLogits && done + T == tokens.Length;
             // A step runs (and its graph is captured) on the engine's own scratch.
             vd.W = T > 1 && borrowed is not null ? borrowed : vd.Base;
             if (T == 1)
@@ -1523,7 +1530,7 @@ public sealed partial class GpuEngine
                 continue;
             }
             DepthTokens(tokens.Slice(done, T), seq.Position);
-            DepthRecord(s, T, every, seq.Position);
+            DepthRecord(s, T, every, seq.Position, score: every || last);
             if (every)
             {
                 var flat = GC.AllocateUninitializedArray<float>(T * vocab);

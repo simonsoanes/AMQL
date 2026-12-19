@@ -3611,7 +3611,7 @@ internal sealed partial class BatchScheduler : IDisposable
             {
                 n = cut.Start - at;
             }
-            var logits = Device(() => _engine.Prefill(seq, prompt.AsSpan(at, n)));
+            var logits = Device(() => _engine.PrefillSlice(seq, prompt.AsSpan(at, n), produceLogits: at + n == prompt.Length));
             job.Run.Trace?.Read(seq.Position - at);
             if (seq.Position >= to)
             {

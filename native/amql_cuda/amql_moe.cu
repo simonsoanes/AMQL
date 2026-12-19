@@ -2222,10 +2222,10 @@ static bool w4a4_built()
 }
 
 static int gMoeW4a4 = -1;   // -1: AMQE_MOE_W4A4 decides (off unless 1)
-static int moe_w4a4_from()
+static int moe_w4a4_from(bool shard = false)
 {
     if (gMoeW4a4 < 0) { const char* v = getenv("AMQE_MOE_W4A4"); gMoeW4a4 = v && v[0] == '1' ? 1 : 0; }
-    if (gMoeW4a4 != 1) return 0;
+    if (!shard && gMoeW4a4 != 1) return 0;
     static int from = -1;
     if (from < 0) { const char* v = getenv("AMQE_MOE_W4A4_FROM"); from = v ? atoi(v) : 1024; if (from < 1) from = 1024; }
     return from;
@@ -2329,6 +2329,48 @@ __global__ void __launch_bounds__(256) w4a4_quant_tokens_kernel(const float* x, 
     for (int c = lane; c < cols; c += 32) amax = fmaxf(amax, fabsf(xr[c]));
     amax = warp_max(amax);
     w4_quant_row([&](int c) { return xr[c]; }, cols, amax, codes + (long long)r * (cols / 2), scales + (long long)r * (cols / 16), gs + r);
+}
+
+// TP activations use the same three planes as W4A4. One thread expands eight values.
+__global__ void tp_expand_kernel(const unsigned* codes, const unsigned char* scales,
+    const float* gs, float* dst, int cols, long long words)
+{
+    pdl_enter();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const __half_raw h = __nv_cvt_fp8_to_halfraw(scales[i / 2], __NV_E4M3);
+    float scale = __half2float(*reinterpret_cast<const __half*>(&h)) * gs[i / (cols / 8)];
+    float values[8];
+    decode8_e2m1(codes[i], values);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) dst[8 * i + j] = values[j] * scale;
+}
+
+AMQE_EXPORT int amqe_tp_nvfp4(Engine* e, int enabled)
+{
+    AMQL_BIND_DEVICE();
+    e->tpNvfp4 = enabled && w4a4_built();
+    return e->tpNvfp4;
+}
+
+AMQE_EXPORT int amqe_tp_convert(Engine* e, unsigned char* packed, float* values, int rows, int cols, int pack)
+{
+    AMQL_BIND_DEVICE();
+    if (!e->tpNvfp4 || cols <= 0 || cols % 64 || rows <= 0) return -1;
+    long long count = (long long)rows * cols;
+    auto* scales = packed + count / 2;
+    auto* gs = reinterpret_cast<float*>(scales + count / 16);
+    if (pack)
+    {
+        launch(w4a4_quant_tokens_kernel, (rows + 7) / 8, 256, 0, e->stream,
+            values, (long long)cols, rows, cols, packed, scales, gs);
+    }
+    else
+    {
+        launch(tp_expand_kernel, (unsigned)((count / 8 + 255) / 256), 256, 0, e->stream,
+            reinterpret_cast<const unsigned*>(packed), scales, gs, values, cols, count / 8);
+    }
+    return (int)cudaGetLastError();
 }
 
 // The GLU of each block row's gate/up products (the A16 path's glu kernels' arithmetic)
@@ -2549,10 +2591,10 @@ static void w4a4_gemm(Engine* e, int R, const unsigned char* w, const unsigned c
 
 // Whether a chunk's experts take the W4A4 path: NVFP4 both, K and N in whole stages and
 // tiles, 16-byte aligned weights and scales, enough rows.
-static bool w4a4_takes(int guType, int dType, const void* gateUp, const unsigned char* guScales, const void* down,
+static bool w4a4_takes(Engine* e, int guType, int dType, const void* gateUp, const unsigned char* guScales, const void* down,
     const unsigned char* dScales, int hidden, int inter, int tokens)
 {
-    const int from = moe_w4a4_from();
+    const int from = moe_w4a4_from(e->tpNvfp4 != 0);
     if (from <= 0 || tokens < from || guType != 2 || dType != 2) return false;
     if (hidden % W4_KT != 0 || inter % W4_KT != 0 || hidden % W4_N != 0 || (2 * inter) % W4_N != 0) return false;
     auto aligned = [](const void* p) { return ((uintptr_t)p & 15) == 0; };
@@ -2568,10 +2610,10 @@ static bool w4a4_takes(int guType, int dType, const void* gateUp, const unsigned
 // copy. Opt-in like the experts: AMQE_DENSE_W4A4=1, from AMQE_DENSE_W4A4_FROM rows (1,024).
 
 static int gDenseW4a4 = -1;   // -1: AMQE_DENSE_W4A4 decides (off unless 1)
-static int dense_w4a4_from()
+static int dense_w4a4_from(bool shard = false)
 {
     if (gDenseW4a4 < 0) { const char* v = getenv("AMQE_DENSE_W4A4"); gDenseW4a4 = v && v[0] == '1' ? 1 : 0; }
-    if (gDenseW4a4 != 1) return 0;
+    if (!shard && gDenseW4a4 != 1) return 0;
     static int from = -1;
     if (from < 0) { const char* v = getenv("AMQE_DENSE_W4A4_FROM"); from = v ? atoi(v) : 1024; if (from < 9) from = 1024; }
     return from;
@@ -2594,9 +2636,9 @@ size_t w4a4_dense_scratch(int rows, int k)
     return up16((size_t)rows * (k / 2)) + up16((size_t)rows * (k / 16)) + up16((size_t)rows * 4);
 }
 
-bool w4a4_dense_takes(int wType, const void* w, const unsigned char* wScales, int n, int k, int rows)
+bool w4a4_dense_takes(Engine* e, int wType, const void* w, const unsigned char* wScales, int n, int k, int rows)
 {
-    const int from = dense_w4a4_from();
+    const int from = dense_w4a4_from(e->tpNvfp4 != 0);
     if (from <= 0 || rows < from || wType != 2 || k % W4_KT != 0 || n % 16 != 0 || n < 16) return false;
     if (((uintptr_t)w & 15) != 0 || ((uintptr_t)wScales & 15) != 0) return false;
     return w4a4_built();
@@ -2675,7 +2717,7 @@ static int moe_experts_prompt_device(Engine* e, MoePrompt& m,
     int* blk = plan;
     int* runs = plan + 3 * maxBlocks;
     launch(moe_plan_kernel, 1, 1024, 0, e->stream, counts, experts, rCap, maxBlocks, maxRuns, blk, runs);
-    if (w4a4_takes(guType, dType, gateUp, guScales, down, dScales, hidden, inter, pairs / topK))
+    if (w4a4_takes(e, guType, dType, gateUp, guScales, down, dScales, hidden, inter, pairs / topK))
         return moe_experts_w4a4(e, m, gateUp, guScales, guRowScale, down, dScales, dRowScale, hidden, inter, act, x, ldx, topK, pairs,
             order, blk, maxBlocks, runs, maxRuns, rCap, raw, slots, paired, gateCap, upCap);
     auto* xb = (__nv_bfloat16*)m.get(0, rowsAll * inCols * sizeof(__nv_bfloat16));

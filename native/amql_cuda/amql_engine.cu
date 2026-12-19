@@ -1440,7 +1440,7 @@ static int linear_fp4_gemm(Engine* e, const void* w, int wType, const unsigned c
     long long count = (long long)outRows * k;
     unsigned blocks = (unsigned)((count / 8 + 255) / 256);
     const float alpha = 1.f, beta0 = 0.f;
-    if (!e->prefillF32 && w4a4_dense_takes(wType, w, wScales, outRows, k, rows))
+    if (!e->prefillF32 && w4a4_dense_takes(e, wType, w, wScales, outRows, k, rows))
     {
         // NVFP4 activations on the FP4 tensor cores: the weight read as stored, no BF16 copy.
         const size_t need = (w4a4_dense_scratch(rows, k) + 1) / 2;

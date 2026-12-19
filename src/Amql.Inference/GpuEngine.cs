@@ -345,6 +345,10 @@ public sealed partial class GpuEngine : IDisposable
             }
             // Every node of a distributed model chunks a prompt alike: from the whole model.
             _chunkRows = (shard is null ? _moePairs > 0 : AnyRouted(shard.Full)) ? MoeChunkRows : ChunkRows;
+            if (shard is null && Environment.GetEnvironmentVariable("AMQL_PROMPT_AUTOTUNE")?.Trim().ToLowerInvariant() is not ("0" or "off" or "false"))
+            {
+                _promptTuner = new PromptChunkTuner(_chunkRows);
+            }
             long rows = _chunkRows;
             _tokens = Alloc(rows * 4);
             _x = Alloc(rows * _resWidth * 4);
@@ -1945,7 +1949,17 @@ public sealed partial class GpuEngine : IDisposable
 
     /// <summary>Runs the tokens through every layer from the sequence's
     /// position and returns the last token's logits.</summary>
-    public float[] Prefill(GpuSequence seq, ReadOnlySpan<int> tokens)
+    public float[] Prefill(GpuSequence seq, ReadOnlySpan<int> tokens) => PrefillCore(seq, tokens, true, null);
+
+    private readonly PromptChunkTuner? _promptTuner;
+    internal PromptChunkTuner? PromptTuner => _promptTuner;
+
+    /// <summary>Advance a prompt slice. Returns no logits when only the state is needed.</summary>
+    public float[] PrefillSlice(GpuSequence seq, ReadOnlySpan<int> tokens, bool produceLogits) =>
+        PrefillCore(seq, tokens, produceLogits, _promptTuner);
+
+    // Keep training, calibration and direct prefill calls on their configured chunk boundaries.
+    internal float[] PrefillCore(GpuSequence seq, ReadOnlySpan<int> tokens, bool produceLogits, PromptChunkTuner? tuner)
     {
         if (_visits is not null)
         {
@@ -1954,7 +1968,8 @@ public sealed partial class GpuEngine : IDisposable
             {
                 throw new ArgumentException("prefill requires at least one token", nameof(tokens));
             }
-            return DepthPrefill(seq, tokens, every: false)[0];
+            var depth = DepthPrefill(seq, tokens, every: false, produceLogits: produceLogits);
+            return produceLogits ? depth[0] : [];
         }
         Live(seq);
         if (tokens.Length == 0)
@@ -1963,7 +1978,7 @@ public sealed partial class GpuEngine : IDisposable
         }
         if (_shard is not null)
         {
-            return ShardPrefill(seq, tokens);
+            return ShardPrefill(seq, tokens, produceLogits);
         }
         ChooseRope(seq, tokens.Length);
         using var keeping = KeepingPrefill();   // KeepHidden: the last row to its own buffer
@@ -1990,9 +2005,15 @@ public sealed partial class GpuEngine : IDisposable
             }
         }
         int promptEnd = seq.Position + ids.Length;
+        if (seq.Images is not null || _lowerLayer >= 0 || _exactPrefill)
+        {
+            tuner = null;
+        }
+        int chunk = tuner?.Choose(ids.Length, produceLogits) ?? _chunkRows;
+        long started = tuner?.Sampling(ids.Length, produceLogits) == true ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         for (int start = 0, rows; start < ids.Length; start += rows)
         {
-            rows = WholeImages(seq, seq.Position, Math.Min(_chunkRows, ids.Length - start));
+            rows = WholeImages(seq, seq.Position, Math.Min(chunk, ids.Length - start));
             _passRow = start;   // where a kept residual's rows stand for this chunk (GpuEngine.LoraLower.cs)
             Slide(seq, rows);
             var handle = GCHandle.Alloc(ids, GCHandleType.Pinned);
@@ -2015,7 +2036,11 @@ public sealed partial class GpuEngine : IDisposable
                     Check(Native.amqe_set_attention_mass(_engine, _massOut, _massScratch, _massSplits), "attention mass");
                 }
                 _tapping = _lowerLayer < 0 && (BlockReaches(seq.Position + rows, promptEnd) || (BlockTapProbe is not null && _block is not null));
-                Forward(new[] { seq }, rows, head: start + rows == ids.Length, hidden: drafting, images: seq.Images is not null);
+                Forward(new[] { seq }, rows, head: produceLogits && start + rows == ids.Length, hidden: drafting, images: seq.Images is not null);
+                if (!produceLogits && _keepHidden && start + rows == ids.Length)
+                {
+                    KeepHeadRows(_x + (rows - 1) * _resWidth * 4, 1);
+                }
                 if (_tapping)
                 {
                     ProbeBlockTaps(seq.Position, rows);
@@ -2045,7 +2070,11 @@ public sealed partial class GpuEngine : IDisposable
         }
         Check(Native.amqe_sync(_engine), "prefill");
         seq.VerifyRows = 0;
-        return ReadLogits(0, fromDevice: true);
+        if (started != 0)
+        {
+            tuner!.Observe(System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        }
+        return produceLogits ? ReadLogits(0, fromDevice: true) : [];
     }
 
     // ── speculative decoding ────────────────────────────────────────────────
@@ -5238,6 +5267,8 @@ public sealed partial class GpuEngine : IDisposable
         [DllImport(Lib)] public static extern int amqe_stream_wait(IntPtr e);
         [DllImport(Lib)] public static extern int amqe_download_now(IntPtr e, IntPtr dst, IntPtr src, nuint bytes);
 
+        [DllImport(Lib)] public static extern int amqe_tp_nvfp4(IntPtr e, int enabled);
+        [DllImport(Lib)] public static extern int amqe_tp_convert(IntPtr e, IntPtr packed, IntPtr values, int rows, int cols, int pack);
         [DllImport(Lib)] public static extern int amqe_set_prefill_f32(IntPtr e, int f32);
         [DllImport(Lib)] public static extern int amqe_set_kv_format(IntPtr e, int fmt);
         [DllImport(Lib)] public static extern long amqe_kv_row_bytes(int hkv, int d, int fmt);

@@ -15,7 +15,7 @@ namespace Amql.Inference.Distributed;
 /// <code>
 /// [0, CallArea)                      a mirrored operation, or an acknowledgement
 /// [CallArea, CallArea + 64)          the header of an operator's rows
-/// [CallArea + 64, + rows × hidden×4) the rows, f32
+/// [CallArea + 64, + RowBytes) the rows, f32 or packed NVFP4 for native prefill
 /// [.., + side)                       side data of an operator's input (its selection), when any
 /// </code>
 /// The coordinator writes operations (notification 1) and operator inputs (2) to each
@@ -33,6 +33,11 @@ internal static class TpWire
     public const int PatchChunkBytes = ControlBytes - 64;
 
     public const uint NoteCall = 1, NoteData = 2, NoteAck = 3, NoteReply = 4;
+
+    // Packed rows have E2M1 pairs, one E4M3 scale per 16 values and a float per row.
+    // Vocabulary exchanges (negative layer numbers) always use floats.
+    public static long RowBytes(int rows, int hidden, bool packed) =>
+        packed ? (long)rows * (hidden / 2 + hidden / 16 + 4) : (long)rows * hidden * 4;
 
     public static long BufferBytes(int rows, int hidden) => DataAt + (long)rows * hidden * 4;
 

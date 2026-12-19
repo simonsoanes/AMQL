@@ -1,5 +1,40 @@
 # Tensor parallelism
 
+## Prompt processing in AMQLTP05
+
+Rebuild the native library and update the coordinator and workers together. Older
+peers refuse the handshake. Independent model replicas do not use this protocol.
+
+When all stored FP4 operands inspected by the planner are NVFP4, each shard probes
+for native FP4 instructions at load. If all support them, eligible dense and expert
+products use W4A4 with the existing shape and row thresholds (normally 1,024 rows).
+Other products retain their existing fallback kernels. If any shard lacks support,
+the default is exact prefill. Mixed NVFP4/MXFP4 and MXFP4 retain exact defaults.
+The historical measurements below predate this change.
+
+During native prefill, layer inputs and returned partials travel as E2M1 pairs,
+one E4M3 scale per 16 elements and one FP32 scale per row. This requires a hidden
+width divisible by 64. Both matrices in folded exchanges are packed. Reduction
+is FP32 after expansion. Routing data, block lists, head exchanges, decode and
+verification retain their previous formats. One device scratch buffer per shard
+costs `chunkRows * (hidden * 9 / 16 + 4)` bytes when the width is eligible.
+
+Use these coordinator settings to compare the same cold prompts on fresh sequences.
+
+| Setting | Effect |
+| --- | --- |
+| `AMQL_GPU_PREFILL=f32` | Exact reference and FP32 wire |
+| `AMQL_GPU_PREFILL=bf16` | Previous fast path with FP32 wire |
+| `AMQL_GPU_PREFILL=nvfp4 AMQL_TP_WIRE=f32` | Native products on eligible models, unpacked wire |
+| Defaults on eligible models | Native products and packed wire |
+
+Packing is lossy, including on partial results. Measure task accuracy and logits
+against the exact reference, especially for tool calls. Compare cold time to first
+token, prompt tokens per second and `AMQL_TP_TIMING=1` on the same shard split.
+The planner's defaults describe the requested mode. The cluster log reports
+negotiated support. `AMQL_TP_WIRE=f32` disables packing independently.
+
+
 **Status (2026-12-02):** inference is built — the split, capacity planning, the node service
 and command line, the distributed engine (see [Built](#built-2026-12-02) at the end for what
 exists, what deviates from this design and what was measured) and its use by `amql-server`, with
@@ -25,7 +60,7 @@ Training is built on the command line (`train --tp/--tp-local`): see
 | Second round: speculative decoding across nodes | done for inference; see [Built: speculative decoding](#built-speculative-decoding-2026-12-02) |
 | Second round in training | not done: training passes `ShardDivisions.None` and plans as in the first round |
 | Operating a cluster (start order, recovery, manager, GUI) | built; the GUI in AMQL Studio ([amql-studio.md](amql-studio.md#running-a-model-across-servers)); see [Built](#built-2026-12-02-everything-above-but-the-gui) |
-| Protocol | `AMQLTP04` (`AMQLTP03`'s side data, experts slot, head's logits, page operations and asked acknowledgements; a refusal's code on the wire) |
+| Protocol | `AMQLTP05` (state-only prefill and NVFP4 rows), following `AMQLTP04` (`AMQLTP03`'s side data, experts slot, head's logits, page operations and asked acknowledgements; a refusal's code on the wire) |
 
 One model, run across several GPUs at once: in one machine (local) or in several (network), on
 identical or different hardware. Each node holds a share of every layer in proportion to the

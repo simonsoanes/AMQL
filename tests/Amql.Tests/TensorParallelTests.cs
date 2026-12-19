@@ -1183,7 +1183,7 @@ public class TensorParallelTests
     }
 
     [Fact]
-    public async Task A_Plan_Of_4_Bit_Weights_Says_It_Defaults_To_Exact_Prefill()
+    public async Task Nvfp4_Plans_Request_Native_Prefill()
     {
         if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is { Length: > 0 })
         {
@@ -1198,8 +1198,12 @@ public class TensorParallelTests
         Assert.Empty(plain.Defaults);
         Assert.DoesNotContain("default:", plain.Describe());
         var plan = await TpCluster.PlanAsync(quantised, PlanOptions, [Peer(node)], "sesame", 512);
-        Assert.Equal([TpCluster.QuantisedExactPrefill], plan.Defaults);
-        Assert.Contains("default: exact prefill", plan.Describe());
+        Assert.Equal([TpCluster.NativePrefill], plan.Defaults);
+        Assert.Contains("default: NVFP4", plan.Describe());
+        string mx = Path.Combine(dir.Path, "mx");
+        QuantiseContainer.Transform(source, mx, new QuantiseOptions(Fp4Format.Mxfp4) { Rounding = Fp4Rounding.Nearest });
+        var other = await TpCluster.PlanAsync(mx, PlanOptions, [Peer(node)], "sesame", 512);
+        Assert.Equal([TpCluster.QuantisedExactPrefill], other.Defaults);
         // The JSON (the server's cluster GET) carries it, and it does not change the fingerprint.
         var back = ShardPlan.FromJson(plan.ToJson());
         Assert.Equal(plan.Defaults, back.Defaults);
@@ -1372,9 +1376,8 @@ public class TensorParallelTests
     [Fact]
     public void The_Protocol_Is_The_Second_Rounds()
     {
-        // AMQLTP04: a refusal carries its code beside its text (TpMessage.Refusal); AMQLTP03 had side data,
-        // the experts slot and the head's logits. A node of an older protocol refuses the hello.
-        Assert.Equal("AMQLTP04", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
+        // AMQLTP05 adds state-only prefill and negotiated packed activation rows.
+        Assert.Equal("AMQLTP05", System.Text.Encoding.ASCII.GetString(TpHandshake.Magic));
     }
 
     [Fact]
@@ -1804,18 +1807,34 @@ public class TensorParallelGpuTests : IDisposable
             Assert.True(tp.IsDistributed);
             if (Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 })
             {
-                // 4-bit weights: exact prefill by default, on every node (mirrored), and a session over it starts so.
-                Assert.Equal(fp4 is not null, tp.ExactPrefill);
+                bool exact = fp4 is not null && !cluster.Plan.Defaults.Contains(TpCluster.NativePrefill);
+                Assert.Equal(exact, tp.ExactPrefill);
                 Assert.Equal(fp4 is not null, cluster.Plan.Defaults.Count > 0);
                 using var defaulted = cluster.OpenSession();
-                Assert.Equal(fp4 is not null, defaulted.ExactGpuPrefill);
+                Assert.Equal(exact, defaulted.ExactGpuPrefill);
             }
             using var session = new DecodeSession(plan, store);
             var local = session.DeviceEngine()!;
             Assert.False(local.IsDistributed);
+            var (ids, _) = ArchZooTests.Golden(family);
+            // Exercise the negotiated format before forcing the exact reference path.
+            foreach (var engine in new[] { local, tp })
+            {
+                var scored = engine.NewSequence();
+                var state = engine.NewSequence();
+                var prefix = Enumerable.Range(0, 17).Select(i => ids[i % ids.Length]).ToArray();
+                engine.Prefill(scored, prefix);
+                Assert.Empty(engine.PrefillSlice(state, prefix, produceLogits: false));
+                Assert.Equal(scored.Position, state.Position);
+                var expected = engine.Prefill(scored, [ids[0]]);
+                var actual = engine.Prefill(state, [ids[0]]);
+                Assert.All(actual, f => Assert.True(float.IsFinite(f)));
+                AssertClose(expected, actual, $"{family}: state-only prefix");
+                engine.Release(scored);
+                engine.Release(state);
+            }
             tp.ExactPrefill = local.ExactPrefill = true;
 
-            var (ids, _) = ArchZooTests.Golden(family);
             foreach (int length in new[] { 5, 700 })
             {
                 var prompt = Enumerable.Range(0, length).Select(i => ids[i % ids.Length]).ToArray();

@@ -277,7 +277,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
         var connected = await ConnectAllAsync(containerPath, options, peers, key, ct).ConfigureAwait(false);
         try
         {
-            return BuildPlan(full, store, patch, options, connected, plannedContext, out _);
+            return BuildPlan(full, store, patch, options, connected, plannedContext, out _, out _);
         }
         finally
         {
@@ -324,7 +324,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
                 throw new UnsupportedOperatorException($"tensor parallelism: the device engine cannot run this model ({why})");
             }
             connected = await ConnectAllAsync(containerPath, options, peers, key, ct).ConfigureAwait(false);
-            var plan = BuildPlan(full, store, patch, options, connected, plannedContext, out bool exactPrefill);
+            var plan = BuildPlan(full, store, patch, options, connected, plannedContext, out bool exactPrefill, out bool nvfp4);
             options.Log?.Invoke(plan.Describe());
             var id = Guid.NewGuid();
             int rows = GpuEngine.ChunkRowsFor(full), hidden = full.HiddenSize;
@@ -336,7 +336,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             // Every node loads its shard, all at once.
             var joins = connected.Select(p => JoinAsync(p, new TpJoin
             {
-                Cluster = id, Node = p.Node, ContainerPath = fullPath, ContainerName = name,
+                Nvfp4 = nvfp4, Cluster = id, Node = p.Node, ContainerPath = fullPath, ContainerName = name,
                 Identity = identity, Component = options.Component, Capacities = [.. plan.Capacities],
                 PlannedContext = plan.PlannedContext, PlannedSequences = plan.PlannedSequences, KvFormat = plan.KvFormat,
                 FfnUnitRows = plan.FfnUnitRows, VocabularyUnitRows = options.VocabularyUnitRows, Fingerprint = plan.Fingerprint, ChunkRows = rows, Hidden = hidden,
@@ -363,8 +363,18 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             send = null;
 
             var slice = ShardSlicer.Slice(full, plan, 0);
-            var role = new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links };
+            var role = new ShardRole { Node = 0, Plan = plan, Full = full, Coordinator = links, Nvfp4 = nvfp4 };
             var engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
+            if (nvfp4)
+            {
+                exactPrefill = !engine.NativeTp || connected.Any(p => !p.NativeTp);
+                engine.PackTp = !exactPrefill && hidden % 64 == 0 && Environment.GetEnvironmentVariable("AMQL_TP_WIRE") != "f32";
+                if (exactPrefill)
+                {
+                    plan.Defaults = [QuantisedExactPrefill];
+                }
+                options.Log?.Invoke($"tp: NVFP4 products={!exactPrefill}, NVFP4 wire={engine.PackTp}");
+            }
             if (exactPrefill)
             {
                 // Mirrored to every worker (TpCallKind.ExactPrefill), as every later change is.
@@ -432,7 +442,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
     }
 
     private static ShardPlan BuildPlan(ComponentOpPlan full, OperandStore store, WeightPatch? patch, TpClusterOptions options,
-        IReadOnlyList<TpPeerLink> connected, long plannedContext, out bool exactPrefill)
+        IReadOnlyList<TpPeerLink> connected, long plannedContext, out bool exactPrefill, out bool nvfp4)
     {
         long coordinator = options.CoordinatorCapacityBytes ?? Math.Max(0, GpuEngine.DeviceMemory().Free - options.ReserveBytes);
         var capacities = new long[connected.Count + 1];
@@ -442,7 +452,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             capacities[p.Node] = p.Capacity;
         }
         // Whether any operator the plan places has 4-bit weights (seen as the planner counts them).
-        bool fourBit = false;
+        bool fourBit = false, native = false, other = false;
         var bytesOf = DeviceBytes(store, patch);
         var shardOptions = new ShardOptions
         {
@@ -452,7 +462,18 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             VocabularyUnitRows = options.VocabularyUnitRows,
             BytesOf = operand =>
             {
-                fourBit = fourBit || FourBit(store, operand);
+                if (!other && FourBit(store, operand))
+                {
+                    fourBit = true;
+                    if (store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName) is { Mxfp4: false })
+                    {
+                        native = true;
+                    }
+                    else
+                    {
+                        other = true;
+                    }
+                }
                 return bytesOf(operand);
             },
             SliceRefusal = new WeightLoader(store, patch).SliceRefusal,
@@ -479,16 +500,25 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             CoordinatorMixers = drafterMixers,
             ExchangeBytes = shardOptions.ExchangeBytes,
         });
-        exactPrefill = fourBit && Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL") is not { Length: > 0 };
-        if (exactPrefill)
+        string? mode = Environment.GetEnvironmentVariable("AMQL_GPU_PREFILL")?.Trim().ToLowerInvariant();
+        nvfp4 = native && !other && mode is null or "" or "nvfp4";
+        exactPrefill = mode is "f32" or "exact" || (fourBit && !nvfp4 && mode != "bf16");
+        if (nvfp4)
+        {
+            plan.Defaults = [NativePrefill];
+        }
+        else if (exactPrefill && string.IsNullOrEmpty(mode))
         {
             plan.Defaults = [QuantisedExactPrefill];
         }
         return plan;
     }
 
+    internal const string NativePrefill =
+        "NVFP4 prompt products and activation exchange where supported (AMQL_GPU_PREFILL=f32 for exact)";
+
     /// <summary>
-    /// The default a cluster of a model with 4-bit weights takes, unless <c>AMQL_GPU_PREFILL</c> is set:
+    /// The default a cluster of a model with other 4-bit weights takes, unless <c>AMQL_GPU_PREFILL</c> is set:
     /// exact (f32) prompt projections on every node. With the BF16-rounded prompt GEMMs a split rounds
     /// differently from one engine, and a 4-bit model's greedy text drifted from the single engine's
     /// over three nodes; exact prefill alone brought it back (docs/tensor-parallel.md, Measured).
@@ -625,6 +655,7 @@ public sealed partial class TpCluster : IAsyncDisposable, IDisposable
             var (code, why) = TpMessage.Unexpected(kind, body);
             throw new TpException(code, $"node {p.Node} ({p.Address}) could not join: {why}");
         }
+        p.NativeTp = body is [1];
         // The receive buffers are allocated once, here, and never replaced for the cluster's life
         // (nor is the send buffer): a captured step's segments hold their addresses, and
         // GpuEngine.StepSegments records them at capture and captures again if one differs.

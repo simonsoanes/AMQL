@@ -56,6 +56,8 @@ internal sealed class TpDeclinedException(string message) : Exception(message);
 /// <summary>One mirrored operation: the sequences it is on (by id) and up to two arguments.</summary>
 internal readonly record struct TpCall(TpCallKind Kind, int[] Seqs, int A = 0, int B = 0)
 {
+    public const int SkipHead = 1, Packed = 2;
+    public bool PackedRows => Kind == TpCallKind.Prefill && (B & Packed) != 0;
     public bool RunsLayers => Kind is TpCallKind.Prefill or TpCallKind.Step or TpCallKind.Verify;
 
     /// <summary>A pass: the workers that take part answer it with data, not an acknowledgement,
@@ -169,6 +171,7 @@ internal interface ITpWorkerLinks
 /// <summary>What a distributed engine is: which node of which shard plan, over which full plan.</summary>
 internal sealed class ShardRole
 {
+    public bool Nvfp4 { get; init; }
     public required int Node { get; init; }
     public required ShardPlan Plan { get; init; }
     public required ComponentOpPlan Full { get; init; }

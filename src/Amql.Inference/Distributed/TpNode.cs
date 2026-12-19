@@ -309,7 +309,7 @@ public sealed partial class TpNode : IAsyncDisposable
                     links = new TpWorkerLinks(link, join.ChunkRows, join.Hidden, _options.CoordinatorTimeout, membership.Stop.Token, _options.DeviceGate,
                         join.SideBytes, TpWire.ReplyBeyondBytes(plan, full, join.ChunkRows, join.Node));
                     links.Control = control;   // a weight patch changed while the model serves comes on it
-                    var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links };
+                    var role = new ShardRole { Node = join.Node, Plan = plan, Full = full, Worker = links, Nvfp4 = join.Nvfp4 };
                     engine = GpuEngine.CreateShard(role, slice.Plan, new WeightLoader(store, patch).WithSlices(slice.Slices));
                     // Its saved marks' pages: a folder of its own; those of this lineage's earlier
                     // memberships for the model that nobody holds any more go first.
@@ -334,7 +334,7 @@ public sealed partial class TpNode : IAsyncDisposable
                     }
                     return;
                 }
-                control.SendAsync(TpMessage.Joined, ReadOnlyMemory<byte>.Empty, ct).GetAwaiter().GetResult();
+                control.SendAsync(TpMessage.Joined, new byte[] { engine.NativeTp ? (byte)1 : (byte)0 }, ct).GetAwaiter().GetResult();
                 links.ExchangeAsync(ct).GetAwaiter().GetResult();
                 break;
             }
@@ -697,7 +697,7 @@ public static class TpIdentity
 
 internal static class TpHandshake
 {
-    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP04");
+    public static readonly byte[] Magic = Encoding.ASCII.GetBytes("AMQLTP05");
 }
 
 internal sealed class TpQuery
@@ -779,6 +779,8 @@ internal sealed class TpJoin
     // exchange brings (TpWire.SideBytes).
     public int Divisions { get; set; }
     public long SideBytes { get; set; }
+
+    public bool Nvfp4 { get; set; }
 
     // Whether the coordinator's plan divides the head by vocabulary (VocabularyUnitRows rows a unit).
     public bool HeadDivided { get; set; }

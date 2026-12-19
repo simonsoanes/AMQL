@@ -30,6 +30,7 @@ struct Engine
     size_t widenElems = 0;
     __nv_bfloat16* xb = nullptr; // BF16 copy of a GEMM's activations
     size_t xbElems = 0;
+    int tpNvfp4 = 0;            // enable native prompt products only on this shard
     int prefillF32 = 0;          // 1: batched rows use FP32 SGEMM over widened weights
     float* scores = nullptr;     // prompt attention's [group x rows x keys] scores
     size_t scoresElems = 0;
@@ -64,7 +65,7 @@ void moe_prompt_free(Engine* e);
 // for it (amql_memory.cu). False off Windows, under TCC, or when the query fails.
 bool amql_wddm_memory(size_t* usage, size_t* budget);
 
-bool w4a4_dense_takes(int wType, const void* w, const unsigned char* wScales, int n, int k, int rows);
+bool w4a4_dense_takes(Engine* e, int wType, const void* w, const unsigned char* wScales, int n, int k, int rows);
 size_t w4a4_dense_scratch(int rows, int k);
 int w4a4_dense(Engine* e, const void* w, const unsigned char* wScales, int n, int k,
     const float* x, int ldx, int rows, float* raw, void* scratch);

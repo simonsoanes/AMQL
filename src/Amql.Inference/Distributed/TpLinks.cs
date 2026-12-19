@@ -12,6 +12,7 @@ internal sealed class TpPeerLink
     public required TpControl Control { get; init; }
     public required string Address { get; init; }
     public bool HoldsAny { get; set; }
+    public bool NativeTp { get; set; }
 
     /// <summary>The scored vocabulary rows the node holds of a divided head (none: count 0).</summary>
     public (int Start, int Count) HeadRows { get; set; }
@@ -35,6 +36,7 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
     private readonly TpPeerLink[] _peers;   // the workers, nodes 1..
     private readonly NativeBuffer _send;
     private readonly int _hidden;
+    private bool _packed;
     private readonly TimeSpan _replyTimeout;
     private readonly object _gate = new();
     private readonly Timer? _heartbeat;
@@ -202,6 +204,7 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
         bool keep = false;
         try
         {
+            _packed = call.PackedRows;
             int length = TpWire.EncodeCall(_send.AsSpan(0, TpWire.CallArea), call, ack: false);
             var writes = new Task[_peers.Length];
             for (int i = 0; i < _peers.Length; i++)
@@ -285,12 +288,12 @@ internal sealed class TpCoordinatorLinks : ITpCoordinatorLinks, IDisposable
     public void Send(int layer, ShardSlot op, int rows, long sideBytes, int[] holders)
     {
         ThrowIfFaulted();
-        if (TpWire.DataAt + (long)rows * _hidden * 4 + sideBytes > _send.Length)
+        if (TpWire.DataAt + TpWire.RowBytes(rows, _hidden, _packed && layer >= 0) + sideBytes > _send.Length)
         {
             throw new InvalidOperationException($"layer {layer}'s input and {sideBytes} bytes of side data do not fit the send buffer");
         }
         TpWire.EncodeHeader(_send.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, (int)op, rows, sideBytes);
-        long length = TpWire.HeaderBytes + (long)rows * _hidden * 4 + sideBytes;
+        long length = TpWire.HeaderBytes + TpWire.RowBytes(rows, _hidden, _packed && layer >= 0) + sideBytes;
         _sendStarted = Stopwatch.GetTimestamp();
         _awaiting = holders.Length;
         try
@@ -607,6 +610,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     }
 
     public int Rows { get; }
+    private bool _packed;
     public int Hidden { get; }
 
     /// <summary>The membership's setting-up channel (the join's): what a payload after an operation comes on
@@ -673,7 +677,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
     public void Reply(int layer, ShardSlot op, int rows, long extra = 0)
     {
         TpWire.EncodeHeader(_outbox.AsSpan(TpWire.CallArea, TpWire.HeaderBytes), layer, (int)op, rows, extra);
-        _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + (long)rows * Hidden * 4 + extra, TpWire.NoteReply)
+        _link.WriteAsync(_outboxRegion, TpWire.CallArea, _remote, TpWire.CallArea, TpWire.HeaderBytes + TpWire.RowBytes(rows, Hidden, _packed && layer >= 0) + extra, TpWire.NoteReply)
             .GetAwaiter().GetResult();
     }
 
@@ -728,6 +732,7 @@ internal sealed class TpWorkerLinks : ITpWorkerLinks, IDisposable
                 continue;
             }
             var call = TpWire.DecodeCall(_inbox.AsSpan(0, TpWire.CallArea), out _);
+            _packed = call.PackedRows;
             if (broken is not null)
             {
                 Ack(broken);

@@ -1,5 +1,36 @@
 # GPU inference performance
 
+## Automatic local prompt chunk tuning
+
+Independent GPU engines tune server prompt slices by default. To opt out,
+set `AMQL_PROMPT_AUTOTUNE=0` before loading the model. The server times
+full intermediate text slices inside the engine, excluding queue time.
+No prompt is replayed. Images, exact mode, distributed engines, visit schedules,
+direct prefill calls and trainer passes bypass tuning.
+
+The allocation stays fixed. The MoE ceiling is `AMQL_PROMPT_CHUNK` (default
+4,096 on devices with at least 64 GiB and 1,024 elsewhere). The tuner starts at
+the ceiling and tries the next smaller power of two. It stops at 512 rows,
+or 128 for engines starting at 512, including dense models.
+
+Each comparison takes up to eight eligible slices. The first pair warms both
+shapes. The next three pairs alternate order. The smaller chunk must reduce
+the median paired time by at least 5% before the tuner tries a smaller one.
+Two initial losses above 10% end the comparison early. The choice is logged
+to stderr and lasts for the engine lifetime. Short cache misses provide no
+samples. Calibration can temporarily slow a request and changing chunk
+boundaries can change logits and generated tokens.
+
+To repeat the GPU comparison, set `AMQL_TEST_TUNER_MODEL` to a local container
+and `AMQL_TEST_TUNER_TEXT` to a long text file such as `corpus.txt`, both absolute
+paths. Run `dotnet test tests/Amql.Tests --filter FullyQualifiedName~PromptTuningGpuTests`
+with a matching native library. The test compares fresh paired sequences,
+checks greedy next tokens and reports median time after calibration.
+
+The server omits vocabulary scoring on intermediate slices and at internal prefix
+marks. It still advances state and runs the final head for the next token.
+
+
 How fast the generic runtime serves one request on an NVIDIA GPU once a model is
 loaded, how that compares with llama.cpp's CUDA backend, and how the device engine
 (`GpuEngine`, `native/amql_cuda/amql_engine.cu`) gets there.
