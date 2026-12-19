@@ -921,8 +921,10 @@ prefills only the rest.
 - **What it saves:** replaying eight calls of a Hydra turn on the 4B, prefill went from 1.5-2.0 s to 125-212 ms
   for every call after the first (17-20k tokens reused of 18-21k), and a 64-token reply from 2.2-2.8 s to 0.8 s.
 - **Kept by time and memory, not by count.** Every finished sequence is kept, so any number of conversations
-  pick up where they left off, until it has sat unused for `--kv-idle` seconds (default 300) or the device
-  needs the memory. By default the cache is **dynamic**: it grows into whatever GPU memory is free beyond
+  pick up where they left off, until it has sat unused for `--kv-idle` seconds or the device
+  needs the memory. Left unset, the idle time is 300 seconds with the disk tier (`--kv-disk`), where the state then
+  moves to disk, and `--kv-expire`'s 1,800 without it, where there is nowhere for it to go: at 300 a conversation
+  picked up after six minutes read every token again, whatever memory was free. By default the cache is **dynamic**: it grows into whatever GPU memory is free beyond
   `--kv-gpu-reserve` GiB kept for active work, and releases least-recently-used sequences as active
   work takes it — so a server with memory to spare (a DGX) keeps many more prompts warm, and one under load
   gives the memory back. The reserve defaults to a quarter of the memory free once the model loaded, at least

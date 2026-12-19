@@ -305,6 +305,22 @@ public class KvPagingTests
     /// <summary>The reserve is for replies that are running: with none, a kept conversation that fills the
     /// device stays for its next turn instead of being read again from its first token.</summary>
     [Fact]
+    public void A_Kept_Sequence_With_No_Disk_To_Go_To_Stays_For_The_Expiry_Time()
+    {
+        var unset = new KvPaging();
+        Assert.Equal(300, unset.IdleFor(disk: true));
+        Assert.Equal(unset.ExpireSeconds, unset.IdleFor(disk: false));
+        Assert.Equal(1800, unset.IdleFor(disk: false));
+        // An idle time that was asked for is the idle time, disk or not; 0 is never.
+        Assert.Equal(60, (unset with { IdleSeconds = 60 }).IdleFor(disk: false));
+        Assert.Equal(60, (unset with { IdleSeconds = 60 }).IdleFor(disk: true));
+        Assert.Equal(0, (unset with { IdleSeconds = 0 }).IdleFor(disk: false));
+        // On disk it does not outlive its expiry, so it does not wait in memory longer than that either.
+        Assert.Equal(120, (unset with { ExpireSeconds = 120 }).IdleFor(disk: true));
+        Assert.Equal(0, (unset with { ExpireSeconds = 0 }).IdleFor(disk: false));
+    }
+
+    [Fact]
     public void Kept_Sequences_Leave_For_The_Reserve_Only_While_A_Reply_Runs()
     {
         const long GiB = 1L << 30;

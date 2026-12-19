@@ -51,7 +51,7 @@ public sealed class ServerProfile
     /// the cache grows into free memory beyond the reserve and releases it under load).</summary>
     public double? KvGpuBudgetGb { get; set; }
 
-    /// <summary>--kv-idle seconds: a kept sequence is released after this long unused; null keeps 300.</summary>
+    /// <summary>--kv-idle seconds: a kept sequence is released after this long unused; null keeps the server's default (300 with the disk tier, the expiry without).</summary>
     public double? KvIdleSeconds { get; set; }
 
     /// <summary>--kv-disk-budget GiB: the disk tier's size (with --kv-disk); null keeps 1.</summary>

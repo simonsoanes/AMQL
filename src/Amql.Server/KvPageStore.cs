@@ -10,8 +10,19 @@ namespace Amql.Server;
 public sealed record KvPaging
 {
     /// <summary>Seconds a kept sequence may sit unused before its GPU memory
-    /// is released (paged to disk first when the disk tier is on); 0 never.</summary>
-    public double IdleSeconds { get; init; } = 300;
+    /// is released (paged to disk first when the disk tier is on); 0 never, -1 (the default)
+    /// is <see cref="IdleFor"/>'s choice.</summary>
+    public double IdleSeconds { get; init; } = -1;
+
+    /// <summary>The idle time when none is set, with the disk tier on: the state moves to disk and is loaded back.</summary>
+    public const double IdleToDisk = 300;
+
+    /// <summary>The idle time in force. Left to the default, a state lives for <see cref="ExpireSeconds"/> after
+    /// its last use either way: with the disk tier, in GPU memory for the first <see cref="IdleToDisk"/> seconds
+    /// and then on disk; with none there is nowhere for it to go, so it stays in GPU memory for all of it (a
+    /// conversation picked up after six minutes read every token again). It still leaves earlier when active
+    /// work needs the memory.</summary>
+    public double IdleFor(bool disk) => IdleSeconds >= 0 ? IdleSeconds : disk ? Math.Min(IdleToDisk, ExpireSeconds) : ExpireSeconds;
 
     /// <summary>A hard cap on the GPU memory unused kept sequences may hold; past it the
     /// least recently used leave first. 0 (the default) is no hard cap: the cache grows

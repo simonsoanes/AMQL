@@ -169,7 +169,7 @@ public sealed partial class ModelHost : IDisposable
             }
             if (store is not null && host.Notes is List<string> notes)
             {
-                notes.Add($"prompt state pages out to {store.Folder} after {paging.IdleSeconds:F0} s idle " +
+                notes.Add($"prompt state pages out to {store.Folder} after {paging.IdleFor(disk: true):F0} s idle " +
                                $"(up to {paging.DiskBudgetBytes / (1024.0 * 1024 * 1024):F1} GiB, deleted after {paging.ExpireSeconds:F0} s)");
             }
             if (OpenPrefixStore(id, path, batch, adapters, paging, distributed, Log) is { } prefixNote && host.Notes is List<string> prefixNotes)
@@ -3284,8 +3284,17 @@ internal sealed partial class BatchScheduler : IDisposable
             bool fromDisk = false;
             var paged = job.Paged;
             job.Paged = null;
+            // For the log, when most of a long prompt has to be read: how far the closest kept sequence agreed.
+            int keptCount = _free.Count, closest = -1, closestMark = 0;
             job.Seq = Device(() =>
             {
+                foreach (var kept in _free)
+                {
+                    if (_held.TryGetValue(kept, out var was) && was.AsSpan().CommonPrefixLength(prompt) is var agrees && agrees > closest)
+                    {
+                        (closest, closestMark) = (agrees, kept.MarkedAt);
+                    }
+                }
                 if (Timing)
                 {
                     foreach (var kept in _free)
@@ -3386,6 +3395,12 @@ internal sealed partial class BatchScheduler : IDisposable
             // This reply is active work now: what is kept beside it gives the reserve back before its prompt is read.
             TrimToBudget();
             Reserve(seqNow, prompt.Length + 1, plannedLength);
+            if (prompt.Length - reused >= ReuseMissWorthLogging)
+            {
+                _log?.Invoke($"kv: reused {reused} of {prompt.Length} prompt tokens; " + (keptCount == 0 ? "nothing was kept"
+                    : closest < 0 ? $"{keptCount} kept, none with its prompt held"
+                    : $"{keptCount} kept, the closest agrees for {closest} tokens and is marked at {closestMark}"));
+            }
             seqNow.Images = Spans(job.Run, reused);
             return new Admission(job, prompt, mark, reused, fromDisk, plannedLength, prior, a0);
         }
@@ -3419,11 +3434,15 @@ internal sealed partial class BatchScheduler : IDisposable
             _log?.Invoke($"kv: restored {reused} tokens from disk, prefilled {prompt.Length - reused}");
         }
         long a1 = System.Diagnostics.Stopwatch.GetTimestamp();
-        var verdict = EntailVerdict.Merge(job.Adapters.Select(adapter =>
+        // Each reads the whole prompt, on the processor, while every running reply waits: side by side (each
+        // is this reply's own reader, and the verdicts merge in the adapters' order whichever finishes first).
+        var verdicts = new EntailVerdict[job.Adapters.Length];
+        Parallel.For(0, verdicts.Length, i =>
         {
-            adapter.Reset();
-            return adapter.Prefill(prompt);
-        }).ToList());
+            job.Adapters[i].Reset();
+            verdicts[i] = job.Adapters[i].Prefill(prompt);
+        });
+        var verdict = EntailVerdict.Merge(verdicts);
         if (Timing)
         {
             double ms(long t) => t * 1e3 / System.Diagnostics.Stopwatch.Frequency;
@@ -3563,6 +3582,11 @@ internal sealed partial class BatchScheduler : IDisposable
         ReturnWithout(job);
     }
 
+    /// <summary>A prompt with this many tokens left to read after reuse says so in the log, with how far the
+    /// closest kept sequence agreed: a sequence is reused only when the prompt agrees up to its mark, so a client
+    /// that rewrites an earlier message, or a kept sequence that has gone, shows here.</summary>
+    private const int ReuseMissWorthLogging = 2048;
+
     /// <summary>A finished reply's sequence: kept for the next requests, or released.</summary>
     private void Return(GpuSequence seq)
     {
@@ -3605,11 +3629,12 @@ internal sealed partial class BatchScheduler : IDisposable
         }
         _lastHousekeep = now;
         TrimToBudget();   // give cached prefixes back as active work takes the device memory
-        if (_paging.IdleSeconds <= 0)
+        double idle = _paging.IdleFor(_store is not null);
+        if (idle <= 0)
         {
             return;
         }
-        var cutoff = DateTime.UtcNow - TimeSpan.FromSeconds(_paging.IdleSeconds);
+        var cutoff = DateTime.UtcNow - TimeSpan.FromSeconds(idle);
         foreach (var seq in _free.Where(s => _usedAt[s] < cutoff).ToList())
         {
             Evict(seq, "idle");

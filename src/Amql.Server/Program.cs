@@ -529,8 +529,9 @@ for (int i = 0; i < args.Length; i++)
                   --kv-exact-format f16|f32  those positions at FP16 (the default: half f32's memory, ~2e-4
                                 relative rounding) or f32 (bit for bit an f32 cache's); K and V are computed in f32
                                 whatever the weights' format
-                  --kv-idle S   seconds a finished conversation's state stays in GPU memory unused (default 300;
-                                0 keeps it until the budget needs the room); then it is released, or paged out
+                  --kv-idle S   seconds a finished conversation's state stays in GPU memory unused (default 300
+                                with --kv-disk, where it is then paged out; without, --kv-expire's 1800, after
+                                which it is released; 0 keeps it until the budget needs the room)
                   --kv-gpu-budget GB  GPU memory unused kept state may hold (default 4); oldest leave first
                   --kv-disk     page released state out to disk (default off), each model to kv-cache in its
                                 container; a later prompt that starts the same way loads it instead of prefilling
