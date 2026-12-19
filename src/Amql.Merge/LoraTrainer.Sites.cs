@@ -3,13 +3,6 @@ using Amql.Vindex3;
 
 namespace Amql.Merge;
 
-/// <summary>
-/// Where a LoRA sits in one layer: on the down-projection of <see cref="Ffn"/>. With a <see cref="Gate"/> the
-/// FFN is a routed FFN's shared expert, whose output joins the experts' sum scaled per row by
-/// <c>sigmoid(Gate·x)</c> (x the FFN input); without one it is the layer's dense FFN.
-/// </summary>
-public sealed record LoraSite(DenseFfnOp Ffn, OperandRef? Gate);
-
 public static partial class LoraTrainer
 {
     /// <summary>
@@ -19,26 +12,7 @@ public static partial class LoraTrainer
     /// residual: directly, or through a multi-stream residual's write gates. Anything else between the
     /// down-projection and the residual is refused, since the backward pass would not follow it.
     /// </summary>
-    public static LoraSite? SiteOf(ComponentOpPlan plan, int index, out string? why)
-    {
-        var layer = plan.Layers[index];
-        why = null;
-        if (PredicateBaker.IsEligible(layer))
-            return new LoraSite(layer.Ffn!.Dense!, null);
-        if (layer.Ffn?.Routed is not { } routed)
-        {
-            why = layer.Ffn?.Dense is null ? "it has no FFN" : "a post-FFN norm would rescale the update";
-            return null;
-        }
-        why = routed.SharedExpert is null ? "its FFN is routed experts with no shared expert"
-            : routed.Hybrid is not null ? "its experts run beside a dense FFN under a norm"
-            : routed.StackOnly ? "its experts run on another node"
-            : layer.PostFfnNorm is not null ? "a post-FFN norm would rescale the update"
-            : layer.MixerHyperConnection is null && (layer.ParallelResidual || layer.OutputScale is not null || plan.ResidualScale != 1.0)
-                ? "the FFN's output is scaled or joined to the attention's on its way to the residual"
-            : null;
-        return why is null ? new LoraSite(routed.SharedExpert!, routed.SharedExpertGate) : null;
-    }
+    public static LoraSite? SiteOf(ComponentOpPlan plan, int index, out string? why) => LoraSites.Of(plan, index, out why);
 
     private static LoraSite Site(ComponentOpPlan plan, int index) =>
         SiteOf(plan, index, out var why) ?? throw new MergeException($"layer {index} takes no LoRA: {why}");

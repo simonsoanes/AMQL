@@ -3116,6 +3116,8 @@ public sealed partial class GpuEngine : IDisposable
                 break;
             }
         }
+        _loraLayer = -1;
+        CaptureFinal(seqs, rows);   // PrefillCapturing only
         if (hidden)
         {
             // Every row's final-normed hidden state, for the drafter; the streams themselves for one
@@ -3613,6 +3615,8 @@ public sealed partial class GpuEngine : IDisposable
             throw new InvalidOperationException($"layer {i}: a layer without its gated residual in a multi-stream stack");
         }
         int hidden = _hidden;
+        _loraLayer = i;   // the FFN's per-sequence LoRA hooks (GpuEngine.RowLora.cs)
+        _loraSeqs = seqs;
         bool batch = seqs.Length > 1 && !Segmented;   // one row a sequence; segmented passes loop below
         float residualScale = (float)_plan.ResidualScale;
         var lp = l.Plan;
@@ -3832,6 +3836,7 @@ public sealed partial class GpuEngine : IDisposable
             if (l.MixerHc is not null)
             {
                 RoutedFfn(l, moe, rows, residualScale, gram, partial: true, hyperIn: _hn);
+                CaptureWriteGates(_hyInj, rows);
                 HyperWrite(_x, _branch, _hyInj, rows);
             }
             else
@@ -3885,10 +3890,15 @@ public sealed partial class GpuEngine : IDisposable
         bool ffnDirect = l.PostFfn is null && !parallel && l.OutScale == 1f && l.MixerHc is null;
         Linear(l.Down!, _ffn, inter, rows, ffnDirect ? _x : _branch2, hidden, l.DownBias,
             residual: ffnDirect ? _x : IntPtr.Zero, resScale: residualScale);
+        // A sequence's own LoRA beside the down-projection: on the residual where the epilogue has joined
+        // it already, else on the branch before its write or join (GpuEngine.RowLora.cs).
+        CaptureSite(IntPtr.Zero, rows);
+        RowLora(ffnDirect ? _x : _branch2, inter, rows, ffnDirect ? residualScale : 1f);
         if (!ffnDirect)
         {
             if (l.MixerHc is not null)
             {
+                CaptureWriteGates(_hyInj, rows);
                 HyperWrite(_x, _branch2, _hyInj, rows);
                 return;
             }
@@ -4125,6 +4135,10 @@ public sealed partial class GpuEngine : IDisposable
         Linear(moe.SharedGateUp!, input, hidden, rows, _ffn, sInter, moe.SharedUpBias,
             act: moe.SharedAct, glu: moe.SharedGated, n: sInter, what: "shared up");
         Linear(moe.SharedDown!, _ffn, sInter, rows, _branch2, hidden, moe.SharedDownBias, what: "shared down");
+        // A sequence's own LoRA beside the down-projection, before the gate scales the sum of the two
+        // (GpuEngine.RowLora.cs): what the merged weight's output would be.
+        CaptureSite(input, rows);
+        RowLora(_branch2, sInter, rows, 1f);
         if (moe.SharedGateW != IntPtr.Zero)
         {
             Check(Native.amqe_gate_rows(_engine, _branch2, moe.SharedGateW, input, rows, hidden), "shared gate");
@@ -5519,4 +5533,7 @@ public sealed class GpuSequence
 
     /// <summary>Tokens the sequence has consumed.</summary>
     public int Position { get; internal set; }
+
+    // The LoRA the sequence's rows run beside the weights, or null (GpuEngine.SetLora).
+    internal DeviceLora? Lora;
 }

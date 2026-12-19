@@ -37,6 +37,7 @@ public sealed partial class GpuEngine
         {
             SetExactRows(seq, source.ExactRows, source.ExactF16);
             seq.Extended = source.Extended;
+            seq.Lora = source.Lora;   // a copy of its state runs what computed it
             seq.RopeChosen = source.RopeChosen;
             EnsureKv(seq, at + 1);
             seq.WinBase = source.WinBase;

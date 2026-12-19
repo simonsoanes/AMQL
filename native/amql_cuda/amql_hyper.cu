@@ -572,6 +572,54 @@ AMQE_EXPORT int amqe_gate_rows(Engine* e, float* out, const float* gateW, const 
     return ok(cudaGetLastError());
 }
 
+// ── a low-rank update beside a down-projection ─────────────────────────────
+// y_r += scale · B · (A · act_r) for each of `rows` rows: a LoRA's own f32 path
+// beside the frozen down-projection whose input is act (rows × inter) and whose
+// output is y (rows × hidden), as GenericRuntime's FfnAdapter adds it. A is
+// rank × inter, B is hidden × rank, both row-major. The caller passes the rows
+// of one adapter (docs/dynamic-prefix-learning-adapters.md, "The seam"), so
+// rows of a pass that run different adapters, or none, are separate launches
+// and the base product stays one shared GEMM.
+
+#define AMQE_LORA_MAX_RANK 64
+
+__global__ void lora_add_kernel(float* y, const float* act, const float* A, const float* B,
+                                int hidden, int inter, int rank, float scale)
+{
+    pdl_wait();
+    __shared__ float red[32];
+    __shared__ float u[AMQE_LORA_MAX_RANK];
+    int r = blockIdx.x;
+    const float* ar = act + (long long)r * inter;
+    for (int k = 0; k < rank; k++)
+    {
+        const float* ak = A + (long long)k * inter;
+        float dot = 0.f;
+        for (int c = threadIdx.x; c < inter; c += blockDim.x) dot += ak[c] * ar[c];
+        float s = block_sum(dot, red);
+        if (threadIdx.x == 0) u[k] = s * scale;
+    }
+    __syncthreads();
+    float* yr = y + (long long)r * hidden;
+    for (int h = threadIdx.x; h < hidden; h += blockDim.x)
+    {
+        const float* bh = B + (long long)h * rank;
+        float s = 0.f;
+        for (int k = 0; k < rank; k++) s += bh[k] * u[k];
+        yr[h] += s;
+    }
+}
+
+AMQE_EXPORT int amqe_lora_add(Engine* e, float* y, const float* act, const float* A, const float* B,
+                              int rows, int hidden, int inter, int rank, float scale)
+{ AMQL_BIND_DEVICE();
+    if (rows < 1 || hidden < 1 || inter < 1 || rank < 1 || rank > AMQE_LORA_MAX_RANK) return -100;
+    int wide = inter > hidden ? inter : hidden;
+    int threads = wide >= 1024 ? 1024 : (wide >= 512 ? 512 : (wide >= 128 ? 128 : 32));
+    launch(lora_add_kernel, rows, threads, 0, e->stream, y, act, A, B, hidden, inter, rank, scale);
+    return ok(cudaGetLastError());
+}
+
 // ── the hashed n-gram embedding (PLE) ──────────────────────────────────────
 //
 // NgramHashing's 64-bit integer arithmetic on the device, over a per-sequence
