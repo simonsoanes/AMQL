@@ -253,13 +253,13 @@ public sealed partial class GpuEngine
         _sideHost = new float[rows];
     }
 
-    /// <summary>Side head <paramref name="k"/> (<see cref="UseSideHeads"/>) over the last prefill's kept row
-    /// (<see cref="KeepHidden"/> on); the array is reused by the next call.</summary>
-    public float[] PrefillSideHead(int k)
+    /// <summary>Side head <paramref name="k"/> (<see cref="UseSideHeads"/>) over the row the last one-row pass kept
+    /// (<see cref="KeepHidden"/> on: a prefill's last row, or a one-row step's); the array is reused by the next call.</summary>
+    public float[] SideHead(int k)
     {
-        if (!_prefillKept)
+        if (!_prefillKept && _keptRows != 1)
         {
-            throw new InvalidOperationException("no prefill row was kept");
+            throw new InvalidOperationException("no row was kept");
         }
         var head = _sideHeads[k];
         Linear(head, _keptDevice, _hidden, 1, _sideLogits, head.Rows, IntPtr.Zero, what: "side head");

@@ -3132,6 +3132,7 @@ public sealed partial class GpuEngine : IDisposable
         {
             ShardEmbed(rows);   // a distributed coordinator without the table on its device (GpuEngine.Vocabulary.cs)
         }
+        PlaceRow();   // a row step's input over the embedding (GpuEngine.RowStep.cs)
         if (images && (_streams == 1 || _embed is null))
         {
             if (_streams > 1)
@@ -5230,6 +5231,7 @@ public sealed partial class GpuEngine : IDisposable
             Native.amqe_host_free(_hostToken);
         }
         FreeKeptHidden();
+        FreeRowStep();
         FreeNgramPinned();
         FreeHostWeights();
         if (_hostPrefillLogits != IntPtr.Zero)

@@ -80,6 +80,12 @@ public sealed class GpuRowDecoder : IRowDecoder
 
     public (float[] Logits, float[] Hidden) Feed(IReadOnlyList<float[]> rows)
     {
+        if (rows.Count == 1 && _seq.Position > 0 && _engine.StepsRows)
+        {
+            // One row after the first: a captured step, replayed (GpuEngine.RowStep.cs).
+            var stepped = _engine.StepRow(_seq, rows[0]);
+            return (stepped, _engine.HostHidden(0).ToArray());
+        }
         int width = rows[0].Length, at = _seq.Position;
         var features = new float[rows.Count * width];
         for (int r = 0; r < rows.Count; r++)
@@ -104,7 +110,7 @@ public sealed class GpuRowDecoder : IRowDecoder
         return this;
     }
 
-    public float[]? CodeLogits(int k) => _heads ? _engine.PrefillSideHead(k) : null;
+    public float[]? CodeLogits(int k) => _heads ? _engine.SideHead(k) : null;
 
     public void Dispose() => _engine.Release(_seq);
 }
