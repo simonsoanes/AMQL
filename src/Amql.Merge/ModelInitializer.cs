@@ -105,9 +105,10 @@ public static class ModelInitializer
         for (int l = 0; l < layers; l++)
         {
             string prefix = $"{l}.";
-            Matrix(decoderTensors, $"{prefix}self_attn.q_proj.weight", hidden, qDim);
-            Matrix(decoderTensors, $"{prefix}self_attn.k_proj.weight", hidden, kvDim);
-            Matrix(decoderTensors, $"{prefix}self_attn.v_proj.weight", hidden, kvDim);
+            // [out, in], as every other projection here and as checkpoints store them.
+            Matrix(decoderTensors, $"{prefix}self_attn.q_proj.weight", qDim, hidden);
+            Matrix(decoderTensors, $"{prefix}self_attn.k_proj.weight", kvDim, hidden);
+            Matrix(decoderTensors, $"{prefix}self_attn.v_proj.weight", kvDim, hidden);
             Matrix(decoderTensors, $"{prefix}self_attn.o_proj.weight", hidden, qDim);
             Vector(decoderTensors, $"{prefix}input_layernorm.weight", hidden);
             Vector(decoderTensors, $"{prefix}post_attention_layernorm.weight", hidden);
@@ -301,23 +302,26 @@ public static class ModelInitializer
             },
         };
 
-        if (untied)
+        // The head object is there tied or not (as encode writes it): the planner finds the head by
+        // it, and a tied one has no segment of its own and reads the embedding.
+        objects.Add(new LogicalObject
         {
-            objects.Add(new LogicalObject
-            {
-                Id = "target.output_head", Component = "target",
-                Kind = ObjectKind.OutputHead,
-                SourceBindings = new List<SourceBinding>
+            Id = "target.output_head", Component = "target",
+            Kind = ObjectKind.OutputHead,
+            SourceBindings = untied
+                ? new List<SourceBinding>
                 {
                     new() { Artifact = "lm_head", TensorPrefix = "lm_head",
                         Tensors = headTensors.Count, Bytes = 0 },
-                },
-                Representations = new List<Representation>
+                }
+                : new List<SourceBinding>(),
+            Representations = untied
+                ? new List<Representation>
                 {
                     new() { Encoding = "F32", Fidelity = Fidelity.Canonical },
-                },
-            });
-        }
+                }
+                : new List<Representation>(),
+        });
 
         var components = new List<Component>
         {
