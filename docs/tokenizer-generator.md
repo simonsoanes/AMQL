@@ -1,10 +1,11 @@
 # Tokenizer generator
 
 Status (2026-12-20): the generator is built: `amql-cli tokenizer generate | estimate | status | inspect`
-and the library in `src/Amql.Hf/TokenizerBuild/`. The sections up to and including "Commands" describe what
-exists, with numbers measured on this repository's `docs/` folder. The embedding re-map (`apply`, `adapt`,
-`diff`, `generate --apply`, `create-model --tokenizer`), the `train` changes and the Studio page are still
-design; their sections below are the contract for the pieces that build them.
+and the library in `src/Amql.Hf/TokenizerBuild/`, with numbers measured on this repository's `docs/` folder.
+The embedding re-map (`tokenizer apply | adapt | diff`, `generate --apply`, `create-model --tokenizer`, the
+library `Amql.Merge.TokenizerRemap`) and the `train` changes (`--train-rows`, the tokenizer's hash, bits per
+byte) are built and tested on tiny `create-model` containers on the CPU; "Changing the tokenizer of a trained
+model" says what is not verified. The Studio page is still design.
 
 ## What it is for
 
@@ -369,7 +370,7 @@ Every field is tested.
 Built:
 
 ```
-amql-cli tokenizer generate [<container>] --data <file> [--data …] --out <run> [settings] [--resume [--force]] [--json]
+amql-cli tokenizer generate [<container>] --data <file> [--data …] --out <run> [settings] [--resume [--force]] [--json] [--apply]
 amql-cli tokenizer estimate [<container>] --data <file> [settings] [--sample-bytes n] [--points 40] [--json]
 amql-cli tokenizer status <run> [--json]
 amql-cli tokenizer inspect <dir> [--data <file>] [--top 20] [--json]
@@ -386,23 +387,43 @@ The model for the estimates is a container, or `--hidden n` with `--body-params 
   Example on the staged run above with `--data docs/training.md`: 29,603 bytes, 5,612 tokens, 5.275 bytes
   per token, 10,669 tokens unused.
 
-Not built (the next piece); each answers "not built yet":
+Putting a tokenizer into a model (next section):
 
 ```
-amql-cli tokenizer generate … --apply
-amql-cli tokenizer apply <container> --tokenizer <dir> [--out <container> | --in-place] [--fresh] [--init mean|…]
-amql-cli tokenizer adapt <container> --data <file> --out-run <run> [settings | --grow n | --shrink n | --vocab auto] [--out <container> | --in-place]
-amql-cli tokenizer diff <old-dir> <new-dir> [--data <file>]
-amql-cli create-model … --tokenizer <dir>
+amql-cli tokenizer apply <container> --tokenizer <dir> (--out <new-container> | --in-place)
+         [--fresh] [--init mean|first|last|random] [--keep-removed] [--drop-dependents]
+         [--data <file>]… [--sample-bytes n] [--seed 42] [--dry-run] [--json]
+amql-cli tokenizer apply <container> --restore [<undo-name>] [--force]
+amql-cli tokenizer adapt <container> --data <file> [--data …] --out-run <run> (--out <new-container> | --in-place)
+         [--grow n | --shrink n | --vocab n|auto] [--level …] [--stage …]… [--ban <text>]… [--pin <text>]…
+         [system token options, as generate] [--retrain auto|1|2|3|none] [--init …] [--keep-removed] [--json]
+amql-cli tokenizer diff <old-dir> <new-dir> [--data <file>]… [--top 20] [--json]
+amql-cli create-model --out <container> --tokenizer <dir> [the model's sizes]
 ```
 
-The pre-training flow, once `--apply` exists:
+- `generate <container> … --apply` checks the container before generating (the refusals below), then
+  applies the result **in place** (`--fresh` when the container has no `tokenizer.json`, as a new
+  `create-model` container has not). Nothing is applied when the run is stopped or fails.
+- `create-model --tokenizer <dir>` takes the vocabulary size from the folder (its highest id plus one; a
+  `--vocab` that disagrees is refused) and copies its tokenizer files, `chat_template.jinja` and
+  `generation_config.json` into the container. Its closing line names `train` (it used to name
+  `fine-tune`, which fits a patch from pairs, not a model).
+- `diff` prints kept, new, removed and moved counts and the first `--top` of each; with `--data`, tokens per
+  byte under each tokenizer.
+
+The pre-training flow:
 
 ```powershell
 amql-cli create-model --out containers/new --hidden 512 --layers 8
 amql-cli tokenizer generate containers/new --data corpus.txt --out runs/new-tok --apply
 amql-cli train containers/new --data corpus.txt --out runs/new-pre --epochs 1
 ```
+
+`train` on a `create-model` container needed two fixes, made with this piece: `create-model` now writes the
+output-head object of a tied head (as encoding a real checkpoint does; without it `train` said "no output
+head") and stores q/k/v as [out, in]; and `train`'s default in-place bake writes F32 weights (it wrote only
+BF16 and NVFP4). `train check` on such a container: forward max |Δlogit| 7.9e-7 against inference, top-1
+24/24, gradient probes 14/14.
 
 ### Library
 
@@ -421,6 +442,11 @@ amql-cli train containers/new --data corpus.txt --out runs/new-pre --epochs 1
 | `TokenizerCorpus`, `CorpusCounts`, `BpeUnits` | reading and counting |
 | `TokenizerDiff` | two `tokenizer.json` files matched by token bytes (added tokens by text): kept (old id, new id), added, removed, moved |
 
+`Amql.Merge`: `TokenizerRemap.Plan(container, tokenizerDir, options)` (every check, nothing written) returns a
+`TokenizerRemapPlan` (`Source` row per new id, `NewIds`, `Constituents`, `Report()`, `Recommendations()`,
+`Write()`); `TokenizerRemap.CheckContainer` (the container's refusals alone, used before a generate);
+`TokenizerRemap.Restore`. `Amql.Train`: `RowUpdateMask` (`--train-rows`).
+
 ### Not verified
 
 - Corpora beyond about 12 MB; time and memory grow with the distinct units, and phrases most.
@@ -433,61 +459,175 @@ amql-cli train containers/new --data corpus.txt --out runs/new-pre --epochs 1
 ## Changing the tokenizer of a trained model
 
 `tokenizer apply` puts a tokenizer into a container and re-calculates everything indexed by token id.
-`tokenizer adapt` is `generate` starting from the container's own tokenizer (its merges are the first
-merges; `--grow`, `--shrink`, a new `--vocab`, `--level`, `ban`/`pin`, new data) followed by `apply`.
+`tokenizer adapt` is `generate` starting from the container's own tokenizer, followed by `apply`.
 
 ### The re-map
 
-Tokens are matched by their bytes, not their ids (specials by their text).
+Tokens are matched by their bytes, not their ids; added tokens (system tokens, user tokens, reserved slots)
+by their text.
 
 | Token in the new tokenizer | Its embedding row (and head row, when the head is untied) |
 |---|---|
-| same bytes as an old token | copied |
-| new | `--init mean` (default): the mean of the rows of the old tokenizer's encoding of its bytes. `first` / `last`: that constituent's row. `random`: as `create-model` initialises |
-| old token with no counterpart | dropped (reported; with `--keep-removed` appended as unreachable ids instead) |
+| same bytes as an old token | copied byte for byte (tested) |
+| new | `--init mean` (default): the mean, in f32, of the rows of the old tokenizer's encoding of its bytes (tested). `first` / `last`: that piece's row (tested). `random`: Xavier uniform over the new table, as `create-model` initialises. A one-value-per-token tensor (a bias) starts at 0 |
+| old token with no counterpart | dropped; with `--keep-removed`, kept as unreachable ids after the new tokenizer's last id (tested) |
 
-With `--fresh` (an untrained model, or a tokenizer of another kind) nothing is matched: the embedding and
-head are re-initialised at the new size, as `create-model` would.
+A system token added to a trained model takes a reserved slot (`adapt` lowers `reserved` by one for each)
+and is initialised like any other new token, from the old tokenizer's pieces of its text. The reserved
+tokens after it move up, and their rows move with them (matched by text); the last reserved slots are
+dropped. In the measured run below, adding the three `vision` tokens to a 600-token model gave kept 597,
+new 203 (200 from `--grow 200`, 3 image tokens), dropped 3, moved 13.
 
-What is rewritten: the embedding tensor, the untied head tensor (and its bias, if any), the head's
-`VocabSize` in `system_graph.json`, the representation entries and hashes in `index.json`, `vocab_size` in a
-kept `config.json`, `generation_config.json` ids (by token text), the tokenizer files. Other segments are not
-rewritten (`--out` links or copies them). `--in-place` keeps the replaced tensors and files in
-`<container>/tokenizer-undo/<time>/` and `tokenizer apply --restore` puts them back.
+With `--fresh` nothing is matched: the embedding and head are initialised at the new size as `create-model`
+would. `generate --apply` uses it when the container has no tokenizer.
 
-Refused, by name, before anything is written: an embedding or head stored in a format that cannot be written
-row by row at f32 or BF16 precision (NVFP4 and the like: widen first); a hashed n-gram embedding, a drafter
-or an MTP head that indexes the same vocabulary (unless `--drop-dependents` detaches what can be detached);
-a component other than the primary text one sharing the embedding; a container a server has open. Left
-stale and named in the report: `kv-cache/`, GPU-format copies built beside the container, adapters (Entail,
-LoRA, dynamic) that were made for the old ids.
+What is written:
 
-The report (`tokenizer-change.json` in the container, and printed): old and new sizes; ids kept, new,
-dropped, moved; with `--data`, tokens per byte before and after and the share of the data's tokens that are
-new tokens (`affected`); the list of new ids; and the recommended re-training below.
+- the embedding segment, and the untied head's, each rewritten whole in its own format (F32, BF16 rounded
+  to nearest even, F16); other segments are not touched;
+- `system_graph.json`: the head's `vocab_size`; `unpadded_vocab_size` is removed, because padding rows past
+  the old vocabulary are dropped (`padding_dropped` in the report);
+- `index.json`: the two representations' payload and segment hashes and byte counts;
+- `config.json`, `source_config.json` (when present): `vocab_size` at the top and in `text_config`;
+  `generation_config.json` and those configs: every `*token_id` field mapped by the token's text, else
+  taken from the new tokenizer's own `generation_config.json`, else left and named in the notes;
+- the tokenizer files from the new folder (`tokenizer.json`, `tokenizer_config.json`, `tokenizer_spec.json`,
+  `special_tokens_map.json`);
+- `tokenizer-change.json`, the report.
+
+`--out <new-container>` copies the container (except `kv-cache/`, `tokenizer-undo/` and an old report) and
+rewrites the copy; it does not link segments. `--in-place` moves every file it replaces to
+`<container>/tokenizer-undo/<yyyyMMdd-HHmmss>/` with an `undo.json` (saved, created, and the hash of each
+written file). `tokenizer apply <container> --restore [<name>]` (the newest by default) deletes what the apply
+created, puts the saved files back and removes the undo folder; it is refused when a written file has
+changed since (another apply or a training run on top), unless `--force`. Tested: in place then restore gives
+the container back file for file.
+
+Refused, all reasons together and before anything is written (a dry run first; tested for each, the
+folder unchanged after): no `--out`/`--in-place` or both; a container with no `tokenizer.json` to match
+against, without `--fresh`; a non-empty `--out`; a hashed n-gram embedding over the vocabulary; a drafter
+indexing the same vocabulary, unless `--drop-dependents` (which removes it from the graph and index and
+names it); any other component indexing a vocabulary; an embedding or head tensor not stored as F32, BF16 or
+F16 ("widen it first"); in place, a file that cannot be opened for writing ("a server serving it"); a new
+tokenizer whose ids have gaps; an old tokenizer with more ids than the embedding has rows. `--dry-run`
+prints the report and writes nothing. Model structure is read from the system graph only (the primary text
+component, its `embedding` and `output_head` objects, the head's `head_reuses_embedding`).
+
+Left stale and named in `stale`: `kv-cache/`, `adapters/`, GPU-format copies beside the container
+(`<container>-nvfp4-gptq`, `-mxfp4-gptq`), and `chat_template.jinja` when the new tokenizer folder has none.
+
+`tokenizer-change.json` (an example from `adapt --grow 200 --system-token-group vision` on a 600-token
+model, paths shortened, `new_ids` cut):
+
+```json
+{
+  "time": "2026-12-20T23:22:37.874Z",
+  "container": "…/c2", "from_container": "…/c", "tokenizer": "…/adapt1",
+  "fresh": false, "init": "mean", "tied": true,
+  "old_size": 600, "new_size": 800, "rows": 800,
+  "kept": 597, "new": 203, "dropped": 3, "moved": 13,
+  "new_ids": [14, 15, 16, 600, 601, …, 799],
+  "kept_removed": [],
+  "new_system_tokens": [{"id": 14, "text": "<|image_start|>"}, {"id": 15, "text": "<|image|>"}, {"id": 16, "text": "<|image_end|>"}],
+  "data": {"files": ["…/corpus.txt"], "bytes": 30000, "tokens_before": 13792, "tokens_after": 12016,
+           "tokens_per_byte_before": 0.459733, "tokens_per_byte_after": 0.400533, "affected": 0.126498},
+  "affected": 0.126498,
+  "level_changed": false, "split_changed": false,
+  "recommended": [
+    {"stage": 1, "why": "203 new tokens: their rows learn, every other weight is fixed",
+     "command": "amql-cli train …/c2 --data …/corpus.txt --out …/c2-retrain-1 --epochs 1 --train-rows new --lr 1e-3 --warmup 0",
+     "args": ["train", "…/c2", "--data", "…/corpus.txt", "--out", "…/c2-retrain-1", "--epochs", "1", "--train-rows", "new", "--lr", "1e-3", "--warmup", "0"]},
+    {"stage": 2, "why": "12.6% of the data's tokens are new: the whole embedding and head",
+     "command": "amql-cli train …/c2 --data …/corpus.txt --out …/c2-retrain-2 --epochs 1 --train-only ^target\\.embedding/ --lr 1e-4",
+     "args": ["train", "…/c2", "--data", "…/corpus.txt", "--out", "…/c2-retrain-2", "--epochs", "1", "--train-only", "^target\\.embedding/", "--lr", "1e-4"]}
+  ],
+  "stale": [], "dropped_dependents": [], "padding_dropped": null,
+  "written": ["segments/target.embedding.bin", "index.json", "system_graph.json", "tokenizer.json", "…"],
+  "undo": null
+}
+```
+
+`data` and `affected` are present with `--data` (`adapt` always has it). `affected` is the share of the
+data's tokens, under the new tokenizer, that are new ids. `level_changed` comes from the two folders'
+`tokenizer_spec.json` (null when either has none); `split_changed` compares the pre-tokenizer and normaliser.
+`--json` prints the report instead of the summary.
+
+`adapt` needs a tokenizer the generator made (it continues from `tokenizer_spec.json` and the merges with
+`TokenizerBuilder.FromTokenizer`). It checks the container first, then runs the generator in `--out-run` (the
+same log and `control.json` as `generate`): `--grow n` targets the current size plus n, `--shrink n` truncates
+to the current size minus n, `--vocab` sets a size or `auto`; the level is kept unless `--level` is given;
+`--ban` and `--pin` act on the replayed trainer; system token options add tokens into reserved slots.
 
 ### Re-training what changed
 
-| `affected` | Recommended | Command |
+`tokenizer-change.json` lists the stages to run, each with its command line and its `args`:
+
+| When | Stage | Command (after `train <c> --data … --out <c>-retrain-<n> --epochs 1`) |
 |---|---|---|
-| any | stage 1, new rows only: the new tokens' embedding (and head) rows learn, every other weight is fixed | `train <c> --data … --train-rows new` |
-| above 5% | stage 2: the whole embedding and head | `train <c> --data … --train-only embedding --train-only output_head` |
-| above 25%, or a change of level or split | stage 3: every weight, low learning rate | `train <c> --data …` |
+| any new id | 1: the new tokens' rows learn, every other weight is fixed | `--train-rows new --lr 1e-3 --warmup 0` |
+| `affected` above 5% | 2: the whole embedding and head | `--train-only ^<embedding object>/ [--train-only ^<head object>/] --lr 1e-4` |
+| `affected` above 25%, or a change of level or split | 3: every weight | `--lr 1e-5` |
+| `--fresh` | 3 only: pre-training | `--lr 3e-4` |
 
-`train --train-rows new` reads `tokenizer-change.json`, trains only the embedding (and untied head) and
-masks the update to the listed rows: the gradient of the other rows is zeroed before the optimiser step and
-weight decay is not applied to them, so they are bit-identical after the run (tested). `--train-rows
-<file>` takes any list of ids. It is refused across nodes (`--tp`) until that is built.
+The learning rates are starting points, not tuned beyond the end-to-end test. Stage 2's patterns are the
+embedding and head object ids from the graph, anchored (`^target\.embedding/`), not the words `embedding`
+and `output_head`.
 
-`tokenizer adapt … --retrain <stage>` runs the recommended stages after `apply` (`auto`, `1`, `2`, `3`,
-`none`; default `none`: it prints the commands).
+`tokenizer adapt … --retrain auto|1|2|3|none` runs the stages after `apply` (`auto`: the recommended ones in
+order; a number: that stage, recommended or not; default `none`: it prints them).
 
-`train` records the tokenizer's hash in `run.json`; a resume after the tokenizer changed is refused (the
-data would tokenize differently and the checkpoint's rows no longer match).
+**`train --train-rows new|<file>`** (`src/Amql.Train/Training/RowUpdateMask.cs`): trains only the embedding
+and an untied head (the selection is set to them; `--train-only`, `--freeze`, `--teacher` and `--tp` are
+refused, and so is a change on resume). `new` reads `new_ids` from the container's `tokenizer-change.json`;
+a file holds ids as a JSON array or separated by spaces, commas or lines. Before the clip norm and the step,
+the gradient of every unlisted row is multiplied by 0; their AdamW moments stay 0, so their update is
+exactly 0. Weight decay, which AdamW applies to a whole tensor, is applied to the listed rows only (by a
+multiply of 1 − lr·wd there and of exactly 1 elsewhere) and AdamW is given none for those tensors. A tied
+head is the embedding tensor, so one mask covers both uses. Tested (`TrainRowsTests`): the masked gradient
+against central differences on listed rows, and zero elsewhere (tied and untied); after 6 steps every
+unlisted row and every other weight is bit-identical, and each listed row moved (tied and untied, weight
+decay 0 and 0.1); a listed row's first step equals the unmasked step. Removing the decay handling makes the
+weight-decay cases fail, so the test sees it.
 
-Loss before and after is compared in **bits per byte** (`loss · tokens / bytes / ln 2`), the only measure
-comparable across tokenizers. `train` prints it beside the loss when it knows the byte count, and writes
-`bits_per_byte` into `eval` log lines.
+**The tokenizer's hash**: `train` writes `tokenizerHash` (16 hex digits of the SHA-256 of the
+`tokenizer.json` it uses) into `run.json`; a resume whose tokenizer hashes differently is refused ("the
+tokenizer changed since the run started"). Runs from before the hash resume unchecked. Tested.
+
+**Bits per byte**: `loss · targets / bytes of the targets' text / ln 2`, the measure comparable across
+tokenizers. The `eval` log line (the step-0 evaluation) gets `bits_per_byte`, exact for the evaluation set;
+`step` lines get `bits_per_byte` from the training data's average bytes per target (an estimate for that
+batch) and, with an evaluation, `eval_bits_per_byte`. The console shows `bpb` and `eval bpb`. Not on
+on-policy (`--teacher`) runs. Tested: the bytes per target implied by the eval line is within 10% of the eval
+text's bytes per token.
+
+### Measured: end to end
+
+`TokenizerRetrainCliTests.End_To_End_Grow_Then_Stage_One_Is_Not_Worse_In_Bits_Per_Byte`, through
+`amql-cli` on the CPU, about 30 s: a 2-layer, 64-wide model (`create-model`, no tokenizer); `tokenizer
+generate --vocab 600 --apply` on a 1,000-line synthetic corpus; two epochs of `train` (134 steps,
+`--lr 3e-3`); `tokenizer adapt --grow 200 --out c2` (tokens per byte 0.298 → 0.246, `affected` 17.3%);
+stage 1 exactly as recommended (56 steps). Bits per byte on 120 held-out lines:
+
+| Point | Bits per byte |
+|---|---|
+| before the grow (end of pre-training) | 2.0133 |
+| after apply (step 0 of stage 1) | 2.0134 |
+| after stage 1 | 1.9045 |
+
+The new rows' mean initialisation leaves the model where it was; stage 1 alone then improves it by 5%.
+Stages 2 and 3 were not measured.
+
+### Not verified
+
+- Real checkpoints: everything above ran on `create-model` containers (dense, F32, one component). A BF16 or
+  F16 embedding is written by the same code but untested; the NVFP4/MXFP4 refusal is tested only with a
+  segment rewritten to F8_E4M3.
+- `--drop-dependents` with a real drafter or MTP head, and `--keep-removed` with an untied head.
+- Training on a re-mapped real model, stages 2 and 3, and the recommended learning rates beyond the test.
+- `--train-rows` on CUDA: the mask uses the backend's `Mul`, `Fill` and `Axpby`, but the test runs on the CPU.
+- `tokenizer adapt --shrink`, `--level` changes and `--retrain` through the CLI (the library paths they use
+  are tested; the commands were run by hand only for `--grow` with new system tokens).
+- `--out` linking segments instead of copying them (not built).
 
 ## AMQL Studio: the Tokenizer page
 
@@ -546,13 +686,21 @@ No test needs a GPU or a real model; containers are tiny `create-model` ones on 
   system, developer, user, assistant with reasoning, tool call and tool response, each system token one id at
   `bytes` and `words`, and the server's template probe finding tools, calls, results and `<think>`; role names
   as text without role tokens.
-- Re-map (not built): kept rows identical, new rows equal the stated initialisation, graph/index/config
-  consistent and the container opens and runs; logits for text that uses no new token are unchanged after
-  a grow; `--restore`; each refusal; `create-model --tokenizer`.
-- Training (not built): `--train-rows` leaves other rows and weights bit-identical; the masked gradient
-  against central differences; the tokenizer-hash refusal on resume; bits per byte.
-- End to end (not built; CPU, seconds): create, generate, apply, train, adapt (grow), stage 1, loss in bits
-  per byte not worse than before the grow after stage 1.
+- Re-map (built; `tests/Amql.Tests/TokenizerRemapTests.cs`, 18 tests, about 3 s): kept rows byte for byte
+  and new rows equal to the mean / first / last of their pieces (tied and untied); the logits of kept tokens
+  within 1e-5 after a grow (tied and untied); the head's size, the index hashes, `vocab_size` in
+  `config.json` and `text_config`, `generation_config.json`'s `eos_token_id` by text with the system tokens
+  re-laid, the report, the container planning and taking a training step; shrink and `--keep-removed`; in
+  place then restore file for file, and restore refused after a written file changed; `--fresh`; eight
+  refusals, each leaving every file as it was.
+- Training (built; `tests/Amql.Tests/TrainRowsTests.cs`, 8 tests, under 1 s): the masked gradient against
+  central differences; unlisted rows and every other weight bit-identical after a run (tied and untied,
+  weight decay 0 and 0.1); a listed row's first step equal to the unmasked one. In
+  `TokenizerRetrainCliTests.cs` through `amql-cli`: the tokenizer hash in `run.json` and the resume refusal;
+  bits per byte in the `eval` and `step` lines; `--train-rows` refused without a report and with
+  `--train-only`; `create-model --tokenizer` and its `--vocab` refusal.
+- End to end (built; `TokenizerRetrainCliTests`, about 30 s): create, generate --apply, train, adapt
+  (grow 200), stage 1; bits per byte after stage 1 not worse than before the grow (numbers above).
 - Studio (not built): the command lines the page builds, the log reader, the control writer and its
   answers, the recommendations, against a real `amql-cli tokenizer` run on a small file. The window itself
   is not exercised.

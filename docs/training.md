@@ -9,6 +9,10 @@ otherwise.
 amql-cli train containers/qwen3.5-0.8b --data train.jsonl --eval eval.jsonl --out runs/docs --steps 200 --lr 1e-5 --batch 4 --accumulate 2 --seq-len 512
 ```
 
+The console and `train.log.jsonl` show the loss in nats per token and in bits per byte (`bpb`; `eval` lines
+`bits_per_byte`, `step` lines `bits_per_byte` and `eval_bits_per_byte`): loss · targets / bytes / ln 2, which
+compares across tokenizers (docs/tokenizer-generator.md, "Re-training what changed").
+
 When the run finishes, its weights go into the container it trained: `containers/qwen3.5-0.8b` is the
 trained model from then on. One of three options chooses otherwise:
 
@@ -16,8 +20,8 @@ trained model from then on. One of three options chooses otherwise:
   are kept in the run folder (`patch.originals.bin`), and `amql-cli bake-patch <container> --restore
   <run>/patch.originals.bin` puts them back. Before any training the container's weight files are checked
   to be writable, so a container a server has open is refused at the start, not hours later. The bake is
-  checked whole first (a dry run): a tensor it cannot write in place (BF16 and NVFP4 can; MXFP4, FP8
-  and F32 cannot) leaves every file as it was, keeps the patch and exits 1. Across machines (`--tp`),
+  checked whole first (a dry run): a tensor it cannot write in place (F32, BF16 and NVFP4 can; MXFP4 and
+  FP8 cannot) leaves every file as it was, keeps the patch and exits 1. Across machines (`--tp`),
   where each node trains from its own copy, the default is `--patch-only` instead.
 
   An NVFP4 weight is written as FP4 codes again: each element is rounded to the nearest code of its
@@ -113,6 +117,10 @@ Every weight is trained unless narrowed: `--train-only <regex>` and `--freeze <r
 weight's key (`objectId/tensorName`, as in a patch), and may be given several times. Freezing the
 embedding (`--freeze embedding`) saves its gradient and both AdamW moments, which for a 250K-token
 vocabulary is most of a small model's optimiser memory.
+
+`--train-rows new|<file>` narrows further, to listed rows of the embedding and an untied head: every other row
+and weight is bit-identical after the run. `new` takes the ids a tokenizer change added
+(`tokenizer-change.json`); see docs/tokenizer-generator.md, "Re-training what changed". One node only.
 
 ## How it works
 
@@ -275,6 +283,7 @@ with the same weights as one that was not. On resume `--steps`, the learning-rat
 housekeeping options may change; the batch, accumulation, sequence length, seed and the selection of
 weights may not (they would change which data each step sees). A changed data file is refused
 unless `--force`.
+A changed tokenizer is refused: `run.json` records the hash of the `tokenizer.json` the run started with.
 
 ## Across nodes
 

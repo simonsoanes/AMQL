@@ -22,6 +22,20 @@ namespace Amql.Tests;
 /// </summary>
 public class StarElasticPruneTests
 {
+    [Fact]
+    public void Optimise_backs_off_from_an_impossible_width_budget()
+    {
+        using var dir = new TempDir();
+        var source = BuildContainer(dir, "wide", SeDims(5), Tokens5);
+        var suite = Path.Combine(dir.Path, "suite.json");
+        var report = Path.Combine(dir.Path, "report.json");
+        File.WriteAllText(suite, """{"cases":[{"prompt":"abc"}],"steps":1,"minLayers":2,"widthPercent":99,"maxTrials":4}""");
+        Amql.Cli.Optimiser.Run([source, "--suite", suite, "--report", report, "--out", Path.Combine(dir.Path, "out")]);
+        var trials = JsonNode.Parse(File.ReadAllText(report))!["trials"]!.AsArray();
+        Assert.False(trials[1]!["accepted"]!.GetValue<bool>());
+        Assert.Contains(trials.Skip(2), t => t!["metrics"] != null);
+    }
+
     private static readonly string[] Tokens5 = { "a", "b", "c", "d", "e" };
 
     /// <summary>Wide FFN with hidden 32 and intermediate 64 — enough channel

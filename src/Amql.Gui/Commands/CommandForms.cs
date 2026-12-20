@@ -19,7 +19,7 @@ public static class CommandForms
     public const int MaxHistoryRuns = 200;
 
     /// <summary>Shown above "Advanced options": required parameters, and positionals a project default fills.</summary>
-    public static bool IsBasic(ParamDef p) => p.Required || (p.Kind == ParamKind.Positional && p.DefaultFrom is not null);
+    public static bool IsBasic(ParamDef p) => p.ShowUpFront || p.Required || (p.Kind == ParamKind.Positional && p.DefaultFrom is not null);
 
     /// <summary>The basic and advanced parameters of a command. A command with no basic
     /// parameters shows them all up front.</summary>

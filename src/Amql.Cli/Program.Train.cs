@@ -309,6 +309,7 @@ internal static partial class Program
             throw new CliException("on-policy distillation (--teacher) trains on one node; --tp is not supported with it");
         }
         string tokenizerDir = ResolveTokenizerDir(containerDir, args);
+        string? tokenizerHash = TrainTokenizerHash(tokenizerDir, outDir, resume);   // refused on a resume when it changed (Program.TrainTokenizerHash.cs)
         var tokenizer = Tokenizer(tokenizerDir);
         int? eos = HasOption(args, "--eos") || (resume && File.Exists(Path.Combine(outDir, "run.json")) &&
                    JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eos"]?.GetValue<bool>() == true)
@@ -350,6 +351,7 @@ internal static partial class Program
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
+        TrainRowsFrom(args, o, resume, containerDir, plan);   // --train-rows (Program.TrainRows.cs)
         state.Model ??= container.Index.Model;
         state.Container ??= Path.GetFullPath(containerDir);
         state.DataHash = dataHash;
@@ -380,6 +382,7 @@ internal static partial class Program
                 ["dataMix"] = dataPaths.Count > 1 ? dataMix : null,
                 ["eval"] = evalPath is null ? null : Path.GetFullPath(evalPath),
                 ["eos"] = eos is not null,
+                ["tokenizerHash"] = tokenizerHash,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
                 ["tensorParallel"] = TensorParallelRequested(args),
                 // What becomes of the finished weights (in-place, bake, patch-only): a resume keeps it.
@@ -446,11 +449,13 @@ internal static partial class Program
         string logPath = Path.Combine(outDir, "train.log.jsonl");
         using var logWriter = new StreamWriter(logPath, append: true) { AutoFlush = true };
         var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
+        double? trainBytes = onPolicy ? null : TrainBytesPerTarget(train, tokenizer), evalBytes = onPolicy ? null : TrainBytesPerTarget(eval, tokenizer);
         void Log(string kind, object payload)
         {
             var node = JsonSerializer.SerializeToNode(payload, jsonOptions)!.AsObject();
             node["kind"] = kind;
             node["time"] = DateTime.UtcNow.ToString("o");
+            TrainBitsPerByte(kind, node, trainBytes, evalBytes);   // bits per byte (Program.TrainBitsPerByte.cs)
             logWriter.WriteLine(node.ToJsonString());
             switch (kind)
             {
@@ -459,11 +464,11 @@ internal static partial class Program
                     var r = (StepRecord)payload;
                     double tokPerSec = r.Tokens / Math.Max(1e-9, r.Seconds);
                     Console.WriteLine($"step {r.Step,6}/{o.Steps}  loss {r.Loss,8:F4}  lr {r.Lr:0.00e+0}  |g| {r.GradNorm,7:F3}  " +
-                                      $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : ""));
+                                      $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : "") + TrainBitsPerByteText(node));
                     break;
                 }
                 case "eval":
-                    Console.WriteLine($"eval      {node["loss"]}  (step {node["step"]})");
+                    Console.WriteLine($"eval      {node["loss"]}  (step {node["step"]})" + (node["bits_per_byte"] is JsonValue evb ? $"  bpb {(double)evb:F3}" : ""));
                     break;
                 case "checkpoint":
                     Console.WriteLine($"saved     {node["path"]}  ({(double)node["seconds"]!:F1} s)");
@@ -485,8 +490,10 @@ internal static partial class Program
         try
         {
             using var distil = onPolicy ? OpenDistiller(o, tokenizer, tokenizerDir, model, plan, store, startPatch, train, Log, out teacherOwned) : null;
+            using var rowMask = TrainRowMask(o, model);   // --train-rows (Program.TrainRows.cs)
             var trainer = new Trainer(model, state, train, eval, outDir, Log)
             {
+                RowMask = rowMask,
                 DataGroups = dataMix ? null : groups,
                 Batches = distil is null ? null : distil.Rollout,
                 Evaluation = distil is null ? null : () => distil.Evaluate(eval),

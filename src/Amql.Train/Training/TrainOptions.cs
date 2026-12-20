@@ -83,6 +83,10 @@ public sealed class TrainOptions
     public List<string> TrainPatterns { get; set; } = new();
     public List<string> FreezePatterns { get; set; } = new();
 
+    /// <summary><c>--train-rows</c>: only these rows (token ids) of the embedding and untied head are updated
+    /// (<see cref="RowUpdateMask"/>); null updates every row. Fixed when a run starts.</summary>
+    public List<int>? TrainRows { get; set; }
+
     /// <summary>On-policy distillation (<see cref="OnPolicyDistiller"/>): the teacher's container, whose
     /// log-probabilities grade the student's own samples of the training prompts. Null trains on the data as it is.
     /// Fixed when a run starts.</summary>

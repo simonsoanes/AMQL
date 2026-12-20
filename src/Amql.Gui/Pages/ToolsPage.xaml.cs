@@ -199,7 +199,7 @@ public partial class ToolsPage : UserControl
 
     // ── dynamic parameter form ──────────────────────────────────────────────
 
-    private static bool IsBasic(ParamDef p) => p.Required || (p.Kind == ParamKind.Positional && p.DefaultFrom is not null);
+    private static bool IsBasic(ParamDef p) => CommandForms.IsBasic(p);
 
     private void BuildParamForm(CommandDef cmd)
     {

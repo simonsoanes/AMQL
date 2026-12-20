@@ -337,6 +337,7 @@ internal static partial class Program
                 "export-onnx" => ExportOnnx(args[1..]),
                 "create-model" => CreateModel(args[1..]),
                 "strip" => Strip(args[1..]),
+                "optimise" or "optimize" => Optimise(args[1..]),
                 "weights" => Weights(args[1..]),
                 _ => throw new CliException($"unknown command '{args[0]}'"),
             };
@@ -393,7 +394,7 @@ internal static partial class Program
     {
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
         "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "dynamic-adapters", "convert-to-classifier",
-        "convert-to-embedding", "export-onnx", "create-model", "strip", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
+        "convert-to-embedding", "export-onnx", "create-model", "strip", "optimise", "optimize", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
         "tokenizer",
     };
     private static System.Threading.Timer? _watchdog;
@@ -3230,6 +3231,13 @@ internal static partial class Program
     {
         string outDir = OptionValue(args, "--out") ?? throw new CliException("create-model requires '--out <dir>'");
         int numLayers = IntOption(args, "--layers", 12);
+        // --tokenizer <dir>: the vocabulary size from the tokenizer, and its files put beside the weights.
+        string? tokenizerDir = OptionValue(args, "--tokenizer");
+        int? tokenizerVocab = tokenizerDir is null ? null : CreateModelVocabOf(tokenizerDir);
+        if (tokenizerVocab is { } tv && IntOptionOrNull(args, "--vocab") is { } given && given != tv)
+        {
+            throw new CliException($"--vocab {given} and --tokenizer {tokenizerDir} ({tv} tokens) disagree: give one of them");
+        }
         var spec = new ModelSpec(
             ModelName: OptionValue(args, "--name") ?? "untitled-model",
             Family: OptionValue(args, "--family") ?? "qwen3_5",
@@ -3239,7 +3247,7 @@ internal static partial class Program
             NumKvHeads: IntOption(args, "--kv-heads", 2),
             HeadDim: IntOption(args, "--head-dim", 64),
             IntermediateSize: IntOption(args, "--intermediate", 2048),
-            VocabSize: IntOption(args, "--vocab", 32000),
+            VocabSize: tokenizerVocab ?? IntOption(args, "--vocab", 32000),
             ContextLength: IntOption(args, "--context", 2048),
             NormEps: DoubleOption(args, "--norm-eps", 1e-5),
             TieEmbeddings: !HasOption(args, "--untied"),
@@ -3247,13 +3255,36 @@ internal static partial class Program
         );
 
         ModelInitializer.Create(spec, outDir);
+        if (tokenizerDir is not null)
+        {
+            foreach (string name in TokenizerRemap.TokenizerFiles.Append("chat_template.jinja").Append("generation_config.json"))
+            {
+                if (File.Exists(Path.Combine(tokenizerDir, name)))
+                {
+                    File.Copy(Path.Combine(tokenizerDir, name), Path.Combine(outDir, name));
+                }
+            }
+        }
         Console.WriteLine($"model:  {spec.ModelName}");
         Console.WriteLine($"arch:   {spec.NumLayers}L × {spec.HiddenSize}H, {spec.NumQHeads}Q/{spec.NumKvHeads}KV heads × {spec.HeadDim}D");
-        Console.WriteLine($"vocab:  {spec.VocabSize}, context: {spec.ContextLength}, tied: {spec.TieEmbeddings}");
+        Console.WriteLine($"vocab:  {spec.VocabSize}{(tokenizerDir is null ? "" : $" (from {tokenizerDir})")}, context: {spec.ContextLength}, tied: {spec.TieEmbeddings}");
         Console.WriteLine($"init:   Xavier-uniform weights, norm weights = 1.0");
         Console.WriteLine($"out:    {outDir}");
-        Console.WriteLine("the container is ready for training — use 'amql-cli fine-tune' to apply training data");
+        Console.WriteLine(tokenizerDir is not null
+            ? $"the container is ready for training: amql-cli train {outDir} --data <file> --out <run> --epochs 1"
+            : $"the container has no tokenizer yet: amql-cli tokenizer generate {outDir} --data <file> --out <run> --apply makes one from the data and puts it in, then amql-cli train {outDir} --data <file> --out <run> --epochs 1");
         return 0;
+    }
+
+    /// <summary>The vocabulary size a tokenizer folder needs: its highest id plus one.</summary>
+    private static int CreateModelVocabOf(string tokenizerDir)
+    {
+        string file = Path.Combine(tokenizerDir, "tokenizer.json");
+        if (!File.Exists(file))
+        {
+            throw new CliException($"--tokenizer {tokenizerDir}: no tokenizer.json there");
+        }
+        return Amql.Hf.TokenizerBuild.TokenizerDiff.Keys(file).Keys.Max() + 1;
     }
 
     private static IReadOnlyList<string> ParseLayerTypes(string[] args, int numLayers)
@@ -3347,6 +3378,9 @@ internal static partial class Program
                               a repository it makes is private unless --public; files the Hub holds unchanged
                               are not sent again (HF_TOKEN with write access, or 'huggingface-cli login')
               amql-cli strip <container-dir> --keep <encoding> [--out <slim-dir>]   slim copy
+              amql-cli optimise <container-dir> --suite cases.json [--margin 0.05] [--judge self|<teacher> | --decision <model>] [--report trials.json] [--out <dir>]
+                  [--goal size|speed|structure] [--min-layers N] [--max-trials N] [--mixer softmax|linear_attention] [--windows 512,128] [--width-percent N]
+              amql-cli optimise <container-dir> --from-report trials.json --out <dir>
               amql-cli weights <container-dir> [list] [--object <id>] [--match <text>]   every tensor: dtype, shape, bytes (headers only)
               amql-cli weights <container-dir> stats|show|dump <object> <tensor> [--rows a:b] [--count n] [--out f.npy] [--raw] [--chunk-mb 16]
                                          read one tensor a chunk of rows at a time (memory stays at one chunk)
@@ -3503,11 +3537,18 @@ internal static partial class Program
                               deletes its candidates and counts; --purge removes everything of it: every version and its files, candidates, text and
                               counts, its LoRAs from the device once requests in flight end; a bake of it is cancelled first)
               amql-cli adapter-run <run-dir>   (an amql-server adapter build run, as its spec.json describes it; the server launches it)
+              amql-cli create-model --out <container-dir> [--tokenizer <dir> | --vocab 32000] [--hidden 768] [--layers 12]
+                              [--heads 12] [--kv-heads 2] [--head-dim 64] [--intermediate 2048] [--context 2048]
+                              [--norm-eps 1e-5] [--untied] [--layer-types full_attention,…] [--name …]
+                              (a new container with random weights, for train; --tokenizer takes the vocabulary size from
+                              the folder and puts its tokenizer files in the container)
               amql-cli train <container-dir> --data <train.jsonl|.txt> --out <run-dir> (--steps N | --epochs N)
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
+                              [--train-rows new|<ids file>: only these rows of the embedding and untied head learn, every
+                              other weight fixed; new = tokenizer-change.json's new ids; one node only]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
                               [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile]
                               [--no-nvfp4-aware: train NVFP4 weights as plain f32, not against their own FP4 codes (the default)]
@@ -3534,7 +3575,7 @@ internal static partial class Program
                               model with a speaker encoder and, for pace and checks, a transcription model:
                               the server keeps the voice, its speed and a report; --server defaults to
                               $AMQL_SERVER, else http://127.0.0.1:8000)
-              amql-cli tokenizer generate [<container-dir>] --data <file> [--data <more> …] --out <run-dir> [settings] [--resume [--force]] [--json]
+              amql-cli tokenizer generate [<container-dir>] --data <file> [--data <more> …] --out <run-dir> [settings] [--resume [--force]] [--json] [--apply]
                               settings: [--level bytes|characters|subwords|words|phrases (words)] [--vocab N|auto (auto)]
                               [--min-vocab N] [--max-vocab 262144] [--split modern|whitespace|none|regex:<pattern> (modern)]
                               [--digit-group 3] [--splitter <text>]… [--hard-splitter <text>]… (\n) [--no-hard-splitters]
@@ -3551,7 +3592,23 @@ internal static partial class Program
                               (a byte-level BPE tokenizer made from the data, from the bytes up to the level; auto stops at the
                               sweet spot between tokens per byte and the model's size; the run folder holds tokenizer.log.jsonl,
                               control.json for changes while it runs, state/merges.bin for --resume, and the tokenizer files;
-                              --apply is not built yet)
+                              --apply then puts it into <container-dir> in place, as tokenizer apply --in-place does)
+              amql-cli tokenizer apply <container-dir> --tokenizer <dir> (--out <new-container> | --in-place)
+                              [--fresh] [--init mean|first|last|random (mean)] [--keep-removed] [--drop-dependents]
+                              [--data <file>]… [--sample-bytes N] [--seed 42] [--dry-run] [--json]
+              amql-cli tokenizer apply <container-dir> --restore [<undo-name>] [--force]
+                              (another tokenizer in a model: kept tokens keep their rows, new tokens start from the old
+                              tokenizer's pieces of them, removed ones go (or stay unreachable with --keep-removed); refusals
+                              come before anything is written; tokenizer-change.json says what changed and which train runs
+                              to do; in place, the replaced files go to tokenizer-undo/<time>/ for --restore)
+              amql-cli tokenizer adapt <container-dir> --data <file> [--data <more> …] --out-run <run-dir>
+                              (--out <new-container> | --in-place) [--grow N | --shrink N | --vocab N|auto] [--level …]
+                              [--stage …]… [--ban <text>]… [--pin <text>]… [system token options as generate]
+                              [--retrain auto|1|2|3|none (none)] [--init …] [--keep-removed] [--json]
+                              (the container's own generated tokenizer continued, or cut back, on the data, then applied;
+                              --retrain runs the recommended train stages, or the one named)
+              amql-cli tokenizer diff <old-dir> <new-dir> [--data <file>]… [--top 20] [--json]
+                              (kept, new, removed and moved tokens; with --data, tokens per byte of each)
               amql-cli tokenizer estimate [<container-dir>] --data <file> [settings] [--sample-bytes N] [--points 40] [--json]
                               (the curve and the sweet spot, nothing written)
               amql-cli tokenizer status <run-dir> [--json]

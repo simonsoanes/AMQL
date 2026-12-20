@@ -23,6 +23,12 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
         @echo off
         if "%2"=="export" goto export
         >args.txt echo %*
+        if "%1"=="optimise" (
+          echo {"best":true}> report.json
+          mkdir export
+          echo {}> export\index.json
+          exit /b 0
+        )
         >key.txt echo key=%AMQL_CLUSTER_KEY%
         echo fake trainer starting
         echo {"kind":"start","step":0,"steps":2}>> train.log.jsonl
@@ -139,6 +145,22 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
     }
 
     private static string State(JsonNode info) => info["state"]!.GetValue<string>();
+
+    [Fact]
+    public async Task Optimise_uses_store_paths_and_serves_the_report_and_export()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (status, started) = await Send(HttpMethod.Post, "/amql/optimise",
+            """{"container":"tiny","suite":{"cases":[{"prompt":"a"}]},"judge":"self","export":true}""");
+        Assert.Equal(HttpStatusCode.Accepted, status);
+        string name = started!["name"]!.GetValue<string>();
+        await WaitFor(name, info => State(info) == "finished");
+        string args = File.ReadAllText(Path.Combine(Runs, name, "args.txt"));
+        Assert.Contains("--judge self", args);
+        Assert.Contains(Path.Combine(Store, "tiny"), args);
+        Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Get, $"/amql/optimise/{name}/report")).Status);
+        Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Get, $"/amql/training/runs/{name}/files/export/index.json")).Status);
+    }
 
     [Fact]
     public async Task Run_finishes_and_serves_its_results()
