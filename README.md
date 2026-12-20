@@ -30,6 +30,16 @@ Cluster nodes do not need to perform tensor parallelism, they can also be co-ope
 but you will need your own model router software or load balancer for this (one is included with 
 the core Ariadne platform AMQL supports).
 
+The AMQL server uses RDMA where available for maximum network performance, and direct
+storage access from the GPU to NVMe to avoid CPU overhead wherever possible (though it can fall 
+back to memory mapped IO and standard TCP if you don't have hardware supporting these 
+technologies).
+
+Model and component prioritisation is also incorporated into the server, allowing you to run with 
+systems ranging from Nvidia unified memory platforms with different types of memory, the same 
+type of memory, system RAM and local storage.  This includes support for handling models that 
+are larger than GPU VRAM or system RAM, though expect slower performance as you move to slower
+storage.
 
 ## What is this for?
 
