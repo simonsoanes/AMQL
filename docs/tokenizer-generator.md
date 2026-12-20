@@ -1,8 +1,10 @@
 # Tokenizer generator
 
-Status: design, being built (2026-12-20). This file is the contract between the three pieces of the build
-(generator, embedding re-map, Studio). When a piece is built, its section is rewritten as documentation of
-what exists, with what was measured.
+Status (2026-12-20): the generator is built: `amql-cli tokenizer generate | estimate | status | inspect`
+and the library in `src/Amql.Hf/TokenizerBuild/`. The sections up to and including "Commands" describe what
+exists, with numbers measured on this repository's `docs/` folder. The embedding re-map (`apply`, `adapt`,
+`diff`, `generate --apply`, `create-model --tokenizer`), the `train` changes and the Studio page are still
+design; their sections below are the contract for the pieces that build them.
 
 ## What it is for
 
@@ -10,57 +12,93 @@ what exists, with what was measured.
 needs one. `amql-cli tokenizer` builds a tokenizer from the training data, at any size from the smallest
 possible (bytes and special tokens) up to tokens that span several words, and can find the size by itself.
 
-Unlike the usual practice, the tokenizer is not fixed once training starts. A tokenizer made here can be
-grown, shrunk or edited after the model has been trained; the embedding (and output head) is re-calculated
-to match, and the part of the model that the change touched is re-trained.
+Unlike the usual practice, the tokenizer is not meant to be fixed once training starts: a tokenizer made
+here can be grown, shrunk or edited later, with the embedding re-calculated to match (the re-map, not built
+yet).
 
 Nothing here is specific to a model family. The model is read from the container's system graph.
 
 ## The tokenizer that is produced
 
-A standard Hugging Face `tokenizer.json` of the byte-level BPE kind that `HfTokenizer` already reads and
-every other tool reads too: NFC normaliser, `Sequence(Split(regex, Isolated), ByteLevel)` pre-tokenizer, BPE
-model with ordered merges, ByteLevel decoder, `added_tokens`. No new runtime format. Everything the generator
-can do is expressed as (a) which merges exist, in which order, and (b) the split regex. A file made by the
-generator must round-trip through `HfTokenizer` (encode then decode gives the text back, for any bytes).
+A standard Hugging Face `tokenizer.json` of the byte-level BPE kind: a normaliser (NFC, or an empty
+`Sequence` for none), a `Sequence` pre-tokenizer of `Split` stages followed by `ByteLevel`, a BPE model with
+ordered merges, a ByteLevel decoder, `added_tokens`. No new runtime format. Everything the generator does is
+expressed as which merges exist, in which order, and the split patterns.
 
-Beside it: `tokenizer_spec.json` (the settings below, and the provenance: corpus hash, counts, the curve),
-`tokenizer_config.json` (special token names; a ChatML `chat_template` unless `--no-chat-template`),
-`generation_config.json` (`eos_token_id`, `pad_token_id`).
+Beside it: `tokenizer_spec.json` (the settings, and the provenance: corpus counts and hash, tokens, bytes,
+the curve of `[vocab, tokens]` points, `segments_from` for a staged phrases run), `tokenizer_config.json`
+(special token names, `added_tokens_decoder`, a ChatML `chat_template` when `<|im_start|>` and `<|im_end|>`
+are present, unless `--no-chat-template`) and `generation_config.json` (`eos_token_id` = endoftext and
+im_end, `pad_token_id` = endoftext). The four files are written to temporary names and moved into place.
+
+`HfTokenizer` reads the files and was extended for them, without changing how existing files encode
+(`TokenizerTests` and `SpaceMarkedTokenizerTests` pass, including the Qwen3.5 golden parity):
+
+- A `Sequence` of several `Split`s is applied in order, each to the pieces the one before made, keeping the
+  text between matches (HF's `Isolated` behaviour).
+- An empty `Sequence` normaliser means no normalisation. An absent normaliser is still NFC, as before.
+- A piece longer than 48 bytes is merged with the queue-based encoder (O(n log n)); shorter ones with the
+  existing loop.
+- `PreTokenize(text, list)` exposes the pipeline before BPE, so the generator counts exactly the pieces the
+  encoder makes; `FromTokenizerJson(bytes)` loads from memory.
+
+Encode then decode gives the text back (tested on random text of one- to four-byte characters, control
+characters and combining marks; under NFC the text comes back in NFC).
 
 ### Id layout (stable under growth)
 
 | Ids | What |
 |---|---|
-| `0 … S-1` | special tokens, then reserved slots `<\|reserved_N\|>` (default 16 slots) |
+| `0 … S-1` | special tokens, then user tokens, then reserved slots `<\|reserved_N\|>` |
 | `S … S+255` | the 256 bytes |
 | `S+256 …` | merges, in the order they were made |
 
-Special tokens are in the BPE vocabulary and in `added_tokens` (as many published files do). With this
-layout growing appends ids, shrinking truncates them, and adding a special token uses a reserved slot: no
-existing id ever moves. That is what makes in-life adjustment cheap.
+The added-token block is `specials + max(reserved, user tokens)` long: user tokens take reserved slots, and
+the rest stay as `<|reserved_N|>`. With the defaults (7 specials, 16 reserved) `S` is 23 and the base vocabulary
+is 279. Specials, user tokens and reserved slots are in the BPE vocabulary and in `added_tokens`. Growing
+appends ids, truncating removes the tail, and no id moves.
 
-Default special tokens (modern norm): `<|endoftext|>` (eos and pad), `<|im_start|>`, `<|im_end|>`,
-`<think>`, `</think>`, `<tool_call>`, `</tool_call>`; `--special` adds, `--no-default-specials` removes.
-User tokens (`--token "text"`, not special, always kept whole) take reserved slots too.
+Default special tokens: `<|endoftext|>` (pad; eos without a chat template), `<|im_start|>`, `<|im_end|>`
+(eos with the chat template), `<think>`, `</think>`, `<tool_call>`, `</tool_call>`. `--special` adds,
+`--no-default-specials` removes. User tokens (`--token "text"`) are not special and are always kept whole.
+A one-byte token, an empty one or a duplicate is refused.
 
 ### Levels
 
-The ladder from most flexible to most efficient. A level is a rule on which merges are allowed:
+A level is a rule on which merges are allowed. All five are built.
 
 | Level | Name | A merge is allowed when the new token … |
 |---|---|---|
 | 0 | `bytes` | never (256 bytes + specials: the minimum tokenizer) |
-| 1 | `characters` | lies inside one Unicode scalar's UTF-8 bytes (bytes join into characters seen in the data) |
+| 1 | `characters` | lies inside one Unicode scalar's UTF-8 bytes |
 | 2 | `subwords` | lies inside one piece of the split, and is at most `max_token_bytes` long |
-| 3 | `words` | as 2, with the length limit lifted to `max_word_bytes` |
-| 4 | `phrases` | spans at most `max_words` pieces of the *soft* split, never crossing a hard splitter |
+| 3 | `words` | as 2, with the limit `max_word_bytes` |
+| 4 | `phrases` | spans at most `max_words` pieces of the soft split, each at most `max_word_bytes`, never crossing a hard splitter or an added token |
 
-Levels 0 to 3 write the configured split regex. Level 4 writes a split regex that breaks only at hard
-splitters, so standard BPE encoding reaches the cross-word merges; the trainer counts pairs the same way the
-encoder will apply them, so training and encoding agree (tested: the trainer's token count for the corpus
-equals `HfTokenizer`'s). `HfTokenizer` must encode a long piece in O(n log n) (it has a queue-based run
-encoder for the space-marked family; the byte-level path uses it for pieces above a small length).
+Levels 0 to 3 train over the distinct pieces of the split. Level 4 trains over the distinct runs of text
+between hard splitters ("segments") and writes a pre-tokenizer that splits only at hard splitters, so the
+standard encoder reaches the cross-word merges. A merge is applied left to right in every unit, which is
+what rank-ordered BPE encoding does, so the trainer's token count for the corpus equals `HfTokenizer`'s at
+every level and at every truncated size (tested).
+
+Phrases cost memory. Units are held as one `int` per token, plus where-lists from each pair to the units it
+occurs in, plus the pair-count table. Segments are whole lines, so there are far more distinct units and far
+more bytes in them than with pieces. On an 11.5 MB corpus of C# source (this repository's `src/`): `words`
+peaked at 135 MB of working set, `phrases` at 426 MB. For a large corpus use `--sample-bytes`, or a stage
+schedule that reaches phrases late (the segments are only built when the phrases stage starts; the merges
+made so far are replayed onto them).
+
+### Splitting
+
+The pre-tokenizer written is up to three `Split` stages, in this order:
+
+1. Hard splitters: `(?:H1|H2…)+`, so a run of hard splitters (`\n\n\n`) is one piece. Default `\n`.
+2. Extra splitters (`--splitter`): every occurrence is a piece of its own.
+3. The soft split: `modern` (contractions, a letter run with one leading non-letter, digit groups of at most
+   `digit_group`, punctuation runs, whitespace runs with the last space joined to the next word),
+   `whitespace` (` ?\S+|\s+(?!\S)|\s+`), `none`, or `regex:<pattern>`.
+
+At the phrases level only stage 1 is written. With no stage at all the pattern is `[\s\S]+`.
 
 ### Settings (`tokenizer_spec.json`, every one a CLI option)
 
@@ -68,47 +106,127 @@ encoder for the space-marked family; the byte-level path uses it for pieces abov
 |---|---|---|
 | `level` | `words` | highest level allowed (`--level bytes\|characters\|subwords\|words\|phrases`) |
 | `vocab` | `auto` | target size, or `auto` for the sweet spot |
-| `min_vocab`, `max_vocab` | 256+S, 262144 | bounds for `auto` and for live adjustment |
-| `split` | `modern` | soft split: `modern` (contractions, letter runs, digit groups, punctuation, whitespace runs with a leading space joined to the word), `whitespace`, `none`, or `regex:<pattern>` |
+| `min_vocab`, `max_vocab` | base vocabulary, 262144 | bounds for `auto` and for live adjustment |
+| `split` | `modern` | soft split: `modern`, `whitespace`, `none`, `regex:<pattern>` |
 | `digit_group` | 3 | longest run of digits in one piece (`modern` split) |
-| `splitters` | none | extra characters that always stand alone as a piece (`--splitter ";" --splitter "::"`) |
-| `hard_splitters` | `\n` | characters no token may cross, at any level |
+| `splitters` | none | text that always stands alone as a piece (`--splitter ";" --splitter "::"`) |
+| `hard_splitters` | `\n` | text no token may cross, at any level (`--no-hard-splitters` for none) |
 | `max_token_bytes` | 16 | level 2 limit |
-| `max_word_bytes` | 32 | level 3 limit |
+| `max_word_bytes` | 32 | level 3 limit, and each piece's limit at level 4 |
 | `max_words` | 3 | level 4 limit (pieces of the soft split) |
 | `min_count` | 2 | a merge needs this many occurrences |
-| `support` | 0 | `auto` only: a token must occur this many times to count as learnable (0 = derived, see below) |
-| `stages` | none | a schedule: a list of `{level, until_vocab, max_token_bytes…}` run in order, for variable splits (`--stage characters --stage subwords:8000:8 --stage words:32000 --stage phrases:auto`) |
+| `stages` | none | a schedule run in order: `--stage level[:until[:limit]]`, e.g. `--stage characters --stage subwords:8000:8 --stage words:32000 --stage phrases:auto`. `until` is a size or `auto`; `limit` is the level's length limit (`max_words` for phrases). The last stage runs to `vocab`. |
 | `normalizer` | `nfc` | or `none` (binary data) |
 | `reserved` | 16 | reserved slots |
+| `specials`, `tokens`, `chat_template` | see above | |
+| `ban` | none | token texts never made |
+| `support`, `max_embedding_share`, `train_tokens`, `epochs`, `patience` | 0 (= 100), 0.30, corpus, 1, max(256, 2% of V) | the sweet spot, below |
+| `report_every` | 250 | merges between `point` events |
+| `data`, `sample_bytes` | | the corpus, recorded for `--resume` |
+
+Training is deterministic: pairs are taken by count, ties by the lower left id, then the lower right id.
+The same data and settings give a byte-identical `tokenizer.json` (tested). A merge whose bytes equal an
+existing token's is skipped.
+
+### The corpus
+
+`--data` takes plain text and JSONL (`.jsonl` or `.json`: `{"text"}`, or `{"prompt","completion"}` with
+both fields counted), several files in order. Plain text is read in chunks of about 1 MiB, each cut just
+after a run of hard splitters (so no hard splitter run is split); a chunk with no hard splitter is cut at
+8 MiB, which can split a piece there. `--sample-bytes n` reads at most `n` bytes as 64 KiB windows spread
+evenly through each file, each starting after a line break. The corpus hash is the first 16 hex digits of a
+SHA-256 over the documents read; `--resume` refuses a changed corpus unless `--force`.
+
+Added tokens (specials, user tokens) found in the text are carved out first and never merged into.
 
 ## The sweet spot
 
-Every merge is an exact, incremental measurement on the corpus: a merge of a pair that occurs `c` times
-removes `c` tokens. So after each merge the generator knows, without tokenizing again:
+Every merge is an exact, incremental measurement on the corpus: a merge applied `c` times removes `c`
+tokens. After each merge the generator knows, without tokenizing again:
 
 - `V`: vocabulary size; `N(V)`: tokens in the corpus; `B`: bytes in the corpus; `B/N`: bytes per token.
-- Model size: `P(V) = P_body + V·h·e`, where `h` is the hidden size, `e` is 1 for a tied head and 2 for an
-  untied one, and `P_body` is every other weight (from the container's graph; from `--hidden`, `--body-params`,
-  `--untied` when there is no container).
-- Work to read or write one byte of text: `C(V) = (N(V)/B) · (A_body + V·h)`. `A_body` is the weights a token
-  passes through in the body (`P_body`, or the active share for routed experts); `V·h` is the output head,
-  paid for every token whether tied or not. Fewer tokens per byte lowers the first factor; a larger head
-  raises the second. `C` has a minimum, and it depends only on the corpus and the model: that is the sweet
-  spot of compute.
-- Learnability: with `T` the number of tokens the model will be trained on (`--train-tokens`, default the
-  corpus itself times `--epochs`, default 1), a token occurring fewer than `support` times in training cannot
-  be learned. Derived default: `support = 100`. `V_learn` is the largest `V` at which the merge just made
-  still has `count · T/N ≥ support`.
+- Model size: `P(V) = P_body + V·h·e`, `h` the hidden size, `e` 1 for a tied head and 2 for an untied one.
+  From a container, `P_body` is the parameter count of every object of the primary text component except
+  the embedding and output head, from the segment headers (no weights are read). Without a container:
+  `--hidden` with `--body-params`, or `--layers` (then `P_body = 12·layers·hidden²`), and `--untied`.
+- Work per byte of text: `C(V) = (N(V)/B) · (A_body + V·h)`. `A_body` is the weights one token passes
+  through: `P_body`, or for routed experts the body with only the active experts' share counted.
+- Learnability: `T` = `--train-tokens`, or the corpus's tokens × `--epochs`. The merge just made is
+  learnable when `count · T/N ≥ support` (`--support`, default 100). `V_learn` is the size before the first
+  merge that fails.
 - Size limit: `embedding_share = V·h·e / P(V)`; `--max-embedding-share` (default 0.30) gives `V_share`.
 
-`auto` stops at `V* = min(argmin C, V_learn, V_share, max_vocab)` and says which of them bound it. It runs
-past the minimum of `C` by `--patience` merges (default 2% of V, at least 256) to be sure it is the minimum,
-then truncates the merges back to `V*`. Truncation is exact because merges are ordered.
+`auto` stops at `V* = min(argmin C, V_learn, V_share, max_vocab)` and reports which bound it (`cost`,
+`support`, `share`, `max_vocab`; a tie goes to the later of these). It runs past the minimum of `C` by
+`--patience` merges, or stops at the bound when the minimum is not before it, then truncates the merges back
+to `V*`. Truncation is exact because merges are ordered (tested: a truncated tokenizer is byte-identical to
+a run stopped at that size). If the data runs out of merges first, it stops there (`exhausted`) and still
+reports the best size seen.
 
-Also reported, not optimised: context reach (`context_length · B/N` bytes), unigram entropy in bits per byte,
-the share of the corpus covered by whole-word tokens, the longest token, and the f32 AdamW training memory
-(`16 · trained parameters` bytes, as in [training.md](training.md)).
+Also reported in every `point`, not optimised: context reach (`context_length · B/N` bytes), unigram
+entropy in bits per byte, the share of the corpus's bytes in pieces that are a single token
+(`word_coverage`; null at the phrases level), the longest token, model bytes (`P · bytes per parameter`) and
+f32 AdamW training memory (`16 · P`).
+
+### Measured: `docs/`
+
+67 Markdown files, 1,576,237 bytes, 402,520 pieces of the modern split, 19,903 distinct. Base vocabulary 279.
+The model is a `create-model` container: hidden 512, 8 layers, 8 heads, 2 KV heads, head dim 64,
+intermediate 1536, tied; `P_body` read from its graph is 24,125,952. Times are for the merging on this
+machine (the whole command adds about 0.4 s of start-up and reading).
+
+Words level, `--support 1` so that only the cost bounds it, run to the end of the data:
+
+| Vocab | Bytes/token | Tokens | C / C(bytes) | Params | Embedding share |
+|---:|---:|---:|---:|---:|---:|
+| 279 | 1.000 | 1,575,579 | 1.000 | 24,268,800 | 0.6% |
+| 2,279 | 2.875 | 548,321 | 0.363 | 25,292,800 | 4.6% |
+| 4,279 | 3.261 | 483,363 | 0.333 | 26,316,800 | 8.3% |
+| 6,279 | 3.463 | 455,207 | 0.325 | 27,340,800 | 11.8% |
+| **6,964** | **3.512** | 448,790 | **0.325** | 27,691,520 | 12.9% |
+| 8,279 | 3.588 | 439,313 | 0.326 | 28,364,800 | 14.9% |
+| 12,279 | 3.730 | 422,579 | 0.336 | 30,412,800 | 20.7% |
+| 16,859 | 3.820 | 412,576 | 0.353 | 32,757,760 | 26.4% |
+
+At 16,859 no pair occurs twice (`exhausted`, 0.2 s). Subwords (16 bytes) gives almost the same curve
+(exhausted at 16,753). Characters ends at 361, after 82 merges inside multi-byte characters.
+
+Phrases level, `--support 1`, to 32,000:
+
+| Vocab | Bytes/token | Tokens | C / C(bytes) | Params | Embedding share |
+|---:|---:|---:|---:|---:|---:|
+| 4,279 | 3.624 | 434,977 | 0.299 | 26,316,800 | 8.3% |
+| 8,279 | 4.226 | 373,029 | 0.277 | 28,364,800 | 14.9% |
+| 12,279 | 4.593 | 343,149 | 0.273 | 30,412,800 | 20.7% |
+| **12,690** | **4.627** | 340,683 | **0.273** | 30,623,232 | 21.2% |
+| 16,279 | 4.860 | 324,313 | 0.275 | 32,460,800 | 25.7% |
+| 24,279 | 5.262 | 299,554 | 0.286 | 36,556,800 | 34.0% |
+| 32,000 | 5.548 | 284,112 | 0.301 | 40,509,952 | 40.4% |
+
+2.5 to 3.1 s. Phrases lower the cost minimum by 16% against words (0.273 against 0.325) at about twice the
+vocabulary.
+
+The sweet spot as the settings change (all on `docs/`):
+
+| Settings | V* | Bound by | Bytes/token |
+|---|---:|---|---:|
+| words, defaults (support 100, 1 epoch) | 1,594 | support | 2.630 |
+| words, `--epochs 10` | 6,531 | support | |
+| words, `--support 1` | 6,964 | cost | 3.512 |
+| phrases, defaults | 1,764 | support | |
+| phrases, `--support 1` | 12,690 | cost | 4.627 |
+| words, `--support 1`, `--hidden 2048 --layers 24` | 16,859 | cost (data exhausted first) | 3.820 |
+
+At 1.6 MB the corpus, not the model, sets the size: with the default support of 100 a token has to occur
+100 times in one epoch. A larger model moves the cost minimum out (`V·h` is a smaller part of `A_body`), so
+on this data the 24-layer, 2048-wide model would take every merge there is.
+
+A staged run, `generate` with `--support 1 --stage words:4000 --stage phrases`: words to 4,000, then
+phrases to the sweet spot at 13,015 (cost), 4.773 bytes per token, 30,789,632 parameters, 3.3 s. The run
+folder: a 58-line log and a 407,572-byte `state/merges.bin`.
+
+A larger corpus, this repository's `src/` concatenated (11,472,799 bytes, 58,962 distinct pieces), to
+32,000: words 4.255 bytes per token in 1.0 s of merging; phrases 6.053 bytes per token in 17.1 s.
 
 ## The run folder: log and control
 
@@ -116,12 +234,18 @@ Generation is a run in a folder, as training is, so Studio follows it from files
 terminal can be followed and steered from Studio.
 
 ```
-<run>/tokenizer_spec.json      settings as started (and as last adjusted)
+<run>/tokenizer_spec.json      settings as started, and as last adjusted
 <run>/tokenizer.log.jsonl      one JSON object a line, appended
 <run>/control.json             written by the user or Studio, read by the run
-<run>/state/merges.bin         merges so far (enough to resume: the corpus is re-read and the merges replayed)
-<run>/tokenizer.json …         the result, written at the end and at every `snapshot`
+<run>/state/merges.bin         merges so far
+<run>/tokenizer.json …         the result, written at the end and at every snapshot
 ```
+
+`state/merges.bin`: a header (magic `AMTK`, version 1, the merge count at which the phrases stage began
+or -1, the stage index, the merge count) then 32 bytes a merge (left id, right id, count, times applied,
+corpus tokens after). It is appended as the run goes and rewritten when merges are rolled back. `--resume`
+reads the corpus again, replays the merges and continues; tested to give the same file as an unbroken run,
+at the words and phrases levels. `generate` refuses a folder that already holds a run unless `--resume`.
 
 ### `tokenizer.log.jsonl` events
 
@@ -129,65 +253,112 @@ Every event has `"event"` and `"time"` (ISO 8601 UTC).
 
 | Event | Fields |
 |---|---|
-| `start` | `spec`, `corpus` `{files, bytes, pieces, distinct_pieces, hash}`, `model` `{container, hidden, tied, body_params, active_body_params, context_length}` or null, `resumed_from` |
-| `stage` | `index`, `level`, `until_vocab`, limits |
-| `point` | `vocab`, `merges`, `tokens`, `bytes_per_token`, `cost` (C), `cost_relative` (C / C at bytes), `params`, `embedding_params`, `embedding_share`, `model_bytes`, `train_bytes`, `last_count`, `support_ok`, `entropy_bits_per_byte`, `word_coverage`, `longest_token_bytes`, `newest` (up to 8 of the latest tokens as text), `merges_per_second`, `eta_seconds` (null in `auto`), `best` `{vocab, cost, bound_by}` |
-| `control` | `applied` (the fields taken), `refused` (field → reason), `truncated_to` when the change rolled merges back |
+| `start` | `spec`, `corpus` `{files, documents, bytes, pieces, distinct_pieces, added_tokens, hash}`, `model` `{container, hidden, tied, body_params, active_body_params, context_length, bytes_per_param}` or null, `resumed_from` (vocab, or null) |
+| `stage` | `index`, `level`, `until_vocab` (a number, `"auto"`, or null), `max_token_bytes`, `max_word_bytes`, `max_words`, `min_count` |
+| `point` | `vocab`, `merges`, `tokens`, `bytes_per_token`, `cost` (C), `cost_relative` (C / C at bytes), `params`, `embedding_params`, `embedding_share`, `model_bytes`, `train_bytes`, `last_count`, `support_ok`, `entropy_bits_per_byte`, `word_coverage`, `longest_token_bytes`, `newest` (up to 8 of the latest tokens as text, newest first), `merges_per_second`, `eta_seconds` (null without a numeric target), `best` `{vocab, cost, bound_by}`, and also `stage`, `level`, `context_bytes` |
+| `control` | `seq`, `applied` (array of the field names taken), `refused` (object: field → reason), `truncated_to` when the change rolled merges back |
 | `paused` / `resumed` | `vocab` |
 | `sweet_spot` | `vocab`, `bound_by` (`cost`\|`support`\|`share`\|`max_vocab`), `cost`, `bytes_per_token`, `params` |
 | `snapshot` | `vocab`, `path` |
 | `done` | `vocab`, `tokens`, `bytes_per_token`, `params`, `embedding_share`, `seconds`, `files` written, `stopped_because` (`target`\|`sweet_spot`\|`exhausted`\|`stopped`) |
-| `error` | `message` |
+| `error` | `message` (a failure after `start`) |
 
-A `point` is written every `--report-every` merges (default 250) and at least every 2 seconds, and always
-after a control change. With `--progress` the CLI protocol's phase/advance lines are emitted too.
+`last_count`, `support_ok` and `cost` fields are null where they do not apply (no merge yet, no model).
+A `point` is written every `report_every` merges and at least every 2 seconds, after each stage change, after
+a control change and at the end. The CLI shows progress with the usual phase and advance lines.
 
 ### `control.json`
 
-Read between merges when its timestamp changes (at most 4 times a second), applied, and answered with a
-`control` event. A field left out changes nothing. `"seq"` (a number the writer increases) is echoed in the
-event so the writer knows which request was answered.
+Checked between merges at most 4 times a second. It is read again when its timestamp changes, or when it
+was written in the last 2 seconds and its text differs (timestamps on some file systems are coarse). A
+`control.json` already in the folder when the run starts is from before it and is not applied. Each read is
+answered with a `control` event; `"seq"` is echoed. A field left out changes nothing.
 
 | Field | Effect |
 |---|---|
 | `pause` | `true` holds after the current merge; `false` continues |
-| `stop` | `"here"`: finish now at the current size. `"best"`: finish at the best size so far |
-| `vocab` | new target (a number or `"auto"`). A number below the current size truncates the merges to it |
+| `stop` | `"here"`: finish now at the current size. `"best"`: truncate to the best size so far and finish |
+| `vocab` | new target (a number or `"auto"`). A number below the current size truncates to it and moves to the last stage |
 | `rollback` | truncate to this size and continue from there under the current settings |
-| `level`, `max_token_bytes`, `max_word_bytes`, `max_words`, `min_count`, `max_vocab` | apply to merges from here on (lowering a limit does not remove tokens already made; `rollback` does) |
+| `level`, `max_token_bytes`, `max_word_bytes`, `max_words`, `min_count` | apply to merges from here on, in the current stage (lowering a limit does not remove tokens already made; `rollback` does) |
+| `max_vocab` | new bound; below the current size it truncates |
 | `support`, `max_embedding_share`, `train_tokens`, `patience` | re-evaluate the sweet spot over the whole curve so far |
-| `ban` | list of token texts: removed if present (with every merge built on them), and never made |
+| `ban` | list of token texts: removed if present (with every merge built on them, then the rest replayed), and never made. `truncated_to` reports a removal |
 | `pin` | list of texts: made into tokens now by forcing the merges that build them, whatever the counts |
-| `snapshot` | `true`: write `tokenizer.json` for the current size now and carry on |
+| `snapshot` | `true`: write the tokenizer files for the current size now and carry on |
 
-Changing the split, the splitters, the normaliser or the special tokens needs the corpus to be read again:
-refused by `control.json` with that reason; start again or use `tokenizer adapt`.
+Refused with the reason "changing it needs the corpus read again: start again, or use tokenizer adapt":
+`split`, `splitters`, `hard_splitters`, `normalizer`, `specials`, `tokens`, `digit_group`, `reserved`,
+`no_default_specials`. Any other field is refused as unknown. A `pin` is refused when its text would cross
+pieces of the split below the phrases level, would cross a hard splitter or an added token, is banned, or
+cannot be reached by left-to-right merging; several reasons for one field are joined with `; `.
+
+Every field is tested.
 
 ## Commands
 
+Built:
+
 ```
-amql-cli tokenizer generate [<container>] --data <file> [--data …] --out <run-or-dir> [settings] [--resume]
-amql-cli tokenizer estimate [<container>] --data <file> [settings]        the curve only, no files (JSON with --json)
-amql-cli tokenizer status <run>                                           last point, state
-amql-cli tokenizer inspect <dir-or-container> [--data <file>] [--top n]   sizes, levels, longest tokens, counts on data
+amql-cli tokenizer generate [<container>] --data <file> [--data …] --out <run> [settings] [--resume [--force]] [--json]
+amql-cli tokenizer estimate [<container>] --data <file> [settings] [--sample-bytes n] [--points 40] [--json]
+amql-cli tokenizer status <run> [--json]
+amql-cli tokenizer inspect <dir> [--data <file>] [--top 20] [--json]
+```
+
+The model for the estimates is a container, or `--hidden n` with `--body-params n` or `--layers n`
+(`--untied`, `--context n`). `auto` needs one of them; a numeric `--vocab` does not.
+
+- `estimate` runs the same loop with no folder and prints the curve (`--points` rows) and the sweet spot.
+- `status` reads the log: state (`done`, `paused`, or `running or interrupted`; the log cannot tell those
+  two apart), the last point, the sweet spot.
+- `inspect` reads a tokenizer folder: sizes, the split patterns, token lengths, the longest tokens; with
+  `--data`, tokens and bytes per token on that file, the number of tokens never used, the most used.
+  Example on the staged run above with `--data docs/training.md`: 29,603 bytes, 5,612 tokens, 5.275 bytes
+  per token, 10,669 tokens unused.
+
+Not built (the next piece); each answers "not built yet":
+
+```
+amql-cli tokenizer generate … --apply
 amql-cli tokenizer apply <container> --tokenizer <dir> [--out <container> | --in-place] [--fresh] [--init mean|…]
 amql-cli tokenizer adapt <container> --data <file> --out-run <run> [settings | --grow n | --shrink n | --vocab auto] [--out <container> | --in-place]
-amql-cli tokenizer diff <old-dir> <new-dir> [--data <file>]               what would change, no writes
-amql-cli create-model … --tokenizer <dir>                                 vocabulary size and tokenizer files from <dir>
+amql-cli tokenizer diff <old-dir> <new-dir> [--data <file>]
+amql-cli create-model … --tokenizer <dir>
 ```
 
-`--data` takes what `train` takes (plain text, JSONL of `{"text"}` or `{"prompt","completion"}`; both fields
-count). `generate` with a container reads the model for the estimates and, at the end, runs `apply --fresh
---in-place` on it when `--apply` is given (the pre-training flow in one command). `--sample-bytes n` reads
-at most `n` bytes spread across the files for a quick estimate.
-
-The pre-training flow:
+The pre-training flow, once `--apply` exists:
 
 ```powershell
 amql-cli create-model --out containers/new --hidden 512 --layers 8
 amql-cli tokenizer generate containers/new --data corpus.txt --out runs/new-tok --apply
 amql-cli train containers/new --data corpus.txt --out runs/new-pre --epochs 1
 ```
+
+### Library
+
+`Amql.Hf.TokenizerBuild`, for the next pieces:
+
+| Type | What |
+|---|---|
+| `TokenizerSpec`, `TokenizerStage`, `TokenizerLevel` | the settings; `Load`, `Save`, `ToJson`, `FromJson`, `Validate`, `EffectiveStages` |
+| `TokenizerGenerator` | `Run(spec, data, sampleBytes, options)`, `Run(builder, options)`, `ApplyControl(json)`, `ReadState(path)` |
+| `TokenizerRunOptions`, `TokenizerRunResult` | run folder, resume, model, event callback, cancellation; the result |
+| `TokenizerBuilder` | `Open(spec, data, …)`, `FromTokenizer(dir, data, …)` (continue from a generated tokenizer's merges), `Write(dir, vocab)` |
+| `BpeTrainer` | `Step`, `Truncate`, `Pin`, `Ban`, `Replay`, `Restore`, `Encode`, per-token text and bytes |
+| `TokenizerEstimator`, `TokenizerModelFacts`, `SweetSpot` | the cost model; `TokenizerModelFacts.FromContainer(dir)` and `FromNumbers` |
+| `TokenizerLayout`, `TokenizerFiles` | the id layout; writing and reading the four files |
+| `TokenizerCorpus`, `CorpusCounts`, `BpeUnits` | reading and counting |
+| `TokenizerDiff` | two `tokenizer.json` files matched by token bytes (added tokens by text): kept (old id, new id), added, removed, moved |
+
+### Not verified
+
+- Corpora beyond about 12 MB; time and memory grow with the distinct units, and phrases most.
+- A multi-character hard splitter split across the 8 MiB forced cut of a file with no hard splitter.
+- The routed-expert active share, and the bytes per parameter of packed formats, on a real container:
+  `FromContainer` was run only on a dense `create-model` container.
+- Continuing from a tokenizer not made by the generator: `FromTokenizer` reads generated files only (it
+  needs their `tokenizer_spec.json` and layout).
 
 ## Changing the tokenizer of a trained model
 
@@ -288,16 +459,22 @@ commands are also forms on the Tools page.
 
 No test needs a GPU or a real model; containers are tiny `create-model` ones on the CPU backend.
 
-- Generator: each level's rule; the layout; determinism (same data and settings, same file); the trainer's
-  token count equals `HfTokenizer`'s on the corpus at every level, phrases included; round trip of arbitrary
-  bytes; truncation equals a run stopped at that size; resume equals an unbroken run; every `control.json`
-  field; the sweet spot against a brute-force evaluation of `C` on a small corpus; splitters and stages.
-- Re-map: kept rows identical, new rows equal the stated initialisation, graph/index/config consistent and
-  the container opens and runs; logits for text that uses no new token are unchanged after a grow; `--restore`;
-  each refusal; `create-model --tokenizer`.
-- Training: `--train-rows` leaves other rows and weights bit-identical; the masked gradient against central
-  differences; the tokenizer-hash refusal on resume; bits per byte.
-- End to end (CPU, seconds): create, generate, apply, train, adapt (grow), stage 1, loss in bits per byte
-  not worse than before the grow after stage 1.
-- Studio: the command lines the page builds, the log reader, the control writer and its answers, the
-  recommendations, against a real `amql-cli tokenizer` run on a small file. The window itself is not exercised.
+- Generator (built; `tests/Amql.Tests/TokenizerGeneratorTests.cs`, 24 tests, about 20 s): the trainer's
+  token count equals `HfTokenizer`'s on the corpus at every level, phrases included, and at truncated sizes;
+  each level's rule holds for every token; stages run in order; the id layout and the four files; round
+  trip of random text (NFC and none); same data and settings, same file; truncation equals a run stopped at
+  that size; resume equals an unbroken run (words, phrases); continuing from a tokenizer equals an unbroken
+  run; splitters stand alone and hard splitters are never crossed; every `control.json` field, its
+  refusals and `stop here` / `stop best` / `auto`; the log's contract fields; the sweet spot against a
+  brute-force evaluation of `C`, and bound by support and by share; `TokenizerDiff` after growth and after
+  a ban.
+- Re-map (not built): kept rows identical, new rows equal the stated initialisation, graph/index/config
+  consistent and the container opens and runs; logits for text that uses no new token are unchanged after
+  a grow; `--restore`; each refusal; `create-model --tokenizer`.
+- Training (not built): `--train-rows` leaves other rows and weights bit-identical; the masked gradient
+  against central differences; the tokenizer-hash refusal on resume; bits per byte.
+- End to end (not built; CPU, seconds): create, generate, apply, train, adapt (grow), stage 1, loss in bits
+  per byte not worse than before the grow after stage 1.
+- Studio (not built): the command lines the page builds, the log reader, the control writer and its
+  answers, the recommendations, against a real `amql-cli tokenizer` run on a small file. The window itself
+  is not exercised.

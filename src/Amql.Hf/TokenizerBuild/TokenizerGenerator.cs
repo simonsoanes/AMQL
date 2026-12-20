@@ -189,6 +189,22 @@ public sealed class TokenizerGenerator
 
     private TokenizerRunResult Loop(int? resumedFrom)
     {
+        try
+        {
+            return LoopCore(resumedFrom);
+        }
+        catch (Exception ex) when (_started)
+        {
+            // After start, a failure is logged so a reader of the log sees why the run ended.
+            try { Emit("error", new JsonObject { ["message"] = ex.Message }); } catch (IOException) { }
+            throw;
+        }
+    }
+
+    private bool _started;
+
+    private TokenizerRunResult LoopCore(int? resumedFrom)
+    {
         if (_o.RunDir is { } run)
         {
             Directory.CreateDirectory(Path.Combine(run, "state"));
@@ -208,6 +224,7 @@ public sealed class TokenizerGenerator
             ["model"] = _o.Model?.ToJson(),
             ["resumed_from"] = resumedFrom,
         });
+        _started = true;
         EnterStage(_stage);
         Point();
 
