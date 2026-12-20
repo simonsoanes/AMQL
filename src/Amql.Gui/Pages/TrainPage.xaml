@@ -312,6 +312,13 @@
                         </StackPanel>
 
                         <DockPanel Margin="0,2">
+                            <TextBlock Text="Rows to train" Style="{StaticResource FieldLabel}" Width="188"/>
+                            <TextBox x:Name="TrainRowsBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"/>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
+                                   Text="Empty: every row. new: only the embedding and head rows of the tokens a tokenizer change added (stage 1 of re-training after one, set up from the Tokenizer page). Or a file of token ids, one a line (--train-rows)."/>
+
+                        <DockPanel Margin="0,2">
                             <TextBlock Text="Batch × accumulation" Style="{StaticResource FieldLabel}" Width="188"/>
                             <StackPanel Orientation="Horizontal">
                                 <TextBox x:Name="BatchBox" Width="80" TextChanged="OnSettingChanged" ToolTip="Sequences in one forward pass (--batch)"/>

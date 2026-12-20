@@ -2241,3 +2241,35 @@ public sealed class TokenizerRunRecord
     /// <summary>The container the change landed in: the model itself, or the new one.</summary>
     public string ChangedContainer => Mode == TokenizerMode.Adjust && Output == TokenizerOutput.NewModel && NewModel.Length > 0 ? NewModel : Container;
 }
+
+/// <summary>How the page's list boxes read: splitters separated by spaces, tokens one a line.</summary>
+public static class TokenizerText
+{
+    /// <summary>Items separated by white space, as typed (escapes such as \n are left for the CLI).</summary>
+    public static List<string> Words(string? text) =>
+        (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToList();
+
+    public static string JoinWords(IEnumerable<string> items) => string.Join(" ", items);
+
+    /// <summary>One item a line, kept as typed but for the line ending; empty lines left out.</summary>
+    public static List<string> Lines(string? text) =>
+        (text ?? "").Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.Length > 0).ToList();
+
+    public static string JoinLines(IEnumerable<string> items) => string.Join(Environment.NewLine, items);
+
+    /// <summary>A size on a logarithmic slider of 0 to 1000 between <paramref name="min"/> and <paramref name="max"/>.</summary>
+    public static int SliderToVocab(double position, int min, int max)
+    {
+        min = Math.Max(1, min);
+        max = Math.Max(min + 1, max);
+        double f = Math.Clamp(position / 1000, 0, 1);
+        return (int)Math.Round(Math.Exp(Math.Log(min) + f * (Math.Log(max) - Math.Log(min))));
+    }
+
+    public static double VocabToSlider(int vocab, int min, int max)
+    {
+        min = Math.Max(1, min);
+        max = Math.Max(min + 1, max);
+        return Math.Clamp((Math.Log(Math.Clamp(vocab, min, max)) - Math.Log(min)) / (Math.Log(max) - Math.Log(min)), 0, 1) * 1000;
+    }
+}

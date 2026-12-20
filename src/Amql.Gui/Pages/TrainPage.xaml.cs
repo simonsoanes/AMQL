@@ -101,6 +101,7 @@ public partial class TrainPage : UserControl
         Select(ScopeBox, f.Scope.ToString());
         TrainOnlyBox.Text = f.TrainOnly;
         FreezeBox.Text = f.Freeze;
+        TrainRowsBox.Text = f.TrainRows;
         BatchBox.Text = Num(f.Batch);
         AccumulateBox.Text = Num(f.Accumulate);
         Select(DeviceBox, f.Device);
@@ -122,6 +123,46 @@ public partial class TrainPage : UserControl
         ExtraArgsBox.Text = f.ExtraArguments;
         Select(ResultBox, f.Result.ToString());
         NewModelFormBox.Text = f.NewModel;
+    }
+
+    /// <summary>
+    /// Fills the form from another page (the Tokenizer page's Start pre-training… and its
+    /// re-training stages): the model, data, run folder, length and what to train come
+    /// from <paramref name="settings"/>; the rest of the form stays as it was. Nothing
+    /// starts: the run is started here with Start, after a look.
+    /// </summary>
+    public void Prefill(TrainingSettings settings)
+    {
+        if (Session.IsActive)
+        {
+            MessageBox.Show(Window.GetWindow(this),
+                "A training run is going, so the form cannot be changed now. The run this was for:" + Environment.NewLine + Environment.NewLine +
+                TrainingArguments.CommandLine(TrainingArguments.Start(settings)),
+                "Train", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var f = Form;
+        f.Container = settings.Container;
+        f.DataFiles = settings.DataList.ToList();
+        f.RunDirectory = settings.RunDirectory;
+        f.Length = settings.Length;
+        f.Epochs = settings.Epochs;
+        f.Steps = settings.Steps;
+        f.Scope = settings.Scope;
+        f.TrainOnly = settings.TrainOnly;
+        f.Freeze = settings.Freeze;
+        f.TrainRows = settings.TrainRows;
+        f.Result = settings.Result;
+        f.NewModel = settings.NewModel;
+        Saved.AutoName = settings.RunDirectory.Length == 0;
+        _loading = true;
+        LoadForm();
+        _loading = false;
+        ReadForm();
+        UpdateDerived();
+        DescribeSelectedData();
+        AppSettings.Current.Save();
+        PageScroll.ScrollToTop();
     }
 
     private static void Select(ComboBox box, string tag) =>
@@ -186,6 +227,7 @@ public partial class TrainPage : UserControl
         f.Scope = Enum.TryParse<TrainingScope>(TagOf(ScopeBox, "Everything"), out var scope) ? scope : TrainingScope.Everything;
         f.TrainOnly = TrainOnlyBox.Text.Trim();
         f.Freeze = FreezeBox.Text.Trim();
+        f.TrainRows = TrainRowsBox.Text.Trim();
         f.Batch = Whole(BatchBox, "Batch", f.Batch);
         f.Accumulate = Whole(AccumulateBox, "Accumulation", f.Accumulate);
         f.Device = TagOf(DeviceBox, "auto");

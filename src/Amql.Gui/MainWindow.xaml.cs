@@ -35,6 +35,7 @@ public partial class MainWindow : Window
             new("server", "", "Server", () => new ServerPage(this)),
             new("chat", "", "Playground", () => new PlaygroundPage(this)),
             new("train", "", "Train", () => new TrainPage()),
+            new("tokenizer", "\uE8D2", "Tokenizer", () => new TokenizerPage(this)),
             new("tools", "", "Tools", () => new ToolsPage()),
             new("explorer", "", "Explorer", () => new ExplorerPage(this)),
         };
@@ -139,6 +140,15 @@ public partial class MainWindow : Window
     {
         Navigate("tools");
         Tools.SelectCommandByName(command);
+    }
+
+    /// <summary>Opens the Train page with these settings in its form (from the Tokenizer page: pre-training, or a re-training stage).</summary>
+    public void OpenTrain(Training.TrainingSettings settings)
+    {
+        if (Navigate("train") is TrainPage train)
+        {
+            train.Prefill(settings);
+        }
     }
 
     private FrameworkElement Page(string key)
@@ -310,6 +320,26 @@ public partial class MainWindow : Window
         return true;
     }
 
+    /// <summary>
+    /// A tokenizer run started here is left going when the window closes (its log and
+    /// control.json are in its folder, and the Tokenizer page follows it again next
+    /// time). False when the user would rather keep the app open.
+    /// </summary>
+    private bool ConfirmCloseWhileTokenizing()
+    {
+        var session = Tokenizing.TokenizerTools.Session;
+        if (!session.IsActive || !session.OwnsProcess)
+        {
+            return true;
+        }
+        var answer = MessageBox.Show(this,
+            "A tokenizer run is going.\n\n" +
+            "OK: leave it running. The Tokenizer page follows it again next time (Follow, in the list of runs).\n" +
+            "Cancel: keep AMQL Studio open.",
+            "AMQL Studio", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel);
+        return answer == MessageBoxResult.OK;
+    }
+
     protected override void OnClosing(CancelEventArgs e)
     {
         base.OnClosing(e);
@@ -318,7 +348,7 @@ public partial class MainWindow : Window
             e.Cancel = true;
             return;
         }
-        if (!ConfirmCloseWhileTraining())
+        if (!ConfirmCloseWhileTraining() || !ConfirmCloseWhileTokenizing())
         {
             e.Cancel = true;
             return;
