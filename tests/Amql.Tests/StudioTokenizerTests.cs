@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Amql.Gui.Tokenizing;
@@ -834,40 +835,103 @@ public sealed class StudioTokenizerTests : IDisposable
     // ── the real generator ──────────────────────────────────────────────────
 
     /// <summary>
-    /// Drives the real <c>amql-cli tokenizer generate</c> (the one built beside the tests) on a small file and
-    /// follows it through the session. Skipped until the generator is in this build.
+    /// Runs the real amql-cli tokenizer (built beside the tests) on a small file and follows it
+    /// through the session: the start, points as they come, a pause, a live size change answered
+    /// by its seq, continue, stop at the best size, done, and the files written.
     /// </summary>
     [TokenizerCliFact]
     public async Task RealGenerator_IsFollowedThroughTheSession()
     {
         string data = Path.Combine(_dir, "corpus.txt");
+        var rng = new Random(11);
+        // Enough distinct words that the merges outlast the steps below (about 40,000 merges to make).
+        var words = Enumerable.Range(0, 40_000).Select(_ => new string(Enumerable.Range(0, rng.Next(4, 11)).Select(_ => (char)('a' + rng.Next(26))).ToArray())).ToArray();
         var text = new StringBuilder();
-        for (int i = 0; i < 400; i++)
+        for (int line = 0; line < 20_000; line++)
         {
-            text.Append("the quick brown fox jumps over the lazy dog ").Append(i % 17).Append(". ");
-            text.Append("tokenizers learn the pieces of text that come up often.\n");
+            for (int w = 0; w < 12; w++)
+            {
+                text.Append(words[rng.Next(words.Length)]).Append(' ');
+            }
+            text.Append(".\n");
         }
         File.WriteAllText(data, text.ToString());
         var host = new RealCliHost();
         var session = new TokenizerSession(host);
         var settings = new TokenizerSettings
         {
-            DataFiles = { data }, RunDirectory = Path.Combine(_dir, "real"), VocabAuto = false, Vocab = 600, Hidden = 64, BodyParams = 100_000,
+            DataFiles = { data }, RunDirectory = Path.Combine(_dir, "real"), VocabAuto = false, Vocab = 60_000, Hidden = 64, Layers = 2, ReportEvery = 20,
         };
-        var (estimateResult, estimate) = await TokenizerCommands.EstimateAsync(host, settings);
-        Assert.True(estimateResult.Ok, estimateResult.Text);
-        Assert.NotNull(estimate);
-        Assert.NotEmpty(estimate!.Points);
-
+        Assert.Empty(TokenizerArguments.Problems(settings));
         host.Run(() => session.Start(settings));
+        await Until(() => host.Locked(() => session.Progress.Points.Count > 0 || !session.IsActive), 120);
+        Assert.True(host.Locked(() => session.CanControl), session.Message + Environment.NewLine + string.Join(Environment.NewLine, session.Output));
+        Assert.True(session.Progress.Started);
+        Assert.NotNull(session.Progress.Corpus);
+
+        // Pause; the answer is matched by its seq.
+        var pause = host.Locked(() => session.SetPaused(true))!;
+        await Until(() => host.Locked(() => pause.Answer is not null && session.Progress.Paused), 60);
+        Assert.Contains("pause", pause.Answer!.Applied);
+        Assert.Equal(TokenizerSessionState.Paused, host.Locked(() => session.State));
+        int pausedAt = host.Locked(() => session.Progress.Latest!.Vocab);
+
+        // A live change while paused: a new size a little past where it stands.
+        string target = (pausedAt + 20_000).ToString(CultureInfo.InvariantCulture);
+        var change = host.Locked(() => session.Send(new TokenizerControlRequest { Vocab = target }))!;
+        Assert.True(change.Seq > pause.Seq);
+        await Until(() => host.Locked(() => change.Answer is not null), 60);
+        Assert.Equal(change.Seq, change.Answer!.Seq);
+        Assert.Contains("vocab", change.Answer.Applied);
+        Assert.Empty(change.Answer.Refused);
+
+        // Continue, then stop at the best size so far.
+        var resume = host.Locked(() => session.SetPaused(false))!;
+        await Until(() => host.Locked(() => resume.Answer is not null && !session.Progress.Paused), 60);
+        var stop = host.Locked(() => session.Send(new TokenizerControlRequest { Stop = "best" }));
         await Until(() => host.Locked(() => session.State is TokenizerSessionState.Finished or TokenizerSessionState.Failed or TokenizerSessionState.Stopped), 120);
         Assert.True(session.State == TokenizerSessionState.Finished, session.Message + Environment.NewLine + string.Join(Environment.NewLine, session.Output));
-        Assert.True(session.Progress.Started);
-        Assert.NotEmpty(session.Progress.Points);
         Assert.Equal(TokenizerEnd.Finished, session.Progress.End);
-        Assert.True(File.Exists(Path.Combine(settings.RunDirectory, TokenizerRuns.TokenizerFile)));
+        Assert.Equal(0, session.ExitCode);
+        Assert.NotNull(session.Progress.Done);
+        Assert.True(session.Progress.Done!.Vocab <= int.Parse(target, CultureInfo.InvariantCulture));
+        Assert.NotNull(stop);                                   // written at once: nothing was waiting for an answer
+        Assert.True(session.Progress.Done.StoppedBecause == "stopped", $"ended {session.Progress.Done.StoppedBecause} at {session.Progress.Done.Vocab}, paused at {pausedAt}, {session.Progress.Points.Count} points");
+        foreach (string file in new[] { TokenizerRuns.TokenizerFile, Amql.Hf.TokenizerBuild.TokenizerSpec.FileName, "tokenizer_config.json" })
+        {
+            Assert.True(File.Exists(Path.Combine(settings.RunDirectory, file)), file + " was not written");
+        }
         Assert.Equal(TokenizerRunState.Finished, TokenizerRuns.Describe(settings.RunDirectory).State);
         Assert.NotEmpty(TokenizerFiles.Longest(Path.Combine(settings.RunDirectory, TokenizerRuns.TokenizerFile), 5));
+        // The run's own system tokens are the defaults, read back the way Adjust reads a model's.
+        Assert.Equal(TokenizerSystemTokens.Defaults().Select(t => t.Text), TokenizerSystemTokens.FromModel(settings.RunDirectory)!.Select(t => t.Text));
+    }
+
+    /// <summary>tokenizer estimate --json from the real amql-cli, read by the page's parser.</summary>
+    [TokenizerCliFact]
+    public async Task RealEstimate_IsRead()
+    {
+        string data = Path.Combine(_dir, "est.txt");
+        var text = new StringBuilder();
+        for (int i = 0; i < 600; i++)
+        {
+            text.Append("the quick brown fox jumps over the lazy dog ").Append(i % 23).Append(". tokenizers learn the pieces of text that come up often.\n");
+        }
+        File.WriteAllText(data, text.ToString());
+        var settings = new TokenizerSettings { DataFiles = { data }, Hidden = 128, Layers = 2, Context = 1024, MaxEmbeddingShare = 0.4 };
+        Assert.Empty(TokenizerArguments.Problems(settings, estimate: true));
+        var (result, estimate) = await TokenizerCommands.EstimateAsync(new RealCliHost(), settings);
+        Assert.True(result.Ok, result.Text);
+        Assert.NotNull(estimate);
+        Assert.NotEmpty(estimate!.Points);
+        Assert.NotNull(estimate.SweetSpot);
+        Assert.Equal(128, estimate.Model!.Hidden);
+        Assert.Equal(1024, estimate.Model.ContextLength);
+        Assert.True(estimate.Corpus!.Bytes > 0);
+        Assert.Equal(0.4, estimate.MaxEmbeddingShare);
+        Assert.NotNull(estimate.StoppedBecause);
+        Assert.All(estimate.Points, p => Assert.NotNull(p.Level));
+        Assert.Contains(estimate.Points, p => p.ContextBytes is > 0);
     }
 
     /// <summary>The amql-cli built beside the tests, run through dotnet.</summary>
@@ -877,7 +941,7 @@ public sealed class StudioTokenizerTests : IDisposable
 
         public static string Cli => Path.Combine(AppContext.BaseDirectory, "amql-cli.dll");
 
-        public bool Locked(Func<bool> f)
+        public T Locked<T>(Func<T> f)
         {
             lock (_ui)
             {
