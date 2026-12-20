@@ -21,7 +21,8 @@ public sealed class TpDeviceGate
     public SemaphoreSlim Semaphore => _lock;
 
     private int _urgent;        // waiters for whom the lock is a matter of latency (speech, transcription)
-    private long _lastUrgent;   // when one last took it (Stopwatch ticks)
+    private int _urgentHeld;    // such work holding the lock now
+    private long _lastUrgent;   // when such work last gave it back (Stopwatch ticks)
 
     /// <summary>Takes the lock for device work on this thread. While an urgent waiter is waiting
     /// (<see cref="EnterUrgentAsync"/>) it lets that one go first: a scheduler that gives the lock up
@@ -54,13 +55,21 @@ public sealed class TpDeviceGate
         {
             Interlocked.Decrement(ref _urgent);
         }
-        Volatile.Write(ref _lastUrgent, System.Diagnostics.Stopwatch.GetTimestamp());
+        Interlocked.Increment(ref _urgentHeld);
     }
 
-    /// <summary>Whether urgent work is waiting, or took the lock within the last <paramref name="seconds"/>:
+    /// <summary>Gives back the semaphore taken by <see cref="EnterUrgentAsync"/>.</summary>
+    public void ExitUrgent()
+    {
+        Volatile.Write(ref _lastUrgent, System.Diagnostics.Stopwatch.GetTimestamp());
+        Interlocked.Decrement(ref _urgentHeld);
+        _lock.Release();
+    }
+
+    /// <summary>Whether urgent work is waiting, holds the lock, or gave it back within the last <paramref name="seconds"/>:
     /// while it does, a long prompt is read in shorter turns.</summary>
     public bool UrgentWithin(double seconds) =>
-        Volatile.Read(ref _urgent) > 0 || (Volatile.Read(ref _lastUrgent) is var t and not 0 &&
+        Volatile.Read(ref _urgent) > 0 || Volatile.Read(ref _urgentHeld) > 0 || (Volatile.Read(ref _lastUrgent) is var t and not 0 &&
             System.Diagnostics.Stopwatch.GetElapsedTime(t).TotalSeconds < seconds);
 
     /// <summary>Gives the lock back (the thread that entered).</summary>

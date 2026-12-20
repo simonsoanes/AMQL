@@ -637,7 +637,7 @@ public static partial class ServerApp
         }
         finally
         {
-            model.Gate.Release();
+            model.Exit();
         }
     }
 

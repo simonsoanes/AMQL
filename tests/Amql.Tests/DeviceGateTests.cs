@@ -30,10 +30,24 @@ public class DeviceGateTests
         await gate.EnterUrgentAsync(CancellationToken.None);
         turnsBeforeUrgent = Volatile.Read(ref turns) - before;
         Assert.True(gate.UrgentWithin(1));
-        gate.Semaphore.Release();
+        gate.ExitUrgent();
         stop.Cancel();
         await loop;
         Assert.InRange(turnsBeforeUrgent, 0, 2);   // the slice running when it asked, and no more
+    }
+
+    [Fact]
+    public async Task Urgent_Work_Counts_While_It_Holds_The_Lock_And_Briefly_After()
+    {
+        var gate = new TpDeviceGate(new SemaphoreSlim(1, 1));
+        await gate.EnterUrgentAsync(CancellationToken.None);
+        Thread.Sleep(150);
+        Assert.True(gate.UrgentWithin(0.05));   // held for longer than the window: still urgent while held
+        gate.ExitUrgent();
+        Assert.True(gate.UrgentWithin(0.3));    // just given back: the next piece may follow
+        Thread.Sleep(100);
+        Assert.False(gate.UrgentWithin(0.05));  // the window counts from the release
+        Assert.Equal(1, gate.Semaphore.CurrentCount);
     }
 
     [Fact]

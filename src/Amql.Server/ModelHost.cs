@@ -78,7 +78,22 @@ public sealed partial class ModelHost : IDisposable
     /// goes ahead of models waiting their turn (<see cref="Amql.Inference.Distributed.TpDeviceGate.EnterUrgentAsync"/>):
     /// someone is listening for it, while a chat model's reply only pauses between its steps or prompt slices.</summary>
     public Task EnterAsync(CancellationToken cancel) =>
-        SharesDevice && (Recognizer is not null || Synthesizer is not null) ? DeviceTurns.EnterUrgentAsync(cancel) : Gate.WaitAsync(cancel);
+        Urgent ? DeviceTurns.EnterUrgentAsync(cancel) : Gate.WaitAsync(cancel);
+
+    /// <summary>Gives back what <see cref="EnterAsync"/> took.</summary>
+    public void Exit()
+    {
+        if (Urgent)
+        {
+            DeviceTurns.ExitUrgent();
+        }
+        else
+        {
+            Gate.Release();
+        }
+    }
+
+    private bool Urgent => SharesDevice && (Recognizer is not null || Synthesizer is not null);
 
     /// <summary>This model's own defaults for requests that leave a setting
     /// out; what it leaves unset falls back to the server's.</summary>
@@ -3785,8 +3800,9 @@ internal sealed partial class BatchScheduler : IDisposable
     /// turn (whole prompt chunks, so reading in slices changes nothing).</summary>
     private int ReadSlice => (4096 + _engine.PromptChunkRows - 1) / _engine.PromptChunkRows * _engine.PromptChunkRows;
 
-    /// <summary>How long after speech or a transcript last took the device a long prompt is still read a chunk at a time.</summary>
-    private const double UrgentQuietSeconds = 5;
+    /// <summary>How long after speech or a transcript last gave the device back a long prompt is still read in short
+    /// turns: the gap before the next piece of a reply said or heard in pieces.</summary>
+    private const double UrgentQuietSeconds = 0.3;
 
     /// <summary>How long one turn of a long prompt lasts while speech or a transcript waits for the device, which goes
     /// first: the rows of the turn are those the last slice read in that time, at least 256 (or a chunk, if shorter) and

@@ -144,7 +144,7 @@ public static partial class ServerApp
             }
             finally
             {
-                model.Gate.Release();
+                model.Exit();
             }
         });
         ctx.Response.ContentType = "text/event-stream";
