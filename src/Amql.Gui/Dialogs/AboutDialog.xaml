@@ -14,7 +14,7 @@
                 <Run Text="https://github.com/simonsoanes/AMQL"/>
             </Hyperlink>
         </TextBlock>
-        <TextBlock Style="{StaticResource Caption}" Margin="0,4,0,0" Text="Released under the MIT License."/>
+        <TextBlock Style="{StaticResource Caption}" Margin="0,4,0,0" Text="Released under the Apache License 2.0."/>
         <Button Content="Close" IsDefault="True" IsCancel="True" HorizontalAlignment="Right" MinWidth="90"
                 Margin="0,20,0,0" Click="OnClose"/>
     </StackPanel>

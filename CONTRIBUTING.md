@@ -80,7 +80,8 @@ AMQL/
 │   └── publish-exe.cmd   # Windows standalone publish script
 ├── bin/                  # shared build output (gitignored)
 ├── README.md
-└── LICENSE
+├── LICENSE
+└── NOTICE
 ```
 
 ### Running Tests

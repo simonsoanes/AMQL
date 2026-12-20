@@ -275,7 +275,7 @@ internal sealed class Shell : Window
             Copying uses the terminal's clipboard (OSC 52), so it works over SSH in terminals
             that allow it (Windows Terminal, iTerm2, kitty, WezTerm, tmux with set-clipboard on).
 
-            Copyright © 2026 Simon Soanes · MIT License · https://github.com/simonsoanes/AMQL
+            Copyright © 2026 Simon Soanes · Apache License 2.0 · https://github.com/simonsoanes/AMQL
             """, wrap: true);
     }
 

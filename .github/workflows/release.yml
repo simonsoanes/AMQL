@@ -127,7 +127,7 @@ jobs:
           # cuBLAS and cuSOLVER are not bundled (about 670 MB); the DLL finds them
           # through a CUDA 13 install on PATH, and without them AMQL runs on the CPU.
           Copy-Item native/amql_cuda/bin/amql_cuda.dll $dir -ErrorAction Stop
-          Copy-Item README.md, CHANGELOG.md, LICENSE -Destination $dir
+          Copy-Item README.md, CHANGELOG.md, LICENSE, NOTICE -Destination $dir
           Get-ChildItem $dir | Format-Table Name, Length
           Compress-Archive -Path $dir -DestinationPath "$env:PACKAGE.zip"
 
