@@ -372,6 +372,13 @@ Choose a mode at the top:
   shrinks it, takes it to a size or to the sweet spot, or keeps the size and changes only the settings; it adds
   (`--pin`) or removes (`--ban`) tokens; and it changes the model (**Undo** puts it back) or writes a new one.
   The model's embedding and head are re-calculated to match, and the page then says what to re-train.
+  Adjusting continues a tokenizer the generator made, so the model must have a `tokenizer_spec.json`; when it
+  has none the page says so before anything starts (make a new tokenizer for it instead and put that in).
+  The level starts at the model's own, and `--level` is passed only when it is changed. **Check first** runs
+  `tokenizer apply <model> --tokenizer <model> --dry-run` on the model's own tokenizer: it shows the refusals
+  (a drafter on the same vocabulary, a packed embedding, a file a server holds open, a new folder that is not
+  empty) and what would be left stale, before anything is generated or written. Starting an in-place
+  adjustment asks first, naming the files that will be rewritten and saying that Undo restores them.
 
 **Data** is one file or several, of the kinds `train` takes (plain text, `{"text"}` or `{"prompt",
 "completion"}` JSONL): use what the model will be trained on. The run is named after the model and the data
@@ -383,8 +390,12 @@ spot is the size where the work to read or write a byte of text is least for thi
 tokens could not be learned, or the embedding would take too much of the model, first. **Split** is *Modern*,
 *Whitespace*, *None* or a custom regular expression. **Extra splitters**, **System tokens** and **User tokens**
 follow. Everything else is under **Advanced**: the smallest and largest size, the longest token at each level,
-the digit group, hard splitters (empty means none, `--no-hard-splitters`), the least count, support, the
-largest embedding share, training tokens and epochs, patience, the normaliser, reserved slots, a table of
+the digit group, hard splitters (empty means none, `--no-hard-splitters`), the least count, support (a count,
+with k, M or G as the CLI takes them: `2k`, `1.5M`), the largest embedding share, training tokens and epochs
+(a decimal, `2.5`), patience, the normaliser, reserved slots, how a new token's row starts when the tokenizer
+goes into a trained model (`--init`: the mean, first or last of its pieces' rows, or random), keeping removed
+tokens' rows (`--keep-removed`), detaching a drafter that reads the same vocabulary instead of refusing
+(`--drop-dependents`), a table of
 **Stages** (say characters to 1,000, subwords to 8,000 with 8-byte tokens, then words to the sweet spot),
 extra arguments, and the command line. Without a model chosen, Advanced also takes the model the estimates
 are for: the hidden size with the other weights (`--body-params`) or the number of layers (`--layers`), an
@@ -450,24 +461,47 @@ slots) cannot be changed live.
 | **Snapshot** | Writes `tokenizer.json` for the current size and carries on. |
 | **Stop now** | Ends the process at once, after asking, without writing the tokenizer. The saved merges stay, and **Resume** continues from them. |
 
-When a **new tokenizer** finishes, **Put it in the model** writes it into the model chosen
-(`tokenizer apply --fresh --in-place`: the embedding and head are made the new size and initialised as
-`create-model` does). **Start pre-training…** opens the Train page with that model and data filled in.
+When a **new tokenizer** finishes:
 
-When an **adjustment** finishes, the page reads `tokenizer-change.json` from the changed model. It shows the
-tokens kept, new and dropped, the tokens a byte of the data takes before and after, and the share of the
-data's tokens the change touched. Then it lists the re-training that calls for, each stage with a button that
-opens the Train page set up for it:
+- **Check first** runs `tokenizer apply <model> --tokenizer <run> --in-place --fresh --dry-run --json` and
+  shows the report, or why amql-cli would refuse. Nothing is written.
+- **Put it in the model** asks first, naming what is rewritten: the embedding (and an untied head's)
+  segment, `index.json`, `system_graph.json`, `config.json`, `generation_config.json` and the tokenizer
+  files. Every file replaced is kept in `tokenizer-undo/`. Then it runs the same command without
+  `--dry-run`: the embedding and head are made the new size and initialised as `create-model` does. The
+  report it prints is shown, with anything left stale and the pre-training amql-cli recommends. If the
+  tokenizer went in with `generate --apply`, the page reads the same report from the model.
+- **Start pre-training…** opens the Train page with the report's own stage 3 arguments (its learning rate,
+  run folder and data).
+- **Undo** puts the model back.
+
+When an **adjustment** finishes, the page reads `tokenizer-change.json` from the changed model, by the field
+names amql-cli writes. It shows:
+
+- the old and new sizes, the tokens kept, new, dropped and moved;
+- any new system tokens, the tokens a byte of the data takes before and after, and the share of the data's
+  tokens that are new;
+- what no longer matches the model and was left as it was (`stale`: caches, GPU-format copies, adapters),
+  and any component detached by `--drop-dependents`.
+
+Then it lists the re-training the report recommends, one row a stage with amql-cli's reason (`why`), its
+command, and a button that opens the Train page filled from the stage's own `args`. So what runs is what
+amql-cli recommended: the run folder, learning rate, warm-up, `--train-rows new` and `--train-only`
+patterns, as given. The rule below is used only for a report without recommendations, and a fresh model
+gets stage 3 alone:
 
 | Stage | When | What it trains |
 |---|---|---|
-| 1 | Always | Only the new tokens' rows of the embedding and head (`--train-rows new`), one epoch. |
-| 2 | More than 5% of the data's tokens touched | The whole embedding and head (`--train-only embedding --train-only output_head`). |
-| 3 | More than 25% touched, or the level or split changed | Everything. |
+| 1 | Any new token | Only the new tokens' rows of the embedding and head (`--train-rows new`, `--lr 1e-3`, no warm-up). |
+| 2 | More than 5% of the data's tokens are new | The whole embedding and head (`--train-only` the model's own head objects, `--lr 1e-4`). |
+| 3 | More than 25% are new, or the level or split changed | Everything (`--lr 1e-5`). |
 
-The Train page has **Rows to train** (`--train-rows`) for stage 1. Its *Train only* and *Keep fixed* boxes
-take several patterns, separated by commas, and each pattern is passed as its own option. **Undo** runs
-`tokenizer apply --restore` when the model was changed in place.
+The Train page's *Train only* and *Keep fixed* boxes take several patterns, separated by commas, and each
+pattern is passed as its own option. **Undo** runs `tokenizer apply --restore <undo>` when the model was
+changed in place.
+
+A training run writes its result into the model, so once a stage has run, the restore is refused so that
+the training is not lost. The page then says why and asks before running it again with `--force`.
 
 **Runs** lists the tokenizer runs in the runs folder: running, paused, finished, failed or interrupted.
 **Show** puts a run's curve back on screen. **Follow** shows one another process is running, so a run started
@@ -479,10 +513,16 @@ files. `tokenizer status` cannot tell a run that is going from one that was inte
 that itself, from whether the log is still being written.
 
 The Tools page has `tokenizer generate`, `estimate`, `status`, `inspect`, `apply`, `adapt` and `diff` as
-forms, with the system-token options, `--no-hard-splitters`, `--layers` and `--context`. `create-model` takes
-`--tokenizer`. `apply`, `adapt`, `diff`, `generate --apply`, `create-model --tokenizer` and
-`train --train-rows` are being built; until they are in the CLI, the buttons that use them say what
-amql-cli answers.
+forms, with every option the CLI has:
+
+- `generate`: the system-token options, `--no-hard-splitters`, `--layers`, `--context` and `--apply`.
+- `apply`: `--fresh`, `--in-place` or `--out`, `--init`, `--keep-removed`, `--drop-dependents`, `--data`,
+  `--dry-run`, `--json`, and `--restore` with `--force`.
+- `adapt`: `--grow`, `--shrink` or `--vocab`, `--level`, `--stage`, `--pin`, `--ban`, the system tokens,
+  `--retrain`, and the same re-map options as `apply`.
+- `diff`: `--data`, `--top` and `--json`.
+
+`create-model` takes `--tokenizer`.
 
 ## Tools
 

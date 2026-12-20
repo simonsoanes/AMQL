@@ -657,10 +657,23 @@ and the command line the page will run.
   embedding-share limits, Pause / Continue, **Stop here**, **Stop at the best so far**, **Roll back to…**
   (click a point on the chart), **Ban token** / **Pin token**, **Snapshot**.
 
-**When it finishes**: for a new tokenizer, **Put it in the model** (`apply --fresh`) and **Start
-pre-training…** (opens the Train page with the model and data filled in). For an adjustment: the change
-report (kept / new / dropped, tokens per byte before and after, affected share), the recommended
-re-training with a button per stage that starts it on the Train page, and **Undo** (`apply --restore`).
+**Before it changes a model**: **Check first** runs `apply … --dry-run --json` and shows the refusals, or
+what would be left stale, with nothing written. For an adjustment it runs on the model's own tokenizer before
+the run starts. The page asks before **Put it in the model** or an in-place adjustment, naming the files
+rewritten and saying that Undo restores them. Adjust mode says in words when the model has no
+`tokenizer_spec.json`, and passes `--level` only when it differs from the model's. Advanced holds `--init`,
+`--keep-removed` and `--drop-dependents`.
+
+**When it finishes**:
+
+- For a new tokenizer: **Put it in the model** (`apply --in-place --fresh --json`), its report, **Start
+  pre-training…** (the Train page filled from the report's stage 3 `args`) and **Undo**.
+- For an adjustment: the change report (kept / new / dropped / moved, new system tokens, tokens per byte
+  before and after, the share of new tokens, `stale`, `dropped_dependents`) and a row per `recommended`
+  entry with its `why`, its command and a button that fills the Train page from its `args`. The threshold
+  rule is only for a report without them.
+- **Undo** (`apply --restore <undo>`). When training has written to the model since, the page says why the
+  restore was refused and asks before `--force`.
 
 **Runs** lists tokenizer runs in the runs folder with their state, as the Train page does. `tokenizer …`
 commands are also forms on the Tools page.
