@@ -32,6 +32,8 @@ public static class ModelToContainer
     {
         string modelName = modelId ?? Path.GetFileName(modelDir.TrimEnd('\\', '/'));
         string configPath = Path.Combine(modelDir, "config.json");
+        if (ImagePipelineImport.Matches(modelDir))
+            return ImagePipelineImport.Encode(modelDir, containerOut, modelName, options);
         // A config the generic reader does not judge has its own adapter, which
         // reads its keys and describes its stack with the generic surfaces.
         bool adapted = ConfigAdapters.Reads(configPath);

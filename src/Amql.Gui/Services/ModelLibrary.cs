@@ -13,6 +13,7 @@ public enum ModelKind
     Diffusion,
     Transcription,
     Speech,
+    ImageGeneration,
     Unservable,
 }
 
@@ -40,6 +41,7 @@ public sealed class ModelEntry
         ModelKind.Diffusion => "Diffusion",
         ModelKind.Transcription => "Transcription",
         ModelKind.Speech => "Speech",
+        ModelKind.ImageGeneration => "Image generation",
         _ => "Not servable",
     };
 
@@ -145,6 +147,11 @@ public static class ModelLibrary
         try
         {
             using var container = Vindex3Container.Open(path);
+            if (container.Graph?.Image != null)
+            {
+                return new ModelEntry { Path = path, Name = name, Kind = ModelKind.ImageGeneration,
+                    SizeBytes = size, StoredFormat = stored, Inputs = ["text"] };
+            }
             var component = container.Graph?.Components.FirstOrDefault(c => c.Role == ComponentRole.PrimaryText);
             if (component is null)
             {

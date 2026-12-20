@@ -151,7 +151,7 @@ public partial class PlaygroundPage : UserControl
             // A model that does not chat is tried from the API tab, or the speech tab if it hears or speaks.
             if (!IsChat(id) && Tabs.SelectedIndex == 0)
             {
-                Tabs.SelectedIndex = Hears(id) || Speaks(id) ? 2 : 1;
+                Tabs.SelectedIndex = GeneratesImages(id) ? 3 : Hears(id) || Speaks(id) ? 2 : 1;
             }
             FillExample();
         }
@@ -430,7 +430,8 @@ public partial class PlaygroundPage : UserControl
         {
             // Pick the endpoint the selected model serves.
             var caps = _models.FirstOrDefault(m => m.Id == model).Capabilities ?? Array.Empty<string>();
-            path = caps.Any(c => c.Contains("embed")) ? "/v1/embeddings"
+            path = GeneratesImages(model) ? "/v1/images/generations"
+                : caps.Any(c => c.Contains("embed")) ? "/v1/embeddings"
                 : caps.Any(c => c.Contains("classif")) ? "/v1/classify"
                 : caps.Any(c => c.Contains("decision")) ? "/v1/decisions"
                 : "/v1/chat/completions";
@@ -439,6 +440,7 @@ public partial class PlaygroundPage : UserControl
         }
         JsonObject body = path switch
         {
+            "/v1/images/generations" => new() { ["model"] = model, ["prompt"] = "A lighthouse at sunset", ["size"] = "1024x1024" },
             "/v1/embeddings" => new() { ["model"] = model, ["input"] = new JsonArray("The quick brown fox", "A fast auburn fox") },
             "/v1/classify" => new() { ["model"] = model, ["input"] = "The service was excellent." },
             "/v1/decisions" => new()

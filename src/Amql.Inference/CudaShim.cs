@@ -409,17 +409,21 @@ public static class CudaShim
     /// </summary>
     public static IntPtr UploadNvfp4(ScaledMatrix weight)
     {
-        if (!Enabled || _deviceFailed || !weight.IsNvfp4)
-        {
+        if (!Enabled || _deviceFailed || !weight.IsNvfp4) return IntPtr.Zero;
+        return UploadNvfp4(weight.Elements, weight.Nvfp4ScaleBytes(), weight.Rows, weight.Cols);
+    }
+
+    // Already packed VINDEX3 matrices can keep the stored E4M3 scale bytes.
+    internal static IntPtr UploadNvfp4(byte[] elements, byte[] scales, int rows, int cols)
+    {
+        if (!Enabled || _deviceFailed || rows <= 0 || cols <= 0 || cols % 16 != 0 ||
+            elements.LongLength != (long)rows * cols / 2 || scales.LongLength != (long)rows * cols / 16)
             return IntPtr.Zero;
-        }
         try
         {
-            if (amql_cuda_nvfp4_upload(weight.Elements, weight.Nvfp4ScaleBytes(), weight.Rows, weight.Cols, out var device) != 0)
-            {
+            if (amql_cuda_nvfp4_upload(elements, scales, rows, cols, out var device) != 0)
                 return IntPtr.Zero;
-            }
-            Interlocked.Add(ref _nvfp4Bytes, Nvfp4DeviceBytes(weight.Rows, weight.Cols));
+            Interlocked.Add(ref _nvfp4Bytes, Nvfp4DeviceBytes(rows, cols));
             return device;
         }
         catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)

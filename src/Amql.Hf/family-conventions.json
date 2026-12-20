@@ -33,7 +33,12 @@
     "                      and '$key' a config value; {for: v, in: a stem with {v}, with: {name: a list or '$key'},",
     "                      steps: [...]} repeats over the indices the checkpoint has; 'depthwise' groups and",
     "                      'kernel_minus_stride' trims are read from the weight's shape; {len:key+n} is the length of",
-    "                      the config's list 'key' plus n."
+    "                      the config's list 'key' plus n.",
+    "  image_generation    keyed by an image pipeline's denoiser _class_name: the facts its checkpoint leaves unstated.",
+    "                      kind: the denoiser block structure; prompt_template ({prompt} is the user's text) and",
+    "                      drop_prefix (leading text whose tokens are not conditioning); condition_before_final_norm;",
+    "                      text_norm_weight_offset; time_features, time_scale, time_cos_first; modulation_reads_zero_time;",
+    "                      gate_tanh; rope_theta, rope_frame_after_text, rope_centred."
   ],
   "qwen3_tts": {
     "speech_generation": {
@@ -277,5 +282,14 @@
         "en": "English", "fil": "Filipino", "fi": "Finnish", "fr": "French", "de": "German", "el": "Greek", "hi": "Hindi",
         "hu": "Hungarian", "id": "Indonesian", "it": "Italian", "ja": "Japanese", "ko": "Korean", "mk": "Macedonian",
         "ms": "Malay", "fa": "Persian", "pl": "Polish", "pt": "Portuguese", "ro": "Romanian", "ru": "Russian",
-        "es": "Spanish", "sv": "Swedish", "th": "Thai", "tr": "Turkish", "vi": "Vietnamese" } } } }
+        "es": "Spanish", "sv": "Swedish", "th": "Thai", "tr": "Turkish", "vi": "Vietnamese" } } } },
+  "QwenImage21Transformer2DModel": { "image_generation": {
+    "kind": "joint_modulated",
+    "prompt_template": "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n",
+    "drop_prefix": "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n",
+    "condition_before_final_norm": true,
+    "text_norm_weight_offset": 1,
+    "time_features": 256, "time_scale": 1000, "time_cos_first": true,
+    "modulation_reads_zero_time": true, "gate_tanh": true,
+    "rope_theta": 10000, "rope_frame_after_text": true, "rope_centred": true } }
 }

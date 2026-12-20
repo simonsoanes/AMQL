@@ -28,6 +28,7 @@ public enum Capability
 
     /// <summary>Audio in chat: the model hears clips itself (an audio encoder on its chat path).</summary>
     Hearing = 128,
+    ImageGeneration = 256,
 }
 
 /// <summary>

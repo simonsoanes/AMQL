@@ -64,6 +64,7 @@ internal static class SelfUpdate
 
     /// <summary>Whether a path is an inference request the drain counts and waits on.</summary>
     public static bool IsInferencePath(string path) =>
+        path.StartsWith("/v1/images/", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith("/v1/chat/", StringComparison.Ordinal) ||
         path.StartsWith("/v1/responses", StringComparison.Ordinal) ||
         path.StartsWith("/v1/decisions", StringComparison.Ordinal) ||

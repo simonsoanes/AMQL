@@ -283,6 +283,7 @@ internal static partial class Program
                 "generate" or "bench" when TensorParallelRequested(args) => WithTensorParallel(args),
                 "generate" => Generate(args[1..]),
                 "transcribe" => Transcribe(args[1..]),
+                "image" => ImageCommand(args[1..]),
                 "speak" => Speak(args[1..]),
                 "bench" => Bench(args[1..]),
                 "tp-worker" => TpWorker(args[1..]),
@@ -600,6 +601,21 @@ internal static partial class Program
             Console.Error.WriteLine("integrity verification FAILED — the container diverges from its index");
             CliProgress.Result(new { integrity = false, failed = report.Checks.Count(c => !c.Ok), checks = report.Checks.Count });
             return ExitNegativeResult; // a real answer: the container is diverged
+        }
+
+        if (container.Graph?.Image != null)
+        {
+            Console.WriteLine("runtime readiness:");
+            try
+            {
+                using var model = NativeImageModel.Load(containerDir);
+                Console.WriteLine($"  [served] native image generation ({model.Quantization})");
+            }
+            catch (ImageException e)
+            {
+                Console.WriteLine($"  [refused] {e.Message}");
+            }
+            return 0;
         }
 
         // Operand resolution on real weights: tensor tables, shapes, stored
@@ -3292,6 +3308,9 @@ internal static partial class Program
               amql-cli --version | -V
 
             Commands:
+              amql-cli image --prompt <text> [--container DIR | --server http://127.0.0.1:8000] [--api-key KEY]
+                             [--model ID] [--size 1024x1024] [--seed N] [--out image.png]
+                             Generate one PNG locally or on the server. The output file must be new.
               amql-cli encode <model-dir | hf-url | owner/name> --out <container-dir> [--no-vision] [--architecture <definition.json>]   map + materialise
                               [--dtype Q4_0|Q8_0|FP4|BF16|FP32]   single-encoding slim import
                               [--revision main] [--download-dir <dir>] [--all-files]

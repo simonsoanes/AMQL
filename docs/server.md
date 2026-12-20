@@ -2195,3 +2195,124 @@ Not yet checked on a GPU: that unloading a model on a CUDA build returns its dev
 server with `--model` on a container the GPU engine runs, note the device's used memory (`nvidia-smi
 --query-gpu=memory.used --format=csv`), `POST /v1/models/{id}/unload`, and read it again; then load and unload a
 few times and see that it does not grow.
+
+## Image generation
+
+AMQL imports a local Diffusers pipeline through `amql-cli encode`. It keeps the
+text conditioner, denoiser and autoencoder in separate VINDEX3 objects. The
+graph records the source configs, scheduler and pipeline manifest, including
+explicit `sample_sigmas`. No external worker is used.
+
+### Running a joint flow model
+
+The native text-to-image executor supports the architecture used by
+[Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo).
+It uses the tokenizer, pre-final-norm text conditioning, causal prefix and
+bidirectional image attention, spatial rotary coordinates, shared timestep
+modulation, flow Euler sampling and residual VAE decoder. It returns RGB PNGs.
+Image editing, transparent output and other pipeline architectures are outside
+this executor. Importing the graph alone does not imply execution support.
+
+From a local snapshot with `model_index.json`, run the following commands
+using the Release build. The first two commands need new output directories.
+The source, unquantized container and NVFP4 copy together take about 75 GB
+for this checkpoint, plus conversion scratch space. Use the packed container
+for verification, inference and serving.
+
+```powershell
+amql-cli encode ./checkpoint --out ./image-source
+amql-cli --gpu quantise ./image-source --format nvfp4 --rounding search --out ./image-nvfp4
+amql-cli verify ./image-nvfp4
+amql-cli --gpu image --container ./image-nvfp4 --prompt "A red teapot on a blue table" --size 512x512 --seed 7 --out local.png
+amql-server --image-model art=./image-nvfp4
+```
+
+NVFP4 scale search uses the GPU without text calibration. Nearest rounding
+also works. Eligible matrix weights use the requested packing. Convolutions
+and normalization parameters retain their source storage. The CUDA path
+uploads NVFP4 elements and block scales directly and runs the VAE convolutions
+through dense GEMM. A loaded image model can reuse uploaded projections,
+normalization vectors and bias metadata across requests. The cache is
+per component and model. It retains weights only with more than 4 GiB
+and 25% of device memory free, and drops idle sets under pressure.
+Dispose the model when done. A fresh CLI process starts with an empty cache.
+CPU execution is a reference fallback and can be very slow. Start at 512×512
+to check the installation. Large images need significantly more time and
+host RAM. CUDA tiles long attention sequences, including those above 11,000
+tokens. Attention work still grows quadratically with the sequence length.
+Set `AMQL_IMAGE_PROFILE=1` to log conditioning, flow steps and decoding.
+`AMQL_IMAGE_REFERENCE=1` disables the specialized device paths for debugging.
+
+The server accepts one image model alongside other containers. The default ID
+for `--image-model` is `image`. A local `--model` or Studio server config entry
+also recognizes the graph. Select the already quantized container in Studio.
+The image path uses the stored weights directly and does not apply the text
+model server's automatic GPTQ conversion. `GET /v1/models` reports
+`output_type=image`, `quantization` and the `images.generations` capability.
+In Playground select the model and open Images to generate, preview and
+save a PNG. Clients can also run the following command.
+
+```powershell
+amql-cli image --model art --prompt "A red teapot on a blue table" --size 512x512 --seed 7 --out served.png
+```
+
+`POST /v1/images/generations` accepts the following JSON.
+
+```json
+{"model":"art","prompt":"A red teapot on a blue table","size":"512x512","seed":7,"n":1,"response_format":"b64_json"}
+```
+
+Only prompt is required (up to 16384 characters, with a 2048-token limit
+including the joint model's prompt template). Size defaults to 1024x1024.
+Use multiples of 32 up to 4096 per side for the Turbo checkpoint. The
+response contains a Unix timestamp in `created` and one base64 PNG in
+`data[0].b64_json`. Speech keeps urgent device access ahead of chat. One
+image job at a time starts after foreground inference drains, including
+open realtime sessions. Image jobs support cancellation and release the
+shared device gate between GPU operations for new foreground requests.
+Foreground inference suspends image residency and evicts idle weights.
+An active phase yields at a projection, transformer block or convolution
+boundary, releases its weights and waits for all foreground leases to end.
+The image resumes from its current activations.
+
+### Native image checkpoint contract
+
+Import reads `model_index.json`, the tokenizer, the scheduler config and
+the configs and safetensors shards for `text_encoder`, `transformer` and
+`vae`. The manifest supplies descending `sample_sigmas` starting at 1.
+AMQL appends a final zero if needed. The native sampler uses deterministic
+FlowMatch Euler steps with shift 1 and no dynamic shifting.
+
+The VINDEX3 image plan stores tensor roles, geometry and the conventions
+used to interpret the checkpoint. A denoiser class selects an
+`image_generation` entry in `family-conventions.json`. The entry supplies
+the executor kind, prompt and prefix handling, time embedding, modulation
+and rotary conventions. Use `AMQL_CONVENTIONS` to supply additional entries.
+Unknown families can be archived without a plan. Generation requires a
+supported plan. Older containers without one are judged on load.
+
+The `joint_modulated` contract covers a causal text encoder with grouped
+query attention, RMS normalization and gated SiLU feed-forward layers.
+A joint transformer reads text followed by unpatched latent tokens.
+Text attention is causal and image queries see the entire sequence.
+The transformer uses three rotary axes and eight modulation chunks.
+The decoder uses two middle residual blocks surrounding attention,
+followed by residual stages and spatial upsampling. It emits RGB or RGBA
+and AMQL returns RGB. A different operator graph needs an executor that
+implements its semantics.
+
+Set `AMQL_IMAGE_ROLES` to a JSON file shaped like
+[image-roles.json](../src/Amql.Hf/image-roles.json) to add tensor spellings.
+Each role takes an ordered list of stems. Overrides take precedence.
+`{p}` denotes the conditioner prefix. Use `{i}` once per layer or stage
+and `{j}` once per residual block. For example, a conditioner layer prefix
+`{p}levels.{i}.` and a `conditioner_layer.q` spelling `attention.query`
+select `levels.0.attention.query.weight` under the detected prefix.
+The standard text role judge handles unspecified conditioner suffixes.
+
+For supported families, import checks contiguous indices, declared counts,
+matrix and convolution dimensions, and decoder geometry. Loading checks
+the saved plan against the container again before generation. Quantization
+preserves logical shapes. Use `--embedding` to include the token table.
+Image pipelines use scale search with GPU support or nearest rounding
+without it when the default text calibration mode is requested.

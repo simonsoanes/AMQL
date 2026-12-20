@@ -23,6 +23,9 @@ public enum ComponentRole
     /// <summary>A speech generator's decoder over codec codes that sits beside the primary text model
     /// and reads its words (and, for heard or seen rows, its hidden state) as it speaks them.</summary>
     SpeechDecoder,
+    TextConditioner,
+    ImageDenoiser,
+    ImageAutoencoder,
 }
 
 /// <summary>The architectural vocabulary of logical objects. Identity is
@@ -40,6 +43,8 @@ public enum ObjectKind
     ExpertBank,
     EncoderStack,
     ClassifierHead,
+    Denoiser,
+    Autoencoder,
 }
 
 /// <summary>Fidelity of a materialisation: canonical or approximate
@@ -101,6 +106,9 @@ public sealed class SystemGraph
     public required int Schema { get; init; }
     public required List<Component> Components { get; init; }
     public required List<LogicalObject> Objects { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImagePipeline? Image { get; init; }
+
     public required List<HiddenStateEdge> Edges { get; init; }
 
     public Component Component(string id) =>

@@ -39,6 +39,8 @@ public sealed class ApiException : Exception
 public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens = 1024, bool Think = false,
     float? Temperature = null, float? TopP = null, int? TopK = null)
 {
+    public IImageBackend? Images { get; init; }
+
     /// <summary>Thinking tokens after which a reply's block is closed, for models and
     /// requests that do not say (<c>--thinking-budget</c>; 0: never).</summary>
     public int ThinkingBudget { get; init; }
@@ -180,6 +182,12 @@ public static partial class ServerApp
         builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 256L << 20);
         var app = builder.Build();
 
+        var imageQueue = new ImageQueue();
+        var images = settings.Images;
+        var nativeImages = images as NativeImageBackend;
+        if (nativeImages != null) app.Lifetime.ApplicationStopped.Register(nativeImages.Dispose);
+        bool AdvertiseImages() => images != null && models.Find(images.Id) == null;
+
         // One line per request, whatever its path: a client calling the wrong URL shows up here.
         app.Use(async (ctx, next) =>
         {
@@ -255,6 +263,9 @@ public static partial class ServerApp
                 };
             }
             bool inference = SelfUpdate.IsInferencePath(path);
+            using var foreground = images != null && inference && !ctx.Request.Path.StartsWithSegments("/v1/images")
+                ? imageQueue.Foreground() : null;
+            using var residency = foreground != null ? nativeImages?.SuspendResidency() : null;
             if (inference)
             {
                 SelfUpdate.EnterInference();
@@ -278,7 +289,7 @@ public static partial class ServerApp
             ["build"] = SelfUpdate.Build,
             ["started"] = SelfUpdate.Started,
             ["draining"] = SelfUpdate.IsDraining,
-            ["models"] = new JsonArray(models.Models.Select(m => (JsonNode?)m.Id).ToArray()),
+            ["models"] = new JsonArray(models.Models.Select(m => (JsonNode?)m.Id).Concat(AdvertiseImages() ? [JsonValue.Create(images!.Id)] : []).ToArray()),
         }, Json));
 
         // What the server is doing, for a monitor: in-flight and recent requests, per-model totals.
@@ -287,11 +298,14 @@ public static partial class ServerApp
         app.MapGet("/v1/models", () => Results.Json(new JsonObject
         {
             ["object"] = "list",
-            ["data"] = new JsonArray(models.Models.Select(m => (JsonNode?)ModelJson(m, settings)).ToArray()),
+            ["data"] = new JsonArray(models.Models.Select(m => (JsonNode?)ModelJson(m, settings)).Concat(AdvertiseImages() ? [ImageJson(images!)] : []).ToArray()),
         }, Json));
         app.MapGet("/v1/models/{id}", (string id) => models.Find(id) is { } model
             ? Results.Json(ModelJson(model, settings), Json)
+            : images?.Id == id ? Results.Json(ImageJson(images), Json)
             : throw ModelRegistry.NotFound(id));
+        app.MapPost("/v1/images/generations", (Delegate)((HttpContext ctx) =>
+            GenerateImage(ctx, AdvertiseImages() ? images : null, imageQueue)));
         ManagementRoutes.Map(app, models, settings, m => ModelJson(m, settings));
         ProvisioningRoutes.Map(app, models, settings);
         ModelStoreRoutes.Map(app, models, settings);
@@ -528,6 +542,7 @@ public static partial class ServerApp
         {
             yield return "transcription";
         }
+        if (c.HasFlag(Capability.ImageGeneration)) yield return "images.generations";
         if (c.HasFlag(Capability.Speech))
         {
             yield return "speech";

@@ -18,6 +18,10 @@ public static partial class ArchMapper
     public sealed record EncodeOptions
     {
         public bool IncludeVision { get; init; } = true;
+
+        /// <summary>Optional per-import equivalents of AMQL_IMAGE_ROLES and AMQL_CONVENTIONS.</summary>
+        public JsonElement? ImageRoles { get; init; }
+        public JsonElement? ImageConventions { get; init; }
         public bool IncludeMtp { get; init; } = true;
 
         /// <summary>A definition of what the checkpoint leaves unstated (<c>amql-cli bootstrap</c>).

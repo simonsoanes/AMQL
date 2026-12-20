@@ -193,7 +193,8 @@ public static class HfDownloader
 
         var (commit, files) = await ListFilesAsync(http, model, token, cancel);
         var wanted = files.Where(f => allFiles || Wanted(f.Path, files.Select(x => x.Path).ToList())).ToList();
-        if (!wanted.Any(f => f.Path.Equals("config.json", StringComparison.OrdinalIgnoreCase)))
+        if (!wanted.Any(f => f.Path.Equals("config.json", StringComparison.OrdinalIgnoreCase) ||
+            f.Path.Equals("model_index.json", StringComparison.OrdinalIgnoreCase)))
         {
             log?.Invoke($"warning: {model} has no config.json at its root; it may not be a transformers checkpoint");
         }

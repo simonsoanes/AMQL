@@ -150,6 +150,19 @@ public static class QuantiseContainer
 
     public static QuantiseReport Transform(string containerDir, string outDir, QuantiseOptions options)
     {
+        if (options.Rounding == Fp4Rounding.Gptq)
+        {
+            // GPTQ calibrates on text run through a text stack; an image pipeline's weights have no such
+            // run, so the default rounding becomes the per-block scale search, or nearest without a GPU.
+            using var source = Vindex3Container.Open(containerDir);
+            if (source.Graph?.Image != null)
+            {
+                var rounding = Amql.Inference.CudaShim.Enabled ? Fp4Rounding.ScaleSearch : Fp4Rounding.Nearest;
+                Console.Error.WriteLine($"image pipeline: GPTQ needs a text calibration run; rounding with " +
+                    (rounding == Fp4Rounding.ScaleSearch ? "scale search" : "nearest (no GPU for scale search)") + " instead");
+                options = options with { Rounding = rounding };
+            }
+        }
         if (options.Rounding == Fp4Rounding.Gptq && string.IsNullOrWhiteSpace(options.CalibrationText) && options.CalibrationIds is null)
         {
             options = options with { CalibrationText = QuantiseOptions.DefaultCalibration };
@@ -208,7 +221,12 @@ public static class QuantiseContainer
         var format = options.Format;
         var cancel = options.Cancel;
         using var container = Vindex3Container.Open(containerDir);
-        var projections = Projections(container);
+        bool image = container.Graph?.Image != null;
+        // The conditioner's token table is read a row at a time, not multiplied: it stays as stored
+        // unless embeddings were asked for, as a text model's does.
+        string? imageTable = image && !options.Embedding && container.Graph!.Image!.Plan is { } imagePlan
+            ? imagePlan.Conditioner.Embedding + ".weight" : null;
+        var projections = image ? new Dictionary<string, Reads>() : Projections(container);
         var normOffsets = options.Scale.Count > 0 ? NormOffsets(container) : [];
         using var reuse = options.Reuse is null ? null : Vindex3Container.Open(options.Reuse);
         // The model goes on the GPU only when a weight is left to round: a run carried
@@ -237,7 +255,8 @@ public static class QuantiseContainer
 
             var index = JsonNode.Parse(File.ReadAllText(Path.Combine(container.Root, "index.json")))!.AsObject();
             var reps = index["representations"]!.AsObject();
-            var objects = options.Embedding ? [.. Objects, .. Tables] : Objects;
+            string[] objects = image ? [ImagePipeline.Text, ImagePipeline.Flow, ImagePipeline.Codec]
+                : options.Embedding ? [.. Objects, .. Tables] : Objects;
             int quantised = 0, kept = 0, thin = 0, carried = 0, restored = 0, int8 = 0;
             long before = 0, after = 0;
             var notes = new List<string>();
@@ -282,7 +301,8 @@ public static class QuantiseContainer
                 {
                     var dtype = DtypeExtensions.FromLabel(t.Dtype);
                     segBefore += t.Len;
-                    bool keep = options.Keep?.IsMatch(t.Name) == true;
+                    bool keep = options.Keep?.IsMatch(t.Name) == true ||
+                                (imageTable != null && entry.Object == ImagePipeline.Text && t.Name == imageTable);
                     if (!keep && options.Int8Dense && entry.Object == "target.decoder_stack" &&
                         Quantisable(entry.Object, t, dtype, segment, projections, out var denseReads) && denseReads.Expert < 0)
                     {
@@ -645,7 +665,9 @@ public static class QuantiseContainer
         Dictionary<string, Reads> projections, out Reads reads)
     {
         reads = new Reads(-1, -1);
-        bool projection = Tables.Contains(objectId) ? t.Name == "weight" : objectId == DrafterPlan.Stack
+        bool projection = objectId is ImagePipeline.Text or ImagePipeline.Flow or ImagePipeline.Codec
+            ? t.Name.EndsWith(".weight", StringComparison.Ordinal)
+            : Tables.Contains(objectId) ? t.Name == "weight" : objectId == DrafterPlan.Stack
             ? Attach.DrafterMatrix(t.Name) : objectId == "mtp.stack"
             ? t.Name == "fc.weight" || (t.Name.StartsWith("layers.", StringComparison.Ordinal) &&
                                         (t.Name.Contains("_proj.", StringComparison.Ordinal)))

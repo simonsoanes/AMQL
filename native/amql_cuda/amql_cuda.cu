@@ -3428,3 +3428,6 @@ AMQL_EXPORT int amql_nomic_forward(
     if (cudaStreamSynchronize(stream) != cudaSuccess) return -11;
     return 0;
 }
+
+#include "amql_image.cuh"
+#include "amql_image_decoder.cuh"

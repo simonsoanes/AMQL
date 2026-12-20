@@ -1,0 +1,56 @@
+{
+  "_comment": [
+    "Tensor spellings for the networks of an image pipeline, by role. Import judges each role from the first",
+    "spelling whose tensors the checkpoint holds and stores the resolved names in the container's image plan;",
+    "the executors read only that plan. {i} is a layer or stage index, {j} a resnet index within a stage.",
+    "A sub-role (resnet_*, attention_*) is appended to the stem of the resnet or attention it belongs to.",
+    "Set AMQL_IMAGE_ROLES to a JSON file of the same shape to add spellings without rebuilding: its lists are",
+    "tried before these. conditioner_layer maps text roles (q, ffn_gate, etc.) to suffixes after layers."
+  ],
+  "conditioner": {
+    "embedding": [ "{p}embed_tokens", "{p}tok_embeddings", "{p}wte" ],
+    "layers": [ "{p}layers.{i}.", "{p}h.{i}.", "{p}blocks.{i}." ],
+    "final_norm": [ "{p}norm", "{p}final_layernorm", "{p}ln_f" ]
+  },
+  "denoiser": {
+    "image_in": [ "img_in", "x_embedder", "patch_embed.proj" ],
+    "out": [ "proj_out" ],
+    "text_norm": [ "txt_in.text_norm", "txt_norm", "context_norm" ],
+    "text_in": [ "txt_in.in_layer", "txt_in", "context_embedder" ],
+    "text_out": [ "txt_in.out_layer" ],
+    "time_in": [ "time_text_embed.timestep_embedder.linear_1", "t_embedder.mlp.0", "time_embed.linear_1" ],
+    "time_out": [ "time_text_embed.timestep_embedder.linear_2", "t_embedder.mlp.2", "time_embed.linear_2" ],
+    "modulation": [ "modulation.1", "modulation.linear", "adaln_modulation.1" ],
+    "out_modulation": [ "norm_out.linear", "final_layer.adaLN_modulation.1" ]
+  },
+  "denoiser_block": {
+    "q": [ "transformer_blocks.{i}.attn.to_q", "blocks.{i}.attn.to_q", "blocks.{i}.attn.q" ],
+    "k": [ "transformer_blocks.{i}.attn.to_k", "blocks.{i}.attn.to_k", "blocks.{i}.attn.k" ],
+    "v": [ "transformer_blocks.{i}.attn.to_v", "blocks.{i}.attn.to_v", "blocks.{i}.attn.v" ],
+    "o": [ "transformer_blocks.{i}.attn.to_out.0", "blocks.{i}.attn.to_out.0", "blocks.{i}.attn.proj" ],
+    "q_norm": [ "transformer_blocks.{i}.attn.norm_q", "blocks.{i}.attn.norm_q", "blocks.{i}.attn.q_norm" ],
+    "k_norm": [ "transformer_blocks.{i}.attn.norm_k", "blocks.{i}.attn.norm_k", "blocks.{i}.attn.k_norm" ],
+    "ffn_gate": [ "transformer_blocks.{i}.img_mlp.gate_layer", "transformer_blocks.{i}.ff.gate_proj", "blocks.{i}.mlp.gate_proj" ],
+    "ffn_up": [ "transformer_blocks.{i}.img_mlp.proj", "transformer_blocks.{i}.ff.up_proj", "blocks.{i}.mlp.up_proj" ],
+    "ffn_down": [ "transformer_blocks.{i}.img_mlp.out", "transformer_blocks.{i}.ff.down_proj", "blocks.{i}.mlp.down_proj" ]
+  },
+  "decoder": {
+    "post_quant": [ "post_quant_conv" ],
+    "conv_in": [ "decoder.conv_in" ],
+    "mid_resnet": [ "decoder.mid_block.resnets.{j}", "decoder.mid.block_{j}" ],
+    "mid_attention": [ "decoder.mid_block.attentions.0", "decoder.mid.attn_1" ],
+    "stage_resnet": [ "decoder.up_blocks.{i}.resnets.{j}", "decoder.up.{i}.block.{j}" ],
+    "stage_upsample": [ "decoder.up_blocks.{i}.upsampler.resample.1", "decoder.up_blocks.{i}.upsamplers.0.conv" ],
+    "norm_out": [ "decoder.norm_out", "decoder.conv_norm_out" ],
+    "conv_out": [ "decoder.conv_out" ],
+    "resnet_norm1": [ ".norm1" ],
+    "resnet_conv1": [ ".conv1" ],
+    "resnet_norm2": [ ".norm2" ],
+    "resnet_conv2": [ ".conv2" ],
+    "resnet_shortcut": [ ".conv_shortcut", ".nin_shortcut" ],
+    "attention_norm": [ ".norm" ],
+    "attention_qkv": [ ".to_qkv" ],
+    "attention_proj": [ ".proj" ]
+  },
+  "norm_gain": [ "gamma", "weight" ]
+}

@@ -37,6 +37,10 @@ public sealed record FamilyConventions
     public JsonElement? SpeakerEncoder { get; init; }
     public JsonElement? CodecDecoder { get; init; }
 
+    /// <summary>An image pipeline's unstated facts (<c>image_generation</c>), keyed by its denoiser's
+    /// <c>_class_name</c>: read by the image import's planner.</summary>
+    public JsonElement? ImageGeneration { get; init; }
+
     /// <summary>Which of the facts above came from an entry (fact → source).</summary>
     public Dictionary<string, string> Provenance { get; init; } = new(StringComparer.Ordinal);
 
@@ -68,7 +72,7 @@ public sealed record FamilyConventions
         bool sqrtHidden = false, interleaved = false, zeroTail = false, ropeOnFull = true, valueNorm = false, routerNorm = false;
         double? attentionScale = null;
         JsonElement? audioTower = null, speechGeneration = null;
-        JsonElement? speakerEncoder = null, codecDecoder = null;
+        JsonElement? speakerEncoder = null, codecDecoder = null, imageGeneration = null;
         foreach (var fact in entry.EnumerateObject())
         {
             switch (fact.Name)
@@ -125,6 +129,11 @@ public sealed record FamilyConventions
                         codecDecoder = fact.Value.Clone();
                     }
                     break;
+                case "image_generation":
+                    imageGeneration = fact.Value.ValueKind == JsonValueKind.Object
+                        ? fact.Value.Clone()
+                        : throw new ModelConfigException($"{source}: image_generation is not an object");
+                    break;
                 case "audio_tower":
                     audioTower = fact.Value.ValueKind == JsonValueKind.Object
                         ? fact.Value.Clone()
@@ -149,6 +158,7 @@ public sealed record FamilyConventions
             SpeechGeneration = speechGeneration,
             SpeakerEncoder = speakerEncoder,
             CodecDecoder = codecDecoder,
+            ImageGeneration = imageGeneration,
             Provenance = provenance,
         };
     }

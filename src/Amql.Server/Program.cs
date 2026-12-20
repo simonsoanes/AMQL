@@ -86,6 +86,7 @@ var dynamicAdapters = new DynamicAdapterSettings();
 int voteAnswers = 0;
 float voteTemperature = VoteSettings.DefaultTemperature;
 var adapterSpecs = new List<(string? Id, string[] Dirs)>();
+string? imageSpec = null;
 string urls = "http://127.0.0.1:8000";
 // A 4-bit format serves each container's GPTQ copy (Fp4Cache), not weights rounded to nearest as they load.
 string? gpuFormat = Environment.GetEnvironmentVariable("AMQL_GPU_FORMAT")?.Trim().ToLowerInvariant() switch
@@ -136,6 +137,10 @@ for (int i = 0; i < args.Length; i++)
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
     switch (args[i])
     {
+        case "--image-model":
+            if (imageSpec != null) throw new ArgumentException("Only one image model can be loaded.");
+            imageSpec = Next();
+            break;
         case "--model":
         {
             string spec = Next();
@@ -548,6 +553,8 @@ for (int i = 0; i < args.Length; i++)
         }
         case "--help" or "-h":
             Console.WriteLine("""
+                amql-server --image-model [id=]<image-container> [--model [id=]<container-dir>]
+
                 amql-server --model [id=]<container-dir> [--model …] [--urls http://127.0.0.1:8000]
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
@@ -840,7 +847,40 @@ catch (ArgumentException e)
     Console.Error.WriteLine(e.Message);
     return 2;
 }
-if (containers.Count == 0 && clusterListen is null && statePath is null && modelStore is null && provisionServe is null)
+NativeImageBackend? images;
+try
+{
+    // Studio writes the same --config entry for all local VINDEX3 models.
+    // Route image graphs before the text model loader can attempt GPTQ calibration.
+    foreach (var spec in containers.ToArray())
+    {
+        if (!NativeImageBackend.IsImageContainer(spec.Path)) continue;
+        if (imageSpec != null) throw new ArgumentException("Only one image model can be loaded.");
+        // A --config entry carries text-serving settings. The ones that would change what an image
+        // model computes are refused; the rest do not apply to it and are named, not silently dropped.
+        if (spec.Distribution != null || spec.Adapters is { Count: > 0 } || spec.Loras is { Count: > 0 })
+            throw new ArgumentException($"Image model '{spec.Id}': cluster distribution, adapters and LoRAs are not supported for image models.");
+        var ignored = new List<string>();
+        if (spec.Format != null) ignored.Add($"format '{spec.Format}' (an image model serves the precision its container stores: quantise the container with amql-cli quantise)");
+        if (spec.Defaults != new ModelDefaults()) ignored.Add("sampling defaults (think, max_tokens, temperature, top_p, top_k, n-gram packs, thinking budget)");
+        if (spec.Context != null) ignored.Add("max_context");
+        if (spec.KvDir != null) ignored.Add("kv_dir");
+        if (spec.IdleMinutes is > 0) ignored.Add("idle_minutes (the image model stays loaded)");
+        if (ignored.Count > 0)
+            Console.Error.WriteLine($"Image model '{spec.Id}': ignoring {string.Join("; ", ignored)}.");
+        imageSpec = spec.Id + "=" + spec.Path;
+        containers.Remove(spec);
+    }
+    images = imageSpec == null ? null : new NativeImageBackend(imageSpec);
+    if (images != null && containers.Any(c => c.Id == images.Id))
+        throw new ArgumentException($"Duplicate image model id '{images.Id}'.");
+}
+catch (Exception e)
+{
+    Console.Error.WriteLine(e.Message);
+    return 2;
+}
+if (images is null && containers.Count == 0 && clusterListen is null && statePath is null && modelStore is null && provisionServe is null)
 {
     Console.Error.WriteLine("amql-server needs at least one --model <container-dir> or --config <models.json> (see --help); " +
                             "with --cluster-listen or --model-store it may start with none and be given models (PUT /v1/models/{id}) or joined to clusters");
@@ -1066,6 +1106,7 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     Memory = memory,
     NGramDefaults = ngram,
     ThinkingBudget = thinkingBudget,
+    Images = images,
     Vote = vote,
     ModelStore = modelStore,
     VoiceStore = voiceStore,

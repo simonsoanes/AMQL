@@ -113,6 +113,7 @@
                             <ComboBox x:Name="EndpointBox" SelectionChanged="OnEndpointChanged" Margin="0,0,8,0">
                                 <ComboBoxItem Content="POST /v1/chat/completions" Tag="/v1/chat/completions"/>
                                 <ComboBoxItem Content="POST /v1/responses" Tag="/v1/responses"/>
+                                <ComboBoxItem Content="POST /v1/images/generations" Tag="/v1/images/generations"/>
                                 <ComboBoxItem Content="POST /v1/embeddings" Tag="/v1/embeddings"/>
                                 <ComboBoxItem Content="POST /v1/classify" Tag="/v1/classify"/>
                                 <ComboBoxItem Content="POST /v1/decisions" Tag="/v1/decisions"/>
@@ -171,6 +172,22 @@
                         <TextBlock x:Name="SpeakStatsText" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="16,0,0,0"/>
                     </StackPanel>
                 </Grid>
+            </TabItem>
+            <TabItem Header="Images">
+                <DockPanel Margin="12">
+                    <TextBox DockPanel.Dock="Top" x:Name="ImagePrompt" MinHeight="72" TextWrapping="Wrap"
+                             AcceptsReturn="True" ToolTip="Describe the image to generate"/>
+                    <WrapPanel DockPanel.Dock="Top" Margin="0,10">
+                        <TextBlock Text="Size" VerticalAlignment="Center"/>
+                        <TextBox x:Name="ImageSize" Width="100" Text="1024x1024" Margin="6,0,12,0"/>
+                        <TextBlock Text="Seed" VerticalAlignment="Center"/>
+                        <TextBox x:Name="ImageSeed" Width="90" Margin="6,0,12,0"/>
+                        <Button x:Name="ImageRun" Click="OnGenerateImage" Content="Generate" Style="{DynamicResource AccentButtonStyle}"/>
+                        <Button x:Name="ImageSave" Click="OnSaveImage" Content="Save PNG…" Margin="8,0" IsEnabled="False"/>
+                    </WrapPanel>
+                    <TextBlock DockPanel.Dock="Bottom" x:Name="ImageStatus" TextWrapping="Wrap" Margin="0,8"/>
+                    <Image x:Name="ImagePreview" Stretch="Uniform"/>
+                </DockPanel>
             </TabItem>
         </TabControl>
     </Grid>
