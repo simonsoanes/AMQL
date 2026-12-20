@@ -3788,9 +3788,13 @@ internal sealed partial class BatchScheduler : IDisposable
     /// <summary>How long after speech or a transcript last took the device a long prompt is still read a chunk at a time.</summary>
     private const double UrgentQuietSeconds = 5;
 
-    /// <summary>The most prompt rows read in one turn while speech or a transcript waits: a model with routed experts
-    /// reads 4096-row chunks on a large device, about 2 s at long context on a GB10, which the waiter would sit through.</summary>
-    private const int UrgentSliceRows = 1024;
+    /// <summary>How long one turn of a long prompt lasts while speech or a transcript waits for the device, which goes
+    /// first: the rows of the turn are those the last slice read in that time, at least 256 (or a chunk, if shorter) and
+    /// at most a whole slice. Rows alone would not do: a 4096-row chunk takes about 2 s at long context on a GB10 and a
+    /// tenth of that on a 5090. The prompt reads more slowly while speech is being made.</summary>
+    private const double UrgentTurnSeconds = 0.15;
+
+    private double _readRowsPerSecond;   // the last prompt slice's rate
 
     /// <summary>How long the running replies generate between two slices of a long prompt.</summary>
     private const double TurnMilliseconds = 250;
@@ -3805,15 +3809,24 @@ internal sealed partial class BatchScheduler : IDisposable
         {
             int at = seq.Position;
             // Slices end where the chunks of one read of the whole would, and cut no image.
-            // While speech or a transcript is being made on the device, in turns of one chunk: each turn is
+            // While speech or a transcript is being made on the device, in short turns (UrgentSlice): each turn is
             // as long as that work may wait for the device.
-            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? Math.Min(_engine.PromptChunkRows, UrgentSliceRows) : ReadSlice;
+            int slice = ModelHost.DeviceTurns.UrgentWithin(UrgentQuietSeconds) ? UrgentSlice() : ReadSlice;
             int n = to - at <= slice ? to - at : slice;
             if (seq.Images?.FirstOrDefault(i => i.Start > at && i.Start < at + n && i.Start + i.Tokens > at + n) is { } cut)
             {
                 n = cut.Start - at;
             }
-            var logits = Device(() => _engine.PrefillSlice(seq, prompt.AsSpan(at, n), produceLogits: at + n == prompt.Length));
+            long began = 0;
+            var logits = Device(() =>
+            {
+                began = System.Diagnostics.Stopwatch.GetTimestamp();
+                return _engine.PrefillSlice(seq, prompt.AsSpan(at, n), produceLogits: at + n == prompt.Length);
+            });
+            if (n >= 256)
+            {
+                _readRowsPerSecond = n / Math.Max(1e-3, System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
+            }
             job.Run.Trace?.Read(seq.Position - at);
             if (seq.Position >= to)
             {
@@ -3836,6 +3849,18 @@ internal sealed partial class BatchScheduler : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>The rows of one turn of a long prompt while urgent work waits (<see cref="UrgentTurnSeconds"/>).</summary>
+    private int UrgentSlice()
+    {
+        int least = Math.Min(_engine.PromptChunkRows, 256);
+        if (_readRowsPerSecond <= 0)
+        {
+            return least;
+        }
+        int rows = (int)Math.Min(ReadSlice, _readRowsPerSecond * UrgentTurnSeconds) / 256 * 256;
+        return Math.Clamp(rows, least, ReadSlice);
     }
 
     /// <summary>Makes the sequence's cache long enough for the whole prompt at
