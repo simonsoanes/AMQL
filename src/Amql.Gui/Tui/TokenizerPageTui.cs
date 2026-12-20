@@ -253,8 +253,8 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
                 { IsEnabled = Idle, IsVisible = () => f.Split == TokenizerSplit.Custom, Placeholder = "a regular expression: each match is a piece" },
             new TextValueField("Extra splitters", () => TokenizerText.JoinWords(f.Splitters), v => f.Splitters = TokenizerText.Words(v),
                 "--splitter: characters that always stand alone, separated by spaces; \\s a space, \\t a tab, \\n a new line.") { IsEnabled = Idle, Placeholder = "none" },
-            new TextValueField("Special tokens", () => Lines(f.Specials), v => f.Specials = SplitLines(v),
-                "--special, besides the defaults (" + string.Join(" ", TokenizerSettings.DefaultSpecials) + "). Several separated by ⏎.") { IsEnabled = Idle, Placeholder = "the defaults only" },
+            new ActionField("System tokens", EditSystemTokens, TokenizerSystemTokens.Guarantee,
+                () => SystemTokensSummary(f) + "  ▸") { IsEnabled = Idle, HelpText = () => SystemTokensHelp(f) },
             new TextValueField("User tokens", () => Lines(f.UserTokens), v => f.UserTokens = SplitLines(v),
                 "--token: texts that are always one token (a product name, say); the model reads and writes them as text.") { IsEnabled = Idle, Placeholder = "none" },
             new TextValueField("Estimate on (MB)", () => Num(Math.Max(1, f.SampleBytes >> 20)), v => f.SampleBytes = L(v) << 20,
@@ -269,7 +269,7 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
             new TextValueField("Pieces a phrase", () => Num(f.MaxWords), v => f.MaxWords = I(v), "--max-words") { IsEnabled = Idle, Validate = Whole(1) },
             new TextValueField("Digit group", () => Num(f.DigitGroup), v => f.DigitGroup = I(v), "--digit-group") { IsEnabled = Idle, Validate = Whole(1) },
             new TextValueField("Hard splitters", () => TokenizerText.JoinWords(f.HardSplitters), v => f.HardSplitters = TokenizerText.Words(v),
-                "--hard-splitter: no token crosses these at any level; \\n (the default) a new line. Empty: none.") { IsEnabled = Idle, Placeholder = "none" },
+                "--hard-splitter: no token crosses these at any level; \\n (the default) a new line. Empty: none (--no-hard-splitters).") { IsEnabled = Idle, Placeholder = "none" },
             new TextValueField("Least count", () => Num(f.MinCount), v => f.MinCount = I(v), "--min-count") { IsEnabled = Idle, Validate = Whole(1) },
             new TextValueField("Support", () => Num(f.Support), v => f.Support = I(v), "--support: occurrences a token needs to be learnable (0: derived, 100).")
                 { IsEnabled = Idle, Validate = Whole(0) },
@@ -284,7 +284,6 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
                 () => f.Normalizer, v => f.Normalizer = v) { IsEnabled = Idle },
             new TextValueField("Reserved slots", () => Num(f.Reserved), v => f.Reserved = I(v), "--reserved") { IsEnabled = Idle, Validate = Whole(0) },
             new TextValueField("Point every (merges)", () => Num(f.ReportEvery), v => f.ReportEvery = I(v), "--report-every") { IsEnabled = Idle, Validate = Whole(1) },
-            new BoolField("Leave out default specials", () => f.NoDefaultSpecials, v => f.NoDefaultSpecials = v, "--no-default-specials") { IsEnabled = Idle },
             new BoolField("No chat template", () => f.NoChatTemplate, v => f.NoChatTemplate = v, "--no-chat-template") { IsEnabled = Idle },
             new BoolField("Put it in the model at the end", () => f.ApplyAtEnd, v => f.ApplyAtEnd = v, "--apply")
                 { IsEnabled = Idle, IsVisible = () => !Adjust() && f.Container.Length > 0 },
@@ -292,6 +291,10 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
                 "--hidden, without a model chosen") { IsEnabled = Idle, IsVisible = () => f.Container.Length == 0, Placeholder = "none", Validate = OptionalWhole },
             new TextValueField("Other weights (estimates)", () => f.BodyParams is { } b ? Num(b) : "", v => f.BodyParams = v.Trim().Length == 0 ? null : L(v),
                 "--body-params: every weight but the embedding and head") { IsEnabled = Idle, IsVisible = () => f.Container.Length == 0, Placeholder = "none", Validate = OptionalWhole },
+            new TextValueField("Or layers (estimates)", () => f.Layers is { } ly ? Num(ly) : "", v => f.Layers = v.Trim().Length == 0 ? null : I(v),
+                "--layers: without the other weights, they are taken as 12 × layers × hidden²") { IsEnabled = Idle, IsVisible = () => f.Container.Length == 0, Placeholder = "none", Validate = OptionalWhole },
+            new TextValueField("Context (estimates)", () => f.Context is { } cx ? Num(cx) : "", v => f.Context = v.Trim().Length == 0 ? null : I(v),
+                "--context: the context length in tokens, for how much text it reaches at each size") { IsEnabled = Idle, IsVisible = () => f.Container.Length == 0, Placeholder = "none", Validate = OptionalWhole },
             new BoolField("Untied head (estimates)", () => f.Untied, v => f.Untied = v, "--untied") { IsEnabled = Idle, IsVisible = () => f.Container.Length == 0 },
             new TextValueField("Stages", () => string.Join(" ", f.Stages.Select(s => s.Spec())), v => f.Stages = ParseStages(v),
                 "--stage level[:until[:longest bytes]], separated by spaces: characters:1000 subwords:8000:8 words:32000 phrases:auto. Empty: one stage at the level above.")
@@ -409,6 +412,198 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
         Rename();
         DescribeData();
         Changed();
+    }
+
+    // ── system tokens ───────────────────────────────────────────────────────
+
+    private static string SystemTokensSummary(TokenizerSettings f)
+    {
+        if (f.Mode == TokenizerMode.Adjust)
+        {
+            var existing = f.Container.Length > 0 ? TokenizerSystemTokens.FromModel(f.Container) : null;
+            return (existing is null ? "the model's" : $"{existing.Count} in the model") + (f.AddedSystemTokens.Count > 0 ? $", {f.AddedSystemTokens.Count} to add" : "");
+        }
+        if (f.SystemTokensFile.Length > 0)
+        {
+            return "from " + Path.GetFileName(f.SystemTokensFile);
+        }
+        var args = TokenizerSystemTokens.Arguments(f.SystemTokens);
+        return $"{f.SystemTokens.Count}" + (args.Count == 0 ? " (the defaults)" : " (changed)");
+    }
+
+    private static string SystemTokensHelp(TokenizerSettings f)
+    {
+        var problems = TokenizerSystemTokens.Problems(f);
+        return problems.Count > 0 ? string.Join(" ", problems) : TokenizerSystemTokens.Guarantee;
+    }
+
+    private static string Row(TokenizerSystemToken t) =>
+        $"{(t.Purpose ?? "custom"),-20} {TokenizerSystemTokens.Escape(t.Text),-22} {TokenizerSystemTokens.Known(t.Purpose)?.Meaning ?? "your own, no purpose"}";
+
+    private void EditSystemTokens()
+    {
+        var f = Form;
+        if (f.Mode == TokenizerMode.Adjust)
+        {
+            EditAddedSystemTokens(f);
+        }
+        else
+        {
+            EditNewSystemTokens(f);
+        }
+        Changed();
+    }
+
+    private static void EditNewSystemTokens(TokenizerSettings f)
+    {
+        int selected = 0;
+        while (true)
+        {
+            var items = new List<string>();
+            var actions = new List<Action>();
+            void Item(string text, Action action)
+            {
+                items.Add(text);
+                actions.Add(action);
+            }
+            if (f.SystemTokensFile.Length > 0)
+            {
+                Item("Use the editor again (drop the file)", () => f.SystemTokensFile = "");
+                Item("Load from file…  " + f.SystemTokensFile, () => LoadSystemTokensFile(f));
+                try
+                {
+                    foreach (var t in Amql.Hf.TokenizerBuild.SystemTokens.Load(f.SystemTokensFile))
+                    {
+                        Item("   " + Row(TokenizerSystemToken.From(t)), () => TuiKit.Info("System tokens", "From the file, as it is: the editor does not combine with a file."));
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Amql.Hf.TokenizerException or InvalidOperationException)
+                {
+                    Item("   the file cannot be read: " + e.Message, () => { });
+                }
+            }
+            else
+            {
+                foreach (string group in TokenizerSystemTokens.Groups)
+                {
+                    bool on = TokenizerSystemTokens.IsOn(f.SystemTokens, group);
+                    bool core = group == Amql.Hf.TokenizerBuild.SystemTokens.Core;
+                    Item($"[{(on ? "x" : " ")}] {group}{(core ? " (always on)" : "")}", () =>
+                    {
+                        if (!core)
+                        {
+                            f.SystemTokens = TokenizerSystemTokens.SetGroup(f.SystemTokens, group, !on);
+                        }
+                    });
+                }
+                foreach (var token in f.SystemTokens)
+                {
+                    Item("   " + Row(token), () => EditToken(f.SystemTokens, token));
+                }
+                Item("Add system token…", () =>
+                {
+                    if (TuiKit.Ask("Add system token", "Text", "", help: "--system-token <text>: one token, with no purpose. \\n, \\t and \\uXXXX are read as escapes.") is { Length: > 0 } text)
+                    {
+                        f.SystemTokens.Add(new TokenizerSystemToken { Text = Amql.Hf.TokenizerBuild.TokenizerSpec.Unescape(text) });
+                    }
+                });
+                var missing = TokenizerSystemTokens.Purposes.Where(p => f.SystemTokens.All(t => t.Purpose != p.Name)).ToList();
+                if (missing.Count > 0)
+                {
+                    Item("Add a purpose…", () =>
+                    {
+                        if (TuiKit.Choose("Add a purpose", missing.Select(p => $"{p.Name} ({p.Group}): {p.Meaning}").ToList()) is { } i)
+                        {
+                            f.SystemTokens = TokenizerSystemTokens.Set(f.SystemTokens, missing[i].Name, missing[i].DefaultText);
+                        }
+                    });
+                }
+                Item("Back to the defaults", () => f.SystemTokens = TokenizerSystemTokens.Defaults());
+                Item("Load from file…", () => LoadSystemTokensFile(f));
+            }
+            var problems = TokenizerSystemTokens.Problems(f);
+            string help = TokenizerSystemTokens.Guarantee + (problems.Count > 0 ? "\n" + string.Join("\n", problems) : "");
+            if (TuiKit.Choose("System tokens", items, Math.Min(selected, items.Count - 1), help) is not { } index)
+            {
+                return;
+            }
+            selected = index;
+            actions[index]();
+        }
+    }
+
+    private static void LoadSystemTokensFile(TokenizerSettings f)
+    {
+        if (TuiKit.PickPath("System tokens (a JSON list of {purpose, text})", directory: false, f.SystemTokensFile) is { Length: > 0 } path)
+        {
+            f.SystemTokensFile = path;
+        }
+    }
+
+    private static void EditToken(List<TokenizerSystemToken> list, TokenizerSystemToken token)
+    {
+        bool required = token.Purpose == Amql.Hf.TokenizerBuild.SystemTokens.EndOfText;
+        var choices = required ? new[] { "Change the text" } : new[] { "Change the text", "Remove" };
+        if (TuiKit.Choose(token.Purpose ?? "custom", choices, 0, TokenizerSystemTokens.Known(token.Purpose)?.Meaning) is not { } action)
+        {
+            return;
+        }
+        if (action == 1)
+        {
+            list.Remove(token);
+        }
+        else if (TuiKit.Ask(token.Purpose ?? "custom", "Text", TokenizerSystemTokens.Escape(token.Text)) is { } text)
+        {
+            token.Text = Amql.Hf.TokenizerBuild.TokenizerSpec.Unescape(text);
+        }
+    }
+
+    private static void EditAddedSystemTokens(TokenizerSettings f)
+    {
+        var existing = f.Container.Length > 0 ? TokenizerSystemTokens.FromModel(f.Container) : null;
+        if (existing is null)
+        {
+            TuiKit.Info("System tokens", f.Container.Length == 0
+                ? "Choose the trained model first."
+                : "This model's tokenizer was not generated here (it has no tokenizer_spec.json): its system tokens are not known and none can be added.");
+            return;
+        }
+        int selected = 0;
+        while (true)
+        {
+            var items = existing.Select(t => "   " + Row(t)).ToList();
+            int firstAdded = items.Count;
+            items.AddRange(f.AddedSystemTokens.Select(t => " + " + Row(t)));
+            items.Add("Add system token…");
+            var slots = TokenizerSystemTokens.SlotsOf(f.Container);
+            var problems = TokenizerSystemTokens.Problems(f);
+            string help = (slots is { } s ? $"{Math.Max(0, s.Reserved - s.UserTokens)} reserved slot(s) free; each added token takes one. " : "") +
+                          "Removing or renaming a system token of a trained model is not offered: the model has learned what each means." +
+                          (problems.Count > 0 ? "\n" + string.Join("\n", problems) : "");
+            if (TuiKit.Choose("System tokens", items, Math.Min(selected, items.Count - 1), help) is not { } index)
+            {
+                return;
+            }
+            selected = index;
+            if (index == items.Count - 1)
+            {
+                var missing = TokenizerSystemTokens.Purposes.Where(p => existing.Concat(f.AddedSystemTokens).All(t => t.Purpose != p.Name)).ToList();
+                var kinds = missing.Select(p => $"{p.Name} ({p.Group}): {p.Meaning}").Prepend("Your own (no purpose)").ToList();
+                if (TuiKit.Choose("Add system token", kinds) is not { } kind)
+                {
+                    continue;
+                }
+                var purpose = kind == 0 ? null : missing[kind - 1];
+                if (TuiKit.Ask("Add system token", "Text", purpose?.DefaultText ?? "") is { Length: > 0 } text)
+                {
+                    f.AddedSystemTokens.Add(new TokenizerSystemToken { Purpose = purpose?.Name, Text = Amql.Hf.TokenizerBuild.TokenizerSpec.Unescape(text) });
+                }
+            }
+            else if (index >= firstAdded)
+            {
+                EditToken(f.AddedSystemTokens, f.AddedSystemTokens[index - firstAdded]);
+            }
+        }
     }
 
     private async void DescribeData()

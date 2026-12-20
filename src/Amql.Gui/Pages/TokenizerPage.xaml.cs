@@ -121,7 +121,6 @@ public partial class TokenizerPage : UserControl
         Select(SplitBox, f.Split.ToString());
         SplitRegexBox.Text = f.SplitRegex;
         SplittersBox.Text = TokenizerText.JoinWords(f.Splitters);
-        SpecialsBox.Text = TokenizerText.JoinLines(f.Specials);
         UserTokensBox.Text = TokenizerText.JoinLines(f.UserTokens);
         SampleBox.Text = Num(Math.Max(1, f.SampleBytes >> 20));
         MinVocabBox.Text = f.MinVocab is { } min ? Num(min) : "";
@@ -140,11 +139,12 @@ public partial class TokenizerPage : UserControl
         Select(NormalizerBox, f.Normalizer);
         ReservedBox.Text = Num(f.Reserved);
         ReportEveryBox.Text = Num(f.ReportEvery);
-        NoDefaultSpecialsCheck.IsChecked = f.NoDefaultSpecials;
         NoChatTemplateCheck.IsChecked = f.NoChatTemplate;
         ApplyAtEndCheck.IsChecked = f.ApplyAtEnd;
         HiddenBox.Text = f.Hidden is { } hidden ? Num(hidden) : "";
         BodyParamsBox.Text = f.BodyParams is { } body ? Num(body) : "";
+        LayersBox.Text = f.Layers is { } layers ? Num(layers) : "";
+        ContextBox.Text = f.Context is { } context ? Num(context) : "";
         UntiedCheck.IsChecked = f.Untied;
         _stages.Clear();
         foreach (var stage in f.Stages)
@@ -203,7 +203,6 @@ public partial class TokenizerPage : UserControl
         f.Split = Enum.TryParse<TokenizerSplit>(TagOf(SplitBox, "Modern"), out var split) ? split : TokenizerSplit.Modern;
         f.SplitRegex = SplitRegexBox.Text;
         f.Splitters = TokenizerText.Words(SplittersBox.Text);
-        f.Specials = TokenizerText.Lines(SpecialsBox.Text);
         f.UserTokens = TokenizerText.Lines(UserTokensBox.Text);
         f.SampleBytes = Math.Max(1, Whole(SampleBox, "Sample (MB)", Math.Max(1, f.SampleBytes >> 20))) << 20;
         f.MinVocab = (int?)Optional(MinVocabBox, "Smallest size", f.MinVocab);
@@ -229,11 +228,12 @@ public partial class TokenizerPage : UserControl
         f.Normalizer = TagOf(NormalizerBox, "nfc");
         f.Reserved = (int)Whole(ReservedBox, "Reserved slots", f.Reserved);
         f.ReportEvery = (int)Whole(ReportEveryBox, "Point every", f.ReportEvery);
-        f.NoDefaultSpecials = NoDefaultSpecialsCheck.IsChecked == true;
         f.NoChatTemplate = NoChatTemplateCheck.IsChecked == true;
         f.ApplyAtEnd = ApplyAtEndCheck.IsChecked == true;
         f.Hidden = (int?)Optional(HiddenBox, "Hidden size", f.Hidden);
         f.BodyParams = Optional(BodyParamsBox, "Other weights", f.BodyParams);
+        f.Layers = (int?)Optional(LayersBox, "Layers", f.Layers);
+        f.Context = (int?)Optional(ContextBox, "Context", f.Context);
         f.Untied = UntiedCheck.IsChecked == true;
         var stages = new List<TokenizerStage>();
         foreach (var row in _stages)
@@ -341,7 +341,7 @@ public partial class TokenizerPage : UserControl
             TokenizerSplit.Custom => "Each match of the regular expression is a piece.",
             _ => $"The modern norm: contractions, runs of letters, digits in groups of up to {f.DigitGroup}, punctuation, and runs of white space, with a leading space joined to the word after it.",
         };
-        SpecialsHelp.Text = "One a line (--special), besides " + (f.NoDefaultSpecials ? "none: the defaults are left out (Advanced)." : "the defaults: " + string.Join(" ", TokenizerSettings.DefaultSpecials) + ".");
+        RefreshSystemTokens();
         NoModelPanel.Visibility = hasModel ? Visibility.Collapsed : Visibility.Visible;
         ApplyAtEndCheck.Visibility = !adjust && hasModel ? Visibility.Visible : Visibility.Collapsed;
         RunPathText.Text = f.RunDirectory.Length == 0
@@ -898,7 +898,7 @@ public partial class TokenizerPage : UserControl
         var p = Session.Progress;
         double shareLimit = fromRun ? p.MaxEmbeddingShare : _estimate?.MaxEmbeddingShare ?? Form.MaxEmbeddingShare;
         int? target = !fromRun ? null
-            : Session.Control?.Entries.LastOrDefault(e => e.Answer?.Applied.ContainsKey("vocab") == true)?.Answer?.Applied["vocab"] is { } applied
+            : Session.Control?.Entries.LastOrDefault(e => e.Answer?.Applied.Contains("vocab") == true)?.Request?.Vocab is { } applied
               && int.TryParse(applied, NumberStyles.Integer, CultureInfo.InvariantCulture, out int t) ? t
             : Form.Mode == TokenizerMode.New && !Form.VocabAuto ? Form.Vocab : null;
         Chart.Show(points, new TokenizerChart.Marks

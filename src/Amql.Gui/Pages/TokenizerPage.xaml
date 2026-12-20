@@ -381,11 +381,10 @@
                                    Text="Characters that always stand alone as a piece (--splitter), separated by spaces, such as ; :: |. Write \s for a space, \t for a tab, \n for a new line."/>
 
                         <DockPanel Margin="0,2">
-                            <TextBlock Text="Special tokens" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
-                            <TextBox x:Name="SpecialsBox" AcceptsReturn="True" MinHeight="44" MaxHeight="120" VerticalScrollBarVisibility="Auto"
-                                     FontFamily="{StaticResource MonoFont}" TextChanged="OnSettingChanged"/>
+                            <TextBlock Text="System tokens" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
+                            <!-- Built in code from Amql.Hf.TokenizerBuild.SystemTokens (TokenizerPage.SystemTokens.cs) -->
+                            <StackPanel x:Name="SystemTokensPanel"/>
                         </DockPanel>
-                        <TextBlock x:Name="SpecialsHelp" Style="{StaticResource HelpText}" Margin="200,0,0,8"/>
 
                         <DockPanel Margin="0,2">
                             <TextBlock Text="User tokens" Style="{StaticResource FieldLabel}" Width="188" VerticalAlignment="Top"/>
@@ -441,7 +440,7 @@
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Hard splitters" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <TextBox x:Name="HardSplittersBox" FontFamily="{StaticResource MonoFont}" TextChanged="OnSettingChanged"
-                                         ToolTip="--hard-splitter: characters no token may cross at any level, separated by spaces; \n is a new line (the default), \t a tab, \s a space. Empty: none."/>
+                                         ToolTip="--hard-splitter: characters no token may cross at any level, separated by spaces; \n is a new line (the default), \t a tab, \s a space. Empty: none (--no-hard-splitters)."/>
                             </DockPanel>
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Least count" Style="{StaticResource FieldLabel}" Width="188"/>
@@ -487,9 +486,7 @@
                                 <TextBlock Text="Point every (merges)" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <TextBox x:Name="ReportEveryBox" Width="90" HorizontalAlignment="Left" TextChanged="OnSettingChanged" ToolTip="--report-every"/>
                             </DockPanel>
-                            <CheckBox x:Name="NoDefaultSpecialsCheck" Margin="200,6,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
-                                      Content="Leave out the default special tokens"/>
-                            <CheckBox x:Name="NoChatTemplateCheck" Margin="200,2,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                            <CheckBox x:Name="NoChatTemplateCheck" Margin="200,6,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
                                       Content="No chat template (tokenizer_config.json without one)"/>
                             <CheckBox x:Name="ApplyAtEndCheck" Margin="200,2,0,6" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
                                       Content="Put it in the model when it finishes (--apply)"/>
@@ -502,11 +499,20 @@
                                         <TextBox x:Name="HiddenBox" Width="70" TextChanged="OnSettingChanged" ToolTip="--hidden"/>
                                         <TextBlock Text="other weights" VerticalAlignment="Center" Margin="12,0,6,0"/>
                                         <TextBox x:Name="BodyParamsBox" Width="110" TextChanged="OnSettingChanged" ToolTip="--body-params: every weight but the embedding and head"/>
+                                        <TextBlock Text="or layers" VerticalAlignment="Center" Margin="12,0,6,0"/>
+                                        <TextBox x:Name="LayersBox" Width="50" TextChanged="OnSettingChanged" ToolTip="--layers: the other weights are then taken as 12 × layers × hidden²"/>
+                                    </StackPanel>
+                                </DockPanel>
+                                <DockPanel Margin="0,2">
+                                    <TextBlock Text="" Style="{StaticResource FieldLabel}" Width="188"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="context" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                        <TextBox x:Name="ContextBox" Width="90" TextChanged="OnSettingChanged" ToolTip="--context: the context length in tokens, for how much text it reaches at each size"/>
                                         <CheckBox x:Name="UntiedCheck" Content="untied head" Margin="12,0,0,0" VerticalAlignment="Center" Checked="OnSettingChanged" Unchecked="OnSettingChanged"/>
                                     </StackPanel>
                                 </DockPanel>
                                 <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
-                                           Text="Without a model chosen above, the model size and compute are estimated for these numbers (empty leaves them out)."/>
+                                           Text="Without a model chosen above, the estimates are for these numbers: the hidden size with the other weights or the layers. Empty leaves the model out, and then the size must be a number: the sweet spot needs a model."/>
                             </StackPanel>
 
                             <DockPanel Margin="0,8,0,2">
