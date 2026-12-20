@@ -687,9 +687,25 @@ internal static partial class Program
                             file.Write(scales);
                         }
                     }
+                    else if (dtype == "F32")
+                    {
+                        // F32 (a create-model container, a widened one): the sum is stored exactly as f32 holds it.
+                        patch!.TryGet(objectId, tensorName, out var entry);
+                        if (len != entry!.Delta.LongLength * 4) throw new CliException($"{key}: {len} bytes for {entry.Delta.Length} deltas");
+                        originals.Add((key, (byte[])bytes.Clone()));
+                        double want = 0, w2 = 0;
+                        for (int i = 0; i < entry.Delta.Length; i++)
+                        {
+                            float w = BitConverter.ToSingle(bytes, i * 4), d = entry.Delta[i];
+                            want += (double)d * d; w2 += (double)w * w;
+                            BitConverter.TryWriteBytes(bytes.AsSpan(i * 4, 4), w + d);
+                        }
+                        Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                            $"{key}: |delta| {Math.Sqrt(want):F3} ({Math.Sqrt(want / Math.Max(w2, 1e-30)):P1} of |W|), stored as F32"));
+                    }
                     else
                     {
-                        if (dtype != "BF16") throw new CliException($"{key} is {dtype}; only BF16 and NVFP4 are written in place");
+                        if (dtype != "BF16") throw new CliException($"{key} is {dtype}; only F32, BF16 and NVFP4 are written in place");
                         patch!.TryGet(objectId, tensorName, out var entry);
                         if (len != entry!.Delta.LongLength * 2) throw new CliException($"{key}: {len} bytes for {entry.Delta.Length} deltas");
                         originals.Add((key, (byte[])bytes.Clone()));
