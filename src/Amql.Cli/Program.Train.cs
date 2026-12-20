@@ -309,6 +309,7 @@ internal static partial class Program
             throw new CliException("on-policy distillation (--teacher) trains on one node; --tp is not supported with it");
         }
         string tokenizerDir = ResolveTokenizerDir(containerDir, args);
+        string? tokenizerHash = TrainTokenizerHash(tokenizerDir, outDir, resume);   // refused on a resume when it changed (Program.TrainTokenizerHash.cs)
         var tokenizer = Tokenizer(tokenizerDir);
         int? eos = HasOption(args, "--eos") || (resume && File.Exists(Path.Combine(outDir, "run.json")) &&
                    JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run.json")))!["eos"]?.GetValue<bool>() == true)
@@ -381,6 +382,7 @@ internal static partial class Program
                 ["dataMix"] = dataPaths.Count > 1 ? dataMix : null,
                 ["eval"] = evalPath is null ? null : Path.GetFullPath(evalPath),
                 ["eos"] = eos is not null,
+                ["tokenizerHash"] = tokenizerHash,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
                 ["tensorParallel"] = TensorParallelRequested(args),
                 // What becomes of the finished weights (in-place, bake, patch-only): a resume keeps it.
