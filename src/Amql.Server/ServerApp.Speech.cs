@@ -46,13 +46,24 @@ public static partial class ServerApp
         app.MapPatch("/amql/voices/{name}", (Delegate)(async (HttpContext ctx, string name) =>
         {
             using var doc = await ReadBody(ctx);
-            if (!doc.RootElement.TryGetProperty("speed", out var given) || given.ValueKind != JsonValueKind.Number)
+            var root = doc.RootElement;
+            double? speed = null;
+            if (root.TryGetProperty("speed", out var given))
             {
-                throw new ApiException(400, "give the voice's 'speed' (0.25 to 4; 1: as the model says it)", param: "speed");
+                speed = given.ValueKind == JsonValueKind.Number ? given.GetDouble() : throw new ApiException(400, "'speed' is not a number", param: "speed");
             }
-            var voice = Voices(settings).SetSpeed(name, given.GetDouble())
+            string? Text(string field) => root.TryGetProperty(field, out var v)
+                ? v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()) ? v.GetString()!.Trim()
+                    : throw new ApiException(400, $"'{field}' is not text", param: field)
+                : null;
+            var credit = new VoiceCredit(Text("attribution"), Text("license"), Text("source"));
+            if (speed is null && credit.Empty)
+            {
+                throw new ApiException(400, "give the voice's 'speed' (0.25 to 4; 1: as the model says it), or its 'attribution', 'license' or 'source'", param: "speed");
+            }
+            var voice = Voices(settings).Update(name, speed, credit.Empty ? null : credit)
                 ?? throw new ApiException(404, $"there is no voice '{name}'", code: "voice_not_found", param: "name");
-            Log($"voice '{voice.Name}' spoken at {voice.Speed:0.###}x");
+            Log($"voice '{voice.Name}' updated: spoken at {voice.Speed:0.###}x" + (voice.Credit?.Attribution is { } a ? $"; credited as {a}" : ""));
             return Results.Json(voice.ToJson(), Json);
         }));
         app.MapDelete("/amql/voices/{name}", (string name) => Voices(settings).Delete(name)
@@ -61,7 +72,8 @@ public static partial class ServerApp
     }
 
     /// <summary><c>POST /amql/voices</c>: multipart with <c>name</c>, <c>file</c> (WAV, FLAC or MP3, a few seconds to a
-    /// minute of one speaker), optional <c>transcript</c> and <c>aliases</c> (comma separated). Replaces a voice of that name.</summary>
+    /// minute of one speaker), optional <c>transcript</c>, <c>aliases</c> (comma separated), <c>speed</c>, and for a recording that is not
+    /// one's own <c>attribution</c>, <c>license</c> and <c>source</c>. Replaces a voice of that name.</summary>
     private static async Task<IResult> AddVoice(HttpContext ctx, ServerSettings settings)
     {
         var store = Voices(settings);
@@ -103,7 +115,8 @@ public static partial class ServerApp
             throw new ApiException(400, "'speed' is not a number", param: "speed");
         }
         var voice = store.Add(name, bytes.ToArray(), extension, Field("transcript"),
-            Field("aliases")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [], speed);
+            Field("aliases")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [], speed,
+            new VoiceCredit(Field("attribution"), Field("license"), Field("source")));
         Log($"voice '{voice.Name}' stored ({seconds:F1} s)");
         return Results.Json(voice.ToJson(), Json);
     }

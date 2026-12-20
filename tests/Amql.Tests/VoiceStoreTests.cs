@@ -30,6 +30,24 @@ public class VoiceStoreTests : IDisposable
     }
 
     [Fact]
+    public void A_Voice_Keeps_Its_Credit_And_An_Update_Changes_Only_What_It_Names()
+    {
+        var store = new VoiceStore(_dir);
+        store.Add("jenny", [1, 2, 3], ".wav", null, ["en_GB-jenny_dioco-medium"], 1.1,
+            new VoiceCredit("Jenny (Dioco)", "attribution required", "https://github.com/dioco-group/jenny-tts-dataset"));
+        var read = store.Resolve("en_GB-jenny_dioco-medium")!;
+        Assert.Equal("Jenny (Dioco)", read.Credit!.Attribution);
+        Assert.Equal("attribution required", read.ToJson()["license"]!.GetValue<string>());
+        var updated = store.Update("jenny", null, new VoiceCredit(null, "see the source", null))!;
+        Assert.Equal(("Jenny (Dioco)", "see the source", "https://github.com/dioco-group/jenny-tts-dataset", 1.1),
+            (updated.Credit!.Attribution, updated.Credit.License, updated.Credit.Source, updated.Speed));
+        Assert.Equal(1.2, store.Update("jenny", 1.2, null)!.Speed);
+        Assert.Equal("Jenny (Dioco)", store.Resolve("jenny")!.Credit!.Attribution);
+        Assert.Null(store.Add("own", [1], ".wav", null, [], 1, new VoiceCredit(null, null, null)).Credit);
+        Assert.Null(store.Resolve("own")!.ToJson()["attribution"]);
+    }
+
+    [Fact]
     public void A_Voice_Written_Before_Speeds_Reads_As_Its_Own_Pace()
     {
         Directory.CreateDirectory(Path.Combine(_dir, "old"));

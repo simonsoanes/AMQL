@@ -4,9 +4,11 @@ using System.Text.RegularExpressions;
 
 namespace Amql.Server;
 
-/// <summary>A named voice: a reference recording, what it says if known, other names it answers to, and the pace it
-/// is spoken at when a request names none (1: as the model says it).</summary>
-public sealed record Voice(string Name, IReadOnlyList<string> Aliases, string? Transcript, string Reference, DateTime Created, double Speed = 1)
+/// <summary>A named voice: a reference recording, what it says if known, other names it answers to, the pace it
+/// is spoken at when a request names none (1: as the model says it), and, for a recording that is not one's own,
+/// whose it is: how the voice must be credited, the recording's licence and where it came from.</summary>
+public sealed record Voice(string Name, IReadOnlyList<string> Aliases, string? Transcript, string Reference, DateTime Created, double Speed = 1,
+    VoiceCredit? Credit = null)
 {
     /// <summary>The paces a voice or a request may ask for.</summary>
     public const double MinSpeed = 0.25, MaxSpeed = 4;
@@ -23,13 +25,30 @@ public sealed record Voice(string Name, IReadOnlyList<string> Aliases, string? T
         ["aliases"] = new JsonArray(Aliases.Select(a => (JsonNode?)a).ToArray()),
         ["transcript"] = Transcript,
         ["speed"] = Speed,
+        ["attribution"] = Credit?.Attribution,
+        ["license"] = Credit?.License,
+        ["source"] = Credit?.Source,
         ["created"] = new DateTimeOffset(Created).ToUnixTimeSeconds(),
     };
 }
 
+/// <summary>Whose recording a voice is made from: how the voice must be credited where it is offered, the licence of the
+/// recording, and where it came from (a URL); each may be absent.</summary>
+public sealed record VoiceCredit(string? Attribution, string? License, string? Source)
+{
+    public bool Empty => Attribution is null && License is null && Source is null;
+
+    /// <summary>These fields over <paramref name="old"/>'s, null when none is left.</summary>
+    public VoiceCredit? Over(VoiceCredit? old)
+    {
+        var merged = new VoiceCredit(Attribution ?? old?.Attribution, License ?? old?.License, Source ?? old?.Source);
+        return merged.Empty ? null : merged;
+    }
+}
+
 /// <summary>
 /// Voices on disk, one folder each under the store: <c>voice.json</c> (name, aliases, transcript,
-/// speed, created) and the reference recording as it was given. What a model derives from a voice (its
+/// speed, attribution, license, source, created) and the reference recording as it was given. What a model derives from a voice (its
 /// speaker embedding) is cached beside it under <c>cache/</c>, keyed by the model's container.
 /// </summary>
 public sealed partial class VoiceStore(string root)
@@ -70,7 +89,8 @@ public sealed partial class VoiceStore(string root)
     }
 
     /// <summary>Adds or replaces a voice. An alias already held by another voice is refused.</summary>
-    public Voice Add(string name, byte[] reference, string extension, string? transcript, IReadOnlyList<string> aliases, double speed = 1)
+    public Voice Add(string name, byte[] reference, string extension, string? transcript, IReadOnlyList<string> aliases, double speed = 1,
+        VoiceCredit? credit = null)
     {
         Voice.CheckSpeed(speed);
         name = CheckName(name);
@@ -90,20 +110,26 @@ public sealed partial class VoiceStore(string root)
         Directory.CreateDirectory(dir);
         string file = "reference" + extension;
         File.WriteAllBytes(Path.Combine(dir, file), reference);
-        var voice = new Voice(name, clean, transcript, Path.Combine(dir, file), DateTime.UtcNow, speed);
+        var voice = new Voice(name, clean, transcript, Path.Combine(dir, file), DateTime.UtcNow, speed, credit is { Empty: false } ? credit : null);
         Write(voice);
         return voice;
     }
 
     /// <summary>Sets the pace a voice is spoken at by default; null when there is no such voice.</summary>
-    public Voice? SetSpeed(string nameOrAlias, double speed)
+    public Voice? SetSpeed(string nameOrAlias, double speed) => Update(nameOrAlias, speed, null);
+
+    /// <summary>Sets a voice's default pace and the credit fields given (the others are kept); null when there is no such voice.</summary>
+    public Voice? Update(string nameOrAlias, double? speed, VoiceCredit? credit)
     {
-        Voice.CheckSpeed(speed);
+        if (speed is { } s)
+        {
+            Voice.CheckSpeed(s);
+        }
         if (Resolve(nameOrAlias) is not { } voice)
         {
             return null;
         }
-        voice = voice with { Speed = speed };
+        voice = voice with { Speed = speed ?? voice.Speed, Credit = credit is null ? voice.Credit : credit.Over(voice.Credit) };
         Write(voice);
         return voice;
     }
@@ -116,6 +142,9 @@ public sealed partial class VoiceStore(string root)
             ["transcript"] = voice.Transcript,
             ["reference"] = Path.GetFileName(voice.Reference),
             ["speed"] = voice.Speed,
+            ["attribution"] = voice.Credit?.Attribution,
+            ["license"] = voice.Credit?.License,
+            ["source"] = voice.Credit?.Source,
             ["created"] = voice.Created.ToString("O"),
         }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
@@ -173,7 +202,8 @@ public sealed partial class VoiceStore(string root)
                 o["aliases"]?.AsArray().Select(a => a!.GetValue<string>()).ToList() ?? [],
                 o["transcript"]?.GetValue<string>(), reference,
                 DateTime.Parse(o["created"]!.GetValue<string>(), null, System.Globalization.DateTimeStyles.RoundtripKind),
-                o["speed"]?.GetValue<double>() is double speed and >= Voice.MinSpeed and <= Voice.MaxSpeed ? speed : 1);
+                o["speed"]?.GetValue<double>() is double speed and >= Voice.MinSpeed and <= Voice.MaxSpeed ? speed : 1,
+                new VoiceCredit(o["attribution"]?.GetValue<string>(), o["license"]?.GetValue<string>(), o["source"]?.GetValue<string>()) is { Empty: false } c ? c : null);
         }
         catch (Exception e) when (e is JsonException or NullReferenceException or InvalidOperationException or FormatException)
         {
