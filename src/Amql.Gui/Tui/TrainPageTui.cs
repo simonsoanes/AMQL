@@ -30,6 +30,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private readonly Button _start, _pause, _resume, _stop;
     private readonly Tabs _tabs;
     private readonly View _outputTab;
+    private readonly View _settingsTab;
     private readonly FieldList _fields = new(3);
     private readonly ListView _runList = new() { X = 0, Y = 1, Width = Dim.Fill(), Height = Dim.Fill(2) };
     private readonly ObservableCollection<string> _runRows = new();
@@ -58,7 +59,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
 
         _tabs = new Tabs { TabStop = TabBehavior.TabStop, X = 0, Y = 9, Width = Dim.Fill(), Height = Dim.Fill() };
 
-        var settings = new View { Title = "_Settings", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
+        var settings = _settingsTab = new View { Title = "_Settings", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
         _fields.LabelWidth = 28;
         settings.Add(_fields);
         _fields.Changed += _ => Changed();
@@ -263,6 +264,10 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new TextValueField("Keep fixed", () => f.Freeze, v => f.Freeze = v.Trim(),
                 "--freeze: regular expressions over weight names (objectId/tensorName), separated by commas.")
                 { IsEnabled = Idle, IsVisible = () => f.Scope == TrainingScope.Custom, Placeholder = "none" },
+            new TextValueField("Rows to train", () => f.TrainRows, v => f.TrainRows = v.Trim(),
+                "--train-rows: new trains only the embedding and head rows of the tokens a tokenizer change added (stage 1 of re-training after one, " +
+                "set up from the Tokenizer page); or a file of token ids, one a line. Empty: every row.")
+                { IsEnabled = Idle, Placeholder = "every row" },
             new TextValueField("Batch", () => Num(f.Batch), v => f.Batch = I(v),
                 "Sequences in one forward pass. Each step learns from batch × accumulation sequences; how that is split changes only the memory used, not what is learned.")
                 { IsEnabled = Idle, Validate = Whole(1) },
@@ -318,6 +323,39 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
             new ActionField("Command line", () => TuiKit.ShowText("Command line", CommandLine(f), wrap: true),
                 "What Start runs. Enter shows it whole, to read or copy.", () => TuiKit.Shorten(CommandLine(f), 70)),
         });
+    }
+
+    /// <summary>
+    /// Fills the settings from another page (the Tokenizer page's pre-training and
+    /// re-training stages): model, data, run folder, length and what to train. Nothing starts.
+    /// </summary>
+    public void Prefill(TrainingSettings settings)
+    {
+        if (Session.IsActive)
+        {
+            TuiKit.ShowText("Train", "A training run is going, so the settings cannot be changed now. The run this was for:\n\n" +
+                                     TrainingArguments.CommandLine(TrainingArguments.Start(settings)), wrap: true);
+            return;
+        }
+        var f = Form;
+        f.Target = "";
+        f.Container = settings.Container;
+        f.DataFiles = settings.DataList.ToList();
+        f.RunDirectory = settings.RunDirectory;
+        f.Length = settings.Length;
+        f.Epochs = settings.Epochs;
+        f.Steps = settings.Steps;
+        f.Scope = settings.Scope;
+        f.TrainOnly = settings.TrainOnly;
+        f.Freeze = settings.Freeze;
+        f.TrainRows = settings.TrainRows;
+        f.Result = settings.Result;
+        f.NewModel = settings.NewModel;
+        Saved.AutoName = settings.RunDirectory.Length == 0;
+        Rename();
+        DescribeData();
+        Changed();
+        _tabs.Value = _settingsTab;
     }
 
     /// <summary>What Start runs: amql-cli train here, or the same on the chosen server.</summary>

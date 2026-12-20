@@ -35,7 +35,7 @@ internal sealed class Shell : Window
 {
     private sealed record NavEntry(string Key, string Title, Func<ITuiPage> Create);
 
-    public static readonly string[] PageKeys = { "home", "server", "chat", "train", "tools", "explorer", "monitor", "visualiser" };
+    public static readonly string[] PageKeys = { "home", "server", "chat", "train", "tokenizer", "tools", "explorer", "monitor", "visualiser" };
 
     private readonly List<NavEntry> _entries;
     private readonly Dictionary<string, ITuiPage> _pages = new();
@@ -64,6 +64,7 @@ internal sealed class Shell : Window
             new("server", "Server", () => new ServerPageTui(this)),
             new("chat", "Playground", () => new PlaygroundPageTui(this)),
             new("train", "Train", () => new TrainPageTui(this)),
+            new("tokenizer", "Tokenizer", () => new TokenizerPageTui(this)),
             new("tools", "Tools", () => new ToolsPageTui(this)),
             new("explorer", "Explorer", () => new ExplorerPageTui(this)),
             new("monitor", "Monitor", () => new MonitorPageTui()),
@@ -146,7 +147,7 @@ internal sealed class Shell : Window
 
     public VisualiserPageTui Visualiser => (VisualiserPageTui)Page("visualiser");
 
-    /// <summary>Shows a page by key (home, server, chat, train, tools, explorer, monitor, visualiser).</summary>
+    /// <summary>Shows a page by key (home, server, chat, train, tokenizer, tools, explorer, monitor, visualiser).</summary>
     public ITuiPage Navigate(string key)
     {
         int index = _entries.FindIndex(e => e.Key == key);
@@ -253,10 +254,11 @@ internal sealed class Shell : Window
               Alt+2  Server      models to load, memory and device, advanced, output
               Alt+3  Playground  chat with a model, or send any API request
               Alt+4  Train       fine-tune a model on your own examples; pause, resume, make a model
-              Alt+5  Tools       every amql-cli command as a form, runs, projects
-              Alt+6  Explorer    look inside a container, view tensors
-              Alt+7  Monitor     what the server is doing now (F7)
-              Alt+8  Visualiser  inference traces: map, ranking, logit lens, attention
+              Alt+5  Tokenizer   make a new model's tokenizer, or change a trained model's
+              Alt+6  Tools       every amql-cli command as a form, runs, projects
+              Alt+7  Explorer    look inside a container, view tensors
+              Alt+8  Monitor     what the server is doing now (F7)
+              Alt+9  Visualiser  inference traces: map, ranking, logit lens, attention
 
             Keys
               Tab / Shift+Tab     move between parts of a page
