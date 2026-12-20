@@ -223,9 +223,26 @@ public static partial class ServerApp
             // The clone's pace now, on the lines the target was measured on (else not comparable with it).
             double? after = texts == paceLines ? VoiceTraining.Pace(clones.Zip(texts.Concat(texts)), rate) : null;
 
-            if (after is { } now && target is { } aim)
+            // The clone's pace from two seeds varies run to run by several percent. The time-stretch scales pace by
+            // the speed, so these lines give a second measure of the pace at speed 1: the speed is set again from both
+            // (four seeds), and when it moves by more than 2% the lines are said again at it for the checks.
+            double? firstSpeed = null;
+            if (after is { } now && target is { } aim && before is { } atOne)
             {
                 await Say($"the clone now says {now:F0} a minute, for {aim:F0}");
+                double settled = Math.Round(Math.Clamp(aim / ((atOne + now / speed) / 2), 0.5, 2.0), 2);
+                if (Math.Abs(settled / speed - 1) > 0.02)
+                {
+                    firstSpeed = speed;
+                    speed = settled;
+                    voice = store.Update(name, speed, null) ?? voice;
+                    await Say($"from both measures the voice's speed is now {speed.ToString("F2", CultureInfo.InvariantCulture)}; saying the lines again at it");
+                    seedOne = await SayAll(texts, speed, 5);
+                    seedTwo = await SayAll(texts, speed, 6);
+                    clones = seedOne.Concat(seedTwo).ToList();
+                    after = VoiceTraining.Pace(clones.Zip(texts.Concat(texts)), rate);
+                    await Say($"the clone now says {after:F0} a minute, for {aim:F0}");
+                }
             }
             var report = new JsonObject
             {
@@ -255,6 +272,7 @@ public static partial class ServerApp
                     ["unit"] = "words a minute (characters for Chinese and Japanese)",
                 },
                 ["speed"] = speed,
+                ["speed_first"] = firstSpeed,
             };
 
             if (asrModel is not null)
