@@ -416,7 +416,7 @@
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Smallest, largest size" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBox x:Name="MinVocabBox" Width="90" TextChanged="OnSettingChanged" ToolTip="--min-vocab: the least the sweet spot and live changes may go to. Empty: 256 + the special tokens."/>
+                                    <TextBox x:Name="MinVocabBox" Width="90" TextChanged="OnSettingChanged" ToolTip="--min-vocab: the least the sweet spot and live changes may go to. Empty: 256 + the system and user tokens."/>
                                     <TextBlock Text="to" VerticalAlignment="Center" Margin="8,0"/>
                                     <TextBox x:Name="MaxVocabBox" Width="90" TextChanged="OnSettingChanged" ToolTip="--max-vocab"/>
                                 </StackPanel>
@@ -449,7 +449,7 @@
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Support" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <TextBox x:Name="SupportBox" Width="60" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
-                                         ToolTip="--support: for the sweet spot, the occurrences in training a token needs to be learnable (0: derived, 100)"/>
+                                         ToolTip="--support: for the sweet spot, the occurrences in training a token needs to be learnable (0 means the default, 100)"/>
                             </DockPanel>
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Largest embedding share" Style="{StaticResource FieldLabel}" Width="188"/>

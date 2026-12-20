@@ -381,16 +381,47 @@ and goes in the Train page's runs folder.
 under it saying what a token can be at that level. **Size** is *Find the sweet spot* or a number. The sweet
 spot is the size where the work to read or write a byte of text is least for this model, unless the rarest
 tokens could not be learned, or the embedding would take too much of the model, first. **Split** is *Modern*,
-*Whitespace*, *None* or a custom regular expression. **Extra splitters**, **Special tokens** and **User tokens**
+*Whitespace*, *None* or a custom regular expression. **Extra splitters**, **System tokens** and **User tokens**
 follow. Everything else is under **Advanced**: the smallest and largest size, the longest token at each level,
-the digit group, hard splitters, the least count, support, the largest embedding share, training tokens and
-epochs, patience, the normaliser, reserved slots, the model size for the estimates when no model is chosen, a
-table of **Stages** (say characters to 1,000, subwords to 8,000 with 8-byte tokens, then words to the sweet
-spot), extra arguments, and the command line. Every setting starts at the CLI's own default, and one left
-there adds nothing to the command line.
+the digit group, hard splitters (empty means none, `--no-hard-splitters`), the least count, support, the
+largest embedding share, training tokens and epochs, patience, the normaliser, reserved slots, a table of
+**Stages** (say characters to 1,000, subwords to 8,000 with 8-byte tokens, then words to the sweet spot),
+extra arguments, and the command line. Without a model chosen, Advanced also takes the model the estimates
+are for: the hidden size with the other weights (`--body-params`) or the number of layers (`--layers`), an
+untied head and the context length. The sweet spot needs a model, so without one, or these numbers, the size
+must be a number. Every setting starts at the CLI's own default, and one left there adds nothing to the
+command line.
 
-**Estimate** runs `tokenizer estimate` on a sample of the data (16 MB unless changed) and draws the curve
-before anything is started. No files are written.
+**System tokens** are the tokens the chat template and the model's configs are written from: end of text,
+the turn and role markers, thinking, tool calls and so on. The page says what they are guaranteed: each is
+always exactly one token at every level, bytes and characters included. Their groups, purposes, default
+texts and meanings come from the generator itself (`SystemTokens` in `Amql.Hf`), not from a copy in the app.
+
+- Each group (*core*, *chat*, *thinking*, *tools*, *vision*, *audio*) has a switch. The first four are on by
+  default, and *core* cannot be turned off.
+- Each token shows its purpose, what it means, its text (which can be edited) and **Remove**. End of text
+  cannot be removed.
+- **Add system token** adds one of your own (a text with no purpose). **Add a purpose…** adds a purpose that
+  is not in the list, at its default text.
+- **Load from file…** uses a JSON list instead (`--system-tokens`). The file replaces the list and the
+  switches, and **Use the editor again** goes back.
+- The list is checked with the generator's own rules. A text must not be given twice, be empty, be the same
+  as a byte, or be both a system token and a user token, and end of text must be there.
+- The command line carries only the difference to the defaults: `--system-token-group`,
+  `--no-system-token-group`, `--no-system-token <purpose>`, `--system-token <purpose>=<text>` and
+  `--system-token <text>`.
+
+**User tokens** (`--token`) are a separate list. They are always one token as well, but they are not
+special: the model reads and writes them as text.
+
+In **Adjust** mode the editor shows the model's own system tokens, read from its `tokenizer_spec.json`.
+Tokens can be added, and each one added takes a reserved slot, so no id moves. The page says how many slots
+are free. Removing or renaming a trained model's system token is not offered, because the model has learned
+what each one means. A model whose tokenizer was not made by `amql-cli tokenizer` has no `tokenizer_spec.json`,
+so none can be added to it.
+
+**Estimate** runs `tokenizer estimate --json` on a sample of the data (16 MB unless changed) and draws the
+curve and the sweet spot before anything is started. No files are written.
 
 While a run goes the page shows the size, bytes per token, the tokens the data comes to, the model's size
 (parameters and bytes, with the embedding's share), the compute per byte relative to the bytes-only
@@ -400,7 +431,11 @@ each bound of the sweet spot falls, the best size so far and the target (hover f
 Under it are the newest tokens and the longest.
 
 **Live adjustments** are written to the run's `control.json` and answered by the run between merges. Each
-answer, or the run's reason for refusing, is shown under them.
+request has a number (`seq`), and the run's answer names that number, the fields it applied and the reason
+for each it refused. Each answer is shown under the controls. Nothing is written before the run has logged
+its start, because a `control.json` already there when a run starts is ignored. Settings that need the data
+read again (the split, the splitters, the normaliser, the system and user tokens, the digit group, reserved
+slots) cannot be changed live.
 
 | Control | What it does |
 |---|---|
@@ -427,20 +462,27 @@ opens the Train page set up for it:
 | Stage | When | What it trains |
 |---|---|---|
 | 1 | Always | Only the new tokens' rows of the embedding and head (`--train-rows new`), one epoch. |
-| 2 | More than 5% of the data's tokens touched | The whole embedding and head (`--train-only embedding,output_head`). |
+| 2 | More than 5% of the data's tokens touched | The whole embedding and head (`--train-only embedding --train-only output_head`). |
 | 3 | More than 25% touched, or the level or split changed | Everything. |
 
-The Train page has **Rows to train** (`--train-rows`) for stage 1. **Undo** runs `tokenizer apply --restore`
-when the model was changed in place.
+The Train page has **Rows to train** (`--train-rows`) for stage 1. Its *Train only* and *Keep fixed* boxes
+take several patterns, separated by commas, and each pattern is passed as its own option. **Undo** runs
+`tokenizer apply --restore` when the model was changed in place.
 
 **Runs** lists the tokenizer runs in the runs folder: running, paused, finished, failed or interrupted.
 **Show** puts a run's curve back on screen. **Follow** shows one another process is running, so a run started
 in a terminal can be watched and steered here. **Resume** continues a stopped one from its saved merges. As
 with training, the page follows a run from its `tokenizer.log.jsonl`, not from the process. Closing the app
-while a run goes leaves it running, after asking.
+while a run goes leaves it running, after asking. The run outlives the app: it was checked by killing the
+process that started it, and the run kept writing its log, took a stop through `control.json`, and wrote its
+files. `tokenizer status` cannot tell a run that is going from one that was interrupted, so the page decides
+that itself, from whether the log is still being written.
 
 The Tools page has `tokenizer generate`, `estimate`, `status`, `inspect`, `apply`, `adapt` and `diff` as
-forms, and `create-model` takes `--tokenizer`.
+forms, with the system-token options, `--no-hard-splitters`, `--layers` and `--context`. `create-model` takes
+`--tokenizer`. `apply`, `adapt`, `diff`, `generate --apply`, `create-model --tokenizer` and
+`train --train-rows` are being built; until they are in the CLI, the buttons that use them say what
+amql-cli answers.
 
 ## Tools
 

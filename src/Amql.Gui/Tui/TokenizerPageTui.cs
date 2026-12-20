@@ -262,7 +262,7 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
 
             new HeaderField("Advanced", "Everything here starts at amql-cli's own default; a setting left at its default adds nothing to the command line."),
             new TextValueField("Smallest size", () => f.MinVocab is { } min ? Num(min) : "", v => f.MinVocab = v.Trim().Length == 0 ? null : I(v), "--min-vocab")
-                { IsEnabled = Idle, Placeholder = "256 + the special tokens", Validate = OptionalWhole },
+                { IsEnabled = Idle, Placeholder = "256 + the system and user tokens", Validate = OptionalWhole },
             new TextValueField("Largest size", () => Num(f.MaxVocab), v => f.MaxVocab = I(v), "--max-vocab") { IsEnabled = Idle, Validate = Whole(256) },
             new TextValueField("Longest subword (bytes)", () => Num(f.MaxTokenBytes), v => f.MaxTokenBytes = I(v), "--max-token-bytes") { IsEnabled = Idle, Validate = Whole(1) },
             new TextValueField("Longest word (bytes)", () => Num(f.MaxWordBytes), v => f.MaxWordBytes = I(v), "--max-word-bytes") { IsEnabled = Idle, Validate = Whole(1) },
@@ -271,7 +271,7 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
             new TextValueField("Hard splitters", () => TokenizerText.JoinWords(f.HardSplitters), v => f.HardSplitters = TokenizerText.Words(v),
                 "--hard-splitter: no token crosses these at any level; \\n (the default) a new line. Empty: none (--no-hard-splitters).") { IsEnabled = Idle, Placeholder = "none" },
             new TextValueField("Least count", () => Num(f.MinCount), v => f.MinCount = I(v), "--min-count") { IsEnabled = Idle, Validate = Whole(1) },
-            new TextValueField("Support", () => Num(f.Support), v => f.Support = I(v), "--support: occurrences a token needs to be learnable (0: derived, 100).")
+            new TextValueField("Support", () => Num(f.Support), v => f.Support = I(v), "--support: occurrences a token needs to be learnable (0 means the default, 100).")
                 { IsEnabled = Idle, Validate = Whole(0) },
             new TextValueField("Largest embedding share", () => Num(f.MaxEmbeddingShare),
                 v => f.MaxEmbeddingShare = double.Parse(v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture), "--max-embedding-share") { IsEnabled = Idle, Validate = Share },
