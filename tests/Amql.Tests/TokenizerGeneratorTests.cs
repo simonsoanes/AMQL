@@ -379,6 +379,30 @@ public sealed class TokenizerGeneratorTests : IDisposable
         Assert.Equal(File.ReadAllBytes(Path.Combine(_dir, "whole", "tokenizer.json")), File.ReadAllBytes(Path.Combine(_dir, "continued", "tokenizer.json")));
     }
 
+    [Fact]
+    public void Diff_GrowthKeepsEveryIdAndAppends()
+    {
+        var data = Corpus(500);
+        Generate(new TokenizerSpec { Vocab = 900 }, data, Path.Combine(_dir, "grown"));
+        Generate(new TokenizerSpec { Vocab = 600 }, data, Path.Combine(_dir, "base"));
+        var diff = TokenizerDiff.Compare(Path.Combine(_dir, "base"), Path.Combine(_dir, "grown"));
+        Assert.Equal(600, diff.Kept.Count);
+        Assert.Equal(0, diff.Moved);
+        Assert.Empty(diff.Removed);
+        Assert.Equal(Enumerable.Range(600, 300), diff.Added);
+
+        // Shrinking the other way removes the tail; a ban elsewhere moves ids but matches by bytes.
+        var back = TokenizerDiff.Compare(Path.Combine(_dir, "grown"), Path.Combine(_dir, "base"));
+        Assert.Equal(Enumerable.Range(600, 300), back.Removed);
+        Generate(new TokenizerSpec { Vocab = 600, Ban = ["the"] }, data, Path.Combine(_dir, "banned"));
+        var banned = TokenizerDiff.Compare(Path.Combine(_dir, "base"), Path.Combine(_dir, "banned"));
+        Assert.True(banned.Moved > 0);
+        Assert.Equal(600, banned.Kept.Count + banned.Removed.Count);
+        Assert.All(banned.Kept, k => Assert.Equal(
+            Load(Path.Combine(_dir, "base")).DecodeBytes([k.OldId], false),
+            Load(Path.Combine(_dir, "banned")).DecodeBytes([k.NewId], false)));
+    }
+
     // ── splitters ──
 
     [Fact]
