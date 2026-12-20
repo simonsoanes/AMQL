@@ -158,8 +158,14 @@ public sealed class StudioTokenizerTests : IDisposable
     [Fact]
     public void Apply_Restore_Resume_Status_Inspect()
     {
-        Assert.Equal(new[] { "apply", "m", "--tokenizer", "runs/t", "--in-place", "--fresh" }, TokenizerArguments.ApplyFresh("m", "runs/t"));
+        Assert.Equal(new[] { "apply", "m", "--tokenizer", "runs/t", "--in-place", "--fresh", "--json" }, TokenizerArguments.Apply("m", "runs/t", fresh: true));
+        var remap = new TokenizerSettings { Init = "first", KeepRemoved = true, DropDependents = true };
+        Assert.Equal(new[] { "apply", "m", "--tokenizer", "runs/t", "--in-place", "--init", "first", "--keep-removed", "--drop-dependents", "--data", "d.txt", "--dry-run", "--json" },
+            TokenizerArguments.Apply("m", "runs/t", fresh: false, remap, new[] { "d.txt" }, dryRun: true));
+        Assert.Equal(new[] { "apply", "m", "--tokenizer", "m", "--out", "m2", "--dry-run", "--json" },
+            TokenizerArguments.CheckAdjust(new TokenizerSettings { Mode = TokenizerMode.Adjust, Container = "m", Output = TokenizerOutput.NewModel, NewModel = "m2" }));
         Assert.Equal(new[] { "apply", "m", "--restore" }, TokenizerArguments.Restore("m"));
+        Assert.Equal(new[] { "apply", "m", "--restore", "20261220-232237", "--force" }, TokenizerArguments.Restore("m", "20261220-232237", force: true));
         Assert.Equal(new[] { "generate", "m", "--data", "d.txt", "--out", "runs/t", "--resume" }, TokenizerArguments.Resume("runs/t", "m", new[] { "d.txt" }));
         Assert.Equal(new[] { "generate", "--out", "runs/t", "--resume" }, TokenizerArguments.Resume("runs/t", null, Array.Empty<string>()));
         Assert.Equal(new[] { "generate", "--out", "runs/t", "--resume", "--hidden", "64", "--body-params", "98304", "--untied", "--context", "512" },
@@ -216,7 +222,13 @@ public sealed class StudioTokenizerTests : IDisposable
         Directory.CreateDirectory(container);
         File.WriteAllText(Path.Combine(container, "index.json"), "{}");
         var ok = new TokenizerSettings { Mode = TokenizerMode.Adjust, Container = container, DataFiles = { data }, RunDirectory = Path.Combine(_dir, "new-run") };
+        // adapt continues a tokenizer the generator made: a model without tokenizer_spec.json is said, in words.
+        Assert.Contains(TokenizerArguments.Problems(ok), p => p.Contains("not made by the tokenizer generator") && p.Contains("New tokenizer"));
+        File.WriteAllText(Path.Combine(container, "tokenizer_spec.json"), "{}");
         Assert.Empty(TokenizerArguments.Problems(ok));
+        ok.Init = "median";
+        Assert.Contains(TokenizerArguments.Problems(ok), p => p.Contains("mean, first, last or random"));
+        ok.Init = "mean";
         ok.Split = TokenizerSplit.Custom;
         ok.SplitRegex = "(";
         Assert.Contains(TokenizerArguments.Problems(ok), p => p.Contains("regular expression"));
@@ -619,23 +631,64 @@ public sealed class StudioTokenizerTests : IDisposable
 
     // ── the change report and the re-training rule ──────────────────────────
 
+    /// <summary>The report as the doc gives it (adapt --grow 200 --system-token-group vision on a 600-token model).</summary>
+    private const string ChangeJson = """
+        {
+          "time": "2026-12-20T23:22:37.874Z",
+          "container": "C:/m/c2", "from_container": "C:/m/c", "tokenizer": "C:/runs/adapt1",
+          "fresh": false, "init": "mean", "tied": true,
+          "old_size": 600, "new_size": 800, "rows": 800,
+          "kept": 597, "new": 203, "dropped": 3, "moved": 13,
+          "new_ids": [14, 15, 16, 600, 601],
+          "kept_removed": [],
+          "new_system_tokens": [{"id": 14, "text": "<|image_start|>"}, {"id": 15, "text": "<|image|>"}, {"id": 16, "text": "<|image_end|>"}],
+          "data": {"files": ["C:/d/corpus.txt"], "bytes": 30000, "tokens_before": 13792, "tokens_after": 12016,
+                   "tokens_per_byte_before": 0.459733, "tokens_per_byte_after": 0.400533, "affected": 0.126498},
+          "affected": 0.126498,
+          "level_changed": false, "split_changed": false,
+          "recommended": [
+            {"stage": 1, "why": "203 new tokens: their rows learn, every other weight is fixed",
+             "command": "amql-cli train C:/m/c2 --data C:/d/corpus.txt --out C:/m/c2-retrain-1 --epochs 1 --train-rows new --lr 1e-3 --warmup 0",
+             "args": ["train", "C:/m/c2", "--data", "C:/d/corpus.txt", "--out", "C:/m/c2-retrain-1", "--epochs", "1", "--train-rows", "new", "--lr", "1e-3", "--warmup", "0"]},
+            {"stage": 2, "why": "12.6% of the data's tokens are new: the whole embedding and head",
+             "command": "amql-cli train C:/m/c2 --data C:/d/corpus.txt --out C:/m/c2-retrain-2 --epochs 1 --train-only ^target\\.embedding/ --lr 1e-4",
+             "args": ["train", "C:/m/c2", "--data", "C:/d/corpus.txt", "--out", "C:/m/c2-retrain-2", "--epochs", "1", "--train-only", "^target\\.embedding/", "--lr", "1e-4"]}
+          ],
+          "stale": ["C:/m/c2/kv-cache", "C:/m/c2-nvfp4-gptq"], "dropped_dependents": ["drafter"], "padding_dropped": null,
+          "written": ["segments/target.embedding.bin", "index.json"],
+          "undo": null
+        }
+        """;
+
     [Fact]
-    public void ChangeReport_ReadsFlatAndNestedShapes()
+    public void ChangeReport_ReadsTheShapeAsBuilt()
     {
-        var flat = TokenizerChangeReport.Parse("""{"old_vocab":32000,"new_vocab":33024,"kept":31990,"new":1034,"dropped":10,"moved":0,"tokens_per_byte_before":0.252,"tokens_per_byte_after":0.236,"affected":0.041,"new_ids":[32000,32001]}""")!;
-        Assert.Equal(32000, flat.OldVocab);
-        Assert.Equal(1034, flat.New);
-        Assert.Equal(0.041, flat.Affected);
-        Assert.Equal(new[] { 32000, 32001 }, flat.NewIds);
-        Assert.Contains("32,000 → 33,024 tokens", flat.Summary().Replace(' ', ','));
-        var nested = TokenizerChangeReport.Parse("""{"old_size":100,"new_size":120,"ids":{"kept":[1,2,3],"new":[4,5],"dropped":[],"moved":[]},"tokens_per_byte":{"before":0.5,"after":0.4},"level_changed":true,"recommended":[{"stage":1},{"stage":3}]}""")!;
-        Assert.Equal(3, nested.Kept);
-        Assert.Equal(2, nested.New);
-        Assert.Equal(new[] { 4, 5 }, nested.NewIds);
-        Assert.Equal(0.4, nested.TokensPerByteAfter);
-        Assert.True(nested.LevelOrSplitChanged);
-        Assert.Equal(new[] { 1, 3 }, nested.Recommended);
+        var r = TokenizerChangeReport.Parse(ChangeJson)!;
+        Assert.Equal(600, r.OldVocab);
+        Assert.Equal(800, r.NewVocab);
+        Assert.Equal((597, 203, 3, 13), (r.Kept!.Value, r.New!.Value, r.Dropped!.Value, r.Moved!.Value));
+        Assert.Equal(new[] { 14, 15, 16, 600, 601 }, r.NewIds);
+        Assert.Equal(new[] { "<|image_start|>", "<|image|>", "<|image_end|>" }, r.NewSystemTokens.Select(t => t.Text));
+        Assert.Equal(0.400533, r.TokensPerByteAfter);
+        Assert.Equal(new[] { "C:/d/corpus.txt" }, r.DataFiles);
+        Assert.Equal(0.126498, r.Affected);
+        Assert.False(r.LevelOrSplitChanged);
+        Assert.Equal(new[] { 1, 2 }, r.Recommended.Select(x => x.Stage));
+        Assert.StartsWith("203 new tokens", r.Recommended[0].Why);
+        Assert.Equal("train", r.Recommended[0].Args[0]);
+        Assert.Equal(new[] { "C:/m/c2/kv-cache", "C:/m/c2-nvfp4-gptq" }, r.Stale);
+        Assert.Equal(new[] { "drafter" }, r.DroppedDependents);
+        Assert.Null(r.Undo);
+        Assert.False(r.DryRun);
+        Assert.Contains("600 → 800 tokens", r.Summary().Replace('\u202F', ' ').Replace('\u00A0', ' ').Replace(",", ""));
+        var leftovers = r.Leftovers();
+        Assert.Contains(leftovers, l => l.Contains("kv-cache"));
+        Assert.Contains(leftovers, l => l.Contains("Detached") && l.Contains("drafter"));
+        // Strict: the shapes the page once guessed at are not a report.
+        Assert.Null(TokenizerChangeReport.Parse("""{"old_vocab":32000,"new_vocab":33024,"kept":31990}"""));
+        Assert.Null(TokenizerChangeReport.Parse("""{"new_size":120,"recommended":[1,3]}""")!.Recommended.FirstOrDefault());
         Assert.Null(TokenizerChangeReport.Parse("[]"));
+        Assert.Null(TokenizerChangeReport.Parse("not json"));
     }
 
     [Theory]
@@ -646,11 +699,52 @@ public sealed class StudioTokenizerTests : IDisposable
     [InlineData(0.25, false, new[] { 1, 2 })]
     [InlineData(0.30, false, new[] { 1, 2, 3 })]
     [InlineData(0.01, true, new[] { 1, 3 })]
-    public void Recommendations_FollowTheTable(double? affected, bool levelChanged, int[] stages) =>
-        Assert.Equal(stages, TokenizerRecommendations.Stages(new TokenizerChangeReport { Affected = affected, LevelOrSplitChanged = levelChanged }));
+    public void Recommendations_FallbackFollowsTheTable(double? affected, bool levelChanged, int[] stages) =>
+        Assert.Equal(stages, TokenizerRecommendations.Stages(new TokenizerChangeReport { Affected = affected, LevelChanged = levelChanged }));
 
     [Fact]
-    public void Recommendations_BecomeTrainPageSettings()
+    public void Recommendations_AreTheReportsOwn_PutOnTheTrainPageAsTheyAre()
+    {
+        var report = TokenizerChangeReport.Parse(ChangeJson)!;
+        var stages = TokenizerRecommendations.For(report, "ignored", new[] { "ignored.txt" }, _dir);
+        Assert.Equal(new[] { 1, 2 }, stages.Select(s => s.Stage));
+        Assert.Equal(report.Recommended[1].Why, stages[1].Why);
+        // What the Train page runs is what amql-cli recommended: the same options and values.
+        for (int i = 0; i < stages.Count; i++)
+        {
+            Assert.Equal(Options(report.Recommended[i].Args.Skip(1).ToList()), Options(TrainingArguments.Start(stages[i].Settings)));
+        }
+        Assert.Equal("^target\\.embedding/", stages[1].Settings.TrainOnly);
+        Assert.Equal(TrainingScope.Custom, stages[1].Settings.Scope);
+        Assert.Equal("new", stages[0].Settings.TrainRows);
+        Assert.Equal(0, stages[0].Settings.Warmup);
+        Assert.Equal(1e-3, stages[0].Settings.LearningRate);
+        Assert.Equal("C:/m/c2-retrain-1", stages[0].Settings.RunDirectory);
+    }
+
+    /// <summary>A train command line as its container and each option with its values, in a fixed order.</summary>
+    private static List<string> Options(IReadOnlyList<string> args)
+    {
+        var groups = new List<string> { args[0] };
+        for (int i = 1; i < args.Count; i++)
+        {
+            string a = args[i];
+            if (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                string v = args[++i];
+                // Numbers compare by value: 1e-3 is 0.001.
+                groups.Add(a + " " + (double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d) ? d.ToString("R", System.Globalization.CultureInfo.InvariantCulture) : v));
+            }
+            else
+            {
+                groups.Add(a);
+            }
+        }
+        return groups.OrderBy(g => g, StringComparer.Ordinal).ToList();
+    }
+
+    [Fact]
+    public void Recommendations_WithoutTheReportsOwn_UseTheRule_AndAFreshModelGetsStage3()
     {
         var stages = TokenizerRecommendations.For(new TokenizerChangeReport { Affected = 0.5 }, "containers/m", new[] { "d.txt" }, _dir);
         Assert.Equal(new[] { 1, 2, 3 }, stages.Select(s => s.Stage));
@@ -658,14 +752,41 @@ public sealed class StudioTokenizerTests : IDisposable
         Assert.Equal(new[] { "containers/m", "--data", "d.txt", "--out", run1, "--epochs", "1", "--train-rows", "new" }, TrainingArguments.Start(stages[0].Settings));
         Assert.Contains("--train-only embedding --train-only output_head", stages[1].Command);
         Assert.DoesNotContain("--train-only", stages[2].Command);
-        Assert.DoesNotContain("--train-rows", stages[2].Command);
+        Assert.Equal(new[] { 3 }, TokenizerRecommendations.For(new TokenizerChangeReport { Fresh = true }, "containers/m", new[] { "d.txt" }, _dir).Select(s => s.Stage));
         var pre = TokenizerRecommendations.PreTraining("containers/new", new[] { "c.txt" }, _dir);
         Assert.Equal(new[] { "containers/new", "--data", "c.txt", "--out", Path.Combine(_dir, "new-pre"), "--epochs", "1" }, TrainingArguments.Start(pre));
     }
 
     [Fact]
+    public void TrainArguments_ParseIsTheInverseOfStart()
+    {
+        var s = new TrainingSettings
+        {
+            Container = "c", DataFiles = { "a.txt", "b.txt" }, MixData = true, EvalFile = "e.txt", RunDirectory = "out dir", Length = TrainingLength.Steps, Steps = 60,
+            LearningRate = 3e-5, SeqLen = 256, Batch = 4, Accumulate = 2, Eos = true, Scope = TrainingScope.Custom, TrainOnly = "attn, mlp", Freeze = "norm",
+            Device = "cuda", Warmup = 5, Schedule = "linear", MinLearningRate = 0, WeightDecay = 0.01, Clip = 0.5, EvalEvery = 20, SaveEvery = 10, SaveMinutes = 5,
+            Keep = 3, Seed = 7, Tf32 = true, NoRecompute = true, Threads = 8, MaxMinutes = 90, StartPatch = "p.safetensors", ExtraArguments = "--beta2 0.99 --tokenizer \"my tok\"",
+        };
+        var args = TrainingArguments.Start(s);
+        Assert.Equal(args, TrainingArguments.Start(TrainingArguments.Parse(args)));
+        var frozen = TrainingArguments.Parse(new[] { "c", "--data", "d", "--out", "o", "--freeze", "embedding" });
+        Assert.Equal(TrainingScope.AllButEmbedding, frozen.Scope);
+        Assert.Equal("--component x", TrainingArguments.Parse(new[] { "c", "--component", "x" }).ExtraArguments);
+    }
+
+    [Fact]
     public void PageText_SplittersTokensAndTheSizeSlider()
     {
+        Assert.Equal(100, TokenizerText.ParseCount("100"));
+        Assert.Equal(2_000, TokenizerText.ParseCount("2k"));
+        Assert.Equal(1_500_000, TokenizerText.ParseCount("1.5M"));
+        Assert.Equal(3_000_000_000, TokenizerText.ParseCount("3G"));
+        Assert.Equal(12_000, TokenizerText.ParseCount("12,000"));
+        Assert.Null(TokenizerText.ParseCount("lots"));
+        Assert.Null(TokenizerText.ParseCount("-1"));
+        Assert.Contains("--support", TokenizerArguments.Generate(new TokenizerSettings { DataFiles = { "d" }, RunDirectory = "r", Support = 2_000 }));
+        var epochs = TokenizerArguments.Generate(new TokenizerSettings { DataFiles = { "d" }, RunDirectory = "r", Epochs = 2.5 });
+        Assert.Equal("2.5", epochs[epochs.IndexOf("--epochs") + 1]);
         Assert.Equal(new[] { ";", "::", "\\n" }, TokenizerText.Words("  ;  ::\t\\n "));
         Assert.Equal(new[] { "<|a|>", " b c" }, TokenizerText.Lines("<|a|>\r\n\r\n b c\n"));
         // The slider is logarithmic between the smallest and the largest size, and its ends are those sizes.
@@ -907,6 +1028,193 @@ public sealed class StudioTokenizerTests : IDisposable
         Assert.NotEmpty(TokenizerFiles.Longest(Path.Combine(settings.RunDirectory, TokenizerRuns.TokenizerFile), 5));
         // The run's own system tokens are the defaults, read back the way Adjust reads a model's.
         Assert.Equal(TokenizerSystemTokens.Defaults().Select(t => t.Text), TokenizerSystemTokens.FromModel(settings.RunDirectory)!.Select(t => t.Text));
+    }
+
+    /// <summary>
+    /// A command line the Train page would start, run by the real amql-cli for two steps on the CPU, small: the page's
+    /// settings are kept, only the length, device and sizes are the test's, and the run goes into the test folder.
+    /// </summary>
+    private (int Code, string Output) RunTrainBriefly(TrainingSettings settings, string run)
+    {
+        var s = settings.Clone();
+        s.Length = TrainingLength.Steps;
+        s.Steps = 2;
+        s.Device = "cpu";
+        s.Threads = 4;
+        s.SeqLen = 64;
+        s.Batch = 4;
+        s.RunDirectory = run;
+        var psi = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        psi.ArgumentList.Add(RealCliHost.Cli);
+        psi.ArgumentList.Add(TrainingArguments.Command);
+        foreach (var a in TrainingArguments.Start(s))
+        {
+            psi.ArgumentList.Add(a);
+        }
+        using var p = Process.Start(psi)!;
+        try
+        {
+            p.PriorityClass = ProcessPriorityClass.BelowNormal;
+        }
+        catch (Exception)
+        {
+        }
+        var err = p.StandardError.ReadToEndAsync();
+        string output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return (p.ExitCode, TrainingArguments.CommandLine(TrainingArguments.Start(s)) + Environment.NewLine + output + err.Result);
+    }
+
+    private static void RunCli(params string[] args)
+    {
+        var psi = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        psi.ArgumentList.Add(RealCliHost.Cli);
+        foreach (var a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+        using var p = Process.Start(psi)!;
+        var err = p.StandardError.ReadToEndAsync();
+        string output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        Assert.True(p.ExitCode == 0, $"amql-cli {string.Join(' ', args)}: {output}{err.Result}");
+    }
+
+    /// <summary>A tiny untrained create-model container (no tokenizer yet), on the CPU in a second.</summary>
+    private string TinyModel(string name)
+    {
+        string c = Path.Combine(_dir, name);
+        RunCli("create-model", "--out", c, "--hidden", "64", "--layers", "2", "--heads", "4", "--kv-heads", "2", "--head-dim", "16", "--intermediate", "128", "--context", "256");
+        return c;
+    }
+
+    private static async Task<TokenizerSession> Follow(RealCliHost host, TokenizerSettings settings)
+    {
+        var session = new TokenizerSession(host);
+        host.Run(() => session.Start(settings));
+        await Until(() => host.Locked(() => !session.IsActive), 300);
+        Assert.True(session.State == TokenizerSessionState.Finished, session.Message + Environment.NewLine + string.Join(Environment.NewLine, session.Output));
+        return session;
+    }
+
+    /// <summary>
+    /// New tokenizer, end to end through the page's own classes and the real amql-cli: generate for a new model, Check
+    /// first (nothing written), Put it in the model (the report read), and the Train page settings for pre-training
+    /// (the report's own stage 3) accepted by train for two steps; then Undo.
+    /// </summary>
+    [TokenizerCliFact]
+    public async Task RealNewTokenizer_GoesIntoTheModel_AndItsPreTrainingRuns()
+    {
+        string data = TokenizerRemapTests.Corpus(_dir, 1000, seed: 7);
+        string c = TinyModel("new");
+        var host = new RealCliHost();
+        var settings = new TokenizerSettings { Container = c, DataFiles = { data }, RunDirectory = Path.Combine(_dir, "tok"), VocabAuto = false, Vocab = 600 };
+        Assert.Empty(TokenizerArguments.Problems(settings));
+        var session = await Follow(host, settings);
+        Assert.True(File.Exists(Path.Combine(settings.RunDirectory, TokenizerRuns.TokenizerFile)));
+        Assert.False(File.Exists(Path.Combine(c, "tokenizer.json")));
+
+        // Check first: the report, marked a dry run, and nothing written.
+        var (checkResult, check) = await TokenizerCommands.ApplyFreshAsync(host, c, settings.RunDirectory, settings, settings.DataFiles, dryRun: true);
+        Assert.True(check is not null, checkResult.Text);
+        Assert.True(check!.DryRun);
+        Assert.Null(check.Written);
+        Assert.False(File.Exists(Path.Combine(c, "tokenizer.json")));
+        Assert.False(File.Exists(Path.Combine(c, TokenizerChangeReport.FileName)));
+
+        // Put it in the model.
+        byte[] indexBefore = File.ReadAllBytes(Path.Combine(c, "index.json"));
+        var (result, report) = await TokenizerCommands.ApplyFreshAsync(host, c, settings.RunDirectory, settings, settings.DataFiles);
+        Assert.True(report is not null, result.Text);
+        Assert.True(report!.Fresh);
+        Assert.Equal(600, report.NewVocab);
+        Assert.NotNull(report.Written);
+        Assert.Equal(new[] { 3 }, report.Recommended.Select(r => r.Stage));
+        var onDisk = TokenizerChangeReport.Read(c)!;
+        Assert.Equal(report.NewVocab, onDisk.NewVocab);
+        Assert.Equal(Path.GetFullPath(settings.RunDirectory).TrimEnd('\\', '/'), Path.GetFullPath(onDisk.Tokenizer!).TrimEnd('\\', '/'));
+
+        // Pre-training as the page sets it up: the report's stage 3, with its learning rate, accepted by train.
+        var pre = TokenizerRecommendations.PreTraining(c, settings.DataFiles, _dir, onDisk);
+        Assert.Equal(c, pre.Container);
+        Assert.Equal(TokenizerRecommendations.FromArgs(onDisk.Recommended[0].Args).LearningRate, pre.LearningRate);
+        var (code, output) = RunTrainBriefly(pre, Path.Combine(_dir, "pre"));
+        Assert.True(code == 0, output);
+        Assert.True(File.Exists(Path.Combine(_dir, "pre", "train.log.jsonl")), output);
+
+        // Undo after training in place: refused so as not to lose it, and the page asks before --force.
+        Assert.NotNull(onDisk.Undo);
+        string undo = Path.GetFileName(onDisk.Undo!.TrimEnd('/', '\\'));
+        var refused = await TokenizerCommands.RestoreAsync(host, c, null, undo);
+        Assert.False(refused.Ok);
+        Assert.True(TokenizerCommands.RestoreNeedsForce(refused), refused.Text);
+        var restored = await TokenizerCommands.RestoreAsync(host, c, null, undo, force: true);
+        Assert.True(restored.Ok, restored.Text);
+        Assert.False(File.Exists(Path.Combine(c, "tokenizer.json")), "Undo left the tokenizer in the model: " + restored.Text);
+        Assert.Equal(indexBefore, File.ReadAllBytes(Path.Combine(c, "index.json")));
+        _ = session;
+    }
+
+    /// <summary>
+    /// Adjust, end to end: Check first on the model, adapt --grow followed through the session with its log, the change
+    /// report read, the stage 1 button's Train page settings accepted by train for two steps, and Undo putting the
+    /// container back as it was.
+    /// </summary>
+    [TokenizerCliFact]
+    public async Task RealAdjust_GrowsTheModel_Stage1Runs_AndUndoRestoresIt()
+    {
+        string data = TokenizerRemapTests.Corpus(_dir, 1000, seed: 7);
+        string c = TinyModel("trained");
+        RunCli("tokenizer", "generate", c, "--data", data, "--out", Path.Combine(_dir, "tok"), "--vocab", "600", "--apply");
+        byte[] tokenizerBefore = File.ReadAllBytes(Path.Combine(c, "tokenizer.json"));
+        byte[] indexBefore = File.ReadAllBytes(Path.Combine(c, "index.json"));
+        var host = new RealCliHost();
+        var settings = new TokenizerSettings
+        {
+            Mode = TokenizerMode.Adjust, Container = c, DataFiles = { data }, RunDirectory = Path.Combine(_dir, "adapt"),
+            Change = TokenizerChangeKind.Grow, ChangeBy = 200, Output = TokenizerOutput.InPlace,
+        };
+        // The model's own level is kept: the page says no --level unless it is changed.
+        settings.Level = TokenizerModelSpec.Level(c) ?? settings.Level;
+        Assert.DoesNotContain("--level", TokenizerArguments.Start(settings));
+        Assert.Empty(TokenizerArguments.Problems(settings));
+
+        // Check first: the model takes a change; nothing is written.
+        var (checkResult, check) = await TokenizerCommands.ApplyAsync(host, TokenizerArguments.CheckAdjust(settings));
+        Assert.True(check is not null, checkResult.Text);
+        Assert.True(check!.DryRun);
+        Assert.Equal(tokenizerBefore, File.ReadAllBytes(Path.Combine(c, "tokenizer.json")));
+
+        var session = await Follow(host, settings);
+        Assert.True(session.Progress.Started);
+        Assert.NotNull(session.Progress.Done);
+        Assert.Equal(TokenizerEnd.Finished, session.Progress.End);
+        var record = session.Record!;
+        Assert.Equal(c, record.ChangedContainer);
+        var report = TokenizerChangeReport.Read(record.ChangedContainer);
+        Assert.NotNull(report);
+        Assert.Equal(600, report!.OldVocab);
+        Assert.Equal(800, report.NewVocab);
+        Assert.NotNull(report.Undo);
+        Assert.Contains(1, report.Recommended.Select(r => r.Stage));
+
+        // The stage 1 button: the report's own arguments on the Train page, accepted by train.
+        var stages = TokenizerRecommendations.For(report, record.ChangedContainer, record.DataFiles, _dir);
+        var stage1 = stages.Single(st => st.Stage == 1);
+        Assert.Equal(report.Recommended.Single(r => r.Stage == 1).Why, stage1.Why);
+        Assert.Equal("new", stage1.Settings.TrainRows);
+        var (code, output) = RunTrainBriefly(stage1.Settings, Path.Combine(_dir, "stage1"));
+        Assert.True(code == 0, output);
+
+        // Undo puts the container back. train wrote into the model (the recommendation keeps --out for its run, and
+        // the result goes into the container), so the restore is refused until it is forced, as the page asks.
+        string undo = Path.GetFileName(report.Undo!.TrimEnd('/', '\\'));
+        var refused = await TokenizerCommands.RestoreAsync(host, c, null, undo);
+        Assert.True(TokenizerCommands.RestoreNeedsForce(refused), refused.Text);
+        var restored = await TokenizerCommands.RestoreAsync(host, c, null, undo, force: true);
+        Assert.True(restored.Ok, restored.Text);
+        Assert.Equal(tokenizerBefore, File.ReadAllBytes(Path.Combine(c, "tokenizer.json")));
+        Assert.Equal(indexBefore, File.ReadAllBytes(Path.Combine(c, "index.json")));
     }
 
     /// <summary>tokenizer estimate --json from the real amql-cli, read by the page's parser.</summary>
