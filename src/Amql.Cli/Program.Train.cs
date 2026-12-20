@@ -25,6 +25,7 @@ internal static partial class Program
             "export" => TrainExport(args[1..]),
             "status" => TrainStatus(args[1..]),
             "check" => TrainCheck(args[1..]),
+            "voice" => TrainVoice(args[1..]),
             _ => TrainRun(args),
         };
     }

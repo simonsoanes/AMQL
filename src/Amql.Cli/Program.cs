@@ -320,6 +320,7 @@ internal static partial class Program
                 "lora-train" => LoraTrain(args[1..]),
                 "dynamic-adapters" => DynamicAdaptersCommand(args[1..]),
                 "train" => Train(args[1..]),
+                "tokenizer" => TokenizerCommand(args[1..]),
                 "tool-trace" => ToolTrace(args[1..]),
                 "kv-probe" => KvProbe(args[1..]),
                 "context" => ContextCommand(args[1..]),
@@ -393,6 +394,7 @@ internal static partial class Program
         "encode", "download", "upload", "verify", "export", "to-gguf", "from-gguf", "export-mtp", "quantise", "quantize",
         "import", "moe-ify", "moe-merge", "prune", "fine-tune", "lora-train", "dynamic-adapters", "convert-to-classifier",
         "convert-to-embedding", "export-onnx", "create-model", "strip", "attach", "fold", "adapter-run", "fit-mtp", "collect-mtp", "block-data", "train-block",
+        "tokenizer",
     };
     private static System.Threading.Timer? _watchdog;
 
@@ -3523,6 +3525,38 @@ internal static partial class Program
               amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--in-place | --bake <new-container>]
                               (the patch alone unless --in-place or --bake)
               amql-cli train check <container-dir> [text] [--tokens 24] [--device cpu|cuda]
+              amql-cli train voice <recordings: files, folders or zips> --name <voice> [--server <url>] [--api-key <key>]
+                              [--alias a,b] [--attribution …] [--license …] [--source …] [--language L]
+                              [--pace own|model|match|<words a minute>] [--pace-recordings <files|folder>]
+                              [--sentences lines.txt] [--reference-seconds 18] [--held-out 6]
+                              [--model <speech model>] [--transcriber <asr model>|none] [--report out.json]
+                              (a voice cloned from one speaker's recordings on a server, which needs a speech
+                              model with a speaker encoder and, for pace and checks, a transcription model:
+                              the server keeps the voice, its speed and a report; --server defaults to
+                              $AMQL_SERVER, else http://127.0.0.1:8000)
+              amql-cli tokenizer generate [<container-dir>] --data <file> [--data <more> …] --out <run-dir> [settings] [--resume [--force]] [--json]
+                              settings: [--level bytes|characters|subwords|words|phrases (words)] [--vocab N|auto (auto)]
+                              [--min-vocab N] [--max-vocab 262144] [--split modern|whitespace|none|regex:<pattern> (modern)]
+                              [--digit-group 3] [--splitter <text>]… [--hard-splitter <text>]… (\n) [--no-hard-splitters]
+                              [--max-token-bytes 16] [--max-word-bytes 32] [--max-words 3] [--min-count 2]
+                              [--stage level[:until[:limit]]]… (e.g. --stage characters --stage subwords:8000:8 --stage words:32000 --stage phrases:auto)
+                              [--normalizer nfc|none] [--reserved 16] [--token <text>]…
+                              system tokens (one token each at every level; default groups core, chat, thinking, tools):
+                              [--system-token <purpose>=<text> | --system-token <text>]… [--no-system-token <purpose>]…
+                              [--system-token-group vision|audio|…]… [--no-system-token-group <group>]… [--no-default-system-tokens]
+                              [--system-tokens <file.json>]
+                              [--no-chat-template] [--support 100] [--max-embedding-share 0.30] [--train-tokens N] [--epochs 1]
+                              [--patience N] [--report-every 250] [--sample-bytes N]
+                              model for the estimates: <container-dir>, or --hidden N with --body-params N or --layers N [--untied] [--context N]
+                              (a byte-level BPE tokenizer made from the data, from the bytes up to the level; auto stops at the
+                              sweet spot between tokens per byte and the model's size; the run folder holds tokenizer.log.jsonl,
+                              control.json for changes while it runs, state/merges.bin for --resume, and the tokenizer files;
+                              --apply is not built yet)
+              amql-cli tokenizer estimate [<container-dir>] --data <file> [settings] [--sample-bytes N] [--points 40] [--json]
+                              (the curve and the sweet spot, nothing written)
+              amql-cli tokenizer status <run-dir> [--json]
+              amql-cli tokenizer inspect <dir> [--data <file>] [--top 20] [--json]
+                              (sizes, splits, token lengths, the longest tokens; with --data, tokens per byte and the most used)
               amql-cli tool-trace <container-dir> --cases <jsonl> --out <report.json>
               amql-cli fine-tune <container-dir> --data <pairs.tsv>
                               --out <patch.safetensors>

@@ -43,6 +43,7 @@ public static partial class ServerApp
             ["data"] = new JsonArray(Voices(settings).List().Select(v => (JsonNode?)v.ToJson()).ToArray()),
         }, Json));
         app.MapPost("/amql/voices", (Delegate)((HttpContext ctx) => AddVoice(ctx, settings)));
+        app.MapPost("/amql/voices/train", (Delegate)((HttpContext ctx) => TrainVoice(ctx, models, settings)));
         app.MapPatch("/amql/voices/{name}", (Delegate)(async (HttpContext ctx, string name) =>
         {
             using var doc = await ReadBody(ctx);
@@ -167,6 +168,10 @@ public static partial class ServerApp
             ?? throw new ApiException(400, $"there is no voice '{voiceName}' (GET /v1/audio/voices lists them)", code: "voice_not_found", param: "voice");
         var model = await Route(ctx, models, body, Capability.Speech);
         var synthesizer = model.Synthesizer!;
+        if (!synthesizer.Knows(language))
+        {
+            throw new ApiException(400, $"this model does not know the language '{language}': ask for one of {string.Join(", ", synthesizer.Languages)}, or name none and it follows the text", param: "language");
+        }
         int rate = synthesizer.SampleRate;
         if (format == "opus" && rate is not (8000 or 12000 or 16000 or 24000 or 48000))
         {
