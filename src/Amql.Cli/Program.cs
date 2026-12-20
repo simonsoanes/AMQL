@@ -3511,6 +3511,9 @@ internal static partial class Program
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
+                              [--optimizer adamw|sven] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
+                              (sven: each micro-batch is a condition, so use --accumulate N; lr defaults to 0.1, min-lr to lr/10;
+                              --clip is not applied; one node only, not with --teacher)
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
                               [--device auto|cuda|cpu] [--threads N] [--tf32] [--no-recompute] [--profile]

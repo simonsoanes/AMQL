@@ -193,6 +193,35 @@ internal static partial class Program
         o.MaxMinutes = s_maxMinutes ?? 0;
         if (HasOption(args, "--tf32")) o.Tf32 = true;
         if (HasOption(args, "--no-recompute")) o.Recompute = false;
+        if (saved is null && OptionValue(args, "--optimizer") is { } optimizer)
+        {
+            o.Optimizer = optimizer.ToLowerInvariant() switch
+            {
+                "adamw" => Optimizer.AdamW,
+                "sven" => Optimizer.Sven,
+                _ => throw new CliException($"--optimizer {optimizer}: adamw or sven"),
+            };
+            if (o.Optimizer == Optimizer.Sven)
+            {
+                // AdamW's 1e-5 would barely move a Sven step, whose size is set by the residual: the paper's η for
+                // language models is 0.1.
+                if (OptionValue(args, "--lr") is null) o.LearningRate = 0.1;
+                // A tenth of the rate, so a given --lr below 0.01 still decays downwards.
+                if (OptionValue(args, "--min-lr") is null) o.MinLearningRate = o.LearningRate / 10;
+            }
+        }
+        else if (saved is not null && OptionValue(args, "--optimizer") is { } changed &&
+                 !string.Equals(changed, saved.Optimizer.ToString(), StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CliException($"--optimizer cannot change on a resumed run (it was started with {saved.Optimizer.ToString().ToLowerInvariant()}). Start a new run instead.");
+        }
+        o.SvenRank = I("--sven-rank", o.SvenRank);
+        o.SvenRtol = D("--sven-rtol", o.SvenRtol);
+        o.SvenKappa = D("--sven-kappa", o.SvenKappa);
+        if (o.Optimizer != Optimizer.Sven && (HasOption(args, "--sven-rank") || HasOption(args, "--sven-rtol") || HasOption(args, "--sven-kappa")))
+        {
+            throw new CliException("--sven-rank, --sven-rtol and --sven-kappa are for --optimizer sven");
+        }
         if (saved is null)
         {
             o.Nvfp4Aware = !HasOption(args, "--no-nvfp4-aware");
@@ -215,6 +244,17 @@ internal static partial class Program
         }
         // After the sequence length, which bounds the new tokens.
         OnPolicyOptionsFrom(args, o, resumed: saved is not null);
+        if (o.Optimizer == Optimizer.Sven)
+        {
+            try
+            {
+                Trainer.CheckSven(o, TensorParallelRequested(args));
+            }
+            catch (Exception e) when (e is NotSupportedException or ArgumentException)
+            {
+                throw new CliException(e.Message);
+            }
+        }
         return o;
     }
 
@@ -394,6 +434,16 @@ internal static partial class Program
         Console.WriteLine($"container: {containerDir} ({container.Index.Model})");
         Console.WriteLine($"data:      {trainSummary}{(eval.Count > 0 ? $"; eval {eval.Count} {(onPolicy ? "prompts" : "sequences")}" : "")}");
         Console.WriteLine($"device:    {backend.Describe()}");
+        if (o.Optimizer == Optimizer.Sven)
+        {
+            Console.WriteLine($"optimiser: sven, one condition a micro-batch ({o.Accumulate} a step), rank {(o.SvenRank == 0 ? "all" : o.SvenRank)}, " +
+                              $"rtol {o.SvenRtol:G3}, kappa {o.SvenKappa:G3}, lr {o.LearningRate:G3}");
+            if (o.Accumulate == 1)
+            {
+                Console.WriteLine("note:      with --accumulate 1 each step has one condition (a step of R·g/|g|²); Sven is meant for " +
+                                  "several, as in --batch 1 --accumulate 8");
+            }
+        }
         var sw = Stopwatch.StartNew();
         // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
         int maxSeq = onPolicy ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
@@ -469,6 +519,10 @@ internal static partial class Program
                     Console.WriteLine($"saved     {node["path"]}  ({(double)node["seconds"]!:F1} s)");
                     break;
                 case "start":
+                    break;
+                case "sven":
+                    Console.WriteLine($"  sven    {node["conditions"]} conditions, rank {node["rank"]}, sigma1 {(double)node["sigma1"]!:G3}, " +
+                                      $"smallest kept {(double)node["sigmaMinKept"]!:G3}, update norm {(double)node["updateNorm"]!:G3}");
                     break;
                 case "rollout":
                     PrintRollout((RolloutRecord)payload);

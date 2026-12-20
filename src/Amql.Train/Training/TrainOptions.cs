@@ -43,6 +43,19 @@ public sealed class TrainOptions
     public double Epsilon { get; set; } = 1e-8;
     public double ClipNorm { get; set; } = 1.0;
 
+    /// <summary>The optimiser: AdamW (the default, and what a run saved before this existed used) or Sven, with one
+    /// condition a micro-batch (docs/training.md, "Sven"). Fixed when a run starts.</summary>
+    public Optimizer Optimizer { get; set; } = Optimizer.AdamW;
+
+    /// <summary>Sven: the most singular directions kept (k); 0 keeps all of them (k = the conditions of the step).</summary>
+    public int SvenRank { get; set; }
+
+    /// <summary>Sven: a singular value is kept only above this fraction of the largest (rtol, in [0, 1)).</summary>
+    public double SvenRtol { get; set; } = 1e-3;
+
+    /// <summary>Sven: the residual exponent κ (Eq. 8), R = ℓ^(κ/2); 2 makes the residual the loss itself.</summary>
+    public double SvenKappa { get; set; } = 2;
+
     /// <summary>Sequences in one forward pass.</summary>
     public int Batch { get; set; } = 1;
 

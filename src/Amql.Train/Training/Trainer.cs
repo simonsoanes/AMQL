@@ -21,7 +21,8 @@ public sealed class PauseControl
 /// <summary>
 /// Full-parameter training: micro-batches through the trainable model, gradients
 /// accumulated, clipped and applied with AdamW, the learning rate on a warm-up and
-/// a schedule, checkpoints written atomically.
+/// a schedule, checkpoints written atomically. Or, with <see cref="Optimizer.Sven"/>, each
+/// micro-batch a condition of a Sven step (<see cref="Sven"/>), with no moments.
 ///
 /// <para><b>Safe points.</b> The state is consistent only between optimiser steps:
 /// the weights, both moments and the data cursor all describe the same step. A
@@ -71,8 +72,42 @@ public sealed class Trainer
         _eval = eval;
         _outDir = outDir;
         _log = log;
+        if (O.Optimizer == Optimizer.Sven)
+        {
+            CheckSven(O, model.Cluster is not null);
+        }
         Directory.CreateDirectory(outDir);
-        model.Parameters.AllocateMoments();
+        if (O.Optimizer == Optimizer.AdamW)
+        {
+            // Sven keeps no moments: its state between steps is the weights alone.
+            model.Parameters.AllocateMoments();
+        }
+    }
+
+    /// <summary>Refuses Sven options it cannot run: across nodes, with on-policy distillation, or out of range.</summary>
+    public static void CheckSven(TrainOptions o, bool tensorParallel)
+    {
+        if (tensorParallel)
+        {
+            throw new NotSupportedException("--optimizer sven is not implemented for tensor-parallel training (--tp, --tp-local)");
+        }
+        if (o.Teacher is not null)
+        {
+            throw new NotSupportedException("--optimizer sven does not train on-policy distillation (--teacher): its loss is a " +
+                                            "policy-gradient surrogate, not the non-negative residual Sven solves for");
+        }
+        if (o.SvenRank < 0)
+        {
+            throw new ArgumentException($"--sven-rank {o.SvenRank}: 0 (every condition) or more");
+        }
+        if (!(o.SvenRtol >= 0 && o.SvenRtol < 1))
+        {
+            throw new ArgumentException($"--sven-rtol {o.SvenRtol}: at least 0 and below 1");
+        }
+        if (!(o.SvenKappa > 0) || !double.IsFinite(o.SvenKappa))
+        {
+            throw new ArgumentException($"--sven-kappa {o.SvenKappa}: above 0");
+        }
     }
 
     public TrainState State { get; }
@@ -215,6 +250,14 @@ public sealed class Trainer
         double startSeconds = State.Seconds;
         var trainable = _model.Parameters.Trainable.ToList();
         var cluster = _model.Cluster;
+        if (O.Optimizer == Optimizer.Sven && Batches is not null)
+        {
+            throw new NotSupportedException("--optimizer sven does not train on-policy distillation: its loss is a policy-gradient " +
+                                            "surrogate, not the non-negative residual Sven solves for");
+        }
+        // Sven's Jacobian rows: one gradient-sized tensor a trained weight for each condition (micro-batch), made once
+        // for the run and released when it returns.
+        using var svenRows = O.Optimizer == Optimizer.Sven ? new SvenRows(_b, trainable, O.Accumulate) : null;
         _log("start", new
         {
             device = _b.Describe(),
@@ -263,75 +306,98 @@ public sealed class Trainer
                 _log("skip", new { step, reason = "no learned tokens in this step's sequences" });
                 continue;
             }
-            float weight = 1f / targets;
-            _model.ResetPolicyLogRatios();
-            _model.Parameters.ZeroGrads();
-            cluster?.ZeroGrads();
-            double loss = 0;
-            bool dropped = false;
-            for (int m = 0; m < batches.Count; m++)
+            double loss;
+            double norm;
+            double lr;
+            if (O.Optimizer == Optimizer.Sven)
             {
-                var mt = Stopwatch.GetTimestamp();
-                loss += _model.Step(batches[m], weight, backward: true);
-                if (pause.Requested && m + 1 < batches.Count)
+                var sven = SvenStep(step, batches, trainable, svenRows!, pause);
+                if (sven.Dropped)
                 {
-                    double perMicro = Stopwatch.GetElapsedTime(mt).TotalSeconds;
-                    double remaining = perMicro * (batches.Count - m - 1);
-                    if (remaining > O.PauseGraceSeconds)
+                    break;
+                }
+                if (sven.Skip is { } why)
+                {
+                    _log("skip", new { step, reason = why });
+                    State.Epoch = epoch;
+                    State.Cursor = cursor;
+                    State.Step = step;
+                    continue;
+                }
+                (loss, norm, lr) = (sven.Loss, sven.Norm, sven.Lr);
+            }
+            else
+            {
+                float weight = 1f / targets;
+                _model.ResetPolicyLogRatios();
+                _model.Parameters.ZeroGrads();
+                cluster?.ZeroGrads();
+                loss = 0;
+                bool dropped = false;
+                for (int m = 0; m < batches.Count; m++)
+                {
+                    var mt = Stopwatch.GetTimestamp();
+                    loss += _model.Step(batches[m], weight, backward: true);
+                    if (pause.Requested && m + 1 < batches.Count)
                     {
-                        dropped = true;
-                        _log("pause", new { step, note = $"dropped a partial step ({m + 1} of {batches.Count} micro-batches); {remaining:F0} s were left" });
-                        break;
+                        double perMicro = Stopwatch.GetElapsedTime(mt).TotalSeconds;
+                        double remaining = perMicro * (batches.Count - m - 1);
+                        if (remaining > O.PauseGraceSeconds)
+                        {
+                            dropped = true;
+                            _log("pause", new { step, note = $"dropped a partial step ({m + 1} of {batches.Count} micro-batches); {remaining:F0} s were left" });
+                            break;
+                        }
                     }
                 }
-            }
-            if (dropped)
-            {
-                _model.Parameters.ZeroGrads();
-                cluster?.ZeroGrads();
-                break;
-            }
+                if (dropped)
+                {
+                    _model.Parameters.ZeroGrads();
+                    cluster?.ZeroGrads();
+                    break;
+                }
 
-            // Clip, step. Across nodes: replicated weights' gradients summed first, and the
-            // norm over every node's gradients (a replicated weight counted once).
-            cluster?.ReduceReplicated();
-            double squares = trainable.Sum(p => _b.SumSquares(p.Grad!));
-            double norm = Math.Sqrt(cluster is null ? squares : squares + cluster.SumSquares());
-            if (!double.IsFinite(norm) || !double.IsFinite(loss))
-            {
-                _log("skip", new { step, reason = $"non-finite loss or gradient (loss {loss}, |g| {norm}); the step is not applied" });
-                _model.Parameters.ZeroGrads();
-                cluster?.ZeroGrads();
-                State.Epoch = epoch;
-                State.Cursor = cursor;
-                State.Step = step;
-                continue;
-            }
-            bool clip = false;
-            float clipScale = 1f;
-            if (O.ClipNorm > 0 && norm > O.ClipNorm)
-            {
-                float s = (float)(O.ClipNorm / norm);
-                (clip, clipScale) = (true, s);
+                // Clip, step. Across nodes: replicated weights' gradients summed first, and the
+                // norm over every node's gradients (a replicated weight counted once).
+                cluster?.ReduceReplicated();
+                double squares = trainable.Sum(p => _b.SumSquares(p.Grad!));
+                norm = Math.Sqrt(cluster is null ? squares : squares + cluster.SumSquares());
+                if (!double.IsFinite(norm) || !double.IsFinite(loss))
+                {
+                    _log("skip", new { step, reason = $"non-finite loss or gradient (loss {loss}, |g| {norm}); the step is not applied" });
+                    _model.Parameters.ZeroGrads();
+                    cluster?.ZeroGrads();
+                    State.Epoch = epoch;
+                    State.Cursor = cursor;
+                    State.Step = step;
+                    continue;
+                }
+                bool clip = false;
+                float clipScale = 1f;
+                if (O.ClipNorm > 0 && norm > O.ClipNorm)
+                {
+                    float s = (float)(O.ClipNorm / norm);
+                    (clip, clipScale) = (true, s);
+                    foreach (var p in trainable)
+                    {
+                        _b.Axpby(0f, p.Grad!, s, p.Grad!);
+                    }
+                }
+                lr = LearningRateAt(step);
+                float bias1 = (float)(1 - Math.Pow(O.Beta1, step));
+                float bias2 = (float)(1 - Math.Pow(O.Beta2, step));
                 foreach (var p in trainable)
                 {
-                    _b.Axpby(0f, p.Grad!, s, p.Grad!);
+                    // NVFP4-aware: the gradient against the rounded weight moves the master (straight through),
+                    // and the forward pass gets the master rounded again.
+                    _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
+                        (float)O.WeightDecay, bias1, bias2);
+                    p.Round(_b);
                 }
+                // Every worker the same step with the same numbers.
+                cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
+                _b.Synchronize();
             }
-            double lr = LearningRateAt(step);
-            float bias1 = (float)(1 - Math.Pow(O.Beta1, step));
-            float bias2 = (float)(1 - Math.Pow(O.Beta2, step));
-            foreach (var p in trainable)
-            {
-                // NVFP4-aware: the gradient against the rounded weight moves the master (straight through),
-                // and the forward pass gets the master rounded again.
-                _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
-                    (float)O.WeightDecay, bias1, bias2);
-                p.Round(_b);
-            }
-            // Every worker the same step with the same numbers.
-            cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
-            _b.Synchronize();
 
             State.Step = step;
             State.Epoch = epoch;
@@ -386,6 +452,154 @@ public sealed class Trainer
         Save();
         _log(State.Finished ? "finished" : "paused", new { step = State.Step, reason = State.StoppedBecause, checkpoint = LatestCheckpoint(_outDir) });
         return State;
+    }
+
+    // ── Sven ─────────────────────────────────────────────────────────────
+
+    /// <summary>The Jacobian rows Sven holds: for each condition (at most --accumulate a step) a gradient-sized tensor
+    /// for every trained weight, in the order of the trained weights given.</summary>
+    private sealed class SvenRows : IDisposable
+    {
+        public SvenRows(IBackend b, IReadOnlyList<Parameter> trainable, int conditions)
+        {
+            Rows = new Tensor[conditions][];
+            for (int a = 0; a < conditions; a++)
+            {
+                Rows[a] = trainable.Select(p => b.Zeros(p.Grad!.Rows, p.Grad.Cols)).ToArray();
+            }
+        }
+
+        /// <summary>[condition][trained weight].</summary>
+        public Tensor[][] Rows { get; }
+
+        public void Dispose()
+        {
+            foreach (var row in Rows)
+            {
+                foreach (var t in row)
+                {
+                    t.Dispose();
+                }
+            }
+        }
+    }
+
+    /// <summary>What a Sven step did: dropped by a pause, skipped (and why), or applied with the step's loss (the mean
+    /// over every learned token, as under AdamW), the update's norm before the learning rate, and the learning rate.</summary>
+    private readonly record struct SvenOutcome(bool Dropped, string? Skip, double Loss, double Norm, double Lr);
+
+    /// <summary>
+    /// One Sven step (docs/training.md, "Sven"; <see cref="Sven"/> for the formulas). Each micro-batch with learned
+    /// tokens is a condition α: its mean cross-entropy ℓ_α (the micro-batching of the paper's Eq. 52), its residual
+    /// R_α = ℓ_α^(κ/2) and its Jacobian row (κ/2)·ℓ_α^(κ/2−1)·∇ℓ_α (Eq. 8), held whole. Then the Gram matrix
+    /// G = M Mᵀ in double, w on the host, and δθ = −η Σ_α w_α·row_α (Appendix E). Optional decoupled weight decay
+    /// first, as AdamW's (the paper has none). No clipping.
+    /// </summary>
+    private SvenOutcome SvenStep(int step, List<TokenBatch> batches, List<Parameter> trainable, SvenRows held, PauseControl pause)
+    {
+        _model.ResetPolicyLogRatios();
+        var residuals = new List<double>(batches.Count);
+        double lossTokens = 0;
+        int targets = 0;
+        for (int m = 0; m < batches.Count; m++)
+        {
+            int count = batches[m].TargetCount;
+            if (count == 0)
+            {
+                continue;       // learns nothing: not a condition
+            }
+            var mt = Stopwatch.GetTimestamp();
+            _model.Parameters.ZeroGrads();
+            // Σ (1/count)·loss over the micro-batch's targets: its mean, with ∇(mean) left in each p.Grad.
+            double loss = _model.Step(batches[m], 1f / count, backward: true);
+            var (residual, scale) = Sven.Condition(loss, O.SvenKappa);
+            var rows = held.Rows[residuals.Count];
+            for (int i = 0; i < trainable.Count; i++)
+            {
+                _b.Copy(trainable[i].Grad!, rows[i]);
+                if (scale != 1)
+                {
+                    _b.Axpby(0f, rows[i], (float)scale, rows[i]);
+                }
+            }
+            residuals.Add(residual);
+            lossTokens += loss * count;
+            targets += count;
+            if (pause.Requested && m + 1 < batches.Count)
+            {
+                double perMicro = Stopwatch.GetElapsedTime(mt).TotalSeconds;
+                double remaining = perMicro * (batches.Count - m - 1);
+                if (remaining > O.PauseGraceSeconds)
+                {
+                    _log("pause", new { step, note = $"dropped a partial step ({m + 1} of {batches.Count} micro-batches); {remaining:F0} s were left" });
+                    _model.Parameters.ZeroGrads();
+                    return new SvenOutcome(true, null, 0, 0, 0);
+                }
+            }
+        }
+        double stepLoss = lossTokens / targets;
+        int n = residuals.Count;
+        if (!double.IsFinite(stepLoss))
+        {
+            _model.Parameters.ZeroGrads();
+            return new SvenOutcome(false, $"non-finite loss ({stepLoss}); the step is not applied", 0, 0, 0);
+        }
+
+        // G[a,b] = Σ over trained weights of row_a · row_b: the product into the weight's gradient (free now, and of its
+        // shape), then its sum in double.
+        var gram = new double[n, n];
+        for (int i = 0; i < trainable.Count; i++)
+        {
+            var scratch = trainable[i].Grad!;
+            for (int a = 0; a < n; a++)
+            {
+                gram[a, a] += _b.SumSquares(held.Rows[a][i]);
+                for (int c = a + 1; c < n; c++)
+                {
+                    _b.Mul(held.Rows[a][i], held.Rows[c][i], scratch, accumulate: false);
+                    gram[a, c] += _b.Sum(scratch);
+                }
+            }
+        }
+        for (int a = 0; a < n; a++)
+        {
+            for (int c = a + 1; c < n; c++)
+            {
+                gram[c, a] = gram[a, c];
+            }
+        }
+        _model.Parameters.ZeroGrads();
+        var solution = Sven.Solve(gram, residuals, O.SvenRank, O.SvenRtol);
+        if (solution.Weights is not { } w)
+        {
+            return new SvenOutcome(false, $"Sven: {solution.Failure} (loss {stepLoss}, {n} conditions); the step is not applied", 0, 0, 0);
+        }
+
+        double lr = LearningRateAt(step);
+        foreach (var (p, i) in trainable.Select((p, i) => (p, i)))
+        {
+            if (O.WeightDecay > 0)
+            {
+                _b.Axpby(0f, p.Updated, (float)(1 - lr * O.WeightDecay), p.Updated);
+            }
+            for (int a = 0; a < n; a++)
+            {
+                // NVFP4-aware: the master moves (straight through) and is rounded again below.
+                _b.Axpby((float)(-lr * w[a]), held.Rows[a][i], 1f, p.Updated);
+            }
+            p.Round(_b);
+        }
+        _b.Synchronize();
+        _log("sven", new
+        {
+            step,
+            conditions = n,
+            rank = solution.Rank,
+            sigma1 = solution.Sigma1,
+            sigmaMinKept = solution.SigmaMin,
+            updateNorm = solution.UpdateNorm,
+        });
+        return new SvenOutcome(false, null, stepLoss, solution.UpdateNorm, lr);
     }
 
     /// <summary>Mean loss over the evaluation sequences, no gradients.</summary>
@@ -448,14 +662,18 @@ public sealed class Trainer
             cluster is not null ? cluster.Entries("master", "") :
             trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
             WeightsMetadata());
-        TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
-            cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] :
-            trainable.SelectMany(p => new[]
-            {
-                new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
-                new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
-            }).ToList(),
-            new Dictionary<string, string> { ["format"] = "amql-train-adamw-v1" });
+        // Sven keeps nothing between steps but the weights: no optimizer file.
+        if (O.Optimizer == Optimizer.AdamW)
+        {
+            TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
+                cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] :
+                trainable.SelectMany(p => new[]
+                {
+                    new TensorFileWriter.Entry("m:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.M!.ToArray()),
+                    new TensorFileWriter.Entry("v:" + p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.V!.ToArray()),
+                }).ToList(),
+                new Dictionary<string, string> { ["format"] = "amql-train-adamw-v1" });
+        }
         if (cluster is not null)
         {
             File.WriteAllText(Path.Combine(partial, ShardPlanFile), cluster.Plan.ToJson());

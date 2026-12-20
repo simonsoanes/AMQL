@@ -111,8 +111,8 @@ does not take (it needs multiples of 32); their other operators are compared on 
 
 Every weight is trained unless narrowed: `--train-only <regex>` and `--freeze <regex>` match the
 weight's key (`objectId/tensorName`, as in a patch), and may be given several times. Freezing the
-embedding (`--freeze embedding`) saves its gradient and both AdamW moments, which for a 250K-token
-vocabulary is most of a small model's optimiser memory.
+embedding (`--freeze embedding`) saves its gradient and both AdamW moments (under Sven, its gradient
+and rows), which for a 250K-token vocabulary is most of a small model's optimiser memory.
 
 ## How it works
 
@@ -136,6 +136,81 @@ linear or constant (`--schedule`) down to `--min-lr`. The loss of a step is the 
 token in all of its micro-batches (`--batch` sequences a forward pass, `--accumulate` passes a step),
 so accumulation changes the memory, not the result. A step whose loss or gradient is not finite is
 reported and not applied.
+
+**Sven (`--optimizer sven`).** An alternative to AdamW: singular value descent, from Bright-Thonney,
+Harvey, Lukas and Thaler, [Sven: Singular Value Descent as a Computationally Efficient Natural Gradient
+Method](https://arxiv.org/abs/2604.01279) (arXiv:2604.01279). A step has B conditions α, each with a
+residual R_α ≥ 0, and M is the B × P matrix whose row α is ∂R_α/∂θ. The update is δθ = −η M⁺R (the
+paper's Eq. 7), M⁺ the pseudoinverse through a truncated SVD (Algorithm 1): of the singular values, the
+`--sven-rank` largest are kept (0, the default, keeps all B), and of those only the ones above
+`--sven-rtol` (1e-3) times the largest. It is computed in the Gram form (Appendix E, Eqs. 48-49,
+Algorithm 2): G = M Mᵀ (B × B, in double on the host) is eigendecomposed by cyclic Jacobi, σ_i = √λ_i,
+w = Σ over the kept i of u_i (u_iᵀR)/σ_i², and δθ = −η Mᵀw. To first order, every condition's residual
+falls by the fraction η in one step (when M has full row rank and every direction is kept).
+
+Here a condition is a micro-batch: B = `--accumulate`, and ℓ_α is that micro-batch's mean
+cross-entropy over its own learned tokens (the paper's micro-batching, Eq. 52, with whole sequences
+grouped by `--batch`). The residual is R_α = ℓ_α^(κ/2) with `--sven-kappa` κ (Eq. 8; default 2, so
+R = ℓ), whose row is (κ/2)·ℓ_α^(κ/2−1)·∇ℓ_α. A micro-batch with no learned tokens is not a condition.
+Each micro-batch's gradient is copied out whole after its backward pass (the paper's "full" path; its
+hook-based Gram path is not used, because here a weight may be applied at many positions and shared
+across visits, which that path excludes). So use several micro-batches a step, as in `--batch 1
+--accumulate 8`; `--accumulate 1` is allowed and is then one condition, a step of η·R·g/‖g‖², and the
+CLI says so.
+
+Defaults and what differs from the paper: when `--optimizer sven` starts a run without `--lr` /
+`--min-lr`, they are 0.1 and a tenth of the rate (the paper's η for language models is 0.1; AdamW's 1e-5 would barely
+move). The warm-up and `--schedule` apply as for AdamW, which the paper does not have; `--schedule
+constant --warmup 0` gives its constant η. `--weight-decay`, when above 0, decays the weights
+(θ ← (1 − η·wd)·θ, decoupled, before the update); the paper uses none and this is ours. `--clip` is not
+applied (the paper has no clipping; the truncation is its safeguard); there are no moments, betas or
+epsilon. The step's reported loss is still the mean over every learned token of the step, so logs are
+comparable with AdamW's; its `|g|` (the `gradNorm` of a step record) is instead ‖M⁺R‖ = √(wᵀGw), the
+update's length before η. A `sven` log line each step gives the conditions, the rank kept, σ_1, the
+smallest kept σ and that norm. A step whose loss or Gram matrix is not finite, or that keeps no
+direction (a zero G), is reported as `skip` and not applied, like a non-finite AdamW step. NVFP4-aware
+weights train as with AdamW: the update moves the master, which is rounded again.
+
+The optimiser is fixed when a run starts (a resume that names another is refused; a run saved before
+Sven existed resumes as AdamW); `--sven-rank`, `--sven-rtol` and `--sven-kappa` may change on resume.
+Refused: Sven across nodes (`--tp`, `--tp-local`; not implemented) and with on-policy distillation
+(`--teacher`; its loss is a policy-gradient surrogate, not a non-negative residual). Memory: the weight,
+its gradient and B rows a trained parameter, (2 + B)·4 bytes, against AdamW's 16, so B = 2 matches AdamW
+and more costs more; the gradient doubles as the scratch for G's products, so nothing else is
+gradient-sized. Checkpoints hold no `optimizer.safetensors`. G's products are rounded to f32 element by
+element and summed in double (on the CPU backend; the CUDA reduction's own precision is not checked
+here).
+
+Checked (`TrainSvenTests`): the Jacobi decomposition reconstructs random symmetric matrices with
+orthonormal, sorted eigenvectors; with full rank, −Mᵀw solves M δ = −R and equals the minimum-norm
+solution computed by elimination; a duplicated condition gives the same update as one; the rank and
+rtol drop exactly the expected directions of a matrix with known singular values; κ scales the row and
+residual as Eq. 8 and, with full rank, the update by 2/κ (Appendix O); on a small hybrid model on the
+CPU, one trainer step equals the same arithmetic done on host copies of its gradients, and moves each
+micro-batch's loss to (1 − η)·ℓ to first order, the departure shrinking about as η²; a run paused and
+resumed is bit-identical to an unbroken one and writes no optimizer file; the option handling and
+refusals; and in 30 steps the small model's loss over its own training sequences falls from 9.06 to 3.73
+(ln 40 = 3.69 for its 40 tokens, so this is mostly losing a random model's overconfidence, not
+learning).
+
+Measured against AdamW, 2026-12-20, RTX 5090, Qwen 3.5 0.8B with the embedding frozen (498M weights
+trained), 65 of these docs for training and two held out (`kv-cache.md`, `server.md`), `--steps 60
+--warmup 5 --batch 2 --accumulate 4 --seq-len 512`, cosine to a tenth of the rate, one run each (one
+seed); the held-out loss starts at 3.746:
+
+| | held-out loss, step 20 | step 60 | a step | GPU in use (4 GB of it the desktop) |
+|---|---|---|---|---|
+| AdamW, `--lr 1e-5` | 3.097 | 2.967 | 1.16 s | not read |
+| AdamW, `--lr 3e-5` | 3.127 | 2.930 | 1.15 s | not read |
+| Sven, `--lr 0.1` | 3.310 | 3.186 | 1.31 s | 22 GB |
+| Sven, `--lr 0.3` | 3.343 | 3.122 | 1.32 s | not read |
+| Sven, `--lr 0.6` | 4.505 | 3.101 | 1.34 s | not read |
+
+AdamW ended lower at both of its rates than Sven at any of its three, at every evaluation, with a step
+about 13% shorter; Sven at 0.6 was unstable on the way (4.505 at step 20). So AdamW stays the default.
+This is four conditions a step, where the paper uses 16 to 64: more did not fit beside the model
+(each is another gradient-sized row), so whether Sven does better with many conditions on fewer
+trained weights (`--train-only`) is not measured. Nor is Sven with NVFP4-aware weights.
 
 **NVFP4 weights.** A weight the container stores as NVFP4 (FP4 codes, an E4M3 scale per 16 values
 and a tensor scale) trains against its own codes. It keeps an f32 master, and the forward pass reads
@@ -243,8 +318,8 @@ benchmark.
 
 ## Pausing and resuming
 
-The state is consistent only between optimiser steps: then the weights, both AdamW moments and the
-position in the data all describe the same step. That is the only place a checkpoint is taken.
+The state is consistent only between optimiser steps: then the weights, both AdamW moments (Sven has
+none) and the position in the data all describe the same step. That is the only place a checkpoint is taken.
 
 - **Ctrl+C** asks for a pause; the run stops at the end of the step and saves. A second Ctrl+C stops at
   once without saving.
@@ -268,7 +343,7 @@ amql-cli train export runs/docs --best --in-place
 ```
 
 A checkpoint holds `weights.safetensors` (the trained weights, f32), `optimizer.safetensors` (both
-moments) and `state.json` (the step, the epoch and position in the data, the options, the loss history).
+AdamW moments; not written under Sven, which keeps none) and `state.json` (the step, the epoch and position in the data, the options, the loss history).
 The data order is a function of the seed and the epoch alone, so a resumed run continues on exactly
 the sequences the unbroken run would have seen; the tests check that a run paused and resumed ends
 with the same weights as one that was not. On resume `--steps`, the learning-rate settings and the
@@ -395,7 +470,8 @@ runs, and any task benchmark of a trained model.
 ## Memory
 
 Full-parameter AdamW in f32 holds four copies of every trained weight (the weight, its gradient and
-two moments): 16 bytes a parameter, 13.6 GB for Qwen 3.5 0.8B. Activations with recomputation are
+two moments): 16 bytes a parameter, 13.6 GB for Qwen 3.5 0.8B. Sven holds the weight, its gradient and
+one row a condition: (2 + B)·4 bytes a parameter for B = `--accumulate`, so B = 2 matches AdamW. Activations with recomputation are
 one layer's at a time plus each layer's input; attention probabilities are `batch × heads × seq²`
 floats for the layer being recomputed.
 
