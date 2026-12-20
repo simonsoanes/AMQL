@@ -3231,6 +3231,13 @@ internal static partial class Program
     {
         string outDir = OptionValue(args, "--out") ?? throw new CliException("create-model requires '--out <dir>'");
         int numLayers = IntOption(args, "--layers", 12);
+        // --tokenizer <dir>: the vocabulary size from the tokenizer, and its files put beside the weights.
+        string? tokenizerDir = OptionValue(args, "--tokenizer");
+        int? tokenizerVocab = tokenizerDir is null ? null : CreateModelVocabOf(tokenizerDir);
+        if (tokenizerVocab is { } tv && IntOptionOrNull(args, "--vocab") is { } given && given != tv)
+        {
+            throw new CliException($"--vocab {given} and --tokenizer {tokenizerDir} ({tv} tokens) disagree: give one of them");
+        }
         var spec = new ModelSpec(
             ModelName: OptionValue(args, "--name") ?? "untitled-model",
             Family: OptionValue(args, "--family") ?? "qwen3_5",
@@ -3240,7 +3247,7 @@ internal static partial class Program
             NumKvHeads: IntOption(args, "--kv-heads", 2),
             HeadDim: IntOption(args, "--head-dim", 64),
             IntermediateSize: IntOption(args, "--intermediate", 2048),
-            VocabSize: IntOption(args, "--vocab", 32000),
+            VocabSize: tokenizerVocab ?? IntOption(args, "--vocab", 32000),
             ContextLength: IntOption(args, "--context", 2048),
             NormEps: DoubleOption(args, "--norm-eps", 1e-5),
             TieEmbeddings: !HasOption(args, "--untied"),
@@ -3248,13 +3255,36 @@ internal static partial class Program
         );
 
         ModelInitializer.Create(spec, outDir);
+        if (tokenizerDir is not null)
+        {
+            foreach (string name in TokenizerRemap.TokenizerFiles.Append("chat_template.jinja").Append("generation_config.json"))
+            {
+                if (File.Exists(Path.Combine(tokenizerDir, name)))
+                {
+                    File.Copy(Path.Combine(tokenizerDir, name), Path.Combine(outDir, name));
+                }
+            }
+        }
         Console.WriteLine($"model:  {spec.ModelName}");
         Console.WriteLine($"arch:   {spec.NumLayers}L × {spec.HiddenSize}H, {spec.NumQHeads}Q/{spec.NumKvHeads}KV heads × {spec.HeadDim}D");
-        Console.WriteLine($"vocab:  {spec.VocabSize}, context: {spec.ContextLength}, tied: {spec.TieEmbeddings}");
+        Console.WriteLine($"vocab:  {spec.VocabSize}{(tokenizerDir is null ? "" : $" (from {tokenizerDir})")}, context: {spec.ContextLength}, tied: {spec.TieEmbeddings}");
         Console.WriteLine($"init:   Xavier-uniform weights, norm weights = 1.0");
         Console.WriteLine($"out:    {outDir}");
-        Console.WriteLine("the container is ready for training — use 'amql-cli fine-tune' to apply training data");
+        Console.WriteLine(tokenizerDir is not null
+            ? $"the container is ready for training: amql-cli train {outDir} --data <file> --out <run> --epochs 1"
+            : $"the container has no tokenizer yet: amql-cli tokenizer generate {outDir} --data <file> --out <run> --apply makes one from the data and puts it in, then amql-cli train {outDir} --data <file> --out <run> --epochs 1");
         return 0;
+    }
+
+    /// <summary>The vocabulary size a tokenizer folder needs: its highest id plus one.</summary>
+    private static int CreateModelVocabOf(string tokenizerDir)
+    {
+        string file = Path.Combine(tokenizerDir, "tokenizer.json");
+        if (!File.Exists(file))
+        {
+            throw new CliException($"--tokenizer {tokenizerDir}: no tokenizer.json there");
+        }
+        return Amql.Hf.TokenizerBuild.TokenizerDiff.Keys(file).Keys.Max() + 1;
     }
 
     private static IReadOnlyList<string> ParseLayerTypes(string[] args, int numLayers)

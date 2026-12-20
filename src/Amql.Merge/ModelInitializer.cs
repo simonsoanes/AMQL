@@ -40,7 +40,7 @@ public sealed record ModelSpec(
 /// <summary>
 /// Creates a new VINDEX3 container from scratch with randomly initialised
 /// weights and a user-defined architecture. The resulting container is ready
-/// for training via <c>fine-tune</c> and all other AMQL commands.
+/// for training (<c>train</c>, once it has a tokenizer: <c>tokenizer generate --apply</c>) and all other AMQL commands.
 /// </summary>
 public static class ModelInitializer
 {
@@ -369,7 +369,7 @@ public static class ModelInitializer
         notes.Add($"architecture: {layers} layers × {hidden} hidden, {spec.NumQHeads}/{spec.NumKvHeads} heads × {spec.HeadDim} dim");
         notes.Add($"vocab: {vocab}, context: {spec.ContextLength}, tied: {spec.TieEmbeddings}");
         notes.Add($"weights: Xavier-uniform init, norm weights = 1.0, seed {seed}");
-        notes.Add("the container is ready for training — use 'amql-cli fine-tune' to apply training data");
+        notes.Add("the container is ready for training with 'amql-cli train' once it has a tokenizer");
 
         return outDir;
     }
