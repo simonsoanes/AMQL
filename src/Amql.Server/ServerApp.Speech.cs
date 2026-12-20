@@ -43,6 +43,7 @@ public static partial class ServerApp
             ["data"] = new JsonArray(Voices(settings).List().Select(v => (JsonNode?)v.ToJson()).ToArray()),
         }, Json));
         app.MapPost("/amql/voices", (Delegate)((HttpContext ctx) => AddVoice(ctx, settings)));
+        app.MapPost("/amql/voices/train", (Delegate)((HttpContext ctx) => TrainVoice(ctx, models, settings)));
         app.MapPatch("/amql/voices/{name}", (Delegate)(async (HttpContext ctx, string name) =>
         {
             using var doc = await ReadBody(ctx);

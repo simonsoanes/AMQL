@@ -135,6 +135,41 @@ As built (milestone 6), where it adds to or differs from the above:
 
 Also needed: `app.UseWebSockets()`, the new paths in `SelfUpdate.IsInferencePath` and the manager's `Forwarded` list, `/v1/models` reporting the new capabilities, and Studio playground entries (record or pick a file to transcribe; type text and play it).
 
+## Training a voice
+
+A voice cloned from recordings of one speaker, with its pace set and the clone checked, all inside AMQL (no Python). The server does the work, because it holds the speech model, the transcription model and the voice store; the voice is kept on the server that trained it, ready for `/v1/audio/speech` by its name or aliases. It is the method used by hand for Ariadne's voices (below), built in.
+
+**`POST /amql/voices/train`** (multipart; `ServerApp.VoiceTrain.cs`, measures in `VoiceTraining.cs`):
+- `file` (repeat it): the speaker's recordings, WAV, FLAC, MP3, Ogg Opus, or a zip of them (taken in name order). A recording over 15 s is cut in the middle of its pauses (0.3 s or longer) into pieces of at most 12 s. Every piece is trimmed to a tenth of a second around its speech (a 20 ms frame is speech within 35 dB of the loudest and above −70 dBFS) and faded over 10 ms.
+- `name`; optional `aliases`, `attribution`, `license`, `source` as for `POST /amql/voices`. A voice of that name is replaced; an alias held by another voice is refused (409) before anything runs.
+- `language` (one the speech model knows; else it follows the text). `reference_seconds` (default 18): the first pieces are joined 0.3 s apart until this long, set to an RMS of 0.1, and become the reference. `held_out` (default 6): the next pieces are kept back to measure the clone against.
+- `pace`: `own` (the speaker's pace in the held-out pieces), `match` (the pace of the `pace_file` recordings, for a voice that stands in for another, such as a Piper voice; the default when there are any), `model` (speed 1), or words a minute.
+- `sentences`: lines for the clone to say in the checks; else what the held-out pieces (or, matching, the recordings to match) say, as the transcription model hears them.
+- `model`, `transcriber` (`none`: no transcription; then `sentences` and a `pace` of `model` or words a minute are needed).
+
+What it does:
+1. Builds the reference and stores the voice.
+2. Transcribes the held-out pieces, and any recordings to match.
+3. Has the clone say the lines the target pace was measured on, twice (two seeds) at speed 1, and sets the voice's speed to target ÷ clone, clamped to 0.5 to 2. Pace is units a minute of speech span (first speech frame to last, pauses included), a unit being a word, or a character for Chinese and Japanese. The clone must say the same lines as the target: words a minute depend on the words (German compounds are said fewer to the minute), and measuring on other lines set Thorsten's speed to 1.47 where 1.22 is right.
+4. Says the check lines twice at that speed, transcribes them (error rate over units), and compares speaker rows. Likeness is the mean cosine to each held-out piece: for the real pieces, each against the others; for the clone, each seed's lines joined; and for the recordings matched.
+5. Keeps `training/report.json`, `real.wav` (the held-out pieces), `clone.wav` (seed one) and `match.wav` in the voice's folder.
+
+The reply is server-sent events: `progress` (`message`), then `done` (`voice`, `report`) or `error`. A drain for an update waits for a run, as it does for other inference.
+
+**`amql-cli train voice <recordings: files, folders, zips> --name N [--server URL]`**, with `--alias`, `--attribution`, `--license`, `--source`, `--language`, `--pace`, `--pace-recordings`, `--sentences <file>`, `--reference-seconds`, `--held-out`, `--model`, `--transcriber`, `--report out.json`. It sends the run to the server (`--server`, else `$AMQL_SERVER`, else `http://127.0.0.1:8000`; `--api-key` or `$AMQL_API_KEY`) and prints its progress and report.
+
+**Studio:** Train page, *What to train: A voice, from recordings of a speaker*. Run on this computer's server (the Server page's) or a remote server; recordings (files or a folder), name, aliases, language, pace (own, match other recordings, speed 1, or words a minute), lines to test with, credits, and under Advanced the reference length, pieces held back and the two models.
+
+Measured on the RTX 5090, 2026-12-20, `tts-0.6b` and `asr-0.6b` loaded (Thorsten-Voice, 14 clips, 75 s):
+
+| Run | Speed | Pace after (target) | Words misheard | Likeness: real / clone / matched | Time |
+|---|---|---|---|---|---|
+| Matching Piper's `de_DE-thorsten-medium` (10 sentences) | 1.22 | 216 (214) | 1.5% | 0.992 / 0.988 / 0.985 | 22 s |
+| The speaker's own pace (a zip of the clips) | 1.03 | (146) | 3.7% | 0.992 / 0.989 | |
+| One 78 s recording of all the clips, speed 1 | 1.00 | | 2.0% | 0.993 / 0.989 | |
+
+The run by hand (Python, below) set 1.18 for the same match: its clone at speed 1 read 181 a minute, this one 175 (other seeds, and the Piper lines as the recogniser heard them rather than as written). The long recording was cut into 10 pieces.
+
 ## Resource use
 
 - Speech models are ordinary registry models: loaded by the first request that names them, released after an idle period, reloaded on demand. Find out how the DGX nodes run today (server alone or under the manager) and make idle release work in that arrangement. A model may be marked to stay warm; the default voice model should, since a cold load would be heard as a delay.
@@ -356,5 +391,5 @@ Each is cloned from a genuine recording of the speaker named in the Piper voice'
 
 Piper's northern English male is a single-speaker model trained on the OpenSLR 83 northern male set, which has 14 speakers; its voice is closest to nom_00610 (0.977, the 14 range 0.959-0.977), so that speaker is the reference: a real person near Piper's voice, not the same voice. French needs no `language` in the request: the ten French sentences come back right without one. Samples (Piper, real, clone): `D:\Models\Voice\samples\<voice>-piper.wav`, `-real.wav`, `-clone.wav`.
 
-**Languages.** The speech model's talker knows ten languages (`codec_language_id`): Chinese, English, German, Italian, Portuguese, Spanish, Japanese, Korean, French, Russian; the recogniser names 30, Hindi among them. Asked for `language: "Hindi"` the speech model refuses (with a 500 where a 400 is due). Without a language it still says Devanagari text: three sentences in Jenny's voice came back nearly right from the recogniser ("क्रुपिया" for "कृपया"), so Hindi is spoken but not supported, and how natural it sounds is not measured. No Hindi voice is registered: Piper's Hindi voices come from CC BY-NC-SA (pratham, priyamvada) or IIT Madras IndicTTS (rohan; its licence did not download) recordings, and AI4Bharat's CC BY 4.0 corpora (Rasa, IndicVoices-R) are gated behind accepting terms on Hugging Face. Mandarin and Japanese need no new infrastructure: five sentences each in Jenny's voice, no language named, came back with 0% (Mandarin) and 1.1% (Japanese, "大学" for "大阪") character error; a native voice for each needs a licensed native speaker's recording.
+**Languages.** The speech model's talker knows ten languages (`codec_language_id`): Chinese, English, German, Italian, Portuguese, Spanish, Japanese, Korean, French, Russian; the recogniser names 30, Hindi among them. Asked for `language: "Hindi"` the speech model refuses with a 400 that names the languages it knows (a 500 until 2026-12-20). Without a language it still says Devanagari text: three sentences in Jenny's voice came back nearly right from the recogniser ("क्रुपिया" for "कृपया"), so Hindi is spoken but not supported, and how natural it sounds is not measured. No Hindi voice is registered: Piper's Hindi voices come from CC BY-NC-SA (pratham, priyamvada) or IIT Madras IndicTTS (rohan; its licence did not download) recordings, and AI4Bharat's CC BY 4.0 corpora (Rasa, IndicVoices-R) are gated behind accepting terms on Hugging Face. Mandarin and Japanese need no new infrastructure: five sentences each in Jenny's voice, no language named, came back with 0% (Mandarin) and 1.1% (Japanese, "大学" for "大阪") character error; a native voice for each needs a licensed native speaker's recording.
 

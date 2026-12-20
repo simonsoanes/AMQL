@@ -209,7 +209,6 @@ public sealed class SpeechSynthesizer : IDisposable
         var row = VoiceStore.Cached(voice, _key);
         if (row is null || row.Length != _plan.Width)
         {
-            var encoder = _speaker ?? throw new ApiException(400, "this model has no speaker encoder, so it cannot take a voice from a recording", param: "voice");
             AudioClip clip;
             try
             {
@@ -219,10 +218,7 @@ public sealed class SpeechSynthesizer : IDisposable
             {
                 throw new ApiException(500, $"the voice '{voice.Name}' has a reference recording that cannot be read: {e.Message}", type: "server_error");
             }
-            var mono = clip.Mono();
-            int most = clip.SampleRate * 30;   // the speaker encoder pools over time; half a minute is plenty
-            var heard = Resampler.Resample(mono.Length > most ? mono[..most] : mono, clip.SampleRate, encoder.FrontEnd.SampleRate);
-            row = Codec is GpuSpeechCodec { HasSpeaker: true } device ? device.SpeakerEmbedding(heard) : encoder.Embed(_store, heard);
+            row = Embed(clip.Mono(), clip.SampleRate);
             VoiceStore.Cache(voice, _key, row);
         }
         lock (_speakers)
@@ -230,6 +226,18 @@ public sealed class SpeechSynthesizer : IDisposable
             _speakers[memo] = row;
         }
         return row;
+    }
+
+    /// <summary>Whether the model can take a speaker from a recording.</summary>
+    public bool Clones => _speaker is not null;
+
+    /// <summary>The speaker row of a mono recording at <paramref name="rate"/> Hz, through the speaker encoder.</summary>
+    public float[] Embed(float[] mono, int rate)
+    {
+        var encoder = _speaker ?? throw new ApiException(400, "this model has no speaker encoder, so it cannot take a voice from a recording", param: "voice");
+        int most = rate * 30;   // the speaker encoder pools over time; half a minute is plenty
+        var heard = Resampler.Resample(mono.Length > most ? mono[..most] : mono, rate, encoder.FrontEnd.SampleRate);
+        return Codec is GpuSpeechCodec { HasSpeaker: true } device ? device.SpeakerEmbedding(heard) : encoder.Embed(_store, heard);
     }
 
     /// <summary>

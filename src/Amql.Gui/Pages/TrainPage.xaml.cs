@@ -33,6 +33,30 @@ public partial class TrainPage : UserControl
     private static TrainingPageSettings Saved => AppSettings.Current.Training;
     private static TrainingSettings Form => Saved.Form;
 
+    private VoiceTrainPanel? _voice;
+
+    /// <summary>Shows the voice panel in place of the rest of the page, or the page again.</summary>
+    private void OnKindChanged(object sender, RoutedEventArgs e)
+    {
+        if (PageStack is null || KindVoice is null)
+        {
+            return;   // still being built
+        }
+        bool voice = KindVoice.IsChecked == true;
+        if (voice && _voice is null)
+        {
+            _voice = new VoiceTrainPanel();
+            PageStack.Children.Insert(PageStack.Children.IndexOf(KindPanel) + 1, _voice);
+        }
+        foreach (UIElement child in PageStack.Children)
+        {
+            if (child != KindPanel)
+            {
+                child.Visibility = (child == _voice) == voice ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+    }
+
     public TrainPage()
     {
         InitializeComponent();

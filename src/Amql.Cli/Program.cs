@@ -3523,6 +3523,15 @@ internal static partial class Program
               amql-cli train export <run-dir> [--best | --checkpoint <dir>] [--patch-out <file>] [--in-place | --bake <new-container>]
                               (the patch alone unless --in-place or --bake)
               amql-cli train check <container-dir> [text] [--tokens 24] [--device cpu|cuda]
+              amql-cli train voice <recordings: files, folders or zips> --name <voice> [--server <url>] [--api-key <key>]
+                              [--alias a,b] [--attribution …] [--license …] [--source …] [--language L]
+                              [--pace own|model|match|<words a minute>] [--pace-recordings <files|folder>]
+                              [--sentences lines.txt] [--reference-seconds 18] [--held-out 6]
+                              [--model <speech model>] [--transcriber <asr model>|none] [--report out.json]
+                              (a voice cloned from one speaker's recordings on a server, which needs a speech
+                              model with a speaker encoder and, for pace and checks, a transcription model:
+                              the server keeps the voice, its speed and a report; --server defaults to
+                              $AMQL_SERVER, else http://127.0.0.1:8000)
               amql-cli tool-trace <container-dir> --cases <jsonl> --out <report.json>
               amql-cli fine-tune <container-dir> --data <pairs.tsv>
                               --out <patch.safetensors>

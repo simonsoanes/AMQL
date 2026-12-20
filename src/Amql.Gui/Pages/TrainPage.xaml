@@ -3,7 +3,15 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:windows="clr-namespace:Amql.Gui.Windows">
     <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="28,22,28,24" MaxWidth="1040" HorizontalAlignment="Stretch">
+        <StackPanel x:Name="PageStack" Margin="28,22,28,24" MaxWidth="1040" HorizontalAlignment="Stretch">
+            <!-- What to train: a language model on text (the rest of the page), or a voice from recordings (VoiceTrainPanel). -->
+            <StackPanel x:Name="KindPanel" Orientation="Horizontal" Margin="0,0,0,14">
+                <TextBlock Text="What to train" Style="{StaticResource FieldLabel}" Width="120" VerticalAlignment="Center"/>
+                <RadioButton x:Name="KindModel" Content="A model, on examples of text" GroupName="TrainKind" IsChecked="True" Margin="0,0,24,0"
+                             Checked="OnKindChanged" VerticalAlignment="Center"/>
+                <RadioButton x:Name="KindVoice" Content="A voice, from recordings of a speaker" GroupName="TrainKind"
+                             Checked="OnKindChanged" VerticalAlignment="Center"/>
+            </StackPanel>
             <!-- Header -->
             <DockPanel Margin="0,0,0,4">
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
