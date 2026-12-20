@@ -449,11 +449,13 @@ internal static partial class Program
         string logPath = Path.Combine(outDir, "train.log.jsonl");
         using var logWriter = new StreamWriter(logPath, append: true) { AutoFlush = true };
         var jsonOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
+        double? trainBytes = onPolicy ? null : TrainBytesPerTarget(train, tokenizer), evalBytes = onPolicy ? null : TrainBytesPerTarget(eval, tokenizer);
         void Log(string kind, object payload)
         {
             var node = JsonSerializer.SerializeToNode(payload, jsonOptions)!.AsObject();
             node["kind"] = kind;
             node["time"] = DateTime.UtcNow.ToString("o");
+            TrainBitsPerByte(kind, node, trainBytes, evalBytes);   // bits per byte (Program.TrainBitsPerByte.cs)
             logWriter.WriteLine(node.ToJsonString());
             switch (kind)
             {
@@ -462,11 +464,11 @@ internal static partial class Program
                     var r = (StepRecord)payload;
                     double tokPerSec = r.Tokens / Math.Max(1e-9, r.Seconds);
                     Console.WriteLine($"step {r.Step,6}/{o.Steps}  loss {r.Loss,8:F4}  lr {r.Lr:0.00e+0}  |g| {r.GradNorm,7:F3}  " +
-                                      $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : ""));
+                                      $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : "") + TrainBitsPerByteText(node));
                     break;
                 }
                 case "eval":
-                    Console.WriteLine($"eval      {node["loss"]}  (step {node["step"]})");
+                    Console.WriteLine($"eval      {node["loss"]}  (step {node["step"]})" + (node["bits_per_byte"] is JsonValue evb ? $"  bpb {(double)evb:F3}" : ""));
                     break;
                 case "checkpoint":
                     Console.WriteLine($"saved     {node["path"]}  ({(double)node["seconds"]!:F1} s)");
