@@ -294,7 +294,7 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
                 },
                 () => f.Init, v => f.Init = v, "--init: when the tokenizer goes into a trained model") { IsEnabled = Idle },
             new BoolField("Keep removed tokens' rows", () => f.KeepRemoved, v => f.KeepRemoved = v, "--keep-removed: as ids past the new tokenizer's last") { IsEnabled = Idle },
-            new BoolField("Detach a drafter on the vocabulary", () => f.DropDependents, v => f.DropDependents = v, "--drop-dependents: instead of refusing the change") { IsEnabled = Idle },
+            new BoolField("Detach a dependent drafter", () => f.DropDependents, v => f.DropDependents = v, "--drop-dependents: instead of refusing the change") { IsEnabled = Idle },
             new BoolField("No chat template", () => f.NoChatTemplate, v => f.NoChatTemplate = v, "--no-chat-template") { IsEnabled = Idle },
             new BoolField("Put it in the model at the end", () => f.ApplyAtEnd, v => f.ApplyAtEnd = v, "--apply")
                 { IsEnabled = Idle, IsVisible = () => !Adjust() && f.Container.Length > 0 },
