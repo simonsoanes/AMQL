@@ -14,7 +14,22 @@ runtime able to support various models and dynamically sized multi-model and job
 training clusters across both Windows and Linux.
 
 It also provides a complete, C# .NET managed runtime model training platform, with no external
-dependencies and no Python code in the training or inference pathway.
+dependencies and no Python code in the training or inference pathway - this allows for some
+significant advantages, such as being able to train a model while it's performing inference,
+and the ability to hot-load the newly trained model (or adapter) as soon as it's ready.
+
+It also supports loading and unloading of full models without restarting the inference server, 
+allowing much faster start-up for a model than other inference servers.
+
+The inference server supports bootstrapping using Docker and a manifest indicating source locations
+or provisioning of a fresh node from an existing cluster node - with the cluster nodes sharing 
+and syncing the model files to ensure consistency.  This allows scaling up and down in cloud, and
+expanding and shrinking your own cluster.
+
+Cluster nodes do not need to perform tensor parallelism, they can also be co-operative round robin,
+but you will need your own model router software or load balancer for this (one is included with 
+the core Ariadne platform AMQL supports).
+
 
 ## What is this for?
 
