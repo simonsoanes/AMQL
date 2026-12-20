@@ -531,6 +531,17 @@ and Tev1 decision models, and OpenAI-compatible `/v1/embeddings`, `/v1/chat/comp
 `--adapter` runs Entail adapters beside a chat model, so an agent harness can use the model with, for
 example, `stop-circling`. See [Server](docs/server.md).
 
+Load speech models with `--model` and an image generator with `--image-model [id=]<image-container>`.
+Use `GET /v1/models` to find the model IDs for these requests.
+
+| Task | Endpoint | Request and response |
+| --- | --- | --- |
+| Speech to text | `POST /v1/audio/transcriptions` | Send `model` and an audio `file` as multipart form data. The transcript defaults to JSON. |
+| Text to speech | `POST /v1/audio/speech` | Send JSON with `model`, `input` and `voice`. Audio defaults to WAV. |
+| Image generation | `POST /v1/images/generations` | Send JSON with `model`, `prompt` and optional `size`. The response contains one base64-encoded PNG in `data[0].b64_json`. |
+
+With `--voice-store <dir>`, use `GET /v1/audio/voices` to list saved voices for speech synthesis.
+
 Knowledge can be changed while a model serves, without unloading it. `PUT` and `DELETE
 /v1/models/{id}/adapters/{name}` add, replace and remove Entail adapters and LoRAs (a zip of the folder,
 or a folder on the server); a Hugging Face PEFT LoRA is converted on the way in. Replies already running
