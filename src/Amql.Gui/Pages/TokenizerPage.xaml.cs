@@ -35,6 +35,7 @@ public partial class TokenizerPage : UserControl
     private bool _lookedForLiveRun;
     private bool _liveLoading;
     private string? _shownKey;
+    private string? _levelSyncedFor;
     private TokenizerEstimate? _estimate;
     private int? _rollbackPick;
     private List<string> _fileLongest = new();
@@ -132,6 +133,9 @@ public partial class TokenizerPage : UserControl
         HardSplittersBox.Text = TokenizerText.JoinWords(f.HardSplitters);
         MinCountBox.Text = Num(f.MinCount);
         SupportBox.Text = Num(f.Support);
+        Select(InitBox, f.Init);
+        KeepRemovedCheck.IsChecked = f.KeepRemoved;
+        DropDependentsCheck.IsChecked = f.DropDependents;
         MaxShareBox.Text = Num(f.MaxEmbeddingShare);
         TrainTokensBox.Text = f.TrainTokens is { } tt ? Num(tt) : "";
         EpochsBox.Text = Num(f.Epochs);
@@ -213,7 +217,17 @@ public partial class TokenizerPage : UserControl
         f.DigitGroup = (int)Whole(DigitGroupBox, "Digit group", f.DigitGroup);
         f.HardSplitters = TokenizerText.Words(HardSplittersBox.Text);
         f.MinCount = (int)Whole(MinCountBox, "Least count", f.MinCount);
-        f.Support = (int)Whole(SupportBox, "Support", f.Support);
+        if (TokenizerText.ParseCount(SupportBox.Text) is { } support)
+        {
+            f.Support = support;
+        }
+        else
+        {
+            problems?.Add($"Support: '{SupportBox.Text.Trim()}' is not a count (100, 2k, 1.5M).");
+        }
+        f.Init = TagOf(InitBox, "mean");
+        f.KeepRemoved = KeepRemovedCheck.IsChecked == true;
+        f.DropDependents = DropDependentsCheck.IsChecked == true;
         if (double.TryParse(MaxShareBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double share))
         {
             f.MaxEmbeddingShare = share;
@@ -223,7 +237,14 @@ public partial class TokenizerPage : UserControl
             problems?.Add($"Largest embedding share: '{MaxShareBox.Text.Trim()}' is not a number (write 0.3 for 30%).");
         }
         f.TrainTokens = Optional(TrainTokensBox, "Training tokens", f.TrainTokens);
-        f.Epochs = (int)Whole(EpochsBox, "Epochs", f.Epochs);
+        if (double.TryParse(EpochsBox.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double epochs) && epochs > 0)
+        {
+            f.Epochs = epochs;
+        }
+        else
+        {
+            problems?.Add($"Epochs: '{EpochsBox.Text.Trim()}' is not a number above 0 (1, 2.5).");
+        }
         f.Patience = (int?)Optional(PatienceBox, "Patience", f.Patience);
         f.Normalizer = TagOf(NormalizerBox, "nfc");
         f.Reserved = (int)Whole(ReservedBox, "Reserved slots", f.Reserved);
@@ -307,6 +328,16 @@ public partial class TokenizerPage : UserControl
         var f = Form;
         bool adjust = f.Mode == TokenizerMode.Adjust;
         bool hasModel = f.Container.Length > 0;
+        // An adjustment starts at the model's own level (it is kept unless changed here).
+        if (adjust && f.Container != _levelSyncedFor)
+        {
+            _levelSyncedFor = f.Container;
+            if (TokenizerModelSpec.Level(f.Container) is { } modelLevel && modelLevel != f.Level)
+            {
+                LevelSlider.Value = (int)modelLevel;
+                return;     // the slider's change runs this again
+            }
+        }
         ModeHelp.Text = adjust
             ? "For a trained model: its tokenizer is the starting point (its merges are kept as the first merges), the change is made, and the model's embedding and head are re-calculated to match: tokens it had keep their rows, new tokens start from the mean of the rows of their pieces. The page then says what to re-train."
             : "For a new, untrained model (made with create-model, or New empty model… below): a tokenizer from the data, from bytes up to several words a token. The model is optional; with it, the estimates are for its real size.";
@@ -608,6 +639,17 @@ public partial class TokenizerPage : UserControl
             Tell(string.Join(Environment.NewLine, problems.Distinct()));
             return;
         }
+        if (Form.Mode == TokenizerMode.Adjust && Form.Output == TokenizerOutput.InPlace)
+        {
+            var answer = MessageBox.Show(Window.GetWindow(this),
+                $"Adjust {Form.Container} in place?{Environment.NewLine}{Environment.NewLine}When the run finishes, {TokenizerRemapText.Rewritten(Form.Container, fresh: false)}" +
+                $"{Environment.NewLine}{Environment.NewLine}Check first says what would be refused or left stale, without writing anything.",
+                "Adjust in place", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.OK);
+            if (answer != MessageBoxResult.OK)
+            {
+                return;
+            }
+        }
         OutputBox.Clear();
         Do(() =>
         {
@@ -841,7 +883,7 @@ public partial class TokenizerPage : UserControl
         LiveShare.Text = Num(f.MaxEmbeddingShare);
         _liveSent = new TokenizerControlRequest
         {
-            MaxTokenBytes = f.MaxTokenBytes, MaxWordBytes = f.MaxWordBytes, MaxWords = f.MaxWords, Support = f.Support, MaxEmbeddingShare = f.MaxEmbeddingShare,
+            MaxTokenBytes = f.MaxTokenBytes, MaxWordBytes = f.MaxWordBytes, MaxWords = f.MaxWords, Support = (int)Math.Min(int.MaxValue, f.Support), MaxEmbeddingShare = f.MaxEmbeddingShare,
         };
         _lastSliderSent = null;
         RollbackBox.Clear();
@@ -1057,6 +1099,8 @@ public partial class TokenizerPage : UserControl
         FinishedAdjustPanel.Visibility = Visibility.Collapsed;
         ApplyResult.Visibility = Visibility.Collapsed;
         UndoResult.Visibility = Visibility.Collapsed;
+        NewUndoPanel.Visibility = Visibility.Collapsed;
+        LeftoversText.Visibility = Visibility.Collapsed;
         StageRows.Children.Clear();
         if (s.State != TokenizerSessionState.Finished || s.RunDirectory is not { } run)
         {
@@ -1075,14 +1119,19 @@ public partial class TokenizerPage : UserControl
                 return;
             }
             ChangeText.Text = report.Summary() + ".";
+            ShowLeftovers(LeftoversText, report);
             foreach (var stage in TokenizerRecommendations.For(report, container, record.DataFiles, TrainingTools.RunsFolder))
             {
                 StageRows.Children.Add(RetrainRow(stage));
             }
-            bool inPlace = record.Output == TokenizerOutput.InPlace;
+            if (report.Recommended.Count == 0)
+            {
+                StageRows.Children.Add(new TextBlock { Text = "The report recommends no re-training: no token is new.", Style = (Style)FindResource("Caption") });
+            }
+            bool inPlace = record.Output == TokenizerOutput.InPlace && report.Undo is not null;
             UndoButton.IsEnabled = inPlace;
             UndoHelp.Text = inPlace
-                ? $"Puts back the tokenizer, embedding and head {Path.GetFileName(container.TrimEnd('/', '\\'))} had before (tokenizer apply --restore)."
+                ? $"Puts back the tokenizer, embedding and head {Path.GetFileName(container.TrimEnd('/', '\\'))} had before (tokenizer apply --restore {report.Undo})."
                 : $"The change went into a new model ({container}); the model it came from is as it was.";
             return;
         }
@@ -1093,10 +1142,45 @@ public partial class TokenizerPage : UserControl
         FinishedNewPanel.Visibility = Visibility.Visible;
         string target = record?.Container is { Length: > 0 } c ? c : Form.Container;
         ApplyButton.IsEnabled = target.Length > 0;
+        ApplyCheckButton.IsEnabled = target.Length > 0;
         PretrainButton.IsEnabled = target.Length > 0;
         ApplyHelp.Text = target.Length > 0
-            ? $"Writes the tokenizer into {Path.GetFileName(target.TrimEnd('/', '\\'))} and makes its embedding and head the new size, initialised as create-model does (tokenizer apply --fresh --in-place)."
+            ? $"Writes the tokenizer into {Path.GetFileName(target.TrimEnd('/', '\\'))} and makes its embedding and head the new size, initialised as create-model does (tokenizer apply --fresh --in-place). Undo puts it back."
             : "Choose the model above (a create-model container; New empty model… makes one), then put the tokenizer in it.";
+        // Already in the model (from here, or generate --apply): the report says so.
+        if (target.Length > 0 && TokenizerChangeReport.Read(target) is { } applied && SameFolder(applied.Tokenizer, run))
+        {
+            ShowApplied(target, applied);
+        }
+    }
+
+    private static bool SameFolder(string? a, string b) =>
+        a is { Length: > 0 } && string.Equals(Path.GetFullPath(a).TrimEnd('/', '\\'), Path.GetFullPath(b).TrimEnd('/', '\\'),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    private static void ShowLeftovers(TextBlock block, TokenizerChangeReport report)
+    {
+        var lines = report.Leftovers();
+        block.Text = string.Join(Environment.NewLine, lines);
+        block.Visibility = lines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>A new tokenizer is in the model: what the report says, Undo, and pre-training from its recommendation.</summary>
+    private void ShowApplied(string target, TokenizerChangeReport report)
+    {
+        ApplyResult.Visibility = Visibility.Visible;
+        var text = new List<string> { $"{target} has the tokenizer: {report.Summary()}." };
+        text.AddRange(report.Leftovers());
+        if (report.Recommended.FirstOrDefault() is { } pre)
+        {
+            text.Add($"Pre-training (stage {pre.Stage}): {pre.Why}.");
+            text.Add(pre.Command);
+        }
+        ApplyResult.Text = string.Join(Environment.NewLine, text);
+        bool undo = report.Undo is not null;
+        NewUndoPanel.Visibility = undo ? Visibility.Visible : Visibility.Collapsed;
+        NewUndoButton.IsEnabled = undo;
+        NewUndoHelp.Text = $"Puts back what {Path.GetFileName(target.TrimEnd('/', '\\'))} had before the tokenizer went in (tokenizer apply --restore {report.Undo}).";
     }
 
     private FrameworkElement RetrainRow(TokenizerRetrainStage stage)
@@ -1105,7 +1189,7 @@ public partial class TokenizerPage : UserControl
         var button = new Button
         {
             Content = "Set up on the Train page", Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "Opens the Train page with this stage's model, data and choices filled in, ready to start",
+            ToolTip = "Opens the Train page with exactly what amql-cli recommended (model, data, run folder, learning rate, warm-up, epochs, the weights it trains), ready to start",
         };
         if (stage.Stage == 1)
         {
@@ -1122,20 +1206,53 @@ public partial class TokenizerPage : UserControl
         return row;
     }
 
-    private async void OnApplyFresh(object sender, RoutedEventArgs e)
+    private (string Target, List<string> Data)? ApplyTarget()
     {
         if (Session.RunDirectory is not { } run)
         {
-            return;
+            return null;
         }
-        string target = (Session.Record ?? Saved.Find(run))?.Container is { Length: > 0 } c ? c : Form.Container;
+        var record = Session.Record ?? Saved.Find(run);
+        string target = record?.Container is { Length: > 0 } c ? c : Form.Container;
         if (target.Length == 0)
         {
             Tell("Choose the model to put the tokenizer in.");
+            return null;
+        }
+        return (target, record?.DataFiles is { Count: > 0 } files ? files : Form.DataList);
+    }
+
+    /// <summary>Check first: tokenizer apply --dry-run, the report or the refusals, nothing written.</summary>
+    private async void OnApplyCheck(object sender, RoutedEventArgs e)
+    {
+        if (ApplyTarget() is not var (target, data) || Session.RunDirectory is not { } run)
+        {
+            return;
+        }
+        ApplyCheckButton.IsEnabled = false;
+        ApplyResult.Visibility = Visibility.Visible;
+        ApplyResult.Text = "Checking (nothing is written)…";
+        try
+        {
+            var (result, report) = await TokenizerCommands.ApplyFreshAsync(TokenizerTools.Host, target, run, Form, data, dryRun: true, AppendOutput);
+            ApplyResult.Text = report is not null
+                ? string.Join(Environment.NewLine, new[] { $"It can go in: {report.Summary()}." }.Concat(report.Leftovers()).Append("Nothing was written."))
+                : "It would be refused:" + Environment.NewLine + TokenizerCommands.Refusal(result);
+        }
+        finally
+        {
+            ApplyCheckButton.IsEnabled = true;
+        }
+    }
+
+    private async void OnApplyFresh(object sender, RoutedEventArgs e)
+    {
+        if (ApplyTarget() is not var (target, data) || Session.RunDirectory is not { } run)
+        {
             return;
         }
         var answer = MessageBox.Show(Window.GetWindow(this),
-            $"Put this tokenizer in {target}?{Environment.NewLine}{Environment.NewLine}Its embedding and head are made the new size and initialised afresh, as create-model does: this is for a model that has not been trained yet. What it replaces is kept for tokenizer apply --restore.",
+            $"Put this tokenizer in {target}?{Environment.NewLine}{Environment.NewLine}{TokenizerRemapText.Rewritten(target, fresh: true)}",
             "Put it in the model", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes);
         if (answer != MessageBoxResult.Yes)
         {
@@ -1146,14 +1263,58 @@ public partial class TokenizerPage : UserControl
         ApplyResult.Text = "Writing the tokenizer into the model…";
         try
         {
-            var result = await TokenizerCommands.ApplyFreshAsync(TokenizerTools.Host, target, run, AppendOutput);
-            ApplyResult.Text = result.Ok
-                ? $"{target} has the tokenizer now. Start pre-training… sets up the Train page for it." + (result.Text.Length > 0 ? Environment.NewLine + result.Text : "")
-                : $"amql-cli tokenizer apply ended with exit code {result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "?"}:" + Environment.NewLine + result.Text;
+            var (result, report) = await TokenizerCommands.ApplyFreshAsync(TokenizerTools.Host, target, run, Form, data, dryRun: false, AppendOutput);
+            if (report is not null)
+            {
+                ShowApplied(target, report);
+            }
+            else
+            {
+                ApplyResult.Text = result.Ok
+                    ? $"{target} has the tokenizer, but the report could not be read:" + Environment.NewLine + result.Text
+                    : "amql-cli tokenizer apply refused:" + Environment.NewLine + TokenizerCommands.Refusal(result);
+            }
         }
         finally
         {
             ApplyButton.IsEnabled = true;
+        }
+    }
+
+    /// <summary>Check first, for an adjustment: the model's own tokenizer applied to it with --dry-run.</summary>
+    private async void OnAdjustCheck(object sender, RoutedEventArgs e)
+    {
+        ReadForm();
+        if (Form.Container.Length == 0)
+        {
+            Tell("Choose the trained model first.");
+            return;
+        }
+        AdjustCheckButton.IsEnabled = false;
+        AdjustCheckResult.Visibility = Visibility.Visible;
+        AdjustCheckResult.Text = "Checking the model (nothing is generated or written)…";
+        try
+        {
+            var problems = TokenizerArguments.Problems(Form).Where(p => !p.Contains("run a folder", StringComparison.Ordinal)).ToList();
+            var (result, report) = await TokenizerCommands.ApplyAsync(TokenizerTools.Host, TokenizerArguments.CheckAdjust(Form), AppendOutput);
+            var lines = new List<string>(problems);
+            if (report is not null)
+            {
+                lines.Add(Form.Output == TokenizerOutput.InPlace
+                    ? "The model takes a change in place; Undo will put it back."
+                    : $"The change can be written to {Form.NewModel}.");
+                lines.AddRange(report.Leftovers());
+            }
+            else
+            {
+                lines.Add("amql-cli would refuse the change:");
+                lines.Add(TokenizerCommands.Refusal(result));
+            }
+            AdjustCheckResult.Text = string.Join(Environment.NewLine, lines);
+        }
+        finally
+        {
+            AdjustCheckButton.IsEnabled = true;
         }
     }
 
@@ -1166,7 +1327,8 @@ public partial class TokenizerPage : UserControl
         var record = Session.Record ?? Saved.Find(run);
         string target = record?.Container is { Length: > 0 } c ? c : Form.Container;
         var data = record?.DataFiles is { Count: > 0 } files ? files : Form.DataList;
-        _main.OpenTrain(TokenizerRecommendations.PreTraining(target, data, TrainingTools.RunsFolder));
+        var report = target.Length > 0 && TokenizerChangeReport.Read(target) is { } r && SameFolder(r.Tokenizer, run) ? r : null;
+        _main.OpenTrain(TokenizerRecommendations.PreTraining(target, data, TrainingTools.RunsFolder, report));
     }
 
     private async void OnUndo(object sender, RoutedEventArgs e)
@@ -1175,21 +1337,35 @@ public partial class TokenizerPage : UserControl
         {
             return;
         }
+        string container = record.Container.Length > 0 ? record.Container : Form.Container;
+        var report = TokenizerChangeReport.Read(container);
         var answer = MessageBox.Show(Window.GetWindow(this),
-            $"Put back {record.Container}'s tokenizer, embedding and head as they were before this change?",
+            $"Put back {container}'s tokenizer, embedding and head as they were before this change?",
             "Undo", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
         if (answer != MessageBoxResult.Yes)
         {
             return;
         }
-        UndoButton.IsEnabled = false;
-        UndoResult.Visibility = Visibility.Visible;
-        UndoResult.Text = "Putting the model back…";
-        var result = await TokenizerCommands.RestoreAsync(TokenizerTools.Host, record.Container, AppendOutput);
-        UndoResult.Text = result.Ok
-            ? $"{record.Container} is as it was before the change." + (result.Text.Length > 0 ? Environment.NewLine + result.Text : "")
-            : $"amql-cli tokenizer apply --restore ended with exit code {result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "?"}:" + Environment.NewLine + result.Text;
-        UndoButton.IsEnabled = !result.Ok;
+        bool adjust = record.Mode == TokenizerMode.Adjust;
+        var box = adjust ? UndoResult : ApplyResult;
+        var button = adjust ? UndoButton : NewUndoButton;
+        button.IsEnabled = false;
+        box.Visibility = Visibility.Visible;
+        box.Text = "Putting the model back…";
+        string? undo = report?.Undo is { } u ? Path.GetFileName(u.TrimEnd('/', '\\')) : null;
+        var result = await TokenizerCommands.RestoreAsync(TokenizerTools.Host, container, AppendOutput, undo);
+        if (!result.Ok && TokenizerCommands.RestoreNeedsForce(result) &&
+            MessageBox.Show(Window.GetWindow(this),
+                $"{TokenizerCommands.Refusal(result)}{Environment.NewLine}{Environment.NewLine}The model was written to after the change (a training run on it, say). " +
+                "Put the old tokenizer, embedding and head back anyway? What was learnt since in those files is lost.",
+                "Undo anyway", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
+        {
+            result = await TokenizerCommands.RestoreAsync(TokenizerTools.Host, container, AppendOutput, undo, force: true);
+        }
+        box.Text = result.Ok
+            ? $"{container} is as it was before the change." + (result.Text.Length > 0 ? Environment.NewLine + result.Text : "")
+            : "amql-cli tokenizer apply --restore refused:" + Environment.NewLine + TokenizerCommands.Refusal(result);
+        button.IsEnabled = !result.Ok;
     }
 
     // ── runs on disk ────────────────────────────────────────────────────────

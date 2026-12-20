@@ -232,6 +232,9 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
                 () => f.Output, v => f.Output = v) { IsEnabled = Idle, IsVisible = Adjust },
             new TextValueField("New model's folder", () => f.NewModel, v => f.NewModel = v.Trim())
                 { IsEnabled = Idle, IsVisible = () => Adjust() && f.Output == TokenizerOutput.NewModel, Placeholder = "an empty folder" },
+            new ActionField("Check first", () => TuiKit.GuardAsync(CheckAdjustAsync),
+                "tokenizer apply --dry-run on the model: whether the change can go into it, and what would no longer match it. Nothing is generated or written.",
+                () => "▸") { IsEnabled = Idle, IsVisible = Adjust },
 
             new HeaderField("Settings"),
             new ChoiceField<TokenizerLevel>("Level", TokenizerLevels.All.Select(l => (TokenizerLevels.Title(l), l)).ToArray(),
@@ -271,19 +274,27 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
             new TextValueField("Hard splitters", () => TokenizerText.JoinWords(f.HardSplitters), v => f.HardSplitters = TokenizerText.Words(v),
                 "--hard-splitter: no token crosses these at any level; \\n (the default) a new line. Empty: none (--no-hard-splitters).") { IsEnabled = Idle, Placeholder = "none" },
             new TextValueField("Least count", () => Num(f.MinCount), v => f.MinCount = I(v), "--min-count") { IsEnabled = Idle, Validate = Whole(1) },
-            new TextValueField("Support", () => Num(f.Support), v => f.Support = I(v), "--support: occurrences a token needs to be learnable (0 means the default, 100).")
+            new TextValueField("Support", () => Num(f.Support), v => f.Support = TokenizerText.ParseCount(v) ?? f.Support, "--support: occurrences a token needs to be learnable (0 means the default, 100; 2k, 1.5M allowed).")
                 { IsEnabled = Idle, Validate = Whole(0) },
             new TextValueField("Largest embedding share", () => Num(f.MaxEmbeddingShare),
                 v => f.MaxEmbeddingShare = double.Parse(v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture), "--max-embedding-share") { IsEnabled = Idle, Validate = Share },
             new TextValueField("Training tokens", () => f.TrainTokens is { } tt ? Num(tt) : "", v => f.TrainTokens = v.Trim().Length == 0 ? null : L(v), "--train-tokens")
                 { IsEnabled = Idle, Placeholder = "the data × epochs", Validate = OptionalWhole },
-            new TextValueField("Epochs", () => Num(f.Epochs), v => f.Epochs = I(v), "--epochs") { IsEnabled = Idle, Validate = Whole(1) },
+            new TextValueField("Epochs", () => Num(f.Epochs), v => f.Epochs = double.Parse(v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture), "--epochs: a fraction is allowed")
+                { IsEnabled = Idle, Validate = v => double.TryParse(v.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double e) && e > 0 ? null : "Enter a number above 0 (1, 2.5)." },
             new TextValueField("Patience (merges)", () => f.Patience is { } p ? Num(p) : "", v => f.Patience = v.Trim().Length == 0 ? null : I(v), "--patience")
                 { IsEnabled = Idle, Placeholder = "2% of the size, at least 256", Validate = OptionalWhole },
             new ChoiceField<string>("Normaliser", new[] { ("NFC (text)", "nfc"), ("None (binary, or text kept exactly)", "none") },
                 () => f.Normalizer, v => f.Normalizer = v) { IsEnabled = Idle },
             new TextValueField("Reserved slots", () => Num(f.Reserved), v => f.Reserved = I(v), "--reserved") { IsEnabled = Idle, Validate = Whole(0) },
             new TextValueField("Point every (merges)", () => Num(f.ReportEvery), v => f.ReportEvery = I(v), "--report-every") { IsEnabled = Idle, Validate = Whole(1) },
+            new ChoiceField<string>("New tokens' rows start as", new[]
+                {
+                    ("the mean of their pieces' rows", "mean"), ("their first piece's row", "first"), ("their last piece's row", "last"), ("random, as create-model", "random"),
+                },
+                () => f.Init, v => f.Init = v, "--init: when the tokenizer goes into a trained model") { IsEnabled = Idle },
+            new BoolField("Keep removed tokens' rows", () => f.KeepRemoved, v => f.KeepRemoved = v, "--keep-removed: as ids past the new tokenizer's last") { IsEnabled = Idle },
+            new BoolField("Detach a drafter on the vocabulary", () => f.DropDependents, v => f.DropDependents = v, "--drop-dependents: instead of refusing the change") { IsEnabled = Idle },
             new BoolField("No chat template", () => f.NoChatTemplate, v => f.NoChatTemplate = v, "--no-chat-template") { IsEnabled = Idle },
             new BoolField("Put it in the model at the end", () => f.ApplyAtEnd, v => f.ApplyAtEnd = v, "--apply")
                 { IsEnabled = Idle, IsVisible = () => !Adjust() && f.Container.Length > 0 },
@@ -641,12 +652,41 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
         RefreshRun();
     }
 
+    private async Task CheckAdjustAsync()
+    {
+        if (Form.Container.Length == 0)
+        {
+            TuiKit.Info("Check first", "Choose the trained model first.");
+            return;
+        }
+        TuiKit.Say("Checking the model (nothing is generated or written)…");
+        var problems = TokenizerArguments.Problems(Form).Where(p => !p.Contains("run a folder", StringComparison.Ordinal)).ToList();
+        var (result, report) = await TokenizerCommands.ApplyAsync(TokenizerTools.Host, TokenizerArguments.CheckAdjust(Form), OnOutputLine);
+        var lines = new List<string>(problems);
+        if (report is not null)
+        {
+            lines.Add(Form.Output == TokenizerOutput.InPlace ? "The model takes a change in place; Undo will put it back." : $"The change can be written to {Form.NewModel}.");
+            lines.AddRange(report.Leftovers());
+        }
+        else
+        {
+            lines.Add("amql-cli would refuse the change:");
+            lines.Add(TokenizerCommands.Refusal(result));
+        }
+        TuiKit.ShowText("Check first", string.Join("\n", lines), wrap: true);
+    }
+
     private void Start()
     {
         var problems = TokenizerArguments.Problems(Form);
         if (problems.Count > 0)
         {
             TuiKit.Info("Tokenizer", string.Join("\n", problems));
+            return;
+        }
+        if (Form.Mode == TokenizerMode.Adjust && Form.Output == TokenizerOutput.InPlace &&
+            !TuiKit.Confirm("Adjust in place", $"Adjust {Form.Container} in place?\n\nWhen the run finishes, {TokenizerRemapText.Rewritten(Form.Container, fresh: false)}\n\nCheck first says what would be refused or left stale, without writing anything."))
+        {
             return;
         }
         _output.Text = "";
@@ -804,15 +844,21 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
             fields.Add(new InfoField("", () => report is null ? $"No {TokenizerChangeReport.FileName} in {container}." : report.Summary() + "."));
             if (report is not null)
             {
-                fields.Add(new HeaderField("Re-training", "Each opens the Train page set up for the stage, ready to start."));
+                foreach (var line in report.Leftovers())
+                {
+                    fields.Add(new InfoField("", () => line));
+                }
+                fields.Add(new HeaderField("Re-training", report.Recommended.Count == 0
+                    ? "The report recommends no re-training: no token is new."
+                    : "As amql-cli recommended: each opens the Train page with the stage's own arguments, ready to start."));
                 foreach (var stage in TokenizerRecommendations.For(report, container, record.DataFiles, TrainingTools.RunsFolder))
                 {
-                    fields.Add(new ActionField(stage.Title, () => OpenTrain(stage.Settings), stage.Why + " " + stage.Command, () => "set up  ▸"));
+                    fields.Add(new ActionField(stage.Title, () => OpenTrain(stage.Settings), stage.Why + ". " + stage.Command, () => "set up  ▸"));
                 }
-                if (record.Output == TokenizerOutput.InPlace)
+                if (record.Output == TokenizerOutput.InPlace && report.Undo is not null)
                 {
                     fields.Add(new ActionField("Undo", () => TuiKit.GuardAsync(() => UndoAsync(record.Container)),
-                        "Puts back the tokenizer, embedding and head the model had before (tokenizer apply --restore).", () => "▸"));
+                        $"Puts back the tokenizer, embedding and head the model had before (tokenizer apply --restore {report.Undo}).", () => "▸"));
                 }
             }
         }
@@ -820,15 +866,36 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
         {
             string target = record?.Container is { Length: > 0 } c ? c : Form.Container;
             var data = record?.DataFiles is { Count: > 0 } files ? files : Form.DataList;
+            var applied = target.Length > 0 && TokenizerChangeReport.Read(target) is { } r && SameFolder(r.Tokenizer, run) ? r : null;
             fields.Add(new HeaderField("Use this tokenizer", target.Length == 0 ? "Choose the model under Settings first (New empty model… makes one)." : null));
-            fields.Add(new ActionField("Put it in the model", () => TuiKit.GuardAsync(() => ApplyAsync(target, run)),
-                "Writes the tokenizer into the model and makes its embedding and head the new size, initialised afresh (tokenizer apply --fresh --in-place).",
+            if (applied is not null)
+            {
+                fields.Add(new InfoField("", () => $"In the model: {applied.Summary()}."));
+                foreach (var line in applied.Leftovers())
+                {
+                    fields.Add(new InfoField("", () => line));
+                }
+            }
+            fields.Add(new ActionField("Check first", () => TuiKit.GuardAsync(() => ApplyAsync(target, run, data, dryRun: true)),
+                "tokenizer apply --dry-run: what would be written, refused or left stale. Nothing is written.", () => "▸"));
+            fields.Add(new ActionField("Put it in the model", () => TuiKit.GuardAsync(() => ApplyAsync(target, run, data, dryRun: false)),
+                "Writes the tokenizer into the model and makes its embedding and head the new size, initialised afresh (tokenizer apply --fresh --in-place). Undo puts it back.",
                 () => target.Length == 0 ? "(no model)" : Path.GetFileName(target.TrimEnd('/', '\\')) + "  ▸"));
-            fields.Add(new ActionField("Start pre-training…", () => OpenTrain(TokenizerRecommendations.PreTraining(target, data, TrainingTools.RunsFolder)),
-                "Opens the Train page with this model and data filled in.", () => "▸"));
+            fields.Add(new ActionField("Start pre-training…", () => OpenTrain(TokenizerRecommendations.PreTraining(target, data, TrainingTools.RunsFolder, applied)),
+                applied?.Recommended.FirstOrDefault() is { } pre ? $"Opens the Train page as amql-cli recommended: {pre.Why}. {pre.Command}" : "Opens the Train page with this model and data filled in.",
+                () => "▸"));
+            if (applied?.Undo is not null)
+            {
+                fields.Add(new ActionField("Undo", () => TuiKit.GuardAsync(() => UndoAsync(target)),
+                    $"Puts back what the model had before the tokenizer went in (tokenizer apply --restore {applied.Undo}).", () => "▸"));
+            }
         }
         _result.SetFields(fields);
     }
+
+    private static bool SameFolder(string? a, string b) =>
+        a is { Length: > 0 } && string.Equals(Path.GetFullPath(a).TrimEnd('/', '\\'), Path.GetFullPath(b).TrimEnd('/', '\\'),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     private void OpenTrain(TrainingSettings settings)
     {
@@ -843,22 +910,27 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
         }
     }
 
-    private async Task ApplyAsync(string target, string run)
+    private async Task ApplyAsync(string target, string run, IReadOnlyList<string> data, bool dryRun)
     {
         if (target.Length == 0)
         {
             TuiKit.Info("Put it in the model", "Choose the model under Settings first.");
             return;
         }
-        if (!TuiKit.Confirm("Put it in the model", $"Put this tokenizer in {target}? Its embedding and head are made the new size and initialised afresh: this is for a model not trained yet."))
+        if (!dryRun && !TuiKit.Confirm("Put it in the model", $"Put this tokenizer in {target}?\n\n{TokenizerRemapText.Rewritten(target, fresh: true)}"))
         {
             return;
         }
-        TuiKit.Say("Writing the tokenizer into the model…");
-        var result = await TokenizerCommands.ApplyFreshAsync(TokenizerTools.Host, target, run, OnOutputLine);
-        TuiKit.ShowText("Put it in the model", result.Ok
-            ? $"{target} has the tokenizer now. Start pre-training… sets up the Train page.\n\n{result.Text}"
-            : $"amql-cli tokenizer apply ended with exit code {result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "?"}:\n\n{result.Text}", wrap: true);
+        TuiKit.Say(dryRun ? "Checking (nothing is written)…" : "Writing the tokenizer into the model…");
+        var (result, report) = await TokenizerCommands.ApplyFreshAsync(TokenizerTools.Host, target, run, Form, data, dryRun, OnOutputLine);
+        string text = report is not null
+            ? string.Join("\n", new[] { (dryRun ? "It can go in: " : $"{target} has the tokenizer: ") + report.Summary() + "." }
+                .Concat(report.Leftovers())
+                .Concat(report.Recommended.Select(r => $"Stage {r.Stage}: {r.Why}.\n  {r.Command}"))
+                .Append(dryRun ? "Nothing was written." : "Start pre-training… sets up the Train page as recommended; Undo puts the model back."))
+            : (result.Ok ? "The report could not be read:\n\n" + result.Text : "amql-cli refused:\n\n" + TokenizerCommands.Refusal(result));
+        TuiKit.ShowText(dryRun ? "Check first" : "Put it in the model", text, wrap: true);
+        BuildResult();
     }
 
     private async Task UndoAsync(string container)
@@ -867,10 +939,17 @@ internal sealed class TokenizerPageTui : ITuiPage, IDisposable
         {
             return;
         }
-        var result = await TokenizerCommands.RestoreAsync(TokenizerTools.Host, container, OnOutputLine);
+        string? undo = TokenizerChangeReport.Read(container)?.Undo is { } u ? Path.GetFileName(u.TrimEnd('/', '\\')) : null;
+        var result = await TokenizerCommands.RestoreAsync(TokenizerTools.Host, container, OnOutputLine, undo);
+        if (!result.Ok && TokenizerCommands.RestoreNeedsForce(result) &&
+            TuiKit.Confirm("Undo anyway", $"{TokenizerCommands.Refusal(result)}\n\nThe model was written to after the change (a training run on it, say). Put the old tokenizer, embedding and head back anyway? What was learnt since in those files is lost."))
+        {
+            result = await TokenizerCommands.RestoreAsync(TokenizerTools.Host, container, OnOutputLine, undo, force: true);
+        }
         TuiKit.ShowText("Undo", result.Ok
             ? $"{container} is as it was before the change.\n\n{result.Text}"
-            : $"amql-cli tokenizer apply --restore ended with exit code {result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "?"}:\n\n{result.Text}", wrap: true);
+            : $"amql-cli tokenizer apply --restore refused:\n\n{TokenizerCommands.Refusal(result)}", wrap: true);
+        BuildResult();
     }
 
     // ── the run on screen ───────────────────────────────────────────────────
