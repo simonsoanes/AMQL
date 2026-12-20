@@ -341,6 +341,102 @@ public static class CommandCatalog
             PatchParam,
         }),
 
+        // The tokenizer generator (docs/tokenizer-generator.md). The Tokenizer page builds the
+        // same command lines with every option; these forms take one value for each.
+        new("tokenizer generate", CatText,
+            "Make a byte-level BPE tokenizer from data, from bytes up to tokens of several words, at a size given or at the sweet spot for the model.", new[]
+        {
+            Pos("container", "container dir (optional)", EditorKind.Directory,
+                "A model (a create-model container) the estimates are for, and that --apply writes the tokenizer into.", required: false),
+            Opt("data", "--data file", EditorKind.File, "", "The text to learn from: plain text, JSONL of {\"text\"} or of {\"prompt\",\"completion\"}.", required: true),
+            Opt("out", "--out run dir", EditorKind.Directory, "", "Run folder: tokenizer.log.jsonl, control.json, saved merges and the tokenizer written.", required: true),
+            Flag("resume", "--resume", "Continue the run in --out from its saved merges."),
+            Opt("level", "--level", EditorKind.Choice, "", "How far a token may reach. Empty: words.",
+                choices: new[] { "", "bytes", "characters", "subwords", "words", "phrases" }),
+            Opt("vocab", "--vocab", EditorKind.Text, "", "A number of tokens, or auto for the sweet spot. Empty: auto."),
+            Opt("minVocab", "--min-vocab", EditorKind.Int, "", "The least the size may go to."),
+            Opt("maxVocab", "--max-vocab", EditorKind.Int, "", "The most the size may go to (262144)."),
+            Opt("split", "--split", EditorKind.Text, "", "modern, whitespace, none, or regex:<pattern>. Empty: modern."),
+            Opt("digitGroup", "--digit-group", EditorKind.Int, "", "Longest run of digits in one piece (3)."),
+            Opt("splitter", "--splitter", EditorKind.Text, "", "A character that always stands alone (one here; the Tokenizer page takes several)."),
+            Opt("hardSplitter", "--hard-splitter", EditorKind.Text, "", "A character no token crosses (\\n by default)."),
+            Opt("maxTokenBytes", "--max-token-bytes", EditorKind.Int, "", "Longest subword (16)."),
+            Opt("maxWordBytes", "--max-word-bytes", EditorKind.Int, "", "Longest word token (32)."),
+            Opt("maxWords", "--max-words", EditorKind.Int, "", "Most pieces a phrase token spans (3)."),
+            Opt("minCount", "--min-count", EditorKind.Int, "", "Occurrences a merge needs (2)."),
+            Opt("support", "--support", EditorKind.Int, "", "Occurrences in training a token needs to be learnable (0: derived, 100)."),
+            Opt("stage", "--stage", EditorKind.Text, "", "level[:until[:longest bytes]], one stage here (the Tokenizer page takes a schedule)."),
+            Opt("normalizer", "--normalizer", EditorKind.Choice, "", "Empty: nfc.", choices: new[] { "", "nfc", "none" }),
+            Opt("reserved", "--reserved", EditorKind.Int, "", "Ids kept for tokens added later (16)."),
+            Flag("noDefaultSpecials", "--no-default-specials", "Leave out the default special tokens."),
+            Opt("special", "--special", EditorKind.Text, "", "A special token besides the defaults."),
+            Opt("token", "--token", EditorKind.Text, "", "A text that is always one token."),
+            Flag("noChatTemplate", "--no-chat-template", "Write tokenizer_config.json without a chat template."),
+            Opt("maxEmbeddingShare", "--max-embedding-share", EditorKind.Float, "", "The most of the model the embedding may be (0.30)."),
+            Opt("trainTokens", "--train-tokens", EditorKind.Int, "", "Tokens the model will be trained on. Empty: the data times --epochs."),
+            Opt("epochs", "--epochs", EditorKind.Int, "", "Passes over the data the model will be trained for (1)."),
+            Opt("patience", "--patience", EditorKind.Int, "", "Merges past the least compute before the search stops."),
+            Opt("reportEvery", "--report-every", EditorKind.Int, "", "Merges between points of the curve (250)."),
+            Opt("hidden", "--hidden", EditorKind.Int, "", "Without a container: the hidden size the estimates are for."),
+            Opt("bodyParams", "--body-params", EditorKind.Int, "", "Without a container: every weight but the embedding and head."),
+            Flag("untied", "--untied", "Without a container: the head is separate from the embedding."),
+            Flag("apply", "--apply", "Put the tokenizer in the container when it finishes (fresh embedding and head)."),
+        }),
+        new("tokenizer estimate", CatText,
+            "Draw the tokenizer curve on a sample of the data, writing nothing: bytes per token, compute per byte and the embedding's share at every size, and the sweet spot.", new[]
+        {
+            Pos("container", "container dir (optional)", EditorKind.Directory, "The model the estimates are for.", required: false),
+            Opt("data", "--data file", EditorKind.File, "", "The text to sample.", required: true),
+            Opt("sampleBytes", "--sample-bytes", EditorKind.Int, "", "Bytes of the data sampled (16 MiB)."),
+            Opt("level", "--level", EditorKind.Choice, "", "Empty: words.", choices: new[] { "", "bytes", "characters", "subwords", "words", "phrases" }),
+            Opt("maxVocab", "--max-vocab", EditorKind.Int, "", "Largest size drawn."),
+            Opt("split", "--split", EditorKind.Text, "", "modern, whitespace, none, or regex:<pattern>."),
+            Opt("maxEmbeddingShare", "--max-embedding-share", EditorKind.Float, "", "(0.30)"),
+            Opt("hidden", "--hidden", EditorKind.Int, "", "Without a container: the hidden size."),
+            Opt("bodyParams", "--body-params", EditorKind.Int, "", "Without a container: every weight but the embedding and head."),
+            Flag("json", "--json", "Print the curve as JSON."),
+        }),
+        new("tokenizer status", CatText, "Where a tokenizer run is: size, bytes per token, best so far, paused or finished.", new[]
+        {
+            Pos("run", "run dir", EditorKind.Directory, "A tokenizer run folder."),
+        }),
+        new("tokenizer inspect", CatText, "Look at a tokenizer: its tokens, longest and newest, and how it cuts the data.", new[]
+        {
+            Pos("tokenizer", "tokenizer or container", EditorKind.Directory, "A run folder, a folder with tokenizer.json, or a container."),
+            Opt("data", "--data file", EditorKind.File, "", "Text to tokenize and measure."),
+            Opt("top", "--top", EditorKind.Int, "", "How many tokens to list."),
+        }),
+        new("tokenizer apply", CatText, "Put a tokenizer in a container (a new model's, with --fresh), or put back the one it had (--restore).", new[]
+        {
+            ContainerParam,
+            Opt("tokenizer", "--tokenizer", EditorKind.Directory, "", "The run folder (or a folder with tokenizer.json) to put in."),
+            Flag("fresh", "--fresh", "The embedding and head are made the new size and initialised afresh: for a model not trained yet."),
+            Flag("inPlace", "--in-place", "Change this container rather than writing another."),
+            Opt("out", "--out", EditorKind.Directory, "", "Write a new container instead of changing this one."),
+            Flag("restore", "--restore", "Put back the tokenizer, embedding and head the container had before the last change."),
+        }),
+        new("tokenizer adapt", CatText,
+            "Change a trained model's tokenizer (grow, shrink, a new size or the sweet spot) and re-calculate its embedding and head to match; says what to re-train.", new[]
+        {
+            ContainerParam,
+            Opt("data", "--data file", EditorKind.File, "", "The data the merges are measured on.", required: true),
+            Opt("outRun", "--out-run run dir", EditorKind.Directory, "", "Run folder for the log and control.json."),
+            Opt("grow", "--grow", EditorKind.Int, "", "Tokens to add."),
+            Opt("shrink", "--shrink", EditorKind.Int, "", "Tokens to take off."),
+            Opt("vocab", "--vocab", EditorKind.Text, "", "A size to go to, or auto for the sweet spot."),
+            Opt("level", "--level", EditorKind.Choice, "", "", choices: new[] { "", "bytes", "characters", "subwords", "words", "phrases" }),
+            Opt("pin", "--pin", EditorKind.Text, "", "A text made into a token."),
+            Opt("ban", "--ban", EditorKind.Text, "", "A token removed and never made again."),
+            Flag("inPlace", "--in-place", "Change this container (tokenizer apply --restore puts it back)."),
+            Opt("out", "--out", EditorKind.Directory, "", "Write a new container instead."),
+        }),
+        new("tokenizer diff", CatText, "Compare two tokenizers: tokens kept, new and dropped, and tokens per byte of each on data.", new[]
+        {
+            Pos("a", "tokenizer A", EditorKind.Directory, "A run folder, a folder with tokenizer.json, or a container."),
+            Pos("b", "tokenizer B", EditorKind.Directory, "The same, to compare with A."),
+            Opt("data", "--data file", EditorKind.File, "", "Text to measure both on."),
+        }),
+
         // ── 3. Pathways & Probing ───────────────────────────────────────────
         new("route", CatPathways, "Relationship probing between two tokens with causal tracing.", new[]
         {
@@ -755,6 +851,8 @@ public static class CommandCatalog
             Opt("clip", "--clip", EditorKind.Float, "1", "Gradient-norm clip (0: none)."),
             Opt("trainOnly", "--train-only", EditorKind.Text, "", "Regex over weight keys: train only these."),
             Opt("freeze", "--freeze", EditorKind.Text, "", "Regex over weight keys: keep these fixed (e.g. embedding)."),
+            Opt("trainRows", "--train-rows", EditorKind.Text, "",
+                "new: train only the embedding and head rows of the tokens a tokenizer change added (stage 1 after 'tokenizer adapt'); or a file of token ids, one a line."),
             Opt("saveEvery", "--save-every", EditorKind.Int, "100", "Checkpoint every N steps."),
             Opt("saveMinutes", "--save-minutes", EditorKind.Float, "30", "And at least this often."),
             Opt("keep", "--keep", EditorKind.Int, "2", "Checkpoints kept besides the best."),
@@ -1277,6 +1375,8 @@ public static class CommandCatalog
             new ParamDef("untied", "--untied", ParamKind.Switch, EditorKind.Choice, Flag: "--untied",
                 DefaultValue: "", Choices: new[] { "", "1" },
                 Help: "Untied output head (separate from embedding)."),
+            Opt("tokenizer", "--tokenizer", EditorKind.Directory, "",
+                "A tokenizer run folder from 'tokenizer generate' (or a folder holding its tokenizer.json): it is put in the container, and the vocabulary is its size."),
         }),
 
         // ── 5a. Quantisation ────────────────────────────────────────────────
