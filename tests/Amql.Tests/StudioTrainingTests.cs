@@ -95,7 +95,7 @@ public sealed class StudioTrainingTests : IDisposable
         Assert.Equal(new[]
         {
             "c", "--data", "d.txt", "--out", "out dir", "--eval", "e.txt", "--steps", "60", "--lr", "3e-5", "--seq-len", "256",
-            "--batch", "4", "--accumulate", "2", "--eos", "--train-only", "attn, mlp", "--freeze", "norm",
+            "--batch", "4", "--accumulate", "2", "--eos", "--train-only", "attn", "--train-only", "mlp", "--freeze", "norm",
             "--device", "cuda", "--warmup", "5", "--schedule", "linear", "--min-lr", "0", "--weight-decay", "0.01", "--clip", "0.5",
             "--eval-every", "20", "--save-every", "10", "--save-minutes", "5", "--keep", "3", "--seed", "7",
             "--tf32", "--no-recompute", "--threads", "8", "--max-minutes", "90", "--patch", "p.safetensors",

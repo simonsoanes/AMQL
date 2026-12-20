@@ -71,8 +71,7 @@ public sealed class StudioTokenizerTests : IDisposable
             Stages = { new TokenizerStage { Level = TokenizerLevel.Characters }, new TokenizerStage { Level = TokenizerLevel.Subwords, UntilVocab = "8000", MaxTokenBytes = 8 } },
             Normalizer = "none",
             Reserved = 32,
-            NoDefaultSpecials = true,
-            Specials = { "<|user|>" },
+            SystemTokens = TokenizerSystemTokens.Set(TokenizerSystemTokens.SetGroup(TokenizerSystemTokens.Defaults(), "vision", true), null, "<|user|>"),
             UserTokens = { "AMQL" },
             NoChatTemplate = true,
             MaxEmbeddingShare = 0.2,
@@ -92,7 +91,7 @@ public sealed class StudioTokenizerTests : IDisposable
             "--hard-splitter", "\\n", "--hard-splitter", "\\t",
             "--max-token-bytes", "8", "--max-word-bytes", "24", "--max-words", "2", "--min-count", "5", "--support", "50",
             "--stage", "characters", "--stage", "subwords:8000:8",
-            "--normalizer", "none", "--reserved", "32", "--no-default-specials", "--special", "<|user|>", "--token", "AMQL",
+            "--normalizer", "none", "--reserved", "32", "--system-token-group", "vision", "--system-token", "<|user|>", "--token", "AMQL",
             "--no-chat-template", "--max-embedding-share", "0.2", "--train-tokens", "1000000", "--epochs", "3",
             "--patience", "500", "--report-every", "100", "--apply", "--seed", "7",
         }, TokenizerArguments.Start(s));
@@ -101,8 +100,17 @@ public sealed class StudioTokenizerTests : IDisposable
     [Fact]
     public void Generate_WithoutAContainer_TakesTheModelSizeFromTheSettings()
     {
-        var s = new TokenizerSettings { DataFiles = { "d.txt" }, RunDirectory = "r", Hidden = 512, BodyParams = 20_000_000, Untied = true, ApplyAtEnd = true };
-        Assert.Equal(new[] { "generate", "--data", "d.txt", "--out", "r", "--hidden", "512", "--body-params", "20000000", "--untied" }, TokenizerArguments.Start(s));
+        var s = new TokenizerSettings { DataFiles = { "d.txt" }, RunDirectory = "r", Hidden = 512, BodyParams = 20_000_000, Layers = 8, Untied = true, Context = 4096, ApplyAtEnd = true };
+        // --body-params wins over --layers; --apply needs a container.
+        Assert.Equal(new[] { "generate", "--data", "d.txt", "--out", "r", "--hidden", "512", "--body-params", "20000000", "--untied", "--context", "4096" }, TokenizerArguments.Start(s));
+        s.BodyParams = null;
+        Assert.Equal(new[] { "generate", "--data", "d.txt", "--out", "r", "--hidden", "512", "--layers", "8", "--untied", "--context", "4096" }, TokenizerArguments.Start(s));
+        Assert.DoesNotContain(TokenizerArguments.Problems(s), p => p.Contains("layers") || p.Contains("sweet spot"));
+        // The hidden size alone is not a model, and the sweet spot needs one.
+        s.Layers = null;
+        Assert.Contains(TokenizerArguments.Problems(s), p => p.Contains("layers"));
+        Assert.Contains(TokenizerArguments.Problems(new TokenizerSettings { DataFiles = { "d.txt" }, RunDirectory = "r" }), p => p.Contains("sweet spot"));
+        Assert.DoesNotContain(TokenizerArguments.Problems(new TokenizerSettings { DataFiles = { "d.txt" }, RunDirectory = "r", VocabAuto = false }), p => p.Contains("sweet spot"));
     }
 
     [Fact]
@@ -169,10 +177,11 @@ public sealed class StudioTokenizerTests : IDisposable
     {
         var s = new TokenizerSettings { DataFiles = { "d" }, RunDirectory = "r" };
         Assert.DoesNotContain("--hard-splitter", TokenizerArguments.Start(s));
+        Assert.DoesNotContain("--no-hard-splitters", TokenizerArguments.Start(s));
         s.HardSplitters.Clear();
         var a = TokenizerArguments.Start(s);
-        int i = a.IndexOf("--hard-splitter");
-        Assert.Equal("", a[i + 1]);
+        Assert.Contains("--no-hard-splitters", a);
+        Assert.DoesNotContain("--hard-splitter", a);
     }
 
     [Theory]
@@ -209,7 +218,7 @@ public sealed class StudioTokenizerTests : IDisposable
         ok.SplitRegex = "(";
         Assert.Contains(TokenizerArguments.Problems(ok), p => p.Contains("regular expression"));
         // An estimate needs no run folder.
-        Assert.Empty(TokenizerArguments.Problems(new TokenizerSettings { DataFiles = { data } }, estimate: true));
+        Assert.Empty(TokenizerArguments.Problems(new TokenizerSettings { DataFiles = { data }, VocabAuto = false }, estimate: true));
     }
 
     [Fact]
@@ -226,11 +235,11 @@ public sealed class StudioTokenizerTests : IDisposable
     /// <summary>A log with one line of every event the design names.</summary>
     private static readonly string[] EveryEvent =
     {
-        """{"event":"start","time":"2026-12-20T10:00:00Z","spec":{"level":"words","vocab":"auto","max_embedding_share":0.25},"corpus":{"files":["a.txt","b.txt"],"bytes":1000000,"pieces":200000,"distinct_pieces":30000,"hash":"abc"},"model":{"container":"containers/new","hidden":512,"tied":true,"body_params":20000000,"active_body_params":20000000,"context_length":2048},"resumed_from":null}""",
+        """{"event":"start","time":"2026-12-20T10:00:00Z","spec":{"level":"words","vocab":"auto","max_embedding_share":0.25,"data":["a.txt","b.txt"]},"corpus":{"files":2,"documents":120,"bytes":1000000,"pieces":200000,"distinct_pieces":30000,"added_tokens":17,"hash":"abc"},"model":{"container":"containers/new","hidden":512,"tied":true,"body_params":20000000,"active_body_params":20000000,"context_length":2048},"resumed_from":null}""",
         """{"event":"stage","time":"2026-12-20T10:00:01Z","index":0,"level":"characters","until_vocab":1000,"limits":{"max_token_bytes":4}}""",
-        """{"event":"point","time":"2026-12-20T10:00:02Z","vocab":1000,"merges":727,"tokens":600000,"bytes_per_token":1.6667,"cost":30.0,"cost_relative":0.7,"params":20512000,"embedding_params":512000,"embedding_share":0.025,"model_bytes":82048000,"train_bytes":328192000,"last_count":900,"support_ok":true,"entropy_bits_per_byte":2.1,"word_coverage":0.1,"longest_token_bytes":4,"newest":["the","and"],"merges_per_second":5000,"eta_seconds":null,"best":{"vocab":1000,"cost":30.0,"bound_by":"cost"}}""",
+        """{"event":"point","time":"2026-12-20T10:00:02Z","vocab":1000,"merges":727,"tokens":600000,"bytes_per_token":1.6667,"cost":30.0,"cost_relative":0.7,"params":20512000,"embedding_params":512000,"embedding_share":0.025,"model_bytes":82048000,"train_bytes":328192000,"last_count":900,"support_ok":true,"entropy_bits_per_byte":2.1,"word_coverage":0.1,"longest_token_bytes":4,"newest":["the","and"],"merges_per_second":5000,"eta_seconds":null,"best":{"vocab":1000,"cost":30.0,"bound_by":"cost"},"stage":0,"level":"characters","context_bytes":3413.3}""",
         """{"event":"point","time":"2026-12-20T10:00:03Z","vocab":2000,"tokens":400000,"bytes_per_token":2.5,"cost":25.0,"cost_relative":0.58,"params":21024000,"embedding_share":0.05,"support_ok":true,"newest":[" there","ing"],"best":{"vocab":2000,"cost":25.0,"bound_by":"cost"}}""",
-        """{"event":"control","time":"2026-12-20T10:00:04Z","seq":1,"applied":{"vocab":3000},"refused":{"split":"needs the corpus read again: start again or use tokenizer adapt"}}""",
+        """{"event":"control","time":"2026-12-20T10:00:04Z","seq":1,"applied":["vocab"],"refused":{"split":"needs the corpus read again: start again or use tokenizer adapt"}}""",
         """{"event":"paused","time":"2026-12-20T10:00:05Z","vocab":2000}""",
         """{"event":"resumed","time":"2026-12-20T10:00:06Z","vocab":2000}""",
         """{"event":"point","time":"2026-12-20T10:00:07Z","vocab":3000,"tokens":350000,"bytes_per_token":2.857,"cost":26.0,"cost_relative":0.6,"params":21536000,"embedding_share":0.3,"support_ok":false,"newest":[" international"],"best":{"vocab":2000,"cost":25.0,"bound_by":"cost"}}""",
@@ -247,6 +256,9 @@ public sealed class StudioTokenizerTests : IDisposable
         Assert.Equal(new[] { "start", "stage", "point", "point", "control", "paused", "resumed", "point", "sweet_spot", "snapshot", "done" }, events.Select(e => e!.Kind));
         var start = events[0]!;
         Assert.Equal(new[] { "a.txt", "b.txt" }, start.Corpus!.Files);
+        Assert.Equal(2, start.Corpus.FileCount);
+        Assert.Equal(120, start.Corpus.Documents);
+        Assert.Equal(17, start.Corpus.AddedTokens);
         Assert.Equal(1000000, start.Corpus.Bytes);
         Assert.Equal(512, start.Model!.Hidden);
         Assert.Equal(2048, start.Model.ContextLength);
@@ -259,9 +271,12 @@ public sealed class StudioTokenizerTests : IDisposable
         Assert.Equal(new[] { "the", "and" }, point.Newest);
         Assert.Null(point.EtaSeconds);
         Assert.Equal(new TokenizerBest(1000, 30.0, "cost"), point.Best);
+        Assert.Equal(0, point.Stage);
+        Assert.Equal("characters", point.Level);
+        Assert.Equal(3413.3, point.ContextBytes);
         var control = events[4]!;
         Assert.Equal(1, control.Seq);
-        Assert.Equal("3000", control.Applied["vocab"]);
+        Assert.Equal(new[] { "vocab" }, control.Applied);
         Assert.StartsWith("needs the corpus", control.Refused["split"]);
         Assert.Equal("sweet_spot", events[10]!.StoppedBecause);
         Assert.Equal(new[] { "tokenizer.json", "tokenizer_spec.json" }, events[10]!.Files);
@@ -277,10 +292,10 @@ public sealed class StudioTokenizerTests : IDisposable
     public void Log_IgnoresWhatIsNotALine(string line) => Assert.Null(TokenizerLog.Parse(line));
 
     [Fact]
-    public void Log_ControlAnswers_TakeAListOfFieldsToo()
+    public void Log_ControlAnswers_AreAListOfFields_AndATruncation()
     {
-        var e = TokenizerLog.Parse("""{"event":"control","seq":4,"applied":["pause","level"],"truncated_to":1500}""")!;
-        Assert.Equal(new[] { "level", "pause" }, e.Applied.Keys.OrderBy(k => k));
+        var e = TokenizerLog.Parse("""{"event":"control","seq":4,"applied":["pause","level"],"refused":{},"truncated_to":1500}""")!;
+        Assert.Equal(new[] { "pause", "level" }, e.Applied);
         Assert.Equal(1500, e.TruncatedTo);
     }
 
@@ -314,7 +329,7 @@ public sealed class StudioTokenizerTests : IDisposable
         p.Apply(EveryEvent.Take(4).Select(TokenizerLog.Parse).OfType<TokenizerEvent>());
         p.Apply(TokenizerLog.Parse("""{"event":"paused","vocab":2000}""")!);
         Assert.True(p.Paused);
-        p.Apply(TokenizerLog.Parse("""{"event":"control","seq":2,"applied":{"rollback":1500},"truncated_to":1500}""")!);
+        p.Apply(TokenizerLog.Parse("""{"event":"control","seq":2,"applied":["rollback"],"refused":{},"truncated_to":1500}""")!);
         Assert.Equal(new[] { 1000 }, p.Points.Select(x => x.Vocab));
         // A point at or below the last one also replaces what was past it.
         p.Apply(TokenizerLog.Parse("""{"event":"point","vocab":1800,"bytes_per_token":2.2}""")!);
@@ -347,21 +362,135 @@ public sealed class StudioTokenizerTests : IDisposable
         Assert.Equal(new[] { "start" }, reader.ReadNew().Select(e => e.Kind));
     }
 
-    // ── estimate ────────────────────────────────────────────────────────────
+    // ── system tokens ───────────────────────────────────────────────────────
+
+    private static List<string> Texts(IEnumerable<TokenizerSystemToken> t) => t.Select(x => (x.Purpose ?? "") + "=" + x.Text).ToList();
 
     [Fact]
-    public void Estimate_ReadsAnObject_AnArray_OrLogLines()
+    public void SystemTokens_TheDefaultsComeFromTheLibrary_AndAddNothing()
     {
-        var o = TokenizerEstimate.Parse("""{"points":[{"vocab":300,"bytes_per_token":1.1,"cost":10},{"vocab":600,"bytes_per_token":1.5,"cost":8}],"sweet_spot":{"vocab":600,"cost":8,"bound_by":"cost"},"max_embedding_share":0.2}""")!;
-        Assert.Equal(new[] { 300, 600 }, o.Points.Select(p => p.Vocab));
-        Assert.Equal(600, o.SweetSpot!.Vocab);
-        Assert.Equal(0.2, o.MaxEmbeddingShare);
-        Assert.Contains("Sweet spot 600", o.Summary());
-        var a = TokenizerEstimate.Parse("""[{"vocab":300,"cost":10},{"vocab":600,"cost":8}]""")!;
-        Assert.Equal(2, a.Points.Count);
-        var lines = TokenizerEstimate.Parse(string.Join("\n", EveryEvent))!;
-        Assert.Equal(3, lines.Points.Count);
-        Assert.Equal(2000, lines.SweetSpot!.Vocab);
+        var defaults = TokenizerSystemTokens.Defaults();
+        Assert.Equal(Amql.Hf.TokenizerBuild.SystemTokens.Defaults().Select(t => t.Text), defaults.Select(t => t.Text));
+        Assert.Empty(TokenizerSystemTokens.Arguments(defaults));
+        Assert.Empty(TokenizerSystemTokens.Arguments(new TokenizerSettings().SystemTokens));
+        var args = TokenizerArguments.Start(new TokenizerSettings { DataFiles = { "d" }, RunDirectory = "r", VocabAuto = false });
+        Assert.DoesNotContain(args, a => a.Contains("system-token"));
+        Assert.True(TokenizerSystemTokens.IsOn(defaults, "chat"));
+        Assert.False(TokenizerSystemTokens.IsOn(defaults, "vision"));
+    }
+
+    /// <summary>Every change is said as the difference, and amql-cli's reading of those options gives the same list.</summary>
+    [Fact]
+    public void SystemTokens_TheDifferenceRoundTripsThroughTheCliRules()
+    {
+        var cases = new List<List<TokenizerSystemToken>>();
+        var d = TokenizerSystemTokens.Defaults();
+        cases.Add(TokenizerSystemTokens.SetGroup(d, "vision", true));
+        cases.Add(TokenizerSystemTokens.SetGroup(TokenizerSystemTokens.SetGroup(d, "thinking", false), "audio", true));
+        cases.Add(TokenizerSystemTokens.SetGroup(TokenizerSystemTokens.SetGroup(TokenizerSystemTokens.SetGroup(d, "chat", false), "thinking", false), "tools", false));
+        cases.Add(TokenizerSystemTokens.Set(d, "end_of_text", "<|eot|>"));
+        cases.Add(TokenizerSystemTokens.Set(TokenizerSystemTokens.Set(d, null, "<|mine|>"), null, "line\nbreak\\x"));
+        cases.Add(d.Where(t => t.Purpose is not ("pad" or "role_developer")).ToList());
+        // A group turned off but one of its tokens kept, and a group's not-with-group purpose added.
+        var partial = TokenizerSystemTokens.SetGroup(d, "tools", false);
+        cases.Add(TokenizerSystemTokens.Set(partial, "tool_call_start", "<call>"));
+        foreach (var want in cases)
+        {
+            var args = TokenizerSystemTokens.Arguments(want);
+            Assert.Equal(Texts(TokenizerSystemTokens.Normalize(want)), Texts(TokenizerSystemTokens.FromArguments(args)));
+        }
+        Assert.Equal(new[] { "--system-token-group", "vision" }, TokenizerSystemTokens.Arguments(cases[0]));
+        Assert.Equal(new[] { "--system-token", "end_of_text=<|eot|>" }, TokenizerSystemTokens.Arguments(cases[3]));
+        Assert.Equal(new[] { "--system-token", "<|mine|>", "--system-token", "line\\nbreak\\\\x" }, TokenizerSystemTokens.Arguments(cases[4]));
+        Assert.Equal(new[] { "--no-system-token", "role_developer" }, TokenizerSystemTokens.Arguments(cases[5]));     // pad is not a default
+    }
+
+    [Fact]
+    public void SystemTokens_AreCheckedByTheLibrary()
+    {
+        var s = new TokenizerSettings { DataFiles = { "d" }, RunDirectory = "r", VocabAuto = false };
+        Assert.Empty(TokenizerSystemTokens.Problems(s));
+        s.SystemTokens = TokenizerSystemTokens.Set(s.SystemTokens, null, s.SystemTokens[0].Text);     // given twice
+        Assert.NotEmpty(TokenizerArguments.Problems(s));
+        s.SystemTokens = TokenizerSystemTokens.Defaults();
+        s.SystemTokens.Add(new TokenizerSystemToken { Text = "" });                                      // empty
+        Assert.NotEmpty(TokenizerSystemTokens.Problems(s));
+        s.SystemTokens = TokenizerSystemTokens.Defaults();
+        s.UserTokens = new() { s.SystemTokens[1].Text };                                                  // a system and a user token
+        Assert.NotEmpty(TokenizerSystemTokens.Problems(s));
+        s.UserTokens = new();
+        s.SystemTokens.Add(new TokenizerSystemToken { Text = "x" });                                     // the same as a byte
+        Assert.NotEmpty(TokenizerSystemTokens.Problems(s));
+        s.SystemTokens = TokenizerSystemTokens.Defaults();
+        s.SystemTokens.Add(new TokenizerSystemToken { Text = "pad=<p>" });                               // read as a purpose by amql-cli
+        Assert.Contains(TokenizerSystemTokens.Problems(s), p => p.Contains("purpose"));
+        // A file replaces the list: only --system-tokens is said, and it is checked by reading it.
+        s.SystemTokens = TokenizerSystemTokens.Defaults();
+        string file = Path.Combine(_dir, "system.json");
+        File.WriteAllText(file, Amql.Hf.TokenizerBuild.SystemTokens.ToJson(Amql.Hf.TokenizerBuild.SystemTokens.ForGroups(["core"])).ToJsonString());
+        s.SystemTokensFile = file;
+        Assert.Empty(TokenizerSystemTokens.Problems(s));
+        var args = TokenizerArguments.Start(s);
+        Assert.Equal(file, args[args.IndexOf("--system-tokens") + 1]);
+        Assert.DoesNotContain("--system-token", args);
+        s.SystemTokensFile = Path.Combine(_dir, "missing.json");
+        Assert.Contains(TokenizerSystemTokens.Problems(s), p => p.Contains("cannot be read"));
+    }
+
+    [Fact]
+    public void SystemTokens_AnAdjustmentAddsToTheModels()
+    {
+        string model = Path.Combine(_dir, "model");
+        Directory.CreateDirectory(model);
+        var spec = new Amql.Hf.TokenizerBuild.TokenizerSpec { Reserved = 2, Tokens = { "AMQL" } };
+        spec.Save(Path.Combine(model, Amql.Hf.TokenizerBuild.TokenizerSpec.FileName));
+        Assert.Equal(spec.SystemTokens.Select(t => t.Text), TokenizerSystemTokens.FromModel(model)!.Select(t => t.Text));
+        Assert.Equal((2, 1), TokenizerSystemTokens.SlotsOf(model));
+        var s = new TokenizerSettings { Mode = TokenizerMode.Adjust, Container = model, DataFiles = { "d" }, RunDirectory = "r" };
+        Assert.Empty(TokenizerSystemTokens.Problems(s));
+        s.AddedSystemTokens.Add(new TokenizerSystemToken { Purpose = "image", Text = "<|image|>" });
+        Assert.Empty(TokenizerSystemTokens.Problems(s));
+        var args = TokenizerArguments.Start(s);
+        Assert.Equal("image=<|image|>", args[args.IndexOf("--system-token") + 1]);
+        s.AddedSystemTokens.Add(new TokenizerSystemToken { Text = "<|mine|>" });
+        Assert.Contains(TokenizerSystemTokens.Problems(s), p => p.Contains("reserved slot"));       // one slot free, two asked for
+        s.AddedSystemTokens = new() { new TokenizerSystemToken { Text = spec.SystemTokens[0].Text } };
+        Assert.NotEmpty(TokenizerSystemTokens.Problems(s));                                         // already one of the model's
+        Assert.Null(TokenizerSystemTokens.FromModel(Path.Combine(_dir, "nowhere")));
+    }
+
+    // ── estimate ────────────────────────────────────────────────────────────
+
+    /// <summary>What amql-cli tokenizer estimate --json printed for a 30 KB file (trimmed to two points of its curve).</summary>
+    private const string EstimateJson = """
+        {"vocab":1798,"tokens":5600,"bytes":30009,"bytes_per_token":5.36,"params":1060000,"embedding_share":0.43,"seconds":0.4,"stopped_because":"sweet_spot",
+         "corpus":{"files":1,"documents":1,"bytes":30009,"pieces":6000,"distinct_pieces":1800,"added_tokens":17,"hash":"ab"},
+         "files":[],
+         "sweet_spot":{"vocab":1500,"bound_by":"cost","cost":12.5},
+         "model":{"container":null,"hidden":256,"tied":true,"body_params":3145728,"active_body_params":3145728,"context_length":null,"bytes_per_param":2},
+         "curve":[
+          {"event":"point","time":"2026-12-20T10:00:00Z","vocab":300,"tokens":20000,"bytes_per_token":1.5,"cost":20,"cost_relative":1.0,"params":3222528,"embedding_share":0.02,"support_ok":true,"newest":["th"],"best":{"vocab":300,"cost":20,"bound_by":"cost"},"stage":0,"level":"words","context_bytes":null},
+          {"event":"point","time":"2026-12-20T10:00:01Z","vocab":1500,"tokens":6000,"bytes_per_token":5.0,"cost":12.5,"cost_relative":0.62,"params":3529728,"embedding_share":0.1,"support_ok":true,"newest":[" the"],"best":{"vocab":1500,"cost":12.5,"bound_by":"cost"},"stage":0,"level":"words","context_bytes":null}
+         ]}
+        """;
+
+    [Fact]
+    public void Estimate_ReadsWhatTheCliPrints()
+    {
+        var e = TokenizerEstimate.Parse(EstimateJson)!;
+        Assert.Equal(new[] { 300, 1500 }, e.Points.Select(p => p.Vocab));
+        Assert.Equal("words", e.Points[1].Level);
+        Assert.Equal(new TokenizerBest(1500, 12.5, "cost"), e.SweetSpot);
+        Assert.Equal("sweet_spot", e.StoppedBecause);
+        Assert.Equal(1, e.Corpus!.FileCount);
+        Assert.Equal(30009, e.Corpus.Bytes);
+        Assert.Equal(256, e.Model!.Hidden);
+        Assert.Equal(3145728, e.Model.BodyParams);
+        Assert.Contains("Sweet spot 1,500", e.Summary());
+        // Only that shape: a bare list, log lines or something else are not an estimate.
+        Assert.Null(TokenizerEstimate.Parse("""[{"vocab":300,"cost":10}]"""));
+        Assert.Null(TokenizerEstimate.Parse(string.Join("\n", EveryEvent)));
+        Assert.Null(TokenizerEstimate.Parse("""{"points":[{"vocab":300}]}"""));
         Assert.Null(TokenizerEstimate.Parse("not json"));
         Assert.Null(TokenizerEstimate.Parse(""));
     }
@@ -394,7 +523,7 @@ public sealed class StudioTokenizerTests : IDisposable
 
         var progress = new TokenizerProgress();
         Assert.Null(control.Tick(progress));        // still unanswered, not yet timed out
-        progress.Apply(TokenizerLog.Parse("""{"event":"control","seq":1,"applied":{"vocab":24000},"refused":{"level":"not while a stage runs"}}""")!);
+        progress.Apply(TokenizerLog.Parse("""{"event":"control","seq":1,"applied":["vocab"],"refused":{"level":"not while a stage runs"}}""")!);
         var second = control.Tick(progress)!;
         Assert.True(first.Refused);
         Assert.Contains("refused level: not while a stage runs", first.Summary);
@@ -524,7 +653,7 @@ public sealed class StudioTokenizerTests : IDisposable
         Assert.Equal(new[] { 1, 2, 3 }, stages.Select(s => s.Stage));
         string run1 = Path.Combine(_dir, "m-retokenized-stage1");
         Assert.Equal(new[] { "containers/m", "--data", "d.txt", "--out", run1, "--epochs", "1", "--train-rows", "new" }, TrainingArguments.Start(stages[0].Settings));
-        Assert.Contains("--train-only embedding,output_head", stages[1].Command);
+        Assert.Contains("--train-only embedding --train-only output_head", stages[1].Command);
         Assert.DoesNotContain("--train-only", stages[2].Command);
         Assert.DoesNotContain("--train-rows", stages[2].Command);
         var pre = TokenizerRecommendations.PreTraining("containers/new", new[] { "c.txt" }, _dir);
@@ -582,16 +711,16 @@ public sealed class StudioTokenizerTests : IDisposable
         File.WriteAllText(data, "hello world");
         var host = new ScriptedHost();
         var session = new TokenizerSession(host);
-        var settings = new TokenizerSettings { DataFiles = { data }, RunDirectory = Path.Combine(_dir, "scripted") };
+        var settings = new TokenizerSettings { DataFiles = { data }, RunDirectory = Path.Combine(_dir, "scripted"), Hidden = 64, Layers = 2 };
         host.Locked(() => session.Start(settings));
         Assert.Equal(TokenizerSessionState.Starting, session.State);
-        Assert.Equal("amql-cli tokenizer generate --data " + data + " --out " + settings.RunDirectory, session.CommandLine);
+        Assert.Equal("amql-cli tokenizer generate --data " + data + " --out " + settings.RunDirectory + " --hidden 64 --layers 2", session.CommandLine);
 
         await Until(() => session.CanControl);
         Assert.Equal(TokenizerSessionState.Running, session.State);
         var entry = host.Locked(() => session.Send(new TokenizerControlRequest { Vocab = "1500", Level = TokenizerLevel.Bytes }))!;
         await Until(() => entry.Answer is not null);
-        Assert.Equal("1500", entry.Answer!.Applied["vocab"]);
+        Assert.Equal(new[] { "vocab" }, entry.Answer!.Applied);
         Assert.Contains("level", entry.Answer.Refused.Keys);
         host.Locked(() => session.Send(new TokenizerControlRequest { Stop = "best" }));
         await Until(() => session.State == TokenizerSessionState.Finished);
@@ -609,7 +738,7 @@ public sealed class StudioTokenizerTests : IDisposable
         File.WriteAllText(data, "hello world");
         var host = new ScriptedHost();
         var session = new TokenizerSession(host);
-        host.Locked(() => session.Start(new TokenizerSettings { DataFiles = { data }, RunDirectory = Path.Combine(_dir, "killed") }));
+        host.Locked(() => session.Start(new TokenizerSettings { DataFiles = { data }, RunDirectory = Path.Combine(_dir, "killed"), VocabAuto = false }));
         await Until(() => session.CanControl);
         host.Locked(session.Kill);
         await Until(() => session.State == TokenizerSessionState.Stopped);
@@ -683,11 +812,11 @@ public sealed class StudioTokenizerTests : IDisposable
                     if (seq > answered)
                     {
                         answered = seq;
-                        var applied = new Dictionary<string, object>();
+                        var applied = new List<string>();
                         var refused = new Dictionary<string, string>();
-                        if (o.TryGetProperty("vocab", out var v)) applied["vocab"] = v.GetInt32();
+                        if (o.TryGetProperty("vocab", out _)) applied.Add("vocab");
                         if (o.TryGetProperty("level", out _)) refused["level"] = "not in this script";
-                        if (o.TryGetProperty("stop", out var stop)) applied["stop"] = StopAsked = stop.GetString();
+                        if (o.TryGetProperty("stop", out var stop)) { applied.Add("stop"); StopAsked = stop.GetString(); }
                         Write(JsonSerializer.Serialize(new Dictionary<string, object> { ["event"] = "control", ["seq"] = seq, ["applied"] = applied, ["refused"] = refused }));
                         if (StopAsked is not null)
                         {

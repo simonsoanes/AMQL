@@ -231,6 +231,10 @@ public static class TrainingArguments
     /// <summary>A number as the CLI reads it and a person would type it: 0.5, 200, 1e-5; never with a comma.</summary>
     public static string Number(double v) => Num(v);
 
+    /// <summary>The weight patterns in a "train only" or "keep fixed" box: separated by commas or new lines, each its own option.</summary>
+    public static List<string> Patterns(string text) =>
+        text.Split(new[] { ',', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
     /// <summary>
     /// <c>train &lt;container&gt; --data … --out …</c> for a new run. A setting that
     /// still has the CLI's default is left out, so the command line says what was chosen.
@@ -273,8 +277,9 @@ public static class TrainingArguments
                 Add("--freeze", "embedding");
                 break;
             case TrainingScope.Custom:
-                if (s.TrainOnly.Trim().Length > 0) Add("--train-only", s.TrainOnly.Trim());
-                if (s.Freeze.Trim().Length > 0) Add("--freeze", s.Freeze.Trim());
+                // One option per pattern: amql-cli takes --train-only and --freeze repeated.
+                foreach (var pattern in Patterns(s.TrainOnly)) Add("--train-only", pattern);
+                foreach (var pattern in Patterns(s.Freeze)) Add("--freeze", pattern);
                 break;
         }
         if (s.TrainRows.Trim().Length > 0) Add("--train-rows", s.TrainRows.Trim());

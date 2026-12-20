@@ -530,7 +530,12 @@ public static class TokenizerCommands
     public static async Task<(TokenizerToolResult Result, TokenizerEstimate? Estimate)> EstimateAsync(ITokenizerHost host, TokenizerSettings settings, CancellationToken cancel = default)
     {
         var result = await RunAsync(host, TokenizerArguments.Estimate(settings), null, cancel);
-        return (result, result.Ok ? TokenizerEstimate.Parse(result.StandardOutput) : null);
+        var estimate = result.Ok ? TokenizerEstimate.Parse(result.StandardOutput) : null;
+        if (estimate is not null)
+        {
+            estimate.MaxEmbeddingShare = settings.MaxEmbeddingShare;    // the limit it was estimated with (the JSON does not repeat it)
+        }
+        return (result, estimate);
     }
 
     /// <summary><c>tokenizer apply &lt;container&gt; --tokenizer &lt;run&gt; --in-place --fresh</c>.</summary>

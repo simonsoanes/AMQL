@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Amql.Gui.Training;
+using Tb = Amql.Hf.TokenizerBuild;
 
 namespace Amql.Gui.Tokenizing;
 
@@ -200,10 +201,6 @@ public sealed class TokenizerSettings
     public const long DefaultSampleBytes = 16L << 20;
     public const string DefaultHardSplitters = "\\n";
 
-    /// <summary>The special tokens every tokenizer gets unless <see cref="NoDefaultSpecials"/>.</summary>
-    public static readonly string[] DefaultSpecials =
-        { "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" };
-
     public TokenizerMode Mode { get; set; } = TokenizerMode.New;
 
     /// <summary>The model: optional for a new tokenizer (its size feeds the estimates), required for an adjustment.</summary>
@@ -236,8 +233,18 @@ public sealed class TokenizerSettings
     /// <summary>--splitter, once each: characters that always stand alone as a piece.</summary>
     public List<string> Splitters { get; set; } = new();
 
-    /// <summary>--special, once each: special tokens besides the defaults.</summary>
-    public List<string> Specials { get; set; } = new();
+    /// <summary>
+    /// The system tokens a new tokenizer gets, in id order: the library's defaults
+    /// (<see cref="Tb.SystemTokens"/>) as changed on the page. The command line says only the
+    /// difference (<see cref="TokenizerSystemTokens.Arguments"/>).
+    /// </summary>
+    public List<TokenizerSystemToken> SystemTokens { get; set; } = TokenizerSystemTokens.Defaults();
+
+    /// <summary>--system-tokens: a file that replaces the list (it does not combine with the editor).</summary>
+    public string SystemTokensFile { get; set; } = string.Empty;
+
+    /// <summary>Adjusting a trained model: system tokens added to the ones it has (they take reserved slots).</summary>
+    public List<TokenizerSystemToken> AddedSystemTokens { get; set; } = new();
 
     /// <summary>--token, once each: user tokens, not special, always kept whole.</summary>
     public List<string> UserTokens { get; set; } = new();
@@ -293,18 +300,30 @@ public sealed class TokenizerSettings
     public string Normalizer { get; set; } = "nfc";
 
     public int Reserved { get; set; } = DefaultReserved;
-    public bool NoDefaultSpecials { get; set; }
     public bool NoChatTemplate { get; set; }
     public int ReportEvery { get; set; } = DefaultReportEvery;
 
     /// <summary>A schedule of stages, in order; empty for one stage at <see cref="Level"/>.</summary>
     public List<TokenizerStage> Stages { get; set; } = new();
 
-    /// <summary>The model's size for the estimates when there is no container: --hidden, --body-params, --untied.</summary>
+    /// <summary>
+    /// The model the estimates are for when there is no container: --hidden with --body-params
+    /// or --layers (the body is then 12·layers·hidden²), --untied, --context.
+    /// </summary>
     public int? Hidden { get; set; }
 
     public long? BodyParams { get; set; }
+    public int? Layers { get; set; }
     public bool Untied { get; set; }
+    public int? Context { get; set; }
+
+    /// <summary>The run finds the sweet spot somewhere: the size is auto, or a stage runs to auto.</summary>
+    public bool FindsSweetSpot => Mode == TokenizerMode.New
+        ? (Stages.Count == 0 ? VocabAuto : Stages[^1].UntilVocab is "auto" || (Stages[^1].UntilVocab.Length == 0 && VocabAuto))
+        : Change == TokenizerChangeKind.SweetSpot;
+
+    /// <summary>A model to estimate for is given: a container, or the hidden size with the body or the layers.</summary>
+    public bool HasModel => Container.Trim().Length > 0 || (Hidden is not null && (BodyParams is not null || Layers is not null));
 
     /// <summary>--apply: a new tokenizer is put into the container when the run finishes (generate with a container only).</summary>
     public bool ApplyAtEnd { get; set; }
@@ -320,7 +339,8 @@ public sealed class TokenizerSettings
         var copy = (TokenizerSettings)MemberwiseClone();
         copy.DataFiles = new List<string>(DataFiles);
         copy.Splitters = new List<string>(Splitters);
-        copy.Specials = new List<string>(Specials);
+        copy.SystemTokens = SystemTokens.Select(t => t.Clone()).ToList();
+        copy.AddedSystemTokens = AddedSystemTokens.Select(t => t.Clone()).ToList();
         copy.UserTokens = new List<string>(UserTokens);
         copy.Pin = new List<string>(Pin);
         copy.Ban = new List<string>(Ban);
@@ -503,8 +523,8 @@ public static class TokenizerArguments
         var hard = s.HardSplitters.Where(x => x.Length > 0).ToList();
         if (!(hard.Count == 1 && hard[0] == TokenizerSettings.DefaultHardSplitters))
         {
-            // The default is "\n" alone; anything else (none included) is said in full.
-            if (hard.Count == 0) Add("--hard-splitter", "");
+            // The default is "\n" alone; none is --no-hard-splitters, anything else is said in full.
+            if (hard.Count == 0) a.Add("--no-hard-splitters");
             foreach (var h in hard) Add("--hard-splitter", h);
         }
         if (s.MaxTokenBytes != TokenizerSettings.DefaultMaxTokenBytes) Add("--max-token-bytes", N(s.MaxTokenBytes));
@@ -515,8 +535,12 @@ public static class TokenizerArguments
         foreach (var stage in s.Stages) Add("--stage", stage.Spec());
         if (s.Normalizer == "none") Add("--normalizer", "none");
         if (s.Reserved != TokenizerSettings.DefaultReserved) Add("--reserved", N(s.Reserved));
-        if (s.NoDefaultSpecials) a.Add("--no-default-specials");
-        foreach (var special in s.Specials.Where(x => x.Length > 0)) Add("--special", special);
+        // System tokens: a new tokenizer's as the difference to the defaults; an adjustment adds to the model's.
+        a.AddRange(s.Mode == TokenizerMode.Adjust
+            ? TokenizerSystemTokens.AddArguments(s.AddedSystemTokens)
+            : s.SystemTokensFile.Trim().Length > 0
+                ? new List<string> { "--system-tokens", s.SystemTokensFile.Trim() }
+                : TokenizerSystemTokens.Arguments(s.SystemTokens));
         foreach (var token in s.UserTokens.Where(x => x.Length > 0)) Add("--token", token);
         if (s.NoChatTemplate) a.Add("--no-chat-template");
         if (s.MaxEmbeddingShare != TokenizerSettings.DefaultMaxEmbeddingShare) Add("--max-embedding-share", N(s.MaxEmbeddingShare));
@@ -527,9 +551,14 @@ public static class TokenizerArguments
         // The model's size only matters when there is no container to read it from.
         if (s.Container.Trim().Length == 0)
         {
-            if (s.Hidden is { } hidden) Add("--hidden", N(hidden));
-            if (s.BodyParams is { } body) Add("--body-params", N(body));
-            if (s.Untied) a.Add("--untied");
+            if (s.Hidden is { } hidden)
+            {
+                Add("--hidden", N(hidden));
+                if (s.BodyParams is { } body) Add("--body-params", N(body));
+                else if (s.Layers is { } layers) Add("--layers", N(layers));
+                if (s.Untied) a.Add("--untied");
+                if (s.Context is { } context) Add("--context", N(context));
+            }
         }
     }
 
@@ -624,6 +653,15 @@ public static class TokenizerArguments
         {
             problems.Add("The normaliser is nfc or none.");
         }
+        if (s.Mode == TokenizerMode.New && s.FindsSweetSpot && !s.HasModel)
+        {
+            problems.Add("Finding the sweet spot needs the model it is for: choose the model, or give its hidden size with its other weights or its layers (Advanced), or give a number of tokens.");
+        }
+        if (s.Container.Trim().Length == 0 && s.Hidden is not null && s.BodyParams is null && s.Layers is null)
+        {
+            problems.Add("The hidden size needs the model's other weights or its number of layers beside it.");
+        }
+        problems.AddRange(TokenizerSystemTokens.Problems(s));
         return problems;
     }
 }
@@ -633,13 +671,15 @@ public static class TokenizerArguments
 /// <summary>The size the auto search settled on, or the best so far: <c>{vocab, cost, bound_by}</c>.</summary>
 public sealed record TokenizerBest(int Vocab, double? Cost, string? BoundBy);
 
-/// <summary>The corpus a run reads (<c>start.corpus</c>).</summary>
+/// <summary>The corpus a run reads (<c>start.corpus</c>: <c>files</c> is a count; the paths are the spec's <c>data</c>).</summary>
 public sealed record TokenizerCorpus
 {
-    /// <summary>The files, when the log lists them; else empty and <see cref="FileCount"/> says how many.</summary>
+    /// <summary>The data files, from the run's spec (<c>spec.data</c>); empty when it does not say.</summary>
     public IReadOnlyList<string> Files { get; init; } = [];
 
     public int FileCount { get; init; }
+    public long Documents { get; init; }
+    public long AddedTokens { get; init; }
     public long Bytes { get; init; }
     public long Pieces { get; init; }
     public long DistinctPieces { get; init; }
@@ -655,6 +695,7 @@ public sealed record TokenizerModelInfo
     public long? BodyParams { get; init; }
     public long? ActiveBodyParams { get; init; }
     public int? ContextLength { get; init; }
+    public double? BytesPerParam { get; init; }
 }
 
 /// <summary>One measurement of the curve (a <c>point</c> line, or a point of an estimate).</summary>
@@ -680,6 +721,12 @@ public sealed record TokenizerPoint
     public double? MergesPerSecond { get; init; }
     public double? EtaSeconds { get; init; }
     public TokenizerBest? Best { get; init; }
+
+    /// <summary>The stage index (0 first), its level, and the context's reach in bytes (null without a context length).</summary>
+    public int? Stage { get; init; }
+
+    public string? Level { get; init; }
+    public double? ContextBytes { get; init; }
 }
 
 /// <summary>One line of <c>tokenizer.log.jsonl</c>. Fields an event does not carry are null.</summary>
@@ -702,9 +749,9 @@ public sealed record TokenizerEvent(string Kind)
     // point
     public TokenizerPoint? Point { get; init; }
 
-    // control
+    // control: applied is a list of field names, refused field → reason
     public long? Seq { get; init; }
-    public IReadOnlyDictionary<string, string> Applied { get; init; } = new Dictionary<string, string>();
+    public IReadOnlyList<string> Applied { get; init; } = [];
     public IReadOnlyDictionary<string, string> Refused { get; init; } = new Dictionary<string, string>();
     public int? TruncatedTo { get; init; }
 
@@ -762,10 +809,11 @@ public static class TokenizerLog
         switch (kind)
         {
             case "start":
+                var specData = o.TryGetProperty("spec", out var specObj) ? J.Strings(specObj, "data") : [];
                 return e with
                 {
                     Spec = o.TryGetProperty("spec", out var spec) && spec.ValueKind != JsonValueKind.Null ? spec.GetRawText() : null,
-                    Corpus = o.TryGetProperty("corpus", out var corpus) && corpus.ValueKind == JsonValueKind.Object ? Corpus(corpus) : null,
+                    Corpus = o.TryGetProperty("corpus", out var corpus) && corpus.ValueKind == JsonValueKind.Object ? Corpus(corpus, specData) : null,
                     Model = o.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object ? Model(model) : null,
                     ResumedFrom = o.TryGetProperty("resumed_from", out var r) && r.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
                         ? (r.ValueKind == JsonValueKind.String ? r.GetString() : r.GetRawText())
@@ -800,8 +848,8 @@ public static class TokenizerLog
                 return e with
                 {
                     Seq = J.Long(o, "seq"),
-                    Applied = Fields(o, "applied"),
-                    Refused = Fields(o, "refused"),
+                    Applied = J.Strings(o, "applied"),
+                    Refused = Reasons(o, "refused"),
                     TruncatedTo = (int?)J.Long(o, "truncated_to"),
                 };
             case "error":
@@ -851,15 +899,19 @@ public static class TokenizerLog
         Best = o.TryGetProperty("best", out var b) && b.ValueKind == JsonValueKind.Object && J.Long(b, "vocab") is { } bv
             ? new TokenizerBest((int)bv, J.Number(b, "cost"), J.Text(b, "bound_by"))
             : null,
+        Stage = (int?)J.Long(o, "stage"),
+        Level = J.Text(o, "level"),
+        ContextBytes = J.Number(o, "context_bytes"),
     };
 
-    private static TokenizerCorpus Corpus(JsonElement o)
+    private static TokenizerCorpus Corpus(JsonElement o, IReadOnlyList<string> data)
     {
-        var files = J.Strings(o, "files");
         return new TokenizerCorpus
         {
-            Files = files,
-            FileCount = files.Count > 0 ? files.Count : (int)(J.Long(o, "files") ?? 0),
+            Files = data,
+            FileCount = (int)(J.Long(o, "files") ?? data.Count),
+            Documents = J.Long(o, "documents") ?? 0,
+            AddedTokens = J.Long(o, "added_tokens") ?? 0,
             Bytes = J.Long(o, "bytes") ?? 0,
             Pieces = J.Long(o, "pieces") ?? 0,
             DistinctPieces = J.Long(o, "distinct_pieces") ?? 0,
@@ -875,31 +927,18 @@ public static class TokenizerLog
         BodyParams = J.Long(o, "body_params"),
         ActiveBodyParams = J.Long(o, "active_body_params"),
         ContextLength = (int?)J.Long(o, "context_length"),
+        BytesPerParam = J.Number(o, "bytes_per_param"),
     };
 
-    /// <summary><c>applied</c> or <c>refused</c>: an object of field → value (or reason), or a list of field names.</summary>
-    private static IReadOnlyDictionary<string, string> Fields(JsonElement o, string name)
+    /// <summary><c>refused</c>: an object of field → reason.</summary>
+    private static IReadOnlyDictionary<string, string> Reasons(JsonElement o, string name)
     {
         var d = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (!o.TryGetProperty(name, out var v))
-        {
-            return d;
-        }
-        if (v.ValueKind == JsonValueKind.Object)
+        if (o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Object)
         {
             foreach (var p in v.EnumerateObject())
             {
                 d[p.Name] = J.Scalar(p.Value);
-            }
-        }
-        else if (v.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in v.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.String)
-                {
-                    d[item.GetString()!] = "";
-                }
             }
         }
         return d;
@@ -1027,7 +1066,7 @@ public enum TokenizerEnd
 }
 
 /// <summary>The run's answer to one control request.</summary>
-public sealed record TokenizerControlAnswer(long Seq, IReadOnlyDictionary<string, string> Applied, IReadOnlyDictionary<string, string> Refused, int? TruncatedTo)
+public sealed record TokenizerControlAnswer(long Seq, IReadOnlyList<string> Applied, IReadOnlyDictionary<string, string> Refused, int? TruncatedTo)
 {
     /// <summary>"applied vocab, level · refused split: needs the corpus read again · rolled back to 12,000".</summary>
     public string Summary
@@ -1035,7 +1074,7 @@ public sealed record TokenizerControlAnswer(long Seq, IReadOnlyDictionary<string
         get
         {
             var parts = new List<string>();
-            if (Applied.Count > 0) parts.Add("applied " + string.Join(", ", Applied.Select(a => a.Value.Length > 0 ? $"{a.Key} = {a.Value}" : a.Key)));
+            if (Applied.Count > 0) parts.Add("applied " + string.Join(", ", Applied));
             if (Refused.Count > 0) parts.Add("refused " + string.Join("; ", Refused.Select(r => r.Value.Length > 0 ? $"{r.Key}: {r.Value}" : r.Key)));
             if (TruncatedTo is { } t) parts.Add($"rolled back to {t:N0}");
             return parts.Count == 0 ? "nothing to change" : string.Join(" · ", parts);
@@ -1162,11 +1201,6 @@ public sealed class TokenizerProgress
                 {
                     Points.RemoveAll(x => x.Vocab > to);
                 }
-                if (e.Applied.TryGetValue("max_embedding_share", out var s) &&
-                    double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var shareLimit))
-                {
-                    MaxEmbeddingShare = shareLimit;
-                }
                 foreach (var (field, reason) in e.Refused)
                 {
                     Notes.Add($"Refused {field}" + (reason.Length > 0 ? $": {reason}" : ""));
@@ -1223,6 +1257,9 @@ public sealed class TokenizerProgress
         progress.Apply(new TokenizerLogReader(path).ReadNew());
         return progress;
     }
+
+    /// <summary>The share limit the run took from a control request (the answer names the field, the request holds the value).</summary>
+    public void TookEmbeddingShare(double share) => MaxEmbeddingShare = share;
 
     private static double? ShareFromSpec(string spec)
     {
@@ -1293,96 +1330,55 @@ public sealed class TokenizerEstimate
     public double MaxEmbeddingShare { get; set; } = TokenizerSettings.DefaultMaxEmbeddingShare;
 
     /// <summary>
-    /// Reads the JSON. It takes the shapes the contract allows: an object with the curve under
-    /// <c>points</c> (or <c>curve</c>) and the size under <c>sweet_spot</c> (or <c>best</c>); a bare array of points;
-    /// or log lines (JSON a line), as the run's log has them. Null when it is none of these.
+    /// Reads what <c>tokenizer estimate --json</c> prints: an object with the run's result
+    /// (<c>vocab</c>, <c>tokens</c>, <c>bytes_per_token</c>, …, <c>stopped_because</c>), <c>corpus</c>,
+    /// <c>sweet_spot</c> <c>{vocab, bound_by, cost}</c>, <c>model</c> (or null) and <c>curve</c>, every
+    /// point as the log's <c>point</c> lines have it. Null when it is not that.
     /// </summary>
     public static TokenizerEstimate? Parse(string text)
     {
-        text = text.Trim();
-        if (text.Length == 0)
-        {
-            return null;
-        }
-        var result = new TokenizerEstimate();
         try
         {
-            using var doc = JsonDocument.Parse(text);
+            using var doc = JsonDocument.Parse(text.Trim());
             var root = doc.RootElement;
-            if (root.ValueKind == JsonValueKind.Array)
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("curve", out var curve) || curve.ValueKind != JsonValueKind.Array)
             {
-                AddPoints(result, root);
-                return result.Points.Count > 0 ? result : null;
+                return null;
             }
-            if (root.ValueKind == JsonValueKind.Object)
+            var result = new TokenizerEstimate { StoppedBecause = J.Text(root, "stopped_because") };
+            var progress = new TokenizerProgress();
+            foreach (var p in curve.EnumerateArray())
             {
-                if (root.TryGetProperty("points", out var points) || root.TryGetProperty("curve", out points))
+                if (p.ValueKind == JsonValueKind.Object && J.Long(p, "vocab") is not null)
                 {
-                    AddPoints(result, points);
+                    progress.AddPoint(TokenizerLog.Point(p));
                 }
-                foreach (var name in new[] { "sweet_spot", "best" })
-                {
-                    if (result.SweetSpot is null && root.TryGetProperty(name, out var b) && b.ValueKind == JsonValueKind.Object && J.Long(b, "vocab") is { } v)
-                    {
-                        result.SweetSpot = new TokenizerBest((int)v, J.Number(b, "cost"), J.Text(b, "bound_by"));
-                    }
-                }
-                if (root.TryGetProperty("corpus", out var corpus) && TokenizerLog.FromElement(Wrap("start", corpus, "corpus")) is { Corpus: { } c })
-                {
-                    result.Corpus = c;
-                }
-                if (root.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object &&
-                    TokenizerLog.FromElement(Wrap("start", model, "model")) is { Model: { } m })
-                {
-                    result.Model = m;
-                }
-                if (J.Number(root, "max_embedding_share") is { } share)
-                {
-                    result.MaxEmbeddingShare = share;
-                }
-                return result.Points.Count > 0 || result.SweetSpot is not null ? result : null;
             }
+            result.Points.AddRange(progress.Points);
+            if (root.TryGetProperty("sweet_spot", out var b) && b.ValueKind == JsonValueKind.Object && J.Long(b, "vocab") is { } v)
+            {
+                result.SweetSpot = new TokenizerBest((int)v, J.Number(b, "cost"), J.Text(b, "bound_by"));
+            }
+            if (root.TryGetProperty("corpus", out var corpus) && corpus.ValueKind == JsonValueKind.Object &&
+                TokenizerLog.FromElement(Wrap("start", corpus, "corpus")) is { Corpus: { } c })
+            {
+                result.Corpus = c;
+            }
+            if (root.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object &&
+                TokenizerLog.FromElement(Wrap("start", model, "model")) is { Model: { } m })
+            {
+                result.Model = m;
+            }
+            return result;
         }
         catch (JsonException)
         {
-            // perhaps log lines
-        }
-        var progress = new TokenizerProgress();
-        foreach (var line in text.Split('\n'))
-        {
-            if (TokenizerLog.Parse(line.Trim()) is { } e)
-            {
-                progress.Apply(e);
-            }
-        }
-        if (progress.Points.Count == 0 && progress.SweetSpot is null)
-        {
             return null;
         }
-        result.Points.AddRange(progress.Points);
-        result.SweetSpot = progress.SweetSpot ?? progress.Best;
-        result.Corpus = progress.Corpus;
-        result.Model = progress.Model;
-        result.MaxEmbeddingShare = progress.MaxEmbeddingShare;
-        return result;
     }
 
-    private static void AddPoints(TokenizerEstimate result, JsonElement array)
-    {
-        if (array.ValueKind != JsonValueKind.Array)
-        {
-            return;
-        }
-        var progress = new TokenizerProgress();
-        foreach (var p in array.EnumerateArray())
-        {
-            if (p.ValueKind == JsonValueKind.Object && J.Long(p, "vocab") is not null)
-            {
-                progress.AddPoint(TokenizerLog.Point(p));
-            }
-        }
-        result.Points.AddRange(progress.Points);
-    }
+    /// <summary>Why the estimate's run ended: <c>sweet_spot</c>, <c>target</c>, <c>exhausted</c>.</summary>
+    public string? StoppedBecause { get; set; }
 
     private static JsonElement Wrap(string kind, JsonElement inner, string name)
     {
@@ -1571,6 +1567,10 @@ public sealed class TokenizerControlEntry
 {
     public required long Seq { get; init; }
     public required string Description { get; init; }
+
+    /// <summary>What was asked (the answer names the fields taken; their values are here).</summary>
+    public TokenizerControlRequest? Request { get; init; }
+
     public DateTime WrittenAt { get; init; }
     public TokenizerControlAnswer? Answer { get; set; }
 
@@ -1651,6 +1651,10 @@ public sealed class TokenizerControl
             if (entry.Answer is null && progress.Answers.TryGetValue(entry.Seq, out var answer))
             {
                 entry.Answer = answer;
+                if (answer.Applied.Contains("max_embedding_share") && entry.Request?.MaxEmbeddingShare is { } share)
+                {
+                    progress.TookEmbeddingShare(share);
+                }
             }
         }
         if (_queued is null)
@@ -1686,7 +1690,7 @@ public sealed class TokenizerControl
         long seq = Math.Max(LastSeq, ReadSeq(Path)) + 1;
         WriteAtomically(Path, request.ToJson(seq).ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         LastSeq = seq;
-        var entry = new TokenizerControlEntry { Seq = seq, Description = request.Describe(), WrittenAt = _now() };
+        var entry = new TokenizerControlEntry { Seq = seq, Description = request.Describe(), Request = request, WrittenAt = _now() };
         Entries.Add(entry);
         return entry;
     }
@@ -2092,7 +2096,7 @@ public static class TokenizerRecommendations
                     break;
                 case 2:
                     s.Scope = TrainingScope.Custom;
-                    s.TrainOnly = string.Join(",", Stage2Patterns);
+                    s.TrainOnly = string.Join(", ", Stage2Patterns);     // one --train-only each (TrainingArguments)
                     title = "Stage 2: the whole embedding and head";
                     why = $"More than {Stage2Above * 100:0}% of the data's tokens are new: every row of the embedding and the head learns, the rest of the model is fixed.";
                     break;
@@ -2271,5 +2275,310 @@ public static class TokenizerText
         min = Math.Max(1, min);
         max = Math.Max(min + 1, max);
         return Math.Clamp((Math.Log(Math.Clamp(vocab, min, max)) - Math.Log(min)) / (Math.Log(max) - Math.Log(min)), 0, 1) * 1000;
+    }
+}
+
+// ── system tokens ───────────────────────────────────────────────────────────
+
+/// <summary>A system token as the page holds it (and settings.json keeps it): its purpose, or null for a custom one, and its text.</summary>
+public sealed class TokenizerSystemToken
+{
+    public string? Purpose { get; set; }
+    public string Text { get; set; } = string.Empty;
+
+    public TokenizerSystemToken Clone() => new() { Purpose = Purpose, Text = Text };
+
+    public Tb.SystemToken ToLibrary() => new(Purpose, Text);
+
+    public static TokenizerSystemToken From(Tb.SystemToken t) => new() { Purpose = t.Purpose, Text = t.Text };
+
+    public override string ToString() => (Purpose ?? "custom") + "=" + Text;
+}
+
+/// <summary>
+/// System tokens on the page: the defaults, groups and purposes come from the generator's
+/// own library (<see cref="Tb.SystemTokens"/>), never a copy of them; the command line is the
+/// difference to the defaults; checks are the library's own (<see cref="Tb.TokenizerSpec.Validate"/>
+/// and the id layout).
+/// </summary>
+public static class TokenizerSystemTokens
+{
+    /// <summary>What the page says of them, in plain words.</summary>
+    public const string Guarantee =
+        "Each system token is always exactly one token, at every level, bytes and characters included: it is never split, never merged with anything, and nothing merges across it.";
+
+    public static IReadOnlyList<string> Groups => Tb.SystemTokens.Groups;
+
+    public static IReadOnlyList<Tb.SystemTokenPurpose> Purposes => Tb.SystemTokens.Purposes;
+
+    public static bool DefaultOn(string group) => Tb.SystemTokens.DefaultGroups.Contains(group);
+
+    /// <summary>The library's defaults.</summary>
+    public static List<TokenizerSystemToken> Defaults() => Tb.SystemTokens.Defaults().Select(TokenizerSystemToken.From).ToList();
+
+    public static Tb.SystemTokenPurpose? Known(string? purpose) => Tb.SystemTokens.Known(purpose);
+
+    /// <summary>The purposes of a group that come with it when it is turned on.</summary>
+    public static IEnumerable<Tb.SystemTokenPurpose> PurposesOf(string group) => Purposes.Where(p => p.Group == group);
+
+    /// <summary>A group is on when any of the purposes that come with it is in the list (core always is).</summary>
+    public static bool IsOn(IReadOnlyList<TokenizerSystemToken> tokens, string group) =>
+        group == Tb.SystemTokens.Core || PurposesOf(group).Any(p => p.OnWithGroup && tokens.Any(t => t.Purpose == p.Name));
+
+    /// <summary>Turns a group on (its purposes, at their default texts) or off, as the CLI does.</summary>
+    public static List<TokenizerSystemToken> SetGroup(IReadOnlyList<TokenizerSystemToken> tokens, string group, bool on)
+    {
+        var list = ToLibrary(tokens);
+        Tb.SystemTokens.SetGroup(list, group, on);
+        return list.Select(TokenizerSystemToken.From).ToList();
+    }
+
+    /// <summary>Sets a purpose's text, or adds a custom token (purpose null), where the CLI would put it.</summary>
+    public static List<TokenizerSystemToken> Set(IReadOnlyList<TokenizerSystemToken> tokens, string? purpose, string text)
+    {
+        var list = ToLibrary(tokens);
+        Tb.SystemTokens.Set(list, purpose, text);
+        return list.Select(TokenizerSystemToken.From).ToList();
+    }
+
+    /// <summary>
+    /// The list in the order the CLI builds it: the known purposes in the library's order, then the
+    /// custom tokens in the order given. The editor keeps its list this way, so the command line
+    /// gives the same ids.
+    /// </summary>
+    public static List<TokenizerSystemToken> Normalize(IReadOnlyList<TokenizerSystemToken> tokens)
+    {
+        int Rank(string? p)
+        {
+            for (int i = 0; i < Purposes.Count; i++)
+            {
+                if (Purposes[i].Name == p) return i;
+            }
+            return int.MaxValue;
+        }
+        return tokens.Select((t, i) => (t, i)).OrderBy(x => Rank(x.t.Purpose)).ThenBy(x => x.i).Select(x => x.t.Clone()).ToList();
+    }
+
+    private static List<Tb.SystemToken> ToLibrary(IEnumerable<TokenizerSystemToken> tokens) => tokens.Select(t => t.ToLibrary()).ToList();
+
+    /// <summary>A text as the CLI's options take it: <c>\</c>, new lines, tabs and other control characters escaped (the inverse of TokenizerSpec.Unescape).</summary>
+    public static string Escape(string text)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in text)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\t': sb.Append("\\t"); break;
+                case '\r': sb.Append("\\r"); break;
+                default:
+                    if (char.IsControl(c)) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// The options that turn the library's defaults into <paramref name="tokens"/>: groups
+    /// switched (<c>--system-token-group</c>, <c>--no-system-token-group</c>), purposes removed
+    /// (<c>--no-system-token</c>), texts changed or purposes added (<c>--system-token purpose=text</c>)
+    /// and custom tokens (<c>--system-token text</c>). Empty for the defaults.
+    /// </summary>
+    public static List<string> Arguments(IReadOnlyList<TokenizerSystemToken> tokens)
+    {
+        var want = Normalize(tokens);
+        var args = new List<string>();
+        var sim = Tb.SystemTokens.Defaults();
+        foreach (string group in Groups.Where(g => g != Tb.SystemTokens.Core))
+        {
+            bool on = IsOn(want, group);
+            if (on != DefaultOn(group))
+            {
+                args.Add(on ? "--system-token-group" : "--no-system-token-group");
+                args.Add(group);
+                Tb.SystemTokens.SetGroup(sim, group, on);
+            }
+        }
+        foreach (var t in sim.Where(t => t.Purpose is { } p && want.All(w => w.Purpose != p)).ToList())
+        {
+            args.Add("--no-system-token");
+            args.Add(t.Purpose!);
+            sim.RemoveAll(x => x.Purpose == t.Purpose);
+        }
+        foreach (var t in want)
+        {
+            if (t.Purpose is { } purpose)
+            {
+                if (sim.FirstOrDefault(x => x.Purpose == purpose) is { } have && have.Text == t.Text)
+                {
+                    continue;
+                }
+                args.Add("--system-token");
+                args.Add(purpose + "=" + Escape(t.Text));
+                Tb.SystemTokens.Set(sim, purpose, t.Text);
+            }
+            else
+            {
+                args.Add("--system-token");
+                args.Add(Escape(t.Text));
+                Tb.SystemTokens.Set(sim, null, t.Text);
+            }
+        }
+        return args;
+    }
+
+    /// <summary>An adjustment's additions to the model's system tokens: <c>--system-token purpose=text</c> or <c>--system-token text</c>.</summary>
+    public static List<string> AddArguments(IReadOnlyList<TokenizerSystemToken> added)
+    {
+        var args = new List<string>();
+        foreach (var t in added.Where(t => t.Text.Length > 0))
+        {
+            args.Add("--system-token");
+            args.Add(t.Purpose is { } p ? p + "=" + Escape(t.Text) : Escape(t.Text));
+        }
+        return args;
+    }
+
+    /// <summary>
+    /// The list the CLI makes of these options, the way amql-cli reads them (defaults or core
+    /// alone or a file, groups, removals, then texts in order), with the library's functions.
+    /// Throws the library's <see cref="Amql.Hf.TokenizerException"/> where the CLI would refuse.
+    /// </summary>
+    public static List<TokenizerSystemToken> FromArguments(IReadOnlyList<string> args)
+    {
+        List<string> Values(string name)
+        {
+            var v = new List<string>();
+            for (int i = 0; i + 1 < args.Count; i++)
+            {
+                if (args[i] == name) v.Add(args[i + 1]);
+            }
+            return v;
+        }
+        var file = Values("--system-tokens");
+        var tokens = file.Count > 0 ? Tb.SystemTokens.Load(file[0])
+            : args.Contains("--no-default-system-tokens") ? Tb.SystemTokens.ForGroups([]) : Tb.SystemTokens.Defaults();
+        if (file.Count == 0)
+        {
+            foreach (var g in Values("--system-token-group")) Tb.SystemTokens.SetGroup(tokens, g, on: true);
+            foreach (var g in Values("--no-system-token-group")) Tb.SystemTokens.SetGroup(tokens, g, on: false);
+        }
+        foreach (var p in Values("--no-system-token")) Tb.SystemTokens.Remove(tokens, p);
+        foreach (var value in Values("--system-token"))
+        {
+            int eq = value.IndexOf('=');
+            if (eq > 0 && Tb.SystemTokens.Known(value[..eq]) is { } known)
+            {
+                Tb.SystemTokens.Set(tokens, known.Name, Tb.TokenizerSpec.Unescape(value[(eq + 1)..]));
+            }
+            else
+            {
+                Tb.SystemTokens.Set(tokens, null, Tb.TokenizerSpec.Unescape(value));
+            }
+        }
+        Tb.SystemTokens.Validate(tokens);
+        return tokens.Select(TokenizerSystemToken.From).ToList();
+    }
+
+    /// <summary>The system tokens of a generated tokenizer or a model that holds one (its <c>tokenizer_spec.json</c>), or null.</summary>
+    public static List<TokenizerSystemToken>? FromModel(string directory)
+    {
+        try
+        {
+            string path = Path.Combine(directory, Tb.TokenizerSpec.FileName);
+            return File.Exists(path) ? Tb.TokenizerSpec.Load(path).SystemTokens.Select(TokenizerSystemToken.From).ToList() : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or Amql.Hf.TokenizerException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The reserved slots of a generated tokenizer or model, and how many user tokens fill them; null when it has no spec.</summary>
+    public static (int Reserved, int UserTokens)? SlotsOf(string directory)
+    {
+        try
+        {
+            string path = Path.Combine(directory, Tb.TokenizerSpec.FileName);
+            if (!File.Exists(path)) return null;
+            var spec = Tb.TokenizerSpec.Load(path);
+            return (spec.Reserved, spec.Tokens.Count);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or Amql.Hf.TokenizerException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// What is wrong with the system and user tokens, in the library's own words: its
+    /// TokenizerSpec.Validate (texts given twice, an empty one, end_of_text missing, a text both a
+    /// system and a user token) and its id layout (a text written the same as a byte).
+    /// </summary>
+    public static List<string> Problems(TokenizerSettings s)
+    {
+        var problems = new List<string>();
+        List<Tb.SystemToken> system;
+        if (s.Mode == TokenizerMode.Adjust)
+        {
+            var existing = s.Container.Trim().Length > 0 ? FromModel(s.Container.Trim()) : null;
+            if (s.AddedSystemTokens.Count == 0)
+            {
+                return problems;
+            }
+            if (existing is null)
+            {
+                problems.Add("System tokens can be added only to a model whose tokenizer was generated by amql-cli tokenizer (it has a tokenizer_spec.json).");
+                return problems;
+            }
+            system = ToLibrary(existing);
+            foreach (var t in s.AddedSystemTokens)
+            {
+                system.Add(t.ToLibrary());
+            }
+            if (SlotsOf(s.Container.Trim()) is { } slots && slots.UserTokens + s.AddedSystemTokens.Count > slots.Reserved)
+            {
+                problems.Add($"The model has {slots.Reserved - slots.UserTokens} free reserved slot(s); {s.AddedSystemTokens.Count} system token(s) are to be added.");
+            }
+        }
+        else if (s.SystemTokensFile.Trim().Length > 0)
+        {
+            try
+            {
+                system = Tb.SystemTokens.Load(s.SystemTokensFile.Trim());
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or Amql.Hf.TokenizerException or InvalidOperationException)
+            {
+                problems.Add($"The system tokens file cannot be read: {e.Message}");
+                return problems;
+            }
+        }
+        else
+        {
+            system = ToLibrary(s.SystemTokens);
+            foreach (var t in s.SystemTokens.Where(t => t.Purpose is null && t.Text.IndexOf('=') is > 0 and var eq && Known(t.Text[..eq]) is not null))
+            {
+                problems.Add($"The custom system token '{t.Text}' starts like a purpose ('{t.Text[..t.Text.IndexOf('=')]}='): amql-cli would read it as that purpose's text.");
+            }
+        }
+        var spec = new Tb.TokenizerSpec { SystemTokens = system, Tokens = s.UserTokens.Where(t => t.Length > 0).Select(Tb.TokenizerSpec.Unescape).ToList(), Reserved = Math.Max(0, s.Reserved) };
+        try
+        {
+            spec.Validate();
+            _ = Tb.TokenizerLayout.FromSpec(spec);
+        }
+        catch (Amql.Hf.TokenizerException e)
+        {
+            problems.Add("System tokens: " + e.Message + ".");
+        }
+        catch (ArgumentException)
+        {
+            // a bad split pattern: said elsewhere
+        }
+        return problems;
     }
 }
