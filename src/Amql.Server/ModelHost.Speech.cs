@@ -187,6 +187,13 @@ public sealed class SpeechSynthesizer : IDisposable
 
     public int SampleRate => Codec.SampleRate;
 
+    /// <summary>The languages the model can be asked for by name; with none named (or "auto") it picks from the text.</summary>
+    public IReadOnlyCollection<string> Languages => _plan.Prompt.Languages.Keys.ToList();
+
+    /// <summary>Whether <paramref name="language"/> may be asked for: none, "auto", or a name the model knows (any case).</summary>
+    public bool Knows(string? language) =>
+        language is null || language.Equals("auto", StringComparison.OrdinalIgnoreCase) || _plan.Prompt.Languages.ContainsKey(language);
+
     /// <summary>The speaker row for a voice: cached in memory and beside the voice; else from its reference
     /// recording through the speaker encoder.</summary>
     public float[] Speaker(Voice voice)

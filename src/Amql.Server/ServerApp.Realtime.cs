@@ -320,6 +320,10 @@ public static partial class ServerApp
         {
             using var lease = await Lease(model, Capability.Speech, cancel);
             var synthesizer = lease.Host.Synthesizer!;
+            if (!synthesizer.Knows(language))
+            {
+                throw new ApiException(400, $"model '{model}' does not know the language '{language}': ask for one of {string.Join(", ", synthesizer.Languages)}", param: "language");
+            }
             await Locked(lease.Host, cancel, () =>
             {
                 var speaker = synthesizer.Speaker(voice);
