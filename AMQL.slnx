@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Amql.Bench/Amql.Bench.csproj" />
+    <Project Path="src/Amql.Classify/Amql.Classify.csproj" />
     <Project Path="src/Amql.Cli/Amql.Cli.csproj" />
     <Project Path="src/Amql.Cluster/Amql.Cluster.csproj" />
     <Project Path="src/Amql.Entail/Amql.Entail.csproj" />

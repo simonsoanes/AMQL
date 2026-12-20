@@ -47,6 +47,9 @@ public sealed class AppSettings
     /// <summary>The Train page: its form as last left, and where runs are kept.</summary>
     public TrainingPageSettings Training { get; set; } = new();
 
+    /// <summary>The Classify page: data files, the rules (file and working copy), server, model and where runs are kept.</summary>
+    public Amql.Gui.Classify.ClassifyPageSettings Classify { get; set; } = new();
+
     /// <summary>The local Ariadne coding agent: consent to download it, and the model and folder last used.</summary>
     public AriadneSettings Ariadne { get; set; } = new();
 

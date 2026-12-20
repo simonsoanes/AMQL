@@ -206,18 +206,96 @@ public sealed class TrainingSettings
     /// <summary>True when the run trains on this computer.</summary>
     public bool IsLocal => Target.Trim().Length == 0;
 
+    // ── classifying plain data during the run ───────────────────────────────
+
+    /// <summary>--classify and its options: the data files are plain data, sorted by a classifier as the run goes.
+    /// Settings saved before it existed load with it off.</summary>
+    public ClassifyTrainingSettings Classify
+    {
+        get => _classify;
+        set => _classify = value ?? new ClassifyTrainingSettings();
+    }
+
+    private ClassifyTrainingSettings _classify = new();
+
+    /// <summary>True when the run classifies its data with another model.</summary>
+    public bool Classifying => Classify.Enabled;
+
     public TrainingSettings Clone()
     {
         var copy = (TrainingSettings)MemberwiseClone();
         copy.DataFiles = new List<string>(DataFiles);
+        copy._classify = _classify.Clone();
         return copy;
     }
+}
+
+/// <summary>
+/// "Classify plain data during training with another model": a server's classifier or decision model sorts the rows of
+/// the data files by a rules file (docs/classify.md), and the run learns from the rows the rules mark for training.
+/// Every setting left at its default adds nothing to the command line.
+/// </summary>
+public sealed class ClassifyTrainingSettings
+{
+    /// <summary>amql-cli's own --classify-ahead.</summary>
+    public const int DefaultReadAhead = 4096;
+
+    public bool Enabled { get; set; }
+
+    /// <summary>The classifier's server: the id of one Studio knows (ClassifierServers), or an http(s) address.</summary>
+    public string Server { get; set; } = string.Empty;
+
+    /// <summary>--classify-model: the model on that server that classifies or decides.</summary>
+    public string Model { get; set; } = string.Empty;
+
+    /// <summary>--classify: the rules file (<c>*.classify.json</c>).</summary>
+    public string RulesFile { get; set; } = string.Empty;
+
+    /// <summary>--classify-ahead: the most rows classification may run ahead of training.</summary>
+    public int ReadAhead { get; set; } = DefaultReadAhead;
+
+    /// <summary>Rows a request, in place of the rules file's own; null keeps the rules file's.</summary>
+    public int? Batch { get; set; }
+
+    /// <summary>Requests in flight, in place of the rules file's own; null keeps the rules file's.</summary>
+    public int? Concurrency { get; set; }
+
+    /// <summary>
+    /// The address <see cref="Server"/> stands for, filled in by the session layer when Server is the id of a server
+    /// Studio knows (it is never saved). Null: Server is used when it is itself an address.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ServerUrl { get; set; }
+
+    /// <summary>The address --classify-server is given: <see cref="ServerUrl"/>, else <see cref="Server"/> when it is an
+    /// address; null when neither is.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ResolvedServer =>
+        ServerUrl is { Length: > 0 } url ? url.Trim()
+        : IsAddress(Server) ? Server.Trim()
+        : null;
+
+    /// <summary>True for an absolute http or https address.</summary>
+    public static bool IsAddress(string? text) =>
+        Uri.TryCreate((text ?? "").Trim(), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https";
+
+    public ClassifyTrainingSettings Clone() => (ClassifyTrainingSettings)MemberwiseClone();
 }
 
 /// <summary>The amql-cli arguments of each thing the Train page does (after the command name <c>train</c>).</summary>
 public static class TrainingArguments
 {
     public const string Command = "train";
+
+    /// <summary>The <c>train</c> options that override the rules file's rows a request and requests in flight
+    /// (<c>train</c>'s own <c>--batch</c> is the training batch).</summary>
+    public static readonly string? ClassifyBatchOption = "--classify-batch";
+
+    /// <inheritdoc cref="ClassifyBatchOption"/>
+    public static readonly string? ClassifyConcurrencyOption = "--classify-concurrency";
+
+    /// <summary>True when the batch and concurrency overrides reach the command line.</summary>
+    public static bool ClassifyOverridesPassed => ClassifyBatchOption is not null && ClassifyConcurrencyOption is not null;
 
     private static string Num(double v) => v != 0 && Math.Abs(v) < 1e-4
         ? v.ToString("0.###############e-0", CultureInfo.InvariantCulture)
@@ -246,7 +324,8 @@ public static class TrainingArguments
             a.Add(flag);
             a.Add(value);
         }
-        if (s.MixData && data.Count > 1) a.Add("--data-mix");
+        // A classified run reads its files as one stream in the order given: --data-mix does not apply (the CLI refuses it).
+        if (s.MixData && data.Count > 1 && !s.Classifying) a.Add("--data-mix");
         if (s.EvalFile.Trim().Length > 0) Add("--eval", s.EvalFile.Trim());
         if (s.Length == TrainingLength.Epochs) Add("--epochs", Num(s.Epochs));
         else Add("--steps", s.Steps.ToString(CultureInfo.InvariantCulture));
@@ -261,6 +340,17 @@ public static class TrainingArguments
             if (s.Samples != TrainingSettings.DefaultSamples) Add("--samples", s.Samples.ToString(CultureInfo.InvariantCulture));
             if (s.MaxNew != TrainingSettings.DefaultMaxNew) Add("--max-new", s.MaxNew.ToString(CultureInfo.InvariantCulture));
             if (s.SyncEvery != TrainingSettings.DefaultSyncEvery) Add("--sync-every", s.SyncEvery.ToString(CultureInfo.InvariantCulture));
+        }
+        if (s.Classifying)
+        {
+            var c = s.Classify;
+            Add("--classify", c.RulesFile.Trim());
+            if (c.ResolvedServer is { } server) Add("--classify-server", server);
+            if (c.Model.Trim().Length > 0) Add("--classify-model", c.Model.Trim());
+            if (c.ReadAhead != ClassifyTrainingSettings.DefaultReadAhead) Add("--classify-ahead", c.ReadAhead.ToString(CultureInfo.InvariantCulture));
+            if (c.Batch is { } batch && ClassifyBatchOption is { } batchOption) Add(batchOption, batch.ToString(CultureInfo.InvariantCulture));
+            if (c.Concurrency is { } concurrency && ClassifyConcurrencyOption is { } concurrencyOption)
+                Add(concurrencyOption, concurrency.ToString(CultureInfo.InvariantCulture));
         }
         switch (s.Scope)
         {
@@ -312,6 +402,7 @@ public static class TrainingArguments
         "--schedule", "--min-lr", "--weight-decay", "--clip", "--eval-every", "--save-every", "--save-minutes", "--keep", "--seed",
         "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
+        "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
     };
 
     private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal) { "--data", "--eval", "--out", "--patch", "--bake" };
@@ -577,7 +668,101 @@ public static class TrainingArguments
         {
             problems.AddRange(TeacherProblems(s));
         }
+        if (s.Classifying)
+        {
+            problems.AddRange(ClassifyProblems(s));
+        }
         problems.AddRange(NodeProblems(s));
+        return problems;
+    }
+
+    /// <summary>
+    /// What is wrong with the settings of a run that classifies its data: the rules file (it loads, it fits each data
+    /// file's columns, an output trains), the server and model, and what it cannot be combined with. The server
+    /// and model chosen here and the overrides are put into the rules before they are checked, as the run would.
+    /// </summary>
+    public static List<string> ClassifyProblems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        var c = s.Classify;
+        string rulesFile = c.RulesFile.Trim();
+        Amql.Classify.ClassifyRules? rules = null;
+        if (rulesFile.Length == 0)
+        {
+            problems.Add("Choose the rules file that says how the classifier's decisions sort the data (New makes one).");
+        }
+        else if (!File.Exists(rulesFile))
+        {
+            problems.Add($"The rules file does not exist: {rulesFile}");
+        }
+        else
+        {
+            try
+            {
+                rules = Amql.Classify.ClassifyRules.Load(rulesFile);
+            }
+            catch (Exception e) when (e is Amql.Classify.ClassifyRulesException or IOException or UnauthorizedAccessException or
+                                           InvalidOperationException or FormatException or JsonException)
+            {
+                problems.Add($"The rules file {rulesFile} does not load: {e.Message}");
+            }
+        }
+        if (c.Server.Trim().Length == 0)
+        {
+            problems.Add("Choose the server whose model classifies the data.");
+        }
+        else if (c.ResolvedServer is null)
+        {
+            problems.Add($"The classifier's server '{c.Server.Trim()}' is not one Studio knows any more, nor an http:// or https:// address: choose it again.");
+        }
+        if (c.Model.Trim().Length == 0)
+        {
+            problems.Add("Choose the model that classifies the data.");
+        }
+        if (rules is not null)
+        {
+            // The run puts what was chosen here over the file's own: check what it will run.
+            var run = rules.Clone();
+            if (c.ResolvedServer is { } server) run.Classifier.Server = server;
+            if (c.Model.Trim().Length > 0) run.Classifier.Model = c.Model.Trim();
+            if (c.Batch is { } b && ClassifyBatchOption is not null) run.Classifier.Batch = b;
+            if (c.Concurrency is { } n && ClassifyConcurrencyOption is not null) run.Classifier.Concurrency = n;
+            var files = s.DataList.Where(File.Exists).ToList();
+            problems.AddRange(files.Count > 0 ? Amql.Classify.ClassifyPipeline.Problems(run, files) : run.Validate());
+            if (!run.Outputs.Values.Any(o => o.Train))
+            {
+                problems.Add("The rules mark no output for training, so the run would have nothing to learn from: mark one output \"train\" in the rules (Edit…).");
+            }
+        }
+        if (c.ReadAhead < 1)
+        {
+            problems.Add("Read-ahead must be at least 1 row.");
+        }
+        if (c.Batch is { } batch && batch is < 1 or > 1024)
+        {
+            problems.Add("Rows a request is 1 to 1024 (empty keeps the rules file's own).");
+        }
+        if (c.Concurrency is { } concurrency && concurrency is < 1 or > 64)
+        {
+            problems.Add("Requests at once is 1 to 64 (empty keeps the rules file's own).");
+        }
+        if (s.Length == TrainingLength.Epochs)
+        {
+            problems.Add("A run that classifies its data is as long as a number of steps, not epochs: how many rows the rules keep is not known " +
+                         "until the classifier has seen them all, so a number of passes cannot be turned into steps. Choose Steps.");
+        }
+        if (s.OnPolicy)
+        {
+            problems.Add("Classifying the data and learning from a teacher cannot be combined: clear the teacher, or switch classification off.");
+        }
+        if (!s.IsLocal)
+        {
+            problems.Add("Classifying the data during training is for runs on this computer for now: a server does not take a rules file.");
+        }
+        if (List(s.TpLocal).Count > 0)
+        {
+            problems.Add("A run that classifies its data trains on one device: leave Devices empty.");
+        }
         return problems;
     }
 
@@ -683,6 +868,24 @@ public sealed record TrainLogEvent(string Kind, int Step)
 
     public double? MeanLength { get; init; }
     public double? Stopped { get; init; }
+
+    /// <summary>On a <c>classify</c> line (a run that classifies its data): rows read from the data files, kept for
+    /// training, dropped by the rules and failed, so far; rows classified a second; the seconds the trainer has waited
+    /// for classified data; and whether every row has been classified.</summary>
+    public long? RowsRead { get; init; }
+
+    public long? Kept { get; init; }
+    public long? Dropped { get; init; }
+    public long? Failed { get; init; }
+    public double? RowsPerSecond { get; init; }
+    public double? WaitedSeconds { get; init; }
+    public bool? Finished { get; init; }
+
+    /// <summary>On a <c>classify</c> line: rows kept for training that gave no usable sequence.</summary>
+    public long? Unusable { get; init; }
+
+    /// <summary>What a <c>classify-note</c> line says.</summary>
+    public string? Message { get; init; }
 }
 
 /// <summary>Reads the trainer's log lines.</summary>
@@ -726,6 +929,15 @@ public static class TrainLog
                 ReverseKl = Number(o, "reverseKl"),
                 MeanLength = Number(o, "meanLength"),
                 Stopped = Number(o, "stopped"),
+                RowsRead = Long(o, "rowsRead"),
+                Kept = Long(o, "kept"),
+                Dropped = Long(o, "dropped"),
+                Failed = Long(o, "failed"),
+                RowsPerSecond = Number(o, "rowsPerSecond"),
+                WaitedSeconds = Number(o, "waitedSeconds"),
+                Unusable = Long(o, "unusable"),
+                Message = Text(o, "message"),
+                Finished = o.TryGetProperty("finished", out var fin) && fin.ValueKind is JsonValueKind.True or JsonValueKind.False ? fin.GetBoolean() : null,
                 Time = Text(o, "time") is { } t && DateTime.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? at : null,
             };
         }
@@ -862,6 +1074,46 @@ public sealed class TrainingProgress
     public double? RolloutMeanLength { get; private set; }
     public double? RolloutStopped { get; private set; }
 
+    /// <summary>A run that classifies its data: true once a <c>classify</c> line has been read; then the totals it gave
+    /// last (rows read, kept for training, dropped, failed), rows classified a second, the seconds the trainer has
+    /// waited for classified data, and whether every row has been classified.</summary>
+    public bool Classifying { get; private set; }
+
+    public long ClassifyRowsRead { get; private set; }
+    public long ClassifyKept { get; private set; }
+    public long ClassifyDropped { get; private set; }
+    public long ClassifyFailed { get; private set; }
+    public double? ClassifyRowsPerSecond { get; private set; }
+    public double? ClassifyWaitedSeconds { get; private set; }
+    public bool ClassifyFinished { get; private set; }
+
+    /// <summary>Rows kept for training that gave no usable sequence (the trainer's <c>unusable</c>).</summary>
+    public long ClassifyUnusable { get; private set; }
+
+    /// <summary>"12,000 rows read · 9,100 kept for training · 2,800 dropped · 100 failed · 410 rows a second · the trainer
+    /// waited 12 s for data"; empty before a classify line.</summary>
+    public string ClassifySummary
+    {
+        get
+        {
+            if (!Classifying)
+            {
+                return "";
+            }
+            var parts = new List<string>
+            {
+                $"{ClassifyRowsRead:N0} rows read" + (ClassifyFinished ? " (all of them)" : ""),
+                $"{ClassifyKept:N0} kept for training",
+                $"{ClassifyDropped:N0} dropped",
+                $"{ClassifyFailed:N0} failed",
+            };
+            if (ClassifyUnusable > 0) parts.Add($"{ClassifyUnusable:N0} kept but unusable");
+            if (ClassifyRowsPerSecond is { } rate && !ClassifyFinished) parts.Add($"{rate:N0} rows a second");
+            if (ClassifyWaitedSeconds is { } waited) parts.Add($"the trainer waited {TrainingRuns.Duration(TimeSpan.FromSeconds(waited))} for data");
+            return string.Join(" · ", parts);
+        }
+    }
+
     /// <summary>Learned tokens a second over the last few steps.</summary>
     public double? TokensPerSecond { get; private set; }
 
@@ -951,6 +1203,23 @@ public sealed class TrainingProgress
                 ReverseKl = e.ReverseKl ?? ReverseKl;
                 RolloutMeanLength = e.MeanLength ?? RolloutMeanLength;
                 RolloutStopped = e.Stopped ?? RolloutStopped;
+                break;
+            case "classify":
+                Classifying = true;
+                ClassifyRowsRead = e.RowsRead ?? ClassifyRowsRead;
+                ClassifyKept = e.Kept ?? ClassifyKept;
+                ClassifyDropped = e.Dropped ?? ClassifyDropped;
+                ClassifyFailed = e.Failed ?? ClassifyFailed;
+                ClassifyRowsPerSecond = e.RowsPerSecond ?? ClassifyRowsPerSecond;
+                ClassifyWaitedSeconds = e.WaitedSeconds ?? ClassifyWaitedSeconds;
+                ClassifyFinished = e.Finished ?? ClassifyFinished;
+                ClassifyUnusable = e.Unusable ?? ClassifyUnusable;
+                break;
+            case "classify-note":
+                if (e.Message is { Length: > 0 } message)
+                {
+                    Notes.Add("Classifier: " + message);
+                }
                 break;
             case "checkpoint":
                 Checkpoints.Add(new TrainingCheckpoint(e.Step, e.Path ?? "", e.Seconds ?? 0));
@@ -1498,6 +1767,144 @@ public static class TrainingData
         {
             return $"Could not read the file: {e.Message}";
         }
+    }
+
+    /// <summary>The data help for a run that classifies its data, whose data files are plain data.</summary>
+    public const string PlainHelp =
+        "With classification on, each file is plain data: CSV, TSV, JSON lines or a JSON document, of any size and with any columns " +
+        "(.gz too). The format and columns are detected; the rules file says what the classifier is shown and which rows are trained on.";
+
+    /// <summary>
+    /// "CSV, comma between fields, with a header: 3 columns (question, answer, id), 50 rows sampled, 1.2 MB" — how
+    /// <see cref="Amql.Classify.DataFormat.Detect"/> reads the start of the file — or what is wrong with it.
+    /// </summary>
+    public static string DescribePlain(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return "The file does not exist.";
+            }
+            var d = Amql.Classify.DataFormat.Detect(path);
+            return DescribePlain(d);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException or JsonException)
+        {
+            return $"Could not read the file: {e.Message}";
+        }
+    }
+
+    /// <summary>A detection in words (see <see cref="DescribePlain(string)"/>).</summary>
+    public static string DescribePlain(Amql.Classify.DetectedData d)
+    {
+        string format = d.Format switch
+        {
+            "csv" => "CSV",
+            "tsv" => "TSV",
+            "jsonl" => "JSON lines",
+            "json" => d.RecordPath is { Length: > 0 } recordPath ? $"a JSON document (records in {recordPath})" : "a JSON document",
+            _ => d.Format,
+        };
+        var head = new StringBuilder(format);
+        if (d.Compressed)
+        {
+            head.Append(", gzip-compressed");
+        }
+        if (d.Format is "csv" or "tsv")
+        {
+            if (d.Delimiter is { } delimiter && !(d.Format == "tsv" && delimiter == '\t'))
+            {
+                string name = delimiter switch { ',' => "comma", ';' => "semicolon", '|' => "pipe", '\t' => "tab", _ => $"'{delimiter}'" };
+                head.Append($", {name} between fields");
+            }
+            head.Append(d.Header ? ", with a header" : ", no header row (columns named column1, column2…)");
+        }
+        int shown = Math.Min(d.Columns.Count, 12);
+        string columns = d.Columns.Count == 0 ? "no columns found"
+            : $"{d.Columns.Count} column{(d.Columns.Count == 1 ? "" : "s")} ({string.Join(", ", d.Columns.Take(shown).Select(c => c.Name))}" +
+              (d.Columns.Count > shown ? $" and {d.Columns.Count - shown} more" : "") + ")";
+        string rows = d.Sample.Count == 1 ? "1 row sampled" : $"{d.Sample.Count:N0} rows sampled";
+        return $"{head}: {columns}, {rows}, {Size(d.FileBytes)}" + (d.Sample.Count == 0 ? ". The file holds no rows." : ".");
+    }
+
+    /// <summary>The columns detection finds in the files, in order of first appearance, each once; files that cannot be
+    /// read add none.</summary>
+    public static List<string> PlainColumns(IEnumerable<string> files)
+    {
+        var columns = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in files)
+        {
+            try
+            {
+                if (!File.Exists(file))
+                {
+                    continue;
+                }
+                foreach (var column in Amql.Classify.DataFormat.Detect(file).Columns)
+                {
+                    if (seen.Add(column.Name))
+                    {
+                        columns.Add(column.Name);
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or FormatException or InvalidDataException or JsonException)
+            {
+                // a file that cannot be read offers no columns
+            }
+        }
+        return columns;
+    }
+
+    /// <summary>
+    /// What a rules file does, in a few lines: the classifier and what it is shown, each output with its row format and
+    /// whether it trains, and how many rules there are.
+    /// </summary>
+    public static string DescribeRules(Amql.Classify.ClassifyRules rules)
+    {
+        var lines = new List<string>();
+        var c = rules.Classifier;
+        string shownTo;
+        if (c.IsDecisions)
+        {
+            int questions = c.Questions?.Count ?? 0;
+            string state = c.StateColumns is { Count: > 0 } stateColumns ? "the columns " + string.Join(", ", stateColumns)
+                : c.State is { Length: > 0 } template ? Quote(template)
+                : "(no state)";
+            shownTo = $"Decisions: each row's state is {state}; {questions} question{(questions == 1 ? "" : "s")}" +
+                      (c.AnswerQuestion is { Length: > 0 } answer ? $", the label is the answer to {answer}" : "") + ".";
+        }
+        else if (c.Premise is { Length: > 0 } || c.Hypothesis is { Length: > 0 })
+        {
+            shownTo = $"Classify pairs: premise {Quote(c.Premise ?? "")}, hypothesis {Quote(c.Hypothesis ?? "")}.";
+        }
+        else
+        {
+            shownTo = $"Classify: each row is shown as {Quote(c.Text ?? "")}.";
+        }
+        lines.Add(shownTo);
+        foreach (var (name, output) in rules.Outputs)
+        {
+            string record = output.Record is { Count: > 0 } r ? "fields " + string.Join(", ", r.Keys) : "every column, then label and confidence";
+            lines.Add($"Output {name}: {output.Format}, {record}" + (output.Train ? ", trained on." : ", kept, not trained on."));
+        }
+        if (rules.Outputs.Count == 0)
+        {
+            lines.Add("No outputs.");
+        }
+        string otherwise = rules.Otherwise.Output is { } rest ? $"the rest go to {rest}" : "the rest are dropped";
+        lines.Add($"{Count(rules.Before.Count, "rule")} before the classifier, {Count(rules.Rules.Count, "rule")} on its decision; {otherwise}.");
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    private static string Count(int n, string what) => n == 1 ? $"1 {what}" : $"{n} {what}s";
+
+    private static string Quote(string template)
+    {
+        string flat = template.Replace("\r", "").Replace("\n", "\\n");
+        return "\"" + (flat.Length > 80 ? flat[..77] + "…" : flat) + "\"";
     }
 
     private static string Size(long bytes) => bytes switch

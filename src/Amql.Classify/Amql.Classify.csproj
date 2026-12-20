@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Amql.Classify: plain data (CSV, TSV, JSONL, JSON) streamed to a classifier or
+    decision model an AMQL server serves, rules applied to each decision, and the
+    rows written to output sets in large blocks. No reference to another AMQL
+    project and no package beyond the framework, so the CLI, the trainer, Studio
+    and the tests all take it. See docs/classify.md.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Amql.Classify</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+</Project>

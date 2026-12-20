@@ -30,6 +30,7 @@
     <ProjectReference Include="..\..\src\Amql.Train\Amql.Train.csproj" />
     <ProjectReference Include="..\..\src\Amql.Manager\Amql.Manager.csproj" />
     <ProjectReference Include="..\..\src\Amql.Cluster\Amql.Cluster.csproj" />
+    <ProjectReference Include="..\..\src\Amql.Classify\Amql.Classify.csproj" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
@@ -79,6 +80,10 @@
        app itself is a Windows executable this project cannot reference. -->
   <ItemGroup>
     <Compile Include="..\..\src\Amql.Gui\Training\TrainingModel.cs" Link="Studio\TrainingModel.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Training\TrainingHistory.cs" Link="Studio\TrainingHistory.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Services\SettingsHistory.cs" Link="Studio\SettingsHistory.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Classify\ClassifyModel.cs" Link="Studio\ClassifyModel.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Classify\ClassifySession.cs" Link="Studio\ClassifySession.cs" />
   </ItemGroup>
 
   <!-- Its cluster management likewise: the server client (without the app's controller,

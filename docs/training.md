@@ -40,7 +40,8 @@ names another. `train export <run>` writes a patch from any checkpoint and, with
 
 ## Data
 
-One file, chosen by its extension:
+One file, chosen by its extension (or plain data sorted by a classifier as the run goes: see
+"Classifying plain data as the run trains"):
 
 - **JSONL of `{"prompt", "completion"}`.** Only the completion is learned. The prompt is used as written,
   so render it with the model's chat template first (as for `lora-train`). A prompt too long for
@@ -212,6 +213,101 @@ This is four conditions a step, where the paper uses 16 to 64: more did not fit 
 (each is another gradient-sized row), so whether Sven does better with many conditions on fewer
 trained weights (`--train-only`) is not measured. Nor is Sven with NVFP4-aware weights.
 
+**SOAP-Muon (`--optimizer soap-muon`).** A second alternative to AdamW, from Vyas, Zhao, Morwani, Kwun
+and Kakade, [Improving SOAP using iterative whitening and Muon](https://nikhilvyas.github.io/SOAP_Muon.pdf)
+(2025; code at [nikhilvyas/SOAP_Muon](https://github.com/nikhilvyas/SOAP_Muon), `nanogpt_optimizer.py`
+and `olmo_optimimzer.py`). It applies SOAP ([arXiv:2409.11321](https://arxiv.org/abs/2409.11321),
+[nikhilvyas/SOAP](https://github.com/nikhilvyas/SOAP) `soap.py`: Adam run in the eigenbasis of a
+Shampoo preconditioner) on a weight's smaller side only, as GaLore does, and then Muon's Newton-Schulz
+orthogonalisation to the preconditioned gradient.
+
+Which weights: a trained weight whose stored shape has exactly two dimensions, each at least 2 and at
+most `--soap-max-dim` (10000), is a matrix weight. Every other trained weight (norm scales, biases, a
+convolution's taps, anything of another rank, and a side above the limit, such as a large vocabulary's
+embedding or head) is stepped by the AdamW kernel exactly as `--optimizer adamw` steps it, with
+`--beta1`, `--beta2`, its epsilon and `--weight-decay`. The note uses Adam for non-matrix parameters and
+for the first and last layers; here the shape alone decides, so a small embedding is a matrix weight.
+
+A matrix weight W, m × n, gradient G, k = min(m, n). When m ≤ n the basis Q (k × k) rotates rows:
+project(X) = QᵀX, back(X) = QX, and the Gram matrix is GGᵀ; otherwise it rotates columns: XQ, XQᵀ, GᵀG.
+The state is M (m × n, the running average of G in the original space, as `nanogpt_optimizer.py`
+keeps it; `soap.py` keeps it rotated), V (m × n, the second moment in the rotated space), the running
+Gram matrix GG and Q (k × k each), and one count t of updates for the run. The first gradient only
+makes the basis: GG = (1 − β_s)·Gram, Q its eigenvectors in descending order of eigenvalue, and the
+weight does not move ("first step is skipped so that we never use the current gradients in the
+projection"; the AdamW weights do step). Every later step, in `nanogpt_optimizer.py`'s order:
+
+1. gp = project(G); t ← t + 1; M ← β₁M + (1 − β₁)G; V ← β₂V + (1 − β₂)gp².
+2. X = project(M) / (√V + ε), ε = 1e-15 (the published default, not AdamW's 1e-8).
+3. Newton-Schulz in the rotated space: X ← X/(‖X‖_F + 1e-7); `--soap-ns-steps` (5) times
+   X ← aX + b(XXᵀ)X + c(XXᵀ)²X with (a, b, c) = (3.4445, −4.7750, 2.0315); then twice
+   X ← 1.5X − 0.5(XXᵀ)X (a tall X is iterated as its transpose).
+4. X ← sign(X)·√|X|, the note's stabilising heuristic (§2.1); `--soap-no-sqrt` leaves it out.
+5. X ← X·√(mn)/‖X‖_F: unit RMS (`olmo_optimimzer.py`'s scale; `nanogpt_optimizer.py` scales per layer
+   shape instead). Ours as a choice: one `--lr` then serves these and the AdamW weights.
+6. W ← W − lr·√(1 − β₂ᵗ)/(1 − β₁ᵗ)·back(X), then W ← W − lr·wd·W (decoupled, after the update, as
+   published).
+7. GG ← β_s·GG + (1 − β_s)·Gram with β_s = β₂ (the published `shampoo_beta = -1`).
+8. When t is a multiple of `--soap-frequency` (10), the refresh of `soap.py`'s
+   `get_orthogonal_matrix_QR`: est = diag(QᵀGG Q), V's rotated axis (rows or columns) and Q's columns
+   reordered by est descending, and Q ← the Q of a QR of GG·Q (one power step).
+
+The eigendecomposition and QR run on the device (cuSOLVER `syevd`, falling back to f64 if f32 does not
+converge, and `geqrf` + `orgqr`) or, on the CPU backend, in double (cyclic Jacobi and Householder).
+Everything else is the trainer's existing kernels: products, `Axpby`, the row and column gathers for the
+permutation, and `SignedRoot` with no floor for the square root. Only V and Q's column signs are free in
+this: V holds squares, and M is projected afresh each step, so the update does not depend on them.
+
+What is ours rather than the paper's: the gradient is the step's after the trainer's global-norm clip
+(`--clip`, as under AdamW; the published code has no clipping); the warm-up and `--schedule` apply as
+for AdamW (the code has a constant rate); the AdamW/matrix split is by the shape rule above; the unit-RMS
+scale of step 5; and a zero X (a zero gradient everywhere) moves nothing instead of dividing by zero.
+When `--optimizer soap-muon` starts a run without `--beta1` / `--beta2` they are 0.95 and 0.98 (the
+published defaults; AdamW's are 0.9 and 0.95), and they apply to the AdamW weights of the run too.
+`--lr` keeps the trainer's default (1e-5), which is not tuned for this.
+
+The optimiser, `--soap-no-sqrt` and `--soap-max-dim` are fixed when a run starts; `--soap-frequency`
+and `--soap-ns-steps` may change on resume. `--soap-*` without `--optimizer soap-muon` is refused.
+Refused: SOAP-Muon across nodes (`--tp`, `--tp-local`; not implemented). On-policy distillation
+(`--teacher`) is allowed: its gradient is an ordinary one. NVFP4-aware weights train as with AdamW: the
+update moves the master, which is rounded again. The step record's `|g|` is the gradient norm, as
+under AdamW. A `soap` log line on each refresh gives the step, the matrix and AdamW weight counts and
+the seconds the refresh took; an `optimiser` line at the start gives the counts, the range of k and the
+extra memory. A checkpoint's `optimizer.safetensors` (format `amql-train-soap-muon-v1`) holds `m:` and
+`v:` for every trained weight and `gg:` and `q:` (once made) for each matrix weight; t is `soapSteps` in
+`state.json`, so a resumed run computes what an unbroken one does.
+
+Memory: AdamW's two moments for every trained weight as before, plus GG and Q, 2k² floats, a matrix
+weight, plus scratch made once for each distinct matrix shape, 3mn + 2k² + k floats. A run saved
+before SOAP-Muon existed reads its options as their defaults.
+
+A weight whose gradients span fewer than k directions (fewer distinct token positions in a step than
+its smaller side, or inputs confined to a subspace, such as projections that read a small vocabulary's
+embeddings) has a Gram matrix with a null space. There the basis is arbitrary, and the published update
+divides a numerically zero M by a numerically zero √V with ε = 1e-15, so those directions get
+unit-sized components that come from rounding. That is the published algorithm's behaviour, kept here;
+it is not measured what it does to training.
+
+Checked (`TrainSoapMuonTests`): QR gives an orthonormal Q with QᵀA upper triangular (also for a
+rank-deficient A); the eigendecomposition reconstructs, sorts descending and reads only the upper
+triangle; the elementwise kernels are their formulas; on the device each of these matches the CPU
+(Q and the eigenvectors up to column signs, R's diagonal in magnitude), as does Newton-Schulz. Newton-Schulz
+on X = U diag(s) Vᵀ with s in [0.1, 1] returns U diag(s') Vᵀ (off-diagonal of UᵀYV below 4e-7) with s' in
+[0.974, 1.000] for wide, tall and square X, and equals the published iteration written in double. On a
+small hybrid model on the CPU, eight trainer steps with refreshes at t = 3 and 6 match an independent
+host implementation in double written in the test from the description above (Gram-Schmidt for its
+QR, its own Jacobi): the first step moves no matrix weight; each later update of a matrix weight is
+within 1.3e-2 (with the square root) and 4.1e-3 (without) of the update's RMS, most within 1e-3, V within
+7.3e-5 of its largest element, the AdamW weights within 1e-6 of their change; left and right sides are
+both exercised (13 and 11 weights). Two weights are not compared there, layer 0's projections from the
+40-token embeddings, whose first Gram matrix is singular (see above); and where the refresh's estimates
+tie within 1e-4 of the largest (once, two positions of one weight), the host takes the trainer's
+order, which f32 cannot resolve. Every matrix update has RMS 1 before the rate (within 1.3e-7); a run
+paused at step 2 and resumed is bit-identical to an unbroken one through two refreshes, and its
+checkpoint holds the four kinds of entry and t; options, refusals, defaults and an old state; in 30
+steps the small model's loss over its own training sequences falls from 8.77 to 0.07. Not measured:
+any real model, any comparison with AdamW or Sven, the learning rate to use, performance at scale.
+
 **NVFP4 weights.** A weight the container stores as NVFP4 (FP4 codes, an E4M3 scale per 16 values
 and a tensor scale) trains against its own codes. It keeps an f32 master, and the forward pass reads
 the master rounded to the nearest code under the container's own scales, which stay fixed. The
@@ -316,6 +412,36 @@ The sampler's log-probabilities agree with the trainer's token by token when syn
 model; the evaluation moves by about its own noise. Not yet measured: whether a long run improves a task
 benchmark.
 
+## Classifying plain data as the run trains
+
+```powershell
+amql-cli train containers/qwen3.5-0.8b --data dumps/chats-2026.csv --data dumps/more.jsonl.gz `
+    --classify rules/refusals.classify.json --steps 20000 --out runs/refusals [--classify-server http://10.0.0.2:8000] `
+    [--classify-model jev-1] [--classify-ahead 4096]
+```
+
+With `--classify` the `--data` files are plain data (CSV, TSV, JSON lines, JSON, gzipped or not) and a
+classifier or decision model that an AMQL server serves sorts them as the run goes, by a rules file
+(docs/classify.md). Rows the rules send to an output marked `"train": true` are rendered (`text`, or
+`prompt` and `completion`), tokenised exactly as a JSONL line of `--data` would be (`--eos`, windows of
+long text, a long prompt cut at its start) and stored in `<run>/classified/sequences/`; every output is
+also written to `<run>/classified/` in blocks, as `amql-cli classify run` writes them. The trainer takes
+the sequences in the order they arrive, waiting when it catches up; once every row has been read the
+number of sequences is known and later epochs are shuffled as usual. `--classify-ahead` (4096) bounds how
+many sequences classification may store past what training has asked for; `--classify-batch` and
+`--classify-concurrency` override the rules' rows a request and requests at once. The length is `--steps`:
+`--epochs` is refused, as are `--teacher`, `--tp` and `--data-mix`. A row whose completion is longer than
+a sequence is counted (`unusable`) and noted, not fatal. The key is `--classify-api-key` or
+`AMQL_CLASSIFY_API_KEY`, never written.
+
+`train.log.jsonl` gains `classify` lines every 10 s (`step`, `rowsRead`, `kept`, `dropped`, `failed`,
+`unusable`, `sequences`, `rowsPerSecond`, `waitedSeconds`, `finished`) and `classify-note` lines for rows
+not trained on. If the classifier stops (50 failed requests in a row, the server gone), the run pauses at
+the end of its step with a checkpoint and the reason and exits 1; `--resume` continues once the server is
+back (`--classify-server` may name another). A resume replays nothing: training continues from its
+checkpoint, classification from its manifest, and every position holds the sequence it held before. How
+the store, the manifest and the checkpoint stay in step through a crash is in docs/classify.md, part B.
+
 ## Pausing and resuming
 
 The state is consistent only between optimiser steps: then the weights, both AdamW moments (Sven has
@@ -343,7 +469,8 @@ amql-cli train export runs/docs --best --in-place
 ```
 
 A checkpoint holds `weights.safetensors` (the trained weights, f32), `optimizer.safetensors` (both
-AdamW moments; not written under Sven, which keeps none) and `state.json` (the step, the epoch and position in the data, the options, the loss history).
+AdamW moments; not written under Sven, which keeps none; under SOAP-Muon also each matrix weight's GG
+and Q) and `state.json` (the step, the epoch and position in the data, the options, the loss history).
 The data order is a function of the seed and the epoch alone, so a resumed run continues on exactly
 the sequences the unbroken run would have seen; the tests check that a run paused and resumed ends
 with the same weights as one that was not. On resume `--steps`, the learning-rate settings and the
@@ -471,7 +598,9 @@ runs, and any task benchmark of a trained model.
 
 Full-parameter AdamW in f32 holds four copies of every trained weight (the weight, its gradient and
 two moments): 16 bytes a parameter, 13.6 GB for Qwen 3.5 0.8B. Sven holds the weight, its gradient and
-one row a condition: (2 + B)·4 bytes a parameter for B = `--accumulate`, so B = 2 matches AdamW. Activations with recomputation are
+one row a condition: (2 + B)·4 bytes a parameter for B = `--accumulate`, so B = 2 matches AdamW.
+SOAP-Muon holds AdamW's 16 bytes a parameter plus 2k² floats a matrix weight and scratch per matrix
+shape (see "SOAP-Muon" above). Activations with recomputation are
 one layer's at a time plus each layer's input; attention probabilities are `batch × heads × seq²`
 floats for the layer being recomputed.
 

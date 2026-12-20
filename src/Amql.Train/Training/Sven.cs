@@ -8,6 +8,10 @@ public enum Optimizer
 
     /// <summary>Singular value descent (<see cref="Sven"/>): one condition a micro-batch, no moments.</summary>
     Sven,
+
+    /// <summary>SOAP-Muon (<see cref="Amql.Train.SoapMuon"/>): one-sided SOAP then Newton-Schulz on each matrix weight,
+    /// AdamW on the rest.</summary>
+    SoapMuon,
 }
 
 /// <summary>

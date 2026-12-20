@@ -1542,3 +1542,131 @@ AMQT_EXPORT int amqt_attnx_bwd(int batch, int seq, int qHeads, int kvHeads, int 
     }
     return Status();
 }
+
+// ══ SOAP-Muon (src/Amql.Train/Training/SoapMuon.cs) ══════════════════════════
+// The two factorisations the optimiser needs on small square matrices (the side
+// of a weight it preconditions, k × k) and its one elementwise step. The
+// tensors are row-major and cuSOLVER is column-major: QR transposes in and out;
+// the eigendecomposition reads the row-major upper triangle (the column-major
+// lower one) of a symmetric matrix. CpuBackend.Soap.cs is the reference.
+
+static cusolverDnHandle_t gSolver = nullptr;   // on the legacy default stream, as every kernel here
+static void* gSolverWork = nullptr;
+static size_t gSolverWorkBytes = 0;
+static int* gSolverInfo = nullptr;
+
+static int SolverWork(size_t bytes, void** p) {
+    if (!gSolver && cusolverDnCreate(&gSolver) != CUSOLVER_STATUS_SUCCESS) return -1;
+    if (!gSolverInfo && cudaMalloc(&gSolverInfo, sizeof(int)) != cudaSuccess) return -2;
+    if (bytes > gSolverWorkBytes) {
+        if (gSolverWork) cudaFree(gSolverWork);
+        gSolverWork = nullptr;
+        gSolverWorkBytes = 0;
+        if (cudaMalloc(&gSolverWork, bytes) != cudaSuccess) return -3;
+        gSolverWorkBytes = bytes;
+    }
+    *p = gSolverWork;
+    return 0;
+}
+
+static int SolverInfo() {
+    int info = 0;
+    if (cudaMemcpy(&info, gSolverInfo, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return -4;
+    return info;
+}
+
+// y (cols × rows, row-major) = xᵀ, x rows × cols row-major.
+template <typename TI, typename TO>
+__global__ void k_soap_transpose(int rows, int cols, const TI* x, TO* y) {
+    GRID_STRIDE(i, (i64)rows * cols) {
+        i64 r = i / cols, c = i % cols;
+        y[c * rows + r] = (TO)x[i];
+    }
+}
+
+// Column-major eigenvectors (columns ascending) to row-major columns descending.
+template <typename T>
+__global__ void k_soap_eig_out(int n, const T* a, const T* w, float* vectors, float* values) {
+    GRID_STRIDE(i, (i64)n * n) {
+        i64 r = i / n, j = i % n;
+        vectors[i] = (float)a[(n - 1 - j) * (i64)n + r];
+        if (r == 0) values[j] = (float)w[n - 1 - j];
+    }
+}
+
+// q (n × n) = the orthonormal factor of a = QR (Householder: geqrf, then orgqr).
+AMQT_EXPORT int amqt_qr(int n, const float* a, float* q) { AMQL_BIND_DEVICE();
+    if (n <= 0) return 0;
+    void* work;
+    int rc = SolverWork(16, &work);
+    if (rc) return rc;
+    int l1 = 0, l2 = 0;
+    // The size queries read no values: the output stands in for the matrix and tau.
+    if (cusolverDnSgeqrf_bufferSize(gSolver, n, n, q, n, &l1) != CUSOLVER_STATUS_SUCCESS) return -5;
+    if (cusolverDnSorgqr_bufferSize(gSolver, n, n, n, q, n, q, &l2) != CUSOLVER_STATUS_SUCCESS) return -6;
+    int lwork = l1 > l2 ? l1 : l2;
+    rc = SolverWork(((size_t)n * n + n + lwork) * sizeof(float), &work);
+    if (rc) return rc;
+    float* A = (float*)work;
+    float* tau = A + (i64)n * n;
+    float* lw = tau + n;
+    k_soap_transpose<float, float><<<Blocks((i64)n * n), 256>>>(n, n, a, A);   // row-major a, column-major A
+    if (cusolverDnSgeqrf(gSolver, n, n, A, n, tau, lw, lwork, gSolverInfo) != CUSOLVER_STATUS_SUCCESS) return -7;
+    if ((rc = SolverInfo()) != 0) return rc < 0 ? rc : -100 - rc;
+    if (cusolverDnSorgqr(gSolver, n, n, n, A, n, tau, lw, lwork, gSolverInfo) != CUSOLVER_STATUS_SUCCESS) return -8;
+    if ((rc = SolverInfo()) != 0) return rc < 0 ? rc : -100 - rc;
+    k_soap_transpose<float, float><<<Blocks((i64)n * n), 256>>>(n, n, A, q);   // column-major Q, row-major q
+    return Status();
+}
+
+// a = V diag(values) Vᵀ for a symmetric n × n (only its row-major upper triangle
+// is read): vectors' column j the eigenvector of values[j], descending. In f32
+// (syevd); in f64 when that does not converge.
+AMQT_EXPORT int amqt_eigh(int n, const float* a, float* vectors, float* values) { AMQL_BIND_DEVICE();
+    if (n <= 0) return 0;
+    void* work;
+    int rc = SolverWork(16, &work);
+    if (rc) return rc;
+    int lwork = 0;
+    if (cusolverDnSsyevd_bufferSize(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, vectors, n, values, &lwork)
+        != CUSOLVER_STATUS_SUCCESS) return -5;
+    rc = SolverWork(((size_t)n * n + n + lwork) * sizeof(float), &work);
+    if (rc) return rc;
+    float* A = (float*)work;
+    float* w = A + (i64)n * n;
+    float* lw = w + n;
+    // Row-major a read as column-major is aᵀ: its lower triangle is a's upper one.
+    if (cudaMemcpy(A, a, (size_t)n * n * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) return Status() ? Status() : -9;
+    if (cusolverDnSsyevd(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, A, n, w, lw, lwork, gSolverInfo)
+        != CUSOLVER_STATUS_SUCCESS) return -7;
+    rc = SolverInfo();
+    if (rc < 0) return rc;
+    if (rc == 0) {
+        k_soap_eig_out<float><<<Blocks((i64)n * n), 256>>>(n, A, w, vectors, values);
+        return Status();
+    }
+    // Not converged in f32: again in f64.
+    if (cusolverDnDsyevd_bufferSize(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, (double*)nullptr, n,
+            (double*)nullptr, &lwork) != CUSOLVER_STATUS_SUCCESS) return -10;
+    rc = SolverWork(((size_t)n * n + n + lwork) * sizeof(double), &work);
+    if (rc) return rc;
+    double* D = (double*)work;
+    double* dw = D + (i64)n * n;
+    double* dl = dw + n;
+    k_soap_transpose<float, double><<<Blocks((i64)n * n), 256>>>(n, n, a, D);   // the same triangle, widened
+    if (cusolverDnDsyevd(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, D, n, dw, dl, lwork, gSolverInfo)
+        != CUSOLVER_STATUS_SUCCESS) return -11;
+    if ((rc = SolverInfo()) != 0) return rc < 0 ? rc : -100 - rc;
+    k_soap_eig_out<double><<<Blocks((i64)n * n), 256>>>(n, D, dw, vectors, values);
+    return Status();
+}
+
+__global__ void k_div_sqrt(i64 n, float eps, const float* x, const float* v, float* y) {
+    GRID_STRIDE(i, n) y[i] = x[i] / (sqrtf(v[i]) + eps);
+}
+
+// y = x / (√v + eps), elementwise (y may be x).
+AMQT_EXPORT int amqt_div_sqrt(i64 n, float eps, const float* x, const float* v, float* y) { AMQL_BIND_DEVICE();
+    k_div_sqrt<<<Blocks(n), 256>>>(n, eps, x, v, y);
+    return Status();
+}

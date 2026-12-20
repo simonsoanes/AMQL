@@ -48,6 +48,7 @@ public sealed partial class TrainingSession
             NewModel = settings.Result == TrainingResult.NewModel ? settings.NewModel.Trim() : null,
         };
         TrainingRuns.WriteRemote(run, link);
+        RecordStart(settings);
 
         int generation = Begin(run, container, owns: true);
         _server = server;

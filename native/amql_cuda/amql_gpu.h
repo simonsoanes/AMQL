@@ -205,6 +205,16 @@ static inline hipsolverStatus_t amql_solver_launched(hipsolverStatus_t status)
 #define cusolverDnSpotrs(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnSpotrs(__VA_ARGS__)))
 #define cusolverDnDpotrf(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnDpotrf(__VA_ARGS__)))
 #define cusolverDnDpotrs(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnDpotrs(__VA_ARGS__)))
+// QR and the symmetric eigendecomposition of SOAP-Muon (amql_train.cu).
+#define CUSOLVER_EIG_MODE_VECTOR HIPSOLVER_EIG_MODE_VECTOR
+#define cusolverDnSgeqrf_bufferSize hipsolverDnSgeqrf_bufferSize
+#define cusolverDnSorgqr_bufferSize hipsolverDnSorgqr_bufferSize
+#define cusolverDnSsyevd_bufferSize hipsolverDnSsyevd_bufferSize
+#define cusolverDnDsyevd_bufferSize hipsolverDnDsyevd_bufferSize
+#define cusolverDnSgeqrf(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnSgeqrf(__VA_ARGS__)))
+#define cusolverDnSorgqr(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnSorgqr(__VA_ARGS__)))
+#define cusolverDnSsyevd(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnSsyevd(__VA_ARGS__)))
+#define cusolverDnDsyevd(...) ((void)hipGetLastError(), amql_solver_launched(hipsolverDnDsyevd(__VA_ARGS__)))
 
 // The batched Ex GEMM: hipBLAS takes the pointer arrays as const void*[] and
 // void*[], where cuBLAS (and the callers) have const void* const*.

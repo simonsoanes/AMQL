@@ -324,6 +324,28 @@ pauses or finishes) downloads its log, latest checkpoint and best weights (never
 stay on the server for a resume), carrying on where an interrupted fetch stopped, and points `run.json` at the
 local container of the same name, so **Make a model from this** runs here.
 
+**Classify plain data during training with another model** (the card below on-policy distillation, off unless
+ticked) turns the data files into plain data (CSV, TSV, JSON lines or JSON, any size) that a classifier or decision
+model a server already serves sorts as the run goes (`train --classify`, [classify.md](classify.md)). It takes the
+**Server** (this computer's server, a remote server Studio knows, or an address), the **Model** (listed from the
+server, those that classify or decide; it can be typed when the server cannot be reached), the **Rules file**
+(**New** and **Edit…** open the rules editor with the columns detected in the data files, **Open…**, **Save as…**;
+a summary of the classifier's input, each output with its format and whether it trains, and the number of rules
+is shown under it), and **Read ahead** (`--classify-ahead`, 4096 rows). A server's API key goes to amql-cli in the
+environment (`AMQL_CLASSIFY_API_KEY`), never on the command line. With it on, each data file is described by
+detection (format, delimiter, header, columns, rows sampled), the length is steps (epochs are turned off and the
+page says why: the number of rows the rules keep is not known until the classifier has seen them all), and it
+cannot be combined with a teacher, a run on a server or **Devices**. While the run goes, tiles show the rows read,
+kept for training, dropped and failed, rows a second, and how long the trainer waited for data.
+
+**Earlier** and **Later**, under the page title, step through the configurations kept so far
+(`training-history.json` beside `settings.json`, the newest 200): the settings each run was started with
+("started run x"), and the form as it was left changed, when the page is left or Studio closes ("edited").
+Stepping loads one into the form; a form changed since the entry it shows is kept first, so nothing is lost, and
+an old entry is never rewritten. With classification on, an entry keeps the rules file's text too; stepping to
+one whose rules differ from the file asks whether to write them back or save them under a new name. The text UI's
+Train page has the same fields (the rules file by path, with its summary) and the same stepping, under *History*.
+
 While a run goes the page shows the step, the training loss, the held-out loss, the speed and the time
 remaining, and a chart of both losses over the steps (hover for the values at a step).
 
@@ -358,6 +380,99 @@ instead (`train export <run> [--best] --bake <folder>`); the page says where it 
 list on the Server page.
 
 The Tools page still has `train` as a form with every flag.
+
+## Classify
+
+Sorts plain data (CSV, TSV, JSON lines or a JSON document, plain or gzip, of any size) with a classifier or
+decision model that a server already serves. Rules say which output each row goes to. Each output is written in
+blocks you can train on. It runs [`amql-cli classify run`](classify.md) and follows its log.
+
+**Data:**
+
+- Add one file or several (**Add…**, **Remove**, **Up**, **Down**). They are read in order as one stream.
+- Each file is detected: its format, delimiter, header, columns with their kinds and fill rate, and size. The
+  selected file's first rows are shown in a grid.
+- **Read as**, **Delimiter**, **Header** and **Record path** override detection when it guesses wrong. They are
+  kept in the rules.
+
+**Classifier:**
+
+- **Server:** this computer's server when it runs, a remote server added with **Connect to remote server**, or
+  another server by its address. A server's API key goes to amql-cli in its environment
+  (`AMQL_CLASSIFY_API_KEY`). It is never on the command line or in the output.
+- **Model:** listed from the server, kept to the models that classify (or that answer decisions, for decision
+  rules). You can also type a name.
+
+**Rules:**
+
+- **New** starts from one of these:
+  - **Sort by label:** an output for each label you name, and `other` for the rest.
+  - **Keep or drop:** rows at or above a confidence, optionally with one label, go to `keep`, marked for
+    training; the rest are dropped.
+  - **Empty.**
+- **Open…**, the recent list (**▾**), **Save** and **Save as…** work on `*.classify.json` files. The file name says
+  *changed, not saved* while the rules shown differ from the file.
+- The rules shown are kept between sessions even when unsaved. A run uses a copy, so the file changes only when
+  you save.
+
+**The rules editor** has these cards:
+
+- **Classifier:** the kind (classify, or decisions with a state and questions), the input text with
+  **Insert ▾** for the columns, the batch size and the other numbers.
+- **Rules:** before-rules, rules and otherwise, each an ordered list. A rule is conditions (all or any) on columns,
+  labels, confidence or answers, and an outcome: an output, or drop.
+- **Outputs:** name, format, whether it trains, and the record written.
+- **Blocks:** how large a block grows.
+
+Problems are listed where they are. Preview and Start wait until there are none. The Train page's classification
+card opens the same editor in a window.
+
+**Preview** classifies the first rows of the selected file (20 unless changed) and shows, for each row: the label,
+the confidence, the rule that matched, where it would go, and the record that would be written. Nothing is
+written.
+
+**Output:**
+
+- The run is named after the rules and the first file. It goes in the runs folder (`classify-runs/` in the
+  repository, else in the workspace; **Change…** moves it).
+- **Advanced** overrides the rules for this run: rows a request, requests at once, block rows, block megabytes,
+  and **Pause after (rows)**.
+- The command line is shown, with **Copy**.
+
+**Start**, **Pause**, **Resume** and **Stop** are in the header.
+
+- **While a run goes:** tiles show rows read (and how much of the data), decided (and how many by before-rules or
+  dropped), failed, rows a second, and time left. Under them are the counts by output and by label, the blocks
+  written, the latest errors, and amql-cli's own output.
+- **Pause** writes the `PAUSE` file. The run finishes the rows in flight, closes every block and exits.
+- **Stop** ends it at once after asking. What was committed is kept.
+- **Resume** continues from the last commit with the rules and data the run was started with.
+- **Closing Studio** during a run it started pauses the run.
+- **Opening the page** while a run is still being written (left going, or started in a terminal) follows it.
+- **After a finished or paused run:** **Train on <output>**, for each output marked `train`, puts that output's
+  blocks into the Train page's training data in place of what is there, and opens the Train page. Its
+  classification card is left off: the blocks are ordinary JSON lines.
+
+**Runs** lists the runs in the folder, newest first, each with its state and counts. Each has **Resume**,
+**Show** (or **Follow** for a run another process is writing), **Train on this** and **Open folder**.
+
+**Earlier** and **Later**, under the page title, step through the configurations kept so far
+(`classify-history.json` beside `settings.json`, the newest 200). An entry is kept:
+
+- when a run starts ("started run x")
+- when the page is left changed, or rules are opened or made over changed ones ("edited")
+
+An entry holds the data files, server, model, overrides and the rules' content. Stepping loads one without
+recording. A configuration changed since it was shown is kept first.
+
+The text UI's Classify page has the same settings and run, with the rules by path:
+
+- a summary of the rules and their problems, on the **Rules** tab
+- **New** with the same starting points, **Reload** for a change made by hand, and **Save**
+- the preview as a text table
+- no sample grid
+
+Rules are edited in the desktop window or by hand.
 
 ## Tools
 
@@ -423,7 +538,7 @@ tensors open in a value grid. **Run and display inference…** runs a prompt and
 ## Text UI (Linux, DGX Spark)
 
 `amql-gui` built for Linux has no WPF window, so it always opens the text UI. It has the same pages and options,
-on the same settings and project files: Home, Server, Playground, Train, Tools and Explorer, plus the Monitor and the
+on the same settings and project files: Home, Server, Playground, Train, Classify, Tools and Explorer, plus the Monitor and the
 inference Visualiser, which are windows of their own on the desktop and pages here. On Windows, `amql-gui --tui`
 (or `AMQL_STUDIO_UI=tui`) opens it in a console window of its own.
 
@@ -453,7 +568,7 @@ What changes in a terminal:
 
 | On the desktop | In the text UI |
 |---|---|
-| Navigation rail | The page list on the left, or Alt+1 … Alt+8. The server's state and Start/Stop stay in view below it. |
+| Navigation rail | The page list on the left, or Alt+1 … Alt+9. The server's state and Start/Stop stay in view below it. |
 | Forms of text boxes, check boxes and combo boxes | A list of settings: Enter changes the selected one (a prompt, a choice, a path), Space flips a switch or steps a choice, and the selected setting's help is shown underneath. |
 | Expanders (Advanced, Run settings) | Tabs (Ctrl+PgUp / Ctrl+PgDn, or click), or sections of the settings list. |
 | Folder and file dialogs | A path prompt: type or paste it (`~` is your home folder), or Browse… for the file dialog. |
@@ -495,4 +610,7 @@ On Linux `%LOCALAPPDATA%` is `~/.local/share`.
 | The cluster key | in `settings.json` encrypted with DPAPI (Windows); `~/.local/share/AMQL Studio/cluster-key`, mode 0600 (Linux) |
 | Remote servers (name, URL, their cluster partners) | `settings.json`; each API key encrypted with DPAPI (Windows) or in `remote-<id>.key`, mode 0600 (Linux) |
 | The server's model list as last started | `%LOCALAPPDATA%\AMQL Studio\server-models.json` |
+| The Classify page: data files, rules file and the rules shown, server, model, runs folder, overrides | `settings.json`, as `classify` |
+| The Classify page's history of configurations | `%LOCALAPPDATA%\AMQL Studio\classify-history.json` |
+| Rules shown on the Classify page but not saved, as a run reads them | `%LOCALAPPDATA%\AMQL Studio\classify\working.classify.json` |
 | Tool form values and run history | the open project (`%LOCALAPPDATA%\AMQL Studio\Default.amqlproj` unless you chose another) |
