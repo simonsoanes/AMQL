@@ -18,7 +18,8 @@ internal static partial class Program
     [
         "--data", "--out", "--sample-bytes", "--level", "--vocab", "--min-vocab", "--max-vocab", "--split", "--digit-group",
         "--splitter", "--hard-splitter", "--max-token-bytes", "--max-word-bytes", "--max-words", "--min-count", "--support",
-        "--stage", "--normalizer", "--reserved", "--special", "--token", "--max-embedding-share", "--train-tokens",
+        "--stage", "--normalizer", "--reserved", "--system-token", "--no-system-token", "--system-token-group",
+        "--no-system-token-group", "--system-tokens", "--token", "--max-embedding-share", "--train-tokens",
         "--epochs", "--patience", "--report-every", "--hidden", "--body-params", "--layers", "--context", "--top",
         "--points", "--max-minutes",
     ];
@@ -72,6 +73,63 @@ internal static partial class Program
             : throw new CliException($"{name} '{s}' is not a number");
     }
 
+
+    /// <summary>
+    /// The system tokens from the command line: the defaults (or only <c>core</c> with
+    /// <c>--no-default-system-tokens</c>, or the list in <c>--system-tokens file.json</c>), then groups on
+    /// and off, purposes removed, and <c>--system-token purpose=text</c> / <c>--system-token text</c>.
+    /// </summary>
+    private static List<SystemToken> TokenizerSystemTokensFrom(string[] args)
+    {
+        try
+        {
+            List<SystemToken> tokens;
+            if (OptionValue(args, "--system-tokens") is { } file)
+            {
+                if (HasOption(args, "--no-default-system-tokens") || RepeatedValues(args, "--system-token-group").Count > 0 ||
+                    RepeatedValues(args, "--no-system-token-group").Count > 0)
+                {
+                    throw new CliException("--system-tokens replaces the defaults: it does not combine with the group options");
+                }
+                tokens = SystemTokens.Load(file);
+            }
+            else
+            {
+                tokens = HasOption(args, "--no-default-system-tokens") ? SystemTokens.ForGroups([]) : SystemTokens.Defaults();
+                foreach (string g in RepeatedValues(args, "--system-token-group"))
+                {
+                    SystemTokens.SetGroup(tokens, g, on: true);
+                }
+                foreach (string g in RepeatedValues(args, "--no-system-token-group"))
+                {
+                    SystemTokens.SetGroup(tokens, g, on: false);
+                }
+            }
+            foreach (string p in RepeatedValues(args, "--no-system-token"))
+            {
+                SystemTokens.Remove(tokens, p);
+            }
+            foreach (string value in RepeatedValues(args, "--system-token"))
+            {
+                int eq = value.IndexOf('=');
+                if (eq > 0 && SystemTokens.Known(value[..eq]) is { } known)
+                {
+                    SystemTokens.Set(tokens, known.Name, TokenizerSpec.Unescape(value[(eq + 1)..]));
+                }
+                else
+                {
+                    SystemTokens.Set(tokens, null, TokenizerSpec.Unescape(value));
+                }
+            }
+            SystemTokens.Validate(tokens);
+            return tokens;
+        }
+        catch (TokenizerException e)
+        {
+            throw new CliException(e.Message);
+        }
+    }
+
     /// <summary>The settings from the command line, over the defaults.</summary>
     private static TokenizerSpec TokenizerSpecFrom(string[] args)
     {
@@ -113,9 +171,7 @@ internal static partial class Program
         spec.Stages = RepeatedValues(args, "--stage").Select(TokenizerStage.Parse).ToList();
         if (OptionValue(args, "--normalizer") is { } norm) spec.Normalizer = norm;
         spec.Reserved = Int("--reserved") ?? spec.Reserved;
-        var specials = HasOption(args, "--no-default-specials") ? new List<string>() : [.. TokenizerSpec.DefaultSpecials];
-        specials.AddRange(RepeatedValues(args, "--special").Select(TokenizerSpec.Unescape));
-        spec.Specials = specials;
+        spec.SystemTokens = TokenizerSystemTokensFrom(args);
         spec.Tokens = RepeatedValues(args, "--token").Select(TokenizerSpec.Unescape).ToList();
         spec.ChatTemplate = !HasOption(args, "--no-chat-template");
         spec.MaxEmbeddingShare = Double("--max-embedding-share") ?? spec.MaxEmbeddingShare;
@@ -426,6 +482,8 @@ internal static partial class Program
         return ExitOk;
     }
 
+    private static readonly JsonSerializerOptions TokenizerTextJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
     private static int TokenizerInspect(string[] args)
     {
         string dir = FirstPositional(args, TokenizerValueOptions) ?? throw new CliException("tokenizer inspect needs a folder with tokenizer.json");
@@ -453,6 +511,13 @@ internal static partial class Program
             var spec = TokenizerSpec.Load(specPath);
             o["level"] = TokenizerSpec.LevelName(spec.EffectiveStages()[^1].Level);
             o["generated"] = true;
+            o["system_tokens"] = new JsonArray(spec.SystemTokens.Select(t => (JsonNode)new JsonObject
+            {
+                ["purpose"] = t.Purpose,
+                ["text"] = t.Text,
+                ["id"] = tokenizer.AddedTokens.FirstOrDefault(a => a.Content == t.Text)?.Id,
+                ["special"] = t.Special,
+            }).ToArray());
         }
         // Token lengths in bytes (byte-level vocabularies: one character per byte).
         var lengths = new SortedDictionary<int, int>();
@@ -513,11 +578,19 @@ internal static partial class Program
         {
             Console.WriteLine($"split:     {s}");
         }
+        if (o["system_tokens"] is JsonArray system)
+        {
+            Console.WriteLine("system tokens:");
+            foreach (var t in system)
+            {
+                Console.WriteLine($"  {(int?)t!["id"],8}  {(string?)t["purpose"] ?? "(custom)",-20}  {JsonSerializer.Serialize((string?)t["text"], TokenizerTextJson)}");
+            }
+        }
         Console.WriteLine("lengths:   " + string.Join("  ", lengths.Select(kv => $"{kv.Key}B:{kv.Value}")));
         Console.WriteLine("longest:");
         foreach (var t in longest.OrderByDescending(t => t.Bytes).ThenBy(t => t.Id).Take(top))
         {
-            Console.WriteLine($"  {t.Id,8}  {t.Bytes,3}B  {JsonSerializer.Serialize(t.Text, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping })}");
+            Console.WriteLine($"  {t.Id,8}  {t.Bytes,3}B  {JsonSerializer.Serialize(t.Text, TokenizerTextJson)}");
         }
         if (o["data"] is JsonObject d)
         {
@@ -525,7 +598,7 @@ internal static partial class Program
             Console.WriteLine("most used:");
             foreach (var t in d["most_used"]!.AsArray())
             {
-                Console.WriteLine($"  {(int)t!["id"]!,8}  {Num((long?)t["count"]),12}  {t["text"]!.ToJsonString()}");
+                Console.WriteLine($"  {(int)t!["id"]!,8}  {Num((long?)t["count"]),12}  {JsonSerializer.Serialize((string?)t["text"], TokenizerTextJson)}");
             }
         }
         return ExitOk;

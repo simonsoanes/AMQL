@@ -71,7 +71,7 @@ public sealed class TokenizerGenerator
     public const string StateFile = "state/merges.bin";
 
     private static readonly string[] NeedsRereading =
-        ["split", "splitters", "hard_splitters", "normalizer", "specials", "tokens", "digit_group", "reserved", "no_default_specials"];
+        ["split", "splitters", "hard_splitters", "normalizer", "system_tokens", "tokens", "digit_group", "reserved"];
 
     private readonly TokenizerBuilder _b;
     private readonly TokenizerRunOptions _o;

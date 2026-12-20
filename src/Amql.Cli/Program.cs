@@ -3540,7 +3540,11 @@ internal static partial class Program
                               [--digit-group 3] [--splitter <text>]… [--hard-splitter <text>]… (\n) [--no-hard-splitters]
                               [--max-token-bytes 16] [--max-word-bytes 32] [--max-words 3] [--min-count 2]
                               [--stage level[:until[:limit]]]… (e.g. --stage characters --stage subwords:8000:8 --stage words:32000 --stage phrases:auto)
-                              [--normalizer nfc|none] [--reserved 16] [--special <text>]… [--no-default-specials] [--token <text>]…
+                              [--normalizer nfc|none] [--reserved 16] [--token <text>]…
+                              system tokens (one token each at every level; default groups core, chat, thinking, tools):
+                              [--system-token <purpose>=<text> | --system-token <text>]… [--no-system-token <purpose>]…
+                              [--system-token-group vision|audio|…]… [--no-system-token-group <group>]… [--no-default-system-tokens]
+                              [--system-tokens <file.json>]
                               [--no-chat-template] [--support 100] [--max-embedding-share 0.30] [--train-tokens N] [--epochs 1]
                               [--patience N] [--report-every 250] [--sample-bytes N]
                               model for the estimates: <container-dir>, or --hidden N with --body-params N or --layers N [--untied] [--context N]

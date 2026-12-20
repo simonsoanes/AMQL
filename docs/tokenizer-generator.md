@@ -10,7 +10,7 @@ design; their sections below are the contract for the pieces that build them.
 
 `create-model` makes an empty container with random weights and no tokenizer. Before it can be trained it
 needs one. `amql-cli tokenizer` builds a tokenizer from the training data, at any size from the smallest
-possible (bytes and special tokens) up to tokens that span several words, and can find the size by itself.
+possible (bytes and system tokens) up to tokens that span several words, and can find the size by itself.
 
 Unlike the usual practice, the tokenizer is not meant to be fixed once training starts: a tokenizer made
 here can be grown, shrunk or edited later, with the embedding re-calculated to match (the re-map, not built
@@ -27,9 +27,9 @@ expressed as which merges exist, in which order, and the split patterns.
 
 Beside it: `tokenizer_spec.json` (the settings, and the provenance: corpus counts and hash, tokens, bytes,
 the curve of `[vocab, tokens]` points, `segments_from` for a staged phrases run), `tokenizer_config.json`
-(special token names, `added_tokens_decoder`, a ChatML `chat_template` when `<|im_start|>` and `<|im_end|>`
-are present, unless `--no-chat-template`) and `generation_config.json` (`eos_token_id` = endoftext and
-im_end, `pad_token_id` = endoftext). The four files are written to temporary names and moved into place.
+(token names derived from the system tokens, below; `added_tokens_decoder`; a `chat_template` made from the
+system tokens unless `--no-chat-template`) and `generation_config.json` (`eos_token_id`, `pad_token_id`). The
+four files are written to temporary names and moved into place.
 
 `HfTokenizer` reads the files and was extended for them, without changing how existing files encode
 (`TokenizerTests` and `SpaceMarkedTokenizerTests` pass, including the Qwen3.5 golden parity):
@@ -49,19 +49,84 @@ characters and combining marks; under NFC the text comes back in NFC).
 
 | Ids | What |
 |---|---|
-| `0 … S-1` | special tokens, then user tokens, then reserved slots `<\|reserved_N\|>` |
+| `0 … S-1` | system tokens, then user tokens, then reserved slots `<\|reserved_N\|>` |
 | `S … S+255` | the 256 bytes |
 | `S+256 …` | merges, in the order they were made |
 
-The added-token block is `specials + max(reserved, user tokens)` long: user tokens take reserved slots, and
-the rest stay as `<|reserved_N|>`. With the defaults (7 specials, 16 reserved) `S` is 23 and the base vocabulary
-is 279. Specials, user tokens and reserved slots are in the BPE vocabulary and in `added_tokens`. Growing
-appends ids, truncating removes the tail, and no id moves.
+The added-token block is `system tokens + max(reserved, user tokens)` long: user tokens take reserved slots,
+and the rest stay as `<|reserved_N|>`. With the defaults (14 system tokens, 16 reserved) `S` is 30 and the
+base vocabulary is 286. System tokens, user tokens and reserved slots are in the BPE vocabulary and in
+`added_tokens`. Growing appends ids, truncating removes the tail, and no id moves. User tokens
+(`--token "text"`) are not special and are always kept whole. A one-byte token, an empty one, or a text given
+twice (among system and user tokens) is refused.
 
-Default special tokens: `<|endoftext|>` (pad; eos without a chat template), `<|im_start|>`, `<|im_end|>`
-(eos with the chat template), `<think>`, `</think>`, `<tool_call>`, `</tool_call>`. `--special` adds,
-`--no-default-specials` removes. User tokens (`--token "text"`) are not special and are always kept whole.
-A one-byte token, an empty one or a duplicate is refused.
+### System tokens
+
+A system token is one token, written exactly as given, at every level, including a tokenizer that is
+otherwise bytes or characters. It is carved out of the text before any split, never merged with anything,
+and nothing merges across it. An occurrence in the corpus counts as one token (not as its bytes) in every
+count and estimate. System tokens take the first ids, in the order given.
+
+In the spec, `system_tokens` is a list of `{"purpose": "<name>" | null, "text": "<literal>", "special": true}`.
+The purpose says what the token is for in the chat template and the generation config; null is a custom
+token with no role. A purpose or a text given twice is refused by name, and `end_of_text` must be present.
+The purposes, groups and default texts are in `Amql.Hf.TokenizerBuild.SystemTokens` (`Purposes`, `Groups`,
+`DefaultGroups`, `Defaults()`), which Studio lists rather than repeating them.
+
+| Group | On by default | Purpose | Default text |
+|---|---|---|---|
+| `core` | always | `end_of_text` | `<\|endoftext\|>` (also pad, unless `pad` is given) |
+| | no | `pad` | `<\|pad\|>` (only when given: `--system-token pad=<\|pad\|>`) |
+| `chat` | yes | `turn_start`, `turn_end` | `<\|im_start\|>`, `<\|im_end\|>` |
+| | | `role_system`, `role_developer`, `role_user`, `role_assistant`, `role_tool` | `<\|system\|>`, `<\|developer\|>`, `<\|user\|>`, `<\|assistant\|>`, `<\|tool\|>` |
+| `thinking` | yes | `think_start`, `think_end` | `<think>`, `</think>` |
+| `tools` | yes | `tool_call_start`, `tool_call_end`, `tool_response_start`, `tool_response_end` | `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>` |
+| `vision` | no | `image_start`, `image`, `image_end` | `<\|image_start\|>`, `<\|image\|>`, `<\|image_end\|>` |
+| `audio` | no | `audio_start`, `audio`, `audio_end` | `<\|audio_start\|>`, `<\|audio\|>`, `<\|audio_end\|>` |
+
+How the defaults line up with what AMQL does today (checked in `src/Amql.Cli/ChatTemplate.cs`,
+`ChatDialect.cs`, `CallShape.cs` and `src/Amql.Server/ReplyParser.cs`):
+
+- Thinking: the server's reply parser reads reasoning between the literal `<think>` and `</think>`, so those
+  are the defaults. Another text renders, but the server would not split the reasoning off.
+- Tool calls and results: the server learns how a template writes calls and results by rendering probes
+  (`ChatDialect`, `CallShape`), so the texts are free; the defaults are the common ones. The generated
+  template passes that probe (tested: tools, calls and results are found, reasoning is marked by `<think>`).
+- Roles: `ChatTemplate.Apply` accepts `system`, `user`, `assistant` and `tool`; the server maps `developer`
+  to `system` before the template. The template does write a `developer` turn when given one (in training
+  data rendered by the template), so the role has a token by default.
+- Images and audio: the runtime places embeddings by token id (`image_token_id`, `boi_token_id`,
+  `eoi_token_id`, `audio_token_id` in the model config), not by text, so the texts are free. They are off by
+  default because an empty model has no tower; a reserved slot takes them later without moving an id.
+  Without them the template renders no image or audio part, so a probe finds no image support.
+
+Options (`generate`, `estimate`): `--system-token <purpose>=<text>` sets a purpose's text (a known purpose
+not in the list goes in at its place in the table's order); `--system-token <text>` (no known purpose before
+`=`) adds a custom one at the end. `--no-system-token <purpose>` removes one. `--system-token-group <name>` and
+`--no-system-token-group <name>` turn a group on or off (`core` cannot be off). `--no-default-system-tokens`
+leaves only `core`. `--system-tokens <file.json>` replaces the defaults with a list in the spec's form (a
+list, or an object with `system_tokens`); the group options do not combine with it. Texts take the escapes
+`\n`, `\t`, `\r`, `\\`, `\uXXXX`. `tokenizer inspect` lists the system tokens with purpose, text and id.
+
+What is derived from the purposes, not from fixed texts:
+
+- `generation_config.json`: `eos_token_id` is `end_of_text` and `turn_end` (when present);
+  `pad_token_id` is `pad`, or `end_of_text`.
+- `tokenizer_config.json`: `eos_token` is `turn_end` when there is a chat template, else `end_of_text`;
+  `pad_token` as above; `bos_token` null; `additional_special_tokens` is every other special system token.
+- `chat_template` (written when `turn_start` and `turn_end` exist, unless `--no-chat-template`): a turn is
+  `turn_start`, the role's token (or the role's name as text when that role has no token), a newline, the
+  content, `turn_end` and a newline. Tools are listed in the first system turn with an instruction to
+  write calls as `{"name": …, "arguments": …}` JSON between the tool-call tokens. An assistant turn writes
+  its reasoning between the thinking tokens, then the content, then its calls. A `tool` message is a turn of
+  the tool role with the result between the tool-response tokens. Image and audio parts are written as
+  start, placeholder, end. The generation prompt opens the assistant turn and then, with thinking tokens,
+  opens reasoning (`<think>\n`), or with `enable_thinking` false writes an empty block
+  (`<think>\n\n</think>\n\n`), as the Qwen-style templates the server already reads do.
+
+The template renders with the repository's Jinja engine (tested with a system, developer, user, assistant
+with reasoning, tool call and tool response conversation; each system token is one id at `bytes` and at
+`words`).
 
 ### Levels
 
@@ -69,7 +134,7 @@ A level is a rule on which merges are allowed. All five are built.
 
 | Level | Name | A merge is allowed when the new token … |
 |---|---|---|
-| 0 | `bytes` | never (256 bytes + specials: the minimum tokenizer) |
+| 0 | `bytes` | never (256 bytes + system tokens: the minimum tokenizer) |
 | 1 | `characters` | lies inside one Unicode scalar's UTF-8 bytes |
 | 2 | `subwords` | lies inside one piece of the split, and is at most `max_token_bytes` long |
 | 3 | `words` | as 2, with the limit `max_word_bytes` |
@@ -118,7 +183,8 @@ At the phrases level only stage 1 is written. With no stage at all the pattern i
 | `stages` | none | a schedule run in order: `--stage level[:until[:limit]]`, e.g. `--stage characters --stage subwords:8000:8 --stage words:32000 --stage phrases:auto`. `until` is a size or `auto`; `limit` is the level's length limit (`max_words` for phrases). The last stage runs to `vocab`. |
 | `normalizer` | `nfc` | or `none` (binary data) |
 | `reserved` | 16 | reserved slots |
-| `specials`, `tokens`, `chat_template` | see above | |
+| `system_tokens` | `core`, `chat`, `thinking`, `tools` groups | see System tokens |
+| `tokens`, `chat_template` | none, true | user tokens; whether to write the chat template |
 | `ban` | none | token texts never made |
 | `support`, `max_embedding_share`, `train_tokens`, `epochs`, `patience` | 0 (= 100), 0.30, corpus, 1, max(256, 2% of V) | the sweet spot, below |
 | `report_every` | 250 | merges between `point` events |
@@ -137,7 +203,8 @@ after a run of hard splitters (so no hard splitter run is split); a chunk with n
 evenly through each file, each starting after a line break. The corpus hash is the first 16 hex digits of a
 SHA-256 over the documents read; `--resume` refuses a changed corpus unless `--force`.
 
-Added tokens (specials, user tokens) found in the text are carved out first and never merged into.
+Added tokens (system tokens, user tokens, reserved slots) found in the text are carved out first, never merged
+into, and counted as one token each.
 
 ## The sweet spot
 
@@ -170,63 +237,65 @@ f32 AdamW training memory (`16 · P`).
 
 ### Measured: `docs/`
 
-67 Markdown files, 1,576,237 bytes, 402,520 pieces of the modern split, 19,903 distinct. Base vocabulary 279.
-The model is a `create-model` container: hidden 512, 8 layers, 8 heads, 2 KV heads, head dim 64,
-intermediate 1536, tied; `P_body` read from its graph is 24,125,952. Times are for the merging on this
-machine (the whole command adds about 0.4 s of start-up and reading).
+67 Markdown files, 1,613,355 bytes, 411,669 pieces of the modern split, 20,401 distinct, 74 system-token
+occurrences. Default system tokens, so the base vocabulary is 286. The model is a `create-model` container:
+hidden 512, 8 layers, 8 heads, 2 KV heads, head dim 64, intermediate 1536, tied; `P_body` read from its graph
+is 24,125,952. Times are for the merging on this machine (the whole command adds about 0.4 s of start-up and
+reading).
 
 Words level, `--support 1` so that only the cost bounds it, run to the end of the data:
 
 | Vocab | Bytes/token | Tokens | C / C(bytes) | Params | Embedding share |
 |---:|---:|---:|---:|---:|---:|
-| 279 | 1.000 | 1,575,579 | 1.000 | 24,268,800 | 0.6% |
-| 2,279 | 2.875 | 548,321 | 0.363 | 25,292,800 | 4.6% |
-| 4,279 | 3.261 | 483,363 | 0.333 | 26,316,800 | 8.3% |
-| 6,279 | 3.463 | 455,207 | 0.325 | 27,340,800 | 11.8% |
-| **6,964** | **3.512** | 448,790 | **0.325** | 27,691,520 | 12.9% |
-| 8,279 | 3.588 | 439,313 | 0.326 | 28,364,800 | 14.9% |
-| 12,279 | 3.730 | 422,579 | 0.336 | 30,412,800 | 20.7% |
-| 16,859 | 3.820 | 412,576 | 0.353 | 32,757,760 | 26.4% |
+| 286 | 1.000 | 1,612,662 | 1.000 | 24,272,384 | 0.6% |
+| 2,286 | 2.870 | 562,144 | 0.363 | 25,296,384 | 4.6% |
+| 4,286 | 3.256 | 495,541 | 0.333 | 26,320,384 | 8.3% |
+| 6,286 | 3.458 | 466,488 | 0.326 | 27,344,384 | 11.8% |
+| **7,098** | **3.516** | 458,827 | **0.325** | 27,760,128 | 13.1% |
+| 8,286 | 3.584 | 450,105 | 0.326 | 28,368,384 | 15.0% |
+| 12,286 | 3.727 | 432,893 | 0.336 | 30,416,384 | 20.7% |
+| 17,195 | 3.823 | 421,994 | 0.355 | 32,929,792 | 26.7% |
 
-At 16,859 no pair occurs twice (`exhausted`, 0.2 s). Subwords (16 bytes) gives almost the same curve
-(exhausted at 16,753). Characters ends at 361, after 82 merges inside multi-byte characters.
+At 17,195 no pair occurs twice (`exhausted`, 0.2 s). Subwords (16 bytes) gives almost the same curve
+(exhausted at 17,076). Characters ends at 374, after 88 merges inside multi-byte characters.
 
 Phrases level, `--support 1`, to 32,000:
 
 | Vocab | Bytes/token | Tokens | C / C(bytes) | Params | Embedding share |
 |---:|---:|---:|---:|---:|---:|
-| 4,279 | 3.624 | 434,977 | 0.299 | 26,316,800 | 8.3% |
-| 8,279 | 4.226 | 373,029 | 0.277 | 28,364,800 | 14.9% |
-| 12,279 | 4.593 | 343,149 | 0.273 | 30,412,800 | 20.7% |
-| **12,690** | **4.627** | 340,683 | **0.273** | 30,623,232 | 21.2% |
-| 16,279 | 4.860 | 324,313 | 0.275 | 32,460,800 | 25.7% |
-| 24,279 | 5.262 | 299,554 | 0.286 | 36,556,800 | 34.0% |
-| 32,000 | 5.548 | 284,112 | 0.301 | 40,509,952 | 40.4% |
+| 4,286 | 3.617 | 446,071 | 0.300 | 26,320,384 | 8.3% |
+| 8,286 | 4.217 | 382,541 | 0.277 | 28,368,384 | 15.0% |
+| **11,410** | **4.516** | 357,241 | **0.274** | 29,967,872 | 19.5% |
+| 12,286 | 4.584 | 351,987 | 0.274 | 30,416,384 | 20.7% |
+| 16,286 | 4.850 | 332,669 | 0.276 | 32,464,384 | 25.7% |
+| 24,286 | 5.253 | 307,131 | 0.287 | 36,560,384 | 34.0% |
+| 32,000 | 5.531 | 291,704 | 0.302 | 40,509,952 | 40.4% |
 
-2.5 to 3.1 s. Phrases lower the cost minimum by 16% against words (0.273 against 0.325) at about twice the
-vocabulary.
+2.7 to 3.3 s. The cost is flat between about 11,000 and 13,000 (0.274 to three places); the sweet spot is
+where the patience rule stopped. Phrases lower the cost minimum by 16% against words (0.274 against 0.325)
+at about 1.6 times the vocabulary.
 
 The sweet spot as the settings change (all on `docs/`):
 
 | Settings | V* | Bound by | Bytes/token |
 |---|---:|---|---:|
-| words, defaults (support 100, 1 epoch) | 1,594 | support | 2.630 |
-| words, `--epochs 10` | 6,531 | support | |
-| words, `--support 1` | 6,964 | cost | 3.512 |
-| phrases, defaults | 1,764 | support | |
-| phrases, `--support 1` | 12,690 | cost | 4.627 |
-| words, `--support 1`, `--hidden 2048 --layers 24` | 16,859 | cost (data exhausted first) | 3.820 |
+| words, defaults (support 100, 1 epoch) | 1,633 | support | 2.639 |
+| words, `--epochs 10` | 6,639 | support | |
+| words, `--support 1` | 7,098 | cost | 3.516 |
+| phrases, defaults | 1,796 | support | |
+| phrases, `--support 1` | 11,410 | cost | 4.516 |
+| words, `--support 1`, `--hidden 2048 --layers 24` | 17,195 | cost (data exhausted first) | 3.823 |
 
 At 1.6 MB the corpus, not the model, sets the size: with the default support of 100 a token has to occur
 100 times in one epoch. A larger model moves the cost minimum out (`V·h` is a smaller part of `A_body`), so
 on this data the 24-layer, 2048-wide model would take every merge there is.
 
 A staged run, `generate` with `--support 1 --stage words:4000 --stage phrases`: words to 4,000, then
-phrases to the sweet spot at 13,015 (cost), 4.773 bytes per token, 30,789,632 parameters, 3.3 s. The run
-folder: a 58-line log and a 407,572-byte `state/merges.bin`.
+phrases to the sweet spot at 13,319 (cost), 4.782 bytes per token, 30,945,280 parameters, 4.7 s. The run
+folder: a 60-line log and a 417,076-byte `state/merges.bin`.
 
 A larger corpus, this repository's `src/` concatenated (11,472,799 bytes, 58,962 distinct pieces), to
-32,000: words 4.255 bytes per token in 1.0 s of merging; phrases 6.053 bytes per token in 17.1 s.
+32,000: words 4.255 bytes per token in 0.9 s of merging; phrases 6.053 bytes per token in 15.5 s.
 
 ## The run folder: log and control
 
@@ -288,8 +357,8 @@ answered with a `control` event; `"seq"` is echoed. A field left out changes not
 | `snapshot` | `true`: write the tokenizer files for the current size now and carry on |
 
 Refused with the reason "changing it needs the corpus read again: start again, or use tokenizer adapt":
-`split`, `splitters`, `hard_splitters`, `normalizer`, `specials`, `tokens`, `digit_group`, `reserved`,
-`no_default_specials`. Any other field is refused as unknown. A `pin` is refused when its text would cross
+`split`, `splitters`, `hard_splitters`, `normalizer`, `system_tokens`, `tokens`, `digit_group`, `reserved`.
+Any other field is refused as unknown. A `pin` is refused when its text would cross
 pieces of the split below the phrases level, would cross a hard splitter or an added token, is banned, or
 cannot be reached by left-to-right merging; several reasons for one field are joined with `; `.
 
@@ -342,12 +411,13 @@ amql-cli train containers/new --data corpus.txt --out runs/new-pre --epochs 1
 | Type | What |
 |---|---|
 | `TokenizerSpec`, `TokenizerStage`, `TokenizerLevel` | the settings; `Load`, `Save`, `ToJson`, `FromJson`, `Validate`, `EffectiveStages` |
+| `SystemToken`, `SystemTokenPurpose`, `SystemTokens` | system tokens: the record, the known purposes and groups, `Defaults()`, `ForGroups`, `Set`, `Remove`, `SetGroup`, `Validate`, `Load` |
 | `TokenizerGenerator` | `Run(spec, data, sampleBytes, options)`, `Run(builder, options)`, `ApplyControl(json)`, `ReadState(path)` |
 | `TokenizerRunOptions`, `TokenizerRunResult` | run folder, resume, model, event callback, cancellation; the result |
 | `TokenizerBuilder` | `Open(spec, data, …)`, `FromTokenizer(dir, data, …)` (continue from a generated tokenizer's merges), `Write(dir, vocab)` |
 | `BpeTrainer` | `Step`, `Truncate`, `Pin`, `Ban`, `Replay`, `Restore`, `Encode`, per-token text and bytes |
 | `TokenizerEstimator`, `TokenizerModelFacts`, `SweetSpot` | the cost model; `TokenizerModelFacts.FromContainer(dir)` and `FromNumbers` |
-| `TokenizerLayout`, `TokenizerFiles` | the id layout; writing and reading the four files |
+| `TokenizerLayout`, `TokenizerFiles` | the id layout; writing and reading the four files; `ChatTemplate(systemTokens)` |
 | `TokenizerCorpus`, `CorpusCounts`, `BpeUnits` | reading and counting |
 | `TokenizerDiff` | two `tokenizer.json` files matched by token bytes (added tokens by text): kept (old id, new id), added, removed, moved |
 
@@ -430,7 +500,7 @@ A page of its own in the rail (after Train), with the same page in the text UI. 
 
 **Settings** up front: level (a five-step selector from Bytes to Phrases with a line saying what each
 allows), size (Find the sweet spot / a number), split (Modern, Whitespace, None, Custom regex), extra
-splitters, special and user tokens. Under **Advanced**: every other setting above, stages (a small table),
+splitters, system tokens (groups and purposes, listed from `SystemTokens`) and user tokens. Under **Advanced**: every other setting above, stages (a small table),
 and the command line the page will run.
 
 **Estimate** runs `tokenizer estimate --sample-bytes` and draws the curve before anything is started.
@@ -468,6 +538,14 @@ No test needs a GPU or a real model; containers are tiny `create-model` ones on 
   refusals and `stop here` / `stop best` / `auto`; the log's contract fields; the sweet spot against a
   brute-force evaluation of `C`, and bound by support and by share; `TokenizerDiff` after growth and after
   a ban.
+- System tokens (built; `tests/Amql.Tests/SystemTokenTests.cs`, 12 tests): each is one id at `bytes`,
+  `characters`, `words` and `phrases` wherever it appears, against letters and inside words that would
+  otherwise merge; the corpus counts an occurrence as one token; ids first and in order, the same at `bytes`
+  and `words`; overriding a text, a custom token, groups on and off, removing a purpose, `pad`; the file form;
+  duplicates and a missing `end_of_text` refused; the chat template rendered by the repository's Jinja with
+  system, developer, user, assistant with reasoning, tool call and tool response, each system token one id at
+  `bytes` and `words`, and the server's template probe finding tools, calls, results and `<think>`; role names
+  as text without role tokens.
 - Re-map (not built): kept rows identical, new rows equal the stated initialisation, graph/index/config
   consistent and the container opens and runs; logits for text that uses no new token are unchanged after
   a grow; `--restore`; each refusal; `create-model --tokenizer`.

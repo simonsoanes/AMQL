@@ -59,9 +59,9 @@ public sealed class TokenizerLayout
             }
             added.Add(new TokenizerAddedEntry(added.Count, content, special));
         }
-        foreach (var s in spec.Specials)
+        foreach (var s in spec.SystemTokens)
         {
-            Add(s, true);
+            Add(s.Text, s.Special);
         }
         int slots = Math.Max(spec.Reserved, spec.Tokens.Count);
         foreach (var t in spec.Tokens)
@@ -88,11 +88,88 @@ public sealed record GeneratedTokenizer(
 /// <summary>Writes and reads the files of a generated tokenizer.</summary>
 public static class TokenizerFiles
 {
-    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
-    private const string ChatMlTemplate =
-        "{%- for message in messages %}{{- '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n' }}{%- endfor %}" +
-        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}";
+    /// <summary>
+    /// The default chat template, built from the system tokens' purposes; null without both
+    /// <c>turn_start</c> and <c>turn_end</c>. A turn is turn_start, the role (its token, or its name as
+    /// text when that role has no token), a newline, the content, turn_end and a newline. Tools go in the
+    /// first system turn; calls are <c>{"name", "arguments"}</c> JSON between the tool-call tokens; a tool's
+    /// result is a <c>tool</c> turn between the tool-response tokens; reasoning is written between the
+    /// thinking tokens. The generation prompt opens the assistant turn and, with thinking tokens, opens
+    /// reasoning, or with <c>enable_thinking</c> false writes an empty reasoning block.
+    /// </summary>
+    public static string? ChatTemplate(IReadOnlyList<SystemToken> tokens)
+    {
+        string? Text(string purpose) => SystemTokens.TextOf(tokens, purpose);
+        if (Text(SystemTokens.TurnStart) is not { } ts || Text(SystemTokens.TurnEnd) is not { } te)
+        {
+            return null;
+        }
+        static string Lit(string s) => "'" + s.Replace("\\", "\\\\").Replace("'", "\\'").Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t") + "'";
+        string Role(string name, string purpose) => $"{Lit(name)}: {Lit(Text(purpose) ?? name)}";
+        string roles = "{" + string.Join(", ",
+            Role("system", SystemTokens.RoleSystem), Role("developer", SystemTokens.RoleDeveloper), Role("user", SystemTokens.RoleUser),
+            Role("assistant", SystemTokens.RoleAssistant), Role("tool", SystemTokens.RoleTool)) + "}";
+        string thinkOpen = Text(SystemTokens.ThinkStart) ?? "<think>", thinkClose = Text(SystemTokens.ThinkEnd) ?? "</think>";
+        bool thinking = Text(SystemTokens.ThinkStart) is not null && Text(SystemTokens.ThinkEnd) is not null;
+        string callOpen = Text(SystemTokens.ToolCallStart) ?? "<tool_call>", callClose = Text(SystemTokens.ToolCallEnd) ?? "</tool_call>";
+        string resultOpen = Text(SystemTokens.ToolResponseStart) ?? "<tool_response>", resultClose = Text(SystemTokens.ToolResponseEnd) ?? "</tool_response>";
+        // Images and audio only with their tokens: without them the template renders none, so a probe
+        // of the template finds no image or audio support.
+        string? image = Text(SystemTokens.Image) is { } img ? string.Concat(Text(SystemTokens.ImageStart) ?? "", img, Text(SystemTokens.ImageEnd) ?? "") : null;
+        string? audio = Text(SystemTokens.Audio) is { } aud ? string.Concat(Text(SystemTokens.AudioStart) ?? "", aud, Text(SystemTokens.AudioEnd) ?? "") : null;
+        string TS = Lit(ts), TE = Lit(te);
+        var sb = new StringBuilder();
+        sb.Append("{%- set roles = ").Append(roles).Append(" %}");
+        sb.Append("{%- macro content(c) %}{%- if c is string %}{{- c }}{%- elif c %}{%- for p in c %}")
+          .Append("{%- if p.type == 'text' %}{{- p.text }}");
+        if (image is not null)
+        {
+            sb.Append("{%- elif p.type == 'image' %}{{- ").Append(Lit(image)).Append(" }}");
+        }
+        if (audio is not null)
+        {
+            sb.Append("{%- elif p.type == 'audio' %}{{- ").Append(Lit(audio)).Append(" }}");
+        }
+        sb.Append("{%- endif %}{%- endfor %}{%- endif %}{%- endmacro %}");
+        // Tools, in the first system turn.
+        sb.Append("{%- if tools %}{{- ").Append(TS).Append(" + roles['system'] + '\\n' }}")
+          .Append("{%- if messages[0].role == 'system' %}{{- content(messages[0].content) + '\\n\\n' }}{%- endif %}")
+          .Append("{{- '# Tools\\n\\nYou may call one or more functions. Their signatures:\\n<tools>' }}")
+          .Append("{%- for tool in tools %}{{- '\\n' + (tool | tojson) }}{%- endfor %}")
+          .Append("{{- '\\n</tools>\\n\\nTo call a function, write its name and arguments as JSON between ' + ")
+          .Append(Lit(callOpen)).Append(" + ' and ' + ").Append(Lit(callClose)).Append(" + ':\\n' + ").Append(Lit(callOpen))
+          .Append(" + '\\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\\n' + ").Append(Lit(callClose)).Append(" + ")
+          .Append(TE).Append(" + '\\n' }}")
+          .Append("{%- elif messages[0].role == 'system' %}{{- ").Append(TS).Append(" + roles['system'] + '\\n' + content(messages[0].content) + ")
+          .Append(TE).Append(" + '\\n' }}{%- endif %}");
+        sb.Append("{%- for message in messages %}");
+        sb.Append("{%- if message.role == 'system' and loop.first %}");
+        sb.Append("{%- elif message.role == 'assistant' %}{{- ").Append(TS).Append(" + roles['assistant'] + '\\n' }}");
+        sb.Append("{%- set reasoning = message.reasoning_content if message.reasoning_content is defined and message.reasoning_content is string else '' %}");
+        sb.Append("{%- if reasoning %}{{- ").Append(Lit(thinkOpen)).Append(" + '\\n' + reasoning.strip() + '\\n' + ").Append(Lit(thinkClose)).Append(" + '\\n\\n' }}{%- endif %}");
+        sb.Append("{{- content(message.content) }}");
+        sb.Append("{%- if message.tool_calls %}{%- for call in message.tool_calls %}")
+          .Append("{%- if not loop.first or message.content %}{{- '\\n' }}{%- endif %}")
+          .Append("{%- set f = call.function if call.function is defined else call %}")
+          .Append("{{- ").Append(Lit(callOpen)).Append(" + '\\n{\"name\": ' + (f.name | tojson) + ', \"arguments\": ' + (f.arguments if f.arguments is string else (f.arguments | tojson)) + '}\\n' + ")
+          .Append(Lit(callClose)).Append(" }}{%- endfor %}{%- endif %}");
+        sb.Append("{{- ").Append(TE).Append(" + '\\n' }}");
+        sb.Append("{%- elif message.role == 'tool' %}{{- ").Append(TS).Append(" + roles['tool'] + '\\n' + ").Append(Lit(resultOpen))
+          .Append(" + '\\n' + content(message.content) + '\\n' + ").Append(Lit(resultClose)).Append(" + ").Append(TE).Append(" + '\\n' }}");
+        sb.Append("{%- else %}{{- ").Append(TS).Append(" + roles.get(message.role, message.role) + '\\n' + content(message.content) + ")
+          .Append(TE).Append(" + '\\n' }}{%- endif %}");
+        sb.Append("{%- endfor %}");
+        sb.Append("{%- if add_generation_prompt %}{{- ").Append(TS).Append(" + roles['assistant'] + '\\n' }}");
+        if (thinking)
+        {
+            sb.Append("{%- if enable_thinking is defined and enable_thinking is false %}{{- ").Append(Lit(thinkOpen + "\n\n" + thinkClose + "\n\n"))
+              .Append(" }}{%- else %}{{- ").Append(Lit(thinkOpen + "\n")).Append(" }}{%- endif %}");
+        }
+        sb.Append("{%- endif %}");
+        return sb.ToString();
+    }
 
     /// <summary>The pre-tokenizer of a level: the hard split, then (below phrases) the extra splitters
     /// and the soft split, then the byte-level mapping. A split that would leave none keeps every run whole.</summary>
@@ -225,9 +302,15 @@ public static class TokenizerFiles
         }
         Put("tokenizer.json", TokenizerJson(spec, layout, merges, phrases));
 
-        int? eos = layout.IdOf("<|endoftext|>") ?? layout.Added.FirstOrDefault(a => a.Special)?.Id;
-        int? imEnd = layout.IdOf("<|im_end|>");
-        bool chat = spec.ChatTemplate && layout.IdOf("<|im_start|>") is not null && imEnd is not null;
+        // Everything below comes from the purposes, not from fixed texts.
+        string? endText = SystemTokens.TextOf(spec.SystemTokens, SystemTokens.EndOfText);
+        string? turnEndText = SystemTokens.TextOf(spec.SystemTokens, SystemTokens.TurnEnd);
+        string? padText = SystemTokens.TextOf(spec.SystemTokens, SystemTokens.Pad) ?? endText;
+        int? eos = endText is null ? null : layout.IdOf(endText);
+        int? turnEnd = turnEndText is null ? null : layout.IdOf(turnEndText);
+        int? pad = padText is null ? null : layout.IdOf(padText);
+        string? template = spec.ChatTemplate ? ChatTemplate(spec.SystemTokens) : null;
+        bool chat = template is not null;
         var decoder = new JsonObject();
         foreach (var a in layout.Added)
         {
@@ -241,7 +324,7 @@ public static class TokenizerFiles
                 ["special"] = a.Special,
             };
         }
-        string? eosText = eos is { } e ? layout.Added[e].Content : null;
+        string? eosName = chat ? turnEndText : endText;
         var config = new JsonObject
         {
             ["tokenizer_class"] = "PreTrainedTokenizerFast",
@@ -249,26 +332,28 @@ public static class TokenizerFiles
             ["add_eos_token"] = false,
             ["add_prefix_space"] = false,
             ["bos_token"] = null,
-            ["eos_token"] = chat ? "<|im_end|>" : eosText,
-            ["pad_token"] = eosText,
+            ["eos_token"] = eosName,
+            ["pad_token"] = padText,
             ["unk_token"] = null,
+            ["additional_special_tokens"] = new JsonArray(spec.SystemTokens
+                .Where(t => t.Special && t.Text != eosName && t.Text != padText).Select(t => (JsonNode)t.Text).ToArray()),
             ["clean_up_tokenization_spaces"] = false,
             ["model_max_length"] = contextLength ?? 131072,
             ["added_tokens_decoder"] = decoder,
         };
         if (chat)
         {
-            config["chat_template"] = ChatMlTemplate;
+            config["chat_template"] = template;
         }
         Put("tokenizer_config.json", config);
 
         var eosIds = new JsonArray();
         if (eos is { } eosId) eosIds.Add(eosId);
-        if (chat && imEnd is { } im && im != eos) eosIds.Add(im);
+        if (turnEnd is { } te && te != eos) eosIds.Add(te);
         Put("generation_config.json", new JsonObject
         {
             ["eos_token_id"] = eosIds.Count == 1 ? eosIds[0]!.DeepClone() : eosIds,
-            ["pad_token_id"] = eos,
+            ["pad_token_id"] = pad,
         });
 
         var saved = spec.Clone();

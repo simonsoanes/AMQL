@@ -230,25 +230,28 @@ public sealed class TokenizerGeneratorTests : IDisposable
         var root = JsonNode.Parse(File.ReadAllText(Path.Combine(run, "tokenizer.json")))!.AsObject();
         var vocab = root["model"]!["vocab"]!.AsObject();
         var added = root["added_tokens"]!.AsArray();
-        Assert.Equal(7 + 16, added.Count);
-        for (int i = 0; i < TokenizerSpec.DefaultSpecials.Count; i++)
+        var system = SystemTokens.Defaults();
+        int s = system.Count + 16, baseVocab = s + 256;
+        Assert.Equal(14, system.Count);
+        Assert.Equal(s, added.Count);
+        for (int i = 0; i < system.Count; i++)
         {
-            Assert.Equal(TokenizerSpec.DefaultSpecials[i], (string)added[i]!["content"]!);
-            Assert.Equal(i, (int)vocab[TokenizerSpec.DefaultSpecials[i]]!);
+            Assert.Equal(system[i].Text, (string)added[i]!["content"]!);
+            Assert.Equal(i, (int)vocab[system[i].Text]!);
             Assert.True((bool)added[i]!["special"]!);
         }
-        Assert.Equal("<user-token>", (string)added[7]!["content"]!);
-        Assert.False((bool)added[7]!["special"]!);
-        Assert.Equal("<|reserved_1|>", (string)added[8]!["content"]!);
+        Assert.Equal("<user-token>", (string)added[system.Count]!["content"]!);
+        Assert.False((bool)added[system.Count]!["special"]!);
+        Assert.Equal("<|reserved_1|>", (string)added[system.Count + 1]!["content"]!);
         for (int b = 0; b < 256; b++)
         {
-            Assert.Equal(23 + b, (int)vocab[ByteLevel.CharFor((byte)b).ToString()]!);
+            Assert.Equal(s + b, (int)vocab[ByteLevel.CharFor((byte)b).ToString()]!);
         }
         Assert.Equal(400, vocab.Count);
         var merges = root["model"]!["merges"]!.AsArray();
-        Assert.Equal(400 - 279, merges.Count);
+        Assert.Equal(400 - baseVocab, merges.Count);
         string first = (string)merges[0]!;
-        Assert.Equal(279, (int)vocab[first.Replace(" ", "")]!);
+        Assert.Equal(baseVocab, (int)vocab[first.Replace(" ", "")]!);
 
         var config = JsonNode.Parse(File.ReadAllText(Path.Combine(run, "tokenizer_config.json")))!;
         Assert.Contains("<|im_start|>", (string)config["chat_template"]!);
@@ -258,13 +261,13 @@ public sealed class TokenizerGeneratorTests : IDisposable
 
         var tokenizer = Load(run);
         Assert.Equal([0], tokenizer.EncodeToIds("<|endoftext|>"));
-        Assert.Equal([7], tokenizer.EncodeToIds("<user-token>"));
+        Assert.Equal([system.Count], tokenizer.EncodeToIds("<user-token>"));
         Assert.Equal("<|im_end|>", tokenizer.DecodeText([2], skipSpecialTokens: false));
 
         // Read back: the same merges and layout.
         var back = TokenizerFiles.Read(run);
         Assert.Equal(merges.Count, back.Merges.Count);
-        Assert.Equal(279, back.Layout.BaseVocab);
+        Assert.Equal(baseVocab, back.Layout.BaseVocab);
     }
 
     [Theory]
@@ -496,7 +499,7 @@ public sealed class TokenizerGeneratorTests : IDisposable
             (350, _ => new JsonObject
             {
                 ["level"] = "subwords", ["max_token_bytes"] = 6, ["max_word_bytes"] = 20, ["max_words"] = 2, ["min_count"] = 3,
-                ["split"] = "none", ["bogus"] = 1,
+                ["split"] = "none", ["system_tokens"] = new JsonArray(), ["bogus"] = 1,
             }),
             (420, _ => new JsonObject { ["pause"] = true }),
             (-1, _ => new JsonObject { ["pause"] = false }),
@@ -520,6 +523,7 @@ public sealed class TokenizerGeneratorTests : IDisposable
         var a1 = Answer(events, 1);
         Assert.Equal(["level", "max_token_bytes", "max_word_bytes", "max_words", "min_count"], Applied(a1));
         Assert.Contains("read again", (string)a1["refused"]!["split"]!);
+        Assert.Contains("read again", (string)a1["refused"]!["system_tokens"]!);
         Assert.Equal("unknown field", (string)a1["refused"]!["bogus"]!);
 
         Assert.Equal(["pause"], Applied(Answer(events, 2)));
@@ -637,7 +641,7 @@ public sealed class TokenizerGeneratorTests : IDisposable
         }
         Assert.True(File.Exists(Path.Combine(run, TokenizerGenerator.StateFile)));
         var (merges, _, _) = TokenizerGenerator.ReadState(Path.Combine(run, TokenizerGenerator.StateFile));
-        Assert.Equal(600 - 279, merges.Count);
+        Assert.Equal(600 - (SystemTokens.Defaults().Count + 16 + 256), merges.Count);
     }
 
     // ── the sweet spot ──

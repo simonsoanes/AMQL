@@ -110,8 +110,6 @@ public sealed class TokenizerSpec
 {
     public const string FileName = "tokenizer_spec.json";
 
-    public static readonly IReadOnlyList<string> DefaultSpecials =
-        ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"];
 
     // ── what a merge may make ──
     public TokenizerLevel Level { get; set; } = TokenizerLevel.Words;
@@ -136,7 +134,8 @@ public sealed class TokenizerSpec
     /// <summary><c>nfc</c> or <c>none</c>.</summary>
     public string Normalizer { get; set; } = "nfc";
     public int Reserved { get; set; } = 16;
-    public List<string> Specials { get; set; } = [.. DefaultSpecials];
+    /// <summary>System tokens (<see cref="SystemToken"/>), in id order: the first ids.</summary>
+    public List<SystemToken> SystemTokens { get; set; } = TokenizerBuild.SystemTokens.Defaults();
 
     /// <summary>User tokens: not special, always kept whole; they take reserved slots.</summary>
     public List<string> Tokens { get; set; } = [];
@@ -237,6 +236,11 @@ public sealed class TokenizerSpec
         {
             throw new TokenizerException($"normalizer '{Normalizer}' is not nfc or none");
         }
+        TokenizerBuild.SystemTokens.Validate(SystemTokens);
+        if (Tokens.Intersect(SystemTokens.Select(t => t.Text)).FirstOrDefault() is { } both)
+        {
+            throw new TokenizerException($"'{both}' is both a system token and a user token");
+        }
         if (Reserved < 0)
         {
             throw new TokenizerException("reserved must not be negative");
@@ -281,7 +285,7 @@ public sealed class TokenizerSpec
             ["stages"] = new JsonArray(Stages.Select(s => (JsonNode)s.ToJson()).ToArray()),
             ["normalizer"] = Normalizer,
             ["reserved"] = Reserved,
-            ["specials"] = new JsonArray(Specials.Select(s => (JsonNode)s).ToArray()),
+            ["system_tokens"] = TokenizerBuild.SystemTokens.ToJson(SystemTokens),
             ["tokens"] = new JsonArray(Tokens.Select(s => (JsonNode)s).ToArray()),
             ["chat_template"] = ChatTemplate,
             ["ban"] = new JsonArray(Ban.Select(s => (JsonNode)s).ToArray()),
@@ -320,7 +324,7 @@ public sealed class TokenizerSpec
         if (o["stages"] is JsonArray stages) spec.Stages = stages.Select(s => TokenizerStage.FromJson(s!.AsObject())).ToList();
         spec.Normalizer = (string?)o["normalizer"] ?? spec.Normalizer;
         spec.Reserved = (int?)o["reserved"] ?? spec.Reserved;
-        if (o.ContainsKey("specials")) spec.Specials = Strings(o["specials"]);
+        if (o["system_tokens"] is JsonArray system) spec.SystemTokens = TokenizerBuild.SystemTokens.FromJson(system);
         if (o.ContainsKey("tokens")) spec.Tokens = Strings(o["tokens"]);
         spec.ChatTemplate = (bool?)o["chat_template"] ?? spec.ChatTemplate;
         if (o.ContainsKey("ban")) spec.Ban = Strings(o["ban"]);
