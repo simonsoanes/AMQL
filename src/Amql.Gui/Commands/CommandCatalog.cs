@@ -38,7 +38,8 @@ public sealed record ParamDef(
     string? DefaultFrom = null,
     /// <summary>Required to run: the CLI refuses the command without it. The GUI shows
     /// required parameters up front and puts the rest under "Advanced".</summary>
-    bool Required = false);
+    bool Required = false,
+    bool ShowUpFront = false);
 
 /// <summary>One declared amql-cli command and its full parameter surface.</summary>
 public sealed record CommandDef(
@@ -1440,6 +1441,32 @@ public static class CommandCatalog
         {
             ContainerParam,
             OutDirParam with { Label = "--out embedding dir", Help = "Container directory to write." },
+        }),
+        new("optimise", "2a. Slim Containers", "Test large reductions first, then refine against a generation suite. Leave output blank to preview.", new[]
+        {
+            ContainerParam,
+            new ParamDef("suite", "Generation suite", ParamKind.Option, EditorKind.File, Flag: "--suite", ShowUpFront: true,
+                Help: "JSON cases, steps, minLayers, windows, mixer, widthPercent and maxTrials. See docs/optimise.md."),
+            new ParamDef("margin", "Allowed loss", ParamKind.Option, EditorKind.Text, Flag: "--margin", ShowUpFront: true,
+                Help: "Fraction of answers allowed to differ, e.g. 0.05. Functional checks must always pass."),
+            new ParamDef("goal", "Optimise for", ParamKind.Option, EditorKind.Choice, Flag: "--goal", ShowUpFront: true,
+                Choices: new[] { "", "size", "speed", "structure" }, Help: "Blank keeps the suite setting. Default is decoder payload size."),
+            new ParamDef("minLayers", "Minimum layers", ParamKind.Option, EditorKind.Int, Flag: "--min-layers"),
+            new ParamDef("mixer", "Attention replacement", ParamKind.Option, EditorKind.Choice, Flag: "--mixer",
+                Choices: new[] { "", "softmax", "linear_attention" }, Help: "Requires a compatible donor in the source stack."),
+            new ParamDef("windows", "Sliding windows", ParamKind.Option, EditorKind.Text, Flag: "--windows",
+                Help: "Comma-separated token counts, e.g. 512,128,32."),
+            new ParamDef("width", "Maximum width cut (%)", ParamKind.Option, EditorKind.Int, Flag: "--width-percent",
+                Help: "0 disables width search. Star-Elastic uses temporary containers to reduce FFN channels and heads."),
+            new ParamDef("maxTrials", "Trial limit", ParamKind.Option, EditorKind.Int, Flag: "--max-trials"),
+            new ParamDef("judge", "LLM judge", ParamKind.Option, EditorKind.Text, Flag: "--judge",
+                Help: "self or a teacher container path. Blank uses exact comparisons."),
+            new ParamDef("decision", "Decision judge", ParamKind.Option, EditorKind.Directory, Flag: "--decision",
+                Help: "Choose a VON container, or a classifier with acceptLabel in the suite."),
+            new ParamDef("report", "Trial report", ParamKind.Option, EditorKind.Text, Flag: "--report", ShowUpFront: true, Help: "New JSON file path."),
+            new ParamDef("fromReport", "Export saved plan", ParamKind.Option, EditorKind.File, Flag: "--from-report",
+                Help: "Choose a previous report instead of a suite and set Verified export to replay it."),
+            new ParamDef("out", "Verified export", ParamKind.Option, EditorKind.Directory, Flag: "--out", ShowUpFront: true, Help: "New container directory."),
         }),
         new("strip", "2a. Slim Containers", "Keep one encoding, drop the rest — single-precision slim copy.", new[]
         {

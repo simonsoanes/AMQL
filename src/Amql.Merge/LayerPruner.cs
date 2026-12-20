@@ -39,7 +39,34 @@ public sealed record PruneOptions(
     int Seed = 42,
     string? CorpusText = null,
     int SampleCap = 8192,
-    int MinLayers = 1);
+    int MinLayers = 1,
+    StackReduction? Reduction = null);
+
+/// <summary>All keys and donor indices refer to the unmodified stack.</summary>
+public sealed record StackReduction(int[] Drop, Dictionary<int, int> Mixers, Dictionary<int, int> Windows)
+{
+    public static bool IsMixer(string name) =>
+        name.Contains(".self_attn.", StringComparison.Ordinal) || name.Contains(".linear_attn.", StringComparison.Ordinal);
+
+    public void Apply(List<AttentionLayerPolicy> rows)
+    {
+        var original = rows.ToArray();
+        foreach (var (target, donor) in Mixers)
+            rows[target] = original[donor];
+        foreach (var (target, window) in Windows)
+        {
+            var p = rows[target];
+            if (window < 1 || p.Operator != LayerOperators.Softmax)
+                throw new MergeException("a sliding window requires softmax attention and a positive width");
+            rows[target] = new AttentionLayerPolicy
+            {
+                Operator = p.Operator, Position = p.Position, Geometry = p.Geometry,
+                SharedKvProjection = p.SharedKvProjection, VFromK = p.VFromK,
+                Span = AttentionSpan.Sliding, Window = window
+            };
+        }
+    }
+}
 
 /// <summary>Outcome of one prune: the sizes, the layer counts, and which
 /// original layers were dropped (old indices, in drop order).</summary>
@@ -217,7 +244,19 @@ public static class LayerPruner
         }
 
         // ── drop ranking (ascending importance → dropped first) ──────────
-        int[] dropOrder = options.Approach switch
+        var reduction = options.Reduction;
+        if (reduction != null)
+        {
+            if (reduction.Drop.Distinct().Count() != reduction.Drop.Length ||
+                reduction.Drop.Any(i => i < 0 || i >= layers) || reduction.Drop.Length > layers - options.MinLayers)
+                throw new MergeException("invalid reduction layer selection");
+            reduction.Apply(attention);
+            var source = byLayer.ToDictionary(x => x.Key, x => x.Value);
+            foreach (var (target, donor) in reduction.Mixers)
+                byLayer[target] = source[target].Where(t => !StackReduction.IsMixer(t.Name))
+                    .Concat(source[donor].Where(t => StackReduction.IsMixer(t.Name))).ToList();
+        }
+        int[] dropOrder = reduction?.Drop ?? options.Approach switch
         {
             PruneApproach.Provenance => ProvenanceRank(manifestLayerTable, layers),
             PruneApproach.Random => RandomRank(layers, options.Seed),
@@ -230,9 +269,9 @@ public static class LayerPruner
         // is under the budget; the commit re-verifies the exact total
         // before copying, and on overflow advances to the next drop count
         // (at most one corrective step in practice).
-        int maxDrop = layers - options.MinLayers;
+        int maxDrop = reduction?.Drop.Length ?? layers - options.MinLayers;
         long exactFloor = -1;
-        for (int drop = 0; drop <= maxDrop; drop++)
+        for (int drop = reduction?.Drop.Length ?? 0; drop <= maxDrop; drop++)
         {
             var (dropped, keptOld) = DropMask(dropOrder, drop, layers);
             long keptPayload = carried.Sum(t => t.Len) + keptOld.Sum(l => byLayer[l].Sum(t => t.Len));
@@ -549,13 +588,15 @@ public static class LayerPruner
             : new Dictionary<string, JsonElement>(source.Extra, StringComparer.Ordinal);
         extra["prune"] = JsonSerializer.SerializeToElement(new
         {
-            Approach = options.Approach.ToString().ToLowerInvariant(),
+            Approach = options.Reduction == null ? options.Approach.ToString().ToLowerInvariant() : "optimise",
             FromLayers = source.NumLayers,
             ToLayers = keptLayers,
             DroppedLayers = droppedLayers,
             TargetBytes = options.TargetBytes,
             DrafterStale = drafterPresent,
         }, ViJson.Options);
+        if (options.Reduction != null)
+            extra["optimise"] = JsonSerializer.SerializeToElement(options.Reduction, ViJson.Options);
 
         return new Vindex3Index
         {
@@ -605,6 +646,8 @@ public static class LayerPruner
                     Attention = keptPolicies,
                     Execution = component.Execution,
                     Perception = component.Perception,
+                    Speech = component.Speech,
+                    BlockDraft = component.BlockDraft,
                 });
             }
             else
@@ -615,6 +658,7 @@ public static class LayerPruner
         return new SystemGraph
         {
             Schema = source.Schema,
+            Image = source.Image,
             Components = components,
             Objects = new List<LogicalObject>(source.Objects),
             Edges = new List<HiddenStateEdge>(source.Edges),
@@ -724,7 +768,7 @@ public static class LayerPruner
             {
                 var manifest = JsonNode.Parse(File.ReadAllBytes(manifestPath))
                     ?? throw new MergeException($"'{Path.GetFileName(manifestPath)}' is empty");
-                RebuildLayerTable(manifest, keptOld);
+                RebuildLayerTable(manifest, keptOld, options.Reduction);
                 var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, ViJson.Options);
                 manifestLen = manifestBytes.Length;
                 File.WriteAllBytes(Path.Combine(outDir, container.Index.TokenMap!), manifestBytes);
@@ -763,7 +807,7 @@ public static class LayerPruner
             }
 
             var notes = new List<string>();
-            if (dropCount == 0)
+            if (dropCount == 0 && options.Reduction == null)
             {
                 notes.Add("already within the budget — copied unchanged");
             }
@@ -775,7 +819,7 @@ public static class LayerPruner
             {
                 notes.Add("corpus ranking is one-shot — layers are scored on the full stack, not re-scored after each drop");
             }
-            if (options.Approach == PruneApproach.Provenance && manifestLayerTable is null)
+            if (options.Reduction == null && options.Approach == PruneApproach.Provenance && manifestLayerTable is null)
             {
                 notes.Add("no token-map recorded — provenance ties across all layers, so the drop order is positional " +
                           "(top of the stack first)");
@@ -801,7 +845,7 @@ public static class LayerPruner
                 OriginalLayers: container.Index.NumLayers,
                 KeptLayers: keptOld.Length,
                 DroppedLayers: droppedLayers,
-                Approach: options.Approach.ToString().ToLowerInvariant(),
+                Approach: options.Reduction == null ? options.Approach.ToString().ToLowerInvariant() : "optimise",
                 Notes: notes), exactTotal);
         }
         catch
@@ -814,7 +858,7 @@ public static class LayerPruner
         }
     }
 
-    private static void RebuildLayerTable(JsonNode manifest, int[] keptOld)
+    private static void RebuildLayerTable(JsonNode manifest, int[] keptOld, StackReduction? reduction)
     {
         var table = manifest["layer_table"]?.AsArray();
         if (table is null)
@@ -842,6 +886,15 @@ public static class LayerPruner
                     string newName = old != keptAt ? RenameLayerTensor(name, old, keptAt) : name;
                     tensors[newName] = info?.DeepClone();
                 }
+            }
+            if (reduction != null && reduction.Mixers.TryGetValue(old, out int donor))
+            {
+                foreach (var key in tensors.Select(x => x.Key).Where(StackReduction.IsMixer).ToArray())
+                    tensors.Remove(key);
+                var donorRow = table.First(row => row?["layer"]?.GetValue<int>() == donor);
+                if (donorRow?["tensors"] is JsonObject mixer)
+                    foreach (var (name, info) in mixer.Where(x => StackReduction.IsMixer(x.Key)))
+                        tensors[RenameLayerTensor(name, donor, keptAt)] = info?.DeepClone();
             }
             rebuilt.Add(new JsonObject
             {

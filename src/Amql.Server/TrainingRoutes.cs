@@ -53,6 +53,50 @@ internal static partial class TrainingRoutes
 
         string Root(HttpContext ctx) => RunsRoot(ctx, settings);
 
+        app.MapPost("/amql/optimise", async (HttpContext ctx) =>
+        {
+            string root = Root(ctx);
+            using var doc = await ManagementRoutes.Body(ctx, required: true);
+            var body = doc!.RootElement;
+            if (body.ValueKind != JsonValueKind.Object || Text(body, "container") is not string container)
+                throw new ApiException(400, "container is required", code: "invalid_argument");
+            string? previous = Text(body, "fromRun");
+            bool hasSuite = body.TryGetProperty("suite", out var suite) && suite.ValueKind == JsonValueKind.Object;
+            if (hasSuite == (previous != null) || (Text(body, "judge") != null && Text(body, "decision") != null))
+                throw new ApiException(400, "Choose suite or fromRun and at most one judge", code: "invalid_argument");
+            string name = "optimise-" + Guid.NewGuid().ToString("N");
+            string dir = Path.GetFullPath(RunDir(root, name, mustExist: false));
+            string cases = Path.Combine(dir, "suite.json");
+            var args = new List<string> { "optimise", Path.GetFullPath(ContainerPath(settings, container)),
+                "--report", Path.Combine(dir, "report.json") };
+            if (previous != null)
+            {
+                string file = Path.GetFullPath(Path.Combine(RunDir(root, previous, true), "report.json"));
+                if (!File.Exists(file) || trainer.Find(previous) is { Exited: false })
+                    throw new ApiException(409, "No finished report", code: "no_report");
+                args.AddRange(["--from-report", file]);
+            }
+            else args.AddRange(["--suite", cases]);
+            if (Text(body, "judge") is string judge)
+                args.AddRange(["--judge", judge == "self" ? judge : Path.GetFullPath(ContainerPath(settings, judge))]);
+            if (Text(body, "decision") is string decision)
+                args.AddRange(["--decision", Path.GetFullPath(ContainerPath(settings, decision))]);
+            if (previous != null || body.TryGetProperty("export", out var export) && export.ValueKind == JsonValueKind.True)
+                args.AddRange(["--out", Path.Combine(dir, "export")]);
+            Directory.CreateDirectory(dir);
+            if (hasSuite) await File.WriteAllTextAsync(cases, suite.GetRawText(), ctx.RequestAborted);
+            trainer.Start(name, dir, container, args, null, null);
+            return Results.Accepted($"/amql/training/runs/{name}", new { name });
+        });
+
+        app.MapGet("/amql/optimise/{name}/report", (Delegate)((HttpContext ctx, string name) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: true);
+            string file = Path.GetFullPath(Path.Combine(dir, "report.json"));
+            return File.Exists(file) && trainer.Find(name) is not { Exited: false }
+                ? Results.File(file, "application/json") : Results.NotFound();
+        }));
+
         app.MapGet("/amql/training", (Delegate)((HttpContext ctx) =>
         {
             if (settings.TrainRuns is null)
@@ -583,6 +627,15 @@ internal static partial class TrainingRoutes
                 list.Add(new ResultFile(relative, info.Length));
             }
         }
+        if (File.Exists(Path.Combine(dir, "report.json")))
+        {
+            Add("report.json");
+            string export = Path.Combine(dir, "export");
+            if (Directory.Exists(export))
+                foreach (string file in Directory.EnumerateFiles(export, "*", new EnumerationOptions
+                    { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+                    Add(Path.GetRelativePath(dir, file).Replace('\\', '/'));
+        }
         foreach (var f in new[] { RunFile, LogFile, LatestFile, "patch.safetensors" })
         {
             Add(f);
@@ -945,12 +998,14 @@ internal static partial class TrainingRoutes
                 }
                 else
                 {
-                    state = folder.End ?? (folder.Started ? "interrupted" : "failed");
+                    state = File.Exists(Path.Combine(dir, "report.json")) ? "finished" :
+                        folder.End ?? (folder.Started ? "interrupted" : "failed");
                 }
             }
             else
             {
-                state = IsBeingWritten(Path.Combine(dir, LogFile)) ? "running"
+                state = File.Exists(Path.Combine(dir, "report.json")) ? "finished"
+                    : IsBeingWritten(Path.Combine(dir, LogFile)) ? "running"
                     : folder.End ?? (folder.Started ? "interrupted" : "new");
             }
             var o = new JsonObject

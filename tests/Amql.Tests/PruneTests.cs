@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amql.Hf;
+using Amql.Cli;
 using Amql.Inference;
 using Amql.Merge;
 using Amql.Vindex3;
@@ -18,6 +19,85 @@ namespace Amql.Tests;
 /// </summary>
 public class PruneTests
 {
+    [Fact]
+    public void Optimise_rejects_loops_and_keeps_a_smaller_passing_intermediate()
+    {
+        var rows = SyntheticModel.BuildSpec(new Dims(Layers: 4)).SystemGraph.Components
+            .First(c => c.Role == ComponentRole.PrimaryText).Attention!;
+        int judged = 0;
+        long size = 0;
+        var result = Optimiser.Search(new([new("one")], MaxTrials: 3), rows,
+            (p, _) =>
+            {
+                size = p.Drop.Length switch { 0 => 100, 1 => 50, _ => 60 };
+                return [p.Drop.Length == 3 ? "indeed indeed indeed" : $"answer {p.Drop.Length}"];
+            },
+            (_, _, _) => { judged++; return true; }, _ => { }, () => new(size, 1));
+        Assert.Equal(2, judged);
+        Assert.Single(result.Plan.Drop);
+        Assert.Equal(50, result.Metrics!.StackBytes);
+    }
+
+    [Fact]
+    public void Optimise_chops_before_refining_and_gates_the_judge()
+    {
+        var rows = SyntheticModel.BuildSpec(new Dims(Vocab: 5, Layers: 8)).SystemGraph.Components
+            .First(c => c.Role == ComponentRole.PrimaryText).Attention!;
+        var history = new List<Trial>();
+        int calls = 0;
+        var best = Optimiser.Search(new([new("one"), new("two")], Margin: .5), rows,
+            (p, _) => p.Drop.Length > 3 ? ["changed", ""] :
+                p.Drop.Length == 0 ? ["a", "b"] : ["changed", "b"],
+            (_, _, _) => { calls++; return false; }, history.Add);
+        Assert.Equal(new[] { 0, 7, 3, 5, 4 }, history.Take(5).Select(t => t.Plan.Drop.Length));
+        Assert.Equal(3, best.Plan.Drop.Length);
+        Assert.Equal(1, calls);
+        Assert.All(history.Where(t => !t.Accepted), t => Assert.Contains("functional", t.Failure));
+    }
+
+    [Fact]
+    public void Optimise_replays_export_and_preserves_source()
+    {
+        using var dir = new TempDir();
+        string source = BuildContainer(dir, "source", new Dims(Vocab: 5, Layers: 4), Tokens5);
+        File.WriteAllText(Path.Combine(source, "tokenizer.json"),
+            """{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4},"merges":[]}}""");
+        string suite = Path.Combine(dir.Path, "suite.json");
+        string output = Path.Combine(dir.Path, "compact");
+        string report = Path.Combine(dir.Path, "report.json");
+        File.WriteAllText(suite, """{"cases":[{"prompt":"ab"}],"steps":2,"windows":[2]}""");
+        var hashes = Directory.GetFiles(source, "*", SearchOption.AllDirectories)
+            .ToDictionary(f => f, f => System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)));
+        Optimiser.Run([source, "--suite", suite, "--report", report]);
+        Assert.False(Directory.Exists(output));
+        Optimiser.Run([source, "--from-report", report, "--out", output]);
+        var best = JsonNode.Parse(File.ReadAllText(report))!["best"]!;
+        using var compact = Vindex3Container.Open(output);
+        Assert.Equal(4 - best["plan"]!["drop"]!.AsArray().Count, compact.Index.NumLayers);
+        foreach (var (file, hash) in hashes)
+            Assert.Equal(hash, System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)));
+    }
+
+    [Theory]
+    [InlineData("softmax")]
+    [InlineData("linear_attention")]
+    public void Optimise_can_rebind_a_hybrid_mixer(string mixer)
+    {
+        using var dir = new TempDir();
+        string source = BuildContainer(dir, "hybrid", new Dims(Vocab: 5, Layers: 2, LinearLayer0: true), Tokens5);
+        File.WriteAllText(Path.Combine(source, "tokenizer.json"),
+            """{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4},"merges":[]}}""");
+        string suite = Path.Combine(dir.Path, "suite.json");
+        string output = Path.Combine(dir.Path, "compact");
+        File.WriteAllText(suite, JsonSerializer.Serialize(new { cases = new[] { new { prompt = "a" } },
+            steps = 1, minLayers = 2, mixer, goal = "structure" }));
+        Optimiser.Run([source, "--suite", suite, "--out", output]);
+        using var compact = Vindex3Container.Open(output);
+        Assert.True(compact.VerifyIntegrity().Ok);
+        Assert.All(compact.Graph!.Components.First(c => c.Role == ComponentRole.PrimaryText).Attention!,
+            policy => Assert.Equal(mixer, policy.Operator));
+    }
+
     // ── fixtures ──────────────────────────────────────────────────────────
 
     private static string BuildContainer(TempDir dir, string name, Dims dims, IReadOnlyList<string> tokens)

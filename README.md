@@ -191,6 +191,7 @@ amql-cli moe-ify <container> --out <dir> --text <corpus> [--experts 8] [--top-k 
 amql-cli moe-merge <container> --experts name=<lora-dir>,… --router <router> --out <dir>   (moe-router trains the router, moe-eval scores it)
 amql-cli prune <container> --out <dir> --target-bytes <size> [--approach provenance|corpus|random|star-elastic] [--text <corpus.txt>]
 amql-cli strip <container> --keep Q4_0|BF16|FP4|Q8_0|FP32 [--out <slim-dir>]
+amql-cli optimise <container> --suite cases.json [--judge self] [--report trials.json] [--out <compact-dir>]
 amql-cli fine-tune <container> --data <pairs.tsv> --out <patch> [--lr 1e-4]
 amql-cli bake-predicate <container> --predicate "<rule>" --out <patch> [--prompts <file>] [--layers 6,9,12]
 amql-cli distil <direction|ablate|refuse|probe|steer|fact|sharpen|…> <container> … --out <patch>
@@ -423,6 +424,7 @@ See [docs/entail-formal.md](docs/entail-formal.md).
   one forward pass over `--text`, then slices gate/up/down to the top channels on every
   dense layer (homogeneous width). No elastic training, so quality is gated, not
   recovered — see `docs/star-elastic-pruning.md`.
+- **[`optimise`](docs/optimise.md)** — Search for a smaller or faster decoder against a generation suite, then export a verified copy. Available in Studio and on the server.
 - **`strip`** — Produce a slim single-encoding copy of any container.
   Strips every representation that doesn't match `--keep`, yielding a
   container with `Authority: Slim` that's roughly the size of the equivalent
