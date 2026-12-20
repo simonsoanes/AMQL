@@ -58,7 +58,7 @@
 
   <!-- The text-UI build leaves out everything that is WPF. -->
   <ItemGroup Condition="'$(AmqlDesktop)' != 'true'">
-    <Compile Remove="App.xaml.cs;MainWindow.xaml.cs;Pages/**;Windows/**;Dialogs/**;Visualiser/**;Services/WheelScrolling.cs;Explorer/ContainerExplorer.xaml.cs;Explorer/TensorGridDialog.xaml.cs" />
+    <Compile Remove="App.xaml.cs;MainWindow.xaml.cs;Pages/**;Windows/**;Dialogs/**;Visualiser/**;Services/WheelScrolling.cs;Explorer/ContainerExplorer.xaml.cs;Explorer/TensorGridDialog.xaml.cs;Explorer/AddAdapterDialog.cs;Explorer/ServerModelPicker.cs" />
     <None Remove="**/*.xaml" />
     <Page Remove="**/*.xaml" />
     <ApplicationDefinition Remove="App.xaml" />

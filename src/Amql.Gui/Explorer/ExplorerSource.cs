@@ -13,6 +13,14 @@ namespace Amql.Gui.Explorer;
 /// </summary>
 public abstract class ExplorerSource
 {
+    private static bool NameCharacter(char c) => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '+';
+
+    internal static string AdapterNameFor(string folder) =>
+        string.Concat(Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))
+            .Select(c => NameCharacter(c) ? c : '-')).TrimStart('.');
+
+    internal static bool ValidAdapterName(string name) => name.Length > 0 && name[0] != '.' && name.All(NameCharacter);
+
     /// <summary>What the header shows: a folder, or "model on server".</summary>
     public abstract string Title { get; }
 

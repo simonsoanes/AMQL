@@ -212,7 +212,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         int count = running is null ? carried.Count : entail.Count + lora.Count;
         var node = new ExplorerNode($"🧩 Adapters ({count})", NodeKind.Adapters, "adapters")
         {
-            Tooltip = Source?.AdapterChangeRefusal ?? "Right-click to add an adapter; right-click one to remove it",
+            Tooltip = Source?.AdapterChangeRefusal ?? "Select Adapters to add one, or select an adapter to remove it",
             IsExpanded = true,
         };
         if (running is not null)
@@ -257,7 +257,7 @@ public sealed class ContainerExplorerModel : INotifyPropertyChanged
         }
         if (carried.Count == 0)
         {
-            shipped.Children.Add(Prop(running is null ? "(none — right-click Adapters to add one)" : "(none)"));
+            shipped.Children.Add(Prop(running is null ? "(none — select Adapters to add one)" : "(none)"));
         }
         if (running is not null)
         {

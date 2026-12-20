@@ -38,6 +38,12 @@ public static class TuiApp
         UiThread.Install(() => app.MainThreadId is not { } id || id == Environment.CurrentManagedThreadId, a => app.Invoke(a));
 
         var shell = new Shell(page, trace);
+        app.AddTimeout(NodeStatsHub.Interval, () =>
+        {
+            _ = NodeStatsHub.PollAsync();
+            return true;
+        });
+        _ = NodeStatsHub.PollAsync();
         if (Environment.GetEnvironmentVariable("AMQL_TUI_TRACE") is { Length: > 0 })
         {
             // Where focus is, for diagnosing keyboard navigation.

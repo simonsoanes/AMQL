@@ -1,4 +1,6 @@
+#if AMQL_DESKTOP
 using System.Windows.Threading;
+#endif
 
 namespace Amql.Gui.Services;
 
@@ -231,7 +233,9 @@ public sealed class NodeStats
 public static class NodeStatsHub
 {
     private static readonly Dictionary<string, NodeStats> Live = new(StringComparer.Ordinal);
+#if AMQL_DESKTOP
     private static DispatcherTimer? _timer;
+#endif
     private static bool _polling;
     private static int _round;
 
@@ -256,19 +260,16 @@ public static class NodeStatsHub
 
     public static NodeStats? Find(RemoteServer server) => Live.GetValueOrDefault("remote:" + server.Settings.Id);
 
-    /// <summary>Starts sampling (once); later calls do nothing.</summary>
+#if AMQL_DESKTOP
     public static void Start()
     {
-        if (_timer is not null)
-        {
-            return;
-        }
+        if (_timer is not null) return;
         _timer = new DispatcherTimer { Interval = Interval };
         _timer.Tick += async (_, _) => await PollAsync();
         _timer.Start();
         _ = PollAsync();
     }
-
+#endif
     public static async Task PollAsync()
     {
         if (_polling)
@@ -281,7 +282,7 @@ public static class NodeStatsHub
             // The host (GPU, CPU) every other round: nvidia-smi and /amql/system cost more than /amql/status.
             bool host = _round++ % 2 == 0;
             await Task.WhenAll(Nodes.Select(n => n.PollAsync(host)));
-            Updated?.Invoke();
+            UiThread.Run(() => Updated?.Invoke());
         }
         catch
         {
