@@ -2,8 +2,8 @@
 
 AMQL Studio (`amql-gui`) is the desktop app for running models locally. It starts and stops
 [`amql-server`](server.md) with the models you choose, shows what the server is doing while it runs, lets you
-chat with a model or send any API request to it, fine-tunes a model on your own examples, and puts every
-`amql-cli` command behind a form.
+chat with a model or send any API request to it, fine-tunes a model on your own examples, makes or changes a
+model's tokenizer, and puts every `amql-cli` command behind a form.
 
 It needs nothing set up first. It finds `amql-cli` and `amql-server` itself, finds the containers on disk, and
 remembers what you chose for next time. Everyday choices are up front. Everything else is under **Advanced**.
@@ -359,6 +359,89 @@ list on the Server page.
 
 The Tools page still has `train` as a form with every flag.
 
+## Tokenizer
+
+Makes the tokenizer a new model is pre-trained with, or changes a trained model's, with
+[`amql-cli tokenizer`](tokenizer-generator.md), without the command line. It sits after Train in the rail.
+Choose a mode at the top:
+
+- **New tokenizer (before pre-training)**: a tokenizer from the data, for a new, untrained model. The
+  **Model** is optional (a `create-model` container; **New empty model…** opens that form on the Tools page).
+  With one, the estimates are for its real size and the tokenizer can be put in it at the end.
+- **Adjust a trained model's tokenizer**: the model's tokenizer is the start. **What to change** grows it,
+  shrinks it, takes it to a size or to the sweet spot, or keeps the size and changes only the settings; it adds
+  (`--pin`) or removes (`--ban`) tokens; and it changes the model (**Undo** puts it back) or writes a new one.
+  The model's embedding and head are re-calculated to match, and the page then says what to re-train.
+
+**Data** is one file or several, of the kinds `train` takes (plain text, `{"text"}` or `{"prompt",
+"completion"}` JSONL): use what the model will be trained on. The run is named after the model and the data
+and goes in the Train page's runs folder.
+
+**Settings** has the choices that matter first. **Level** is a slider from *Bytes* to *Phrases*, with a line
+under it saying what a token can be at that level. **Size** is *Find the sweet spot* or a number. The sweet
+spot is the size where the work to read or write a byte of text is least for this model, unless the rarest
+tokens could not be learned, or the embedding would take too much of the model, first. **Split** is *Modern*,
+*Whitespace*, *None* or a custom regular expression. **Extra splitters**, **Special tokens** and **User tokens**
+follow. Everything else is under **Advanced**: the smallest and largest size, the longest token at each level,
+the digit group, hard splitters, the least count, support, the largest embedding share, training tokens and
+epochs, patience, the normaliser, reserved slots, the model size for the estimates when no model is chosen, a
+table of **Stages** (say characters to 1,000, subwords to 8,000 with 8-byte tokens, then words to the sweet
+spot), extra arguments, and the command line. Every setting starts at the CLI's own default, and one left
+there adds nothing to the command line.
+
+**Estimate** runs `tokenizer estimate` on a sample of the data (16 MB unless changed) and draws the curve
+before anything is started. No files are written.
+
+While a run goes the page shows the size, bytes per token, the tokens the data comes to, the model's size
+(parameters and bytes, with the embedding's share), the compute per byte relative to the bytes-only
+tokenizer, the memory training would need and how much text the context reaches. A chart draws, over the
+size, bytes per token, compute per byte (its minimum marked) and the embedding's share, with lines where
+each bound of the sweet spot falls, the best size so far and the target (hover for the values at a size).
+Under it are the newest tokens and the longest.
+
+**Live adjustments** are written to the run's `control.json` and answered by the run between merges. Each
+answer, or the run's reason for refusing, is shown under them.
+
+| Control | What it does |
+|---|---|
+| **Target size** | A slider and a number, or **Auto** for the sweet spot. |
+| **Level** | Changes the level from the next merge on. |
+| **Limits** | The longest subword and word, the pieces a phrase spans, support and the largest embedding share. Lowering one does not remove tokens already made: **Roll back** does. |
+| **Pause** / **Continue** | Holds after the current merge and carries on from exactly there. |
+| **Stop here** | Finishes at the current size and writes the tokenizer. |
+| **Stop at the best so far** | Finishes at the best size so far (the merges past it are rolled back) and writes the tokenizer. |
+| **Roll back to…** | Click a point on the chart (or type a size): the merges past it are removed and the run continues from there. |
+| **Ban token**, **Pin token** | Removes a token and never makes it again; makes a text into a token now. |
+| **Snapshot** | Writes `tokenizer.json` for the current size and carries on. |
+| **Stop now** | Ends the process at once, after asking, without writing the tokenizer. The saved merges stay, and **Resume** continues from them. |
+
+When a **new tokenizer** finishes, **Put it in the model** writes it into the model chosen
+(`tokenizer apply --fresh --in-place`: the embedding and head are made the new size and initialised as
+`create-model` does). **Start pre-training…** opens the Train page with that model and data filled in.
+
+When an **adjustment** finishes, the page reads `tokenizer-change.json` from the changed model. It shows the
+tokens kept, new and dropped, the tokens a byte of the data takes before and after, and the share of the
+data's tokens the change touched. Then it lists the re-training that calls for, each stage with a button that
+opens the Train page set up for it:
+
+| Stage | When | What it trains |
+|---|---|---|
+| 1 | Always | Only the new tokens' rows of the embedding and head (`--train-rows new`), one epoch. |
+| 2 | More than 5% of the data's tokens touched | The whole embedding and head (`--train-only embedding,output_head`). |
+| 3 | More than 25% touched, or the level or split changed | Everything. |
+
+The Train page has **Rows to train** (`--train-rows`) for stage 1. **Undo** runs `tokenizer apply --restore`
+when the model was changed in place.
+
+**Runs** lists the tokenizer runs in the runs folder: running, paused, finished, failed or interrupted.
+**Show** puts a run's curve back on screen. **Follow** shows one another process is running, so a run started
+in a terminal can be watched and steered here. **Resume** continues a stopped one from its saved merges. As
+with training, the page follows a run from its `tokenizer.log.jsonl`, not from the process. Closing the app
+while a run goes leaves it running, after asking.
+
+The Tools page has `tokenizer generate`, `estimate`, `status`, `inspect`, `apply`, `adapt` and `diff` as
+forms, and `create-model` takes `--tokenizer`.
+
 ## Tools
 
 ![Tools](../screenshots/AMQL%20Studio%20-%20Tools.png)
@@ -423,7 +506,7 @@ tensors open in a value grid. **Run and display inference…** runs a prompt and
 ## Text UI (Linux, DGX Spark)
 
 `amql-gui` built for Linux has no WPF window, so it always opens the text UI. It has the same pages and options,
-on the same settings and project files: Home, Server, Playground, Train, Tools and Explorer, plus the Monitor and the
+on the same settings and project files: Home, Server, Playground, Train, Tokenizer, Tools and Explorer, plus the Monitor and the
 inference Visualiser, which are windows of their own on the desktop and pages here. On Windows, `amql-gui --tui`
 (or `AMQL_STUDIO_UI=tui`) opens it in a console window of its own.
 
@@ -453,7 +536,7 @@ What changes in a terminal:
 
 | On the desktop | In the text UI |
 |---|---|
-| Navigation rail | The page list on the left, or Alt+1 … Alt+8. The server's state and Start/Stop stay in view below it. |
+| Navigation rail | The page list on the left, or Alt+1 … Alt+9. The server's state and Start/Stop stay in view below it. |
 | Forms of text boxes, check boxes and combo boxes | A list of settings: Enter changes the selected one (a prompt, a choice, a path), Space flips a switch or steps a choice, and the selected setting's help is shown underneath. |
 | Expanders (Advanced, Run settings) | Tabs (Ctrl+PgUp / Ctrl+PgDn, or click), or sections of the settings list. |
 | Folder and file dialogs | A path prompt: type or paste it (`~` is your home folder), or Browse… for the file dialog. |
@@ -462,6 +545,7 @@ What changes in a terminal:
 | Chat bubbles | A transcript; thinking is shown with a `┊` margin. |
 | Monitor charts | Sparklines of block characters, five minutes wide when the terminal is. |
 | The Train page's loss chart | Two sparklines, training and held-out loss, each between its lowest and highest value. Runs and the output are tabs. |
+| The Tokenizer page's chart | Three sparklines over the size: bytes per token, compute per byte (with where it is least) and the embedding's share. The live adjustments, what follows a finished run, the runs and the output are tabs; Roll back picks a size from a list of the points. |
 | Visualiser's zoomable map | A grid: one row per kind of operator, one column per layer, coloured on the same ramps. Arrows move, `[` `]` step, Enter offers the edit commands. |
 | Copy to clipboard | The terminal's clipboard through OSC 52, so it works over SSH in terminals that allow it. Text boxes show the command as well. |
 

@@ -532,6 +532,19 @@ public sealed class StudioTokenizerTests : IDisposable
     }
 
     [Fact]
+    public void PageText_SplittersTokensAndTheSizeSlider()
+    {
+        Assert.Equal(new[] { ";", "::", "\\n" }, TokenizerText.Words("  ;  ::\t\\n "));
+        Assert.Equal(new[] { "<|a|>", " b c" }, TokenizerText.Lines("<|a|>\r\n\r\n b c\n"));
+        // The slider is logarithmic between the smallest and the largest size, and its ends are those sizes.
+        Assert.Equal(256, TokenizerText.SliderToVocab(0, 256, 262144));
+        Assert.Equal(262144, TokenizerText.SliderToVocab(1000, 256, 262144));
+        Assert.Equal(8192, TokenizerText.SliderToVocab(500, 256, 262144));
+        Assert.Equal(500, TokenizerText.VocabToSlider(8192, 256, 262144), 6);
+        Assert.Equal(32000, TokenizerText.SliderToVocab(TokenizerText.VocabToSlider(32000, 256, 262144), 256, 262144));
+    }
+
+    [Fact]
     public void RunRecord_TheChangedContainer()
     {
         var saved = new TokenizerPageSettings();
