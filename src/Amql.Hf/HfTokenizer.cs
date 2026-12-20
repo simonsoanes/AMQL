@@ -46,7 +46,22 @@ public sealed class HfTokenizer
     private readonly Dictionary<(string A, string B), int> _mergeRanks;
     private readonly Dictionary<string, AddedToken> _addedByContent;
     private readonly IReadOnlyList<AddedToken> _addedTokens;
-    private readonly Regex _splitRegex;
+
+    /// <summary>The split pre-tokenizers, applied in order, each to every piece the one before made.</summary>
+    private readonly Regex[] _splitStages;
+
+    /// <summary>Whether the text between a split's matches is kept as pieces too (the HF
+    /// <c>Split</c> with <c>Isolated</c> behaviour); false for the implied GPT-2 split, which
+    /// keeps the matches only (its pattern covers every character).</summary>
+    private readonly bool _splitGaps;
+
+    /// <summary>Whether the text is NFC-normalised first (the <c>NFC</c> normalizer).</summary>
+    private readonly bool _nfc;
+
+    /// <summary>The added tokens, longest content first (the carving order), and the characters they can start with.</summary>
+    private readonly AddedToken[] _addedLongestFirst;
+    private readonly HashSet<char> _addedFirstChars;
+    private readonly bool _addedAnyLstrip;
     private readonly HashSet<int> _specialIds;
     private readonly string[] _tokensById;
     private readonly (int[] Prefix, int[] Suffix)? _singleTemplate;
@@ -63,13 +78,20 @@ public sealed class HfTokenizer
         Dictionary<(string, string), int> mergeRanks,
         Dictionary<string, AddedToken> addedByContent,
         IReadOnlyList<AddedToken> addedTokens,
-        Regex splitRegex,
+        Regex[] splitStages,
         string[] tokensById,
         HashSet<int> specialIds,
         (int[] Prefix, int[] Suffix)? singleTemplate,
         string? spaceMark,
-        WordPieceModel? wordPiece = null)
+        WordPieceModel? wordPiece = null,
+        bool splitGaps = false,
+        bool nfc = true)
     {
+        _splitGaps = splitGaps;
+        _nfc = nfc;
+        _addedLongestFirst = addedTokens.OrderByDescending(t => t.Content.Length).ToArray();
+        _addedFirstChars = new HashSet<char>(addedTokens.Where(t => t.Content.Length > 0).Select(t => t.Content[0]));
+        _addedAnyLstrip = addedTokens.Any(t => t.Lstrip);
         _wordPiece = wordPiece;
         _spaceMark = spaceMark;
         _singleTemplate = singleTemplate;
@@ -82,7 +104,7 @@ public sealed class HfTokenizer
         _mergeRanks = mergeRanks;
         _addedByContent = addedByContent;
         _addedTokens = addedTokens;
-        _splitRegex = splitRegex;
+        _splitStages = splitStages;
         _tokensById = tokensById;
         _specialIds = specialIds;
     }
@@ -105,12 +127,16 @@ public sealed class HfTokenizer
         return FromTokenizerFile(path);
     }
 
-    public static HfTokenizer FromTokenizerFile(string path)
+    public static HfTokenizer FromTokenizerFile(string path) => FromTokenizerJson(File.ReadAllBytes(path), path);
+
+    /// <summary>Loads a tokenizer from the bytes of a <c>tokenizer.json</c>; <paramref name="path"/>
+    /// names it in errors only.</summary>
+    public static HfTokenizer FromTokenizerJson(byte[] json, string path = "tokenizer.json")
     {
         JsonDocument doc;
         try
         {
-            doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            doc = JsonDocument.Parse(json);
         }
         catch (JsonException e)
         {
@@ -193,17 +219,28 @@ public sealed class HfTokenizer
             // the others, or the file is refused below by the stage that is not.
             string? spaceMark = ReadSpaceMark(root, model, path);
 
-            // Normalizer: only NFC is judged.
+            // Normalizer: only NFC is judged, and an empty Sequence (no normalisation, as the
+            // tokenizer generator writes for binary data). A file without one is NFC-normalised
+            // as it always was here.
+            bool nfc = true;
             if (spaceMark is null && root.TryGetProperty("normalizer", out var normalizer) &&
                 normalizer.ValueKind == JsonValueKind.Object &&
                 normalizer.GetProperty("type").GetString() is { } normType &&
                 normType != "NFC")
             {
-                throw new TokenizerException($"'{path}': normalizer '{normType}' is not the NFC this build serves");
+                if (normType == "Sequence" && normalizer.TryGetProperty("normalizers", out var parts) &&
+                    parts.ValueKind == JsonValueKind.Array && parts.GetArrayLength() == 0)
+                {
+                    nfc = false;
+                }
+                else
+                {
+                    throw new TokenizerException($"'{path}': normalizer '{normType}' is not the NFC this build serves");
+                }
             }
 
-            // Pre-tokenizer: Sequence(Split(regex), ByteLevel) or bare ByteLevel.
-            var splitRegex = spaceMark is null ? BuildSplitRegex(root) : NoSplit;
+            // Pre-tokenizer: Sequence(Split(regex)…, ByteLevel) or bare ByteLevel.
+            var (splitStages, splitGaps) = spaceMark is null ? BuildSplitStages(root) : ([NoSplit], false);
 
             // Decoder: only ByteLevel is judged.
             if (spaceMark is null && root.TryGetProperty("decoder", out var decoder) &&
@@ -226,8 +263,8 @@ public sealed class HfTokenizer
             }
             var specialIds = new HashSet<int>(addedTokens.Where(a => a.IsSpecial).Select(a => a.Id));
 
-            return new HfTokenizer(vocab, mergeRanks, addedByContent, addedTokens, splitRegex, tokensById, specialIds,
-                ReadSingleTemplate(root, path), spaceMark);
+            return new HfTokenizer(vocab, mergeRanks, addedByContent, addedTokens, splitStages, tokensById, specialIds,
+                ReadSingleTemplate(root, path), spaceMark, splitGaps: splitGaps, nfc: nfc);
         }
     }
 
@@ -326,7 +363,7 @@ public sealed class HfTokenizer
         var specialIds = new HashSet<int>(addedTokens.Where(a => a.IsSpecial).Select(a => a.Id));
 
         return new HfTokenizer(vocab, new Dictionary<(string, string), int>(), addedByContent, addedTokens,
-            NoSplit, tokensById, specialIds, ReadSingleTemplate(root, path), null, wp);
+            [NoSplit], tokensById, specialIds, ReadSingleTemplate(root, path), null, wp);
     }
 
     /// <summary>The space mark of a SentencePiece-style file: normalizer
@@ -472,6 +509,32 @@ public sealed class HfTokenizer
     private const string Gpt2SplitPattern =
         @"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
+    /// <summary>The split stages of the pre-tokenizer. A Sequence's Splits are applied in order, each to
+    /// every piece the one before made, and keep the text between their matches as pieces (HF's
+    /// Isolated behaviour); the implied GPT-2 split and the default keep the matches only.</summary>
+    private static (Regex[] Stages, bool Gaps) BuildSplitStages(JsonElement root)
+    {
+        if (root.TryGetProperty("pre_tokenizer", out var pre) && pre.ValueKind == JsonValueKind.Object &&
+            pre.GetProperty("type").GetString() == "Sequence")
+        {
+            var patterns = new List<string>();
+            foreach (var child in pre.GetProperty("pretokenizers").EnumerateArray())
+            {
+                if (child.GetProperty("type").GetString() == "Split")
+                {
+                    patterns.Add(child.GetProperty("pattern").GetProperty("Regex").GetString() ?? "");
+                }
+            }
+            if (patterns.Count > 0)
+            {
+                // The checks on behaviour and invert, as for one Split.
+                BuildSplitRegex(root);
+                return (patterns.Select(p => new Regex(p, RegexOptions.Compiled | RegexOptions.CultureInvariant)).ToArray(), true);
+            }
+        }
+        return ([BuildSplitRegex(root)], false);
+    }
+
     private static Regex BuildSplitRegex(JsonElement root)
     {
         string? pattern = null;
@@ -532,9 +595,10 @@ public sealed class HfTokenizer
             return EncodeMarked(text);
         }
         // Stage 1: NF C normalisation (the "NFC" normalizer).
-        string normalized = text.Normalize(NormalizationForm.FormC);
+        string normalized = _nfc ? text.Normalize(NormalizationForm.FormC) : text;
 
         var pieces = new List<TokenPiece>();
+        var split = new List<string>();
         // Stage 2: added tokens are carved at their start positions
         // (longest content first); the runs between them are regex-split
         // (the configured split, Isolated behavior: matches are the pieces).
@@ -546,10 +610,12 @@ public sealed class HfTokenizer
             }
             else
             {
-                foreach (Match match in _splitRegex.Matches(normalized.Substring(start, end - start)))
+                split.Clear();
+                SplitPieces(normalized.Substring(start, end - start), 0, split);
+                foreach (string piece in split)
                 {
-                    string byteLevel = ByteLevel.EncodeWord(match.Value);
-                    foreach (var id in BpeToIds(byteLevel, match.Value))
+                    string byteLevel = ByteLevel.EncodeWord(piece);
+                    foreach (var id in BpeToIds(byteLevel, piece))
                     {
                         pieces.Add(PieceFor(id));
                     }
@@ -558,6 +624,74 @@ public sealed class HfTokenizer
         }
         return new TokenizationResult(pieces, pieces.Select(p => p.Id).ToArray());
     }
+
+    /// <summary>The pieces of a run between added tokens: each split stage in turn, on every piece
+    /// the stage before made.</summary>
+    private void SplitPieces(string run, int stage, List<string> into)
+    {
+        if (stage == _splitStages.Length)
+        {
+            if (run.Length > 0)
+            {
+                into.Add(run);
+            }
+            return;
+        }
+        int at = 0;
+        foreach (Match match in _splitStages[stage].Matches(run))
+        {
+            if (match.Length == 0)
+            {
+                continue;
+            }
+            if (_splitGaps && match.Index > at)
+            {
+                SplitPieces(run.Substring(at, match.Index - at), stage + 1, into);
+            }
+            SplitPieces(match.Value, stage + 1, into);
+            at = match.Index + match.Length;
+        }
+        if (_splitGaps && at < run.Length)
+        {
+            SplitPieces(run.Substring(at), stage + 1, into);
+        }
+    }
+
+    /// <summary>One piece of the pre-tokenizer's output: a byte-level piece the BPE runs over, or an
+    /// added token carved from the text.</summary>
+    public readonly record struct PreToken(string? ByteLevelPiece, AddedToken? Added);
+
+    /// <summary>
+    /// What the byte-level pipeline does before BPE, for a caller that counts pieces (the tokenizer
+    /// generator): normalisation, added-token carving, the split stages, the byte-level mapping.
+    /// Appends to <paramref name="into"/>; byte-level BPE files only.
+    /// </summary>
+    public void PreTokenize(string text, List<PreToken> into)
+    {
+        if (_wordPiece is not null || _spaceMark is not null)
+        {
+            throw new TokenizerException("PreTokenize serves the byte-level BPE family only");
+        }
+        string normalized = _nfc ? text.Normalize(NormalizationForm.FormC) : text;
+        var split = new List<string>();
+        foreach (var (start, end, token) in Scatter(normalized))
+        {
+            if (token is not null)
+            {
+                into.Add(new PreToken(null, token));
+                continue;
+            }
+            split.Clear();
+            SplitPieces(normalized.Substring(start, end - start), 0, split);
+            foreach (string piece in split)
+            {
+                into.Add(new PreToken(ByteLevel.EncodeWord(piece), null));
+            }
+        }
+    }
+
+    /// <summary>The number of merges (the BPE rank table's size).</summary>
+    public int MergeCount => _mergeRanks.Count;
 
     public IReadOnlyList<int> EncodeToIds(string text) => Encode(text).Ids;
 
@@ -623,6 +757,20 @@ public sealed class HfTokenizer
                 tokens.Add($"<0x{b:X2}>");
             }
         }
+        var ids = new List<int>();
+        foreach (string token in BpeQueue(tokens))
+        {
+            ids.Add(_vocab.TryGetValue(token, out int id)
+                ? id
+                : throw new TokenizerException($"piece '{token}' is not in the vocabulary"));
+        }
+        return ids;
+    }
+
+    /// <summary>The merges applied to a sequence of starting tokens, the lowest rank first and the
+    /// leftmost of equals, from a queue: O(n log n) in the sequence's length.</summary>
+    private List<string> BpeQueue(List<string> tokens)
+    {
         int n = tokens.Count;
         var next = new int[n];
         var previous = new int[n];
@@ -665,14 +813,12 @@ public sealed class HfTokenizer
             Offer(previous[at]);
             Offer(at);
         }
-        var ids = new List<int>();
+        var merged = new List<string>();
         for (int i = 0; i < n; i = next[i])
         {
-            ids.Add(_vocab.TryGetValue(tokens[i], out int id)
-                ? id
-                : throw new TokenizerException($"piece '{tokens[i]}' is not in the vocabulary"));
+            merged.Add(tokens[i]);
         }
-        return ids;
+        return merged;
     }
 
     /// <summary>The bytes a SentencePiece-style token stands for.</summary>
@@ -694,11 +840,17 @@ public sealed class HfTokenizer
     private List<(int Start, int End, AddedToken? Token)> Scatter(string text)
     {
         var runs = new List<(int, int, AddedToken?)>();
-        var ordered = _addedTokens.OrderByDescending(t => t.Content.Length).ToArray();
+        var ordered = _addedLongestFirst;
         int plainStart = 0;
         int i = 0;
         while (i < text.Length)
         {
+            // No added token can start here (none strips whitespace before it, and none begins with this character).
+            if (!_addedAnyLstrip && !_addedFirstChars.Contains(text[i]))
+            {
+                i++;
+                continue;
+            }
             if (MatchAt(text, i, ordered, out var token, out int matchEnd))
             {
                 if (i > plainStart)
@@ -763,6 +915,9 @@ public sealed class HfTokenizer
 
     // ── BPE ────────────────────────────────────────────────────────────────
 
+    /// <summary>Pieces longer than this many bytes are merged through the queue.</summary>
+    private const int LongPiece = 48;
+
     private int[] BpeToIds(string byteLevel, string originalWord)
     {
         // Initial segmentation: one byte-level character per byte.
@@ -770,6 +925,13 @@ public sealed class HfTokenizer
         foreach (var ch in byteLevel)
         {
             tokens.Add(ch.ToString());
+        }
+
+        // A long piece (a line, under a split that breaks only at hard splitters) goes through the
+        // queue: the same merges in the same order, without a scan of the piece per merge.
+        if (tokens.Count > LongPiece)
+        {
+            tokens = BpeQueue(tokens);
         }
 
         // Greedy merges: always merge the pair with the lowest merge index.

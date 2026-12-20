@@ -120,6 +120,37 @@ public static class ByteLevel
         return table;
     }
 
+    /// <summary>The character a byte is written as in a byte-level token.</summary>
+    public static char CharFor(byte b) => ByteToChar[b];
+
+    /// <summary>The byte a byte-level character stands for; false for a character outside the table.</summary>
+    public static bool TryByteFor(char c, out byte b) => CharToByte.TryGetValue(c, out b);
+
+    /// <summary>The byte-level form of raw bytes: one character per byte.</summary>
+    public static string EncodeBytes(ReadOnlySpan<byte> bytes)
+    {
+        var chars = new char[bytes.Length];
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            chars[i] = ByteToChar[bytes[i]];
+        }
+        return new string(chars);
+    }
+
+    /// <summary>The raw bytes of a byte-level token; throws on a character outside the table.</summary>
+    public static byte[] DecodeToBytes(string byteLevel)
+    {
+        var bytes = new byte[byteLevel.Length];
+        for (int i = 0; i < byteLevel.Length; i++)
+        {
+            if (!CharToByte.TryGetValue(byteLevel[i], out bytes[i]))
+            {
+                throw new TokenizerException($"byte-level token '{byteLevel}' contains unmappable character U+{(int)byteLevel[i]:X4}");
+            }
+        }
+        return bytes;
+    }
+
     private static Dictionary<char, byte> BuildCharToByte()
     {
         var map = new Dictionary<char, byte>();
