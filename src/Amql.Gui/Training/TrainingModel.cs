@@ -143,6 +143,11 @@ public sealed class TrainingSettings
     /// <summary>--freeze, for a custom scope: patterns over weight keys, comma-separated.</summary>
     public string Freeze { get; set; } = string.Empty;
 
+    /// <summary>--train-rows: train only these rows of the embedding (and untied head), every other weight fixed.
+    /// "new" reads the new tokens' ids from the container's tokenizer-change.json (after a tokenizer change); a file
+    /// path takes any list of ids. Empty for every row, as without it.</summary>
+    public string TrainRows { get; set; } = string.Empty;
+
     // ── advanced ────────────────────────────────────────────────────────────
 
     /// <summary>--device: "auto" (the GPU when there is one), "cuda" or "cpu".</summary>
@@ -272,6 +277,7 @@ public static class TrainingArguments
                 if (s.Freeze.Trim().Length > 0) Add("--freeze", s.Freeze.Trim());
                 break;
         }
+        if (s.TrainRows.Trim().Length > 0) Add("--train-rows", s.TrainRows.Trim());
         if (s.Device is "cuda" or "cpu") Add("--device", s.Device);
         if (s.Warmup != TrainingSettings.DefaultWarmup) Add("--warmup", s.Warmup.ToString(CultureInfo.InvariantCulture));
         if (s.Schedule is "linear" or "constant") Add("--schedule", s.Schedule);
@@ -387,6 +393,10 @@ public static class TrainingArguments
         if (s.StartPatch.Trim().Length > 0)
         {
             problems.Add("Starting from a patch is for runs on this computer: a server does not take a patch file.");
+        }
+        if (s.TrainRows.Trim().Length > 0)
+        {
+            problems.Add("Training only some rows (--train-rows) is for runs on this computer for now.");
         }
         foreach (var option in SplitArguments(s.ExtraArguments).Where(a => a.StartsWith("--", StringComparison.Ordinal)))
         {
@@ -575,6 +585,10 @@ public static class TrainingArguments
         if (s.OnPolicy)
         {
             problems.AddRange(TeacherProblems(s));
+        }
+        if (s.TrainRows.Trim().Length > 0 && List(s.TpLocal).Count > 0)
+        {
+            problems.Add("Training only some rows (--train-rows) runs on one device: leave Devices empty.");
         }
         problems.AddRange(NodeProblems(s));
         return problems;

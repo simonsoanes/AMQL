@@ -81,6 +81,14 @@
     <Compile Include="..\..\src\Amql.Gui\Training\TrainingModel.cs" Link="Studio\TrainingModel.cs" />
   </ItemGroup>
 
+  <!-- Its Tokenizer page likewise: settings to arguments, the generator's log, control.json,
+       run folders, the change report and the re-training rule, and the session that follows
+       a run (which reaches the CLI and the UI thread only through ITokenizerHost). -->
+  <ItemGroup>
+    <Compile Include="..\..\src\Amql.Gui\Tokenizing\TokenizerModel.cs" Link="Studio\TokenizerModel.cs" />
+    <Compile Include="..\..\src\Amql.Gui\Tokenizing\TokenizerSession.cs" Link="Studio\TokenizerSession.cs" />
+  </ItemGroup>
+
   <!-- Its cluster management likewise: the server client (without the app's controller,
        which ServerClient.Running.cs adds), the page's logic, its settings and the key store;
        and how the app starts a server (its flags, environment and config file). -->

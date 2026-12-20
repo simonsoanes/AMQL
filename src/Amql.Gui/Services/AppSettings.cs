@@ -47,6 +47,9 @@ public sealed class AppSettings
     /// <summary>The Train page: its form as last left, and where runs are kept.</summary>
     public TrainingPageSettings Training { get; set; } = new();
 
+    /// <summary>The Tokenizer page: its form as last left, and the runs it started.</summary>
+    public Tokenizing.TokenizerPageSettings Tokenizer { get; set; } = new();
+
     /// <summary>The local Ariadne coding agent: consent to download it, and the model and folder last used.</summary>
     public AriadneSettings Ariadne { get; set; } = new();
 
