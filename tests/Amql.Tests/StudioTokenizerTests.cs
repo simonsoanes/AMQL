@@ -162,6 +162,8 @@ public sealed class StudioTokenizerTests : IDisposable
         Assert.Equal(new[] { "apply", "m", "--restore" }, TokenizerArguments.Restore("m"));
         Assert.Equal(new[] { "generate", "m", "--data", "d.txt", "--out", "runs/t", "--resume" }, TokenizerArguments.Resume("runs/t", "m", new[] { "d.txt" }));
         Assert.Equal(new[] { "generate", "--out", "runs/t", "--resume" }, TokenizerArguments.Resume("runs/t", null, Array.Empty<string>()));
+        Assert.Equal(new[] { "generate", "--out", "runs/t", "--resume", "--hidden", "64", "--body-params", "98304", "--untied", "--context", "512" },
+            TokenizerArguments.Resume("runs/t", null, Array.Empty<string>(), new TokenizerModelInfo { Hidden = 64, BodyParams = 98304, Tied = false, ContextLength = 512 }));
         Assert.Equal(new[] { "status", "runs/t" }, TokenizerArguments.Status("runs/t"));
         Assert.Equal(new[] { "inspect", "m", "--data", "d.txt", "--top", "20" }, TokenizerArguments.Inspect("m", "d.txt", 20));
     }

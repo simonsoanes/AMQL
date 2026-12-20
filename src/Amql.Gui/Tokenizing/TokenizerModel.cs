@@ -453,7 +453,7 @@ public static class TokenizerArguments
     }
 
     /// <summary><c>generate --out &lt;run&gt; --resume</c> with the data and model it was started with, when known.</summary>
-    public static List<string> Resume(string runDirectory, string? container, IReadOnlyList<string> data)
+    public static List<string> Resume(string runDirectory, string? container, IReadOnlyList<string> data, TokenizerModelInfo? model = null)
     {
         var a = new List<string> { "generate" };
         if (!string.IsNullOrWhiteSpace(container)) a.Add(container.Trim());
@@ -465,6 +465,20 @@ public static class TokenizerArguments
         a.Add("--out");
         a.Add(runDirectory);
         a.Add("--resume");
+        // A run that finds the sweet spot needs its model again: without a container, the numbers its start logged.
+        if (string.IsNullOrWhiteSpace(container) && model is { Hidden: { } hidden, BodyParams: { } body })
+        {
+            a.Add("--hidden");
+            a.Add(hidden.ToString(CultureInfo.InvariantCulture));
+            a.Add("--body-params");
+            a.Add(body.ToString(CultureInfo.InvariantCulture));
+            if (model.Tied == false) a.Add("--untied");
+            if (model.ContextLength is { } context)
+            {
+                a.Add("--context");
+                a.Add(context.ToString(CultureInfo.InvariantCulture));
+            }
+        }
         return a;
     }
 

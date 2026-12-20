@@ -141,7 +141,8 @@ public sealed class TokenizerSession
         }
         var data = record?.DataFiles is { Count: > 0 } files ? files : info.DataFiles.ToList();
         string? container = record?.Container is { Length: > 0 } c ? c : info.Container;
-        Launch(TokenizerArguments.Resume(info.Directory, container, data), info.Directory, record, replay: true);
+        var model = container is { Length: > 0 } ? null : TokenizerProgress.FromLog(Path.Combine(info.Directory, TokenizerLog.FileName)).Model;
+        Launch(TokenizerArguments.Resume(info.Directory, container, data, model), info.Directory, record, replay: true);
     }
 
     /// <summary>Follows a run another process is writing (one left going when the app closed, or started in a terminal).</summary>
