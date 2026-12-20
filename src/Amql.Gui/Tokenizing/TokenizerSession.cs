@@ -539,11 +539,35 @@ public static class TokenizerCommands
         return (result, estimate);
     }
 
-    /// <summary><c>tokenizer apply &lt;container&gt; --tokenizer &lt;run&gt; --in-place --fresh</c>.</summary>
-    public static Task<TokenizerToolResult> ApplyFreshAsync(ITokenizerHost host, string container, string runDirectory, Action<string>? onLine = null) =>
-        RunAsync(host, TokenizerArguments.ApplyFresh(container, runDirectory), onLine);
+    /// <summary>
+    /// <c>tokenizer apply &lt;container&gt; --tokenizer &lt;run&gt; --in-place [--fresh] … --json</c> (or with --dry-run, Check
+    /// first): the report it printed, read; null when it refused (the result's text says why).
+    /// </summary>
+    public static async Task<(TokenizerToolResult Result, TokenizerChangeReport? Report)> ApplyAsync(ITokenizerHost host, IReadOnlyList<string> arguments,
+        Action<string>? onLine = null)
+    {
+        var result = await RunAsync(host, arguments, onLine);
+        return (result, result.Ok ? TokenizerChangeReport.Parse(result.StandardOutput) : null);
+    }
 
-    /// <summary><c>tokenizer apply &lt;container&gt; --restore</c>.</summary>
-    public static Task<TokenizerToolResult> RestoreAsync(ITokenizerHost host, string container, Action<string>? onLine = null) =>
-        RunAsync(host, TokenizerArguments.Restore(container), onLine);
+    /// <summary>A new tokenizer into a model not trained yet: <c>apply &lt;container&gt; --tokenizer &lt;run&gt; --in-place --fresh --data … --json</c>.</summary>
+    public static Task<(TokenizerToolResult Result, TokenizerChangeReport? Report)> ApplyFreshAsync(ITokenizerHost host, string container, string runDirectory,
+        TokenizerSettings? settings, IReadOnlyList<string> data, bool dryRun = false, Action<string>? onLine = null) =>
+        ApplyAsync(host, TokenizerArguments.Apply(container, runDirectory, fresh: true, settings, data, dryRun), onLine);
+
+    /// <summary><c>tokenizer apply &lt;container&gt; --restore [&lt;undo-name&gt;] [--force]</c>.</summary>
+    public static Task<TokenizerToolResult> RestoreAsync(ITokenizerHost host, string container, Action<string>? onLine = null, string? undoName = null, bool force = false) =>
+        RunAsync(host, TokenizerArguments.Restore(container, undoName, force), onLine);
+
+    /// <summary>The restore was refused only because the model was written to since the change: --force would put it back.</summary>
+    public static bool RestoreNeedsForce(TokenizerToolResult result) => !result.Ok && result.Text.Contains("--force", StringComparison.Ordinal);
+
+    /// <summary>What amql-cli said when it refused: its error lines without the usage hint, else everything it printed.</summary>
+    public static string Refusal(TokenizerToolResult result)
+    {
+        var lines = result.Text.Split('\n').Select(l => l.TrimEnd('\r'))
+            .Where(l => l.Length > 0 && !l.StartsWith("run 'amql-cli help'", StringComparison.Ordinal))
+            .Select(l => l.StartsWith("Error: ", StringComparison.Ordinal) ? l["Error: ".Length..] : l).ToList();
+        return string.Join(Environment.NewLine, lines);
+    }
 }

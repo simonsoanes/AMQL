@@ -311,6 +311,96 @@ public static class TrainingArguments
         return a;
     }
 
+    /// <summary>
+    /// The settings a <c>train</c> command line (after <c>train</c>) stands for: the inverse of <see cref="Start"/>, so
+    /// a command amql-cli wrote (a tokenizer change's recommended re-training) can be put on the Train page and run as
+    /// it is. Options the page has no setting for are kept, in order, in <see cref="TrainingSettings.ExtraArguments"/>.
+    /// </summary>
+    public static TrainingSettings Parse(IReadOnlyList<string> args)
+    {
+        var s = new TrainingSettings { DataFiles = new List<string>() };
+        var extra = new List<string>();
+        var trainOnly = new List<string>();
+        var freeze = new List<string>();
+        static double D(string v) => double.Parse(v, NumberStyles.Float, CultureInfo.InvariantCulture);
+        static int I(string v) => int.Parse(v, NumberStyles.Integer, CultureInfo.InvariantCulture);
+        bool containerSeen = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            string a = args[i];
+            string Next() => i + 1 < args.Count ? args[++i] : throw new FormatException($"{a} needs a value");
+            switch (a)
+            {
+                case "--data": s.DataFiles.Add(Next()); break;
+                case "--data-mix": s.MixData = true; break;
+                case "--eval": s.EvalFile = Next(); break;
+                case "--out": s.RunDirectory = Next(); break;
+                case "--epochs": s.Length = TrainingLength.Epochs; s.Epochs = D(Next()); break;
+                case "--steps": s.Length = TrainingLength.Steps; s.Steps = I(Next()); break;
+                case "--lr": s.LearningRate = D(Next()); break;
+                case "--seq-len": s.SeqLen = I(Next()); break;
+                case "--batch": s.Batch = I(Next()); break;
+                case "--accumulate": s.Accumulate = I(Next()); break;
+                case "--eos": s.Eos = true; break;
+                case "--teacher": s.Teacher = Next(); break;
+                case "--samples": s.Samples = I(Next()); break;
+                case "--max-new": s.MaxNew = I(Next()); break;
+                case "--sync-every": s.SyncEvery = I(Next()); break;
+                case "--train-only": trainOnly.Add(Next()); break;
+                case "--freeze": freeze.Add(Next()); break;
+                case "--train-rows": s.TrainRows = Next(); break;
+                case "--device": s.Device = Next(); break;
+                case "--warmup": s.Warmup = I(Next()); break;
+                case "--schedule": s.Schedule = Next(); break;
+                case "--min-lr": s.MinLearningRate = D(Next()); break;
+                case "--weight-decay": s.WeightDecay = D(Next()); break;
+                case "--clip": s.Clip = D(Next()); break;
+                case "--eval-every": s.EvalEvery = I(Next()); break;
+                case "--save-every": s.SaveEvery = I(Next()); break;
+                case "--save-minutes": s.SaveMinutes = D(Next()); break;
+                case "--keep": s.Keep = I(Next()); break;
+                case "--seed": s.Seed = I(Next()); break;
+                case "--tf32": s.Tf32 = true; break;
+                case "--no-recompute": s.NoRecompute = true; break;
+                case "--threads": s.Threads = I(Next()); break;
+                case "--max-minutes": s.MaxMinutes = D(Next()); break;
+                case "--patch": s.StartPatch = Next(); break;
+                case "--bake": s.Result = TrainingResult.NewModel; s.NewModel = Next(); break;
+                case "--patch-only": s.Result = TrainingResult.PatchOnly; break;
+                case "--tp-local": s.TpLocal = Next(); break;
+                case "--tp-capacity": s.TpCapacities = Next(); break;
+                default:
+                    if (!containerSeen && !a.StartsWith("--", StringComparison.Ordinal))
+                    {
+                        s.Container = a;
+                        containerSeen = true;
+                    }
+                    else
+                    {
+                        extra.Add(a);
+                    }
+                    break;
+            }
+        }
+        if (trainOnly.Count > 0 || freeze.Count > 0)
+        {
+            // "--freeze embedding" alone is the page's own "all but the embedding".
+            if (trainOnly.Count == 0 && freeze is ["embedding"])
+            {
+                s.Scope = TrainingScope.AllButEmbedding;
+            }
+            else
+            {
+                s.Scope = TrainingScope.Custom;
+                // One box each, ", " between the patterns (a pattern cannot hold a comma: amql-cli splits on them too).
+                s.TrainOnly = string.Join(", ", trainOnly);
+                s.Freeze = string.Join(", ", freeze);
+            }
+        }
+        s.ExtraArguments = string.Join(' ', extra.Select(x => x.Length == 0 || x.Any(char.IsWhiteSpace) || x.Contains('"') ? "\"" + x.Replace("\"", "\\\"") + "\"" : x));
+        return s;
+    }
+
     /// <summary>A comma-separated setting as its items, trimmed, empty ones left out.</summary>
     public static List<string> List(string? text) =>
         (text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();

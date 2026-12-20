@@ -196,7 +196,7 @@ public sealed class TokenizerSettings
     public const int DefaultMinCount = 2;
     public const int DefaultReserved = 16;
     public const double DefaultMaxEmbeddingShare = 0.30;
-    public const int DefaultEpochs = 1;
+    public const double DefaultEpochs = 1;
     public const int DefaultReportEvery = 250;
     public const long DefaultSampleBytes = 16L << 20;
     public const string DefaultHardSplitters = "\\n";
@@ -283,15 +283,16 @@ public sealed class TokenizerSettings
     public int MaxWords { get; set; } = DefaultMaxWords;
     public int MinCount { get; set; } = DefaultMinCount;
 
-    /// <summary>--support; 0 is derived (100).</summary>
-    public int Support { get; set; }
+    /// <summary>--support; 0 means the CLI's default (100). The page takes k, M and G (<see cref="TokenizerText.ParseCount"/>).</summary>
+    public long Support { get; set; }
 
     public double MaxEmbeddingShare { get; set; } = DefaultMaxEmbeddingShare;
 
     /// <summary>--train-tokens; null for the corpus times the epochs.</summary>
     public long? TrainTokens { get; set; }
 
-    public int Epochs { get; set; } = DefaultEpochs;
+    /// <summary>--epochs: passes over the data the model will be trained for; a fraction is allowed.</summary>
+    public double Epochs { get; set; } = DefaultEpochs;
 
     /// <summary>--patience in merges; null for 2% of the size, at least 256.</summary>
     public int? Patience { get; set; }
@@ -327,6 +328,17 @@ public sealed class TokenizerSettings
 
     /// <summary>--apply: a new tokenizer is put into the container when the run finishes (generate with a container only).</summary>
     public bool ApplyAtEnd { get; set; }
+
+    // ── the re-map (apply, adapt, generate --apply) ─────────────────────────
+
+    /// <summary>--init: how a new token's embedding row starts: "mean" (the CLI's default), "first", "last" or "random".</summary>
+    public string Init { get; set; } = "mean";
+
+    /// <summary>--keep-removed: old tokens with no counterpart keep their rows, as ids past the new tokenizer's last.</summary>
+    public bool KeepRemoved { get; set; }
+
+    /// <summary>--drop-dependents: a drafter indexing the same vocabulary is detached instead of refusing the change.</summary>
+    public bool DropDependents { get; set; }
 
     /// <summary>--sample-bytes for Estimate.</summary>
     public long SampleBytes { get; set; } = DefaultSampleBytes;
@@ -382,7 +394,11 @@ public static class TokenizerArguments
         a.Add("--out");
         a.Add(s.RunDirectory.Trim());
         AddSettings(a, s, withVocab: true);
-        if (s.ApplyAtEnd && s.Container.Trim().Length > 0) a.Add("--apply");
+        if (s.ApplyAtEnd && s.Container.Trim().Length > 0)
+        {
+            a.Add("--apply");
+            AddRemap(a, s);
+        }
         a.AddRange(TrainingArguments.SplitArguments(s.ExtraArguments));
         return a;
     }
@@ -432,8 +448,21 @@ public static class TokenizerArguments
         {
             a.Add("--in-place");
         }
+        AddRemap(a, s);
         a.AddRange(TrainingArguments.SplitArguments(s.ExtraArguments));
         return a;
+    }
+
+    /// <summary>The re-map's choices, when not the CLI's defaults: --init, --keep-removed, --drop-dependents.</summary>
+    private static void AddRemap(List<string> a, TokenizerSettings s)
+    {
+        if (s.Init is { Length: > 0 } init && init != "mean")
+        {
+            a.Add("--init");
+            a.Add(init);
+        }
+        if (s.KeepRemoved) a.Add("--keep-removed");
+        if (s.DropDependents) a.Add("--drop-dependents");
     }
 
     /// <summary><c>estimate [&lt;container&gt;] --data … --sample-bytes n --json [settings]</c>: the curve, no files.</summary>
@@ -482,12 +511,54 @@ public static class TokenizerArguments
         return a;
     }
 
-    /// <summary><c>apply &lt;container&gt; --tokenizer &lt;dir&gt; --in-place --fresh</c>: a new tokenizer into an untrained model.</summary>
-    public static List<string> ApplyFresh(string container, string tokenizerDirectory) =>
-        new() { "apply", container, "--tokenizer", tokenizerDirectory, "--in-place", "--fresh" };
+    /// <summary>
+    /// <c>apply &lt;container&gt; --tokenizer &lt;dir&gt; --in-place [--fresh] [re-map choices] [--data …] [--dry-run] --json</c>:
+    /// a tokenizer into a model, in place (Undo: <see cref="Restore"/>). <paramref name="fresh"/> for a model not trained
+    /// yet (a new tokenizer's): its embedding and head are made afresh. With <paramref name="dryRun"/> nothing is written,
+    /// and the report (or the refusals) say what would be.
+    /// </summary>
+    public static List<string> Apply(string container, string tokenizerDirectory, bool fresh, TokenizerSettings? s = null,
+        IReadOnlyList<string>? data = null, bool dryRun = false, string? outDirectory = null)
+    {
+        var a = new List<string> { "apply", container, "--tokenizer", tokenizerDirectory };
+        if (outDirectory is { Length: > 0 })
+        {
+            a.Add("--out");
+            a.Add(outDirectory);
+        }
+        else
+        {
+            a.Add("--in-place");
+        }
+        if (fresh) a.Add("--fresh");
+        if (s is not null) AddRemap(a, s);
+        foreach (var file in data ?? [])
+        {
+            a.Add("--data");
+            a.Add(file);
+        }
+        if (dryRun) a.Add("--dry-run");
+        a.Add("--json");
+        return a;
+    }
 
-    /// <summary><c>apply &lt;container&gt; --restore</c>: puts back what the last in-place apply replaced.</summary>
-    public static List<string> Restore(string container) => new() { "apply", container, "--restore" };
+    /// <summary>
+    /// Check first, for an adjustment: the model's own tokenizer applied to it with <c>--dry-run</c>, so the container's
+    /// refusals (a drafter on the same vocabulary, a packed embedding, a file a server holds open, a non-empty new
+    /// folder) and what would be left stale are said before anything is generated or written.
+    /// </summary>
+    public static List<string> CheckAdjust(TokenizerSettings s) =>
+        Apply(s.Container.Trim(), s.Container.Trim(), fresh: false, s, dryRun: true,
+            outDirectory: s.Output == TokenizerOutput.NewModel ? s.NewModel.Trim() : null);
+
+    /// <summary><c>apply &lt;container&gt; --restore [&lt;undo-name&gt;] [--force]</c>: puts back what an in-place apply replaced (the newest by default).</summary>
+    public static List<string> Restore(string container, string? undoName = null, bool force = false)
+    {
+        var a = new List<string> { "apply", container, "--restore" };
+        if (undoName is { Length: > 0 }) a.Add(undoName);
+        if (force) a.Add("--force");
+        return a;
+    }
 
     /// <summary><c>status &lt;run&gt;</c>.</summary>
     public static List<string> Status(string runDirectory) => new() { "status", runDirectory };
@@ -527,7 +598,9 @@ public static class TokenizerArguments
             a.Add(flag);
             a.Add(value);
         }
-        if (s.Level != TokenizerLevel.Words) Add("--level", TokenizerLevels.Name(s.Level));
+        // A new tokenizer says its level when it is not the default; an adjustment keeps the model's unless it differs.
+        var keepLevel = s.Mode == TokenizerMode.Adjust ? TokenizerModelSpec.Level(s.Container.Trim()) ?? TokenizerLevel.Words : TokenizerLevel.Words;
+        if (s.Level != keepLevel) Add("--level", TokenizerLevels.Name(s.Level));
         if (withVocab && !s.VocabAuto) Add("--vocab", N(s.Vocab));
         if (s.MinVocab is { } min) Add("--min-vocab", N(min));
         if (s.MaxVocab != TokenizerSettings.DefaultMaxVocab) Add("--max-vocab", N(s.MaxVocab));
@@ -624,6 +697,17 @@ public static class TokenizerArguments
                     problems.Add($"The new model's folder is not empty: {target}");
                 }
             }
+        }
+        if (s.Mode == TokenizerMode.Adjust && container.Length > 0 && File.Exists(Path.Combine(container, "index.json")) &&
+            !File.Exists(Path.Combine(container, Tb.TokenizerSpec.FileName)))
+        {
+            problems.Add($"{Path.GetFileName(container.TrimEnd('/', '\\'))}'s tokenizer was not made by the tokenizer generator (it has no {Tb.TokenizerSpec.FileName}), " +
+                         "so it cannot be adjusted: an adjustment continues from the generator's own settings and merges. Make a new tokenizer for it " +
+                         "instead (New tokenizer), and put it in with tokenizer apply.");
+        }
+        if (s.Init is not ("mean" or "first" or "last" or "random"))
+        {
+            problems.Add("A new token's row starts as mean, first, last or random.");
         }
         if (s.Mode == TokenizerMode.Adjust && s.Change is TokenizerChangeKind.Grow or TokenizerChangeKind.Shrink or TokenizerChangeKind.ToSize && s.ChangeBy < 1)
         {
@@ -1921,33 +2005,78 @@ public static class TokenizerRuns
 
 // ── after a change: the report and the re-training ──────────────────────────
 
+/// <summary>A re-training stage as the change report recommends it: <c>{stage, why, command, args}</c>.</summary>
+public sealed record TokenizerRecommendedStage(int Stage, string Why, string Command, IReadOnlyList<string> Args);
+
 /// <summary>
-/// <c>tokenizer-change.json</c>, the report a re-tokenized model carries
-/// (docs/tokenizer-generator.md, The re-map). The one place it is read.
+/// <c>tokenizer-change.json</c>, the report <c>tokenizer apply</c> (and adapt, and generate --apply) writes into the
+/// changed container, and prints with <c>--json</c> (docs/tokenizer-generator.md, The re-map). The one place it is read,
+/// by the field names as built.
 /// </summary>
 public sealed class TokenizerChangeReport
 {
     public const string FileName = "tokenizer-change.json";
 
+    public string? Container { get; init; }
+    public string? FromContainer { get; init; }
+    public string? Tokenizer { get; init; }
+    public bool Fresh { get; init; }
+    public string? Init { get; init; }
+    public bool? Tied { get; init; }
+
+    /// <summary>The old tokenizer's size (null when the container had none: a fresh apply).</summary>
     public int? OldVocab { get; init; }
     public int? NewVocab { get; init; }
+    public int? Rows { get; init; }
     public int? Kept { get; init; }
     public int? New { get; init; }
     public int? Dropped { get; init; }
     public int? Moved { get; init; }
+    public IReadOnlyList<int> NewIds { get; init; } = [];
+
+    /// <summary>Old tokens kept as unreachable ids (--keep-removed): old id, new id.</summary>
+    public IReadOnlyList<(int OldId, int NewId)> KeptRemoved { get; init; } = [];
+
+    /// <summary>System tokens the change added: id and text.</summary>
+    public IReadOnlyList<(int Id, string Text)> NewSystemTokens { get; init; } = [];
+
+    public IReadOnlyList<string> DataFiles { get; init; } = [];
+    public long? DataBytes { get; init; }
+    public long? TokensBefore { get; init; }
+    public long? TokensAfter { get; init; }
     public double? TokensPerByteBefore { get; init; }
     public double? TokensPerByteAfter { get; init; }
 
-    /// <summary>The share of the data's tokens that are new tokens; null when the change was made without data.</summary>
+    /// <summary>The share of the data's tokens, under the new tokenizer, that are new ids; null when the change was made without data (1 for a fresh one).</summary>
     public double? Affected { get; init; }
 
+    public bool? LevelChanged { get; init; }
+    public bool? SplitChanged { get; init; }
+
     /// <summary>The level or the split changed (stage 3 whatever the share).</summary>
-    public bool LevelOrSplitChanged { get; init; }
+    public bool LevelOrSplitChanged => LevelChanged == true || SplitChanged == true;
 
-    public IReadOnlyList<int> NewIds { get; init; } = [];
+    /// <summary>The stages the CLI recommends, each with its reason and its own train arguments.</summary>
+    public IReadOnlyList<TokenizerRecommendedStage> Recommended { get; init; } = [];
 
-    /// <summary>The stages the CLI recommends, when it says (1, 2, 3).</summary>
-    public IReadOnlyList<int> Recommended { get; init; } = [];
+    /// <summary>What no longer matches and was left as it was: caches, GPU-format copies, adapters, a chat template.</summary>
+    public IReadOnlyList<string> Stale { get; init; } = [];
+
+    /// <summary>Components detached from the model by --drop-dependents (a drafter on the same vocabulary).</summary>
+    public IReadOnlyList<string> DroppedDependents { get; init; } = [];
+
+    public int? PaddingDropped { get; init; }
+
+    /// <summary>The files written; null for a dry run.</summary>
+    public IReadOnlyList<string>? Written { get; init; }
+
+    /// <summary>The undo folder an in-place change left (tokenizer-undo/&lt;name&gt;), or null.</summary>
+    public string? Undo { get; init; }
+
+    public IReadOnlyList<string> Notes { get; init; } = [];
+
+    /// <summary>True for <c>--dry-run</c>: nothing was written.</summary>
+    public bool DryRun { get; init; }
 
     /// <summary>The report in <paramref name="container"/>, or null when there is none (or it cannot be read).</summary>
     public static TokenizerChangeReport? Read(string container)
@@ -1963,76 +2092,67 @@ public sealed class TokenizerChangeReport
         }
     }
 
-    /// <summary>
-    /// Reads the report. Its field names are taken as snake_case, with the obvious alternatives
-    /// (<c>old_vocab</c>/<c>old_size</c>, <c>tokens_per_byte_before</c> or <c>tokens_per_byte {before, after}</c>,
-    /// <c>ids {kept, new, dropped, moved}</c>, <c>new_ids</c>, <c>recommended</c> as stage numbers or objects with <c>stage</c>).
-    /// </summary>
+    /// <summary>Reads the report as built: an object with <c>new_size</c> and <c>recommended</c>; null when it is not one.</summary>
     public static TokenizerChangeReport? Parse(string json)
     {
         try
         {
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json.Trim());
             var o = doc.RootElement;
-            if (o.ValueKind != JsonValueKind.Object)
+            if (o.ValueKind != JsonValueKind.Object || J.Long(o, "new_size") is null ||
+                !o.TryGetProperty("recommended", out var rec) || rec.ValueKind != JsonValueKind.Array)
             {
                 return null;
             }
-            int? I(JsonElement e, params string[] names)
+            static IEnumerable<JsonElement> Items(JsonElement o, string name) =>
+                o.TryGetProperty(name, out var a) && a.ValueKind == JsonValueKind.Array ? a.EnumerateArray().ToList() : [];
+            int? I(JsonElement e, string name) => J.Long(e, name) is { } v ? (int)v : null;
+            var data = o.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object ? d : (JsonElement?)null;
+            var recommended = new List<TokenizerRecommendedStage>();
+            foreach (var r in rec.EnumerateArray())
             {
-                foreach (var n in names)
+                if (r.ValueKind == JsonValueKind.Object && J.Long(r, "stage") is { } stage)
                 {
-                    if (J.Long(e, n) is { } v) return (int)v;
-                    if (e.TryGetProperty(n, out var a) && a.ValueKind == JsonValueKind.Array) return a.GetArrayLength();
-                }
-                return null;
-            }
-            double? D(JsonElement e, params string[] names)
-            {
-                foreach (var n in names)
-                {
-                    if (J.Number(e, n) is { } v) return v;
-                }
-                return null;
-            }
-            var ids = o.TryGetProperty("ids", out var idsObj) && idsObj.ValueKind == JsonValueKind.Object ? idsObj : o;
-            var tpb = o.TryGetProperty("tokens_per_byte", out var t) && t.ValueKind == JsonValueKind.Object ? t : (JsonElement?)null;
-            var newIds = new List<int>();
-            foreach (var name in new[] { "new_ids", "new_token_ids" })
-            {
-                if (o.TryGetProperty(name, out var list) && list.ValueKind == JsonValueKind.Array)
-                {
-                    newIds.AddRange(list.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Number).Select(x => x.GetInt32()));
-                    break;
-                }
-            }
-            if (newIds.Count == 0 && ids.TryGetProperty("new", out var newList) && newList.ValueKind == JsonValueKind.Array)
-            {
-                newIds.AddRange(newList.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Number).Select(x => x.GetInt32()));
-            }
-            var recommended = new List<int>();
-            if (o.TryGetProperty("recommended", out var rec) && rec.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var r in rec.EnumerateArray())
-                {
-                    if (r.ValueKind == JsonValueKind.Number) recommended.Add(r.GetInt32());
-                    else if (J.Long(r, "stage") is { } st) recommended.Add((int)st);
+                    recommended.Add(new TokenizerRecommendedStage((int)stage, J.Text(r, "why") ?? "", J.Text(r, "command") ?? "", J.Strings(r, "args")));
                 }
             }
             return new TokenizerChangeReport
             {
-                OldVocab = I(o, "old_vocab", "old_size", "old_vocab_size"),
-                NewVocab = I(o, "new_vocab", "new_size", "new_vocab_size"),
-                Kept = I(ids, "kept"),
-                New = I(ids, "new", "added"),
-                Dropped = I(ids, "dropped", "removed"),
-                Moved = I(ids, "moved"),
-                TokensPerByteBefore = D(o, "tokens_per_byte_before") ?? (tpb is { } a ? D(a, "before") : null),
-                TokensPerByteAfter = D(o, "tokens_per_byte_after") ?? (tpb is { } b ? D(b, "after") : null),
-                Affected = D(o, "affected"),
-                LevelOrSplitChanged = J.Bool(o, "level_changed") == true || J.Bool(o, "split_changed") == true,
-                NewIds = newIds,
+                Container = J.Text(o, "container"),
+                FromContainer = J.Text(o, "from_container"),
+                Tokenizer = J.Text(o, "tokenizer"),
+                Fresh = J.Bool(o, "fresh") == true,
+                Init = J.Text(o, "init"),
+                Tied = J.Bool(o, "tied"),
+                OldVocab = I(o, "old_size"),
+                NewVocab = I(o, "new_size"),
+                Rows = I(o, "rows"),
+                Kept = I(o, "kept"),
+                New = I(o, "new"),
+                Dropped = I(o, "dropped"),
+                Moved = I(o, "moved"),
+                NewIds = Items(o, "new_ids").Where(x => x.ValueKind == JsonValueKind.Number).Select(x => x.GetInt32()).ToList(),
+                KeptRemoved = Items(o, "kept_removed").Where(x => x.ValueKind == JsonValueKind.Object)
+                    .Select(x => ((int)(J.Long(x, "old_id") ?? 0), (int)(J.Long(x, "new_id") ?? 0))).ToList(),
+                NewSystemTokens = Items(o, "new_system_tokens").Where(x => x.ValueKind == JsonValueKind.Object)
+                    .Select(x => ((int)(J.Long(x, "id") ?? 0), J.Text(x, "text") ?? "")).ToList(),
+                DataFiles = data is { } df ? J.Strings(df, "files") : [],
+                DataBytes = data is { } db ? J.Long(db, "bytes") : null,
+                TokensBefore = data is { } d1 ? J.Long(d1, "tokens_before") : null,
+                TokensAfter = data is { } d2 ? J.Long(d2, "tokens_after") : null,
+                TokensPerByteBefore = data is { } d3 ? J.Number(d3, "tokens_per_byte_before") : null,
+                TokensPerByteAfter = data is { } d4 ? J.Number(d4, "tokens_per_byte_after") : null,
+                Affected = J.Number(o, "affected"),
+                LevelChanged = J.Bool(o, "level_changed"),
+                SplitChanged = J.Bool(o, "split_changed"),
                 Recommended = recommended,
+                Stale = J.Strings(o, "stale"),
+                DroppedDependents = J.Strings(o, "dropped_dependents"),
+                PaddingDropped = I(o, "padding_dropped"),
+                Written = o.TryGetProperty("written", out var w) && w.ValueKind == JsonValueKind.Array ? J.Strings(o, "written") : null,
+                Undo = J.Text(o, "undo"),
+                Notes = J.Strings(o, "notes"),
+                DryRun = J.Bool(o, "dry_run") == true,
             };
         }
         catch (JsonException)
@@ -2045,51 +2165,83 @@ public sealed class TokenizerChangeReport
     public string Summary()
     {
         var parts = new List<string>();
-        if (OldVocab is { } o && NewVocab is { } n) parts.Add($"{o:N0} → {n:N0} tokens");
+        if (Fresh) parts.Add($"{NewVocab:N0} tokens, a fresh embedding and head");
+        else if (OldVocab is { } o && NewVocab is { } n) parts.Add($"{o:N0} → {n:N0} tokens");
         var ids = new List<string>();
-        if (Kept is { } k) ids.Add($"{k:N0} kept");
-        if (New is { } nw) ids.Add($"{nw:N0} new");
-        if (Dropped is { } d) ids.Add($"{d:N0} dropped");
-        if (Moved is { } m && m > 0) ids.Add($"{m:N0} moved");
+        if (!Fresh)
+        {
+            if (Kept is { } k) ids.Add($"{k:N0} kept");
+            if (New is { } nw) ids.Add($"{nw:N0} new");
+            if (Dropped is { } d) ids.Add($"{d:N0} dropped");
+            if (Moved is { } m && m > 0) ids.Add($"{m:N0} moved");
+        }
         if (ids.Count > 0) parts.Add(string.Join(", ", ids));
+        if (NewSystemTokens.Count > 0) parts.Add("new system tokens " + string.Join(" ", NewSystemTokens.Select(t => t.Text)));
         if (TokensPerByteBefore is { } before && TokensPerByteAfter is { } after) parts.Add($"tokens a byte {before:0.000} → {after:0.000}");
-        if (Affected is { } affected) parts.Add($"{affected * 100:0.#}% of the data's tokens are new tokens");
+        if (!Fresh && Affected is { } affected) parts.Add($"{affected * 100:0.#}% of the data's tokens are new tokens");
+        if (LevelOrSplitChanged) parts.Add("the level or split changed");
         return parts.Count == 0 ? "The change report says nothing." : string.Join(" · ", parts);
+    }
+
+    /// <summary>What no longer matches the model, in words, one a line: the stale things and the detached components; empty when nothing.</summary>
+    public List<string> Leftovers()
+    {
+        var lines = new List<string>();
+        foreach (var s in Stale) lines.Add($"No longer matches, left as it was: {s}");
+        foreach (var d in DroppedDependents) lines.Add($"Detached from the model (it indexed the old vocabulary): {d}");
+        if (PaddingDropped is > 0 and var p) lines.Add($"{p:N0} padding row(s) past the old vocabulary were dropped.");
+        foreach (var n in Notes) lines.Add("Note: " + n);
+        return lines;
     }
 }
 
 /// <summary>A re-training stage the change calls for, and the Train page settings that run it.</summary>
 public sealed record TokenizerRetrainStage(int Stage, string Title, string Why, string Command, TrainingSettings Settings);
 
-/// <summary>The re-training rule (docs/tokenizer-generator.md, Re-training what changed).</summary>
+/// <summary>
+/// The re-training a change calls for. The report's own <c>recommended</c> entries are used as they are (their
+/// reason, and their arguments put on the Train page, so what runs is what amql-cli recommended); the share rule
+/// (docs/tokenizer-generator.md, Re-training what changed) is only a fallback for a report without them.
+/// </summary>
 public static class TokenizerRecommendations
 {
     public const double Stage2Above = 0.05;
     public const double Stage3Above = 0.25;
 
-    /// <summary>The weight patterns stage 2 trains: the embedding and the output head.</summary>
+    /// <summary>The fallback's stage 2 patterns: the embedding and the output head objects.</summary>
     public static readonly string[] Stage2Patterns = { "embedding", "output_head" };
 
-    /// <summary>
-    /// The stages, in order: 1 always (new rows only), 2 when more than 5% of the data's
-    /// tokens are new, 3 when more than 25% are, or the level or split changed. A stage the
-    /// report itself recommends is included too.
-    /// </summary>
+    public static string Title(int stage) => stage switch
+    {
+        1 => "Stage 1: the new tokens' rows",
+        2 => "Stage 2: the whole embedding and head",
+        _ => "Stage 3: every weight",
+    };
+
+    /// <summary>The fallback rule: 1 always, 2 above 5% new, 3 above 25% or a change of level or split.</summary>
     public static List<int> Stages(TokenizerChangeReport report)
     {
         var stages = new SortedSet<int> { 1 };
         if (report.Affected is > Stage2Above) stages.Add(2);
         if (report.Affected is > Stage3Above || report.LevelOrSplitChanged) stages.Add(3);
-        foreach (int s in report.Recommended.Where(s => s is >= 1 and <= 3)) stages.Add(s);
         return stages.ToList();
     }
 
-    /// <summary>The stages with the Train page settings that start each on <paramref name="container"/> and <paramref name="data"/>.</summary>
+    /// <summary>
+    /// The stages with the Train page settings that run each: from the report's <c>recommended</c> when it has any
+    /// (a fresh model's is stage 3 alone), else from the share rule on <paramref name="container"/> and <paramref name="data"/>.
+    /// </summary>
     public static List<TokenizerRetrainStage> For(TokenizerChangeReport report, string container, IReadOnlyList<string> data, string runsFolder)
     {
+        if (report.Recommended.Count > 0)
+        {
+            return report.Recommended
+                .Select(r => new TokenizerRetrainStage(r.Stage, Title(r.Stage), r.Why, r.Command, FromArgs(r.Args)))
+                .ToList();
+        }
         string affected = report.Affected is { } a ? $"{a * 100:0.#}% of the data's tokens are new" : "the share of new tokens is not known (the change was made without data)";
         var result = new List<TokenizerRetrainStage>();
-        foreach (int stage in Stages(report))
+        foreach (int stage in report.Fresh ? new List<int> { 3 } : Stages(report))
         {
             var s = new TrainingSettings
             {
@@ -2100,35 +2252,44 @@ public static class TokenizerRecommendations
             };
             string model = Path.GetFileName(container.TrimEnd('/', '\\'));
             s.RunDirectory = Path.Combine(runsFolder, TrainingRuns.Free(runsFolder, $"{model}-retokenized-stage{stage}"));
-            string title, why;
+            string why;
             switch (stage)
             {
                 case 1:
                     s.TrainRows = "new";
-                    title = "Stage 1: the new tokens' rows";
                     why = $"Any change: only the embedding (and head) rows of the new tokens learn, every other weight stays bit-identical. {affected}.";
                     break;
                 case 2:
                     s.Scope = TrainingScope.Custom;
-                    s.TrainOnly = string.Join(", ", Stage2Patterns);     // one --train-only each (TrainingArguments)
-                    title = "Stage 2: the whole embedding and head";
+                    s.TrainOnly = string.Join(", ", Stage2Patterns);
                     why = $"More than {Stage2Above * 100:0}% of the data's tokens are new: every row of the embedding and the head learns, the rest of the model is fixed.";
                     break;
                 default:
-                    title = "Stage 3: every weight";
-                    why = report.LevelOrSplitChanged
+                    why = report.Fresh ? "A fresh embedding and head: the model is trained with them from the start (pre-training)."
+                        : report.LevelOrSplitChanged
                         ? "The level or the split changed: every weight learns, at a low learning rate."
                         : $"More than {Stage3Above * 100:0}% of the data's tokens are new: every weight learns, at a low learning rate.";
                     break;
             }
-            result.Add(new TokenizerRetrainStage(stage, title, why, TrainingArguments.CommandLine(TrainingArguments.Start(s)), s));
+            result.Add(new TokenizerRetrainStage(stage, Title(stage), why, TrainingArguments.CommandLine(TrainingArguments.Start(s)), s));
         }
         return result;
     }
 
-    /// <summary>The Train page settings for pre-training a model that has just been given a tokenizer.</summary>
-    public static TrainingSettings PreTraining(string container, IReadOnlyList<string> data, string runsFolder)
+    /// <summary>The Train page settings of a recommended stage's <c>args</c> (<c>train &lt;container&gt; …</c>).</summary>
+    public static TrainingSettings FromArgs(IReadOnlyList<string> args) =>
+        TrainingArguments.Parse(args.Count > 0 && args[0] == TrainingArguments.Command ? args.Skip(1).ToList() : args);
+
+    /// <summary>
+    /// The Train page settings for pre-training a model that has just been given a tokenizer: the report's own
+    /// recommendation (stage 3, with its learning rate) when there is one, else one epoch at the page's defaults.
+    /// </summary>
+    public static TrainingSettings PreTraining(string container, IReadOnlyList<string> data, string runsFolder, TokenizerChangeReport? report = null)
     {
+        if (report?.Recommended.LastOrDefault(r => r.Stage == 3) is { } pre && !pre.Args.Contains("<file>"))
+        {
+            return FromArgs(pre.Args);
+        }
         string model = Path.GetFileName(container.TrimEnd('/', '\\'));
         return new TrainingSettings
         {
@@ -2138,6 +2299,25 @@ public static class TokenizerRecommendations
             Epochs = 1,
             RunDirectory = Path.Combine(runsFolder, TrainingRuns.Free(runsFolder, $"{model}-pre")),
         };
+    }
+}
+
+/// <summary>What a container's tokenizer_spec.json says, for the page.</summary>
+public static class TokenizerModelSpec
+{
+    /// <summary>The level of the last stage of the generated tokenizer in <paramref name="directory"/>, or null.</summary>
+    public static TokenizerLevel? Level(string directory)
+    {
+        try
+        {
+            string path = Path.Combine(directory, Tb.TokenizerSpec.FileName);
+            if (directory.Length == 0 || !File.Exists(path)) return null;
+            return TokenizerLevels.Parse(Tb.TokenizerSpec.LevelName(Tb.TokenizerSpec.Load(path).EffectiveStages()[^1].Level));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or Amql.Hf.TokenizerException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
     }
 }
 
@@ -2263,6 +2443,17 @@ public sealed class TokenizerRunRecord
 /// <summary>How the page's list boxes read: splitters separated by spaces, tokens one a line.</summary>
 public static class TokenizerText
 {
+    /// <summary>A count as amql-cli reads it: digits, with k, M or G (thousands, millions, billions); null when it is not one.</summary>
+    public static long? ParseCount(string? text)
+    {
+        string t = (text ?? "").Trim().Replace(",", "").Replace("_", "");
+        if (t.Length == 0) return null;
+        long scale = char.ToLowerInvariant(t[^1]) switch { 'k' => 1_000, 'm' => 1_000_000, 'g' => 1_000_000_000, _ => 1 };
+        if (scale != 1) t = t[..^1];
+        return double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v >= 0 && v * scale <= long.MaxValue
+            ? (long)Math.Round(v * scale) : null;
+    }
+
     /// <summary>Items separated by white space, as typed (escapes such as \n are left for the CLI).</summary>
     public static List<string> Words(string? text) =>
         (text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToList();
@@ -2594,5 +2785,22 @@ public static class TokenizerSystemTokens
             // a bad split pattern: said elsewhere
         }
         return problems;
+    }
+}
+
+/// <summary>What the page says before a tokenizer is written into a model, for both front ends.</summary>
+public static class TokenizerRemapText
+{
+    /// <summary>What an in-place change rewrites, and that Undo restores it.</summary>
+    public static string Rewritten(string container, bool fresh)
+    {
+        string name = Path.GetFileName(container.TrimEnd('/', '\\'));
+        return (fresh
+                   ? $"{name}'s embedding and head are made the new size and initialised afresh, as create-model does: this is for a model not trained yet."
+                   : $"{name}'s embedding and head are re-mapped to the new tokenizer: tokens it had keep their rows, new tokens start from their pieces' rows.")
+               + " Rewritten: the embedding (and an untied head's) segment, index.json, system_graph.json, config.json and generation_config.json, " +
+               "and the tokenizer files (tokenizer.json, tokenizer_config.json, tokenizer_spec.json, special_tokens_map.json); tokenizer-change.json is written. " +
+               "Every file replaced is kept in tokenizer-undo/, and Undo (tokenizer apply --restore) puts the model back as it was, " +
+               "as long as nothing has written to those files since (a training run on top, say).";
     }
 }
