@@ -350,6 +350,7 @@ internal static partial class Program
         using var container = Vindex3Container.Open(containerDir);
         using var store = container.CreateOperandStore();
         var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
+        TrainRowsFrom(args, o, resume, containerDir, plan);   // --train-rows (Program.TrainRows.cs)
         state.Model ??= container.Index.Model;
         state.Container ??= Path.GetFullPath(containerDir);
         state.DataHash = dataHash;
@@ -485,8 +486,10 @@ internal static partial class Program
         try
         {
             using var distil = onPolicy ? OpenDistiller(o, tokenizer, tokenizerDir, model, plan, store, startPatch, train, Log, out teacherOwned) : null;
+            using var rowMask = TrainRowMask(o, model);   // --train-rows (Program.TrainRows.cs)
             var trainer = new Trainer(model, state, train, eval, outDir, Log)
             {
+                RowMask = rowMask,
                 DataGroups = dataMix ? null : groups,
                 Batches = distil is null ? null : distil.Rollout,
                 Evaluation = distil is null ? null : () => distil.Evaluate(eval),

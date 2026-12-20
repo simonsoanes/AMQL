@@ -30,7 +30,7 @@ public sealed class PauseControl
 /// the cursor to the step's start, so a resumed run computes exactly what an
 /// uninterrupted one would have.</para>
 /// </summary>
-public sealed class Trainer
+public sealed partial class Trainer
 {
     public const string LatestFile = "latest.json";
     public const string CheckpointDir = "checkpoints";
@@ -292,6 +292,9 @@ public sealed class Trainer
                 break;
             }
 
+            // --train-rows: unlisted rows' gradients zeroed before the norm and the step (Trainer.Rows.cs).
+            RowMask?.MaskGradients();
+
             // Clip, step. Across nodes: replicated weights' gradients summed first, and the
             // norm over every node's gradients (a replicated weight counted once).
             cluster?.ReduceReplicated();
@@ -326,7 +329,7 @@ public sealed class Trainer
                 // NVFP4-aware: the gradient against the rounded weight moves the master (straight through),
                 // and the forward pass gets the master rounded again.
                 _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon,
-                    (float)O.WeightDecay, bias1, bias2);
+                    DecayFor(p, lr), bias1, bias2);   // --train-rows: decay on the listed rows only (Trainer.Rows.cs)
                 p.Round(_b);
             }
             // Every worker the same step with the same numbers.
