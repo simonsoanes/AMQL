@@ -22,21 +22,32 @@ internal static partial class Program
         "--no-system-token-group", "--system-tokens", "--token", "--max-embedding-share", "--train-tokens",
         "--epochs", "--patience", "--report-every", "--hidden", "--body-params", "--layers", "--context", "--top",
         "--points", "--max-minutes",
+        // apply, adapt, diff
+        "--tokenizer", "--init", "--out-run", "--grow", "--shrink", "--ban", "--pin", "--retrain", "--seed",
+    ];
+
+    /// <summary>The options that change the system tokens (adapt starts from the container's own list).</summary>
+    private static readonly string[] TokenizerSystemTokenOptions =
+    [
+        "--system-token", "--no-system-token", "--system-token-group", "--no-system-token-group",
+        "--no-default-system-tokens", "--system-tokens",
     ];
 
     private static int TokenizerCommand(string[] args)
     {
         string sub = args.Length > 0 ? args[0]
-            : throw new CliException("tokenizer needs a subcommand: generate, estimate, status, inspect");
+            : throw new CliException("tokenizer needs a subcommand: generate, estimate, status, inspect, apply, adapt, diff");
         return sub switch
         {
             "generate" => TokenizerGenerate(args[1..]),
             "estimate" => TokenizerEstimate(args[1..]),
             "status" => TokenizerStatus(args[1..]),
             "inspect" => TokenizerInspect(args[1..]),
-            // The next pieces of the design (the embedding re-map) add their cases here.
-            "apply" or "adapt" or "diff" => throw new CliException($"tokenizer {sub} is not built yet"),
-            _ => throw new CliException($"unknown tokenizer subcommand '{sub}' (generate, estimate, status, inspect)"),
+            // The re-map: Program.TokenizerApply.cs.
+            "apply" => TokenizerApply(args[1..]),
+            "adapt" => TokenizerAdapt(args[1..]),
+            "diff" => TokenizerDiffCommand(args[1..]),
+            _ => throw new CliException($"unknown tokenizer subcommand '{sub}' (generate, estimate, status, inspect, apply, adapt, diff)"),
         };
     }
 
@@ -79,7 +90,7 @@ internal static partial class Program
     /// <c>--no-default-system-tokens</c>, or the list in <c>--system-tokens file.json</c>), then groups on
     /// and off, purposes removed, and <c>--system-token purpose=text</c> / <c>--system-token text</c>.
     /// </summary>
-    private static List<SystemToken> TokenizerSystemTokensFrom(string[] args)
+    private static List<SystemToken> TokenizerSystemTokensFrom(string[] args, List<SystemToken>? start = null)
     {
         try
         {
@@ -95,7 +106,7 @@ internal static partial class Program
             }
             else
             {
-                tokens = HasOption(args, "--no-default-system-tokens") ? SystemTokens.ForGroups([]) : SystemTokens.Defaults();
+                tokens = HasOption(args, "--no-default-system-tokens") ? SystemTokens.ForGroups([]) : start is not null ? [.. start] : SystemTokens.Defaults();
                 foreach (string g in RepeatedValues(args, "--system-token-group"))
                 {
                     SystemTokens.SetGroup(tokens, g, on: true);
@@ -131,9 +142,11 @@ internal static partial class Program
     }
 
     /// <summary>The settings from the command line, over the defaults.</summary>
-    private static TokenizerSpec TokenizerSpecFrom(string[] args)
+    private static TokenizerSpec TokenizerSpecFrom(string[] args, TokenizerSpec? start = null)
     {
-        var spec = new TokenizerSpec();
+        // With a starting spec (tokenizer adapt), only the options given change it.
+        bool adapt = start is not null;
+        var spec = start?.Clone() ?? new TokenizerSpec();
         int? Int(string name) => OptionValue(args, name) is { } s
             ? int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : throw new CliException($"{name} '{s}' is not a whole number")
             : null;
@@ -145,15 +158,15 @@ internal static partial class Program
         {
             spec.Vocab = vocab == "auto" ? null : (int)ParseCount(vocab, "--vocab");
         }
-        else
+        else if (!adapt)
         {
             spec.Vocab = null;
         }
-        spec.MinVocab = Int("--min-vocab");
+        spec.MinVocab = Int("--min-vocab") ?? spec.MinVocab;
         if (OptionValue(args, "--max-vocab") is { } maxVocab) spec.MaxVocab = (int)ParseCount(maxVocab, "--max-vocab");
         if (OptionValue(args, "--split") is { } split) spec.Split = split;
         spec.DigitGroup = Int("--digit-group") ?? spec.DigitGroup;
-        spec.Splitters = RepeatedValues(args, "--splitter").Select(TokenizerSpec.Unescape).ToList();
+        if (!adapt || RepeatedValues(args, "--splitter").Count > 0) spec.Splitters = RepeatedValues(args, "--splitter").Select(TokenizerSpec.Unescape).ToList();
         var hard = RepeatedValues(args, "--hard-splitter").Select(TokenizerSpec.Unescape).ToList();
         if (HasOption(args, "--no-hard-splitters"))
         {
@@ -167,17 +180,17 @@ internal static partial class Program
         spec.MaxWordBytes = Int("--max-word-bytes") ?? spec.MaxWordBytes;
         spec.MaxWords = Int("--max-words") ?? spec.MaxWords;
         spec.MinCount = Int("--min-count") ?? spec.MinCount;
-        spec.Support = LongOptionOrNull(args, "--support") ?? 0;
-        spec.Stages = RepeatedValues(args, "--stage").Select(TokenizerStage.Parse).ToList();
+        spec.Support = LongOptionOrNull(args, "--support") ?? spec.Support;
+        if (!adapt || RepeatedValues(args, "--stage").Count > 0) spec.Stages = RepeatedValues(args, "--stage").Select(TokenizerStage.Parse).ToList();
         if (OptionValue(args, "--normalizer") is { } norm) spec.Normalizer = norm;
         spec.Reserved = Int("--reserved") ?? spec.Reserved;
-        spec.SystemTokens = TokenizerSystemTokensFrom(args);
-        spec.Tokens = RepeatedValues(args, "--token").Select(TokenizerSpec.Unescape).ToList();
-        spec.ChatTemplate = !HasOption(args, "--no-chat-template");
+        if (!adapt || TokenizerSystemTokenOptions.Any(o => HasOption(args, o))) spec.SystemTokens = TokenizerSystemTokensFrom(args, start?.SystemTokens);
+        if (!adapt || RepeatedValues(args, "--token").Count > 0) spec.Tokens = RepeatedValues(args, "--token").Select(TokenizerSpec.Unescape).ToList();
+        spec.ChatTemplate = !HasOption(args, "--no-chat-template") && (!adapt || spec.ChatTemplate);
         spec.MaxEmbeddingShare = Double("--max-embedding-share") ?? spec.MaxEmbeddingShare;
-        spec.TrainTokens = LongOptionOrNull(args, "--train-tokens");
+        spec.TrainTokens = LongOptionOrNull(args, "--train-tokens") ?? spec.TrainTokens;
         spec.Epochs = Double("--epochs") ?? spec.Epochs;
-        spec.Patience = Int("--patience");
+        spec.Patience = Int("--patience") ?? spec.Patience;
         spec.ReportEvery = Int("--report-every") ?? spec.ReportEvery;
         try
         {
@@ -233,11 +246,14 @@ internal static partial class Program
 
     private static int TokenizerGenerate(string[] args)
     {
+        string run = OptionValue(args, "--out") ?? throw new CliException("tokenizer generate needs --out <run-folder>");
+        // --apply: put the result into the container given (Program.TokenizerApply.cs), checked before generating.
+        string? applyTo = null;
         if (HasOption(args, "--apply"))
         {
-            throw new CliException("tokenizer generate --apply is not built yet (the embedding re-map is the next piece); run without --apply");
+            applyTo = FirstPositional(args, TokenizerValueOptions) ?? throw new CliException("tokenizer generate --apply needs the container first: tokenizer generate <container> --data … --out <run> --apply");
+            TokenizerApplyPrecheck(applyTo, args, fresh: TokenizerApplyFresh(applyTo, args));
         }
-        string run = OptionValue(args, "--out") ?? throw new CliException("tokenizer generate needs --out <run-folder>");
         bool resume = HasOption(args, "--resume");
         var data = RepeatedValues(args, "--data");
         if (!resume && data.Count == 0)
@@ -284,6 +300,14 @@ internal static partial class Program
                 }
             }
             CliProgress.Complete($"{result.Vocab} tokens");
+            if (applyTo is not null && result.StoppedBecause != "stopped")
+            {
+                return TokenizerApplyRun(applyTo, run, args, fresh: TokenizerApplyFresh(applyTo, args), levelChanged: null);
+            }
+            if (applyTo is not null)
+            {
+                Console.WriteLine($"not applied: the run was stopped; amql-cli tokenizer apply {applyTo} --tokenizer {run} --in-place applies it");
+            }
             return ExitOk;
         }
         catch (TokenizerException e)
