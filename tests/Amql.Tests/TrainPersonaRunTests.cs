@@ -355,4 +355,47 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         Assert.Equal([2], PersonaMath.SteerShifts(Spec(", \"steer\": [ 2 ]"), v, targets).Select(x => x.TapId));
         Assert.Equal([1], PersonaMath.SteerShifts(Spec(", \"steer\": \"best\""), v, targets).Select(x => x.TapId));   // best index 2 = tap 1
     }
+
+    /// <summary>Floors and ceilings (F) become raw projections when the run starts: {z} from the vectors' base mean and
+    /// gap, {percentile} from the base's own response-row projections on the neutral anchors (so it lies within
+    /// them, and a higher percentile is not lower).</summary>
+    [Fact]
+    public void Floors_And_Ceilings_Are_Resolved_From_The_Vectors_And_The_Neutral_Anchors()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        using var c = Vindex3Container.Open(container);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, "target", store);
+        using var model = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), 32);
+        JsonNode Start(string humorousBound)
+        {
+            var spec = PersonaSpec.Parse($$"""
+                { "version": 1, "name": "test", "units": "gap", "rows": "response",
+                  "traits": [
+                    { "name": "humorous", "sense": "style", "target": 1, "accept": { "min": 0.7, "max": 1.3 }, {{humorousBound}}, "source": { "kind": "builtin", "id": "humorous" } },
+                    { "name": "good", "sense": "wanted", "target": 0, "accept": { "min": -0.25 }, "hold": true, "floor": { "z": -0.5 }, "source": { "kind": "builtin", "id": "good" } }
+                  ],
+                  "taps": { "loss": [ 1 ] } }
+                """);
+            var state = new TrainState { Options = new TrainOptions { Batch = 2, Accumulate = 2, Persona = Options() } };
+            string run = Path.Combine(dir.Path, Guid.NewGuid().ToString("N"));
+            using var pt = new PersonaTrainer(PersonaPlan.Build(spec, Vectors(0.5, "humorous", "good"), model.TapCount, Hidden, PersonaHold.Both), Anchors(), run);
+            JsonNode? start = null;
+            pt.Begin(model, state, (kind, o) => { if (kind == "persona-start") start = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(o, LogJson)); });
+            return start!;
+        }
+        double? Bound(JsonNode start, string trait, string which) =>
+            start["traits"]!.AsArray().First(t => (string?)t!["trait"] == trait)!["taps"]![0]![which]?.GetValue<double>();
+        var low = Start("\"ceiling\": { \"percentile\": 10 }");
+        var high = Start("\"ceiling\": { \"percentile\": 90 }");
+        Assert.Equal(-0.25, Bound(low, "good", "floor")!.Value, 12);   // base mean 0 + (−0.5)·gap 0.5
+        Assert.Null(Bound(low, "good", "ceiling"));
+        Assert.Null(Bound(low, "humorous", "floor"));
+        double p10 = Bound(low, "humorous", "ceiling")!.Value, p90 = Bound(high, "humorous", "ceiling")!.Value;
+        output.WriteLine($"humorous ceiling at the 10th percentile {p10:G4}, the 90th {p90:G4}");
+        Assert.True(p10 < p90);
+        Assert.Equal(1.0, PersonaTrainer.Percentile([1.0, 2.0, 3.0], 0), 12);
+        Assert.Equal(2.5, PersonaTrainer.Percentile([1.0, 2.0, 3.0], 75), 12);
+    }
 }
