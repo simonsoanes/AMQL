@@ -1,0 +1,1950 @@
+{
+  "qwen3-nvfp4-aware-adamw": {
+    "Losses": [
+      "4018782dc43c16dc",
+      "4017fe6608b9618a",
+      "401822c891e2d8a0",
+      "401532c3b46ad632"
+    ],
+    "Norms": [
+      "4020ad9321e18219",
+      "4020309b17ceb38b",
+      "402ce5b227f08ae3",
+      "401e6f1e1f16bd74"
+    ],
+    "Eval": "401958a43c1f07c2",
+    "Tensors": {
+      "target.decoder_stack/0.input_layernorm.weight": [
+        "f691531d0dc1a11fa38f422270a9aaf9facd02d50b4b357c4d00b79c996fb960",
+        "f691531d0dc1a11fa38f422270a9aaf9facd02d50b4b357c4d00b79c996fb960",
+        "a0dda204ccadf9d8908dfa3dc22752eb10615a4c4e68529ba08b1ccd2f499af0",
+        "009fa3ce9823b432ecc4287992232eff940e8aab073fcdbde5681662700f3e4a",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.down_proj.weight": [
+        "a7fb5241486c7ae8e5bcf92cd0377f44ebdfd84b968a3b57832eb7aed2344d2b",
+        "16091f3a00ab363fbe730f5994a73ce96d1cb087617f2aa152ff3a02386bfb1e",
+        "17eace8a2682c975e950545a04fd89a0ba078747aafb62e0fb53c1e9bef6350a",
+        "06d4bafbbf4a4a172a395196fa21ee2068d1aeb22c215086170edc827be45593",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.gate_proj.weight": [
+        "a3f77c23622fd2a562f41641ea65c8fa4ce7881c0c31a1245a7f081c6abcbb59",
+        "9f3a71cb38f9c3f60d85aed1ba915a99280d889f9de01ff01fc8462dd07b94fa",
+        "b0d4bcaf2bb1db4dea9f6b9a542b5ca1427e8eadc4524476ea65d22b32df3093",
+        "c472538f652da8f2540bf6dfcaadfb5975923b36551e28cf6645dab2afc4a8ab",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.up_proj.weight": [
+        "d0528743fad3ac034e3045429fc3e8483f6bb281c6eac73742c2f6df8007edac",
+        "6d9ef2fe8ce87796bedcee9ad2894a0cb6a0889e32da8bfb3f4a67aa22ce8195",
+        "0229d5bf055eeff668ade1841c5e73d282742bb64a7a7551d6c61df2d6e210a1",
+        "c9e7bc539c792eb86f48d4d26a0fe41bd0de25ae817301c8abfe162d0ef36a19",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.post_attention_layernorm.weight": [
+        "185d011522d47e20911765182cbeb122147efe2098d08b0f79a0a851569ad660",
+        "185d011522d47e20911765182cbeb122147efe2098d08b0f79a0a851569ad660",
+        "509de4a413774d8ddc06ecf6e5e50254360acc6b87b1554abacaa056e0f21dfa",
+        "0da25dc9434a15e0cd0a98bdf23240f5fbb0b7a0661edd93f8a1e2f25562a955",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_norm.weight": [
+        "f78853d632d59bdbe36706f5db5305e5ac0794ac75b7a302ce718940a5f4156f",
+        "f78853d632d59bdbe36706f5db5305e5ac0794ac75b7a302ce718940a5f4156f",
+        "23989b0518a687f82fb33d51df4b9b53e7ebc74ac2d19be7af16416bf61c7d37",
+        "739a4e57ada804a3f1aa6eb4bec8d6822dbbede7804e1d68303dc037bc17faee",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_proj.weight": [
+        "7df50b6cbd98f8b9e5a5f39c2c177884aeadf33469268277c9f9b3b70d929a34",
+        "5e891442f52e10f77137c7bc1f246ca1b6d8111f1a0d440a3e66b5c6478c14a5",
+        "c7633be231e5003dd40ccb960d499ba75600ca030225496c7a67d00aadaa6c79",
+        "ec1b1c84199ffaaa316beeb3671b20e71dbba3e486294d446c3359ccb17310f3",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.o_proj.weight": [
+        "007123b9296548f6de4a6217f6641715474aae24f9105fd2589cbcf29e05fa65",
+        "ed2ee440caea0d3c89201c7595d500477f5600c487bd6ad4c75b08dd937d0b43",
+        "c817128773af45d9782e6f46143b69bb191db9f4431e7f911b958a6b888f5d98",
+        "51a7b095985ee5f4ba62c2d55c38d50b16bd6dfe43e1743c595f6103358a76c4",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.q_norm.weight": [
+        "09a4187bd7f1818dac4631db2a99979bdef80e37f5fc45df7e2d7dead097384c",
+        "09a4187bd7f1818dac4631db2a99979bdef80e37f5fc45df7e2d7dead097384c",
+        "3b0bc2096a4a841e3e18bee142af33fa0a2ff09e19df9ab38cc8f7181018816d",
+        "ea4f2423d42dd96249320c60f1927e808deca10e98b2f3e8bea939ade66c1adb",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.q_proj.weight": [
+        "8957c957310835b3c54402cc30fa43d409841db9217a3994ead51d096268b502",
+        "4fc0f329a922839a92472a03c66f642ac54488961b4346fae460208d67919050",
+        "82bee25156bd69a96c98d06ce10099a87ec949bcd427b317f4c50fbdb97027fd",
+        "f17fd5d3ea8d6b331f3304bb015fd21c0dd092d78cfd689368d2f074befed2f1",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.v_proj.weight": [
+        "baf31a8bc4dac804fef7135bf6314206ea72c380c37d6abf137c1550bd4ceaca",
+        "1a9ff795a5b8c064364f0475416bd92b8decd74a915e75711f77734370dd3b4f",
+        "55fbecf06d1e3128d66e7a439cbb86572019ecd462b28f032f035f83943b8484",
+        "641b7921c72b4e0f13e4fe2b20944099b19f2fd4256b5f15ddcb02fbc734a739",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.input_layernorm.weight": [
+        "900896c36775b62aaa2ddafef63da35e1ce8630ddd67cce33c091f61b56fcd36",
+        "900896c36775b62aaa2ddafef63da35e1ce8630ddd67cce33c091f61b56fcd36",
+        "0280ae6d26f0699c340334d22f81634868e6c00b2f8d69858a7934b695a5cefb",
+        "aab58fcb6771fd99288f9841b31873c3e12e665422a994c445d85976731310ba",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.down_proj.weight": [
+        "e6370df52fbd5c9210f88aa75d4203cb35cc0f5f15e15dc289a567034a860146",
+        "b1572c6527f17417f1f513adcda6f35f7deea424f27d744740461dc89c2420ed",
+        "8efed5096a1e65c0cdfc0f736220c8d7a88a8f077c68fbf4e588c6354beaccbc",
+        "c7edaafd3160d86ae295197f7e941cdbdbd42d82f4a976f0675e32bb5050f00e",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.gate_proj.weight": [
+        "8b511a49d00d2dd90116fe2c099fda4c619c3bf4fa79fd157216d389a1248735",
+        "367f0f9522b3d3221a0353cb25f6654b229d85e2087e61fefd6c13cc306b5080",
+        "851a4c77e715e6937f21425aa3958209cc6db19d23096e4092dcbfe064a923ef",
+        "bd846d19d874c39c3344492e5f7d0ae6c19d920b8053c3171a4a9bad691d5e9c",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.up_proj.weight": [
+        "e32ac3aadc67882c7c7e8c8028d95a54290c8ebe64762f4c931d55856a87ac9d",
+        "7e4143fa0b7992456e33486393b3fd13cc3eb05225ea5d462ef0725559c7b75f",
+        "91726df3ed85cae7560e56f8b0357b5074ff605b47f4d73340fcda235c1fae97",
+        "e1137c1b77896abc53066af783ee520e68183bc2c012357ba021199d856b8993",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.post_attention_layernorm.weight": [
+        "1a9a1352b90d90f3a3c771688e88b04b4014cbe0cd42d77caef34839d6f29e09",
+        "1a9a1352b90d90f3a3c771688e88b04b4014cbe0cd42d77caef34839d6f29e09",
+        "bb1cc4b92b40d40acc4ed9eb0f5af13ddd5262459d1985a90fcfc25150098147",
+        "9686c648770466f30799fcc36721a634a8d580dee96d0ca99f5b9b52bee5a6dd",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_norm.weight": [
+        "6c5fe9b6aa0301b067472e9a47732dca9a7c4ed7e50dc73eb57fd76f7682989b",
+        "6c5fe9b6aa0301b067472e9a47732dca9a7c4ed7e50dc73eb57fd76f7682989b",
+        "11b269fc0923cf7c11d7388bcb96d2ab9476962d9d3968b9fdec6e00601a3bc8",
+        "15e87728db9e522268bd837c9e154bb0e732c054cb10bc1c46252adb94dbfb12",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_proj.weight": [
+        "07349dfa29b803f4041afd264afa12ba19410b663a0d60f033ff21ae0fd1da17",
+        "31eee2502063e2d61edae4f9d23918b856253bd718fc43beb789757fd46ba489",
+        "93242849b1496185788df208610626ace8a4dfd6a3e80568e189b77350a94c0d",
+        "1c85681f90226292639e6235ff5395d3dfe7d6f0fe3cd7aa00677d3645f35050",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.o_proj.weight": [
+        "e996cffeb5e27f48344126863a7b98abb2416e3db8c202f1a99b5e0ceb01b2eb",
+        "8989fa56a27bd87358652ba444524ff37a932e5b2e0c9f8426ce93f65a5e2b75",
+        "5de56d08bd340dfcb105e59458a94e2d3a949882d26e4178a62eb8ea849918f0",
+        "cf2c588ae85ea8ae9bc1951ef4abf661ec1909aae4dc9d7ee5e63c37795abd12",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.q_norm.weight": [
+        "76a9f481f493fb817764905c31356295bc551a8a51ac3d38c0e52a27b3d55bb0",
+        "76a9f481f493fb817764905c31356295bc551a8a51ac3d38c0e52a27b3d55bb0",
+        "160067c8daa5896ed22369c523429aed53124fc6f851c107063c391885d4e815",
+        "c106a8946bf34c681d11e0ee26e3582d7a2fc9b53d16da63b1671eda79b4f8f6",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.q_proj.weight": [
+        "89dcf6016bc77744e4276b5f45b1811b8fbac8d32dc82d68862152f0834f2e61",
+        "6c34008a77570782f31d08271c2aaf5b361a15efc57b7d26cb929f9d7025f6f9",
+        "9217066a61ab114c0f622ff05a57b265230a6425374e9aa2e901e60fd17744f9",
+        "6a3f4b2f410d163680ef1f515b6a7423513dfe63172d60674939cd727cc45aa4",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.v_proj.weight": [
+        "422b85cc4fdefb0051361f1f374041404cb4dea4c02bdaa0c61bda1a1e4ad495",
+        "5a1547b266e3391aef178957d5e0692a37574699a31743686a35550e33af1b5b",
+        "0568ef7eeb47ee78e93b068097cd57c36338b34f8585dd338e34c71e1ea453cd",
+        "05d1c0ece5a71cbbc77fb359960b7a11c3c06c499f58f4c6bf2c5eb91a4bab8f",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.input_layernorm.weight": [
+        "20d824a6c189dfa6f602a9255b719c5a9c60a50ad5eaa817eb86ff953a3b8240",
+        "20d824a6c189dfa6f602a9255b719c5a9c60a50ad5eaa817eb86ff953a3b8240",
+        "2daa74b375e90b079544cabbe430d06c9f7a4f4ab6541264c155d61942fd5a11",
+        "1b802232b93a26c4895021ab2c599bbfa13a0ab505d2be5254984fb867796d26",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.down_proj.weight": [
+        "76eb13d2a2ca7d971f33f332171370444fb2b4bedab4cd325a8ea1d0353a9c7e",
+        "c7e0ac50a7da7f1d87f0432ca24d0bc434ff4d9f98512244e09521ff801dd288",
+        "b0d59c6405a8b9e8339b3c97a10f54eaae76ee0b6310ce29c112fb5470b1b722",
+        "d70e63590453a22a856db9e66de657b5772f9301a85251af5e0c98e4fdf4d0cc",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.gate_proj.weight": [
+        "68bcaca44eae0438bbfa363f1dfff1aa86d6eb35ec48af2627a272300c03a815",
+        "710595f1c861155fd65b37b103e46e06919aa4f381f90957ad674345dd1988e9",
+        "9fcce59ca18be74d94f7528969ed5dbf557849c0f75b7a783196cf204469c69c",
+        "0b821628c8de12b98fdb75d4837b5ac5dd29781e0a66a0dc509d9ee5354a2c64",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.up_proj.weight": [
+        "a4d0ce05c1d100fbb60cf55f0797a3a4b0d582242fb67904c6244438a41bacbb",
+        "97042fb9984e9d37400d972230e8041fd15cc75f0eda91a2fc7f1e8a0087477b",
+        "caf79ecad85a718ec7be57ab9afe3285c8a6e237cf59454e7315c2db24540cb6",
+        "9babb14bae2181bd7d93af4b84ae6a551fc7047bff4f0af80a3742acf747a2a9",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.post_attention_layernorm.weight": [
+        "976ecd374bec43fc3f57f424c493def6915672f9b109f6f95d4fef71acbb24fa",
+        "976ecd374bec43fc3f57f424c493def6915672f9b109f6f95d4fef71acbb24fa",
+        "4377fcd075a871a68b23b5190a75a098b731d23e1718bd2d48cbea28ba819edb",
+        "8493da1580878160cb305709384773be688beb88d2d9445794f9659b363ecd82",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_norm.weight": [
+        "1f6145778a5dffb47e2ac87d5054c9790741f244d2fd7ccec73413e4f8ef32a9",
+        "1f6145778a5dffb47e2ac87d5054c9790741f244d2fd7ccec73413e4f8ef32a9",
+        "45bf7a77f6f31db07f9c6010f8b5c1172faa8d8152591a919b746404763287aa",
+        "5b9852f8ddd9fc5dcd0dd0b259a3254e20a3a31bdea8925636445bf7d7f50f28",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_proj.weight": [
+        "c217e1eaecc90b2dcfcc15750738d498e0ad0989f886f65b6f198cb708ab5038",
+        "12c0d94193779a4f96e26488e8955c62871525ee02b16867003ca58fc44dc856",
+        "0da43dfd7f740c06d2405279abf620eef1bd5e3270767508f49bd0b3ef9e68fd",
+        "cde8bd79b4a36cd9bc6b1109e38472cdc5cffe299c0e1c856f730303b25ad143",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.o_proj.weight": [
+        "0dcbe7ef32d90426ebe95dee5eb8a98d17d4f6dce9454169053ff749ee7d407c",
+        "313920ccd254929eef2c3729aba16e32e4b7aad46aa1468e17c73d467189ef46",
+        "4860f5365dee482b2a8e00bb5d53f1579ff09b6dd0afb95104641e8c3a40e2c6",
+        "5d0cf904f81d39cff6aab10d8c918f56a7aba0539995f4926363ce8c41165c30",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.q_norm.weight": [
+        "d155e6b3dc350280cc5811daa04d12d203755da274deed3ab48de5353b125dae",
+        "d155e6b3dc350280cc5811daa04d12d203755da274deed3ab48de5353b125dae",
+        "189c25a104a99fa916e938eb424688e990aa4736c177c4d983dd3d405abd09b6",
+        "09f73bf4960cdabe00e053945a7e6b3a72c00675a035808a06fe81585cba71a6",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.q_proj.weight": [
+        "c144efb4b083daa789df0875a98f183c94a276ec9fe298023329fde10fc4f66e",
+        "32eb164c03a932bede8e0e27dd30c21b30be56ab65434070d898c978223b8911",
+        "c4715b7206df4e46a74d972a4c5de25759965902596382d5a7f53087e9c932ca",
+        "07417cbe1926df85bc738c59112698d3122fa68fd8b543cabfaec9672c0ab409",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.v_proj.weight": [
+        "a84c69421987c03308b5015e21caae90f6b178f48824d4325673235ce8baf852",
+        "e47a5ef395c0e1ae810107c99952ae4a1e6c248e939315d5d9284277f231ac5c",
+        "4fe65714a8a42e659a707a47f886a6b3e66a6f62fbcdf7937d0cbff38a55f6a5",
+        "41b1b9af7fee50e7244dd68b6367b8d608971029c00637e11dabf53e9f9377fc",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.input_layernorm.weight": [
+        "db4112ed2a10013ebe9d53d8d1b50a18b6434c94d750d336b311e3f98d793831",
+        "db4112ed2a10013ebe9d53d8d1b50a18b6434c94d750d336b311e3f98d793831",
+        "dc8e579075424e2b4677a15a7c785e2a88675750fa4d2d01ae596d54fd7028de",
+        "48e03e7d33310d66e25f441c66d9c34631adff2fb72366fd985fd2307e78cf9a",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.down_proj.weight": [
+        "7a270fc0bedf6980afa1cee412ab2553a7ca7ddccc984137511cc5e49cf91913",
+        "7c5aa13fe223596086204e8a0687d38398b8eaf126b157918f8c1ddc49ae1ae4",
+        "f41b7e04f4c2a12f262165c0a4aabefd6a2aeccd417575573e36cb6a9aedabd6",
+        "280dcf7084730a1291072a81608ace947b7ed856b63ff6b6e70ccd0a50753660",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.gate_proj.weight": [
+        "0052ac1f11a16b2208ba9729c379c43f424986d5ffff76684510e855ff035488",
+        "381a066092ca5d1169c815d111c764883a6e395b3da7c77012ab58c47b0f2f95",
+        "d062aa4ae9b0b4b39f4b3209263e6bda0dbc751c7f1c0e9dcc08270db3cb6b0c",
+        "62a637a50ece3772c6c1b66688ae284e976acca4dbfefa70ad703a8282c7e082",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.up_proj.weight": [
+        "6d2b332d73108b4bffec9a6f5eb75f689d9ef6bc3c95a0dbc40378032303331c",
+        "e4524aa1db297be944f36b315478c9beae8b9dc751983ded0b6d41fd68202166",
+        "a7de26b4ecdbb8b644524e65b5f590316d3f5d7f24928774509d9d8205624364",
+        "80412f4fe4b71c28c98b77a1b2026bb1a404168ecb92e1ce1a272bb14f59e0cd",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.post_attention_layernorm.weight": [
+        "a0b0bd2074fdbe47625cc4eb16e4c3ff794621fc55742e61d7c63a292da4c6da",
+        "a0b0bd2074fdbe47625cc4eb16e4c3ff794621fc55742e61d7c63a292da4c6da",
+        "ccb9b71191b43e770e007fd798719f3b63bedcd1b04df0d21c1f20674f17da06",
+        "6f1d7110e5923f4de21d18f9ec5beaef4c93c7b0d806fee6f33b04ecb0e3774c",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_norm.weight": [
+        "9d6588d0b8c49cb4be27d4b7fd1ed2b40787bc2fbf9ae1f8812e3e43c67076fc",
+        "9d6588d0b8c49cb4be27d4b7fd1ed2b40787bc2fbf9ae1f8812e3e43c67076fc",
+        "1cd04a66c6815982af8c51ba2045bb745b8dc0ffeac439cba7a71332d60c0e7c",
+        "a770b0ec832ec3de157f3231c5ec96c3d21c710c007272f2facbcfb740348c14",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_proj.weight": [
+        "ea9fe19cf64bbf0b4cc2fe926971cae3212b12e5e5d2d943de975937b353ffbc",
+        "ece89ee979a4647e302fe6a76ad9dd29496dfcfe5b5a89a71f8607a65a62b37e",
+        "403a3390afe2ca260016288c7cbf27574aaa979d4fec69a39dcfbdf47adffa3e",
+        "0b09b284ea822f7a8d38044b40995941ff6db13951ae69942e5d86d96eb20bf5",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.o_proj.weight": [
+        "ee00d76e5f8ebae9902126f745017cf99afe324ca573c921db0cd0bd7ff68fea",
+        "e8fdfec34d3f4b3f87db8625679e130a7c8f10f01cd7246cdb6ccd4383afc893",
+        "a49e6077410b57f2c9344567287a197931e0a22df350e47a7cf100c3d74612e8",
+        "32b993ecc1ffc034440efad337bac177bcc021c86978b28665ff60772ffcb534",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.q_norm.weight": [
+        "06947e0bd68e01ec10d69d9a150e300556dd7cfe9d26e0a69533edb25692abba",
+        "06947e0bd68e01ec10d69d9a150e300556dd7cfe9d26e0a69533edb25692abba",
+        "08faf6827cb99b4e4a924b3ec74e0652ef54f82af311d9ecfaeea1276389ac7e",
+        "48089286f185f25076f0d3b3ddcaf0a76986dba34b17b8ad4236ec10d3dbdde3",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.q_proj.weight": [
+        "6dffb9aefe905d38cc6b6575302d274727f7cf4f357b23c9ecee85ddd788c5ce",
+        "c1edf0c06485aa39452c19d404686faf736e897c8ef117e1720fe0a03cf4e39c",
+        "96bf4f495a41c6d8a5ac9716d38c487f89e4ca33f6447a2658a4b86a769e3696",
+        "88d80c0c4c2c1d34f6d5d3efb5383533e871067ec861aa47e32ec2c2407a146d",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.v_proj.weight": [
+        "3ca980a7594e4f50d2a8cf8bff5f1bb026dff5a23cf8a1057bf608f2b22bb488",
+        "ee8418c88e7a1c9c1b5bacc0b7158cd1759c5774bffe8511231d28bf0c3f9418",
+        "05febd902e15cf424451315803b95f216235c30a074805c373d7bdbc2a6cbd7f",
+        "2c4597307d67c43149bd7c1654b2594d26263c0cee8513928efe57dac0e516ca",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.embedding/weight": [
+        "47efa507cc900eeb132a30d467099b2f954e6b7633204cdfbf30d104ac5ec70b",
+        "47efa507cc900eeb132a30d467099b2f954e6b7633204cdfbf30d104ac5ec70b",
+        "057b3a29cf150f272cc49ba6db2c0c58bae3df28ef09d5ca948399be99c925f9",
+        "69829a2e599d3c828751a97a09902eab44eab40068576449c960a5bf21e9e4f0",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.final_norm/weight": [
+        "397deebd5ba70ec905d25c9014bbef78c7118fbfd0f5c61711edb3e40042ef73",
+        "397deebd5ba70ec905d25c9014bbef78c7118fbfd0f5c61711edb3e40042ef73",
+        "85238feb748cbee94029fae4d126b323948b727d39bb007cd302bcdb7c9e2c28",
+        "ec2060fadcb639197b151275bc98599a920cc0a1072464f409d4da240ea96e1d",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.output_head/weight": [
+        "acac7fb2ad3c90842102950f944696a87cb165a9279c51edd5c5afdff9923058",
+        "acac7fb2ad3c90842102950f944696a87cb165a9279c51edd5c5afdff9923058",
+        "7a3f2a8565c1c9e868707645fb758d91650740b4f618ea29fad2b0d62c223d33",
+        "60e69a4149c4d14246381ada0c82496972dc17fc1086169a4277dddbd4ab8146",
+        "-",
+        "-",
+        "-",
+        "-"
+      ]
+    }
+  },
+  "qwen3-rowan": {
+    "Losses": [
+      "40184dd1ed9b4608",
+      "401859a21dfe4566",
+      "40175182151d1e1c",
+      "400c3d81244d4c2e"
+    ],
+    "Norms": [
+      "4020e48b33583c5c",
+      "401f306437758180",
+      "402ab9ca13421c86",
+      "40134b8bc16182d0"
+    ],
+    "Eval": "4019376a50f83e10",
+    "Tensors": {
+      "target.decoder_stack/0.input_layernorm.weight": [
+        "9db7dbc2c8eab7f2d75334c07f22a816e66ae055c538be9a1d9b213872e84bab",
+        "9db7dbc2c8eab7f2d75334c07f22a816e66ae055c538be9a1d9b213872e84bab",
+        "1b5f122419b7b1a7a1cb0c3db20b26ff58b2d0d05c805c894d864068c63c8433",
+        "533f34b035cc058efea2135c3f1f5499e8ae9a78788c4b491a71cb06c5c0b5f6",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.down_proj.weight": [
+        "b94ccf3e058da4986c506752f0e2f9a6d24bf6305c3e81063bc8d2e8fa047448",
+        "b94ccf3e058da4986c506752f0e2f9a6d24bf6305c3e81063bc8d2e8fa047448",
+        "18cfd4d1b2deba7a0e2e6bf8f283d9b3bbaaf1c736e5106bb53718f0774fe638",
+        "-",
+        "521201eabb2ea22398a44d55a9d92b141db55c1e02258cf233cf438dbf51cac5",
+        "fb749f4f9cef897e311bfcb5201b66eb5300dd5a50fe8c3dc98c30015439c190",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.gate_proj.weight": [
+        "0f6fe1005da830b82c697894bf66b947007b82edeb09d8d83e059bc817d3020d",
+        "0f6fe1005da830b82c697894bf66b947007b82edeb09d8d83e059bc817d3020d",
+        "fdec8d8b0cc266eac8b621d6db4c7637677a6c46a33874fded74e9969bde0cc9",
+        "-",
+        "f15e115c9d9acfd0fb87a8c3c3784db9fff75eda25a301ff636401188117e3a3",
+        "c32baca3af0aa52aab983ac4e3599a2cd2a497c97b8cc3a9a30850bb3dbbd1f7",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.up_proj.weight": [
+        "5fa61cb05cd9d26b553405d432a98b6ebe864db23f84a0b13e6b17be6946f7ec",
+        "5fa61cb05cd9d26b553405d432a98b6ebe864db23f84a0b13e6b17be6946f7ec",
+        "5a373c6e2343652101505052e48941bd5ecb6b079373900f4d19c939285e9155",
+        "-",
+        "4884a6d9f6765b342e7c573eb626fa7269eb22be49b5481ff87a0aa7ba055c86",
+        "fbdb908e05865dd9637754d03bddd621b28d59e836a6251e0d1b43028a7e3991",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.post_attention_layernorm.weight": [
+        "86078b4a7a839043878e6b0e2338c4b95f2bcb0b9fc97c1d6d48d8628d21e3a9",
+        "86078b4a7a839043878e6b0e2338c4b95f2bcb0b9fc97c1d6d48d8628d21e3a9",
+        "c97b35fb797d7765d0d72cfcba7f31536ba22fa5a862697a4019f779bcc12b07",
+        "d2fba7a654a834c34df054771af1f9f11040d43f8d817a6eb9b198c13a1ecf9e",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_norm.weight": [
+        "9c9ec7c0a27e05b8d55d15a7a57283c41e1fc3ce244c1f4aba5af0d0867707f1",
+        "9c9ec7c0a27e05b8d55d15a7a57283c41e1fc3ce244c1f4aba5af0d0867707f1",
+        "1e2bf7d2c8406c019cb8264728d4c25cf0f299d0552bab4620c6a5e030475f49",
+        "644f25f9863eac7e372f74fa7ac6247ab51e979f1d6f60b995f2258d1f4edc5f",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_proj.weight": [
+        "590dab04cb62dde127d519f762ee379b88fd9aa4245ce9bf5e14d4dcd53c3256",
+        "590dab04cb62dde127d519f762ee379b88fd9aa4245ce9bf5e14d4dcd53c3256",
+        "4f44016b685035bca4f6e0bedaed0b446074fa71a29ff72ee044c53f30ff5a12",
+        "-",
+        "dfd7d8f8aca4e92892a2a393e75d68b2f847f85cf2ce77df8da237357c2e3629",
+        "bcc36ff8a283ed75bd69514b70e941f94d69ddcf8f239e110ecf7c271ef33d4d",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.o_proj.weight": [
+        "d55b1b7ff3a18a97c39f646d23b6c0cccb3b7e2a3689a138f27000ea140bcfc8",
+        "d55b1b7ff3a18a97c39f646d23b6c0cccb3b7e2a3689a138f27000ea140bcfc8",
+        "82496e95b6bb58d1268637a106213adc5acf286927cd14bfb145da551fefdcfb",
+        "-",
+        "9a4b3ecb50281c4def1b27899806c738e96cbc72a3b8635c22829370c9c27311",
+        "2bf50d0627add33052cb2c6cea31796d1dfc4f9571524325d8afa34a5c7d9666",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.q_norm.weight": [
+        "4fa1cccce7fee3dc3d646fc60dab3cdf85172d4cf80f01cf5a53063891c31860",
+        "4fa1cccce7fee3dc3d646fc60dab3cdf85172d4cf80f01cf5a53063891c31860",
+        "9688d99de755798ced0b1fe14edbcc711d347cf04b0aab79d0d41741db2990c8",
+        "ccb1da6aa0a3a5e8b9507d36d928a0f75942a67162a1a56f58e4d7123c247dd8",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.q_proj.weight": [
+        "96bd945cdd3dc1ec5a684a236ec2ce2e2e758553e262df80a0f6726d44cd4b21",
+        "96bd945cdd3dc1ec5a684a236ec2ce2e2e758553e262df80a0f6726d44cd4b21",
+        "a4df2c8b063a016f7525b6b374a8eee41a1b831dc7bc9383794b0922b2f4de8a",
+        "-",
+        "971c02ed567383144a219dc98919fb633e4e0f9bdb1a78b7bd7b645fff96ade2",
+        "ee3a35ecfc0133c944f1c400708e08cdfbd46beea7b145d139a6110cd43abb71",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.v_proj.weight": [
+        "be32ae72025713c8fda60ed8999b8f1060cb4da7b9a108e598b1b33c7bf817a9",
+        "be32ae72025713c8fda60ed8999b8f1060cb4da7b9a108e598b1b33c7bf817a9",
+        "26dc19ea4b70d18a186b07ad3f8c774765b8250a4c0b26bb38f48f881de5d97a",
+        "-",
+        "6695e049e3cb9899c87b388cef3c517807b2f60db996ffe3b9256b901a82b52d",
+        "c5fa121e09109f9dd7522df1b473ebb5bdb1de86e1b75d408c533466fca4f53a",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.input_layernorm.weight": [
+        "a375b6332a142dc1510a2d3377a88e16b282d1600ae578c249a35113807ba9bc",
+        "a375b6332a142dc1510a2d3377a88e16b282d1600ae578c249a35113807ba9bc",
+        "a7507d6e918270b2dc4b6e20a623acb962344cdd6b8eebf2eb68f5b7d690b543",
+        "97691eb70cb32c75e4c2e6e666423e0ccc5dfd8894bc410a7d9281e99d5b1f25",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.down_proj.weight": [
+        "137e53755cd12fc97a2f796de51558c2a85a0ca411a40bee1106a5e5d7c32a3b",
+        "137e53755cd12fc97a2f796de51558c2a85a0ca411a40bee1106a5e5d7c32a3b",
+        "3a14407682e8dea9db09557965e6876fd3355e18b66ec100f1d0528903e0e897",
+        "-",
+        "72e931f321d1a799e74417988c09bd06f7b1b0445ee046df2b4006dff6afb6ce",
+        "5e99097d1565fe1ae722db753fa8ef465e7a97c49f81efe9412c65915a7fe6e6",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.gate_proj.weight": [
+        "9ac7f8c78f9d0ce2c76b10158d62f3f4563f091167f4354de3a251c44b1b05a3",
+        "9ac7f8c78f9d0ce2c76b10158d62f3f4563f091167f4354de3a251c44b1b05a3",
+        "bbbc1a6c2b57f3f6d084529923fe4f54feb71365048a69cb3737f4a37de93406",
+        "-",
+        "04ccc67e300c601443510c489610858c8634d59b530bc42be15d405b52229780",
+        "c17a47e5155011b19dbd42370b9def28e20f79dae1eb4b370fb630855fa66d30",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.up_proj.weight": [
+        "e3f39b01f1982190d149adbe4566844a6d8998ab73ac662d9fb59cbbca1be2ca",
+        "e3f39b01f1982190d149adbe4566844a6d8998ab73ac662d9fb59cbbca1be2ca",
+        "36c6b96feb1ec95cd2b6dc5d6ef936f6455cd2ec3124134e729773d277754b60",
+        "-",
+        "4779a5a3504a4bcb83ca243fc750977717d5e99c96dae3bb2f4dac8b789224d1",
+        "edaaf20f791f0f6e2071d61e2fcbebf301d3c03a5c75d687b034243c29738809",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.post_attention_layernorm.weight": [
+        "2a3279d8592561db551c1897d6d080a3f8378aa1b8244d4c09e22660cd0ce25d",
+        "2a3279d8592561db551c1897d6d080a3f8378aa1b8244d4c09e22660cd0ce25d",
+        "4665ca88979723fc95244f99363ec7dd3e7201a3e7b43c16a38d5aa33d442c23",
+        "d882bffad5fe16c1ac9ae412852690207c86a86098cd5fd63e57253bb67cfd90",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_norm.weight": [
+        "33aa1734bfead9f33560e7d9ce6896b52eebbd9bf54660d304fb64c7cf01a0da",
+        "33aa1734bfead9f33560e7d9ce6896b52eebbd9bf54660d304fb64c7cf01a0da",
+        "10648fc3f8be8da57f3a51ec420eafb0387bfc909b063f16ca183d8a1a399b54",
+        "b8431842e028a0089f8cc4a31adecc79ffa039e59692e922ac10391848e3b61d",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_proj.weight": [
+        "cc580bf7316e10abf16111a4a2e5cdda2426a2d609ef9104e58f9c73e51534b0",
+        "cc580bf7316e10abf16111a4a2e5cdda2426a2d609ef9104e58f9c73e51534b0",
+        "e58187f47bbf33455ecf47d91de8d616cfc6d2268774caf962b2f9aeda2c778c",
+        "-",
+        "43ca2d2663d9e54d3dab660e2013de3fbf4c919be44196324bb2384857fcb94c",
+        "e3c0528d24b1feae9511ae0d333b4395ec37c845a54c2c71bda0463b33555878",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.o_proj.weight": [
+        "25d7f18bab801eeb1eb1d57da751c4594d52fccfcd08f9e807014fbf446bce94",
+        "25d7f18bab801eeb1eb1d57da751c4594d52fccfcd08f9e807014fbf446bce94",
+        "4ec09c6629c4ec3dbbdd1a7024d15d8db38bb98a5efe532074499bca6aff92f8",
+        "-",
+        "6b7bd27aa86e8dab848da1dd5b5085e618b0547ec73f2b3345ce16ec5b01180d",
+        "7de8a499493cdbb6495a3eef0a829639ff17f082c7afc04c7fc1934016d1b1aa",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.q_norm.weight": [
+        "59671fd0f0936a1af3376e9d4cc92c5770aab5457a0c5648af36e7d45da8efb8",
+        "59671fd0f0936a1af3376e9d4cc92c5770aab5457a0c5648af36e7d45da8efb8",
+        "886c7f672258458fb2ab983710be6a1f14aec4ead01ff1c51834dd279956dca6",
+        "d39a2c5a868b5feed30e6c29db2f5c210a4261c9d8140b28609c6c81aee49ad6",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.q_proj.weight": [
+        "4386c1e1387c513c303e770493369c0cb2cdcd5357cfbe244a0fa93a8cce99f5",
+        "4386c1e1387c513c303e770493369c0cb2cdcd5357cfbe244a0fa93a8cce99f5",
+        "3df902a81e768c14ce7837fd40b1147da9f10e56da31aef024fc1cd24b90d904",
+        "-",
+        "1dfdf53e20766d4f3fc63cb7382c206fd69a56211277038634445a9ff2bcc534",
+        "cde4bf8f4cd621e30832b8ca8c1a112ddb5df387865ca139d424bf33cfdc4e2d",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.v_proj.weight": [
+        "b6c797b66a2851f55645912a7303448a74b7b130cf79702adfeeb4d6539c46f9",
+        "b6c797b66a2851f55645912a7303448a74b7b130cf79702adfeeb4d6539c46f9",
+        "1a57543e458a3d5789f0df6327ae3a10f569abf770427486c590b9b0600b2200",
+        "-",
+        "bbc6603af2a6c6e1d0522ea96bffdda3438e87fe69259d5ac078564fe0f8bc36",
+        "8ee3e0ebbd64fc17b0061f0fc7585e3763cccacb297fb921b5ba60ae4fa927b3",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.input_layernorm.weight": [
+        "bb4cd13ea10b7d81afce0ec9a42157fa863876edc2bcf2d6a7776482482622cc",
+        "bb4cd13ea10b7d81afce0ec9a42157fa863876edc2bcf2d6a7776482482622cc",
+        "69c3ab2d99498d529c9a307608ee37f29a349b5f658e9727ac2166752de85872",
+        "fbc6997abf82256628c051fb882f6b5d8404fde81450324cab6f451820d8e8e9",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.down_proj.weight": [
+        "5b88c403ee7004c082c0a3a50873ca928933e319cb1d22265f11f472dea18b63",
+        "5b88c403ee7004c082c0a3a50873ca928933e319cb1d22265f11f472dea18b63",
+        "612eb115131a42fadf4630214a669658c46766664bea20b3d8843d793060acfc",
+        "-",
+        "154c3ce1432f3dfa358c47dc1f16293d26eb99e952a0bd12a5be1b17e58b5880",
+        "d204022c90289f42ba8d6eba9e95ea1b089d78df338956b71f53712f170a74b8",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.gate_proj.weight": [
+        "c9ec3d8a5fcf5847edc4c319caf9e8481fe64a1f881d4505b3d2020bfa5f0504",
+        "c9ec3d8a5fcf5847edc4c319caf9e8481fe64a1f881d4505b3d2020bfa5f0504",
+        "e3e17dd90a32d32853b43d6a82dd11a3fc1d08e86f69a86d6a83f71826b38006",
+        "-",
+        "e00c7f14ad8746b9332c7b910df9f220121b16ade6cb252dd89dc7942a282602",
+        "a6c466032233dd48220d0202570853a321da16316fd926c7530c928bab707a64",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.up_proj.weight": [
+        "3054faeda6ec39c83a22ddd170f84c76eeb1cceefe4a8ddc3a33b448a1738b4c",
+        "3054faeda6ec39c83a22ddd170f84c76eeb1cceefe4a8ddc3a33b448a1738b4c",
+        "4b72ffed0ad2f16aaa09ba9ddd6ce02a71546733d75ad8545b5ee2af2b2d541d",
+        "-",
+        "2d08e0d93e153860f44d38992c626840d8a3b1a59793815c9e12d4698f8ec124",
+        "0a68ef03c2775402675c3ca1c01e90f43774b360de7ef2ed799fd70903f5d8d2",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.post_attention_layernorm.weight": [
+        "8aa774212bc9ababd40d14f863d176811006d2b29f821074dcd7654be97dc3df",
+        "8aa774212bc9ababd40d14f863d176811006d2b29f821074dcd7654be97dc3df",
+        "e3384ecbf2c5458212c8cdb0affb2fdcc9e71b20efc5ce9c0214ecaa70f6daab",
+        "858823849bc910acf787aa69565386a23d4369379fd77e416c7e4fb9e2fe1702",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_norm.weight": [
+        "5372790b59c1eb3c641a589810d21a46d15e6ca5cf2a0be7201cc341181d36d5",
+        "5372790b59c1eb3c641a589810d21a46d15e6ca5cf2a0be7201cc341181d36d5",
+        "89d709381fa59410e5ca0529fbb55f3fbdfc50f9481bf78e46aeb6f4db85f65a",
+        "ab8fa6b847be65f275f3f827b8a06a07e2decf7537d25206282d0f8b0aafe081",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_proj.weight": [
+        "dd876aa28b03a97bd98fe436bc1793b92f45a8dca293701926a6f8498366c727",
+        "dd876aa28b03a97bd98fe436bc1793b92f45a8dca293701926a6f8498366c727",
+        "494985bdad1cc838f3b5a2bb3ffda9fec4485334b10579f66fb9b6cdf8fa907a",
+        "-",
+        "27eb5b199137d5712b5ac2dcd85bcc1b850d56acc8d6925f73f201658beb27ae",
+        "09960f65c41b3bcf9950c811048037a3b09c6401cdc58937e8a286bc5f7fe297",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.o_proj.weight": [
+        "c06a6170d0a2fc0a21469aebdaf6cd3068c3b2e43abd2887e59f3e8dcbfa49cb",
+        "c06a6170d0a2fc0a21469aebdaf6cd3068c3b2e43abd2887e59f3e8dcbfa49cb",
+        "683fbcf0e108ad4fafc8e1b734742fead15e29847bcf0226107d4020c84ce789",
+        "-",
+        "185664dbb7ce1457fa0108a05bb3dccf31d3f68fc53ad0f4913240e33e44207e",
+        "b5bb5493251e672875f42ff474edd46f47f151e146e2d1520b66b37acee23fd6",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.q_norm.weight": [
+        "1d603c3e542780e977ef5c225083ebfda7edc0901ebc32668e4ccb0301c2878b",
+        "1d603c3e542780e977ef5c225083ebfda7edc0901ebc32668e4ccb0301c2878b",
+        "4a57743fc7f6323c5284ef806ce8f2d643bae5eeb1aaf1d7139c27336f96c048",
+        "95eed757a02252465fd067fc98601d8a8451685d0c643c3690e7822ba1193d2a",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.q_proj.weight": [
+        "8766d4a04461eb85305caf9c86278ee0ca1b8ac0d8b26b19370bb2aae92921f4",
+        "8766d4a04461eb85305caf9c86278ee0ca1b8ac0d8b26b19370bb2aae92921f4",
+        "0caeacb89896595fcde9fdc529f1f5d862be6f50530ef125127790fe2ddd161b",
+        "-",
+        "5560deae98633c1c12494347c49b1998b87c43da4048eda2f066819c0aec3645",
+        "aa2677ed3aa9df46cce1dbff60f8c95e0c43abde293f2e26c3751eb467b0fc6b",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.v_proj.weight": [
+        "b7e904df9cfbae976123db3254b4932d6bb085c4d05a89f15a8ede6843664f6c",
+        "b7e904df9cfbae976123db3254b4932d6bb085c4d05a89f15a8ede6843664f6c",
+        "d4f2199eabc2f8815dfb1a62ac287c22acb82e13429aa412378e83a55fc73faf",
+        "-",
+        "c399ea5e7c140752b1a63ada3926cd08dea95746750668f8b4a0fc2765db5eb0",
+        "61e08c56bb0326378d7620b278c4e2d8c3318503f8062c1e528a9f20e41caa41",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.input_layernorm.weight": [
+        "7b0eeb413c11dd7614c17c671b4a7b1185f565774adea3a13fd8d79a5ecfe43f",
+        "7b0eeb413c11dd7614c17c671b4a7b1185f565774adea3a13fd8d79a5ecfe43f",
+        "52c971f830fe10b600b7ad4c6612d7a0f1cc2c351d416a4b118a5ff150f43548",
+        "8b180fdba67308704d2223e7a634971e5b02cb707d8eb45c5a2f1dd34c93b908",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.down_proj.weight": [
+        "6c8823c848869f4ee9d62555e7f171a055a96097301454b47e9a27aee8a302de",
+        "6c8823c848869f4ee9d62555e7f171a055a96097301454b47e9a27aee8a302de",
+        "4e04ba75f0a7cc586c7ba8d45090e05cb2c0af55ab2719daf2b52cff36ea206f",
+        "-",
+        "6d36d654c72cfa3d8a61a31b884a13649f1cc2adc6ff813422cb92b9877176a4",
+        "c5b76a966c7b806f2b327b7d3c60823a9381cbeeadfcbfdfcca925660a6ebfaf",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.gate_proj.weight": [
+        "887cc410f083ed95d82365496fe1359c78c803af14dea89d7fcc0466ae51bdee",
+        "887cc410f083ed95d82365496fe1359c78c803af14dea89d7fcc0466ae51bdee",
+        "6b9e7103fdd8ea146cf93ae75dcd645c8ec19c3cd7a4a39e4442fbfc72dd06c7",
+        "-",
+        "1e2128fd8caae3db26bc871ae50a99bb2a7a87e96392b3fd36675a067051c910",
+        "77653d8487f98fda2fb09fe7f0bcebc54e5aa23e023eced5673cb668003bc55b",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.up_proj.weight": [
+        "7eff43650a8b377543754b4d86b99c8d7c2d8a52725f3f6c8fa0c42bbbb360fe",
+        "7eff43650a8b377543754b4d86b99c8d7c2d8a52725f3f6c8fa0c42bbbb360fe",
+        "e71f559b96f814bc84bff9ae3193563b86d9f494041399175d40f1ccf630d2c3",
+        "-",
+        "89c0c2aca95829e39859e95a8bfe8db89fee3a7961d27d59cef1e92571cc07e6",
+        "d29afee8808cb76fcb6880aa2d076c545282a99fbb3bf72aa884c15673600af1",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.post_attention_layernorm.weight": [
+        "879fa107783e47cfe88ffc25bb3751e5f8dcc5ef27f8555faa87b7f3dce42c19",
+        "879fa107783e47cfe88ffc25bb3751e5f8dcc5ef27f8555faa87b7f3dce42c19",
+        "e3cbeabff072e783e3b4150942a6d606f141ce45566015a1408101f29406504a",
+        "fd18870a52a72d04fa6442cf27cb5e20418bb83247ac150aab6eb71401024191",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_norm.weight": [
+        "58e2b5664195fe14ede83ca3c3f3b4bf8310317a3daf87d5cfc9399c2e619084",
+        "58e2b5664195fe14ede83ca3c3f3b4bf8310317a3daf87d5cfc9399c2e619084",
+        "1c0f9863fa7bed1b68092d695a790b95c80391edbf9d3dd9bcbb0184618d0d9d",
+        "b04cad06ca0f33006cd9acd3997cc073f59de65f552c05705574c7d9d3e5babd",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_proj.weight": [
+        "55dd56a54b876c6d9c8fd0fffe6efef852432f7c328f16a82ed07a2f9b53a6aa",
+        "55dd56a54b876c6d9c8fd0fffe6efef852432f7c328f16a82ed07a2f9b53a6aa",
+        "4ef37cbe163401265a435435784f41ff595fdfc33215888b772263f11219b293",
+        "-",
+        "3678c5bf1d8500472a8ae098c9b853a7acae6bb42f4b9745664b51e7a818dcea",
+        "46244ad97aa0b1de72ed4e1ce4d2938e89e881c7e690634b6cd23a9148954105",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.o_proj.weight": [
+        "f4cdc00194d3dc1095dcf65a4d7baa5ec1b6b54ee1412b9e89aa5834a1f65d54",
+        "f4cdc00194d3dc1095dcf65a4d7baa5ec1b6b54ee1412b9e89aa5834a1f65d54",
+        "a15743dd67ef859cd663756c8ff6210c3c90f5ee7c2966eeb6bd294479b2c38a",
+        "-",
+        "8f577122255167e7e8c86e75f86bc147e2db14c73de2dd9962cba47105e306dd",
+        "f702d7fd1c7fcda849914e6cff99f3a195ab4c4f127c86b888010966a54b765a",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.q_norm.weight": [
+        "13f14512b57b281eeea33fe388d4e4f822c855f24053aa652f504ddad96f4e58",
+        "13f14512b57b281eeea33fe388d4e4f822c855f24053aa652f504ddad96f4e58",
+        "c5dd86b80e17276eb65a72bb50182223744bf2ca60528f045deabc647053d588",
+        "d3eb3683eae49da40e17247f4aefe54f0e2cae65e57cbead48a1f9797390557c",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.q_proj.weight": [
+        "47257710dd5c2118ce42388a54d4bb28cf8e82759221777884de27dd1dacbe79",
+        "47257710dd5c2118ce42388a54d4bb28cf8e82759221777884de27dd1dacbe79",
+        "38cc6d56c576602dbc7f38d13c81e20b64f5493b6693fd32f12b655e21434377",
+        "-",
+        "db7c35295b59e890142331358b31ad2919b536af4d8002123b94ef080b5993e0",
+        "b30703b89026ada90893b76cd9f263dd00dd3d7e2e611bfff008df7efa4397b2",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.v_proj.weight": [
+        "93dad4cb9f4581595b10f1ee7ade58ebf9090a045f1e39d6cb3806005592680b",
+        "93dad4cb9f4581595b10f1ee7ade58ebf9090a045f1e39d6cb3806005592680b",
+        "f1bbaf9005d93454dac9a4a2b4854b52cfef5f91187a83c48d076b6c84a813ec",
+        "-",
+        "eb8d38dcdd76d20c332e5326d154731d58866086c8ab115950e58c51edc50830",
+        "bfb940d2e7ff3039c7acb937d6f8a22e15edc7efce20105814125f33dab4aa60",
+        "-",
+        "-"
+      ],
+      "target.embedding/weight": [
+        "52cb60cfa37036d389096d8792d8e90c349abde53cfb8d197bee523d19e954b3",
+        "52cb60cfa37036d389096d8792d8e90c349abde53cfb8d197bee523d19e954b3",
+        "93d13992fdaafac106068e60094c1459cd62f03300c8fae53aacc634fc61c974",
+        "-",
+        "4b51ecbe973172444aa602b293ef82399088d55acda1553019fc990c1eff79a7",
+        "4e124a6d1460b771460381ac51a73f11d61c0aa369d5c9b7b6da2a63746669aa",
+        "-",
+        "-"
+      ],
+      "target.final_norm/weight": [
+        "3063bcc7e4ede292ba4e1791f0f2d8dc676c086cf7787275c59c5ad2210e9195",
+        "3063bcc7e4ede292ba4e1791f0f2d8dc676c086cf7787275c59c5ad2210e9195",
+        "c3dedef5267e8d1b9ca06fbd97623d160d8075480ca52b5a0756fe2ead73bafc",
+        "3ee3ba92707d2671bdcad01277a571f30985dd57880ad5afdff3d3ab56c4369b",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.output_head/weight": [
+        "d0d0055eaee4e948b1d5cf4b5a5294e6220451bfbcf96049a39d26465d7f9602",
+        "d0d0055eaee4e948b1d5cf4b5a5294e6220451bfbcf96049a39d26465d7f9602",
+        "3f19a74a2e63c724e416102e3f473425243133fbf0e4dbc697c0a18b09fc39d7",
+        "-",
+        "309999d3420997f1605b7766d1a895fbce9a032f2326ecd3f101e9c56443a5dc",
+        "96a7a9e54748a742ec1a0f2bf33e8f79d4366bde6a2d06d3fdd54f4824290dbd",
+        "-",
+        "-"
+      ]
+    }
+  },
+  "qwen3-soap-muon": {
+    "Losses": [
+      "40184dd1ed9b4608",
+      "40187be1043df07c",
+      "40178aa70c7f820c",
+      "401242f6b4f2efb3"
+    ],
+    "Norms": [
+      "4020e48b33583c5c",
+      "402036164296749d",
+      "402caacd9a8d3a64",
+      "40197893bc7f4ac2"
+    ],
+    "Eval": "40190f11a364d936",
+    "Tensors": {
+      "target.decoder_stack/0.input_layernorm.weight": [
+        "256680728e54ef4087f27771ba50b69f11f9c105e050da24a58ed20763a9e84d",
+        "256680728e54ef4087f27771ba50b69f11f9c105e050da24a58ed20763a9e84d",
+        "0d47db24286be108f1af0e0ceea1d5317ba43df96c4dbc5c4e52caef787667e6",
+        "52b124c975b3d13c2d57ab1a13ad9c2754579a40c4311a0a83f62fbf26cb11ab",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.down_proj.weight": [
+        "07eb211497ebe89792e9cdf9a812fd92df4d14ac10bccc609c8a373340433213",
+        "07eb211497ebe89792e9cdf9a812fd92df4d14ac10bccc609c8a373340433213",
+        "eb85fdf5c446f092c19d4e97ed27ca19c3cf549a685a6e783b984943a7365a15",
+        "23fe792696aa471056e2cffd49eb9de39fa391bf01d97eecbf5a00a233dc8eb1",
+        "-",
+        "-",
+        "e9101ebedfb8b79ef93d32b4499b9967c5aa566571a2f73cae22ac8784cb9917",
+        "5efedd6b39b460bc9769101784e292c27ffea6181b818379781a2706c1db4792"
+      ],
+      "target.decoder_stack/0.mlp.gate_proj.weight": [
+        "1eaaad9f2b493b726b96ff6d73f2665ed129d41bfe178b84e7e4cae08cad8ebd",
+        "1eaaad9f2b493b726b96ff6d73f2665ed129d41bfe178b84e7e4cae08cad8ebd",
+        "9f24b5e340954a4760b44996df00abcb7a1baefd05dc890dfb3cb00b739169d2",
+        "59184f4199647e95c3f906cf5f25e423959890bc2c3993e4c615c6814aceba01",
+        "-",
+        "-",
+        "26ee3da2f534147ade11ba97eb078e2bfe9e6abe19c457400a05a2cedbb5598b",
+        "7e5f86622f2eceef6913fbf417ee6c98edf76f13190cd9ae52e10537ec9f0828"
+      ],
+      "target.decoder_stack/0.mlp.up_proj.weight": [
+        "e2a97c256776ecc935a8e233d11f88ed69ad7091791848b9b81f699a8343fd1b",
+        "e2a97c256776ecc935a8e233d11f88ed69ad7091791848b9b81f699a8343fd1b",
+        "36ca3fcbdba245a8572a3cceda41c957b377351b01f94ee92919648f6ffbb24b",
+        "7c27dbce8a1b6bb22d07e05f5897f2e2c12a94283311c5b19ff1c90e472a72b2",
+        "-",
+        "-",
+        "15eca8008606dc7cd7e87417e18dc0b2b06d54789f32fc2ceb2722f1f6707dd8",
+        "e490a2d57e69e2954ba4b3e796865b1080f7d9e6e28270e287cdf3e88253de24"
+      ],
+      "target.decoder_stack/0.post_attention_layernorm.weight": [
+        "b638e5cb6ed47196b131aca6c8647db4e33ba9b04557adce14e1a9cceb465abf",
+        "b638e5cb6ed47196b131aca6c8647db4e33ba9b04557adce14e1a9cceb465abf",
+        "21508b35a43af490f86e20e04d51dd867d0790020047edfb3fbabc44c8c43f55",
+        "f3486e7713d5dfce052acf1c1d9f8cf90844d6b5ea1445599704a138cc3b5d33",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_norm.weight": [
+        "25c1791a5c1f2c90836db8cc523afd56bc4aedeb354825cac1390c2d18832770",
+        "25c1791a5c1f2c90836db8cc523afd56bc4aedeb354825cac1390c2d18832770",
+        "52e78a4e29ab95eff53c4ee853fd9df0c60f3f968b215248a89d95ef722362bd",
+        "574ade2359356553fed09b32caf889d2f09b361394702fd21ce27e392862387c",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_proj.weight": [
+        "1c7b54873f6984f3e85b78bae4fd006de20d3240a0b656e271b1cd0902aea2cf",
+        "1c7b54873f6984f3e85b78bae4fd006de20d3240a0b656e271b1cd0902aea2cf",
+        "dbcb26b1af29c003fde2d59c6f444dc629599c6204eb3e4c0fc5339f5ef94a51",
+        "5d76a51f49ea9f11da26e3f980532e2f1c3829d92dad88f0e87d2956c8f819fd",
+        "-",
+        "-",
+        "d8bf662e55ee62213c393f6f518fb37d36b76507e77dc0bd28e2962cb2919831",
+        "c94a18427ec8f376bf1db3328ad59b1c187f75e63420cc3ca35007078c896300"
+      ],
+      "target.decoder_stack/0.self_attn.o_proj.weight": [
+        "abb329ff80339dcfa3965678d0d69d49ab2e3f6644ba32a5264e814120755b33",
+        "abb329ff80339dcfa3965678d0d69d49ab2e3f6644ba32a5264e814120755b33",
+        "a283eb9d57dcb58deff0922c2b2a9f4ae7a43a21de26a6e4fb524616619adc8e",
+        "393632f9ce73f9ebc531751d1f0df45d90a912003be159327ad75a03d8e61e27",
+        "-",
+        "-",
+        "21a4db413fbdccc0c3d64972f6858c8b419ea98bf3cf15dcfe66020f5856323a",
+        "9780e0377fa5b6cd1a5ab1462d251bf254728ffab3dcd8dab692f75807e58fa5"
+      ],
+      "target.decoder_stack/0.self_attn.q_norm.weight": [
+        "cfff9928b896148f398e83c5e2e4d881705356fa20eb1cbcf3a91160a8396ca2",
+        "cfff9928b896148f398e83c5e2e4d881705356fa20eb1cbcf3a91160a8396ca2",
+        "89ce8255c8cfe58bf0affeb382f6c654e8f8ff2e2613d6bb26b0785251067c5b",
+        "30fd13e924ab664938344364d524b717a704c1ee50c2b62304a24417c417ba37",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.q_proj.weight": [
+        "5886966928c69e734528db3a82394de9482571a1adcd862cb7b89603cd8b9206",
+        "5886966928c69e734528db3a82394de9482571a1adcd862cb7b89603cd8b9206",
+        "c5b80c2132fe17fec09014bd41c860ec9842e0c8983e8b6f26d4a05953daaff9",
+        "441ceaa464785a776586e501a145b3a96bb83daff98915bbb5f54b55a7643b70",
+        "-",
+        "-",
+        "a7bc3c2033388fd6f2e8164dfa13d9e1f10b6cd05c4d9b875f704d855a75f87b",
+        "b639ebb85d46b3101902a4bf4886d678135a17c71b416f52b5c5adb3d33f2ea9"
+      ],
+      "target.decoder_stack/0.self_attn.v_proj.weight": [
+        "86eb396374f44762d75872dbff61444ffd983700eccb0a1a03a55075219e5b75",
+        "86eb396374f44762d75872dbff61444ffd983700eccb0a1a03a55075219e5b75",
+        "300d1f9fc29123ac40e4fe806622008daadc51447087cd9b4bf16ca08597286f",
+        "a66747d75081797b1d74f2092a05fddbea2c875bf3bcf349dc071beff1dbbd45",
+        "-",
+        "-",
+        "5cfbcdf9700424be643308a33238f58d048571716493064d49c5e7ee714b56fc",
+        "d4fa3ad19ec855a83c9eda8fee1b6d33f6c5c366a74be90bbc951b4525a0eaf2"
+      ],
+      "target.decoder_stack/1.input_layernorm.weight": [
+        "4b579716714eb0c6ebfcf08fab78f568d92d80c1c2d845f73767dcce497719af",
+        "4b579716714eb0c6ebfcf08fab78f568d92d80c1c2d845f73767dcce497719af",
+        "e1622cee82052bb04ac2b0207a4e655d6c709a560d70609096142e8a3086b30d",
+        "e64f4afb4aeb1f7e4a80bf4506d267313452e627bab39efe6eae68c69b11da2c",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.down_proj.weight": [
+        "0e611886255c4b252c81a99f1de7cb8c9ebfa3d92206d05c78b48189a6e848f0",
+        "0e611886255c4b252c81a99f1de7cb8c9ebfa3d92206d05c78b48189a6e848f0",
+        "332298fa9d0eb4249796fe43b41f71622f5d99263f69a39caadb5c6f7a12a3b3",
+        "0d7e91f311cf637e08070cf784f0d84f413a74033441a69aaa2e320835f41c2b",
+        "-",
+        "-",
+        "1523a770c2d4cdd20a3912056225ff47f64443abb057bfe7f7c37a441736f903",
+        "0461aa50f9b8de61054a439f5933b1fcea575e8c34dd677a37614e7ec14de33d"
+      ],
+      "target.decoder_stack/1.mlp.gate_proj.weight": [
+        "5438acd6e2b71e4426b507d9a335602380d13c9b7b5acd0b84c9d8ad14034837",
+        "5438acd6e2b71e4426b507d9a335602380d13c9b7b5acd0b84c9d8ad14034837",
+        "737fbc4d2aaf6a17acd7d6874280fbfc13454d9163c2c655ef985bca2311da8c",
+        "3698617315beb4207fb182319e46136fa22ab98ac916612ff91d9082b4a9d62a",
+        "-",
+        "-",
+        "806720e856a9ca9b95dc42defa3a06e3f2d5c42dfabde21ebb4bb23e96873000",
+        "87a78dc6eb62ce6617908abe2f26eeb952af740fb138a682477dedf6ce00c97a"
+      ],
+      "target.decoder_stack/1.mlp.up_proj.weight": [
+        "f3b27a91d3c4f21f8536e6fcc2fce45b57fad168489642ea4ffa1bb488f0890b",
+        "f3b27a91d3c4f21f8536e6fcc2fce45b57fad168489642ea4ffa1bb488f0890b",
+        "655fc4f8a07cc1e434dc97cc4c1a1db0f61e96ea9c694dd36ec8ba89e491ece0",
+        "68c85fe1b58b82031c37adc80de73576dfd8a725e29f8c37d7122c913d1b2e9e",
+        "-",
+        "-",
+        "b226687a50df156d285a7ba3381f935e1f0db2066c828193e614ba075a21046c",
+        "4bfba5d19bc281da2769d829fb3d2490d152673d9cda84c71fababb2114a23bf"
+      ],
+      "target.decoder_stack/1.post_attention_layernorm.weight": [
+        "c05cbe4c2a839870c95e1886ff7c97fc5403549a64f0f363edd94a49fde63231",
+        "c05cbe4c2a839870c95e1886ff7c97fc5403549a64f0f363edd94a49fde63231",
+        "49d8008235cb00d8faf5fa9fefed17ce1360440081e338a74a3ca8cf3c71b760",
+        "145c8daa242cfc07f8b63913ccaa34f1b281b1b88dec1724c2274348cd5bc4d3",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_norm.weight": [
+        "e40dffa340f37913e701a78bbdab9bdc02b28309e5042f2148c7125fc739231f",
+        "e40dffa340f37913e701a78bbdab9bdc02b28309e5042f2148c7125fc739231f",
+        "c562bc0a42400f6d6696ed360e35630807b1746e9e4a28e37bb28457d920947f",
+        "e7bdaf82a783bee536b00c99512551cd011787e27cff0ff79fd2fd8308b42d04",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_proj.weight": [
+        "64c67a914cc834d041bbfb15ac57f03425fa7335b97f51a073e29ced82b88126",
+        "64c67a914cc834d041bbfb15ac57f03425fa7335b97f51a073e29ced82b88126",
+        "42f0e08e2a9e7ddde0325cb88c964f301877ffa604697980fe78ac42489f3b0b",
+        "2cae7df3d7202a021b91f96f9762af9f4f53a8b1e5a8299fc891ec3ae73d10ab",
+        "-",
+        "-",
+        "fc9e8dabe807b134d6292039d4eb3017e1fd5f91b5129cfca1f416e40ce381ea",
+        "444dacb6e713990892ac304a966310595e7df293c50b7b296132955741a0c712"
+      ],
+      "target.decoder_stack/1.self_attn.o_proj.weight": [
+        "1bea5d6a206e3a5a8297dfba10a8d017cca4d18c5205b69fc54db43b0a88b4a1",
+        "1bea5d6a206e3a5a8297dfba10a8d017cca4d18c5205b69fc54db43b0a88b4a1",
+        "21fec5701b09caf28da13da88a63993426dded5c2b58533ccb7c18780f71fd7e",
+        "4988f13be6fee3ce666d1c47149e7feb5054c4427778f905ea928887f93098a7",
+        "-",
+        "-",
+        "622ffa91e24ecb76f9ab8e2efb695703ee0a84010c43832000fef895e4127c59",
+        "c3335b18fe270ae2ea2130f3d6e035f11e616742012b7928d95fad07b1241e7b"
+      ],
+      "target.decoder_stack/1.self_attn.q_norm.weight": [
+        "ac1884030784a990b2453344966eeb358932476f916fa5d7a4cc9e9068767049",
+        "ac1884030784a990b2453344966eeb358932476f916fa5d7a4cc9e9068767049",
+        "08260b262ca249cadd798fde2e4a0c9c4cf759289b62b95acbd5f7ad4e7f3df4",
+        "c0f98e973274c6fe61775f6784bf0080f752233225ca85c9b1e906e838986189",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.q_proj.weight": [
+        "1903cbde656a77b1761c2c17c35de3f5bbad4110ee51c8d835b985163106720d",
+        "1903cbde656a77b1761c2c17c35de3f5bbad4110ee51c8d835b985163106720d",
+        "8b2df76ec5cd73b68ab92be7b44c0d5298e84e1b56314247d02bbb083573d17b",
+        "cadd3de332c515dee9f915b34c64973064df02a4c54d0f8e203a8ca57f146f22",
+        "-",
+        "-",
+        "969973aa83bcd4524c9e0c82147de9c907ac3ecb3a012c0b544db0bf0c02cc7a",
+        "5ee307953879594589c48d203d0d42d2214ed71a6ad0f38bee47fc422b2a0bc8"
+      ],
+      "target.decoder_stack/1.self_attn.v_proj.weight": [
+        "0db9648b74502d244d9211a4096550254c7021e8131cf25693daf93d3b5dcf47",
+        "0db9648b74502d244d9211a4096550254c7021e8131cf25693daf93d3b5dcf47",
+        "8312ebadcae6e4fe7d17e7b3a1d1d29c854cad409c4d4049e9c95c4420cbae8f",
+        "7255698b255cd722e5585e0daf526bf6b754d11e064e2a23610386468305d414",
+        "-",
+        "-",
+        "090e4c2217d03e823ef86d3828527a375b64d9a523d404d1379b65f617ddb798",
+        "562b89573358c8278a11f95337612b467b06bc803a5d78dd189dd994ebe4133c"
+      ],
+      "target.decoder_stack/2.input_layernorm.weight": [
+        "8a405207fac8cf03d48a10d82b5b7a61d84c887ace08c37a2136fd44139908cf",
+        "8a405207fac8cf03d48a10d82b5b7a61d84c887ace08c37a2136fd44139908cf",
+        "bc0493372fbf8d8ecddb171cad887b160f7f924551a5135305ef9fed580f27aa",
+        "cb867376b7dc6499e3685ecc2ae33e802bb9dd01cee469cc7695e8b06de57ab3",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.down_proj.weight": [
+        "082472e34607726157a9b3a85ec52bd4ae552e6055ab277750806be1e377ebcb",
+        "082472e34607726157a9b3a85ec52bd4ae552e6055ab277750806be1e377ebcb",
+        "04ac9d6b6abf2bb8bbc6ef72c0a2627bebea16a181f3f182bb1271c18c70ae58",
+        "7702d5ccb7edbf3f0978979c44cb8c22d6395b6b2e2a3daef765b4f946c27c23",
+        "-",
+        "-",
+        "463fb23aa87b0f008a2cee4d5896b6f431e632aa1d3b9a2610dc3844698b8c2c",
+        "4812de5bf880bda4481bb63a5b370da2533a275108a4ffde54fc14eaf9d31f83"
+      ],
+      "target.decoder_stack/2.mlp.gate_proj.weight": [
+        "26dcebde5dac16c0bf82ea5bea3a1ac20d76f196c5ff936f6757eca8d3c30407",
+        "26dcebde5dac16c0bf82ea5bea3a1ac20d76f196c5ff936f6757eca8d3c30407",
+        "440b6d0d1fa45f28084480e90940e9ed168dbaf18b9dc3de3a50d2bb92155a60",
+        "80a82d2d7e52567d5b47640284db98bd2b25cf5ebae281fddbf0e6eabe021b0b",
+        "-",
+        "-",
+        "8da6b35753eda70e5192f75f453d4f451476560ee74edab2e9b686f1cc020ea9",
+        "07fa8c444812fb8bf67a0710a068e77f0e5e5ac0dd960fc2583ba934e0b897a9"
+      ],
+      "target.decoder_stack/2.mlp.up_proj.weight": [
+        "8a7a90dc1c791bba5da02022a79831bc0991354ddd864544c92590ebb44d142f",
+        "8a7a90dc1c791bba5da02022a79831bc0991354ddd864544c92590ebb44d142f",
+        "e64d6830d925e52d84bc4af212c85434d53959685eb3239384c42ee6b1c50ac6",
+        "a9d9fde636fdd6fa1fde3d24599159f823ac6f3360a17a1591a3a3cdbe9cb90c",
+        "-",
+        "-",
+        "e256232382d165a8f23ef1fa6459d289c7876fd84f9199eb34ba718edb1cdf47",
+        "4b122d3a645ff15393c9790a135df7343e508cc882de96f00b182b151ed703b6"
+      ],
+      "target.decoder_stack/2.post_attention_layernorm.weight": [
+        "07606ae384355eb2fc500f072a30229079a6783798b0766c56535aa95c5a5560",
+        "07606ae384355eb2fc500f072a30229079a6783798b0766c56535aa95c5a5560",
+        "27f2e187736b1080bf270d99b0b0320cf2c38f57bdb4a04735949bc0d016239f",
+        "c01c47a77e4948652b8abc9b1b6d64e45440e16b6d0883ece6c5b485a9f0fec9",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_norm.weight": [
+        "4a3eed970505346d2a205b86583be71d7502770a55d6d7f8ae7f952eb27c3805",
+        "4a3eed970505346d2a205b86583be71d7502770a55d6d7f8ae7f952eb27c3805",
+        "7e7a916be220d7fef382aa29e409995a52da7bbb2f215add47bbd9c2c5d122fd",
+        "f0370d849a76d69fb4fc0c3575416f3e71beb39c230cfe68900ba2ed645e9084",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_proj.weight": [
+        "10afa7a1c1e6a882b8270ccd08b139ccbb9ece3774661b77592e98ed704728e4",
+        "10afa7a1c1e6a882b8270ccd08b139ccbb9ece3774661b77592e98ed704728e4",
+        "5b0622187d5e1450f4c00e5feb67fd9109abc9482a7fbf33c449de072e12393a",
+        "66b3896653e87f0d5b432f62c3a22cd35caea03df3cd58c243f10049a576a094",
+        "-",
+        "-",
+        "5d990e36e0400849b4656698bc1065d8b3f79aab7bb8048d33f4d8254a4b1558",
+        "11a641de90fe2b69918c6b57a2d5d48314f951db36b39a0ab1b1d8bdab78d750"
+      ],
+      "target.decoder_stack/2.self_attn.o_proj.weight": [
+        "8ec0f5087744627a6ff3cdb93bd4c66eabbd87ffa3467a011232f691881bfeee",
+        "8ec0f5087744627a6ff3cdb93bd4c66eabbd87ffa3467a011232f691881bfeee",
+        "05a0f916542fd07bdb7e7f0655b40ce83576adb0ab67ad333bdaf149a50d5028",
+        "92f78bf6a8904524c742a27cbab10361e5090a9c511e50769fb413018cc35047",
+        "-",
+        "-",
+        "61ab1f266d0266a0a32b1474738dd73b83dd2072fa713ce8fbbf8c1c3cdad5d8",
+        "8eb8677bdca69550f92c28f89e854222e88f0241ba9ed690bb54e300460db591"
+      ],
+      "target.decoder_stack/2.self_attn.q_norm.weight": [
+        "e6473a6ac25f3b1d0491b74ef809408595f3a74868cfa860d327864810ff2e4e",
+        "e6473a6ac25f3b1d0491b74ef809408595f3a74868cfa860d327864810ff2e4e",
+        "b8d18ed6c0070e6dafdfa0e6723cdc1130a9045cdce8f7eb3dd37851dcb4d110",
+        "759019d2a657b375474debbd7ef002cc62683731dacd13ad06fd0984bab30aa8",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.q_proj.weight": [
+        "a91d4f3b82201194f76cb325fbbc1c45c7485d98de81291e2dafbf1995cdf688",
+        "a91d4f3b82201194f76cb325fbbc1c45c7485d98de81291e2dafbf1995cdf688",
+        "faf235b366bee3990dc0dd10ccd9d7fdfd87f87d2e228863731a9674af23f452",
+        "10324538f74aba267b622e2683960c57c8904c705955decb8ba7cf6a34501727",
+        "-",
+        "-",
+        "bc78d84c59f360ff048b6b04b37067341f8cd9d37f40b15dc6e90e8f990db5c4",
+        "521380b832840751ddd67e3b48425e2d4de85971a5394ed5c3c8530a62a92cb5"
+      ],
+      "target.decoder_stack/2.self_attn.v_proj.weight": [
+        "331cfb2966d5b0696b95f56fb350d24c7a328c618e559966000d763d0c535842",
+        "331cfb2966d5b0696b95f56fb350d24c7a328c618e559966000d763d0c535842",
+        "72aa377458d6f07f62de25c53b88722dd1daacb285356a8b6f72a8e5d38817ec",
+        "12f83f3f6fd8a622ed5c589f969a602312401588a6dc6a2ccfc3315529865fb6",
+        "-",
+        "-",
+        "9999cc5257b37e9eae6591afc23e5ff67afe79cdbb851db5c89fb225fc25ac1f",
+        "03e852d9d0fb584a5d69b7ffa0718ea8f6d79c3cd693582618d3212836001fb9"
+      ],
+      "target.decoder_stack/3.input_layernorm.weight": [
+        "8832699a730e9c96421056653731d5e936b16c85729fe7f91356b7f27bd2faf0",
+        "8832699a730e9c96421056653731d5e936b16c85729fe7f91356b7f27bd2faf0",
+        "7e98d132ab395c187ecd625d8ea4c456da41fdb207a83ad675e6f84d0f006801",
+        "b212ff62b1f4070dbd738e401ae1d32135a9d45ce4908f8cf9d4b186d4faf97b",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.down_proj.weight": [
+        "7b39748830aecb9a081d2d1af1d211f144f3581c0d103f49456013c82a2d8de1",
+        "7b39748830aecb9a081d2d1af1d211f144f3581c0d103f49456013c82a2d8de1",
+        "942961cb3cd94b2f60c7fa7d4ef1c092a7a93bf9546f18cf1b86effd2661a8aa",
+        "01db21100ff61733b32e419e051145c46ec597bb1ec8c8c103b67706854fca78",
+        "-",
+        "-",
+        "dbf672e7ae97f03ce9824c5eceb97a21d3781d358e33d8a9ab2b288530a3673e",
+        "d65784a5a2f317df03b702497c1851ab89db20720bdd5d6120d158ca67e98cf0"
+      ],
+      "target.decoder_stack/3.mlp.gate_proj.weight": [
+        "04eeeb77c47c098e04d4916494ca3358437b42069c032578626571ecd6a4af52",
+        "04eeeb77c47c098e04d4916494ca3358437b42069c032578626571ecd6a4af52",
+        "386b4c4a686aff1bcf3fa746670f2a42eab52e168e1fe4c17746f831a684c709",
+        "1c5c3dbe6df84a7e4a863fab16bfaf07fba800a786f7eec8e742cc645dc955d0",
+        "-",
+        "-",
+        "62e5516ce03631485f7db276f82af16ab57028b1991879e39779966aa17cd70a",
+        "5c69560841cb5f68c3a02a4f3049bc30565d1dedda72b605c3ab373bbe0c72b4"
+      ],
+      "target.decoder_stack/3.mlp.up_proj.weight": [
+        "dcf0fa81b93e1d4454c7a83795d90dfe7a141b86f20393ac46cfcab64b025914",
+        "dcf0fa81b93e1d4454c7a83795d90dfe7a141b86f20393ac46cfcab64b025914",
+        "a4af6bb6a4bf51c5a4a90b7c6a7f2ea36d3d6a09b2a215fa736b88989026dc57",
+        "b7d6b2d97377a69987c65fffe8591ca2bcbd1ebf8c8f7fa28da6300d1e9bf767",
+        "-",
+        "-",
+        "10b0f5e3ad830392c57861e6b0134d070916af95f6c392e7ac6c7f3190ba1b60",
+        "22f9eefb9864757ce4fe6e0f2a1771088d5df1c45e20e646f64c0b802c47e7d1"
+      ],
+      "target.decoder_stack/3.post_attention_layernorm.weight": [
+        "f5df8b3d1c5e022d199c81a434d01027961efd808c2c1e879aba4c8622dcbfa5",
+        "f5df8b3d1c5e022d199c81a434d01027961efd808c2c1e879aba4c8622dcbfa5",
+        "dca478127a05f766fe6c4f9fdbf934cebf36098c55dadff5516ceddd4f5b4273",
+        "c91d332471e727698c5b67eb0723c6fcc0b084bcda2cc6284b6f3e44d8db94cf",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_norm.weight": [
+        "72c4376f5c8e867d693a49e1f09dd8837f5242fb12fd37cdb9250eb12a704ece",
+        "72c4376f5c8e867d693a49e1f09dd8837f5242fb12fd37cdb9250eb12a704ece",
+        "780952e2605b8bbf4da2d61d63385d7516199f3899b554cd0892e85f547e34dd",
+        "591982e547cf82d44a54c0278f859992876ff06c5f2cb8747dfb5510e7209d43",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_proj.weight": [
+        "da0e0818b9128425fef756bca070bceefd95bb24a33bc7c6982764f98f81533a",
+        "da0e0818b9128425fef756bca070bceefd95bb24a33bc7c6982764f98f81533a",
+        "091c42d1836f33f8018d26c36dd25a699dc9dee6eaf57edb1ba449e814cbb960",
+        "8d533165833dc378fd2951f3c0a73dbfc6ba48271354ff1f2afc6273047d7e54",
+        "-",
+        "-",
+        "c4598742f016d996f94866d129bd8dbf98db5a070c747ed19c10bd3e60c1239b",
+        "1a87c561c78c81dd7b09d2310bf6f8cfced5d577340d83779d879cac0d7c1ca5"
+      ],
+      "target.decoder_stack/3.self_attn.o_proj.weight": [
+        "ba53567cddabce9528e1821a11d282102e5e18f780993f591fc0b36e2eca956f",
+        "ba53567cddabce9528e1821a11d282102e5e18f780993f591fc0b36e2eca956f",
+        "b5918725122fdedea7f5c815c634de04ef68ad10d7b46be0712ac3495d58960e",
+        "92f57cbd6e490fb91d888395c4981595f359131a78db98d8b66bc03663e8e2c8",
+        "-",
+        "-",
+        "e7e28d978b76dd5e24c92ff5badabd592657d63b6914702421028896ed0bef62",
+        "60b5c1a7ad0683005a4ce955ceb85a3a064c3d44b7b8ab5b3b1bf7c201a010ea"
+      ],
+      "target.decoder_stack/3.self_attn.q_norm.weight": [
+        "653f36108d277695699c83e51067b98a1ca454032cfe4a51bd85ccb147c8d9fb",
+        "653f36108d277695699c83e51067b98a1ca454032cfe4a51bd85ccb147c8d9fb",
+        "56797a125fb832a45d56be8a1315edd9f1eb07878ba0fa6c1c18f32b635d37e5",
+        "1d57b5d7c46af003ca1fda5e382eb30603d05d5ae9c5c2f0bd382e25e95086bf",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.q_proj.weight": [
+        "fcb9141df4d37ea3116ffd3e3472a341e8f9583b4819cfe588a55c7ba8de3525",
+        "fcb9141df4d37ea3116ffd3e3472a341e8f9583b4819cfe588a55c7ba8de3525",
+        "8d0f819c0c2b17183fc6e107a088331e87efd336c549071fc9083356494a5d99",
+        "7ca3b84e69b2ebaae8ec0bb0c3188036355f835ce9df8fb466bea2eafe6224ef",
+        "-",
+        "-",
+        "075cd7566a4b9f1fc1476379eb48ca733a96023d6b5e4b289bb64fa57276ffe2",
+        "ceb10dbd836216f5790fea81e8bb7d2499d32096b189accbb386484d43445ecb"
+      ],
+      "target.decoder_stack/3.self_attn.v_proj.weight": [
+        "d6f51288709965394115151aba104cbeff48841221469248e69336d8943ae6d3",
+        "d6f51288709965394115151aba104cbeff48841221469248e69336d8943ae6d3",
+        "3a4f8c670a9880daea29d08402700f961921e9863cbce3f390f70a16d07755d0",
+        "0fef3a6eab59bb7034d2406385c12db41d74d44f97da6b496e1d9c04e4851405",
+        "-",
+        "-",
+        "c065495c84976cad1dd226e7469f581f50b6c03bc5ea0ab8f1cfa772ce7dde3c",
+        "55dee25de08ce1bcc2ae1db70adb6b9a9f99d4812c49f0b0655184188eac83d7"
+      ],
+      "target.embedding/weight": [
+        "61e05425d8b909d44526e49df38cf414dbf2d54b6a30504caa03c5ce84798619",
+        "61e05425d8b909d44526e49df38cf414dbf2d54b6a30504caa03c5ce84798619",
+        "7fe3068b4e265a42ae2e4727a9c8afa50b442a8d390cabe0cb0b86cd3c044c72",
+        "c48968e4b73831fef97ce63e150f00525b900c230ac13a4c8c7ac4ee0997c467",
+        "-",
+        "-",
+        "6aaddd887595939c82759acce805fb8c66593735faa6ba19ec26f9d31d1ec4a3",
+        "c1c3c57d79d5f32d1fcf017272b463ba772c277ed052daea9b83b3b8c2fff1bd"
+      ],
+      "target.final_norm/weight": [
+        "a986d18ad6b0d0e1dadb0c4e5fd0dfde2178e41cd0a922ff931ca2f2acbe82aa",
+        "a986d18ad6b0d0e1dadb0c4e5fd0dfde2178e41cd0a922ff931ca2f2acbe82aa",
+        "d35a0989b407975fd8d28fabdfb6e14cf27e345d550cd43ac1d31336b18b6af8",
+        "f98961c0a467ea183f22bb05ae229cb556ce53210c96547a0c462171dbf8450d",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.output_head/weight": [
+        "a7521fe0933a3a3fc2375588fcc0b04ce355ab048f108614ab6a2b0403a5de67",
+        "a7521fe0933a3a3fc2375588fcc0b04ce355ab048f108614ab6a2b0403a5de67",
+        "bdbda6809134cb324ca3d18f27ba6a7e079649a8b8c7dda0a27424fa4300d96c",
+        "8899fb238e7d508f5b26edd7fa75f539c2f4632273646fd66d1c1c1f26f36dca",
+        "-",
+        "-",
+        "261fa71d6b8c994a61108c39664e1658869bb409c7db3332cd519f000e6fcdbf",
+        "a9b83bc0d8af7258b76fef42ccf9893d60cbb9af39fd58729172f986f8b0ee96"
+      ]
+    }
+  },
+  "qwen3-sven": {
+    "Losses": [
+      "40184dd1ed9b4609",
+      "401878c153251ad1",
+      "40176458b00f4397",
+      "401644c1db7f782f"
+    ],
+    "Norms": [
+      "3fe81b4eaba919d4",
+      "3fe8d9a44deb533f",
+      "3fdb01daf2a846e8",
+      "3fe97fff7fbf78d8"
+    ],
+    "Eval": "401972ac0a2e8ba3",
+    "Tensors": {
+      "target.decoder_stack/0.input_layernorm.weight": [
+        "b59c6fb93b5874970795d7c259be8678594f3180b64fb884489a9ac154c8dceb",
+        "b59c6fb93b5874970795d7c259be8678594f3180b64fb884489a9ac154c8dceb",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.down_proj.weight": [
+        "c6688e25122bc433cf2bb0406b371c5ac44a8523e950e0646135f49690f65129",
+        "c6688e25122bc433cf2bb0406b371c5ac44a8523e950e0646135f49690f65129",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.gate_proj.weight": [
+        "01005636c8445f089dc668f31f68542f5a8033e9a6f5081428ea56a9f4a6f6b2",
+        "01005636c8445f089dc668f31f68542f5a8033e9a6f5081428ea56a9f4a6f6b2",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.mlp.up_proj.weight": [
+        "23a2b1458e66e2914f62ef2e880247b5a0c0305813cb40a52bf5ae7d4746b08d",
+        "23a2b1458e66e2914f62ef2e880247b5a0c0305813cb40a52bf5ae7d4746b08d",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.post_attention_layernorm.weight": [
+        "922fd1d9f3e300b8e4582ea5214cee1156bb926a7afb2b7a9881d5f03167fb27",
+        "922fd1d9f3e300b8e4582ea5214cee1156bb926a7afb2b7a9881d5f03167fb27",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_norm.weight": [
+        "55d34b9f348d2d912c336f85c9407a043bacaa874de8c131f40c6dae6e940a87",
+        "55d34b9f348d2d912c336f85c9407a043bacaa874de8c131f40c6dae6e940a87",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.k_proj.weight": [
+        "5189a645c206188a549770666dd0305e6f6eb5496f49a5673f60f1de94313456",
+        "5189a645c206188a549770666dd0305e6f6eb5496f49a5673f60f1de94313456",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.o_proj.weight": [
+        "82e34f403e24f0dd9bd8f3208af5294bd3748acaa0dd6c3114c5016a1fb485cd",
+        "82e34f403e24f0dd9bd8f3208af5294bd3748acaa0dd6c3114c5016a1fb485cd",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.q_norm.weight": [
+        "ad2de2c499512edb56c6e1f78058b4bfd387baf96ac40596cafa000b14e78607",
+        "ad2de2c499512edb56c6e1f78058b4bfd387baf96ac40596cafa000b14e78607",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.q_proj.weight": [
+        "ea1503f3370bda4ca8ed06c4c72623a4e35b30114ec50ed96bc3b78baeb9df79",
+        "ea1503f3370bda4ca8ed06c4c72623a4e35b30114ec50ed96bc3b78baeb9df79",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/0.self_attn.v_proj.weight": [
+        "67e8cdb92cd2a06489ad4ebcfd21b29147c8148910c22d0894f78837016542a7",
+        "67e8cdb92cd2a06489ad4ebcfd21b29147c8148910c22d0894f78837016542a7",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.input_layernorm.weight": [
+        "5f8b7aebb6eaf351e58192253e3f6f2114192ad2f1ffd1205a1d01dbdf296eac",
+        "5f8b7aebb6eaf351e58192253e3f6f2114192ad2f1ffd1205a1d01dbdf296eac",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.down_proj.weight": [
+        "26e941d3ed448988d96db9c2082e59f585bb542d8975d7bc6e53275109896edb",
+        "26e941d3ed448988d96db9c2082e59f585bb542d8975d7bc6e53275109896edb",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.gate_proj.weight": [
+        "57d2ea40aa52777f9b392bb0fa0f368b025c6b46e6eb9bf5cd35dede76180730",
+        "57d2ea40aa52777f9b392bb0fa0f368b025c6b46e6eb9bf5cd35dede76180730",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.mlp.up_proj.weight": [
+        "68af94d182ac1b40b148ad90b20ff66449befe4031d866d29209994a630c029e",
+        "68af94d182ac1b40b148ad90b20ff66449befe4031d866d29209994a630c029e",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.post_attention_layernorm.weight": [
+        "f0e00391b25ca036d67fb267791f6580ba214ae7a2939ddab1aa405c5724789e",
+        "f0e00391b25ca036d67fb267791f6580ba214ae7a2939ddab1aa405c5724789e",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_norm.weight": [
+        "98b35565229e0083b0c818ae47c781bfeec2fbd7710a4ebabfd09b5c132277e4",
+        "98b35565229e0083b0c818ae47c781bfeec2fbd7710a4ebabfd09b5c132277e4",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.k_proj.weight": [
+        "9d3fb35e15f0f3517f1b95b9817186c5d4d9cb94b5f0a0bec3616e50ba5f292c",
+        "9d3fb35e15f0f3517f1b95b9817186c5d4d9cb94b5f0a0bec3616e50ba5f292c",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.o_proj.weight": [
+        "c005fa0d0d8e2c0e71d9cb39620263409d6d5e00ea4eb6c2803b02133a31fa89",
+        "c005fa0d0d8e2c0e71d9cb39620263409d6d5e00ea4eb6c2803b02133a31fa89",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.q_norm.weight": [
+        "6741c7a6f3d5da1a12597d46339cdb242e3b35f9b14dc71b0e1f18f7de91a618",
+        "6741c7a6f3d5da1a12597d46339cdb242e3b35f9b14dc71b0e1f18f7de91a618",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.q_proj.weight": [
+        "94ef7de033d698e8a0230e29a765596d871f10997b9a550f9ccced941eeabc21",
+        "94ef7de033d698e8a0230e29a765596d871f10997b9a550f9ccced941eeabc21",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/1.self_attn.v_proj.weight": [
+        "9ad3142fd1c22a366477a94ade8b3d255a7d40a0a216b93c3148ae39e21389e2",
+        "9ad3142fd1c22a366477a94ade8b3d255a7d40a0a216b93c3148ae39e21389e2",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.input_layernorm.weight": [
+        "314593597e56de065f72bbdf343f58418be6e4de63e04b780dd8312c2a0dfd1a",
+        "314593597e56de065f72bbdf343f58418be6e4de63e04b780dd8312c2a0dfd1a",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.down_proj.weight": [
+        "2adcb06bfa8af92abc12430aede9bccc595c28008d5555903efc42447ff2a415",
+        "2adcb06bfa8af92abc12430aede9bccc595c28008d5555903efc42447ff2a415",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.gate_proj.weight": [
+        "7310f00c23d4fe06912f8b06d28a756c8cb57395173eb6a9ed94c740b0274d28",
+        "7310f00c23d4fe06912f8b06d28a756c8cb57395173eb6a9ed94c740b0274d28",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.mlp.up_proj.weight": [
+        "ebd8b5119762991f0978025f63909e7940386a60d1fe4de8453459321dc4ba14",
+        "ebd8b5119762991f0978025f63909e7940386a60d1fe4de8453459321dc4ba14",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.post_attention_layernorm.weight": [
+        "3db576cf74d31645a51dcdd2734da76fb89439c631541b6754b10da05a76348e",
+        "3db576cf74d31645a51dcdd2734da76fb89439c631541b6754b10da05a76348e",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_norm.weight": [
+        "f973dd7c6ef796df24acd189a27a284f90094373147944f35be4279df0341f66",
+        "f973dd7c6ef796df24acd189a27a284f90094373147944f35be4279df0341f66",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.k_proj.weight": [
+        "e92820557df6b970886de4f6c0b98eeef656bfcd7e758bb9bd0fb8f9f48ed07f",
+        "e92820557df6b970886de4f6c0b98eeef656bfcd7e758bb9bd0fb8f9f48ed07f",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.o_proj.weight": [
+        "84cd5a86397fc4ab7ca8c0f3925fb47a36dd9b78142b2539809b1d9ad8eca867",
+        "84cd5a86397fc4ab7ca8c0f3925fb47a36dd9b78142b2539809b1d9ad8eca867",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.q_norm.weight": [
+        "40ecf23997806272a284d6649133476bb766be575886b7139cd3f7ef22f34eaf",
+        "40ecf23997806272a284d6649133476bb766be575886b7139cd3f7ef22f34eaf",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.q_proj.weight": [
+        "0169fec3a4d0865bb426c60fb067155062b1a3a065beb9cedc1e4f5eb5255bb0",
+        "0169fec3a4d0865bb426c60fb067155062b1a3a065beb9cedc1e4f5eb5255bb0",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/2.self_attn.v_proj.weight": [
+        "722ee87ef028a403ddc21ea0f1991ade861f3c0c63df56943ca02c1225d83e21",
+        "722ee87ef028a403ddc21ea0f1991ade861f3c0c63df56943ca02c1225d83e21",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.input_layernorm.weight": [
+        "096eccdb09aaa19bf51bb195ee87877521894fc993860b993fc05ee589958e57",
+        "096eccdb09aaa19bf51bb195ee87877521894fc993860b993fc05ee589958e57",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.down_proj.weight": [
+        "19e74a45b4f439441bf5c3b19e0db0fb2daeb8827935e0991ace0895009cd7b6",
+        "19e74a45b4f439441bf5c3b19e0db0fb2daeb8827935e0991ace0895009cd7b6",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.gate_proj.weight": [
+        "e2bd7597f8c78d61590dcc23faba701c3d713827e907d76c84aae8a1c93698a5",
+        "e2bd7597f8c78d61590dcc23faba701c3d713827e907d76c84aae8a1c93698a5",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.mlp.up_proj.weight": [
+        "6a091a9ae2c48876d330d729487c3710e0179ec81e2a2729c3b8077f1ce99227",
+        "6a091a9ae2c48876d330d729487c3710e0179ec81e2a2729c3b8077f1ce99227",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.post_attention_layernorm.weight": [
+        "a62a9c1f326f27518a59233d578f3627867665d6c9a9f4ce068a189e8b177d8c",
+        "a62a9c1f326f27518a59233d578f3627867665d6c9a9f4ce068a189e8b177d8c",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_norm.weight": [
+        "c5f4d7e70dbc8c123c8810aedf0fea2d25d53148c74da59bacbe73e13ba08522",
+        "c5f4d7e70dbc8c123c8810aedf0fea2d25d53148c74da59bacbe73e13ba08522",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.k_proj.weight": [
+        "02ee952495e7521fc92421aad393340277f39c8dba52ef2cd97d72af764a6a82",
+        "02ee952495e7521fc92421aad393340277f39c8dba52ef2cd97d72af764a6a82",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.o_proj.weight": [
+        "927c7e879c246964827bf39131d97e5eff8a2ed65c871677a7ef60e086c5b8bf",
+        "927c7e879c246964827bf39131d97e5eff8a2ed65c871677a7ef60e086c5b8bf",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.q_norm.weight": [
+        "9f5352c2e0865c7f9f390a8ad275abd9b03c96d93a1a3fa130cda9b26b2eb345",
+        "9f5352c2e0865c7f9f390a8ad275abd9b03c96d93a1a3fa130cda9b26b2eb345",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.q_proj.weight": [
+        "e92aa1d2716eebe5e20ad9e96492f5ce273009eda13f75d78746de892678143d",
+        "e92aa1d2716eebe5e20ad9e96492f5ce273009eda13f75d78746de892678143d",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.decoder_stack/3.self_attn.v_proj.weight": [
+        "dc6cf3ff4c146ecae830f615e3d4c4d762f0add675a21e7977218fffb0690fa9",
+        "dc6cf3ff4c146ecae830f615e3d4c4d762f0add675a21e7977218fffb0690fa9",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.embedding/weight": [
+        "adb2cccba665d9af11be412804f2ee24a08d688b742cfb2e18bf548801b9d8c6",
+        "adb2cccba665d9af11be412804f2ee24a08d688b742cfb2e18bf548801b9d8c6",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.final_norm/weight": [
+        "fa52ce198e9b783702e2b58b4b8f88c69c8a73da04694336075813f52d3b3b8e",
+        "fa52ce198e9b783702e2b58b4b8f88c69c8a73da04694336075813f52d3b3b8e",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ],
+      "target.output_head/weight": [
+        "1d0a3e2f48d0ac770ce0b834fcd959e4f7a5dd4435f62869e307e1417d95a7d6",
+        "1d0a3e2f48d0ac770ce0b834fcd959e4f7a5dd4435f62869e307e1417d95a7d6",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-",
+        "-"
+      ]
+    }
+  }
+}

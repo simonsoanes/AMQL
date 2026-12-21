@@ -16,6 +16,10 @@ public sealed class TrainShardSettings
     /// <summary>NVFP4 weights train against their own codes (TrainOptions.Nvfp4Aware).</summary>
     public bool Nvfp4Aware { get; set; }
 
+    /// <summary>A data-parallel replica (the whole model; <see cref="ReplicaWorker"/>) rather than a tensor-parallel
+    /// shard. Null: a shard.</summary>
+    public ReplicaSettings? Replica { get; set; }
+
     public TrainSelection Selection() => TrainSelection.From(TrainPatterns, FreezePatterns);
 }
 
