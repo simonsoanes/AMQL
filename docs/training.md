@@ -504,8 +504,13 @@ bytes a value) and has no f32 copy of it between operations:
   as their packed bytes, unit after unit; a resume is byte-exact. A patch decodes the codes, so writing it
   back as NVFP4 lands on exactly the codes trained (a zero may come back +0 where training kept −0).
 - *Across nodes (`--tp`)* each node holds its slices as codes (a slice of columns on blocks of 16) and
-  steps its own; packed state is saved node by node, as each node holds it, so a resume needs the same
-  plan (as every resume across nodes does). Packed NVFP4 expert stacks are not sliced across nodes.
+  steps its own; packed state (moments, residuals) is saved node by node, as each node holds it, so a
+  resume needs the same plan (as every resume across nodes does). Unlike one node, the checkpoint holds a
+  native weight decoded, as f32 assembled from the nodes' slices, not as its codes: a resume rounds it
+  to the nearest code, which gives back every code but may turn a −0 into +0, and a patch exported from
+  it is that f32 (the same values one node's patch holds). Whether a weight keeps f32 moments for being
+  under 4096 values is judged per slice, so a weight split across nodes can take a different format than
+  on one node. Packed NVFP4 expert stacks are not sliced across nodes.
 - *Read whole.* Only projections (`Linear`, `LinearSlice`, `MatMul`) decode codes. An NVFP4 weight read
   any other way (an embedding gathered by rows, the head's chunked product, a convolution kernel, a
   per-channel scale, any vector) is held widened and, if trained, trained in f32 as without the flag.
