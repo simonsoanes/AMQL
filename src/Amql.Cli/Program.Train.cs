@@ -44,11 +44,9 @@ internal static partial class Program
         if (gpu is not null)
         {
             gpu.Tf32 = HasOption(args, "--tf32");
-            if (OptionValue(args, "--gpu-memory") is { } cap)
-            {
-                // GB of device memory training may hold (tensors and the blocks kept for reuse).
-                gpu.CapBytes = (long)(double.Parse(cap, System.Globalization.CultureInfo.InvariantCulture) * (1L << 30));
-            }
+            // --gpu-memory (read for every command in Main): GiB of device memory training may hold, tensors and the
+            // blocks kept for reuse.
+            gpu.CapBytes = Amql.Inference.ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
             return gpu;
         }
         if (device is "cuda" or "gpu")
