@@ -12,6 +12,8 @@ public partial class TrainAutogradTests
         yield return new Case("linear-slice", new[] { (5, 4), (9, 4) }, (t, v) => Ops.LinearSlice(t, v[0], v[1], 3, 4));
         yield return new Case("concat", new[] { (3, 2), (3, 4), (3, 1) }, (t, v) => Ops.Concat(t, v[0], v[1], v[2]));
         yield return new Case("mul-row", new[] { (4, 5), (1, 5) }, (t, v) => Ops.MulRow(t, v[0], v[1], 0.5f));
+        // A layer's one-value output scale (gemma 4's layer_scalar), differentiated: ∂s = Σ dy·x.
+        yield return new Case("output-scale", new[] { (4, 5), (1, 1) }, (t, v) => TrainableModel.OutputScale(t, v[0], v[1]));
         yield return new Case("broadcast-col", new[] { (4, 1), (4, 3) }, (t, v) => Ops.Mul(t, Ops.BroadcastCol(t, v[0], 3), v[1]));
         yield return new Case("scatter-rows", new[] { (2, 3), (3, 3) }, (t, v) => Ops.ScatterRows(t, new[]
         {

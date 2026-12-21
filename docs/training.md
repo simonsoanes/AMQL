@@ -118,9 +118,13 @@ Every weight a step reads is made when the model is built, before the optimiser'
 checks no weight is first read during a step, resident and streamed, and that the hashed n-gram tables are among
 them). Gemma 4's per-layer output scale (`layer_scalar`) was the exception until 2026-12-21: it was first read in
 the first step, so it trained without moments, a resident checkpoint crashed on it and a streamed run refused it.
-It is now an ordinary trained weight. It gets no gradient (the layer reads it as a constant), so AdamW moves it by
-`--weight-decay` alone; with decay above 0, gemma 4 runs differ from before in that one scalar a layer (and every
-weight it scales), and their checkpoints now save (they did not). `--freeze layer_scalar` keeps it as it was.
+It is now an ordinary trained weight, and differentiated: the layer's output is x times the scale as an operand
+(∂s = Σ dy·x, checked against central differences as the `output-scale` op and in the gemma4-moe model gradient
+check), so it is stepped by its gradient like any other weight (before, it was read as a host constant and would
+have been moved by weight decay alone). Gemma 4 runs differ from before in that one scalar a layer (and every weight
+it scales), and their checkpoints now save (they did not). `--freeze layer_scalar` keeps it as it was (frozen, it is
+still read as a constant). The same test covers inkling2 loop, qwen3.5 GDN, qwen4_exp GDN with hyper-connections and
+the NVFP4-stored qwen4_exp; the arch zoo has no MLA family, so MLA is not covered.
 
 Every weight is trained unless narrowed: `--train-only <regex>` and `--freeze <regex>` match the
 weight's key (`objectId/tensorName`, as in a patch), and may be given several times. Freezing the

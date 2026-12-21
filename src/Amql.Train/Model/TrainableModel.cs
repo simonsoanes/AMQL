@@ -207,14 +207,23 @@ public sealed partial class TrainableModel : IDisposable
         {
             LoadExpertWeights(routed);
         }
-        // A layer's output scale (gemma 4's layer_scalar) is read during the step as a host scalar: touched here like
-        // every other weight, so it is made (with its moments, and its unit under streaming) before the first step. It
-        // gets no gradient (the product reads it as a constant), so AdamW moves it by weight decay alone.
+        // A layer's output scale (gemma 4's layer_scalar): touched here like every other weight, so it is made (with
+        // its moments, and its unit under streaming) before the first step. Trained, it is differentiated (OutputScale).
         if (layer.OutputScale is { } scale)
         {
             W(scale, 1, 1);
         }
     }
+
+    /// <summary>
+    /// x times a layer's one-value output scale. Trained, the scale is a differentiated operand (spread across a row,
+    /// then each row times it: ∂s = Σ dy·x), so it takes a gradient and is stepped like any weight; frozen, it is read
+    /// as a constant. Either way the product is the same float multiply.
+    /// </summary>
+    internal static Var OutputScale(Tape tape, Var x, Var scale) =>
+        scale.RequiresGrad
+            ? Ops.MulRow(tape, x, Ops.BroadcastCol(tape, scale, x.Cols))
+            : Ops.Scale(tape, x, scale.Value.ToArray()[0]);
 
     private (Var W, Var? Bias) NormWeights(NormOp n) => (W(n.Weight, 1, n.Width), Wo(n.Bias, 1, n.Width));
 
@@ -382,8 +391,7 @@ public sealed partial class TrainableModel : IDisposable
         }
         if (lp.OutputScale is { } os)
         {
-            float s = W(os, 1, 1).Value.ToArray()[0];
-            x = Ops.Scale(tape, x, s);
+            x = OutputScale(tape, x, W(os, 1, 1));
         }
         return x;
     }

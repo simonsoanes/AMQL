@@ -36,6 +36,12 @@ public class TrainLoadAllTests
     [InlineData("qwen4_exp-tiny", false)]
     [InlineData("qwen4_exp-tiny", true)]
     [InlineData("qwen3_moe", true)]
+    [InlineData("inkling2_loop", false)]       // a depth loop, a block residual, a short convolution, packed experts (not streamed: a plan run by visit)
+    [InlineData("qwen3_5-gdn", false)]         // gated delta-net layers with their convolution
+    [InlineData("qwen3_5-gdn", true)]
+    [InlineData("qwen4_exp-gdn-tiny", false)]  // hyper-connections over gated delta-net layers
+    [InlineData("qwen4_exp-gdn-tiny", true)]
+    [InlineData("qwen4_exp-nvfp4-tiny", false)] // the same as qwen4_exp-tiny with its weights stored in NVFP4
     public void No_Weight_Is_First_Read_During_A_Step(string family, bool streamed)
     {
         using var dir = new TempDir();
@@ -69,10 +75,15 @@ public class TrainLoadAllTests
         _output.WriteLine($"{family}{(streamed ? " streamed" : "")}: {built.Count} weights, all made before the first step; checkpoints written");
         if (plan.Layers.Any(l => l.OutputScale is not null))
         {
-            // The scale is trained like any weight and is in the checkpoint (it was not before; it gets no gradient, so
-            // AdamW moves it by its weight decay alone).
+            // The scale is trained like any weight and is in the checkpoint (it was not before), and it is differentiated
+            // (TrainableModel.OutputScale), so its moments saw a gradient: AdamW does not move it by weight decay alone.
             var scale = plan.Layers.First(l => l.OutputScale is not null).OutputScale!;
-            Assert.True(model.Parameters.Find(scale.ObjectId + "/" + scale.TensorName)!.Trainable);
+            var p = model.Parameters.Find(scale.ObjectId + "/" + scale.TensorName)!;
+            Assert.True(p.Trainable);
+            if (!streamed)
+            {
+                Assert.True(p.V!.ToArray()[0] > 0, "the output scale's second moment is zero: it never had a gradient");
+            }
         }
     }
 }
