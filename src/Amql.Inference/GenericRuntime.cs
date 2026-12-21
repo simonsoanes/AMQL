@@ -180,6 +180,7 @@ public sealed partial class GenericRuntime
             }
         }
         ApplyPatches(x, layer, queryPositions);
+        SteerRows(x, layer, queryPositions);   // GenericRuntime.Steering.cs: nothing unless steering is set
         // started 0 means "no timing" — the residual is the layer's result, not
         // an operation with a duration of its own.
         Report(layer, "residual_out", null, x, 0);

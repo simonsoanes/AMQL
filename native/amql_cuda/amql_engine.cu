@@ -1771,6 +1771,53 @@ AMQE_EXPORT int amqe_add_scaled(Engine* e, float* y, const float* b, float scale
     return ok(cudaGetLastError());
 }
 
+// ── residual steering (docs/persona-vectors.md, sections 4 B and F) ────────
+// One block a row of x (rows × cols, row stride ld). mode 0 adds v (the addend, already scaled on the host) to the
+// row; mode 1 clamps the row's projection on the unit direction v to [lo, hi]: a row below lo is lifted to it, one
+// above hi lowered to it, any other row is not written (bit for bit unchanged; Lu et al. Eq. 1 with a floor alone).
+// With table set, a row is changed only at or past its sequence's response start: the table holds n entries of two
+// 64-bit words, { const int* position, from | first << 32 }, the entry of row r being the last whose first row is at
+// or before r; the row's position is *position + (r − first). The positions are read on the device, so a captured
+// pass replays right as the sequence moves on.
+__global__ void steer_rows_kernel(float* x, long long ld, int cols, const float* v, int mode, float lo, float hi,
+    const long long* table, int n)
+{
+    pdl_enter();
+    __shared__ float red[32];
+    int r = blockIdx.x;
+    if (table)
+    {
+        int e = n - 1;
+        while (e > 0 && (int)(table[2 * e + 1] >> 32) > r) e--;
+        const int* position = reinterpret_cast<const int*>(table[2 * e]);
+        long long packed = table[2 * e + 1];
+        int from = (int)(packed & 0xffffffffLL);
+        int first = (int)(packed >> 32);
+        if (*position + (r - first) < from) return;   // the whole block leaves together
+    }
+    float* xr = x + r * ld;
+    if (mode == 0)
+    {
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) xr[c] += v[c];
+        return;
+    }
+    float s = 0.f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) s += xr[c] * v[c];
+    float p = block_sum(s, red);
+    float lift = p < lo ? lo - p : (p > hi ? hi - p : 0.f);
+    if (lift == 0.f) return;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) xr[c] += lift * v[c];
+}
+
+AMQE_EXPORT int amqe_steer_rows(Engine* e, float* x, long long ld, int rows, int cols, const float* v, int mode,
+    float lo, float hi, const long long* table, int n)
+{ AMQL_BIND_DEVICE();
+    if (rows <= 0) return 0;
+    int threads = cols >= 1024 ? 1024 : (cols >= 512 ? 512 : 256);
+    launch(steer_rows_kernel, rows, threads, 0, e->stream, x, ld, cols, v, mode, lo, hi, table, n);
+    return ok(cudaGetLastError());
+}
+
 // ── softmax attention: q/k prep (norm, rope, cache append) ────────────────
 
 /// Writes one head's d key and value values into NVFP4 cache rows (all the

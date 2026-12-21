@@ -1243,8 +1243,9 @@ internal static partial class Program
         }
 
         var tensorLoads = traceTensors ? new List<TensorTraceLine>() : null;
+        var steering = SteeringOption(args);   // Program.Steer.cs: --steer, --cap
         var genOpts = (trace || traceTensors || traceJson is not null || traceStream is not null
-                       || workingSet is not null || attribute || images.Length > 0)
+                       || workingSet is not null || attribute || images.Length > 0 || steering is not null)
             ? new InferenceRunner.GenerateOptions(Trace: trace, TraceTensors: traceTensors,
                 WeightWorkingSet: workingSet, TraceJsonPath: traceJson, TraceStreamPath: traceStream,
                 // Resolve token text at capture time so a saved trace reads as
@@ -1258,7 +1259,8 @@ internal static partial class Program
                 AttributeLayerEnd: attributeLayerEnd,
                 LogitLens: logitLens,
                 TraceAttention: HasOption(args, "--trace-attention"),
-                Images: images)
+                Images: images,
+                Steering: steering)
             : null;
 
         var (prefill, steps2) = InferenceRunner.Generate(
@@ -3454,6 +3456,8 @@ internal static partial class Program
                               [--logit-lens] [--trace-attention]
                               [--trace-stream <trace.jsonl>]
                               [--chat [--system "text"] [--image <file>;…] [--think]]
+                              [--steer <steer.json|vectors.safetensors[:trait]|probe.json> [--steer-scale 1]
+                               [--steer-taps 3,5-7] [--steer-rows all|response]] [--cap <cap.json>]
                             masked diffusion containers (a2d-qwen3) take instead:
                               [--chat] [--think] [--gen 128] [--steps <gen>] [--block 32]
                               [--remasking low_confidence|random] [--temperature 0]

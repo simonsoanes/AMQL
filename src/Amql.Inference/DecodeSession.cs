@@ -276,18 +276,67 @@ public sealed class DecodeSession : IDisposable
             }
             _gpu = null;
         }
-        if (_gpu is not null || _gpuRefused)
+        if (_gpu is null && !_gpuRefused)
         {
-            return _gpu;
+            GpuRefusal = EngineRefusal();
+            if (GpuRefusal is null)
+            {
+                _gpu = GpuEngine.TryCreate(_runtime.Plan, _runtime.Weights, out var reason);
+                GpuRefusal = reason;
+            }
+            _gpuRefused = _gpu is null;
         }
-        GpuRefusal = EngineRefusal();
-        if (GpuRefusal is null)
+        return _gpu is null ? null : Steered(_gpu);
+    }
+
+    /// <summary>The engine with this session's steering on it, or null (and why) when it cannot run that steering:
+    /// the sequence then runs on the managed runtime, which runs any steering the plan takes.</summary>
+    private GpuEngine? Steered(GpuEngine gpu)
+    {
+        if (_steering is not null && gpu.SteeringRefusal(_steering) is { } why)
         {
-            _gpu = GpuEngine.TryCreate(_runtime.Plan, _runtime.Weights, out var reason);
-            GpuRefusal = reason;
+            GpuRefusal = $"residual steering: {why}";
+            return null;
         }
-        _gpuRefused = _gpu is null;
-        return _gpu;
+        gpu.Steering = _steering;
+        gpu.ResponseStart = _runtime.ResponseStart;
+        return gpu;
+    }
+
+    private ResidualSteering? _steering;
+
+    /// <summary>
+    /// Residual steering for this session's sequences (<see cref="ResidualSteering"/>): on the managed runtime and on
+    /// the device engine alike. Null, the default, steers nothing. Refused for a plan it does not fit. Set between
+    /// sequences (after <see cref="Reset"/>); a change mid-sequence applies from the next pass.
+    /// </summary>
+    public ResidualSteering? Steering
+    {
+        get => _steering;
+        set
+        {
+            _runtime.Steering = value;   // throws for a plan it does not fit
+            _steering = value;
+            if (_onGpu && _gpu is not null && Steered(_gpu) is null)
+            {
+                throw new UnsupportedOperatorException($"{GpuRefusal}, and this sequence is already on the device engine");
+            }
+        }
+    }
+
+    /// <summary>The first position of the response: steering ops limited to response rows change rows from here on
+    /// (<see cref="GenericRuntime.ResponseStart"/>); 0, the default, is every row.</summary>
+    public int ResponseStart
+    {
+        get => _runtime.ResponseStart;
+        set
+        {
+            _runtime.ResponseStart = value;
+            if (_gpu is not null)
+            {
+                _gpu.ResponseStart = value;
+            }
+        }
     }
 
     /// <summary>False keeps this session on the managed path even where the

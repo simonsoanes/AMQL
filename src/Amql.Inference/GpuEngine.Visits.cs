@@ -1352,6 +1352,7 @@ public sealed partial class GpuEngine
             var nextVisit = v + 1 < vd.Schedule.Count ? vd.Layers[vd.Schedule[v + 1].Layer] : null;
             // Buffer 0 holds the embedding, buffer v + 1 visit v's output.
             walk.H = DepthVisit(L, s.Slots[visit.CacheSlot], walk.H, walk.Bank, messages, vd.W.H[v + 1], T, position, nextVisit, v);
+            SteerResidual(v, walk.H, T);   // GpuEngine.Steering.cs: nothing unless steering is set
             TapResidual(v, walk.H, T);
             if (AttentionTap is { } tap && TappedVisits?.Contains(v) == true)
             {
@@ -1437,6 +1438,7 @@ public sealed partial class GpuEngine
         var vd = _visits!;
         DepthRoom(seq, seq.Position + 1L);
         DepthTokens([token], seq.Position);
+        PrepareDepthSteer(seq);   // before a capture or a replay: the graph reads the response table as it stands
         if (!UseGraphs || AttentionTap is not null || ResidualTap is not null || MixerInputTap is not null || _gramLayer >= 0)
         {
             DepthRecord(s, 1, every: false, seq.Position);
@@ -1530,6 +1532,7 @@ public sealed partial class GpuEngine
                 continue;
             }
             DepthTokens(tokens.Slice(done, T), seq.Position);
+            PrepareDepthSteer(seq);
             DepthRecord(s, T, every, seq.Position, score: every || last);
             if (every)
             {

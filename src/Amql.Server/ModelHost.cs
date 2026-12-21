@@ -450,6 +450,7 @@ public sealed partial class ModelHost : IDisposable
                 ? ChatPrior.ForChatMl(t => tokenizer.EncodeToIds(t), ids => tokenizer.DecodeText(ids, skipSpecialTokens: false), start, end)
                 : null;
             var session = Session(plan, store);
+            ApplyCap(session, plan, sessions is not null, notes);   // --cap: before the generator opens the device engine
             var generator = new TextGenerator(session, loaded, prior, tokenizer, template,
                 StopTokens.Resolve(path, tokenizer, template), (int)(surface?.ContextLength ?? int.MaxValue), loadedDirs);
             if (sessions is not null)
@@ -491,6 +492,47 @@ public sealed partial class ModelHost : IDisposable
             container.Dispose();
             throw;
         }
+    }
+
+    /// <summary>The server's <c>--cap</c> file: clamps on the residual (docs/persona-vectors.md, the assistant-axis cap)
+    /// applied to every generative model it fits; null, the default, applies none.</summary>
+    public static string? CapFile { get; set; }
+
+    /// <summary>Puts <see cref="CapFile"/>'s clamps on a generative model's session, or says in its notes why not.</summary>
+    private static void ApplyCap(DecodeSession session, ComponentOpPlan plan, bool distributed, List<string> notes)
+    {
+        if (CapFile is not { } file)
+        {
+            return;
+        }
+        if (distributed)
+        {
+            notes.Add("cap not applied: a model spread over nodes is not steered");
+            return;
+        }
+        ResidualSteering cap;
+        try
+        {
+            cap = ResidualSteeringFile.Load(file);
+        }
+        catch (Exception e) when (e is ArgumentException or FormatException or NotSupportedException or IOException)
+        {
+            notes.Add($"cap not applied: {e.Message}");
+            return;
+        }
+        if (cap.Addends.Any())
+        {
+            notes.Add($"cap not applied: {file} adds to the residual, and a cap only clamps it");
+            return;
+        }
+        if (cap.Refusal(plan) is { } why)
+        {
+            notes.Add($"cap not applied: {why}");
+            return;
+        }
+        session.Steering = cap;
+        notes.Add($"cap: {cap.Ops.Count} clamp{(cap.Ops.Count == 1 ? "" : "s")} on the residual at tap " +
+                  $"{string.Join(",", cap.Ops.Select(o => o.Tap).Distinct().Order())} ({System.IO.Path.GetFileName(file)})");
     }
 
     /// <summary>Runs one short forward pass so weights are resident before

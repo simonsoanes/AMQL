@@ -43,7 +43,8 @@ public static class InferenceRunner
         int AttributeLayerEnd = -1,
         bool LogitLens = false,
         bool TraceAttention = false,
-        IReadOnlyList<string>? Images = null);
+        IReadOnlyList<string>? Images = null,
+        ResidualSteering? Steering = null);
 
     /// <summary>The prompt with each image's mark replaced by the tokens the image takes, and the
     /// images given to the engine that reads it.</summary>
@@ -115,6 +116,17 @@ public static class InferenceRunner
             }
             session.UseDeviceEngine(distributed, owns: false);   // the cluster owns it
         }
+        if (options?.Steering is { } steering)
+        {
+            try
+            {
+                session.Steering = steering;
+            }
+            catch (UnsupportedOperatorException e)
+            {
+                throw new CliException(e.Message);
+            }
+        }
         var rng = new Random(config.Seed);
         bool tracing = options is { Trace: true } or { TraceTensors: true };
 
@@ -130,7 +142,9 @@ public static class InferenceRunner
         // The device engine uploads its weights on first use: before the clock.
         session.DeviceEngine();
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        session.Prefill(options?.Images is { Count: > 0 } images ? WithImages(container, store, session, tokens, images) : tokens);
+        var promptIds = options?.Images is { Count: > 0 } images ? WithImages(container, store, session, tokens, images) : tokens;
+        session.ResponseStart = promptIds.Length;   // response-only steering: the rows of the generated tokens
+        session.Prefill(promptIds);
         double prefillSeconds = clock.Elapsed.TotalSeconds;
 
         // Recorded once and reused, so the stream header and the finished
