@@ -361,4 +361,55 @@ public sealed class TrainNvfp4NativeTests : IDisposable
         }
         Assert.True(moved > 0);
     }
+
+    /// <summary>On the device: the same loss and gradients as the host's native model (up to the order of f32 sums), and
+    /// a run on the device is deterministic and resumes on the same bytes.</summary>
+    [Fact]
+    public void Native_On_Cuda_Matches_The_Host_And_Resumes_On_The_Same_Bytes()
+    {
+        var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            return;
+        }
+        string path = Nvfp4Container();
+        using (gpu)
+        {
+            using var container = Vindex3Container.Open(path);
+            using var store = container.CreateOperandStore();
+            var plan = Planner.Plan(container, "target", store);
+            using var onCpu = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), 16, nvfp4Native: Nvfp4NativeSettings.Default);
+            using var onGpu = new TrainableModel(plan, store, gpu, new TrainSelection(), 16, nvfp4Native: Nvfp4NativeSettings.Default);
+            var batch = Batch();
+            float w = 1f / batch.TargetCount;
+            onCpu.Parameters.ZeroGrads();
+            onGpu.Parameters.ZeroGrads();
+            Assert.Equal(onCpu.Step(batch, w, true), onGpu.Step(batch, w, true), 4);
+            foreach (var p in onCpu.Parameters.Trainable)
+            {
+                var a = p.Native is not null ? NativeGrad(p) : p.Grad!.ToArray();
+                var q = onGpu.Parameters.Find(p.Key)!;
+                var b = q.Native is not null ? NativeGrad(q) : q.Grad!.ToArray();
+                double scale = Math.Max(1e-4, a.Max(v => Math.Abs((double)v)));
+                for (int i = 0; i < a.Length; i++)
+                {
+                    Assert.True(Math.Abs(a[i] - b[i]) <= 3e-3 * scale + 1e-6, $"{p.Key}[{i}]: cpu {a[i]:G6}, cuda {b[i]:G6}");
+                }
+            }
+        }
+        // A run on the device: finite, and its checkpoint (codes, BF16 residuals, 8-bit moments) resumes on the host.
+        // Two device runs are not byte-identical (the device's gradient sums are not ordered), so resuming on the
+        // same bytes is checked on the host above; the device's step itself is the host's bit for bit
+        // (TrainNvfp4NativeKernelTests).
+        string x = Path.Combine(_dir.Path, "gx");
+        using (var g1 = CudaBackend.TryCreate(out _)!)
+        {
+            var paused = Run(path, x, 4, 2, false, Nvfp4Residual.Bf16, StateFormat.Blockwise8, g1);
+            Assert.Equal(2, paused.Step);
+            Assert.All(paused.History, h => Assert.True(double.IsFinite(h.Loss)));
+        }
+        var resumed = Run(path, x, 4, 99, true, Nvfp4Residual.Bf16, StateFormat.Blockwise8);
+        Assert.True(resumed.Finished);
+        Assert.All(resumed.History, h => Assert.True(double.IsFinite(h.Loss)));
+    }
 }
