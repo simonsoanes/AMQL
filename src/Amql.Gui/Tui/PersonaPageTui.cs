@@ -17,7 +17,7 @@ namespace Amql.Gui.Tui;
 /// Enter types the numbers; a adds a trait; Del removes one. Measured and Compare show profiles as the same lines. The
 /// actions run the same commands as the desktop page, here or on a connected server.
 /// </summary>
-internal sealed class PersonaPageTui : ITuiPage
+internal sealed class PersonaPageTui : ITuiPage, IDisposable
 {
     private const double Nudge = 0.05;
 
@@ -83,12 +83,8 @@ internal sealed class PersonaPageTui : ITuiPage
         _root.Add(_model, _spec, _judge, _mode,
             new Label { Text = "←/→ target ±0.05 · [ ] lower boundary · { } upper · h hold · Enter numbers · a add · Del remove", X = 0, Y = 4, Width = Dim.Fill() },
             _list, _checks, buttons1, buttons2, _status, _output);
-        Session.Changed += () => _status.Text = Session.Status;
-        Session.OutputLine += line =>
-        {
-            _output.Text += line + "\n";
-            _output.MoveEnd();
-        };
+        Session.Changed += OnSessionChanged;
+        Session.OutputLine += OnOutputLine;
         LoadMeasure();
         Render();
     }
@@ -100,6 +96,23 @@ internal sealed class PersonaPageTui : ITuiPage
     public void Focus() => _list.SetFocus();
 
     public void Hidden() => Record(edited: true);
+
+    /// <summary>Lets go of the session (shared with the desktop page and kept for the app's life), so a page dropped
+    /// and built afresh is not still written to.</summary>
+    public void Dispose()
+    {
+        Record(edited: true);
+        Session.Changed -= OnSessionChanged;
+        Session.OutputLine -= OnOutputLine;
+    }
+
+    private void OnSessionChanged() => _status.Text = Session.Status;
+
+    private void OnOutputLine(string line)
+    {
+        _output.Text += line + "\n";
+        _output.MoveEnd();
+    }
 
     // ── state ───────────────────────────────────────────────────────────────
 
@@ -540,7 +553,7 @@ internal sealed class PersonaPageTui : ITuiPage
         if (Saved.RunOn.Length > 0 && RemoteServers.Find(Saved.RunOn) is { } server && PersonaCommands.RemoteCommands.Contains(arguments[0]))
         {
             return await Session.RunRemoteAsync(server, arguments, Saved.Model, _editor.Path, null, judge, key,
-                fetchInto ?? Saved.ProfilesFolderOrDefault, what) is not null;
+                fetchInto ?? Saved.ProfilesFolderOrDefault, what, Saved.KeepRemoteRuns) is not null;
         }
         return await Session.RunLocalAsync(arguments, key, what) is 0 or 1;
     }
@@ -570,11 +583,6 @@ internal sealed class PersonaPageTui : ITuiPage
         Directory.CreateDirectory(Path.GetDirectoryName(save)!);
         if (await RunAsync(PersonaCommands.Measure(Saved.Model, _editor.Path!, Judge().Choice, save), "Measure", needsSpec: true, fetchInto: Path.GetDirectoryName(save)))
         {
-            string fetched = Path.Combine(Path.GetDirectoryName(save)!, "measure.json");
-            if (Saved.RunOn.Length > 0 && File.Exists(fetched))
-            {
-                File.Move(fetched, save, overwrite: true);
-            }
             LoadMeasure();
             Render();
         }

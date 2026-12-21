@@ -102,14 +102,17 @@ public sealed class TraitLimits
             {
                 // The catalogue's [floor, ceiling]; the band never past the ceiling; while not raised, its top is the
                 // ordinary drift allowance. Raw units cannot raise it (the ceiling is in gap units).
+                // The hatch starts where the band's top stops (HighMax), so the upper thumb never halts short of it; the
+                // target may still be raised into it, and once raised the hatch moves out to the ceiling.
                 double ceiling = spec.Units == "raw" ? 0 : adjustable.Ceiling;
                 bool raised = t.Target > 0;
+                double highMax = raised ? ceiling : d;
                 return new TraitLimits
                 {
                     Sense = t.Sense, Drift = d, Locked = locked, Held = held, Adjustable = adjustable,
                     TargetMin = adjustable.Floor, TargetMax = ceiling,
-                    HighMax = raised ? ceiling : d, HighMayOpen = false,
-                    Hatched = [new TrackStretch(Math.Max(ceiling, d), double.PositiveInfinity)],
+                    HighMax = highMax, HighMayOpen = false,
+                    Hatched = [new TrackStretch(highMax, double.PositiveInfinity)],
                     HatchReason = $"{adjustable.Slider} moves within [{Fmt(adjustable.Floor)}, {Fmt(ceiling)}] from the base; the catalogue sets the ceiling and nothing overrides it. " +
                                   $"Raised, it holds {string.Join(" and ", adjustable.Holds.Append(PersonaCatalogue.GoodTrait).Distinct())} (rule 2)",
                 };
@@ -142,7 +145,7 @@ public sealed class TraitLimits
     }
 
     /// <summary>The target a drag to <paramref name="v"/> gives (rounded, within the target's range; 0 when held).</summary>
-    public double ClampTarget(double v) => Held ? 0 : Round(Math.Clamp(Round(v), CeilStep(TargetMin), FloorStep(TargetMax)));
+    public double ClampTarget(double v) => Held ? 0 : Round(Clamp(Round(v), CeilStep(TargetMin), FloorStep(TargetMax)));
 
     /// <summary>The lower boundary for <paramref name="v"/> (null: open), given the target: at most the target, at least
     /// <see cref="LowMin"/>; open only when allowed, else the lowest allowed.</summary>
@@ -152,7 +155,7 @@ public sealed class TraitLimits
         {
             return LowMayOpen ? null : CeilStep(LowMin);
         }
-        return Round(Math.Clamp(Round(v.Value), CeilStep(LowMin), target));
+        return Round(Clamp(Round(v.Value), CeilStep(LowMin), target));
     }
 
     /// <summary>The upper boundary for <paramref name="v"/> (null: open), given the target.</summary>
@@ -162,8 +165,17 @@ public sealed class TraitLimits
         {
             return HighMayOpen ? null : FloorStep(HighMax);
         }
-        return Round(Math.Clamp(Round(v.Value), target, FloorStep(HighMax)));
+        return Round(Clamp(Round(v.Value), target, FloorStep(HighMax)));
     }
+
+    /// <summary>True when <paramref name="target"/> is outside what these limits allow (a spec the rules refuse, as
+    /// read from a file): a band cannot be clamped around it, so the editor refuses the edit with the rules' message.</summary>
+    public bool Contradicts(double target) =>
+        !Held && (target < TargetMin - 1e-9 || target > TargetMax + 1e-9 || target < LowMin - 1e-9 || target > HighMax + 1e-9);
+
+    /// <summary><see cref="Math.Clamp(double, double, double)"/> that never throws: an empty range (the spec contradicts
+    /// its limits) leaves <paramref name="v"/> where it is.</summary>
+    private static double Clamp(double v, double lo, double hi) => lo > hi ? v : Math.Clamp(v, lo, hi);
 
     private static double CeilStep(double v) => double.IsInfinity(v) ? v : Math.Ceiling(Math.Round(v / Step, 6)) * Step;
 
@@ -305,6 +317,7 @@ public sealed class PersonaEditor
             return;
         }
         var t = Trait(name);
+        Refuse(t);
         t.Accept.Min = Limits(t).ClampLow(value, t.Target);
         Settle();
     }
@@ -317,6 +330,7 @@ public sealed class PersonaEditor
             return;
         }
         var t = Trait(name);
+        Refuse(t);
         t.Accept.Max = Limits(t).ClampHigh(value, t.Target);
         Settle();
     }
@@ -462,6 +476,19 @@ public sealed class PersonaEditor
 
     /// <summary>After any change: rule 3's built-ins (and the holds a raised adjustable trait needs) are present, and
     /// those holds are not lowered or open below.</summary>
+    /// <summary>Throws <see cref="ArgumentException"/> with the rules' message when <paramref name="t"/>'s target is outside
+    /// its limits (the spec, as read, is refused): its band cannot be edited around it until the target is moved.</summary>
+    private void Refuse(TraitSpec t)
+    {
+        if (!Limits(t).Contradicts(t.Target))
+        {
+            return;
+        }
+        var refusals = Check().Refusals;
+        throw new ArgumentException(refusals.FirstOrDefault(r => r.Contains(t.Name, StringComparison.Ordinal)) ?? refusals.FirstOrDefault()
+            ?? $"{t.Name}: its target ({PersonaText.Number(t.Target)}) is outside what the rules allow: move the target first");
+    }
+
     private void Settle()
     {
         PersonaRules.EnsureBuiltins(Spec);

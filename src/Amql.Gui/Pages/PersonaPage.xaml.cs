@@ -47,6 +47,7 @@ public partial class PersonaPage : UserControl
         JudgeUrlBox.Text = Saved.JudgeUrl;
         JudgeModelBox.Text = Saved.JudgeModel;
         QuickCheck.IsChecked = Saved.Quick;
+        KeepRunsCheck.IsChecked = Saved.KeepRemoteRuns;
         FillJudgeServers();
         FillRunOn();
         (Saved.Mode switch { PersonaPageMode.Measured => MeasuredRadio, PersonaPageMode.Compare => CompareRadio, _ => SetRadio }).IsChecked = true;
@@ -230,7 +231,8 @@ public partial class PersonaPage : UserControl
             ToolTip = "The target snaps to the base and locks; the boundaries stay free" };
         var info = new TextBlock { Width = 150, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, FontSize = 11,
             Foreground = (Brush)FindResource("TextFillColorSecondaryBrush") };
-        target.LostFocus += (_, _) => Typed(t.Name, target, v => _editor.SetTarget(t.Name, v ?? 0));
+        // An emptied target is no change (a target is never "none").
+        target.LostFocus += (_, _) => Typed(t.Name, target, v => { if (v is { } x) _editor.SetTarget(t.Name, x); });
         low.LostFocus += (_, _) => Typed(t.Name, low, v => _editor.SetLow(t.Name, v));
         high.LostFocus += (_, _) => Typed(t.Name, high, v => _editor.SetHigh(t.Name, v));
         foreach (var box in new[] { target, low, high })
@@ -610,6 +612,15 @@ public partial class PersonaPage : UserControl
         return dialog.ShowDialog(Window.GetWindow(this)) == true ? dialog.FileName : null;
     }
 
+    private void OnKeepRunsChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_loading)
+        {
+            Saved.KeepRemoteRuns = KeepRunsCheck.IsChecked == true;
+            AppSettings.Current.Save();
+        }
+    }
+
     private void OnQuickChanged(object sender, RoutedEventArgs e)
     {
         if (!_loading)
@@ -934,7 +945,7 @@ public partial class PersonaPage : UserControl
         {
             RecordStart($"{arguments[0]} on {server.Label}");
             var files = await Session.RunRemoteAsync(server, arguments, Saved.Model, _editor.Path, data, judge, key,
-                fetchInto ?? Path.GetDirectoryName(_editor.Path ?? Saved.ProfilesFolderOrDefault) ?? ".", what);
+                fetchInto ?? Path.GetDirectoryName(_editor.Path ?? Saved.ProfilesFolderOrDefault) ?? ".", what, Saved.KeepRemoteRuns);
             return files is not null;
         }
         RecordStart(arguments[0]);
@@ -995,12 +1006,6 @@ public partial class PersonaPage : UserControl
         Directory.CreateDirectory(Path.GetDirectoryName(save)!);
         if (await RunAsync(PersonaCommands.Measure(Saved.Model, _editor.Path!, Judge().Choice, save), "Measure", fetchInto: Path.GetDirectoryName(save)))
         {
-            // A server's run names it measure.json: kept under the page's name for this model.
-            string fetched = Path.Combine(Path.GetDirectoryName(save)!, "measure.json");
-            if (RunOn is not null && File.Exists(fetched))
-            {
-                File.Move(fetched, save, overwrite: true);
-            }
             LoadMeasure();
             Render();
         }

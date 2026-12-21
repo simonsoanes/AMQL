@@ -183,6 +183,12 @@ public partial class TrainPage : UserControl
 
     private void ShowPersona()
     {
+        // Off until the trainer takes --persona (PersonaTrainOptions.TrainerTakesPersona); a saved "on" still shows, so it
+        // can be turned off, and Problems refuses the run meanwhile.
+        bool available = PersonaTrainOptions.TrainerTakesPersona;
+        PersonaCheck.IsEnabled = available || PersonaCheck.IsChecked == true;
+        PersonaNotYet.Text = available ? "" : PersonaTrainOptions.NotYet;
+        PersonaNotYet.Visibility = available ? Visibility.Collapsed : Visibility.Visible;
         PersonaPanel.Visibility = PersonaCheck.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         PersonaDataPanel.Visibility = TagOf(PersonaModeBox, "") == "data" ? Visibility.Visible : Visibility.Collapsed;
     }

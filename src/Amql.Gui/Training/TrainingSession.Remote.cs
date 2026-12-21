@@ -87,13 +87,18 @@ public sealed partial class TrainingSession
                         return;
                     }
                 }
-                if (settings.Persona.Enabled)
+                bool persona = settings.Persona.Enabled;
+                if (persona)
                 {
-                    // The spec and what it needs (its vectors, artefacts and prompt files) go up with the data; the
-                    // server adds --persona for the spec it was sent (docs/persona-vectors.md, section 5).
-                    string specPath = settings.Persona.Spec.Trim();
-                    var spec = Amql.Persona.PersonaSpec.Load(specPath);
-                    foreach (var (local, relative) in Amql.Gui.Persona.PersonaCommands.UploadSet(specPath, spec))
+                    // Every file the spec names goes up with the data, the spec rewritten to them; the server adds
+                    // --persona for the spec when the start asks for it (docs/persona-vectors.md, section 5).
+                    using var upload = Amql.Gui.Persona.PersonaCommands.Upload(settings.Persona.Spec.Trim());
+                    if (upload.Problems.Count > 0)
+                    {
+                        Fail(generation, "The persona spec's files cannot be sent: " + string.Join("; ", upload.Problems));
+                        return;
+                    }
+                    foreach (var (local, relative) in upload.Files)
                     {
                         Say(generation, $"Sending the persona's {relative} to {server.Label}…");
                         var put = await client.PutTrainingPersonaFileAsync(name, relative, local, kill.Token);
@@ -104,7 +109,7 @@ public sealed partial class TrainingSession
                         }
                     }
                 }
-                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token);
+                var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token, persona);
                 if (!started.Ok)
                 {
                     Fail(generation, $"{server.Label} did not start the run: {started.Error}" + Hint(started));
@@ -131,6 +136,12 @@ public sealed partial class TrainingSession
                         Raise();
                     }
                 });
+            }
+            catch (Exception e)
+            {
+                // Anything else (a file that cannot be read, a spec that does not load, a reply that does not parse)
+                // fails the run rather than leaving it Starting with an unobserved exception.
+                Fail(generation, $"Could not start the run on {server.Label}: {e.Message}");
             }
         });
     }

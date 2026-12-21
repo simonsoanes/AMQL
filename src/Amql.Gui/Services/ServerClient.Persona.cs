@@ -54,6 +54,10 @@ public sealed partial class ServerClient
     public async Task<ApiResult<bool>> StopPersonaRunAsync(string run, CancellationToken cancel = default) =>
         (await SendJsonAsync(HttpMethod.Post, PersonaRunPath(run) + "/stop", new JsonObject(), ProbeTimeout, cancel)).Map(_ => true);
 
+    /// <summary><c>DELETE …</c>: the run's folder on the server (its inputs and results).</summary>
+    public async Task<ApiResult<bool>> DeletePersonaRunAsync(string run, CancellationToken cancel = default) =>
+        (await SendJsonAsync(HttpMethod.Delete, PersonaRunPath(run), null, ProbeTimeout, cancel)).Map(_ => true);
+
     /// <summary><c>GET …/files</c>: what the action wrote (under <c>result/</c>).</summary>
     public async Task<ApiResult<IReadOnlyList<RemoteRunFile>>> GetPersonaFilesAsync(string run, CancellationToken cancel = default)
     {

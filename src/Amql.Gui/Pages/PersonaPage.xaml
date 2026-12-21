@@ -88,6 +88,9 @@
                     <TextBlock Grid.Row="3" Text="Run on" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0,8,0,0"/>
                     <ComboBox x:Name="RunOnBox" Grid.Row="3" Grid.Column="1" Margin="0,8,8,0" SelectionChanged="OnRunOnChanged"
                               ToolTip="Profile, Measure, Bake and Flag run here or on a connected server's container of the same name; Extract and Generate run here"/>
+                    <CheckBox x:Name="KeepRunsCheck" Grid.Row="3" Grid.Column="2" Content="Keep server runs" VerticalAlignment="Center" Margin="0,8,0,0"
+                              Checked="OnKeepRunsChanged" Unchecked="OnKeepRunsChanged"
+                              ToolTip="Keep a server's run (what was sent and what it wrote) after its results are fetched; off, it is deleted there"/>
                 </Grid>
             </Border>
 

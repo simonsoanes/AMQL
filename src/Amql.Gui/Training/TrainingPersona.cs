@@ -69,6 +69,15 @@ public static class PersonaTrainOptions
     {
         Mode, Share, Gate, Lambda, Mu, Taps, Hold, HoldGain, HoldMax, MeasureEvery, ReextractEvery,
     };
+
+    /// <summary>False until <c>amql-cli train</c> takes <c>--persona</c>: it ignores options it does not know, so a run
+    /// would train without the persona and not say so. While false the group is disabled with <see cref="NotYet"/> and
+    /// a run with it on is refused (as a server refuses one).</summary>
+    public static bool TrainerTakesPersona { get; set; }
+
+    /// <summary>Why the group is off while <see cref="TrainerTakesPersona"/> is false.</summary>
+    public const string NotYet = "Not available yet: amql-cli train does not take --persona (the persona training loss is not built). " +
+        "The Persona page measures, bakes and flags meanwhile.";
 }
 
 /// <summary>The Persona group's settings. Off, it adds nothing to the command line; on, a setting left empty leaves the
@@ -168,6 +177,11 @@ public static class TrainingPersona
         var p = s.Persona;
         if (!p.Enabled)
         {
+            return problems;
+        }
+        if (!PersonaTrainOptions.TrainerTakesPersona)
+        {
+            problems.Add("Turn the Persona group off. " + PersonaTrainOptions.NotYet);
             return problems;
         }
         string spec = p.Spec.Trim();

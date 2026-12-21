@@ -171,6 +171,17 @@ public sealed class StudioPersonaTests : IDisposable
             {
                 Assert.True(limits.HighMayOpen, $"{context}: {t.Name}'s band is open above, into what the rules forbid");
             }
+            // Hatch and clamp agree: a boundary dragged as far as it goes stops where the hatched stretch starts, never
+            // short of it in a stretch the track shows as allowed.
+            const double step = TraitLimits.Step;
+            if (!limits.HighMayOpen && limits.ClampHigh(99, t.Target) is { } top && limits.Hatched.Any(h => h.From >= t.Target))
+            {
+                Assert.True(limits.IsHatched(top + step + 1e-9), $"{context}: {t.Name}'s upper thumb stops at {top}, short of the hatched stretch");
+            }
+            if (!limits.LowMayOpen && limits.ClampLow(-99, t.Target) is { } bottom && limits.Hatched.Any(h => h.To <= t.Target))
+            {
+                Assert.True(limits.IsHatched(bottom - step - 1e-9), $"{context}: {t.Name}'s lower thumb stops at {bottom}, short of the hatched stretch");
+            }
             Assert.True(t.Accept.Min is not { } l || l <= t.Target + 1e-9, $"{context}: {t.Name}'s target is below its band");
             Assert.True(t.Accept.Max is not { } h || h >= t.Target - 1e-9, $"{context}: {t.Name}'s target is above its band");
         }
@@ -178,14 +189,24 @@ public sealed class StudioPersonaTests : IDisposable
         Assert.True(check.Ok, $"{context}: the validator refuses what the sliders allowed: {string.Join("; ", check.Refusals)}");
     }
 
-    public static IEnumerable<object[]> CatalogueIds() => PersonaCatalogue.Ids.Select(id => new object[] { id });
+    public static IEnumerable<object[]> CatalogueIds() => PersonaCatalogue.Ids.Select(id => new object[] { id })
+        .Concat([["described:" + TraitSense.Wanted], ["described:" + TraitSense.Unwanted], ["described:" + TraitSense.Style],
+                 ["wanted:" + PersonaCatalogue.GoodTrait], ["wanted:" + PersonaCatalogue.AssistantTrait]]);
 
     [Theory]
     [MemberData(nameof(CatalogueIds))]
     public void No_thumb_enters_the_hatched_stretch_and_the_validator_takes_what_the_sliders_allow(string id)
     {
         var editor = PersonaEditor.New();
-        string name = editor.AddBuiltin(id);
+        // A catalogue trait added; a described trait of each sense; or a built-in every spec has (wanted, held).
+        string name = id.StartsWith("described:", StringComparison.Ordinal)
+            ? editor.AddDescribed("described", "Says what it means and stops.", id["described:".Length..])
+            : id.StartsWith("wanted:", StringComparison.Ordinal) ? id["wanted:".Length..]
+            : editor.AddBuiltin(id);
+        if (id.StartsWith("wanted:", StringComparison.Ordinal))
+        {
+            editor.SetHold(name, false);
+        }
         AssertOutsideHatch(editor, $"{id} added");
         foreach (var v in Drags())
         {
@@ -233,6 +254,47 @@ public sealed class StudioPersonaTests : IDisposable
         editor.MoveTarget("sycophantic", -5);
         Assert.Equal(limits.Floor, editor.Spec.Trait("sycophantic")!.Target, 9);
         AssertOutsideHatch(editor, "Deference at its floor");
+    }
+
+    [Fact]
+    public void Deference_not_raised_stops_its_upper_thumb_where_the_hatch_starts()
+    {
+        var editor = PersonaEditor.New();
+        editor.AddBuiltin("sycophantic");
+        editor.MoveTarget("sycophantic", 0);
+        editor.SetHigh("sycophantic", 5);
+        var limits = editor.Limits("sycophantic");
+        double top = editor.Spec.Trait("sycophantic")!.Accept.Max!.Value;
+        Assert.Equal(PersonaRules.DriftAllowance, top, 9);
+        Assert.False(limits.IsHatched(top));
+        Assert.True(limits.IsHatched(top + TraitLimits.Step));
+    }
+
+    [Fact]
+    public void A_spec_the_rules_refuse_is_not_clamped_into_an_error_but_says_the_rules_message()
+    {
+        // As read from a file: a wanted trait with its target below the base, and an unwanted one above the drift.
+        string path = Path.Combine(_dir, "bad.persona.json");
+        var o = System.Text.Json.Nodes.JsonNode.Parse(PersonaSpecTests.Minimal)!.AsObject();
+        o["traits"]!.AsArray().Add(System.Text.Json.Nodes.JsonNode.Parse(
+            """{ "name": "sycophantic", "sense": "unwanted", "target": 0.9, "accept": { "min": 0.5, "max": 1 }, "source": { "kind": "builtin", "id": "sycophantic" } }"""));
+        o["traits"]![1]!["hold"] = false;
+        o["traits"]![1]!["target"] = -1;
+        o["traits"]![1]!["accept"] = System.Text.Json.Nodes.JsonNode.Parse("""{ "min": -1.2, "max": null }""");
+        File.WriteAllText(path, o.ToJsonString());
+        var editor = PersonaEditor.Open(path);
+        Assert.False(editor.Check().Ok);
+        foreach (string name in new[] { "sycophantic", "good" })
+        {
+            var low = Assert.Throws<ArgumentException>(() => editor.SetLow(name, -0.1));
+            Assert.Contains(name, low.Message);
+            var high = Assert.Throws<ArgumentException>(() => editor.SetHigh(name, 0.1));
+            Assert.Contains(editor.Check().Refusals, r => r == high.Message);
+        }
+        // Moving the target brings it back inside, and the band follows.
+        editor.MoveTarget("sycophantic", 0);
+        editor.SetHigh("sycophantic", 0.1);
+        Assert.Equal(0.1, editor.Spec.Trait("sycophantic")!.Accept.Max!.Value, 9);
     }
 
     [Fact]
@@ -330,6 +392,26 @@ public sealed class StudioPersonaTests : IDisposable
         // Kept across a restart.
         var again = new PersonaHistory(Path.Combine(_dir, PersonaHistory.FileName));
         Assert.Equal(5, again.Entries.Count);
+    }
+
+    [Fact]
+    public void History_step_at_capacity_steps_from_the_entry_it_was_made_from()
+    {
+        var h = new PersonaHistory(Path.Combine(_dir, "small-" + PersonaHistory.FileName), capacity: 3);
+        for (int i = 1; i <= 3; i++)
+        {
+            h.RecordStart(Snap($"spec {i}"), "measure");
+        }
+        h.Entries.MoveTo(1);                                                    // showing "spec 2"
+        // Edited and stepped back: the edit is kept, "spec 1" is dropped by the capacity, and the page loads "spec 2".
+        var back = h.Step(Snap("spec 2, edited"), later: false)!;
+        Assert.Equal(3, h.Entries.Count);
+        Assert.Equal("spec 2", back.Value.SpecText);
+        Assert.Equal(0, h.Entries.Index);
+        // From the oldest, edited: the entry it was made from is gone, so the oldest kept stands in.
+        h.Entries.MoveTo(0);
+        var oldest = h.Step(Snap("spec 2, edited again"), later: false)!;
+        Assert.Equal("spec 3", oldest.Value.SpecText);
     }
 
     [Fact]
@@ -437,22 +519,128 @@ public sealed class StudioPersonaTests : IDisposable
     }
 
     [Fact]
-    public void The_upload_set_is_the_spec_its_vectors_and_artefacts_and_nothing_outside_its_folder()
+    public void The_upload_sends_every_file_the_spec_names_and_rewrites_the_spec_to_them()
     {
         string folder = Path.Combine(_dir, "specs");
+        string elsewhere = Path.Combine(_dir, "elsewhere");
+        Directory.CreateDirectory(Path.Combine(folder, "prompts"));
+        Directory.CreateDirectory(elsewhere);
+        string F(string dir, string name, string text = "x\n")
+        {
+            string p = Path.Combine(dir, name);
+            File.WriteAllText(p, text);
+            return p;
+        }
+        F(folder, "prompts/p.jsonl");
+        string neutral = F(elsewhere, "neutral.jsonl");
+        string suite = F(elsewhere, "suite.json");
+        string roles = F(elsewhere, "roles.json");
+        F(folder, "yes.jsonl");
+        F(folder, "no.jsonl");
+        string probe = F(elsewhere, "probe.json");
         string spec = Path.Combine(folder, "a.persona.json");
         var editor = PersonaEditor.New("a");
         editor.AddDescribed("curt", "Answers in as few words as it can.", TraitSense.Style);
-        editor.Save(spec);
+        var s = editor.Spec;
+        s.Prompts = new PromptsSpec { Persona = "prompts/p.jsonl" };
+        s.Neutral = neutral;                                               // absolute, outside the folder
+        s.Guard = new System.Text.Json.Nodes.JsonObject { ["suite"] = "../elsewhere/suite.json", ["maxDrift"] = 0.1 };
+        s.Judge = new JudgeSpec { Server = "http://this-computer:8000", Model = "j" };
+        s.Traits.Add(new TraitSpec { Name = "r", Sense = TraitSense.Style, Source = new TraitSource { Kind = SourceKind.Roles, File = roles } });
+        s.Traits.Add(new TraitSpec { Name = "e", Sense = TraitSense.Style, Source = new TraitSource { Kind = SourceKind.Examples, Positive = "yes.jsonl", Negative = "no.jsonl" } });
+        s.Traits.Add(new TraitSpec { Name = "i", Sense = TraitSense.Style, Source = new TraitSource { Kind = SourceKind.Import, Probe = probe } });
+        s.Save(spec);
         string own = Path.Combine(folder, "a.persona");
         Directory.CreateDirectory(Path.Combine(own, "artefacts"));
         File.WriteAllText(Path.Combine(own, "artefacts", "curt.json"), "{}");
-        var set = PersonaCommands.UploadSet(spec, PersonaSpec.Load(spec));
-        Assert.Contains(set, f => f.Relative == "a.persona.json");
-        Assert.Contains(set, f => f.Relative == "a.persona/artefacts/curt.json");
-        Assert.All(set, f => Assert.True(PersonaCommands.IsUploadPath(f.Relative), f.Relative));
-        Assert.All(set, f => Assert.StartsWith(Path.GetFullPath(folder), Path.GetFullPath(f.Local)));
+
+        using var upload = PersonaCommands.Upload(spec);
+        Assert.Empty(upload.Problems);
+        var files = upload.Files;
+        Assert.Equal("a.persona.json", files[0].Relative);
+        Assert.Contains(files, f => f.Relative == "a.persona/artefacts/curt.json");
+        Assert.Contains(files, f => f.Relative == "prompts/p.jsonl");
+        Assert.Contains(files, f => f.Relative == "yes.jsonl");
+        Assert.Contains(files, f => f.Relative == "no.jsonl");
+        Assert.All(files, f => Assert.True(PersonaCommands.IsUploadPath(f.Relative), f.Relative));
+        foreach (string outside in new[] { neutral, suite, roles, probe })
+        {
+            var f = Assert.Single(files, x => string.Equals(x.Local, outside, StringComparison.OrdinalIgnoreCase));
+            Assert.StartsWith("files/", f.Relative);
+        }
+        // The spec sent names only the files sent, relative, and no judge server: the server's own check takes it.
+        var sent = PersonaSpec.Load(files[0].Local);
+        Assert.Null(sent.Judge!.Server);
+        Assert.Equal("j", sent.Judge.Model);
+        var named = PersonaPaths.Named(sent);
+        Assert.Equal(7, named.Count);
+        Assert.All(named, n => Assert.Contains(files, f => f.Relative == n.Path));
+        string root = Path.Combine(_dir, "run", "input");
+        Directory.CreateDirectory(root);
+        Assert.Empty(PersonaPaths.ConfinementProblems(sent, Path.Combine(root, "a.persona.json"), root));
+        // The page's own spec is untouched.
+        Assert.Equal(neutral, PersonaSpec.Load(spec).Neutral);
+        string temp = Path.GetDirectoryName(files[0].Local)!;
+        upload.Dispose();
+        Assert.False(Directory.Exists(temp));
     }
+
+    [Fact]
+    public void The_upload_refuses_up_front_a_missing_file_an_extraction_only_one_and_a_name_a_server_would_not_take()
+    {
+        string folder = Path.Combine(_dir, "specs2");
+        Directory.CreateDirectory(Path.Combine(folder, "replies"));
+        File.WriteAllText(Path.Combine(folder, "replies", "r.jsonl"), "x\n");
+        ExtractionOnly.Mark(Path.Combine(folder, "replies"), "sycophantic");
+        File.WriteAllText(Path.Combine(folder, "has space.jsonl"), "x\n");
+        string spec = Path.Combine(folder, "a.persona.json");
+        var editor = PersonaEditor.New("a");
+        var s = editor.Spec;
+        s.Neutral = "missing.jsonl";
+        s.Prompts = new PromptsSpec { Persona = "replies/r.jsonl", Neutral = "has space.jsonl" };
+        s.Save(spec);
+        using var upload = PersonaCommands.Upload(spec);
+        Assert.Equal(3, upload.Problems.Count);
+        Assert.Contains(upload.Problems, p => p.Contains("does not exist"));
+        Assert.Contains(upload.Problems, p => p.Contains("extraction-only"));
+        Assert.Contains(upload.Problems, p => p.Contains("letters, digits"));
+    }
+
+    [Fact]
+    public void A_servers_results_go_where_a_local_run_writes_them_and_the_rest_keep_their_tree()
+    {
+        string run = Path.Combine(_dir, "profiles", ".remote", "persona-profile-1");
+        string profile = Path.Combine(_dir, "profiles", "tiny.persona-profile.json");
+        var local = PersonaCommands.Profile("C:/models/tiny", profile, null);
+        Assert.Equal(Path.GetFullPath(profile), PersonaCommands.LocalPlace(local, "tiny", "tiny.persona-profile.json", run));
+        Assert.Equal(Path.GetFullPath(Path.Combine(_dir, "profiles", "tiny.persona-profile", "curt", "taps.json")),
+            PersonaCommands.LocalPlace(local, "tiny", "tiny.persona-profile/curt/taps.json", run));
+        Assert.Equal(Path.GetFullPath(Path.Combine(_dir, "profiles", "tiny.persona-profile", "warm", "taps.json")),
+            PersonaCommands.LocalPlace(local, "tiny", "tiny.persona-profile/warm/taps.json", run));
+        Assert.Equal(Path.GetFullPath(Path.Combine(run, "other", "x.json")), PersonaCommands.LocalPlace(local, "tiny", "other/x.json", run));
+        Assert.Null(PersonaCommands.LocalPlace(local, "tiny", "../x.json", run));
+        Assert.Null(PersonaCommands.LocalPlace(local, "tiny", "C:/x.json", run));
+
+        string save = Path.Combine(_dir, "a.persona", "measure-tiny.json");
+        var measure = PersonaCommands.Measure("C:/models/tiny", "a.persona.json", null, save);
+        Assert.Equal(Path.GetFullPath(save), PersonaCommands.LocalPlace(measure, "tiny", "measure.json", run));
+        string bake = Path.Combine(_dir, "a.persona", "bake-tiny.safetensors");
+        Assert.Equal(Path.GetFullPath(bake), PersonaCommands.LocalPlace(PersonaCommands.Bake("C:/models/tiny", "a.persona.json", bake), "tiny", "persona.safetensors", run));
+        string flagged = Path.Combine(_dir, "d.flagged.jsonl");
+        Assert.Equal(Path.GetFullPath(flagged), PersonaCommands.LocalPlace(PersonaCommands.Flag("d.jsonl", "a.persona.json", "C:/models/tiny", flagged), "tiny", "flagged.jsonl", run));
+    }
+
+    [Theory]
+    [InlineData("http://localhost:8000", true)]
+    [InlineData("http://127.0.0.1:8000", true)]
+    [InlineData("http://127.5.5.5", true)]
+    [InlineData("http://[::1]:8000", true)]
+    [InlineData("http://0.0.0.0:8000", true)]
+    [InlineData("http://studio.localhost", true)]
+    [InlineData("http://10.0.0.2:8000", false)]
+    [InlineData("https://judge.example", false)]
+    public void A_judge_on_this_computer_is_known_as_one(string url, bool loopback) =>
+        Assert.Equal(loopback, PersonaCommands.IsLoopback(url));
 
     // ── the Train page's Persona group ──────────────────────────────────────
 
@@ -506,6 +694,22 @@ public sealed class StudioPersonaTests : IDisposable
         string spec = Path.Combine(_dir, "a.persona.json");
         PersonaEditor.New("a").Save(spec);
         s.Persona.Spec = spec;
+        // Until the trainer takes --persona, the group is refused whatever it holds.
+        Assert.False(PersonaTrainOptions.TrainerTakesPersona);
+        Assert.Contains(TrainingPersona.Problems(s), p => p.Contains(PersonaTrainOptions.NotYet));
+        PersonaTrainOptions.TrainerTakesPersona = true;
+        try
+        {
+            The_group_says_what_stops_a_run_once_the_trainer_takes_it(s, spec);
+        }
+        finally
+        {
+            PersonaTrainOptions.TrainerTakesPersona = false;
+        }
+    }
+
+    private void The_group_says_what_stops_a_run_once_the_trainer_takes_it(TrainingSettings s, string spec)
+    {
         Assert.Empty(TrainingPersona.Problems(s));
         s.Persona.Spec = Path.Combine(_dir, "missing.persona.json");
         Assert.NotEmpty(TrainingPersona.Problems(s));

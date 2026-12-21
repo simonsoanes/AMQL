@@ -105,13 +105,17 @@ public sealed partial class ServerClient
 
     /// <summary><c>POST /amql/training/runs/{name}</c>: starts a run of the store's <paramref name="container"/>.</summary>
     public async Task<ApiResult<RemoteTrainingRun>> StartTrainingAsync(string run, string container, IEnumerable<string> arguments,
-        JsonObject? tp, CancellationToken cancel = default)
+        JsonObject? tp, CancellationToken cancel = default, bool persona = false)
     {
         var body = new JsonObject
         {
             ["container"] = container,
             ["arguments"] = new JsonArray(arguments.Select(a => (JsonNode?)a).ToArray()),
         };
+        if (persona)
+        {
+            body["persona"] = true;     // run with the persona spec sent under persona/ (none is taken otherwise)
+        }
         if (tp is not null)
         {
             body["tp"] = tp.DeepClone();

@@ -47,6 +47,9 @@ public sealed class PersonaPageSettings
     /// <summary>The data file Flag scores.</summary>
     public string FlagData { get; set; } = "";
 
+    /// <summary>Keep a server's run (its uploaded inputs and results) after its results are fetched; off: deleted.</summary>
+    public bool KeepRemoteRuns { get; set; }
+
     public string ProfilesFolderOrDefault => ProfilesFolder.Trim().Length > 0 ? ProfilesFolder.Trim() : Path.Combine(ToolLocator.Workspace, "profiles");
 }
 
@@ -174,25 +177,43 @@ public sealed class PersonaSession
     }
 
     /// <summary>
-    /// Runs one of <see cref="PersonaCommands.RemoteCommands"/> on <paramref name="server"/>: uploads the spec's folder
-    /// (and <paramref name="data"/> for flag), starts the action on the store's container named like
-    /// <paramref name="container"/>, follows its output, and fetches what it wrote into <paramref name="into"/>. Returns
-    /// the local files, or null when it did not finish.
+    /// Runs one of <see cref="PersonaCommands.RemoteCommands"/> on <paramref name="server"/>: uploads every file the spec
+    /// names, with the spec's paths rewritten to them (and <paramref name="data"/> for flag), starts the action on the
+    /// store's container named like <paramref name="container"/>, follows its output, and fetches what it wrote: the
+    /// action's output to where a local run writes it, everything else under <c>&lt;into&gt;/.remote/&lt;run&gt;/</c> with its
+    /// tree kept (<see cref="PersonaCommands.LocalPlace"/>). Nothing else on this computer is touched. The server's run is
+    /// deleted once fetched unless <paramref name="keepRun"/>. A judge on this computer is refused (a server elsewhere
+    /// cannot reach it, and this computer's key is never sent). Returns the local files, or null when it did not finish.
     /// </summary>
     public async Task<List<string>?> RunRemoteAsync(RemoteServer server, List<string> localArguments, string container, string? specPath,
-        string? data, JudgeChoice? judge, string? judgeKey, string into, string what)
+        string? data, JudgeChoice? judge, string? judgeKey, string into, string what, bool keepRun = false)
     {
         var (command, arguments) = PersonaCommands.Remote(localArguments);
         Begin(what + " on " + server.Label, $"POST /amql/persona-runs (persona {command} {string.Join(' ', arguments)})");
+        if (judge is not null && (PersonaCommands.IsLoopback(judge.Server) || ClassifierServers.IdOf(judge.Server) == ClassifierServers.LocalId))
+        {
+            End($"{what}: the judge is on this computer ({judge.Server}), which {server.Label} cannot reach: choose a judge server it can (a connected server or an address)");
+            return null;
+        }
         var client = server.Client;
         string run = $"persona-{command}-{DateTime.Now:yyyyMMdd-HHmmss}";
         var token = _cancel!.Token;
+        PersonaUpload? upload = null;
         try
         {
             if (specPath is { Length: > 0 } && command != "profile")
             {
-                var spec = PersonaSpec.Load(specPath);
-                foreach (var (file, relative) in PersonaCommands.UploadSet(specPath, spec))
+                upload = PersonaCommands.Upload(specPath);
+                if (upload.Problems.Count > 0)
+                {
+                    foreach (var p in upload.Problems)
+                    {
+                        Line(p);
+                    }
+                    End($"{what}: the spec's files cannot be sent ({upload.Problems[0]})");
+                    return null;
+                }
+                foreach (var (file, relative) in upload.Files)
                 {
                     Line($"sending {relative}…");
                     var put = await client.PutPersonaInputAsync(run, relative, file, token);
@@ -261,22 +282,49 @@ public sealed class PersonaSession
                 return null;
             }
             var files = await client.GetPersonaFilesAsync(run, token);
+            if (!files.Ok)
+            {
+                End($"{what}: {server.Label} did not list the results: {files.Error}");
+                return null;
+            }
+            string runFolder = PersonaCommands.RemoteRunFolder(into, run);
             var local = new List<string>();
+            bool all = true;
             foreach (var f in files.Value ?? [])
             {
-                string target = Path.Combine(into, Path.GetFileName(f.Path));
-                if (File.Exists(target))
+                if (PersonaCommands.LocalPlace(localArguments, storeName, f.Path, runFolder) is not { } target)
                 {
-                    File.Delete(target);
+                    Line($"skipped {f.Path}: not a plain relative path");
+                    all = false;
+                    continue;
                 }
-                var got = await client.DownloadPersonaFileAsync(run, f.Path, target, token);
-                if (got.Ok)
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                // Fetched beside its place first, so a failed fetch leaves what was there before.
+                string partial = target + ".fetching";
+                if (File.Exists(partial))
                 {
+                    File.Delete(partial);       // an earlier fetch's leftovers: never resumed into
+                }
+                var got = await client.DownloadPersonaFileAsync(run, f.Path, partial, token);
+                if (got.Ok && File.Exists(partial))
+                {
+                    File.Move(partial, target, overwrite: true);
                     local.Add(target);
                     Line($"fetched {f.Path} → {target}");
                 }
+                else
+                {
+                    if (File.Exists(partial)) File.Delete(partial);
+                    Line($"could not fetch {f.Path}: {got.Error}");
+                    all = false;
+                }
             }
-            End($"{what} on {server.Label}: done");
+            if (all && !keepRun)
+            {
+                var deleted = await client.DeletePersonaRunAsync(run, token);
+                Line(deleted.Ok ? $"deleted the run {run} on {server.Label}" : $"could not delete the run {run} on {server.Label}: {deleted.Error}");
+            }
+            End(all ? $"{what} on {server.Label}: done" : $"{what} on {server.Label}: done, but not every result was fetched (the run {run} is kept there)");
             return local;
         }
         catch (OperationCanceledException)
@@ -285,10 +333,14 @@ public sealed class PersonaSession
             End($"{what}: stopped");
             return null;
         }
-        catch (Exception e) when (e is IOException or PersonaSpecException or HttpRequestException or ArgumentException)
+        catch (Exception e) when (e is IOException or PersonaSpecException or HttpRequestException or ArgumentException or UnauthorizedAccessException)
         {
             End($"{what}: {e.Message}");
             return null;
+        }
+        finally
+        {
+            upload?.Dispose();
         }
     }
 
