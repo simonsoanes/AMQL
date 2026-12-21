@@ -1,0 +1,384 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Hf;
+using Amql.Inference;
+using Amql.Merge;
+using Amql.Train;
+using Amql.Vindex3;
+
+namespace Amql.Cli;
+
+/// <summary>
+/// The training budget of attention-to-recurrent conversion (suite key <c>convert</c>, <c>amql-cli convert-mixer</c>):
+/// calibration text, attention-transfer steps per layer, calibration tokens and window length, optional end-to-end
+/// on-policy distillation steps from the original model, which layers stay attention, the context length KV savings
+/// are stated at, and the training device.
+/// </summary>
+public sealed record ConvertSettings(string? Calibration = null, int StepsPerLayer = 200, int Tokens = 8192, int SeqLen = 128,
+    int Batch = 4, double LearningRate = 1e-3, int DistillSteps = 0, double DistillLearningRate = 1e-4, int DistillSamples = 2,
+    int DistillNewTokens = 32, int ProtectFirst = 1, int ProtectLast = 1, long Context = 32768, string Device = "cpu", int Seed = 1234)
+{
+    public string? Refusal()
+    {
+        if (string.IsNullOrWhiteSpace(Calibration)) return "conversion needs calibration text (convert.calibration or --convert <file>)";
+        if (!File.Exists(Calibration)) return $"calibration file '{Calibration}' does not exist";
+        if (StepsPerLayer < 0 || Tokens < 1 || SeqLen < 2 || Batch < 1 || DistillSteps < 0 || DistillSamples < 1 ||
+            DistillNewTokens < 1 || ProtectFirst < 0 || ProtectLast < 0 || Context < 1 ||
+            !(LearningRate > 0) || !(DistillLearningRate > 0) || Device is not ("cpu" or "cuda"))
+            return "invalid convert budget";
+        return null;
+    }
+}
+
+/// <summary>One converted layer in a report: its attention-transfer losses (relative: the fraction of the attention
+/// output's mean square left unexplained) and the KV bytes it frees at the stated context.</summary>
+public sealed record ConvertedLayerReport(int Layer, double InitialRelative, double FinalRelative, double InitialLoss, double FinalLoss,
+    long KvBytesSaved, double Seconds);
+
+/// <summary>What a conversion search did and how to rebuild it: the layers converted in the selected plan, each
+/// trained layer's transfer losses, the memory arithmetic, the training cost, and the file of trained mixer weights
+/// (beside the report, checked by its SHA-256 on replay).</summary>
+public sealed record ConversionReport(int[] Selected, int[] Ranking, List<ConvertedLayerReport> Layers, long Context,
+    long KvBytesPerSequenceBefore, long KvBytesPerSequenceAfter, long StateBytesPerSequence, long CalibrationTokens,
+    long TrainedTokens, double TrainingSeconds, int DistillSteps, double? DistillSeconds, string? Weights, string? WeightsSha256);
+
+internal static partial class Program
+{
+    /// <summary>
+    /// <c>amql-cli convert-mixer &lt;container&gt; --layers 1,2 --calibration text.txt --out &lt;dir&gt;</c>
+    /// [<c>--steps N</c>] [<c>--tokens N</c>] [<c>--seq-len N</c>] [<c>--distill N</c>] [<c>--lr X</c>]
+    /// [<c>--device cpu|cuda</c>] [<c>--weights mixers.safetensors</c>]: softmax layers into trained gated-delta layers.
+    /// </summary>
+    internal static int ConvertMixerCommand(string[] args)
+    {
+        string source = Path.GetFullPath(Arg(args, 0) ?? throw new CliException("convert-mixer requires a container"));
+        string output = OptionValue(args, "--out") ?? throw new CliException("convert-mixer requires --out <new directory>");
+        string layersText = OptionValue(args, "--layers") ?? throw new CliException("convert-mixer requires --layers 1,2,…");
+        int Int(string flag, int fallback) => OptionValue(args, flag) is { } v ? int.Parse(v, System.Globalization.CultureInfo.InvariantCulture) : fallback;
+        var settings = new ConvertSettings(
+            Calibration: OptionValue(args, "--calibration") is { } c ? Path.GetFullPath(c) : null,
+            StepsPerLayer: Int("--steps", 200), Tokens: Int("--tokens", 8192), SeqLen: Int("--seq-len", 128),
+            LearningRate: OptionValue(args, "--lr") is { } lr ? double.Parse(lr, System.Globalization.CultureInfo.InvariantCulture) : 1e-3,
+            DistillSteps: Int("--distill", 0), Device: OptionValue(args, "--device") ?? "cpu", ProtectFirst: 0, ProtectLast: 0);
+        if (Path.Exists(output)) throw new CliException("Use a new --out directory");
+        var layers = layersText.Split(',').Select(s => int.Parse(s.Trim(), System.Globalization.CultureInfo.InvariantCulture)).Distinct().Order().ToArray();
+        using var converter = new MixerConverter(source, settings, Console.WriteLine);
+        var refused = layers.Select(l => converter.Refusal(l)).OfType<string>().FirstOrDefault();
+        if (refused is not null) throw new CliException(refused);
+        string path = converter.SourceFor(layers);
+        CopyDirectory(path, Path.GetFullPath(output));
+        if (OptionValue(args, "--weights") is { } weights)
+            converter.SaveWeights(layers, Path.GetFullPath(weights));
+        var report = converter.Report(layers, layers, null, null);
+        foreach (var l in report.Layers)
+            Console.WriteLine($"layer {l.Layer}: transfer residual {l.InitialRelative:P1} → {l.FinalRelative:P1} of the attention output, " +
+                              $"{l.KvBytesSaved:N0} KV bytes freed at {report.Context:N0} tokens");
+        Console.WriteLine($"Converted {layers.Length} layers into {output}; KV cache {report.KvBytesPerSequenceBefore:N0} → " +
+                          $"{report.KvBytesPerSequenceAfter:N0} bytes per sequence at {report.Context:N0} tokens " +
+                          $"(+{report.StateBytesPerSequence:N0} bytes of fixed recurrent state); trained on {report.TrainedTokens:N0} tokens in {report.TrainingSeconds:F1} s");
+        return 0;
+    }
+
+    private static void CopyDirectory(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            string dest = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(file, dest);
+        }
+    }
+
+    /// <summary>
+    /// Converts layers of one source and keeps what it trained: each layer's attention-transfer weights (trained once,
+    /// on activations of the original model, so they do not depend on which other layers convert) and, with
+    /// end-to-end distillation, each converted set's distilled weights; every converted container it writes is kept in a
+    /// scratch directory for the life of the converter, keyed by its set of layers.
+    /// </summary>
+    internal sealed class MixerConverter : IDisposable
+    {
+        private readonly string _source;
+        private readonly ConvertSettings _settings;
+        private readonly Action<string> _log;
+        private readonly DirectoryInfo _scratch;
+        private readonly Vindex3Container _container;
+        private readonly OperandStore _store;
+        private readonly ComponentOpPlan _plan;
+        private readonly ExecutionSurface _surface;
+        private readonly Dictionary<int, (ConvertedMixer Mixer, TransferResult Result)> _trained = new();
+        private readonly Dictionary<string, List<ConvertedMixer>> _distilled = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _containers = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, double> _distillSeconds = new(StringComparer.Ordinal);
+        private Dictionary<int, MixerActivations>? _activations;
+        private List<int[]>? _windows;
+        private string? _initial;
+        private readonly IReadOnlyList<ConvertedMixer>? _fixed;
+        private IBackend? _backend;
+
+        public GdnGeometry Geometry { get; }
+
+        /// <summary>Layers that may convert, in stack order: softmax layers outside the protected first and last
+        /// layers that fit the gated-delta layout.</summary>
+        public int[] Eligible { get; }
+
+        /// <summary>A converter that trains (<paramref name="settings"/> with calibration text).</summary>
+        public MixerConverter(string source, ConvertSettings settings, Action<string> log) : this(source, settings, log, null)
+        {
+            if (settings.Refusal() is { } why) throw new CliException(why);
+        }
+
+        /// <summary>A converter that only rebuilds containers from trained weights (report replay): nothing is trained.</summary>
+        public MixerConverter(string source, IReadOnlyList<ConvertedMixer> trained, GdnGeometry geometry)
+            : this(source, new ConvertSettings(), _ => { }, trained)
+        {
+            if (geometry != Geometry) throw new CliException("the saved mixers' layout does not match this container's");
+        }
+
+        private MixerConverter(string source, ConvertSettings settings, Action<string> log, IReadOnlyList<ConvertedMixer>? trained)
+        {
+            _source = source;
+            _settings = settings;
+            _log = log;
+            _fixed = trained;
+            _container = Vindex3Container.Open(source);
+            _store = _container.CreateOperandStore();
+            var component = Primary(_container);
+            _surface = component.Execution ?? throw new CliException("the text component has no execution surface");
+            _plan = Planner.Plan(_container, component.Id, _store);
+            if (MixerConversion.StackRefusal(_plan) is { } why)
+            {
+                Dispose();
+                throw new CliException(why);
+            }
+            var softmax = Enumerable.Range(0, _plan.Layers.Count).Where(l => MixerConversion.LayerRefusal(_plan, l) is null).ToArray();
+            if (softmax.Length == 0)
+            {
+                Dispose();
+                throw new CliException("no softmax attention layer to convert");
+            }
+            Geometry = MixerConversion.GeometryFor(_surface, _plan.Layers[softmax[0]].Attention!);
+            int count = _plan.Layers.Count;
+            Eligible = softmax.Where(l => l >= settings.ProtectFirst && l < count - settings.ProtectLast &&
+                MixerConversion.GeometryRefusal(Geometry, _plan.Layers[l].Attention!, l) is null).ToArray();
+            _scratch = Directory.CreateTempSubdirectory("amql-convert-");
+        }
+
+        public string? Refusal(int layer)
+        {
+            if (MixerConversion.LayerRefusal(_plan, layer) is { } why) return why;
+            if (MixerConversion.GeometryRefusal(Geometry, _plan.Layers[layer].Attention!, layer) is { } shape) return shape;
+            if (!Eligible.Contains(layer)) return $"layer {layer} is protected";
+            return null;
+        }
+
+        private IBackend Backend => _backend ??= _settings.Device == "cuda"
+            ? CudaBackend.TryCreate(out var why) is { } gpu
+                ? WithCap(gpu)
+                : throw new CliException($"convert device cuda: {why}")
+            : new CpuBackend();
+
+        private static CudaBackend WithCap(CudaBackend gpu)
+        {
+            gpu.CapBytes = ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
+            return gpu;
+        }
+
+        private static string Key(IEnumerable<int> layers) => string.Join(",", layers.Order());
+
+        /// <summary>The calibration text as equal windows of <see cref="ConvertSettings.SeqLen"/> tokens, at most
+        /// <see cref="ConvertSettings.Tokens"/> in all: a .jsonl file's "text" (or prompt and completion) fields, one
+        /// after another, or a plain-text file.</summary>
+        private List<int[]> Windows()
+        {
+            if (_windows is not null) return _windows;
+            string path = _settings.Calibration!;
+            string text;
+            if (path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = new List<string>();
+                foreach (var line in File.ReadLines(path).Where(l => l.Trim().Length > 0))
+                {
+                    var o = JsonNode.Parse(line) as JsonObject ?? throw new CliException($"{path}: each line must be a JSON object");
+                    parts.Add(o["text"]?.GetValue<string>() ?? (o["prompt"]?.GetValue<string>() + o["completion"]?.GetValue<string>()));
+                }
+                text = string.Join("\n\n", parts);
+            }
+            else
+            {
+                text = File.ReadAllText(path);
+            }
+            var ids = Tokenizer(ResolveTokenizerDir(_source, [])).EncodeToIds(text).ToArray();
+            int seq = _settings.SeqLen;
+            int count = Math.Min(ids.Length / seq, Math.Max(1, _settings.Tokens / seq));
+            if (count < 1)
+                throw new CliException($"the calibration text holds {ids.Length} tokens, fewer than one {seq}-token window");
+            _windows = Enumerable.Range(0, count).Select(i => ids[(i * seq)..((i + 1) * seq)]).ToList();
+            return _windows;
+        }
+
+        /// <summary>The source with every eligible layer converted and initialised from its attention (what transfer
+        /// training starts from), written once.</summary>
+        private string Initial()
+        {
+            if (_initial is not null) return _initial;
+            var mixers = Eligible.Select(l => MixerConversion.Initialise(_store, _plan.Layers[l].Attention!, Geometry, l, _plan.HiddenSize)).ToList();
+            _initial = Path.Combine(_scratch.FullName, "initial");
+            MixerConversion.Write(_source, _initial, mixers, Geometry);
+            return _initial;
+        }
+
+        /// <summary>Layer <paramref name="layer"/>'s attention-transfer weights, trained on first use.</summary>
+        public (ConvertedMixer Mixer, TransferResult Result) Trained(int layer)
+        {
+            if (_trained.TryGetValue(layer, out var done)) return done;
+            if (_fixed is not null) throw new InvalidOperationException("a replay converter trains nothing");
+            if (Refusal(layer) is { } why) throw new CliException(why);
+            _activations ??= Capture();
+            using var container = Vindex3Container.Open(Initial());
+            using var store = container.CreateOperandStore();
+            var plan = Planner.Plan(container, Primary(container).Id, store);
+            var options = new TransferOptions(_settings.StepsPerLayer, _settings.Batch, _settings.LearningRate,
+                _settings.LearningRate / 10, Math.Min(10, Math.Max(0, _settings.StepsPerLayer / 10)), 1.0, _settings.Seed);
+            var (weights, result) = AttentionTransfer.Train(plan, store, Backend, layer, _activations[layer], options);
+            var init = MixerConversion.Initialise(_store, _plan.Layers[layer].Attention!, Geometry, layer, _plan.HiddenSize);
+            var mixer = new ConvertedMixer(layer, init.Tensors.ToDictionary(t => t.Key, t => (t.Value.Shape, weights[t.Key]), StringComparer.Ordinal));
+            _log($"convert: layer {layer} transfer residual {result.InitialRelative:P1} → {result.FinalRelative:P1} " +
+                 $"({result.Steps} steps, {result.Tokens:N0} tokens, {result.Seconds:F1} s)");
+            return _trained[layer] = (mixer, result);
+        }
+
+        private Dictionary<int, MixerActivations> Capture()
+        {
+            var windows = Windows();
+            _log($"convert: capturing {Eligible.Length} attention layers on {windows.Count} windows of {_settings.SeqLen} tokens");
+            return AttentionTransfer.Capture(_plan, _store, Backend, windows, Eligible, _settings.Batch);
+        }
+
+        /// <summary>The eligible layers, easiest to convert first: by attention-transfer residual (training every
+        /// eligible layer once), ties by position.</summary>
+        public int[] Rank(IReadOnlyCollection<int> candidates) =>
+            candidates.OrderBy(l => Trained(l).Result.FinalRelative).ThenBy(l => l).ToArray();
+
+        /// <summary>The mixers of a converted set: transfer weights, then distilled end to end when asked.</summary>
+        public List<ConvertedMixer> MixersFor(IReadOnlyCollection<int> layers)
+        {
+            if (_fixed is not null)
+            {
+                var chosen = _fixed.Where(m => layers.Contains(m.Layer)).ToList();
+                if (chosen.Count != layers.Count) throw new CliException("the saved mixers do not cover the converted layers");
+                return chosen;
+            }
+            var transfer = layers.Order().Select(l => Trained(l).Mixer).ToList();
+            if (_settings.DistillSteps == 0) return transfer;
+            string key = Key(layers);
+            if (!_distilled.TryGetValue(key, out var distilled))
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                distilled = _distilled[key] = Distil(transfer);
+                _distillSeconds[key] = clock.Elapsed.TotalSeconds;
+            }
+            return distilled;
+        }
+
+        /// <summary>The source with <paramref name="layers"/> converted (no layers: the source itself).</summary>
+        public string SourceFor(IReadOnlyCollection<int> layers)
+        {
+            if (layers.Count == 0) return _source;
+            string key = Key(layers);
+            if (_containers.TryGetValue(key, out var path)) return path;
+            path = Path.Combine(_scratch.FullName, "set-" + _containers.Count);
+            MixerConversion.Write(_source, path, MixersFor(layers), Geometry);
+            return _containers[key] = path;
+        }
+
+        public string SaveWeights(IReadOnlyCollection<int> layers, string path) => MixerConversion.Save(path, MixersFor(layers), Geometry);
+
+        /// <summary>
+        /// End-to-end distillation of a converted set (the second stage of LoLCATs and of "The Mamba in the Llama"):
+        /// on-policy distillation from the original model (<c>train --teacher</c>'s distiller and trainer), training
+        /// only the converted layers' mixers, on prompts cut from the calibration windows.
+        /// </summary>
+        private List<ConvertedMixer> Distil(List<ConvertedMixer> start)
+        {
+            string set = Path.Combine(_scratch.FullName, "distil-" + _distilled.Count);
+            MixerConversion.Write(_source, set, start, Geometry);
+            int promptLength = Math.Max(1, Math.Min(_settings.SeqLen / 2, 32));
+            var prompts = Windows().Select(w => new TrainSequence(w[..promptLength], new bool[promptLength])).ToList();
+            var o = new TrainOptions
+            {
+                Steps = _settings.DistillSteps,
+                LearningRate = _settings.DistillLearningRate,
+                MinLearningRate = _settings.DistillLearningRate / 10,
+                WarmupSteps = Math.Min(10, _settings.DistillSteps / 10),
+                Batch = Math.Min(_settings.Batch, prompts.Count),
+                SeqLen = promptLength + _settings.DistillNewTokens,
+                Seed = _settings.Seed,
+                SaveEvery = 0,
+                SaveMinutes = 0,
+                EvalEvery = 0,
+                Keep = 0,
+                Teacher = _source,
+                OnPolicy = new OnPolicyOptions { Samples = _settings.DistillSamples, MaxNewTokens = _settings.DistillNewTokens },
+                TrainPatterns = start.Select(m => $"/{m.Layer}\\.linear_attn\\.").ToList(),
+            };
+            using var container = Vindex3Container.Open(set);
+            using var store = container.CreateOperandStore();
+            var plan = Planner.Plan(container, Primary(container).Id, store);
+            var backend = Backend;
+            bool gpu = backend is CudaBackend;
+            using var teacher = TokenPolicy.Open(_plan, _store, null, gpu);
+            using var model = new TrainableModel(plan, store, backend, TrainSelection.From(o.TrainPatterns, []), o.SeqLen);
+            var tokenizerDir = ResolveTokenizerDir(_source, []);
+            var stop = ResolveStopTokens(tokenizerDir, Tokenizer(tokenizerDir));
+            double last = double.NaN;
+            void Log(string kind, object payload)
+            {
+                if (kind == "step" && JsonSerializer.SerializeToNode(payload) is JsonObject node && node["loss"] is { } loss)
+                    last = (double)loss;
+            }
+            using var distil = new OnPolicyDistiller(model, plan, store, null, teacher, prompts, stop, o.SeqLen, o.Seed, gpu, o.OnPolicy, Log);
+            var trainer = new Trainer(model, new TrainState { Options = o }, prompts, [], Path.Combine(_scratch.FullName, "distil-run-" + _distilled.Count), Log)
+            {
+                Batches = distil.Rollout,
+            };
+            trainer.Run(new PauseControl());
+            _log($"convert: distilled layers {Key(start.Select(m => m.Layer))} for {o.Steps} steps (last loss {last:G4})");
+            string prefixOf(int layer) => $"{layer}.linear_attn.";
+            return start.Select(m => new ConvertedMixer(m.Layer, m.Tensors.ToDictionary(t => t.Key, t =>
+            {
+                var p = model.Parameters.Find($"{plan.Layers[m.Layer].LinearAttention!.InProjQkv.ObjectId}/{prefixOf(m.Layer)}{t.Key}")
+                    ?? throw new InvalidOperationException($"layer {m.Layer}: {t.Key} was not trained");
+                return (t.Value.Shape, p.Value.ToArray());
+            }, StringComparer.Ordinal))).ToList();
+        }
+
+        /// <summary>KV bytes the softmax layers of the source hold at the stated context (BF16 keys and values), with
+        /// <paramref name="converted"/> no longer among them.</summary>
+        public long KvBytes(IReadOnlyCollection<int> converted, IReadOnlyCollection<int>? dropped = null) =>
+            Enumerable.Range(0, _plan.Layers.Count)
+                .Where(l => _plan.Layers[l].Attention is not null && !converted.Contains(l) && dropped?.Contains(l) != true)
+                .Sum(l => MixerConversion.KvCacheBytes(_plan.Layers[l].Attention!, _settings.Context));
+
+        public ConversionReport Report(int[] selected, int[] ranking, string? weights, string? sha256)
+        {
+            var layers = _trained.Values.OrderBy(t => t.Mixer.Layer).Select(t => new ConvertedLayerReport(t.Mixer.Layer,
+                t.Result.InitialRelative, t.Result.FinalRelative, t.Result.InitialLoss, t.Result.FinalLoss,
+                MixerConversion.KvCacheBytes(_plan.Layers[t.Mixer.Layer].Attention!, _settings.Context), t.Result.Seconds)).ToList();
+            string key = Key(selected);
+            return new ConversionReport(selected, ranking, layers, _settings.Context, KvBytes([]), KvBytes(selected),
+                selected.Length * Geometry.StateBytes, (long)(_windows?.Count ?? 0) * _settings.SeqLen,
+                _trained.Values.Sum(t => t.Result.Tokens), _trained.Values.Sum(t => t.Result.Seconds),
+                _settings.DistillSteps, _distillSeconds.TryGetValue(key, out var s) ? s : null, weights, sha256);
+        }
+
+        public void Dispose()
+        {
+            _store.Dispose();
+            _container.Dispose();
+            if (_scratch?.Exists == true)
+            {
+                try { _scratch.Delete(true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+}
