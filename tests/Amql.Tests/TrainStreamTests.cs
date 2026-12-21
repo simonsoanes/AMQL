@@ -66,10 +66,10 @@ public class TrainStreamTests
         }).ToList();
     }
 
-    private static TrainOptions Options(Optimizer optimizer, int accumulate, double clip, int steps = 4) => new()
+    private static TrainOptions Options(Optimizer optimizer, int accumulate, double clip, int steps = 4, int batch = 2, int seqLen = 16) => new()
     {
-        Steps = steps, LearningRate = 3e-3, MinLearningRate = 1e-4, WarmupSteps = 1, Batch = 2, Accumulate = accumulate,
-        SeqLen = 16, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0, ClipNorm = clip, Keep = 2, Optimizer = optimizer,
+        Steps = steps, LearningRate = 3e-3, MinLearningRate = 1e-4, WarmupSteps = 1, Batch = batch, Accumulate = accumulate,
+        SeqLen = seqLen, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0, ClipNorm = clip, Keep = 2, Optimizer = optimizer,
         WeightDecay = 0.01,
     };
 
@@ -80,14 +80,16 @@ public class TrainStreamTests
         DeviceBytes = device, HostBytes = host, DiskDirectory = disk, DiskBytes = 1L << 30,
     };
 
-    private sealed record RunResult(List<StepRecord> History, Dictionary<string, float[]> Weights, StreamTraffic? Traffic);
+    private sealed record RunResult(List<StepRecord> History, Dictionary<string, float[]> Weights, StreamTraffic? Traffic)
+    {
+        public long CatchUps { get; init; }
+    }
 
     private RunResult Run(Fixture f, IBackend backend, TrainOptions o, StreamOptions? stream, string outDir, int vocab)
     {
         using var model = f.Model(backend, stream is not null);
         using var s = stream is null ? null : new ParameterStream(model, stream, o);
         var state = new TrainState { Model = "t", Options = o };
-        var traffic = new StreamTraffic();
         var done = new Trainer(model, state, Sequences(vocab), [], outDir, (kind, data) =>
         {
             if (kind == "stream")
@@ -96,7 +98,8 @@ public class TrainStreamTests
             }
         }).Run(new PauseControl());
         Assert.True(done.Finished);
-        return new RunResult(done.History.ToList(), Weights(model, s), s?.Traffic);
+        long catchUps = s?.TotalCatchUpSteps ?? 0;
+        return new RunResult(done.History.ToList(), Weights(model, s), s?.Traffic) { CatchUps = catchUps };
     }
 
     private static Dictionary<string, float[]> Weights(TrainableModel model, ParameterStream? s) =>
@@ -152,5 +155,85 @@ public class TrainStreamTests
         var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab);
         var streamed = Run(f, new CpuBackend(2), o, Tiny(Path.Combine(dir.Path, "store")), Path.Combine(dir.Path, "streamed"), vocab);
         AssertSame(resident, streamed);
+    }
+
+    /// <summary>One short sequence per step: some experts go unchosen for steps at a time, so their units lag and are
+    /// caught up (zero-gradient replays) before they are read again, or before the end.</summary>
+    [Theory]
+    [InlineData("mixtral", Optimizer.AdamW)]
+    [InlineData("qwen3_moe", Optimizer.Rowan)]
+    public void Unchosen_Experts_Catch_Up_Exactly(string family, Optimizer optimizer)
+    {
+        using var f = new Fixture(family);
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(optimizer, 1, 0.0, steps: 6, batch: 1, seqLen: 3);
+        var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab);
+        var streamed = Run(f, new CpuBackend(2), o, Tiny(Path.Combine(dir.Path, "store")), Path.Combine(dir.Path, "streamed"), vocab);
+        _output.WriteLine($"catch-up steps: {streamed.CatchUps}");
+        Assert.True(streamed.CatchUps > 0, "no expert lagged: the case does not test catch-up");
+        AssertSame(resident, streamed);
+    }
+
+    /// <summary>A streamed run paused at a checkpoint and resumed (a new process's model and stream over the same store)
+    /// ends where an unbroken one does; its checkpoint exports the same patch as the resident run's.</summary>
+    [Theory]
+    [InlineData("qwen3_moe", Optimizer.AdamW, 0.0)]
+    [InlineData("qwen-lm-tiny", Optimizer.Rowan, 1.0)]
+    public void Paused_And_Resumed_Equals_Unbroken(string family, Optimizer optimizer, double clip)
+    {
+        using var f = new Fixture(family);
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(optimizer, 2, clip, steps: 5);
+        o.SaveEvery = 2;
+        string residentDir = Path.Combine(dir.Path, "resident");
+        var resident = Run(f, new CpuBackend(2), o, null, residentDir, vocab);
+
+        string store = Path.Combine(dir.Path, "store");
+        string outDir = Path.Combine(dir.Path, "streamed");
+        // First process: stops after step 3 (its last checkpoint is step 2; step 3's changes are dropped on resume).
+        using (var model = f.Model(new CpuBackend(2), streamed: true))
+        using (var s = new ParameterStream(model, Tiny(store), o))
+        {
+            var state = new TrainState { Model = "t", Options = o };
+            var pause = new PauseControl();
+            new Trainer(model, state, Sequences(vocab), [], outDir, (kind, _) =>
+            {
+                if (kind == "step" && state.Step >= 3)
+                {
+                    pause.Request("test");
+                }
+            }).Run(pause);
+        }
+        // The pause saved step 3; resume from step 2 instead, as after a crash, to test that later files are dropped.
+        string step2 = Path.Combine(outDir, Trainer.CheckpointDir, "step-0000002");
+        Assert.True(Trainer.IsStreamed(step2));
+        Assert.Empty(Directory.GetFiles(step2, "*.safetensors"));
+        Dictionary<string, float[]> weights;
+        List<StepRecord> history;
+        using (var model = f.Model(new CpuBackend(2), streamed: true))
+        using (var s = new ParameterStream(model, Tiny(store), o))
+        {
+            var state = Trainer.ReadState(step2);
+            Trainer.Restore(model, step2, moments: true);
+            var done = new Trainer(model, state, Sequences(vocab), [], outDir, (_, _) => { }).Run(new PauseControl());
+            Assert.True(done.Finished);
+            history = done.History.ToList();
+            weights = Weights(model, s);
+        }
+        AssertSame(resident, new RunResult(history, weights, null));
+
+        // Exports: the streamed checkpoint's patch equals the resident checkpoint's.
+        string residentPatch = Path.Combine(dir.Path, "resident.safetensors"), streamedPatch = Path.Combine(dir.Path, "streamed.safetensors");
+        Trainer.ExportPatch(Trainer.LatestCheckpoint(residentDir)!, f.Store, residentPatch, "t");
+        Trainer.ExportPatch(Trainer.LatestCheckpoint(outDir)!, f.Store, streamedPatch, "t");
+        var a = WeightPatch.Load(residentPatch).Entries.ToDictionary(e => e.Key);
+        var b = WeightPatch.Load(streamedPatch).Entries.ToDictionary(e => e.Key);
+        Assert.Equal(a.Keys.OrderBy(k => k), b.Keys.OrderBy(k => k));
+        foreach (var (key, e) in a)
+        {
+            Assert.True(e.Delta.AsSpan().SequenceEqual(b[key].Delta), $"'{key}': the exported deltas differ");
+        }
     }
 }

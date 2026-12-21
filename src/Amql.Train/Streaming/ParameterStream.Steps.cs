@@ -346,6 +346,7 @@ public sealed partial class ParameterStream
                 Stepped(sp);
             }
             Interlocked.Add(ref Traffic.CatchUpSteps, missed.Count);
+            TotalCatchUpSteps += missed.Count;
         }
         unit.SteppedThrough = _lastApplied;
     }
@@ -367,6 +368,9 @@ public sealed partial class ParameterStream
         }
         _stepLog.Clear();
     }
+
+    /// <summary>Zero-gradient replays done since the stream was made.</summary>
+    public long TotalCatchUpSteps { get; private set; }
 
     /// <summary>Units that have missed at least one applied step.</summary>
     public int Lagging => Units.Count(u => u.Trainable && u.SteppedThrough < _lastApplied);
