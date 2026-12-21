@@ -47,7 +47,7 @@ public sealed partial class TrainableModel : IDisposable
     private readonly OperandStore _store;
 
     public TrainableModel(ComponentOpPlan plan, OperandStore store, IBackend backend, TrainSelection selection,
-        int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false)
+        int maxSeq, WeightPatch? startPatch = null, bool nvfp4Aware = false, bool streamed = false)
     {
         var refusals = Unsupported(plan);
         if (refusals.Count > 0)
@@ -58,8 +58,10 @@ public sealed partial class TrainableModel : IDisposable
         _b = backend;
         _maxSeq = maxSeq;
         _store = store;
-        Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware);
+        // Streamed (TrainableModel.Stream.cs): the weights as shells, read when the stream first needs them.
+        Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware) { Deferred = streamed };
         LoadAll();
+        Parameters.Scope = "outer";
     }
 
     public ParameterSet Parameters { get; }
@@ -114,19 +116,25 @@ public sealed partial class TrainableModel : IDisposable
     {
         var p = _plan;
         var e = p.Embedding!;
+        // The unit each weight belongs to under streaming (TrainableModel.Stream.cs), by where it is first touched.
+        Parameters.Scope = EmbedUnit;
         W(e.Table, e.VocabSize, e.HiddenSize);
         if (e.NormWeight is { } nw) W(nw, 1, e.HiddenSize);
-        foreach (var layer in p.Layers)
+        for (int l = 0; l < p.Layers.Count; l++)
         {
-            LoadLayer(layer);
+            Parameters.Scope = LayerUnit(l);
+            LoadLayer(p.Layers[l]);
         }
+        Parameters.Scope = "outer";
         if (p.RunsByVisit)
         {
             LoadVisitWeights();
         }
         LoadHyperWeights();
+        Parameters.Scope = FinalUnit;
         if (p.FinalNorm is { } fn) NormWeights(fn);
         var o = p.Output!;
+        Parameters.Scope = HeadUnit;
         W(o.Projection, o.StoredRows, o.HiddenSize);
     }
 
@@ -273,6 +281,8 @@ public sealed partial class TrainableModel : IDisposable
         }
         var ids = tape.Own(_b.Indices(batch.Ids));
         var e = p.Embedding!;
+        // Streamed: the embedding resident for this (its gradient again once the backward pass has left layer 0).
+        var embedScope = Stream?.OpenEmbedding();
         var x = Ops.Rows(tape, W(e.Table, e.VocabSize, e.HiddenSize), ids);
         if (e.Norm is { } en)
         {
@@ -283,6 +293,7 @@ public sealed partial class TrainableModel : IDisposable
         {
             x = Ops.Scale(tape, x, (float)scale);
         }
+        embedScope?.Dispose();
         if (_shard is not null)
         {
             // Tensor parallel (TrainableModel.Shard.cs): the layers across the nodes.
@@ -300,7 +311,8 @@ public sealed partial class TrainableModel : IDisposable
         for (int l = 0; l < p.Layers.Count; l++)
         {
             int layer = l;
-            x = RecomputeLayers
+            x = Stream is not null ? StreamedLayer(tape, x, layer, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq))
+                : RecomputeLayers
                 ? Ops.Recompute(tape, x, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq))
                 : Layer(tape, x, layer, batch.Batch, batch.Seq);
         }
@@ -482,6 +494,7 @@ public sealed partial class TrainableModel : IDisposable
     public float[] Logits(TokenBatch batch)
     {
         using var tape = new Tape(_b) { Recording = false };
+        using var micro = Stream?.OpenMicro(backward: false);
         var hidden = Hidden(tape, batch);
         var o = _plan.Output!;
         var logits = Ops.Linear(tape, hidden, W(o.Projection, o.StoredRows, o.HiddenSize), outRows: o.VocabSize);
@@ -533,12 +546,15 @@ public sealed partial class TrainableModel : IDisposable
             return 0;
         }
         using var tape = new Tape(_b) { Recording = backward };
+        // Streamed (TrainableModel.Stream.cs): the micro-batch's outer weights (final norm, head) held through it.
+        using var micro = Stream?.OpenMicro(backward);
         var hidden = Hidden(tape, batch);
         using var pick = _b.Indices(rows.ToArray());
         var selected = Ops.Rows(tape, hidden, pick);
         var head = W(o.Projection, o.StoredRows, o.HiddenSize);
         var (loss, dSelected) = HeadLoss(selected.Value, head, o, targets.ToArray(), rowWeight, backward && (selected.RequiresGrad || head.RequiresGrad),
             advantages, sampled);
+        Stream?.HeadDone(Parameters.Find(o.Projection.ObjectId + "/" + o.Projection.TensorName)!, loss);
         if (backward && dSelected is not null && selected.RequiresGrad)
         {
             tape.Backward(selected, rootGrad: dSelected);

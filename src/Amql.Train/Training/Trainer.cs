@@ -432,7 +432,8 @@ public sealed partial class Trainer
             _log("optimiser", new { optimizer = "soap-muon", matrices = soap.Matrices, adamw = soap.AdamWWeights, kMin, kMax, extraBytes = soap.ExtraBytes });
         }
         // Rowan's split and state (docs/rowan.md).
-        var rowan = O.Optimizer == Optimizer.Rowan ? new Rowan(_b, trainable, O) : null;
+        // Streamed: the stream holds Rowan's state and steps it unit by unit (Trainer.Stream.cs).
+        var rowan = O.Optimizer == Optimizer.Rowan && _model.Stream is null ? new Rowan(_b, trainable, O) : null;
         if (rowan is not null)
         {
             _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, unitGain = O.RowanUnitGain, stateBytes = rowan.StateBytes });
@@ -442,6 +443,11 @@ public sealed partial class Trainer
 
     public TrainState Run(PauseControl pause)
     {
+        if (DataParallel is not null && _model.Stream is not null)
+        {
+            // The seam is StreamOptions.ReduceGradient (docs/training.md, "Streaming"); not wired yet.
+            throw new NotSupportedException("streamed training does not run data-parallel yet (--stream with --dp)");
+        }
         if (DataParallel is { LocalSteps: > 0 })
         {
             return RunLocalSgd(pause);   // --dp-sync every:K (Trainer.DataParallel.cs)
@@ -550,6 +556,24 @@ public sealed partial class Trainer
                 }
                 (loss, norm, lr) = (sven.Loss, sven.Norm, sven.Lr);
             }
+            else if (_model.Stream is { } stream)
+            {
+                // Streamed (Trainer.Stream.cs): the same step through the tiered store.
+                var streamed = StreamStep(stream, step, batches, targets, pause);
+                if (streamed.Dropped)
+                {
+                    break;
+                }
+                if (streamed.Skip is { } why)
+                {
+                    _log("skip", new { step, reason = why });
+                    State.Epoch = epoch;
+                    State.Cursor = cursor;
+                    State.Step = step;
+                    continue;
+                }
+                (loss, norm, lr) = (streamed.Loss, streamed.Norm, streamed.Lr);
+            }
             else
             {
                 float weight = 1f / targets;
@@ -617,6 +641,10 @@ public sealed partial class Trainer
                 State.History.RemoveRange(0, State.History.Count - 10000);
             }
             _log("step", record);
+            if (_model.Stream is { } streamedRun)
+            {
+                LogStream(streamedRun, step);
+            }
 
             if (O.MaxMinutes > 0 && session.Elapsed.TotalMinutes >= O.MaxMinutes)
             {
@@ -979,6 +1007,10 @@ public sealed partial class Trainer
     /// into a <c>.partial</c> directory, renamed when complete, then pointed at by latest.json.</summary>
     public string Save()
     {
+        if (_model.Stream is { } stream)
+        {
+            return SaveStreamed(stream);
+        }
         string name = $"step-{State.Step:D7}";
         string root = Path.Combine(_outDir, CheckpointDir);
         Directory.CreateDirectory(root);
@@ -1083,6 +1115,7 @@ public sealed partial class Trainer
         Directory.CreateDirectory(partial);
         TensorFileWriter.Write(Path.Combine(partial, WeightsFile),
             _model.Cluster is { } cluster ? cluster.Entries("master", "") :
+            _model.Stream is { } stream ? stream.WeightEntries() :
             _model.Parameters.Trainable.Select(p => new TensorFileWriter.Entry(p.Key, new long[] { p.Value.Rows, p.Value.Cols }, () => p.Updated.ToArray())).ToList(),
             WeightsMetadata());
         if (_model.Cluster is { } run)
@@ -1119,6 +1152,24 @@ public sealed partial class Trainer
     /// <summary>Loads a checkpoint's weights (and moments, when it has them) into the model.</summary>
     public static void Restore(TrainableModel model, string checkpointDir, bool moments)
     {
+        if (model.Stream is { } stream)
+        {
+            // Streamed: the checkpoint names where each part is in the store; nothing is read until it is needed.
+            if (!IsStreamed(checkpointDir))
+            {
+                throw new InvalidDataException($"{checkpointDir} was written by resident training; it resumes without --stream");
+            }
+            // The run directory: <out>/checkpoints/<name>, whatever separators the path ends with.
+            string checkpoint = Path.GetFullPath(checkpointDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string outDir = Path.GetDirectoryName(Path.GetDirectoryName(checkpoint)!)!;
+            checkpointDir = checkpoint;
+            stream.Restore(checkpointDir, ReadState(checkpointDir).Step, KeptCheckpoints(outDir));
+            return;
+        }
+        if (IsStreamed(checkpointDir))
+        {
+            throw new InvalidDataException($"{checkpointDir} was written by streamed training; it resumes with --stream");
+        }
         string planFile = Path.Combine(checkpointDir, ShardPlanFile);
         if (model.Cluster is { } cluster)
         {
@@ -1240,6 +1291,10 @@ public sealed partial class Trainer
     /// </summary>
     public static int ExportPatch(string checkpointDir, OperandStore store, string path, string? modelId)
     {
+        if (IsStreamed(checkpointDir))
+        {
+            return ParameterStream.ExportPatch(checkpointDir, store, path, modelId);
+        }
         using var weights = SafetensorsFile.Open(Path.Combine(checkpointDir, WeightsFile));
         bool aware = weights.Metadata is { } m && m.TryGetValue(Nvfp4AwareKey, out var a) && a == "true";
         var entries = new List<TensorFileWriter.Entry>();
@@ -1279,7 +1334,7 @@ public sealed partial class Trainer
 
     /// <summary>An NVFP4-aware master rounded to the container's codes, as the forward pass read it (the same
     /// rounding, on the host); null when the container does not store this weight as NVFP4.</summary>
-    private static float[]? RoundedAsTrained(OperandStore store, OperandRef operand, float[] master)
+    internal static float[]? RoundedAsTrained(OperandStore store, OperandRef operand, float[] master)
     {
         if (store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is not { Mxfp4: false } layout ||
             (long)layout.Rows * layout.Cols != master.LongLength)

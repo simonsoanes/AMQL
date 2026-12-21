@@ -254,13 +254,17 @@ public sealed partial class TrainableModel
         }
         else
         {
+            // Each expert its own unit under streaming (TrainableModel.Stream.cs): fetched only when chosen.
+            string layerScope = Parameters.Scope;
             for (int e = 0; e < r.NumExperts; e++)
             {
+                Parameters.Scope = ExpertUnit(layerScope, e);
                 var (g, u, dn) = ExpertOperands(r, e);
                 W(g, width, d);
                 W(u, width, d);
                 W(dn, d, width);
             }
+            Parameters.Scope = layerScope;
         }
         foreach (var dense in new[] { r.SharedExpert, r.Hybrid?.Dense })
         {
