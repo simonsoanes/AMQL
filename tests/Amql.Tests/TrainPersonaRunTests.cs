@@ -313,9 +313,42 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         var o = Options();
         o.Gate = true;
         var r = RunTrainer(container, run, 2, 99, false, () => o, spec: Spec(humorousBand: "\"min\": 2.9, \"max\": 3.1", target: 3), evalEvery: 1);
-        Assert.Equal(2, r.Log.Count(l => l.Kind == "persona-gate"));
+        // The base too is outside (z 0, band 2.9..3.1): it is not seeded as best either.
+        Assert.Equal(3, r.Log.Count(l => l.Kind == "persona-gate"));
         Assert.False(Directory.Exists(Path.Combine(run, "best")));
-        Assert.Equal(0, r.State.BestStep);
+        Assert.Null(r.State.BestStep);
+        Assert.Null(r.State.BestEval);
+        // A band the base is inside: the base is seeded as best at step 0, as without the gate.
+        var inside = RunTrainer(container, Path.Combine(dir.Path, "inside"), 1, 99, false, () => o,
+            spec: Spec(humorousBand: "\"min\": -1, \"max\": 3.1", target: 3), evalEvery: 1);
+        Assert.NotNull(inside.State.BestEval);
+        Assert.DoesNotContain(inside.Log, l => l.Kind == "persona-gate" && l.Json.Contains("\"step\":0", StringComparison.Ordinal));
+    }
+
+    /// <summary>The hold's controller does not integrate while its offset cannot act: on plain-text data (no chat-shaped
+    /// micro-batch) β stays where it is and each update says why; on chat data in mode both it moves. Its steps fall
+    /// on --persona-measure-every only, so evaluating every step changes nothing of β.</summary>
+    [Fact]
+    public void The_Holds_Controller_Idles_Without_Chat_Data_And_Ignores_The_Eval_Interval()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        var text = RunTrainer(container, Path.Combine(dir.Path, "text"), 6, 99, false, () => Options(hold: PersonaHold.Both));
+        Assert.Equal(0, text.State.Persona!.Beta["good"]);
+        var holds = text.Log.Where(l => l.Kind == "persona-hold").ToList();
+        Assert.Equal(3, holds.Count);
+        Assert.All(holds, l => Assert.Contains("could not act", l.Json, StringComparison.Ordinal));
+        output.WriteLine(holds[0].Json);
+
+        var chat = TrainModelTests.Sequences().Select(s => s with { Chat = true }).ToList();
+        var a = RunTrainer(container, Path.Combine(dir.Path, "a"), 6, 99, false, () => Options(hold: PersonaHold.Both), data: chat);
+        var b = RunTrainer(container, Path.Combine(dir.Path, "b"), 6, 99, false, () => Options(hold: PersonaHold.Both), data: chat, evalEvery: 1);
+        Assert.NotEqual(0, a.State.Persona!.Beta["good"]);
+        Assert.Equal(a.State.Persona.Beta, b.State.Persona!.Beta);
+        Assert.Equal(a.State.History.Select(h => h.Loss), b.State.History.Select(h => h.Loss));
+        Assert.Equal(3, b.Log.Count(l => l.Kind == "persona-hold"));
+        Assert.Equal(6, b.Log.Count(l => l.Kind == "persona-eval"));
+        Assert.DoesNotContain(a.Log.Where(l => l.Kind == "persona-hold"), l => l.Json.Contains("could not act", StringComparison.Ordinal));
     }
 
     [Fact]

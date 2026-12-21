@@ -488,7 +488,12 @@ public sealed class PersonaTrainer : IDisposable
 
     /// <summary>The hooks for a data micro-batch: the holds' offsets on a chat-shaped batch (never on plain text), or
     /// null.</summary>
-    public TapHooks? DataHooks(TokenBatch batch) => batch.Chat ? _dataHooks : null;
+    public TapHooks? DataHooks(TokenBatch batch)
+    {
+        if (!batch.Chat) return null;
+        _state.ChatSince++;
+        return _dataHooks;
+    }
 
     // ── a step ───────────────────────────────────────────────────────────
 
@@ -673,9 +678,11 @@ public sealed class PersonaTrainer : IDisposable
 
     /// <summary>
     /// The held-out measurement (<c>persona-eval</c>): z per trait and loss tap on the held-out persona and neutral
-    /// anchors, the norm ratio, the holds' β; then drift lines, the gate's verdict and the controller's step for β.
+    /// anchors, the norm ratio, the holds' β; then drift lines, the gate's verdict and, when <paramref name="control"/>
+    /// and the step is a multiple of <see cref="PersonaOptions.MeasureEvery"/>, the controller's step for β (so its
+    /// gain a step does not depend on how often the run evaluates).
     /// </summary>
-    public void Measure(int step)
+    public void Measure(int step, bool control = true)
     {
         if (_heldPersona.Length == 0)
         {
@@ -717,22 +724,34 @@ public sealed class PersonaTrainer : IDisposable
         _state.Inside = inside;
         _state.MeasuredAt = step;
 
-        // The controller: a held trait that drifts gets more offset, β ← clamp(β + κ·(z − c), ±β_max).
-        if (P.Hold is PersonaHold.Both or PersonaHold.Offset && P.HoldGain != 0)
+        // The controller: a held trait that drifts gets more offset, β ← clamp(β + κ·(z − c), ±β_max), at its own
+        // interval only. Anti-windup: β does not integrate while its offset cannot act (no chat-shaped data since the
+        // last update) or while it is clamped and the error pushes further out.
+        bool due = control && P.MeasureEvery > 0 && step > 0 && step % P.MeasureEvery == 0;
+        if (due && P.Hold is PersonaHold.Both or PersonaHold.Offset && P.HoldGain != 0 && _plan.Held.Any(h => h))
         {
+            bool acted = _state.ChatSince > 0;
             bool changed = false;
+            var lines = new List<object>();
             for (int i = 0; i < _plan.TraitCount; i++)
             {
                 if (!_plan.Held[i]) continue;
                 string name = _plan.Traits[i];
                 double before = _state.Beta.GetValueOrDefault(name);
-                double after = Math.Clamp(before + P.HoldGain * (zp[0][i] - _plan.Targets[i]), -P.HoldMax, P.HoldMax);
+                double push = P.HoldGain * (zp[0][i] - _plan.Targets[i]);
+                string? idle = !acted ? "no chat-shaped data since the last update: the offset could not act"
+                    : (before >= P.HoldMax && push > 0) || (before <= -P.HoldMax && push < 0) ? "clamped at the hold's limit"
+                    : null;
+                double after = idle is null ? Math.Clamp(before + push, -P.HoldMax, P.HoldMax) : before;
                 if (after != before)
                 {
                     _state.Beta[name] = after;
                     changed = true;
                 }
+                lines.Add(new { trait = name, z = zp[0][i], before, after, idle });
             }
+            _log("persona-hold", new { step, chatBatches = _state.ChatSince, traits = lines });
+            _state.ChatSince = 0;
             if (changed)
             {
                 SetHoldOffsets();

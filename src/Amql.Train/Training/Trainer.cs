@@ -596,8 +596,22 @@ public sealed partial class Trainer
         if (State.Step == 0 && _eval.Count > 0)
         {
             double e0 = Evaluate();
-            State.BestEval = e0;
-            State.BestStep = 0;
+            // --persona-gate: the base is the best so far only when it is itself inside every trait's band.
+            bool gated = false;
+            if (O.Persona is { Gate: true } && Persona is not null)
+            {
+                Persona.Measure(0, control: false);
+                gated = !Persona.Inside;
+            }
+            if (gated)
+            {
+                _log("persona-gate", new { step = 0, eval = e0, note = "the base is not eligible as best: a trait is outside its accepted band" });
+            }
+            else
+            {
+                State.BestEval = e0;
+                State.BestStep = 0;
+            }
             _log("eval", new { step = 0, loss = e0 });
         }
 

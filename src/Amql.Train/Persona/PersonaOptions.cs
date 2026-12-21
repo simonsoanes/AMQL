@@ -115,4 +115,7 @@ public sealed class PersonaState
 
     /// <summary>The step of the last measurement.</summary>
     public int MeasuredAt { get; set; } = -1;
+
+    /// <summary>Chat-shaped data micro-batches (where a hold's offset acts) since the controller last stepped.</summary>
+    public int ChatSince { get; set; }
 }
