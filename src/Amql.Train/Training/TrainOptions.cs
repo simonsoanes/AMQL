@@ -44,8 +44,8 @@ public sealed class TrainOptions
     public double ClipNorm { get; set; } = 1.0;
 
     /// <summary>The optimiser: AdamW (the default, and what a run saved before this existed used), Sven, with one
-    /// condition a micro-batch (docs/training.md, "Sven"), or SOAP-Muon (docs/training.md, "SOAP-Muon"). Fixed when a
-    /// run starts.</summary>
+    /// condition a micro-batch (docs/training.md, "Sven"), SOAP-Muon (docs/training.md, "SOAP-Muon"), or Rowan
+    /// (docs/rowan.md). Fixed when a run starts.</summary>
     public Optimizer Optimizer { get; set; } = Optimizer.AdamW;
 
     /// <summary>Sven: the most singular directions kept (k); 0 keeps all of them (k = the conditions of the step).</summary>
@@ -73,6 +73,10 @@ public sealed class TrainOptions
 
     /// <summary>SOAP-Muon: ε of X = project(M) / (√V + ε) (the published 1e-15; AdamW's weights keep <see cref="Epsilon"/>).</summary>
     public double SoapEpsilon { get; set; } = 1e-15;
+
+    /// <summary>Rowan: the most a matrix weight's row may change in one step, relative to its own norm (plus the
+    /// algorithm's RMS floor); 0 lifts the cap. Inactive at the default rate; may change on resume (docs/rowan.md).</summary>
+    public double RowanTrust { get; set; } = 0.01;
 
     /// <summary>Sequences in one forward pass.</summary>
     public int Batch { get; set; } = 1;

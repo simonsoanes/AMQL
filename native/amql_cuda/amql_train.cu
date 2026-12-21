@@ -1620,32 +1620,16 @@ AMQT_EXPORT int amqt_qr(int n, const float* a, float* q) { AMQL_BIND_DEVICE();
 }
 
 // a = V diag(values) Vᵀ for a symmetric n × n (only its row-major upper triangle
-// is read): vectors' column j the eigenvector of values[j], descending. In f32
-// (syevd); in f64 when that does not converge.
+// is read): vectors' column j the eigenvector of values[j], descending. Computed
+// in f64 (syevd), given back in f32.
 AMQT_EXPORT int amqt_eigh(int n, const float* a, float* vectors, float* values) { AMQL_BIND_DEVICE();
     if (n <= 0) return 0;
     void* work;
-    int rc = SolverWork(16, &work);
+    int rc = SolverWork(16, &work);   // makes the solver handle
     if (rc) return rc;
     int lwork = 0;
-    if (cusolverDnSsyevd_bufferSize(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, vectors, n, values, &lwork)
-        != CUSOLVER_STATUS_SUCCESS) return -5;
-    rc = SolverWork(((size_t)n * n + n + lwork) * sizeof(float), &work);
-    if (rc) return rc;
-    float* A = (float*)work;
-    float* w = A + (i64)n * n;
-    float* lw = w + n;
-    // Row-major a read as column-major is aᵀ: its lower triangle is a's upper one.
-    if (cudaMemcpy(A, a, (size_t)n * n * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) return Status() ? Status() : -9;
-    if (cusolverDnSsyevd(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, A, n, w, lw, lwork, gSolverInfo)
-        != CUSOLVER_STATUS_SUCCESS) return -7;
-    rc = SolverInfo();
-    if (rc < 0) return rc;
-    if (rc == 0) {
-        k_soap_eig_out<float><<<Blocks((i64)n * n), 256>>>(n, A, w, vectors, values);
-        return Status();
-    }
-    // Not converged in f32: again in f64.
+    // In f64 always: f32 syevd is accurate only relative to the largest eigenvalue, so the eigenvectors of
+    // small eigenvalues (1e-6 of the largest: 5e-2 off) differ from the managed backend's; once a weight, so cheap.
     if (cusolverDnDsyevd_bufferSize(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, (double*)nullptr, n,
             (double*)nullptr, &lwork) != CUSOLVER_STATUS_SUCCESS) return -10;
     rc = SolverWork(((size_t)n * n + n + lwork) * sizeof(double), &work);
@@ -1668,5 +1652,85 @@ __global__ void k_div_sqrt(i64 n, float eps, const float* x, const float* v, flo
 // y = x / (√v + eps), elementwise (y may be x).
 AMQT_EXPORT int amqt_div_sqrt(i64 n, float eps, const float* x, const float* v, float* y) { AMQL_BIND_DEVICE();
     k_div_sqrt<<<Blocks(n), 256>>>(n, eps, x, v, y);
+    return Status();
+}
+
+// ══ Rowan (src/Amql.Train/Backend/IBackend.Rowan.cs) ═════════════════════════
+// Row-wise adaptive Nesterov (docs/rowan.md): a block a row, the row sums in
+// double as the CPU reference accumulates them. The elementwise arithmetic is
+// f32, as k_adamw's.
+
+__global__ void k_row_squares(int cols, const float* x, float* row) {
+    i64 r = blockIdx.x;
+    const float* xr = x + r * cols;
+    double acc = 0;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) acc += (double)xr[c] * xr[c];
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) row[r] = (float)acc;
+}
+
+AMQT_EXPORT int amqt_row_squares(int rows, int cols, const float* x, float* row) { AMQL_BIND_DEVICE();
+    if (rows <= 0) return 0;
+    k_row_squares<<<rows, 256>>>(cols, x, row);
+    return Status();
+}
+
+// The whole step, a block a row: the moments and the look-ahead (kept in shared
+// memory while cols ≤ 12288 — 48 KB, the default dynamic limit; wider rows
+// recompute it in the apply pass from the updated m and the untouched g, the
+// same f32 arithmetic), the row second moment, the trust-capped scale, and the
+// apply that also accumulates the next step's weight-row norms. g is read only.
+__global__ void k_rowan_step(int cols, float* p, const float* g, float* m, float* rowV, float* rowW2,
+        float lr, float b1, float b2, float bc1, float bc2, float eps, float trust, float floor, float decay) {
+    extern __shared__ float su[];
+    i64 r = blockIdx.x;
+    const float* gr = g + r * cols;
+    float* mr = m + r * cols;
+    float* pr = p + r * cols;
+    bool keep = cols <= 12288;
+    double g2 = 0, u2 = 0;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float gi = gr[c];
+        float mi = b1 * mr[c] + (1.f - b1) * gi;
+        float ui = (b1 * mi + (1.f - b1) * gi) / bc1;
+        mr[c] = mi;
+        if (keep) su[c] = ui;
+        g2 += (double)gi * gi;
+        u2 += (double)ui * ui;
+    }
+    g2 = block_sum(g2);
+    u2 = block_sum(u2);
+    __shared__ float srow;
+    if (threadIdx.x == 0) {
+        float rv = (float)(b2 * (double)rowV[r] + (1. - b2) * g2 / cols);
+        rowV[r] = rv;
+        float denom = sqrtf(rv / bc2) + eps;
+        float unorm = sqrtf((float)u2);
+        float lambda = 1.f;
+        if (trust > 0.f && unorm > 0.f) {
+            float allowed = trust * (sqrtf(rowW2[r]) + floor * sqrtf((float)cols));
+            lambda = fminf(1.f, allowed / (lr * unorm / denom));
+        }
+        srow = denom > 0.f ? lr * lambda / denom : 0.f;
+    }
+    __syncthreads();
+    float s = srow;
+    double acc = 0;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float ui = keep ? su[c] : (b1 * mr[c] + (1.f - b1) * gr[c]) / bc1;
+        float old = pr[c];
+        acc += (double)old * old;
+        pr[c] = decay * old - s * ui;
+    }
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) rowW2[r] = (float)acc;
+}
+
+AMQT_EXPORT int amqt_rowan_step(int rows, int cols, float* p, const float* g, float* m, float* rowV, float* rowW2,
+        float lr, float b1, float b2, float bc1, float bc2, float eps, float trust, float floor, float decay) {
+    AMQL_BIND_DEVICE();
+    if (rows <= 0) return 0;
+    size_t shared = cols <= 12288 ? (size_t)cols * sizeof(float) : 0;
+    k_rowan_step<<<rows, 256, shared>>>(cols, p, g, m, rowV, rowW2, lr, b1, b2, bc1, bc2, eps, trust, floor, decay);
     return Status();
 }

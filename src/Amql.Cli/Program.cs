@@ -3562,12 +3562,16 @@ internal static partial class Program
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
-                              [--optimizer adamw|sven|soap-muon] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
+                              [--optimizer adamw|sven|soap-muon|rowan] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
                               (sven: each micro-batch is a condition, so use --accumulate N; lr defaults to 0.1, min-lr to lr/10;
                               --clip is not applied; one node only, not with --teacher)
                               [--soap-frequency 10] [--soap-ns-steps 5] [--soap-no-sqrt] [--soap-max-dim 10000]
                               (soap-muon: one-sided SOAP then Newton-Schulz on 2-D weights up to --soap-max-dim a side,
                               AdamW on the rest; betas default to 0.95/0.98; --clip applies; one node only)
+                              [--rowan-trust 0.01]
+                              (rowan: row-wise second moments and Nesterov look-ahead on 2-D weights, AdamW on the rest;
+                              one moment a matrix weight instead of two, a per-row trust cap --rowan-trust (0 lifts it);
+                              AdamW's betas and lr; --clip applies; one node only; docs/rowan.md)
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--train-rows new|<ids file>: only these rows of the embedding and untied head learn, every
                               other weight fixed; new = tokenizer-change.json's new ids; one node only]

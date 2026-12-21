@@ -27,6 +27,14 @@ public sealed class Parameter : IDisposable
     /// <summary>SOAP-Muon: the orthonormal basis of that side (k × k); null until the weight's first gradient.</summary>
     public Tensor? Basis { get; set; }
 
+    /// <summary>Rowan (<see cref="Rowan"/>), a matrix weight it steps: the EMA of the row's mean squared gradient
+    /// (1 × m, one per row of the stored shape).</summary>
+    public Tensor? RowV { get; set; }
+
+    /// <summary>Rowan: the row sums of squares of the weight (1 × m), one step lagged — accumulated by the apply
+    /// kernel from the pre-update weights, and checkpointed so a resumed run's trust region is exact.</summary>
+    public Tensor? RowW { get; set; }
+
     /// <summary>The part of the stored tensor this node holds under tensor parallelism
     /// (<see cref="Shape"/> is then the whole stored tensor's); null holds all of it.</summary>
     public TensorSlice? Slice { get; init; }
@@ -72,6 +80,8 @@ public sealed class Parameter : IDisposable
         V?.Dispose();
         Gram?.Dispose();
         Basis?.Dispose();
+        RowV?.Dispose();
+        RowW?.Dispose();
     }
 }
 

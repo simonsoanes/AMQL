@@ -316,6 +316,60 @@ checkpoint holds the four kinds of entry and t; options, refusals, defaults and 
 steps the small model's loss over its own training sequences falls from 8.77 to 0.07. Not measured:
 any real model, any comparison with AdamW or Sven, the learning rate to use, performance at scale.
 
+**Rowan (`--optimizer rowan`).** A third alternative to AdamW, designed in this repository against the
+trainer's own cost model (the design, its derivation and its review: `docs/rowan.md`): ROW-wise Adaptive
+Nesterov. Where AdamW keeps a second moment per element, Rowan keeps one **per row** of a matrix weight
+— the EMA of the row's mean squared gradient — and normalises the whole row by its root; the momentum
+is stepped first and the direction taken one momentum-step ahead (the standard Nadam numerator's
+bias-corrected Nesterov form). A per-row trust region caps the change at `--rowan-trust` τ (0.01, 0
+lifts it) times the row's own norm plus a fixed RMS floor ω = 0.01, so a raised `--lr` cannot tear apart
+small-norm rows; at the default rate the cap never binds.
+
+Which weights: a trained weight whose stored shape has exactly two dimensions, each at least 2, held
+whole, is a matrix weight (the SOAP-Muon rule without its side limit — there is no decomposition to
+bound, so a large vocabulary's embedding is one, a row per token). Every other trained weight is stepped
+by the AdamW kernel exactly as `--optimizer adamw` steps it. The state of a matrix weight is M (m × n),
+r and h (1 × m each): h is the row sums of squares of the weight, accumulated by the apply pass from the
+pre-update values (one step lagged, which moves the cap's λ by O(τ), measured 0.001 at τ = 0.01) and
+checkpointed, so a resumed run's cap is exact. The whole step is one fused kernel a weight
+(`IBackend.RowanStep`): the moments and look-ahead (kept per row — shared memory on the device while
+cols ≤ 12288, a rented buffer on the CPU; wider rows recompute it in the apply pass), the row second
+moment, the trust-capped scale (the only square roots, one a row) and the apply with h riding along.
+Five array touches an element against AdamW's seven, no per-element transcendentals, no scratch tensors,
+and the gradient is read only. A never-active row is exactly still (decoupled decay shrinks it as under
+AdamW); after an impulse the momentum tail decays by β₁/√β₂ ≈ 0.923 an idle step at the defaults.
+ε = 0 with an underflowed r moves nothing rather than dividing by zero.
+
+Defaults are AdamW's (β₁ 0.9, β₂ 0.95, ε 1e-8, lr 1e-5), so a Rowan run is drop-in comparable; the
+trainer's clip, warm-up and schedule apply as under AdamW. The optimiser is fixed when a run starts;
+`--rowan-trust` may change on resume (it changes no saved state's meaning); `--rowan-trust` without
+`--optimizer rowan` is refused. Refused: across nodes (`--tp`, `--tp-local`; a column-sliced weight's row
+statistics would need a cross-node reduction — not implemented). On-policy distillation and `--classify`
+streams are allowed: their gradients are ordinary ones. NVFP4-aware weights train as under AdamW (the
+update moves the master, which is rounded again; not measured under Rowan). An `optimiser` log line at
+the start gives the matrix and AdamW weight counts, τ and the persistent state bytes. A checkpoint's
+`optimizer.safetensors` (format `amql-train-rowan-v1`) holds `m:` for every trained weight, `v:` for the
+AdamW-stepped ones and `rv:` and `wn:` for each matrix weight; t is the trainer's step, already in
+`state.json`. A run saved before Rowan existed reads its options as their defaults.
+
+Memory: one moment a trained weight (4 bytes a parameter), a second for the AdamW-stepped ones, and
+8 bytes a row of each matrix weight — for the embedding-frozen 498M-weight runs, moments of 1.99 GB
+against AdamW's 3.98 GB, and the trained tensors all together 5.98 against 7.97 GB; the optimizer file
+shrinks the same way. Checked (`TrainRowanTests`): the fused kernel is its formulas in double on
+asymmetric shapes and matches on the device (including the wide-row recompute path); the
+constant-gradient gain is (1−β₁^(t+1))/(1−β₁ᵗ) — 1.900/1.426/1.144/1.014 at steps 1/2/5/20; 101 steps of
+never-active, impulse-then-idle, reactivated and always-active rows follow an independent double
+recurrence (weights within 5.4e-10 of their unit) with the cap binding where due and a state round-trip
+inside the idle interval changing nothing, and the β₁² ≥ β₂ stress stays finite and cap-bounded; a zero
+row learns by at most τ·ω and τ = 0 is uncapped; eight trainer steps on the small hybrid model match an
+independent host implementation in double (updates within 2e-3 of lr, most far closer); a run paused and
+resumed is bit-identical through the cap; no dense V is held for a matrix weight, fresh or restored; the
+options, refusals and an old state; and in 30 steps the small model's loss over its own training
+sequences falls from 8.870 to 0.033. On an ill-conditioned quadratic with curvature spread across rows
+(32×64, 1→1000, goal 1% of the initial loss, best of four rates), uncapped Rowan reaches the goal in 5
+steps against AdamW's 35; the τ = 0.01 cap trades that transient for the relative bound (80 steps). The
+optimizer kernel alone is 1.15–1.43× faster than AdamW's on the CPU backend.
+
 **NVFP4 weights.** A weight the container stores as NVFP4 (FP4 codes, an E4M3 scale per 16 values
 and a tensor scale) trains against its own codes. It keeps an f32 master, and the forward pass reads
 the master rounded to the nearest code under the container's own scales, which stay fixed. The
@@ -478,7 +532,8 @@ amql-cli train export runs/docs --best --in-place
 
 A checkpoint holds `weights.safetensors` (the trained weights, f32), `optimizer.safetensors` (both
 AdamW moments; not written under Sven, which keeps none; under SOAP-Muon also each matrix weight's GG
-and Q) and `state.json` (the step, the epoch and position in the data, the options, the loss history).
+and Q; under Rowan one moment a weight, a second for the AdamW-stepped ones, and each matrix weight's
+r and h) and `state.json` (the step, the epoch and position in the data, the options, the loss history).
 The data order is a function of the seed and the epoch alone, so a resumed run continues on exactly
 the sequences the unbroken run would have seen; the tests check that a run paused and resumed ends
 with the same weights as one that was not. On resume `--steps`, the learning-rate settings and the
@@ -609,7 +664,9 @@ Full-parameter AdamW in f32 holds four copies of every trained weight (the weigh
 two moments): 16 bytes a parameter, 13.6 GB for Qwen 3.5 0.8B. Sven holds the weight, its gradient and
 one row a condition: (2 + B)·4 bytes a parameter for B = `--accumulate`, so B = 2 matches AdamW.
 SOAP-Muon holds AdamW's 16 bytes a parameter plus 2k² floats a matrix weight and scratch per matrix
-shape (see "SOAP-Muon" above). Activations with recomputation are
+shape (see "SOAP-Muon" above). Rowan holds 12 bytes a matrix parameter (the weight, its gradient, one
+moment) plus 8 bytes a row, and AdamW's 16 for the weights it steps itself (see "Rowan" above):
+10.2 GB for Qwen 3.5 0.8B full-parameter against AdamW's 13.6. Activations with recomputation are
 one layer's at a time plus each layer's input; attention probabilities are `batch × heads × seq²`
 floats for the layer being recomputed.
 

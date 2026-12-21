@@ -24,6 +24,7 @@ public sealed class PauseControl
 /// a schedule, checkpoints written atomically. Or, with <see cref="Optimizer.Sven"/>, each
 /// micro-batch a condition of a Sven step (<see cref="Sven"/>), with no moments. Or, with
 /// <see cref="Optimizer.SoapMuon"/>, the same gradients, clip and schedule, applied by <see cref="SoapMuon"/>.
+/// Or, with <see cref="Optimizer.Rowan"/>, the same gradients, clip and schedule, applied by <see cref="Rowan"/>.
 ///
 /// <para><b>Safe points.</b> The state is consistent only between optimiser steps:
 /// the weights, both moments and the data cursor all describe the same step. A
@@ -81,11 +82,16 @@ public sealed partial class Trainer
         {
             CheckSoapMuon(O, model.Cluster is not null);
         }
+        if (O.Optimizer == Optimizer.Rowan)
+        {
+            CheckRowan(O, model.Cluster is not null);
+        }
         Directory.CreateDirectory(outDir);
         // SOAP-Muon keeps the same two moments a weight (M, and V in the rotated space for a matrix weight).
         if (O.Optimizer is Optimizer.AdamW or Optimizer.SoapMuon)
         {
-            // Sven keeps no moments: its state between steps is the weights alone.
+            // Sven keeps no moments: its state between steps is the weights alone. Rowan's state (one moment a
+            // weight, a second for the AdamW ones, two rows a matrix weight) is made by its own constructor.
             model.Parameters.AllocateMoments();
         }
     }
@@ -155,6 +161,19 @@ public sealed partial class Trainer
         if (!(o.SoapEpsilon >= 0) || !double.IsFinite(o.SoapEpsilon))
         {
             throw new ArgumentException($"SOAP-Muon epsilon {o.SoapEpsilon}: 0 or more");
+        }
+    }
+
+    /// <summary>Refuses Rowan options it cannot run: across nodes, or out of range.</summary>
+    public static void CheckRowan(TrainOptions o, bool tensorParallel)
+    {
+        if (tensorParallel)
+        {
+            throw new NotSupportedException("--optimizer rowan is not implemented for tensor-parallel training (--tp, --tp-local)");
+        }
+        if (!(o.RowanTrust >= 0) || !double.IsFinite(o.RowanTrust))
+        {
+            throw new ArgumentException($"--rowan-trust {o.RowanTrust}: 0 (no cap) or more");
         }
     }
 
@@ -386,6 +405,12 @@ public sealed partial class Trainer
             var (kMin, kMax) = soap.SideRange;
             _log("optimiser", new { optimizer = "soap-muon", matrices = soap.Matrices, adamw = soap.AdamWWeights, kMin, kMax, extraBytes = soap.ExtraBytes });
         }
+        // Rowan's split and state, made once for the run (docs/rowan.md).
+        using var rowan = O.Optimizer == Optimizer.Rowan ? new Rowan(_b, trainable, O) : null;
+        if (rowan is not null)
+        {
+            _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, stateBytes = rowan.StateBytes });
+        }
         _log("start", new
         {
             device = _b.Describe(),
@@ -525,6 +550,11 @@ public sealed partial class Trainer
                     {
                         _log("soap", new { step, matrices = soap.Matrices, adamw = soap.AdamWWeights, seconds = refresh.RefreshSeconds });
                     }
+                }
+                else if (rowan is not null)
+                {
+                    // AdamW on the weights that are not matrices; Rowan on the rest (docs/rowan.md).
+                    rowan.Step(O, lr, bias1, bias2);
                 }
                 else
                 {
@@ -827,6 +857,18 @@ public sealed partial class Trainer
                     .Concat(p.Basis is { } q ? [Of("q:" + p.Key, q)] : [])).ToList(),
                 new Dictionary<string, string> { ["format"] = SoapMuon.Format });
         }
+        // Rowan: the one moment of every trained weight, the second of the AdamW-stepped ones, and r and h of each
+        // matrix weight (docs/rowan.md).
+        if (O.Optimizer == Optimizer.Rowan)
+        {
+            static TensorFileWriter.Entry Of(string key, Tensor t) => new(key, new long[] { t.Rows, t.Cols }, t.ToArray);
+            TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
+                trainable.SelectMany(p => new[] { Of("m:" + p.Key, p.M!) }
+                    .Concat(p.V is { } v ? [Of("v:" + p.Key, v)] : [])
+                    .Concat(p.RowV is { } rv ? [Of("rv:" + p.Key, rv)] : [])
+                    .Concat(p.RowW is { } wn ? [Of("wn:" + p.Key, wn)] : [])).ToList(),
+                new Dictionary<string, string> { ["format"] = Rowan.Format });
+        }
         if (cluster is not null)
         {
             File.WriteAllText(Path.Combine(partial, ShardPlanFile), cluster.Plan.ToJson());
@@ -959,8 +1001,38 @@ public sealed partial class Trainer
         {
             return;
         }
-        model.Parameters.AllocateMoments();
         using var file = SafetensorsFile.Open(opt);
+        // Rowan: one moment a weight, a second only for the AdamW-stepped ones, r and h of each matrix weight.
+        if (file.Metadata is { } meta && meta.TryGetValue("format", out var format) && format == Rowan.Format)
+        {
+            foreach (var p in model.Parameters.Trainable)
+            {
+                p.M ??= b.Zeros(p.Value.Rows, p.Value.Cols);
+                b.Upload(p.M, file.DecodeF32(file.Tensors["m:" + p.Key]));
+                if (file.Tensors.TryGetValue("v:" + p.Key, out var vi))
+                {
+                    p.V ??= b.Zeros(p.Value.Rows, p.Value.Cols);
+                    b.Upload(p.V, file.DecodeF32(vi));
+                }
+                foreach (var (prefix, assign) in new (string, Action<Tensor>)[] {
+                             ("rv:", t => { p.RowV?.Dispose(); p.RowV = t; }), ("wn:", t => { p.RowW?.Dispose(); p.RowW = t; }) })
+                {
+                    if (file.Tensors.TryGetValue(prefix + p.Key, out var info))
+                    {
+                        var values = file.DecodeF32(info);
+                        if (p.Shape is not [var m, _] || values.Length != m)
+                        {
+                            throw new InvalidDataException($"{opt}: '{prefix}{p.Key}' holds {values.Length} values, not one a row of [{string.Join(", ", p.Shape)}]");
+                        }
+                        var t = b.Alloc(1, values.Length);
+                        b.Upload(t, values);
+                        assign(t);
+                    }
+                }
+            }
+            return;
+        }
+        model.Parameters.AllocateMoments();
         foreach (var p in model.Parameters.Trainable)
         {
             b.Upload(p.M!, file.DecodeF32(file.Tensors["m:" + p.Key]));

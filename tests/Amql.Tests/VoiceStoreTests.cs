@@ -15,6 +15,19 @@ public class VoiceStoreTests : IDisposable
     }
 
     [Fact]
+    public void Omitted_Voice_Requires_A_Sole_Voice_Or_A_Default()
+    {
+        var store = new VoiceStore(_dir);
+        Assert.Null(store.ResolveDefault());
+        store.Add("cori", [1], ".wav", null, []);
+        Assert.Equal("cori", store.ResolveDefault()!.Name);
+        store.Add("other", [2], ".wav", null, []);
+        Assert.Null(store.ResolveDefault());
+        store.Add("third", [3], ".wav", null, ["Default"]);
+        Assert.Equal("third", store.ResolveDefault()!.Name);
+    }
+
+    [Fact]
     public void A_Voice_Keeps_Its_Speed_And_Is_Found_By_Alias()
     {
         var store = new VoiceStore(_dir);
