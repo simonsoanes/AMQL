@@ -11,9 +11,11 @@ rem   VCVARS     — path to vcvars64.bat (default: VS 2022 Enterprise)
 rem   VCVARS_VER — MSVC toolset for vcvars64.bat, e.g. 14.44 (nvcc 13.3's cudafe++ crashes on 14.52's headers)
 rem   CLI_OUT    — optional deployment directory (default: the Release build, bin\win-x64\Release)
 rem   AMQL_NATIVE_JOBS  — files compiled at once (default 2)
-rem   AMQL_NVCC_THREADS — nvcc --threads per file (default 1): a file's two device passes
+rem   AMQL_NVCC_THREADS — nvcc --threads per file (default 2): a file's two device passes
 rem                       (the compute_120 PTX and the sm_120a code) run side by side;
-rem                       the same output, amql_engine.cu ~23 -> ~15 min, one more core busy
+rem                       the same output, one more core busy; 1 turns it off.
+rem                       ptxas also splits its optimisation over 2 threads
+rem                       (-Xptxas --split-compile=2: identical SASS)
 rem   AMQL_NATIVE_CLEAN — 1: clean build (same as "build-cuda.cmd clean"): drop the cached
 rem                       objects, skip the prebuilt binary and compile every file
 rem
@@ -100,8 +102,8 @@ rem unchanged (build-objects.ps1); changed files compile AMQL_NATIVE_JOBS at onc
 rem (default 2), then all objects link into the library. The build is
 rem whole-program (no -rdc): every .cu is its own translation unit, so the
 rem device code is the same as one nvcc invocation over all the files.
+if not defined AMQL_NVCC_THREADS set AMQL_NVCC_THREADS=2
 set NVCC_UNKEYED=
-if not defined AMQL_NVCC_THREADS goto threads_done
 echo %AMQL_NVCC_THREADS%| findstr /r /x "[0-9][0-9]*" >nul
 if errorlevel 1 (
     echo [amql-cuda] AMQL_NVCC_THREADS must be a number, not "%AMQL_NVCC_THREADS%"
@@ -112,7 +114,7 @@ set NVCC_UNKEYED=--threads %AMQL_NVCC_THREADS%
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build-objects.ps1" -Tag amql-cuda ^
     -Compiler "%CUDA_ROOT%\bin\nvcc.exe" ^
     -Sources "%AMQL_CUDA_SOURCES%" ^
-    -CompileArgs "-arch=%CUDA_ARCH% -O3 -std=c++17 -Xcompiler /MT" -UnkeyedArgs "%NVCC_UNKEYED%" ^
+    -CompileArgs "-arch=%CUDA_ARCH% -O3 -std=c++17 -Xcompiler /MT -Xptxas --split-compile=2" -UnkeyedArgs "%NVCC_UNKEYED%" ^
     -LinkArgs "-arch=%CUDA_ARCH% -O3 -std=c++17 -Xcompiler /MT --shared" ^
     -Libs "-lcublasLt -lcublas -lcusolver -lcudart" ^
     -Output bin\amql_cuda.dll -ObjDir obj\amql_cuda\%CUDA_ARCH% ^

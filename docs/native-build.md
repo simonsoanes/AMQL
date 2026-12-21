@@ -15,7 +15,8 @@
    read (`NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS`, `NVCC_CCBIN`, `CL`, `_CL_`), and the contents of the source and of every header it
    included (the compiler's own dependency list, `-MD -MF`, system headers too). Changed files
    compile `AMQL_NATIVE_JOBS` at a time (default 2: the CPU is shared); `AMQL_NVCC_THREADS`
-   (default 1) is passed to each nvcc as `--threads`.
+   (default 2; 1 turns it off) is passed to each nvcc as `--threads`, and ptxas gets
+   `--split-compile=2` (part of the key). Each nvcc can then keep up to about four threads busy.
 3. **Shared objects.** A stale object is first looked for in the same cache as the libraries,
    one zip per object: `<root>/<target>/obj/<file>.cu/<key>.zip`. Each object compiled is
    uploaded there (`AMQL_CACHE_DEST`), so a change to one file uploads and downloads one object.
@@ -44,7 +45,12 @@ ptxas check 59 s) and once for the sm_120a code (cicc 421 s, ptxas 444 s). 95% o
 pairs), spread evenly, none pathological. `AMQL_NVCC_THREADS=2` runs the two passes side by side
 (`nvcc --threads`; not part of the object key): the same SASS and PTX (checked on amql_moe.cu,
 72 -> 57 s), and for the engine about 23 -> 15 min by the phase times above (not measured), at
-the cost of a second busy core.
+the cost of a second busy core. `-Xptxas --split-compile=2` splits ptxas's optimisation over two
+threads: identical SASS on the whole engine, its sm_120a ptxas 444 -> 335 s. Both are on by
+default. (nvcc's own `--split-compile` is not used: it changed the PTX of 1313 of 1320 kernels.)
+Two further cuts were measured or estimated and not taken: dropping the embedded compute_120 PTX
+(~36% faster, but newer GPUs could no longer JIT the library) and instantiating only the gemv
+variants the default dispatch reaches (~half, but it limits the `AMQE_GEMV_*` tuning overrides).
 
 **Safe under edits, kills and a second build.** A file whose source or headers change while it
 compiles (an edit, a `git pull`) gets no key and is not shared: the next build compiles it again,
