@@ -198,7 +198,7 @@ public sealed partial class TrainableModel
         }
         if (lp.OutputScale is { } os)
         {
-            x = OutputScale(tape, x, W(os, 1, 1));
+            x = OutputScale(tape, x, os);
         }
         return x;
     }

@@ -220,6 +220,41 @@ public sealed partial class TrainableModel : IDisposable
     /// then each row times it: ∂s = Σ dy·x), so it takes a gradient and is stepped like any weight; frozen, it is read
     /// as a constant. Either way the product is the same float multiply.
     /// </summary>
+    /// <summary>
+    /// Tests: for each trained output scale, Σ|dy·x| over its backward (the magnitudes its gradient Σ dy·x sums),
+    /// accumulated while set. A scale whose terms cancel (one feeding a norm that ignores its input's scale) has a
+    /// gradient far below them, and its rounding error is a fraction of these, not of the gradient.
+    /// </summary>
+    internal Dictionary<string, double>? ScaleMagnitudes { get; set; }
+
+    private Var OutputScale(Tape tape, Var x, OperandRef os)
+    {
+        var s = W(os, 1, 1);
+        var y = OutputScale(tape, x, s);
+        if (ScaleMagnitudes is { } magnitudes && s.RequiresGrad)
+        {
+            // Recorded after the product, so it runs before the product's backward frees dy; on the scale (a
+            // parameter, whose gradient is never freed), so the tape runs it.
+            string key = os.ObjectId + "/" + os.TensorName;
+            tape.Record(s, () =>
+            {
+                if (y.Grad is null)
+                {
+                    return;
+                }
+                var dy = y.Grad.ToArray();
+                var xv = x.Value.ToArray();
+                double sum = 0;
+                for (int i = 0; i < dy.Length; i++)
+                {
+                    sum += Math.Abs((double)dy[i] * xv[i]);
+                }
+                magnitudes[key] = magnitudes.GetValueOrDefault(key) + sum;
+            });
+        }
+        return y;
+    }
+
     internal static Var OutputScale(Tape tape, Var x, Var scale) =>
         scale.RequiresGrad
             ? Ops.MulRow(tape, x, Ops.BroadcastCol(tape, scale, x.Cols))
@@ -391,7 +426,7 @@ public sealed partial class TrainableModel : IDisposable
         }
         if (lp.OutputScale is { } os)
         {
-            x = OutputScale(tape, x, W(os, 1, 1));
+            x = OutputScale(tape, x, os);
         }
         return x;
     }
