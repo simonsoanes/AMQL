@@ -86,41 +86,54 @@ public sealed class TrainNvfp4NativeKernelTests
         return (PackedBytes.Download(c, codes.Length), r is null ? [] : PackedBytes.Download(r, resBytes), changed, saturated);
     }
 
-    [Fact]
-    public void Stochastic_Rounding_Is_Unbiased()
+    /// <summary>
+    /// One block of 16, under its E4M3 block scale and a tensor scale: values between every pair of neighbouring codes,
+    /// both signs, each rounded with 40,000 different keys; the mean of what decodes is the value within 4.5 standard
+    /// errors of a two-point draw ((hi − lo)·√(p(1−p)/N)), and both neighbours (only they) appear. Scales: 1 (the
+    /// grid itself), a normal E4M3 scale, a subnormal one, and either with a tensor scale that is not 1.
+    /// </summary>
+    [Theory]
+    [InlineData((byte)0x38, 1f)]         // 1.0
+    [InlineData((byte)0x4B, 1f)]         // 5.5
+    [InlineData((byte)0x03, 1f)]         // subnormal: 3/512
+    [InlineData((byte)0x2D, 0.37f)]      // 0.40625, global 0.37
+    [InlineData((byte)0x05, 2.5e-3f)]    // subnormal 5/512, a small global
+    public void Stochastic_Rounding_Is_Unbiased(byte scaleByte, float global)
     {
-        // One block, scale 1 and global 1: steps are the grid itself. Values between every pair of neighbours, both
-        // signs, each rounded with 40,000 different keys; the mean of what decodes is the value within 4.5 standard
-        // errors of a two-point draw ((hi − lo)·√(p(1−p)/N)), and both neighbours (only they) appear.
         var cpu = new CpuBackend(4);
-        var scales = new byte[] { 0x38 };     // E4M3 1.0
-        var probes = new[] { 0.1f, 0.3f, 0.6f, 0.9f, 1.2f, 1.7f, 2.4f, 2.9f, 3.3f, 3.9f, 4.4f, 5.5f, -0.2f, -1.1f, -3.5f, -5.9f };
-        var w = probes.Where((_, i) => i < 16).ToArray();
+        var scales = new[] { scaleByte };
+        float step = Nvfp4Codec.DecodeE4M3(scaleByte) * global;
+        Assert.True(step > 0f);
+        var units = new[] { 0.1f, 0.3f, 0.6f, 0.9f, 1.2f, 1.7f, 2.4f, 2.9f, 3.3f, 3.9f, 4.4f, 5.5f, -0.2f, -1.1f, -3.5f, -5.9f };
+        var w = units.Select(x => x * step).ToArray();
         const int draws = 40000;
         var sums = new double[16];
         var seen = new HashSet<float>[16];
         for (int i = 0; i < 16; i++) seen[i] = new HashSet<float>();
         for (int d = 0; d < draws; d++)
         {
-            var (codes, _, _, _) = Encode(cpu, w, new byte[8], scales, 1f, Nvfp4Residual.None, Nvfp4Rounding.Stochastic,
+            var (codes, _, _, _) = Encode(cpu, w, new byte[8], scales, global, Nvfp4Residual.None, Nvfp4Rounding.Stochastic,
                 Nvfp4Codec.Key(7, d, 99));
             for (int i = 0; i < 16; i++)
             {
-                float v = Nvfp4Codec.DecodeCode(Nvfp4Codec.Nibble(codes, i), 1f, 1f);
+                float v = Nvfp4Codec.DecodeCode(Nvfp4Codec.Nibble(codes, i), Nvfp4Codec.DecodeE4M3(scaleByte), global);
                 sums[i] += v;
                 seen[i].Add(v);
             }
         }
         for (int i = 0; i < 16; i++)
         {
-            float a = MathF.Abs(w[i]);
+            float a = MathF.Abs(units[i]);
             int k = Array.FindLastIndex(Grid, g => g <= a);
             float lo = Grid[k], hi = Grid[k + 1];
             double p = (a - lo) / (hi - lo);
-            double se = (hi - lo) * Math.Sqrt(p * (1 - p) / draws);
+            double se = (hi - lo) * step * Math.Sqrt(p * (1 - p) / draws);
             double mean = sums[i] / draws;
-            Assert.True(Math.Abs(mean - w[i]) <= 4.5 * se, $"{w[i]}: mean {mean}, 4.5 SE {4.5 * se}");
-            Assert.Equal(new[] { lo, hi }.Select(x => MathF.CopySign(x, w[i])).OrderBy(x => x), seen[i].OrderBy(x => x));
+            // The value itself is w[i] = units[i]·step in f32, so allow its rounding too.
+            Assert.True(Math.Abs(mean - w[i]) <= 4.5 * se + 1e-6 * Math.Abs(w[i]), $"{w[i]}: mean {mean}, 4.5 SE {4.5 * se}");
+            var want = new[] { lo, hi }.Select(x => Nvfp4Codec.DecodeCode(Array.IndexOf(Grid, x) | (units[i] < 0 ? 8 : 0),
+                Nvfp4Codec.DecodeE4M3(scaleByte), global));
+            Assert.Equal(want.OrderBy(x => x), seen[i].OrderBy(x => x));
         }
     }
 
