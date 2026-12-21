@@ -286,6 +286,10 @@ sources, and each is loaded only on a machine that uses its maker's GPU. The ker
 have portable stand-ins: the NVFP4 tensor-core GEMM falls back to FP16 tiles, and the tiled
 attention's `mma.sync` is emulated with shuffles. See [docs/hip.md](docs/hip.md).
 
+The CUDA build is incremental: each `.cu` compiles to a cached object, so changing one file
+recompiles only that file; `build-cuda.cmd clean` rebuilds everything. See
+[docs/native-build.md](docs/native-build.md).
+
 Tune memory with `AMQL_MEMORY_GB`, `AMQL_F32_CACHE_GB`, and `AMQL_CORES`.
 
 `amql-cli bench <container>` measures single-request prefill and decode speed once the model is

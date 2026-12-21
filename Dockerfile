@@ -21,11 +21,11 @@ ARG UBUNTU=ubuntu24.04
 FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS native
 ARG CUDA_ARCH=sm_120
 WORKDIR /src/native/amql_cuda
-COPY native/amql_cuda/*.cu native/amql_cuda/*.h native/amql_cuda/build-cuda.sh native/amql_cuda/binary-cache.sh ./
+COPY native/amql_cuda/*.cu native/amql_cuda/*.h native/amql_cuda/*.cuh native/amql_cuda/build-cuda.sh native/amql_cuda/build-objects.sh native/amql_cuda/binary-cache.sh ./
 # No GPU at build time: the target comes from CUDA_ARCH, and the binary cache is skipped.
 # sed: a Windows checkout gives the scripts CRLF line endings.
-RUN sed -i 's/\r$//' build-cuda.sh binary-cache.sh \
- && chmod +x build-cuda.sh binary-cache.sh \
+RUN sed -i 's/\r$//' build-cuda.sh build-objects.sh binary-cache.sh \
+ && chmod +x build-cuda.sh build-objects.sh binary-cache.sh \
  && AMQL_CACHE=0 CUDA_ARCH=${CUDA_ARCH} ./build-cuda.sh
 # The micromodel GPU library (its own small .so; includes amql_gpu.h from amql_cuda above).
 WORKDIR /src/native/amql_micro
