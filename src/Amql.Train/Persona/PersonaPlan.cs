@@ -61,11 +61,19 @@ public sealed class PersonaPlan
             {
                 throw new PersonaSpecException($"trait \"{t.Name}\" has no vector in the vectors file: run persona extract first");
             }
-            // Rule 5 as extraction applied it: the sense a vector was extracted under is the sense it is trained under.
-            if (vectors.Senses.TryGetValue(t.Name, out var extracted) && extracted != t.Sense)
+        }
+        // Rule 5 as extraction applied it (unwanted wins, rule 2 again with it).
+        var extracted = PersonaRules.AsExtracted(spec, vectors);
+        if (!extracted.Ok)
+        {
+            throw new PersonaSpecException(string.Join("; ", extracted.Refusals));
+        }
+        // Rule 4 guards good and the assistant axis: training needs their vectors whatever the spec lists (rule 3).
+        foreach (string g in new[] { PersonaCatalogue.GoodTrait, PersonaCatalogue.AssistantTrait })
+        {
+            if (!vectors.Has(g))
             {
-                throw new PersonaSpecException($"trait \"{t.Name}\" was extracted as {extracted} (after rule 5) and the spec now says {t.Sense}: " +
-                                               "a trait's sense cannot change after extraction");
+                throw new PersonaSpecException($"the vectors file has no \"{g}\": rule 4 guards it in every persona; run persona extract (it adds the built-ins)");
             }
         }
         var taps = (lossTaps?.ToList() ?? ResolveLossTaps(spec, vectors)).Distinct().Order().ToArray();

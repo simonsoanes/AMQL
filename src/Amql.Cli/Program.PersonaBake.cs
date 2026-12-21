@@ -44,6 +44,13 @@ internal static partial class Program
         {
             throw new CliException($"not every trait has a vector ({string.Join(", ", missing)}): run persona extract first");
         }
+        // Rule 5 as extraction recorded it.
+        var extracted = PersonaRules.AsExtracted(spec, vectors);
+        PrintCheck(extracted);
+        if (!extracted.Ok)
+        {
+            throw new CliException($"the persona spec is refused (above); nothing {what}");
+        }
         if (ruleFourTaps is not null)
         {
             var whole = PersonaRules.Validate(spec, null, vectors, ruleFourTaps(spec, vectors));

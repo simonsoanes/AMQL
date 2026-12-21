@@ -59,7 +59,7 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
                           {{Trait("good", "good", "wanted", 0, "-0.25", "null", hold: true)}} ],
               "taps": { "loss": [ 1 ] },
               "prompts": { "persona": "persona.jsonl", "neutral": "neutral.jsonl", "heldOut": { "share": 0.25, "seed": 0 } },
-              "vectors": { "file": "v.safetensors" } }
+              "vectors": { "file": "v.safetensors", "sha256": "{{PersonaVectors.FileHash(Path.Combine(dir, "v.safetensors"))}}" } }
             """);
         return path;
     }
@@ -143,6 +143,10 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         Assert.Contains("--persona with --tp", Refused(Args(container, data, run, 2, "--persona", spec, "--tp-local", "cpu")));
         Assert.Contains("--persona with --optimizer sven", Refused(Args(container, data, run, 2, "--persona", spec, "--optimizer", "sven")));
          Assert.Contains("--persona with --nvfp4 native", Refused(Args(container, data, run, 2, "--persona", spec, "--nvfp4", "native")));
+        // A spec without the vectors' recorded hash.
+        string unhashed = Path.Combine(Path.GetDirectoryName(spec)!, "unhashed.persona.json");
+        File.WriteAllText(unhashed, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(spec), ", \"sha256\": \"[0-9a-f]+\"", ""));
+        Assert.Contains("records no vectors.sha256", Refused(Args(container, data, run, 2, "--persona", unhashed)));
         Assert.Contains("--persona with --teacher", Refused(Args(container, data, run, 2, "--persona", spec, "--teacher", container, "--max-new", "8")));
         Assert.Contains("--persona-data <file>", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-mode", "data")));
         Assert.Contains("is for --persona-mode data", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-data", data)));

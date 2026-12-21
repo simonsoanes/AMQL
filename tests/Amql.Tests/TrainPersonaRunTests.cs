@@ -18,12 +18,13 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
 {
     private const int Vocab = 40, Hidden = 64, Taps = 3;
 
-    /// <summary>Vectors for the small hybrid: random unit directions (the same at every tap), a gap and a base mean.</summary>
+    /// <summary>Vectors for the small hybrid: random unit directions (the same at every tap), a gap and a base mean.
+    /// The two built-ins rule 4 guards (good, assistant) are always in the file, as extraction always adds them.</summary>
     internal static PersonaVectors Vectors(double gap, params string[] traits)
     {
         var v = new PersonaVectors(Hidden, Taps + 1);
         int seed = 40;
-        foreach (string t in traits)
+        foreach (string t in traits.Concat(new[] { "good", "assistant" }.Where(b => !traits.Contains(b))))
         {
             var unit = PersonaMath.Unit(TrainPersonaTapTests.Random(Hidden, seed++).Select(x => (double)x).ToArray());
             v.Set(t, new TraitVectors(
@@ -462,19 +463,40 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         e = Assert.Throws<PersonaSpecException>(plan.CheckSteeringTaps);
         Assert.Contains("rule 4 at the steering taps", e.Message, StringComparison.Ordinal);
 
-        // Rule 5: recorded at extraction, refused when the spec changes it.
+        // Rule 5 as recorded at extraction: a trait recorded unwanted is unwanted whatever the spec says (unwanted
+        // wins), and rule 2 judges it so: raised, refused; lowered within an unwanted band, accepted (no refusal for
+        // the mere difference in words).
         var ok = Vectors(0.5, "humorous", "good");
         ok.Senses["humorous"] = "style";
         ok.Senses["good"] = "wanted";
         PersonaPlan.Build(Spec(), ok, Taps, Hidden, PersonaHold.Both);
         ok.Senses["humorous"] = "unwanted";
         e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(Spec(), ok, Taps, Hidden, PersonaHold.Both));
-        Assert.Contains("extracted as unwanted", e.Message, StringComparison.Ordinal);
+        Assert.Contains("is unwanted and cannot be pushed up", e.Message, StringComparison.Ordinal);
+        PersonaPlan.Build(Spec(humorousBand: "\"min\": -1, \"max\": 0.2", target: -0.5), ok, Taps, Hidden, PersonaHold.Both);
+        // A described trait whose vectors record no sense: re-extract.
+        var described = PersonaSpec.Parse(Spec().ToJson().ToJsonString()
+            .Replace("{\"kind\":\"builtin\",\"id\":\"humorous\"}", "{\"kind\":\"describe\",\"description\":\"Makes light jokes.\"}", StringComparison.Ordinal));
+        Assert.Equal("describe", described.Trait("humorous")!.Source.Kind);
+        var unrecorded = Vectors(0.5, "humorous", "good");
+        e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(described, unrecorded, Taps, Hidden, PersonaHold.Both));
+        Assert.Contains("re-extract", e.Message, StringComparison.Ordinal);
+        unrecorded.Senses["humorous"] = "style";
+        PersonaPlan.Build(described, unrecorded, Taps, Hidden, PersonaHold.Both);
+        // Rule 4's guarded built-ins must have vectors.
+        var noAssistant = Vectors(0.5, "humorous", "good");
+        noAssistant.Traits.Remove("assistant");
+        e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(Spec(), noAssistant, Taps, Hidden, PersonaHold.Both));
+        Assert.Contains("\"assistant\"", e.Message, StringComparison.Ordinal);
         // The sense survives the file.
         using var dir = new TempDir();
         string path = Path.Combine(dir.Path, "v.safetensors");
         ok.Save(path);
         Assert.Equal("unwanted", PersonaVectors.Load(path).Senses["humorous"]);
+        // Steering toward a trait recorded unwanted is refused (rule 6), away from it allowed.
+        var toward = Assert.Throws<ArgumentException>(() => ResidualSteeringFile.Load(path + ":humorous", new ResidualSteeringFile.Options([1], 1f)));
+        Assert.Contains("rule 6", toward.Message, StringComparison.Ordinal);
+        Assert.NotNull(ResidualSteeringFile.Load(path + ":humorous", new ResidualSteeringFile.Options([1], -1f)));
     }
 
     /// <summary>The steering shifts (shared by <c>--steer</c> and the trainer's offsets): all-incremental adds up to each

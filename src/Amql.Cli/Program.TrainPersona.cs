@@ -156,7 +156,11 @@ internal static partial class Program
         {
             throw new CliException($"{vectorsPath}: the persona has no vectors yet (persona extract first)");
         }
-        if (spec.Vectors?.Sha256 is { Length: > 0 } recorded && PersonaVectors.FileHash(vectorsPath) != recorded)
+        if (spec.Vectors?.Sha256 is not { Length: > 0 } recorded)
+        {
+            throw new CliException($"{p.Spec} records no vectors.sha256: training reads only the vectors file extraction recorded (run persona extract)");
+        }
+        if (PersonaVectors.FileHash(vectorsPath) != recorded)
         {
             throw new CliException($"{vectorsPath} is not the vectors file the spec records (its hash differs): run persona extract again");
         }
