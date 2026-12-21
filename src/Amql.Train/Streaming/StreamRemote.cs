@@ -322,6 +322,10 @@ public sealed class StreamStoreServer : IAsyncDisposable
                                 Directory.CreateDirectory(dir);
                                 _store.ServeStep((int)m.Number);
                                 _store.Checkpoint(dir, m.Text);
+                                // The head's run directory reads as a run's: train export / status find this checkpoint.
+                                string run = Path.GetDirectoryName(_checkpoints)!;
+                                File.WriteAllText(Path.Combine(run, Trainer.LatestFile),
+                                    System.Text.Json.JsonSerializer.Serialize(new { checkpoint = Path.Combine(Trainer.CheckpointDir, m.Text), step = m.Number }));
                                 break;
                             }
                             case StreamWire.Op.Restore:

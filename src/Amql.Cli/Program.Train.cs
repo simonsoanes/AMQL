@@ -26,6 +26,7 @@ internal static partial class Program
             "status" => TrainStatus(args[1..]),
             "check" => TrainCheck(args[1..]),
             "voice" => TrainVoice(args[1..]),
+            "serve-stream" => TrainServeStream(args[1..]),   // Program.TrainStream.cs
             _ => TrainRun(args),
         };
     }
@@ -637,6 +638,8 @@ internal static partial class Program
                                       $"disk read {(long)node["diskRead"]! / 1048576.0:F1} / write {(long)node["diskWrite"]! / 1048576.0:F1} MiB, " +
                                       $"container {(long)node["sourceRead"]! / 1048576.0:F1} MiB; peaks device {(long)node["devicePeak"]! / 1048576.0:F0} MiB, " +
                                       $"host {(long)node["hostPeak"]! / 1048576.0:F0} MiB, disk {(long)node["diskPeak"]! / 1048576.0:F0} MiB" +
+                                      ((long)node["netReceived"]! + (long)node["netSent"]! > 0
+                                          ? $"; head {(long)node["netReceived"]! / 1048576.0:F1} MiB in, {(long)node["netSent"]! / 1048576.0:F1} MiB out" : "") +
                                       ((int)node["lagging"]! > 0 ? $"; {node["lagging"]} units behind" : ""));
                     break;
                 case "eval":
@@ -745,6 +748,14 @@ internal static partial class Program
                 return 0;
             }
             string ckpt = Trainer.LatestCheckpoint(outDir)!;
+            if (stream?.Options.Remote is not null)
+            {
+                // A worker of a head's store: the trained weights are on the head.
+                Console.WriteLine();
+                Console.WriteLine($"finished: {final.Step} steps, last loss {final.LastLoss:F4}; the weights are in the head's store " +
+                                  $"(export there: amql-cli train export <head --out dir>)");
+                return 0;
+            }
             string patchPath = Path.Combine(outDir, "patch.safetensors");
             int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
             Console.WriteLine();

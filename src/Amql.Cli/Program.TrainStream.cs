@@ -1,6 +1,10 @@
 using System.Globalization;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using Amql.Inference;
 using Amql.Train;
+using Amql.Vindex3;
 
 namespace Amql.Cli;
 
@@ -8,7 +12,7 @@ namespace Amql.Cli;
 // disk store, host RAM, the device), each layer and each routed expert read in when the walk needs it.
 internal static partial class Program
 {
-    private static readonly string[] StreamValueOptions = ["--stream-vram", "--stream-ram", "--stream-disk"];
+    private static readonly string[] StreamValueOptions = ["--stream-vram", "--stream-ram", "--stream-disk", "--stream-head"];
 
     private static bool StreamRequested(string[] args) =>
         args.Skip(1).Any(a => a is "--stream" or "--stream-plan" || StreamValueOptions.Contains(a));
@@ -43,6 +47,13 @@ internal static partial class Program
             HostBytes = Gb("--stream-ram") is { } r ? Gib(r) : Math.Clamp(freeRam / 3, 1L << 30, 64L << 30),
             Fuse = !HasOption(args, "--stream-no-fuse"),
         };
+        // --stream-head HOST:PORT: a worker of a head's store (train serve-stream there); no disk store here.
+        if (OptionValue(args, "--stream-head") is { } head)
+        {
+            o.Remote = StreamRemoteClient.Connect(ParseEndPoint(head), StreamKey(args));
+            o.DiskDirectory = OptionValue(args, "--stream-disk") is { } spill ? Path.GetFullPath(spill) : null;
+            return o;
+        }
         // --stream-disk DIR [GB]: the size is optional (a number after the directory).
         int at = Array.IndexOf(args, "--stream-disk");
         string dir = at >= 0 && at + 1 < args.Length ? args[at + 1] : Path.Combine(outDir, "stream");
@@ -112,5 +123,72 @@ internal static partial class Program
         {
             Console.WriteLine($"{u.Name,-12} {u.Parameters,6} {u.WeightBytes,12:N0} {u.StateBytes,12:N0} {u.GradBytes,12:N0}  {u.Tier}");
         }
+    }
+
+    /// <summary>The network tier's key: the cluster key (--tp-key or AMQL_CLUSTER_KEY), hashed.</summary>
+    private static byte[] StreamKey(string[] args) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes(ClusterKey(args, "--tp-key")
+                                               ?? throw new CliException("the stream's network tier needs the cluster key: --tp-key K or AMQL_CLUSTER_KEY")));
+
+    /// <summary>
+    /// train serve-stream CONTAINER --out DIR --listen PORT [--tp-key K] [the run's --optimizer, --freeze, --train-only,
+    /// --no-nvfp4-aware] [--stream-ram GB] [--stream-disk DIR [GB]]: the head of a streamed run. Its store is the canonical
+    /// copy (read from the container, changed parts in DIR/stream), its checkpoints the run's (DIR/checkpoints);
+    /// workers (train ... --stream-head HOST:PORT) read every part from it and write every change back. Until Ctrl+C.
+    /// </summary>
+    private static int TrainServeStream(string[] args)
+    {
+        string containerDir = Arg(args, 0) ?? throw new CliException("train serve-stream requires a container directory");
+        string outDir = OptionValue(args, "--out") ?? throw new CliException("train serve-stream requires '--out <dir>' (the store and checkpoints)");
+        int port = int.TryParse(OptionValue(args, "--listen"), out int p) && p > 0 ? p
+            : throw new CliException("train serve-stream requires '--listen <port>'");
+        var key = StreamKey(args);
+        var o = TrainOptionsFrom(args, null);
+        Directory.CreateDirectory(outDir);
+        File.WriteAllText(Path.Combine(outDir, "run.json"),
+            new System.Text.Json.Nodes.JsonObject { ["container"] = Path.GetFullPath(containerDir), ["head"] = true }.ToJsonString());
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, OptionValue(args, "--component") ?? "target", store);
+        var startPatch = OptionValue(args, "--patch") is { } pp ? WeightPatch.Load(pp) : null;
+        var backend = new CpuBackend(1);
+        using var model = new TrainableModel(plan, store, backend, TrainSelection.From(o.TrainPatterns, o.FreezePatterns), 1, startPatch,
+            o.Nvfp4Aware, streamed: true);
+        var so = StreamOptionsFrom(args.Where(a => a != "--stream-head").ToArray(), outDir, backend);
+        so.DeviceBytes = 0;
+        using var stream = new ParameterStream(model, so, o);
+        var server = new StreamStoreServer(stream, Path.Combine(outDir, Trainer.CheckpointDir), key, new IPEndPoint(IPAddress.IPv6Any, port));
+        var plan2 = stream.Plan();
+        Console.WriteLine($"head:      {containerDir} ({container.Index.Model}); {plan2.Units} units, weights {StreamOptions.Gb(plan2.WeightBytes)}, " +
+                          $"optimiser state {StreamOptions.Gb(plan2.StateBytes)}; listening on {server.LocalEndPoint}");
+        Console.WriteLine($"           store {so.DiskDirectory} (up to {StreamOptions.Gb(so.DiskBytes)}), host cache {StreamOptions.Gb(so.HostBytes)}; Ctrl+C stops");
+        using var stop = new ManualResetEventSlim();
+        ConsoleCancelEventHandler onCancel = (_, e) =>
+        {
+            e.Cancel = true;
+            stop.Set();
+        };
+        Console.CancelKeyPress += onCancel;
+        try
+        {
+            while (!stop.Wait(TimeSpan.FromSeconds(30)))
+            {
+                var t = stream.ResetTraffic();
+                if (t.NetSent + t.NetReceived > 0)
+                {
+                    Console.WriteLine($"  served  {t.NetSent / 1048576.0:F1} MiB, received {t.NetReceived / 1048576.0:F1} MiB, store {StreamOptions.Gb(stream.DiskBytes)}");
+                }
+                if (server.Fault is { } fault)
+                {
+                    Console.Error.WriteLine($"warning: a worker's session failed: {fault.Message}");
+                }
+            }
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onCancel;
+            server.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        return 0;
     }
 }

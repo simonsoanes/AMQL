@@ -73,6 +73,8 @@ public sealed partial class Trainer
             hostToDevice = t.HostToDevice,
             deviceToHost = t.DeviceToHost,
             prefetched = t.Prefetched,
+            netReceived = t.NetReceived,
+            netSent = t.NetSent,
             catchUpSteps = t.CatchUpSteps,
             devicePeak = t.DevicePeak,
             hostPeak = t.HostPeak,
