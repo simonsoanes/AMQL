@@ -25,28 +25,47 @@ public sealed class TokenPolicy : IDisposable
     private GpuEngine? _engine;
     private DecodeSession? _session;   // the managed runtime: one session, reset between sequences, rebuilt on Update
 
-    private TokenPolicy(ComponentOpPlan plan, OperandStore store, WeightPatch? patch, bool gpu)
+    private TokenPolicy(ComponentOpPlan plan, OperandStore store, WeightPatch? patch, bool gpu, ResidualSteering? steering)
     {
         _plan = plan;
         _store = store;
         _patch = patch;
         _wantGpu = gpu;
         Vocab = plan.Output?.VocabSize ?? throw new ArgumentException("the plan has no output head");
+        if (steering?.Refusal(plan) is { } refused)
+        {
+            throw new UnsupportedOperatorException($"residual steering: {refused}");
+        }
+        Steering = steering;
         if (gpu)
         {
             _engine = GpuEngine.TryCreate(plan, new WeightLoader(store, patch), out string? why);
+            if (_engine is not null && steering is not null && _engine.SteeringRefusal(steering) is { } notHere)
+            {
+                _engine.Dispose();
+                _engine = null;
+                why = $"residual steering: {notHere}";
+            }
             Refusal = _engine is null ? why ?? "the device engine is unavailable" : null;
             if (_engine is not null)
             {
                 _engine.ExactPrefill = true;   // f32 prompt projections: closer to what the trainer computes
+                _engine.Steering = steering;
             }
         }
     }
 
     /// <summary>The policy over <paramref name="plan"/>'s weights in <paramref name="store"/> with
     /// <paramref name="patch"/> added. <paramref name="gpu"/> asks for the device engine; it falls back to the
-    /// managed runtime when the engine cannot run the plan (<see cref="Refusal"/> says why).</summary>
-    public static TokenPolicy Open(ComponentOpPlan plan, OperandStore store, WeightPatch? patch, bool gpu) => new(plan, store, patch, gpu);
+    /// managed runtime when the engine cannot run the plan (<see cref="Refusal"/> says why).
+    /// <paramref name="steering"/> runs the model with residual changes (an addend, a clamp; docs/persona-vectors.md,
+    /// section 4 B): a steered teacher or sampler. Its response-only ops act on the sampled or scored tokens' rows,
+    /// not the prompt's.</summary>
+    public static TokenPolicy Open(ComponentOpPlan plan, OperandStore store, WeightPatch? patch, bool gpu, ResidualSteering? steering = null) =>
+        new(plan, store, patch, gpu, steering);
+
+    /// <summary>The residual steering the policy runs under, or null.</summary>
+    public ResidualSteering? Steering { get; }
 
     public int Vocab { get; }
 
@@ -126,9 +145,11 @@ public sealed class TokenPolicy : IDisposable
         }
         for (int i = 0; i < count; i++)
         {
-            var session = _session ??= new DecodeSession(_plan, _store, _patch) { AllowGpuEngine = false };
+            var session = _session ??= new DecodeSession(_plan, _store, _patch) { AllowGpuEngine = false, Steering = Steering };
             session.Reset();
-            var logits = session.Prefill(prompt(i)).Data;
+            var start = prompt(i);
+            session.ResponseStart = start.Length;   // response-only steering: the continuation's rows
+            var logits = session.Prefill(start).Data;
             var tokens = new List<int>();
             var logprobs = new List<float>();
             for (int step = 0; ; step++)
@@ -159,7 +180,9 @@ public sealed class TokenPolicy : IDisposable
             for (int j = 0; j < group.Length; j++)
             {
                 seqs[j] = engine.NewSequence();
-                var logits = engine.Prefill(seqs[j], prompt(group[j]));
+                var start = prompt(group[j]);
+                seqs[j].ResponseStart = start.Length;   // response-only steering: the continuation's rows
+                var logits = engine.Prefill(seqs[j], start);
                 Take(j, logits);
             }
             // Every sequence steps until all are finished, so the batch (and its captured graph) stays the same;

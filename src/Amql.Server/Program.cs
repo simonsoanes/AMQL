@@ -373,6 +373,17 @@ for (int i = 0; i < args.Length; i++)
             break;
         }
         case "--no-loop-guard": TextGenerator.LoopGuardEnabled = false; break;
+        case "--cap":
+        {
+            string capPath = Next();
+            if (!File.Exists(capPath))
+            {
+                Console.Error.WriteLine($"--cap {capPath}: no such file");
+                return 2;
+            }
+            ModelHost.CapFile = capPath;
+            break;
+        }
         case "--free-tool-calls": TextGenerator.ToolGrammarEnabled = false; break;
         case "--no-mention-rule": TextGenerator.MentionRuleEnabled = false; break;
         case "--no-announce-rule": GenerationRun.AnnounceRuleEnabled = false; break;
@@ -559,7 +570,7 @@ for (int i = 0; i < args.Length; i++)
                             [--api-key KEY] [--max-tokens N] [--no-warm]
                             [--adapter [id=]<dir>[,<dir>…]] [--think] [--thinking-budget N] [--temperature T] [--top-p P] [--top-k K]
                             [--vote K] [--vote-temperature T]
-                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
+                            [--config <models.json>] [--peers URL,…] [--gpu-format nvfp4|mxfp4|fp16] [--max-context N] [--rope-extend auto|none|yarn|ntk|linear] [--max-ram GB] [--gpu-memory GB] [--cpu] [--no-batch] [--no-prefix-reuse] [--kv-format f32|fp16|nvfp4] [--kv-exact-prefix auto|N|0] [--kv-exact-format f16|f32] [--kv-idle S] [--kv-gpu-budget GB] [--kv-disk] [--kv-dir DIR] [--kv-disk-budget GB] [--kv-expire S] [--batch-bf16] [--no-loop-guard] [--cap <cap.json>] [--free-tool-calls] [--no-mention-rule] [--loop-iterations N] [--loop-exit T[:min]]
 
                 Serves each container on the endpoints it can answer:
                   Von decision model          POST /v1/decisions, /v1/systemone, /api/v1/decisions (jevai envelope)
@@ -748,6 +759,9 @@ for (int i = 0; i < args.Length; i++)
                                 (by default it is generated again with calls closed, and answers)
                   --loop-iterations N     a model that loops a range of its layers runs the loop N times for every token
                                           instead of its trained count (fewer is faster; more gets cache slots of its own)
+                  --cap <cap.json>        clamp the residual's projection on each direction the file names, at its taps, on
+                                          every token of every generative model it fits (the assistant-axis cap,
+                                          docs/persona-vectors.md); a model it does not fit says so in its notes (default off)
                   --loop-exit T[:min]     a token leaves the loop after pass k >= min (2) when the pass moved the loop's
                                           output by less than T (relative norm); never measured, see docs/depth-ops.md
                   --stall-rule K          once K calls in a row (in the user's current turn) bring nothing new, a reply may
