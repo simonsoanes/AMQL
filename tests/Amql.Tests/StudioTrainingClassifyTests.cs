@@ -598,4 +598,24 @@ public sealed class StudioTrainingClassifyTests : IDisposable
         Assert.Equal(200, back.Value.Settings.Steps);
         Assert.Equal(1, h.Entries.Index);
     }
+
+    [Fact]
+    public void History_Step_AtCapacity_StepsFromTheEntryItWasMadeFrom()
+    {
+        var h = new TrainingHistory(Path.Combine(_dir, "small-" + TrainingHistory.FileName), capacity: 3);
+        var s = Valid();
+        foreach (int steps in new[] { 100, 200, 300 })
+        {
+            s.Steps = steps;
+            h.RecordStart(s, autoName: false);
+        }
+        h.Entries.MoveTo(1);                                                   // showing 200
+        // Edited and stepped back: the edit is kept, 100 is dropped by the capacity, and the form loads 200.
+        var edited = h.Entries.Current!.Value.Settings;
+        edited.Steps = 999;
+        var back = h.Step(edited, false, later: false)!;
+        Assert.Equal(3, h.Entries.Count);
+        Assert.Equal(200, back.Value.Settings.Steps);
+        Assert.Equal(0, h.Entries.Index);
+    }
 }
