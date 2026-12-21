@@ -18,8 +18,12 @@ namespace Amql.Cli;
 //             checked before (1, 2, 3) and after (4, the whole persona) extraction
 //   check     the rules on a spec without a model (and rule 4 when its vectors exist)
 //
-// describe (the generator and judge through a server), measure, generate, bake, flag and profile are
-// later pieces of the design and say so.
+//   measure   one table and exit code: projections, judged scores, the evaluation sets, the guard suite
+//             (Program.PersonaMeasure.cs)
+//   generate  the steered base's replies, judged and filtered, as training data
+//   profile   where any model sits on the built-in traits, read-only (Program.PersonaProfile.cs)
+//   spec      a spec from a profile (--from-profile, --towards)
+// The generator and the judge are models a server serves (Program.PersonaServer.cs). bake and flag are a later piece.
 
 internal static partial class Program
 {
@@ -27,9 +31,13 @@ internal static partial class Program
     {
         "extract" => PersonaExtractCommand(args[1..]),
         "check" => PersonaCheckCommand(args[1..]),
-        "measure" or "generate" or "bake" or "flag" or "profile" or "spec" =>
-            throw new CliException($"persona {args[0]} is not built yet (docs/persona-vectors.md, section 8); extract and check are"),
-        _ => throw new CliException("persona takes extract or check (see --help)"),
+        "measure" => PersonaMeasureCommand(args[1..]),
+        "generate" => PersonaGenerateCommand(args[1..]),
+        "profile" => PersonaProfileCommand(args[1..]),
+        "spec" => PersonaSpecCommand(args[1..]),
+        "bake" or "flag" =>
+            throw new CliException($"persona {args[0]} is not built yet (docs/persona-vectors.md, section 8, piece 10)"),
+        _ => throw new CliException("persona takes extract, check, measure, generate, profile or spec (see --help)"),
     };
 
     /// <summary>A spec read, with rule 3's built-ins added (and said).</summary>
