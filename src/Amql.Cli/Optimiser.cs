@@ -27,6 +27,9 @@ public static class Optimiser
 
     public static int Run(string[] args) => Program.Optimise(args);
 
+    /// <summary><c>amql-cli convert-mixer</c>.</summary>
+    public static int ConvertMixer(string[] args) => Program.ConvertMixerCommand(args);
+
     public static Trial Search(OptimisationSuite suite, IReadOnlyList<AttentionLayerPolicy> rows,
         Func<StackReduction, int, string[]> generate, Func<GenerationCase, string, string, bool>? judge,
         Action<Trial> report, Func<TrialMetrics>? measurements = null, Func<IReadOnlyList<int>, int[]>? rankConversions = null)

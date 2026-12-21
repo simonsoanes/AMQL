@@ -3389,7 +3389,7 @@ internal static partial class Program
                                          --convert: also trial softmax layers converted to trained gated-delta (recurrent) layers
               amql-cli optimise <container-dir> --from-report trials.json --out <dir>
               amql-cli convert-mixer <container-dir> --layers 1,2 --calibration text.txt --out <dir> [--steps 200] [--tokens 8192]
-                  [--seq-len 128] [--lr 1e-3] [--distill N] [--device cpu|cuda] [--weights mixers.safetensors]
+                  [--seq-len 128] [--lr 1e-3] [--distill N] [--distill-lr 1e-4] [--device cpu|cuda] [--weights mixers.safetensors]
                                          softmax attention layers into gated-delta layers, initialised from the attention
                                          projections and trained to reproduce them (attention transfer), optionally distilled
               amql-cli weights <container-dir> [list] [--object <id>] [--match <text>]   every tensor: dtype, shape, bytes (headers only)

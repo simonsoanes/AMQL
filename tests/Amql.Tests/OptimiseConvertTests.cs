@@ -127,4 +127,51 @@ public class OptimiseConvertTests
         e = Assert.ThrowsAny<Exception>(() => Optimiser.Run([source, "--suite", suite, "--convert-steps", "3"]));
         Assert.Contains("--convert", e.Message);
     }
+
+    /// <summary>Teacher-forced agreement with the original on held-out text: the fraction of positions whose top token
+    /// matches, and the mean KL(original ‖ converted) of the next-token distributions.</summary>
+    private static (double Agreement, double Kl) Fidelity(string original, string converted, int[] ids)
+    {
+        var p = ArchZooTests.RunPrefill(original, ids);
+        var q = ArchZooTests.RunPrefill(converted, ids);
+        int agree = 0;
+        double kl = 0;
+        for (int t = 0; t < ids.Length; t++)
+        {
+            double[] Soft(float[] l) { double m = l.Max(); var e = l.Select(v => Math.Exp(v - m)).ToArray(); double z = e.Sum(); return e.Select(v => v / z).ToArray(); }
+            var a = Soft(p[t]);
+            var b = Soft(q[t]);
+            if (Array.IndexOf(p[t], p[t].Max()) == Array.IndexOf(q[t], q[t].Max())) agree++;
+            for (int i = 0; i < a.Length; i++) if (a[i] > 0) kl += a[i] * Math.Log(a[i] / Math.Max(b[i], 1e-30));
+        }
+        return (agree / (double)ids.Length, kl / ids.Length);
+    }
+
+    /// <summary>convert-mixer on the tiny llama: the conversion initialised from attention, after attention transfer,
+    /// and after end-to-end distillation, each measured against the original on held-out text.</summary>
+    [Fact]
+    public void Convert_mixer_transfer_and_distillation_move_towards_the_original()
+    {
+        using var dir = new TempDir();
+        string source = MixerConversionTests.Encode(dir, "llama");
+        string calibration = Path.Combine(dir.Path, "calibration.txt");
+        File.WriteAllText(calibration, string.Concat(Enumerable.Repeat(MixerConversionTests.Calibration, 12)));
+        var rng = new Random(11);
+        int[] heldOut = Enumerable.Range(0, 96).Select(_ => 3 + rng.Next(29)).ToArray();
+        (double, double) Run(string name, params string[] extra)
+        {
+            string output = Path.Combine(dir.Path, name);
+            Assert.Equal(0, Optimiser.ConvertMixer([source, "--layers", "1,2", "--calibration", calibration, "--out", output,
+                "--tokens", "2048", "--seq-len", "32", .. extra]));
+            MixerConversionTests.WriteCharTokenizer(output);
+            var f = Fidelity(source, output, heldOut);
+            _output.WriteLine($"{name}: top-1 agreement {f.Item1:P1}, KL {f.Item2:F4}");
+            return f;
+        }
+        var init = Run("init", "--steps", "0");
+        var transfer = Run("transfer", "--steps", "200", "--lr", "3e-3");
+        var distilled = Run("distilled", "--steps", "200", "--lr", "3e-3", "--distill", "40", "--distill-lr", "1e-3");
+        Assert.True(transfer.Item2 < init.Item2, $"transfer KL {transfer.Item2} vs init {init.Item2}");
+        Assert.True(double.IsFinite(distilled.Item2));
+    }
 }

@@ -40,13 +40,15 @@ public sealed record ConvertedLayerReport(int Layer, double InitialRelative, dou
 /// (beside the report, checked by its SHA-256 on replay).</summary>
 public sealed record ConversionReport(int[] Selected, int[] Ranking, List<ConvertedLayerReport> Layers, long Context,
     long KvBytesPerSequenceBefore, long KvBytesPerSequenceAfter, long StateBytesPerSequence, long CalibrationTokens,
-    long TrainedTokens, double TrainingSeconds, int DistillSteps, double? DistillSeconds, string? Weights, string? WeightsSha256);
+    long TrainedTokens, double TrainingSeconds, int DistillSteps, double? DistillSeconds, string? Weights, string? WeightsSha256,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    double[]? DistillReverseKl = null);
 
 internal static partial class Program
 {
     /// <summary>
     /// <c>amql-cli convert-mixer &lt;container&gt; --layers 1,2 --calibration text.txt --out &lt;dir&gt;</c>
-    /// [<c>--steps N</c>] [<c>--tokens N</c>] [<c>--seq-len N</c>] [<c>--distill N</c>] [<c>--lr X</c>]
+    /// [<c>--steps N</c>] [<c>--tokens N</c>] [<c>--seq-len N</c>] [<c>--distill N</c>] [<c>--distill-lr X</c>] [<c>--lr X</c>]
     /// [<c>--device cpu|cuda</c>] [<c>--weights mixers.safetensors</c>]: softmax layers into trained gated-delta layers.
     /// </summary>
     internal static int ConvertMixerCommand(string[] args)
@@ -59,10 +61,12 @@ internal static partial class Program
             Calibration: OptionValue(args, "--calibration") is { } c ? Path.GetFullPath(c) : null,
             StepsPerLayer: Int("--steps", 200), Tokens: Int("--tokens", 8192), SeqLen: Int("--seq-len", 128),
             LearningRate: OptionValue(args, "--lr") is { } lr ? double.Parse(lr, System.Globalization.CultureInfo.InvariantCulture) : 1e-3,
-            DistillSteps: Int("--distill", 0), Device: OptionValue(args, "--device") ?? "cpu", ProtectFirst: 0, ProtectLast: 0);
+            DistillSteps: Int("--distill", 0),
+            DistillLearningRate: OptionValue(args, "--distill-lr") is { } dlr ? double.Parse(dlr, System.Globalization.CultureInfo.InvariantCulture) : 1e-4,
+            Device: OptionValue(args, "--device") ?? "cpu", ProtectFirst: 0, ProtectLast: 0);
         if (Path.Exists(output)) throw new CliException("Use a new --out directory");
         var layers = layersText.Split(',').Select(s => int.Parse(s.Trim(), System.Globalization.CultureInfo.InvariantCulture)).Distinct().Order().ToArray();
-        using var converter = new MixerConverter(source, settings, Console.WriteLine);
+        using var converter = new MixerConverter(source, settings, Console.WriteLine) { CaptureLayers = layers };
         var refused = layers.Select(l => converter.Refusal(l)).OfType<string>().FirstOrDefault();
         if (refused is not null) throw new CliException(refused);
         string path = converter.SourceFor(layers);
@@ -109,6 +113,11 @@ internal static partial class Program
         private readonly Dictionary<string, List<ConvertedMixer>> _distilled = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _containers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, double> _distillSeconds = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (double First, double Last)> _distillKl = new(StringComparer.Ordinal);
+
+        /// <summary>The layers whose activations are captured (each one's forward pass is shared); the eligible layers
+        /// unless narrowed (convert-mixer captures only the layers it converts).</summary>
+        public int[]? CaptureLayers { get; set; }
         private Dictionary<int, MixerActivations>? _activations;
         private List<int[]>? _windows;
         private string? _initial;
@@ -234,6 +243,7 @@ internal static partial class Program
             if (_fixed is not null) throw new InvalidOperationException("a replay converter trains nothing");
             if (Refusal(layer) is { } why) throw new CliException(why);
             _activations ??= Capture();
+            if (!_activations.ContainsKey(layer)) throw new CliException($"layer {layer} was not captured");
             using var container = Vindex3Container.Open(Initial());
             using var store = container.CreateOperandStore();
             var plan = Planner.Plan(container, Primary(container).Id, store);
@@ -250,8 +260,9 @@ internal static partial class Program
         private Dictionary<int, MixerActivations> Capture()
         {
             var windows = Windows();
-            _log($"convert: capturing {Eligible.Length} attention layers on {windows.Count} windows of {_settings.SeqLen} tokens");
-            return AttentionTransfer.Capture(_plan, _store, Backend, windows, Eligible, _settings.Batch);
+            var layers = CaptureLayers ?? Eligible;
+            _log($"convert: capturing {layers.Length} attention layers on {windows.Count} windows of {_settings.SeqLen} tokens");
+            return AttentionTransfer.Capture(_plan, _store, Backend, windows, layers, _settings.Batch);
         }
 
         /// <summary>The eligible layers, easiest to convert first: by attention-transfer residual (training every
@@ -330,11 +341,14 @@ internal static partial class Program
             using var model = new TrainableModel(plan, store, backend, TrainSelection.From(o.TrainPatterns, []), o.SeqLen);
             var tokenizerDir = ResolveTokenizerDir(_source, []);
             var stop = ResolveStopTokens(tokenizerDir, Tokenizer(tokenizerDir));
-            double last = double.NaN;
+            double firstKl = double.NaN, lastKl = double.NaN;
             void Log(string kind, object payload)
             {
-                if (kind == "step" && JsonSerializer.SerializeToNode(payload) is JsonObject node && node["loss"] is { } loss)
-                    last = (double)loss;
+                if (payload is RolloutRecord r && double.IsFinite(r.ReverseKl))
+                {
+                    if (double.IsNaN(firstKl)) firstKl = r.ReverseKl;
+                    lastKl = r.ReverseKl;
+                }
             }
             using var distil = new OnPolicyDistiller(model, plan, store, null, teacher, prompts, stop, o.SeqLen, o.Seed, gpu, o.OnPolicy, Log);
             var trainer = new Trainer(model, new TrainState { Options = o }, prompts, [], Path.Combine(_scratch.FullName, "distil-run-" + _distilled.Count), Log)
@@ -342,7 +356,9 @@ internal static partial class Program
                 Batches = distil.Rollout,
             };
             trainer.Run(new PauseControl());
-            _log($"convert: distilled layers {Key(start.Select(m => m.Layer))} for {o.Steps} steps (last loss {last:G4})");
+            _log($"convert: distilled layers {Key(start.Select(m => m.Layer))} for {o.Steps} steps, reverse KL to the original " +
+                 $"{firstKl:G4} → {lastKl:G4} on its own samples");
+            _distillKl[Key(start.Select(m => m.Layer))] = (firstKl, lastKl);
             string prefixOf(int layer) => $"{layer}.linear_attn.";
             return start.Select(m => new ConvertedMixer(m.Layer, m.Tensors.ToDictionary(t => t.Key, t =>
             {
@@ -368,7 +384,8 @@ internal static partial class Program
             return new ConversionReport(selected, ranking, layers, _settings.Context, KvBytes([]), KvBytes(selected),
                 selected.Length * Geometry.StateBytes, (long)(_windows?.Count ?? 0) * _settings.SeqLen,
                 _trained.Values.Sum(t => t.Result.Tokens), _trained.Values.Sum(t => t.Result.Seconds),
-                _settings.DistillSteps, _distillSeconds.TryGetValue(key, out var s) ? s : null, weights, sha256);
+                _settings.DistillSteps, _distillSeconds.TryGetValue(key, out var s) ? s : null, weights, sha256,
+                _distillKl.TryGetValue(key, out var kl) ? [kl.First, kl.Last] : null);
         }
 
         public void Dispose()
