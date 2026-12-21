@@ -314,9 +314,9 @@ public class TrainStreamTests
             new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), options);
         try
         {
-            Assert.ThrowsAny<Exception>(() => StreamRemoteClient.Connect(server.LocalEndPoint, new byte[32], options).Dispose());
+            Assert.ThrowsAny<Exception>(() => StreamRemoteClient.Connect(server.LocalEndPoint, new byte[32], "run-a", fresh: true, options).Dispose());
 
-            using var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, options);
+            using var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-a", fresh: true, options);
             long sourceRead = 0, netReceived = 0;
             Dictionary<string, float[]> weights;
             List<StepRecord> history;
@@ -450,12 +450,12 @@ public class TrainStreamTests
         try
         {
             string worker = Path.Combine(dir.Path, "worker");
-            using (var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, link))
+            using (var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-a", fresh: true, link))
             {
                 RunStreamed(f, o, "", worker, vocab, options: new StreamOptions { DeviceBytes = 64 << 10, HostBytes = 32 << 10, Remote = client });
             }
             string step2 = Path.Combine(worker, Trainer.CheckpointDir, "step-0000002");
-            using (var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, link))
+            using (var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-a", fresh: false, link))
             {
                 var resumed = RunStreamed(f, o, "", worker, vocab, resumeFrom: step2,
                     options: new StreamOptions { DeviceBytes = 64 << 10, HostBytes = 32 << 10, Remote = client });
@@ -466,5 +466,113 @@ public class TrainStreamTests
         {
             server.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    private static Amql.Cluster.Transport.LinkOptions Loopback => new() { Transport = Amql.Cluster.Transport.TransportPreference.TcpOnly, Stripes = 2 };
+
+    /// <summary>The store belongs to one run and one worker at a time: a fresh run is refused by a used store, a second
+    /// worker while the first holds it, a resumed run of another id; a checkpoint torn by a crash is removed and
+    /// reported at start, and a restore from it is refused with a reason; Collect leaves another run's checkpoints.</summary>
+    [Fact]
+    public void The_Head_Admits_One_Run_And_One_Worker()
+    {
+        using var f = new Fixture("qwen3_moe");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(Optimizer.AdamW, 1, 0.0, steps: 2);
+        o.SaveEvery = 1;
+        o.Keep = 1;
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string headDir = Path.Combine(dir.Path, "head"), checkpoints = Path.Combine(headDir, Trainer.CheckpointDir);
+        Directory.CreateDirectory(Path.Combine(checkpoints, "step-0000009.partial"));
+        using var headModel = f.Model(new CpuBackend(1), streamed: true);
+        using var headStream = new ParameterStream(headModel, Tiny(Path.Combine(headDir, "store"), device: 0), o);
+        var notes = new List<string>();
+        var server = new StreamStoreServer(headStream, checkpoints, key, new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), Loopback, notes.Add);
+        try
+        {
+            Assert.Contains(notes, n => n.Contains("torn"));
+            Assert.False(Directory.Exists(Path.Combine(checkpoints, "step-0000009.partial")));
+            using (var a = StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-a", fresh: true, Loopback))
+            {
+                var second = Assert.ThrowsAny<Exception>(() => StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-a", fresh: false, Loopback));
+                Assert.Contains("another worker", second.Message);
+                // Another run's checkpoint in the same directory (put there by hand): never collected by this one.
+                Directory.CreateDirectory(Path.Combine(checkpoints, "other-run"));
+                File.WriteAllText(Path.Combine(checkpoints, "other-run", StreamStoreServer.RunFile), "{\"run\":\"run-z\"}");
+                RunStreamed(f, o, "", Path.Combine(dir.Path, "w"), vocab, options: new StreamOptions { DeviceBytes = 64 << 10, HostBytes = 32 << 10, Remote = a });
+                var torn = Assert.ThrowsAny<Exception>(() => a.Restore("step-0000009"));
+                Assert.Contains("no complete checkpoint", torn.Message);
+            }
+            Assert.True(Directory.Exists(Path.Combine(checkpoints, "other-run")), "Collect deleted another run's checkpoint");
+            Assert.True(Directory.Exists(Path.Combine(checkpoints, "step-0000002")));
+            Assert.False(Directory.Exists(Path.Combine(checkpoints, "step-0000001")));
+            var fresh = Assert.ThrowsAny<Exception>(() => StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-b", fresh: true, Loopback));
+            Assert.Contains("already holds run run-a", fresh.Message);
+            var other = Assert.ThrowsAny<Exception>(() => StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-b", fresh: false, Loopback));
+            Assert.Contains("not run-b", other.Message);
+            using (StreamRemoteClient.Connect(server.LocalEndPoint, key, "run-a", fresh: false, Loopback))
+            {
+            }
+        }
+        finally
+        {
+            server.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    /// <summary>The wire: a message under another key, a replayed message, and an oversized message before the
+    /// handshake are all refused.</summary>
+    [Fact]
+    public async Task The_Wire_Refuses_Altered_Replayed_And_Oversized_Messages()
+    {
+        await using var listener = Amql.Cluster.Transport.LinkListener.Start(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), Loopback);
+        var connecting = Amql.Cluster.Transport.LinkFactory.ConnectAsync(listener.LocalEndPoint, Loopback);
+        await using var b = await listener.AcceptAsync();
+        await using var a = await connecting;
+        using var bufA = Amql.Cluster.Memory.NativeBuffer.AllocateHost(StreamWire.Staging);
+        using var bufB = Amql.Cluster.Memory.NativeBuffer.AllocateHost(StreamWire.Staging);
+        var ea = new StreamWire.End(a, bufA, a.Register(bufA));
+        var eb = new StreamWire.End(b, bufB, b.Register(bufB));
+
+        // Before the handshake: at most PreAuthBytes.
+        var big = StreamWire.SendAsync(ea, StreamWire.Op.Hello, 0, 0, "", new byte[StreamWire.PreAuthBytes * 2]);
+        await Assert.ThrowsAnyAsync<Exception>(() => StreamWire.ReceiveAsync(eb));
+    }
+
+    [Fact]
+    public async Task The_Wire_Refuses_Another_Key_And_A_Replay()
+    {
+        await using var listener = Amql.Cluster.Transport.LinkListener.Start(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), Loopback);
+        var connecting = Amql.Cluster.Transport.LinkFactory.ConnectAsync(listener.LocalEndPoint, Loopback);
+        await using var b = await listener.AcceptAsync();
+        await using var a = await connecting;
+        using var bufA = Amql.Cluster.Memory.NativeBuffer.AllocateHost(StreamWire.Staging);
+        using var bufB = Amql.Cluster.Memory.NativeBuffer.AllocateHost(StreamWire.Staging);
+        var ea = new StreamWire.End(a, bufA, a.Register(bufA));
+        var eb = new StreamWire.End(b, bufB, b.Register(bufB));
+        var n1 = new byte[32];
+        var n2 = new byte[32];
+        n2[0] = 1;
+        StreamWire.Authenticate(ea, new byte[32], n1, n2);
+        StreamWire.Authenticate(eb, new byte[32], n1, n2);
+
+        // A send completes only once the peer has posted its receive: each is started, then received.
+        var send = StreamWire.SendAsync(ea, StreamWire.Op.Read, 1, 0, "w", new byte[] { 1, 2, 3 });
+        Assert.Equal("w", (await StreamWire.ReceiveAsync(eb)).Text);
+        await send;
+
+        // A replay: the same message again (the sender's sequence number put back).
+        ea.SendSeq--;
+        send = StreamWire.SendAsync(ea, StreamWire.Op.Read, 1, 0, "w", new byte[] { 1, 2, 3 });
+        await Assert.ThrowsAsync<InvalidDataException>(() => StreamWire.ReceiveAsync(eb));
+        await send;
+
+        // Another key.
+        ea.Key = new byte[32];
+        eb.ReceiveSeq = ea.SendSeq;
+        send = StreamWire.SendAsync(ea, StreamWire.Op.Read, 1, 0, "w", new byte[] { 1, 2, 3 });
+        await Assert.ThrowsAsync<InvalidDataException>(() => StreamWire.ReceiveAsync(eb));
+        await send;
     }
 }

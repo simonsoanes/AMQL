@@ -50,7 +50,25 @@ internal static partial class Program
         // --stream-head HOST:PORT: a worker of a head's store (train serve-stream there); no disk store here.
         if (OptionValue(args, "--stream-head") is { } head)
         {
-            o.Remote = StreamRemoteClient.Connect(ParseEndPoint(head), StreamKey(args));
+            // The run's id, kept in its directory: a fresh run needs a fresh head store, a resumed one the same run's.
+            bool resume = HasOption(args, "--resume");
+            string idFile = Path.Combine(outDir, StreamStoreServer.RunFile);
+            string runId;
+            if (resume && File.Exists(idFile))
+            {
+                runId = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(idFile))!["run"]!.GetValue<string>();
+            }
+            else if (resume)
+            {
+                throw new CliException($"--resume --stream-head: {outDir} has no {StreamStoreServer.RunFile} naming the head's run");
+            }
+            else
+            {
+                runId = Guid.NewGuid().ToString("N");
+                Directory.CreateDirectory(outDir);
+                File.WriteAllText(idFile, new System.Text.Json.Nodes.JsonObject { ["run"] = runId }.ToJsonString());
+            }
+            o.Remote = StreamRemoteClient.Connect(ParseEndPoint(head), StreamKey(args), runId, fresh: !resume);
             o.DiskDirectory = OptionValue(args, "--stream-disk") is { } spill ? Path.GetFullPath(spill) : null;
             return o;
         }
@@ -148,6 +166,19 @@ internal static partial class Program
             : throw new CliException("train serve-stream requires '--listen <port>'");
         var key = StreamKey(args);
         var o = TrainOptionsFrom(args, null);
+        if (HasOption(args, "--reset") && Directory.Exists(outDir))
+        {
+            // A fresh store: the last run's checkpoints, changed parts and identity deleted.
+            foreach (var d in new[] { Path.Combine(outDir, Trainer.CheckpointDir), Path.Combine(outDir, "stream") })
+            {
+                if (Directory.Exists(d)) Directory.Delete(d, recursive: true);
+            }
+            foreach (var file in new[] { StreamStoreServer.RunFile, Trainer.LatestFile })
+            {
+                File.Delete(Path.Combine(outDir, file));
+            }
+            Console.WriteLine($"reset:     {outDir}");
+        }
         Directory.CreateDirectory(outDir);
         File.WriteAllText(Path.Combine(outDir, "run.json"),
             new System.Text.Json.Nodes.JsonObject { ["container"] = Path.GetFullPath(containerDir), ["head"] = true }.ToJsonString());
@@ -161,7 +192,8 @@ internal static partial class Program
         var so = StreamOptionsFrom(args.Where(a => a != "--stream-head").ToArray(), outDir, backend);
         so.DeviceBytes = 0;
         using var stream = new ParameterStream(model, so, o);
-        var server = new StreamStoreServer(stream, Path.Combine(outDir, Trainer.CheckpointDir), key, new IPEndPoint(IPAddress.IPv6Any, port));
+        var server = new StreamStoreServer(stream, Path.Combine(outDir, Trainer.CheckpointDir), key, new IPEndPoint(IPAddress.IPv6Any, port),
+            note: n => Console.WriteLine($"note:      {n}"));
         var plan2 = stream.Plan();
         Console.WriteLine($"head:      {containerDir} ({container.Index.Model}); {plan2.Units} units, weights {StreamOptions.Gb(plan2.WeightBytes)}, " +
                           $"optimiser state {StreamOptions.Gb(plan2.StateBytes)}; listening on {server.LocalEndPoint}");
