@@ -189,7 +189,10 @@ internal static partial class Program
             return device == "cuda"
                 ? throw new InvalidOperationException($"--train-device cuda: {why}")
                 : new CpuBackend(threads);
-        });
+        })
+        {
+            ReadData = ReplicaData,   // --dp-data local (Program.TrainDataParallel.cs)
+        };
     }
 
     /// <summary>A worker that trains on the CPU offers the host's available memory (less the

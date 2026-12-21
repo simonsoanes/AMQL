@@ -149,7 +149,44 @@ public sealed class TrainOptions
 
     /// <summary>How on-policy distillation samples (with <see cref="Teacher"/>).</summary>
     public OnPolicyOptions? OnPolicy { get; set; }
+
+    /// <summary>Data-parallel training (<c>--dp</c>, <c>--dp-local</c>; docs/training.md, "Data-parallel"): how the
+    /// replicas share the steps and how the head collates them. Null: one node (or tensor-parallel).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DataParallelSettings? DataParallel { get; set; }
 }
+
+/// <summary>How a data-parallel run collates its replicas (docs/training.md, "Data-parallel"). Saved with the run.</summary>
+public sealed class DataParallelSettings
+{
+    /// <summary>0: every step's gradients summed on the head (<c>--dp-sync step</c>). K above 0: each replica takes K
+    /// local steps, and the head averages their deltas into the base with the outer optimiser (<c>--dp-sync every:K</c>).
+    /// Fixed when a run starts.</summary>
+    public int LocalSteps { get; set; }
+
+    /// <summary>Local SGD's outer optimiser: <c>avg</c> (the base moved by the averaged delta times
+    /// <see cref="OuterLearningRate"/>) or <c>nesterov</c> (DiLoCo's SGD with Nesterov momentum). Fixed when a run starts.</summary>
+    public string Outer { get; set; } = "avg";
+
+    public double OuterLearningRate { get; set; } = 1.0;
+    public double OuterMomentum { get; set; } = 0.9;
+
+    /// <summary>The gradients and deltas the workers send the head: <c>f32</c> or <c>bf16</c>. Weights the head sends
+    /// back are always f32 (the replicas stay equal to the base).</summary>
+    public string Wire { get; set; } = "f32";
+
+    /// <summary>Each worker reads its own data file (<c>--dp-data local</c>) instead of being sent its sequences.</summary>
+    public bool LocalData { get; set; }
+
+    /// <summary>With <see cref="LocalData"/>: each worker's file, on its own machine, in node order.</summary>
+    public List<string> Shards { get; set; } = [];
+
+    /// <summary>Each replica's share of a step, relative (the head first; <c>--dp-capacity</c>); empty: equal.</summary>
+    public List<double> Capacities { get; set; } = [];
+}
+
+/// <summary>Where a worker that reads its own data (<c>--dp-data local</c>) stands in it.</summary>
+public sealed record DataParallelCursor(int Epoch, int Cursor);
 
 /// <summary>Where a run stands: everything needed to continue it exactly.</summary>
 public sealed class TrainState
@@ -172,6 +209,11 @@ public sealed class TrainState
     /// <summary>SOAP-Muon: the updates applied to its matrix weights (t, of the bias correction and the refresh
     /// period); the step that only made the bases is not one. 0 for every other optimiser.</summary>
     public int SoapSteps { get; set; }
+
+    /// <summary>Data-parallel runs whose workers read their own data (<c>--dp-data local</c>): each worker's position,
+    /// in node order, as of <see cref="Step"/>. Null otherwise.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<DataParallelCursor>? DataParallelCursors { get; set; }
 
     public TrainOptions Options { get; set; } = new();
     public List<StepRecord> History { get; set; } = new();

@@ -22,10 +22,21 @@ public sealed class TrainShardHost : ITpTrainingHost
     /// <summary>For tests only: faults injected into this host's members (null in use).</summary>
     internal ShardWorkerHooks? Hooks { get; init; }
 
+    /// <summary>Reads a data-parallel replica's own data file (<c>--dp-data local</c>); null: such joins are refused.</summary>
+    public ReplicaDataReader? ReadData { get; init; }
+
+    /// <summary>Where a data-parallel replica's weights come from; null: this node's copy of the container.</summary>
+    public Func<TpTrainingJoin, IReplicaWeightSource>? ReplicaWeights { get; init; }
+
     public ITpTrainingMember Join(TpTrainingJoin join)
     {
         var settings = System.Text.Json.JsonSerializer.Deserialize<TrainShardSettings>(join.Settings)
             ?? throw new InvalidDataException("no training settings in the join");
+        if (settings.Replica is not null)
+        {
+            // Data-parallel: the whole model on this node (docs/training.md, "Data-parallel").
+            return ReplicaWorker.Load(join, settings, _backend(), ReadData, ReplicaWeights);
+        }
         var worker = ShardWorker.Load(join, settings, _backend());
         worker.Hooks = Hooks;
         return worker;

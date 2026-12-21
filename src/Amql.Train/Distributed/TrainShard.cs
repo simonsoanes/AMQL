@@ -24,6 +24,10 @@ public sealed class TrainShardSettings
     /// <summary>AdamW's moments (TrainOptions.OptimizerState).</summary>
     public StateFormat OptimizerState { get; set; }
 
+    /// <summary>A data-parallel replica (the whole model; <see cref="ReplicaWorker"/>) rather than a tensor-parallel
+    /// shard. Null: a shard.</summary>
+    public ReplicaSettings? Replica { get; set; }
+
     public TrainSelection Selection() => TrainSelection.From(TrainPatterns, FreezePatterns);
 }
 

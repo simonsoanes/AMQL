@@ -26,6 +26,7 @@ internal static partial class Program
             "status" => TrainStatus(args[1..]),
             "check" => TrainCheck(args[1..]),
             "voice" => TrainVoice(args[1..]),
+            "serve-stream" => TrainServeStream(args[1..]),   // Program.TrainStream.cs
             _ => TrainRun(args),
         };
     }
@@ -234,7 +235,9 @@ internal static partial class Program
                 "sven" => Optimizer.Sven,
                 "soap-muon" => Optimizer.SoapMuon,
                 "rowan" => Optimizer.Rowan,
-                _ => throw new CliException($"--optimizer {optimizer}: adamw or sven or soap-muon or rowan"),
+                // Plain SGD: the reference for local SGD's every:1 check (docs/training.md, "Data-parallel").
+                "sgd" => Optimizer.Sgd,
+                _ => throw new CliException($"--optimizer {optimizer}: adamw or sven or soap-muon or rowan or sgd"),
             };
             if (o.Optimizer == Optimizer.SoapMuon)
             {
@@ -320,6 +323,24 @@ internal static partial class Program
         }
         // After the sequence length, which bounds the new tokens.
         OnPolicyOptionsFrom(args, o, resumed: saved is not null);
+        // Across replicas (--dp, --dp-local; Program.TrainDataParallel.cs).
+        DataParallelOptionsFrom(args, o, saved);
+        if (o.DataParallel is { } dpo)
+        {
+            if (o.Teacher is not null)
+            {
+                throw new CliException("on-policy distillation (--teacher) is not data-parallel: sampling and grading, most of its step, run on the head");
+            }
+            if (o.Optimizer == Optimizer.Sven && dpo.LocalSteps == 0)
+            {
+                throw new CliException("--optimizer sven with --dp-sync step: Sven's conditions are its micro-batches, held whole on one node, " +
+                                       "not a gradient summed across replicas; use --dp-sync every:K");
+            }
+            if (o.TrainRows is not null && dpo.LocalSteps > 0)
+            {
+                throw new CliException("--train-rows under local SGD (--dp-sync every:K) is not implemented: each replica would need the mask");
+            }
+        }
         if (o.Optimizer == Optimizer.Sven)
         {
             try
@@ -442,6 +463,18 @@ internal static partial class Program
         }
         var o = state.Options;
         bool onPolicy = o.Teacher is not null;
+        // --stream (Program.TrainStream.cs): weights, gradients and optimiser state in tiers, read in as the walk needs them.
+        bool streamed = StreamRequested(args);
+        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && (streamed || DataParallelRequested(args)))
+        {
+            // Each feature's seam stays; joining them is later work.
+            throw new CliException($"{(o.Nvfp4Native ? "--nvfp4 native" : "--optimizer-state " + StateName(o.OptimizerState))} " +
+                                   $"does not run with {(streamed ? "--stream" : "--dp")} yet");
+        }
+        if (streamed)
+        {
+            StreamRefusals(args, o);
+        }
         if (onPolicy && TensorParallelRequested(args))
         {
             throw new CliException("on-policy distillation (--teacher) trains on one node; --tp is not supported with it");
@@ -507,6 +540,17 @@ internal static partial class Program
             throw new CliException("--patch applies at the start of a run only (the checkpoint already holds the weights)");
         }
 
+        if (HasOption(args, "--dp-plan"))
+        {
+            // The allocation only: the model is read here (for what moves over the wire), no worker is started, nothing written.
+            using var probe = new TrainableModel(plan, store, new CpuBackend(), TrainSelection.From(o.TrainPatterns, o.FreezePatterns), 1, null, o.Nvfp4Aware);
+            Console.Write(DataParallelRun.Plan(o, DataParallelNames(args), probe.Parameters.TrainableElements));
+            return 0;
+        }
+        if (classify is not null && o.DataParallel is { } dpc && (dpc.LocalSteps > 0 || dpc.LocalData))
+        {
+            throw new CliException("--classify is data-parallel only in step mode with the head's data (--dp-sync step, --dp-data head)");
+        }
         if (TensorParallelRequested(args) && HasOption(args, "--tp-plan"))
         {
             // The shard plan only: nothing is loaded or written.
@@ -527,6 +571,7 @@ internal static partial class Program
                 ["tokenizerHash"] = tokenizerHash,
                 ["startPatch"] = OptionValue(args, "--patch") is { } sp ? Path.GetFullPath(sp) : null,
                 ["tensorParallel"] = TensorParallelRequested(args),
+                ["dataParallel"] = o.DataParallel is not null,
                 // What becomes of the finished weights (in-place, bake, patch-only): a resume keeps it.
                 ["result"] = resultRecord,
                 ["started"] = DateTime.UtcNow.ToString("o"),
@@ -557,10 +602,20 @@ internal static partial class Program
         var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,
             nativeSettings, o.OptimizerState);
-        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, nativeSettings)
+        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, nativeSettings,
+            streamed)
         {
             RecomputeLayers = o.Recompute,
         };
+        using var stream = streamed ? new ParameterStream(localModel!, StreamOptionsFrom(args, outDir, backend), o) : null;
+        if (stream is not null)
+        {
+            PrintStreamPlan(stream, full: HasOption(args, "--stream-plan"));
+            if (HasOption(args, "--stream-plan"))
+            {
+                return 0;
+            }
+        }
         if (localModel?.Parameters.Native.ToList() is { Count: > 0 } held)
         {
             var trainedHeld = held.Where(p => p.Trainable).ToList();
@@ -594,6 +649,8 @@ internal static partial class Program
             Trainer.Restore(model, latest!, moments: true);
             Console.WriteLine($"resumed:   step {state.Step} of {o.Steps} from {latest}");
         }
+        // Across replicas (Program.TrainDataParallel.cs): this node is the head; each worker holds a whole replica.
+        using var replicas = FormDataParallel(args, containerDir, selection, maxSeq, o, eos is not null, resume ? latest : null);
 
         var pause = new PauseControl();
         int presses = 0;
@@ -630,6 +687,15 @@ internal static partial class Program
                                       $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : "") + TrainBitsPerByteText(node));
                     break;
                 }
+                case "stream":
+                    Console.WriteLine($"  stream  in {(long)node["hostToDevice"]! / 1048576.0:F1} MiB, out {(long)node["deviceToHost"]! / 1048576.0:F1} MiB, " +
+                                      $"disk read {(long)node["diskRead"]! / 1048576.0:F1} / write {(long)node["diskWrite"]! / 1048576.0:F1} MiB, " +
+                                      $"container {(long)node["sourceRead"]! / 1048576.0:F1} MiB; peaks device {(long)node["devicePeak"]! / 1048576.0:F0} MiB, " +
+                                      $"host {(long)node["hostPeak"]! / 1048576.0:F0} MiB, disk {(long)node["diskPeak"]! / 1048576.0:F0} MiB" +
+                                      ((long)node["netReceived"]! + (long)node["netSent"]! > 0
+                                          ? $"; head {(long)node["netReceived"]! / 1048576.0:F1} MiB in, {(long)node["netSent"]! / 1048576.0:F1} MiB out" : "") +
+                                      ((int)node["lagging"]! > 0 ? $"; {node["lagging"]} units behind" : ""));
+                    break;
                 case "eval":
                     Console.WriteLine($"eval      {node["loss"]}  (step {node["step"]})" + (node["bits_per_byte"] is JsonValue evb ? $"  bpb {(double)evb:F3}" : ""));
                     break;
@@ -667,6 +733,9 @@ internal static partial class Program
                 case "rollout":
                     PrintRollout((RolloutRecord)payload);
                     break;
+                case "dp":
+                    PrintDataParallel(node);
+                    break;
                 case "classify":
                     PrintClassify((ClassifyTrainRecord)payload);
                     break;
@@ -694,9 +763,10 @@ internal static partial class Program
             var classifyLog = classify is null ? Log : LockedLog(Log);
             using var classified = classify is null ? null
                 : OpenClassified(classify, tokenizer.EncodeToIds, o.SeqLen, eos, classifyLog, pause, () => state.Step);
-            var trainer = classified is not null ? new Trainer(model, state, classified, eval, outDir, classifyLog)
+            var trainer = classified is not null ? new Trainer(model, state, classified, eval, outDir, classifyLog) { DataParallel = replicas?.Run }
                 : new Trainer(model, state, train, eval, outDir, Log)
             {
+                DataParallel = replicas?.Run,
                 RowMask = rowMask,
                 DataGroups = dataMix ? null : groups,
                 Batches = distil is null ? null : distil.Rollout,
@@ -708,12 +778,16 @@ internal static partial class Program
             {
                 final = trainer.Run(pause);
             }
-            catch (Amql.Inference.Distributed.TpException e) when (nodes is not null)
+            catch (Amql.Inference.Distributed.TpException e) when (nodes is not null || replicas is not null)
             {
                 // A node lost mid-run: nothing of the unfinished step was applied or saved.
                 Console.Error.WriteLine($"stopped:  a node failed at step {state.Step + 1}: {e.Message}");
+                string where = replicas is null ? "on the same nodes"
+                    : o.DataParallel!.LocalSteps > 0 ? "on the same number of workers"
+                    : o.DataParallel.LocalData ? "on the same workers with their --dp-shard files, or on this node alone"
+                    : "on any replicas, or on this node alone";
                 Console.Error.WriteLine(Trainer.LatestCheckpoint(outDir) is { } last
-                    ? $"          the last checkpoint is {last} (step {Trainer.ReadState(last).Step}); resume it on the same nodes with --resume"
+                    ? $"          the last checkpoint is {last} (step {Trainer.ReadState(last).Step}); resume it {where} with --resume"
                     : "          no checkpoint was written yet");
                 return 1;
             }
@@ -740,6 +814,14 @@ internal static partial class Program
                 return 0;
             }
             string ckpt = Trainer.LatestCheckpoint(outDir)!;
+            if (stream?.Options.Remote is not null)
+            {
+                // A worker of a head's store: the trained weights are on the head.
+                Console.WriteLine();
+                Console.WriteLine($"finished: {final.Step} steps, last loss {final.LastLoss:F4}; the weights are in the head's store " +
+                                  $"(export there: amql-cli train export <head --out dir>)");
+                return 0;
+            }
             string patchPath = Path.Combine(outDir, "patch.safetensors");
             int n = Trainer.ExportPatch(ckpt, store, patchPath, container.Index.Model);
             Console.WriteLine();

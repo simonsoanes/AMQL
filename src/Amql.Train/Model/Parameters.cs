@@ -113,7 +113,7 @@ public sealed class TrainSelection
 
 /// <summary>Every weight a plan reads, loaded once (shared weights, such as a tied
 /// head, are one parameter) and widened to f32 on the backend.</summary>
-public sealed class ParameterSet : IDisposable
+public sealed partial class ParameterSet : IDisposable
 {
     private readonly Dictionary<string, Parameter> _byKey = new(StringComparer.Ordinal);
     private readonly OperandStore _store;
@@ -161,6 +161,8 @@ public sealed class ParameterSet : IDisposable
         string key = operand.ObjectId + "/" + operand.TensorName;
         if (_byKey.TryGetValue(key, out var existing))
         {
+            // Streamed training (Parameters.Stream.cs): the weight is made resident before anything reads it.
+            Use?.Invoke(existing);
             if (existing.Elements == (long)rows * cols)
             {
                 return existing.Var.Value.Rows == rows ? existing.Var : ViewOf(existing, rows, cols);
@@ -179,6 +181,10 @@ public sealed class ParameterSet : IDisposable
         if (NativeLayout(operand, (long)rows * cols) is { } layout)
         {
             return LoadNative(operand, key, layout, rows, cols, slice: null);
+        }
+        if (Deferred)
+        {
+            return GetDeferred(operand, key, rows, cols);
         }
         var resolved = _store.ResolveWidened(operand, SegmentRead.Once);
         var values = resolved.Values;
@@ -536,8 +542,9 @@ public sealed class ParameterSet : IDisposable
     {
         foreach (var p in Trainable.Where(p => p.Native is null))
         {
-            p.M ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
-            p.V ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
+            // Streamed: storage-less shells, zeros until the stream first steps them (Parameters.Stream.cs).
+            p.M ??= Deferred ? Shell(p.Value.Rows, p.Value.Cols) : _backend.Zeros(p.Value.Rows, p.Value.Cols);
+            p.V ??= Deferred ? Shell(p.Value.Rows, p.Value.Cols) : _backend.Zeros(p.Value.Rows, p.Value.Cols);
         }
     }
 
@@ -577,6 +584,12 @@ public sealed class ParameterSet : IDisposable
 
     public void ZeroGrads()
     {
+        if (Deferred)
+        {
+            // Streamed: every gradient back to its implicit zeros, wherever it was held.
+            ResetGrads?.Invoke();
+            return;
+        }
         foreach (var p in Trainable)
         {
             if (p.Native is { } native)

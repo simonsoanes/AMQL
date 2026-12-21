@@ -137,4 +137,108 @@ public class TrainLocalIdentityTests
             _output.WriteLine($"{name}: {e.Losses.Count} steps, {e.Tensors.Count} weights and their moments bit-identical");
         }
     }
+
+    // ── the other optimisers and NVFP4-aware weights (data-parallel training's refactor of the step) ──
+
+    private static string OptimiserFixturePath => Path.Combine(AppContext.BaseDirectory, "fixtures", "train-local-identity-optimisers.json");
+
+    /// <summary>A run of <see cref="Runs"/>' first kind under another optimiser, or from an NVFP4 container.</summary>
+    public sealed record OptimiserRun(string Name, string Family, Optimizer Optimizer, bool Nvfp4);
+
+    public static readonly OptimiserRun[] OptimiserRuns =
+    [
+        new("qwen3-rowan", "qwen3", Optimizer.Rowan, false),
+        new("qwen3-soap-muon", "qwen3", Optimizer.SoapMuon, false),
+        new("qwen3-sven", "qwen3", Optimizer.Sven, false),
+        new("qwen3-nvfp4-aware-adamw", "qwen3", Optimizer.AdamW, true),
+    ];
+
+    private static RunResult ExecuteOptimiser(OptimiserRun run)
+    {
+        using var dir = new TempDir();
+        string containerDir = Path.Combine(dir.Path, "c");
+        ModelToContainer.Encode(Path.Combine(Zoo, run.Family), containerDir, run.Family,
+            new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+        if (run.Nvfp4)
+        {
+            string f32 = containerDir + "-f32";
+            Directory.Move(containerDir, f32);
+            Amql.Merge.QuantiseContainer.Transform(f32, containerDir,
+                new Amql.Merge.QuantiseOptions(Amql.Merge.Fp4Format.Nvfp4) { Rounding = Amql.Merge.Fp4Rounding.Nearest });
+        }
+        using var container = Vindex3Container.Open(containerDir);
+        using var store = container.CreateOperandStore();
+        var plan = Planner.Plan(container, "target", store);
+        var options = Options(0.05, true, []);
+        options.Optimizer = run.Optimizer;
+        options.Nvfp4Aware = run.Nvfp4;
+        if (run.Optimizer == Optimizer.Sven)
+        {
+            options.LearningRate = 0.1;
+            options.MinLearningRate = 0.01;
+        }
+        if (run.Optimizer == Optimizer.SoapMuon)
+        {
+            options.SoapFrequency = 2;
+        }
+        int vocab = Math.Min(plan.Output!.VocabSize, 120);
+        var train = Sequences(5, 10, 13, vocab);
+        var eval = Sequences(6, 3, 13, vocab);
+        using var model = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), options.SeqLen, nvfp4Aware: run.Nvfp4)
+        {
+            RecomputeLayers = true,
+        };
+        var state = new TrainState { Model = run.Family, Options = options };
+        var done = new Trainer(model, state, train, eval, Path.Combine(dir.Path, "run"), (_, _) => { }).Run(new PauseControl());
+        Assert.True(done.Finished);
+        var result = new RunResult
+        {
+            Losses = done.History.Select(h => Bits(h.Loss)).ToList(),
+            Norms = done.History.Select(h => Bits(h.GradNorm)).ToList(),
+            Eval = Bits(done.BestEval ?? double.NaN),
+        };
+        foreach (var p in model.Parameters.Trainable)
+        {
+            // Every state the optimiser keeps for the weight, in a fixed order; absent ones as "-".
+            result.Tensors[p.Key] = new[] { p.Value, p.Updated, p.M, p.V, p.RowV, p.RowW, p.Gram, p.Basis }
+                .Select(t => t is null ? "-" : Hash(t.ToArray())).ToArray();
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// The same check for Rowan, SOAP-Muon (a refresh every 2 updates), Sven and NVFP4-aware AdamW:
+    /// <c>fixtures/train-local-identity-optimisers.json</c> was written by this test (with
+    /// <c>AMQL_WRITE_TRAIN_IDENTITY_OPTIMISERS</c> naming the file) at 981347f, before data-parallel training
+    /// changed the trainer's step, and every loss, norm and state hash must stay equal.
+    /// </summary>
+    [Fact]
+    public void Local_Training_With_Every_Optimiser_Is_Bit_Identical_To_Before_Data_Parallel()
+    {
+        var got = OptimiserRuns.ToDictionary(r => r.Name, ExecuteOptimiser);
+        if (Environment.GetEnvironmentVariable("AMQL_WRITE_TRAIN_IDENTITY_OPTIMISERS") is { Length: > 0 } write)
+        {
+            File.WriteAllText(write, JsonSerializer.Serialize(new SortedDictionary<string, RunResult>(got, StringComparer.Ordinal),
+                new JsonSerializerOptions { WriteIndented = true }));
+            _output.WriteLine($"wrote {write}");
+            return;
+        }
+        Assert.True(File.Exists(OptimiserFixturePath), $"the reference {OptimiserFixturePath} is missing");
+        var expected = JsonSerializer.Deserialize<Dictionary<string, RunResult>>(File.ReadAllText(OptimiserFixturePath))!;
+        Assert.Equal(expected.Keys.OrderBy(k => k, StringComparer.Ordinal), got.Keys.OrderBy(k => k, StringComparer.Ordinal));
+        foreach (var (name, e) in expected)
+        {
+            var g = got[name];
+            Assert.True(e.Tensors.Count > 0, $"{name}: the reference trains no weight");
+            Assert.Equal(e.Losses, g.Losses);
+            Assert.Equal(e.Norms, g.Norms);
+            Assert.Equal(e.Eval, g.Eval);
+            Assert.Equal(e.Tensors.Keys.OrderBy(k => k, StringComparer.Ordinal), g.Tensors.Keys.OrderBy(k => k, StringComparer.Ordinal));
+            foreach (var (key, hashes) in e.Tensors)
+            {
+                Assert.True(hashes.SequenceEqual(g.Tensors[key]), $"{name}: '{key}' (value, master, m, v, rv, wn, gg, q) differs from 981347f");
+            }
+            _output.WriteLine($"{name}: {e.Losses.Count} steps, {e.Tensors.Count} weights and their state bit-identical");
+        }
+    }
 }

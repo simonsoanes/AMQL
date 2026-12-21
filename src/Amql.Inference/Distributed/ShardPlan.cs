@@ -194,6 +194,14 @@ public sealed class ShardPlan
         Fingerprint = ComputeFingerprint();
     }
 
+    /// <summary>
+    /// The plan of a data-parallel training run (docs/training.md, "Data-parallel"): every node holds the whole model,
+    /// so nothing is assigned; it names the nodes, their capacity weights and <paramref name="tag"/> (what the run
+    /// agreed, hashed by the caller), under a format no tensor-parallel plan has, so the two never share a fingerprint.
+    /// </summary>
+    public static ShardPlan Replicas(IReadOnlyList<long> capacities, string tag) =>
+        new([.. capacities], [.. capacities], 0, [], [], [], new ShardOptions { KvFormat = "replica-" + tag, PlannedContext = 0 });
+
     /// <summary>Bytes of the drafter among the coordinator's fixed pieces (0: none planned for).</summary>
     public long DrafterBytes { get; }
 

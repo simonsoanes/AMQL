@@ -3565,7 +3565,7 @@ internal static partial class Program
                               [--data <more> …: several files, trained in that order each epoch] [--data-mix: shuffle them together]
                               [--eval <jsonl>] [--lr 1e-5] [--min-lr 1e-6] [--warmup 10] [--schedule cosine|linear|constant]
                               [--batch 1] [--accumulate 1] [--seq-len 512] [--weight-decay 0] [--clip 1] [--seed 1234]
-                              [--optimizer adamw|sven|soap-muon|rowan] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
+                              [--optimizer adamw|sven|soap-muon|rowan|sgd] [--sven-rank 0] [--sven-rtol 1e-3] [--sven-kappa 2]
                               (sven: each micro-batch is a condition, so use --accumulate N; lr defaults to 0.1, min-lr to lr/10;
                               --clip is not applied; one node only, not with --teacher)
                               [--soap-frequency 10] [--soap-ns-steps 5] [--soap-no-sqrt] [--soap-max-dim 10000]
@@ -3593,6 +3593,13 @@ internal static partial class Program
                               (the finished weights: by default baked into <container-dir> itself, the weights they
                               replace kept in the run folder; --bake writes a copy with them; --patch-only keeps the
                               patch alone)
+                              [--dp host:port[,…] | --dp-local <device|cpu>[,…]] [--dp-key K] [--dp-capacity w0,w1,…]
+                              [--dp-sync step|every:K] [--dp-outer avg|nesterov] [--dp-outer-lr 0.7] [--dp-outer-momentum 0.9]
+                              [--dp-wire f32|bf16] [--dp-data head|local --dp-shard <file> …] [--dp-plan]
+                              (data-parallel: each worker (a tp-worker) holds a whole replica; each step's sequences are split by
+                              --dp-capacity (the head first); step: the head sums the gradients and steps (as one node would);
+                              every:K: local SGD, each replica K steps with its own optimiser, the head moves the base by the
+                              mean delta; not with --tp, --teacher or --patch; Sven only with every:K; docs/training.md)
               amql-cli train <student-container> --teacher <teacher-container> --data <prompts.jsonl> --out <run-dir> (--steps N | --epochs N)
                               [--samples 4] [--max-new 256] [--sync-every 1] [--eval <prompts.jsonl>] and the options above
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher
