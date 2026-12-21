@@ -90,8 +90,9 @@ internal static partial class Program
             throw new CliException("convert cannot be combined with a width cut (widthPercent)");
         // Conversion: trained per layer (cached across trials) when searching; rebuilt from the report's saved mixer
         // weights when replaying.
+        string SavedWeights() => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(OptionValue(args, "--from-report")!))!, saved!.Conversion!.Weights!);
         using var converter = saved?.Conversion is { Weights: { } weightsFile } conversion
-            ? ReplayConverter(source, Path.Combine(Path.GetDirectoryName(Path.GetFullPath(OptionValue(args, "--from-report")!))!, weightsFile), conversion)
+            ? ReplayConverter(source, SavedWeights(), conversion)
             : saved == null && suite.Convert != null ? new MixerConverter(source, suite.Convert, Console.WriteLine) : null;
         string SourceFor(StackReduction plan) => plan.Convert is { Length: > 0 } layers
             ? converter?.SourceFor(layers) ?? throw new CliException("The plan converts layers but no conversion is available")
@@ -166,6 +167,10 @@ internal static partial class Program
         var best = saved?.Best ?? Optimiser.Search(suite, rows, Generate, judge == null && classifier == null ? null : Judge, trial =>
         {
             trials.Add(trial);
+            // A converted set whose trial lost is deleted unless an accepted trial uses it (the scratch copy is a whole container).
+            if (!trial.Accepted && trial.Plan.Convert is { Length: > 0 } lost &&
+                !trials.Any(t => t.Accepted && t.Plan.Convert?.SequenceEqual(lost) == true))
+                converter?.Release(lost);
             Console.WriteLine($"{trial.Stage}: {rows.Count - trial.Plan.Drop.Length} layers, width cut {trial.WidthPercent}%, " +
                 (trial.Plan.Convert is { Length: > 0 } cv ? $"{cv.Length} converted, " : "") +
                 $"{trial.Suitable}/{suite.Cases.Length}, {trial.Failure ?? "accepted"} ({trial.Milliseconds} ms)" +
@@ -173,7 +178,7 @@ internal static partial class Program
                     (m.KvBytes > 0 ? $", {m.KvBytes:N0} KV and state bytes" : "") : ""));
         }, () => metrics, converter == null ? null : candidates =>
         {
-            ranking = converter.Rank(candidates.Where(converter.Eligible.Contains).ToArray());
+            ranking = converter.Rank(candidates.ToArray());
             Console.WriteLine(ranking.Length == 0 ? "convert: no eligible layer (protected or a different head layout)"
                 : $"convert: layers ranked by transfer residual: {string.Join(", ", ranking)}");
             return ranking;
@@ -183,6 +188,15 @@ internal static partial class Program
             (best.Plan.Convert is { Length: > 0 } converts ? $", {converts.Length} converted to gated delta" : ""));
         Console.WriteLine(JsonSerializer.Serialize(best.Plan, json));
         ConversionReport? converted = saved?.Conversion;
+        if (saved?.Conversion is { Weights: not null } replayed && report != null)
+        {
+            // A report written by a replay carries its own copy of the weights, so it replays in turn.
+            string weightsPath = WeightsBeside(report);
+            File.Copy(SavedWeights(), weightsPath);
+            string sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(weightsPath)));
+            if (sha != replayed.WeightsSha256) throw new CliException($"{weightsPath} changed while it was copied");
+            converted = replayed with { Weights = Path.GetFileName(weightsPath), WeightsSha256 = sha };
+        }
         if (saved == null && converter != null)
         {
             int[] selectedLayers = best.Plan.Convert ?? [];
@@ -190,12 +204,11 @@ internal static partial class Program
             if (report != null && selectedLayers.Length > 0)
             {
                 // The trained mixers beside the report: replay rebuilds the conversion from them, not from training.
-                weights = Path.GetFileNameWithoutExtension(report) + ".mixers.safetensors";
-                string weightsPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(report))!, weights);
-                if (Path.Exists(weightsPath)) throw new CliException($"{weightsPath} already exists");
+                string weightsPath = WeightsBeside(report);
+                weights = Path.GetFileName(weightsPath);
                 sha = converter.SaveWeights(selectedLayers, weightsPath);
             }
-            converted = converter.Report(selectedLayers, ranking, weights, sha);
+            converted = converter.Report(best.Plan, ranking, weights, sha);
             Console.WriteLine($"Converted {selectedLayers.Length} layers [{string.Join(", ", selectedLayers)}]: KV cache " +
                 $"{converted.KvBytesPerSequenceBefore:N0} → {converted.KvBytesPerSequenceAfter:N0} bytes per sequence at {converted.Context:N0} tokens " +
                 $"(+{converted.StateBytesPerSequence:N0} bytes of fixed state); transfer training {converted.TrainedTokens:N0} tokens, " +
@@ -226,9 +239,18 @@ internal static partial class Program
         return 0;
     }
 
+    /// <summary>The trained-mixer file beside a report: <c>&lt;report&gt;.mixers.safetensors</c>, never overwritten.</summary>
+    private static string WeightsBeside(string report)
+    {
+        string path = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(report))!, Path.GetFileNameWithoutExtension(report) + ".mixers.safetensors");
+        if (Path.Exists(path)) throw new CliException($"{path} already exists");
+        return path;
+    }
+
     private static MixerConverter ReplayConverter(string source, string weights, ConversionReport conversion)
     {
         if (conversion.WeightsSha256 == null) throw new CliException("The report's conversion records no weights hash");
+        if (!File.Exists(weights)) throw new CliException($"The report's trained mixer weights '{weights}' are missing");
         var (mixers, geometry) = MixerConversion.Load(weights, conversion.WeightsSha256);
         if (!mixers.Select(m => m.Layer).Order().SequenceEqual(conversion.Selected.Order()))
             throw new CliException("The saved mixer weights do not match the report's converted layers");

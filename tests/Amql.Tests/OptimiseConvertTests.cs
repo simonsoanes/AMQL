@@ -45,6 +45,35 @@ public class OptimiseConvertTests
     }
 
     [Fact]
+    public void Search_offers_no_mixer_donor_and_ranks_nothing_without_budget()
+    {
+        // Layer 0 is linear; the mixer stage gives it softmax layer 1's mixer, so neither may convert.
+        var rows = SyntheticModel.BuildSpec(new Dims(Layers: 4, LinearLayer0: true)).SystemGraph.Components
+            .First(c => c.Role == ComponentRole.PrimaryText).Attention!;
+        var offered = new List<int[]>();
+        var history = new List<Trial>();
+        var suite = new OptimisationSuite([new("one")], MinLayers: 4, Mixer: LayerOperators.Softmax,
+            Convert: new ConvertSettings(Calibration: "unused"));
+        var best = Optimiser.Search(suite, rows, (_, _) => ["same"], (_, _, _) => false, history.Add, null, candidates =>
+        {
+            offered.Add(candidates.ToArray());
+            return [];
+        });
+        Assert.Equal(1, best.Plan.Mixers[0]);
+        Assert.Equal([2, 3], Assert.Single(offered));
+
+        // The depth stage spends the only trial: the conversion ranking (which trains every candidate) never runs.
+        offered.Clear();
+        Optimiser.Search(new OptimisationSuite([new("one")], MinLayers: 3, MaxTrials: 1, Convert: new ConvertSettings(Calibration: "unused")),
+            Rows(4), (_, _) => ["same"], (_, _, _) => false, _ => { }, null, candidates =>
+            {
+                offered.Add(candidates.ToArray());
+                return [];
+            });
+        Assert.Empty(offered);
+    }
+
+    [Fact]
     public void Convert_off_writes_no_new_keys()
     {
         var plan = Optimiser.Empty with { Drop = [3] };
@@ -74,8 +103,10 @@ public class OptimiseConvertTests
             margin = 0.9,
             minLayers = 4,
             goal = "memory",
-            convert = new { calibration = "calibration.txt", stepsPerLayer = 20, tokens = 1024, seqLen = 32, protectFirst = 1, protectLast = 1 },
+            convert = new { calibration = "calibration.txt", stepsPerLayer = 20, tokens = 1024, seqLen = 32, protectFirst = 1, protectLast = 1,
+                allowManagedOnly = true, scratch = Path.Combine(dir.Path, "scratch") },
         }));
+        Directory.CreateDirectory(Path.Combine(dir.Path, "scratch"));
         string report = Path.Combine(dir.Path, "report.json");
         string output = Path.Combine(dir.Path, "compact");
         var hashes = Directory.GetFiles(source, "*", SearchOption.AllDirectories)
@@ -95,14 +126,34 @@ public class OptimiseConvertTests
         Assert.NotEmpty(selected);
         Assert.True(conversion["kvBytesPerSequenceAfter"]!.GetValue<long>() < conversion["kvBytesPerSequenceBefore"]!.GetValue<long>());
         Assert.True(File.Exists(Path.Combine(dir.Path, conversion["weights"]!.GetValue<string>())));
+        // The scratch containers are gone once the search ends.
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(dir.Path, "scratch")));
+        // No drops or windows here: the KV after conversion is the KV before less what the converted layers held.
+        long saved = conversion["layers"]!.AsArray().Where(l => selected.Contains(l!["layer"]!.GetValue<int>()))
+            .Sum(l => l!["kvBytesSaved"]!.GetValue<long>());
+        Assert.Equal(conversion["kvBytesPerSequenceBefore"]!.GetValue<long>() - saved, conversion["kvBytesPerSequenceAfter"]!.GetValue<long>());
 
-        Assert.Equal(0, Optimiser.Run([source, "--from-report", report, "--out", output]));
+        // Replaying writes a report that carries its own copy of the weights, so it replays in turn.
+        string report2 = Path.Combine(dir.Path, "report2.json");
+        Assert.Equal(0, Optimiser.Run([source, "--from-report", report, "--out", output, "--report", report2]));
+        var second = JsonNode.Parse(File.ReadAllText(report2))!["conversion"]!;
+        Assert.Equal("report2.mixers.safetensors", second["weights"]!.GetValue<string>());
+        Assert.Equal(conversion["weightsSha256"]!.GetValue<string>(), second["weightsSha256"]!.GetValue<string>());
+        Assert.Equal(0, Optimiser.Run([source, "--from-report", report2, "--out", Path.Combine(dir.Path, "compact2")]));
         using (var compact = Vindex3Container.Open(output))
         {
             Assert.True(compact.VerifyIntegrity().Ok);
             var rows = compact.Graph!.Components.First(c => c.Role == ComponentRole.PrimaryText).Attention!;
             foreach (int l in selected) Assert.Equal(LayerOperators.LinearAttention, rows[l].Operator);
+            Assert.Equal(selected, compact.Index.Extra!["convert"].GetProperty("layers").EnumerateArray().Select(e => e.GetInt32()));
         }
+        foreach (var f in Directory.GetFiles(output, "*", SearchOption.AllDirectories))
+            Assert.Equal(File.ReadAllBytes(f), File.ReadAllBytes(Path.Combine(dir.Path, "compact2", Path.GetRelativePath(output, f))));
+
+        // A missing weights file is a clear refusal.
+        File.Delete(Path.Combine(dir.Path, "report2.mixers.safetensors"));
+        Assert.Contains("missing", Cli(() =>
+            Optimiser.Run([source, "--from-report", report2, "--out", Path.Combine(dir.Path, "compact3")])).Message);
         foreach (var (file, hash) in hashes)
             Assert.Equal(hash, System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)));
 
@@ -126,6 +177,42 @@ public class OptimiseConvertTests
         Assert.Contains("width", e.Message);
         e = Assert.ThrowsAny<Exception>(() => Optimiser.Run([source, "--suite", suite, "--convert-steps", "3"]));
         Assert.Contains("--convert", e.Message);
+
+        // Head dim 16 converts into a layout the GPU engine cannot run: refused unless asked for, leaving no scratch.
+        string scratch = Path.Combine(dir.Path, "scratch");
+        Directory.CreateDirectory(scratch);
+        string output = Path.Combine(dir.Path, "out");
+        e = Cli(() => Optimiser.ConvertMixer([source, "--layers", "1", "--calibration", calibration,
+            "--out", output, "--scratch", scratch]));
+        Assert.Contains("GPU engine cannot run", e.Message);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+        Assert.False(Path.Exists(output));
+
+        // --out inside the source, and an existing --weights file without --force.
+        e = Cli(() => Optimiser.ConvertMixer([source, "--layers", "1", "--calibration", calibration,
+            "--out", Path.Combine(source, "converted"), "--allow-cpu-only"]));
+        Assert.Contains("outside the source", e.Message);
+        string weights = Path.Combine(dir.Path, "w.safetensors");
+        File.WriteAllText(weights, "keep");
+        e = Cli(() => Optimiser.ConvertMixer([source, "--layers", "1", "--calibration", calibration,
+            "--out", output, "--weights", weights, "--allow-cpu-only"]));
+        Assert.Contains("--force", e.Message);
+        Assert.Equal("keep", File.ReadAllText(weights));
+
+        // A quantised stack (FP8 projections with scale companions) is refused.
+        string quantised = MixerConversionTests.Encode(dir, "qwen4_exp-nvfp4-tiny", "quantised");
+        e = Cli(() => Optimiser.ConvertMixer([quantised, "--layers", "2", "--calibration", calibration,
+            "--out", Path.Combine(dir.Path, "q-out"), "--allow-cpu-only", "--scratch", scratch]));
+        Assert.Contains("quantised", e.Message);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+    }
+
+    /// <summary>The CLI's own refusal (a CliException, not a crash).</summary>
+    private static Exception Cli(Func<int> run)
+    {
+        var e = Assert.ThrowsAny<Exception>(() => run());
+        Assert.Equal("CliException", e.GetType().Name);
+        return e;
     }
 
     /// <summary>Teacher-forced agreement with the original on held-out text: the fraction of positions whose top token
@@ -162,7 +249,7 @@ public class OptimiseConvertTests
         {
             string output = Path.Combine(dir.Path, name);
             Assert.Equal(0, Optimiser.ConvertMixer([source, "--layers", "1,2", "--calibration", calibration, "--out", output,
-                "--tokens", "2048", "--seq-len", "32", .. extra]));
+                "--tokens", "2048", "--seq-len", "32", "--allow-cpu-only", .. extra]));
             MixerConversionTests.WriteCharTokenizer(output);
             var f = Fidelity(source, output, heldOut);
             _output.WriteLine($"{name}: top-1 agreement {f.Item1:P1}, KL {f.Item2:F4}");
@@ -172,6 +259,8 @@ public class OptimiseConvertTests
         var transfer = Run("transfer", "--steps", "200", "--lr", "3e-3");
         var distilled = Run("distilled", "--steps", "200", "--lr", "3e-3", "--distill", "40", "--distill-lr", "1e-3");
         Assert.True(transfer.Item2 < init.Item2, $"transfer KL {transfer.Item2} vs init {init.Item2}");
-        Assert.True(double.IsFinite(distilled.Item2));
+        // Distillation trains on the converted model's own samples; on held-out text, teacher-forced, it must still
+        // bring the next-token distributions closer to the original's than transfer alone.
+        Assert.True(distilled.Item2 < transfer.Item2, $"distilled KL {distilled.Item2} vs transfer {transfer.Item2}");
     }
 }

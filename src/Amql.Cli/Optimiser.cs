@@ -137,10 +137,12 @@ public static class Optimiser
         {
             // Convert softmax layers to trained gated-delta layers, easiest first (the ranking trains each candidate's
             // transfer once); the binary search chooses how many.
+            // A layer given another's mixer, or whose mixer another layer takes, keeps its attention.
             var anchor = best.Plan;
             var candidates = order.Except(anchor.Drop).Where(i => !anchor.Mixers.ContainsKey(i) &&
-                rows[i].Operator == LayerOperators.Softmax).Order().ToArray();
-            var ranked = candidates.Length == 0 ? [] : rankConversions!(candidates);
+                !anchor.Mixers.ContainsValue(i) && rows[i].Operator == LayerOperators.Softmax).Order().ToArray();
+            // Ranking trains every candidate: not when no trial is left to use it.
+            var ranked = candidates.Length == 0 || budget <= 0 ? [] : rankConversions!(candidates);
             if (ranked.Except(candidates).Any()) throw new InvalidOperationException("The conversion ranking named a layer it was not offered");
             Chop("convert", ranked.Length, n => anchor with { Convert = ranked.Take(n).Order().ToArray() });
         }
