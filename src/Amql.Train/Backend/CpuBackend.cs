@@ -1051,6 +1051,8 @@ public sealed partial class CpuBackend : IBackend
         });
     }
 
+    public int DeltaValueMultiple => 1;
+
     public void DeltaForward(DeltaShape s, Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor o, Tensor checkpoints)
     {
         var qs = H(q);

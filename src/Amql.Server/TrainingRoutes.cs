@@ -23,6 +23,9 @@ namespace Amql.Server;
 /// </summary>
 internal static partial class TrainingRoutes
 {
+    /// <summary>The most calibration text an optimise request may carry (a conversion reads at most its token budget).</summary>
+    internal const int MaxCalibrationChars = 16 << 20;
+
     /// <summary>The options a client may pass through; everything naming a path is the server's to choose.</summary>
     internal static readonly HashSet<string> AllowedOptions = new(StringComparer.Ordinal)
     {
@@ -86,8 +89,30 @@ internal static partial class TrainingRoutes
                 args.AddRange(["--decision", Path.GetFullPath(ContainerPath(settings, decision))]);
             if (previous != null || body.TryGetProperty("export", out var export) && export.ValueKind == JsonValueKind.True)
                 args.AddRange(["--out", Path.Combine(dir, "export")]);
+            // Conversion (suite key convert) trains on calibration text the request carries; the suite may not name a
+            // server path for it.
+            var suiteText = hasSuite ? suite.GetRawText() : null;
+            string? calibration = Text(body, "calibration");
+            if (hasSuite && suite.TryGetProperty("convert", out var convert) && convert.ValueKind != JsonValueKind.Null)
+            {
+                // Paths on the server are never taken from the request, in any spelling the CLI's reader accepts.
+                if (convert.ValueKind != JsonValueKind.Object || convert.EnumerateObject().Any(p =>
+                        p.Name.Equals("calibration", StringComparison.OrdinalIgnoreCase) || p.Name.Equals("scratch", StringComparison.OrdinalIgnoreCase)))
+                    throw new ApiException(400, "convert is an object without calibration or scratch paths; send the text as calibration", code: "invalid_argument");
+                if (string.IsNullOrWhiteSpace(calibration))
+                    throw new ApiException(400, "convert needs calibration text", code: "invalid_argument");
+                if (calibration.Length > MaxCalibrationChars)
+                    throw new ApiException(400, $"calibration text is limited to {MaxCalibrationChars:N0} characters", code: "invalid_argument");
+                var node = JsonNode.Parse(suiteText!)!.AsObject();
+                node["convert"]!["calibration"] = Path.Combine(dir, "calibration.txt");
+                suiteText = node.ToJsonString();
+            }
+            else if (calibration != null)
+                throw new ApiException(400, "calibration is only read with a convert suite", code: "invalid_argument");
             Directory.CreateDirectory(dir);
-            if (hasSuite) await File.WriteAllTextAsync(cases, suite.GetRawText(), ctx.RequestAborted);
+            if (calibration != null && suiteText != null)
+                await File.WriteAllTextAsync(Path.Combine(dir, "calibration.txt"), calibration, ctx.RequestAborted);
+            if (hasSuite) await File.WriteAllTextAsync(cases, suiteText, ctx.RequestAborted);
             trainer.Start(name, dir, container, args, null, null);
             return Results.Accepted($"/amql/training/runs/{name}", new { name });
         });

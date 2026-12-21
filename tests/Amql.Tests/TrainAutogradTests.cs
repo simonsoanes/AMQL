@@ -188,6 +188,18 @@ public partial class TrainAutogradTests
             4 => (float)(0.2 + rng.NextDouble() * 0.6),
             _ => (float)(rng.NextDouble() * 2 - 1),
         });
+        // A value head dim below the device kernel's 32 columns (small models): 2 heads, K 4, V 8.
+        yield return new Case("delta-v8", new[] { (14, 8), (14, 8), (14, 16), (14, 2), (14, 2) }, (t, v) =>
+        {
+            var q = Ops.L2Norm(t, v[0], 4, 1e-6);
+            var k = Ops.L2Norm(t, v[1], 4, 1e-6);
+            return Ops.Delta(t, q, k, v[2], v[3], v[4], new DeltaShape(2, 7, 2, 4, 8, 0.5f, 3));
+        }, Draw: (input, _, rng) => input switch
+        {
+            3 => (float)(-rng.NextDouble() * 0.5),
+            4 => (float)(0.2 + rng.NextDouble() * 0.6),
+            _ => (float)(rng.NextDouble() * 2 - 1),
+        });
         foreach (var c in ExtraCases())
         {
             yield return c;

@@ -810,8 +810,7 @@ public sealed partial class GpuEngine : IDisposable
             }
             else if (layer.LinearAttention is { } lin)
             {
-                if (lin.HeadKDim is not (64 or 128) || lin.HeadVDim % 32 != 0 || lin.HeadVDim > 256 ||
-                    lin.NumVHeads % lin.NumKHeads != 0 || lin.ConvKernel is < 1 or > 9)
+                if (LinearGeometryRefusal(lin.NumKHeads, lin.HeadKDim, lin.NumVHeads, lin.HeadVDim, lin.ConvKernel) is not null)
                 {
                     return "linear-attention geometry";
                 }
@@ -825,6 +824,17 @@ public sealed partial class GpuEngine : IDisposable
                 return "gated ReLU";
             }
         }
+        return null;
+    }
+
+    /// <summary>Why the engine's gated-delta kernels cannot take this layout, or null: key heads of 64 or 128, value
+    /// heads a multiple of 32 up to 256, value heads a multiple of key heads, a conv of 1 to 9 taps.</summary>
+    public static string? LinearGeometryRefusal(int keyHeads, int keyHeadDim, int valueHeads, int valueHeadDim, int convKernel)
+    {
+        if (keyHeadDim is not (64 or 128)) return $"key head dim {keyHeadDim} (the engine takes 64 or 128)";
+        if (valueHeadDim % 32 != 0 || valueHeadDim > 256) return $"value head dim {valueHeadDim} (the engine takes a multiple of 32 up to 256)";
+        if (keyHeads < 1 || valueHeads % keyHeads != 0) return $"{valueHeads} value heads over {keyHeads} key heads";
+        if (convKernel is < 1 or > 9) return $"a {convKernel}-tap conv (the engine takes 1 to 9)";
         return null;
     }
 
