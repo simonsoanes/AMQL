@@ -320,6 +320,7 @@ internal static partial class Program
                 "lora-train" => LoraTrain(args[1..]),
                 "dynamic-adapters" => DynamicAdaptersCommand(args[1..]),
                 "train" => Train(args[1..]),
+                "persona" => PersonaCommand(args[1..]),
                 "classify" when IsClassifyDataCommand(args) => ClassifyData(args[1..]),
                 "tokenizer" => TokenizerCommand(args[1..]),
                 "tool-trace" => ToolTrace(args[1..]),
@@ -3395,6 +3396,15 @@ internal static partial class Program
                               how well the model uses a context of each length: facts recalled from all
                               of it, quoting passages, read and decode speed; --plain: perplexity (with the
                               global --max-context / --rope-extend, lengths past the trained one)
+              amql-cli persona extract <container> --spec <file.persona.json> [--trait <name>]
+                              [--heldout 0.25] [--seed 0] [--min-auc 0.8] [--max-tokens 96] [--think]
+                              each trait's vector at every tap (builtin, roles, examples, import,
+                              compose sources), the mean over reply rows; writes the spec's vectors
+                              file and extract-report.json; exits 1 for a trait with no usable
+                              direction, or when the whole persona is refused (rule 4)
+              amql-cli persona check --spec <file.persona.json> [--vectors <file>]
+                              the spec's rules (docs/persona-vectors.md section 3); rule 4 too when
+                              its vectors exist; no override
               amql-cli classify <classifier-container>
                               (--premise "…" --hypothesis "…" | --text "premise|hypothesis"
                                | --input "text" | --jsonl <path | ->)
