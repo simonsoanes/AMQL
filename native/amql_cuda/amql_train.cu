@@ -1734,3 +1734,281 @@ AMQT_EXPORT int amqt_rowan_step(int rows, int cols, float* p, const float* g, fl
     k_rowan_step<<<rows, 256, shared>>>(cols, p, g, m, rowV, rowW2, lr, b1, b2, bc1, bc2, eps, trust, floor, decay);
     return Status();
 }
+
+// ══ Native NVFP4 training (IBackend.Nvfp4.cs) ════════════════════════════════
+// Weights held as their FP4 codes (two to a byte, even element low), E4M3 block
+// scales of 16 and a f32 global; residuals and compact optimiser moments packed
+// beside them. Bit for bit Nvfp4Codec (src/Amql.Train/Backend/Nvfp4Codec.cs):
+// every product and sum is a single rounded operation (__fmul_rn and friends),
+// so nothing is contracted into a fused multiply-add.
+
+__constant__ float c_fp4_grid[8] = { 0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f };
+
+__device__ __forceinline__ float nv_e4m3(unsigned int b) {
+    int e = (b >> 3) & 0xF, m = b & 7;
+    float v;
+    if (e == 0) v = __fmul_rn((float)m, 1.f / 512.f);
+    else if (e == 0xF && m == 7) v = __int_as_float(0x7FC00000);
+    else v = __int_as_float(((e - 7 + 127) << 23) | (m << 20));
+    return (b & 0x80) ? -v : v;
+}
+
+__device__ __forceinline__ unsigned int nv_e4m3_encode(float x) {
+    unsigned int bits = __float_as_uint(x);
+    unsigned int sign = (bits >> 24) & 0x80;
+    float a = fabsf(x);
+    if (!(a > 0.f)) return isnan(x) ? 0u : sign;
+    if (a >= 448.f) return sign | 0x7E;
+    if (a < 1.f / 64.f) {
+        float q = __fmul_rn(a, 512.f);
+        int m = (int)q;
+        float frac = __fsub_rn(q, (float)m);
+        if (frac > 0.5f || (frac == 0.5f && (m & 1) == 1)) m++;
+        return sign | (unsigned int)m;
+    }
+    unsigned int ab = __float_as_uint(a);
+    int exp = (int)(ab >> 23) - 127;
+    unsigned int mant = ab & 0x7FFFFF;
+    unsigned int keep = mant >> 20, rest = mant & 0xFFFFF;
+    if (rest > 0x80000 || (rest == 0x80000 && (keep & 1) == 1)) keep++;
+    int field = exp + 7;
+    if (keep == 8) { keep = 0; field++; }
+    if (field > 15 || (field == 15 && keep == 7)) return sign | 0x7E;
+    return sign | ((unsigned int)field << 3) | keep;
+}
+
+__device__ __forceinline__ float nv_bf16(unsigned short h) { return __uint_as_float(((unsigned int)h) << 16); }
+
+__device__ __forceinline__ unsigned short nv_bf16_encode(float x) {
+    unsigned int bits = __float_as_uint(x);
+    if (isnan(x)) return (unsigned short)((bits >> 16) | 0x40);
+    return (unsigned short)((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ unsigned long long nv_mix(unsigned long long z) {
+    z ^= z >> 30; z *= 0xBF58476D1CE4E5B9ULL;
+    z ^= z >> 27; z *= 0x94D049BB133111EBULL;
+    z ^= z >> 31; return z;
+}
+
+__device__ __forceinline__ float nv_uniform(unsigned long long key, i64 element) {
+    return __fmul_rn((float)(nv_mix(key + (unsigned long long)(element + 1) * 0x9E3779B97F4A7C15ULL) >> 40), 1.f / 16777216.f);
+}
+
+__device__ __forceinline__ float nv_code(int code, float scale, float global) {
+    float v = __fmul_rn(__fmul_rn(c_fp4_grid[code & 7], scale), global);
+    return (code & 8) ? -v : v;
+}
+
+__device__ __forceinline__ int nv_nibble(const uint8_t* codes, i64 j) {
+    uint8_t b = codes[j >> 1];
+    return (j & 1) ? (b >> 4) : (b & 0xF);
+}
+
+__device__ __forceinline__ float nv_residual(const uint8_t* res, int kind, i64 j) {
+    if (kind == 1) return __fmul_rn(nv_e4m3(res[j]), 1.f / 128.f);
+    if (kind == 2) return nv_bf16((unsigned short)(res[2 * j] | (res[2 * j + 1] << 8)));
+    return 0.f;
+}
+
+__global__ void k_nvfp4_decode(i64 n, const uint8_t* codes, const uint8_t* scales, float global, i64 first,
+                               const uint8_t* res, int kind, float* y) {
+    GRID_STRIDE(i, n) {
+        i64 j = first + i;
+        float scale = nv_e4m3(scales[j / 16]);
+        float v = nv_code(nv_nibble(codes, j), scale, global);
+        if (kind != 0) v = __fadd_rn(v, __fmul_rn(nv_residual(res, kind, j), __fmul_rn(scale, global)));
+        y[i] = v;
+    }
+}
+
+AMQT_EXPORT int amqt_nvfp4_decode(i64 n, const void* codes, const void* scales, float global, i64 first, const void* res, int kind, float* y) {
+    AMQL_BIND_DEVICE();
+    if (n <= 0) return 0;
+    k_nvfp4_decode<<<Blocks(n), 256>>>(n, (const uint8_t*)codes, (const uint8_t*)scales, global, first,
+                                       (const uint8_t*)res, res ? kind : 0, y);
+    return Status();
+}
+
+// One element: its new code, the residual in steps, and whether it saturated (Nvfp4Codec.EncodeElement).
+__device__ __forceinline__ int nv_encode_element(float x, int old, float scale, float global, int nearest, float u,
+                                                 float* resid, int* saturated) {
+    *saturated = 0;
+    float step = __fmul_rn(scale, global);
+    if (!(step > 0.f)) { *resid = 0.f; return old; }
+    float a = fabsf(x);
+    int negative = (__float_as_uint(x) >> 31) != 0;
+    int k;
+    float top = __fmul_rn(__fmul_rn(c_fp4_grid[7], scale), global);
+    if (!(a < top)) { k = 7; *saturated = a > top; }
+    else {
+        k = 0;
+        while (k < 6 && __fmul_rn(__fmul_rn(c_fp4_grid[k + 1], scale), global) <= a) k++;
+        float lo = __fmul_rn(__fmul_rn(c_fp4_grid[k], scale), global);
+        float hi = __fmul_rn(__fmul_rn(c_fp4_grid[k + 1], scale), global);
+        int up = nearest ? (__fsub_rn(a, lo) > __fsub_rn(hi, a)) : (u < __fdiv_rn(__fsub_rn(a, lo), __fsub_rn(hi, lo)));
+        if (up) k++;
+    }
+    int code = k == 0 ? (old & 8) : (k | (negative ? 8 : 0));
+    if (*saturated || isnan(x)) *resid = 0.f;
+    else *resid = __fdiv_rn(__fsub_rn(x, nv_code(code, scale, global)), step);
+    return code;
+}
+
+// A thread a pair of elements (one byte of codes); counts per block, then one atomic each.
+__global__ void k_nvfp4_encode(i64 pairs, const float* w, uint8_t* codes, const uint8_t* scales, float global, i64 first,
+                               uint8_t* res, int kind, int nearest, unsigned long long key, i64 elementBase,
+                               unsigned long long* stats) {
+    __shared__ unsigned long long sChanged, sSaturated;
+    if (threadIdx.x == 0) { sChanged = 0; sSaturated = 0; }
+    __syncthreads();
+    unsigned long long changed = 0, saturated = 0;
+    GRID_STRIDE(pair, pairs) {
+        i64 j0 = first + 2 * pair;
+        uint8_t byte = codes[j0 >> 1];
+        uint8_t out = byte;
+        for (int h = 0; h < 2; h++) {
+            i64 i = 2 * pair + h, j = j0 + h;
+            float scale = nv_e4m3(scales[j / 16]);
+            int old = h ? (byte >> 4) : (byte & 0xF);
+            float u = nearest ? 0.f : nv_uniform(key, elementBase + i);
+            float r; int sat;
+            int code = nv_encode_element(w[i], old, scale, global, nearest, u, &r, &sat);
+            out = h ? (uint8_t)((out & 0x0F) | (code << 4)) : (uint8_t)((out & 0xF0) | code);
+            changed += code != old; saturated += sat;
+            if (kind == 1) res[j] = (uint8_t)nv_e4m3_encode(__fmul_rn(r, 128.f));
+            else if (kind == 2) { unsigned short b = nv_bf16_encode(r); res[2 * j] = (uint8_t)b; res[2 * j + 1] = (uint8_t)(b >> 8); }
+        }
+        codes[j0 >> 1] = out;
+    }
+    if (changed) atomicAdd(&sChanged, changed);
+    if (saturated) atomicAdd(&sSaturated, saturated);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (sChanged) atomicAdd(&stats[0], sChanged);
+        if (sSaturated) atomicAdd(&stats[1], sSaturated);
+    }
+}
+
+AMQT_EXPORT int amqt_nvfp4_encode(i64 n, const float* w, void* codes, const void* scales, float global, i64 first, void* res,
+                                  int kind, int nearest, unsigned long long key, i64 elementBase, void* stats) {
+    AMQL_BIND_DEVICE();
+    if ((first & 1) || (n & 1)) return -1000;
+    if (n <= 0) return 0;
+    i64 pairs = n / 2;
+    k_nvfp4_encode<<<Blocks(pairs), 256>>>(pairs, w, (uint8_t*)codes, (const uint8_t*)scales, global, first,
+                                           (uint8_t*)res, res ? kind : 0, nearest, key, elementBase, (unsigned long long*)stats);
+    return Status();
+}
+
+// AdamW's arithmetic on one element (k_adamw's formula, with no contraction).
+__device__ __forceinline__ void nv_adamw(float* p, float g, float* m, float* v, float lr, float b1, float b2, float eps, float wd,
+                                         float bc1, float bc2) {
+    float mi = __fadd_rn(__fmul_rn(b1, *m), __fmul_rn(__fsub_rn(1.f, b1), g));
+    float vi = __fadd_rn(__fmul_rn(b2, *v), __fmul_rn(__fmul_rn(__fsub_rn(1.f, b2), g), g));
+    *m = mi; *v = vi;
+    float mh = __fdiv_rn(mi, bc1), vh = __fdiv_rn(vi, bc2);
+    float pi = *p;
+    *p = __fsub_rn(pi, __fmul_rn(lr, __fadd_rn(__fdiv_rn(mh, __fadd_rn(__fsqrt_rn(vh), eps)), __fmul_rn(wd, pi))));
+}
+
+__global__ void k_adamw_bf16(i64 n, float* p, const float* g, unsigned short* m, unsigned short* v, float lr, float b1, float b2,
+                             float eps, float wd, float bc1, float bc2) {
+    GRID_STRIDE(i, n) {
+        float mi = nv_bf16(m[i]), vi = nv_bf16(v[i]);
+        nv_adamw(&p[i], g[i], &mi, &vi, lr, b1, b2, eps, wd, bc1, bc2);
+        m[i] = nv_bf16_encode(mi); v[i] = nv_bf16_encode(vi);
+    }
+}
+
+// Nearest entry of a sorted 256-entry map, ties to the lower index (Nvfp4Codec.Nearest).
+__device__ __forceinline__ int nv_nearest(const float* map, float x) {
+    if (!(x > map[0])) return 0;
+    if (x >= map[255]) return 255;
+    int lo = 0, hi = 255;
+    while (lo < hi) { int mid = (lo + hi) >> 1; if (map[mid] < x) lo = mid + 1; else hi = mid; }
+    return __fsub_rn(x, map[lo - 1]) <= __fsub_rn(map[lo], x) ? lo - 1 : lo;
+}
+
+__device__ __forceinline__ float block_max256(float v, float* shared) {
+    shared[threadIdx.x] = v;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) shared[threadIdx.x] = fmaxf(shared[threadIdx.x], shared[threadIdx.x + s]);
+        __syncthreads();
+    }
+    float r = shared[0];
+    __syncthreads();
+    return r;
+}
+
+// A block of 256 threads a quantisation block of 256 elements.
+__global__ void k_adamw_8bit(i64 n, float* p, const float* g, uint8_t* mq, uint8_t* vq, float* absM, float* absV, const float* maps,
+                             float lr, float b1, float b2, float eps, float wd, float bc1, float bc2) {
+    __shared__ float smap[512];
+    __shared__ float red[256];
+    for (int t = threadIdx.x; t < 512; t += blockDim.x) smap[t] = maps[t];
+    __syncthreads();
+    i64 blk = blockIdx.x;
+    i64 i = blk * 256 + threadIdx.x;
+    bool live = i < n;
+    float mi = 0.f, vi = 0.f;
+    if (live) {
+        mi = __fmul_rn(smap[mq[i]], absM[blk]);
+        vi = __fmul_rn(smap[256 + vq[i]], absV[blk]);
+        nv_adamw(&p[i], g[i], &mi, &vi, lr, b1, b2, eps, wd, bc1, bc2);
+    }
+    float peakM = block_max256(live ? fabsf(mi) : 0.f, red);
+    float peakV = block_max256(live ? fabsf(vi) : 0.f, red);
+    if (live) {
+        mq[i] = (uint8_t)nv_nearest(smap, peakM > 0.f ? __fdiv_rn(mi, peakM) : 0.f);
+        vq[i] = (uint8_t)nv_nearest(smap + 256, peakV > 0.f ? __fdiv_rn(vi, peakV) : 0.f);
+    }
+    if (threadIdx.x == 0) { absM[blk] = peakM; absV[blk] = peakV; }
+}
+
+AMQT_EXPORT int amqt_adamw_compact(i64 n, float* p, const float* g, void* m, void* v, int format, const float* maps,
+                                   float lr, float b1, float b2, float eps, float wd, float bc1, float bc2) {
+    AMQL_BIND_DEVICE();
+    if (n <= 0) return 0;
+    if (format == 1) {
+        k_adamw_bf16<<<Blocks(n), 256>>>(n, p, g, (unsigned short*)m, (unsigned short*)v, lr, b1, b2, eps, wd, bc1, bc2);
+    } else if (format == 2) {
+        i64 blocks = (n + 255) / 256, at = (n + 3) / 4;
+        k_adamw_8bit<<<(unsigned int)blocks, 256>>>(n, p, g, (uint8_t*)m, (uint8_t*)v, (float*)m + at, (float*)v + at, maps,
+                                                    lr, b1, b2, eps, wd, bc1, bc2);
+    } else return -1001;
+    return Status();
+}
+
+__global__ void k_state_encode_8bit(i64 n, const float* x, uint8_t* q, float* absmax, const float* map) {
+    __shared__ float red[256];
+    i64 blk = blockIdx.x, i = blk * 256 + threadIdx.x;
+    bool live = i < n;
+    float xi = live ? x[i] : 0.f;
+    float peak = block_max256(fabsf(xi), red);
+    if (live) q[i] = (uint8_t)nv_nearest(map, peak > 0.f ? __fdiv_rn(xi, peak) : 0.f);
+    if (threadIdx.x == 0) absmax[blk] = peak;
+}
+
+__global__ void k_state_decode_8bit(i64 n, const uint8_t* q, const float* absmax, const float* map, float* y) {
+    GRID_STRIDE(i, n) y[i] = __fmul_rn(map[q[i]], absmax[i / 256]);
+}
+
+__global__ void k_state_bf16(i64 n, const float* x, unsigned short* h, float* y, int encode) {
+    GRID_STRIDE(i, n) { if (encode) h[i] = nv_bf16_encode(x[i]); else y[i] = nv_bf16(h[i]); }
+}
+
+AMQT_EXPORT int amqt_state_code(i64 n, float* x, void* packed, int format, const float* maps, int isSigned, int encode) {
+    AMQL_BIND_DEVICE();
+    if (n <= 0) return 0;
+    const float* map = maps + (isSigned ? 0 : 256);
+    if (format == 1) {
+        k_state_bf16<<<Blocks(n), 256>>>(n, x, (unsigned short*)packed, x, encode);
+    } else if (format == 2) {
+        i64 at = (n + 3) / 4;
+        if (encode) k_state_encode_8bit<<<(unsigned int)((n + 255) / 256), 256>>>(n, x, (uint8_t*)packed, (float*)packed + at, map);
+        else k_state_decode_8bit<<<Blocks(n), 256>>>(n, (const uint8_t*)packed, (const float*)packed + at, map, x);
+    } else return -1001;
+    return Status();
+}
