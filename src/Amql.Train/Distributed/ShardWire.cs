@@ -130,6 +130,9 @@ public sealed class ShardParam
     /// moments and residual are packed bytes carried as floats (<see cref="NativeWire"/>).</summary>
     public bool Native { get; set; }
 
+    /// <summary>Keeps f32 moments under a compact state format (<see cref="Parameter.FullMoments"/>).</summary>
+    public bool FullMoments { get; set; }
+
     /// <summary>How many floats the node holds of <paramref name="what"/> under the run's moments and residual: the
     /// moments packed when compact (a weight below <see cref="ParameterSet.CompactMinimum"/> elements keeps f32 unless
     /// native), a native weight's residual its packed bytes (one unit: a native weight across nodes is never a stack).</summary>
@@ -138,7 +141,7 @@ public sealed class ShardParam
         long n = (long)Rows * Cols;
         return what switch
         {
-            "m" or "v" when format != StateFormat.F32 && (Native || n >= ParameterSet.CompactMinimum) => Nvfp4Codec.PackedFloats(format, n),
+            "m" or "v" when format != StateFormat.F32 && (Native || (n >= ParameterSet.CompactMinimum && !FullMoments)) => Nvfp4Codec.PackedFloats(format, n),
             "residual" => Native && Trainable ? (Nvfp4Unit.ResidualBytes(residual, n) + 3) / 4 : 0,
             _ => n,
         };

@@ -62,6 +62,12 @@ public sealed class Parameter : IDisposable
     /// <summary>How <see cref="M"/> and <see cref="V"/> are held (packed unless f32; <see cref="ParameterSet.AllocateMoments"/>).</summary>
     public StateFormat MomentFormat { get; set; }
 
+    /// <summary>A table read by rows (an embedding, a hashed n-gram table) or the output head: keeps f32 moments under a
+    /// compact <c>--optimizer-state</c>, as bitsandbytes' StableEmbedding keeps 32-bit state. Its rows see sparse,
+    /// widely ranging gradients (none at all for a token not in the batch), the case blockwise state handles worst.
+    /// Marked by the model (<see cref="ParameterSet.KeepFullMoments"/>).</summary>
+    public bool FullMoments { get; set; }
+
     /// <summary>What the optimiser updates: the master when there is one, else the weight itself.</summary>
     public Tensor Updated => Native is null ? Master ?? Var.Value
         : throw new InvalidOperationException($"'{Key}' is held as NVFP4 codes: it has no f32 copy to update");
@@ -572,7 +578,7 @@ public sealed partial class ParameterSet : IDisposable
         }
         foreach (var p in Trainable.Where(p => p.Native is null))
         {
-            if (p.Elements < CompactMinimum)
+            if (p.Elements < CompactMinimum || p.FullMoments)
             {
                 p.M ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
                 p.V ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
@@ -582,6 +588,16 @@ public sealed partial class ParameterSet : IDisposable
             int packed = checked((int)Nvfp4Codec.PackedFloats(format, p.Elements));
             p.M ??= _backend.Zeros(1, packed);
             p.V ??= _backend.Zeros(1, packed);
+        }
+    }
+
+    /// <summary>Marks <paramref name="operand"/>'s weight (once made) to keep f32 moments under a compact state format
+    /// (<see cref="Parameter.FullMoments"/>). Native NVFP4 units always take the run's format.</summary>
+    public void KeepFullMoments(OperandRef operand)
+    {
+        if (_byKey.TryGetValue(operand.ObjectId + "/" + operand.TensorName, out var p) && p.Native is null)
+        {
+            p.FullMoments = true;
         }
     }
 

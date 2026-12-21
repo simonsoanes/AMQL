@@ -66,6 +66,31 @@ public sealed class TrainNvfp4NativeTests : IDisposable
         return all;
     }
 
+    /// <summary>Under a compact --optimizer-state the embedding table and the head keep f32 moments (bitsandbytes'
+    /// StableEmbedding); every other weight of 4096 elements or more takes the compact format (none in this fixture).</summary>
+    [Theory]
+    [InlineData(StateFormat.Blockwise8)]
+    [InlineData(StateFormat.Bf16)]
+    public void Tables_Read_By_Rows_And_The_Head_Keep_F32_Moments(StateFormat format)
+    {
+        string f32 = Path.Combine(_dir.Path, "lm-" + format);
+        ModelToContainer.Encode(Path.Combine(AppContext.BaseDirectory, "fixtures", "qwen-lm-tiny"), f32, "qwen-lm-tiny");
+        using var c = Vindex3Container.Open(f32);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, "target", store);
+        using var model = new TrainableModel(plan, store, new CpuBackend(1), new TrainSelection(), 16);
+        model.Parameters.AllocateMoments(format);
+        var e = plan.Embedding!.Table;
+        var head = plan.Output!.Projection;
+        var full = new[] { e.ObjectId + "/" + e.TensorName, head.ObjectId + "/" + head.TensorName }.ToHashSet();
+        foreach (var p in model.Parameters.Trainable)
+        {
+            var want = full.Contains(p.Key) || p.Elements < ParameterSet.CompactMinimum ? StateFormat.F32 : format;
+            Assert.True(want == p.MomentFormat, $"'{p.Key}' ({p.Elements} elements): {p.MomentFormat}, want {want}");
+        }
+        Assert.Contains(model.Parameters.Trainable, p => full.Contains(p.Key) && p.Elements >= ParameterSet.CompactMinimum);
+    }
+
     private static Tensor Upload(IBackend b, float[] values, int rows, int cols)
     {
         var t = b.Alloc(rows, cols);

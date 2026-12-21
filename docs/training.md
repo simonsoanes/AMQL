@@ -491,8 +491,13 @@ bytes a value) and has no f32 copy of it between operations:
   even), or 8 bits a value: blockwise dynamic quantisation in blocks of 256 with a signed map for the
   first moment and an unsigned one for the second, after Dettmers et al., *8-bit Optimizers via
   Block-wise Quantization* (ICLR 2022). As bitsandbytes does, a weight of fewer than 4096 values keeps
-  f32 moments (a native unit always takes the run's format). The default, f32, writes the same bytes as
-  before this existed (checked by hash).
+  f32 moments, and so do the tables read by rows (the embedding, hashed n-gram tables) and the head, as
+  its StableEmbedding does: their rows see sparse gradients of wide range, none at all for a token not in
+  the batch (a native unit always takes the run's format). The 8-bit second-moment map has no 0: its
+  lowest code reads as its smallest positive value (3.25e-7 of the block's largest), so a v that falls
+  below it does not read back as 0 while m survives, which would step by m̂/ε. That floor only enlarges v:
+  such elements step less than with f32 moments. The default, f32, writes the same bytes as before this
+  existed (checked by hash).
 - *Checkpoints* hold the codes (U8) with the scales and globals beside them, and residuals and moments
   as their packed bytes, unit after unit; a resume is byte-exact. A patch decodes the codes, so writing it
   back as NVFP4 lands on exactly the codes trained (a zero may come back +0 where training kept −0).

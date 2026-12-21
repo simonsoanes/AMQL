@@ -188,7 +188,9 @@ public sealed partial class TrainableModel
     {
         var r = op.Shards[shard];
         int shardRows = checked((int)_store.ShapeOf(r.ObjectId, r.TensorName)[0]);
-        return W(r, shardRows, op.RowWidth);
+        var table = W(r, shardRows, op.RowWidth);
+        Parameters.KeepFullMoments(r);     // read by rows: f32 moments under a compact state format
+        return table;
     }
 
     private static int ShardOf(IReadOnlyList<long> starts, long row)

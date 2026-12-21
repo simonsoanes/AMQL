@@ -146,6 +146,9 @@ public sealed partial class TrainableModel : IDisposable
         var o = p.Output!;
         Parameters.Scope = HeadUnit;
         W(o.Projection, o.StoredRows, o.HiddenSize);
+        // Tables read by rows and the head keep f32 moments under a compact --optimizer-state (Parameter.FullMoments).
+        Parameters.KeepFullMoments(e.Table);
+        Parameters.KeepFullMoments(o.Projection);
     }
 
     /// <summary>Touches the weights of one layer: its norms and its operators.</summary>

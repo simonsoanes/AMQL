@@ -414,6 +414,7 @@ internal sealed class ShardWorker : ITpTrainingMember
         Count = p.Slice?.Count ?? 0,
         Nvfp4 = p.Master is not null || p.Native is not null,
         Native = p.Native is not null,
+        FullMoments = p.FullMoments,
     }).ToList();
 
     /// <summary>A weight's <paramref name="what"/> on this node as floats (see <see cref="TensorOf"/>; a native NVFP4
