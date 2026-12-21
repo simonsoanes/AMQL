@@ -35,11 +35,11 @@ internal static partial class TrainingRoutes
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
         "--rowan-trust", "--rowan-unit-gain",
-        // A persona the run creates and holds (docs/persona-vectors.md, section 5): every option but the two paths. The spec
-        // goes up with the data (PUT …/persona/{path}) and the server passes --persona itself; --persona-data names a
-        // file and is not taken; mode teacher stays local, as --teacher does (refused in TeacherRefusal).
+        // A persona the run creates and holds (docs/persona-vectors.md, section 5): every option but the two paths and
+        // mode teacher's two. The spec goes up with the data (PUT …/persona/{path}) and the server passes --persona and
+        // --confine itself; --persona-data names a file and is not taken; mode teacher stays local, as --teacher does.
         "--persona-mode", "--persona-share", "--persona-gate", "--persona-lambda", "--persona-mu", "--persona-taps", "--persona-hold",
-        "--persona-hold-gain", "--persona-hold-max", "--persona-measure-every", "--persona-reextract-every",
+        "--persona-hold-gain", "--persona-hold-max", "--persona-measure-every", "--persona-max-tokens",
     };
 
     /// <summary>The folder of a run's input that holds the persona spec and its files.</summary>
@@ -466,9 +466,9 @@ internal static partial class TrainingRoutes
 
     // ── a persona's spec ────────────────────────────────────────────────────
 
-    /// <summary>False until <c>amql-cli train</c> takes <c>--persona</c>. It ignores options it does not know, so a run
-    /// started with persona options would train without a persona and say nothing: until then they are refused.</summary>
-    internal static bool TrainerTakesPersona { get; set; }
+    /// <summary>True: <c>amql-cli train</c> takes <c>--persona</c>. Kept as a switch, since an older CLI ignores options
+    /// it does not know (a run would train without a persona and say nothing): while false they are refused.</summary>
+    internal static bool TrainerTakesPersona { get; set; } = true;
 
     /// <summary>The gate a training run's persona uploads and its start share (<see cref="RunGates"/>).</summary>
     private static string GateKey(string name) => "training:" + name;

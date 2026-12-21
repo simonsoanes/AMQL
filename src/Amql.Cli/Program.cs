@@ -3658,6 +3658,8 @@ internal static partial class Program
                               [--persona-taps 12,18] [--persona-hold both|offset|loss|none] [--persona-hold-gain 0.5]
                               [--persona-hold-max 2] [--persona-measure-every 10] [--persona-gate] [--persona-max-tokens 64]
                               [--think] [--effort <e>] [--lora-out <dir> --patch-only [--lora-rank 8] [--lora-alpha 16]]
+                              [--confine <dir>] (the spec, its vectors and every file it names, and --persona-data,
+                              must be inside <dir>; a server passes it for a spec a client sent)
                               and the options above
                               (a persona trained into the weights: anchors are the spec's prompts with the model's own
                               greedy replies; an activation loss at the loss taps moves each trait by its target, held

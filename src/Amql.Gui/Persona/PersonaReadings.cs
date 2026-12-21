@@ -203,8 +203,8 @@ public sealed class PersonaMeasureView
 /// <summary>
 /// The persona lines of a run's <c>train.log.jsonl</c> (section 5, "Logs and checkpoints"): the spec hash a run started
 /// with, each trait's held-out z at every <c>persona-eval</c> (the page's "now" dot, sparkline and trail) and the
-/// <c>persona-drift</c> warnings. The trainer's persona options are being built separately; the field names read here
-/// are the design's, read leniently (see <see cref="ParseLine"/>).
+/// <c>persona-drift</c> warnings. The field names are the trainer's (PersonaTrainer: persona-start, persona-eval,
+/// persona-drift), read leniently (see <see cref="ParseLine"/>).
 /// </summary>
 public sealed class PersonaRunLog
 {
@@ -242,9 +242,10 @@ public sealed class PersonaRunLog
     }
 
     /// <summary>
-    /// One log line. <c>persona-start</c>: <c>spec</c> (or <c>specHash</c>) and <c>mode</c>. <c>persona-eval</c>: a
-    /// <c>traits</c> object by name or a list with <c>name</c>, each with <c>z</c> (or <c>persona</c>, the held-out z on
-    /// the persona prompts). <c>persona-drift</c>: <c>trait</c>, <c>z</c>, <c>lastInside</c>. Anything else is skipped.
+    /// One log line. <c>persona-start</c>: <c>spec</c> (the spec's hash) and <c>mode</c>. <c>persona-eval</c>: a
+    /// <c>traits</c> list, each with <c>trait</c> (or <c>name</c>) and <c>z</c>, the held-out z on the persona prompts at
+    /// the first loss tap (or a <c>traits</c> object by name). <c>persona-drift</c>: <c>trait</c>, <c>z</c>,
+    /// <c>lastInside</c>. Anything else is skipped.
     /// </summary>
     public void ParseLine(string line)
     {
@@ -294,7 +295,7 @@ public sealed class PersonaRunLog
         {
             foreach (var t in list.OfType<JsonObject>())
             {
-                if (JsonRead.Str(t, "name") is { } name)
+                if ((JsonRead.Str(t, "trait") ?? JsonRead.Str(t, "name")) is { } name)
                 {
                     yield return (name, t);
                 }

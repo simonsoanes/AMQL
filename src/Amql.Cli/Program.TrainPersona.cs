@@ -152,6 +152,18 @@ internal static partial class Program
         if (o.Persona is not { } p) return null;
         var spec = LoadPersonaSpec(p.Spec);
         string vectorsPath = VectorsPath(p.Spec, spec);
+        if (OptionValue(args, "--confine") is { } confine)
+        {
+            // A spec a client sent (a server's run): nothing it names may reach outside the folder.
+            string root = Path.GetFullPath(confine);
+            var problems = PersonaPaths.ConfinementProblems(spec, p.Spec, root);
+            if (!PersonaPaths.IsInside(root, vectorsPath)) problems.Add($"the vectors file ({vectorsPath}) is outside --confine {root}");
+            if (p.Data is { } dataFile && !PersonaPaths.IsInside(root, dataFile)) problems.Add($"--persona-data ({dataFile}) is outside --confine {root}");
+            if (problems.Count > 0)
+            {
+                throw new CliException("the persona cannot run confined: " + string.Join("; ", problems));
+            }
+        }
         if (!File.Exists(vectorsPath))
         {
             throw new CliException($"{vectorsPath}: the persona has no vectors yet (persona extract first)");
@@ -236,6 +248,15 @@ internal static partial class Program
         PersonaRollouts? rollouts = null;
         if (p.Mode == PersonaMode.Teacher)
         {
+            // Rule 4 at the steering taps before the teacher (a second model) is loaded.
+            try
+            {
+                plan.CheckSteeringTaps();
+            }
+            catch (PersonaSpecException e)
+            {
+                throw new CliException(e.Message);
+            }
             rollouts = OpenPersonaTeacher(p, plan, anchors, model, componentPlan, store, startPatch, tokenizer, tokenizerDir, o, owned, log);
         }
         Console.WriteLine($"persona:   {Path.GetFileName(p.Spec)} ({p.Mode.ToString().ToLowerInvariant()}, hold {p.Hold.ToString().ToLowerInvariant()}), " +
@@ -425,9 +446,9 @@ internal static partial class Program
         {
             case "persona":
                 Console.WriteLine($"  persona A {F(node["activation"])} B {F(node["behaviour"])}  " +
-                                  string.Join("  ", node["traits"]!.AsArray().Select(t => t!["z"] is not null
-                                      ? $"{t["trait"]} z {F(t["z"])} in {F(t["inTolerance"])}"
-                                      : $"{t["trait"]} z(abs) {F(t["zAbsolute"])} in {F(t["inToleranceAbsolute"])}")));
+                                  string.Join("  ", node["traits"]!.AsArray().Select(t => $"{t!["trait"]}" +
+                                      (t["z"] is not null ? $" z {F(t["z"])} in {F(t["inTolerance"])}" : "") +
+                                      (t["zAbsolute"] is not null ? $" z(abs) {F(t["zAbsolute"])} in {F(t["inToleranceAbsolute"])}" : ""))));
                 break;
             case "persona-eval":
                 Console.WriteLine($"persona   held out (step {node["step"]}): " +

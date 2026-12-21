@@ -96,28 +96,47 @@ synthetic models and the tiny Qwen fixture only, never on a real checkpoint):
     targets grades every token (the `--teacher` machinery with a steered teacher; response-only residual
     addends), the policy surrogate and absolute A on the sampled rows (chosen by the spec's `rows` as on the
     anchors), the anchors as in `pin` beside them. Tested on the toy model only: reverse KL to the steered
-    self falls, and held-out z moves to the teacher's side (0.07 gap units in 150 steps with λ 0).
+    self falls, and held-out z trends to the teacher's side and ends past ±0.03 (+0.073 and −0.072 gap units
+    in 150 steps with λ 0, a −Δ teacher the control). CPU only: the device engine cannot run the steered
+    teacher on the toy model (linear-attention geometry).
     `rollout` lines are logged as `--teacher` logs them. `auto` (a judge picks the scale) is not built.
   - holds: `both` (default) adds β·(the held trait's steering shift) on chat-shaped data batches and keeps
     the trait in A; `offset`, `loss` and `none` as section 4. β ← clamp(β + κ(z − c), ±βmax) at multiples of
     `--persona-measure-every` only (not at the extra measurements `--eval-every` adds), and not at all while
     no chat-shaped data batch ran since the last update (the offset could not act) or while clamped with the
-    error pushing out; each update is a `persona-hold` line with β before and after and why it idled.
+    error pushing out; each update is a `persona-hold` line with β before and after and why it idled. Only
+    committed steps' chat batches count (a step dropped at a pause or skipped does not). A resumed β is
+    clamped to the current `--persona-hold-max` (a `persona-hold` line says so).
+  - neutral anchors are held within ±aim·d on every trait (the aim persona rows' bands are narrowed by); the
+    `persona` line's `inTolerance` is the persona rows' share inside, `inToleranceNeutral` the neutral rows'.
+  - replies end with the turn's end token: a greedy anchor reply keeps the stop token it stopped on, and a
+    given reply (an anchor's own, a data completion) gets the token the chat template closes an assistant
+    turn with. A model that stops at once is refused (an empty reply). Long prompts, anchors' and mode
+    data's alike, are shortened in the middle of the user's text.
   - floors and ceilings resolve to raw projections at the start: `{z}` from the vectors' base mean and gap,
     `{percentile}` from the base's projections on the neutral anchors; a resume with other bands logs
     `persona-bounds`.
   - `--persona-gate` keeps `best/` empty until every trait is inside its band on the held-out anchors; the
     base itself is measured first and is the best so far only if it is inside.
   - the rules where the run uses them: rule 4 at the resolved loss taps (after `--persona-taps`) and, in
-    modes counter and teacher, at the steering taps; rule 5 as extraction applied it (persona extract
-    records each trait's sense in the vectors file; a spec that changes it is refused); the spec's recorded
-    `vectors.sha256` must be the file's.
+    modes counter and teacher, at the steering taps (before the teacher is loaded); rule 5 as extraction
+    applied it (`PersonaRules.AsExtracted`: persona extract records each trait's sense in the vectors file and
+    writes it back into the spec; a trait recorded unwanted is unwanted whatever the spec says and rule 2 is
+    applied to it again; a described trait with no recorded sense is refused: re-extract), also in persona
+    bake and flag, and a steering file (`--steer`, a server's cap) will not steer toward a trait recorded
+    unwanted; `good` and `assistant` must have vectors; the spec must record `vectors.sha256` and it must be
+    the file's.
   - the `persona` line gives `z` (anchors: the shift from the base) and `zAbsolute` (data or rollouts:
     from the base's mean) apart, each null where it has no rows.
 - **Run folder.** `<run>/persona/anchors/` holds `anchors.jsonl` (and `data.jsonl` in mode data) and the
   base projections (`projections.bin`, with a manifest of their key and sha256), made once and checked on
-  resume; the key covers the anchors, vectors, taps, rows and a hash of the weights the run started from,
-  and a store made for others is refused. `run.json` gains a `persona` record and `state.json` a
+  resume; the key covers the anchors, vectors, taps, rows, the trainable weights the run started from and the
+  frozen base (the container's weights and `--patch`), and a store made for others is refused, as is a
+  resume over a changed container or `--patch`. A run from before the key held the weights resumes under the
+  older key with a `persona-legacy` line.
+- **Confined.** `--confine <dir>` refuses a spec, vectors file, `--persona-data` or any file the spec names
+  outside `<dir>` (`PersonaPaths.ConfinementProblems`, as the persona commands); a server passes it with the
+  run's folder. `run.json` gains a `persona` record and `state.json` a
   `persona` state only when `--persona` is given: without it the run folder is byte-identical to before
   (checked against the previous build, wall-clock fields aside). The spec, mode, share, taps, hold, data,
   teacher scale and samples are fixed for the run; λ, μ, κ, βmax and the measuring interval may change on
@@ -135,7 +154,7 @@ synthetic models and the tiny Qwen fixture only, never on a real checkpoint):
   NVFP4 container) is tested in pin, counter and data on a quantised toy model: the persona's loss and
   gradients equal the plain model's bit for bit on the loaded weights, and a run resumes bit-identically.
 - Not built: `--persona-teacher-scale auto`, `--persona-reextract-every`, the `persona-judge` lines (the
-  judge in training), the Studio controls.
+  judge in training), and spec `train` defaults (the trainer reads its options from the command line only).
 
 
 **Piece 14, the Studio Persona page** (built; tested without a window, a model or a server: the editor, the
@@ -154,14 +173,16 @@ text track, the history, the readers, the command lines and the server routes wi
   page (**Profile the result**).
 - The Train page's **Persona** group (spec, mode, share, gate, data for mode `data`) writes
   `train --persona …`; the option names are bound once in `Training/TrainingPersona.cs`
-  (`PersonaTrainOptions`). They were written before the trainer's `--persona` existed and are this
-  document's names as read: `--persona`, `--persona-mode counter|pin|data|teacher`, `--persona-share`,
-  `--persona-gate`, `--persona-lambda`, `--persona-mu`, `--persona-taps`, `--persona-hold`,
-  `--persona-hold-gain`, `--persona-hold-max`, `--persona-measure-every`, `--persona-reextract-every`,
-  `--persona-data`; check them against the trainer before relying on them. The run's log lines the page
-  reads (`persona-start`, `persona-eval`, `persona-drift`) are likewise assumed shapes.
+  (`PersonaTrainOptions`) and a test holds them equal to the trainer's: `--persona`,
+  `--persona-mode pin|counter|data|teacher`, `--persona-share`, `--persona-gate`, `--persona-lambda`,
+  `--persona-mu`, `--persona-taps` (a list), `--persona-hold`, `--persona-hold-gain`, `--persona-hold-max`,
+  `--persona-measure-every`, `--persona-max-tokens`, `--persona-data`, and mode teacher's
+  `--persona-teacher-scale` and `--persona-samples`. The log lines the page reads (`persona-start`,
+  `persona-eval`, `persona-drift`) are read from a real run's log in a test. The run's best honours
+  `persona-gate` lines.
 - On a server: a training run's spec and its folder go up with its data (`PUT …/persona/{path}`) and the
-  server passes `--persona` itself; mode `teacher` stays local. Profile, Measure, Bake and Flag run under
+  server passes `--persona` and `--confine <run>` itself; mode `teacher` and its two options stay local.
+  Tested end to end with a fake trainer (Studio's arguments and upload, the server's command line). Profile, Measure, Bake and Flag run under
   `/amql/persona-runs` (docs/remote-training.md); the judge's key travels in the request body and reaches
   the child only as `AMQL_JUDGE_API_KEY`. Extract, Generate and Check run on this computer.
 

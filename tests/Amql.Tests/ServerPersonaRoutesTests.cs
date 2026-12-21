@@ -144,7 +144,21 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
     [Fact]
     public async Task Persona_training_is_refused_while_the_trainer_does_not_take_it()
     {
-        Assert.False(TrainingRoutes.TrainerTakesPersona);
+        // The switch for an older CLI that would ignore --persona: on by default, off here.
+        Assert.True(TrainingRoutes.TrainerTakesPersona);
+        TrainingRoutes.TrainerTakesPersona = false;
+        try
+        {
+            await Refused();
+        }
+        finally
+        {
+            TrainingRoutes.TrainerTakesPersona = true;
+        }
+    }
+
+    private async Task Refused()
+    {
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/data/data", "{\"text\":\"hi\"}\n"));
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona.json", Spec()));
         foreach (string body in new[]
@@ -169,28 +183,78 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         {
             return;
         }
-        TrainingRoutes.TrainerTakesPersona = true;
-        try
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/data/data", "{\"text\":\"hi\"}\n"));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona.json", Spec()));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona/artefacts/curt.json"));
+        var (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/p",
+            """{ "container": "tiny", "persona": true, "arguments": ["--steps", "1", "--persona-mode", "pin", "--persona-share", "0.2", "--persona-gate"] }""");
+        Assert.Equal(HttpStatusCode.OK, status);
+        await WaitFor("/amql/training/runs/p", i => i["state"]!.GetValue<string>() == "running");
+        string args = File.ReadAllText(Path.Combine(Runs, "p", "args.txt")).Trim();
+        string spec = Path.Combine(Runs, "p", "input", "persona", "a.persona.json");
+        Assert.Contains("--persona " + spec, args);
+        Assert.Contains("--persona-mode pin --persona-share 0.2 --persona-gate", args);
+        // Confined to the run: nothing the spec names may reach outside it (train --confine).
+        Assert.Contains("--confine " + Path.Combine(Runs, "p"), args);
+        // Its files cannot change while it goes.
+        Assert.Equal(HttpStatusCode.Conflict, await Put("/amql/training/runs/p/persona/a.persona.json"));
+        await Send(HttpMethod.Post, "/amql/training/runs/p/stop");
+    }
+
+    /// <summary>Studio's side of the same start: the Train page's Persona group as a server's arguments, the spec's
+    /// files sent as Studio sends them (PersonaCommands.Upload), and the start asking for the persona; the (fake)
+    /// trainer is run with the spec, confined to the run, and with the group's options.</summary>
+    [Fact]
+    public async Task Studio_starts_a_persona_run_on_a_server_end_to_end()
+    {
+        if (!OperatingSystem.IsWindows())
         {
-            Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/data/data", "{\"text\":\"hi\"}\n"));
-            Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona.json", Spec()));
-            Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona/artefacts/curt.json"));
-            var (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/p",
-                """{ "container": "tiny", "persona": true, "arguments": ["--steps", "1", "--persona-mode", "pin", "--persona-share", "0.2", "--persona-gate"] }""");
-            Assert.Equal(HttpStatusCode.OK, status);
-            await WaitFor("/amql/training/runs/p", i => i["state"]!.GetValue<string>() == "running");
-            string args = File.ReadAllText(Path.Combine(Runs, "p", "args.txt")).Trim();
-            string spec = Path.Combine(Runs, "p", "input", "persona", "a.persona.json");
-            Assert.Contains("--persona " + spec, args);
-            Assert.Contains("--persona-mode pin --persona-share 0.2 --persona-gate", args);
-            // Its files cannot change while it goes.
-            Assert.Equal(HttpStatusCode.Conflict, await Put("/amql/training/runs/p/persona/a.persona.json"));
-            await Send(HttpMethod.Post, "/amql/training/runs/p/stop");
+            return;
         }
-        finally
+        string local = Path.Combine(_root, "studio");
+        Directory.CreateDirectory(Path.Combine(local, "a.persona"));
+        File.WriteAllText(Path.Combine(local, "a.persona", "persona.jsonl"), "{\"prompt\":\"hi\"}\n");
+        File.WriteAllText(Path.Combine(local, "a.persona", "vectors.safetensors"), "not read by the fake trainer");
+        string specPath = Path.Combine(local, "a.persona.json");
+        File.WriteAllText(specPath, Spec(o =>
         {
-            TrainingRoutes.TrainerTakesPersona = false;
+            o["prompts"] = new JsonObject { ["persona"] = "a.persona/persona.jsonl" };
+            o["vectors"] = new JsonObject { ["file"] = "a.persona/vectors.safetensors", ["sha256"] = new string('0', 64) };
+        }));
+        string data = Path.Combine(local, "d.jsonl");
+        File.WriteAllText(data, "{\"text\":\"hi\"}\n");
+        var settings = new Amql.Gui.Training.TrainingSettings
+        {
+            Container = "C:/models/tiny", DataFiles = [data], RunDirectory = Path.Combine(local, "run"),
+            Persona = new Amql.Gui.Training.PersonaTrainingSettings
+            {
+                Enabled = true, Spec = specPath, Mode = "counter", Share = 0.5, Gate = true, HoldGain = 0.25, MaxTokens = 16,
+            },
+        };
+        Assert.Empty(Amql.Gui.Training.TrainingPersona.Problems(settings));
+        var arguments = Amql.Gui.Training.TrainingArguments.RemoteArguments(settings);
+        Assert.DoesNotContain(specPath, arguments);
+
+        var client = new Amql.Gui.Services.ServerClient(_http.BaseAddress!.ToString(), "k");
+        Assert.True((await client.PutTrainingDataAsync("studio", "data", data)).Ok);
+        using (var upload = Amql.Gui.Persona.PersonaCommands.Upload(specPath))
+        {
+            Assert.Empty(upload.Problems);
+            foreach (var (file, relative) in upload.Files)
+            {
+                var put = await client.PutTrainingPersonaFileAsync("studio", relative, file);
+                Assert.True(put.Ok, put.Error);
+            }
         }
+        var started = await client.StartTrainingAsync("studio", "tiny", arguments, null, persona: true);
+        Assert.True(started.Ok, started.Error);
+        await WaitFor("/amql/training/runs/studio", i => i["state"]!.GetValue<string>() == "running");
+        string args = File.ReadAllText(Path.Combine(Runs, "studio", "args.txt")).Trim();
+        Assert.Contains("--persona " + Path.Combine(Runs, "studio", "input", "persona", "a.persona.json"), args);
+        Assert.Contains("--confine " + Path.Combine(Runs, "studio"), args);
+        Assert.Contains("--persona-mode counter --persona-share 0.5 --persona-hold-gain 0.25 --persona-max-tokens 16 --persona-gate", args);
+        Assert.True(File.Exists(Path.Combine(Runs, "studio", "input", "persona", "a.persona", "persona.jsonl")));
+        await Send(HttpMethod.Post, "/amql/training/runs/studio/stop");
     }
 
     [Fact]
@@ -210,11 +274,11 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("""["--persona-mode", "teacher"]""", "persona_not_supported")]
-    [InlineData("""["--persona-mode=teacher"]""", "persona_not_supported")]
+    [InlineData("""["--persona-mode", "teacher"]""", "invalid_argument")]
+    [InlineData("""["--persona-mode=teacher"]""", "invalid_argument")]
     [InlineData("""["--persona", "C:/elsewhere.persona.json"]""", "invalid_argument")]
     [InlineData("""["--persona-data", "x.jsonl"]""", "invalid_argument")]
-    [InlineData("""["--persona-share", "0.2"]""", "persona_not_supported")]
+    [InlineData("""["--persona-share", "0.2"]""", "invalid_argument")]
     public async Task Persona_options_a_server_does_not_take_are_refused(string arguments, string code)
     {
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/q/data/data", "{\"text\":\"hi\"}\n"));
@@ -240,26 +304,18 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
     [Fact]
     public async Task Two_specs_and_a_spec_reaching_outside_are_refused_once_the_trainer_takes_it()
     {
-        TrainingRoutes.TrainerTakesPersona = true;
-        try
-        {
-            await Put("/amql/training/runs/two/data/data", "{\"text\":\"hi\"}\n");
-            await Put("/amql/training/runs/two/persona/a.persona.json", Spec());
-            await Put("/amql/training/runs/two/persona/b.persona.json", Spec());
-            var (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/two", """{ "container": "tiny", "persona": true }""");
-            Assert.Equal(HttpStatusCode.BadRequest, status);
-            Assert.Equal("invalid_argument", Code(body));
+        await Put("/amql/training/runs/two/data/data", "{\"text\":\"hi\"}\n");
+        await Put("/amql/training/runs/two/persona/a.persona.json", Spec());
+        await Put("/amql/training/runs/two/persona/b.persona.json", Spec());
+        var (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/two", """{ "container": "tiny", "persona": true }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("invalid_argument", Code(body));
 
-            await Put("/amql/training/runs/out/data/data", "{\"text\":\"hi\"}\n");
-            await Put("/amql/training/runs/out/persona/a.persona.json", Spec(o => o["neutral"] = "../../data/x.jsonl"));
-            (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/out", """{ "container": "tiny", "persona": true }""");
-            Assert.Equal(HttpStatusCode.BadRequest, status);
-            Assert.Equal("invalid_spec", Code(body));
-        }
-        finally
-        {
-            TrainingRoutes.TrainerTakesPersona = false;
-        }
+        await Put("/amql/training/runs/out/data/data", "{\"text\":\"hi\"}\n");
+        await Put("/amql/training/runs/out/persona/a.persona.json", Spec(o => o["neutral"] = "../../data/x.jsonl"));
+        (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/out", """{ "container": "tiny", "persona": true }""");
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("invalid_spec", Code(body));
     }
 
     // ── the paths in a spec ─────────────────────────────────────────────────

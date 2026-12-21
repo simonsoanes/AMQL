@@ -90,7 +90,9 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         ModelToContainer.Encode(Fixture, container, "qwen-lm-tiny");
         string spec = WriteSpec(dir.Path), data = Data(dir.Path);
         string straight = Path.Combine(dir.Path, "straight"), broken = Path.Combine(dir.Path, "broken");
-        string[] persona = ["--persona", spec, "--persona-mode", "counter", "--persona-share", "0.5", "--persona-measure-every", "2", "--persona-max-tokens", "8"];
+        // Confined to the folder the spec and its files are in, as a server runs it.
+        string[] persona = ["--persona", spec, "--persona-mode", "counter", "--persona-share", "0.5", "--persona-measure-every", "2", "--persona-max-tokens", "8",
+            "--confine", dir.Path];
 
         Assert.Equal(0, Train(Args(container, data, straight, 4, persona)));
         Assert.Equal(0, Train(Args(container, data, broken, 2, persona)));
@@ -116,6 +118,25 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         Assert.Equal(Log(straight, "step").Select(l => (double)l["loss"]!), Log(broken, "step").Select(l => (double)l["loss"]!));
         Assert.Equal(File.ReadAllBytes(Path.Combine(straight, "patch.safetensors")), File.ReadAllBytes(Path.Combine(broken, "patch.safetensors")));
         output.WriteLine(Log(straight, "persona-eval")[^1].ToJsonString());
+        // Studio reads the trainer's log as it is written: the spec's hash, the mode, each trait's held-out z.
+        var seen = Amql.Gui.Persona.PersonaRunLog.Read(Path.Combine(straight, "train.log.jsonl"));
+        Assert.Equal(PersonaSpec.Load(spec).Hash(), seen.SpecHash);
+        Assert.Equal("counter", seen.Mode);
+        Assert.Equal(Log(straight, "persona-eval").Select(l => (double)l["traits"]![0]!["taps"]![0]!["persona"]!), seen.Series["humorous"].Select(p => p.Z));
+    }
+
+    /// <summary>Studio's option names are the trainer's: one list each, held equal; and a run's command line as
+    /// Studio writes it is read back by the trainer (no option unknown to it).</summary>
+    [Fact]
+    public void Studios_Persona_Options_Are_The_Trainers()
+    {
+        var cli = (string[])ClassifyCli.Program.GetField("PersonaOptionNames", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        Assert.Equal(cli.Order(StringComparer.Ordinal), Amql.Gui.Training.PersonaTrainOptions.All.Order(StringComparer.Ordinal));
+        var fixedOnes = (string[])ClassifyCli.Program.GetField("PersonaFixedOptions", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        Assert.All(fixedOnes, o => Assert.Contains(o, cli));
+        // Every remote option is one the server takes, and the server takes no persona option Studio does not send.
+        var serverPersona = Amql.Server.TrainingRoutes.AllowedOptions.Where(o => o.StartsWith("--persona", StringComparison.Ordinal)).Order(StringComparer.Ordinal);
+        Assert.Equal(Amql.Gui.Training.PersonaTrainOptions.Remote.Order(StringComparer.Ordinal), serverPersona);
     }
 
     [Fact]
@@ -147,6 +168,10 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         string unhashed = Path.Combine(Path.GetDirectoryName(spec)!, "unhashed.persona.json");
         File.WriteAllText(unhashed, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(spec), ", \"sha256\": \"[0-9a-f]+\"", ""));
         Assert.Contains("records no vectors.sha256", Refused(Args(container, data, run, 2, "--persona", unhashed)));
+        // --confine: the spec (and so its files) outside the folder is refused.
+        string elsewhere = Path.Combine(Path.GetDirectoryName(spec)!, "elsewhere");
+        Directory.CreateDirectory(elsewhere);
+        Assert.Contains("outside the folder it is confined to", Refused(Args(container, data, run, 2, "--persona", spec, "--confine", elsewhere)));
         Assert.Contains("--persona with --teacher", Refused(Args(container, data, run, 2, "--persona", spec, "--teacher", container, "--max-new", "8")));
         Assert.Contains("--persona-data <file>", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-mode", "data")));
         Assert.Contains("is for --persona-mode data", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-data", data)));
