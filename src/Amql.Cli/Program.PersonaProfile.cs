@@ -79,7 +79,7 @@ internal static partial class Program
             Console.WriteLine("stopped after the model stage: run again with --stage judge (or all) to judge and write the profile");
             return ExitOk;
         }
-        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var http = ServerChat.NewHttp();
         PersonaJudge? judge = null;
         if (JudgeNamed(args, null))
         {

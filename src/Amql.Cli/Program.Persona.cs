@@ -27,7 +27,52 @@ namespace Amql.Cli;
 
 internal static partial class Program
 {
-    private static int PersonaCommand(string[] args) => Arg(args, 0) switch
+    /// <summary>
+    /// <c>--confine &lt;dir&gt;</c>: every file the command reads or writes for the spec stays inside this folder (the
+    /// spec, every path it names, its vectors, caches and artefacts, and the path options below); the model container
+    /// and a patch, which a server takes from its store, are not. amql-server passes it for every persona run on an
+    /// uploaded spec. Null when not confined.
+    /// </summary>
+    private static string? _personaConfine;
+
+    /// <summary>The persona options that name a file the command reads or writes (checked under --confine).</summary>
+    private static readonly string[] PersonaPathOptions =
+        ["--out", "--save", "--baseline", "--spec", "--guard", "--vectors", "--against", "--neutral", "--from-profile", "--towards"];
+
+    private static int PersonaCommand(string[] args)
+    {
+        _personaConfine = null;
+        ServerChat.QuoteBodies = true;
+        if (OptionValue(args, "--confine") is { } confine)
+        {
+            _personaConfine = Path.GetFullPath(confine);
+            ServerChat.QuoteBodies = false;
+            foreach (string option in PersonaPathOptions)
+            {
+                if (OptionValue(args, option) is { } path)
+                {
+                    PersonaConfined(path, option);
+                }
+            }
+            if (Arg(args, 0) == "flag" && Arg(args, 1) is { } data)
+            {
+                PersonaConfined(data, "the data file");
+            }
+        }
+        return PersonaDispatch(args);
+    }
+
+    /// <summary>Under --confine, refuses <paramref name="path"/> unless it lies inside the folder; returns it as given.</summary>
+    private static string PersonaConfined(string path, string what)
+    {
+        if (_personaConfine is { } root && !PersonaPaths.IsInside(root, path))
+        {
+            throw new CliException($"{what} ({path}) is outside --confine {root}");
+        }
+        return path;
+    }
+
+    private static int PersonaDispatch(string[] args) => Arg(args, 0) switch
     {
         "extract" => PersonaExtractCommand(args[1..]),
         "check" => PersonaCheckCommand(args[1..]),
@@ -52,6 +97,10 @@ internal static partial class Program
         {
             throw new CliException(e.Message);
         }
+        if (_personaConfine is { } root && PersonaPaths.ConfinementProblems(spec, path, root) is { Count: > 0 } problems)
+        {
+            throw new CliException("the spec reaches outside --confine " + root + ": " + string.Join("; ", problems));
+        }
         foreach (string added in PersonaRules.EnsureBuiltins(spec))
         {
             Console.WriteLine($"\"{added}\" is in every spec (rule 3): added as a hold at the base with the default floor");
@@ -73,7 +122,8 @@ internal static partial class Program
 
     /// <summary>A path in a spec, relative to the spec's folder.</summary>
     private static string SpecRelative(string specPath, string path) =>
-        Path.IsPathRooted(path) ? path : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(specPath)) ?? ".", path));
+        PersonaConfined(Path.IsPathRooted(path) ? path : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(specPath)) ?? ".", path)),
+            "a path the spec names");
 
     /// <summary>The vectors file a spec names, or its default: &lt;name&gt;.persona/vectors.safetensors beside it.</summary>
     private static string VectorsPath(string specPath, PersonaSpec spec)
@@ -115,7 +165,7 @@ internal static partial class Program
             Console.WriteLine($"no vectors yet ({vectorsPath}): the whole-persona check (rule 4) waits for persona extract");
         }
         // Rule 5 when a judge is named: each described trait is classified (cached beside the vectors).
-        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var http = ServerChat.NewHttp();
         PersonaJudge? judge = JudgeNamed(args, spec) && spec.Traits.Any(t => t.Source.Kind == SourceKind.Describe)
             ? ConnectJudge(http, args, spec, Path.Combine(Path.GetDirectoryName(vectorsPath)!, "judge-cache.jsonl"))
             : null;
@@ -150,7 +200,7 @@ internal static partial class Program
         string personaDir = Path.GetDirectoryName(vectorsPath)!;
 
         // The judge: asked for, or needed (a described trait is classified by it, rule 5; the sweep scores with it).
-        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var http = ServerChat.NewHttp();
         bool wantJudge = describe.Count > 0 || sweep || JudgeNamed(args, spec);
         var judge = wantJudge ? ConnectJudge(http, args, spec, Path.Combine(personaDir, "judge-cache.jsonl")) : null;
         filter = filter with { CoherenceFloor = spec.Judge?.CoherenceFloor };

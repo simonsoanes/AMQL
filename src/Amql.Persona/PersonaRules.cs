@@ -66,6 +66,10 @@ public static partial class PersonaRules
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
     private static partial Regex NamePattern();
 
+    /// <summary>True for a name a trait (or a spec, whose name becomes a folder) may have: a letter or digit, then
+    /// letters, digits, '_', '.' and '-' (no separator, so it never leaves its folder).</summary>
+    public static bool IsValidName(string? name) => name is { Length: > 0 and <= 128 } && NamePattern().IsMatch(name);
+
     /// <summary>Rule 3: adds <c>assistant</c> and <c>good</c> when the spec does not list them, as holds at 0 with the
     /// default floor and a band open above; and, while an adjustable trait is raised, the built-ins it holds (rule 2).
     /// Returns the names added.</summary>

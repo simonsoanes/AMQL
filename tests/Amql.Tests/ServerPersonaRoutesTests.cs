@@ -24,13 +24,19 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         @echo off
         >args.txt echo %*
         >key.txt echo key=%AMQL_JUDGE_API_KEY%
-        if "%1"=="persona" (
-          if "%2"=="measure" echo {"kind":"amql-persona-measure-v1","rows":[]}> result\measure.json
-          if "%2"=="profile" echo {"model":{"name":"tiny"}}> result\tiny.persona-profile.json
-          echo fake persona %2 done
-          if exist FAIL exit /b 3
-          exit /b 0
-        )
+        if not "%1"=="persona" goto train
+        if "%2"=="measure" echo {"kind":"amql-persona-measure-v1","rows":[]}> result\measure.json
+        if "%2"=="profile" echo {"model":{"name":"tiny"}}> result\tiny.persona-profile.json
+        echo fake persona %2 done
+        if not exist FAIL goto one
+        echo error: the first thing that went wrong
+        echo error: the spec reaches outside --confine
+        echo run 'amql-cli help' for usage
+        exit /b 2
+        :one
+        if "%2"=="bake" if exist ONE exit /b 1
+        exit /b 0
+        :train
         echo {"kind":"start","step":0,"steps":1}>> train.log.jsonl
         :wait
         if exist GO goto done
@@ -118,38 +124,97 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
 
     private static string Code(JsonNode? body) => body!["error"]!["code"]!.GetValue<string>();
 
+    /// <summary>A spec the rules take (the two built-ins), as text.</summary>
+    private static string Spec(Action<JsonObject>? change = null)
+    {
+        var o = JsonNode.Parse(PersonaSpecTests.Minimal)!.AsObject();
+        change?.Invoke(o);
+        return o.ToJsonString();
+    }
+
+    private static void AddTrait(JsonObject spec, string name, JsonObject source) =>
+        spec["traits"]!.AsArray().Add(new JsonObject
+        {
+            ["name"] = name, ["sense"] = "style", ["target"] = 0, ["accept"] = new JsonObject { ["min"] = -0.3, ["max"] = 0.3 },
+            ["source"] = source,
+        });
+
     // ── a training run's persona ────────────────────────────────────────────
 
     [Fact]
-    public async Task A_training_run_gets_the_spec_it_was_sent_as_its_persona()
+    public async Task Persona_training_is_refused_while_the_trainer_does_not_take_it()
+    {
+        Assert.False(TrainingRoutes.TrainerTakesPersona);
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/data/data", "{\"text\":\"hi\"}\n"));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona.json", Spec()));
+        foreach (string body in new[]
+        {
+            """{ "container": "tiny", "persona": true }""",
+            """{ "container": "tiny", "arguments": ["--persona-mode", "pin"] }""",
+            """{ "container": "tiny", "arguments": ["--persona-share", "0.2"] }""",
+        })
+        {
+            var (status, answer) = await Send(HttpMethod.Post, "/amql/training/runs/p", body);
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Equal("persona_not_supported", Code(answer));
+            Assert.Contains("--persona", answer!["error"]!["message"]!.GetValue<string>());
+        }
+        Assert.False(File.Exists(Path.Combine(Runs, "p", "args.txt")));
+    }
+
+    [Fact]
+    public async Task A_training_run_gets_the_spec_it_was_sent_as_its_persona_once_the_trainer_takes_it()
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
-        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/data/data", "{\"text\":\"hi\"}\n"));
-        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona.json"));
-        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona/artefacts/curt.json"));
-        var (status, started) = await Send(HttpMethod.Post, "/amql/training/runs/p",
-            """{ "container": "tiny", "arguments": ["--steps", "1", "--persona-mode", "pin", "--persona-share", "0.2", "--persona-gate"] }""");
+        TrainingRoutes.TrainerTakesPersona = true;
+        try
+        {
+            Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/data/data", "{\"text\":\"hi\"}\n"));
+            Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona.json", Spec()));
+            Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/p/persona/a.persona/artefacts/curt.json"));
+            var (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/p",
+                """{ "container": "tiny", "persona": true, "arguments": ["--steps", "1", "--persona-mode", "pin", "--persona-share", "0.2", "--persona-gate"] }""");
+            Assert.Equal(HttpStatusCode.OK, status);
+            await WaitFor("/amql/training/runs/p", i => i["state"]!.GetValue<string>() == "running");
+            string args = File.ReadAllText(Path.Combine(Runs, "p", "args.txt")).Trim();
+            string spec = Path.Combine(Runs, "p", "input", "persona", "a.persona.json");
+            Assert.Contains("--persona " + spec, args);
+            Assert.Contains("--persona-mode pin --persona-share 0.2 --persona-gate", args);
+            // Its files cannot change while it goes.
+            Assert.Equal(HttpStatusCode.Conflict, await Put("/amql/training/runs/p/persona/a.persona.json"));
+            await Send(HttpMethod.Post, "/amql/training/runs/p/stop");
+        }
+        finally
+        {
+            TrainingRoutes.TrainerTakesPersona = false;
+        }
+    }
+
+    [Fact]
+    public async Task A_spec_left_by_an_earlier_attempt_is_not_used_unless_the_start_asks_for_a_persona()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/stale/data/data", "{\"text\":\"hi\"}\n"));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/stale/persona/old.persona.json", Spec()));
+        var (status, _) = await Send(HttpMethod.Post, "/amql/training/runs/stale", """{ "container": "tiny", "arguments": ["--steps", "1"] }""");
         Assert.Equal(HttpStatusCode.OK, status);
-        await WaitFor("/amql/training/runs/p", i => i["state"]!.GetValue<string>() == "running");
-        string args = File.ReadAllText(Path.Combine(Runs, "p", "args.txt")).Trim();
-        string spec = Path.Combine(Runs, "p", "input", "persona", "a.persona.json");
-        Assert.Contains("--persona " + spec, args);
-        Assert.Contains("--persona-mode pin --persona-share 0.2 --persona-gate", args);
-        Assert.True(File.Exists(Path.Combine(Runs, "p", "input", "persona", "a.persona", "artefacts", "curt.json")));
-        // Its files cannot change while it goes.
-        Assert.Equal(HttpStatusCode.Conflict, await Put("/amql/training/runs/p/persona/a.persona.json"));
-        await Send(HttpMethod.Post, "/amql/training/runs/p/stop");
+        await WaitFor("/amql/training/runs/stale", i => i["state"]!.GetValue<string>() == "running");
+        Assert.DoesNotContain("--persona", File.ReadAllText(Path.Combine(Runs, "stale", "args.txt")));
+        await Send(HttpMethod.Post, "/amql/training/runs/stale/stop");
     }
 
     [Theory]
-    [InlineData("""["--persona-mode", "teacher"]""", "invalid_argument")]
-    [InlineData("""["--persona-mode=teacher"]""", "invalid_argument")]
+    [InlineData("""["--persona-mode", "teacher"]""", "persona_not_supported")]
+    [InlineData("""["--persona-mode=teacher"]""", "persona_not_supported")]
     [InlineData("""["--persona", "C:/elsewhere.persona.json"]""", "invalid_argument")]
     [InlineData("""["--persona-data", "x.jsonl"]""", "invalid_argument")]
-    [InlineData("""["--persona-share", "0.2"]""", "invalid_argument")]
+    [InlineData("""["--persona-share", "0.2"]""", "persona_not_supported")]
     public async Task Persona_options_a_server_does_not_take_are_refused(string arguments, string code)
     {
         Assert.Equal(HttpStatusCode.OK, await Put("/amql/training/runs/q/data/data", "{\"text\":\"hi\"}\n"));
@@ -173,14 +238,99 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Two_specs_are_refused()
+    public async Task Two_specs_and_a_spec_reaching_outside_are_refused_once_the_trainer_takes_it()
     {
-        await Put("/amql/training/runs/two/data/data", "{\"text\":\"hi\"}\n");
-        await Put("/amql/training/runs/two/persona/a.persona.json");
-        await Put("/amql/training/runs/two/persona/b.persona.json");
-        var (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/two", """{ "container": "tiny" }""");
-        Assert.Equal(HttpStatusCode.BadRequest, status);
-        Assert.Equal("invalid_argument", Code(body));
+        TrainingRoutes.TrainerTakesPersona = true;
+        try
+        {
+            await Put("/amql/training/runs/two/data/data", "{\"text\":\"hi\"}\n");
+            await Put("/amql/training/runs/two/persona/a.persona.json", Spec());
+            await Put("/amql/training/runs/two/persona/b.persona.json", Spec());
+            var (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/two", """{ "container": "tiny", "persona": true }""");
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Equal("invalid_argument", Code(body));
+
+            await Put("/amql/training/runs/out/data/data", "{\"text\":\"hi\"}\n");
+            await Put("/amql/training/runs/out/persona/a.persona.json", Spec(o => o["neutral"] = "../../data/x.jsonl"));
+            (status, body) = await Send(HttpMethod.Post, "/amql/training/runs/out", """{ "container": "tiny", "persona": true }""");
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Equal("invalid_spec", Code(body));
+        }
+        finally
+        {
+            TrainingRoutes.TrainerTakesPersona = false;
+        }
+    }
+
+    // ── the paths in a spec ─────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData("name")]
+    [InlineData("trait name")]
+    [InlineData("neutral")]
+    [InlineData("prompts.persona")]
+    [InlineData("prompts.neutral")]
+    [InlineData("vectors.file")]
+    [InlineData("guard.suite")]
+    [InlineData("roles.file")]
+    [InlineData("examples.positive")]
+    [InlineData("examples.negative")]
+    [InlineData("import.probe")]
+    [InlineData("import.vectors")]
+    [InlineData("judge.server")]
+    public async Task A_spec_that_reaches_outside_its_run_is_refused_before_anything_runs(string field)
+    {
+        string spec = Spec(o =>
+        {
+            switch (field)
+            {
+                case "name": o["name"] = "../../escape"; break;
+                case "trait name": AddTrait(o, "a/../b", new JsonObject { ["kind"] = "roles", ["file"] = "r.json" }); break;
+                case "neutral": o["neutral"] = "../n.jsonl"; break;
+                case "prompts.persona": o["prompts"] = new JsonObject { ["persona"] = "C:/Windows/win.ini" }; break;
+                case "prompts.neutral": o["prompts"] = new JsonObject { ["neutral"] = "/etc/passwd" }; break;
+                case "vectors.file": o["vectors"] = new JsonObject { ["file"] = "..\\..\\v.safetensors" }; break;
+                case "guard.suite": o["guard"] = new JsonObject { ["suite"] = "a/../../g.json" }; break;
+                case "roles.file": AddTrait(o, "r", new JsonObject { ["kind"] = "roles", ["file"] = "../r.json" }); break;
+                case "examples.positive": AddTrait(o, "e", new JsonObject { ["kind"] = "examples", ["positive"] = "../y.jsonl", ["negative"] = "n.jsonl" }); break;
+                case "examples.negative": AddTrait(o, "e", new JsonObject { ["kind"] = "examples", ["positive"] = "y.jsonl", ["negative"] = "C:n.jsonl" }); break;
+                case "import.probe": AddTrait(o, "i", new JsonObject { ["kind"] = "import", ["probe"] = "./../p.json" }); break;
+                case "import.vectors": AddTrait(o, "i", new JsonObject { ["kind"] = "import", ["vectors"] = "../../other/vectors.safetensors" }); break;
+                case "judge.server": o["judge"] = new JsonObject { ["server"] = "http://169.254.169.254" }; break;
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/esc/input/a.persona.json", spec));
+        foreach (string command in new[] { "measure", "bake" })
+        {
+            var (status, body) = await Send(HttpMethod.Post, "/amql/persona-runs/esc", $$"""{ "command": "{{command}}", "container": "tiny" }""");
+            Assert.Equal(HttpStatusCode.BadRequest, status);
+            Assert.Equal("invalid_spec", Code(body));
+        }
+        string dir = Path.Combine(Runs, PersonaRunRoutes.Folder, "esc");
+        Assert.False(File.Exists(Path.Combine(dir, "args.txt")));
+        Assert.False(File.Exists(Path.Combine(dir, "request.json")));
+    }
+
+    [Fact]
+    public async Task A_spec_whose_paths_stay_inside_runs_with_the_run_folder_as_its_confinement()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        string spec = Spec(o =>
+        {
+            o["name"] = "plain";
+            o["prompts"] = new JsonObject { ["persona"] = "prompts/p.jsonl" };
+            o["guard"] = new JsonObject { ["suite"] = "files/1-g.json" };
+            AddTrait(o, "warm", new JsonObject { ["kind"] = "examples", ["positive"] = "warm/yes.jsonl", ["negative"] = "warm/no.jsonl" });
+        });
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/ok/input/a.persona.json", spec));
+        var (status, _) = await Send(HttpMethod.Post, "/amql/persona-runs/ok", """{ "command": "bake", "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+        await WaitFor("/amql/persona-runs/ok", i => i["state"]!.GetValue<string>() is not "running");
+        string dir = Path.Combine(Runs, PersonaRunRoutes.Folder, "ok");
+        Assert.EndsWith("--confine " + dir, File.ReadAllText(Path.Combine(dir, "args.txt")).Trim());
     }
 
     // ── persona runs ────────────────────────────────────────────────────────
@@ -192,7 +342,7 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         {
             return;
         }
-        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/m1/input/a.persona.json"));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/m1/input/a.persona.json", Spec()));
         var (status, started) = await Send(HttpMethod.Post, "/amql/persona-runs/m1",
             """{ "command": "measure", "container": "tiny", "arguments": ["--steered", "--tolerance", "0.1"], "judge": "http://judge:8000:big", "judgeKey": "s3cret" }""");
         Assert.Equal(HttpStatusCode.Created, status);
@@ -204,7 +354,7 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         Assert.StartsWith("persona measure " + Path.Combine(Store, "tiny"), args);
         Assert.Contains("--spec " + Path.Combine(dir, "input", "a.persona.json"), args);
         Assert.Contains("--save " + Path.Combine(dir, "result", "measure.json"), args);
-        Assert.EndsWith("--judge http://judge:8000:big --steered --tolerance 0.1", args);
+        Assert.EndsWith("--judge http://judge:8000:big --steered --tolerance 0.1 --confine " + dir, args);
         Assert.DoesNotContain("s3cret", args);
         Assert.Equal("key=s3cret", File.ReadAllText(Path.Combine(dir, "key.txt")).Trim());
         Assert.DoesNotContain("s3cret", File.ReadAllText(Path.Combine(dir, "request.json")));
@@ -233,11 +383,13 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
     [InlineData("""{ "command": "measure", "container": "tiny", "arguments": ["--judge", "http://x"] }""", "invalid_argument")]
     [InlineData("""{ "command": "measure", "container": "tiny", "judge": "file:///etc/passwd" }""", "invalid_argument")]
     [InlineData("""{ "command": "measure", "container": "tiny", "judge": "http://a b" }""", "invalid_argument")]
+    [InlineData("""{ "command": "measure", "container": "tiny", "judge": "http://user:pw@judge:8000" }""", "invalid_argument")]
+    [InlineData("""{ "command": "measure", "container": "tiny", "judge": "http://user%40x@judge:8000" }""", "invalid_argument")]
     [InlineData("""{ "command": "measure", "container": "..\\tiny" }""", "invalid_container_name")]
     [InlineData("""{ "command": "measure", "container": "tiny", "arguments": ["stray"] }""", "invalid_argument")]
     public async Task Persona_runs_take_only_their_allow_list(string body, string code)
     {
-        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/bad/input/a.persona.json"));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/bad/input/a.persona.json", Spec()));
         var (status, answer) = await Send(HttpMethod.Post, "/amql/persona-runs/bad", body);
         Assert.Equal(HttpStatusCode.BadRequest, status);
         Assert.Equal(code, Code(answer));
@@ -251,7 +403,7 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
         var (status, body) = await Send(HttpMethod.Post, "/amql/persona-runs/nospec", """{ "command": "measure", "container": "tiny" }""");
         Assert.Equal(HttpStatusCode.BadRequest, status);
         Assert.Equal("no_spec", Code(body));
-        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/nodata/input/a.persona.json"));
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/nodata/input/a.persona.json", Spec()));
         (status, body) = await Send(HttpMethod.Post, "/amql/persona-runs/nodata", """{ "command": "flag", "container": "tiny" }""");
         Assert.Equal(HttpStatusCode.BadRequest, status);
         Assert.Equal("no_data", Code(body));
@@ -274,5 +426,87 @@ public sealed class ServerPersonaRoutesTests : IAsyncLifetime
     {
         var status = await Put($"/amql/training/runs/{PersonaRunRoutes.Folder}/data/data", "x");
         Assert.Equal(HttpStatusCode.BadRequest, status);
+    }
+
+    [Fact]
+    public async Task A_failed_run_says_the_last_error_line_and_a_bake_exit_of_1_is_a_failure()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/f/input/a.persona.json", Spec()));
+        string dir = Path.Combine(Runs, PersonaRunRoutes.Folder, "f");
+        File.WriteAllText(Path.Combine(dir, "FAIL"), "");
+        var (status, _) = await Send(HttpMethod.Post, "/amql/persona-runs/f", """{ "command": "measure", "container": "tiny" }""");
+        Assert.Equal(HttpStatusCode.Created, status);
+        var done = await WaitFor("/amql/persona-runs/f", i => i["state"]!.GetValue<string>() is not "running");
+        Assert.Equal("failed", done["state"]!.GetValue<string>());
+        Assert.Equal("error: the spec reaches outside --confine", done["message"]!.GetValue<string>());
+        Assert.Equal(2, done["exitCode"]!.GetValue<int>());
+
+        // Exit 1 is measure's failing table (an answer); from bake it is a failure.
+        Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/b1/input/a.persona.json", Spec()));
+        File.WriteAllText(Path.Combine(Runs, PersonaRunRoutes.Folder, "b1", "ONE"), "");
+        await Send(HttpMethod.Post, "/amql/persona-runs/b1", """{ "command": "bake", "container": "tiny" }""");
+        done = await WaitFor("/amql/persona-runs/b1", i => i["state"]!.GetValue<string>() is not "running");
+        Assert.Equal("failed", done["state"]!.GetValue<string>());
+        Assert.Equal(1, done["exitCode"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task An_inherited_judge_key_never_reaches_a_run_that_was_not_given_one()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        string? before = Environment.GetEnvironmentVariable("AMQL_JUDGE_API_KEY");
+        Environment.SetEnvironmentVariable("AMQL_JUDGE_API_KEY", "the-servers-own");
+        try
+        {
+            Assert.Equal(HttpStatusCode.OK, await Put("/amql/persona-runs/k/input/a.persona.json", Spec()));
+            await Send(HttpMethod.Post, "/amql/persona-runs/k", """{ "command": "measure", "container": "tiny", "judge": "http://judge:8000" }""");
+            await WaitFor("/amql/persona-runs/k", i => i["state"]!.GetValue<string>() is not "running");
+            Assert.Equal("key=", File.ReadAllText(Path.Combine(Runs, PersonaRunRoutes.Folder, "k", "key.txt")).Trim());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AMQL_JUDGE_API_KEY", before);
+        }
+    }
+
+    [Theory]
+    [InlineData("..")]
+    [InlineData(".")]
+    [InlineData("a/./b")]
+    [InlineData("a/../b")]
+    [InlineData("C:x")]
+    [InlineData("C:/x")]
+    [InlineData("a\\b")]
+    [InlineData("...")]
+    [InlineData("a//b")]
+    [InlineData("/a")]
+    [InlineData("a/")]
+    [InlineData("")]
+    [InlineData("a b")]
+    [InlineData("1/2/3/4/5/6/7")]
+    public void Input_paths_outside_plain_relative_names_are_refused(string relative)
+    {
+        string root = Path.Combine(_root, "input-root");
+        var e = Assert.Throws<ApiException>(() => TrainingRoutes.InputPath(root, relative));
+        Assert.Equal(400, e.Status);
+    }
+
+    [Theory]
+    [InlineData("a.json")]
+    [InlineData("a/b/c.json")]
+    [InlineData("a.persona/artefacts/x.json")]
+    [InlineData("1/2/3/4/5/6")]
+    public void Plain_relative_input_paths_land_under_the_root(string relative)
+    {
+        string root = Path.Combine(_root, "input-root");
+        string full = TrainingRoutes.InputPath(root, relative);
+        Assert.Equal(Path.GetFullPath(Path.Combine(root, relative)), full);
     }
 }

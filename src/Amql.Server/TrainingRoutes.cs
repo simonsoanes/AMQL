@@ -215,7 +215,7 @@ internal static partial class TrainingRoutes
             {
                 args.AddRange(["--data", file]);
             }
-            args.AddRange(PersonaArguments(input, extra));
+            args.AddRange(PersonaArguments(input, extra, body));
             if (InputFile(input, "eval") is { } eval)
             {
                 args.AddRange(["--eval", eval]);
@@ -254,6 +254,11 @@ internal static partial class TrainingRoutes
                 containerName = Path.GetFileName(recorded.TrimEnd('/', '\\'));
             }
             List<string> extra = doc is null ? new() : CheckArguments(body);
+            if (!TrainerTakesPersona && extra.Any(x => x.StartsWith("--persona", StringComparison.Ordinal)))
+            {
+                throw new ApiException(400, "this server's amql-cli train does not take --persona yet (the persona training loss is not built)",
+                    code: "persona_not_supported", param: "persona");
+            }
             TeacherRefusal(extra);
             (List<string> tp, string? key, List<string>? nodes) = doc is null ? (new List<string>(), null, null) : TpArguments(body, registry);
             if (!File.Exists(Path.Combine(dir, LatestFile)))
@@ -427,15 +432,32 @@ internal static partial class TrainingRoutes
 
     // ── a persona's spec ────────────────────────────────────────────────────
 
+    /// <summary>False until <c>amql-cli train</c> takes <c>--persona</c>. It ignores options it does not know, so a run
+    /// started with persona options would train without a persona and say nothing: until then they are refused.</summary>
+    internal static bool TrainerTakesPersona { get; set; }
+
     /// <summary>
-    /// <c>--persona &lt;spec&gt;</c> for the spec a client sent (the one <c>*.persona.json</c> at the top of the run's
-    /// <c>input/persona/</c>), or nothing. Persona options without a spec, more than one spec, and mode teacher are refused.
+    /// <c>--persona &lt;spec&gt;</c> when the request asks for one (<c>"persona": true</c>) and sent the spec (the one
+    /// <c>*.persona.json</c> at the top of the run's <c>input/persona/</c>); nothing otherwise, whatever an earlier attempt
+    /// under the same name left there. Persona options without a spec, more than one spec, and mode teacher are refused,
+    /// and everything persona is refused while the trainer does not take it (<see cref="TrainerTakesPersona"/>).
     /// </summary>
-    private static List<string> PersonaArguments(string input, List<string> extra)
+    private static List<string> PersonaArguments(string input, List<string> extra, JsonElement body)
     {
+        bool asked = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("persona", out var p) && p.ValueKind == JsonValueKind.True;
+        bool options = extra.Any(a => a.StartsWith("--persona", StringComparison.Ordinal));
+        if (!asked && !options)
+        {
+            return new List<string>();
+        }
+        if (!TrainerTakesPersona)
+        {
+            throw new ApiException(400, "this server's amql-cli train does not take --persona yet (the persona training loss is not built): " +
+                "start the run without the Persona group", code: "persona_not_supported", param: "persona");
+        }
         TeacherRefusal(extra);
         string folder = Path.Combine(input, PersonaFolder);
-        var specs = Directory.Exists(folder)
+        var specs = asked && Directory.Exists(folder)
             ? Directory.EnumerateFiles(folder, "*.persona.json").Order(StringComparer.Ordinal).ToList()
             : new List<string>();
         if (specs.Count > 1)
@@ -444,13 +466,10 @@ internal static partial class TrainingRoutes
         }
         if (specs.Count == 0)
         {
-            if (extra.Any(a => a.StartsWith("--persona", StringComparison.Ordinal)))
-            {
-                throw new ApiException(400, "persona options need the spec: PUT it to /amql/training/runs/{name}/persona/<name>.persona.json first",
-                    code: "invalid_argument", param: "persona");
-            }
-            return new List<string>();
+            throw new ApiException(400, "persona options need the spec: PUT it to /amql/training/runs/{name}/persona/<name>.persona.json and start with \"persona\": true",
+                code: "invalid_argument", param: "persona");
         }
+        PersonaRunRoutes.CheckSpec(specs[0], folder);
         return ["--persona", specs[0]];
     }
 

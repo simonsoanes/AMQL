@@ -57,6 +57,30 @@ internal static class PersonaRunRoutes
 
     private static string Key(string name) => "persona-run:" + name;
 
+    private static readonly object StartGate = new();
+
+    /// <summary>
+    /// Refuses an uploaded spec that reaches outside the run's input (docs/persona-vectors.md, section 3's paths): every
+    /// path it names is relative, without "..", and under <c>input/</c>; its name and its traits' are plain names; it
+    /// names no judge server (the request chooses the judge, so the server's check of it holds).
+    /// </summary>
+    internal static void CheckSpec(string specPath, string input)
+    {
+        Amql.Persona.PersonaSpec spec;
+        try
+        {
+            spec = Amql.Persona.PersonaSpec.Load(specPath);
+        }
+        catch (Amql.Persona.PersonaSpecException e)
+        {
+            throw new ApiException(400, "the spec does not read: " + e.Message, code: "invalid_spec", param: "spec");
+        }
+        if (Amql.Persona.PersonaPaths.ConfinementProblems(spec, specPath, input) is { Count: > 0 } problems)
+        {
+            throw new ApiException(400, "the spec reaches outside what was sent with it: " + string.Join("; ", problems), code: "invalid_spec", param: "spec");
+        }
+    }
+
     public static void Map(WebApplication app, ServerSettings settings, TrainingRoutes.RunSupervisor runs)
     {
         string Root(HttpContext ctx)
@@ -109,17 +133,13 @@ internal static class PersonaRunRoutes
             {
                 throw new ApiException(400, "'judgeKey' is one line of text", code: "invalid_argument", param: "judgeKey");
             }
-            if (runs.IsGoing(Key(name)))
-            {
-                throw new ApiException(409, $"run '{name}' is going", code: "training_busy");
-            }
-            if (File.Exists(Path.Combine(dir, RequestFile)))
-            {
-                throw new ApiException(409, $"run '{name}' has already run: delete it first", code: "run_exists");
-            }
             string input = Path.Combine(dir, InputFolder);
             string result = Path.Combine(dir, ResultFolder);
             string? spec = command == "profile" ? null : Spec(input);
+            if (spec is not null)
+            {
+                CheckSpec(spec, input);
+            }
             var args = new List<string> { "persona", command };
             switch (command)
             {
@@ -142,7 +162,8 @@ internal static class PersonaRunRoutes
                 args.AddRange(["--judge", judge]);
             }
             args.AddRange(extra);
-            Directory.CreateDirectory(result);
+            // The CLI keeps every file the spec names inside the run folder itself too, and repeats no server's error body.
+            args.AddRange(["--confine", dir]);
             // What was asked, for the run's info: never the key.
             var request = new JsonObject
             {
@@ -152,16 +173,34 @@ internal static class PersonaRunRoutes
                 ["arguments"] = new JsonArray(extra.Select(a => (JsonNode?)a).ToArray()),
                 ["started"] = DateTime.UtcNow.ToString("o"),
             };
-            File.WriteAllText(Path.Combine(dir, RequestFile), request.ToJsonString(Json));
-            try
+            // One start a name: the request file is created only if absent, under one lock, so two requests racing for
+            // the same run cannot both start it.
+            lock (StartGate)
             {
-                runs.Start(Key(name), dir, containerName, args, null, null,
-                    judgeKey is { Length: > 0 } ? new Dictionary<string, string> { ["AMQL_JUDGE_API_KEY"] = judgeKey } : null);
-            }
-            catch
-            {
-                File.Delete(Path.Combine(dir, RequestFile));
-                throw;
+                if (runs.IsGoing(Key(name)))
+                {
+                    throw new ApiException(409, $"run '{name}' is going", code: "training_busy");
+                }
+                try
+                {
+                    using var file = new FileStream(Path.Combine(dir, RequestFile), FileMode.CreateNew, FileAccess.Write);
+                    file.Write(System.Text.Encoding.UTF8.GetBytes(request.ToJsonString(Json)));
+                }
+                catch (IOException) when (File.Exists(Path.Combine(dir, RequestFile)))
+                {
+                    throw new ApiException(409, $"run '{name}' has already run: delete it first", code: "run_exists");
+                }
+                Directory.CreateDirectory(result);
+                try
+                {
+                    runs.Start(Key(name), dir, containerName, args, null, null,
+                        judgeKey is { Length: > 0 } ? new Dictionary<string, string> { ["AMQL_JUDGE_API_KEY"] = judgeKey } : null);
+                }
+                catch
+                {
+                    File.Delete(Path.Combine(dir, RequestFile));
+                    throw;
+                }
             }
             ServerApp.Log($"persona-runs: '{name}' (persona {command}) started on {containerName}");
             return Results.Json(Info(runs, name, dir), Json, statusCode: 201);
@@ -243,6 +282,13 @@ internal static class PersonaRunRoutes
             !(judge.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || judge.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
         {
             throw new ApiException(400, "'judge' is <server>[:model]: an http:// or https:// address, and optionally ':' and a model", code: "invalid_argument", param: "judge");
+        }
+        // No user:password@ in the address: a key goes in judgeKey, never in a URL the run's files and logs keep.
+        string afterScheme = judge[(judge.IndexOf("://", StringComparison.Ordinal) + 3)..];
+        string authority = afterScheme.Split('/')[0];
+        if (authority.Contains('@') || authority.Contains('%'))
+        {
+            throw new ApiException(400, "'judge' takes no user name or password in its address: send the key as judgeKey", code: "invalid_argument", param: "judge");
         }
         return judge;
     }
@@ -331,6 +377,10 @@ internal static class PersonaRunRoutes
         return list;
     }
 
+    /// <summary>Why it failed: the CLI's last <c>error:</c> line (its usage hint follows it), else its last line.</summary>
+    internal static string? ErrorLine(TrainingRoutes.Launched launched) =>
+        launched.Lines(0).Lines.LastOrDefault(l => l.StartsWith("error:", StringComparison.Ordinal)) ?? launched.LastLine;
+
     private static JsonObject Info(TrainingRoutes.RunSupervisor runs, string name, string dir)
     {
         JsonObject? request = null;
@@ -355,8 +405,9 @@ internal static class PersonaRunRoutes
         else if (launched is not null)
         {
             // persona measure exits 1 on a failing table: an answer, not a fault (the CLI's documented codes).
-            state = launched.ExitCode is 0 or 1 ? "finished" : "failed";
-            message = launched.ExitCode is 0 or 1 ? null : launched.LastLine ?? $"amql-cli exited with code {launched.ExitCode}";
+            bool answered = launched.ExitCode == 0 || (launched.ExitCode == 1 && (string?)request?["command"] == "measure");
+            state = answered ? "finished" : "failed";
+            message = answered ? null : ErrorLine(launched) ?? $"amql-cli exited with code {launched.ExitCode}";
         }
         else
         {

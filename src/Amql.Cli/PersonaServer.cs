@@ -156,7 +156,15 @@ public sealed class ServerChat : IPersonaChat
 
     public TimeSpan Timeout { get; init; } = TimeSpan.FromMinutes(5);
 
-    public TimeSpan BaseDelay { get; init; } = TimeSpan.FromSeconds(0.5);
+    /// <summary>False when the command runs for someone else (a server's persona run, --confine): a server's error
+    /// bodies are then never repeated in the output, only its status and reason phrase.</summary>
+    public static bool QuoteBodies { get; set; } = true;
+
+    /// <summary>The client persona commands talk to servers with: no redirects followed (a judge or generator answers
+    /// itself or not at all).</summary>
+    public static HttpClient NewHttp() => new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+
+        public TimeSpan BaseDelay { get; init; } = TimeSpan.FromSeconds(0.5);
 
     public TimeSpan MaxDelay { get; init; } = TimeSpan.FromSeconds(30);
 
@@ -189,7 +197,7 @@ public sealed class ServerChat : IPersonaChat
         if (choice.Model is { } named)
         {
             var m = models.FirstOrDefault(x => x.Id == named)
-                ?? throw new InvalidOperationException($"{choice.Server} does not list a model \"{named}\" (it lists {string.Join(", ", models.Select(x => x.Id))})");
+                ?? throw new InvalidOperationException($"{choice.Server} does not list a model \"{named}\"" + (QuoteBodies ? $" (it lists {string.Join(", ", models.Select(x => x.Id))})" : ""));
             return new ServerChat(http, choice.Server, m.Id, key, m.Fingerprint) { Chosen = "named" };
         }
         var (pick, reason) = ServerModels.Largest(models);
@@ -281,6 +289,10 @@ public sealed class ServerChat : IPersonaChat
     /// of the text, else the reason phrase.</summary>
     internal static string ErrorText(string text, string? reason)
     {
+        if (!QuoteBodies)
+        {
+            return reason ?? "(no reason given)";
+        }
         try
         {
             var node = JsonNode.Parse(text);

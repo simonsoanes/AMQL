@@ -129,7 +129,7 @@ internal static partial class Program
         PrintCheck(check);
         if (!check.Ok) throw new CliException("the persona spec is refused (above)");
         string personaDir = Path.GetDirectoryName(VectorsPath(specPath, spec))!;
-        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var http = ServerChat.NewHttp();
         var judge = JudgeNamed(args, spec) ? ConnectJudge(http, args, spec, Path.Combine(personaDir, "judge-cache.jsonl")) : null;
         var evals = OptionValue(args, "--evals") switch
         {
@@ -311,7 +311,7 @@ internal static partial class Program
         if (trainPrompts.Count == 0) throw new CliException("the spec names no persona prompts (prompts.persona) to answer");
         Console.WriteLine($"{trainPrompts.Count} persona prompts ({held.Count} held out and not used)");
         string personaDir = Path.GetDirectoryName(VectorsPath(specPath, spec))!;
-        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var http = ServerChat.NewHttp();
         var judge = JudgeNamed(args, spec) ? ConnectJudge(http, args, spec, Path.Combine(personaDir, "judge-cache.jsonl")) : null;
         if (judge is null)
         {

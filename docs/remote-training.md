@@ -50,8 +50,13 @@ path (`--data --eval --out --patch --tp* --persona --persona-data`), is 400 `inv
 
 **A persona** (docs/persona-vectors.md, section 5): `PUT /amql/training/runs/{name}/persona/{path}` sends
 the spec and the files of its folder (paths of up to six names of letters, digits, `.`, `_`, `-`; nothing
-outside), and the start passes `--persona <the one *.persona.json at the top>`. Persona options without a
-spec, two specs, and `--persona-mode teacher` (local only, as `--teacher` is) are 400 `invalid_argument`.
+outside), and a start with `"persona": true` passes `--persona <the one *.persona.json at the top>` (a spec
+an earlier attempt left is never taken without it). Persona options without a spec, two specs, and
+`--persona-mode teacher` (local only, as `--teacher` is) are 400 `invalid_argument`; a spec that reaches
+outside its folder is 400 `invalid_spec` (as for persona runs, below). **Until `amql-cli train` takes
+`--persona`**, `"persona": true` and every `--persona-*` option are 400 `persona_not_supported`
+(`TrainingRoutes.TrainerTakesPersona`): train ignores options it does not know, so the run would train without
+the persona and not say so.
 
 **Persona runs** (`src/Amql.Server/PersonaRunRoutes.cs`), for the Persona page's Profile, Measure, Bake and
 Flag, in `<--train-runs>/.persona-runs/<name>/`, under the same supervisor (one run of any kind at a time):
@@ -66,8 +71,21 @@ Flag, in `<--train-runs>/.persona-runs/<name>/`, under the same supervisor (one 
 The server writes the paths: the store's container, `--spec input/<spec>`, the output in `result/`
 (`profile: <container>.persona-profile.json`, `measure: measure.json`, `bake: persona.safetensors`, `flag:
 flagged.jsonl`). `arguments` has an allow-list per command (equal to Studio's `PersonaCommands.RemoteOptions`,
-held together by a test); `judge` must be http(s); `judgeKey` reaches the child as `AMQL_JUDGE_API_KEY` only,
-and no inherited judge or generator key does. Exit code 1 from measure (a failing row) is *finished*.
+held together by a test); `judge` must be http(s) with no `user:password@` (the key goes in `judgeKey`);
+`judgeKey` reaches the child as `AMQL_JUDGE_API_KEY` only, and no inherited judge or generator key does. Exit
+code 1 from measure (a failing row) is *finished*; from any other command, *failed*. A failed run's `message` is
+the CLI's last `error:` line.
+
+The uploaded spec is checked before anything runs (`Amql.Persona.PersonaPaths`): every path it names
+(`neutral`, `prompts.*`, `vectors.file`, `guard.suite`, each trait source's `file`, `positive`, `negative`,
+`probe`, `vectors`) is relative, without `.`, `..`, a drive or a backslash, and inside `input/`; its name and its
+traits' are plain names (they become folders); and it names no `judge.server` (the request chooses the judge).
+Otherwise 400 `invalid_spec`. The server also passes `--confine <run folder>`, so the CLI itself refuses a spec,
+a path it names, or a path option outside the run, follows no redirect from a judge or generator, and repeats
+no server's error body in its output. Studio uploads every file the spec names (those outside its folder as
+`files/<n>-<name>`) with a copy of the spec rewritten to them, fetches the results to where a local run writes
+them (everything else under `<folder>/.remote/<run>/`, tree kept), and deletes the server's run once fetched
+unless "Keep server runs" is on. A judge on Studio's own computer cannot be used for a run elsewhere.
 
 RunInfo: `{ name, state: new|starting|running|pausing|paused|finished|failed|stopped|interrupted,
 container, step, totalSteps, checkpointStep, exitCode?, message?, started, nodes? }`; state comes from
