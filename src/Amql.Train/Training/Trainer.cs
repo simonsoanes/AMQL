@@ -698,10 +698,12 @@ public sealed partial class Trainer
                 State.History.RemoveRange(0, State.History.Count - 10000);
             }
             _log("step", record);
-            if (_b is CudaBackend cuda && (step == 1 || eval is not null || step == O.Steps))
+            if (_b is CudaBackend cuda && (step <= 3 || step % 10 == 0 || eval is not null || step == O.Steps))
             {
                 // The most the tensors held at once so far (blocks kept for reuse aside).
-                _log("memory", new { step, peakMiB = cuda.PeakBytes >> 20, inUseMiB = cuda.AllocatedBytes >> 20 });
+                var (deviceUsed, cached) = cuda.DeviceMemory();
+                _log("memory", new { step, peakMiB = cuda.PeakBytes >> 20, inUseMiB = cuda.AllocatedBytes >> 20, cachedMiB = cached >> 20,
+                    deviceUsedMiB = deviceUsed >> 20 });
             }
 
             if (O.MaxMinutes > 0 && session.Elapsed.TotalMinutes >= O.MaxMinutes)

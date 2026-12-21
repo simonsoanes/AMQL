@@ -90,6 +90,14 @@ public sealed partial class CudaBackend : IBackend
 
     public void ResetPeak() => PeakBytes = _allocated;
 
+    /// <summary>Bytes of the device in use by every process (the driver's count), and the bytes this backend keeps
+    /// for reuse.</summary>
+    public (long DeviceUsed, long Cached) DeviceMemory()
+    {
+        TrainNative.amqt_mem_info(out long free, out long total);
+        return (total - free, _cached);
+    }
+
     /// <summary>The most device memory training may hold (tensors and kept blocks), or null for what the GPU has
     /// (<c>train --gpu-memory</c>). Kept blocks are handed back before a tensor would pass it; past it, the
     /// allocation fails as an out-of-memory would.</summary>
