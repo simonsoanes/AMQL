@@ -439,6 +439,12 @@ internal static partial class Program
         }
         var o = state.Options;
         bool onPolicy = o.Teacher is not null;
+        // --stream (Program.TrainStream.cs): weights, gradients and optimiser state in tiers, read in as the walk needs them.
+        bool streamed = StreamRequested(args);
+        if (streamed)
+        {
+            StreamRefusals(args, o);
+        }
         if (onPolicy && TensorParallelRequested(args))
         {
             throw new CliException("on-policy distillation (--teacher) trains on one node; --tp is not supported with it");
@@ -552,10 +558,19 @@ internal static partial class Program
         int maxSeq = onPolicy || classify is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware);
-        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware)
+        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, streamed)
         {
             RecomputeLayers = o.Recompute,
         };
+        using var stream = streamed ? new ParameterStream(localModel!, StreamOptionsFrom(args, outDir, backend), o) : null;
+        if (stream is not null)
+        {
+            PrintStreamPlan(stream, full: HasOption(args, "--stream-plan"));
+            if (HasOption(args, "--stream-plan"))
+            {
+                return 0;
+            }
+        }
         if (localModel?.Parameters.Nvfp4.ToList() is { Count: > 0 } fp4)
         {
             Console.WriteLine($"nvfp4:     {fp4.Count} weights ({fp4.Sum(p => p.Elements):N0} values) trained against their FP4 codes; " +
@@ -617,6 +632,13 @@ internal static partial class Program
                                       $"{r.Seconds,6:F2} s  {tokPerSec,7:N0} tok/s" + (r.Eval is { } ev ? $"  eval {ev:F4}" : "") + TrainBitsPerByteText(node));
                     break;
                 }
+                case "stream":
+                    Console.WriteLine($"  stream  in {(long)node["hostToDevice"]! / 1048576.0:F1} MiB, out {(long)node["deviceToHost"]! / 1048576.0:F1} MiB, " +
+                                      $"disk read {(long)node["diskRead"]! / 1048576.0:F1} / write {(long)node["diskWrite"]! / 1048576.0:F1} MiB, " +
+                                      $"container {(long)node["sourceRead"]! / 1048576.0:F1} MiB; peaks device {(long)node["devicePeak"]! / 1048576.0:F0} MiB, " +
+                                      $"host {(long)node["hostPeak"]! / 1048576.0:F0} MiB, disk {(long)node["diskPeak"]! / 1048576.0:F0} MiB" +
+                                      ((int)node["lagging"]! > 0 ? $"; {node["lagging"]} units behind" : ""));
+                    break;
                 case "eval":
                     Console.WriteLine($"eval      {node["loss"]}  (step {node["step"]})" + (node["bits_per_byte"] is JsonValue evb ? $"  bpb {(double)evb:F3}" : ""));
                     break;

@@ -236,4 +236,53 @@ public class TrainStreamTests
             Assert.True(e.Delta.AsSpan().SequenceEqual(b[key].Delta), $"'{key}': the exported deltas differ");
         }
     }
+
+    /// <summary>
+    /// On the GPU: the same kernels on the same values. The resident device run does not repeat itself bit for bit
+    /// (atomic adds in its gradient kernels sum in arrival order), so the test measures that spread with two resident
+    /// runs and asks the streamed run to sit within it (with a floor for runs that happen to agree).
+    /// </summary>
+    [Theory]
+    [InlineData("qwen2_moe", Optimizer.AdamW, 2, 0.0)]
+    [InlineData("qwen3_moe", Optimizer.AdamW, 1, 0.5)]
+    [InlineData("mixtral", Optimizer.Rowan, 2, 0.0)]
+    public void Streamed_Matches_Resident_On_Cuda(string family, Optimizer optimizer, int accumulate, double clip)
+    {
+        using var gpu = CudaBackend.TryCreate(out _);
+        if (gpu is null)
+        {
+            _output.WriteLine("no CUDA device: skipped");
+            return;
+        }
+        using var f = new Fixture(family);
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(optimizer, accumulate, clip);
+        var resident = Run(f, gpu, o, null, Path.Combine(dir.Path, "resident"), vocab);
+        var again = Run(f, gpu, o, null, Path.Combine(dir.Path, "again"), vocab);
+        var streamed = Run(f, gpu, o, Tiny(Path.Combine(dir.Path, "store")), Path.Combine(dir.Path, "streamed"), vocab);
+        var (noiseLoss, noiseWeight) = Spread(resident, again);
+        var (gotLoss, gotWeight) = Spread(resident, streamed);
+        _output.WriteLine($"resident vs resident: loss {noiseLoss:G3}, weight {noiseWeight:G3}; resident vs streamed: loss {gotLoss:G3}, weight {gotWeight:G3}");
+        Assert.True(gotLoss <= Math.Max(10 * noiseLoss, 1e-5), $"loss differs by {gotLoss:G3}; two resident runs by {noiseLoss:G3}");
+        Assert.True(gotWeight <= Math.Max(10 * noiseWeight, 1e-5), $"weights differ by {gotWeight:G3}; two resident runs by {noiseWeight:G3}");
+    }
+
+    /// <summary>The largest relative difference of two runs' losses, and the largest difference of their weights
+    /// relative to the weight's largest value.</summary>
+    private static (double Loss, double Weight) Spread(RunResult a, RunResult b)
+    {
+        double loss = a.History.Zip(b.History).Max(p => Math.Abs(p.First.Loss - p.Second.Loss) / Math.Max(1e-12, Math.Abs(p.First.Loss)));
+        double weight = 0;
+        foreach (var (key, x) in a.Weights)
+        {
+            var y = b.Weights[key];
+            double scale = Math.Max(1e-12, x.Max(v => Math.Abs((double)v)));
+            for (int i = 0; i < x.Length; i++)
+            {
+                weight = Math.Max(weight, Math.Abs((double)x[i] - y[i]) / scale);
+            }
+        }
+        return (loss, weight);
+    }
 }
