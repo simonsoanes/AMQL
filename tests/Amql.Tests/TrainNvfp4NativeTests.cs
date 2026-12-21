@@ -66,6 +66,60 @@ public sealed class TrainNvfp4NativeTests : IDisposable
         return all;
     }
 
+    private static Tensor Upload(IBackend b, float[] values, int rows, int cols)
+    {
+        var t = b.Alloc(rows, cols);
+        b.Upload(t, values);
+        return t;
+    }
+
+    /// <summary>A one-unit native weight read in a shape other than its own (a conv kernel as [channels, taps]) reads and
+    /// takes its gradient by element, as the widened weight's view does.</summary>
+    [Theory]
+    [InlineData(4, 32)]
+    [InlineData(8, 16)]
+    [InlineData(2, 64)]
+    public void A_Native_Weight_Read_In_Another_Shape_Is_Its_Elements(int rows, int cols)
+    {
+        var b = new CpuBackend(1);
+        var rng = new Random(5);
+        var codes = new byte[4 * 32 / 2];
+        rng.NextBytes(codes);
+        var scales = Enumerable.Range(0, 4 * 32 / 16).Select(i => (byte)(0x30 + i)).ToArray();   // E4M3, 0.25 upward
+        var unit = new Nvfp4Unit
+        {
+            FirstRow = 0, Rows = 4, Cols = 32, Global = 0.75f,
+            Codes = PackedBytes.Upload(b, codes), Scales = PackedBytes.Upload(b, scales),
+        };
+        var native = new Nvfp4Native { Key = "w", Rows = 4, Cols = 32, Units = [unit] };
+        float[] dense;
+        using (var all = unit.Decode(b, 0, 4))
+        {
+            dense = all.ToArray();
+        }
+        int n = 3;
+        var xs = Enumerable.Range(0, n * cols).Select(i => (float)Math.Sin(i * 0.7)).ToArray();
+        var ones = Enumerable.Repeat(1f, n * rows).ToArray();
+
+        using var tape2 = new Tape(b);
+        var x2 = tape2.Leaf(Upload(b, xs, n, cols), requiresGrad: false);
+        var y2 = Ops.Linear(tape2, x2, Var.OfNative(b, native, rows, cols, true));
+        var seed = tape2.Scratch(n, rows);
+        b.Upload(seed, ones);
+        tape2.Backward(y2, rootGrad: seed);
+
+        using var reference = new Tape(b);
+        var xr = reference.Leaf(Upload(b, xs, n, cols), requiresGrad: false);
+        var wr = reference.Leaf(Upload(b, dense, rows, cols));
+        var yr = Ops.Linear(reference, xr, wr);
+        var seedR = reference.Scratch(n, rows);
+        b.Upload(seedR, ones);
+        reference.Backward(yr, rootGrad: seedR);
+
+        Assert.Equal(yr.Value.ToArray(), y2.Value.ToArray());
+        Assert.Equal(wr.Grad!.ToArray(), unit.Grad!.ToArray());
+    }
+
     [Fact]
     public void Native_Weights_Forward_And_Backward_As_Their_Decoded_Values()
     {

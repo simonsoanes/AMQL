@@ -310,8 +310,8 @@ internal readonly struct WeightRows : IDisposable
         {
             return new WeightRows(w.Value, (long)row * w.Cols, false);
         }
-        var unit = native.UnitOf(row, rows);
-        return new WeightRows(unit.Decode(b, row - unit.FirstRow, rows), 0, true);
+        var (unit, first) = Locate(w, native, row, rows);
+        return new WeightRows(unit.Decode(b, first, rows, w.Cols), 0, true);
     }
 
     public static (Tensor Grad, long Offset) Grad(Tape tape, Var w, int row, int rows)
@@ -320,8 +320,26 @@ internal readonly struct WeightRows : IDisposable
         {
             return (tape.GradOf(w), (long)row * w.Cols);
         }
-        var unit = native.UnitOf(row, rows);
-        return (unit.GradTensor(tape.Backend), (long)(row - unit.FirstRow) * w.Cols);
+        var (unit, first) = Locate(w, native, row, rows);
+        return (unit.GradTensor(tape.Backend), first);
+    }
+
+    /// <summary>The unit holding rows [row, row + rows) of <paramref name="w"/> and the element they start at in it. Read
+    /// in the weight's own shape, by its units' rows; read in another (one unit only, ParameterSet.ViewOf), by element.</summary>
+    private static (Nvfp4Unit Unit, long First) Locate(Var w, Nvfp4Native native, int row, int rows)
+    {
+        if (w.Cols == native.Cols)
+        {
+            var unit = native.UnitOf(row, rows);
+            return (unit, (long)(row - unit.FirstRow) * w.Cols);
+        }
+        var only = native.Units[0];
+        long first = (long)row * w.Cols;
+        if (native.Units.Count != 1 || row < 0 || first + (long)rows * w.Cols > only.Elements)
+        {
+            throw new ArgumentException($"'{native.Key}': rows [{row}, {row + rows}) of {w.Cols} columns are not within its one unit");
+        }
+        return (only, first);
     }
 
     public void Dispose()

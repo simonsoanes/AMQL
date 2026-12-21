@@ -55,10 +55,18 @@ public sealed class Nvfp4Unit : IDisposable
     };
 
     /// <summary>The unit's rows [row, row + rows) decoded from the codes alone (what the forward pass reads).</summary>
-    public Tensor Decode(IBackend b, int row, int rows)
+    public Tensor Decode(IBackend b, int row, int rows) => Decode(b, (long)row * Cols, rows, Cols);
+
+    /// <summary>rows × cols of the unit's elements from element <paramref name="first"/> on (the unit read in another
+    /// shape), decoded from the codes alone.</summary>
+    public Tensor Decode(IBackend b, long first, int rows, int cols)
     {
-        var y = b.Alloc(rows, Cols);
-        b.Nvfp4Decode(Codes, Scales, Global, (long)row * Cols, null, Nvfp4Residual.None, y);
+        if (first < 0 || first + (long)rows * cols > Elements)
+        {
+            throw new ArgumentOutOfRangeException(nameof(first), $"elements [{first}, {first + (long)rows * cols}) of a unit of {Elements}");
+        }
+        var y = b.Alloc(rows, cols);
+        b.Nvfp4Decode(Codes, Scales, Global, first, null, Nvfp4Residual.None, y);
         return y;
     }
 
