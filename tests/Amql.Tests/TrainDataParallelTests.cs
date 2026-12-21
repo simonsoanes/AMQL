@@ -66,7 +66,7 @@ public class TrainDataParallelTests
 
         /// <summary>Starts a node per worker backend and forms the run over them.</summary>
         public async Task<DataParallelRun> Form(TrainOptions o, IReadOnlyList<Func<IBackend>> workers, ReplicaDataReader? reader = null,
-            bool nvfp4Aware = false, long messageBytes = 1L << 20)
+            bool nvfp4Aware = false, long messageBytes = 1L << 20, StreamReplicaSettings? stream = null)
         {
             foreach (var make in workers)
             {
@@ -76,7 +76,7 @@ public class TrainDataParallelTests
                 }));
             }
             Run = await DataParallelRun.FormAsync(Path, new TrainSelection(), o.SeqLen,
-                new DataParallelFormOptions { Options = o, Link = Tcp, Nvfp4Aware = nvfp4Aware, MessageBytes = messageBytes },
+                new DataParallelFormOptions { Options = o, Link = Tcp, Nvfp4Aware = nvfp4Aware, MessageBytes = messageBytes, Stream = stream },
                 _nodes.Select(n => new TpPeer { EndPoint = n.EndPoint }).ToList(), "sesame");
             return Run;
         }

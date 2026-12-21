@@ -38,11 +38,18 @@ public sealed class StreamOptions
 
     /// <summary>
     /// The data-parallel seam: called with each trained weight's whole gradient for the step (resident on this node's
-    /// device), before its square is summed and before the weight is stepped, unit by unit in the backward pass. A
-    /// data-parallel replica sums the replicas' gradients here (an all-reduce per unit), so every replica steps the
-    /// same weights. Not used by this code yet: see docs/training.md, "Streaming".
+    /// device), before its square is summed and before the weight is stepped. The head of a data-parallel run adds the
+    /// replicas' gradients of the weight here (<see cref="DataParallelRun"/>), with <see cref="FinalizeAfterBackward"/>
+    /// set so it is called after this node's backward pass, once every replica's share is done.
     /// </summary>
     public Action<Parameter, Tensor>? ReduceGradient { get; set; }
+
+    /// <summary>
+    /// Every unit's gradient is taken as whole after the step's last micro-batch (<see cref="ParameterStream.FinishGradients"/>),
+    /// not in the backward pass as each unit's last use passes: data-parallel, where the units other replicas reached are
+    /// known only then. Implies no fused step.
+    /// </summary>
+    public bool FinalizeAfterBackward { get; set; }
 
     public static string Gb(long bytes) => $"{bytes / (double)(1L << 30):F2} GB";
 }

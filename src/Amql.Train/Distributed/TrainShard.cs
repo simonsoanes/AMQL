@@ -28,7 +28,17 @@ public sealed class TrainShardSettings
     /// shard. Null: a shard.</summary>
     public ReplicaSettings? Replica { get; set; }
 
+    /// <summary>A streamed data-parallel replica (the head streams too): the replica's own budgets. Null: resident.</summary>
+    public StreamReplicaSettings? Stream { get; set; }
+
     public TrainSelection Selection() => TrainSelection.From(TrainPatterns, FreezePatterns);
+}
+
+/// <summary>A streamed data-parallel replica's budgets (<see cref="StreamOptions"/>); its disk spill is a directory of its own.</summary>
+public sealed class StreamReplicaSettings
+{
+    public long DeviceBytes { get; set; }
+    public long HostBytes { get; set; }
 }
 
 /// <summary>

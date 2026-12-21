@@ -43,7 +43,8 @@ public interface IReplicaWeightSource : IDisposable
 
     /// <summary>The replica's whole model on <paramref name="backend"/>; with <paramref name="native"/>, NVFP4 weights held
     /// as their codes (<c>--nvfp4 native</c>).</summary>
-    TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware, Nvfp4NativeSettings? native = null);
+    TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware, Nvfp4NativeSettings? native = null,
+        bool streamed = false);
 }
 
 /// <summary>The weights from this node's copy of the container (checked against the head's by the join's identity).</summary>
@@ -73,8 +74,9 @@ public sealed class ContainerReplicaWeights : IReplicaWeightSource
 
     public string Describe() => $"loaded from {Path}";
 
-    public TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware, Nvfp4NativeSettings? native = null) =>
-        new(Planner.Plan(_container, _component, _store), _store, backend, selection, maxSeq, startPatch: null, nvfp4Aware, native);
+    public TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware, Nvfp4NativeSettings? native = null,
+        bool streamed = false) =>
+        new(Planner.Plan(_container, _component, _store), _store, backend, selection, maxSeq, startPatch: null, nvfp4Aware, native, streamed);
 
     public void Dispose()
     {
@@ -130,8 +132,16 @@ internal sealed class ReplicaWorker : ITpTrainingMember
     private byte[]? _stateOut;
     private byte[]? _stateIn;
 
+    // Streamed (the head streams too): the replica's stream, its spill directory, the gradient being read and the
+    // weights arriving.
+    private readonly ParameterStream? _stream;
+    private readonly string? _spill;
+    private (int Index, float[] Values)? _paramRead;
+    private readonly Dictionary<int, (float[] Values, long Filled)> _partStaged = new();
+
     private ReplicaWorker(IReplicaWeightSource source, IBackend backend, TrainableModel model, TrainOptions o,
-        ReplicaSettings settings, int node, ShardPlan plan, List<TrainSequence>? data, Action<string>? log)
+        ReplicaSettings settings, int node, ShardPlan plan, List<TrainSequence>? data, Action<string>? log,
+        StreamReplicaSettings? stream = null)
     {
         _source = source;
         _b = backend;
@@ -142,6 +152,17 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         Plan = plan;
         _data = data;
         _log = log;
+        if (stream is not null)
+        {
+            // Its budgets, its own spill directory; it never steps (the head does), so every unit's gradient is taken
+            // whole after the share's backward, for the head to read.
+            _spill = Path.Combine(Path.GetTempPath(), $"amql-dp-stream-{Environment.ProcessId}-{Guid.NewGuid():N}");
+            _stream = new ParameterStream(model, new StreamOptions
+            {
+                DeviceBytes = stream.DeviceBytes, HostBytes = stream.HostBytes, DiskDirectory = _spill, DiskBytes = long.MaxValue / 4,
+                Fuse = false, FinalizeAfterBackward = true,
+            }, o);
+        }
         _trainable = model.Parameters.Trainable.ToList();
         _flat = FlatView.Of(_trainable);
         if (settings.LocalSteps > 0)
@@ -196,12 +217,17 @@ internal sealed class ReplicaWorker : ITpTrainingMember
             // units its share reaches. The head steps every unit (its residual and moments live there), so a replica
             // keeps no residual: built with none, which leaves the codes and the forward pass as they are.
             var native = shard.Nvfp4Native ? new Nvfp4NativeSettings(Nvfp4Residual.None, shard.Nvfp4Rounding) : null;
-            model = source.Build(backend, shard.Selection(), shard.MaxSeq, shard.Nvfp4Aware, native);
+            if (shard.Stream is not null && settings.LocalSteps > 0)
+            {
+                throw new TpException("streamed replicas are data-parallel in step mode only (--dp-sync step)");
+            }
+            model = source.Build(backend, shard.Selection(), shard.MaxSeq, shard.Nvfp4Aware, native, streamed: shard.Stream is not null);
             model.RecomputeLayers = o.Recompute;
             join.Log?.Invoke($"dp: replica {join.Node}: {model.Parameters.TrainableElements:N0} of {model.Parameters.TotalElements:N0} weights " +
                              $"trained, {source.Describe()}, on {backend.Describe()}{(data is null ? "" : $", {data.Count} sequences of its own from {settings.DataPath}")}" +
-                             (settings.LocalSteps > 0 ? $", {settings.LocalSteps} local steps a round with its own {o.Optimizer}" : ""));
-            return new ReplicaWorker(source, backend, model, o, settings, join.Node, plan, data, join.Log);
+                             (settings.LocalSteps > 0 ? $", {settings.LocalSteps} local steps a round with its own {o.Optimizer}" : "") +
+                             (shard.Stream is { } st ? $", streamed (device {StreamOptions.Gb(st.DeviceBytes)}, host {StreamOptions.Gb(st.HostBytes)})" : ""));
+            return new ReplicaWorker(source, backend, model, o, settings, join.Node, plan, data, join.Log, shard.Stream);
         }
         catch
         {
@@ -305,6 +331,14 @@ internal sealed class ReplicaWorker : ITpTrainingMember
             }
             case ReplicaOp.SetCodes:
                 SetCodes(ShardJson.Decode<UnitHeader>(request.Header), request.Payload);
+                return ([], []);
+            case ReplicaOp.GetParamGrads:
+            {
+                var h = ShardJson.Decode<ParamHeader>(request.Header);
+                return ([], ReplicaCodec.Encode(ParamGrads(h), h.Bf16));
+            }
+            case ReplicaOp.SetWeightPart:
+                SetWeightPart(ShardJson.Decode<ParamHeader>(request.Header), request.Payload.ToArray());
                 return ([], []);
             case ReplicaOp.GetCodes:
             {
@@ -442,6 +476,72 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         return _unitRead.Value.Values.AsSpan((int)h.Offset, h.Count).ToArray();
     }
 
+    // ── streamed replicas: gradients out, weights in ─────────────────────
+
+    private ParameterStream Streamed => _stream ?? throw new InvalidOperationException("this replica does not stream");
+
+    private Parameter ParamOf(ParamHeader h, long length)
+    {
+        if (h.Index < 0 || h.Index >= _trainable.Count)
+        {
+            throw new InvalidDataException($"trained weight {h.Index} of {_trainable.Count}");
+        }
+        if (h.Offset < 0 || h.Count < 0 || h.Offset + h.Count > length)
+        {
+            throw new InvalidDataException($"[{h.Offset}, {h.Offset + h.Count}) of '{_trainable[h.Index].Key}''s {length}");
+        }
+        return _trainable[h.Index];
+    }
+
+    /// <summary>A range of a weight's gradient (the host copy kept while the head reads the weight's ranges).</summary>
+    private float[] ParamGrads(ParamHeader h)
+    {
+        var stream = Streamed;
+        if (h.Index < 0 || h.Index >= _trainable.Count)
+        {
+            throw new InvalidDataException($"trained weight {h.Index} of {_trainable.Count}");
+        }
+        if (_paramRead is not { } cached || cached.Index != h.Index)
+        {
+            var p = _trainable[h.Index];
+            if (!stream.HasGradient(p))
+            {
+                throw new InvalidOperationException($"'{p.Key}' was not reached by this replica's share");
+            }
+            _paramRead = (h.Index, stream.ReadGradient(p));
+        }
+        ParamOf(h, _paramRead.Value.Values.LongLength);
+        return _paramRead.Value.Values.AsSpan((int)h.Offset, h.Count).ToArray();
+    }
+
+    /// <summary>A range of a weight's new weight part, staged until whole, then given to the stream.</summary>
+    private void SetWeightPart(ParamHeader h, float[] payload)
+    {
+        var stream = Streamed;
+        if (h.Index < 0 || h.Index >= _trainable.Count)
+        {
+            throw new InvalidDataException($"trained weight {h.Index} of {_trainable.Count}");
+        }
+        var p = ParamOf(h, stream.WeightLength(_trainable[h.Index]));
+        if (payload.Length != h.Count)
+        {
+            throw new InvalidDataException($"{payload.Length} values for a range of {h.Count}");
+        }
+        if (!_partStaged.TryGetValue(h.Index, out var staged))
+        {
+            staged = (new float[checked((int)stream.WeightLength(p))], 0);
+        }
+        payload.CopyTo(staged.Values.AsSpan((int)h.Offset));
+        staged.Filled += h.Count;
+        if (staged.Filled < staged.Values.LongLength)
+        {
+            _partStaged[h.Index] = staged;
+            return;
+        }
+        _partStaged.Remove(h.Index);
+        stream.WriteWeight(p, staged.Values);
+    }
+
     /// <summary>A range of a unit's codes, staged until the unit is whole, then uploaded.</summary>
     private void SetCodes(UnitHeader h, float[] payload)
     {
@@ -507,14 +607,33 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         var batches = DataParallelAllocation.Batches(share, _o.Batch, _o.SeqLen);
         _read = null;
         _unitRead = null;
+        _paramRead = null;
         _model.ResetPolicyLogRatios();
-        _model.Parameters.ZeroGrads();
+        if (_stream is { } stream)
+        {
+            // The last step's gradients (read by the head) back to zero, then this share's.
+            stream.DropStep();
+            stream.BeginStep(h.Step, batches.Count, 0);
+        }
+        else
+        {
+            _model.Parameters.ZeroGrads();
+        }
         double loss = 0;
         foreach (var batch in batches)
         {
             loss += _model.Step(batch, weight, backward: true);
         }
         _b.Synchronize();
+        if (_stream is { } streamed)
+        {
+            return new ComputeReply
+            {
+                Loss = BitConverter.DoubleToInt64Bits(loss), Targets = batches.Sum(b => b.TargetCount), Sequences = share.Count,
+                Seconds = clock.Elapsed.TotalSeconds,
+                Touched = Enumerable.Range(0, _trainable.Count).Where(i => streamed.HasGradient(_trainable[i])).ToArray(),
+            };
+        }
         List<int>? reached = null;
         for (int i = 0; i < _trainable.Count; i++)
         {
@@ -649,6 +768,11 @@ internal sealed class ReplicaWorker : ITpTrainingMember
     public void Dispose()
     {
         _parts?.Dispose();
+        _stream?.Dispose();
+        if (_spill is not null && Directory.Exists(_spill))
+        {
+            Directory.Delete(_spill, recursive: true);
+        }
         _model.Dispose();
         _source.Dispose();
         _b.Dispose();

@@ -187,7 +187,7 @@ internal static partial class Program
     /// <summary>Forms the replicas of a training command (each worker loads the whole model from its own copy of the
     /// container); null when the command names none.</summary>
     private static DataParallelNodes? FormDataParallel(string[] args, string containerDir, TrainSelection selection, int maxSeq, TrainOptions o,
-        bool eos, string? resumeCheckpoint)
+        bool eos, string? resumeCheckpoint, StreamReplicaSettings? stream = null)
     {
         if (o.DataParallel is null)
         {
@@ -208,6 +208,7 @@ internal static partial class Program
                 Component = OptionValue(args, "--component") ?? "target",
                 Nvfp4Aware = o.Nvfp4Aware,
                 Eos = eos,
+                Stream = stream,
                 Log = CliProgress.Verbose ? line => Console.Error.WriteLine(line.TrimEnd()) : null,
             }, peers, key).GetAwaiter().GetResult();
             if (o.DataParallel.LocalSteps > 0 && resumeCheckpoint is not null)

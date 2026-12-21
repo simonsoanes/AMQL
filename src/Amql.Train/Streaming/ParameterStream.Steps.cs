@@ -48,7 +48,7 @@ public sealed partial class ParameterStream
         _bias1 = Bias1(step);
         _bias2 = Bias2(step);
         // Fused only without the clip: the clip's scale needs the norm of every gradient first.
-        _fuse = _o.Fuse && !(_t.ClipNorm > 0);
+        _fuse = _o.Fuse && !(_t.ClipNorm > 0) && !_o.FinalizeAfterBackward;
         FusedAny = false;
         _lossSoFar = 0;
         _sum = new double[_trained.Count];
@@ -157,7 +157,7 @@ public sealed partial class ParameterStream
     /// </summary>
     private void LayerBackwardDone(Scope scope)
     {
-        if (!_inStep || _micro != _micros - 1)
+        if (!_inStep || _micro != _micros - 1 || _o.FinalizeAfterBackward)
         {
             return;
         }

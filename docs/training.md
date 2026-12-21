@@ -865,6 +865,76 @@ nearly every sequence). This shows the mechanics on a real model, not a speed-up
 and the GPU was shared, so no two-GPU run); a speed-up on any real model; local SGD's quality on a real
 model and data; bf16's effect on a long run; RDMA links; Studio has no data-parallel controls yet.
 
+## What runs together
+
+| | resident | `--stream` | `--dp` step mode | `--dp` + `--stream` | `--dp-sync every:K` |
+|---|---|---|---|---|---|
+| f32 weights, AdamW/Rowan | yes | yes | yes | yes (AdamW tested) | yes |
+| NVFP4-aware masters | yes | yes | yes | yes (not tested streamed + dp) | yes |
+| `--optimizer-state bf16\|8bit` | yes | yes (AdamW) | yes | yes | refused |
+| `--nvfp4 native` (+ residual, compact state) | yes | yes (AdamW) | yes | yes | refused |
+| `--tp` | yes | refused | refused | refused | refused |
+
+*Native and compact, data-parallel (step mode).* A replica holds the codes its forward pass decodes and
+the gradients of the units its share reaches, and keeps no residual or moments; it reports the units it
+reached. The head sums, per unit, its own gradient (zeros where its share did not reach the unit) and
+each reaching worker's in node order, steps every unit some share reached with one node's stochastic
+rounding keys, and sends the stepped units' codes back. Refused under local SGD: each replica would keep
+its own packed moments and residual, and the outer step needs an f32 base of every native weight on the
+head; neither is built.
+
+*Streamed, data-parallel (step mode).* The head and every replica stream (each replica within the head's
+`--stream-vram`/`--stream-ram`, spilling to a directory of its own). A replica computes its share's
+gradients through its stream and keeps them; with the data-parallel head every unit's gradient is taken
+after the share's backward (no fused step), when the head knows which weights any share reached. The head
+then adds, weight by weight, the gradients of the replicas whose shares reached it (node order), steps
+every weight any share reached, catches up every lagging unit (a replica may read it next step), and sends
+each weight it changed to every replica once (f32 exact: masters, values or codes). The replicas read what
+the container still holds from their own copies (lazily, as a stream reads) and never write the head's
+store; only the head checkpoints. A checkpoint is the head's streamed one, so a run resumes on new replicas
+(the head sends every weight its store changed first) or on one node, streamed. A replica lost mid-step
+stops the run before any unit is stepped; one lost while the changed weights go out stops it after the
+head's step, and the last checkpoint resumes either way.
+
+*Tolerances.* The data-parallel runs equal one node's resident run within 1e-5 relative loss and 1e-4 of
+each weight's largest value (the gradient's sums are in another order: the bounds `TrainDataParallelTests`
+uses); native codes bit-identical, except one case (`TrainDataParallelNativeTests`: BF16 residual with BF16
+moments on three replicas, 1e-3 loss and 1e-3 of the code bytes, where BF16 moments turn a sum-order
+difference into a different code); the packed-expert native case is checked for two steps (a looped routed
+model turns sum-order differences into other expert choices from step 3, also with dense f32 weights). The
+streamed runs (one node) equal resident bit for bit on the CPU; a pause and resume of a streamed
+data-parallel run equals the unbroken run bit for bit.
+
+*Bytes.* At the start a resident head sends every trained weight (f32) to every replica, and again after
+every step; a streamed head sends nothing at a fresh start (the replicas read their containers) and after a
+step only what changed. In `TrainStreamDataParallelTests` (four steps): native `qwen3_moe` on two replicas
+1.1 MB against 6.4 MB; with f32 experts 5.1 MB against 6.4 MB (every expert moves every step under AdamW,
+so every one is caught up and sent). A replica's model is shells until read, so it starts without reading
+or widening a weight.
+
+*Measured, native streamed* (2026-12-21, RTX 5090, `--gpu-memory 12`, Qwen 3.5 4B NVFP4, MLPs of the last
+eight layers, 566M values, `--nvfp4 native --optimizer-state 8bit`, no residual, `--batch 2 --accumulate
+2 --seq-len 512`, the default clip, 8 steps; the streamed runs' losses equal the resident run's to the four
+decimals printed at every step, 3.3345 at step 1, 3.5576 at step 8):
+
+| | a step (median) | GPU above the desktop, peak | moved a step |
+|---|---|---|---|
+| resident | 1.70 s | 10.4 GB | |
+| `--stream --stream-vram 4 --stream-ram 16` | 2.6 s | 9.4 GB | 16.5 GB in, 5.5 GB out of the device; no disk |
+| `--stream --stream-vram 2 --stream-ram 3` | 16 s | 10.7 GB | 24.9 GB in, 6.2 GB out; disk 0.8 GB read, 0.7 GB written; 17 GB re-read from the container |
+
+The store held the 70.8M-value layers' codes and 8-bit moments (0.14 GB a layer, against 0.57 GB with f32
+moments). The GPU peak is not the stream's (2.4 GB of parts at most with `--stream-vram 2`): it is the
+activations of a 4B model at 512 tokens and the pool `--gpu-memory` caps, so streaming this model saves
+little device memory at this size; the frozen 2.5 GB f32 embedding (the tied head, widened: it is read by
+rows) is what is re-read from the container in the 2 GB case. Not measured: streamed data-parallel on a GPU
+(the replicas were CPU, in-process, over localhost TCP).
+
+**Not verified:** no run across two machines (all data-parallel tests are loopback TCP in one process);
+streamed data-parallel on CUDA; NVFP4-aware masters and Rowan under streamed data-parallel (they take the
+same path, untested); a replica without a copy of the container (each still opens its own and reads what
+the head never changed from it; serving those parts from the head is not built).
+
 ## Streaming
 
 A model whose weights, gradients and optimiser state do not fit the device (or the machine) trains with
@@ -922,8 +992,9 @@ values, the tables read by rows and the head keep f32). A streamed checkpoint re
 format, native and its residual) and a resume in another form is refused; `train export` decodes the
 codes under the container's scales. Native and compact state stream with AdamW only.
 
-**Refused:** `--tp`, `--dp` (for now; the seam is below), `--teacher`, Sven and SOAP-Muon (AdamW and Rowan only), `--train-rows`,
-`--no-recompute`, models that run by visit, Rowan with `--nvfp4 native` or a compact `--optimizer-state`. Packed expert stacks stay one weight of their layer's unit.
+**Refused:** `--tp`, `--teacher`, Sven and SOAP-Muon (AdamW and Rowan only), `--train-rows`,
+`--no-recompute`, models that run by visit, Rowan with `--nvfp4 native` or a compact `--optimizer-state`, `--dp-sync every:K`
+(data-parallel in step mode runs: "What runs together"). Packed expert stacks stay one weight of their layer's unit.
 
 ### Across machines: the head streams to the workers
 
@@ -951,13 +1022,9 @@ cluster key both ways (the worker checks the head too). Every later message carr
 session key, over a per-direction sequence number, so a message altered, replayed or reordered is refused. A
 message before the handshake may be at most 4 KiB.
 
-### Data-parallel replicas (the seam)
+### Data-parallel replicas
 
-`StreamOptions.ReduceGradient` is called with each trained weight's whole gradient, unit by unit in the
-backward pass, before its square is summed and before it is stepped: a data-parallel replica sums the
-replicas' gradients there (an all-reduce per unit), and every replica then steps the same weights. Not wired
-yet (`--stream` with `--dp` is refused): the replicas must also agree on which units a step touched (the union of their chosen experts), and only
-one of them should write a unit back to the head.
+`--stream` with `--dp`/`--dp-local` (step mode): the head and every replica stream; see "What runs together".
 
 ### Verified
 
@@ -1028,14 +1095,24 @@ the lower tiers a step (with `--accumulate 1`), roughly two minutes a step at 7 
 optimiser state. Fewer tokens a step touch fewer experts, and an untouched expert costs nothing until it is
 next chosen (its missed steps are replayed then, in one read and one write). Two GB10 nodes (128 GB each)
 could hold most of the 140 GB of masters in RAM between them; the state is what does not fit anywhere but disk.
-Native NVFP4 with 8-bit moments streams too (above); its budget is below.
+
+The same model trained natively (`--nvfp4 native --optimizer-state 8bit`, no residual), from the same headers:
+the 32.2B expert values are 18.1 GB of codes and scales (0.5625 B a value) and 65.4 GB of 8-bit moments
+(2.03 B a value: a byte a moment and an f32 absmax per 256); the 1.28B NVFP4 dense values 0.72 GB and 2.6 GB;
+the 0.52B BF16 dense values (attention norms, gates and the like, trained in f32) 2.1 GB and 1.1 GB; embedding
+and head (tables read by rows and the head keep f32 moments) 4.1 GB and 8.1 GB, or nothing when frozen. With
+the n-gram tables frozen the store holds about 102 GB (90 GB with embedding and head frozen too), against
+about 420 GB above; an E4M3 residual adds 32 GB, a BF16 one 64 GB. With every expert touched (`--accumulate 1`)
+a step reads the codes twice (36 GB) and the moments once (65 GB) and writes the moments and codes (83 GB):
+about 185 GB of the lower tiers a step, under half a minute at 7 GB/s, against two minutes above. A layer's
+experts at once are 0.45 GB of codes and 3.2 GB of f32 gradients. Computed from the shapes, not run.
 
 ### Not verified, not built
 
 No run on two machines (the network tier ran over localhost TCP only; RDMA untested). No skeleton container
 for workers. Copies are not overlapped with compute (no copy stream); the host-RAM prefetch runs in a
 thread. The embedding and head are whole units (not split by row ranges). Gradient spill is f32 (BF16 would
-break bit-identity). The data-parallel seam is not wired.
+break bit-identity).
 
 ## In AMQL Studio
 

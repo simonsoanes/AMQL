@@ -63,6 +63,13 @@ internal enum ReplicaOp : byte
     /// <summary>A range of one native NVFP4 unit's codes out (<see cref="UnitHeader"/>). For checks.</summary>
     GetCodes = 16,
 
+    /// <summary>Streamed replica: a range of a trained weight's gradient (<see cref="ParamHeader"/>; f32 or bf16).</summary>
+    GetParamGrads = 17,
+
+    /// <summary>Streamed replica: a range of a trained weight's new weight part, f32 exact (<see cref="ParamHeader"/>);
+    /// kept until the weight is whole, then the replica's stream takes it.</summary>
+    SetWeightPart = 18,
+
     Ok = 100,
     Error = 101,
 }
@@ -153,6 +160,18 @@ internal sealed class ComputeReply
     /// <summary>Native NVFP4: the units the share's backward reached, as (trained weight's index, unit) pairs one after
     /// another, in order; null when the replica holds none.</summary>
     public int[]? Reached { get; set; }
+
+    /// <summary>A streamed replica: the trained weights (by index) its share's backward reached.</summary>
+    public int[]? Touched { get; set; }
+}
+
+/// <summary>A range of one trained weight (streamed replicas): its index, the range, the wire form.</summary>
+internal sealed class ParamHeader
+{
+    public int Index { get; set; }
+    public long Offset { get; set; }
+    public int Count { get; set; }
+    public bool Bf16 { get; set; }
 }
 
 internal sealed class RoundHeader

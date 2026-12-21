@@ -27,6 +27,9 @@ public sealed class DataParallelFormOptions
     public TimeSpan ReplyTimeout { get; init; } = TimeSpan.FromMinutes(30);
     public TimeSpan WorkerIdle { get; init; } = TimeSpan.FromMinutes(30);
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>The head streams (<c>--stream</c>): every replica streams too, within these budgets.</summary>
+    public StreamReplicaSettings? Stream { get; init; }
     public Action<string>? Log { get; init; }
 }
 
@@ -205,6 +208,7 @@ public sealed class DataParallelRun : IDisposable
                     Nvfp4Residual = o.Nvfp4Residual,
                     Nvfp4Rounding = o.Nvfp4Rounding,
                     OptimizerState = o.OptimizerState,
+                    Stream = options.Stream,
                     Replica = new ReplicaSettings
                     {
                         Options = optionsJson,
@@ -411,10 +415,148 @@ public sealed class DataParallelRun : IDisposable
             }
             state.DataParallelCursors = cursors;
         }
+        if (model.Stream is { } stream)
+        {
+            if (LocalSteps > 0)
+            {
+                throw new NotSupportedException("streamed training is data-parallel in step mode only (--dp-sync step), not under local SGD (every:K)");
+            }
+            // Streamed: the replicas read what the container holds from their own copies; every weight the head's
+            // store holds changed (a resumed run's) is sent to them.
+            _streamed = stream;
+            stream.Options.ReduceGradient = ReduceStreamed;
+            stream.Options.FinalizeAfterBackward = true;
+            SendChanged(stream);
+            return;
+        }
         SendWeights(i => _trainable[i].Updated.ToArray());
         // Native NVFP4: every unit's codes (a resumed head's may not be the container's).
         SendCodes(NativeUnits().ToList());
     });
+
+    // ── streamed (the head and every replica stream) ─────────────────────
+
+    private ParameterStream? _streamed;
+    private Dictionary<Parameter, int> _indexOf = [];
+    private List<int>[] _touched = [];   // per trained weight: the workers whose share reached it this step
+    private long _sentBytes;
+
+    /// <summary>
+    /// After the head's share: the workers' losses and the weights their shares reached, which the head's stream then
+    /// steps (as one node steps every weight some sequence of the step reached). Their gradients are read weight by
+    /// weight as the head's stream takes each whole (<see cref="ReduceStreamed"/>).
+    /// </summary>
+    internal double CollectStreamed() => Guard(() =>
+    {
+        var stream = _streamed ?? throw new InvalidOperationException("not a streamed run");
+        var clock = Stopwatch.StartNew();
+        double loss = 0;
+        _indexOf = _trainable.Select((p, i) => (p, i)).ToDictionary(x => x.p, x => x.i);
+        _touched = _trainable.Select(_ => new List<int>()).ToArray();
+        for (int w = 0; w < _peers.Length; w++)
+        {
+            var reply = ShardJson.Decode<ComputeReply>(Answer(_peers[w], ReplicaOp.Compute).Header);
+            if (_step is { } s && reply.Targets != s.ReplicaTargets[w + 1])
+            {
+                throw Failed(_peers[w], new TpException($"replica {_peers[w].Node} trained {reply.Targets} targets of its share's {s.ReplicaTargets[w + 1]}"));
+            }
+            foreach (int i in reply.Touched ?? throw Failed(_peers[w], new TpException($"replica {_peers[w].Node} does not stream")))
+            {
+                if (i < 0 || i >= _trainable.Count)
+                {
+                    throw Failed(_peers[w], new TpException($"replica {_peers[w].Node} reached trained weight {i} of {_trainable.Count}"));
+                }
+                _touched[i].Add(w);
+            }
+            loss += BitConverter.Int64BitsToDouble(reply.Loss);
+            _seconds[w + 1] = reply.Seconds;
+        }
+        stream.Touch(Enumerable.Range(0, _trainable.Count).Where(i => _touched[i].Count > 0).Select(i => _trainable[i]));
+        _computeSeconds += clock.Elapsed.TotalSeconds;
+        _gatherSeconds = 0;
+        return loss;
+    });
+
+    /// <summary>
+    /// The head's stream has one weight's gradient whole (its own share's, zeros where its share did not reach it):
+    /// each worker's whose share reached it is added, in node order, a range at a time, as <see cref="Collect"/> adds
+    /// them for a resident head.
+    /// </summary>
+    private void ReduceStreamed(Parameter p, Tensor grad) => Guard(() =>
+    {
+        var from = _touched[_indexOf[p]];
+        if (from.Count == 0)
+        {
+            return;
+        }
+        var clock = Stopwatch.StartNew();
+        var sum = grad.ToArray();
+        int chunk = Chunk(Bf16);
+        int index = _indexOf[p];
+        for (long at = 0; at < sum.LongLength; at += chunk)
+        {
+            int count = (int)Math.Min(chunk, sum.LongLength - at);
+            var header = new ParamHeader { Index = index, Offset = at, Count = count, Bf16 = Bf16 };
+            foreach (int w in from)
+            {
+                Post(_peers[w], ReplicaOp.GetParamGrads, header, []);
+            }
+            foreach (int w in from)
+            {
+                float[] values;
+                try
+                {
+                    values = ReplicaCodec.Decode(Answer(_peers[w], ReplicaOp.GetParamGrads).Payload, count, Bf16);
+                }
+                catch (InvalidDataException e)
+                {
+                    throw Failed(_peers[w], new TpException($"replica {_peers[w].Node}'s gradients of '{p.Key}': {e.Message}"));
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    sum[at + i] += values[i];
+                }
+            }
+        }
+        grad.Backend.Upload(grad, sum);
+        _gatherSeconds += clock.Elapsed.TotalSeconds;
+    });
+
+    /// <summary>After the head's streamed step: the weights it changed (the units it stepped, and any it caught up)
+    /// to every replica, each once, f32 exact.</summary>
+    internal void BroadcastStreamed() => Guard(() =>
+    {
+        var clock = Stopwatch.StartNew();
+        SendChanged(_streamed ?? throw new InvalidOperationException("not a streamed run"));
+        _broadcastSeconds = clock.Elapsed.TotalSeconds;
+    });
+
+    private void SendChanged(ParameterStream stream)
+    {
+        var index = _trainable.Select((p, i) => (p, i)).ToDictionary(x => x.p, x => x.i);
+        int chunk = Chunk(false);
+        foreach (var (p, values) in stream.ChangedWeights())
+        {
+            for (long at = 0; at < values.LongLength; at += chunk)
+            {
+                int count = (int)Math.Min(chunk, values.LongLength - at);
+                var header = new ParamHeader { Index = index[p], Offset = at, Count = count };
+                var payload = values.AsSpan((int)at, count);
+                foreach (var peer in _peers)
+                {
+                    Post(peer, ReplicaOp.SetWeightPart, header, payload);
+                }
+                foreach (var peer in _peers)
+                {
+                    Answer(peer, ReplicaOp.SetWeightPart);
+                }
+            }
+            _sentBytes += values.LongLength * 4 * _peers.Length;
+        }
+    }
+
+    /// <summary>Bytes of weights the head has sent the replicas (streamed: the changed weights, each once to each).</summary>
+    public long StreamedWeightBytes => _sentBytes;
 
     /// <summary>Every trained native NVFP4 unit, as (trained weight's index, unit), in order.</summary>
     private IEnumerable<(int Index, int Unit)> NativeUnits()

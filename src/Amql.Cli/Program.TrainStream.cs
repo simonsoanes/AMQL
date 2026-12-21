@@ -96,9 +96,13 @@ internal static partial class Program
         {
             throw new CliException("--stream trains on one node (its network tier is not built yet); not with --tp / --tp-local");
         }
-        if (DataParallelRequested(args))
+        if (DataParallelRequested(args) && o.DataParallel is { LocalSteps: > 0 })
         {
-            throw new CliException("--stream does not run data-parallel yet; not with --dp (docs/training.md, \"Streaming\")");
+            throw new CliException("--stream is data-parallel in step mode only (--dp-sync step), not under local SGD (every:K)");
+        }
+        if (DataParallelRequested(args) && OptionValue(args, "--stream-head") is not null)
+        {
+            throw new CliException("--stream-head is one worker of a head's store; a data-parallel run's head holds the store itself (not with --dp)");
         }
         if (o.Teacher is not null)
         {
