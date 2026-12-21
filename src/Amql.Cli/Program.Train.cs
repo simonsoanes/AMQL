@@ -556,12 +556,9 @@ internal static partial class Program
         // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
         int maxSeq = onPolicy || classify is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
-        if (o.Nvfp4Native && TensorParallelRequested(args))
-        {
-            throw new CliException("--nvfp4 native is not built across nodes yet (--tp, --tp-local)");
-        }
         var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
-        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware);
+        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,
+            nativeSettings, o.OptimizerState);
         using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, nativeSettings)
         {
             RecomputeLayers = o.Recompute,

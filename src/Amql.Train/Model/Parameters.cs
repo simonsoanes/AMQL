@@ -424,7 +424,11 @@ public sealed class ParameterSet : IDisposable
         }
         bool trainable = _selection.Trains(key);
         var unit = NewUnit(0, rows, cols, codes, scales, raw.Global, trainable);
-        var native = new Nvfp4Native { Key = key, Rows = rows, Cols = cols, Units = [unit] };
+        var native = new Nvfp4Native
+        {
+            Key = key, Rows = rows, Cols = cols, Units = [unit],
+            Salt = slice is { } cut ? Nvfp4Codec.Mix(((ulong)(uint)cut.Start << 1 | (cut.Columns ? 1UL : 0UL)) + 0x51CE51CE) : 0,
+        };
         var parameter = new Parameter
         {
             Ref = operand,
@@ -548,6 +552,10 @@ public sealed class ParameterSet : IDisposable
         {
             AllocateMoments();
             return;
+        }
+        foreach (var p in Trainable.Where(p => p.Native is not null))
+        {
+            p.MomentFormat = format;   // its units make theirs at their first step
         }
         foreach (var p in Trainable.Where(p => p.Native is null))
         {

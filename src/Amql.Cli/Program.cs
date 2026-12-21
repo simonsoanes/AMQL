@@ -3584,7 +3584,7 @@ internal static partial class Program
                               [--gpu-memory <GB>: the most device memory training may hold]
                               [--nvfp4 aware|native|off: NVFP4 weights trained against their codes through an f32 master
                               (aware, the default), held and trained as their codes alone with no f32 copy (native, AdamW
-                              only, one node only), or as plain f32 (off; also --no-nvfp4-aware)]
+                              only), or as plain f32 (off; also --no-nvfp4-aware)]
                               [--nvfp4-round stochastic|nearest] [--nvfp4-residual none|e4m3|bf16: native's rounding into
                               the codes, and what it keeps of the rounding error per value]
                               [--optimizer-state f32|bf16|8bit: AdamW's moments in f32 (the default), BF16, or 8 bits a

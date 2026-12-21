@@ -129,8 +129,12 @@ public sealed class Nvfp4Native : IDisposable
     public required int Cols { get; init; }
     public required IReadOnlyList<Nvfp4Unit> Units { get; init; }
 
-    /// <summary>The weight's id in the draw (<see cref="Nvfp4Codec.WeightId"/> of its key).</summary>
-    public ulong Id => Nvfp4Codec.WeightId(Key);
+    /// <summary>Mixed into <see cref="Id"/>: zero for a whole weight; for a node's slice of one (tensor parallelism),
+    /// set from the slice, so no two slices of a weight draw the same numbers.</summary>
+    public ulong Salt { get; init; }
+
+    /// <summary>The weight's id in the draw (<see cref="Nvfp4Codec.WeightId"/> of its key, with <see cref="Salt"/>).</summary>
+    public ulong Id => Nvfp4Codec.WeightId(Key) ^ Salt;
 
     public long Elements => (long)Rows * Cols;
 

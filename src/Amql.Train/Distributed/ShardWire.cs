@@ -100,6 +100,10 @@ internal sealed class ApplyHeader
     public int Bias1 { get; set; }
     public int Bias2 { get; set; }
 
+    /// <summary>The run's seed and the step: native NVFP4 rounding draws from them.</summary>
+    public int Seed { get; set; }
+    public int Step { get; set; }
+
     public static int Of(float f) => BitConverter.SingleToInt32Bits(f);
     public static float At(int bits) => BitConverter.Int32BitsToSingle(bits);
 }
@@ -121,6 +125,24 @@ public sealed class ShardParam
     /// <summary>Trained against its NVFP4 codes: <c>master</c> is the f32 weight the optimiser updates,
     /// <c>value</c> that rounded.</summary>
     public bool Nvfp4 { get; set; }
+
+    /// <summary>Held as its NVFP4 codes (native): <c>master</c> and <c>value</c> are the weight decoded, and its
+    /// moments and residual are packed bytes carried as floats (<see cref="NativeWire"/>).</summary>
+    public bool Native { get; set; }
+
+    /// <summary>How many floats the node holds of <paramref name="what"/> under the run's moments and residual: the
+    /// moments packed when compact (a weight below <see cref="ParameterSet.CompactMinimum"/> elements keeps f32 unless
+    /// native), a native weight's residual its packed bytes (one unit: a native weight across nodes is never a stack).</summary>
+    public long LengthOf(string what, StateFormat format, Nvfp4Residual residual)
+    {
+        long n = (long)Rows * Cols;
+        return what switch
+        {
+            "m" or "v" when format != StateFormat.F32 && (Native || n >= ParameterSet.CompactMinimum) => Nvfp4Codec.PackedFloats(format, n),
+            "residual" => Native && Trainable ? (Nvfp4Unit.ResidualBytes(residual, n) + 3) / 4 : 0,
+            _ => n,
+        };
+    }
 
     public TensorSlice? Slice => Columns is { } c ? new TensorSlice(c, Start, Count) : null;
 }

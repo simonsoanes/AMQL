@@ -92,7 +92,8 @@ public class TrainTensorParallelTests
         /// and forms the run; node 0 trains on <paramref name="coordinator"/>.</summary>
         public async Task<TrainCluster> Form(double[] shape, IBackend coordinator, Func<int, IBackend> worker, TrainSelection selection,
             int maxSeq = 16, int maxRows = 64, string key = "sesame", Func<int, ShardWorkerHooks?>? hooks = null,
-            double room = 1.3, ShardPlan? resumePlan = null, bool nvfp4Aware = false)
+            double room = 1.3, ShardPlan? resumePlan = null, bool nvfp4Aware = false, Nvfp4NativeSettings? nvfp4Native = null,
+            StateFormat optimizerState = StateFormat.F32)
         {
             var capacities = Capacities(shape, selection, room);
             for (int i = 1; i < shape.Length; i++)
@@ -108,14 +109,16 @@ public class TrainTensorParallelTests
                 new TrainClusterOptions
                 {
                     CoordinatorCapacityBytes = capacities[0], MaxRows = maxRows, Link = Tcp, ResumePlan = resumePlan, Nvfp4Aware = nvfp4Aware,
+                    Nvfp4Native = nvfp4Native, OptimizerState = optimizerState,
                 }, peers, key);
             return Cluster;
         }
 
         public IReadOnlyList<TpNode> Nodes => _nodes;
 
-        public TrainableModel Local(IBackend backend, TrainSelection selection, int maxSeq = 16, bool recompute = true, bool nvfp4Aware = false) =>
-            new(Plan, Store, backend, selection, maxSeq, nvfp4Aware: nvfp4Aware) { RecomputeLayers = recompute };
+        public TrainableModel Local(IBackend backend, TrainSelection selection, int maxSeq = 16, bool recompute = true, bool nvfp4Aware = false,
+            Nvfp4NativeSettings? nvfp4Native = null) =>
+            new(Plan, Store, backend, selection, maxSeq, nvfp4Aware: nvfp4Aware, nvfp4Native: nvfp4Native) { RecomputeLayers = recompute };
 
         public async ValueTask DisposeAsync()
         {

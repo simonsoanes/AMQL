@@ -663,7 +663,8 @@ public sealed partial class Trainer
                     }
                 }
                 // Every worker the same step with the same numbers.
-                cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2);
+                cluster?.Apply(clip, clipScale, (float)lr, (float)O.Beta1, (float)O.Beta2, (float)O.Epsilon, (float)O.WeightDecay, bias1, bias2,
+                    O.Seed, step);
                 _b.Synchronize();
             }
 
@@ -938,7 +939,7 @@ public sealed partial class Trainer
         if (O.Optimizer == Optimizer.AdamW)
         {
             TensorFileWriter.Write(Path.Combine(partial, OptimizerFile),
-                cluster is not null ? [.. cluster.Entries("m", "m:"), .. cluster.Entries("v", "v:")] : AdamWEntries(trainable),
+                cluster is not null ? cluster.StateEntries() : AdamWEntries(trainable),
                 AdamWMetadata());
         }
         // SOAP-Muon: both moments of every trained weight, and GG and Q (once made) of each matrix weight.
@@ -1068,12 +1069,14 @@ public sealed partial class Trainer
             using var optFile = moments && File.Exists(optPath) ? SafetensorsFile.Open(optPath) : null;
             if (optFile is not null)
             {
-                model.Parameters.AllocateMoments();   // the workers allocated theirs when they joined
+                model.Parameters.AllocateMoments(StateFormatOf(optFile));   // the workers allocated theirs when they joined
             }
             cluster.Restore(
                 key => weightFile.Tensors.TryGetValue(key, out var info) ? weightFile.DecodeF32(info)
                     : throw new InvalidDataException($"the checkpoint has no '{key}': it was trained with other weights selected"),
-                optFile is null ? null : key => optFile.DecodeF32(optFile.Tensors[key]));
+                optFile is null ? null : key => optFile.DecodeF32(optFile.Tensors[key]),
+                optFile is null ? null : key => optFile.ReadBytes(optFile.Tensors.TryGetValue(key, out var info) ? info
+                    : throw new InvalidDataException($"the checkpoint has no '{key}': it was saved on other nodes")));
             return;
         }
         if (File.Exists(planFile))
