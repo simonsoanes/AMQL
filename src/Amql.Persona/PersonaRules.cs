@@ -589,6 +589,12 @@ public static partial class PersonaRules
             .Select(id => spec.Traits.FirstOrDefault(t => t.Source.Kind == SourceKind.Builtin && t.Source.Id == id)?.Name)
             .OfType<string>().Distinct(StringComparer.Ordinal).ToList();
         var guarded = new[] { PersonaCatalogue.GoodTrait, PersonaCatalogue.AssistantTrait }.Concat(raisedHolds).ToArray();
+        // A guarded trait with no vector (a spec without the built-ins, which rule 3 refuses) cannot be checked here.
+        foreach (string g in guarded.Where(g => !vectors.Has(g)))
+        {
+            check.Notes.Add($"rule 4 does not check \"{g}\": it has no vector (rule 3 asks for it in every spec)");
+        }
+        guarded = guarded.Where(vectors.Has).ToArray();
         var others = spec.Traits.Where(t => Array.IndexOf(guarded, t.Name) < 0).Select(t => (t.Name, t.Target)).ToList();
         foreach (int tap in taps)
         {

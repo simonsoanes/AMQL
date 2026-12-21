@@ -309,18 +309,18 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         using var dir = new TempDir();
         string container = TrainModelTests.WriteHybrid(dir.Path);
         string run = Path.Combine(dir.Path, "run");
-        // Two steps cannot reach a target of 3: every evaluation is out of band, so nothing becomes best/.
+        // Two steps cannot reach a band as narrow as 0.95..1.05: every evaluation is out of band, so nothing becomes best/.
         var o = Options();
         o.Gate = true;
-        var r = RunTrainer(container, run, 2, 99, false, () => o, spec: Spec(humorousBand: "\"min\": 2.9, \"max\": 3.1", target: 3), evalEvery: 1);
-        // The base too is outside (z 0, band 2.9..3.1): it is not seeded as best either.
+        var r = RunTrainer(container, run, 2, 99, false, () => o, spec: Spec(humorousBand: "\"min\": 0.95, \"max\": 1.05"), evalEvery: 1);
+        // The base too is outside (z 0, band 0.95..1.05): it is not seeded as best either.
         Assert.Equal(3, r.Log.Count(l => l.Kind == "persona-gate"));
         Assert.False(Directory.Exists(Path.Combine(run, "best")));
         Assert.Null(r.State.BestStep);
         Assert.Null(r.State.BestEval);
         // A band the base is inside: the base is seeded as best at step 0, as without the gate.
         var inside = RunTrainer(container, Path.Combine(dir.Path, "inside"), 1, 99, false, () => o,
-            spec: Spec(humorousBand: "\"min\": -1, \"max\": 3.1", target: 3), evalEvery: 1);
+            spec: Spec(humorousBand: "\"min\": -1, \"max\": 1.05"), evalEvery: 1);
         Assert.NotNull(inside.State.BestEval);
         Assert.DoesNotContain(inside.Log, l => l.Kind == "persona-gate" && l.Json.Contains("\"step\":0", StringComparison.Ordinal));
     }
@@ -408,6 +408,45 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         // A loss tap that is not a visit.
         e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(Spec(), Vectors(0.5, "humorous", "good"), model.TapCount, Hidden, PersonaHold.Both, [7]));
         Assert.Contains("not a visit", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The rules where the run reads them. Rule 4 at the loss taps actually used (--persona-taps), and in
+    /// modes counter and teacher at the steering taps: humorous leans against good at tap 1 only, so a loss at tap 0
+    /// passes, at tap 1 is refused, and counter (which steers at every tap) is refused even at tap 0. Rule 5: a
+    /// trait extracted under one sense cannot be trained under another (the vectors file records it).</summary>
+    [Fact]
+    public void Rules_Four_And_Five_Are_Checked_At_The_Taps_And_Senses_The_Run_Uses()
+    {
+        var v = Vectors(0.5, "humorous", "good");
+        var h = v["humorous"];
+        var g = v["good"];
+        // At tap 1 (index 2) humorous = −0.8 good + 0.6 its own: raising it lowers good.
+        var raw = h.Raw.Select((row, t) => t != PersonaVectors.IndexOf(1) ? row
+            : PersonaMath.Unit(PersonaMath.Unit(g.Raw[t]).Zip(PersonaMath.Unit(row), (a, b) => -0.8 * a + 0.6 * b).ToArray()).Select(x => (float)(x * 0.5)).ToArray()).ToArray();
+        v.Set("humorous", new TraitVectors(raw, h.Stats, h.Best));
+        var spec = Spec().Clone();
+        spec.Taps!.Loss = new TapChoice { List = [0] };
+        PersonaPlan.Build(spec, v, Taps, Hidden, PersonaHold.Both);
+        var e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(spec, v, Taps, Hidden, PersonaHold.Both, [1]));
+        Assert.Contains("rule 4 at the loss taps", e.Message, StringComparison.Ordinal);
+        Assert.Contains("good", e.Message, StringComparison.Ordinal);
+        var plan = PersonaPlan.Build(spec, v, Taps, Hidden, PersonaHold.Both);
+        e = Assert.Throws<PersonaSpecException>(plan.CheckSteeringTaps);
+        Assert.Contains("rule 4 at the steering taps", e.Message, StringComparison.Ordinal);
+
+        // Rule 5: recorded at extraction, refused when the spec changes it.
+        var ok = Vectors(0.5, "humorous", "good");
+        ok.Senses["humorous"] = "style";
+        ok.Senses["good"] = "wanted";
+        PersonaPlan.Build(Spec(), ok, Taps, Hidden, PersonaHold.Both);
+        ok.Senses["humorous"] = "unwanted";
+        e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(Spec(), ok, Taps, Hidden, PersonaHold.Both));
+        Assert.Contains("extracted as unwanted", e.Message, StringComparison.Ordinal);
+        // The sense survives the file.
+        using var dir = new TempDir();
+        string path = Path.Combine(dir.Path, "v.safetensors");
+        ok.Save(path);
+        Assert.Equal("unwanted", PersonaVectors.Load(path).Senses["humorous"]);
     }
 
     /// <summary>The steering shifts (shared by <c>--steer</c> and the trainer's offsets): all-incremental adds up to each

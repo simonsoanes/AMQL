@@ -61,6 +61,12 @@ public sealed class PersonaPlan
             {
                 throw new PersonaSpecException($"trait \"{t.Name}\" has no vector in the vectors file: run persona extract first");
             }
+            // Rule 5 as extraction applied it: the sense a vector was extracted under is the sense it is trained under.
+            if (vectors.Senses.TryGetValue(t.Name, out var extracted) && extracted != t.Sense)
+            {
+                throw new PersonaSpecException($"trait \"{t.Name}\" was extracted as {extracted} (after rule 5) and the spec now says {t.Sense}: " +
+                                               "a trait's sense cannot change after extraction");
+            }
         }
         var taps = (lossTaps?.ToList() ?? ResolveLossTaps(spec, vectors)).Distinct().Order().ToArray();
         var exclude = spec.Taps?.Exclude ?? [];
@@ -79,6 +85,8 @@ public sealed class PersonaPlan
                 throw new PersonaSpecException($"loss tap {tap} is in taps.exclude");
             }
         }
+        // Rule 4 at the taps the loss actually reads (after --persona-taps), not only the spec's own.
+        RuleFour(spec, vectors, taps, "loss");
         bool raw = spec.Units == "raw";
         double aim = spec.AimOrDefault;
         var traits = spec.Traits;
@@ -117,6 +125,20 @@ public sealed class PersonaPlan
             NeutralAllowance = raw ? 0 : PersonaRules.DriftAllowance,
         };
     }
+
+    /// <summary>Rule 4 (the whole persona: <c>good</c> and the assistant axis not lowered past d by the other traits)
+    /// at <paramref name="tapIds"/>; refused with the rules' reasons.</summary>
+    private static void RuleFour(PersonaSpec spec, PersonaVectors vectors, IEnumerable<int> tapIds, string which)
+    {
+        var check = PersonaRules.WholePersona(spec, vectors, tapIds.Select(PersonaVectors.IndexOf).Distinct().Order().ToList());
+        if (!check.Ok)
+        {
+            throw new PersonaSpecException($"rule 4 at the {which} taps: {string.Join("; ", check.Refusals)}");
+        }
+    }
+
+    /// <summary>Rule 4 at the taps the persona's shift is added at (mode counter's −Δ, mode teacher's steered base).</summary>
+    public void CheckSteeringTaps() => RuleFour(Spec, Vectors, Shifts(Targets).Select(s => s.TapId), "steering");
 
     /// <summary>The spec's <c>taps.loss</c>: a list, <c>all</c> (every visit not excluded), or <c>best</c> (the default:
     /// each trait's chosen tap).</summary>

@@ -130,6 +130,10 @@ public sealed class PersonaTrainer : IDisposable
         {
             throw new PersonaSpecException("mode teacher needs its teacher: the base steered by the persona");
         }
+        if (_o.Persona.Mode is PersonaMode.Counter or PersonaMode.Teacher)
+        {
+            _plan.CheckSteeringTaps();
+        }
         state.Persona ??= new PersonaState();
         _state = state.Persona;
         var plan = _plan;

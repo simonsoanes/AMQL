@@ -187,6 +187,7 @@ internal static partial class Program
                 foreach (var (name, v) in old.Traits)
                 {
                     vectors.Set(name, v);
+                    if (old.Senses.TryGetValue(name, out var sense)) vectors.Senses[name] = sense;
                 }
                 Console.WriteLine($"kept {old.Traits.Count} trait(s) already extracted for this model in {vectorsPath}");
             }
@@ -253,6 +254,7 @@ internal static partial class Program
             if (r.Usable && r.Vectors is not null)
             {
                 vectors.Set(t.Name, r.Vectors);
+                vectors.Senses[t.Name] = senses[t.Name];   // after rule 5: training refuses a spec that changes it
             }
         }
         if (judge is not null)
