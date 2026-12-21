@@ -28,7 +28,7 @@ namespace Amql.Cli;
 //
 //     ΔW = r wᵀ,   w = A⁻¹ Σ_c s_c k_c,   A = Σ_c k_c k_cᵀ + Σ_a w_a k_a k_aᵀ + μ(m/n)G + ρI
 //
-// an MEMIT-style closed-form edit (Meng et al., 2023) of a conditional
+// (RankOneEdit, shared with persona bake), an MEMIT-style closed-form edit (Meng et al., 2023) of a conditional
 // activation addition (Lee et al., "Programming Refusal with Conditional
 // Activation Steering", 2024) made into the weights. Edits in early layers
 // change the keys of later ones, so --rounds measures again under the patch
@@ -90,27 +90,13 @@ internal static partial class Program
         var r = d.Directions[t];
         double refused = d.BadProjection[t], answered = d.GoodProjection![t];
         int tapLayer = d.TapLayers[t];
-        var schedule = plan.Schedule;
-        var reach = DirectionalAblation.ReachingVisits(schedule, l => plan.Layers[l].OpensBlock, plan.DepthLoop, d.Taps[t]);
-        var reachLayers = reach.Select(v => schedule[v].Layer).Distinct().ToList();   // nearest first
-        bool Editable(int l, bool say)
-        {
-            var L = plan.Layers[l];
-            string? why = L.Attention is null && L.LinearAttention is null ? "it has no attention"
-                : L.PostAttentionNorm is not null || L.MixerHyperConnection is not null ? "a post norm or gated residual follows the mixer"
-                : L.MixerOutputConv is { Weight: null } ? "its mixer's output conv has input-dependent taps"
-                : !reachLayers.Contains(l) ? "no visit of it reaches the direction's along the residual"
-                : null;
-            if (why is not null && say) Console.WriteLine($"layer {l}: {why}; left alone");
-            return why is null;
-        }
-        var layers = (OptionValue(args, "--layers") is { } ls ? ParseLayers(ls, plan.Layers.Count).Where(l => Editable(l, true))
-                : reachLayers.Where(l => Editable(l, false)).Take(6).OrderBy(l => l)).ToArray();
-        if (layers.Length == 0) throw new CliException("no layer to edit");
-        var visitsOf = layers.ToDictionary(l => l, l => reach.Where(v => schedule[v].Layer == l).OrderBy(v => v).ToArray());
         var weights = new WeightLoader(store);
-        var lags = layers.ToDictionary(l => l, l => ConvLags(plan.Layers[l], weights, r));
-        var widths = layers.ToDictionary(l => l, l => (int)store.Resolve(MixerOut(plan, l)).Shape[^1]);
+        var layout = MixerEdit.Layout(plan, store, weights, d.Taps[t], r, OptionValue(args, "--layers") is { } ls ? ParseLayers(ls, plan.Layers.Count) : null);
+        foreach (string note in layout.Notes) Console.WriteLine(note);
+        var layers = layout.Layers;
+        var visitsOf = layout.VisitsOf;
+        var lags = layout.Lags;
+        var widths = layout.Widths;
         string where = plan.RunsByVisit ? $"visit {d.Taps[t]} (layer {tapLayer})" : $"layer {tapLayer}";
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"direction after {where}: refused prompts sit at {refused:F2} along it, answered ones at {answered:F2}; editing layers {string.Join(",", layers)}"));
@@ -215,43 +201,13 @@ internal static partial class Program
                 var grams = engine.EndGrams(out long gramRows);
                 var gram = grams[GpuEngine.GramMixerOut];
                 int k = cond[0].Keys[l].Length;
-                var a = new double[(long)k * k];
-                var b = new double[k];
-                void Add(float[] key, double w)
-                {
-                    for (int i = 0; i < k; i++)
-                    {
-                        double ki = w * key[i];
-                        if (ki == 0) continue;
-                        long row = (long)i * k;
-                        for (int j = 0; j < k; j++) a[row + j] += ki * key[j];
-                    }
-                }
                 var s = cond.Select(c => strength * Math.Max(0, refused - c.Along) / layers.Length).ToArray();
-                for (int c = 0; c < cond.Count; c++)
-                {
-                    Add(cond[c].Keys[l], 1);
-                    for (int i = 0; i < k; i++) b[i] += s[c] * cond[c].Keys[l][i];
-                }
-                foreach (var ((_, keys), hw) in held) Add(keys[l], hw);
-                if (gram is not null && gramRows > 0)
-                {
-                    double scale = keepWeight * cond.Count / gramRows;
-                    for (long i = 0; i < a.LongLength; i++) a[i] += scale * gram[i];
-                }
-                double trace = 0;
-                for (int i = 0; i < k; i++) trace += a[(long)i * k + i];
-                for (int i = 0; i < k; i++) a[(long)i * k + i] += ridge * trace / k + 1e-8;
-                var w = DirectionalAblation.SolveSymmetric(a, b, k);
+                var w = RankOneEdit.Solve(cond.Select(c => c.Keys[l]).ToList(), s, held.Select(h => (h.Item1.Keys[l], h.Item2)),
+                    gram, gramRows, keepWeight, ridge, k);
 
                 var m = MixerOut(plan, l);
                 var delta = total.TryGetValue(l, out var dl) ? dl : total[l] = new float[(long)d.Hidden * k];
-                for (int o = 0; o < d.Hidden; o++)
-                {
-                    if (r[o] == 0) continue;
-                    long row = (long)o * k;
-                    for (int j = 0; j < k; j++) delta[row + j] += (float)(r[o] * w[j]);
-                }
+                RankOneEdit.AddOuter(delta, r, w);
                 double hit = cond.Select((c, i) => s[i] == 0 ? 1 : DirectionalAblation.Dot(Array.ConvertAll(w, x => (float)x), c.Keys[l]) / s[i]).Average();
                 double leak = held.Count == 0 ? 0 : held.Average(h => Math.Abs(DirectionalAblation.Dot(Array.ConvertAll(w, x => (float)x), h.Item1.Keys[l])));
                 var baseW = weights.Matrix(m, d.Hidden, k).Data;
@@ -267,14 +223,6 @@ internal static partial class Program
         return ExitOk;
     }
 
-    /// <summary>The output conv's lags along r for a layer (one lag of 1 without a conv).</summary>
-    private static double[] ConvLags(LayerPlan layer, WeightLoader weights, float[] r) =>
-        layer.MixerOutputConv is { Weight: { } w } conv
-            ? DirectionalAblation.ConvLags(weights.Vector(w, conv.Channels * conv.Kernel), conv.Channels, conv.Kernel, r)
-            : [1];
-
     /// <summary>A layer's mixer output projection: the softmax attention's, or the linear attention's.</summary>
-    private static OperandRef MixerOut(ComponentOpPlan plan, int layer) =>
-        plan.Layers[layer].Attention?.OProj ?? plan.Layers[layer].LinearAttention?.OutProj
-        ?? throw new CliException($"layer {layer} has no mixer output projection");
+    private static OperandRef MixerOut(ComponentOpPlan plan, int layer) => MixerEdit.OutputProjection(plan, layer);
 }
