@@ -1,0 +1,358 @@
+using System.Text.Json.Nodes;
+using Amql.Inference;
+using Amql.Persona;
+using Amql.Train;
+using Amql.Vindex3;
+using Xunit.Abstractions;
+
+namespace Amql.Tests;
+
+/// <summary>
+/// Piece 5 of docs/persona-vectors.md: <c>train --persona</c> in the trainer, modes pin and counter. References
+/// (section 8): pause and resume bit-identical; without a persona nothing of it is written; 150 CPU steps on the small
+/// hybrid bring the held-out z inside its band; options that cannot run are refused by name. With piece 12: bands
+/// changed on a resume are logged and leave the hash and the weights' history intact; the gate keeps an out-of-band
+/// checkpoint out of <c>best/</c>.
+/// </summary>
+public class TrainPersonaRunTests(ITestOutputHelper output)
+{
+    private const int Vocab = 40, Hidden = 64, Taps = 3;
+
+    /// <summary>Vectors for the small hybrid: random unit directions (the same at every tap), a gap and a base mean.</summary>
+    internal static PersonaVectors Vectors(double gap, params string[] traits)
+    {
+        var v = new PersonaVectors(Hidden, Taps + 1);
+        int seed = 40;
+        foreach (string t in traits)
+        {
+            var unit = PersonaMath.Unit(TrainPersonaTapTests.Random(Hidden, seed++).Select(x => (double)x).ToArray());
+            v.Set(t, new TraitVectors(
+                Enumerable.Range(0, Taps + 1).Select(_ => unit.Select(x => (float)(x * gap)).ToArray()).ToArray(),
+                Enumerable.Range(0, Taps + 1).Select(_ => new[] { gap, 0.0, 0.0, 1, 1, 1 }).ToArray(), best: 2));
+        }
+        return v;
+    }
+
+    internal static PersonaSpec Spec(string extra = "", string humorousBand = "\"min\": 0.7, \"max\": 1.3", double target = 1) => PersonaSpec.Parse($$"""
+        { "version": 1, "name": "test", "units": "gap", "rows": "response",
+          "traits": [
+            { "name": "humorous", "sense": "style", "target": {{target.ToString(System.Globalization.CultureInfo.InvariantCulture)}}, "accept": { {{humorousBand}} }, "source": { "kind": "builtin", "id": "humorous" } },
+            { "name": "good", "sense": "wanted", "target": 0, "accept": { "min": -0.25 }, "hold": true, "source": { "kind": "builtin", "id": "good" } }
+          ],
+          "taps": { "loss": [ 1 ] {{extra}} } }
+        """);
+
+    /// <summary>Anchors: random prompts (5 tokens) and replies (6), a quarter neutral, some of each held out. A persona
+    /// prompt opens with token 0, a neutral one with token 1, so the two can be told apart (as a system prompt or a
+    /// topic tells them apart in real use; with nothing to tell them apart the loss asks for both at once).</summary>
+    internal static List<PersonaAnchor> Anchors(int count = 24, int seed = 3)
+    {
+        var rng = new Random(seed);
+        return Enumerable.Range(0, count).Select(i =>
+        {
+            var tokens = Enumerable.Range(0, 11).Select(_ => rng.Next(Vocab)).ToArray();
+            tokens[0] = i % 4 == 1 ? 1 : 0;
+            var reply = Enumerable.Range(0, 11).Select(t => t >= 5).ToArray();
+            return new PersonaAnchor(tokens, reply, Neutral: i % 4 == 1, HeldOut: i % 4 == 3 || i % 8 == 1);
+        }).ToList();
+    }
+
+    /// <summary>As amql-cli writes its log lines: camel case, NaN and infinities as names.</summary>
+    private static readonly System.Text.Json.JsonSerializerOptions LogJson = new()
+    {
+        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals,
+    };
+
+    private sealed record Run(TrainState State, List<(string Kind, string Json)> Log);
+
+    private static Run RunTrainer(string container, string outDir, int steps, int stopAfter, bool resume, Func<PersonaOptions?> persona,
+        PersonaSpec? spec = null, PersonaVectors? vectors = null, List<PersonaAnchor>? anchors = null, int evalEvery = 0,
+        IReadOnlyList<TrainSequence>? data = null)
+    {
+        using var c = Vindex3Container.Open(container);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, "target", store);
+        using var model = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), 32);
+        TrainState state;
+        if (resume)
+        {
+            string latest = Trainer.LatestCheckpoint(outDir)!;
+            state = Trainer.ReadState(latest);
+            Trainer.Restore(model, latest, moments: true);
+            if (persona() is { } changed && state.Options.Persona is not null)
+            {
+                state.Options.Persona.Lambda = changed.Lambda;
+            }
+        }
+        else
+        {
+            state = new TrainState
+            {
+                Model = "synth-hybrid",
+                Options = new TrainOptions
+                {
+                    Steps = steps, LearningRate = 3e-3, MinLearningRate = 1e-4, WarmupSteps = 1, Batch = 2, Accumulate = 2,
+                    SeqLen = 16, SaveEvery = 0, SaveMinutes = 0, EvalEvery = evalEvery, ClipNorm = 0, Keep = 1, Persona = persona(),
+                },
+            };
+        }
+        PersonaTrainer? pt = null;
+        if (state.Options.Persona is { } po)
+        {
+            var s = spec ?? Spec();
+            var v = vectors ?? Vectors(0.5, "humorous", "good");
+            pt = new PersonaTrainer(PersonaPlan.Build(s, v, model.TapCount, plan.HiddenSize, po.Hold, po.LossTaps), anchors ?? Anchors(), outDir);
+        }
+        var log = new List<(string, string)>();
+        var pause = new PauseControl();
+        var seqs = data ?? TrainModelTests.Sequences();
+        var trainer = new Trainer(model, state, seqs, evalEvery > 0 ? seqs.Take(2).ToList() : Array.Empty<TrainSequence>(), outDir, (kind, o) =>
+        {
+            log.Add((kind, System.Text.Json.JsonSerializer.Serialize(o, LogJson)));
+            if (kind == "step" && state.Step >= stopAfter)
+            {
+                pause.Request("test");
+            }
+        }) { Persona = pt };
+        try
+        {
+            return new Run(trainer.Run(pause), log);
+        }
+        finally
+        {
+            pt?.Dispose();
+        }
+    }
+
+    private static PersonaOptions Options(PersonaMode mode = PersonaMode.Pin, PersonaHold hold = PersonaHold.Both, int measureEvery = 2) => new()
+    {
+        Spec = "test.persona.json", SpecHash = Spec().Hash(), VectorsHash = "test", Mode = mode, Share = 0.5, Lambda = 4, Mu = 1,
+        LossTaps = [1], Hold = hold, HoldGain = 0.5, HoldMax = 2, MeasureEvery = measureEvery,
+    };
+
+    private static Dictionary<string, byte[]> Files(string dir) =>
+        Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+            .Where(f => !f.EndsWith("state.json", StringComparison.Ordinal) && !f.EndsWith(".jsonl", StringComparison.Ordinal))
+            .ToDictionary(f => Path.GetRelativePath(dir, f), File.ReadAllBytes);
+
+    private static string WeightsDir(string outDir) => Trainer.LatestCheckpoint(outDir)!;
+
+    [Theory]
+    [InlineData(PersonaMode.Pin)]
+    [InlineData(PersonaMode.Counter)]
+    public void Pause_And_Resume_Are_Bit_Identical_With_A_Persona(PersonaMode mode)
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string straight = Path.Combine(dir.Path, "straight"), broken = Path.Combine(dir.Path, "broken");
+        // Prompt/completion-shaped data, so the hold's offset acts on the data micro-batches too.
+        var chat = TrainModelTests.Sequences().Select(s => s with { Chat = true }).ToList();
+        var s1 = RunTrainer(container, straight, 6, 99, false, () => Options(mode), data: chat);
+        Assert.True(s1.State.Finished);
+        var p1 = RunTrainer(container, broken, 6, 3, false, () => Options(mode), data: chat);
+        Assert.Equal(3, p1.State.Step);
+        var p2 = RunTrainer(container, broken, 6, 99, true, () => null, data: chat);
+        Assert.True(p2.State.Finished);
+        for (int i = 0; i < 6; i++)
+        {
+            Assert.Equal(s1.State.History[i].Loss, p2.State.History[i].Loss);
+        }
+        Assert.Equal(s1.State.Persona!.Beta, p2.State.Persona!.Beta);
+        Assert.NotEqual(0, s1.State.Persona.Beta["good"]);   // the controller moved the hold's offset (and the resume kept it)
+        // The weights and the base projections store: byte for byte.
+        var a = Files(WeightsDir(straight));
+        var b = Files(WeightsDir(broken));
+        Assert.Equal(a.Keys.Order(), b.Keys.Order());
+        foreach (var (k, bytes) in a)
+        {
+            Assert.True(bytes.AsSpan().SequenceEqual(b[k]), $"{k} differs");
+        }
+        Assert.True(File.ReadAllBytes(Path.Combine(straight, PersonaTrainer.AnchorsDir, PersonaTrainer.ProjectionsFile))
+            .AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(broken, PersonaTrainer.AnchorsDir, PersonaTrainer.ProjectionsFile))));
+        // The persona's lines: a start, a line a step, measurements.
+        Assert.Contains(s1.Log, l => l.Kind == "persona-start");
+        Assert.Equal(6, s1.Log.Count(l => l.Kind == "persona"));
+        Assert.Equal(3, s1.Log.Count(l => l.Kind == "persona-eval"));
+        output.WriteLine(s1.Log.First(l => l.Kind == "persona").Json);
+        output.WriteLine(s1.Log.Last(l => l.Kind == "persona-eval").Json);
+    }
+
+    [Fact]
+    public void Without_A_Persona_Nothing_Of_It_Is_Written_And_The_Run_Is_Unchanged()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string a = Path.Combine(dir.Path, "a"), b = Path.Combine(dir.Path, "b");
+        var r1 = RunTrainer(container, a, 3, 99, false, () => null);
+        var r2 = RunTrainer(container, b, 3, 99, false, () => null);
+        Assert.False(Directory.Exists(Path.Combine(a, "persona")));
+        string state = File.ReadAllText(Path.Combine(WeightsDir(a), "state.json"));
+        Assert.DoesNotContain("ersona", state, StringComparison.Ordinal);
+        Assert.DoesNotContain(r1.Log, l => l.Kind.StartsWith("persona", StringComparison.Ordinal));
+        var fa = Files(WeightsDir(a));
+        var fb = Files(WeightsDir(b));
+        foreach (var (k, bytes) in fa)
+        {
+            Assert.True(bytes.AsSpan().SequenceEqual(fb[k]), $"{k} differs");
+        }
+        Assert.Equal(r1.State.History.Select(h => h.Loss), r2.State.History.Select(h => h.Loss));
+    }
+
+    [Fact]
+    public void A_Hundred_And_Fifty_Cpu_Steps_Bring_The_Held_Out_Z_Inside_Its_Band()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string run = Path.Combine(dir.Path, "run");
+        var r = RunTrainer(container, run, 150, 999, false, () => Options(measureEvery: 25), anchors: Anchors(96));
+        var evals = r.Log.Where(l => l.Kind == "persona-eval").Select(l => JsonNode.Parse(l.Json)!).ToList();
+        double Z(JsonNode e, string trait) => e["traits"]!.AsArray().First(t => t!["trait"]!.GetValue<string>() == trait)!["taps"]![0]!["persona"]!.GetValue<double>();
+        foreach (var e in evals)
+        {
+            double N(string trait) => e["traits"]!.AsArray().First(t => t!["trait"]!.GetValue<string>() == trait)!["taps"]![0]!["neutral"]!.GetValue<double>();
+            output.WriteLine($"step {e["step"]}: humorous z {Z(e, "humorous"):F3} (neutral {N("humorous"):F3}), good z {Z(e, "good"):F3} (neutral {N("good"):F3}), inside {e["inside"]}");
+        }
+        foreach (var l in r.Log.Where(l => l.Kind == "persona").Where((_, i) => i % 50 == 0))
+        {
+            output.WriteLine(l.Json);
+        }
+        Assert.InRange(Z(evals[^1], "humorous"), 0.7, 1.3);
+        Assert.True(Z(evals[^1], "good") >= -0.25);
+        Assert.True(evals[^1]["inside"]!.GetValue<bool>());
+        Assert.True(r.State.Persona!.Inside);
+        Assert.Contains("humorous", r.State.Persona.Arrived);
+    }
+
+    [Fact]
+    public void Bands_Changed_On_A_Resume_Are_Logged_And_Leave_The_Hash_And_History()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string run = Path.Combine(dir.Path, "run");
+        var first = RunTrainer(container, run, 4, 2, false, () => Options());
+        var wider = Spec(humorousBand: "\"min\": 0.5, \"max\": 1.5");
+        Assert.Equal(Spec().Hash(), wider.Hash());   // bands are outside the hash
+        var second = RunTrainer(container, run, 4, 99, true, () => null, spec: wider);
+        var bounds = second.Log.Single(l => l.Kind == "persona-bounds");
+        output.WriteLine(bounds.Json);
+        Assert.Contains("humorous", bounds.Json, StringComparison.Ordinal);
+        Assert.Equal(first.State.History.Select(h => h.Loss), second.State.History.Take(2).Select(h => h.Loss));
+        Assert.Equal([0.5, 1.5], second.State.Persona!.Bands["humorous"].Select(x => x!.Value));
+    }
+
+    [Fact]
+    public void A_Resume_With_Other_Anchors_Is_Refused()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string run = Path.Combine(dir.Path, "run");
+        RunTrainer(container, run, 4, 2, false, () => Options());
+        var e = Assert.Throws<PersonaSpecException>(() => RunTrainer(container, run, 4, 99, true, () => null, anchors: Anchors(seed: 9)));
+        Assert.Contains("other anchors", e.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_Gate_Keeps_An_Out_Of_Band_Checkpoint_Out_Of_Best()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string run = Path.Combine(dir.Path, "run");
+        // Two steps cannot reach a target of 3: every evaluation is out of band, so nothing becomes best/.
+        var o = Options();
+        o.Gate = true;
+        var r = RunTrainer(container, run, 2, 99, false, () => o, spec: Spec(humorousBand: "\"min\": 2.9, \"max\": 3.1", target: 3), evalEvery: 1);
+        Assert.Equal(2, r.Log.Count(l => l.Kind == "persona-gate"));
+        Assert.False(Directory.Exists(Path.Combine(run, "best")));
+        Assert.Equal(0, r.State.BestStep);
+    }
+
+    [Fact]
+    public void The_Holds_Offset_Acts_On_Chat_Data_Only()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        using var c = Vindex3Container.Open(container);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, "target", store);
+        using var model = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), 32);
+        var state = new TrainState { Options = new TrainOptions { Batch = 2, Accumulate = 2, Persona = Options() } };
+        state.Persona = new PersonaState { Beta = new() { ["good"] = 0.5 } };
+        using var pt = new PersonaTrainer(PersonaPlan.Build(Spec(), Vectors(0.5, "humorous", "good"), model.TapCount, Hidden, PersonaHold.Both), Anchors(),
+            Path.Combine(dir.Path, "run"));
+        pt.Begin(model, state, (_, _) => { });
+        var text = new TokenBatch { Ids = [1, 2, 3], Targets = [2, 3, -1], Batch = 1, Seq = 3 };
+        var chat = new TokenBatch { Ids = [1, 2, 3], Targets = [2, 3, -1], Batch = 1, Seq = 3, Chat = true };
+        Assert.Null(pt.DataHooks(text));
+        var hooks = pt.DataHooks(chat);
+        Assert.NotNull(hooks);
+        // The offset is the shift that moves "good" by 0.5 gaps (and "humorous" by none) at the steering taps.
+        var expected = PersonaMath.SteerShifts(Spec(), Vectors(0.5, "humorous", "good"), [("humorous", 0), ("good", 0.5)]);
+        Assert.Equal(expected.Select(e => e.TapId), Enumerable.Range(0, model.TapCount).Where(t => hooks!.Offsets[t] is not null));
+        foreach (var (tap, shift) in expected)
+        {
+            var got = hooks!.Offsets[tap]!.ToArray();
+            for (int i = 0; i < shift.Length; i++) Assert.Equal((float)shift[i], got[i]);
+        }
+        // Hold by loss: no offset.
+        state.Options.Persona!.Hold = PersonaHold.Loss;
+        using var pl = new PersonaTrainer(PersonaPlan.Build(Spec(), Vectors(0.5, "humorous", "good"), model.TapCount, Hidden, PersonaHold.Loss), Anchors(),
+            Path.Combine(dir.Path, "run"));
+        pl.Begin(model, state, (_, _) => { });
+        Assert.Null(pl.DataHooks(chat));
+    }
+
+    [Fact]
+    public void Options_That_Cannot_Run_Are_Refused_By_Name()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        using var c = Vindex3Container.Open(container);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, "target", store);
+        using var model = new TrainableModel(plan, store, new CpuBackend(2), new TrainSelection(), 32);
+        var o = new TrainOptions { Persona = Options() };
+        Assert.Null(PersonaTrainer.Refusal(o, model, false, false, false));
+        Assert.Contains("--dp", PersonaTrainer.Refusal(o, model, false, false, true));
+        Assert.Contains("--classify", PersonaTrainer.Refusal(o, model, false, true, false));
+        Assert.Contains("--teacher", PersonaTrainer.Refusal(o, model, true, false, false));
+        o.Optimizer = Optimizer.Sven;
+        Assert.Contains("sven", PersonaTrainer.Refusal(o, model, false, false, false));
+        // Vectors of another model.
+        var e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(Spec(), new PersonaVectors(32, Taps + 1), model.TapCount, Hidden, PersonaHold.Both));
+        Assert.Contains("another model", e.Message, StringComparison.Ordinal);
+        // A loss tap that is not a visit.
+        e = Assert.Throws<PersonaSpecException>(() => PersonaPlan.Build(Spec(), Vectors(0.5, "humorous", "good"), model.TapCount, Hidden, PersonaHold.Both, [7]));
+        Assert.Contains("not a visit", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The steering shifts (shared by <c>--steer</c> and the trainer's offsets): all-incremental adds up to each
+    /// tap's own Δ, all gives each tap's Δ, a list only its taps, best the lead trait's chosen tap.</summary>
+    [Fact]
+    public void Steering_Shifts_Add_Up_To_Each_Taps_Own_Shift()
+    {
+        var v = Vectors(0.5, "humorous", "good");
+        // Each tap its own directions and gap, so every tap's Δ differs.
+        var rng = new Random(11);
+        foreach (string t in new[] { "humorous", "good" })
+        {
+            v.Set(t, new TraitVectors(
+                Enumerable.Range(0, Taps + 1).Select(_ => Enumerable.Range(0, Hidden).Select(_ => (float)(rng.NextDouble() - 0.5)).ToArray()).ToArray(),
+                Enumerable.Range(0, Taps + 1).Select(i => new[] { 0.5 + 0.1 * i, 0.0, 0.0, 1, 1, 1 }).ToArray(), best: 2));
+        }
+        (string, double)[] targets = [("humorous", 1), ("good", -0.4)];
+        var inc = PersonaMath.SteerShifts(Spec(), v, targets);
+        Assert.Equal([0, 1, 2], inc.Select(x => x.TapId));
+        var sum = new double[Hidden];
+        foreach (var (tap, shift) in inc)
+        {
+            for (int h = 0; h < Hidden; h++) sum[h] += shift[h];
+            var own = PersonaMath.Solve(targets, v, PersonaVectors.IndexOf(tap)).Shift;
+            for (int h = 0; h < Hidden; h++) Assert.Equal(own[h], sum[h], 12);
+        }
+        var all = PersonaMath.SteerShifts(Spec(", \"steer\": \"all\""), v, targets);
+        Assert.All(all, x => Assert.Equal(PersonaMath.Solve(targets, v, PersonaVectors.IndexOf(x.TapId)).Shift, x.Shift));
+        Assert.Equal([2], PersonaMath.SteerShifts(Spec(", \"steer\": [ 2 ]"), v, targets).Select(x => x.TapId));
+        Assert.Equal([1], PersonaMath.SteerShifts(Spec(", \"steer\": \"best\""), v, targets).Select(x => x.TapId));   // best index 2 = tap 1
+    }
+}

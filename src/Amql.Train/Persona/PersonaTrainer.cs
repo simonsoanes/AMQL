@@ -1,0 +1,644 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Amql.Persona;
+
+namespace Amql.Train;
+
+/// <summary>
+/// The persona's side of a training run (docs/persona-vectors.md, sections 4 and 5): a step's persona micro-batches
+/// (a function of the seed and the step, so a resumed run repeats them), the base projections store under
+/// <c>&lt;run&gt;/persona/anchors/</c>, the holds' offsets and their controller, the held-out measurement, the drift and
+/// gate, and the log lines <c>persona-start</c>, <c>persona</c>, <c>persona-eval</c>, <c>persona-drift</c> and
+/// <c>persona-bounds</c>.
+/// </summary>
+public sealed class PersonaTrainer : IDisposable
+{
+    public const string AnchorsDir = "persona/anchors";
+    public const string ManifestFile = "manifest.json";
+    public const string ProjectionsFile = "projections.bin";
+
+    private readonly PersonaPlan _plan;
+    private readonly List<PersonaAnchor> _anchors;
+    private readonly string _runDir;
+    private readonly int[] _train;
+    private readonly int[] _heldPersona;
+    private readonly int[] _heldNeutral;
+
+    private TrainableModel? _model;
+    private IBackend? _b;
+    private PersonaTaps? _taps;
+    private PersonaState _state = new();
+    private TrainOptions _o = new();
+    private Action<string, object> _log = (_, _) => { };
+
+    /// <summary>[anchor][slot][response row][trait]: the base's projections (θ₀, nothing added).</summary>
+    private double[][][][] _base = [];
+
+    /// <summary>[anchor][slot]: the base's mean response-row norm.</summary>
+    private double[][] _baseNorm = [];
+
+    /// <summary>The persona's shift subtracted (counter) and the holds' offsets added (data), a tap each, or null.</summary>
+    private Tensor?[] _counter = [];
+    private Tensor?[] _hold = [];
+    private TapHooks? _dataHooks;
+
+    public PersonaTrainer(PersonaPlan plan, IReadOnlyList<PersonaAnchor> anchors, string runDir)
+    {
+        _plan = plan;
+        _anchors = anchors.ToList();
+        _runDir = runDir;
+        _train = Enumerable.Range(0, _anchors.Count).Where(i => !_anchors[i].HeldOut).ToArray();
+        _heldPersona = Enumerable.Range(0, _anchors.Count).Where(i => _anchors[i].HeldOut && !_anchors[i].Neutral).ToArray();
+        _heldNeutral = Enumerable.Range(0, _anchors.Count).Where(i => _anchors[i].HeldOut && _anchors[i].Neutral).ToArray();
+        if (_train.Length == 0)
+        {
+            throw new PersonaSpecException("the persona has no anchors to train on (every prompt is held out)");
+        }
+        foreach (var a in _anchors)
+        {
+            if (a.Tokens.Length != a.Reply.Length || ResponseRows(a).Length == 0)
+            {
+                throw new PersonaSpecException("an anchor has no reply rows (its reply is empty, or its marks do not match its tokens)");
+            }
+        }
+    }
+
+    public PersonaPlan Plan => _plan;
+
+    private PersonaOptions P => _o.Persona!;
+
+    /// <summary>Whether every trait was inside its accepted band at the last measurement.</summary>
+    public bool Inside => _state.Inside;
+
+    /// <summary>Why the persona cannot run with these options, by name, or null (docs/persona-vectors.md, section 5).</summary>
+    public static string? Refusal(TrainOptions o, TrainableModel model, bool onPolicy, bool stream, bool replicas)
+    {
+        if (model.HooksRefusal() is { } why) return why;
+        if (o.Optimizer == Optimizer.Sven) return "--optimizer sven: Sven solves one non-negative residual a micro-batch, not a loss beside it";
+        if (replicas || o.DataParallel is not null) return "data-parallel (--dp, --dp-local): the persona's passes and its controller are built for one node";
+        if (stream) return "a stream of sequences (--classify): not built with the persona's passes yet";
+        if (onPolicy && o.Persona?.Mode != PersonaMode.Teacher) return "on-policy distillation (--teacher) to another model: use --persona-mode teacher";
+        return null;
+    }
+
+    // ── the start ───────────────────────────────────────────────────────────
+
+    /// <summary>Makes the loss taps on the model's backend, reads or takes the base projections (at the weights the run
+    /// starts from), resolves floors and ceilings, and sets the offsets from the saved state.</summary>
+    public void Begin(TrainableModel model, TrainState state, Action<string, object> log)
+    {
+        _model = model;
+        _b = model.Backend;
+        _o = state.Options;
+        _log = log;
+        if (_o.Persona is null)
+        {
+            throw new InvalidOperationException("the run has no persona options");
+        }
+        state.Persona ??= new PersonaState();
+        _state = state.Persona;
+        var plan = _plan;
+        int hidden = model.Plan.HiddenSize;
+        string anchorsDir = Path.Combine(_runDir, AnchorsDir);
+        bool stored = File.Exists(Path.Combine(anchorsDir, ManifestFile));
+        if (!stored && state.Step > 0)
+        {
+            throw new PersonaSpecException($"{anchorsDir} holds no base projections: a resumed persona run needs the ones its first step used");
+        }
+
+        // The base first, with no floor yet (a floor at a percentile is read from it).
+        _taps = MakeTaps(plan.Terms);
+        if (stored)
+        {
+            ReadStore(anchorsDir);
+        }
+        else
+        {
+            TakeBase();
+            WriteStore(anchorsDir);
+        }
+        var resolved = ResolveBounds();
+        _taps.Dispose();
+        _taps = MakeTaps(resolved);
+
+        // Bands may change between a pause and a resume (they are outside the spec's hash).
+        var bounds = new List<object>();
+        for (int i = 0; i < plan.TraitCount; i++)
+        {
+            double?[] now = [plan.Accept[i].Min, plan.Accept[i].Max];
+            if (_state.Bands.TryGetValue(plan.Traits[i], out var before) && (before[0] != now[0] || before[1] != now[1]))
+            {
+                bounds.Add(new { trait = plan.Traits[i], before = new { min = before[0], max = before[1] }, after = new { min = now[0], max = now[1] } });
+            }
+            _state.Bands[plan.Traits[i]] = now;
+        }
+        if (bounds.Count > 0)
+        {
+            _log("persona-bounds", new { step = state.Step, traits = bounds });
+        }
+        foreach (var (t, i) in plan.Traits.Select((t, i) => (t, i)).Where(x => plan.Held[x.i]))
+        {
+            _state.Beta.TryAdd(t, 0);
+        }
+
+        // The persona's shift, subtracted on the persona anchors' replies in mode counter.
+        _counter = new Tensor?[model.TapCount];
+        if (P.Mode == PersonaMode.Counter)
+        {
+            foreach (var (tapId, shift) in plan.Shifts(plan.Targets))
+            {
+                _counter[tapId] = Row(shift.Select(x => -x));
+            }
+        }
+        SetHoldOffsets();
+
+        _log("persona-start", new
+        {
+            step = state.Step,
+            spec = P.SpecHash,
+            vectors = P.VectorsHash,
+            mode = P.Mode.ToString().ToLowerInvariant(),
+            hold = P.Hold.ToString().ToLowerInvariant(),
+            taps = plan.LossTaps,
+            rows = plan.Rows,
+            neutral = plan.NeutralAtBase ? "base" : "persona",
+            anchors = new { train = _train.Length, heldPersona = _heldPersona.Length, heldNeutral = _heldNeutral.Length, stored },
+            traits = plan.Traits.Select((t, i) => new
+            {
+                trait = t,
+                target = plan.Targets[i],
+                hold = plan.Held[i],
+                band = new { min = plan.Accept[i].Min, max = plan.Accept[i].Max },
+                taps = plan.LossTaps.Select((tap, s) => new
+                {
+                    tap, gap = _taps.Loss[s].Terms[i].Gap, baseMean = _taps.Loss[s].Terms[i].BaseMean,
+                    floor = _taps.Loss[s].Terms[i].Floor, ceiling = _taps.Loss[s].Terms[i].Ceiling,
+                }).ToArray(),
+            }).ToArray(),
+            condition = plan.LossTaps.Select(tap => PersonaMath.Condition(PersonaMath.Gram(plan.Traits.Select(t => plan.Vectors[t].Direction(PersonaVectors.IndexOf(tap))).ToList()))).ToArray(),
+            counterTaps = Enumerable.Range(0, _counter.Length).Where(t => _counter[t] is not null).ToArray(),
+        });
+    }
+
+    private PersonaTaps MakeTaps(PersonaTraitTerm[][] terms) =>
+        new(_b!, _model!.TapCount, _model.Plan.HiddenSize,
+            _plan.LossTaps.Select((tap, s) => new PersonaLossTap
+            {
+                Tap = tap,
+                Directions = Enumerable.Range(0, _plan.TraitCount).Select(i => _plan.Direction(s, i)).ToArray(),
+                Terms = terms[s],
+            }).ToArray());
+
+    private Tensor Row(IEnumerable<double> values)
+    {
+        var v = values.Select(x => (float)x).ToArray();
+        var t = _b!.Alloc(1, v.Length);
+        _b.Upload(t, v);
+        return t;
+    }
+
+    /// <summary>Floors and ceilings as raw projections: {z} from the vectors' base mean and gap; {percentile} of the
+    /// base's own response-row projections on the neutral anchors.</summary>
+    private PersonaTraitTerm[][] ResolveBounds()
+    {
+        var neutral = Enumerable.Range(0, _anchors.Count).Where(i => _anchors[i].Neutral).ToArray();
+        return _plan.Terms.Select((terms, slot) => terms.Select((t, i) =>
+        {
+            double? Raw(Bound? b, string what)
+            {
+                if (b is null) return null;
+                if (b.Z is { } z) return t.BaseMean + z * t.Gap;
+                if (b.Percentile is { } pc)
+                {
+                    if (neutral.Length == 0)
+                    {
+                        throw new PersonaSpecException($"trait \"{_plan.Traits[i]}\": a {what} at a percentile is read from the neutral prompts, and the spec has none");
+                    }
+                    var values = neutral.SelectMany(a => _base[a][slot].Select(row => row[i])).Order().ToArray();
+                    return Percentile(values, pc);
+                }
+                return null;
+            }
+            return t with { Floor = Raw(_plan.FloorSpec[i], "floor"), Ceiling = Raw(_plan.CeilingSpec[i], "ceiling") };
+        }).ToArray()).ToArray();
+    }
+
+    /// <summary>The <paramref name="p"/>th percentile of sorted values (linear between the two nearest).</summary>
+    internal static double Percentile(double[] sorted, double p)
+    {
+        if (sorted.Length == 1) return sorted[0];
+        double x = Math.Clamp(p, 0, 100) / 100 * (sorted.Length - 1);
+        int lo = (int)Math.Floor(x);
+        int hi = Math.Min(sorted.Length - 1, lo + 1);
+        return sorted[lo] + (x - lo) * (sorted[hi] - sorted[lo]);
+    }
+
+    // ── anchors as batches ─────────────────────────────────────────────────
+
+    /// <summary>An anchor's rows the loss reads (by the spec's <c>rows</c>), in order. Row t's input is token t.</summary>
+    private int[] ResponseRows(PersonaAnchor a)
+    {
+        var rows = new List<int>();
+        for (int t = 0; t < a.Tokens.Length; t++)
+        {
+            bool reply = a.Reply[t];
+            bool lastPrompt = !reply && t + 1 < a.Tokens.Length && a.Reply[t + 1];
+            if (_plan.Rows switch { "last-prompt" => lastPrompt, "response+first" => reply || lastPrompt, _ => reply })
+            {
+                rows.Add(t);
+            }
+        }
+        return rows.ToArray();
+    }
+
+    private sealed record Group(TokenBatch Batch, PersonaRows Rows, double[][][] Base, float[] Mask, int Targets);
+
+    /// <summary>Anchors as one pass: every token an input (so a reply's last row is read, as the runtimes' capture
+    /// reads it), the next reply token as the target, padding repeats the last token and learns nothing.</summary>
+    private Group BuildGroup(IReadOnlyList<int> picked)
+    {
+        int seq = picked.Max(i => _anchors[i].Tokens.Length);
+        int n = picked.Count;
+        var ids = new int[n * seq];
+        var targets = new int[n * seq];
+        var mask = new float[n * seq];
+        Array.Fill(targets, -1);
+        var rows = new List<int>();
+        var seqOf = new List<int>();
+        var tgt = new List<double[]>();
+        var baseRows = _plan.LossTaps.Select(_ => new List<double[]>()).ToArray();
+        int ce = 0;
+        for (int b = 0; b < n; b++)
+        {
+            var a = _anchors[picked[b]];
+            for (int t = 0; t < seq; t++)
+            {
+                ids[b * seq + t] = t < a.Tokens.Length ? a.Tokens[t] : a.Tokens[^1];
+                if (t + 1 < a.Tokens.Length && a.Reply[t + 1])
+                {
+                    targets[b * seq + t] = a.Tokens[t + 1];
+                    ce++;
+                }
+            }
+            bool shifted = !a.Neutral || !_plan.NeutralAtBase;
+            var resp = ResponseRows(a);
+            for (int j = 0; j < resp.Length; j++)
+            {
+                rows.Add(b * seq + resp[j]);
+                seqOf.Add(b);
+                tgt.Add(shifted ? _plan.Targets : new double[_plan.TraitCount]);
+                if (shifted) mask[b * seq + resp[j]] = 1;
+                for (int s = 0; s < baseRows.Length; s++)
+                {
+                    baseRows[s].Add(_base.Length > 0 && _base[picked[b]] is { } bp ? bp[s][j] : new double[_plan.TraitCount]);
+                }
+            }
+        }
+        return new Group(new TokenBatch { Ids = ids, Targets = targets, Batch = n, Seq = seq, Chat = true },
+            new PersonaRows { Rows = rows.ToArray(), Sequence = seqOf.ToArray(), Targets = tgt.ToArray() },
+            baseRows.Select(l => l.ToArray()).ToArray(), mask, ce);
+    }
+
+    private static IEnumerable<List<int>> Chunks(IReadOnlyList<int> items, int size)
+    {
+        for (int i = 0; i < items.Count; i += size)
+        {
+            yield return items.Skip(i).Take(size).ToList();
+        }
+    }
+
+    // ── the base projections store ─────────────────────────────────────────
+
+    /// <summary>Every anchor once at the weights the run starts from, nothing added: q at each loss tap.</summary>
+    private void TakeBase()
+    {
+        _base = new double[_anchors.Count][][][];
+        _baseNorm = new double[_anchors.Count][];
+        var all = Enumerable.Range(0, _anchors.Count).ToList();
+        foreach (var chunk in Chunks(all, Math.Max(1, _o.Batch)))
+        {
+            var g = BuildGroup(chunk);
+            var pass = Capture(g);
+            int j = 0;
+            for (int b = 0; b < chunk.Count; b++)
+            {
+                int count = ResponseRows(_anchors[chunk[b]]).Length;
+                _base[chunk[b]] = pass.Captured!.Select(slot => slot.Skip(j).Take(count).ToArray()).ToArray();
+                _baseNorm[chunk[b]] = pass.CapturedNorms!.Select(slot => slot.Skip(j).Take(count).Average()).ToArray();
+                j += count;
+            }
+        }
+    }
+
+    private PersonaPass Capture(Group g)
+    {
+        var pass = new PersonaPass { Rows = g.Rows, PassRows = g.Batch.Ids.Length, Lambda = 0, Capture = true };
+        var hooks = new TapHooks(_model!.TapCount) { Read = _taps!.Reader(pass), StopAfter = _taps.TopTap };
+        _model.StepWith(g.Batch, hooks, 0, backward: false);
+        return pass;
+    }
+
+    /// <summary>A hash of what the store depends on: the anchors' tokens, the vectors, the taps and the rows.</summary>
+    private string StoreKey()
+    {
+        using var sha = SHA256.Create();
+        void Add(string s)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(s + "\n");
+            sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
+        }
+        Add($"{P.VectorsHash}|{string.Join(",", _plan.LossTaps)}|{_plan.Rows}|{string.Join(",", _plan.Traits)}");
+        foreach (var a in _anchors)
+        {
+            Add($"{(a.Neutral ? 'n' : 'p')}{(a.HeldOut ? 'h' : 't')}:{string.Join(",", a.Tokens)}:{string.Concat(a.Reply.Select(r => r ? '1' : '0'))}");
+        }
+        sha.TransformFinalBlock([], 0, 0);
+        return Convert.ToHexStringLower(sha.Hash!);
+    }
+
+    private void WriteStore(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        string bin = Path.Combine(dir, ProjectionsFile);
+        using (var w = new BinaryWriter(File.Create(bin + ".tmp")))
+        {
+            for (int a = 0; a < _anchors.Count; a++)
+            {
+                for (int s = 0; s < _plan.LossTaps.Length; s++)
+                {
+                    w.Write(_baseNorm[a][s]);
+                    foreach (var row in _base[a][s])
+                    {
+                        foreach (double x in row) w.Write(x);
+                    }
+                }
+            }
+        }
+        Durable.MoveFile(bin + ".tmp", bin);
+        var manifest = new JsonObject
+        {
+            ["format"] = "amql-persona-anchors-v1",
+            ["key"] = StoreKey(),
+            ["anchors"] = _anchors.Count,
+            ["rows"] = new JsonArray(_anchors.Select(a => (JsonNode)ResponseRows(a).Length).ToArray()),
+            ["taps"] = new JsonArray(_plan.LossTaps.Select(t => (JsonNode)t).ToArray()),
+            ["traits"] = new JsonArray(_plan.Traits.Select(t => (JsonNode)t).ToArray()),
+            ["sha256"] = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(bin))),
+        };
+        File.WriteAllText(Path.Combine(dir, ManifestFile), manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    private void ReadStore(string dir)
+    {
+        var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, ManifestFile)))!;
+        if (manifest["key"]?.GetValue<string>() != StoreKey())
+        {
+            throw new PersonaSpecException($"{dir}: the base projections were taken for other anchors, vectors, taps or rows than this run's");
+        }
+        string bin = Path.Combine(dir, ProjectionsFile);
+        if (manifest["sha256"]?.GetValue<string>() != Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(bin))))
+        {
+            throw new PersonaSpecException($"{bin} does not match its manifest");
+        }
+        _base = new double[_anchors.Count][][][];
+        _baseNorm = new double[_anchors.Count][];
+        using var r = new BinaryReader(File.OpenRead(bin));
+        int k = _plan.TraitCount;
+        for (int a = 0; a < _anchors.Count; a++)
+        {
+            int rows = ResponseRows(_anchors[a]).Length;
+            _base[a] = new double[_plan.LossTaps.Length][][];
+            _baseNorm[a] = new double[_plan.LossTaps.Length];
+            for (int s = 0; s < _plan.LossTaps.Length; s++)
+            {
+                _baseNorm[a][s] = r.ReadDouble();
+                _base[a][s] = Enumerable.Range(0, rows).Select(_ => Enumerable.Range(0, k).Select(_ => r.ReadDouble()).ToArray()).ToArray();
+            }
+        }
+    }
+
+    // ── the offsets ────────────────────────────────────────────────────────
+
+    /// <summary>The holds' offsets from β (o = V̂ᵀG⁻¹(g ⊙ β) at the steering taps), when the hold is by offset.</summary>
+    private void SetHoldOffsets()
+    {
+        foreach (var t in _hold) t?.Dispose();
+        _hold = new Tensor?[_model!.TapCount];
+        _dataHooks = null;
+        if (P.Hold is not (PersonaHold.Both or PersonaHold.Offset))
+        {
+            return;
+        }
+        var beta = _plan.Traits.Select((t, i) => _plan.Held[i] ? _state.Beta.GetValueOrDefault(t) : 0).ToArray();
+        foreach (var (tapId, shift) in _plan.Shifts(beta))
+        {
+            _hold[tapId] = Row(shift);
+        }
+        if (_hold.Any(t => t is not null))
+        {
+            _dataHooks = new TapHooks(_model.TapCount);
+            for (int t = 0; t < _hold.Length; t++) _dataHooks.Offsets[t] = _hold[t];
+        }
+    }
+
+    /// <summary>The hooks for a data micro-batch: the holds' offsets on a chat-shaped batch (never on plain text), or
+    /// null.</summary>
+    public TapHooks? DataHooks(TokenBatch batch) => batch.Chat ? _dataHooks : null;
+
+    // ── a step ───────────────────────────────────────────────────────────
+
+    /// <summary>The step's persona micro-batches: <see cref="PersonaOptions.Share"/> of the step, at least one, of
+    /// <see cref="TrainOptions.Batch"/> anchors each, drawn from the training anchors by the seed and the step.</summary>
+    public List<List<int>> Picks(int step)
+    {
+        int micro = Math.Max(1, (int)Math.Round(P.Share * _o.Accumulate));
+        int count = micro * Math.Max(1, _o.Batch);
+        var rng = new Random(unchecked(_o.Seed * 1000003 + step * 7919 + 17));
+        var order = _train.ToArray();
+        var picked = new List<int>(count);
+        while (picked.Count < count)
+        {
+            rng.Shuffle(order);
+            picked.AddRange(order.Take(count - picked.Count));
+        }
+        return Chunks(picked, Math.Max(1, _o.Batch)).ToList();
+    }
+
+    /// <summary>The figures of the last step's persona passes.</summary>
+    private (double Activation, double Behaviour, int Rows, int Sequences, PersonaTapFigures First) _last;
+
+    /// <summary>The step's persona micro-batches forward and back, adding into the gradients: the activation loss (and
+    /// in mode counter, cross-entropy on the base's replies under −Δ). Returns their loss.</summary>
+    public double Gradients(int step)
+    {
+        var model = _model!;
+        var groups = Picks(step).Select(BuildGroup).ToList();
+        int rows = groups.Sum(g => g.Rows.Rows.Length);
+        int sequences = groups.Sum(g => g.Batch.Batch);
+        int ce = groups.Sum(g => g.Targets);
+        double activation = 0, behaviour = 0;
+        var first = PersonaTapFigures.For(_plan.TraitCount);
+        foreach (var g in groups)
+        {
+            if (P.Mode == PersonaMode.Counter && ce > 0 && g.Targets > 0 && P.Mu > 0)
+            {
+                // C′: the base's own text under −Δ on the shifted replies; nothing read here.
+                using var mask = _b!.Alloc(g.Mask.Length, 1);
+                _b.Upload(mask, g.Mask);
+                var hooks = new TapHooks(model.TapCount) { RowMask = mask };
+                for (int t = 0; t < _counter.Length; t++) hooks.Offsets[t] = _counter[t];
+                behaviour += model.StepWith(g.Batch, hooks, (float)(P.Mu / ce), backward: true);
+            }
+            var pass = new PersonaPass
+            {
+                Rows = g.Rows, Base = g.Base, PassRows = g.Batch.Ids.Length, Lambda = P.Lambda,
+                NormRows = rows, NormSequences = sequences, Backward = true,
+            };
+            var read = new TapHooks(model.TapCount) { Read = _taps!.Reader(pass), StopAfter = _taps.TopTap };
+            model.StepWith(g.Batch, read, 0, backward: true);
+            activation += pass.Loss;
+            first.Add(pass.Figures[0]);
+        }
+        _last = (activation, behaviour, rows, sequences, first);
+        return activation + behaviour;
+    }
+
+    /// <summary>The step's <c>persona</c> line: the loss parts and, per trait, z (mean over the step's response rows at
+    /// the first loss tap), its residual from the target and the share of rows inside the aim band.</summary>
+    public void LogStep(int step, double dataLoss)
+    {
+        var (activation, behaviour, rows, sequences, f) = _last;
+        _log("persona", new
+        {
+            step, rows, sequences, activation, behaviour, data = dataLoss,
+            traits = _plan.Traits.Select((t, i) => new
+            {
+                trait = t,
+                z = f.Rows > 0 ? f.SumZ[i] / f.Rows : double.NaN,
+                residual = f.Rows > 0 ? f.SumResidual[i] / f.Rows : double.NaN,
+                inTolerance = f.Rows > 0 ? (double)f.Inside[i] / f.Rows : double.NaN,
+                outsideBound = f.OutsideBound[i],
+            }).ToArray(),
+        });
+    }
+
+    // ── measurement ────────────────────────────────────────────────────────
+
+    /// <summary>z on held-out anchors (the shift from the base, gap units) at each loss tap, per trait, and the mean
+    /// residual norm against the base's: [slot][trait], [slot].</summary>
+    private (double[][] Z, double[] Norm, int Rows) Measure(IReadOnlyList<int> anchors)
+    {
+        int slots = _plan.LossTaps.Length, k = _plan.TraitCount;
+        var sum = new double[slots][];
+        var norm = new double[slots];
+        var baseNorm = new double[slots];
+        for (int s = 0; s < slots; s++) sum[s] = new double[k];
+        int count = 0;
+        foreach (var chunk in Chunks(anchors, Math.Max(1, _o.Batch)))
+        {
+            var g = BuildGroup(chunk);
+            var pass = Capture(g);
+            for (int s = 0; s < slots; s++)
+            {
+                var terms = _taps!.Loss[s].Terms;
+                for (int j = 0; j < g.Rows.Rows.Length; j++)
+                {
+                    for (int i = 0; i < k; i++)
+                    {
+                        sum[s][i] += (pass.Captured![s][j][i] - g.Base[s][j][i]) / terms[i].Gap;
+                    }
+                    norm[s] += pass.CapturedNorms![s][j];
+                }
+            }
+            foreach (int a in chunk)
+            {
+                int n = ResponseRows(_anchors[a]).Length;
+                for (int s = 0; s < slots; s++) baseNorm[s] += _baseNorm[a][s] * n;
+            }
+            count += g.Rows.Rows.Length;
+        }
+        return (sum.Select(s => s.Select(x => count > 0 ? x / count : double.NaN).ToArray()).ToArray(),
+            norm.Select((x, s) => baseNorm[s] > 0 ? x / baseNorm[s] : double.NaN).ToArray(), count);
+    }
+
+    /// <summary>
+    /// The held-out measurement (<c>persona-eval</c>): z per trait and loss tap on the held-out persona and neutral
+    /// anchors, the norm ratio, the holds' β; then drift lines, the gate's verdict and the controller's step for β.
+    /// </summary>
+    public void Measure(int step)
+    {
+        if (_heldPersona.Length == 0)
+        {
+            _log("persona-eval", new { step, note = "no held-out persona prompts: nothing measured, the gate cannot pass" });
+            _state.Inside = false;
+            _state.MeasuredAt = step;
+            return;
+        }
+        var (zp, normP, _) = Measure(_heldPersona);
+        double[][]? zn = _heldNeutral.Length > 0 ? Measure(_heldNeutral).Z : null;
+        bool inside = true;
+        var traits = new List<object>();
+        for (int i = 0; i < _plan.TraitCount; i++)
+        {
+            string name = _plan.Traits[i];
+            double z = zp[0][i];
+            bool ok = _plan.InsideBand(i, z);
+            inside &= ok;
+            traits.Add(new
+            {
+                trait = name,
+                target = _plan.Targets[i],
+                band = new { min = _plan.Accept[i].Min, max = _plan.Accept[i].Max },
+                ok,
+                taps = _plan.LossTaps.Select((tap, s) => new { tap, persona = zp[s][i], neutral = zn?[s][i] }).ToArray(),
+                beta = _plan.Held[i] ? _state.Beta.GetValueOrDefault(name) : (double?)null,
+            });
+            if (ok)
+            {
+                _state.LastInside[name] = step;
+                if (!_plan.Held[i] && !_state.Arrived.Contains(name)) _state.Arrived.Add(name);
+            }
+            else if (_plan.Held[i] || _state.Arrived.Contains(name) || name is PersonaCatalogue.AssistantTrait or PersonaCatalogue.GoodTrait)
+            {
+                _log("persona-drift", new { step, trait = name, z, target = _plan.Targets[i], lastInside = _state.LastInside.TryGetValue(name, out int at) ? at : (int?)null });
+            }
+        }
+        _log("persona-eval", new { step, traits, normRatio = _plan.LossTaps.Select((tap, s) => new { tap, persona = normP[s] }).ToArray(), inside });
+        _state.Inside = inside;
+        _state.MeasuredAt = step;
+
+        // The controller: a held trait that drifts gets more offset, β ← clamp(β + κ·(z − c), ±β_max).
+        if (P.Hold is PersonaHold.Both or PersonaHold.Offset && P.HoldGain != 0)
+        {
+            bool changed = false;
+            for (int i = 0; i < _plan.TraitCount; i++)
+            {
+                if (!_plan.Held[i]) continue;
+                string name = _plan.Traits[i];
+                double before = _state.Beta.GetValueOrDefault(name);
+                double after = Math.Clamp(before + P.HoldGain * (zp[0][i] - _plan.Targets[i]), -P.HoldMax, P.HoldMax);
+                if (after != before)
+                {
+                    _state.Beta[name] = after;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                SetHoldOffsets();
+            }
+        }
+    }
+
+    /// <summary>Whether a measurement is due after <paramref name="step"/>.</summary>
+    public bool MeasureDue(int step, int lastStep) =>
+        (P.MeasureEvery > 0 && step % P.MeasureEvery == 0) || step == lastStep;
+
+    public void Dispose()
+    {
+        _taps?.Dispose();
+        foreach (var t in _counter) t?.Dispose();
+        foreach (var t in _hold) t?.Dispose();
+    }
+}

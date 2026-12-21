@@ -258,6 +258,63 @@ public static class PersonaMath
         return new PersonaShift(tapIndex, targets.Select(t => t.Name).ToArray(), a, shift, cond, warnings);
     }
 
+    /// <summary>
+    /// The shifts that steer to <paramref name="targets"/> (gap units, or raw with <c>units: raw</c>) at the taps the
+    /// spec's <c>taps.steer</c> chooses, as (tap id, shift) pairs in tap order, all-zero shifts left out:
+    /// <c>all-incremental</c> (the default; the paper's J.3: at each tap the difference of its Δ and the previous tap's,
+    /// so the sum reaching any tap is that tap's own Δ), <c>all</c> (Δ^ℓ at every tap), <c>best</c> (one tap: the chosen
+    /// tap of the trait with the largest target) or a list of tap ids. The embeddings are never steered.
+    /// </summary>
+    public static List<(int TapId, double[] Shift)> SteerShifts(PersonaSpec spec, PersonaVectors vectors,
+        IReadOnlyList<(string Name, double Target)> targets)
+    {
+        bool raw = spec.Units == "raw";
+        int taps = vectors.TapCount;
+        var steer = spec.Taps?.Steer;
+        var result = new List<(int, double[])>();
+        double[] Shift(int index) => Solve(targets, vectors, index, raw).Shift;
+        void Add(int tapId, double[] shift)
+        {
+            if (shift.Any(x => x != 0))
+            {
+                result.Add((tapId, shift));
+            }
+        }
+        if (steer?.List is { } list)
+        {
+            foreach (int id in list.Distinct().Order())
+            {
+                Add(id, Shift(PersonaVectors.IndexOf(id)));
+            }
+        }
+        else if (steer?.Named == "all")
+        {
+            for (int t = 1; t < taps; t++)
+            {
+                Add(PersonaVectors.TapId(t), Shift(t));
+            }
+        }
+        else if (steer?.Named == "best")
+        {
+            var lead = spec.Traits.Where(t => targets.Any(x => x.Name == t.Name && x.Target != 0) && vectors.Has(t.Name) && vectors[t.Name].Best is > 0)
+                .OrderByDescending(t => Math.Abs(targets.First(x => x.Name == t.Name).Target)).FirstOrDefault()
+                ?? throw new PersonaSpecException("taps.steer is best, but no moved trait has a chosen tap");
+            int b = vectors[lead.Name].Best!.Value;
+            Add(PersonaVectors.TapId(b), Shift(b));
+        }
+        else
+        {
+            var previous = new double[vectors.Hidden];
+            for (int t = 1; t < taps; t++)
+            {
+                var d = Shift(t);
+                Add(PersonaVectors.TapId(t), d.Zip(previous, (a, p) => a - p).ToArray());
+                previous = d;
+            }
+        }
+        return result;
+    }
+
     /// <summary>Removes from <paramref name="v"/> its components along <paramref name="remove"/>, Gram–Schmidt in the
     /// order given (the removed directions are first made orthonormal in that order). Zero directions are skipped.</summary>
     public static double[] ProjectOut(double[] v, IReadOnlyList<double[]> remove)

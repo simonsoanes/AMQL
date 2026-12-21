@@ -28,6 +28,9 @@ public sealed class TokenBatch
     public float[]? SampleLogprobs { get; init; }
 
     public int TargetCount => Targets.Count(t => t >= 0);
+
+    /// <summary>Every sequence is a chat exchange (<see cref="TrainSequence.Chat"/>).</summary>
+    public bool Chat { get; init; }
 }
 
 /// <summary>

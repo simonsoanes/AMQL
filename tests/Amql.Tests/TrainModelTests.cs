@@ -257,7 +257,7 @@ public class TrainModelTests
         gpu.Dispose();
     }
 
-    private static List<TrainSequence> Sequences()
+    internal static List<TrainSequence> Sequences()
     {
         var rng = new Random(9);
         return Enumerable.Range(0, 12).Select(_ =>

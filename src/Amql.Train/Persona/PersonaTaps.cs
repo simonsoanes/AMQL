@@ -43,6 +43,10 @@ public sealed class PersonaPass
     /// <summary>[slot][response row][trait] when <see cref="Capture"/>.</summary>
     public double[][][]? Captured { get; internal set; }
 
+    /// <summary>With <see cref="Capture"/>: each response row's residual norm at each loss tap, [slot][response row]
+    /// (norm growth is one way to meet a raw projection; the measurement reports it).</summary>
+    public double[][]? CapturedNorms { get; internal set; }
+
     public double Loss => Figures.Sum(f => f.Loss);
 }
 
@@ -108,6 +112,7 @@ public sealed class PersonaTaps : IDisposable
         if (pass.Capture)
         {
             pass.Captured = new double[Loss.Count][][];
+            pass.CapturedNorms = new double[Loss.Count][];
         }
         return (tap, h, tape) =>
         {
@@ -130,6 +135,13 @@ public sealed class PersonaTaps : IDisposable
             if (pass.Capture)
             {
                 pass.Captured![slot] = pass.Rows.Rows.Select(r => Enumerable.Range(0, k).Select(i => Projection(r, i)).ToArray()).ToArray();
+                var hv = h.ToArray();
+                pass.CapturedNorms![slot] = pass.Rows.Rows.Select(r =>
+                {
+                    double sum = 0;
+                    for (int c = 0; c < Hidden; c++) sum += (double)hv[r * Hidden + c] * hv[r * Hidden + c];
+                    return Math.Sqrt(sum);
+                }).ToArray();
             }
             if (pass.Lambda == 0)
             {

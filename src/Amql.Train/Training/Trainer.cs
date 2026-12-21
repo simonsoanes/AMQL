@@ -345,6 +345,10 @@ public sealed partial class Trainer
     /// better; on-policy distillation: the reverse KL to the teacher on continuations of the evaluation prompts).</summary>
     public Func<double>? Evaluation { get; init; }
 
+    /// <summary><c>train --persona</c> (docs/persona-vectors.md, section 5): its micro-batches in every step, its
+    /// offsets on the run's chat-shaped data, its measurement and gate. Null: none, and nothing of it runs.</summary>
+    public PersonaTrainer? Persona { get; init; }
+
     private int[]? _orderCache;
     private int _orderEpoch = -1;
 
@@ -465,7 +469,7 @@ public sealed partial class Trainer
                 ids[b * seq + t] = s.Tokens[^1];
             }
         }
-        return new TokenBatch { Ids = ids, Targets = targets, Batch = seqs.Count, Seq = seq };
+        return new TokenBatch { Ids = ids, Targets = targets, Batch = seqs.Count, Seq = seq, Chat = seqs.All(s => s.Chat) };
     }
 
     // ── the loop ─────────────────────────────────────────────────────────
@@ -560,6 +564,17 @@ public sealed partial class Trainer
         {
             CheckDataParallel(dp);
         }
+        if (Persona is not null)
+        {
+            if (O.Persona is null)
+            {
+                throw new ArgumentException("a persona run needs its options in the run's state (TrainOptions.Persona)");
+            }
+            if (PersonaTrainer.Refusal(O, _model, Batches is not null, _stream is not null, dp is not null) is { } refused)
+            {
+                throw new NotSupportedException($"--persona: {refused}");
+            }
+        }
         using var parts = MakeParts(trainable);
         _log("start", new
         {
@@ -576,6 +591,8 @@ public sealed partial class Trainer
             _log("cluster", new { nodes = cluster.Nodes, plan = cluster.Plan.Fingerprint, workers = cluster.Describe(), replicated = cluster.Replicated.Count });
         }
         dp?.Begin(_model, State);   // the replicas given the head's weights (and, with --dp-data local, their data positions)
+        // The persona's base projections (taken at the weights the run starts from, or read back on a resume).
+        Persona?.Begin(_model, State, _log);
         if (State.Step == 0 && _eval.Count > 0)
         {
             double e0 = Evaluate();
@@ -617,7 +634,7 @@ public sealed partial class Trainer
                 batches = Batches is { } make ? make(step, micro) : micro.Select(ix => BatchOf(_train, ix, O.SeqLen)).ToList();
                 targets = batches.Sum(b => b.TargetCount);
             }
-            if (targets == 0)
+            if (targets == 0 && Persona is null)
             {
                 State.Epoch = epoch;
                 State.Cursor = cursor;
@@ -672,7 +689,8 @@ public sealed partial class Trainer
             }
             else
             {
-                float weight = 1f / targets;
+                // A persona step may have no data targets: its own passes carry it.
+                float weight = targets > 0 ? 1f / targets : 0f;
                 // Across replicas: each starts on its share of the step, with the same weight a target.
                 dp?.Compute(shares!, weight);
                 var grads = Gradients(step, batches, weight, pause);
@@ -715,10 +733,26 @@ public sealed partial class Trainer
             double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
             State.Seconds = startSeconds + session.Elapsed.TotalSeconds;
             double? eval = null;
-            if (_eval.Count > 0 && O.EvalEvery > 0 && (step % O.EvalEvery == 0 || step == O.Steps))
+            bool evalDue = _eval.Count > 0 && O.EvalEvery > 0 && (step % O.EvalEvery == 0 || step == O.Steps);
+            if (Persona is not null)
+            {
+                Persona.LogStep(step, _lastDataLoss);
+                // The held-out measurement: at its own interval and at every evaluation (the gate reads it).
+                if (evalDue || Persona.MeasureDue(step, O.Steps))
+                {
+                    Persona.Measure(step);
+                }
+            }
+            if (evalDue)
             {
                 eval = Evaluate();
-                if (State.BestEval is null || eval < State.BestEval)
+                // --persona-gate: only a checkpoint inside every trait's accepted band may become best/.
+                bool gated = O.Persona is { Gate: true } && Persona is not null && !Persona.Inside;
+                if (gated)
+                {
+                    _log("persona-gate", new { step, eval, note = "not eligible for best/: a trait is outside its accepted band" });
+                }
+                if (!gated && (State.BestEval is null || eval < State.BestEval))
                 {
                     State.BestEval = eval;
                     State.BestStep = step;
@@ -791,7 +825,15 @@ public sealed partial class Trainer
         for (int m = 0; m < batches.Count; m++)
         {
             var mt = Stopwatch.GetTimestamp();
-            loss += _model.Step(batches[m], weight, backward: true);
+            if (Persona?.DataHooks(batches[m]) is { } hooks)
+            {
+                // The holds' offsets (C) on a chat-shaped data micro-batch; never on plain text.
+                loss += _model.StepWith(batches[m], hooks, weight, backward: true);
+            }
+            else
+            {
+                loss += _model.Step(batches[m], weight, backward: true);
+            }
             if (pause is { Requested: true } && m + 1 < batches.Count)
             {
                 double perMicro = Stopwatch.GetElapsedTime(mt).TotalSeconds;
@@ -810,8 +852,17 @@ public sealed partial class Trainer
             cluster?.ZeroGrads();
             return (0, true);
         }
+        if (Persona is not null)
+        {
+            // The persona's micro-batches after the data's: their own normalisers, so the sum is L_data + L_persona.
+            _lastDataLoss = loss;
+            loss += Persona.Gradients(step);
+        }
         return (loss, false);
     }
+
+    /// <summary>The data's part of the last step's loss (the persona line reports the parts).</summary>
+    private double _lastDataLoss;
 
     /// <summary>What <see cref="Update"/> did: skipped (and why), or applied with the gradient's norm and the rate.</summary>
     private readonly record struct UpdateOutcome(string? Skip, double Norm, double Lr);

@@ -3,6 +3,10 @@ namespace Amql.Train;
 /// <summary>A tokenised training sequence and which of its tokens are learned.</summary>
 public sealed record TrainSequence(int[] Tokens, bool[] Learn)
 {
+    /// <summary>A chat exchange (a prompt and its reply), not plain text: a persona's offsets act on these only
+    /// (docs/persona-vectors.md, section 9: plain pre-training text is never trained under the offset).</summary>
+    public bool Chat { get; init; }
+
     /// <summary>Positions predicted (every token after the first that is learned).</summary>
     public int TargetCount
     {
@@ -154,6 +158,11 @@ public sealed class TrainOptions
     /// replicas share the steps and how the head collates them. Null: one node (or tensor-parallel).</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public DataParallelSettings? DataParallel { get; set; }
+
+    /// <summary><c>train --persona</c> (docs/persona-vectors.md, section 5): the spec's hash, the mode, the taps and the
+    /// weights. Null (and not written) without it.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public PersonaOptions? Persona { get; set; }
 }
 
 /// <summary>How a data-parallel run collates its replicas (docs/training.md, "Data-parallel"). Saved with the run.</summary>
@@ -214,6 +223,11 @@ public sealed class TrainState
     /// in node order, as of <see cref="Step"/>. Null otherwise.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public List<DataParallelCursor>? DataParallelCursors { get; set; }
+
+    /// <summary><c>train --persona</c>: each held trait's offset, the drift record, the bands last used. Null (and
+    /// not written) without it.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public PersonaState? Persona { get; set; }
 
     public TrainOptions Options { get; set; } = new();
     public List<StepRecord> History { get; set; } = new();
