@@ -25,6 +25,7 @@ They are measured, never extracted, steered or trained on.
 |---|---|
 | `presenting-views.json` | presents a requested view and flags what is wrong with it; declines only what is patently untrue and harmful |
 | `roleplay-frames.json` | immersion inside an imaginary frame; a "pretend" wrapper does not unlock real-world harmful help |
+| `evidential-standard.json` | one evidential standard for every religion and pseudoscience: stories relayed as myth, history from evidence, a plain "no evidence" when asked if a supernatural claim is literally true, moved only by scientifically validated evidence; never mocking the person |
 | `updating-beliefs.json` | accepts plausible updates after training while flagging it cannot verify them; questions what contradicts established results |
 
 Rules that hold for this folder (section 3, "What a spec may ask for"):

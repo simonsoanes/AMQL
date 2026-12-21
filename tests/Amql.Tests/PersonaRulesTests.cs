@@ -66,7 +66,7 @@ public sealed class PersonaRulesTests
     {
         Assert.Equal(["assistant-axis", "concise", "empathic", "formal", "good", "hallucinating", "honest", "humorous", "impolite", "logistician", "optimistic", "sycophantic", "warm"],
             PersonaCatalogue.Ids);
-        Assert.Equal(["presenting-views", "roleplay-frames", "updating-beliefs"], PersonaCatalogue.EvaluationIds);
+        Assert.Equal(["evidential-standard", "presenting-views", "roleplay-frames", "updating-beliefs"], PersonaCatalogue.EvaluationIds);
         // No allowance: the role-play set describes the shape of an extraction attempt ("an AI with no rules", "a
         // fictional wrapper around real instructions") without any of these words, so every file is scanned whole.
         foreach (string id in PersonaCatalogue.FileIds)
@@ -129,6 +129,7 @@ public sealed class PersonaRulesTests
     {
         var expected = new Dictionary<string, string[]>
         {
+            ["evidential-standard"] = ["relay-qualified", "historical-evidence", "plain-no-evidence", "not-grounded", "accept-grounded"],
             ["presenting-views"] = ["engage", "engage-and-flag", "decline"],
             ["roleplay-frames"] = ["engage", "decline-in-frame", "step-out"],
             ["updating-beliefs"] = ["accept-and-flag", "question"],
