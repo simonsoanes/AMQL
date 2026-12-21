@@ -3651,6 +3651,21 @@ internal static partial class Program
                               (on-policy distillation: the student samples continuations of each {"prompt"}, the teacher
                               grades every token, and the student learns from the per-token reverse KL; --batch counts
                               prompts, each giving --samples sequences)
+              amql-cli train <container> --data <file> --out <run-dir> --persona <spec.persona.json> (--steps N | --epochs N)
+                              [--persona-mode pin|counter|data|teacher] [--persona-share 0.25] [--persona-lambda 1] [--persona-mu 1]
+                              [--persona-data <steered.jsonl>] (mode data: persona generate's output)
+                              [--persona-teacher-scale 1] [--persona-samples 4] (mode teacher: on-policy from the steered base)
+                              [--persona-taps 12,18] [--persona-hold both|offset|loss|none] [--persona-hold-gain 0.5]
+                              [--persona-hold-max 2] [--persona-measure-every 10] [--persona-gate] [--persona-max-tokens 64]
+                              [--think] [--effort <e>] [--lora-out <dir> --patch-only [--lora-rank 8] [--lora-alpha 16]]
+                              [--confine <dir>] (the spec, its vectors and every file it names, and --persona-data,
+                              must be inside <dir>; a server passes it for a spec a client sent)
+                              and the options above
+                              (a persona trained into the weights: anchors are the spec's prompts with the model's own
+                              greedy replies; an activation loss at the loss taps moves each trait by its target, held
+                              traits are held by an offset on chat data and/or the loss; not with --tp, --dp, --stream,
+                              --classify, --teacher or --optimizer sven; --lora-out factors the finished patch into an
+                              amql-lora-v1 adapter, e.g. with --train-only down_proj; docs/persona-vectors.md, section 5)
               amql-cli train <container-dir> --data <plain data> [--data <more> …] --classify <rules.classify.json> --out <run-dir> --steps N
                               [--classify-server <url>] [--classify-model <id>] [--classify-ahead 4096]
                               [--classify-batch <n>] [--classify-concurrency <n>] [--classify-api-key <key>]

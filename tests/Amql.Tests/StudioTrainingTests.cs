@@ -475,6 +475,28 @@ public sealed class StudioTrainingTests : IDisposable
         return p;
     }
 
+    /// <summary>--persona-gate: an evaluation the trainer ruled out of best/ (its persona-gate line comes first) is
+    /// never Studio's best either; with every evaluation gated out there is no best (not "best at step 0").</summary>
+    [Fact]
+    public void Progress_Best_Honours_The_Persona_Gate()
+    {
+        var p = Replay(
+            Start(0, 4),
+            Line("persona-gate", new { step = 0, eval = 3.7, note = "the base is not eligible as best" }),
+            Line("eval", new { step = 0, loss = 3.7 }),
+            Line("persona-gate", new { step = 2, eval = 3.0, note = "not eligible" }),
+            Step(2, 3.1, eval: 3.0, seconds: 1, tokens: 10));
+        Assert.Null(p.BestEvalLoss);
+        Assert.Null(p.BestEvalStep);
+        p.Apply(new[] { TrainLog.Parse(Step(4, 3.2, eval: 3.4, seconds: 1, tokens: 10))! });
+        Assert.Equal((3.4, 4), (p.BestEvalLoss!.Value, p.BestEvalStep!.Value));
+        // A resume from step 1 forgets the later gate.
+        p.Apply(new[] { TrainLog.Parse(Start(1, 4))! });
+        Assert.Null(p.BestEvalLoss);
+        p.Apply(new[] { TrainLog.Parse(Step(2, 3.1, eval: 3.0, seconds: 1, tokens: 10))! });
+        Assert.Equal((3.0, 2), (p.BestEvalLoss!.Value, p.BestEvalStep!.Value));
+    }
+
     [Fact]
     public void Progress_FollowsARun()
     {

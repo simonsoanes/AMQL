@@ -548,19 +548,20 @@ internal static class LowRankSvd
             omega[i] = NextGaussian(rng);
         }
 
-        // Y = A·Ω (rows x p), then power iterations Y ← A·(Aᵀ·Y).
+        // Y = A·Ω (rows x p), then power iterations Y ← A·(Aᵀ·Y), each product's basis made orthonormal before the
+        // next (subspace iteration): unorthogonalised, the small singular directions fall below rounding after a few
+        // iterations and a full-rank factor cannot be rebuilt.
         var y = new double[(long)rows * p];
         MatTimes(A, rows, cols, omega, cols, p, y);
+        var q = OrthonormalRows(y, rows, p);
         var t = new double[(long)cols * p];
         for (int it = 0; it < PowerIterations; it++)
         {
-            MatTransposedTimes(A, rows, cols, y, rows, p, t);
-            MatTimes(A, rows, cols, t, cols, p, y);
+            MatTransposedTimes(A, rows, cols, q, rows, p, t);
+            var tq = OrthonormalRows(t, cols, p);
+            MatTimes(A, rows, cols, tq, cols, p, y);
+            q = OrthonormalRows(y, rows, p);
         }
-
-        // Q = orthonormal basis of Y's column space.
-        var q = new double[(long)rows * p];
-        Orthogonalize(y, rows, p, q);
 
         // B = Qᵀ·A (p x cols); C = B·Bᵀ (p x p) symmetric PSD.
         var bl = new double[(long)p * cols];
@@ -711,24 +712,59 @@ internal static class LowRankSvd
         return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Sin(2.0 * Math.PI * u2);
     }
 
-    /// <summary>Modified Gram-Schmidt in place, the surviving basis in
-    /// <c>q</c> (zero columns beyond the numerical rank).</summary>
+    /// <summary>An orthonormal basis of a row-major (n x p) matrix's columns, row-major too (zero columns past its
+    /// numerical rank).</summary>
+    private static double[] OrthonormalRows(double[] m, int n, int p)
+    {
+        var columns = new double[(long)n * p];
+        for (int r = 0; r < n; r++)
+        {
+            for (int j = 0; j < p; j++)
+            {
+                columns[(long)j * n + r] = m[(long)r * p + j];
+            }
+        }
+        var basis = new double[(long)n * p];
+        Orthogonalize(columns, n, p, basis);
+        var q = new double[(long)n * p];
+        for (int r = 0; r < n; r++)
+        {
+            for (int j = 0; j < p; j++)
+            {
+                q[(long)r * p + j] = basis[(long)j * n + r];
+            }
+        }
+        return q;
+    }
+
+    /// <summary>Modified Gram-Schmidt in place, twice over (once is not orthogonal enough when a column is mostly
+    /// made of earlier ones), the surviving basis in <c>q</c>: a column left with less than 1e-10 of its own norm is
+    /// beyond the numerical rank and stays zero (normalising its rounding noise would give a vector that is not
+    /// orthogonal to the others). Columns are contiguous: column j at <c>j·rows</c>.</summary>
     private static void Orthogonalize(double[] y, int rows, int p, double[] q)
     {
         for (int j = 0; j < p; j++)
         {
             int start = checked(j * rows);
-            for (int i = 0; i < j; i++)
+            double before = 0;
+            for (int m = 0; m < rows; m++)
             {
-                int prevStart = checked(i * rows);
-                double dot = 0;
-                for (int m = 0; m < rows; m++)
+                before += y[start + m] * y[start + m];
+            }
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int i = 0; i < j; i++)
                 {
-                    dot += y[start + m] * q[prevStart + m];
-                }
-                for (int m = 0; m < rows; m++)
-                {
-                    y[start + m] -= dot * q[prevStart + m];
+                    int prevStart = checked(i * rows);
+                    double dot = 0;
+                    for (int m = 0; m < rows; m++)
+                    {
+                        dot += y[start + m] * q[prevStart + m];
+                    }
+                    for (int m = 0; m < rows; m++)
+                    {
+                        y[start + m] -= dot * q[prevStart + m];
+                    }
                 }
             }
             double norm = 0;
@@ -737,7 +773,7 @@ internal static class LowRankSvd
                 norm += y[start + m] * y[start + m];
             }
             double scale = Math.Sqrt(norm);
-            if (scale > 1e-14)
+            if (scale > 1e-14 && scale > 1e-10 * Math.Sqrt(before))
             {
                 for (int m = 0; m < rows; m++)
                 {

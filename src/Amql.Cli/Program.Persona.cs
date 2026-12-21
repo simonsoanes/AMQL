@@ -226,6 +226,13 @@ internal static partial class Program
         // Rule 5's reading of each described trait (cached by the judge, so asked once).
         var senses = spec.Traits.ToDictionary(t => t.Name,
             t => t.Source.Kind == SourceKind.Describe && judge is not null && judge.HarmsPeople(t.Name, t.Source.Description!) ? TraitSense.Unwanted : t.Sense);
+        // The sense rule 5 decided is written back into the spec (saved with the vectors below), so the spec and the
+        // vectors file say the same; training refuses a vectors file that records none for a described trait.
+        foreach (var t in spec.Traits.Where(t => senses[t.Name] != t.Sense))
+        {
+            Console.WriteLine($"rule 5: trait \"{t.Name}\" is {senses[t.Name]} (the judge reads its positive side as harming people), not {t.Sense}; the spec is changed to say so");
+            t.Sense = senses[t.Name];
+        }
         IPersonaChat? generator = describe.Count > 0 ? ConnectGenerator(http, args, spec) : null;
 
         var tokenizer = Tokenizer(dir);
@@ -250,6 +257,7 @@ internal static partial class Program
                 foreach (var (name, v) in old.Traits)
                 {
                     vectors.Set(name, v);
+                    if (old.Senses.TryGetValue(name, out var sense)) vectors.Senses[name] = sense;
                 }
                 Console.WriteLine($"kept {old.Traits.Count} trait(s) already extracted for this model in {vectorsPath}");
             }
@@ -316,6 +324,7 @@ internal static partial class Program
             if (r.Usable && r.Vectors is not null)
             {
                 vectors.Set(t.Name, r.Vectors);
+                vectors.Senses[t.Name] = senses[t.Name];   // after rule 5: training refuses a spec that changes it
             }
         }
         if (judge is not null)

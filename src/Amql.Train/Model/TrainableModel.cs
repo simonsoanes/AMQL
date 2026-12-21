@@ -28,6 +28,9 @@ public sealed class TokenBatch
     public float[]? SampleLogprobs { get; init; }
 
     public int TargetCount => Targets.Count(t => t >= 0);
+
+    /// <summary>Every sequence is a chat exchange (<see cref="TrainSequence.Chat"/>).</summary>
+    public bool Chat { get; init; }
 }
 
 /// <summary>
@@ -367,7 +370,8 @@ public sealed partial class TrainableModel : IDisposable
         if (p.RunsByVisit)
         {
             x = Visits(tape, x, batch);
-            return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
+            // A pass that stops at a tap (TrainableModel.Persona.cs) ends at that tap's residual.
+            return _stoppedAtTap ? x : Norm(tape, x, p.FinalNorm!, p.HiddenSize);
         }
         if (p.FinalMixer is not null)
         {
@@ -380,6 +384,15 @@ public sealed partial class TrainableModel : IDisposable
                 : RecomputeLayers
                 ? Ops.Recompute(tape, x, (t, input) => Layer(t, input, layer, batch.Batch, batch.Seq))
                 : Layer(tape, x, layer, batch.Batch, batch.Seq);
+            // Tap l (TrainableModel.Persona.cs): nothing at all unless hooks are set.
+            if (Hooks is not null)
+            {
+                x = AtTap(tape, x, l);
+                if (_stoppedAtTap)
+                {
+                    return x;
+                }
+            }
         }
         return Norm(tape, x, p.FinalNorm!, p.HiddenSize);
     }

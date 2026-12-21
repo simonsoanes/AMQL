@@ -4,6 +4,8 @@
     <ProjectReference Include="..\Amql.Safetensors\Amql.Safetensors.csproj" />
     <ProjectReference Include="..\Amql.Vindex3\Amql.Vindex3.csproj" />
     <ProjectReference Include="..\Amql.Inference\Amql.Inference.csproj" />
+    <!-- The persona spec, its vectors and the Gram solve (docs/persona-vectors.md): train with a persona. -->
+    <ProjectReference Include="..\Amql.Persona\Amql.Persona.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

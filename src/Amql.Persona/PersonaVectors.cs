@@ -74,6 +74,12 @@ public sealed class PersonaVectors
 
     public SortedDictionary<string, TraitVectors> Traits { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Each trait's sense as extraction read it, after rule 5 (a described trait the judge reads as harming
+    /// people is unwanted whatever its spec said), in the header as <c>sense:&lt;trait&gt;</c>. A spec that gives a
+    /// trait another sense than its vector was extracted under is refused where the vectors are used. Files written
+    /// before this was recorded have none.</summary>
+    public SortedDictionary<string, string> Senses { get; } = new(StringComparer.Ordinal);
+
     public TraitVectors this[string trait] =>
         Traits.TryGetValue(trait, out var v) ? v : throw new PersonaSpecException($"the vectors file has no trait \"{trait}\"");
 
@@ -116,6 +122,10 @@ public sealed class PersonaVectors
             {
                 meta["best:" + name] = b.ToString(CultureInfo.InvariantCulture);
             }
+            if (Senses.TryGetValue(name, out var sense))
+            {
+                meta["sense:" + name] = sense;
+            }
         }
         string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
         if (dir is not null)
@@ -149,6 +159,10 @@ public sealed class PersonaVectors
                 Enumerable.Range(0, taps).Select(t => raw.AsSpan(t * hidden, hidden).ToArray()).ToArray(),
                 Enumerable.Range(0, taps).Select(t => stats.AsSpan(t * TraitVectors.StatCount, TraitVectors.StatCount).ToArray()).ToArray(),
                 best));
+            if (meta.TryGetValue("sense:" + trait, out var sense))
+            {
+                v.Senses[trait] = sense;
+            }
         }
         return v;
     }

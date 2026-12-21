@@ -381,6 +381,125 @@ public class PatchTests
         Assert.Contains("final_norm", skipped);
     }
 
+    /// <summary>A rank-3 delta on a tall and a wide matrix comes back exactly at rank 4 (and at full rank), and at
+    /// rank 2 with the error of the best rank-2 approximation's order: the sketch's basis is taken from Y's
+    /// columns, not from its memory read the other way round.</summary>
+    [Theory]
+    [InlineData(40, 24)]
+    [InlineData(24, 40)]
+    public void LowRank_Factorization_Is_Exact_At_Or_Above_The_Deltas_Rank(int rows, int cols)
+    {
+        var rng = new Random(3);
+        var delta = new float[rows * cols];
+        for (int k = 0; k < 3; k++)
+        {
+            var u = Enumerable.Range(0, rows).Select(_ => rng.NextDouble() - 0.5).ToArray();
+            var v = Enumerable.Range(0, cols).Select(_ => rng.NextDouble() - 0.5).ToArray();
+            for (int i = 0; i < rows; i++)
+            {
+                for (int j = 0; j < cols; j++)
+                {
+                    delta[i * cols + j] += (float)((3 - k) * u[i] * v[j]);
+                }
+            }
+        }
+        foreach (int rank in new[] { 4, Math.Min(rows, cols) })
+        {
+            var (b, a, error) = Factor(delta, rows, cols, rank);
+            Assert.True(error < 1e-5, $"rank {rank}: relative error {error}");
+            int r = b.Length / rows;
+            for (int i = 0; i < rows; i++)
+            {
+                for (int j = 0; j < cols; j++)
+                {
+                    double sum = 0;
+                    for (int k = 0; k < r; k++) sum += (double)b[i * r + k] * a[k * cols + j];
+                    Assert.True(Math.Abs(sum - delta[i * cols + j]) < 1e-4, $"[{i},{j}] {sum} against {delta[i * cols + j]}");
+                }
+            }
+        }
+        // Below the rank: the Eckart–Young optimum, sqrt(Σ_{i>k} σ_i²)/‖Δ‖, from an exact SVD (Jacobi in double).
+        double optimum = EckartYoung(delta, rows, cols, 2);
+        double got = Factor(delta, rows, cols, 2).Error;
+        Assert.True(optimum > 1e-3);
+        Assert.True(got >= optimum * (1 - 1e-6) && got <= optimum * 1.001, $"rank 2: {got} against the optimum {optimum}");
+    }
+
+    /// <summary>A matrix with a flat spectrum (Gaussian noise): the truncated SVD at rank 4 is within 2% of the best
+    /// rank-4 error (a randomized method's error is near the optimum when the spectrum decays slowly, not at it).</summary>
+    [Theory]
+    [InlineData(40, 24)]
+    [InlineData(24, 40)]
+    public void LowRank_Factorization_Is_Near_The_Optimum_On_A_Flat_Spectrum(int rows, int cols)
+    {
+        var rng = new Random(5);
+        var delta = Enumerable.Range(0, rows * cols).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        foreach (int rank in new[] { 1, 4, 12 })
+        {
+            double optimum = EckartYoung(delta, rows, cols, rank);
+            double got = Factor(delta, rows, cols, rank).Error;
+            Assert.True(got >= optimum * (1 - 1e-6) && got <= optimum * 1.02, $"rank {rank}: {got} against the optimum {optimum}");
+        }
+    }
+
+    /// <summary>The best relative Frobenius error of a rank-<paramref name="k"/> approximation: the singular values
+    /// from the eigenvalues of ΔᵀΔ (cyclic Jacobi, double).</summary>
+    private static double EckartYoung(float[] delta, int rows, int cols, int k)
+    {
+        int n = cols;
+        var g = new double[n, n];
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < n; j++)
+            {
+                double sum = 0;
+                for (int r = 0; r < rows; r++) sum += (double)delta[r * cols + i] * delta[r * cols + j];
+                g[i, j] = sum;
+            }
+        }
+        for (int sweep = 0; sweep < 100; sweep++)
+        {
+            double off = 0;
+            for (int p = 0; p < n; p++)
+            {
+                for (int q = p + 1; q < n; q++) off += g[p, q] * g[p, q];
+            }
+            if (off < 1e-26) break;
+            for (int p = 0; p < n; p++)
+            {
+                for (int q = p + 1; q < n; q++)
+                {
+                    if (Math.Abs(g[p, q]) < 1e-300) continue;
+                    double theta = (g[q, q] - g[p, p]) / (2 * g[p, q]);
+                    double t = Math.Sign(theta == 0 ? 1 : theta) / (Math.Abs(theta) + Math.Sqrt(theta * theta + 1));
+                    double c = 1 / Math.Sqrt(t * t + 1), s = t * c;
+                    for (int r = 0; r < n; r++)
+                    {
+                        double gp = g[r, p], gq = g[r, q];
+                        g[r, p] = c * gp - s * gq;
+                        g[r, q] = s * gp + c * gq;
+                    }
+                    for (int r = 0; r < n; r++)
+                    {
+                        double gp = g[p, r], gq = g[q, r];
+                        g[p, r] = c * gp - s * gq;
+                        g[q, r] = s * gp + c * gq;
+                    }
+                }
+            }
+        }
+        var eig = Enumerable.Range(0, n).Select(i => Math.Max(0, g[i, i])).OrderByDescending(x => x).ToArray();
+        return Math.Sqrt(eig.Skip(k).Sum() / eig.Sum());
+    }
+
+    private static (float[] B, float[] A, double Error) Factor(float[] delta, int rows, int cols, int rank)
+    {
+        var type = typeof(LoraWriter).Assembly.GetType("Amql.Cli.LowRankSvd")!;
+        var args = new object?[] { delta, rows, cols, rank, null, null, null };
+        type.GetMethod("Factorize")!.Invoke(null, args);
+        return ((float[])args[4]!, (float[])args[5]!, (double)args[6]!);
+    }
+
     // ── format guards ──────────────────────────────────────────────────────
 
     [Fact]

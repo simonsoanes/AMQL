@@ -84,6 +84,15 @@ public sealed partial class TrainableModel
             {
                 bank.Add(input);
             }
+            // Tap v, the visit's output (TrainableModel.Persona.cs): nothing at all unless hooks are set.
+            if (Hooks is not null)
+            {
+                x = AtTap(tape, x, v);
+                if (_stoppedAtTap)
+                {
+                    return x;
+                }
+            }
         }
         if (p.BlockResidual is { } block)
         {

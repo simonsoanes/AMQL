@@ -7,11 +7,11 @@ namespace Amql.Gui.Training;
 // any UI; the tests compile this file with TrainingModel.cs.
 //
 // ── The binding to `amql-cli train --persona`, in one place ──────────────────────────────────────────────────────────
-// The trainer's persona options are being built separately (pieces 5, 9 and 12 of section 8). Every option name Studio
-// writes, reads back, checks or sends to a server is in PersonaTrainOptions below and nowhere else; the names are the
-// design's (section 5, "train --persona <spec>"), assumed until the trainer lands. Reconcile them here.
+// Every option name Studio writes, reads back, checks or sends to a server is in PersonaTrainOptions below and nowhere
+// else; they are the trainer's (src/Amql.Cli/Program.TrainPersona.cs, PersonaOptionNames), and a test holds the two
+// lists equal. The log lines Studio reads (persona-start, persona-eval, persona-drift) are read in PersonaReadings.cs.
 
-/// <summary>The option names of <c>train --persona</c> (section 5), as assumed from the design. The one place they are
+/// <summary>The option names of <c>train --persona</c> (section 5), as the trainer takes them. The one place they are
 /// written down in Studio.</summary>
 public static class PersonaTrainOptions
 {
@@ -21,7 +21,7 @@ public static class PersonaTrainOptions
     /// <summary><c>--persona-mode pin|counter|data|teacher</c>.</summary>
     public const string Mode = "--persona-mode";
 
-    /// <summary><c>--persona-share &lt;0..1&gt;</c>: the share of a step's micro-batches that are persona batches (default a quarter).</summary>
+    /// <summary><c>--persona-share &lt;(0, 1]&gt;</c>: the share of a step's micro-batches that are persona batches (default a quarter).</summary>
     public const string Share = "--persona-share";
 
     /// <summary><c>--persona-gate</c>: a checkpoint is eligible for best/ only when every trait is inside its band.</summary>
@@ -33,7 +33,7 @@ public static class PersonaTrainOptions
     /// <summary><c>--persona-mu</c>: the behaviour (distillation) term's weight.</summary>
     public const string Mu = "--persona-mu";
 
-    /// <summary><c>--persona-taps</c>: where the activation loss reads (best, all, or a list).</summary>
+    /// <summary><c>--persona-taps 12,18</c>: where the activation loss reads (a list of taps; default each trait's best).</summary>
     public const string Taps = "--persona-taps";
 
     /// <summary><c>--persona-hold offset|loss|both|none</c>: how held traits are held.</summary>
@@ -44,10 +44,17 @@ public static class PersonaTrainOptions
 
     public const string HoldMax = "--persona-hold-max";
 
-    /// <summary><c>--persona-measure-every</c> and <c>--persona-reextract-every</c>: steps between held-out measurements.</summary>
+    /// <summary><c>--persona-measure-every</c>: steps between held-out measurements (and the hold controller's updates).</summary>
     public const string MeasureEvery = "--persona-measure-every";
 
-    public const string ReextractEvery = "--persona-reextract-every";
+    /// <summary><c>--persona-max-tokens</c>: the longest greedy reply an anchor is answered with (default 64).</summary>
+    public const string MaxTokens = "--persona-max-tokens";
+
+    /// <summary><c>--persona-teacher-scale (0, 1]</c> and <c>--persona-samples</c>: mode teacher's steering scale and
+    /// rollouts a prompt.</summary>
+    public const string TeacherScale = "--persona-teacher-scale";
+
+    public const string Samples = "--persona-samples";
 
     /// <summary><c>--persona-data &lt;file&gt;</c>: mode <c>data</c>'s sequences (from <c>persona generate</c>).</summary>
     public const string Data = "--persona-data";
@@ -60,20 +67,22 @@ public static class PersonaTrainOptions
 
     /// <summary>Every option, for the remote allow-list and the round trip (the two that name a path are uploaded or left
     /// out by a server: <see cref="Spec"/> and <see cref="Data"/>).</summary>
-    public static readonly IReadOnlyList<string> All = [Spec, Mode, Share, Gate, Lambda, Mu, Taps, Hold, HoldGain, HoldMax, MeasureEvery, ReextractEvery, Data];
+    public static readonly IReadOnlyList<string> All =
+        [Spec, Mode, Share, Gate, Lambda, Mu, Taps, Hold, HoldGain, HoldMax, MeasureEvery, MaxTokens, Data, TeacherScale, Samples];
 
     /// <summary>The options a server's <c>/amql/training</c> takes in a run's arguments (section 5, "Remote runs"): every
-    /// persona option but the two paths; the spec goes up with the data and the server adds <c>--persona</c> itself.
-    /// Mode <c>teacher</c> stays local, as <c>--teacher</c> does (the server refuses it).</summary>
+    /// persona option but the two paths and mode teacher's two; the spec goes up with the data and the server adds
+    /// <c>--persona</c> (and <c>--confine</c>) itself. Mode <c>teacher</c> stays local, as <c>--teacher</c> does (the
+    /// server refuses it).</summary>
     public static readonly IReadOnlySet<string> Remote = new HashSet<string>(StringComparer.Ordinal)
     {
-        Mode, Share, Gate, Lambda, Mu, Taps, Hold, HoldGain, HoldMax, MeasureEvery, ReextractEvery,
+        Mode, Share, Gate, Lambda, Mu, Taps, Hold, HoldGain, HoldMax, MeasureEvery, MaxTokens,
     };
 
-    /// <summary>False until <c>amql-cli train</c> takes <c>--persona</c>: it ignores options it does not know, so a run
-    /// would train without the persona and not say so. While false the group is disabled with <see cref="NotYet"/> and
-    /// a run with it on is refused (as a server refuses one).</summary>
-    public static bool TrainerTakesPersona { get; set; }
+    /// <summary>True: <c>amql-cli train</c> takes <c>--persona</c>. Kept as a switch (an older CLI ignores options it
+    /// does not know, so a run would train without the persona and not say so): while false the group is disabled with
+    /// <see cref="NotYet"/> and a run with it on is refused (as a server refuses one).</summary>
+    public static bool TrainerTakesPersona { get; set; } = true;
 
     /// <summary>Why the group is off while <see cref="TrainerTakesPersona"/> is false.</summary>
     public const string NotYet = "Not available yet: amql-cli train does not take --persona (the persona training loss is not built). " +
@@ -89,10 +98,10 @@ public sealed class PersonaTrainingSettings
     /// <summary>The spec file.</summary>
     public string Spec { get; set; } = string.Empty;
 
-    /// <summary>pin, counter, data or teacher; empty for the spec's own (train.mode).</summary>
+    /// <summary>pin, counter, data or teacher; empty for the trainer's default (pin).</summary>
     public string Mode { get; set; } = string.Empty;
 
-    /// <summary>The persona micro-batches' share of a step; null for the default (a quarter, or the spec's).</summary>
+    /// <summary>The persona micro-batches' share of a step; null for the trainer's default (a quarter).</summary>
     public double? Share { get; set; }
 
     /// <summary><b>Only keep checkpoints inside the boundaries</b>.</summary>
@@ -107,10 +116,23 @@ public sealed class PersonaTrainingSettings
 
     public string Taps { get; set; } = string.Empty;
 
-    /// <summary>offset, loss, both or none; empty for the spec's own.</summary>
+    /// <summary>offset, loss, both or none; empty for the trainer's default (both).</summary>
     public string Hold { get; set; } = string.Empty;
 
+    /// <summary>The hold controller's gain (κ) and limit (β max); null for the trainer's defaults.</summary>
+    public double? HoldGain { get; set; }
+
+    public double? HoldMax { get; set; }
+
     public int? MeasureEvery { get; set; }
+
+    /// <summary>The longest greedy anchor reply; null for the trainer's default.</summary>
+    public int? MaxTokens { get; set; }
+
+    /// <summary>Mode teacher's steering scale, in (0, 1], and rollouts a prompt; null for the trainer's defaults.</summary>
+    public double? TeacherScale { get; set; }
+
+    public int? Samples { get; set; }
 
     public PersonaTrainingSettings Clone() => (PersonaTrainingSettings)MemberwiseClone();
 }
@@ -141,7 +163,15 @@ public static class TrainingPersona
         if (p.Mu is { } mu) Add(PersonaTrainOptions.Mu, Num(mu));
         if (p.Taps.Trim().Length > 0) Add(PersonaTrainOptions.Taps, p.Taps.Trim());
         if (p.Hold.Trim().Length > 0) Add(PersonaTrainOptions.Hold, p.Hold.Trim());
+        if (p.HoldGain is { } gain) Add(PersonaTrainOptions.HoldGain, Num(gain));
+        if (p.HoldMax is { } max) Add(PersonaTrainOptions.HoldMax, Num(max));
         if (p.MeasureEvery is { } every) Add(PersonaTrainOptions.MeasureEvery, every.ToString(CultureInfo.InvariantCulture));
+        if (p.MaxTokens is { } tokens) Add(PersonaTrainOptions.MaxTokens, tokens.ToString(CultureInfo.InvariantCulture));
+        if (p.Mode.Trim() == "teacher")
+        {
+            if (p.TeacherScale is { } scale) Add(PersonaTrainOptions.TeacherScale, Num(scale));
+            if (p.Samples is { } samples) Add(PersonaTrainOptions.Samples, samples.ToString(CultureInfo.InvariantCulture));
+        }
         if (p.Gate) a.Add(PersonaTrainOptions.Gate);
         return a;
     }
@@ -154,6 +184,7 @@ public static class TrainingPersona
     public static bool TryParse(PersonaTrainingSettings p, string option, Func<string> next)
     {
         static double D(string v) => double.Parse(v, NumberStyles.Float, CultureInfo.InvariantCulture);
+        static int I(string v) => int.Parse(v, NumberStyles.Integer, CultureInfo.InvariantCulture);
         switch (option)
         {
             case PersonaTrainOptions.Spec: p.Enabled = true; p.Spec = next(); return true;
@@ -165,7 +196,12 @@ public static class TrainingPersona
             case PersonaTrainOptions.Mu: p.Mu = D(next()); return true;
             case PersonaTrainOptions.Taps: p.Taps = next(); return true;
             case PersonaTrainOptions.Hold: p.Hold = next(); return true;
-            case PersonaTrainOptions.MeasureEvery: p.MeasureEvery = int.Parse(next(), NumberStyles.Integer, CultureInfo.InvariantCulture); return true;
+            case PersonaTrainOptions.HoldGain: p.HoldGain = D(next()); return true;
+            case PersonaTrainOptions.HoldMax: p.HoldMax = D(next()); return true;
+            case PersonaTrainOptions.MeasureEvery: p.MeasureEvery = I(next()); return true;
+            case PersonaTrainOptions.MaxTokens: p.MaxTokens = I(next()); return true;
+            case PersonaTrainOptions.TeacherScale: p.TeacherScale = D(next()); return true;
+            case PersonaTrainOptions.Samples: p.Samples = I(next()); return true;
             default: return false;
         }
     }
@@ -203,6 +239,10 @@ public static class TrainingPersona
                 {
                     problems.Add("The persona spec is refused: " + refusal);
                 }
+                if (loaded.Vectors?.Sha256 is not { Length: > 0 })
+                {
+                    problems.Add("The persona spec has no extracted vectors yet: extract them on the Persona page first (training reads the vectors extraction recorded).");
+                }
             }
             catch (Exception e) when (e is Amql.Persona.PersonaSpecException or IOException or UnauthorizedAccessException)
             {
@@ -218,13 +258,25 @@ public static class TrainingPersona
         {
             problems.Add("Holding is offset, loss, both or none.");
         }
-        if (p.Share is { } share && !(share > 0 && share < 1))
+        if (p.Share is { } share && !(share > 0 && share <= 1))
         {
-            problems.Add("The persona share of a step is more than 0 and less than 1.");
+            problems.Add("The persona share of a step is more than 0 and at most 1.");
         }
         if (p.MeasureEvery is < 1)
         {
             problems.Add("Measure every is at least 1 step.");
+        }
+        if (p.Taps.Trim().Length > 0 && !p.Taps.Split(',').All(t => int.TryParse(t.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int tap) && tap >= 0))
+        {
+            problems.Add("The persona taps are a list of tap numbers, e.g. 12,18 (empty for each trait's best).");
+        }
+        if (p.HoldGain is < 0 || p.HoldMax is < 0 || p.MaxTokens is < 1)
+        {
+            problems.Add("The hold's gain and limit are 0 or more, and the longest anchor reply at least 1 token.");
+        }
+        if (mode == "teacher" && (p.TeacherScale is { } ts && !(ts > 0 && ts <= 1) || p.Samples is < 1))
+        {
+            problems.Add("Mode teacher's scale is more than 0 and at most 1, and its samples at least 1.");
         }
         if (mode == "data")
         {

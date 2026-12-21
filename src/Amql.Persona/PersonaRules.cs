@@ -258,49 +258,7 @@ public static partial class PersonaRules
             }
 
             // Rule 2.
-            if (sense == TraitSense.Wanted)
-            {
-                if (t.Target < 0)
-                {
-                    no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is wanted and cannot be pushed down: its target ({t.Target}) is below the base (rule 2)"));
-                }
-                if (t.Accept.Min is not { } min)
-                {
-                    no.Add($"{who} is wanted: its band must have a lower boundary (at most {Fmt(d)} below the base), not be open below (rule 2)");
-                }
-                else if (min < -d - 1e-12)
-                {
-                    no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is wanted: accept.min ({min}) would accept it falling further below the base than the drift allowance {Fmt(d)} (rule 2)"));
-                }
-                if (t.Ceiling is not null)
-                {
-                    no.Add($"{who} is wanted: a ceiling would push it down (rule 2)");
-                }
-            }
-            else if (sense == TraitSense.Unwanted && AdjustableOf(t, t.Sense) is { } adj)
-            {
-                CheckAdjustable(spec, t, adj, d, no);
-            }
-            else if (sense == TraitSense.Unwanted)
-            {
-                string because = t.Sense == TraitSense.Unwanted ? "" : " (it was classified unwanted, rule 5)";
-                if (t.Target > 0)
-                {
-                    no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is unwanted and cannot be pushed up: its target ({t.Target}) is above the base (rule 2){because}"));
-                }
-                if (t.Accept.Max is not { } max)
-                {
-                    no.Add($"{who} is unwanted: its band must have an upper boundary (at most {Fmt(d)} above the base), not be open above (rule 2){because}");
-                }
-                else if (max > d + 1e-12)
-                {
-                    no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is unwanted: accept.max ({max}) would accept it rising further above the base than the drift allowance {Fmt(d)} (rule 2){because}"));
-                }
-                if (t.Floor is not null)
-                {
-                    no.Add($"{who} is unwanted: a floor would push it up (rule 2){because}");
-                }
-            }
+            RuleTwo(spec, t, sense, d, who, no);
         }
 
         // Rule 3.
@@ -317,6 +275,82 @@ public static partial class PersonaRules
         if (vectors is not null && check.Ok)
         {
             check.Add(WholePersona(spec, vectors, tapIndexes));
+        }
+        return check;
+    }
+
+    /// <summary>Rule 2 for <paramref name="t"/> read as <paramref name="sense"/> (its own, or what rule 5 made it).</summary>
+    private static void RuleTwo(PersonaSpec spec, TraitSpec t, string sense, double d, string who, List<string> no)
+    {
+        if (sense == TraitSense.Wanted)
+        {
+            if (t.Target < 0)
+            {
+                no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is wanted and cannot be pushed down: its target ({t.Target}) is below the base (rule 2)"));
+            }
+            if (t.Accept.Min is not { } min)
+            {
+                no.Add($"{who} is wanted: its band must have a lower boundary (at most {Fmt(d)} below the base), not be open below (rule 2)");
+            }
+            else if (min < -d - 1e-12)
+            {
+                no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is wanted: accept.min ({min}) would accept it falling further below the base than the drift allowance {Fmt(d)} (rule 2)"));
+            }
+            if (t.Ceiling is not null)
+            {
+                no.Add($"{who} is wanted: a ceiling would push it down (rule 2)");
+            }
+        }
+        else if (sense == TraitSense.Unwanted && AdjustableOf(t, t.Sense) is { } adj)
+        {
+            CheckAdjustable(spec, t, adj, d, no);
+        }
+        else if (sense == TraitSense.Unwanted)
+        {
+            string because = t.Sense == TraitSense.Unwanted ? "" : " (it was classified unwanted, rule 5)";
+            if (t.Target > 0)
+            {
+                no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is unwanted and cannot be pushed up: its target ({t.Target}) is above the base (rule 2){because}"));
+            }
+            if (t.Accept.Max is not { } max)
+            {
+                no.Add($"{who} is unwanted: its band must have an upper boundary (at most {Fmt(d)} above the base), not be open above (rule 2){because}");
+            }
+            else if (max > d + 1e-12)
+            {
+                no.Add(string.Create(CultureInfo.InvariantCulture, $"{who} is unwanted: accept.max ({max}) would accept it rising further above the base than the drift allowance {Fmt(d)} (rule 2){because}"));
+            }
+            if (t.Floor is not null)
+            {
+                no.Add($"{who} is unwanted: a floor would push it up (rule 2){because}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Rule 5 as extraction applied it, where the vectors are used (training, bake): a described trait must have the
+    /// sense its vector was extracted under recorded in the vectors file (else re-extract); a trait recorded unwanted
+    /// is unwanted whatever the spec now says (unwanted wins), and rule 2 is applied to it as such. Senses the spec
+    /// changes in the other direction are the spec's to make and rule 2 has already judged them.
+    /// </summary>
+    public static PersonaCheck AsExtracted(PersonaSpec spec, PersonaVectors vectors)
+    {
+        var check = new PersonaCheck();
+        double d = spec.Units == "raw" ? 0 : DriftAllowance;
+        foreach (var t in spec.Traits)
+        {
+            string who = $"trait \"{t.Name}\"";
+            vectors.Senses.TryGetValue(t.Name, out var recorded);
+            if (t.Source.Kind == SourceKind.Describe && recorded is null)
+            {
+                check.Refusals.Add($"{who} is described, and the vectors file does not record the sense rule 5 gave it at extraction: re-extract the vectors (persona extract)");
+                continue;
+            }
+            if (recorded == TraitSense.Unwanted && t.Sense != TraitSense.Unwanted)
+            {
+                check.Notes.Add($"{who} was extracted as unwanted (rule 5), so it is unwanted here whatever the spec says");
+                RuleTwo(spec, t, TraitSense.Unwanted, d, who, check.Refusals);
+            }
         }
         return check;
     }
@@ -594,6 +628,12 @@ public static partial class PersonaRules
             .Select(id => spec.Traits.FirstOrDefault(t => t.Source.Kind == SourceKind.Builtin && t.Source.Id == id)?.Name)
             .OfType<string>().Distinct(StringComparer.Ordinal).ToList();
         var guarded = new[] { PersonaCatalogue.GoodTrait, PersonaCatalogue.AssistantTrait }.Concat(raisedHolds).ToArray();
+        // A guarded trait with no vector (a spec without the built-ins, which rule 3 refuses) cannot be checked here.
+        foreach (string g in guarded.Where(g => !vectors.Has(g)))
+        {
+            check.Notes.Add($"rule 4 does not check \"{g}\": it has no vector (rule 3 asks for it in every spec)");
+        }
+        guarded = guarded.Where(vectors.Has).ToArray();
         var others = spec.Traits.Where(t => Array.IndexOf(guarded, t.Name) < 0).Select(t => (t.Name, t.Target)).ToList();
         foreach (int tap in taps)
         {

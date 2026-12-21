@@ -525,7 +525,7 @@ public static class TrainingArguments
         "--rowan-trust", "--rowan-unit-gain",
         PersonaTrainOptions.Mode, PersonaTrainOptions.Share, PersonaTrainOptions.Gate, PersonaTrainOptions.Lambda, PersonaTrainOptions.Mu,
         PersonaTrainOptions.Taps, PersonaTrainOptions.Hold, PersonaTrainOptions.HoldGain, PersonaTrainOptions.HoldMax,
-        PersonaTrainOptions.MeasureEvery, PersonaTrainOptions.ReextractEvery,
+        PersonaTrainOptions.MeasureEvery, PersonaTrainOptions.MaxTokens,
     };
 
     private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal)
@@ -1316,6 +1316,7 @@ public sealed class TrainingProgress
                 LossPoints.RemoveAll(p => p.Step > e.Step);
                 EvalPoints.RemoveAll(p => p.Step > e.Step);
                 Checkpoints.RemoveAll(c => c.Step > e.Step);
+                _gated.RemoveWhere(s => s > e.Step);
                 Loss = LossPoints.Count > 0 ? LossPoints[^1].Loss : null;
                 EvalLoss = EvalPoints.Count > 0 ? EvalPoints[^1].Loss : null;
                 RecomputeBest();
@@ -1381,6 +1382,12 @@ public sealed class TrainingProgress
             case "checkpoint":
                 Checkpoints.Add(new TrainingCheckpoint(e.Step, e.Path ?? "", e.Seconds ?? 0));
                 break;
+            case "persona-gate":
+                // --persona-gate: this step's evaluation is not eligible for best/ (a trait outside its band). The line
+                // comes before the evaluation it gates.
+                _gated.Add(e.Step);
+                RecomputeBest();
+                break;
             case "skip":
                 Step = e.Step;
                 Notes.Add($"Step {e.Step} was skipped: {e.Reason}");
@@ -1424,13 +1431,16 @@ public sealed class TrainingProgress
         RecomputeBest();
     }
 
+    /// <summary>The steps whose evaluation the persona gate ruled out of best/.</summary>
+    private readonly HashSet<int> _gated = new();
+
     private void RecomputeBest()
     {
         BestEvalLoss = null;
         BestEvalStep = null;
         foreach (var (step, loss) in EvalPoints)
         {
-            if (double.IsFinite(loss) && (BestEvalLoss is null || loss < BestEvalLoss))
+            if (double.IsFinite(loss) && !_gated.Contains(step) && (BestEvalLoss is null || loss < BestEvalLoss))
             {
                 BestEvalLoss = loss;
                 BestEvalStep = step;

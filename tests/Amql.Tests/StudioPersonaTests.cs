@@ -685,6 +685,22 @@ public sealed class StudioPersonaTests : IDisposable
         Assert.Equal(50, back.Persona.MeasureEvery);
         Assert.Equal(args, TrainingArguments.Start(back));
 
+        // The hold's controller, the anchors' length, and mode teacher's two (sent in that mode only).
+        s.Persona.HoldGain = 0.25;
+        s.Persona.HoldMax = 1.5;
+        s.Persona.MaxTokens = 32;
+        s.Persona.TeacherScale = 0.5;
+        s.Persona.Samples = 2;
+        Assert.DoesNotContain(PersonaTrainOptions.TeacherScale, TrainingArguments.Start(s));
+        s.Persona.Mode = "teacher";
+        args = TrainingArguments.Start(s);
+        Assert.Contains("--persona-hold-gain 0.25 --persona-hold-max 1.5 --persona-measure-every 50 --persona-max-tokens 32 --persona-teacher-scale 0.5 --persona-samples 2",
+            string.Join(' ', args));
+        back = TrainingArguments.Parse(args);
+        Assert.Equal((0.25, 1.5, 32, 0.5, 2), (back.Persona.HoldGain, back.Persona.HoldMax, back.Persona.MaxTokens, back.Persona.TeacherScale, back.Persona.Samples));
+        Assert.Equal(args, TrainingArguments.Start(back));
+        s.Persona.Mode = "pin";
+
         s.Persona.Enabled = false;
         Assert.DoesNotContain(TrainingArguments.Start(s), a => a.StartsWith("--persona", StringComparison.Ordinal));
     }
@@ -709,20 +725,25 @@ public sealed class StudioPersonaTests : IDisposable
     {
         var s = Train();
         string spec = Path.Combine(_dir, "a.persona.json");
-        PersonaEditor.New("a").Save(spec);
+        var editor = PersonaEditor.New("a");
+        editor.Save(spec);
         s.Persona.Spec = spec;
-        // Until the trainer takes --persona, the group is refused whatever it holds.
-        Assert.False(PersonaTrainOptions.TrainerTakesPersona);
-        Assert.Contains(TrainingPersona.Problems(s), p => p.Contains(PersonaTrainOptions.NotYet));
-        PersonaTrainOptions.TrainerTakesPersona = true;
+        // The trainer takes --persona; the switch (for an older CLI) refuses the group when off.
+        Assert.True(PersonaTrainOptions.TrainerTakesPersona);
+        PersonaTrainOptions.TrainerTakesPersona = false;
         try
         {
-            The_group_says_what_stops_a_run_once_the_trainer_takes_it(s, spec);
+            Assert.Contains(TrainingPersona.Problems(s), p => p.Contains(PersonaTrainOptions.NotYet));
         }
         finally
         {
-            PersonaTrainOptions.TrainerTakesPersona = false;
+            PersonaTrainOptions.TrainerTakesPersona = true;
         }
+        // A spec whose vectors are not extracted yet is refused (training reads the vectors extraction recorded).
+        Assert.Contains(TrainingPersona.Problems(s), p => p.Contains("no extracted vectors", StringComparison.Ordinal));
+        editor.Spec.Vectors = new Amql.Persona.VectorsRef { File = "a.persona/vectors.safetensors", Sha256 = new string('0', 64) };
+        editor.Save(spec);
+        The_group_says_what_stops_a_run_once_the_trainer_takes_it(s, spec);
     }
 
     private void The_group_says_what_stops_a_run_once_the_trainer_takes_it(TrainingSettings s, string spec)
@@ -736,6 +757,12 @@ public sealed class StudioPersonaTests : IDisposable
         s.Persona.Mode = "pin";
         s.Persona.Share = 1.5;
         Assert.NotEmpty(TrainingPersona.Problems(s));
+        s.Persona.Share = 1;                                                  // the trainer takes (0, 1]
+        Assert.Empty(TrainingPersona.Problems(s));
+        s.Persona.Taps = "best";
+        Assert.NotEmpty(TrainingPersona.Problems(s));                        // a list of taps only
+        s.Persona.Taps = "1, 2";
+        Assert.Empty(TrainingPersona.Problems(s));
         s.Persona.Share = 0.2;
         s.Persona.Mode = "data";
         Assert.NotEmpty(TrainingPersona.Problems(s));                        // data mode with no data file
