@@ -279,6 +279,7 @@ public sealed partial class ParameterStream
                 File.Delete(path);
             }
         }
+        SeedSerial();
     }
 
     /// <summary>A part's current contents, from wherever they are (for writing weights out).</summary>

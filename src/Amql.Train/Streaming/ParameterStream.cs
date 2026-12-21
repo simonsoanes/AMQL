@@ -90,6 +90,7 @@ public sealed partial class ParameterStream : IDisposable
             }
         }
         _pinnedHost = _b.Kind == DeviceKind.Cuda && Amql.Cluster.Gpu.GpuDevice.Available;
+        SeedSerial();
         Units = BuildUnits();
         if (_remote is not null)
         {
@@ -285,9 +286,21 @@ public sealed partial class ParameterStream : IDisposable
         {
             return;
         }
-        if (_scopes.Count == 0 || !ReferenceEquals(_scopes[^1], scope))
+        if (!_scopes.Contains(scope))
         {
-            throw new InvalidOperationException("stream scopes closed out of order");
+            throw new InvalidOperationException("a stream scope closed that is not open");
+        }
+        while (!ReferenceEquals(_scopes[^1], scope))
+        {
+            // Left open by an exception thrown inside it: unpinned without its end-of-scope work, so the exception
+            // that left it reaches the caller instead of this one.
+            var abandoned = _scopes[^1];
+            foreach (var s in abandoned.Pinned)
+            {
+                s.Pins--;
+            }
+            abandoned.Closed = true;
+            _scopes.RemoveAt(_scopes.Count - 1);
         }
         if (scope.Grads)
         {
@@ -732,7 +745,7 @@ public sealed partial class ParameterStream : IDisposable
         string? file = s.DiskFile;
         if (file is null || Pinned(file))
         {
-            file = $"{s.Id:D7}-{Interlocked.Increment(ref _serial):D6}.bin";
+            file = NewFileName(s);
         }
         string path = Path.Combine(_dir, file);
         long size = Pad(s.Bytes);
@@ -774,6 +787,38 @@ public sealed partial class ParameterStream : IDisposable
             s.DiskFile = file;
             s.DiskVersion = version;
             s.DiskChecksum = sum;
+        }
+    }
+
+    /// <summary>A store file name no file has: the serial goes on from the largest in the directory (another process's
+    /// files, a kept checkpoint's), and a name that exists is never reused.</summary>
+    private string NewFileName(StreamSlot s)
+    {
+        while (true)
+        {
+            string file = $"{s.Id:D7}-{Interlocked.Increment(ref _serial):D6}.bin";
+            if (!File.Exists(Path.Combine(_dir, file)))
+            {
+                return file;
+            }
+        }
+    }
+
+    /// <summary>The serial past every store file already in the directory.</summary>
+    private void SeedSerial()
+    {
+        if (_dir.Length == 0 || !Directory.Exists(_dir))
+        {
+            return;
+        }
+        foreach (var path in Directory.EnumerateFiles(_dir, "*.bin"))
+        {
+            string name = Path.GetFileNameWithoutExtension(path);
+            int dash = name.LastIndexOf('-');
+            if (dash > 0 && int.TryParse(name.AsSpan(dash + 1), out int n) && n > _serial)
+            {
+                _serial = n;
+            }
         }
     }
 

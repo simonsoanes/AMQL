@@ -361,4 +361,68 @@ public class TrainStreamTests
         }
         Assert.Null(server.Fault);
     }
+
+    /// <summary>A streamed run in its own model and stream (as a new process would be), fresh or resumed from a checkpoint.</summary>
+    private RunResult RunStreamed(Fixture f, TrainOptions o, string store, string outDir, int vocab, string? resumeFrom = null,
+        StreamOptions? options = null)
+    {
+        using var model = f.Model(new CpuBackend(2), streamed: true);
+        using var s = new ParameterStream(model, options ?? Tiny(store), o);
+        var state = resumeFrom is null ? new TrainState { Model = "t", Options = o } : Trainer.ReadState(resumeFrom);
+        if (resumeFrom is not null)
+        {
+            Trainer.Restore(model, resumeFrom, moments: true);
+        }
+        var done = new Trainer(model, state, Sequences(vocab), [], outDir, (_, _) => { }).Run(new PauseControl());
+        Assert.True(done.Finished);
+        return new RunResult(done.History.ToList(), Weights(model, s), null);
+    }
+
+    private static void AssertSamePatch(string a, string b)
+    {
+        var x = WeightPatch.Load(a).Entries.ToDictionary(e => e.Key);
+        var y = WeightPatch.Load(b).Entries.ToDictionary(e => e.Key);
+        Assert.Equal(x.Keys.OrderBy(k => k), y.Keys.OrderBy(k => k));
+        foreach (var (k, e) in x)
+        {
+            Assert.True(e.Delta.AsSpan().SequenceEqual(y[k].Delta), $"'{k}': the exported deltas differ");
+        }
+    }
+
+    /// <summary>Resumed twice from the same checkpoint (each a new stream over the store, as a new process), then
+    /// exported from it: the second resume and the export still find the checkpoint's files intact (a later process
+    /// never writes a file name a kept checkpoint uses).</summary>
+    [Fact]
+    public void Resuming_Twice_From_One_Checkpoint_Leaves_It_Intact()
+    {
+        using var f = new Fixture("qwen3_moe");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(Optimizer.AdamW, 2, 0.0, steps: 6);
+        o.SaveEvery = 2;
+        o.Keep = 10;
+        string residentDir = Path.Combine(dir.Path, "resident");
+        var resident = Run(f, new CpuBackend(2), o, null, residentDir, vocab);
+        string store = Path.Combine(dir.Path, "store"), outDir = Path.Combine(dir.Path, "streamed");
+        RunStreamed(f, o, store, outDir, vocab);
+        string step2 = Path.Combine(outDir, Trainer.CheckpointDir, "step-0000002");
+        for (int round = 0; round < 2; round++)
+        {
+            // A resumed run's history holds the steps before the checkpoint too (they are in its state).
+            AssertSame(resident, RunStreamed(f, o, store, outDir, vocab, resumeFrom: step2));
+        }
+        string residentPatch = Path.Combine(dir.Path, "resident.safetensors"), streamedPatch = Path.Combine(dir.Path, "streamed.safetensors");
+        Trainer.ExportPatch(Path.Combine(residentDir, Trainer.CheckpointDir, "step-0000002"), f.Store, residentPatch, "t");
+        Trainer.ExportPatch(step2, f.Store, streamedPatch, "t");
+        AssertSamePatch(residentPatch, streamedPatch);
+    }
+
+    private static void CopyDirectory(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var file in Directory.GetFiles(from))
+        {
+            File.Copy(file, Path.Combine(to, Path.GetFileName(file)), overwrite: true);
+        }
+    }
 }
