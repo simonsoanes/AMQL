@@ -145,12 +145,25 @@ public class TrainPersonaLossTests(ITestOutputHelper output)
         Assert.Equal(0, dpn[1][0]);
         Assert.Equal(0, dpn[2][0]);
         Assert.Equal(-1.5 / 4 * 2 * 0.35 / 0.5, dpn[3][0], 12);
+        // The shares are kept apart: the one persona row (z 0.8, open above) is inside; of three neutral rows one.
+        Assert.Equal((1, 3, 1), (fn.Inside[0], fn.NeutralRows, fn.NeutralInside[0]));
         // The absolute form reads the same band for a neutral sequence (z = (p − b)/g, mean over its rows).
         var absolute = new PersonaRows { Rows = [0, 1], Sequence = [0, 0], Targets = [[0.0], [0.0]], Neutral = [true, true], NeutralAllowance = 0.25 };
         var (fa, dpa) = PersonaLoss.Evaluate([t], absolute, (r, _) => p[r], 2, 1, 2, 1);
         double zbar = (0.4 - 0.1) / 0.5;   // 0.6
         Assert.Equal(2 * 0.5 * (zbar - 0.25) * (zbar - 0.25), fa.Loss, 12);
         Assert.Equal(0.5 * 2 * (zbar - 0.25) / 0.5, dpa[0][0], 12);
+    }
+
+    /// <summary>A neutral row's allowance is aim·d, the aim a persona row's band is narrowed by (0 in raw units).</summary>
+    [Fact]
+    public void The_Neutral_Allowance_Is_The_Aim_Times_The_Drift_Allowance()
+    {
+        var v = TrainPersonaRunTests.Vectors(0.5, "humorous", "good");
+        var spec = TrainPersonaRunTests.Spec();
+        var plan = PersonaPlan.Build(spec, v, TrainPersonaRunTests.Taps, TrainPersonaRunTests.Hidden, PersonaHold.Both);
+        Assert.Equal(spec.AimOrDefault * Amql.Persona.PersonaRules.DriftAllowance, plan.NeutralAllowance, 12);
+        Assert.True(spec.AimOrDefault < 1);
     }
 
     // ── on a model ────────────────────────────────────────────────────────

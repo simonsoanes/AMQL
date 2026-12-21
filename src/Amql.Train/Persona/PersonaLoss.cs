@@ -38,7 +38,8 @@ public sealed class PersonaRows
     /// trait, not the trait's accepted band (null: none).</summary>
     public bool[]? Neutral { get; init; }
 
-    /// <summary>The drift a neutral row may show either way, in gap units (the rules' d).</summary>
+    /// <summary>The drift a neutral row may show either way, in gap units: aim·d (d the rules' drift allowance; the
+    /// same aim a persona row's band is narrowed by), 0 in raw units.</summary>
     public double NeutralAllowance { get; init; }
 }
 
@@ -53,21 +54,28 @@ public sealed class PersonaTapFigures
     public int[] Inside = [];
     public int Rows;
 
+    /// <summary>Of those, the neutral rows and, per trait, the neutral rows inside their ±allowance (reported apart:
+    /// in raw units their allowance is 0, and they would hide the persona rows' share).</summary>
+    public int NeutralRows;
+    public int[] NeutralInside = [];
+
     /// <summary>Per trait: the rows below the floor (and above the ceiling).</summary>
     public int[] OutsideBound = [];
 
     public static PersonaTapFigures For(int traits) =>
-        new() { SumZ = new double[traits], SumResidual = new double[traits], Inside = new int[traits], OutsideBound = new int[traits] };
+        new() { SumZ = new double[traits], SumResidual = new double[traits], Inside = new int[traits], OutsideBound = new int[traits], NeutralInside = new int[traits] };
 
     public void Add(PersonaTapFigures o)
     {
         Loss += o.Loss;
         Rows += o.Rows;
+        NeutralRows += o.NeutralRows;
         for (int i = 0; i < SumZ.Length; i++)
         {
             SumZ[i] += o.SumZ[i];
             SumResidual[i] += o.SumResidual[i];
             Inside[i] += o.Inside[i];
+            NeutralInside[i] += o.NeutralInside[i];
             OutsideBound[i] += o.OutsideBound[i];
         }
     }
@@ -100,6 +108,7 @@ public static class PersonaLoss
         }
         int n = rows.Rows.Length;
         figures.Rows = n;
+        figures.NeutralRows = rows.Neutral?.Count(x => x) ?? 0;
         if (n == 0 || lambda == 0)
         {
             return (figures, dp);
@@ -116,10 +125,11 @@ public static class PersonaLoss
                     var t = traits[i];
                     double z = (projection(r, i) - q[j][i]) / t.Gap;
                     double e = z - rows.Targets[j][i];
-                    double d = rows.Neutral?[j] == true ? PersonaTraitTerm.Symmetric(e, rows.NeutralAllowance) : t.DeadZone(e);
+                    bool neutral = rows.Neutral?[j] == true;
+                    double d = neutral ? PersonaTraitTerm.Symmetric(e, rows.NeutralAllowance) : t.DeadZone(e);
                     figures.SumZ[i] += z;
                     figures.SumResidual[i] += e;
-                    if (d == 0) figures.Inside[i]++;
+                    if (d == 0) (neutral ? figures.NeutralInside : figures.Inside)[i]++;
                     loss += lambda * t.Weight * d * d * 0.5 * invN;
                     dp[r][i] += lambda * invN * t.Weight * d / t.Gap;
                 }
@@ -153,9 +163,10 @@ public static class PersonaLoss
                     // A sequence's rows share its target (they are one reply's).
                     double c = rows.Targets[members[0]][i];
                     double e = zSum / members.Count - c;
-                    double d = rows.Neutral?[members[0]] == true ? PersonaTraitTerm.Symmetric(e, rows.NeutralAllowance) : t.DeadZone(e);
+                    bool neutral = rows.Neutral?[members[0]] == true;
+                    double d = neutral ? PersonaTraitTerm.Symmetric(e, rows.NeutralAllowance) : t.DeadZone(e);
                     figures.SumResidual[i] += e * members.Count;
-                    if (d == 0) figures.Inside[i] += members.Count;
+                    if (d == 0) (neutral ? figures.NeutralInside : figures.Inside)[i] += members.Count;
                     loss += lambda * t.Weight * d * d * 0.5 * invS;
                     double each = lambda * invS / members.Count * t.Weight * d / t.Gap;
                     foreach (int j in members)

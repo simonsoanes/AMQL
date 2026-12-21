@@ -16,7 +16,7 @@ namespace Amql.Tests;
 /// </summary>
 public class TrainPersonaRunTests(ITestOutputHelper output)
 {
-    private const int Vocab = 40, Hidden = 64, Taps = 3;
+    internal const int Vocab = 40, Hidden = 64, Taps = 3;
 
     /// <summary>Vectors for the small hybrid: random unit directions (the same at every tap), a gap and a base mean.
     /// The two built-ins rule 4 guards (good, assistant) are always in the file, as extraction always adds them.</summary>

@@ -667,7 +667,8 @@ public sealed class PersonaTrainer : IDisposable
     }
 
     /// <summary>The step's <c>persona</c> line: the loss parts and, per trait, z (mean over the step's response rows at
-    /// the first loss tap), its residual from the target and the share of rows inside the aim band; <c>z</c> and its
+    /// the first loss tap), its residual from the target and the share of persona rows inside the aim band (neutral rows'
+    /// share inside their ±aim·d apart, <c>inToleranceNeutral</c>); <c>z</c> and its
     /// figures are the anchors' shift from the base (null with no anchor rows), <c>zAbsolute</c> and its figures the
     /// sampled or given replies' position from the base's mean (modes data and teacher; null otherwise).</summary>
     public void LogStep(int step, double dataLoss)
@@ -682,10 +683,11 @@ public sealed class PersonaTrainer : IDisposable
                 trait = t,
                 z = Mean(f.SumZ[i], f.Rows),
                 residual = Mean(f.SumResidual[i], f.Rows),
-                inTolerance = Mean(f.Inside[i], f.Rows),
+                inTolerance = Mean(f.Inside[i], f.Rows - f.NeutralRows),
+                inToleranceNeutral = Mean(f.NeutralInside[i], f.NeutralRows),
                 zAbsolute = Mean(a.SumZ[i], a.Rows),
                 residualAbsolute = Mean(a.SumResidual[i], a.Rows),
-                inToleranceAbsolute = Mean(a.Inside[i], a.Rows),
+                inToleranceAbsolute = Mean(a.Inside[i], a.Rows - a.NeutralRows),
                 outsideBound = f.OutsideBound[i] + a.OutsideBound[i],
             }).ToArray(),
         });

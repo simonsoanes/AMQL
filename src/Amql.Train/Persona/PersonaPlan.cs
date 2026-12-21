@@ -130,7 +130,7 @@ public sealed class PersonaPlan
             CeilingSpec = traits.Select(t => t.Ceiling).ToArray(),
             NeutralAtBase = spec.Neutral is null or "base",
             Rows = spec.Rows,
-            NeutralAllowance = raw ? 0 : PersonaRules.DriftAllowance,
+            NeutralAllowance = raw ? 0 : aim * PersonaRules.DriftAllowance,
         };
     }
 
