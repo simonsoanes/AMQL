@@ -70,6 +70,33 @@ has run them yet):
   limits), and what the rules cut is said.
 - Not built here: `bake`, `flag` (piece 10), the Studio pages, the training loss (pieces 2/3, the trainer).
 
+**Piece 14, the Studio Persona page** (built; tested without a window, a model or a server: the editor, the
+text track, the history, the readers, the command lines and the server routes with a fake CLI):
+
+- `src/Amql.Gui/Persona/`: `PersonaModel.cs` (`TraitLimits`: each slider's range and hatched stretch from rule
+  2 and the catalogue; `PersonaEditor`: every edit goes through them and `EnsureBuiltins`, so no thumb takes a
+  value the validator refuses, and **Save** is `PersonaSpec.Save`; `PersonaText`: the track as text for the
+  text UI), `PersonaReadings.cs` (profile, measure file and run log readers), `PersonaHistory.cs`,
+  `PersonaCommands.cs` (the command lines; what a server takes), `PersonaSession.cs` (runs them here or on a
+  server; the judge picker's model list through the CLI's own `ServerModels`, now in `Amql.Persona`).
+- `Pages/PersonaPage.xaml` with `PersonaTrack` (three thumbs, the band, the base tick, now and its whisker,
+  the hatch), and `Tui/PersonaPageTui.cs` (Alt+P). Not built yet: the side panel's interference heat map,
+  feasibility and reachable stretch, the floor marker, sparklines and trail over a run, the row menu,
+  **From examples…**, **Import probe…**, **Compose…**, and Compare's base-and-fine-tune pairs from the Train
+  page (**Profile the result**).
+- The Train page's **Persona** group (spec, mode, share, gate, data for mode `data`) writes
+  `train --persona …`; the option names are bound once in `Training/TrainingPersona.cs`
+  (`PersonaTrainOptions`). They were written before the trainer's `--persona` existed and are this
+  document's names as read: `--persona`, `--persona-mode counter|pin|data|teacher`, `--persona-share`,
+  `--persona-gate`, `--persona-lambda`, `--persona-mu`, `--persona-taps`, `--persona-hold`,
+  `--persona-hold-gain`, `--persona-hold-max`, `--persona-measure-every`, `--persona-reextract-every`,
+  `--persona-data`; check them against the trainer before relying on them. The run's log lines the page
+  reads (`persona-start`, `persona-eval`, `persona-drift`) are likewise assumed shapes.
+- On a server: a training run's spec and its folder go up with its data (`PUT …/persona/{path}`) and the
+  server passes `--persona` itself; mode `teacher` stays local. Profile, Measure, Bake and Flag run under
+  `/amql/persona-runs` (docs/remote-training.md); the judge's key travels in the request body and reaches
+  the child only as `AMQL_JUDGE_API_KEY`. Extract, Generate and Check run on this computer.
+
 The aim: a persona is a **specified point** — "+1 on trait A, −0.5 on trait B, trait C where it is now" —
 and training **creates and holds** it, so that the model behaves that way with nothing added at
 inference, and stays there while other training (pre-training text, SFT, distillation,

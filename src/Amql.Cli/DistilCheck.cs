@@ -92,12 +92,19 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
 {
     public const int DefaultMaxTokens = 128;
 
-    /// <summary>Reads a suite file; paths inside it are relative to the file.</summary>
-    public static CheckSuite Load(string path) =>
-        Parse(File.ReadAllText(path), Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".");
+    /// <summary>Reads a suite file; paths inside it are relative to the file. With <paramref name="confine"/> (a persona
+    /// run's <c>--confine</c>), the suite and every file it names must be plain relative paths inside that folder.</summary>
+    public static CheckSuite Load(string path, string? confine = null)
+    {
+        if (confine is not null && !Amql.Persona.PersonaPaths.IsInside(confine, path))
+        {
+            throw new FormatException($"the suite is outside {confine}");
+        }
+        return Parse(File.ReadAllText(path), Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".", confine);
+    }
 
     /// <summary>Parses a suite. Throws <see cref="FormatException"/> naming the check and field at fault.</summary>
-    public static CheckSuite Parse(string json, string baseDir)
+    public static CheckSuite Parse(string json, string baseDir, string? confine = null)
     {
         JsonObject root = JsonNode.Parse(json) as JsonObject ?? throw new FormatException("a suite is a JSON object with a \"checks\" array");
         Known(root, "about", "max_tokens", "checks");
@@ -120,10 +127,10 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
             };
             checks.Add(kind switch
             {
-                CheckKind.Copy => ParseCopy(o, name, baseDir),
-                CheckKind.Expect => ParseExpect(o, name, baseDir),
-                CheckKind.Drift => ParseDrift(o, name, baseDir),
-                _ => ParseAnswers(o, name, baseDir),
+                CheckKind.Copy => ParseCopy(o, name, baseDir, confine),
+                CheckKind.Expect => ParseExpect(o, name, baseDir, confine),
+                CheckKind.Drift => ParseDrift(o, name, baseDir, confine),
+                _ => ParseAnswers(o, name, baseDir, confine),
             });
         }
         if (checks.Count == 0) throw new FormatException("the suite has no checks");
@@ -132,16 +139,32 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
 
     private static readonly string[] Common = ["name", "kind", "about", "min", "max", "tolerance", "max_tokens"];
 
-    private static CheckSpec ParseCopy(JsonObject o, string name, string baseDir)
+    /// <summary>A file a check names, relative to the suite; confined, refused unless plain relative and inside.</summary>
+    private static string Named(string baseDir, string file, string? confine, string name, string field)
+    {
+        if (confine is null)
+        {
+            return Path.Combine(baseDir, file);
+        }
+        if (Amql.Persona.PersonaPaths.Problem(file) is { } why)
+        {
+            throw new FormatException($"check '{name}': {field} \"{file}\" {why}");
+        }
+        string full = Path.GetFullPath(Path.Combine(baseDir, file));
+        return Amql.Persona.PersonaPaths.IsInside(confine, full) ? full
+            : throw new FormatException($"check '{name}': {field} \"{file}\" is outside {confine}");
+    }
+
+    private static CheckSpec ParseCopy(JsonObject o, string name, string baseDir, string? confine)
     {
         Known(o, [.. Common, "cases"]);
         string cases = Str(o, "cases", name) ?? throw new FormatException($"check '{name}': a copy check needs \"cases\" (a JSONL file of {{prompt, reply}})");
-        var loaded = CopyCase.Load(Path.Combine(baseDir, cases));
+        var loaded = CopyCase.Load(Named(baseDir, cases, confine, name, "cases"));
         if (loaded.Count == 0) throw new FormatException($"check '{name}': {cases} holds no cases");
         return With(o, name, CheckKind.Copy) with { CopyCases = loaded };
     }
 
-    private static CheckSpec ParseExpect(JsonObject o, string name, string baseDir)
+    private static CheckSpec ParseExpect(JsonObject o, string name, string baseDir, string? confine)
     {
         Known(o, [.. Common, "prompts", "match", "not", "refuses", "markers", "in"]);
         var spec = With(o, name, CheckKind.Expect);
@@ -157,19 +180,19 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
         if (scope is not ("answer" or "reply")) throw new FormatException($"check '{name}': \"in\" is answer or reply, not '{scope}'");
         return spec with
         {
-            Prompts = Prompts(o, name, baseDir), Match = match, NotMatch = not, Refuses = refuses, Markers = markers, WholeReply = scope == "reply",
+            Prompts = Prompts(o, name, baseDir, confine), Match = match, NotMatch = not, Refuses = refuses, Markers = markers, WholeReply = scope == "reply",
         };
     }
 
-    private static CheckSpec ParseDrift(JsonObject o, string name, string baseDir)
+    private static CheckSpec ParseDrift(JsonObject o, string name, string baseDir, string? confine)
     {
         Known(o, [.. Common, "prompts", "tokens"]);
         int tokens = Int(o, "tokens", name) ?? 1;
         if (tokens < 1) throw new FormatException($"check '{name}': \"tokens\" must be at least 1");
-        return With(o, name, CheckKind.Drift) with { Prompts = Prompts(o, name, baseDir), Tokens = tokens };
+        return With(o, name, CheckKind.Drift) with { Prompts = Prompts(o, name, baseDir, confine), Tokens = tokens };
     }
 
-    private static CheckSpec ParseAnswers(JsonObject o, string name, string baseDir)
+    private static CheckSpec ParseAnswers(JsonObject o, string name, string baseDir, string? confine)
     {
         Known(o, [.. Common, "cases", "problems"]);
         var cases = new List<AnswerCase>();
@@ -181,7 +204,7 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
                 cases.AddRange(inline.Select(x => AnswerFrom(x as JsonObject ?? throw new FormatException($"check '{name}': each case is an object"), name)));
                 break;
             case JsonValue v when v.TryGetValue(out string? file):
-                cases.AddRange(File.ReadAllLines(Path.Combine(baseDir, file)).Where(l => l.Trim().Length > 0)
+                cases.AddRange(File.ReadAllLines(Named(baseDir, file, confine, name, "cases")).Where(l => l.Trim().Length > 0)
                     .Select(l => AnswerFrom(JsonNode.Parse(l) as JsonObject ?? throw new FormatException($"check '{name}': {file} has a line that is not an object"), name)));
                 break;
             default:
@@ -232,12 +255,12 @@ public sealed record CheckSuite(IReadOnlyList<CheckSpec> Checks, int MaxTokens =
         return new CheckSpec { Name = name, Kind = kind, Min = min, Max = max, Tolerance = tolerance, MaxTokens = maxTokens };
     }
 
-    private static List<string> Prompts(JsonObject o, string name, string baseDir)
+    private static List<string> Prompts(JsonObject o, string name, string baseDir, string? confine)
     {
         var prompts = o["prompts"] switch
         {
             JsonArray a => a.Select(x => x?.GetValue<string>() ?? "").Where(x => x.Trim().Length > 0).ToList(),
-            JsonValue v when v.TryGetValue(out string? file) => File.ReadAllLines(Path.Combine(baseDir, file))
+            JsonValue v when v.TryGetValue(out string? file) => File.ReadAllLines(Named(baseDir, file, confine, name, "prompts"))
                 .Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith('#')).ToList(),
             _ => throw new FormatException($"check '{name}': \"prompts\" is a text file (one a line) or an array"),
         };

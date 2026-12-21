@@ -35,7 +35,15 @@ internal static partial class TrainingRoutes
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
         "--rowan-trust", "--rowan-unit-gain",
+        // A persona the run creates and holds (docs/persona-vectors.md, section 5): every option but the two paths. The spec
+        // goes up with the data (PUT …/persona/{path}) and the server passes --persona itself; --persona-data names a
+        // file and is not taken; mode teacher stays local, as --teacher does (refused in TeacherRefusal).
+        "--persona-mode", "--persona-share", "--persona-gate", "--persona-lambda", "--persona-mu", "--persona-taps", "--persona-hold",
+        "--persona-hold-gain", "--persona-hold-max", "--persona-measure-every", "--persona-reextract-every",
     };
+
+    /// <summary>The folder of a run's input that holds the persona spec and its files.</summary>
+    private const string PersonaFolder = "persona";
 
     private const string LogFile = "train.log.jsonl";
     private const string RunFile = "run.json";
@@ -137,7 +145,7 @@ internal static partial class TrainingRoutes
             foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
             {
                 string name = Path.GetFileName(dir);
-                if (ValidName(name) && name != AdapterRunRoutes.Folder)
+                if (ValidName(name) && name != AdapterRunRoutes.Folder && name != PersonaRunRoutes.Folder)
                 {
                     runs.Add(trainer.Info(name, dir));
                 }
@@ -195,6 +203,15 @@ internal static partial class TrainingRoutes
             return Results.Json(new JsonObject { ["bytes"] = bytes, ["sha256"] = sha }, Json);
         });
 
+        app.MapPut("/amql/training/runs/{name}/persona/{**path}", async (HttpContext ctx, string name, string path) =>
+        {
+            string dir = RunDir(Root(ctx), name, mustExist: false);
+            string final = InputPath(Path.Combine(dir, InputFolder, PersonaFolder), path);
+            // Under the run's gate, which its start takes too: no spec changes between the start's check and the run.
+            using var upload = RunGates.Upload(GateKey(name), () => trainer.IsGoing(name), name);
+            return Results.Json(await ReceiveInto(ctx, final), Json);
+        });
+
         app.MapPost("/amql/training/runs/{name}", async (HttpContext ctx, string name) =>
         {
             string root = Root(ctx);
@@ -229,7 +246,19 @@ internal static partial class TrainingRoutes
             args.AddRange(["--out", dir, "--patch-only"]);
             args.AddRange(extra);
             args.AddRange(tp);
-            trainer.Start(name, dir, containerName, args, key, nodes);
+            // The persona spec is checked and the run started under the gate its uploads take: what was checked is
+            // what the trainer reads.
+            RunGates.Start(GateKey(name), name, () =>
+            {
+                var persona = PersonaArguments(input, extra, body);
+                if (persona.Count > 0)
+                {
+                    // The trainer reads the spec's files: held inside the run, as persona runs are.
+                    args.InsertRange(2 + 2 * data.Count, [.. persona, "--confine", dir]);
+                }
+                trainer.Start(name, dir, containerName, args, key, nodes);
+                return true;
+            });
             return Results.Json(trainer.Info(name, dir), Json);
         });
 
@@ -259,6 +288,12 @@ internal static partial class TrainingRoutes
                 containerName = Path.GetFileName(recorded.TrimEnd('/', '\\'));
             }
             List<string> extra = doc is null ? new() : CheckArguments(body);
+            if (!TrainerTakesPersona && extra.Any(x => x.StartsWith("--persona", StringComparison.Ordinal)))
+            {
+                throw new ApiException(400, "this server's amql-cli train does not take --persona yet (the persona training loss is not built)",
+                    code: "persona_not_supported", param: "persona");
+            }
+            TeacherRefusal(extra);
             (List<string> tp, string? key, List<string>? nodes) = doc is null ? (new List<string>(), null, null) : TpArguments(body, registry);
             if (!File.Exists(Path.Combine(dir, LatestFile)))
             {
@@ -338,6 +373,8 @@ internal static partial class TrainingRoutes
 
         // Adapter build runs share the run folder, the auth and the one-run-at-a-time supervisor (docs/server.md).
         AdapterRunRoutes.Map(app, registry, settings, trainer);
+        // Persona actions (profile, measure, bake, flag) for a client's Persona page, likewise.
+        PersonaRunRoutes.Map(app, settings, trainer);
     }
 
     // ── shared with adapter runs ────────────────────────────────────────────
@@ -427,15 +464,113 @@ internal static partial class TrainingRoutes
         }
     }
 
+    // ── a persona's spec ────────────────────────────────────────────────────
+
+    /// <summary>False until <c>amql-cli train</c> takes <c>--persona</c>. It ignores options it does not know, so a run
+    /// started with persona options would train without a persona and say nothing: until then they are refused.</summary>
+    internal static bool TrainerTakesPersona { get; set; }
+
+    /// <summary>The gate a training run's persona uploads and its start share (<see cref="RunGates"/>).</summary>
+    private static string GateKey(string name) => "training:" + name;
+
+    /// <summary>
+    /// <c>--persona &lt;spec&gt;</c> when the request asks for one (<c>"persona": true</c>) and sent the spec (the one
+    /// <c>*.persona.json</c> at the top of the run's <c>input/persona/</c>); nothing otherwise, whatever an earlier attempt
+    /// under the same name left there. Persona options without a spec, more than one spec, and mode teacher are refused,
+    /// and everything persona is refused while the trainer does not take it (<see cref="TrainerTakesPersona"/>).
+    /// </summary>
+    private static List<string> PersonaArguments(string input, List<string> extra, JsonElement body)
+    {
+        bool asked = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("persona", out var p) && p.ValueKind == JsonValueKind.True;
+        bool options = extra.Any(a => a.StartsWith("--persona", StringComparison.Ordinal));
+        if (!asked && !options)
+        {
+            return new List<string>();
+        }
+        if (!TrainerTakesPersona)
+        {
+            throw new ApiException(400, "this server's amql-cli train does not take --persona yet (the persona training loss is not built): " +
+                "start the run without the Persona group", code: "persona_not_supported", param: "persona");
+        }
+        TeacherRefusal(extra);
+        string folder = Path.Combine(input, PersonaFolder);
+        var specs = asked && Directory.Exists(folder)
+            ? Directory.EnumerateFiles(folder, "*.persona.json").Order(StringComparer.Ordinal).ToList()
+            : new List<string>();
+        if (specs.Count > 1)
+        {
+            throw new ApiException(400, "the run was sent more than one persona spec (*.persona.json at the top of its persona files)", code: "invalid_argument", param: "persona");
+        }
+        if (specs.Count == 0)
+        {
+            throw new ApiException(400, "persona options need the spec: PUT it to /amql/training/runs/{name}/persona/<name>.persona.json and start with \"persona\": true",
+                code: "invalid_argument", param: "persona");
+        }
+        PersonaRunRoutes.CheckSpec(specs[0], folder);
+        return ["--persona", specs[0]];
+    }
+
+    /// <summary>Persona mode <c>teacher</c> needs a second model in the engine and stays local, as <c>--teacher</c> does.</summary>
+    private static void TeacherRefusal(List<string> extra)
+    {
+        for (int i = 0; i < extra.Count; i++)
+        {
+            string a = extra[i];
+            string? mode = a == "--persona-mode" && i + 1 < extra.Count ? extra[i + 1]
+                : a.StartsWith("--persona-mode=", StringComparison.Ordinal) ? a["--persona-mode=".Length..] : null;
+            if (mode == "teacher")
+            {
+                throw new ApiException(400, "'--persona-mode teacher' is for runs on the client's own computer, as --teacher is",
+                    code: "invalid_argument", param: "--persona-mode");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The full path of an uploaded file at <paramref name="relative"/> under <paramref name="root"/>: segments of
+    /// letters, digits, '.', '_' and '-' (no "..", none empty), at most six deep, and inside the root.
+    /// </summary>
+    internal static string InputPath(string root, string relative)
+    {
+        var parts = relative.Split('/');
+        if (parts.Length is 0 or > 6 || parts.Any(p => p.Length is 0 or > 128 || p == "." || p.Contains("..", StringComparison.Ordinal) ||
+                !p.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') || Amql.Persona.PersonaPaths.IsReservedName(p)))
+        {
+            throw new ApiException(400, "a file's path is up to six '/'-separated names of letters, digits, '.', '_' and '-', without '..', " +
+                "a trailing '.' or a Windows device name",
+                code: "invalid_argument", param: "path");
+        }
+        string full = Path.GetFullPath(Path.Combine(root, Path.Combine(parts)));
+        if (!full.StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ApiException(400, "a file's path stays inside its folder", code: "invalid_argument", param: "path");
+        }
+        return full;
+    }
+
+    /// <summary>Receives the request body into <paramref name="final"/> (through a partial file) and answers its length and hash.</summary>
+    internal static async Task<JsonObject> ReceiveInto(HttpContext ctx, string final)
+    {
+        if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+        {
+            limit.MaxRequestBodySize = null;
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(final)!);
+        string partial = final + ".partial";
+        var (bytes, sha) = await ReceiveFile(ctx, partial);
+        File.Move(partial, final, overwrite: true);
+        return new JsonObject { ["bytes"] = bytes, ["sha256"] = sha };
+    }
+
     // ── names, paths and arguments ──────────────────────────────────────────
 
     internal static bool ValidName(string name) =>
         name.Length is > 0 and <= 64 && !name.Contains("..") && name is not "." &&
-        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') && !Amql.Persona.PersonaPaths.IsReservedName(name);
 
     private static string RunDir(string root, string name, bool mustExist)
     {
-        if (!ValidName(name) || name == AdapterRunRoutes.Folder)
+        if (!ValidName(name) || name == AdapterRunRoutes.Folder || name == PersonaRunRoutes.Folder)
         {
             throw new ApiException(400, "a run's name is 1 to 64 of letters, digits, '.', '_' and '-', without '..'", code: "invalid_run_name", param: "name");
         }
@@ -447,7 +582,7 @@ internal static partial class TrainingRoutes
         return dir;
     }
 
-    private static string ContainerPath(ServerSettings settings, string name)
+    internal static string ContainerPath(ServerSettings settings, string name)
     {
         string store = settings.ModelStore ?? throw new ApiException(501, "this server has no model store: start it with --model-store <folder>",
             "not_implemented", "no_model_store");
@@ -855,7 +990,8 @@ internal static partial class TrainingRoutes
             }
         }
 
-        public void Start(string name, string dir, string container, List<string> args, string? clusterKey, List<string>? nodes)
+        public void Start(string name, string dir, string container, List<string> args, string? clusterKey, List<string>? nodes,
+            IReadOnlyDictionary<string, string>? environment = null)
         {
             string cli = FindCli() ?? throw new ApiException(501, "amql-cli was not found beside the server, in AMQL_CLI or on PATH",
                 "not_implemented", "no_cli");
@@ -889,9 +1025,15 @@ internal static partial class TrainingRoutes
                 }
                 // The key reaches the child by its environment only, never its command line; and no other key leaks in.
                 info.Environment.Remove("AMQL_CLUSTER_KEY");
+                info.Environment.Remove("AMQL_JUDGE_API_KEY");
+                info.Environment.Remove("AMQL_GENERATOR_API_KEY");
                 if (clusterKey is not null)
                 {
                     info.Environment["AMQL_CLUSTER_KEY"] = clusterKey;
+                }
+                foreach (var (variable, value) in environment ?? new Dictionary<string, string>())
+                {
+                    info.Environment[variable] = value;
                 }
                 File.Delete(Path.Combine(dir, PauseFile));
                 var run = new Launched(name, container, nodes);

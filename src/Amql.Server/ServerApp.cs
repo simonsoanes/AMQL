@@ -78,6 +78,11 @@ public sealed record ServerSettings(string? ApiKey = null, int DefaultMaxTokens 
     /// <c>/amql/training</c>. Null: those routes answer 501.</summary>
     public string? TrainRuns { get; init; }
 
+    /// <summary>The judge (and generator) servers a persona run may reach (<c>--judge-hosts</c>: exact host names,
+    /// addresses and CIDR ranges, comma-separated); null: the server itself (<see cref="Amql.Persona.JudgeHosts.Default"/>).
+    /// Link-local addresses never; loopback and private ones only when their range is listed.</summary>
+    public string? JudgeHosts { get; init; }
+
     /// <summary>The other servers' base URLs now (<c>--peers</c>, <c>AMQL_PEERS</c>, <c>"peers"</c> at the top of
     /// <c>--config</c>, or the list saved through <c>PUT /amql/peers</c>): an adapter change is repeated on every peer
     /// model of the same container, and they are the default <c>nodes</c> of <c>POST /amql/update</c>. Empty (the

@@ -107,10 +107,13 @@ public sealed class TrainingHistory
     /// </summary>
     public SettingsHistory<TrainingSnapshot>.Entry? Step(TrainingSettings settings, bool autoName, bool later)
     {
-        int from = Entries.Index;
+        int from = Entries.Index, count = Entries.Count;
         if (RecordEdited(settings, autoName) && from >= 0)
         {
-            Entries.MoveTo(from);
+            // Recording past the capacity drops the oldest entries: the one edited from moves down by as many (and
+            // when it was dropped itself, the oldest kept stands in for it).
+            from -= count + 1 - Entries.Count;
+            Entries.MoveTo(Math.Max(from, 0));
             return later ? Entries.Later() : Entries.Current;
         }
         return later ? Entries.Later() : Entries.Earlier();
