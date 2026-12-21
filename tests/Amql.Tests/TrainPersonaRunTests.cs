@@ -86,6 +86,7 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
             if (persona() is { } changed && state.Options.Persona is not null)
             {
                 state.Options.Persona.Lambda = changed.Lambda;
+                state.Options.Persona.HoldMax = changed.HoldMax;
             }
         }
         else
@@ -273,6 +274,33 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
         Assert.True(free > NeutralSlack, $"without neutral anchors, neutral good drifts: {free:F3}");
         Assert.InRange(held, -NeutralSlack, NeutralSlack);
         Assert.True(held < free);
+    }
+
+    /// <summary>The controller at its limit: with a large gain and a small --persona-hold-max, β reaches the limit and
+    /// later updates that push further out idle ("clamped"); a resume with a lower limit brings β inside it at once.</summary>
+    [Fact]
+    public void Beta_Stays_Within_The_Hold_Limit_Also_When_A_Resume_Lowers_It()
+    {
+        using var dir = new TempDir();
+        string container = TrainModelTests.WriteHybrid(dir.Path);
+        string run = Path.Combine(dir.Path, "run");
+        var chat = TrainModelTests.Sequences().Select(s => s with { Chat = true }).ToList();
+        PersonaOptions O(double max)
+        {
+            var o = Options(measureEvery: 1);
+            o.HoldGain = 50;
+            o.HoldMax = max;
+            return o;
+        }
+        var first = RunTrainer(container, run, 8, 6, false, () => O(0.05), data: chat);
+        double beta = first.State.Persona!.Beta["good"];
+        output.WriteLine($"beta after 6 steps: {beta}");
+        Assert.Equal(0.05, Math.Abs(beta), 12);
+        var holds = first.Log.Where(l => l.Kind == "persona-hold").Select(l => l.Json).ToList();
+        Assert.Contains(holds, j => j.Contains("clamped at the hold", StringComparison.Ordinal));
+        var second = RunTrainer(container, run, 8, 99, true, () => O(0.02), data: chat);
+        Assert.Contains(second.Log, l => l.Kind == "persona-hold" && l.Json.Contains("clamped to --persona-hold-max", StringComparison.Ordinal));
+        Assert.True(Math.Abs(second.State.Persona!.Beta["good"]) <= 0.02 + 1e-15);
     }
 
     [Fact]

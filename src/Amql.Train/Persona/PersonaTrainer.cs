@@ -184,6 +184,14 @@ public sealed class PersonaTrainer : IDisposable
         foreach (var (t, i) in plan.Traits.Select((t, i) => (t, i)).Where(x => plan.Held[x.i]))
         {
             _state.Beta.TryAdd(t, 0);
+            // A resume may lower --persona-hold-max: β is brought inside the new limit (the controller would
+            // otherwise never move a β left above it, since it does not integrate past the limit).
+            double clamped = Math.Clamp(_state.Beta[t], -P.HoldMax, P.HoldMax);
+            if (clamped != _state.Beta[t])
+            {
+                _log("persona-hold", new { step = state.Step, trait = t, before = _state.Beta[t], after = clamped, note = "clamped to --persona-hold-max" });
+                _state.Beta[t] = clamped;
+            }
         }
 
         // The persona's shift, subtracted on the persona anchors' replies in mode counter.
