@@ -506,6 +506,9 @@ bytes a value) and has no f32 copy of it between operations:
 - *Across nodes (`--tp`)* each node holds its slices as codes (a slice of columns on blocks of 16) and
   steps its own; packed state is saved node by node, as each node holds it, so a resume needs the same
   plan (as every resume across nodes does). Packed NVFP4 expert stacks are not sliced across nodes.
+- *Read whole.* Only projections (`Linear`, `LinearSlice`, `MatMul`) decode codes. An NVFP4 weight read
+  any other way (an embedding gathered by rows, the head's chunked product, a convolution kernel, a
+  per-channel scale, any vector) is held widened and, if trained, trained in f32 as without the flag.
 - *Not covered:* Sven, SOAP-Muon and Rowan (AdamW only), `--teacher`, `--train-rows`, a starting
   `--patch` on a native weight, and packed experts stored in another scaled format (MXFP8 and the like,
   refused by name). Bias correction uses the run's step count for every unit, also for an expert that

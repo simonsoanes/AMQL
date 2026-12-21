@@ -121,6 +121,40 @@ public sealed class TrainNvfp4NativeTests : IDisposable
         }
     }
 
+    /// <summary>NVFP4 weights read whole by something other than a projection (here the embedding table and the head,
+    /// quantised too) are held widened under --nvfp4 native; the projections stay codes. The model then reads and learns
+    /// as the widened one does.</summary>
+    [Fact]
+    public void Nvfp4_Weights_Read_Whole_Are_Held_Widened()
+    {
+        string f32 = TrainModelTests.WriteHybrid(Path.Combine(_dir.Path, "f32-whole"));
+        string quantised = Path.Combine(_dir.Path, "nvfp4-whole");
+        QuantiseContainer.Transform(f32, quantised, new QuantiseOptions(Fp4Format.Nvfp4) { Rounding = Fp4Rounding.Nearest, Embedding = true });
+        using var c = Vindex3Container.Open(quantised);
+        using var store = c.CreateOperandStore();
+        var plan = Planner.Plan(c, "target", store);
+        var e = plan.Embedding!.Table;
+        Assert.Equal(Amql.Safetensors.Dtype.FP4, store.DtypeOf(e.ObjectId, e.TensorName));
+        var cpu = new CpuBackend(2);
+        using var widened = new TrainableModel(plan, store, cpu, new TrainSelection(), 16);
+        using var native = new TrainableModel(plan, store, cpu, new TrainSelection(), 16, nvfp4Native: Nvfp4NativeSettings.Default);
+        Assert.Null(native.Parameters.Find(e.ObjectId + "/" + e.TensorName)!.Native);
+        var head = plan.Output!.Projection;
+        Assert.Null(native.Parameters.Find(head.ObjectId + "/" + head.TensorName)!.Native);
+        Assert.NotEmpty(native.Parameters.Native);
+        var batch = Batch();
+        var lw = widened.Logits(batch);
+        var ln = native.Logits(batch);
+        for (int i = 0; i < lw.Length; i++)
+        {
+            Assert.True(Math.Abs(lw[i] - ln[i]) <= 1e-5 + 1e-5 * Math.Abs(lw[i]), $"logit {i}: widened {lw[i]}, native {ln[i]}");
+        }
+        widened.Parameters.ZeroGrads();
+        native.Parameters.ZeroGrads();
+        double a = widened.Step(batch, 1f / batch.TargetCount, true), b = native.Step(batch, 1f / batch.TargetCount, true);
+        Assert.True(Math.Abs(a - b) <= 1e-5 * Math.Abs(a), $"loss: widened {a}, native {b}");
+    }
+
     private static Tensor Upload(IBackend b, float[] values, int rows, int cols)
     {
         var t = b.Alloc(rows, cols);

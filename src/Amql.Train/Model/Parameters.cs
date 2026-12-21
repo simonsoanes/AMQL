@@ -184,7 +184,7 @@ public sealed partial class ParameterSet : IDisposable
         {
             return LoadSlice(operand, key, slice, rows, cols);
         }
-        if (NativeLayout(operand, (long)rows * cols) is { } layout)
+        if (NativeLayout(operand, key, rows, (long)rows * cols) is { } layout)
         {
             return LoadNative(operand, key, layout, rows, cols, slice: null);
         }
@@ -256,7 +256,7 @@ public sealed partial class ParameterSet : IDisposable
     private Var LoadSlice(OperandRef operand, string key, TensorSlice slice, int rows, int cols)
     {
         var shape = _store.ShapeOf(operand.ObjectId, operand.TensorName);
-        if (shape.Length == 2 && NativeLayout(operand, shape[0] * shape[1]) is { } layout)
+        if (shape.Length == 2 && NativeLayout(operand, key, (int)shape[0], shape[0] * shape[1]) is { } layout)
         {
             return LoadNative(operand, key, layout, rows, cols, slice);
         }
@@ -385,9 +385,31 @@ public sealed partial class ParameterSet : IDisposable
 
     /// <summary>The layout of a weight that native NVFP4 training holds as codes: stored NVFP4 (not MXFP4) of
     /// <paramref name="elements"/> values. Null when the run is not native or the weight is another form.</summary>
-    private RawFp4Layout? NativeLayout(OperandRef operand, long elements) =>
-        _native is not null && _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is { Mxfp4: false } layout &&
+    private RawFp4Layout? NativeLayout(OperandRef operand, string key, int rows, long elements) =>
+        _native is not null && rows > 1 && !_widened.Contains(key) &&
+        _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is { Mxfp4: false } layout &&
         (long)layout.Rows * layout.Cols == elements ? layout : null;
+
+    private readonly HashSet<string> _widened = new();
+
+    /// <summary>
+    /// The weight as <see cref="Get"/> gives it, but never held as NVFP4 codes: for a weight read whole by something other
+    /// than a projection (an embedding gathered by rows, the head's chunked product, a convolution kernel, a per-channel
+    /// scale), which reads <see cref="Var.Value"/> itself. Under <c>--nvfp4 native</c> such a weight is widened (and
+    /// trained, if it is, in f32). A vector (one row) is never held as codes either. The first read decides: a weight
+    /// already held as codes is refused here by name.
+    /// </summary>
+    public Var GetWidened(OperandRef operand, int rows, int cols)
+    {
+        string key = operand.ObjectId + "/" + operand.TensorName;
+        if (_byKey.TryGetValue(key, out var held) && held.Native is not null)
+        {
+            throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native) but is also read whole, not by a " +
+                                            "projection: only Linear, LinearSlice and MatMul decode codes");
+        }
+        _widened.Add(key);
+        return Get(operand, rows, cols);
+    }
 
     /// <summary>
     /// A weight stored as NVFP4, held as its codes (one unit), trained or frozen: never widened. A slice (tensor

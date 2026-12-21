@@ -150,7 +150,7 @@ public sealed partial class TrainableModel
         if (r.ExpertScale is { } es)
         {
             var which = tape.Own(_b.Indices(chosen));
-            weights = Ops.Mul(tape, weights, Ops.Reshape(tape, Ops.Rows(tape, W(es, experts, 1), which), n, topK));
+            weights = Ops.Mul(tape, weights, Ops.Reshape(tape, Ops.Rows(tape, Wd(es, experts, 1), which), n, topK));
         }
         var perSlot = Ops.Reshape(tape, weights, n * topK, 1);
 
@@ -255,7 +255,7 @@ public sealed partial class TrainableModel
         int d = r.HiddenSize, width = r.ExpertIntermediateSize;
         W(r.Router, r.NumExperts, d);
         Wo(r.SelectionBias, 1, r.NumExperts);
-        Wo(r.ExpertScale, r.NumExperts, 1);
+        Wdo(r.ExpertScale, r.NumExperts, 1);
         Wo(r.RouterScale, 1, d);
         Wo(r.SharedExpertGate, 1, d);
         if (r.Packed is { } packed)

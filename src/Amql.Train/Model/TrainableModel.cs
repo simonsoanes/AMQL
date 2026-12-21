@@ -121,6 +121,12 @@ public sealed partial class TrainableModel : IDisposable
     private Var W(OperandRef r, int rows, int cols) => Parameters.Get(r, rows, cols);
     private Var? Wo(OperandRef? r, int rows, int cols) => r is null ? null : Parameters.Get(r, rows, cols);
 
+    /// <summary>A weight read whole by something other than a projection (an embedding, the head, a convolution kernel):
+    /// never held as NVFP4 codes (<see cref="ParameterSet.GetWidened"/>). Every read of it, its first touch included,
+    /// goes through here.</summary>
+    private Var Wd(OperandRef r, int rows, int cols) => Parameters.GetWidened(r, rows, cols);
+    private Var? Wdo(OperandRef? r, int rows, int cols) => r is null ? null : Parameters.GetWidened(r, rows, cols);
+
     /// <summary>Touches every weight once so they are all on the backend before the first step.</summary>
     private void LoadAll()
     {
@@ -128,7 +134,7 @@ public sealed partial class TrainableModel : IDisposable
         var e = p.Embedding!;
         // The unit each weight belongs to under streaming (TrainableModel.Stream.cs), by where it is first touched.
         Parameters.Scope = EmbedUnit;
-        W(e.Table, e.VocabSize, e.HiddenSize);
+        Wd(e.Table, e.VocabSize, e.HiddenSize);
         if (e.NormWeight is { } nw) W(nw, 1, e.HiddenSize);
         for (int l = 0; l < p.Layers.Count; l++)
         {
@@ -145,7 +151,7 @@ public sealed partial class TrainableModel : IDisposable
         if (p.FinalNorm is { } fn) NormWeights(fn);
         var o = p.Output!;
         Parameters.Scope = HeadUnit;
-        W(o.Projection, o.StoredRows, o.HiddenSize);
+        Wd(o.Projection, o.StoredRows, o.HiddenSize);
         // Tables read by rows and the head keep f32 moments under a compact --optimizer-state (Parameter.FullMoments).
         Parameters.KeepFullMoments(e.Table);
         Parameters.KeepFullMoments(o.Projection);
@@ -180,7 +186,7 @@ public sealed partial class TrainableModel : IDisposable
             W(la.InProjZ, la.ValueDim, la.HiddenSize);
             W(la.InProjB, la.NumVHeads, la.HiddenSize);
             W(la.InProjA, la.NumVHeads, la.HiddenSize);
-            W(la.Conv1d, la.ConvDim, la.ConvKernel);
+            Wd(la.Conv1d, la.ConvDim, la.ConvKernel);
             W(la.ALog, 1, la.NumVHeads);
             W(la.DtBias, 1, la.NumVHeads);
             W(la.NormWeight, 1, la.HeadVDim);
@@ -189,8 +195,8 @@ public sealed partial class TrainableModel : IDisposable
         if (layer.Conv is { } c)
         {
             W(c.InProj, 3 * c.ConvDim, c.HiddenSize);
-            W(c.ConvWeight, c.ConvDim, c.KernelSize);
-            Wo(c.ConvBias, 1, c.ConvDim);
+            Wd(c.ConvWeight, c.ConvDim, c.KernelSize);
+            Wdo(c.ConvBias, 1, c.ConvDim);
             W(c.OutProj, c.HiddenSize, c.ConvDim);
         }
         if (layer.Ffn?.Dense is { } d)
@@ -296,7 +302,7 @@ public sealed partial class TrainableModel : IDisposable
         var e = p.Embedding!;
         // Streamed: the embedding resident for this (its gradient again once the backward pass has left layer 0).
         var embedScope = Stream?.OpenEmbedding();
-        var x = Ops.Rows(tape, W(e.Table, e.VocabSize, e.HiddenSize), ids);
+        var x = Ops.Rows(tape, Wd(e.Table, e.VocabSize, e.HiddenSize), ids);
         if (e.Norm is { } en)
         {
             var nw = Wo(e.NormWeight, 1, e.HiddenSize);
@@ -464,7 +470,7 @@ public sealed partial class TrainableModel : IDisposable
         var z = Ops.Linear(tape, h, W(op.InProjZ, op.ValueDim, op.HiddenSize));
         var bProj = Ops.Linear(tape, h, W(op.InProjB, op.NumVHeads, op.HiddenSize));
         var aProj = Ops.Linear(tape, h, W(op.InProjA, op.NumVHeads, op.HiddenSize));
-        var walked = Ops.CausalConv(tape, mixed, W(op.Conv1d, op.ConvDim, op.ConvKernel), null, batch, seq, op.ConvKernel, silu: true);
+        var walked = Ops.CausalConv(tape, mixed, Wd(op.Conv1d, op.ConvDim, op.ConvKernel), null, batch, seq, op.ConvKernel, silu: true);
         int ratio = op.NumVHeads / op.NumKHeads;
         var q = Ops.GatherCols(tape, walked, RepeatHeads(0, op.NumKHeads, op.HeadKDim, ratio));
         var k = Ops.GatherCols(tape, walked, RepeatHeads(op.KeyDim, op.NumKHeads, op.HeadKDim, ratio));
@@ -489,7 +495,7 @@ public sealed partial class TrainableModel : IDisposable
         var bGate = Ops.GatherCols(tape, bcx, Range(0, d));
         var cGate = Ops.GatherCols(tape, bcx, Range(d, d));
         var xs = Ops.GatherCols(tape, bcx, Range(2 * d, d));
-        var conv = Ops.CausalConv(tape, Ops.Mul(tape, bGate, xs), W(op.ConvWeight, d, op.KernelSize), Wo(op.ConvBias, 1, d),
+        var conv = Ops.CausalConv(tape, Ops.Mul(tape, bGate, xs), Wd(op.ConvWeight, d, op.KernelSize), Wdo(op.ConvBias, 1, d),
             batch, seq, op.KernelSize, silu: false);
         return Ops.Linear(tape, Ops.Mul(tape, cGate, conv), W(op.OutProj, op.HiddenSize, d));
     }
@@ -510,7 +516,7 @@ public sealed partial class TrainableModel : IDisposable
         using var micro = Stream?.OpenMicro(backward: false);
         var hidden = Hidden(tape, batch);
         var o = _plan.Output!;
-        var logits = Ops.Linear(tape, hidden, W(o.Projection, o.StoredRows, o.HiddenSize), outRows: o.VocabSize);
+        var logits = Ops.Linear(tape, hidden, Wd(o.Projection, o.StoredRows, o.HiddenSize), outRows: o.VocabSize);
         if (o.Multiplier is { } m)
         {
             logits = Ops.Scale(tape, logits, (float)m);
@@ -564,7 +570,7 @@ public sealed partial class TrainableModel : IDisposable
         var hidden = Hidden(tape, batch);
         using var pick = _b.Indices(rows.ToArray());
         var selected = Ops.Rows(tape, hidden, pick);
-        var head = W(o.Projection, o.StoredRows, o.HiddenSize);
+        var head = Wd(o.Projection, o.StoredRows, o.HiddenSize);
         var (loss, dSelected) = HeadLoss(selected.Value, head, o, targets.ToArray(), rowWeight, backward && (selected.RequiresGrad || head.RequiresGrad),
             advantages, sampled);
         Stream?.HeadDone(Parameters.Find(o.Projection.ObjectId + "/" + o.Projection.TensorName)!, loss);

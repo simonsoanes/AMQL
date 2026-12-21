@@ -311,7 +311,7 @@ public sealed partial class TrainableModel
         }
         if (!op.Dynamic)
         {
-            var conv = Ops.CausalConv(tape, x, W(op.Weight!, c, kernel), null, batch, seq, kernel, silu: false);
+            var conv = Ops.CausalConv(tape, x, Wd(op.Weight!, c, kernel), null, batch, seq, kernel, silu: false);
             return Ops.Scale(tape, Ops.Add(tape, conv, x), (float)(1.0 / Math.Sqrt(kernel + 1)));
         }
         var input = tapInput ?? throw new InvalidOperationException("a dynamic residual conv needs the input its taps are projected from");
@@ -380,7 +380,7 @@ public sealed partial class TrainableModel
         }
         else
         {
-            W(op.Weight!, op.Channels, op.Kernel);
+            Wd(op.Weight!, op.Channels, op.Kernel);
         }
     }
 }

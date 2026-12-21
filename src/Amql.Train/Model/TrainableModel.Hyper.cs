@@ -180,7 +180,7 @@ public sealed partial class TrainableModel
             Ops.GatherCols(tape, gate, Map($"div:{streams}:{hidden}", () => Enumerable.Range(0, width).Select(c => c / hidden).ToArray())));
         var convInput = GroupedNorm(tape, gated, op.NormConv, hidden, op.Eps, op.NormWeightOffset);
         int kernel = surface.ConvKernel;
-        var conv = Ops.Act(tape, ActKind.Silu, Ops.DilatedConv(tape, convInput, W(op.Conv, width, kernel), batch, seq, kernel, n));
+        var conv = Ops.Act(tape, ActKind.Silu, Ops.DilatedConv(tape, convInput, Wd(op.Conv, width, kernel), batch, seq, kernel, n));
         return Ops.Add(tape, gated, conv);
     }
 
@@ -366,7 +366,7 @@ public sealed partial class TrainableModel
                 W(ng.NormKey, 1, ng.Width);
                 W(ng.NormQuery, 1, ng.Width);
                 W(ng.NormConv, 1, ng.Width);
-                W(ng.Conv, ng.Width, ng.Surface.ConvKernel);
+                Wd(ng.Conv, ng.Width, ng.Surface.ConvKernel);
             }
         }
         Parameters.Scope = scope;
