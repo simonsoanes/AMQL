@@ -86,6 +86,20 @@ if ($Clean -and (Test-Path $ObjDir)) {
 New-Item -ItemType Directory -Force $ObjDir | Out-Null
 New-Item -ItemType Directory -Force (Split-Path $Output) | Out-Null
 
+# One build at a time per object folder: a second build in this checkout waits. Windows
+# drops the lock when this process ends, however it ends.
+$lockPath = Join-Path $ObjDir '.lock'
+$lock = $null; $waited = $false
+while (-not $lock) {
+    try { $lock = [System.IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [System.IO.IOException] {
+        if (-not $waited) { Write-Host "$tag another build is using ${ObjDir}: waiting"; $waited = $true }
+        Start-Sleep -Seconds 2
+    }
+}
+# Holding the lock, what a killed build left half-written can go.
+Get-ChildItem -LiteralPath $ObjDir -Filter '*.tmp.*' -File | Remove-Item -Force -ErrorAction SilentlyContinue
+
 # -- hashing --------------------------------------------------------------
 $sha = [System.Security.Cryptography.SHA256]::Create()
 function Get-Hex([byte[]] $bytes) { (($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join '') }
@@ -106,7 +120,9 @@ if ($LASTEXITCODE -ne 0 -or -not $compilerId) { Write-Host "$tag cannot run $Com
 $hostId = ''
 $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
 if ($cl) { $hostId = ((& $cl.Source 2>&1 | Out-String) -split "`n" | Select-Object -First 1).Trim() }
-$toolId = "$schema`n$compilerId`n$hostId"
+# Settings the compilers read from the environment change what they build: they go in the key.
+$envId = (@('NVCC_PREPEND_FLAGS', 'NVCC_APPEND_FLAGS', 'NVCC_CCBIN', 'CL', '_CL_') | ForEach-Object { "$_=$([Environment]::GetEnvironmentVariable($_))" }) -join ' '
+$toolId = "$schema`n$compilerId`n$hostId`n$envId"
 $ErrorActionPreference = 'Stop'
 
 # -- dependency files (make syntax: "obj : src \<newline> dep \ ...") ----
@@ -178,7 +194,11 @@ if ($CacheBackend -and $CacheArch -and $env:AMQL_CACHE -ne '0') {
         $isUrl = $src -match '^https?://'
         if ($src -match '^file://') { $src = ([uri]$src).LocalPath; $isUrl = $false }
         $dst = if ($null -ne $env:AMQL_CACHE_DEST) { $env:AMQL_CACHE_DEST } else { '\\hel-web1.nullify.net\Sites\static.nullify.net\AMQL' }
-        $remote = [pscustomobject]@{ Target = "win-$cpu-$CacheBackend$ver-$a".ToLowerInvariant(); Source = $src; IsUrl = $isUrl; Dest = $dst; Misses = 0 }
+        # Reachability is tested once: an unreachable share would otherwise stall every object.
+        $canFetch = $isUrl -or (Test-Path -LiteralPath $src)
+        $canSend = $dst -and $dst -ne 'none' -and (Test-Path -LiteralPath $dst)
+        if (-not $canFetch) { Write-Host "$tag object cache $src not reachable: not fetching" }
+        $remote = [pscustomobject]@{ Target = "win-$cpu-$CacheBackend$ver-$a".ToLowerInvariant(); Source = $src; IsUrl = $isUrl; Dest = $dst; CanFetch = $canFetch; CanSend = $canSend; Misses = 0 }
     }
 }
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -201,15 +221,16 @@ function Receive-Object([string] $src, [string] $key, [string] $obj) {
         [System.IO.Compression.ZipFile]::ExtractToDirectory("$tmp\o.zip", "$tmp\x")
         $name = [System.IO.Path]::GetFileName($obj)
         if (-not (Test-Path "$tmp\x\$name")) { return $false }
-        Copy-Item "$tmp\x\$name" $obj -Force
+        Copy-Item "$tmp\x\$name" "$obj.tmp.$PID" -Force
+        Move-Item "$obj.tmp.$PID" $obj -Force
         return $true
-    } catch { return $false }
+    } catch { Remove-Item "$obj.tmp.$PID" -ErrorAction SilentlyContinue; return $false }
     finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 }
 
 # Share one compiled object; never fails the build.
 function Send-Object([string] $src, [string] $key, [string] $obj) {
-    if (-not $remote -or -not $remote.Dest -or $remote.Dest -eq 'none' -or -not (Test-Path $remote.Dest)) { return }
+    if (-not $remote -or -not $remote.CanSend) { return }
     $dest = Join-Path $remote.Dest ((Get-RemoteRel $src $key) -replace '/', '\')
     if (Test-Path $dest) { return }
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("amql-obj-" + [guid]::NewGuid().ToString('n'))
@@ -219,15 +240,20 @@ function Send-Object([string] $src, [string] $key, [string] $obj) {
         try { [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $obj, [System.IO.Path]::GetFileName($obj), 'Optimal') }
         finally { $z.Dispose() }
         New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
-        Copy-Item "$tmp\o.zip" "$dest.partial" -Force
-        Move-Item "$dest.partial" $dest -Force
+        # (A name of its own per writer: two machines sharing one object never mix halves.)
+        $partial = "$dest.partial.$PID.$env:COMPUTERNAME"
+        Copy-Item "$tmp\o.zip" $partial -Force
+        Move-Item $partial $dest -Force
         Write-Host "$tag shared $src ($((Split-Path -Leaf $dest)))"
-    } catch { Write-Host "$tag sharing $src failed: $($_.Exception.Message)" }
+    } catch {
+        Remove-Item "$dest.partial.$PID.$env:COMPUTERNAME" -ErrorAction SilentlyContinue
+        Write-Host "$tag sharing $src failed: $($_.Exception.Message)"
+    }
     finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
 }
 
 # A clean build compiles everything: it never fetches (it still shares what it compiles).
-if ($remote -and $todo.Count -gt 0 -and -not $Clean) {
+if ($remote -and $remote.CanFetch -and $todo.Count -gt 0 -and -not $Clean) {
     $fetched = New-Object System.Collections.Generic.List[string]
     foreach ($src in $todo) {
         $name = [System.IO.Path]::GetFileNameWithoutExtension($src)
@@ -235,6 +261,7 @@ if ($remote -and $todo.Count -gt 0 -and -not $Clean) {
         # The key needs the file's dependencies: from its last compile, else from the preprocessor (-M).
         # (With a list from a last compile, an edit that added an #include just misses and compiles.)
         $depList = $null; $key = $null; $fresh = $false
+        Remove-Item $keyFile -ErrorAction SilentlyContinue   # the object may be replaced: no key until it is whole
         if (Test-Path $dep) { try { $depList = Read-Deps $dep } catch { $depList = $null } }
         if ($depList) {
             $key = Get-ObjectKey $src $depList
@@ -274,6 +301,32 @@ $queue = New-Object System.Collections.Generic.Queue[string]
 foreach ($s in $todo) { $queue.Enqueue($s) }
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
+# The compilers run in a job object that closes with this process: a build that is killed
+# (not only one stopped with Ctrl+C) takes its compilers with it.
+$killJob = [IntPtr]::Zero
+if ($todo.Count -gt 0) {
+    try {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class AmqlKillJob {
+    [StructLayout(LayoutKind.Sequential)] struct Basic { public long a, b; public uint Flags; public UIntPtr c, d; public IntPtr e; public UIntPtr f; public uint g, h; }
+    [StructLayout(LayoutKind.Sequential)] struct Io { public ulong a, b, c, d, e, f; }
+    [StructLayout(LayoutKind.Sequential)] struct Ext { public Basic B; public Io I; public UIntPtr p, q, r, s; }
+    [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr a, string n);
+    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr j, int c, ref Ext i, int n);
+    [DllImport("kernel32.dll")] public static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+    public static IntPtr Create() {
+        IntPtr j = CreateJobObject(IntPtr.Zero, null);
+        Ext e = new Ext(); e.B.Flags = 0x2000;   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        SetInformationJobObject(j, 9, ref e, Marshal.SizeOf(typeof(Ext)));
+        return j;
+    }
+}
+'@
+        $killJob = [AmqlKillJob]::Create()
+    } catch { $killJob = [IntPtr]::Zero }
+}
+
 function Complete-Job($job) {
     $job.Process.WaitForExit()
     $code = $job.Process.ExitCode
@@ -285,37 +338,60 @@ function Complete-Job($job) {
     $secs = [math]::Round(((Get-Date) - $job.Start).TotalSeconds)
     if ($code -ne 0) {
         Write-Host "$tag FAILED $($job.Src) (exit $code, ${secs}s)"
-        Remove-Item $job.Obj, $job.Dep, $job.Key -ErrorAction SilentlyContinue
+        Remove-Item $job.TmpObj, $job.TmpDep, $job.Obj, $job.Dep, $job.Key -ErrorAction SilentlyContinue
         $script:failed.Add($job.Src)
         return
     }
-    # Key over the dependencies this compile actually read.
+    Move-Item $job.TmpObj $job.Obj -Force
+    Move-Item $job.TmpDep $job.Dep -Force
+    # Key over the dependencies this compile actually read, unless one of them (or the
+    # source) changed while it ran - an edit or a pull: the object may be of the old text,
+    # so it gets no key (the next build compiles it again) and is not shared.
+    $deps = Read-Deps $job.Dep
+    $changed = @(@((Join-Path $here $job.Src)) + @($deps) | Where-Object {
+        (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-Item -LiteralPath $_).LastWriteTimeUtc -ge $job.StartUtc })
+    if ($changed.Count) {
+        Write-Host "$tag compiled $($job.Src) (${secs}s), but $(Split-Path -Leaf $changed[0]) changed meanwhile: not keyed, it compiles again next build"
+        return
+    }
     $script:fileHashes.Clear()
-    $key = Get-ObjectKey $job.Src (Read-Deps $job.Dep)
+    $key = Get-ObjectKey $job.Src $deps
     Set-Content -NoNewline -Encoding ascii $job.Key $key
     Set-Content -NoNewline -Encoding utf8 ([System.IO.Path]::ChangeExtension($job.Key, '.keytext')) $script:lastKeyText
     Write-Host "$tag compiled $($job.Src) (${secs}s)"
     if ($remote) { Send-Object $job.Src $key $job.Obj }
 }
 
+# Stopped with Ctrl+C, the compilers still running are stopped too (with their children).
+try {
 while ($queue.Count -gt 0 -or $running.Count -gt 0) {
     while ($queue.Count -gt 0 -and $running.Count -lt $Jobs -and $failed.Count -eq 0) {
         $src = $queue.Dequeue()
         $name = [System.IO.Path]::GetFileNameWithoutExtension($src)
         $obj = Join-Path $ObjDir "$name$ObjExt"; $dep = Join-Path $ObjDir "$name.d"; $keyFile = Join-Path $ObjDir "$name.key"
-        Remove-Item $obj, $dep, $keyFile -ErrorAction SilentlyContinue
-        $argv = @($cArgs) + @($uArgs) + @('-c', $src, '-o', $obj, '-MD', '-MF', $dep)
+        Remove-Item $keyFile -ErrorAction SilentlyContinue
+        # Output to temporary names, moved into place once whole.
+        $tmpObj = "$obj.tmp.$PID"; $tmpDep = "$dep.tmp.$PID"
+        $startUtc = [DateTime]::UtcNow
+        $argv = @($cArgs) + @($uArgs) + @('-c', $src, '-o', $tmpObj, '-MD', '-MF', $tmpDep)
         $outLog = Join-Path $ObjDir "$name.out.log"; $errLog = Join-Path $ObjDir "$name.err.log"
         $p = Start-Process -FilePath $Compiler -ArgumentList (($argv | ForEach-Object { ConvertTo-Arg $_ }) -join ' ') `
             -WorkingDirectory $here -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
         $null = $p.Handle   # keep the handle so ExitCode is readable after exit
-        $running += [pscustomobject]@{ Process = $p; Src = $src; Obj = $obj; Dep = $dep; Key = $keyFile; Out = $outLog; Err = $errLog; Start = Get-Date }
+        if ($killJob -ne [IntPtr]::Zero) { [void][AmqlKillJob]::AssignProcessToJobObject($killJob, $p.Handle) }
+        $running += [pscustomobject]@{ Process = $p; Src = $src; Obj = $obj; Dep = $dep; TmpObj = $tmpObj; TmpDep = $tmpDep; Key = $keyFile; Out = $outLog; Err = $errLog; Start = Get-Date; StartUtc = $startUtc }
     }
     if ($failed.Count -gt 0 -and $running.Count -eq 0) { break }
     $done = @($running | Where-Object { $_.Process.HasExited })
     if ($done.Count -eq 0) { Start-Sleep -Milliseconds 250; continue }
     foreach ($j in $done) { Complete-Job $j }
     $running = @($running | Where-Object { -not $_.Process.HasExited })
+}
+} finally {
+    foreach ($j in @($running | Where-Object { -not $_.Process.HasExited })) {
+        & taskkill.exe /T /F /PID $j.Process.Id 2>&1 | Out-Null
+        Remove-Item $j.TmpObj, $j.TmpDep -ErrorAction SilentlyContinue
+    }
 }
 if ($failed.Count -gt 0) {
     Write-Host "$tag compile FAILED: $($failed -join ' ')"
@@ -325,8 +401,11 @@ if ($todo.Count -gt 0) { Write-Host "$tag compiled $($todo.Count) files in $([ma
 
 # -- link -----------------------------------------------------------------
 $objs = @($srcList | ForEach-Object { Join-Path $ObjDir ([System.IO.Path]::GetFileNameWithoutExtension($_) + $ObjExt) })
+# An object compiled while its inputs changed has no key: link, but not as up to date.
+$keyFiles = @($srcList | ForEach-Object { Join-Path $ObjDir ([System.IO.Path]::GetFileNameWithoutExtension($_) + '.key') })
+$unkeyed = @($keyFiles | Where-Object { -not (Test-Path $_) }).Count -gt 0
 $linkKeyText = "$toolId`nlink:$($lArgs -join ' ')`nlibs:$($libList -join ' ')`nout:$Output`n" +
-    (($srcList | ForEach-Object { "$_ " + (Get-Content -Raw (Join-Path $ObjDir ([System.IO.Path]::GetFileNameWithoutExtension($_) + '.key'))).Trim() }) -join "`n")
+    ((0..($srcList.Count - 1) | ForEach-Object { "$($srcList[$_]) " + $(if (Test-Path $keyFiles[$_]) { (Get-Content -Raw $keyFiles[$_]).Trim() }) }) -join "`n")
 $linkKeyFile = Join-Path $ObjDir 'link.key'
 $outStamp = if (Test-Path $Output) { $i = Get-Item $Output; "$($i.Length) $($i.LastWriteTimeUtc.Ticks)" } else { '' }
 $linkKey = Get-TextHash $linkKeyText
@@ -342,6 +421,6 @@ $ErrorActionPreference = 'Continue'
 & $Compiler @argv
 if ($LASTEXITCODE -ne 0) { Write-Host "$tag link FAILED: $Compiler $linkLine"; exit 1 }
 $i = Get-Item $Output
-Set-Content -NoNewline -Encoding ascii $linkKeyFile "$linkKey $($i.Length) $($i.LastWriteTimeUtc.Ticks)"
+if (-not $unkeyed) { Set-Content -NoNewline -Encoding ascii $linkKeyFile "$linkKey $($i.Length) $($i.LastWriteTimeUtc.Ticks)" }
 Write-Host "$tag linked $([System.IO.Path]::GetFileName($Output)) ($([math]::Round($lsw.Elapsed.TotalSeconds))s)"
 exit 0
