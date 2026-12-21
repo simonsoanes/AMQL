@@ -95,12 +95,15 @@ public sealed class ClassifyPipeline
     private readonly ClassifyRunOptions _options;
     private readonly RuleEngine _engine;
     private readonly ClassifierClient _client;
+    private readonly OutputGate _gate;
+    private readonly bool _none;
     private readonly int _rowsPerItem;
     private readonly int _slotCount;
 
     private Deduper? _deduper;
     private volatile bool _pause;
     private volatile string? _fatal;
+    private volatile bool _enough;
     private long _inFlight;
     private long _peakInFlight;
 
@@ -119,11 +122,13 @@ public sealed class ClassifyPipeline
         {
             _engine = new RuleEngine(rules);
             _client = new ClassifierClient(http, rules.Classifier, apiKey);
+            _gate = new OutputGate(rules);
         }
         catch (Exception e) when (e is ClassifyRulesException or FormatException)
         {
             throw new ClassifyException(e.Message, e);
         }
+        _none = rules.Classifier.IsNone;
         _rowsPerItem = rules.Classifier.RowsPerRequest;
         _slotCount = Math.Max(1, rules.Classifier.Concurrency) * 4;
     }
@@ -267,15 +272,18 @@ public sealed class ClassifyPipeline
         CancellationToken ct = default)
     {
         var engine = new RuleEngine(rules);
+        var gate = new OutputGate(rules);
+        bool none = rules.Classifier.IsNone;
         var read = new List<(Row Row, RuleMatch? Match)>();
         using var deduper = rules.Dedupe is { } dedupe ? new Deduper(dedupe, null) : null;
         using (var reader = RowReader.Open(path, rules.Input.ToOptions()))
         {
             foreach (var row in reader)
             {
-                read.Add((row, deduper is not null && deduper.Check(row, 0) is { IsDuplicate: true } dup
+                var first = deduper is not null && deduper.Check(row, 0) is { IsDuplicate: true } dup
                     ? engine.Duplicate(row, dup, rules.Dedupe!.Output)
-                    : engine.Before(row)));
+                    : engine.Before(row);
+                read.Add((row, first ?? (none ? engine.DecideWithoutClassifier(row) : null)));
                 if (read.Count >= rows)
                 {
                     break;
@@ -285,17 +293,15 @@ public sealed class ClassifyPipeline
         var ask = read.Where(r => r.Match is null).Select(r => r.Row).ToList();
         var decisions = ask.Count == 0 ? [] : await client.DecideAsync(ask, ct).ConfigureAwait(false);
         var result = new List<RoutedRow>(read.Count);
+        var counts = new ClassifyCounts();   // the outputs' limits count the previewed rows
         int k = 0;
         foreach (var (row, match) in read)
         {
-            if (match is not null)
-            {
-                result.Add(new RoutedRow(0, row, null, match, engine.Trains(match.Output)));
-                continue;
-            }
-            var d = decisions[k++];
-            var m = engine.Decide(row, d);
-            result.Add(new RoutedRow(0, row, d, m, engine.Trains(m.Output)));
+            Decision? d = match is null ? decisions[k++] : null;
+            var m = gate.Apply(row, match ?? engine.Decide(row, d!), counts);
+            var routed = new RoutedRow(0, row, d, m, engine.Trains(m.Output));
+            counts.Add(routed);
+            result.Add(routed);
         }
         return result;
     }
@@ -407,6 +413,7 @@ public sealed class ClassifyPipeline
         manifest.Paused = false;
         manifest.Stopped = null;
         manifest.Finished = false;
+        manifest.EndedEarly = null;
         manifest.Dedupe = _rules.Dedupe?.Kind;
         _rules.Save(Path.Combine(_folder, ClassifyRuns.RulesFile));
         TryDelete(Path.Combine(_folder, ClassifyRuns.PauseFile));
@@ -490,7 +497,7 @@ public sealed class ClassifyPipeline
             }
         }
         var keep = manifest.Open.Select(o => Path.GetFullPath(Path.Combine(_folder, o.File + ".tmp"))).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var outputs = _rules.Outputs.Keys.Append(ClassifyRules.FailedOutput);
+        var outputs = _rules.OutputFolders().Append(ClassifyRules.FailedOutput);
         foreach (var output in outputs)
         {
             string dir = Path.Combine(_folder, output);
@@ -517,7 +524,9 @@ public sealed class ClassifyPipeline
             return w;
         }
         string format = output == ClassifyRules.FailedOutput ? "jsonl"
-            : _rules.Outputs.TryGetValue(output, out var spec) ? spec.Format : "jsonl";
+            : _rules.Outputs.TryGetValue(output, out var spec) ? spec.Format
+            : _rules.Outputs.FirstOrDefault(o => o.Value.HeldOut is not null && OutputSpec.HeldOutName(o.Key) == output).Value is { } parent ? parent.Format
+            : "jsonl";
         var m = state.Manifest;
         int next = m.Blocks.Concat(m.Open).Where(b => b.Output == output)
             .Select(b => PartNumber.Match(b.File) is { Success: true } x ? int.Parse(x.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) + 1 : 0)
@@ -535,6 +544,8 @@ public sealed class ClassifyPipeline
         var counts = m.Counts;
         var position = m.Position;
         bool resumed = _options.Resume && (counts.Read > 0 || position.Ordinal > 0 || position.Input > 0);
+        // A run paused just as its last output filled has nothing left to write: it finishes at once.
+        _enough = _gate.AllFull(counts);
         Log(state, Totals(state, new ClassifyLogEvent("start")
         {
             RulesHash = m.RulesHash,
@@ -582,10 +593,12 @@ public sealed class ClassifyPipeline
                             item = new Item(seq++, i);
                         }
                         item.Rows.Add(row);
-                        // Duplicates first, so a duplicate costs no request; then the before-rules.
-                        item.Matches.Add(_deduper is not null && _deduper.Check(row, i) is { IsDuplicate: true } dup
+                        // Duplicates first, so a duplicate costs no request; then the before-rules; with no classifier,
+                        // the rules too (on the columns), so no row of the item waits for a request.
+                        var first = _deduper is not null && _deduper.Check(row, i) is { IsDuplicate: true } dup
                             ? _engine.Duplicate(row, dup, _rules.Dedupe!.Output)
-                            : _engine.Before(row));
+                            : _engine.Before(row);
+                        item.Matches.Add(first ?? (_none ? _engine.DecideWithoutClassifier(row) : null));
                         long now = Interlocked.Increment(ref _inFlight);
                         long peak;
                         while (now > (peak = Interlocked.Read(ref _peakInFlight)) && Interlocked.CompareExchange(ref _peakInFlight, now, peak) != peak)
@@ -750,6 +763,15 @@ public sealed class ClassifyPipeline
             m.Stopped = reason;
             Checkpoint(state, closeFull: true, closeAll: false);
         }
+        else if (_enough)
+        {
+            end = ClassifyRunState.Finished;
+            reason = EndedEarlyReason;
+            m.Finished = true;
+            m.EndedEarly = EndedEarlyReason;
+            Checkpoint(state, closeFull: true, closeAll: true);
+            TryDelete(Path.Combine(_folder, ClassifyRuns.PauseFile));
+        }
         else if (_pause)
         {
             end = ClassifyRunState.Paused;
@@ -771,7 +793,8 @@ public sealed class ClassifyPipeline
             ClassifyRunState.Paused => "paused",
             _ => "stopped",
         };
-        Log(state, Totals(state, new ClassifyLogEvent(kind) { Reason = reason, Message = error }));
+        Log(state, Totals(state, new ClassifyLogEvent(kind) { Reason = reason, Message = error, EndedEarly = m.EndedEarly }));
+        WriteReport(m, end);
         return new ClassifyResult
         {
             State = end,
@@ -784,7 +807,23 @@ public sealed class ClassifyPipeline
         };
     }
 
-    private bool Stopping(CancellationToken token) => _pause || token.IsCancellationRequested;
+    private bool Stopping(CancellationToken token) => _pause || _enough || token.IsCancellationRequested;
+
+    /// <summary>Why a run finished before the end of its data.</summary>
+    public const string EndedEarlyReason = "every output reached its limit, so the rest of the data was not read";
+
+    /// <summary>Writes <c>report.json</c> for the session that ended; a report that cannot be written is not the
+    /// run's failure (<c>classify report</c> makes it again from the manifest).</summary>
+    private void WriteReport(ClassifyManifest m, ClassifyRunState end)
+    {
+        try
+        {
+            ClassifyReport.Build(_folder, m, _rules, end).Save();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 
     private void Fatal(string message, CancellationTokenSource run)
     {
@@ -869,9 +908,16 @@ public sealed class ClassifyPipeline
             var row = item.Rows[i];
             var decision = item.Decisions.Length > i ? item.Decisions[i] : null;
             var match = item.Matches[i] ?? _engine.Decide(row, decision ?? Decision.Fail("no decision was made"));
+            // The output's sample, limit and held-out split; a held-out row goes to the twin and does not train.
+            match = _gate.Apply(row, match, m.Counts);
             var routed = new RoutedRow(item.Input, row, decision, match, _engine.Trains(match.Output));
             bool full = match.Output is { } output && Writer(state, output).Write(match.Record);
             m.Counts.Add(routed);
+            m.Lengths.Add(routed);
+            if (match.Output is not null && match.Stage != RuleStage.Failed && _gate.AllFull(m.Counts))
+            {
+                _enough = true;     // the reader stops; rows already read are routed (over the limits) and the run finishes
+            }
             m.Position = new ManifestPosition(item.Input, row.Ordinal + 1, row.Offset, m.Counts.Read);
             Interlocked.Decrement(ref _inFlight);
             _options.Routed?.Invoke(routed);
@@ -952,6 +998,8 @@ public sealed class ClassifyPipeline
             Failed = c.Failed,
             ExactDuplicates = _rules.Dedupe is null ? null : c.ExactDuplicates,
             FuzzyDuplicates = _rules.Dedupe is null ? null : c.FuzzyDuplicates,
+            Unsampled = _gate.Active ? new Dictionary<string, long>(c.Unsampled) : null,
+            OverLimit = _gate.Active ? new Dictionary<string, long>(c.OverLimit) : null,
             Outputs = new Dictionary<string, long>(c.Outputs),
             Labels = new Dictionary<string, long>(c.Labels),
             RowsPerSecond = state.RowsPerSecond,

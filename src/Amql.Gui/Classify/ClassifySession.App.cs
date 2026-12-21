@@ -150,11 +150,12 @@ public static class ClassifyTools
         }
     }
 
-    /// <summary>Puts an output's blocks into the Train page's data files (replacing them) and saves the settings. The
-    /// Train page's classification during training is left as it was: the blocks are ordinary JSONL.</summary>
-    public static void TrainOn(IReadOnlyList<string> files)
+    /// <summary>Puts an output's blocks into the Train page's data files (replacing them), and its held-out block, when
+    /// given, into the held-out file, and saves the settings. The Train page's classification during training is left
+    /// as it was: the blocks are ordinary JSONL.</summary>
+    public static void TrainOn(IReadOnlyList<string> files, string? heldOut = null)
     {
-        ClassifyTrainOn.Into(AppSettings.Current.Training.Form, files);
+        ClassifyTrainOn.Into(AppSettings.Current.Training.Form, files, heldOut);
         AppSettings.Current.Save();
     }
 

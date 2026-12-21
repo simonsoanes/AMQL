@@ -30,6 +30,16 @@ public sealed record ClassifyLogEvent(string Kind)
     public long? ExactDuplicates { get; init; }
 
     public long? FuzzyDuplicates { get; init; }
+
+    /// <summary>Per output, rows its sample did not keep / rows over its limit; null when no output has a sample, a
+    /// limit or a held-out split.</summary>
+    public IReadOnlyDictionary<string, long>? Unsampled { get; init; }
+
+    public IReadOnlyDictionary<string, long>? OverLimit { get; init; }
+
+    /// <summary>On <c>finished</c>: why the run ended before the end of its data (every output reached its limit).</summary>
+    public string? EndedEarly { get; init; }
+
     public IReadOnlyDictionary<string, long>? Outputs { get; init; }
     public IReadOnlyDictionary<string, long>? Labels { get; init; }
     public double? RowsPerSecond { get; init; }
@@ -99,6 +109,9 @@ public sealed record ClassifyLogEvent(string Kind)
         Put("fuzzyDuplicates", FuzzyDuplicates);
         Put("outputs", Map(Outputs));
         Put("labels", Map(Labels));
+        Put("unsampled", Map(Unsampled));
+        Put("overLimit", Map(OverLimit));
+        Put("endedEarly", EndedEarly);
         Put("rowsPerSecond", RowsPerSecond is { } r ? Math.Round(r, 2) : null);
         Put("bytesRead", BytesRead);
         Put("bytesTotal", BytesTotal);
@@ -143,6 +156,9 @@ public static class ClassifyLog
                 FuzzyDuplicates = Long(o, "fuzzyDuplicates"),
                 Outputs = Map(o, "outputs"),
                 Labels = Map(o, "labels"),
+                Unsampled = Map(o, "unsampled"),
+                OverLimit = Map(o, "overLimit"),
+                EndedEarly = Text(o, "endedEarly"),
                 RowsPerSecond = Number(o, "rowsPerSecond"),
                 BytesRead = Long(o, "bytesRead"),
                 BytesTotal = Long(o, "bytesTotal"),
@@ -291,6 +307,15 @@ public sealed class ClassifyProgress
 
     public IReadOnlyDictionary<string, long> Outputs { get; private set; } = new Dictionary<string, long>();
     public IReadOnlyDictionary<string, long> Labels { get; private set; } = new Dictionary<string, long>();
+
+    /// <summary>Per output, rows its sample did not keep and rows over its limit (empty when no output has either).</summary>
+    public IReadOnlyDictionary<string, long> Unsampled { get; private set; } = new Dictionary<string, long>();
+
+    public IReadOnlyDictionary<string, long> OverLimit { get; private set; } = new Dictionary<string, long>();
+
+    /// <summary>Why the run finished before the end of its data, when it did.</summary>
+    public string? EndedEarly { get; private set; }
+
     public double? RowsPerSecond { get; private set; }
     public long BytesRead { get; private set; }
     public long BytesTotal { get; private set; }
@@ -355,6 +380,7 @@ public sealed class ClassifyProgress
                 Totals(e);
                 End = ClassifyEnd.Finished;
                 EndReason = e.Reason;
+                EndedEarly = e.EndedEarly;
                 break;
             case "stopped":
                 Totals(e);
@@ -392,6 +418,8 @@ public sealed class ClassifyProgress
         Dedupe |= e.ExactDuplicates is not null || e.FuzzyDuplicates is not null;
         Outputs = e.Outputs ?? Outputs;
         Labels = e.Labels ?? Labels;
+        Unsampled = e.Unsampled ?? Unsampled;
+        OverLimit = e.OverLimit ?? OverLimit;
         RowsPerSecond = e.RowsPerSecond ?? RowsPerSecond;
         BytesRead = e.BytesRead ?? BytesRead;
         BytesTotal = e.BytesTotal ?? BytesTotal;
@@ -438,6 +466,12 @@ public sealed class ClassifyRunInfo
 
     /// <summary>Why it stopped, when it did.</summary>
     public string? Reason { get; init; }
+
+    /// <summary>Why it finished before the end of its data (every output reached its limit), when it did.</summary>
+    public string? EndedEarly { get; init; }
+
+    /// <summary>Whether the run's rules hold rows of an output out into a twin that has closed blocks.</summary>
+    public bool HasHeldOut(string output) => Blocks.Any(b => b.Output == OutputSpec.HeldOutName(output));
 
     /// <summary>The closed blocks of one output, as full paths (for "Train on this").</summary>
     public IEnumerable<string> BlockPaths(string output) =>
@@ -505,6 +539,7 @@ public static class ClassifyRuns
             Seconds = manifest.Seconds,
             Dedupe = manifest.Dedupe,
             Reason = manifest.Stopped,
+            EndedEarly = manifest.EndedEarly,
         };
     }
 

@@ -325,6 +325,8 @@
                         <TextBlock Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                    Text="The data files are then plain data (CSV, TSV, JSON lines or JSON, of any size). A model a server already serves, a classifier or a decision model, judges each row; a rules file turns its decision into where the row goes, such as refusal examples, good answers or nothing, and how it is written. The rows of outputs marked to train are what the model learns from, as they arrive; every output is also written to the run's folder, so the sorted data is kept. Off trains on your examples as usual."/>
                         <StackPanel x:Name="ClassifyPanel" Visibility="Collapsed">
+                            <!-- Rules whose classifier kind is none ask no model: the server and model are hidden then. -->
+                            <StackPanel x:Name="ClassifyServerPanel">
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Server" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <ComboBox x:Name="ClassifyServerBox" SelectionChanged="OnClassifyServerChanged" MinWidth="320" HorizontalAlignment="Left"
@@ -345,6 +347,7 @@
                             </DockPanel>
                             <TextBlock x:Name="ClassifyModelInfo" Style="{StaticResource HelpText}" Margin="200,0,0,8"
                                        Text="The models on the server that can classify or decide."/>
+                            </StackPanel>
                             <DockPanel Margin="0,2">
                                 <TextBlock Text="Rules file" Style="{StaticResource FieldLabel}" Width="188"/>
                                 <Button DockPanel.Dock="Right" Click="OnClassifySaveRulesAs" Margin="6,0,0,0" Content="Save as…"

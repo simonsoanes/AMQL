@@ -34,6 +34,30 @@ public sealed record RuleMatch(RuleStage Stage, int RuleIndex, string RuleName, 
 {
     /// <summary>For <see cref="RuleStage.Duplicate"/>: which earlier row this one repeats, and how.</summary>
     public DedupeResult? Duplicate { get; init; }
+
+    /// <summary>What the output's sample, limit and held-out split made of a row the rules sent to an output
+    /// (<see cref="OutputGate"/>); <see cref="OutputFate.Written"/> for every other row.</summary>
+    public OutputFate Fate { get; init; }
+
+    /// <summary>The output the rules chose, when <see cref="Fate"/> sent the row elsewhere (its held-out twin) or
+    /// nowhere (not sampled, over the limit); null otherwise.</summary>
+    public string? Intended { get; init; }
+}
+
+/// <summary>What an output's own settings did with a row the rules sent to it.</summary>
+public enum OutputFate
+{
+    /// <summary>Written where the rules sent it (also every row no output setting touched).</summary>
+    Written,
+
+    /// <summary>Written to the output's held-out twin (<see cref="OutputSpec.HeldOut"/>).</summary>
+    HeldOut,
+
+    /// <summary>Dropped: not among the share the output keeps (<see cref="OutputSpec.Sample"/>).</summary>
+    Unsampled,
+
+    /// <summary>Dropped: the output already holds its limit (<see cref="OutputSpec.Limit"/>).</summary>
+    OverLimit,
 }
 
 /// <summary>A row after the rules: where it was read, its decision (null when a before-rule decided it or it could not
@@ -102,6 +126,78 @@ public sealed class RuleEngine
     public static string ColumnName(string field) =>
         field.StartsWith("column:", StringComparison.Ordinal) ? field["column:".Length..] : field;
 
+    /// <summary>The prefixes of the fields that count a column's characters, words or lines.</summary>
+    public static readonly IReadOnlyList<string> Measures = ["chars", "words", "lines"];
+
+    /// <summary>For <c>chars:x</c>, <c>words:x</c> and <c>lines:x</c>: what is counted and in which column; else null.</summary>
+    public static (string Kind, string Column)? MeasureOf(string field)
+    {
+        foreach (var kind in Measures)
+        {
+            if (field.Length > kind.Length && field[kind.Length] == ':' && field.StartsWith(kind, StringComparison.Ordinal))
+            {
+                return (kind, ColumnName(field[(kind.Length + 1)..].Trim()));
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The column a field reads, whether it is the column's value or a count of it.</summary>
+    public static string ColumnOf(string field) => MeasureOf(field)?.Column ?? ColumnName(field);
+
+    /// <summary>
+    /// A count of a value: <c>chars</c> its characters (Unicode scalar values, so an emoji is one), <c>words</c> its
+    /// runs of characters between white space, <c>lines</c> its lines (a line break ends a line; a last line without
+    /// one counts; CR LF is one break). A missing or empty value is 0 of each.
+    /// </summary>
+    public static long Measure(string kind, string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return 0;
+        }
+        switch (kind)
+        {
+            case "chars":
+            {
+                long n = 0;
+                foreach (var _ in value.EnumerateRunes())
+                {
+                    n++;
+                }
+                return n;
+            }
+            case "words":
+            {
+                long n = 0;
+                bool inWord = false;
+                foreach (char ch in value)
+                {
+                    bool space = char.IsWhiteSpace(ch);
+                    if (!space && !inWord)
+                    {
+                        n++;
+                    }
+                    inWord = !space;
+                }
+                return n;
+            }
+            default:
+            {
+                long n = 0;
+                for (int i = 0; i < value.Length; i++)
+                {
+                    if (value[i] == '\n' || (value[i] == '\r' && (i + 1 >= value.Length || value[i + 1] != '\n')))
+                    {
+                        n++;
+                    }
+                }
+                char last = value[^1];
+                return last is '\n' or '\r' ? n : n + 1;
+            }
+        }
+    }
+
     /// <summary>Whether an output is marked for training.</summary>
     public bool Trains(string? output) => output is not null && _outputs.TryGetValue(output, out var o) && o.Spec.Train;
 
@@ -121,6 +217,22 @@ public sealed class RuleEngine
             }
         }
         return null;
+    }
+
+    /// <summary>For rules that ask no classifier (<c>kind: none</c>): the rule that matches the row's columns (or
+    /// otherwise), and what is written for it. Decision fields are empty; <c>label</c> and <c>confidence</c> in a record
+    /// of every column are the input's own, if it has them.</summary>
+    public RuleMatch DecideWithoutClassifier(Row row)
+    {
+        for (int i = 0; i < _main.Count; i++)
+        {
+            var rule = _main[i];
+            if (rule.Matches(row, null, null))
+            {
+                return Apply(RuleStage.Rules, i, rule.Name, rule.Outcome, row, null);
+            }
+        }
+        return Apply(RuleStage.Otherwise, -1, "otherwise", _otherwise, row, null);
     }
 
     /// <summary>The rule that matches the decided row (or otherwise), and what is written for it. A failed decision
@@ -238,6 +350,12 @@ public sealed class RuleEngine
         {
             return decision?.Field(field);
         }
+        if (MeasureOf(field) is { } measure)
+        {
+            // The counted field as written (column:label stays the column, not the decision's label).
+            string inner = field[(measure.Kind.Length + 1)..].Trim();
+            return Measure(measure.Kind, Value(inner, row, decision, set)).ToString(CultureInfo.InvariantCulture);
+        }
         string column = ColumnName(field);
         if (set is not null && !field.StartsWith("column:", StringComparison.Ordinal) && set.TryGetValue(column, out var v))
         {
@@ -328,8 +446,9 @@ public sealed class RuleEngine
             }
             case "contains":
                 return (r, d, s) => get(r, d, s) is { } v && text is not null && v.Contains(text, StringComparison.OrdinalIgnoreCase);
-            case "matches":
+            case "matches" or "not-matches":
             {
+                bool want = c.Op == "matches";
                 Regex regex;
                 try
                 {
@@ -343,11 +462,12 @@ public sealed class RuleEngine
                 {
                     try
                     {
-                        return get(r, d, s) is { } v && regex.IsMatch(v);
+                        // A missing value matches nothing, so it is "not-matches".
+                        return (get(r, d, s) is { } v && regex.IsMatch(v)) == want;
                     }
                     catch (RegexMatchTimeoutException)
                     {
-                        return false;
+                        return false;   // undecided: neither matches nor not-matches holds
                     }
                 };
             }

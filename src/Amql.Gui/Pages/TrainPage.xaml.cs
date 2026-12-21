@@ -891,6 +891,7 @@ public partial class TrainPage : UserControl
     private void UpdateRulesSummary()
     {
         string path = ClassifyRulesBox.Text.Trim();
+        ClassifyServerPanel.Visibility = Visibility.Visible;
         if (path.Length == 0)
         {
             ClassifyRulesSummary.Text = "No rules file yet: New writes one for the data files in the rules editor, Open… takes one made on the Classify page.";
@@ -902,6 +903,8 @@ public partial class TrainPage : UserControl
             return;
         }
         ClassifyRulesSummary.Text = LoadRules(path, out var rules, out string? error) ? TrainingData.DescribeRules(rules!) : error;
+        // Rules that ask no classifier need no server or model.
+        ClassifyServerPanel.Visibility = rules?.Classifier.IsNone == true ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private static bool LoadRules(string path, out ClassifyRules? rules, out string? error)

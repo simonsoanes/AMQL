@@ -145,6 +145,9 @@ public sealed partial class ClassifyRules
                     Format = Str(spec, "format", where + ".format") ?? "jsonl",
                     Record = Map(spec, "record", where + ".record"),
                     Train = Bool(spec, "train", where + ".train") ?? false,
+                    Sample = Double(spec, "sample", where + ".sample"),
+                    Limit = Long(spec, "limit", where + ".limit"),
+                    HeldOut = ReadHeldOut(spec, where + ".heldOut"),
                 };
             }
         }
@@ -226,6 +229,37 @@ public sealed partial class ClassifyRules
         return group;
     }
 
+    private static HeldOutSpec? ReadHeldOut(JsonObject spec, string where)
+    {
+        if (Obj(spec, "heldOut", where) is not { } h)
+        {
+            return null;
+        }
+        return new HeldOutSpec
+        {
+            Share = Double(h, "share", where + ".share") ?? 0.02,
+            By = h["by"] switch
+            {
+                null => new List<string>(),
+                JsonValue v when v.TryGetValue(out string? one) => [one],
+                _ => Strings(h, "by", where + ".by") ?? new List<string>(),
+            },
+        };
+    }
+
+    /// <summary>The folders a run writes rows to: each output, and after it its held-out twin when it has one.</summary>
+    public IEnumerable<string> OutputFolders()
+    {
+        foreach (var (name, spec) in Outputs)
+        {
+            yield return name;
+            if (spec.HeldOut is not null)
+            {
+                yield return OutputSpec.HeldOutName(name);
+            }
+        }
+    }
+
     private static RuleOutcome Outcome(JsonObject o, string where) => new()
     {
         Output = Str(o, "output", where + ".output"),
@@ -300,12 +334,30 @@ public sealed partial class ClassifyRules
         var o = new JsonObject();
         foreach (var (name, spec) in Outputs)
         {
-            o[name] = new JsonObject
+            var x = new JsonObject
             {
                 ["format"] = spec.Format,
                 ["record"] = MapJson(spec.Record),
                 ["train"] = spec.Train,
             };
+            // Written only when set, so rules without them keep their text and their hash.
+            if (spec.Sample is { } sample)
+            {
+                x["sample"] = sample;
+            }
+            if (spec.Limit is { } limit)
+            {
+                x["limit"] = limit;
+            }
+            if (spec.HeldOut is { } held)
+            {
+                x["heldOut"] = new JsonObject
+                {
+                    ["share"] = held.Share,
+                    ["by"] = new JsonArray(held.By.Select(b => (JsonNode?)b).ToArray()),
+                };
+            }
+            o[name] = x;
         }
         return o;
     }
@@ -381,7 +433,9 @@ public sealed partial class ClassifyRules
     /// <c>dedupe.memoryMegabytes</c> (which rows are duplicates does not depend on it: a smaller budget only moves
     /// tables to files). The rest of <c>dedupe</c> is in it: switching deduplication on or off, or changing what it
     /// compares, changes which rows are written, so a resume is refused (rules without <c>dedupe</c> hash as they did
-    /// before it existed). A resume is refused when the hash changed.
+    /// before it existed). An output's <c>sample</c>, <c>limit</c> and <c>heldOut</c> are in it too (they decide which
+    /// rows are written where) and are left out of the JSON when not set, so rules without them hash as before. A
+    /// resume is refused when the hash changed.
     /// </summary>
     public string Hash()
     {
@@ -505,7 +559,8 @@ public sealed class InputSpec
 /// <summary>Which server and model judge the rows, and what each request carries (<c>classifier</c>).</summary>
 public sealed class ClassifierSpec
 {
-    /// <summary><c>classify</c> (<c>POST /v1/classify</c>) or <c>decisions</c> (<c>POST /v1/decisions</c>).</summary>
+    /// <summary><c>classify</c> (<c>POST /v1/classify</c>), <c>decisions</c> (<c>POST /v1/decisions</c>) or <c>none</c>
+    /// (no classifier: no server, no model, no request; the rules see columns only).</summary>
     public string Kind { get; set; } = "classify";
 
     /// <summary>The server's base URL, <c>http://host:port</c>.</summary>
@@ -547,8 +602,15 @@ public sealed class ClassifierSpec
 
     public bool IsDecisions => string.Equals(Kind, "decisions", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Rows a request for this kind: <see cref="Batch"/> for classify, 1 for decisions.</summary>
-    public int RowsPerRequest => IsDecisions ? 1 : Math.Max(1, Batch);
+    /// <summary>No classifier is asked: the run filters, dedupes and sorts on the columns alone.</summary>
+    public bool IsNone => string.Equals(Kind, "none", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Rows that travel together through a run: <see cref="Batch"/> for classify (one request), 1 for
+    /// decisions (one request a row), and for none (no request) <see cref="NoneRowsPerItem"/>.</summary>
+    public int RowsPerRequest => IsNone ? NoneRowsPerItem : IsDecisions ? 1 : Math.Max(1, Batch);
+
+    /// <summary>Rows that travel together through a run that asks no classifier.</summary>
+    public const int NoneRowsPerItem = 256;
 
     /// <summary>The question whose answer is the label: <see cref="Answer"/>, or the only question.</summary>
     public string? AnswerQuestion => !string.IsNullOrWhiteSpace(Answer) ? Answer
@@ -576,13 +638,14 @@ public sealed class ConditionGroup
 
 /// <summary>
 /// One test: <see cref="Field"/> is <c>label</c>, <c>confidence</c>, <c>score:&lt;label&gt;</c>,
-/// <c>answer:&lt;question&gt;</c>, <c>column:&lt;name&gt;</c> or a column name; <see cref="Op"/> is one of
+/// <c>answer:&lt;question&gt;</c>, <c>column:&lt;name&gt;</c>, a column name, or a count of a column's characters,
+/// words or lines (<c>chars:&lt;name&gt;</c>, <c>words:&lt;name&gt;</c>, <c>lines:&lt;name&gt;</c>); <see cref="Op"/> is one of
 /// <see cref="Operators"/>; <see cref="Value"/> is text, a number, or for <c>in</c> a list.
 /// </summary>
 public sealed class Condition
 {
     public static readonly IReadOnlyList<string> Operators =
-        ["equals", "not-equals", "in", "contains", "matches", "empty", "not-empty", ">", ">=", "<", "<="];
+        ["equals", "not-equals", "in", "contains", "matches", "not-matches", "empty", "not-empty", ">", ">=", "<", "<="];
 
     public string Field { get; set; } = "";
     public string Op { get; set; } = "equals";
@@ -602,9 +665,41 @@ public sealed class RuleOutcome
 /// in-flight run learns from.</summary>
 public sealed class OutputSpec
 {
+    /// <summary>What is added to an output's name to name the folder of its held-out rows.</summary>
+    public const string HeldOutSuffix = "-heldout";
+
     public string Format { get; set; } = "jsonl";
     public OrderedDictionary<string, string>? Record { get; set; }
     public bool Train { get; set; }
+
+    /// <summary>The share of the rows the rules send here that is kept (more than 0, at most 1), chosen by a hash of
+    /// the row's key so the same rows are kept every time; null keeps every row. The rest are dropped and counted.</summary>
+    public double? Sample { get; set; }
+
+    /// <summary>The most rows this output (with its held-out twin) takes; later rows for it are dropped and counted
+    /// as over the limit. Null: no limit.</summary>
+    public long? Limit { get; set; }
+
+    /// <summary>A share of the rows held out into <c>&lt;name&gt;-heldout/</c>, by a hash of their key; null: none.</summary>
+    public HeldOutSpec? HeldOut { get; set; }
+
+    /// <summary>The folder of an output's held-out rows.</summary>
+    public static string HeldOutName(string output) => output + HeldOutSuffix;
+}
+
+/// <summary>
+/// Rows held out of an output into its twin, <c>&lt;output&gt;-heldout/</c> (same format and record): a row goes
+/// there when a hash of its key falls below <see cref="Share"/>. The key is the <see cref="By"/> columns after the
+/// dedupe normalisation (no <see cref="By"/>: the dedupe fields, or every column), so rows that share a key land on
+/// the same side whatever their order, in every run and every resume.
+/// </summary>
+public sealed class HeldOutSpec
+{
+    /// <summary>The share held out, more than 0 and less than 1.</summary>
+    public double Share { get; set; } = 0.02;
+
+    /// <summary>The columns whose values make the key; empty: the dedupe fields, or every column.</summary>
+    public List<string> By { get; set; } = new();
 }
 
 /// <summary>When a block is closed: at <see cref="Rows"/> rows or <see cref="Megabytes"/>, whichever comes first.</summary>

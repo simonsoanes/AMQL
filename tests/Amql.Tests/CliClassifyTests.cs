@@ -401,7 +401,69 @@ public sealed class CliClassifyTests
         Assert.Contains("amql-cli classify models --server <url>", classify);
         Assert.Contains("amql-cli classify preview --rules", classify);
         Assert.Contains("amql-cli classify run --rules", classify);
+        Assert.Contains("amql-cli classify report <run folder> [--json]", classify);
         Assert.Contains("--classify <rules.classify.json>", Amql.Cli.CliHelp.FamilyUsage(Amql.Cli.CliHelp.Text, "train")!);
+    }
+
+    /// <summary>The test rules with no classifier: sorted on the answer's length, refusals held out by question and
+    /// limited, answers sampled.</summary>
+    private static string NoneRulesFile(TempDir dir)
+    {
+        string path = RulesFile(dir, name: "none.classify.json");
+        var rules = ClassifyRules.Load(path);
+        rules.Classifier.Kind = "none";
+        rules.Classifier.Server = "";
+        rules.Rules[0].When!.Conditions[0] = new Condition { Field = "chars:answer", Op = ">", Value = 12 };
+        rules.Outputs["refusals"].Limit = 25;
+        rules.Outputs["refusals"].HeldOut = new HeldOutSpec { Share = 0.2, By = ["question"] };
+        rules.Outputs["answers"].Sample = 0.5;
+        Assert.Empty(rules.Validate());
+        rules.Save(path);
+        return path;
+    }
+
+    [Fact]
+    public void None_RunsPreviewsAndReports_WithNoServer()
+    {
+        using var dir = new TempDir();
+        string data = Csv(dir, 200);
+        string rules = NoneRulesFile(dir);
+        string folder = Path.Combine(dir.Path, "out");
+        var stub = Server();
+        var (exit, text) = ClassifyCli.Run(stub, "run", "--rules", rules, "--data", data, "--out", folder);
+        Assert.Equal(0, exit);
+        Assert.Equal(0, stub.Calls);
+        Assert.Contains("no classifier (kind none)", text);
+        Assert.Contains("finished: every row was read", text);
+        Assert.Contains("(held out of refusals)", text);
+        Assert.Contains("rows over its limit of 25", text);
+        Assert.Contains("rows not kept by its sample of 0.5", text);
+        Assert.Contains("report:    " + Path.Combine(Path.GetFullPath(folder), ClassifyReport.FileName), text);
+        var counts = ClassifyManifest.TryLoad(folder)!.Counts;
+        Assert.Equal(25, counts.Outputs.GetValueOrDefault("refusals") + counts.Outputs.GetValueOrDefault("refusals-heldout"));
+
+        var (_, json) = ClassifyCli.Run(stub, "preview", "--rules", rules, "--data", data, "--rows", "60", "--json");
+        var rows = JsonNode.Parse(json)!["rows"]!.AsArray();
+        Assert.All(rows, r => Assert.Null(r!["decision"]));
+        Assert.Contains(rows, r => (string?)r!["fate"] == "unsampled" && (string?)r!["intended"] == "answers" && r!["output"] is null);
+        Assert.Contains(rows, r => (string?)r!["fate"] == "heldOut" && (string?)r!["output"] == "refusals-heldout" && !(bool)r!["train"]!);
+        Assert.Contains(rows, r => (string?)r!["fate"] == "written" && (string?)r!["output"] == "refusals" && (bool)r!["train"]!);
+        Assert.Equal(0, stub.Calls);
+
+        var (exit2, report) = ClassifyCli.Run(null, "report", folder);
+        Assert.Equal(0, exit2);
+        Assert.Contains("rows:       200 read", report);
+        Assert.Contains("refusals-heldout", report);
+        Assert.Contains("dropped by: empty answers 20", report);
+        Assert.Contains("refusals.completion", report);
+        var (_, reportJson) = ClassifyCli.Run(null, "report", folder, "--json");
+        var o = JsonNode.Parse(reportJson)!.AsObject();
+        Assert.Equal("finished", (string?)o["state"]);
+        Assert.Equal(200, (int)o["read"]!);
+        var outputs = o["outputs"]!.AsArray();
+        Assert.Equal(new[] { "refusals", "refusals-heldout", "answers" }, outputs.Select(x => (string?)x!["name"]));
+        Assert.Equal(25, (int)outputs[0]!["limit"]! );
+        Assert.Contains("no classification run", ClassifyCli.Refused(null, "report", dir.Path));
     }
 
     /// <summary>The key is in no file of the folder and not in what was printed.</summary>

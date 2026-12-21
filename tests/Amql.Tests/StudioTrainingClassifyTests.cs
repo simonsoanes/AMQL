@@ -247,6 +247,30 @@ public sealed class StudioTrainingClassifyTests : IDisposable
     }
 
     [Fact]
+    public void Problems_RulesThatAskNoClassifier_NeedNoServerNorModel_AndSayWhatTheyDo()
+    {
+        var s = Valid();
+        string none = RulesJson
+            .Replace("{ \"kind\": \"classify\", \"server\": \"http://127.0.0.1:9\", \"model\": \"file-model\", \"text\": \"{question}\\n{answer}\" }", "{ \"kind\": \"none\" }")
+            .Replace("{ \"field\": \"label\", \"op\": \"equals\", \"value\": \"bad\" }", "{ \"field\": \"chars:answer\", \"op\": \">\", \"value\": 100 }")
+            .Replace("\"train\": true }", "\"train\": true, \"heldOut\": { \"share\": 0.1 } }");
+        Assert.Contains("\"none\"", none);
+        s.Classify.RulesFile = Rules(none, "none.classify.json");
+        s.Classify.Server = "";
+        s.Classify.Model = "";
+        Assert.Empty(Problems(s));
+
+        string described = TrainingData.DescribeRules(Amql.Classify.ClassifyRules.Load(s.Classify.RulesFile));
+        Assert.Contains("No classifier (kind none): no server or model is used", described);
+        Assert.Contains("A share of 0.1 is held out into keep-heldout, never trained on.", described);
+
+        // The same rules asking a classifier still need both.
+        s.Classify.RulesFile = Rules();
+        HasProblem(s, "Choose the server");
+        HasProblem(s, "Choose the model that classifies");
+    }
+
+    [Fact]
     public void Problems_NoModel()
     {
         var s = Valid();

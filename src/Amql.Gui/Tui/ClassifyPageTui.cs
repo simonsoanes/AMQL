@@ -93,9 +93,10 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
         var resume = TuiKit.Button("Resume", ResumeSelected, 0, 0);
         var show = TuiKit.Button("Show / follow", ShowSelected, Pos.Right(resume) + 1, 0);
         var trainOn = TuiKit.Button("Train on this", TrainOnSelected, Pos.Right(show) + 1, 0);
-        var folder = TuiKit.Button("Runs folder", ChangeRunsFolder, Pos.Right(trainOn) + 1, 0);
+        var report = TuiKit.Button("Report", ReportSelected, Pos.Right(trainOn) + 1, 0);
+        var folder = TuiKit.Button("Runs folder", ChangeRunsFolder, Pos.Right(report) + 1, 0);
         var refresh = TuiKit.Button("Refresh", () => TuiKit.GuardAsync(RefreshRunsAsync), Pos.Right(folder) + 1, 0);
-        buttons.Add(resume, show, trainOn, folder, refresh);
+        buttons.Add(resume, show, trainOn, report, folder, refresh);
         runs.Add(_runsFolder, _runList, buttons);
 
         _outputTab = new View { Title = "_Output", Width = Dim.Fill(), Height = Dim.Fill(), CanFocus = true };
@@ -352,14 +353,17 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
                 "For a JSON document whose rows are not the top-level array: the array's path, such as data.items. Empty: found.") { IsEnabled = Idle, Placeholder = "found" },
 
             new HeaderField("Classifier"),
+            new InfoField("Classifier", () => "none: no server, no model, no request",
+                "The rules' kind is none: duplicates, the before-rules, the rules and otherwise sort the rows on their columns, and the outputs' shares, limits and held-out rows apply. " +
+                "Choose a kind in the rules file (or the desktop window's rules editor) to use a model.") { IsVisible = () => _rules.Classifier.IsNone },
             new ChoiceField<string>("Server", servers, () => s.Server, v => { s.Server = v; ServerChanged(); },
                 "This computer's server when it is running, a remote server added with Connect to remote server (in the desktop window), or any server by its address. " +
-                "A key is given to amql-cli in the environment, never on the command line.") { IsEnabled = Idle },
+                "A key is given to amql-cli in the environment, never on the command line.") { IsEnabled = Idle, IsVisible = () => !_rules.Classifier.IsNone },
             new TextValueField("Address", () => s.ServerUrl, v => { s.ServerUrl = v.Trim(); ServerChanged(); },
                 "The server's address, such as http://10.0.0.2:8000 (no API key: add a server that needs one with Connect to remote server).")
-                { IsEnabled = Idle, IsVisible = () => s.Server == ClassifierServers.UrlId, Placeholder = "http://host:port" },
+                { IsEnabled = Idle, IsVisible = () => !_rules.Classifier.IsNone && s.Server == ClassifierServers.UrlId, Placeholder = "http://host:port" },
             new ActionField("Model", ChooseModel, null, () => (s.Model.Length == 0 ? "(choose)" : s.Model) + "  ▸")
-                { IsEnabled = Idle, HelpText = () => _modelInfo },
+                { IsEnabled = Idle, HelpText = () => _modelInfo, IsVisible = () => !_rules.Classifier.IsNone },
 
             new HeaderField("Rules", "Edited in the desktop window or by hand; the Rules tab shows them."),
             new PathField("Rules file", directory: false, () => s.RulesFile, OpenRulesFile,
@@ -643,11 +647,12 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
                 problems.Add($"{Path.GetFileName(file)} cannot be read: {error}");
             }
         }
-        if (Resolved() is null)
+        bool none = _rules.Classifier.IsNone;
+        if (!none && Resolved() is null)
         {
             problems.Add("Choose the classifier's server.");
         }
-        if (Saved.Model.Trim().Length == 0)
+        if (!none && Saved.Model.Trim().Length == 0)
         {
             problems.Add("Choose the model that classifies.");
         }
@@ -778,7 +783,7 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
             }
             else if (state == ClassifyState.Finished)
             {
-                TuiKit.Say($"Classification finished: {Session.Progress.Read:N0} rows read. Runs ▸ Train on this hands an output to the Train page.");
+                TuiKit.Say($"Classification finished: {Session.Progress.Read:N0} rows read. Runs ▸ Report shows what it produced; Train on this hands an output to the Train page.");
             }
         }
     }
@@ -892,6 +897,22 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
         }
     }
 
+    /// <summary>What the selected run produced (amql-cli classify report): per output and held-out twin, the labels,
+    /// what was dropped and the lengths of each record field.</summary>
+    private void ReportSelected()
+    {
+        if (SelectedRun is not { } run)
+        {
+            return;
+        }
+        if (ClassifyReport.Of(run.Directory) is not { } report)
+        {
+            TuiKit.Info("Report", $"{run.Name} has committed nothing yet.");
+            return;
+        }
+        TuiKit.ShowText($"Report of {run.Name}", string.Join("\n", report.Describe()));
+    }
+
     /// <summary>Puts the blocks of an output marked to train on into the Train page's data files and opens it.</summary>
     private void TrainOnSelected()
     {
@@ -925,12 +946,14 @@ internal sealed class ClassifyPageTui : ITuiPage, IDisposable
             TuiKit.Info("Train on this", $"No block of {outputs[index]} is closed yet.");
             return;
         }
+        var (heldOut, note) = ClassifyTrainOn.HeldOut(run, outputs[index]);
         if (!TuiKit.Confirm("Train on this", $"The Train page's training data will be the {files.Count} block{(files.Count == 1 ? "" : "s")} of {outputs[index]}, " +
-                                             "in place of what is there. The blocks are ordinary JSON lines the trainer reads.", "_Go on", "_Cancel"))
+                                             "in place of what is there. The blocks are ordinary JSON lines the trainer reads." +
+                                             (note is null ? "" : " " + note), "_Go on", "_Cancel"))
         {
             return;
         }
-        ClassifyTools.TrainOn(files);
+        ClassifyTools.TrainOn(files, heldOut);
         _shell.OpenFresh("train");
     }
 

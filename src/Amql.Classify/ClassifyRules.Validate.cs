@@ -44,11 +44,16 @@ public sealed partial class ClassifyRules
 
         // classifier
         bool decisions = c.IsDecisions;
-        if (!decisions && !string.Equals(c.Kind, "classify", StringComparison.OrdinalIgnoreCase))
+        bool none = c.IsNone;
+        if (!decisions && !none && !string.Equals(c.Kind, "classify", StringComparison.OrdinalIgnoreCase))
         {
-            problems.Add($"The classifier kind must be classify or decisions (it is \"{c.Kind}\").");
+            problems.Add($"The classifier kind must be classify, decisions or none (it is \"{c.Kind}\").");
         }
-        if (string.IsNullOrWhiteSpace(c.Server))
+        if (none)
+        {
+            // No server, no model, no request: nothing of the classifier's is checked.
+        }
+        else if (string.IsNullOrWhiteSpace(c.Server))
         {
             problems.Add("Choose the server that runs the classifier (its address, such as http://localhost:8000).");
         }
@@ -79,7 +84,10 @@ public sealed partial class ClassifyRules
         }
 
         var questions = new List<string>();
-        if (decisions)
+        if (none)
+        {
+        }
+        else if (decisions)
         {
             if (c.StateColumns is { } stateColumns)
             {
@@ -144,19 +152,22 @@ public sealed partial class ClassifyRules
             ColumnTemplate(c.Premise, "classifier's premise");
             ColumnTemplate(c.Hypothesis, "classifier's hypothesis");
         }
-        if (c.Batch is < 1 or > 1024)
+        if (none)
+        {
+        }
+        else if (c.Batch is < 1 or > 1024)
         {
             problems.Add($"Rows a request (batch) must be between 1 and 1024 (it is {c.Batch}).");
         }
-        if (c.Concurrency is < 1 or > 64)
+        if (!none && c.Concurrency is < 1 or > 64)
         {
             problems.Add($"Requests in flight (concurrency) must be between 1 and 64 (it is {c.Concurrency}).");
         }
-        if (!(c.TimeoutSeconds > 0))
+        if (!none && !(c.TimeoutSeconds > 0))
         {
             problems.Add("The request timeout must be more than 0 seconds.");
         }
-        if (c.Retries is < 0 or > 20)
+        if (!none && c.Retries is < 0 or > 20)
         {
             problems.Add($"Retries must be between 0 and 20 (it is {c.Retries}).");
         }
@@ -187,8 +198,9 @@ public sealed partial class ClassifyRules
             {
                 RecordTemplate(template, $"output \"{name}\"'s field {field}", known, columnList,
                     Dedupe?.Output == name ? setNames.Concat(DedupeSpec.RecordFields).ToHashSet(StringComparer.Ordinal) : setNames,
-                    decisions, questions, problems);
+                    decisions, questions, problems, none);
             }
+            ValidateShares(name, spec, known, columnList, problems);
         }
 
         // rules
@@ -200,14 +212,14 @@ public sealed partial class ClassifyRules
                 string label = RuleLabel(rule, i, before);
                 foreach (var cond in rule.When?.Conditions ?? [])
                 {
-                    CheckCondition(cond, label, before, decisions, questions, known, columnList, problems);
+                    CheckCondition(cond, label, before, decisions, questions, known, columnList, problems, none);
                 }
-                CheckOutcome(rule.Then, label, before, known, columnList, setNames, decisions, questions, Outputs, outputList, problems);
+                CheckOutcome(rule.Then, label, before, known, columnList, setNames, decisions, questions, Outputs, outputList, problems, none);
             }
         }
         CheckRules(Before, before: true);
         CheckRules(Rules, before: false);
-        CheckOutcome(Otherwise, "Otherwise", false, known, columnList, setNames, decisions, questions, Outputs, outputList, problems);
+        CheckOutcome(Otherwise, "Otherwise", false, known, columnList, setNames, decisions, questions, Outputs, outputList, problems, none);
         ValidateDedupe(known, columnList, outputList, problems);
 
         if (Block.Rows < 1)
@@ -261,7 +273,7 @@ public sealed partial class ClassifyRules
     }
 
     private static void CheckCondition(Condition cond, string rule, bool before, bool decisions, List<string> questions,
-        HashSet<string>? known, string columnList, List<string> problems)
+        HashSet<string>? known, string columnList, List<string> problems, bool none = false)
     {
         string field = cond.Field?.Trim() ?? "";
         if (field.Length == 0)
@@ -274,6 +286,10 @@ public sealed partial class ClassifyRules
             if (before)
             {
                 problems.Add($"{rule} tests {field}, but before-rules run before the classifier is asked, so they can test columns only.");
+            }
+            else if (none)
+            {
+                problems.Add($"{rule} tests {field}, but no classifier is asked (its kind is none), so the rules can test columns only.");
             }
             else if (field.StartsWith("score:", StringComparison.Ordinal) && decisions)
             {
@@ -292,15 +308,24 @@ public sealed partial class ClassifyRules
                 }
             }
         }
-        else if (known is not null && !known.Contains(RuleEngine.ColumnName(field)))
+        else if (RuleEngine.MeasureOf(field) is { } measure && measure.Column.Length == 0)
         {
-            problems.Add($"{rule} tests the column {RuleEngine.ColumnName(field)}, which is not a column of the data (the columns are {columnList}).");
+            problems.Add($"{rule} tests {field} with no column: write {measure.Kind}:<column>, such as {measure.Kind}:answer.");
+        }
+        else if (known is not null && !known.Contains(RuleEngine.ColumnOf(field)))
+        {
+            problems.Add($"{rule} tests the column {RuleEngine.ColumnOf(field)}, which is not a column of the data (the columns are {columnList}).");
         }
 
         string op = cond.Op ?? "";
         if (!Condition.Operators.Contains(op))
         {
             problems.Add($"{rule} uses the operator \"{op}\" on {field}; it must be one of {string.Join(", ", Condition.Operators)}.");
+            return;
+        }
+        if (RuleEngine.MeasureOf(field) is { } counted && op is not ("equals" or "not-equals" or "in" or ">" or ">=" or "<" or "<="))
+        {
+            problems.Add($"{rule} tests {field} with {op}, but {field} is a number (the {MeasureWords(counted.Kind)} in {counted.Column}): use equals, not-equals, in, >, >=, < or <=.");
             return;
         }
         if (op is "empty" or "not-empty")
@@ -322,7 +347,7 @@ public sealed partial class ClassifyRules
             case ">" or ">=" or "<" or "<=" when RuleEngine.Number(cond.Value) is null:
                 problems.Add($"{rule}'s condition {field} {op} needs a number (it is {cond.Value.ToJsonString()}).");
                 break;
-            case "matches":
+            case "matches" or "not-matches":
                 try
                 {
                     _ = new Regex(RuleEngine.Text(cond.Value) ?? "", RegexOptions.CultureInvariant);
@@ -342,7 +367,8 @@ public sealed partial class ClassifyRules
     }
 
     private static void CheckOutcome(RuleOutcome then, string rule, bool before, HashSet<string>? known, string columnList,
-        HashSet<string> setNames, bool decisions, List<string> questions, OrderedDictionary<string, OutputSpec> outputs, string outputList, List<string> problems)
+        HashSet<string> setNames, bool decisions, List<string> questions, OrderedDictionary<string, OutputSpec> outputs, string outputList, List<string> problems,
+        bool none = false)
     {
         if (then.Output is { } output && !string.IsNullOrEmpty(output) && !outputs.ContainsKey(output))
         {
@@ -365,7 +391,7 @@ public sealed partial class ClassifyRules
                     {
                         problems.Add($"The {where} uses {{{f}}}, but before-rules run before the classifier is asked.");
                     }
-                    else if (known is not null && !known.Contains(RuleEngine.ColumnName(f)))
+                    else if (known is not null && !known.Contains(RuleEngine.ColumnOf(f)))
                     {
                         problems.Add($"The {where} uses {{{f}}}, which is not a column of the data (the columns are {columnList}).");
                     }
@@ -373,13 +399,13 @@ public sealed partial class ClassifyRules
             }
             else
             {
-                RecordTemplate(template, where, known, columnList, null, decisions, questions, problems);
+                RecordTemplate(template, where, known, columnList, null, decisions, questions, problems, none);
             }
         }
     }
 
     private static void RecordTemplate(string template, string where, HashSet<string>? known, string columnList,
-        HashSet<string>? setNames, bool decisions, List<string> questions, List<string> problems)
+        HashSet<string>? setNames, bool decisions, List<string> questions, List<string> problems, bool none = false)
     {
         if (!Template.TryParse(template, out var t, out string? error))
         {
@@ -390,7 +416,11 @@ public sealed partial class ClassifyRules
         {
             if (RuleEngine.IsDecisionField(f))
             {
-                if (f.StartsWith("score:", StringComparison.Ordinal) && decisions)
+                if (none)
+                {
+                    problems.Add($"The {where} uses {{{f}}}, but no classifier is asked (its kind is none), so there is no decision to write.");
+                }
+                else if (f.StartsWith("score:", StringComparison.Ordinal) && decisions)
                 {
                     problems.Add($"The {where} uses {{{f}}}, but a decision model gives answers, not scores.");
                 }
@@ -402,13 +432,61 @@ public sealed partial class ClassifyRules
                 }
                 continue;
             }
-            string column = RuleEngine.ColumnName(f);
+            string column = RuleEngine.ColumnOf(f);
             if (known is not null && !known.Contains(column) && !(setNames?.Contains(column) ?? false))
             {
                 problems.Add($"The {where} uses {{{f}}}, which is not a column of the data (the columns are {columnList}) or one a rule sets.");
             }
         }
     }
+
+    /// <summary>The problems of an output's <c>sample</c>, <c>limit</c> and <c>heldOut</c>, each a sentence.</summary>
+    private void ValidateShares(string name, OutputSpec spec, HashSet<string>? known, string columnList, List<string> problems)
+    {
+        if (spec.Sample is { } sample && !(sample > 0 && sample <= 1))
+        {
+            problems.Add($"The output \"{name}\" keeps a share of {Invariant(sample)} of its rows (sample); it must be more than 0 and at most 1 (0.1 keeps one row in ten).");
+        }
+        if (spec.Limit is { } limit && limit < 1)
+        {
+            problems.Add($"The output \"{name}\" has a limit of {limit} rows; it must be at least 1 (leave it out for no limit).");
+        }
+        if (spec.HeldOut is not { } held)
+        {
+            return;
+        }
+        if (!(held.Share > 0 && held.Share < 1))
+        {
+            problems.Add($"The output \"{name}\" holds out a share of {Invariant(held.Share)} of its rows; it must be more than 0 and less than 1 (0.02 holds out one row in fifty).");
+        }
+        string twin = OutputSpec.HeldOutName(name);
+        if (Outputs.Keys.Any(k => string.Equals(k, twin, StringComparison.OrdinalIgnoreCase)))
+        {
+            problems.Add($"The output \"{name}\" holds rows out into \"{twin}\", which is also the name of another output: rename one of them.");
+        }
+        foreach (var column in held.By)
+        {
+            if (string.IsNullOrWhiteSpace(column))
+            {
+                problems.Add($"A column that decides which rows of the output \"{name}\" are held out has no name.");
+            }
+            else if (RuleEngine.IsDecisionField(column))
+            {
+                problems.Add($"The rows of the output \"{name}\" are held out by {column}, but the split is by columns of the data only.");
+            }
+            else if (known is not null && !known.Contains(RuleEngine.ColumnName(column)))
+            {
+                problems.Add($"The rows of the output \"{name}\" are held out by the column {column}, which is not a column of the data (the columns are {columnList}).");
+            }
+        }
+    }
+
+    private static string MeasureWords(string kind) => kind switch
+    {
+        "chars" => "number of characters",
+        "words" => "number of words",
+        _ => "number of lines",
+    };
 
     internal static string Invariant(double d) => d.ToString("R", CultureInfo.InvariantCulture);
 

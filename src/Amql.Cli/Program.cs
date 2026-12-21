@@ -3385,6 +3385,9 @@ internal static partial class Program
                               serves, by the rules (docs/classify.md), into output blocks in <folder>; Ctrl+C once
                               pauses (resume with --resume), twice stops at once; the key is --api-key or
                               $AMQL_CLASSIFY_API_KEY, never written; exit 0 finished or paused, 1 stopped on errors)
+              amql-cli classify report <run folder> [--json]
+                              what a run produced: rows, bytes and blocks per output and held-out twin, labels,
+                              duplicates, failures, rows dropped by each rule, and the lengths of each record field
               amql-cli decide <decision-container> --request <json | @file | ->
                               [--envelope none|jevai] [--attention auto|independent|full] [--compact]
                               answer a TypeSafe /v1/decisions request (choice / score / noul
