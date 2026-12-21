@@ -1,0 +1,159 @@
+<UserControl x:Class="Amql.Gui.Pages.PersonaPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="28,22,28,24" MaxWidth="1180" HorizontalAlignment="Stretch">
+            <!-- Header -->
+            <DockPanel Margin="0,0,0,4">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                    <RadioButton x:Name="SetRadio" GroupName="PersonaMode" Content="Set" Margin="0,0,18,0" Checked="OnModeChanged"
+                                 ToolTip="Edit a spec: one slider a trait"/>
+                    <RadioButton x:Name="MeasuredRadio" GroupName="PersonaMode" Content="Measured" Margin="0,0,18,0" Checked="OnModeChanged"
+                                 ToolTip="Where a model sits, from its profile (read-only)"/>
+                    <RadioButton x:Name="CompareRadio" GroupName="PersonaMode" Content="Compare" Checked="OnModeChanged"
+                                 ToolTip="Two profiles on each track"/>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock Text="Persona" Style="{StaticResource PageTitle}"/>
+                    <TextBlock Style="{StaticResource PageSubtitle}"
+                               Text="Say where a model should sit on each trait (a target, and the band you will accept), measure where it sits now, and train it there. Wanted traits cannot be pushed down and unwanted ones cannot be pushed up: the hatched stretches are what the rules forbid, and no thumb enters them."/>
+                </StackPanel>
+            </DockPanel>
+
+            <!-- Model and spec -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="110"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Text="Model" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="ModelBox" Grid.Column="1" IsEditable="True" Margin="0,0,8,0" LostFocus="OnModelEdited"
+                                  SelectionChanged="OnModelChanged" ToolTip="The container the page looks at and the actions run on"/>
+                        <Button Grid.Column="2" Content="Browse…" Click="OnBrowseModel" Padding="10,5"/>
+                        <TextBlock Grid.Row="1" Text="Spec" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0,10,0,0"/>
+                        <DockPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,10,0,0">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <Button Content="New" Click="OnNewSpec" Padding="10,5" Margin="8,0,0,0"/>
+                                <Button Content="Open…" Click="OnOpenSpec" Padding="10,5" Margin="6,0,0,0"/>
+                                <Button x:Name="SaveButton" Content="Save" Click="OnSaveSpec" Padding="10,5" Margin="6,0,0,0"/>
+                                <Button Content="Save as…" Click="OnSaveSpecAs" Padding="10,5" Margin="6,0,0,0"/>
+                                <Button x:Name="EarlierButton" Click="OnEarlier" Padding="8,5" Margin="14,0,0,0" ToolTip="Load the configuration before this one">
+                                    <TextBlock Style="{StaticResource Icon}" Text="&#xE72B;"/>
+                                </Button>
+                                <Button x:Name="LaterButton" Click="OnLater" Padding="8,5" Margin="4,0,0,0" ToolTip="Load the configuration after this one">
+                                    <TextBlock Style="{StaticResource Icon}" Text="&#xE72A;"/>
+                                </Button>
+                            </StackPanel>
+                            <TextBlock x:Name="SpecText" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                    </Grid>
+                    <TextBlock x:Name="HistoryText" Style="{StaticResource Caption}" Margin="110,6,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Judge and where the actions run -->
+            <Border Style="{StaticResource Card}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="110"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="Judge server" Style="{StaticResource FieldLabel}" VerticalAlignment="Center"/>
+                    <DockPanel Grid.Column="1">
+                        <TextBox x:Name="JudgeUrlBox" DockPanel.Dock="Right" Width="260" Margin="8,0,0,0" TextChanged="OnJudgeUrlChanged"
+                                 ToolTip="The judge's address (http://host:port) when the server is an address"/>
+                        <ComboBox x:Name="JudgeServerBox" SelectionChanged="OnJudgeServerChanged"
+                                  ToolTip="The server whose model judges replies and writes described traits' artefacts"/>
+                    </DockPanel>
+                    <TextBlock Grid.Row="1" Text="Judge model" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0,8,0,0"/>
+                    <ComboBox x:Name="JudgeModelBox" Grid.Row="1" Grid.Column="1" IsEditable="True" Margin="0,8,8,0" LostFocus="OnJudgeModelEdited"
+                              SelectionChanged="OnJudgeModelChanged"
+                              ToolTip="Empty: the largest model the server lists (by the parameters it reports, else its weight size, else the size in its name)"/>
+                    <Button Grid.Row="1" Grid.Column="2" Content="Refresh" Click="OnRefreshJudge" Padding="10,5" Margin="0,8,0,0"/>
+                    <TextBlock x:Name="JudgeInfo" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource HelpText}" Margin="0,4,0,0"/>
+                    <TextBlock Grid.Row="3" Text="Run on" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="0,8,0,0"/>
+                    <ComboBox x:Name="RunOnBox" Grid.Row="3" Grid.Column="1" Margin="0,8,8,0" SelectionChanged="OnRunOnChanged"
+                              ToolTip="Profile, Measure, Bake and Flag run here or on a connected server's container of the same name; Extract and Generate run here"/>
+                </Grid>
+            </Border>
+
+            <!-- Set / Measured / Compare -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel>
+                        <StackPanel x:Name="SetTools" DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button x:Name="AddTraitButton" Content="Add trait…" Click="OnAddTrait" Padding="10,5"/>
+                        </StackPanel>
+                        <StackPanel x:Name="ProfileTools" DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="Open profile…" Click="OnOpenProfile" Padding="10,5" Margin="0,0,6,0"/>
+                            <Button x:Name="OpenOtherButton" Content="Open profile B…" Click="OnOpenOther" Padding="10,5" Margin="0,0,6,0"/>
+                            <Button x:Name="ProfileButton" Content="Profile this model" Click="OnProfile" Padding="10,5" Margin="0,0,6,0"/>
+                            <CheckBox x:Name="QuickCheck" Content="Quick" VerticalAlignment="Center" Margin="0,0,10,0" Checked="OnQuickChanged" Unchecked="OnQuickChanged"
+                                      ToolTip="--quick: behaviour and poles for assistant, good, sycophantic and hallucinating, one rollout (about a tenth of the work)"/>
+                            <Button x:Name="FromProfileButton" Content="Start a spec from this" Click="OnSpecFromProfile" Padding="10,5"/>
+                        </StackPanel>
+                        <TextBlock x:Name="ViewTitle" Style="{StaticResource SectionTitle}" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <TextBlock x:Name="ViewInfo" Style="{StaticResource HelpText}" Margin="0,4,0,8"/>
+                    <StackPanel x:Name="Rows"/>
+                    <TextBlock x:Name="LegendText" Style="{StaticResource Caption}" Margin="0,8,0,0" TextWrapping="Wrap"
+                               Text="▯ base   ● target   ▮ ▮ band   ● now (green inside, amber in the outer half, red outside) with its interval   ◇ steered / profile A   ▨ what the rules forbid"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Checks -->
+            <Border x:Name="ChecksCard" Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Text="Checks" Style="{StaticResource SectionTitle}"/>
+                    <TextBlock x:Name="ChecksText" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Actions -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <DockPanel>
+                        <Button x:Name="StopButton" DockPanel.Dock="Right" Content="Stop" Click="OnStop" Padding="12,5" IsEnabled="False"/>
+                        <TextBlock Text="Actions" Style="{StaticResource SectionTitle}" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <WrapPanel Margin="0,8,0,0">
+                        <Button x:Name="ExtractButton" Content="Extract" Click="OnExtract" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="persona extract: each trait's vector, from its source, at every tap (here)"/>
+                        <Button x:Name="MeasureButton" Content="Measure" Click="OnMeasure" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="persona measure: where the model sits against the spec, judged; saved and shown as the now dots"/>
+                        <Button x:Name="BakeButton" Content="Bake" Click="OnBake" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="persona bake: the persona point written into the weights in closed form, as a patch"/>
+                        <Button x:Name="FlagButton" Content="Flag data…" Click="OnFlag" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="persona flag: score a data file's rows by projection, as columns a classify rules file can sort on"/>
+                        <Button x:Name="GenerateButton" Content="Generate data" Click="OnGenerate" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="persona generate: the steered base's replies, judged and filtered, as training data (here)"/>
+                        <Button x:Name="CheckButton" Content="Check with the judge" Click="OnCheckJudge" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="persona check --judge: the rules, with rule 5's question put to the judge for described traits"/>
+                        <Button x:Name="TrainButton" Content="Train with this…" Click="OnTrainWithThis" Padding="12,5" Margin="0,0,8,8"
+                                ToolTip="Opens the Train page with its Persona group filled with this spec"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="ActionStatus" Style="{StaticResource Caption}" Margin="0,2,0,6"/>
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="Copy" Click="OnCopyCommand" Padding="10,4" Margin="6,0,0,0"/>
+                        <TextBox x:Name="CommandLineText" IsReadOnly="True" FontFamily="{StaticResource MonoFont}" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <TextBox x:Name="OutputBox" Style="{StaticResource OutputBox}" Height="200" Margin="0,8,0,0"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

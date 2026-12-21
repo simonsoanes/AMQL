@@ -87,6 +87,23 @@ public sealed partial class TrainingSession
                         return;
                     }
                 }
+                if (settings.Persona.Enabled)
+                {
+                    // The spec and what it needs (its vectors, artefacts and prompt files) go up with the data; the
+                    // server adds --persona for the spec it was sent (docs/persona-vectors.md, section 5).
+                    string specPath = settings.Persona.Spec.Trim();
+                    var spec = Amql.Persona.PersonaSpec.Load(specPath);
+                    foreach (var (local, relative) in Amql.Gui.Persona.PersonaCommands.UploadSet(specPath, spec))
+                    {
+                        Say(generation, $"Sending the persona's {relative} to {server.Label}…");
+                        var put = await client.PutTrainingPersonaFileAsync(name, relative, local, kill.Token);
+                        if (!put.Ok)
+                        {
+                            Fail(generation, $"{server.Label} did not take the persona file {relative}: {put.Error}" + Hint(put));
+                            return;
+                        }
+                    }
+                }
                 var started = await client.StartTrainingAsync(name, containerName, arguments, tp, kill.Token);
                 if (!started.Ok)
                 {

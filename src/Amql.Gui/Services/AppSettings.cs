@@ -53,6 +53,9 @@ public sealed class AppSettings
     /// <summary>The Classify page: data files, the rules (file and working copy), server, model and where runs are kept.</summary>
     public Amql.Gui.Classify.ClassifyPageSettings Classify { get; set; } = new();
 
+    /// <summary>The Persona page: the model, the spec, the profiles shown, the judge and where its actions run.</summary>
+    public Amql.Gui.Persona.PersonaPageSettings Persona { get; set; } = new();
+
     /// <summary>The local Ariadne coding agent: consent to download it, and the model and folder last used.</summary>
     public AriadneSettings Ariadne { get; set; } = new();
 

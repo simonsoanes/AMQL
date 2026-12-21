@@ -63,6 +63,46 @@ public sealed partial class ServerClient
         }
     }
 
+    /// <summary><c>PUT /amql/training/runs/{name}/persona/{path}</c>: one file of the persona spec's folder (the spec, its
+    /// vectors, artefacts and prompts), at its path relative to the spec; the server passes <c>--persona</c> for the spec.</summary>
+    public Task<ApiResult<StoredData>> PutTrainingPersonaFileAsync(string run, string relative, string file, CancellationToken cancel = default) =>
+        PutFileAsync($"{RunPath(run)}/persona/{string.Join('/', relative.Split('/').Select(Uri.EscapeDataString))}", file, cancel);
+
+    /// <summary>PUTs a file's bytes to <paramref name="path"/>; answers what the server stored.</summary>
+    internal async Task<ApiResult<StoredData>> PutFileAsync(string path, string file, CancellationToken cancel)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        cts.CancelAfter(FileTimeout);
+        try
+        {
+            await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, useAsync: true);
+            using var request = Request(HttpMethod.Put, path);
+            var body = new StreamContent(stream, 4 << 20);
+            body.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            body.Headers.ContentLength = stream.Length;
+            request.Content = body;
+            using var response = await _http.SendAsync(request, cts.Token);
+            string text = await response.Content.ReadAsStringAsync(cts.Token);
+            return TrainingJson.Answer(response, text).Map(n =>
+            {
+                var o = n as JsonObject ?? new JsonObject();
+                return new StoredData(ClusterJson.Long(o, "bytes") ?? 0, Str(o, "sha256") ?? "");
+            });
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            return new ApiResult<StoredData>(null, 0, $"the server did not take the file within {FileTimeout.TotalHours:0} hours", null, false);
+        }
+        catch (HttpRequestException e)
+        {
+            return new ApiResult<StoredData>(null, 0, $"the server did not answer: {e.Message}", null, false);
+        }
+        catch (IOException e)
+        {
+            return new ApiResult<StoredData>(null, 0, $"{file} could not be read: {e.Message}", null, false);
+        }
+    }
+
     /// <summary><c>POST /amql/training/runs/{name}</c>: starts a run of the store's <paramref name="container"/>.</summary>
     public async Task<ApiResult<RemoteTrainingRun>> StartTrainingAsync(string run, string container, IEnumerable<string> arguments,
         JsonObject? tp, CancellationToken cancel = default)
@@ -187,7 +227,11 @@ public sealed partial class ServerClient
     /// (<c>Range</c>); a server that answers the whole file instead has it written from the start. Answers the
     /// file's length when done.
     /// </summary>
-    public async Task<ApiResult<long>> DownloadTrainingFileAsync(string run, string path, string localFile, CancellationToken cancel = default)
+    public Task<ApiResult<long>> DownloadTrainingFileAsync(string run, string path, string localFile, CancellationToken cancel = default) =>
+        DownloadRunFileAsync(RunPath(run), path, localFile, cancel);
+
+    /// <summary><c>GET {runPath}/files/{path}</c> into <paramref name="localFile"/>, as <see cref="DownloadTrainingFileAsync"/>.</summary>
+    internal async Task<ApiResult<long>> DownloadRunFileAsync(string runPath, string path, string localFile, CancellationToken cancel = default)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         cts.CancelAfter(FileTimeout);
@@ -195,7 +239,7 @@ public sealed partial class ServerClient
         {
             long have = File.Exists(localFile) ? new FileInfo(localFile).Length : 0;
             string encoded = string.Join('/', path.Replace('\\', '/').Split('/').Select(Uri.EscapeDataString));
-            using var request = Request(HttpMethod.Get, $"{RunPath(run)}/files/{encoded}");
+            using var request = Request(HttpMethod.Get, $"{runPath}/files/{encoded}");
             if (have > 0)
             {
                 request.Headers.Range = new RangeHeaderValue(have, null);

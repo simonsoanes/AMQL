@@ -37,6 +37,7 @@ public partial class MainWindow : Window
             new("train", "", "Train", () => new TrainPage()),
             new("tokenizer", "\uE8D2", "Tokenizer", () => new TokenizerPage(this)),
             new("classify", "\uE71C", "Classify", () => new ClassifyPage(this)),
+            new("persona", "\uE77B", "Persona", () => new PersonaPage(this)),
             new("tools", "", "Tools", () => new ToolsPage()),
             new("explorer", "", "Explorer", () => new ExplorerPage(this)),
         };
@@ -168,6 +169,15 @@ public partial class MainWindow : Window
         if (Navigate("train") is TrainPage train)
         {
             train.Prefill(settings);
+        }
+    }
+
+    /// <summary>Opens the Train page with its Persona group filled with this spec (the Persona page's Train with this…).</summary>
+    public void OpenTrainPersona(string container, string spec)
+    {
+        if (Navigate("train") is TrainPage train)
+        {
+            train.PrefillPersona(container, spec);
         }
     }
 

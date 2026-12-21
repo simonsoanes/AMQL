@@ -35,7 +35,7 @@ internal sealed class Shell : Window
 {
     private sealed record NavEntry(string Key, string Title, Func<ITuiPage> Create);
 
-    public static readonly string[] PageKeys = { "home", "server", "chat", "train", "tokenizer", "classify", "tools", "explorer", "monitor", "visualiser" };
+    public static readonly string[] PageKeys = { "home", "server", "chat", "train", "tokenizer", "classify", "tools", "explorer", "monitor", "visualiser", "persona" };
 
     private readonly List<NavEntry> _entries;
     private readonly Dictionary<string, ITuiPage> _pages = new();
@@ -70,6 +70,7 @@ internal sealed class Shell : Window
             new("explorer", "Explorer", () => new ExplorerPageTui(this)),
             new("monitor", "Monitor", () => new MonitorPageTui()),
             new("visualiser", "Visualiser", () => new VisualiserPageTui(this)),
+            new("persona", "Persona", () => new PersonaPageTui(this)),
         };
 
         // ── rail ────────────────────────────────────────────────────────────
@@ -77,7 +78,7 @@ internal sealed class Shell : Window
         Add(new Label { Text = "Local inference and", X = 0, Y = 0, Width = rail });
         Add(new Label { Text = "model tools", X = 0, Y = 1, Width = rail });
         _nav = new ListView { X = 0, Y = 3, Width = rail, Height = _entries.Count };
-        _nav.SetSource(new ObservableCollection<string>(_entries.Select((e, i) => $" {i + 1}  {e.Title}")));
+        _nav.SetSource(new ObservableCollection<string>(_entries.Select((e, i) => $" {(i < 10 ? (i + 1).ToString() : e.Key == "persona" ? "P" : " ")}  {e.Title}")));
         _nav.ValueChanged += (_, _) =>
         {
             if (_nav.SelectedItem is { } i && i >= 0 && i < _entries.Count)
@@ -233,6 +234,13 @@ internal sealed class Shell : Window
         if (key.IsAlt && !key.IsCtrl)
         {
             var bare = key.NoAlt;
+            // Alt+P for the Persona page, the eleventh (the digits are all taken).
+            if (bare == Key.P)
+            {
+                key.Handled = true;
+                Navigate("persona");
+                return;
+            }
             for (int i = 0; i < _entries.Count && i < 10; i++)
             {
                 // Alt+1 … Alt+9, then Alt+0 for the tenth page.
@@ -280,6 +288,7 @@ internal sealed class Shell : Window
               Alt+8  Explorer    look inside a container, view tensors
               Alt+9  Monitor     what the server is doing now (F7)
               Alt+0  Visualiser  inference traces: map, ranking, logit lens, attention
+              Alt+P  Persona     where a model sits on each trait; set, measure, bake, train it there
 
             Keys
               Tab / Shift+Tab     move between parts of a page

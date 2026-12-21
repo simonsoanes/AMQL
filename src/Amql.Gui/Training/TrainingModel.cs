@@ -226,11 +226,24 @@ public sealed class TrainingSettings
     /// <summary>True when the run classifies its data with another model.</summary>
     public bool Classifying => Classify.Enabled;
 
+    // ── a persona the run creates and holds ─────────────────────────────────
+
+    /// <summary>--persona and its options (TrainingPersona.cs, the one binding to them). Settings saved before it
+    /// existed load with it off.</summary>
+    public PersonaTrainingSettings Persona
+    {
+        get => _persona;
+        set => _persona = value ?? new PersonaTrainingSettings();
+    }
+
+    private PersonaTrainingSettings _persona = new();
+
     public TrainingSettings Clone()
     {
         var copy = (TrainingSettings)MemberwiseClone();
         copy.DataFiles = new List<string>(DataFiles);
         copy._classify = _classify.Clone();
+        copy._persona = _persona.Clone();
         return copy;
     }
 }
@@ -397,6 +410,7 @@ public static class TrainingArguments
             Add("--tp-local", string.Join(',', devices));
             if (List(s.TpCapacities) is { Count: > 0 } capacities) Add("--tp-capacity", string.Join(',', capacities));
         }
+        a.AddRange(TrainingPersona.Arguments(s.Persona));
         a.AddRange(SplitArguments(s.ExtraArguments));
         return a;
     }
@@ -460,6 +474,10 @@ public static class TrainingArguments
                 case "--tp-local": s.TpLocal = Next(); break;
                 case "--tp-capacity": s.TpCapacities = Next(); break;
                 default:
+                    if (TrainingPersona.TryParse(s.Persona, a, Next))
+                    {
+                        break;
+                    }
                     if (!containerSeen && !a.StartsWith("--", StringComparison.Ordinal))
                     {
                         s.Container = a;
@@ -505,9 +523,15 @@ public static class TrainingArguments
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
         "--rowan-trust", "--rowan-unit-gain",
+        PersonaTrainOptions.Mode, PersonaTrainOptions.Share, PersonaTrainOptions.Gate, PersonaTrainOptions.Lambda, PersonaTrainOptions.Mu,
+        PersonaTrainOptions.Taps, PersonaTrainOptions.Hold, PersonaTrainOptions.HoldGain, PersonaTrainOptions.HoldMax,
+        PersonaTrainOptions.MeasureEvery, PersonaTrainOptions.ReextractEvery,
     };
 
-    private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal) { "--data", "--eval", "--out", "--patch", "--bake" };
+    private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal)
+    {
+        "--data", "--eval", "--out", "--patch", "--bake", PersonaTrainOptions.Spec, PersonaTrainOptions.Data,
+    };
 
     /// <summary>The result options: a server's run keeps its patch alone, and the client asks for the rest when it ends
     /// (<c>POST …/bake</c>, then a commit).</summary>
@@ -593,6 +617,7 @@ public static class TrainingArguments
                 problems.Add($"Extra arguments: a server does not take {option} (it takes {string.Join(" ", RemoteOptions)}).");
             }
         }
+        problems.AddRange(TrainingPersona.RemoteProblems(s));
         foreach (var node in List(s.TpNodes))
         {
             int colon = node.LastIndexOf(':');
@@ -782,6 +807,7 @@ public static class TrainingArguments
         {
             problems.AddRange(ClassifyProblems(s));
         }
+        problems.AddRange(TrainingPersona.Problems(s));
         problems.AddRange(NodeProblems(s));
         return problems;
     }

@@ -1,0 +1,262 @@
+using System.Globalization;
+using System.IO;
+
+namespace Amql.Gui.Training;
+
+// The Train page's Persona group (docs/persona-vectors.md, section 5, "The Train page gains a Persona group"), without
+// any UI; the tests compile this file with TrainingModel.cs.
+//
+// ── The binding to `amql-cli train --persona`, in one place ──────────────────────────────────────────────────────────
+// The trainer's persona options are being built separately (pieces 5, 9 and 12 of section 8). Every option name Studio
+// writes, reads back, checks or sends to a server is in PersonaTrainOptions below and nowhere else; the names are the
+// design's (section 5, "train --persona <spec>"), assumed until the trainer lands. Reconcile them here.
+
+/// <summary>The option names of <c>train --persona</c> (section 5), as assumed from the design. The one place they are
+/// written down in Studio.</summary>
+public static class PersonaTrainOptions
+{
+    /// <summary><c>--persona &lt;spec.persona.json&gt;</c>: the spec the run creates and holds.</summary>
+    public const string Spec = "--persona";
+
+    /// <summary><c>--persona-mode pin|counter|data|teacher</c>.</summary>
+    public const string Mode = "--persona-mode";
+
+    /// <summary><c>--persona-share &lt;0..1&gt;</c>: the share of a step's micro-batches that are persona batches (default a quarter).</summary>
+    public const string Share = "--persona-share";
+
+    /// <summary><c>--persona-gate</c>: a checkpoint is eligible for best/ only when every trait is inside its band.</summary>
+    public const string Gate = "--persona-gate";
+
+    /// <summary><c>--persona-lambda</c>: the activation loss's weight.</summary>
+    public const string Lambda = "--persona-lambda";
+
+    /// <summary><c>--persona-mu</c>: the behaviour (distillation) term's weight.</summary>
+    public const string Mu = "--persona-mu";
+
+    /// <summary><c>--persona-taps</c>: where the activation loss reads (best, all, or a list).</summary>
+    public const string Taps = "--persona-taps";
+
+    /// <summary><c>--persona-hold offset|loss|both|none</c>: how held traits are held.</summary>
+    public const string Hold = "--persona-hold";
+
+    /// <summary><c>--persona-hold-gain</c> (κ) and <c>--persona-hold-max</c> (β max): the hold controller.</summary>
+    public const string HoldGain = "--persona-hold-gain";
+
+    public const string HoldMax = "--persona-hold-max";
+
+    /// <summary><c>--persona-measure-every</c> and <c>--persona-reextract-every</c>: steps between held-out measurements.</summary>
+    public const string MeasureEvery = "--persona-measure-every";
+
+    public const string ReextractEvery = "--persona-reextract-every";
+
+    /// <summary><c>--persona-data &lt;file&gt;</c>: mode <c>data</c>'s sequences (from <c>persona generate</c>).</summary>
+    public const string Data = "--persona-data";
+
+    /// <summary>The modes, in the order the page offers them.</summary>
+    public static readonly IReadOnlyList<string> Modes = ["counter", "pin", "data", "teacher"];
+
+    /// <summary>The ways a held trait is held.</summary>
+    public static readonly IReadOnlyList<string> HoldModes = ["offset", "loss", "both", "none"];
+
+    /// <summary>Every option, for the remote allow-list and the round trip (the two that name a path are uploaded or left
+    /// out by a server: <see cref="Spec"/> and <see cref="Data"/>).</summary>
+    public static readonly IReadOnlyList<string> All = [Spec, Mode, Share, Gate, Lambda, Mu, Taps, Hold, HoldGain, HoldMax, MeasureEvery, ReextractEvery, Data];
+
+    /// <summary>The options a server's <c>/amql/training</c> takes in a run's arguments (section 5, "Remote runs"): every
+    /// persona option but the two paths; the spec goes up with the data and the server adds <c>--persona</c> itself.
+    /// Mode <c>teacher</c> stays local, as <c>--teacher</c> does (the server refuses it).</summary>
+    public static readonly IReadOnlySet<string> Remote = new HashSet<string>(StringComparer.Ordinal)
+    {
+        Mode, Share, Gate, Lambda, Mu, Taps, Hold, HoldGain, HoldMax, MeasureEvery, ReextractEvery,
+    };
+}
+
+/// <summary>The Persona group's settings. Off, it adds nothing to the command line; on, a setting left empty leaves the
+/// spec's own <c>train</c> defaults (and the CLI's) in force.</summary>
+public sealed class PersonaTrainingSettings
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>The spec file.</summary>
+    public string Spec { get; set; } = string.Empty;
+
+    /// <summary>pin, counter, data or teacher; empty for the spec's own (train.mode).</summary>
+    public string Mode { get; set; } = string.Empty;
+
+    /// <summary>The persona micro-batches' share of a step; null for the default (a quarter, or the spec's).</summary>
+    public double? Share { get; set; }
+
+    /// <summary><b>Only keep checkpoints inside the boundaries</b>.</summary>
+    public bool Gate { get; set; }
+
+    /// <summary>Mode data's sequences (persona generate's output); required for that mode.</summary>
+    public string Data { get; set; } = string.Empty;
+
+    public double? Lambda { get; set; }
+
+    public double? Mu { get; set; }
+
+    public string Taps { get; set; } = string.Empty;
+
+    /// <summary>offset, loss, both or none; empty for the spec's own.</summary>
+    public string Hold { get; set; } = string.Empty;
+
+    public int? MeasureEvery { get; set; }
+
+    public PersonaTrainingSettings Clone() => (PersonaTrainingSettings)MemberwiseClone();
+}
+
+/// <summary>The Persona group's arguments, their reading back and what is wrong with them.</summary>
+public static class TrainingPersona
+{
+    private static string Num(double v) => TrainingArguments.Number(v);
+
+    /// <summary>The arguments the group adds to <c>train</c> (none when it is off).</summary>
+    public static List<string> Arguments(PersonaTrainingSettings p)
+    {
+        var a = new List<string>();
+        if (!p.Enabled)
+        {
+            return a;
+        }
+        void Add(string option, string value)
+        {
+            a.Add(option);
+            a.Add(value);
+        }
+        Add(PersonaTrainOptions.Spec, p.Spec.Trim());
+        if (p.Mode.Trim().Length > 0) Add(PersonaTrainOptions.Mode, p.Mode.Trim());
+        if (p.Share is { } share) Add(PersonaTrainOptions.Share, Num(share));
+        if (p.Mode.Trim() == "data" && p.Data.Trim().Length > 0) Add(PersonaTrainOptions.Data, p.Data.Trim());
+        if (p.Lambda is { } lambda) Add(PersonaTrainOptions.Lambda, Num(lambda));
+        if (p.Mu is { } mu) Add(PersonaTrainOptions.Mu, Num(mu));
+        if (p.Taps.Trim().Length > 0) Add(PersonaTrainOptions.Taps, p.Taps.Trim());
+        if (p.Hold.Trim().Length > 0) Add(PersonaTrainOptions.Hold, p.Hold.Trim());
+        if (p.MeasureEvery is { } every) Add(PersonaTrainOptions.MeasureEvery, every.ToString(CultureInfo.InvariantCulture));
+        if (p.Gate) a.Add(PersonaTrainOptions.Gate);
+        return a;
+    }
+
+    /// <summary>
+    /// Reads one persona option of a <c>train</c> command line into <paramref name="p"/> (the inverse of
+    /// <see cref="Arguments"/>): true when <paramref name="option"/> was one, taking its value from <paramref name="next"/>.
+    /// Options the group has no field for are left to the caller (they stay in the extra arguments).
+    /// </summary>
+    public static bool TryParse(PersonaTrainingSettings p, string option, Func<string> next)
+    {
+        static double D(string v) => double.Parse(v, NumberStyles.Float, CultureInfo.InvariantCulture);
+        switch (option)
+        {
+            case PersonaTrainOptions.Spec: p.Enabled = true; p.Spec = next(); return true;
+            case PersonaTrainOptions.Mode: p.Mode = next(); return true;
+            case PersonaTrainOptions.Share: p.Share = D(next()); return true;
+            case PersonaTrainOptions.Gate: p.Gate = true; return true;
+            case PersonaTrainOptions.Data: p.Data = next(); return true;
+            case PersonaTrainOptions.Lambda: p.Lambda = D(next()); return true;
+            case PersonaTrainOptions.Mu: p.Mu = D(next()); return true;
+            case PersonaTrainOptions.Taps: p.Taps = next(); return true;
+            case PersonaTrainOptions.Hold: p.Hold = next(); return true;
+            case PersonaTrainOptions.MeasureEvery: p.MeasureEvery = int.Parse(next(), NumberStyles.Integer, CultureInfo.InvariantCulture); return true;
+            default: return false;
+        }
+    }
+
+    /// <summary>What stops a run with the group on (section 5's refusals that Studio can see before the trainer does).</summary>
+    public static List<string> Problems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        var p = s.Persona;
+        if (!p.Enabled)
+        {
+            return problems;
+        }
+        string spec = p.Spec.Trim();
+        if (spec.Length == 0)
+        {
+            problems.Add("Choose the persona spec the run creates and holds (the Persona page makes one).");
+        }
+        else if (!File.Exists(spec))
+        {
+            problems.Add($"The persona spec does not exist: {spec}");
+        }
+        else
+        {
+            try
+            {
+                var loaded = Amql.Persona.PersonaSpec.Load(spec);
+                Amql.Persona.PersonaRules.EnsureBuiltins(loaded);
+                foreach (string refusal in Amql.Persona.PersonaRules.Validate(loaded).Refusals)
+                {
+                    problems.Add("The persona spec is refused: " + refusal);
+                }
+            }
+            catch (Exception e) when (e is Amql.Persona.PersonaSpecException or IOException or UnauthorizedAccessException)
+            {
+                problems.Add($"The persona spec {spec} does not load: {e.Message}");
+            }
+        }
+        string mode = p.Mode.Trim();
+        if (mode.Length > 0 && !PersonaTrainOptions.Modes.Contains(mode))
+        {
+            problems.Add("The persona mode is pin, counter, data or teacher.");
+        }
+        if (p.Hold.Trim().Length > 0 && !PersonaTrainOptions.HoldModes.Contains(p.Hold.Trim()))
+        {
+            problems.Add("Holding is offset, loss, both or none.");
+        }
+        if (p.Share is { } share && !(share > 0 && share < 1))
+        {
+            problems.Add("The persona share of a step is more than 0 and less than 1.");
+        }
+        if (p.MeasureEvery is < 1)
+        {
+            problems.Add("Measure every is at least 1 step.");
+        }
+        if (mode == "data")
+        {
+            if (p.Data.Trim().Length == 0)
+            {
+                problems.Add("Mode data trains on the persona's own sequences: choose the file persona generate wrote (Generate data on the Persona page).");
+            }
+            else if (!File.Exists(p.Data.Trim()))
+            {
+                problems.Add($"The persona data file does not exist: {p.Data.Trim()}");
+            }
+            else if (Amql.Persona.ExtractionOnly.MarkedFolder(p.Data.Trim()) is { } marked)
+            {
+                problems.Add($"{p.Data.Trim()} is in {marked}, which holds replies written only to extract a trait; it is never training data (rule 6).");
+            }
+        }
+        if (mode == "teacher")
+        {
+            if (s.OnPolicy)
+            {
+                problems.Add("Persona mode teacher cannot be combined with a teacher of another model: clear the teacher, or choose another mode.");
+            }
+            if (s.Classifying)
+            {
+                problems.Add("Persona mode teacher cannot be combined with classifying the data: choose pin, counter or data, or switch classification off.");
+            }
+            if (!s.IsLocal)
+            {
+                problems.Add("Persona mode teacher is for runs on this computer, as a teacher is: a server does not take it.");
+            }
+        }
+        if (TrainingArguments.List(s.TpLocal).Count > 0 || TrainingArguments.List(s.TpNodes).Count > 0)
+        {
+            problems.Add("A persona run trains on one device for now (tensor parallelism is refused in the first version): leave Devices and Nodes empty.");
+        }
+        return problems;
+    }
+
+    /// <summary>What stops the group's settings on a server, beyond <see cref="Problems"/>.</summary>
+    public static List<string> RemoteProblems(TrainingSettings s)
+    {
+        var problems = new List<string>();
+        if (s.Persona.Enabled && s.Persona.Mode.Trim() == "data")
+        {
+            problems.Add("Persona mode data reads a data file of its own, which a server does not take yet: choose pin or counter for a run on a server.");
+        }
+        return problems;
+    }
+}
