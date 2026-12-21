@@ -314,6 +314,60 @@ public sealed class TrainNvfp4NativeKernelTests
         }
     }
 
+    /// <summary>
+    /// A block of wide dynamic range: one element's gradient 1, the rest 1e-4, then a step with no gradient for the small
+    /// ones (an embedding row of a token not in the batch). Their v is far below the block's largest and the 8-bit map's
+    /// smallest step; it must not read back as 0 while m survives, or the update is m̂/ε. No update may exceed twice
+    /// f32 AdamW's; all are finite.
+    /// </summary>
+    [Fact]
+    public void Eight_Bit_Moments_Do_Not_Divide_By_Epsilon_Where_V_Underflows()
+    {
+        var cpu = new CpuBackend(1);
+        using var maps = cpu.Alloc(1, 512);
+        cpu.Upload(maps, Nvfp4Codec.Maps());
+        const int n = 256;
+        var steps = new[]
+        {
+            Enumerable.Range(0, n).Select(i => i == 0 ? 1f : 1e-4f).ToArray(),
+            Enumerable.Range(0, n).Select(i => i == 0 ? 1f : 1e-4f).ToArray(),
+            Enumerable.Range(0, n).Select(i => i == 0 ? 1f : 0f).ToArray(),
+        };
+        var deltas = new Dictionary<StateFormat, List<float[]>>();
+        foreach (var format in new[] { StateFormat.F32, StateFormat.Blockwise8 })
+        {
+            using var p = cpu.Zeros(1, n);
+            using var g = cpu.Alloc(1, n);
+            using var m = cpu.Zeros(1, (int)Nvfp4Codec.PackedFloats(format, n));
+            using var v = cpu.Zeros(1, (int)Nvfp4Codec.PackedFloats(format, n));
+            var list = deltas[format] = new List<float[]>();
+            for (int step = 1; step <= steps.Length; step++)
+            {
+                var before = p.ToArray();
+                cpu.Upload(g, steps[step - 1]);
+                float b1 = (float)(1 - Math.Pow(0.9, step)), b2 = (float)(1 - Math.Pow(0.999, step));
+                if (format == StateFormat.F32)
+                {
+                    cpu.AdamW(p, g, m, v, 1e-3f, 0.9f, 0.999f, 1e-8f, 0f, b1, b2);
+                }
+                else
+                {
+                    cpu.AdamWCompact(p, g, m, v, format, maps, 1e-3f, 0.9f, 0.999f, 1e-8f, 0f, b1, b2);
+                }
+                list.Add(p.ToArray().Zip(before, (a, b) => a - b).ToArray());
+            }
+        }
+        for (int step = 0; step < steps.Length; step++)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                float want = deltas[StateFormat.F32][step][i], got = deltas[StateFormat.Blockwise8][step][i];
+                Assert.True(float.IsFinite(got) && Math.Abs(got) <= 2 * Math.Abs(want) + 1e-9,
+                    $"step {step + 1} [{i}]: 8-bit moved {got}, f32 {want}");
+            }
+        }
+    }
+
     [Fact]
     public void Compact_AdamW_Tracks_F32_AdamW()
     {

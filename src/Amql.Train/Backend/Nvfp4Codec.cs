@@ -302,8 +302,20 @@ public static class Nvfp4Codec
         return data.Select(d => (float)d).OrderBy(f => f).ToArray();
     }
 
-    /// <summary>Both maps, signed then unsigned: the table the state kernels read.</summary>
-    public static float[] Maps() => [.. DynamicMap(true), .. DynamicMap(false)];
+    /// <summary>
+    /// Both maps, signed then unsigned: the table the state kernels read. The unsigned map (the second moment) has no
+    /// 0: its first entry is its smallest positive one, so a v far below its block's largest reads back as that floor
+    /// (3.25e-7 of the block's largest) rather than 0. Otherwise an element whose m survives quantisation while its v
+    /// does not (a small gradient beside a large one, or none at all, as in an embedding row of a token not in the
+    /// batch) would step by m̂/ε. A block whose largest is 0 still reads 0. The floor only ever enlarges v: those
+    /// elements step less than f32 moments would make them.
+    /// </summary>
+    public static float[] Maps()
+    {
+        var unsigned = DynamicMap(false);
+        unsigned[0] = unsigned[1];
+        return [.. DynamicMap(true), .. unsigned];
+    }
 
     /// <summary>The index of the map entry nearest <paramref name="x"/> (ties to the lower index): a binary search
     /// for the first entry ≥ x, then the nearer of it and the one before.</summary>
