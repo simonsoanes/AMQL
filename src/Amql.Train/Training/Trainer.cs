@@ -750,7 +750,8 @@ public sealed partial class Trainer
             bool evalDue = _eval.Count > 0 && O.EvalEvery > 0 && (step % O.EvalEvery == 0 || step == O.Steps);
             if (Persona is not null)
             {
-                Persona.LogStep(step, _lastDataLoss);
+                // The chat micro-batches the holds' offsets went into, counted once the step is committed.
+                Persona.LogStep(step, _lastDataLoss, batches.Count(b => b.Chat));
                 // The held-out measurement: at its own interval and at every evaluation (the gate reads it).
                 if (evalDue || Persona.MeasureDue(step, O.Steps))
                 {

@@ -407,6 +407,12 @@ public class TrainPersonaRunTests(ITestOutputHelper output)
             var got = hooks!.Offsets[tap]!.ToArray();
             for (int i = 0; i < shift.Length; i++) Assert.Equal((float)shift[i], got[i]);
         }
+        // A chat batch counts toward the controller only once its step is committed (the step's line): a micro-batch
+        // of a step dropped by a pause or skipped never reaches LogStep and is not counted.
+        pt.DataHooks(chat);
+        Assert.Equal(0, state.Persona.ChatSince);
+        pt.LogStep(1, 0, chatBatches: 2);
+        Assert.Equal(2, state.Persona.ChatSince);
         // Hold by loss: no offset.
         state.Options.Persona!.Hold = PersonaHold.Loss;
         using var pl = new PersonaTrainer(PersonaPlan.Build(Spec(), Vectors(0.5, "humorous", "good"), model.TapCount, Hidden, PersonaHold.Loss), Anchors(),

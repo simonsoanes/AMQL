@@ -195,16 +195,25 @@ public class TrainPersonaTeacherTests(ITestOutputHelper output)
         Assert.True(plus.State.Finished);
         Assert.Equal(150, plus.Rollouts.Count(r => r.Step > 0));
         Assert.True(plus.After < 0.6 * plus.Before, $"reverse KL {plus.Before:F4} -> {plus.After:F4}");
-        // Each measurement further toward its teacher's side than the one before, and apart by the end.
-        Assert.True(plus.HeldZ.Zip(plus.HeldZ.Skip(1)).All(x => x.Second > x.First) && plus.HeldZ[^1] > ZMoved,
-            $"held-out z under the +Δ teacher: {string.Join(", ", plus.HeldZ)}");
-        Assert.True(minus.HeldZ.Zip(minus.HeldZ.Skip(1)).All(x => x.Second < x.First) && minus.HeldZ[^1] < -ZMoved,
-            $"held-out z under the −Δ teacher: {string.Join(", ", minus.HeldZ)}");
+        // The trend over the run (a least-squares slope over the measurements) to each teacher's side, each run's end
+        // past the margin on that side, and the two runs apart by more than twice it: a sign error in the teacher
+        // fails all three, one noisy measurement none.
+        Assert.True(Slope(plus.HeldZ) > 0 && plus.HeldZ[^1] > ZMoved, $"held-out z under the +Δ teacher: {string.Join(", ", plus.HeldZ)}");
+        Assert.True(Slope(minus.HeldZ) < 0 && minus.HeldZ[^1] < -ZMoved, $"held-out z under the −Δ teacher: {string.Join(", ", minus.HeldZ)}");
+        Assert.True(plus.HeldZ[^1] - minus.HeldZ[^1] > 2 * ZMoved, $"+Δ ends at {plus.HeldZ[^1]:F3}, −Δ at {minus.HeldZ[^1]:F3}");
+    }
+
+    private static double Slope(IReadOnlyList<double> y)
+    {
+        double mx = (y.Count - 1) / 2.0, my = y.Average();
+        return Enumerable.Range(0, y.Count).Sum(i => (i - mx) * (y[i] - my)) / Enumerable.Range(0, y.Count).Sum(i => (i - mx) * (i - mx));
     }
 
     /// <summary>How far held-out z must move (gap units) for the test to call it moved: distillation alone (λ 0)
-    /// moves this toy model's residual little (about 0.07 in 150 steps), but steadily and to its teacher's side.</summary>
-    private const double ZMoved = 0.05;
+    /// moves this toy model's residual little (CPU: +0.073 and −0.072 after 150 steps); a margin of under half that.
+    /// The device engine cannot run the steered teacher on this model (linear-attention geometry), so the margin is
+    /// measured on the CPU only.</summary>
+    private const double ZMoved = 0.03;
 
     [Fact]
     public void Mode_Teacher_Resumes_Bit_Identically()

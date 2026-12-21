@@ -532,9 +532,7 @@ public sealed class PersonaTrainer : IDisposable
     /// null.</summary>
     public TapHooks? DataHooks(TokenBatch batch)
     {
-        if (!batch.Chat) return null;
-        _state.ChatSince++;
-        return _dataHooks;
+        return batch.Chat ? _dataHooks : null;
     }
 
     // ── a step ───────────────────────────────────────────────────────────
@@ -671,9 +669,12 @@ public sealed class PersonaTrainer : IDisposable
     /// share inside their ±aim·d apart, <c>inToleranceNeutral</c>); <c>z</c> and its
     /// figures are the anchors' shift from the base (null with no anchor rows), <c>zAbsolute</c> and its figures the
     /// sampled or given replies' position from the base's mean (modes data and teacher; null otherwise).</summary>
-    public void LogStep(int step, double dataLoss)
+    public void LogStep(int step, double dataLoss, int chatBatches = 0)
     {
+        // The controller acts only on committed steps' chat batches (a dropped or skipped step never gets here).
+        _state.ChatSince += chatBatches;
         var (activation, behaviour, rows, sequences, f, a) = _last;
+        if (f is null || a is null) return;   // no persona pass has run (only a caller outside the trainer's loop)
         double? Mean(double sum, int n) => n > 0 ? sum / n : null;
         _log("persona", new
         {
@@ -760,6 +761,7 @@ public sealed class PersonaTrainer : IDisposable
             traits.Add(new
             {
                 trait = name,
+                z,
                 target = _plan.Targets[i],
                 band = new { min = _plan.Accept[i].Min, max = _plan.Accept[i].Max },
                 ok,
