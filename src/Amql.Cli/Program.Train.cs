@@ -152,7 +152,8 @@ internal static partial class Program
         if (keep < prompt.Length) cut++;
         var all = prompt[(prompt.Length - keep)..].Concat(completion).ToArray();
         var learn = all.Select((_, i) => i >= keep).ToArray();
-        into.Add(new TrainSequence(all, learn));
+        // A chat exchange: a persona's hold offset acts on these (never on plain text).
+        into.Add(new TrainSequence(all, learn) { Chat = true });
         return TrainExampleProblem.None;
     }
 
@@ -323,6 +324,8 @@ internal static partial class Program
         }
         // After the sequence length, which bounds the new tokens.
         OnPolicyOptionsFrom(args, o, resumed: saved is not null);
+        // --persona (Program.TrainPersona.cs).
+        PersonaOptionsFrom(args, o, resumed: saved is not null);
         // Across replicas (--dp, --dp-local; Program.TrainDataParallel.cs).
         DataParallelOptionsFrom(args, o, saved);
         if (o.DataParallel is { } dpo)
@@ -481,6 +484,19 @@ internal static partial class Program
         }
         // --classify: the data files are plain data, classified into training sequences as the run goes (Program.TrainClassify.cs).
         var classify = ClassifyTrainingFrom(args, outDir, resume, dataPaths, o);
+        PersonaRefusals(args, o, streamed, classify is not null);   // --persona (Program.TrainPersona.cs)
+        // Replies written only to extract a trait (docs/persona-vectors.md, rule 6) are never training data.
+        foreach (string path in dataPaths.Append(OptionValue(args, "--eval")).OfType<string>())
+        {
+            try
+            {
+                Amql.Persona.ExtractionOnly.RefuseAsTrainingData(path);
+            }
+            catch (Amql.Persona.PersonaSpecException e)
+            {
+                throw new CliException(e.Message);
+            }
+        }
         string tokenizerDir = ResolveTokenizerDir(containerDir, args);
         string? tokenizerHash = TrainTokenizerHash(tokenizerDir, outDir, resume);   // refused on a resume when it changed (Program.TrainTokenizerHash.cs)
         var tokenizer = Tokenizer(tokenizerDir);
@@ -560,7 +576,7 @@ internal static partial class Program
         Directory.CreateDirectory(outDir);
         if (!resume)
         {
-            File.WriteAllText(Path.Combine(outDir, "run.json"), new JsonObject
+            var runRecord = new JsonObject
             {
                 ["container"] = Path.GetFullPath(containerDir),
                 ["model"] = container.Index.Model,
@@ -575,7 +591,13 @@ internal static partial class Program
                 // What becomes of the finished weights (in-place, bake, patch-only): a resume keeps it.
                 ["result"] = resultRecord,
                 ["started"] = DateTime.UtcNow.ToString("o"),
-            }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            };
+            if (o.Persona is { } po)
+            {
+                // Only with --persona, so a run without one records what it always did.
+                runRecord["persona"] = new JsonObject { ["spec"] = po.Spec, ["mode"] = po.Mode.ToString().ToLowerInvariant() };
+            }
+            File.WriteAllText(Path.Combine(outDir, "run.json"), runRecord.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         }
         if (!resume && classify is not null) RecordClassifyRun(outDir, classify);
         File.Delete(Path.Combine(outDir, "PAUSE"));
@@ -597,7 +619,8 @@ internal static partial class Program
         }
         var sw = Stopwatch.StartNew();
         // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
-        int maxSeq = onPolicy || classify is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
+        // With a persona, its anchors take up to a whole sequence too.
+        int maxSeq = onPolicy || classify is not null || o.Persona is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
         var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
         using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,
@@ -752,6 +775,9 @@ internal static partial class Program
                 case "ratios":
                     PrintRatios(node);
                     break;
+                case "persona" or "persona-eval" or "persona-start" or "persona-drift" or "persona-bounds" or "persona-gate":
+                    PrintPersona(kind, node);
+                    break;
                 default:
                     Console.WriteLine($"{kind,-9} {node.ToJsonString()}");
                     break;
@@ -766,6 +792,8 @@ internal static partial class Program
                 throw new CliException("--train-rows is not built for --classify runs");
             }
             using var rowMask = TrainRowMask(o, model);   // --train-rows (Program.TrainRows.cs)
+            // --persona: its anchors answered at the starting weights (or read back), before the first step.
+            using var persona = OpenPersona(args, state, outDir, resume, model, tokenizer, tokenizerDir);
             // --classify: the classifier's threads log too.
             var classifyLog = classify is null ? Log : LockedLog(Log);
             using var classified = classify is null ? null
@@ -778,6 +806,7 @@ internal static partial class Program
                 DataGroups = dataMix ? null : groups,
                 Batches = distil is null ? null : distil.Rollout,
                 Evaluation = distil is null ? null : () => distil.Evaluate(eval),
+                Persona = persona,
             };
             CudaBackend.Profile = HasOption(args, "--profile") && model.Backend is CudaBackend;
             TrainState final;
