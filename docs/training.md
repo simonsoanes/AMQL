@@ -736,7 +736,11 @@ unbroken one, and its checkpoint resumes on one node and on three replicas withi
 (and through the CLI on one node); local SGD with K = 1, `avg` at lr 1 and SGD (clipping off) equals
 step-mode SGD (losses 2.2e-8, weights 3.0e-7: the deltas pass through f32); a local-SGD run (Nesterov,
 three replicas 1:2:1) paused and resumed is bit-identical to an unbroken one, and a resume with fewer
-workers is refused; own-data workers train and resume bit-identically; a worker killed mid-run stops the
+workers is refused, and the same holds with NVFP4-aware weights; with the inner rate at 0 no replica
+moves, the Nesterov momentum only decays (bit for bit) and the base is a fixed point of rounding; Nesterov
+with K = 1 and SGD inside matches a reference worked out step by step from one node's SGD steps (2.1e-7
+over two rounds); a share larger than a message (8 KB messages) goes in pieces; with the head on CUDA and
+a CPU worker, NVFP4-aware codes agree bit for bit; own-data workers train and resume bit-identically; a worker killed mid-run stops the
 run with the failure named and one node resumes its last checkpoint. On the small model's own data, 24
 steps took the loss from 6.08 to 0.25 in step mode, 0.64 under every:4 avg and 0.48 under every:4
 Nesterov (0.7, 0.9). Single-node training is unchanged: the identity fixtures (AdamW from 2ee3fab; Rowan,
