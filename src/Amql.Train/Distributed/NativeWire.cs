@@ -76,14 +76,10 @@ internal static class NativeWire
                     break;
                 }
                 case "grad":
-                    if (!part.ContainsAnyExcept(0f))
-                    {
-                        u.ReleaseGrad();
-                    }
-                    else
-                    {
-                        b.Upload(u.GradTensor(b), part);
-                    }
+                    // The summed gradient of a replicated weight (TrainCluster.ReduceReplicated): kept even when all zero,
+                    // so the unit steps (moment and weight decay) as one node steps a unit its backward reached. A unit no
+                    // node's backward reached comes back as zeros too and steps here, where one node would not step it.
+                    b.Upload(u.GradTensor(b), part);
                     break;
                 case "m" or "v":
                 {

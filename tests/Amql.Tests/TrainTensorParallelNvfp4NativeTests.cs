@@ -21,6 +21,27 @@ public class TrainTensorParallelNvfp4NativeTests
 
     public TrainTensorParallelNvfp4NativeTests(ITestOutputHelper output) => _output = output;
 
+    /// <summary>A replicated native weight's summed gradient, written back to its node all zero, still steps (moment
+    /// and weight decay), as one node steps a unit a backward reached whatever its gradient.</summary>
+    [Fact]
+    public void An_All_Zero_Summed_Gradient_Still_Steps_The_Unit()
+    {
+        var b = new CpuBackend(1);
+        var unit = new Nvfp4Unit
+        {
+            FirstRow = 0, Rows = 2, Cols = 16, Global = 1f,
+            Codes = PackedBytes.Upload(b, new byte[16]), Scales = PackedBytes.Upload(b, new byte[] { 0x38, 0x38 }),
+        };
+        var native = new Nvfp4Native { Key = "o/w", Rows = 2, Cols = 16, Units = [unit] };
+        var p = new Parameter
+        {
+            Ref = new OperandRef("o", "w"), Shape = [2, 16], Var = Var.OfNative(b, native, 2, 16, true), Trainable = true, Native = native,
+        };
+        NativeWire.Write(b, p, "grad", new float[32], Nvfp4Residual.None);
+        Assert.NotNull(unit.Grad);
+        Assert.All(unit.Grad!.ToArray(), g => Assert.Equal(0f, g));
+    }
+
     private static float[] Decoded(TrainableModel m, string key) =>
         ShardWorker.ReadValues(m, key, "value");
 
