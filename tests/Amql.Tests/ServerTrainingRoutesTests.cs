@@ -162,6 +162,8 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, (await Send(HttpMethod.Get, $"/amql/training/runs/{name}/files/export/index.json")).Status);
     }
 
+    private const int TrainingRoutesLimit = 16 << 20;
+
     [Fact]
     public async Task Optimise_convert_takes_calibration_text_not_a_server_path()
     {
@@ -169,8 +171,19 @@ public sealed class ServerTrainingRoutesTests : IAsyncLifetime
         var (refused, _) = await Send(HttpMethod.Post, "/amql/optimise",
             """{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{"calibration":"C:/secret.txt"}},"calibration":"text"}""");
         Assert.Equal(HttpStatusCode.BadRequest, refused);
+        // Any spelling of a path key (the CLI reads the suite case-insensitively), and a scratch path too.
+        foreach (var key in new[] { "Calibration", "CALIBRATION", "scratch", "Scratch" })
+        {
+            (refused, _) = await Send(HttpMethod.Post, "/amql/optimise",
+                $$$"""{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{"{{{key}}}":"C:/secret"}},"calibration":"text"}""");
+            Assert.Equal(HttpStatusCode.BadRequest, refused);
+        }
         (refused, _) = await Send(HttpMethod.Post, "/amql/optimise",
             """{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{"stepsPerLayer":5}}}""");
+        Assert.Equal(HttpStatusCode.BadRequest, refused);
+        // Calibration text has a size limit.
+        (refused, _) = await Send(HttpMethod.Post, "/amql/optimise",
+            $$$"""{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{}},"calibration":"{{{new string('a', TrainingRoutesLimit + 1)}}}"}""");
         Assert.Equal(HttpStatusCode.BadRequest, refused);
         var (status, started) = await Send(HttpMethod.Post, "/amql/optimise",
             """{"container":"tiny","suite":{"cases":[{"prompt":"a"}],"convert":{"stepsPerLayer":5}},"calibration":"the quick brown fox"}""");
