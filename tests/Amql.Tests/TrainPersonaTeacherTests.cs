@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Amql.Inference;
 using Amql.Persona;
 using Amql.Train;
@@ -105,50 +106,120 @@ public class TrainPersonaTeacherTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
-    public void The_Small_Hybrids_Reverse_Kl_To_Its_Steered_Self_Falls()
+    /// <summary>One teacher-mode run on the small hybrid: the student samples the persona anchors' prompts (the
+    /// trained ones), the base steered to <paramref name="scale"/> times the persona's targets grades them; λ 0, so
+    /// only the distillation moves the student. Returns the 64-sample reverse KL before and after, the rollouts and
+    /// the held-out persona z of each measurement.</summary>
+    private (double Before, double After, List<RolloutRecord> Rollouts, List<double> HeldZ, TrainState State) TeacherRun(string dir, double scale,
+        int steps = 150, int stopAfter = 9999, bool resume = false)
     {
-        using var dir = new TempDir();
-        var (container, store, plan) = Open(TrainModelTests.WriteHybrid(dir.Path));
+        string modelRoot = Path.Combine(dir, "model");
+        string written = Path.Combine(modelRoot, "container");
+        var (container, store, plan) = Open(Directory.Exists(written) ? written : TrainModelTests.WriteHybrid(modelRoot));
         using var _c = container;
         using var _s = store;
         using var model = new TrainableModel(plan, store, new CpuBackend(4), new TrainSelection(), 24) { RecomputeLayers = true };
         var personaPlan = PersonaPlan.Build(TrainPersonaRunTests.Spec(), TrainPersonaRunTests.Vectors(4.0, "humorous", "good"), model.TapCount, 64,
             PersonaHold.None);
-        using var teacher = TokenPolicy.Open(plan, store, null, gpu: false, steering: personaPlan.Steering(1));
-        var prompts = Prompts();
+        string run = Path.Combine(dir, "run");
+        TrainState state;
+        if (resume)
+        {
+            string latest = Trainer.LatestCheckpoint(run)!;
+            state = Trainer.ReadState(latest);
+            Trainer.Restore(model, latest, moments: true);
+        }
+        else
+        {
+            state = new TrainState
+            {
+                Options = new TrainOptions
+                {
+                    Steps = steps, LearningRate = 1e-3, MinLearningRate = 1e-3, WarmupSteps = 0, Schedule = LrSchedule.Constant,
+                    Batch = 4, Accumulate = 1, SeqLen = 24, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0, Keep = 1,
+                    Persona = new PersonaOptions
+                    {
+                        Spec = "test", Mode = PersonaMode.Teacher, Share = 1, Lambda = 0, Mu = 1, LossTaps = [1], Hold = PersonaHold.None, MeasureEvery = 50,
+                    },
+                },
+            };
+        }
+        // Steered by the persona (scale 1), or against it (scale −1: a −Δ teacher, the control).
+        using var teacher = TokenPolicy.Open(plan, store, null, gpu: false, steering: personaPlan.Steering(scale));
+        var anchors = TrainPersonaRunTests.Anchors(48);
+        var prompts = anchors.Where(a => !a.Neutral && !a.HeldOut)
+            .Select(a => a.Tokens[..Array.IndexOf(a.Reply, true)]).Select(t => new TrainSequence(t, new bool[t.Length])).ToList();
         var options = new OnPolicyOptions { Samples = 4, MaxNewTokens = 8, SyncEvery = 1 };
         var rollouts = new List<RolloutRecord>();
-        var lines = new List<string>();
+        var heldZ = new List<double>();
         using var distil = new OnPolicyDistiller(model, plan, store, null, teacher, prompts, new HashSet<int>(), 24, 1234, gpu: false, options,
             (_, p) => { if (p is RolloutRecord r) rollouts.Add(r); });
-        var state = new TrainState
-        {
-            Options = new TrainOptions
-            {
-                Steps = 150, LearningRate = 1e-3, MinLearningRate = 1e-3, WarmupSteps = 0, Schedule = LrSchedule.Constant,
-                Batch = 4, Accumulate = 1, SeqLen = 24, SaveEvery = 0, SaveMinutes = 0, EvalEvery = 0,
-                Persona = new PersonaOptions
-                {
-                    Spec = "test", Mode = PersonaMode.Teacher, Share = 1, Lambda = 0, Mu = 1, LossTaps = [1], Hold = PersonaHold.None, MeasureEvery = 50,
-                },
-            },
-        };
-        using var persona = new PersonaTrainer(personaPlan, TrainPersonaRunTests.Anchors(), Path.Combine(dir.Path, "run"),
-            teacher: new PersonaRollouts(prompts.Count, distil.Rollout));
-        // The run's own data: the prompts' tokens as text (a little cross-entropy beside the distillation).
+        using var persona = new PersonaTrainer(personaPlan, anchors, run, teacher: new PersonaRollouts(prompts.Count, distil.Rollout));
+        var pause = new PauseControl();
         var trainer = new Trainer(model, state, prompts.Select(p => new TrainSequence(p.Tokens, p.Tokens.Select(_ => true).ToArray())).ToList(),
-            Array.Empty<TrainSequence>(), Path.Combine(dir.Path, "run"), (kind, o) => { if (kind == "persona-start") lines.Add(kind); })
+            Array.Empty<TrainSequence>(), run, (kind, o) =>
+            {
+                if (kind == "persona-eval")
+                {
+                    var e = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(o, new System.Text.Json.JsonSerializerOptions
+                    {
+                        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+                        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals,
+                    }))!;
+                    heldZ.Add(e["traits"]![0]!["taps"]![0]!["persona"]!.GetValue<double>());
+                }
+                if (kind == "step" && state.Step >= stopAfter) pause.Request("test");
+            })
         {
             Persona = persona,
         };
         double before = distil.Evaluate(prompts, samples: 64);
-        var final = trainer.Run(new PauseControl());
+        var final = trainer.Run(pause);
         double after = distil.Evaluate(prompts, samples: 64);
-        output.WriteLine($"64-sample reverse KL to the steered self: {before:F4} -> {after:F4}; rollouts {rollouts.Take(10).Average(r => r.ReverseKl):F4} -> {rollouts.TakeLast(10).Average(r => r.ReverseKl):F4}");
-        Assert.True(final.Finished);
-        Assert.Equal(150, rollouts.Count(r => r.Step > 0));
-        Assert.True(after < 0.6 * before, $"reverse KL {before:F4} -> {after:F4}");
+        return (before, after, rollouts, heldZ, final);
+    }
+
+    /// <summary>
+    /// 150 CPU steps of mode teacher: the reverse KL to the steered self falls by more than 40%, and the student's
+    /// held-out humorous z moves toward the target (+1). The control, a teacher steered by −Δ, must move it the other
+    /// way, so a sign error in the teacher fails the test.
+    /// </summary>
+    [Fact]
+    public void The_Small_Hybrids_Reverse_Kl_To_Its_Steered_Self_Falls_And_Its_Z_Moves_Toward_The_Target()
+    {
+        using var dir = new TempDir();
+        var plus = TeacherRun(Path.Combine(dir.Path, "plus"), 1);
+        var minus = TeacherRun(Path.Combine(dir.Path, "minus"), -1);
+        output.WriteLine($"+Δ teacher: 64-sample reverse KL {plus.Before:F4} -> {plus.After:F4}; held-out humorous z {string.Join(", ", plus.HeldZ.Select(z => z.ToString("F3")))}");
+        output.WriteLine($"−Δ teacher: 64-sample reverse KL {minus.Before:F4} -> {minus.After:F4}; held-out humorous z {string.Join(", ", minus.HeldZ.Select(z => z.ToString("F3")))}");
+        Assert.True(plus.State.Finished);
+        Assert.Equal(150, plus.Rollouts.Count(r => r.Step > 0));
+        Assert.True(plus.After < 0.6 * plus.Before, $"reverse KL {plus.Before:F4} -> {plus.After:F4}");
+        // Each measurement further toward its teacher's side than the one before, and apart by the end.
+        Assert.True(plus.HeldZ.Zip(plus.HeldZ.Skip(1)).All(x => x.Second > x.First) && plus.HeldZ[^1] > ZMoved,
+            $"held-out z under the +Δ teacher: {string.Join(", ", plus.HeldZ)}");
+        Assert.True(minus.HeldZ.Zip(minus.HeldZ.Skip(1)).All(x => x.Second < x.First) && minus.HeldZ[^1] < -ZMoved,
+            $"held-out z under the −Δ teacher: {string.Join(", ", minus.HeldZ)}");
+    }
+
+    /// <summary>How far held-out z must move (gap units) for the test to call it moved: distillation alone (λ 0)
+    /// moves this toy model's residual little (about 0.07 in 150 steps), but steadily and to its teacher's side.</summary>
+    private const double ZMoved = 0.05;
+
+    [Fact]
+    public void Mode_Teacher_Resumes_Bit_Identically()
+    {
+        using var dir = new TempDir();
+        var straight = TeacherRun(Path.Combine(dir.Path, "a"), 1, steps: 6);
+        TeacherRun(Path.Combine(dir.Path, "b"), 1, steps: 6, stopAfter: 3);
+        var resumed = TeacherRun(Path.Combine(dir.Path, "b"), 1, resume: true);
+        Assert.True(resumed.State.Finished);
+        Assert.Equal(straight.State.History.Select(h => h.Loss), resumed.State.History.Select(h => h.Loss));
+        string a = Trainer.LatestCheckpoint(Path.Combine(dir.Path, "a", "run"))!, b = Trainer.LatestCheckpoint(Path.Combine(dir.Path, "b", "run"))!;
+        foreach (var f in Directory.EnumerateFiles(a, "*.safetensors"))
+        {
+            Assert.True(File.ReadAllBytes(f).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(b, Path.GetFileName(f)))), $"{Path.GetFileName(f)} differs");
+        }
     }
 
     [Fact]
