@@ -101,6 +101,7 @@ public sealed class PersonaTrainer : IDisposable
     public static string? Refusal(TrainOptions o, TrainableModel model, bool onPolicy, bool stream, bool replicas)
     {
         if (model.HooksRefusal() is { } why) return why;
+        if (o.Nvfp4Native) return "--nvfp4 native: not tested with the persona's passes (NVFP4-aware, the default for NVFP4 containers, is)";
         if (o.Optimizer == Optimizer.Sven) return "--optimizer sven: Sven solves one non-negative residual a micro-batch, not a loss beside it";
         if (replicas || o.DataParallel is not null) return "data-parallel (--dp, --dp-local): the persona's passes and its controller are built for one node";
         if (stream) return "a stream of sequences (--classify): not built with the persona's passes yet";

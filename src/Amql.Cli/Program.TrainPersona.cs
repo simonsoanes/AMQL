@@ -129,7 +129,8 @@ internal static partial class Program
             : o.DataParallel is not null ? "--dp / --dp-local: the persona's passes and its controller are built for one node"
             : streamed ? "--stream: the persona's passes read the residual between layers the stream does not keep"
             : classify ? "--classify: not built with the persona's passes"
-            : o.Teacher is not null ? "--teacher to another model: on-policy distillation from the steered self is --persona-mode teacher (not built yet)"
+            : o.Nvfp4Native ? "--nvfp4 native: not tested with the persona's passes (NVFP4-aware, the default for NVFP4 containers, is)"
+            : o.Teacher is not null ? "--teacher to another model: the persona's teacher is the steered base (--persona-mode teacher), one teacher a run"
             : o.Optimizer == Optimizer.Sven ? "--optimizer sven: Sven solves one residual a micro-batch, not a loss beside it"
             : null;
         if (why is not null)

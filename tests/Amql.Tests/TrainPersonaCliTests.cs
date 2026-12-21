@@ -142,6 +142,7 @@ public class TrainPersonaCliTests(ITestOutputHelper output)
         Assert.Contains("--persona with --dp", Refused(Args(container, data, run, 2, "--persona", spec, "--dp-local", "cpu")));
         Assert.Contains("--persona with --tp", Refused(Args(container, data, run, 2, "--persona", spec, "--tp-local", "cpu")));
         Assert.Contains("--persona with --optimizer sven", Refused(Args(container, data, run, 2, "--persona", spec, "--optimizer", "sven")));
+         Assert.Contains("--persona with --nvfp4 native", Refused(Args(container, data, run, 2, "--persona", spec, "--nvfp4", "native")));
         Assert.Contains("--persona with --teacher", Refused(Args(container, data, run, 2, "--persona", spec, "--teacher", container, "--max-new", "8")));
         Assert.Contains("--persona-data <file>", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-mode", "data")));
         Assert.Contains("is for --persona-mode data", Refused(Args(container, data, run, 2, "--persona", spec, "--persona-data", data)));
