@@ -46,6 +46,8 @@ param(
     # sources separated by spaces or commas; arguments by spaces, "quoted" to keep one with a space.
     [Parameter(Mandatory)] [string] $Sources,
     [string] $CompileArgs = '',
+    # Compile arguments that cannot change the object (e.g. nvcc --threads): passed, not keyed.
+    [string] $UnkeyedArgs = '',
     [string] $LinkArgs = '',
     [string] $Libs = '',
     [Parameter(Mandatory)] [string] $Output,
@@ -65,6 +67,7 @@ function Split-Args([string] $s) { @([regex]::Matches($s, '"([^"]*)"|(\S+)') | F
 # (New names: a [string] parameter would turn an array assigned to it back into one string.)
 $srcList = @($Sources -split '[,;\s]+' | Where-Object { $_ })
 $cArgs = Split-Args $CompileArgs
+$uArgs = Split-Args $UnkeyedArgs
 $lArgs = Split-Args $LinkArgs
 $libList = Split-Args $Libs
 # Bump when the way objects are compiled changes, so old objects are not reused.
@@ -301,7 +304,7 @@ while ($queue.Count -gt 0 -or $running.Count -gt 0) {
         $name = [System.IO.Path]::GetFileNameWithoutExtension($src)
         $obj = Join-Path $ObjDir "$name$ObjExt"; $dep = Join-Path $ObjDir "$name.d"; $keyFile = Join-Path $ObjDir "$name.key"
         Remove-Item $obj, $dep, $keyFile -ErrorAction SilentlyContinue
-        $argv = @($cArgs) + @('-c', $src, '-o', $obj, '-MD', '-MF', $dep)
+        $argv = @($cArgs) + @($uArgs) + @('-c', $src, '-o', $obj, '-MD', '-MF', $dep)
         $outLog = Join-Path $ObjDir "$name.out.log"; $errLog = Join-Path $ObjDir "$name.err.log"
         $p = Start-Process -FilePath $Compiler -ArgumentList (($argv | ForEach-Object { ConvertTo-Arg $_ }) -join ' ') `
             -WorkingDirectory $here -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog

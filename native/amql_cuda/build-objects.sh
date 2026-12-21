@@ -17,7 +17,7 @@
 # Usage:
 #   build-objects.sh --compiler <nvcc> --sources "a.cu b.cu" --compile-args "..." \
 #       --link-args "..." --libs "..." --output bin/libx.so --objdir obj/x/sm_121a \
-#       [--obj-ext .o] [--tag amql-cuda] [--jobs N] [--clean] \
+#       [--unkeyed-args "--threads 2"] [--obj-ext .o] [--tag amql-cuda] [--jobs N] [--clean] \
 #       [--cache-backend cuda --cache-arch sm_121a]
 #   Lists are space-separated (no argument may contain a space).
 #
@@ -34,13 +34,14 @@
 
 set -uo pipefail
 
-compiler=""; sources=""; cargs=""; largs=""; libs=""; output=""; objdir=""; objext=".o"
+compiler=""; sources=""; cargs=""; uargs=""; largs=""; libs=""; output=""; objdir=""; objext=".o"
 tag="amql-native"; jobs="${AMQL_NATIVE_JOBS:-2}"; clean="${AMQL_NATIVE_CLEAN:-0}"; cbackend=""; carch=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --compiler) compiler="$2"; shift 2 ;;
     --sources) sources="$2"; shift 2 ;;
     --compile-args) cargs="$2"; shift 2 ;;
+    --unkeyed-args) uargs="$2"; shift 2 ;;
     --link-args) largs="$2"; shift 2 ;;
     --libs) libs="$2"; shift 2 ;;
     --output) output="$2"; shift 2 ;;
@@ -194,7 +195,7 @@ compile_one() {
     o="$objdir/$n$objext"; d="$objdir/$n.d"; k="$objdir/$n.key"
     rm -f "$o" "$d" "$k"
     start=$SECONDS
-    "$compiler" $cargs -c "$src" -o "$o" -MD -MF "$d" > "$objdir/$n.log" 2>&1
+    "$compiler" $cargs $uargs -c "$src" -o "$o" -MD -MF "$d" > "$objdir/$n.log" 2>&1
     rc=$?
     # (the host compiler echoes the file name: drop that line)
     grep -v -x -e "$src" -e "$(basename "$src")" -e "tmpxft_[^ ]*\.cpp" "$objdir/$n.log" || true

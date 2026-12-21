@@ -13,7 +13,8 @@
    key matches: a sha256 over the compile flags, the arch, `nvcc --version`, the host compiler
    (cl.exe's banner, `g++ --version`), and the contents of the source and of every header it
    included (the compiler's own dependency list, `-MD -MF`, system headers too). Changed files
-   compile `AMQL_NATIVE_JOBS` at a time (default 2: the CPU is shared).
+   compile `AMQL_NATIVE_JOBS` at a time (default 2: the CPU is shared); `AMQL_NVCC_THREADS`
+   (default 1) is passed to each nvcc as `--threads`.
 3. **Shared objects.** A stale object is first looked for in the same cache as the libraries,
    one zip per object: `<root>/<target>/obj/<file>.cu/<key>.zip`. Each object compiled is
    uploaded there (`AMQL_CACHE_DEST`), so a change to one file uploads and downloads one object.
@@ -34,6 +35,15 @@ seven 3-5 s each. A full build is therefore as long as `amql_engine.cu`: one nvc
 files (the old way) ran them one after another (~34 min); objects compile two at a time, so the
 other thirteen finish while the engine compiles (~32 min). Splitting `amql_engine.cu` itself
 into several files is the only way to make a full build, or an engine change, much faster.
+
+Why `amql_engine.cu` is slow (nvcc `--time`, alone on the machine, ~23 min in all): `-arch=sm_120a`
+runs the device compiler twice, once for the embedded portable `compute_120` PTX (cicc 437 s, then a
+ptxas check 59 s) and once for the sm_120a code (cicc 421 s, ptxas 444 s). 95% of the PTX is
+`gemv_kernel`: 1,104 instantiations (6 weight types x 4 splits x RMS on/off x 23 row/rows-per-warp
+pairs), spread evenly, none pathological. `AMQL_NVCC_THREADS=2` runs the two passes side by side
+(`nvcc --threads`; not part of the object key): the same SASS and PTX (checked on amql_moe.cu,
+72 -> 57 s), and for the engine about 23 -> 15 min by the phase times above (not measured), at
+the cost of a second busy core.
 
 `build-cuda.cmd clean` / `build-cuda.sh clean` (or `AMQL_NATIVE_CLEAN=1`) is a clean build: it
 removes the objects, skips both caches' fetches and compiles every file.

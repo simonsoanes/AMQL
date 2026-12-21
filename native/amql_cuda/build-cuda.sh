@@ -13,6 +13,8 @@
 #                scripts/publish-linux.sh writes
 #
 #   AMQL_NATIVE_JOBS  — files compiled at once (default 2)
+#   AMQL_NVCC_THREADS — nvcc --threads per file (default 1): a file's device passes run
+#                side by side; the same output, faster, one more core busy
 #   AMQL_NATIVE_CLEAN — 1: clean build (same as "build-cuda.sh clean"): drop the cached
 #                objects, skip the prebuilt library and compile every file
 #
@@ -86,6 +88,7 @@ bash ./build-objects.sh --tag amql-cuda \
     --compiler "$CUDA_ROOT/bin/nvcc" \
     --sources "$AMQL_CUDA_SOURCES" \
     --compile-args "$CUDA_ARGS" \
+    --unkeyed-args "${AMQL_NVCC_THREADS:+--threads $AMQL_NVCC_THREADS}" \
     --link-args "$CUDA_ARGS --shared" \
     --libs "-lcublasLt -lcublas -lcusolver -lcudart" \
     --output bin/libamql_cuda.so --objdir "obj/amql_cuda/$CUDA_ARCH" \
