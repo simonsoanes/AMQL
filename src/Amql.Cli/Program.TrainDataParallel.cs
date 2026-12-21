@@ -134,7 +134,7 @@ internal static partial class Program
                 throw new CliException("--dp-capacity: some replica must train");
             }
         }
-        if (s.LocalSteps > 0 && o.Optimizer == Optimizer.Sgd && o.ClipNorm > 0)
+        if (s.LocalSteps > 0 && o.ClipNorm > 0 && o.Optimizer != Optimizer.Sven)
         {
             // Not refused: each replica clips its own gradient. Said so, since step mode clips the whole step's.
             Console.Error.WriteLine("note: under local SGD each replica clips its own gradient (--clip), not the step's");

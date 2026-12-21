@@ -734,7 +734,9 @@ internal static partial class Program
                 // A node lost mid-run: nothing of the unfinished step was applied or saved.
                 Console.Error.WriteLine($"stopped:  a node failed at step {state.Step + 1}: {e.Message}");
                 string where = replicas is null ? "on the same nodes"
-                    : o.DataParallel!.LocalSteps > 0 ? "on the same number of workers" : "on any replicas, or on this node alone";
+                    : o.DataParallel!.LocalSteps > 0 ? "on the same number of workers"
+                    : o.DataParallel.LocalData ? "on the same workers with their --dp-shard files, or on this node alone"
+                    : "on any replicas, or on this node alone";
                 Console.Error.WriteLine(Trainer.LatestCheckpoint(outDir) is { } last
                     ? $"          the last checkpoint is {last} (step {Trainer.ReadState(last).Step}); resume it {where} with --resume"
                     : "          no checkpoint was written yet");

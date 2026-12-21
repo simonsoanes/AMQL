@@ -659,7 +659,12 @@ weight by weight in node order, and takes one optimiser step (AdamW, Rowan or SO
 sgd` too), clipping, decay, `--train-rows` and NVFP4 rounding as on one node; the new weights (masters
 for NVFP4-aware weights, which each replica rounds the head's way) go back to every worker. The result is
 one node's step with the gradient's sums in another order. Optimiser state lives on the head only, and
-a checkpoint is exactly one node's: a step-mode run resumes on any set of replicas or on one node alone.
+a checkpoint is exactly one node's: a step-mode run with the head's data resumes on any set of replicas
+or on one node alone. With `--dp-data local` the checkpoint holds each worker's position, so it resumes
+on the same number of workers (given the same `--dp-shard` files, in order), or on one node alone.
+Nothing of the replicas is kept across a resume but the sync mode: `--dp`/`--dp-local`, `--dp-capacity`,
+`--dp-wire`, `--dp-data` and `--dp-shard` are taken from the resuming command (capacities back to equal
+and the wire to f32 unless given again).
 Sven is refused here: its conditions are its micro-batches, held whole on one node, not a summed gradient.
 
 **`--dp-sync every:K` (local SGD).** Each replica takes K steps from the base on its own share with its own
@@ -670,7 +675,12 @@ targets each trained in the round: the outer gradient is g = −Σ w_r(replica_r
 Nesterov momentum (u ← μu + g, base −= lr(g + μu); momentum in `dp-outer.safetensors`), defaulting to
 DiLoCo's lr 0.7 and μ 0.9 (Douillard et al., [DiLoCo: Distributed Low-Communication Training of Language
 Models](https://arxiv.org/abs/2311.08105), 2023). Every replica then starts the next round from the new
-base. One message a round instead of one a step. Each replica clips its own gradient, and its loss is the
+base. A replica that trained no targets in the round has weight 0 and is not asked for its delta; an outer
+gradient with any non-finite value is not applied (the base and momentum stay as they were, and a `skip`
+line names the weight), as step mode skips a non-finite step. The outer gradient is held as f32 beside
+the base until it is checked, so the head keeps two f32 copies of the trained weights besides the model
+(three with Nesterov's momentum). NVFP4-aware weights: the base is the master as rounding clamps it to
+its blocks' range, on the head and on every worker, so a delta carries no clamp correction. One message a round instead of one a step. Each replica clips its own gradient, and its loss is the
 mean over its own targets; the step record's loss and norm are the target-weighted means across replicas,
 and the `dp` line is one a round. Checkpoints, evaluations, pauses and the time limit fall at round ends
 (a pause asked for mid-round waits for the round). Sven is allowed (each replica runs it on its own
@@ -678,7 +688,7 @@ share); a classified stream, `--train-rows` and own-data runs with `--classify` 
 the same number of workers, K and outer optimiser.
 
 **On the wire.** Gradients (step mode) and deltas (local SGD) go f32, or bf16 with `--dp-wire bf16`
-(round to nearest even); weights always go f32. Everything moves a weight at a time (a large one in
+(round to nearest even); weights always go f32. A worker's sequences go in as many messages as they need. Everything moves a weight at a time (a large one in
 ranges of one message): the head sums a weight as soon as every replica has sent it and sends weights
 back one by one, so the transport carries one weight's worth at a time and a later streamed head can step
 each unit on its own. Each step logs a `dp` line in `train.log.jsonl`: per replica its sequences, targets,
@@ -694,8 +704,8 @@ behind the same interface and is not built.
 
 **Refused, by name:** `--dp` with `--tp` (one or the other), with `--teacher` (sampling and grading, most of
 its step, run on the head) and with `--patch` (every worker would need the file). A worker lost mid-run
-stops the run; it resumes from the last checkpoint (step mode on any replicas or one node; local SGD on
-the same number of workers).
+stops the run; it resumes from the last checkpoint (as above: step mode with the head's data on any
+replicas or one node; own-data runs and local SGD on the same number of workers).
 
 **Verified** (`TrainDataParallelTests`, `TrainDataParallelCliTests`: replicas over loopback TCP, CPU
 workers in the test process or the CLI's own `tp-worker` host; four steps with clipping, decay, warm-up

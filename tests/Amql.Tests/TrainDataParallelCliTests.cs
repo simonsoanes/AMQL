@@ -59,7 +59,14 @@ public class TrainDataParallelCliTests
         // Resumes: step mode may go anywhere; local SGD keeps K, its outer optimiser and its workers.
         var started = FromCli(null, "--dp-local", "cpu");
         Assert.Null(FromCli(started).DataParallel);
-        Assert.Equal(3, FromCli(started, "--dp-local", "cpu,cpu,cpu").DataParallel!.Capacities.Count + 3);
+        Assert.NotNull(FromCli(started, "--dp-local", "cpu,cpu,cpu").DataParallel);
+        var names = (List<string>)ClassifyCli.Call("DataParallelNames", [typeof(string[])], [(string[])["train", "container", "--dp", "h:1", "--dp-local", "cpu,cpu,0"]])!;
+        Assert.Equal(["head (here)", "h:1", "local cpu", "local cpu", "local device 0"], names);
+        // Capacities and the wire are the resuming command's, not the saved run's.
+        var weighted = FromCli(null, "--dp-local", "cpu", "--dp-capacity", "1,3", "--dp-wire", "bf16");
+        var again = FromCli(weighted, "--dp-local", "cpu").DataParallel!;
+        Assert.Empty(again.Capacities);
+        Assert.Equal("f32", again.Wire);
         Assert.Contains("step mode", Refused(started, "--dp-local", "cpu", "--dp-sync", "every:2"));
         var sgd = FromCli(null, "--dp-local", "cpu", "--dp-sync", "every:4");
         Assert.Contains("same number of workers", Refused(sgd));
