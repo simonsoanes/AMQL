@@ -83,6 +83,15 @@ public class TrainStreamTests
     private sealed record RunResult(List<StepRecord> History, Dictionary<string, float[]> Weights, StreamTraffic? Traffic)
     {
         public long CatchUps { get; init; }
+        public RunTotals Totals { get; init; } = new();
+    }
+
+    /// <summary>A run's stream traffic summed over every step, and its skipped steps.</summary>
+    private sealed class RunTotals
+    {
+        public long DiskWrite, DiskRead, DeviceToHost;
+        public bool Fused;
+        public int Skips;
     }
 
     private RunResult Run(Fixture f, IBackend backend, TrainOptions o, StreamOptions? stream, string outDir, int vocab,
@@ -91,16 +100,26 @@ public class TrainStreamTests
         using var model = f.Model(backend, stream is not null, nvfp4Aware, patch);
         using var s = stream is null ? null : new ParameterStream(model, stream, o);
         var state = new TrainState { Model = "t", Options = o };
+        var total = new RunTotals();
         var done = new Trainer(model, state, Sequences(vocab), [], outDir, (kind, data) =>
         {
             if (kind == "stream")
             {
-                _output.WriteLine($"stream {System.Text.Json.JsonSerializer.Serialize(data)}");
+                var node = System.Text.Json.JsonSerializer.SerializeToNode(data)!;
+                _output.WriteLine($"stream {node.ToJsonString()}");
+                total.DiskWrite += (long)node["diskWrite"]!;
+                total.DiskRead += (long)node["diskRead"]!;
+                total.DeviceToHost += (long)node["deviceToHost"]!;
+                total.Fused |= (bool)node["fused"]!;
+            }
+            else if (kind == "skip")
+            {
+                total.Skips++;
             }
         }).Run(new PauseControl());
         Assert.True(done.Finished);
         long catchUps = s?.TotalCatchUpSteps ?? 0;
-        return new RunResult(done.History.ToList(), Weights(model, s), s?.Traffic) { CatchUps = catchUps };
+        return new RunResult(done.History.ToList(), Weights(model, s), s?.Traffic) { CatchUps = catchUps, Totals = total };
     }
 
     private static Dictionary<string, float[]> Weights(TrainableModel model, ParameterStream? s) =>
@@ -156,6 +175,12 @@ public class TrainStreamTests
         var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab);
         var streamed = Run(f, new CpuBackend(2), o, Tiny(Path.Combine(dir.Path, "store")), Path.Combine(dir.Path, "streamed"), vocab);
         AssertSame(resident, streamed);
+        // The budgets did push parts through every tier: evicted from the device, written to the disk store and read back.
+        var t = streamed.Totals;
+        _output.WriteLine($"over the run: device to host {t.DeviceToHost:N0} B, disk written {t.DiskWrite:N0} B, read {t.DiskRead:N0} B, fused {t.Fused}");
+        Assert.True(t.DeviceToHost > 0 && t.DiskWrite > 0 && t.DiskRead > 0, "a tier was not used");
+        // Without a clip the step is fused into the backward pass.
+        Assert.Equal(clip == 0, t.Fused);
     }
 
     /// <summary>One short sequence per step: some experts go unchosen for steps at a time, so their units lag and are
@@ -745,5 +770,37 @@ public class TrainStreamTests
         Assert.True(done.Finished);
         Assert.True(faults > 0, "nothing was prefetched: the case does not test the report");
         Assert.Contains("injected", reported);
+    }
+
+    /// <summary>
+    /// A step whose loss is not finite is skipped as resident training skips it (its gradients dropped after partial
+    /// accumulation, no unit stepped, the step counter moving on): one token's embedding row is NaN (a starting patch),
+    /// and only the steps whose sequences hold that token are skipped.
+    /// </summary>
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(1.0)]
+    public void A_Non_Finite_Step_Is_Skipped_As_Resident(double clip)
+    {
+        using var f = new Fixture("qwen3_moe");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var data = Sequences(vocab);
+        // A token in exactly one sequence (the third of eight: the second micro-batch of the second step).
+        int token = data[2].Tokens.Distinct().First(t => data.Count(s => s.Tokens.Contains(t)) == 1);
+        using var probe = f.Model(new CpuBackend(1), streamed: false);
+        var embedding = probe.Parameters.Trainable.First(p => p.Value.Rows >= vocab && p.Key.Contains("embed"));
+        var delta = new float[embedding.Elements];
+        int cols = embedding.Value.Cols;
+        Array.Fill(delta, float.NaN, token * cols, cols);
+        var patch = WeightPatch.FromEntries([new WeightPatchEntry(embedding.Ref.ObjectId, embedding.Ref.TensorName,
+            f.Store.ShapeOf(embedding.Ref.ObjectId, embedding.Ref.TensorName), delta)]);
+        var o = Options(Optimizer.AdamW, 2, clip, steps: 4);
+        o.Batch = 1;
+        var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab, patch: patch);
+        var streamed = Run(f, new CpuBackend(2), o, Tiny(Path.Combine(dir.Path, "store")), Path.Combine(dir.Path, "streamed"), vocab, patch: patch);
+        Assert.True(resident.Totals.Skips > 0, "no step was skipped: the case does not test the skip");
+        Assert.Equal(resident.Totals.Skips, streamed.Totals.Skips);
+        AssertSame(resident, streamed);
     }
 }
