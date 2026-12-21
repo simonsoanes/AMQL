@@ -322,7 +322,13 @@ public static partial class Ops
         var b = tape.Backend;
         if (!tape.Recording)
         {
-            return segment(tape, x);
+            // A forward only (an evaluation): the segment's intermediates are freed with its own tape, so a whole
+            // model's forward holds one layer's at a time, as training does.
+            using var only = new Tape(b) { Recording = false };
+            var output = segment(only, Var.Constant(x.Value));
+            var kept = b.Alloc(output.Rows, output.Cols);
+            b.Copy(output.Value, kept);
+            return tape.Output(kept, false);
         }
         Tensor result;
         using (var first = new Tape(b) { Recording = false })
