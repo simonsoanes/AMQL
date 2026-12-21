@@ -177,6 +177,14 @@ public partial class SendModelDialog : Window
         var outcomes = new List<TransferOutcome>();
         try
         {
+            if (Amql.MicroModel.Hosting.MicroModelContainer.Is(_path) && ServerController.Instance.IsRunning)
+            {
+                // a micromodel this computer's server has open learns in memory: its weights as of now go to its
+                // container first, so the copy sent is current (a model it does not have open is already on disk)
+                string localId = _localEntry?["id"]?.GetValue<string>() ?? System.IO.Path.GetFileName(_path.TrimEnd('\\', '/'));
+                Status("Writing the micromodel's live weights to its container…");
+                _ = await ServerClient.ForRunningServer().CheckpointMicroModelAsync(localId, _cts.Token);
+            }
             var files = await Task.Run(() => ContainerTransfer.Files(_path));
             var hashes = new TransferHashes();   // taken as the files are read to send: one read, not two
 

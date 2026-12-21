@@ -45,6 +45,7 @@ internal static partial class ModelStoreRoutes
             }
 
             var model = registry.Find(id) ?? throw ModelRegistry.NotFound(id);
+            model.Spec.Path.NotMicromodel(id);
             ModelHost? host;
             string served;
             lock (model.Sync)

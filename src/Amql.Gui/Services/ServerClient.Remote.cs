@@ -165,6 +165,7 @@ public sealed record RemoteModel(ServerModelInfo Info, IReadOnlyList<string> Cap
 {
     public string Id => Info.Id;
     public bool IsChat => Capabilities.Contains("chat");
+    public bool IsMicromodel => Capabilities.Contains("micromodel");
 }
 
 /// <summary>One GPU on a remote host (nvidia-smi's view there).</summary>
@@ -178,6 +179,11 @@ public sealed record HostSystem(string Host, string Os, int Processors, double? 
 
 public sealed record StoredContainer(string Name, string Path, long Bytes, int Files, IReadOnlyList<string> Models)
 {
+    /// <summary>"micromodel" for a micromodel's container, null for a model of weights.</summary>
+    public string? Kind { get; init; }
+
+    public bool IsMicromodel => Kind == "micromodel";
+
     /// <summary>After an update: the models the server loaded again on the new files.</summary>
     public IReadOnlyList<string> Reloaded { get; init; } = [];
 
@@ -236,6 +242,7 @@ public static class RemoteJson
         (int)(ClusterJson.Long(c, "files") ?? 0),
         (ClusterJson.Get(c, "models") as JsonArray ?? []).Select(m => m?.GetValue<string>() ?? "").Where(m => m.Length > 0).ToList())
     {
+        Kind = ClusterJson.Get(c, "kind") is JsonValue k && k.TryGetValue(out string? kind) ? kind : null,
         Reloaded = (ClusterJson.Get(c, "reloaded") as JsonArray ?? []).Select(m => m?.GetValue<string>() ?? "").Where(m => m.Length > 0).ToList(),
         OutageMs = ClusterJson.Double(c, "outage_ms"),
         Swapped = ClusterJson.Objects(c, "swapped").Select(w => new SwappedModel(S(w, "model"), S(w, "mode"),

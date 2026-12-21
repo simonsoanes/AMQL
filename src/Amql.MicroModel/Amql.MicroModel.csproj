@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Micromodels: small versioned models that answer at frame rate beside a larger one
+    (docs/micromodels.md). The core is deliberately free of hosting: no ASP.NET, no HTTP
+    client, no logging sink, no package references. The CUDA path is the optional
+    amql_micro library (native/amql_micro), probed at run time; without it everything runs on the CPU.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Amql.MicroModel</RootNamespace>
+    <Description>Micromodels: descriptors, feature-schema interlock, placement, content-addressed cache, RuleTable and adaptive MLP runtimes with real-time online learning on the CPU or the GPU.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Amql.MicroModel.Tests" />
+    <InternalsVisibleTo Include="Amql.MicroModel.Server" />
+  </ItemGroup>
+
+  <!-- The locally built micromodel GPU library (native/amql_micro, gitignored) beside every build and
+       publish that references this project (amql-server, the tests, the sample). -->
+  <ItemGroup Condition="Exists('..\..\native\amql_micro\bin\amql_micro.dll') and ('$(RuntimeIdentifier)' == '' or $(RuntimeIdentifier.StartsWith('win')))">
+    <None Include="..\..\native\amql_micro\bin\amql_micro.dll" Link="amql_micro.dll"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\native\amql_micro\bin\libamql_micro.so') and !$(RuntimeIdentifier.StartsWith('win'))">
+    <None Include="..\..\native\amql_micro\bin\libamql_micro.so" Link="libamql_micro.so"
+          CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+</Project>

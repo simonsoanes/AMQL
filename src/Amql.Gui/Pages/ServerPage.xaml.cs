@@ -291,6 +291,38 @@ public partial class ServerPage : UserControl
 
     private async void OnRescan(object sender, RoutedEventArgs e) => await RescanAsync();
 
+    /// <summary>A new micromodel as a container in a model folder: listed at once, served when ticked.</summary>
+    private async void OnNewMicroModel(object sender, RoutedEventArgs e)
+    {
+        if (Settings.ModelFolders.Count == 0)
+        {
+            MessageBox.Show(Window.GetWindow(this), "Add a model folder first (Add folder): the micromodel's container is made in one.",
+                "New micromodel", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dlg = new Dialogs.NewMicroModelDialog("in a model folder of this computer", Settings.ModelFolders.ToList()) { Owner = Window.GetWindow(this) };
+        if (dlg.ShowDialog() != true || dlg.Spec is null || dlg.Folder is null)
+        {
+            return;
+        }
+        var spec = Amql.MicroModel.Hosting.MicroModelSpec.Parse(dlg.Spec);
+        string dir = Path.Combine(dlg.Folder, spec.Key);
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                throw new IOException($"{dir} already exists");
+            }
+            Amql.MicroModel.Hosting.MicroModelContainer.Create(dir, spec);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Amql.MicroModel.Hosting.MicroModelException)
+        {
+            MessageBox.Show(Window.GetWindow(this), ex.Message, "New micromodel", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        await RescanAsync();
+    }
+
     private async Task RescanAsync()
     {
         FoldersText.Text = "Looking for models…";
@@ -505,8 +537,8 @@ public partial class ServerPage : UserControl
         var options = new Button
         {
             Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },
-            ToolTip = "Options for this model",
-            IsEnabled = servable,
+            ToolTip = m.Kind == ModelKind.Micromodel ? "A micromodel has no serving options: open it with the gauge button" : "Options for this model",
+            IsEnabled = servable && m.Kind != ModelKind.Micromodel,
             Margin = new Thickness(6, 0, 0, 0),
         };
         DockPanel.SetDock(options, Dock.Right);
@@ -529,7 +561,26 @@ public partial class ServerPage : UserControl
         };
         across.Click += (_, _) => RunAcrossServers(m);
         DockPanel.SetDock(across, Dock.Right);
-        row.Children.Add(across);
+        if (m.Kind != ModelKind.Micromodel)
+        {
+            row.Children.Add(across);   // a micromodel never runs across servers: no button, as on a remote server's page
+        }
+        if (m.Kind == ModelKind.Micromodel)
+        {
+            bool live = ServerController.Instance.IsRunning && served?.Enabled == true;
+            var open = new Button
+            {
+                Content = new TextBlock { Text = "\uEC4A", Style = (Style)FindResource("Icon") },
+                ToolTip = live ? "Open the micromodel: live counters, versions, try a prediction" : "Serve it (tick it) and start the server to watch it live",
+                IsEnabled = live,
+                Margin = new Thickness(6, 0, 0, 0),
+            };
+            ToolTipService.SetShowOnDisabled(open, true);
+            open.Click += (_, _) => new Dialogs.MicroModelWindow(() => ServerClient.ForRunningServer(),
+                served is { Id.Length: > 0 } s ? s.Id : m.Name, "this computer") { Owner = Window.GetWindow(this) }.Show();
+            DockPanel.SetDock(open, Dock.Right);
+            row.Children.Add(open);
+        }
         var send = new Button
         {
             Content = new TextBlock { Text = "", Style = (Style)FindResource("Icon") },
@@ -554,7 +605,7 @@ public partial class ServerPage : UserControl
         }
         label.Children.Add(new TextBlock
         {
-            Text = "  " + m.SizeLabel + (m.ContextLength is { } c ? $" · {c / 1024}K context" : "") + (m.StoredFormat is { } f ? $" · {f.ToUpperInvariant()}" : "")
+            Text = "  " + (m.MicroShape is { } shape ? shape + " · " : "") + m.SizeLabel + (m.ContextLength is { } c ? $" · {c / 1024}K context" : "") + (m.StoredFormat is { } f ? $" · {f.ToUpperInvariant()}" : "")
                    + (m.Problem is { } p ? $" · {p}" : ""),
             Style = (Style)FindResource("Caption"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -586,6 +637,7 @@ public partial class ServerPage : UserControl
             ModelKind.Transcription => Color.FromRgb(0x08, 0x91, 0xB2),
             ModelKind.ImageGeneration => Color.FromRgb(0x0D, 0x94, 0x88),
             ModelKind.Speech => Color.FromRgb(0xDB, 0x27, 0x77),
+            ModelKind.Micromodel => Color.FromRgb(0xEA, 0x58, 0x0C),
             _ => Color.FromRgb(0x8A, 0x8F, 0x98),
         };
         return new Border

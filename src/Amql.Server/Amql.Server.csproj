@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Amql.Cli\Amql.Cli.csproj" />
+    <ProjectReference Include="..\Amql.MicroModel.Server\Amql.MicroModel.Server.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -54,6 +54,12 @@
                 <StackPanel>
                     <DockPanel Margin="0,0,0,6">
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Click="OnNewMicroModel" Margin="0,0,6,0" ToolTip="Make an empty micromodel (a small network that learns while it serves) in one of the model folders">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Style="{StaticResource Icon}" Text="&#xE945;" Margin="0,0,6,0"/>
+                                    <TextBlock Text="New micromodel"/>
+                                </StackPanel>
+                            </Button>
                             <Button Click="OnAddFolder" Margin="0,0,6,0" ToolTip="Add a folder to search for containers">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Style="{StaticResource Icon}" Text="&#xE8F4;" Margin="0,0,6,0"/>

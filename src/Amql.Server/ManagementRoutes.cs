@@ -400,6 +400,7 @@ internal static class ManagementRoutes
     private static async Task<JsonObject> PlanJson(ModelRegistry registry, string id, string container, Amql.Vindex3.ContextExtension? context,
         ClusterSpec spec, CancellationToken cancel)
     {
+        container.NotMicromodel(id);
         var backend = registry.Backend;
         ClusterKey? key = null;
         string? error = null;

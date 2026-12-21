@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The client side of micromodels: the control plane over HTTP, the binary stream over a WebSocket,
+       manifest sync into the local cache, and a teacher that asks an OpenAI-compatible chat model. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Amql.MicroModel.Client</RootNamespace>
+    <Description>Client SDK for AMQL micromodels: control plane, binary stream, manifest sync, chat-model teacher.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Amql.MicroModel.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Amql.MicroModel\Amql.MicroModel.csproj" />
+  </ItemGroup>
+
+</Project>

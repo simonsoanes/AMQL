@@ -588,7 +588,7 @@ internal static partial class TrainingRoutes
             "not_implemented", "no_model_store");
         ModelStoreRoutes.CheckName(name);
         string dir = ModelStoreRoutes.CurrentDir(store, name);
-        return File.Exists(Path.Combine(dir, "index.json")) ? dir
+        return File.Exists(Path.Combine(dir, "index.json")) ? dir.NotMicromodel(name)
             : throw new ApiException(404, $"the model store has no container '{name}'", code: "container_not_found", param: "container");
     }
 

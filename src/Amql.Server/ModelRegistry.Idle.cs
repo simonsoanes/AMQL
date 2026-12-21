@@ -25,7 +25,8 @@ public sealed partial class ModelRegistry
                 bool due;
                 lock (m.Sync)
                 {
-                    due = m.Spec.IdleMinutes is > 0 and var minutes && m.State == ModelState.Loaded && m.Cluster is null &&
+                    // a micromodel is never released for idleness: its streams hold no lease, and it learns between requests
+                    due = m.Spec.IdleMinutes is > 0 and var minutes && m.State == ModelState.Loaded && m.Cluster is null && m.Host is not null &&
                           m.InFlight == 0 && at - m.LastUsedUtc >= TimeSpan.FromMinutes(minutes);
                 }
                 if (!due)

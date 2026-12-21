@@ -14,6 +14,8 @@ public enum ModelKind
     Transcription,
     Speech,
     ImageGeneration,
+    /// <summary>A micromodel container (docs/micromodels.md): a small network that learns while it serves.</summary>
+    Micromodel,
     Unservable,
 }
 
@@ -29,6 +31,9 @@ public sealed class ModelEntry
     /// <summary>"nvfp4" / "mxfp4" when the folder name says it is a 4-bit copy.</summary>
     public string? StoredFormat { get; init; }
 
+    /// <summary>A micromodel's shape ("2 → 2, continuous"), else null.</summary>
+    public string? MicroShape { get; init; }
+
     /// <summary>Why the server could not serve it, when <see cref="Kind"/> is Unservable.</summary>
     public string? Problem { get; init; }
 
@@ -42,6 +47,7 @@ public sealed class ModelEntry
         ModelKind.Transcription => "Transcription",
         ModelKind.Speech => "Speech",
         ModelKind.ImageGeneration => "Image generation",
+        ModelKind.Micromodel => "Micro",
         _ => "Not servable",
     };
 
@@ -146,6 +152,10 @@ public static class ModelLibrary
             : name.Contains("mxfp4", StringComparison.OrdinalIgnoreCase) ? "mxfp4" : null;
         try
         {
+            if (MicroModelView.ShapeOf(path) is { } shape)
+            {
+                return new ModelEntry { Path = path, Name = name, Kind = ModelKind.Micromodel, SizeBytes = size, MicroShape = shape };
+            }
             using var container = Vindex3Container.Open(path);
             if (container.Graph?.Image != null)
             {
