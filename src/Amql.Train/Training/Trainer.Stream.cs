@@ -82,6 +82,7 @@ public sealed partial class Trainer
             lagging = stream.Lagging,
             fused = stream.FusedAny,
             overcommitted = stream.Overcommitted,
+            prefetchFailure = stream.TakePrefetchFailure()?.Message,
         });
     }
 

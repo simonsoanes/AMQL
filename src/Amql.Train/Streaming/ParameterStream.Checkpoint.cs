@@ -39,6 +39,13 @@ public sealed partial class ParameterStream
             foreach (var s in new[] { sp.W }.Concat(sp.StateSlots()))
             {
                 var entry = new JsonObject { ["key"] = sp.P.Key, ["part"] = s.Part.ToString() };
+                if (s.OriginValid && s.Origin == SlotOrigin.Source && _set.StartPatched(sp.P))
+                {
+                    // The container's values plus the starting patch: kept in the store, so the checkpoint (and its
+                    // export) holds the values trained from, as a resident checkpoint does.
+                    WriteValues(s, ReadCurrent(s));
+                    s.Origin = SlotOrigin.None;
+                }
                 if (s.OriginValid)
                 {
                     entry["origin"] = s.Origin == SlotOrigin.Zero ? "zero" : "source";
@@ -98,6 +105,21 @@ public sealed partial class ParameterStream
         {
             _b.Download(s.Shell, Floats(buffer, s.Shell.Length));
             Interlocked.Add(ref Traffic.DeviceToHost, s.Bytes);
+            WriteDisk(s, buffer, pinnedByCheckpoint: false);
+        }
+        finally
+        {
+            FreeHost(buffer);
+        }
+    }
+
+    /// <summary>Writes given contents of a part (its current version) to the disk store.</summary>
+    private void WriteValues(StreamSlot s, float[] values)
+    {
+        var buffer = AllocHost(s.Bytes);
+        try
+        {
+            values.AsSpan().CopyTo(Floats(buffer, s.Shell.Length));
             WriteDisk(s, buffer, pinnedByCheckpoint: false);
         }
         finally

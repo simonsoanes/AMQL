@@ -365,11 +365,15 @@ public class TrainStreamTests
 
     /// <summary>A streamed run in its own model and stream (as a new process would be), fresh or resumed from a checkpoint.</summary>
     private RunResult RunStreamed(Fixture f, TrainOptions o, string store, string outDir, int vocab, string? resumeFrom = null,
-        StreamOptions? options = null)
+        StreamOptions? options = null, int? stopAt = null)
     {
         using var model = f.Model(new CpuBackend(2), streamed: true);
         using var s = new ParameterStream(model, options ?? Tiny(store), o);
         var state = resumeFrom is null ? new TrainState { Model = "t", Options = o } : Trainer.ReadState(resumeFrom);
+        if (stopAt is { } last)
+        {
+            state.Options.Steps = last;
+        }
         if (resumeFrom is not null)
         {
             Trainer.Restore(model, resumeFrom, moments: true);
@@ -645,5 +649,101 @@ public class TrainStreamTests
         var got = stream.TestRead(p, StreamPart.Weight);
         Assert.Equal(want.Length, got.Length);
         Assert.True(want.AsSpan().SequenceEqual(got), "the master read back is not the clamped one a resident load holds");
+    }
+
+    /// <summary>A streamed model is refused data-parallel, local SGD (--dp-sync every:K) included.</summary>
+    [Fact]
+    public async Task Streamed_Training_Refuses_Data_Parallel_Including_Local_Sgd()
+    {
+        await using var rig = new TrainDataParallelTests.Rig("qwen3_moe");
+        using var dir = new TempDir();
+        var o = TrainDataParallelTests.Options(Optimizer.AdamW, 1,
+            new DataParallelSettings { LocalSteps = 2, Outer = "avg", OuterLearningRate = 1 }, steps: 2);
+        var dp = await rig.Form(o, [() => new CpuBackend(1)]);
+        using var model = new TrainableModel(rig.Plan, rig.Store, new CpuBackend(1), new TrainSelection(), 64, streamed: true) { RecomputeLayers = true };
+        using var stream = new ParameterStream(model, Tiny(Path.Combine(dir.Path, "store")), o);
+        var e = Assert.Throws<NotSupportedException>(() => TrainDataParallelTests.Train(model, Path.Combine(dir.Path, "run"), o, dp, rig.Vocab));
+        Assert.Contains("--stream with --dp", e.Message);
+    }
+
+    /// <summary>A checkpoint path given with a trailing separator resumes as without one, and the other kept
+    /// checkpoints' store files survive the resume.</summary>
+    [Fact]
+    public void A_Checkpoint_Path_With_A_Trailing_Separator_Resumes_And_Spares_The_Others()
+    {
+        using var f = new Fixture("qwen3_moe");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(Optimizer.AdamW, 1, 0.0, steps: 4);
+        o.SaveEvery = 2;
+        o.Keep = 10;
+        var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab);
+        string store = Path.Combine(dir.Path, "store"), outDir = Path.Combine(dir.Path, "streamed");
+        RunStreamed(f, o, store, outDir, vocab);
+        string step2 = Path.Combine(outDir, Trainer.CheckpointDir, "step-0000002");
+        string step4 = Path.Combine(outDir, Trainer.CheckpointDir, "step-0000004");
+        // Resumed from step 2 (the path ending in a separator) and run to step 3 only: step 4's checkpoint is not rewritten.
+        var resumed = RunStreamed(f, o, store, outDir, vocab, resumeFrom: step2 + Path.DirectorySeparatorChar, stopAt: 3);
+        AssertSame(new RunResult(resident.History.Take(3).ToList(), resumed.Weights, null), resumed);
+        // The step-4 checkpoint's files are still there: an export from it reads every one (and checks each checksum).
+        string a = Path.Combine(dir.Path, "a.safetensors"), b = Path.Combine(dir.Path, "b.safetensors");
+        Trainer.ExportPatch(Path.Combine(dir.Path, "resident", Trainer.CheckpointDir, "step-0000004"), f.Store, a, "t");
+        Trainer.ExportPatch(step4, f.Store, b, "t");
+        AssertSamePatch(a, b);
+    }
+
+    /// <summary>A checkpoint before any step of a run with a starting patch exports the patch's values (as a resident
+    /// export of the same weights does), not the container's.</summary>
+    [Fact]
+    public void A_Step_Zero_Checkpoint_Keeps_The_Starting_Patch()
+    {
+        using var f = new Fixture("qwen3_moe");
+        using var dir = new TempDir();
+        using var probe = f.Model(new CpuBackend(1), streamed: false);
+        var target = probe.Parameters.Trainable.First(p => p.Elements > 64);
+        var delta = Enumerable.Range(0, (int)target.Elements).Select(i => (i % 5) * 0.01f).ToArray();
+        var patch = WeightPatch.FromEntries([new WeightPatchEntry(target.Ref.ObjectId, target.Ref.TensorName,
+            f.Store.ShapeOf(target.Ref.ObjectId, target.Ref.TensorName), delta)]);
+        var o = Options(Optimizer.AdamW, 1, 0.0);
+
+        using var resident = f.Model(new CpuBackend(1), streamed: false, patch: patch);
+        string a = Path.Combine(dir.Path, "a.safetensors"), b = Path.Combine(dir.Path, "b.safetensors");
+        Trainer.ExportPatch(resident, f.Store, null, a, "t");
+
+        using var model = f.Model(new CpuBackend(1), streamed: true, patch: patch);
+        using var stream = new ParameterStream(model, Tiny(Path.Combine(dir.Path, "store")), o);
+        string checkpoint = Path.Combine(dir.Path, "run", Trainer.CheckpointDir, "step-0000000");
+        Directory.CreateDirectory(checkpoint);
+        stream.Checkpoint(checkpoint, "step-0000000");
+        Trainer.ExportPatch(checkpoint, f.Store, b, "t");
+        var want = WeightPatch.Load(a).Entries.ToDictionary(e => e.Key);
+        var got = WeightPatch.Load(b).Entries.ToDictionary(e => e.Key);
+        Assert.True(got[target.Key].Delta.AsSpan().SequenceEqual(want[target.Key].Delta), "the starting patch is missing from the export");
+    }
+
+    /// <summary>A failed background read is reported in the next step's stream log line (and the run goes on).</summary>
+    [Fact]
+    public void A_Failed_Prefetch_Is_Reported()
+    {
+        using var f = new Fixture("qwen3_moe");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(Optimizer.AdamW, 1, 0.0, steps: 2);
+        using var model = f.Model(new CpuBackend(2), streamed: true);
+        using var s = new ParameterStream(model, Tiny(Path.Combine(dir.Path, "store"), host: 1L << 20), o);
+        int faults = 0;
+        s.TestPrefetchFault = _ => Interlocked.Increment(ref faults) == 1 ? new IOException("injected") : null;
+        var reported = new List<string>();
+        var state = new TrainState { Model = "t", Options = o };
+        var done = new Trainer(model, state, Sequences(vocab), [], Path.Combine(dir.Path, "run"), (kind, data) =>
+        {
+            if (kind == "stream" && System.Text.Json.JsonSerializer.SerializeToNode(data)!["prefetchFailure"] is { } failure)
+            {
+                reported.Add(failure.GetValue<string>());
+            }
+        }).Run(new PauseControl());
+        Assert.True(done.Finished);
+        Assert.True(faults > 0, "nothing was prefetched: the case does not test the report");
+        Assert.Contains("injected", reported);
     }
 }

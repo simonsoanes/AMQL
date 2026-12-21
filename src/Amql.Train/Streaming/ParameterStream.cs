@@ -958,6 +958,10 @@ public sealed partial class ParameterStream : IDisposable
                         continue;
                     }
                 }
+                if (TestPrefetchFault?.Invoke(s) is { } fault)
+                {
+                    throw fault;
+                }
                 NativeBuffer buffer;
                 if (disk)
                 {
@@ -992,13 +996,20 @@ public sealed partial class ParameterStream : IDisposable
             }
             catch (Exception e)
             {
-                _prefetchFailure ??= e;
+                // Not fatal (the part is read when it is needed), but reported in the next step's log.
+                Interlocked.CompareExchange(ref _prefetchFailure, e, null);
             }
             Finish(s);
         }
     }
 
     private Exception? _prefetchFailure;
+
+    /// <summary>The first background read that failed since the last call (the part was then read when needed).</summary>
+    public Exception? TakePrefetchFailure() => Interlocked.Exchange(ref _prefetchFailure, null);
+
+    /// <summary>Tests: a failure to raise in the background reader for a part.</summary>
+    internal Func<StreamSlot, Exception?>? TestPrefetchFault { get; set; }
 
     private void Finish(StreamSlot s)
     {

@@ -97,6 +97,10 @@ public sealed partial class ParameterSet
     /// The starting values of a streamed weight as a resident load reads them: widened from the container, with the
     /// starting patch added. For an NVFP4-aware weight these are its master's.
     /// </summary>
+    /// <summary>Whether the run's starting patch changes this weight (its starting values are not the container's).</summary>
+    internal bool StartPatched(Parameter p) =>
+        _startPatch is not null && _startPatch.TryGet(OriginOf(p).Operand.ObjectId, OriginOf(p).Operand.TensorName, out _);
+
     internal float[] SourceValues(Parameter p)
     {
         var o = OriginOf(p);

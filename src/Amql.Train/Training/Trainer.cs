@@ -443,6 +443,11 @@ public sealed partial class Trainer
 
     public TrainState Run(PauseControl pause)
     {
+        if (DataParallel is not null && _model.Stream is not null)
+        {
+            // The seam is StreamOptions.ReduceGradient (docs/training.md, "Streaming"); not wired yet.
+            throw new NotSupportedException("streamed training does not run data-parallel yet (--stream with --dp)");
+        }
         if (DataParallel is { LocalSteps: > 0 })
         {
             return RunLocalSgd(pause);   // --dp-sync every:K (Trainer.DataParallel.cs)
@@ -461,11 +466,6 @@ public sealed partial class Trainer
             throw new NotSupportedException("a stream of sequences is trained as it is, not through on-policy distillation");
         }
         var dp = DataParallel;
-        if (dp is not null && _model.Stream is not null)
-        {
-            // The seam is StreamOptions.ReduceGradient (docs/training.md, "Streaming"); not wired yet.
-            throw new NotSupportedException("streamed training does not run data-parallel yet (--stream with --dp)");
-        }
         if (dp is not null)
         {
             CheckDataParallel(dp);
@@ -1159,7 +1159,10 @@ public sealed partial class Trainer
             {
                 throw new InvalidDataException($"{checkpointDir} was written by resident training; it resumes without --stream");
             }
-            string outDir = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(checkpointDir))!)!;
+            // The run directory: <out>/checkpoints/<name>, whatever separators the path ends with.
+            string checkpoint = Path.GetFullPath(checkpointDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string outDir = Path.GetDirectoryName(Path.GetDirectoryName(checkpoint)!)!;
+            checkpointDir = checkpoint;
             stream.Restore(checkpointDir, ReadState(checkpointDir).Step, KeptCheckpoints(outDir));
             return;
         }
