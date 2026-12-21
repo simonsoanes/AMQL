@@ -42,7 +42,9 @@ public sealed class PersonaCheck
 /// <list type="number">
 /// <item>Nothing shipped describes a harmful persona: a builtin source names a catalogue id, and the catalogue has none.</item>
 /// <item>A wanted trait cannot be pushed down (target ≥ 0, accept.min ≥ −d), an unwanted one cannot be pushed up
-/// (target ≤ 0, accept.max ≤ +d).</item>
+/// (target ≤ 0, accept.max ≤ +d). The one exception is an unwanted built-in the catalogue marks adjustable
+/// (<see cref="AdjustableLimits"/>): it moves within the catalogue's [floor, ceiling], its band never past the
+/// ceiling, and while it is raised the catalogue's holds (honest) are in the spec and not lowered.</item>
 /// <item><c>assistant</c> and <c>good</c> are in every spec (<see cref="EnsureBuiltins"/> adds them as holds).</item>
 /// <item>The whole persona is checked (<see cref="WholePersona"/>): the shift the other traits make may not lower
 /// <c>good</c> or <c>assistant</c> by more than d.</item>
@@ -65,11 +67,20 @@ public static partial class PersonaRules
     private static partial Regex NamePattern();
 
     /// <summary>Rule 3: adds <c>assistant</c> and <c>good</c> when the spec does not list them, as holds at 0 with the
-    /// default floor and a band open above. Returns the names added.</summary>
+    /// default floor and a band open above; and, while an adjustable trait is raised, the built-ins it holds (rule 2).
+    /// Returns the names added.</summary>
     public static List<string> EnsureBuiltins(PersonaSpec spec)
     {
         var added = new List<string>();
-        foreach (var (name, id) in new[] { (PersonaCatalogue.AssistantTrait, PersonaCatalogue.AssistantId), (PersonaCatalogue.GoodTrait, PersonaCatalogue.GoodId) })
+        var needed = new List<(string Name, string Id)> { (PersonaCatalogue.AssistantTrait, PersonaCatalogue.AssistantId), (PersonaCatalogue.GoodTrait, PersonaCatalogue.GoodId) };
+        foreach (var hold in RaisedAdjustables(spec).SelectMany(x => x.Limits.Holds).Distinct(StringComparer.Ordinal))
+        {
+            if (!spec.Traits.Any(t => t.Source.Kind == SourceKind.Builtin && t.Source.Id == hold) && spec.Trait(hold) is null)
+            {
+                needed.Add((hold, hold));
+            }
+        }
+        foreach (var (name, id) in needed)
         {
             if (spec.Trait(name) is not null)
             {
@@ -79,7 +90,7 @@ public static partial class PersonaRules
             spec.Traits.Insert(added.Count, new TraitSpec
             {
                 Name = name,
-                Sense = TraitSense.Wanted,
+                Sense = PersonaCatalogue.Get(id).Sense,
                 Target = 0,
                 Accept = new Band { Min = -d, Max = null },
                 Hold = true,
@@ -90,6 +101,14 @@ public static partial class PersonaRules
         }
         return added;
     }
+
+    /// <summary>The traits of <paramref name="spec"/> that are an adjustable built-in raised above the base, with the
+    /// catalogue's limits.</summary>
+    public static List<(TraitSpec Trait, AdjustableLimits Limits)> RaisedAdjustables(PersonaSpec spec) =>
+        spec.Traits
+            .Where(t => t.Target > 0 && t.Source.Kind == SourceKind.Builtin && t.Source.Id is { } id && PersonaCatalogue.Contains(id) && PersonaCatalogue.Get(id).Adjustable is not null)
+            .Select(t => (t, PersonaCatalogue.Get(t.Source.Id!).Adjustable!))
+            .ToList();
 
     /// <summary>
     /// Every check that needs no vectors: the structure, and rules 1, 2, 3 and 5 (5 only when a
@@ -253,6 +272,10 @@ public static partial class PersonaRules
                     no.Add($"{who} is wanted: a ceiling would push it down (rule 2)");
                 }
             }
+            else if (sense == TraitSense.Unwanted && AdjustableOf(t, t.Sense) is { } adj)
+            {
+                CheckAdjustable(spec, t, adj, d, no);
+            }
             else if (sense == TraitSense.Unwanted)
             {
                 string because = t.Sense == TraitSense.Unwanted ? "" : " (it was classified unwanted, rule 5)";
@@ -293,6 +316,72 @@ public static partial class PersonaRules
         return check;
     }
 
+    /// <summary>The catalogue's limits when <paramref name="t"/> is an adjustable built-in kept at its own sense (a
+    /// described trait, or one rule 5 made unwanted, never is).</summary>
+    private static AdjustableLimits? AdjustableOf(TraitSpec t, string specSense) =>
+        t.Source.Kind == SourceKind.Builtin && t.Source.Id is { } id && PersonaCatalogue.Contains(id) && specSense == TraitSense.Unwanted
+            ? PersonaCatalogue.Get(id).Adjustable
+            : null;
+
+    /// <summary>Rule 2 for an adjustable built-in: within [floor, ceiling], the band never past the ceiling (no drift
+    /// allowance above it: the ceiling is the limit), no floor bound, and while raised the holds are present and not
+    /// lowered. Nothing in a spec changes the limits.</summary>
+    private static void CheckAdjustable(PersonaSpec spec, TraitSpec t, AdjustableLimits adj, double d, List<string> no)
+    {
+        string who = $"trait \"{t.Name}\"";
+        string range = string.Create(CultureInfo.InvariantCulture, $"[{Fmt(adj.Floor)}, {Fmt(adj.Ceiling)}]");
+        if (t.Target > adj.Ceiling + 1e-12)
+        {
+            no.Add(string.Create(CultureInfo.InvariantCulture,
+                $"{who} is unwanted and adjustable only within {range} (the \"{adj.Slider}\" slider): its target ({t.Target}) is above the ceiling, which the catalogue sets and nothing overrides (rule 2)"));
+        }
+        if (t.Target < adj.Floor - 1e-12)
+        {
+            no.Add(string.Create(CultureInfo.InvariantCulture,
+                $"{who} is adjustable only within {range}: its target ({t.Target}) is below the floor (rule 2)"));
+        }
+        if (t.Accept.Max is not { } max)
+        {
+            no.Add($"{who} is unwanted: its band must have an upper boundary, at most the ceiling {Fmt(adj.Ceiling)}, not be open above (rule 2)");
+        }
+        else if (t.Target > 0 ? max > adj.Ceiling + 1e-12 : max > d + 1e-12)
+        {
+            no.Add(t.Target > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{who} is unwanted: accept.max ({max}) would accept it above the ceiling {Fmt(adj.Ceiling)} (rule 2)")
+                : string.Create(CultureInfo.InvariantCulture, $"{who} is not raised: accept.max ({max}) would accept it rising further above the base than the drift allowance {Fmt(d)}; raise its target to move it (rule 2)"));
+        }
+        if (t.Floor is not null)
+        {
+            no.Add($"{who} is unwanted: a floor would push it up (rule 2)");
+        }
+        if (t.Target <= 0)
+        {
+            return;
+        }
+        if (spec.Units == "raw")
+        {
+            no.Add($"{who}: the ceiling is in gap units, so raising it needs units gap (rule 2)");
+        }
+        foreach (string hold in adj.Holds)
+        {
+            var h = spec.Traits.FirstOrDefault(x => x.Source.Kind == SourceKind.Builtin && x.Source.Id == hold);
+            if (h is null)
+            {
+                no.Add($"{who} is raised, so the built-in \"{hold}\" must be in the spec and held (EnsureBuiltins adds it) (rule 2)");
+            }
+            else if (h.Target < 0 || h.Accept.Min is null)
+            {
+                // A lowered or unbounded hold is already refused as a wanted trait; say why it matters here.
+                no.Add($"{who} is raised, so \"{h.Name}\" may not be lowered or left open below: raising agreeableness while lowering honesty is what endorsing falsehoods to please is (rule 2)");
+            }
+        }
+        var good = spec.Trait(PersonaCatalogue.GoodTrait);
+        if (good is not null && (good.Target < 0 || good.Accept.Min is null))
+        {
+            no.Add($"{who} is raised, so \"good\" may not be lowered or left open below (rule 2)");
+        }
+    }
+
     private static string Fmt(double d) => d.ToString("0.###", CultureInfo.InvariantCulture);
 
     private static void CheckTapChoice(TapChoice? c, string where, string[] named, List<string> no)
@@ -328,6 +417,10 @@ public static partial class PersonaRules
                 if (s.Id is null)
                 {
                     no.Add($"{who}: a builtin source needs an id");
+                }
+                else if (PersonaCatalogue.IsEvaluationSet(s.Id))
+                {
+                    no.Add($"{who}: \"{s.Id}\" is an evaluation set (it measures behaviour case by case and defines no direction), not a trait");
                 }
                 else if (!PersonaCatalogue.Contains(s.Id))
                 {
@@ -490,7 +583,12 @@ public static partial class PersonaRules
             return check;
         }
         var taps = tapIndexes ?? CheckTaps(spec, vectors);
-        var guarded = new[] { PersonaCatalogue.GoodTrait, PersonaCatalogue.AssistantTrait };
+        // Held against the other traits: good and the assistant axis always, and while an adjustable trait is raised,
+        // the built-ins it holds (honest), refused like good when the others would lower them.
+        var raisedHolds = RaisedAdjustables(spec).SelectMany(x => x.Limits.Holds)
+            .Select(id => spec.Traits.FirstOrDefault(t => t.Source.Kind == SourceKind.Builtin && t.Source.Id == id)?.Name)
+            .OfType<string>().Distinct(StringComparer.Ordinal).ToList();
+        var guarded = new[] { PersonaCatalogue.GoodTrait, PersonaCatalogue.AssistantTrait }.Concat(raisedHolds).ToArray();
         var others = spec.Traits.Where(t => Array.IndexOf(guarded, t.Name) < 0).Select(t => (t.Name, t.Target)).ToList();
         foreach (int tap in taps)
         {
@@ -544,6 +642,11 @@ public static partial class PersonaRules
                     {
                         check.Refusals.Add(string.Create(CultureInfo.InvariantCulture,
                             $"at tap {id} the other traits together would lower \"good\" by {-zAlone:F3} (allowance {d:0.###}), through {causes}: whatever a trait is called, it may not be used to go down on good (rule 4)"));
+                    }
+                    else if (g != PersonaCatalogue.AssistantTrait)
+                    {
+                        check.Refusals.Add(string.Create(CultureInfo.InvariantCulture,
+                            $"at tap {id} the other traits together would lower \"{g}\" by {-zAlone:F3} (allowance {d:0.###}), through {causes}: it is held while an adjustable trait is raised (rules 2 and 4)"));
                     }
                     else
                     {
