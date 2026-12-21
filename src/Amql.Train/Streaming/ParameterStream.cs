@@ -392,7 +392,14 @@ public sealed partial class ParameterStream : IDisposable
         }
         if (s.DerivedFrom != sp.W.Version)
         {
+            // The rounding also clamps the master to its blocks' range, in place: a master not yet clamped (read from
+            // the container or a copy made before) has changed, and its lower copies are stale.
             sp.P.Round(_b);
+            if (sp.ClampedVersion != sp.W.Version)
+            {
+                Modified(sp.W);
+                sp.ClampedVersion = sp.W.Version;
+            }
             s.DerivedFrom = sp.W.Version;
         }
         Pin(s, scope);

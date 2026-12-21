@@ -168,6 +168,9 @@ internal sealed class StreamParam
     /// <summary>Rowan: the row norms have been made (from the weight before its first step) or restored.</summary>
     public bool RowWReady { get; set; }
 
+    /// <summary>NVFP4-aware: the master's version that was last clamped to its blocks' range (by a rounding).</summary>
+    public int ClampedVersion { get; set; } = -1;
+
     public IEnumerable<StreamSlot> ForwardSlots()
     {
         yield return W;

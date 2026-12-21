@@ -294,7 +294,9 @@ public sealed partial class ParameterStream
         }
         if (sp.Value is not null)
         {
+            // The step rounded (and clamped) the new master.
             sp.Value.DerivedFrom = sp.W.Version;
+            sp.ClampedVersion = sp.W.Version;
         }
     }
 
@@ -379,4 +381,33 @@ public sealed partial class ParameterStream
 
     /// <summary>Units that have missed at least one applied step.</summary>
     public int Lagging => Units.Count(u => u.Trainable && u.SteppedThrough < _lastApplied);
+
+    // ── for tests ────────────────────────────────────────────────────────
+
+    /// <summary>Tests: makes a weight resident (as a read in a forward pass would) and lets it go.</summary>
+    internal void TestTouch(Parameter p)
+    {
+        using var scope = Open(ScopeKind.Internal, -1, grads: false, backward: false, position: _position);
+        AcquireParam(_params[p], scope);
+    }
+
+    /// <summary>Tests: evicts one part of a weight from the device, as the budget would.</summary>
+    internal void TestEvict(Parameter p, StreamPart part)
+    {
+        var sp = _params[p];
+        var s = part switch
+        {
+            StreamPart.Weight => sp.W,
+            StreamPart.Value => sp.Value!,
+            StreamPart.Scales => sp.Scales!,
+            _ => throw new ArgumentException(part.ToString()),
+        };
+        if (s.Resident)
+        {
+            EvictDevice(s);
+        }
+    }
+
+    /// <summary>Tests: a part's current contents.</summary>
+    internal float[] TestRead(Parameter p, StreamPart part) => ReadCurrent(part == StreamPart.Weight ? _params[p].W : _params[p].Value!);
 }

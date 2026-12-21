@@ -45,8 +45,8 @@ public class TrainStreamTests
             Plan = Planner.Plan(Container, "target", Store);
         }
 
-        public TrainableModel Model(IBackend backend, bool streamed) =>
-            new(Plan, Store, backend, new TrainSelection(), 64, streamed: streamed) { RecomputeLayers = true };
+        public TrainableModel Model(IBackend backend, bool streamed, bool nvfp4Aware = false, WeightPatch? patch = null) =>
+            new(Plan, Store, backend, new TrainSelection(), 64, patch, nvfp4Aware, streamed) { RecomputeLayers = true };
 
         public void Dispose()
         {
@@ -85,9 +85,10 @@ public class TrainStreamTests
         public long CatchUps { get; init; }
     }
 
-    private RunResult Run(Fixture f, IBackend backend, TrainOptions o, StreamOptions? stream, string outDir, int vocab)
+    private RunResult Run(Fixture f, IBackend backend, TrainOptions o, StreamOptions? stream, string outDir, int vocab,
+        bool nvfp4Aware = false, WeightPatch? patch = null)
     {
-        using var model = f.Model(backend, stream is not null);
+        using var model = f.Model(backend, stream is not null, nvfp4Aware, patch);
         using var s = stream is null ? null : new ParameterStream(model, stream, o);
         var state = new TrainState { Model = "t", Options = o };
         var done = new Trainer(model, state, Sequences(vocab), [], outDir, (kind, data) =>
@@ -574,5 +575,75 @@ public class TrainStreamTests
         send = StreamWire.SendAsync(ea, StreamWire.Op.Read, 1, 0, "w", new byte[] { 1, 2, 3 });
         await Assert.ThrowsAsync<InvalidDataException>(() => StreamWire.ReceiveAsync(eb));
         await send;
+    }
+
+    /// <summary>
+    /// NVFP4-aware masters (the weight trained against its FP4 codes): bit-identical streamed and resident, with a
+    /// starting patch that puts values outside their blocks' range (the first rounding clamps the master) and budgets
+    /// that evict the master before its first step.
+    /// </summary>
+    [Theory]
+    [InlineData(Optimizer.AdamW, 2, 0.0, 64)]
+    [InlineData(Optimizer.Rowan, 1, 0.5, 64)]
+    [InlineData(Optimizer.Rowan, 1, 0.0, 160)]
+    [InlineData(Optimizer.Rowan, 2, 0.0, 256)]
+    [InlineData(Optimizer.AdamW, 1, 0.0, 192)]
+    public void Nvfp4_Aware_Masters_Stream_Exactly_With_Values_Out_Of_Range(Optimizer optimizer, int accumulate, double clip, int deviceKib)
+    {
+        using var f = new Fixture("qwen4_exp-nvfp4-tiny");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        // A patch on every NVFP4 weight: large deltas (beyond ±6 × the block scale) on every third value.
+        WeightPatch patch;
+        using (var probe = f.Model(new CpuBackend(1), streamed: false, nvfp4Aware: true))
+        {
+            var fp4 = probe.Parameters.Nvfp4.ToList();
+            Assert.NotEmpty(fp4);
+            patch = WeightPatch.FromEntries(fp4.Select(p =>
+            {
+                var delta = new float[p.Elements];
+                for (int i = 0; i < delta.Length; i += 3)
+                {
+                    delta[i] = (i % 2 == 0 ? 1 : -1) * 40f;
+                }
+                return new WeightPatchEntry(p.Ref.ObjectId, p.Ref.TensorName, f.Store.ShapeOf(p.Ref.ObjectId, p.Ref.TensorName), delta);
+            }).ToList());
+        }
+        var o = Options(optimizer, accumulate, clip);
+        var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab, nvfp4Aware: true, patch: patch);
+        var streamed = Run(f, new CpuBackend(2), o, Tiny(Path.Combine(dir.Path, "store"), device: deviceKib << 10), Path.Combine(dir.Path, "streamed"), vocab,
+            nvfp4Aware: true, patch: patch);
+        AssertSame(resident, streamed);
+    }
+
+    /// <summary>The first rounding of an NVFP4-aware master clamps it to its blocks' range (as a resident load does);
+    /// the clamped master is what a later read gets back after the master alone was evicted.</summary>
+    [Fact]
+    public void A_Clamped_Nvfp4_Master_Survives_Eviction()
+    {
+        using var f = new Fixture("qwen4_exp-nvfp4-tiny");
+        using var dir = new TempDir();
+        using var resident = f.Model(new CpuBackend(1), streamed: false, nvfp4Aware: true);
+        var target = resident.Parameters.Nvfp4.First();
+        var delta = new float[target.Elements];
+        for (int i = 0; i < delta.Length; i += 3)
+        {
+            delta[i] = (i % 2 == 0 ? 1 : -1) * 40f;   // far outside ±6 × any block's scale
+        }
+        var patch = WeightPatch.FromEntries([new WeightPatchEntry(target.Ref.ObjectId, target.Ref.TensorName,
+            f.Store.ShapeOf(target.Ref.ObjectId, target.Ref.TensorName), delta)]);
+        using var residentPatched = f.Model(new CpuBackend(1), streamed: false, nvfp4Aware: true, patch: patch);
+        var want = residentPatched.Parameters.Nvfp4.First(p => p.Key == target.Key).Master!.ToArray();
+
+        var o = Options(Optimizer.AdamW, 1, 0.0);
+        using var model = f.Model(new CpuBackend(1), streamed: true, nvfp4Aware: true, patch: patch);
+        using var stream = new ParameterStream(model, Tiny(Path.Combine(dir.Path, "store"), device: 64L << 20, host: 64L << 20), o);
+        var p = model.Parameters.Nvfp4.First(x => x.Key == target.Key);
+        stream.TestTouch(p);                       // read: rounded, the master clamped
+        stream.TestEvict(p, StreamPart.Weight);    // the master alone leaves the device (its rounded value stays)
+        stream.TestTouch(p);
+        var got = stream.TestRead(p, StreamPart.Weight);
+        Assert.Equal(want.Length, got.Length);
+        Assert.True(want.AsSpan().SequenceEqual(got), "the master read back is not the clamped one a resident load holds");
     }
 }
