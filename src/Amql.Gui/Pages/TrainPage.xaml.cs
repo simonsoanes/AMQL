@@ -171,6 +171,68 @@ public partial class TrainPage : UserControl
         ClassifyAheadBox.Text = Num(c.ReadAhead);
         ClassifyBatchBox.Text = c.Batch is { } batch ? Num(batch) : "";
         ClassifyConcurrencyBox.Text = c.Concurrency is { } concurrency ? Num(concurrency) : "";
+        var p = f.Persona;
+        PersonaCheck.IsChecked = p.Enabled;
+        PersonaSpecBox.Text = p.Spec;
+        Select(PersonaModeBox, p.Mode);
+        PersonaDataBox.Text = p.Data;
+        PersonaShareBox.Text = p.Share is { } share ? Num(share) : "";
+        PersonaGateCheck.IsChecked = p.Gate;
+        ShowPersona();
+    }
+
+    private void ShowPersona()
+    {
+        // Off until the trainer takes --persona (PersonaTrainOptions.TrainerTakesPersona); a saved "on" still shows, so it
+        // can be turned off, and Problems refuses the run meanwhile.
+        bool available = PersonaTrainOptions.TrainerTakesPersona;
+        PersonaCheck.IsEnabled = available || PersonaCheck.IsChecked == true;
+        PersonaNotYet.Text = available ? "" : PersonaTrainOptions.NotYet;
+        PersonaNotYet.Visibility = available ? Visibility.Collapsed : Visibility.Visible;
+        PersonaPanel.Visibility = PersonaCheck.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        PersonaDataPanel.Visibility = TagOf(PersonaModeBox, "") == "data" ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnPersonaToggled(object sender, RoutedEventArgs e)
+    {
+        ShowPersona();
+        OnSettingChanged(sender, e);
+    }
+
+    private void OnPersonaModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        ShowPersona();
+        OnSettingChanged(sender, e);
+    }
+
+    private void OnBrowsePersonaSpec(object sender, RoutedEventArgs e) =>
+        Browse(PersonaSpecBox, "Persona spec", "Persona specs (*.persona.json)|*.persona.json|All files|*.*");
+
+    private void OnBrowsePersonaData(object sender, RoutedEventArgs e) => Browse(PersonaDataBox, "Persona data", DataFilter);
+
+    /// <summary>Fills the Persona group from the Persona page's Train with this…: the model and the spec; the rest of the
+    /// form stays as it was. Nothing starts.</summary>
+    public void PrefillPersona(string container, string spec)
+    {
+        if (Session.IsActive)
+        {
+            MessageBox.Show(Window.GetWindow(this), "A training run is going, so the form cannot be changed now.", "Train",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var f = Form;
+        if (container.Length > 0)
+        {
+            f.Container = container;
+        }
+        f.Persona.Enabled = true;
+        f.Persona.Spec = spec;
+        _loading = true;
+        LoadForm();
+        _loading = false;
+        ReadForm();
+        UpdateDerived();
+        AppSettings.Current.Save();
     }
 
     /// <summary>
@@ -310,6 +372,13 @@ public partial class TrainPage : UserControl
         c.ReadAhead = Whole(ClassifyAheadBox, "Read ahead", c.ReadAhead, c.Enabled);
         c.Batch = ClassifyBatchBox.Text.Trim().Length == 0 ? null : Whole(ClassifyBatchBox, "Rows a request", c.Batch ?? 0, c.Enabled);
         c.Concurrency = ClassifyConcurrencyBox.Text.Trim().Length == 0 ? null : Whole(ClassifyConcurrencyBox, "Requests at once", c.Concurrency ?? 0, c.Enabled);
+        var p = f.Persona;
+        p.Enabled = PersonaCheck.IsChecked == true;
+        p.Spec = PersonaSpecBox.Text.Trim();
+        p.Mode = TagOf(PersonaModeBox, "");
+        p.Data = PersonaDataBox.Text.Trim();
+        p.Share = PersonaShareBox.Text.Trim().Length == 0 ? null : Number(PersonaShareBox, "Persona share", p.Share ?? 0, p.Enabled);
+        p.Gate = PersonaGateCheck.IsChecked == true;
     }
 
     private void OnSettingChanged(object sender, RoutedEventArgs e)

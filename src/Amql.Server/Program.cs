@@ -62,6 +62,7 @@ string? statePath = null;
 string? voiceStore = null;
 string? modelStore = Environment.GetEnvironmentVariable("AMQL_MODEL_STORE") is { Length: > 0 } envStore ? Path.GetFullPath(envStore) : null;
 string? trainRuns = null;
+string? judgeHosts = null;
 // Training runs are on by default (a folder chosen below when --train-runs is not given); --no-train turns them off.
 bool trainEnabled = true;
 // The other servers adapter changes are repeated on (--peers, AMQL_PEERS, "peers" in --config); off by default.
@@ -156,6 +157,7 @@ for (int i = 0; i < args.Length; i++)
         case "--model-store": modelStore = Path.GetFullPath(Next()); break;
         case "--voice-store": voiceStore = Path.GetFullPath(Next()); break;
         case "--train-runs": trainRuns = Path.GetFullPath(Next()); break;
+        case "--judge-hosts": judgeHosts = Next(); break;
         case "--no-train": trainEnabled = false; break;
         case "--peers":
             try
@@ -602,6 +604,10 @@ for (int i = 0; i < args.Length; i++)
                                             time, each in DIR/<name>/ (containers from --model-store). On by
                                             default: DIR is train-runs beside --state, else
                                             %LOCALAPPDATA%/amql/train-runs
+                  --judge-hosts LIST        the judge servers a persona run (/amql/persona-runs) may reach: host
+                                            names, addresses and CIDR ranges, comma-separated; default: this
+                                            server only (localhost,127.0.0.0/8,::1). Link-local never; loopback
+                                            and private addresses only when their range is listed
                   --no-train                do not run training: every /amql/training route answers 501
                   --state FILE              keep run-time changes here (models added, distributions set or removed,
                                             which models are wanted loaded; never keys) and apply them at the next
@@ -1125,6 +1131,7 @@ var app = ServerApp.Build(registry, new ServerSettings(apiKey, maxTokens ?? (thi
     ModelStore = modelStore,
     VoiceStore = voiceStore,
     TrainRuns = trainRuns,
+    JudgeHosts = judgeHosts,
     PeerList = peerList,
     DynamicAdapters = dynamicAdapters,
     BackupArgs = Provisioning.PortableArgs(startArgs),

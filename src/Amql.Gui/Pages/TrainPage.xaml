@@ -316,6 +316,52 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Persona (docs/persona-vectors.md, section 5): off unless a spec is chosen. Option names are bound in
+                     Training/TrainingPersona.cs (PersonaTrainOptions) and nowhere else. -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Persona" Style="{StaticResource SectionTitle}"/>
+                        <CheckBox x:Name="PersonaCheck" Margin="200,2,0,4" Checked="OnPersonaToggled" Unchecked="OnPersonaToggled"
+                                  Content="Keep the model's persona where a spec says while it trains"/>
+                        <TextBlock x:Name="PersonaNotYet" Style="{StaticResource HelpText}" Margin="200,0,0,4" TextWrapping="Wrap" Visibility="Collapsed"/>
+                        <StackPanel x:Name="PersonaPanel" Visibility="Collapsed">
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Spec" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <Button DockPanel.Dock="Right" Click="OnBrowsePersonaSpec" Margin="6,0,0,0" Content="Browse…"/>
+                                <TextBox x:Name="PersonaSpecBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
+                                         ToolTip="--persona: the spec (a .persona.json the Persona page saves)"/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Mode" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <ComboBox x:Name="PersonaModeBox" Width="200" HorizontalAlignment="Left" SelectionChanged="OnPersonaModeChanged"
+                                          ToolTip="--persona-mode: counter (a loss against the shift), pin (hold the activations), data (mix in the spec's generated data), teacher (the steered base as teacher)">
+                                    <ComboBoxItem Content="counter (default)" Tag=""/>
+                                    <ComboBoxItem Content="counter" Tag="counter"/>
+                                    <ComboBoxItem Content="pin" Tag="pin"/>
+                                    <ComboBoxItem Content="data" Tag="data"/>
+                                    <ComboBoxItem Content="teacher" Tag="teacher"/>
+                                </ComboBox>
+                            </DockPanel>
+                            <DockPanel x:Name="PersonaDataPanel" Margin="0,2" Visibility="Collapsed">
+                                <TextBlock Text="Persona data" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <Button DockPanel.Dock="Right" Click="OnBrowsePersonaData" Margin="6,0,0,0" Content="Browse…"/>
+                                <TextBox x:Name="PersonaDataBox" TextChanged="OnSettingChanged" FontFamily="{StaticResource MonoFont}"
+                                         ToolTip="--persona-data: the data persona generate wrote, mixed into the run"/>
+                            </DockPanel>
+                            <DockPanel Margin="0,2">
+                                <TextBlock Text="Share" Style="{StaticResource FieldLabel}" Width="188"/>
+                                <TextBox x:Name="PersonaShareBox" Width="100" HorizontalAlignment="Left" TextChanged="OnSettingChanged"
+                                         ToolTip="--persona-share: the share of the loss (or of the rows, in data mode) the persona takes, between 0 and 1. Empty: the trainer's default."/>
+                            </DockPanel>
+                            <CheckBox x:Name="PersonaGateCheck" Margin="200,4,0,4" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                                      Content="Gate: stop the run when a trait leaves its band and does not come back"
+                                      ToolTip="--persona-gate"/>
+                            <TextBlock x:Name="PersonaHelp" Style="{StaticResource HelpText}" Margin="200,0,0,0"
+                                       Text="The run measures the persona as it goes (persona-eval lines in its log) and shows each trait against its band below. The Persona page's Train with this… fills this in."/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
                 <!-- Classifying plain data during the run: off unless switched on -->
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
