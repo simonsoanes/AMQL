@@ -118,6 +118,36 @@ public class TrainDataParallelCliTests
     /// the step-mode tolerance, a <c>dp</c> line a step, and a run paused at step 3 resumed on one node alone; and with
     /// the worker reading its own data (<c>--dp-data local</c>), a run that trains.
     /// </summary>
+    /// <summary>The same through the command line with <c>--stream</c> (tiny budgets, the store on disk): the head and
+    /// the worker stream, and the losses are one node's resident run's within the step-mode bound.</summary>
+    [Fact]
+    public async Task A_Streamed_Cli_Run_Across_Replicas_Matches_One_Node()
+    {
+        using var dir = new TempDir();
+        string container = Path.Combine(dir.Path, "container");
+        ModelToContainer.Encode(Fixture, container, "qwen-lm-tiny");
+        string data = Data(dir.Path, "train.jsonl", 40, 1);
+        string one = Path.Combine(dir.Path, "one");
+        Assert.Equal(0, Train(Args(container, data, one)));
+        var expected = Losses(one);
+        string across = Path.Combine(dir.Path, "across");
+        await using (var worker = new Worker())
+        {
+            Assert.Equal(0, Train(Args(container, data, across, "--dp", worker.Address, "--dp-key", "sesame",
+                "--stream", "--stream-vram", "0.0001", "--stream-ram", "0.0001", "--stream-disk", Path.Combine(dir.Path, "store"))));
+        }
+        var got = Losses(across);
+        _output.WriteLine($"one node: {string.Join(", ", expected.Select(x => x.ToString("F6")))}");
+        _output.WriteLine($"streamed replicas: {string.Join(", ", got.Select(x => x.ToString("F6")))}");
+        Assert.Equal(expected.Count, got.Count);
+        for (int i = 0; i < got.Count; i++)
+        {
+            Assert.True(Math.Abs(got[i] - expected[i]) <= 1e-5 * Math.Abs(expected[i]), $"step {i + 1}: {got[i]:R} against {expected[i]:R}");
+        }
+        Assert.Equal(6, Log(across, "dp").Count);
+        Assert.NotEmpty(Log(across, "stream"));
+    }
+
     [Fact]
     public async Task A_Cli_Run_Across_Replicas_Matches_One_Node()
     {

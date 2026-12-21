@@ -883,6 +883,10 @@ rounding keys, and sends the stepped units' codes back. Refused under local SGD:
 its own packed moments and residual, and the outer step needs an f32 base of every native weight on the
 head; neither is built.
 
+```powershell
+amql-cli train containers/qwen3.5-4b-nvfp4 --data train.jsonl --out runs/s --nvfp4 native --optimizer-state 8bit --stream --stream-vram 4 --stream-ram 16 --dp host:7400 --dp-key K
+```
+
 *Streamed, data-parallel (step mode).* The head and every replica stream (each replica within the head's
 `--stream-vram`/`--stream-ram`, spilling to a directory of its own). A replica computes its share's
 gradients through its stream and keeps them; with the data-parallel head every unit's gradient is taken
