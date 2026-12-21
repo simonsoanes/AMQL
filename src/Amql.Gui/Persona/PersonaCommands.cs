@@ -255,6 +255,9 @@ public static class PersonaCommands
 
     /// <summary>True for an address on this computer (localhost, a loopback or unspecified address, this machine's
     /// name): a server elsewhere would reach itself, not this computer's judge.</summary>
+    /// <remarks>A convenience, to say early what will not work; it is not a security boundary (a name that resolves to
+    /// this computer, or one of its other addresses, passes). The server decides what a run may reach: its
+    /// <c>--judge-hosts</c>, checked on every connection.</remarks>
     public static bool IsLoopback(string url)
     {
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
@@ -378,9 +381,60 @@ public static class PersonaCommands
             if (pr.Neutral is { } pn) pr.Neutral = Rewrite("prompts.neutral", pn, true);
         }
         if (spec.Vectors is { File.Length: > 0 } vr) vr.File = Rewrite("vectors.file", vr.File, false);
-        if ((string?)(spec.Guard?["suite"] as System.Text.Json.Nodes.JsonValue) is { } suite)
+        // The guard suite names files of its own (cases, prompts), relative to it: they go up too, and a copy of the
+        // suite rewritten to them goes at the top (so every path in it is plain relative, without "..").
+        string temp = Path.Combine(Path.GetTempPath(), "amql-persona-upload-" + Guid.NewGuid().ToString("N")[..12]);
+        Directory.CreateDirectory(temp);
+        string? suiteCopy = null;
+        if (Amql.Persona.PersonaPaths.GuardSuite(spec, out string? suiteProblem) is { } suite)
         {
-            spec.Guard!["suite"] = Rewrite("guard.suite", suite, true);
+            string full = Path.GetFullPath(Path.IsPathRooted(suite) ? suite : Path.Combine(root, suite));
+            if (!File.Exists(full))
+            {
+                problems.Add($"guard.suite names {full}, which does not exist");
+            }
+            else
+            {
+                try
+                {
+                    var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(full), documentOptions: new System.Text.Json.JsonDocumentOptions
+                    {
+                        CommentHandling = System.Text.Json.JsonCommentHandling.Skip, AllowTrailingCommas = true,
+                    })!.AsObject();
+                    Amql.Persona.PersonaPaths.SuiteFiles(node.ToJsonString());     // the shape, or a FormatException
+                    string suiteFolder = Path.GetDirectoryName(full)!;
+                    int i = 0;
+                    foreach (var check in node["checks"]!.AsArray())
+                    {
+                        foreach (string field in new[] { "cases", "prompts" })
+                        {
+                            if (check?[field] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue(out string? named))
+                            {
+                                string file = Path.IsPathRooted(named) ? named : Path.Combine(suiteFolder, named);
+                                check[field] = Rewrite($"guard suite checks[{i}].{field}", file, true);
+                            }
+                        }
+                        i++;
+                    }
+                    string rel = "guard-suite.json";
+                    for (int k = 2; files.Any(f => f.Relative == rel); k++)
+                    {
+                        rel = $"guard-suite-{k}.json";
+                    }
+                    suiteCopy = Path.Combine(temp, rel);
+                    File.WriteAllText(suiteCopy, node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) + "\n");
+                    files.Add((suiteCopy, rel));
+                    spec.Guard!["suite"] = rel;
+                }
+                catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or InvalidOperationException or IOException)
+                {
+                    problems.Add($"guard.suite {full} does not read as a suite: {e.Message}");
+                }
+            }
+        }
+        else if (suiteProblem is not null)
+        {
+            problems.Add(suiteProblem);
         }
         foreach (var t in spec.Traits)
         {
@@ -401,8 +455,6 @@ public static class PersonaCommands
         {
             problems.Add($"{name}: a server takes file names of letters, digits, '.', '_' and '-' only (save the spec under such a name)");
         }
-        string temp = Path.Combine(Path.GetTempPath(), "amql-persona-upload-" + Guid.NewGuid().ToString("N")[..12]);
-        Directory.CreateDirectory(temp);
         string copy = Path.Combine(temp, name);
         spec.Save(copy);
         files.Insert(0, (copy, name));
@@ -416,7 +468,7 @@ public static class PersonaCommands
         var parts = relative.Split('/');
         return parts.Length is > 0 and <= 6 && parts.All(p =>
             p.Length is > 0 and <= 128 && p != "." && !p.Contains("..", StringComparison.Ordinal) &&
-            p.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'));
+            p.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') && !Amql.Persona.PersonaPaths.IsReservedName(p));
     }
 }
 

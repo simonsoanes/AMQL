@@ -527,13 +527,16 @@ public sealed class StudioPersonaTests : IDisposable
         Directory.CreateDirectory(elsewhere);
         string F(string dir, string name, string text = "x\n")
         {
-            string p = Path.Combine(dir, name);
+            string p = Path.GetFullPath(Path.Combine(dir, name));
             File.WriteAllText(p, text);
             return p;
         }
         F(folder, "prompts/p.jsonl");
         string neutral = F(elsewhere, "neutral.jsonl");
-        string suite = F(elsewhere, "suite.json");
+        string suite = F(elsewhere, "suite.json",
+            """{ "checks": [ { "name": "d", "kind": "drift", "prompts": "p/drift.txt" }, { "name": "c", "kind": "copy", "cases": "../specs/yes.jsonl" }, { "name": "i", "kind": "drift", "prompts": ["inline"] } ] }""");
+        Directory.CreateDirectory(Path.Combine(elsewhere, "p"));
+        string drift = F(elsewhere, "p/drift.txt");
         string roles = F(elsewhere, "roles.json");
         F(folder, "yes.jsonl");
         F(folder, "no.jsonl");
@@ -563,11 +566,18 @@ public sealed class StudioPersonaTests : IDisposable
         Assert.Contains(files, f => f.Relative == "yes.jsonl");
         Assert.Contains(files, f => f.Relative == "no.jsonl");
         Assert.All(files, f => Assert.True(PersonaCommands.IsUploadPath(f.Relative), f.Relative));
-        foreach (string outside in new[] { neutral, suite, roles, probe })
+        foreach (string outside in new[] { neutral, roles, probe, drift })
         {
             var f = Assert.Single(files, x => string.Equals(x.Local, outside, StringComparison.OrdinalIgnoreCase));
             Assert.StartsWith("files/", f.Relative);
         }
+        // The suite goes up as a rewritten copy at the top, naming the files sent beside it.
+        Assert.DoesNotContain(files, x => string.Equals(x.Local, suite, StringComparison.OrdinalIgnoreCase));
+        var sentSuite = Assert.Single(files, x => x.Relative == "guard-suite.json");
+        var suiteFiles = PersonaPaths.SuiteFiles(File.ReadAllText(sentSuite.Local));
+        Assert.Equal(2, suiteFiles.Count);
+        Assert.Contains(suiteFiles, f => f.Path == "yes.jsonl");
+        Assert.All(suiteFiles, n => Assert.Contains(files, f => f.Relative == n.Path));
         // The spec sent names only the files sent, relative, and no judge server: the server's own check takes it.
         var sent = PersonaSpec.Load(files[0].Local);
         Assert.Null(sent.Judge!.Server);
@@ -577,6 +587,13 @@ public sealed class StudioPersonaTests : IDisposable
         Assert.All(named, n => Assert.Contains(files, f => f.Relative == n.Path));
         string root = Path.Combine(_dir, "run", "input");
         Directory.CreateDirectory(root);
+        // Laid out as a server would receive it, the spec and its suite pass the server's own check.
+        foreach (var (local, relative) in files)
+        {
+            string target = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(local, target, overwrite: true);
+        }
         Assert.Empty(PersonaPaths.ConfinementProblems(sent, Path.Combine(root, "a.persona.json"), root));
         // The page's own spec is untouched.
         Assert.Equal(neutral, PersonaSpec.Load(spec).Neutral);
