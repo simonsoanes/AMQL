@@ -59,11 +59,6 @@ public sealed partial class TrainableModel : IDisposable
         _b = backend;
         _maxSeq = maxSeq;
         _store = store;
-        if (nvfp4Native is not null && streamed)
-        {
-            // Each feature's seam stays; joining them is later work.
-            throw new NotSupportedException("--nvfp4 native does not run with --stream yet");
-        }
         // Streamed (TrainableModel.Stream.cs): the weights as shells, read when the stream first needs them.
         Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware, nvfp4Native) { Deferred = streamed };
         LoadAll();

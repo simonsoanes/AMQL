@@ -186,7 +186,7 @@ public sealed partial class ParameterSet : IDisposable
         }
         if (NativeLayout(operand, key, rows, (long)rows * cols) is { } layout)
         {
-            return LoadNative(operand, key, layout, rows, cols, slice: null);
+            return Deferred ? GetDeferredNative(operand, key, layout, rows, cols) : LoadNative(operand, key, layout, rows, cols, slice: null);
         }
         if (Deferred)
         {
@@ -600,16 +600,18 @@ public sealed partial class ParameterSet : IDisposable
         }
         foreach (var p in Trainable.Where(p => p.Native is null))
         {
+            // Streamed: storage-less shells, zeros until the stream first steps them (the stream makes them by the same rule).
+            Tensor Make(int rows, int cols) => Deferred ? Shell(rows, cols) : _backend.Zeros(rows, cols);
             if (p.Elements < CompactMinimum || p.FullMoments)
             {
-                p.M ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
-                p.V ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
+                p.M ??= Make(p.Value.Rows, p.Value.Cols);
+                p.V ??= Make(p.Value.Rows, p.Value.Cols);
                 continue;
             }
             p.MomentFormat = format;
             int packed = checked((int)Nvfp4Codec.PackedFloats(format, p.Elements));
-            p.M ??= _backend.Zeros(1, packed);
-            p.V ??= _backend.Zeros(1, packed);
+            p.M ??= Make(1, packed);
+            p.V ??= Make(1, packed);
         }
     }
 

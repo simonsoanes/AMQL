@@ -911,8 +911,19 @@ plus what changed since the oldest checkpoint kept. A resume deletes the files w
 `train export` reads the store a weight at a time. A streamed run resumes only streamed, a resident one only
 resident (each refuses the other's checkpoint).
 
+**Native NVFP4 and compact state.** With `--nvfp4 native` a native weight's parts are its codes (the
+weight part, read from the container until first stepped), its block scales (always the container's),
+its gradient, its two moments in the run's `--optimizer-state` form and its residual (`--nvfp4-residual`):
+0.5625 bytes a value of weights against 4, and 2, 4 or 8 bytes a value of moments. Each unit is stepped
+by the same pure native step as resident (keys from the seed, the step and the weight), only when a
+backward reached it: a native unit takes no catch-up (resident gives an unreached unit no step either).
+`--optimizer-state bf16|8bit` on f32 weights packs their moments as resident does (a weight under 4096
+values, the tables read by rows and the head keep f32). A streamed checkpoint records the form (state
+format, native and its residual) and a resume in another form is refused; `train export` decodes the
+codes under the container's scales. Native and compact state stream with AdamW only.
+
 **Refused:** `--tp`, `--dp` (for now; the seam is below), `--teacher`, Sven and SOAP-Muon (AdamW and Rowan only), `--train-rows`,
-`--no-recompute`, models that run by visit. Packed expert stacks stay one weight of their layer's unit.
+`--no-recompute`, models that run by visit, Rowan with `--nvfp4 native` or a compact `--optimizer-state`. Packed expert stacks stay one weight of their layer's unit.
 
 ### Across machines: the head streams to the workers
 
@@ -962,6 +973,19 @@ does not repeat itself bit for bit (atomic gradient sums), so the CUDA test asks
 within two resident runs' spread (`qwen2_moe`, `qwen3_moe`, `mixtral`): it did, relative weight differences
 around 1e-5 against 5e-6 to 9e-6 between resident runs.
 
+`TrainStreamNativeTests` (the small hybrid model and `qwen3_moe`, quantised to NVFP4): streamed native and
+compact-state runs equal resident bit for bit on the CPU (every loss, gradient norm, code and f32 weight)
+for each residual (none, E4M3, BF16) and state format (f32, BF16, 8-bit), with and without a clip, one
+micro-batch and two, through every tier; unchosen experts (native: no step; compact dense: caught up) equal
+resident; a run paused and resumed from an earlier checkpoint ends on the resident bytes and exports the
+resident patch; a worker streaming from a head equals resident, reading nothing from its container; a
+resume in another form is refused. On CUDA the streamed run sits within three resident runs' spread
+(relative loss under 1e-7, 2-4% of weight bytes differing, as between resident runs: stochastic rounding
+turns a gradient a rounding apart into a different draw at a code boundary). One configuration is not in
+the CUDA test: the hybrid model with an E4M3 residual, 8-bit moments and two micro-batches, where CUDA runs
+(resident about one in ten, streamed about half) land on one of two trajectories 1.35e-3 apart in loss by
+step 4; the CPU's exact run, streamed and resident alike, is on the second.
+
 Measured 2026-12-21, RTX 5090 (`--gpu-memory 16`), Qwen 3.5 0.8B, embedding frozen (498M weights trained),
 `--batch 2 --accumulate 4 --seq-len 512`, the default clip (so the two-pass step), 8 steps; every run's
 losses equal the resident run's to the four decimals printed (3.5670 at step 1, 3.2569 at step 8):
@@ -1003,17 +1027,15 @@ and has its state read and written for the step: with all experts touched, about
 the lower tiers a step (with `--accumulate 1`), roughly two minutes a step at 7 GB/s of NVMe, most of it the
 optimiser state. Fewer tokens a step touch fewer experts, and an untouched expert costs nothing until it is
 next chosen (its missed steps are replayed then, in one read and one write). Two GB10 nodes (128 GB each)
-could hold most of the 140 GB of masters in RAM between them; the state is what does not fit anywhere but disk. Narrower
-optimiser state (BF16 or 8-bit moments) is the next lever and is not built (it would no longer be
-bit-identical to the resident run).
+could hold most of the 140 GB of masters in RAM between them; the state is what does not fit anywhere but disk.
+Native NVFP4 with 8-bit moments streams too (above); its budget is below.
 
 ### Not verified, not built
 
 No run on two machines (the network tier ran over localhost TCP only; RDMA untested). No skeleton container
 for workers. Copies are not overlapped with compute (no copy stream); the host-RAM prefetch runs in a
 thread. The embedding and head are whole units (not split by row ranges). Gradient spill is f32 (BF16 would
-break bit-identity). The data-parallel seam is not wired. Native NVFP4 training plugs in through the unit
-store (a part is opaque floats plus the optimiser's kernel); today's NVFP4-aware masters are what was tested.
+break bit-identity). The data-parallel seam is not wired.
 
 ## In AMQL Studio
 

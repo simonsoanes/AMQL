@@ -2,8 +2,9 @@ using Amql.Cluster.Memory;
 
 namespace Amql.Train;
 
-/// <summary>A part of a streamed weight: the weight the optimiser updates, what the forward pass reads of an NVFP4
-/// master (derived), its block scales, its gradient and its optimiser state.</summary>
+/// <summary>A part of a streamed weight: the weight the optimiser updates (a native NVFP4 weight's codes), what the
+/// forward pass reads of an NVFP4 master (derived), its block scales, its gradient and its optimiser state (a native
+/// weight's moments in their packed form, and its rounding residual).</summary>
 public enum StreamPart : byte
 {
     Weight,
@@ -14,6 +15,7 @@ public enum StreamPart : byte
     V,
     RowV,
     RowW,
+    Residual,
 }
 
 /// <summary>
@@ -140,7 +142,8 @@ internal sealed class StreamSlot
 
     /// <summary>The parts a checkpoint keeps (gradients are zero between steps; derived values are recomputed;
     /// block scales are the container's).</summary>
-    public static bool Persistent(StreamPart part) => part is StreamPart.Weight or StreamPart.M or StreamPart.V or StreamPart.RowV or StreamPart.RowW;
+    public static bool Persistent(StreamPart part) =>
+        part is StreamPart.Weight or StreamPart.M or StreamPart.V or StreamPart.RowV or StreamPart.RowW or StreamPart.Residual;
 
     public override string ToString() => $"{P.Key}:{Part}";
 }
@@ -158,6 +161,13 @@ internal sealed class StreamParam
     public StreamSlot? V { get; set; }
     public StreamSlot? RowV { get; set; }
     public StreamSlot? RowW { get; set; }
+
+    /// <summary>Native NVFP4: the residual the rounding left (with <c>--nvfp4-residual</c>).</summary>
+    public StreamSlot? Residual { get; set; }
+
+    /// <summary>Native NVFP4: the weight's one unit, whose codes, scales, residual, gradient and moments the slots hold.
+    /// Stepped only when a backward reached it (<see cref="Nvfp4Unit.Reached"/>), as resident; never caught up.</summary>
+    public Nvfp4Unit? Native { get; init; }
 
     /// <summary>The weight's position among the trained weights (the order of the gradient norm's sum); −1 if frozen.</summary>
     public int TrainIndex { get; init; } = -1;
@@ -183,6 +193,7 @@ internal sealed class StreamParam
         if (V is not null) yield return V;
         if (RowV is not null) yield return RowV;
         if (RowW is not null) yield return RowW;
+        if (Residual is not null) yield return Residual;
     }
 }
 

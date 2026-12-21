@@ -7,7 +7,11 @@ namespace Amql.Train;
 /// A weight's container origin, for streamed training: where its starting values come from (read when the stream
 /// first needs them, not when the model is built).
 /// </summary>
-public sealed record ParameterOrigin(OperandRef Operand, int Rows, int Cols, bool Fp4);
+public sealed record ParameterOrigin(OperandRef Operand, int Rows, int Cols, bool Fp4)
+{
+    /// <summary>Held natively as NVFP4 codes (<c>--nvfp4 native</c>): its parts are the container's code and scale bytes.</summary>
+    public bool Native { get; init; }
+}
 
 public sealed partial class ParameterSet
 {
@@ -91,6 +95,60 @@ public sealed partial class ParameterSet
         _origins[key] = new ParameterOrigin(operand, storedRows, storedCols, fp4);
         Use?.Invoke(parameter);
         return parameter.Var;
+    }
+
+    /// <summary>
+    /// <see cref="Get"/> for a streamed set and a weight native NVFP4 training holds as its codes (one unit): the unit
+    /// as shells (codes, block scales, residual, gradient), its global read from the container's directory. The bytes
+    /// are read later by <see cref="SourceNative"/>; the stream makes the moments' shells in the run's state format.
+    /// </summary>
+    private Var GetDeferredNative(OperandRef operand, string key, RawFp4Layout layout, int rows, int cols)
+    {
+        if (_startPatch is not null && _startPatch.TryGet(operand.ObjectId, operand.TensorName, out _))
+        {
+            throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native); a starting patch on it is not " +
+                                            "taken: bake the patch into the container first");
+        }
+        if ((long)layout.Rows * layout.Cols != (long)rows * cols)
+        {
+            throw new UnsupportedOperatorException($"'{key}' holds {layout.Rows}x{layout.Cols} NVFP4 values, read as {rows}x{cols}");
+        }
+        bool trainable = _selection.Trains(key);
+        long elements = (long)rows * cols;
+        Tensor Bytes(long bytes) => Shell(1, checked((int)Math.Max(1, (bytes + 3) / 4)));
+        var unit = new Nvfp4Unit
+        {
+            FirstRow = 0, Rows = rows, Cols = cols, Global = layout.Global,
+            Codes = Bytes(elements / 2), Scales = Bytes(elements / Nvfp4Block),
+            Residual = trainable && _native!.Residual != Nvfp4Residual.None ? Bytes(Nvfp4Unit.ResidualBytes(_native.Residual, elements)) : null,
+            Grad = trainable ? Shell(rows, cols) : null,
+        };
+        var native = new Nvfp4Native { Key = key, Rows = rows, Cols = cols, Units = [unit] };
+        var parameter = new Parameter
+        {
+            Ref = operand,
+            Shape = _store.ShapeOf(operand.ObjectId, operand.TensorName),
+            Var = Var.OfNative(_backend, native, rows, cols, trainable),
+            Trainable = trainable,
+            Native = native,
+        };
+        _byKey[key] = parameter;
+        _scopeOf[key] = Scope;
+        _origins[key] = new ParameterOrigin(operand, rows, cols, false) { Native = true };
+        Use?.Invoke(parameter);
+        return parameter.Var;
+    }
+
+    /// <summary>A native weight's codes (<paramref name="scales"/> false) or E4M3 block scales as the container stores
+    /// them, in the float slots of a packed tensor.</summary>
+    internal float[] SourceNative(Parameter p, bool scales)
+    {
+        var o = OriginOf(p);
+        var raw = _store.ResolveRawFp4(o.Operand.ObjectId, o.Operand.TensorName, SegmentRead.Once)!.Value;
+        var bytes = scales ? raw.Scales : raw.Elements;
+        var floats = new float[Math.Max(1, (bytes.Length + 3) / 4)];
+        bytes.CopyTo(Nvfp4Codec.Bytes(floats));
+        return floats;
     }
 
     /// <summary>

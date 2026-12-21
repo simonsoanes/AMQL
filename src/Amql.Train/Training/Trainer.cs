@@ -108,10 +108,6 @@ public sealed partial class Trainer
             // A replica's own optimiser is local SGD's: step mode keeps every moment and residual on the head.
             throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state are data-parallel in step mode only (--dp-sync step)");
         }
-        if (model.Stream is not null && (model.Parameters.NativeSettings is not null || O.OptimizerState != StateFormat.F32))
-        {
-            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state do not run with --stream yet");
-        }
         if (O.Optimizer == Optimizer.Sgd && model.Cluster is not null)
         {
             throw new NotSupportedException("--optimizer sgd is not implemented for tensor-parallel training (--tp, --tp-local)");

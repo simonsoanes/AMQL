@@ -465,11 +465,6 @@ internal static partial class Program
         bool onPolicy = o.Teacher is not null;
         // --stream (Program.TrainStream.cs): weights, gradients and optimiser state in tiers, read in as the walk needs them.
         bool streamed = StreamRequested(args);
-        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && streamed)
-        {
-            throw new CliException($"{(o.Nvfp4Native ? "--nvfp4 native" : "--optimizer-state " + StateName(o.OptimizerState))} " +
-                                   "does not run with --stream yet");
-        }
         if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.DataParallel is { LocalSteps: > 0 })
         {
             // docs/training.md, "What runs together": step mode only.

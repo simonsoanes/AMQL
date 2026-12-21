@@ -154,7 +154,7 @@ internal static partial class Program
 
     /// <summary>
     /// train serve-stream CONTAINER --out DIR --listen PORT [--tp-key K] [the run's --optimizer, --freeze, --train-only,
-    /// --no-nvfp4-aware] [--stream-ram GB] [--stream-disk DIR [GB]]: the head of a streamed run. Its store is the canonical
+    /// --no-nvfp4-aware, --nvfp4 native, --nvfp4-residual, --optimizer-state] [--stream-ram GB] [--stream-disk DIR [GB]]: the head of a streamed run. Its store is the canonical
     /// copy (read from the container, changed parts in DIR/stream), its checkpoints the run's (DIR/checkpoints);
     /// workers (train ... --stream-head HOST:PORT) read every part from it and write every change back. Until Ctrl+C.
     /// </summary>
@@ -188,7 +188,7 @@ internal static partial class Program
         var startPatch = OptionValue(args, "--patch") is { } pp ? WeightPatch.Load(pp) : null;
         var backend = new CpuBackend(1);
         using var model = new TrainableModel(plan, store, backend, TrainSelection.From(o.TrainPatterns, o.FreezePatterns), 1, startPatch,
-            o.Nvfp4Aware, streamed: true);
+            o.Nvfp4Aware, o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null, streamed: true);
         var so = StreamOptionsFrom(args.Where(a => a != "--stream-head").ToArray(), outDir, backend);
         so.DeviceBytes = 0;
         using var stream = new ParameterStream(model, so, o);
