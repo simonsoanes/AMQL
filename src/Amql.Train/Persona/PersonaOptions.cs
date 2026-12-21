@@ -51,6 +51,10 @@ public sealed class PersonaOptions
     /// <summary>The SHA-256 of the vectors file.</summary>
     public string VectorsHash { get; set; } = "";
 
+    /// <summary>A hash of the trainable weights the run started from (taken at step 0): the base projections and
+    /// anchors are that model's, so a store taken from other weights is refused.</summary>
+    public string? StartWeights { get; set; }
+
     public PersonaMode Mode { get; set; } = PersonaMode.Pin;
 
     /// <summary>Persona micro-batches a step: this share of <c>--accumulate</c>, at least one.</summary>
@@ -97,18 +101,23 @@ public sealed class PersonaOptions
 /// <summary>Where a persona run stands, saved in <c>state.json</c> (null without <c>--persona</c>).</summary>
 public sealed class PersonaState
 {
+    // The dictionaries keep the ordinal comparer when read back from state.json (the serializer makes new ones).
+    private SortedDictionary<string, double> _beta = new(StringComparer.Ordinal);
+    private SortedDictionary<string, int> _lastInside = new(StringComparer.Ordinal);
+    private SortedDictionary<string, double?[]> _bands = new(StringComparer.Ordinal);
+
     /// <summary>Each held trait's offset β (gap units), set by the controller.</summary>
-    public SortedDictionary<string, double> Beta { get; set; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, double> Beta { get => _beta; set => _beta = new(value, StringComparer.Ordinal); }
 
     /// <summary>The last step at which each trait was inside its accepted band on the held-out persona prompts.</summary>
-    public SortedDictionary<string, int> LastInside { get; set; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, int> LastInside { get => _lastInside; set => _lastInside = new(value, StringComparer.Ordinal); }
 
     /// <summary>Moved traits that have reached their band once (a later exit is drift).</summary>
     public List<string> Arrived { get; set; } = new();
 
     /// <summary>The accepted bands the run last used, [min, max] (null: open): a resume with others logs
     /// <c>persona-bounds</c>.</summary>
-    public SortedDictionary<string, double?[]> Bands { get; set; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, double?[]> Bands { get => _bands; set => _bands = new(value, StringComparer.Ordinal); }
 
     /// <summary>Whether every trait was inside its band at the last measurement (the gate).</summary>
     public bool Inside { get; set; }

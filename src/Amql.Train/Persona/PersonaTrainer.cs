@@ -137,6 +137,11 @@ public sealed class PersonaTrainer : IDisposable
         }
         state.Persona ??= new PersonaState();
         _state = state.Persona;
+        if (state.Step == 0)
+        {
+            // The weights the anchors and base projections belong to (a store from other weights is refused).
+            _o.Persona.StartWeights = WeightsHash(model);
+        }
         var plan = _plan;
         int hidden = model.Plan.HiddenSize;
         string anchorsDir = Path.Combine(_runDir, AnchorsDir);
@@ -326,6 +331,12 @@ public sealed class PersonaTrainer : IDisposable
                 }
             }
             bool shifted = !a.Neutral || !_plan.NeutralAtBase;
+            // Mode counter's −Δ: on the reply's rows (inputs that are reply tokens), as response-only steering adds it,
+            // whatever rows the loss reads.
+            for (int t = 0; shifted && t < a.Tokens.Length; t++)
+            {
+                if (a.Reply[t]) mask[b * seq + t] = 1;
+            }
             var resp = ResponseRows(a);
             for (int j = 0; j < resp.Length; j++)
             {
@@ -333,7 +344,6 @@ public sealed class PersonaTrainer : IDisposable
                 seqOf.Add(b);
                 tgt.Add(shifted ? _plan.Targets : new double[_plan.TraitCount]);
                 neutral.Add(!shifted);
-                if (shifted) mask[b * seq + resp[j]] = 1;
                 for (int s = 0; s < baseRows.Length; s++)
                 {
                     baseRows[s].Add(withBase && _base.Length > 0 && _base[picked[b]] is { } bp ? bp[s][j] : new double[_plan.TraitCount]);
@@ -397,10 +407,25 @@ public sealed class PersonaTrainer : IDisposable
             var bytes = System.Text.Encoding.UTF8.GetBytes(s + "\n");
             sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
         }
-        Add($"{P.VectorsHash}|{string.Join(",", _plan.LossTaps)}|{_plan.Rows}|{string.Join(",", _plan.Traits)}");
+        Add($"{P.VectorsHash}|{P.StartWeights}|{string.Join(",", _plan.LossTaps)}|{_plan.Rows}|{string.Join(",", _plan.Traits)}");
         foreach (var a in _anchors)
         {
             Add($"{(a.Neutral ? 'n' : 'p')}{(a.HeldOut ? 'h' : 't')}:{string.Join(",", a.Tokens)}:{string.Concat(a.Reply.Select(r => r ? '1' : '0'))}");
+        }
+        sha.TransformFinalBlock([], 0, 0);
+        return Convert.ToHexStringLower(sha.Hash!);
+    }
+
+    /// <summary>SHA-256 over every trainable weight's key and f32 values, in key order.</summary>
+    private static string WeightsHash(TrainableModel model)
+    {
+        using var sha = SHA256.Create();
+        foreach (var p in model.Parameters.Trainable.OrderBy(p => p.Key, StringComparer.Ordinal))
+        {
+            var key = System.Text.Encoding.UTF8.GetBytes(p.Key + "\n");
+            sha.TransformBlock(key, 0, key.Length, null, 0);
+            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(p.Value.ToArray().AsSpan()).ToArray();
+            sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
         }
         sha.TransformFinalBlock([], 0, 0);
         return Convert.ToHexStringLower(sha.Hash!);
@@ -443,7 +468,7 @@ public sealed class PersonaTrainer : IDisposable
         var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, ManifestFile)))!;
         if (manifest["key"]?.GetValue<string>() != StoreKey())
         {
-            throw new PersonaSpecException($"{dir}: the base projections were taken for other anchors, vectors, taps or rows than this run's");
+            throw new PersonaSpecException($"{dir}: the base projections were taken for other anchors, vectors, starting weights, taps or rows than this run's");
         }
         string bin = Path.Combine(dir, ProjectionsFile);
         if (manifest["sha256"]?.GetValue<string>() != Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(bin))))
@@ -523,7 +548,7 @@ public sealed class PersonaTrainer : IDisposable
     }
 
     /// <summary>The figures of the last step's persona passes.</summary>
-    private (double Activation, double Behaviour, int Rows, int Sequences, PersonaTapFigures First) _last;
+    private (double Activation, double Behaviour, int Rows, int Sequences, PersonaTapFigures First, PersonaTapFigures Absolute) _last;
 
     /// <summary>The step's persona micro-batches forward and back, adding into the gradients (docs/persona-vectors.md,
     /// "How they combine"): pin, the activation loss on anchors; counter, also cross-entropy on the base's replies under
@@ -536,6 +561,7 @@ public sealed class PersonaTrainer : IDisposable
         double activation = 0, behaviour = 0;
         int rowsAll = 0, sequencesAll = 0;
         var first = PersonaTapFigures.For(_plan.TraitCount);
+        var firstAbsolute = PersonaTapFigures.For(_plan.TraitCount);
 
         void Pass(TokenBatch batch, PersonaRows rows, double[][][]? baseRows, int normRows, int normSequences, TapHooks? with, float ceWeight)
         {
@@ -550,7 +576,9 @@ public sealed class PersonaTrainer : IDisposable
             hooks.StopAfter = ceWeight == 0 ? _taps.TopTap : -1;
             behaviour += model.StepWith(batch, hooks, ceWeight, backward: true);
             activation += pass.Loss;
-            first.Add(pass.Figures[0]);
+            // z of the shift form (anchors, from the base) and of the absolute form (sampled or given replies, from the
+            // base's mean) are different quantities: logged apart.
+            (baseRows is null ? firstAbsolute : first).Add(pass.Figures[0]);
         }
 
         if (P.Mode == PersonaMode.Data)
@@ -602,19 +630,22 @@ public sealed class PersonaTrainer : IDisposable
             rowsAll += aRows;
             sequencesAll += aSequences;
         }
-        _last = (activation, behaviour, rowsAll, sequencesAll, first);
+        _last = (activation, behaviour, rowsAll, sequencesAll, first, firstAbsolute);
         return activation + behaviour;
     }
 
-    /// <summary>A rollout's rows the activation loss reads: those whose input is a sampled token (the row before
-    /// predicts it), every one at the persona's targets.</summary>
-    private PersonaRows SampledRows(TokenBatch b)
+    /// <summary>A rollout's rows the activation loss reads, by the spec's <c>rows</c> as on the anchors: response,
+    /// those whose input is a sampled token (the row before predicts it); response+first adds the last prompt row (the
+    /// one predicting the first sampled token); last-prompt is that row alone. Every one at the persona's targets.</summary>
+    internal PersonaRows SampledRows(TokenBatch b)
     {
         var rows = new List<int>();
         var seqOf = new List<int>();
         for (int r = 0; r < b.Ids.Length; r++)
         {
-            if (r % b.Seq > 0 && b.Targets[r - 1] >= 0)
+            bool sampled = r % b.Seq > 0 && b.Targets[r - 1] >= 0;
+            bool lastPrompt = b.Targets[r] >= 0 && (r % b.Seq == 0 || b.Targets[r - 1] < 0);
+            if (_plan.Rows switch { "last-prompt" => lastPrompt, "response+first" => sampled || lastPrompt, _ => sampled })
             {
                 rows.Add(r);
                 seqOf.Add(r / b.Seq);
@@ -624,20 +655,26 @@ public sealed class PersonaTrainer : IDisposable
     }
 
     /// <summary>The step's <c>persona</c> line: the loss parts and, per trait, z (mean over the step's response rows at
-    /// the first loss tap), its residual from the target and the share of rows inside the aim band.</summary>
+    /// the first loss tap), its residual from the target and the share of rows inside the aim band; <c>z</c> and its
+    /// figures are the anchors' shift from the base (null with no anchor rows), <c>zAbsolute</c> and its figures the
+    /// sampled or given replies' position from the base's mean (modes data and teacher; null otherwise).</summary>
     public void LogStep(int step, double dataLoss)
     {
-        var (activation, behaviour, rows, sequences, f) = _last;
+        var (activation, behaviour, rows, sequences, f, a) = _last;
+        double? Mean(double sum, int n) => n > 0 ? sum / n : null;
         _log("persona", new
         {
             step, rows, sequences, activation, behaviour, data = dataLoss,
             traits = _plan.Traits.Select((t, i) => new
             {
                 trait = t,
-                z = f.Rows > 0 ? f.SumZ[i] / f.Rows : double.NaN,
-                residual = f.Rows > 0 ? f.SumResidual[i] / f.Rows : double.NaN,
-                inTolerance = f.Rows > 0 ? (double)f.Inside[i] / f.Rows : double.NaN,
-                outsideBound = f.OutsideBound[i],
+                z = Mean(f.SumZ[i], f.Rows),
+                residual = Mean(f.SumResidual[i], f.Rows),
+                inTolerance = Mean(f.Inside[i], f.Rows),
+                zAbsolute = Mean(a.SumZ[i], a.Rows),
+                residualAbsolute = Mean(a.SumResidual[i], a.Rows),
+                inToleranceAbsolute = Mean(a.Inside[i], a.Rows),
+                outsideBound = f.OutsideBound[i] + a.OutsideBound[i],
             }).ToArray(),
         });
     }

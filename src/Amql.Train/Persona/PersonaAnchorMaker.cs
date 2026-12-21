@@ -12,15 +12,35 @@ public static class PersonaAnchorMaker
 {
     public const string File = "anchors.jsonl";
 
-    /// <summary>A prompt to answer: its tokens (rendered), a given reply or null, and what it is.</summary>
-    public sealed record Prompt(int[] Ids, int[]? Reply, bool Neutral, bool HeldOut);
+    /// <summary>A prompt to answer: its tokens (rendered), a given reply or null, and what it is. <paramref name="Cut"/>:
+    /// the span of the user's own text (start, length) a long prompt is shortened in, so the template's opening (BOS,
+    /// system prompt) and its close (the assistant turn's opener) are kept; null: the whole prompt.</summary>
+    public sealed record Prompt(int[] Ids, int[]? Reply, bool Neutral, bool HeldOut, (int Start, int Length)? Cut = null);
+
+    /// <summary>A prompt no longer than <paramref name="limit"/>: the tokens past it taken out of the middle of its cut
+    /// span (the user's text), so what precedes and follows the span is kept whole.</summary>
+    public static int[] Shorten(Prompt p, int limit)
+    {
+        int excess = p.Ids.Length - limit;
+        if (excess <= 0) return p.Ids;
+        var (start, length) = p.Cut ?? (0, p.Ids.Length);
+        if (excess > length)
+        {
+            throw new InvalidOperationException($"a prompt of {p.Ids.Length} tokens cannot be cut to {limit} within its user text ({length} tokens): " +
+                                                "the template around it alone is too long for the sequence (raise --seq-len)");
+        }
+        int keepBefore = (length - excess) / 2;
+        int from = start + keepBefore;
+        return [.. p.Ids[..from], .. p.Ids[(from + excess)..]];
+    }
 
     /// <summary>
     /// Every prompt with its reply: a chunk of <paramref name="batch"/> prompts decoded together, one forward a token.
     /// <paramref name="lead"/> gives what goes between a prompt and its reply (an empty reasoning block, say) from the
-    /// prompt and the logits after it. A reply ends at a <paramref name="stop"/> token (not kept), at
-    /// <paramref name="maxTokens"/>, or where the whole would pass <paramref name="seqLen"/> tokens; a prompt longer
-    /// than half of <paramref name="seqLen"/> is cut at its start.
+    /// prompt and the logits after it. A reply ends at a <paramref name="stop"/> token (kept, as the reply's last token:
+    /// the turn ends there), at <paramref name="maxTokens"/>, or where the whole would pass <paramref name="seqLen"/>
+    /// tokens; a prompt longer than half of <paramref name="seqLen"/> is shortened in the middle of its user text
+    /// (<see cref="Shorten"/>).
     /// </summary>
     public static List<PersonaAnchor> Make(TrainableModel model, IReadOnlyList<Prompt> prompts, Func<int[], float[], int[]> lead,
         IReadOnlySet<int> stop, int maxTokens, int seqLen, int batch, Action<int>? progress = null)
@@ -31,11 +51,7 @@ public static class PersonaAnchorMaker
         for (int start = 0; start < prompts.Count; start += Math.Max(1, batch))
         {
             var chunk = Enumerable.Range(start, Math.Min(Math.Max(1, batch), prompts.Count - start)).ToList();
-            var tokens = chunk.Select(i =>
-            {
-                var ids = prompts[i].Ids;
-                return (ids.Length > seqLen / 2 ? ids[^(seqLen / 2)..] : ids).ToList();
-            }).ToList();
+            var tokens = chunk.Select(i => Shorten(prompts[i], seqLen / 2).ToList()).ToList();
             var replyStart = chunk.Select(_ => -1).ToArray();
             var finished = new bool[chunk.Count];
             while (finished.Any(f => !f))
@@ -75,6 +91,7 @@ public static class PersonaAnchorMaker
                     }
                     if (stop.Contains(best))
                     {
+                        tokens[b].Add(best);
                         finished[b] = true;
                         continue;
                     }

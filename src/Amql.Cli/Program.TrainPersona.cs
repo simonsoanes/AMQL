@@ -260,7 +260,15 @@ internal static partial class Program
                 if (ex.System is { } s) messages.Add(new ChatMessage("system", s));
                 messages.Add(new ChatMessage("user", ex.Prompt));
                 var ids = tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray();
-                prompts.Add(new PersonaAnchorMaker.Prompt(ids, ex.Reply is { } r ? tokenizer.EncodeToIds(r).ToArray() : null, neutral, heldOut));
+                // The user's text within the rendered prompt: what differs from the same exchange with it empty.
+                messages[^1] = new ChatMessage("user", "");
+                var empty = tokenizer.EncodeToIds(template.Apply(messages, thinking, null, variables)).ToArray();
+                int head = 0;
+                while (head < ids.Length && head < empty.Length && ids[head] == empty[head]) head++;
+                int tail = 0;
+                while (tail < ids.Length - head && tail < empty.Length - head && ids[^(tail + 1)] == empty[^(tail + 1)]) tail++;
+                prompts.Add(new PersonaAnchorMaker.Prompt(ids, ex.Reply is { } r ? tokenizer.EncodeToIds(r).ToArray() : null, neutral, heldOut,
+                    (head, ids.Length - head - tail)));
             }
         }
         Add(spec.Prompts?.Persona, neutral: false);
@@ -358,7 +366,9 @@ internal static partial class Program
         {
             case "persona":
                 Console.WriteLine($"  persona A {F(node["activation"])} B {F(node["behaviour"])}  " +
-                                  string.Join("  ", node["traits"]!.AsArray().Select(t => $"{t!["trait"]} z {F(t["z"])} in {F(t["inTolerance"])}")));
+                                  string.Join("  ", node["traits"]!.AsArray().Select(t => t!["z"] is not null
+                                      ? $"{t["trait"]} z {F(t["z"])} in {F(t["inTolerance"])}"
+                                      : $"{t["trait"]} z(abs) {F(t["zAbsolute"])} in {F(t["inToleranceAbsolute"])}")));
                 break;
             case "persona-eval":
                 Console.WriteLine($"persona   held out (step {node["step"]}): " +
