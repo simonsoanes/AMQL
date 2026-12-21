@@ -1620,32 +1620,16 @@ AMQT_EXPORT int amqt_qr(int n, const float* a, float* q) { AMQL_BIND_DEVICE();
 }
 
 // a = V diag(values) Vᵀ for a symmetric n × n (only its row-major upper triangle
-// is read): vectors' column j the eigenvector of values[j], descending. In f32
-// (syevd); in f64 when that does not converge.
+// is read): vectors' column j the eigenvector of values[j], descending. Computed
+// in f64 (syevd), given back in f32.
 AMQT_EXPORT int amqt_eigh(int n, const float* a, float* vectors, float* values) { AMQL_BIND_DEVICE();
     if (n <= 0) return 0;
     void* work;
-    int rc = SolverWork(16, &work);
+    int rc = SolverWork(16, &work);   // makes the solver handle
     if (rc) return rc;
     int lwork = 0;
-    if (cusolverDnSsyevd_bufferSize(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, vectors, n, values, &lwork)
-        != CUSOLVER_STATUS_SUCCESS) return -5;
-    rc = SolverWork(((size_t)n * n + n + lwork) * sizeof(float), &work);
-    if (rc) return rc;
-    float* A = (float*)work;
-    float* w = A + (i64)n * n;
-    float* lw = w + n;
-    // Row-major a read as column-major is aᵀ: its lower triangle is a's upper one.
-    if (cudaMemcpy(A, a, (size_t)n * n * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) return Status() ? Status() : -9;
-    if (cusolverDnSsyevd(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, A, n, w, lw, lwork, gSolverInfo)
-        != CUSOLVER_STATUS_SUCCESS) return -7;
-    rc = SolverInfo();
-    if (rc < 0) return rc;
-    if (rc == 0) {
-        k_soap_eig_out<float><<<Blocks((i64)n * n), 256>>>(n, A, w, vectors, values);
-        return Status();
-    }
-    // Not converged in f32: again in f64.
+    // In f64 always: f32 syevd is accurate only relative to the largest eigenvalue, so the eigenvectors of
+    // small eigenvalues (1e-6 of the largest: 5e-2 off) differ from the managed backend's; once a weight, so cheap.
     if (cusolverDnDsyevd_bufferSize(gSolver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n, (double*)nullptr, n,
             (double*)nullptr, &lwork) != CUSOLVER_STATUS_SUCCESS) return -10;
     rc = SolverWork(((size_t)n * n + n + lwork) * sizeof(double), &work);
