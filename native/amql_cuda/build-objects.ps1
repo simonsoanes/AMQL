@@ -137,6 +137,7 @@ function Get-ObjectKey([string] $src, [System.Collections.Generic.List[string]] 
         } else { "$(Get-FileHashHex $d)  <system>" }
     }
     $text = "$toolId`nargs:$($cArgs -join ' ')`nsource:$src $(Get-FileHashHex (Join-Path $here $src))`n" + (($lines | Sort-Object) -join "`n")
+    $script:lastKeyText = $text   # written beside the key (<name>.keytext): what the key covers, to tell why an object was rebuilt
     return Get-TextHash $text
 }
 
@@ -289,6 +290,7 @@ function Complete-Job($job) {
     $script:fileHashes.Clear()
     $key = Get-ObjectKey $job.Src (Read-Deps $job.Dep)
     Set-Content -NoNewline -Encoding ascii $job.Key $key
+    Set-Content -NoNewline -Encoding utf8 ([System.IO.Path]::ChangeExtension($job.Key, '.keytext')) $script:lastKeyText
     Write-Host "$tag compiled $($job.Src) (${secs}s)"
     if ($remote) { Send-Object $job.Src $key $job.Obj }
 }
