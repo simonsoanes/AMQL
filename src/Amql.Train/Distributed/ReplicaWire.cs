@@ -77,6 +77,11 @@ internal sealed class ReplicaSequences
 {
     public int Step { get; set; }
     public int Count { get; set; }
+
+    /// <summary>Where this message's values start in the share's encoding, and its whole length (a share larger than
+    /// a message goes in several, in order).</summary>
+    public int Offset { get; set; }
+    public int Total { get; set; }
 }
 
 internal sealed class PrepareHeader

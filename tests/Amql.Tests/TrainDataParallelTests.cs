@@ -379,26 +379,33 @@ public class TrainDataParallelTests
 
     /// <summary>Local SGD paused at a round's end and resumed on new replicas (the base, the head's and each worker's
     /// own AdamW state, and the Nesterov momentum from the checkpoint) ends bit-identical to an unbroken run.</summary>
-    [Fact]
-    public async Task Local_Sgd_Pause_And_Resume_Is_Exact()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]   // NVFP4-aware: the base is the clamped master on every side, so the resume is still exact
+    public async Task Local_Sgd_Pause_And_Resume_Is_Exact(bool nvfp4)
     {
         var settings = new DataParallelSettings { LocalSteps = 2, Outer = "nesterov", OuterLearningRate = 0.7, OuterMomentum = 0.9, Capacities = [1, 2, 1] };
         var o = Options(Optimizer.AdamW, 3, settings, steps: 8);
-        await using var keep = new Rig("qwen3");
+        o.Nvfp4Aware = nvfp4;
+        if (nvfp4)
+        {
+            o.LearningRate = 0.05;   // large enough that masters reach their blocks' range and are clamped
+        }
+        await using var keep = new Rig("qwen3", nvfp4);
         TrainState unbroken;
         float[][] unbrokenWeights;
         {
-            await using var rig = new Rig("qwen3");
-            var dp = await rig.Form(o, [Cpu, Cpu]);
-            using var head = rig.Local(new CpuBackend(2), o.SeqLen);
+            await using var rig = new Rig("qwen3", nvfp4);
+            var dp = await rig.Form(o, [Cpu, Cpu], nvfp4Aware: nvfp4);
+            using var head = rig.Local(new CpuBackend(2), o.SeqLen, nvfp4);
             unbroken = Train(head, Path.Combine(keep.Scratch, "unbroken"), o, dp, rig.Vocab);
             unbrokenWeights = head.Parameters.Trainable.Select(p => p.Value.ToArray()).ToArray();
         }
         string paused = Path.Combine(keep.Scratch, "paused");
         {
-            await using var rig = new Rig("qwen3");
-            var dp = await rig.Form(o, [Cpu, Cpu]);
-            using var head = rig.Local(new CpuBackend(2), o.SeqLen);
+            await using var rig = new Rig("qwen3", nvfp4);
+            var dp = await rig.Form(o, [Cpu, Cpu], nvfp4Aware: nvfp4);
+            using var head = rig.Local(new CpuBackend(2), o.SeqLen, nvfp4);
             var p = Train(head, paused, o, dp, rig.Vocab, log: (kind, payload) =>
             {
                 if (kind == "step" && ((StepRecord)payload).Step == 3) File.WriteAllText(Path.Combine(paused, "PAUSE"), "");
@@ -410,10 +417,10 @@ public class TrainDataParallelTests
         Assert.True(File.Exists(Path.Combine(latest, DataParallelRun.OuterFile)));
         Assert.True(File.Exists(Path.Combine(latest, DataParallelRun.ReplicaStateFile(2))));
         {
-            await using var rig = new Rig("qwen3");
-            var dp = await rig.Form(o, [Cpu, Cpu]);
+            await using var rig = new Rig("qwen3", nvfp4);
+            var dp = await rig.Form(o, [Cpu, Cpu], nvfp4Aware: nvfp4);
             dp.ResumeFrom = latest;
-            using var head = rig.Local(new CpuBackend(2), o.SeqLen);
+            using var head = rig.Local(new CpuBackend(2), o.SeqLen, nvfp4);
             Trainer.Restore(head, latest, moments: true);
             var state = Trainer.ReadState(latest);
             state.StoppedBecause = null;
@@ -428,15 +435,212 @@ public class TrainDataParallelTests
         }
         {
             // Fewer workers than the checkpoint's states: refused by name.
-            await using var rig = new Rig("qwen3");
+            await using var rig = new Rig("qwen3", nvfp4);
             var o1 = Options(Optimizer.AdamW, 3, new DataParallelSettings { LocalSteps = 2, Outer = "nesterov", OuterLearningRate = 0.7 }, steps: 8);
-            var dp = await rig.Form(o1, [Cpu]);
+            o1.Nvfp4Aware = nvfp4;
+            var dp = await rig.Form(o1, [Cpu], nvfp4Aware: nvfp4);
             dp.ResumeFrom = latest;
-            using var head = rig.Local(new CpuBackend(2), o.SeqLen);
+            using var head = rig.Local(new CpuBackend(2), o.SeqLen, nvfp4);
             var state = Trainer.ReadState(latest);
             var e = Assert.Throws<TpException>(() => Train(head, Path.Combine(keep.Scratch, "fewer"), o1, dp, rig.Vocab, resume: state));
             Assert.Contains("same number of workers", e.Message);
         }
+    }
+
+    /// <summary>
+    /// NVFP4-aware local SGD (Nesterov): a run whose outer steps push masters past their blocks' range (outer rate 3),
+    /// then resumed with an inner rate of 0, so no replica learns anything. Each replica's delta is then exactly 0,
+    /// the outer gradient is 0 and the momentum only decays (u ← μ·u, bit for bit): the base on the head and on every
+    /// worker is the clamped master, so no clamp correction rides in a delta. And the base is a fixed point of rounding.
+    /// </summary>
+    [Fact]
+    public async Task Nvfp4_Local_Sgd_Base_Is_Clamped_So_A_Replica_That_Learns_Nothing_Moves_Nothing()
+    {
+        var settings = new DataParallelSettings { LocalSteps = 2, Outer = "nesterov", OuterLearningRate = 3, OuterMomentum = 0.9 };
+        var o = Options(Optimizer.AdamW, 2, settings, steps: 4);
+        o.Nvfp4Aware = true;
+        o.LearningRate = 0.05;
+        o.EvalEvery = 0;
+        await using var keep = new Rig("qwen3", nvfp4: true);
+        string run = Path.Combine(keep.Scratch, "run");
+        {
+            await using var rig = new Rig("qwen3", nvfp4: true);
+            var dp = await rig.Form(o, [Cpu], nvfp4Aware: true);
+            using var head = rig.Local(new CpuBackend(2), o.SeqLen, nvfp4Aware: true);
+            Train(head, run, o, dp, rig.Vocab);
+        }
+        string latest = Keep(Trainer.LatestCheckpoint(run)!, keep.Scratch);
+        float[][] before;
+        await using var rig2 = new Rig("qwen3", nvfp4: true);
+        var o2 = Options(Optimizer.AdamW, 2, settings, steps: 6);
+        o2.Nvfp4Aware = true;
+        o2.LearningRate = 0;
+        o2.MinLearningRate = 0;
+        o2.EvalEvery = 0;
+        var dp2 = await rig2.Form(o2, [Cpu], nvfp4Aware: true);
+        dp2.ResumeFrom = latest;
+        using var head2 = rig2.Local(new CpuBackend(2), o2.SeqLen, nvfp4Aware: true);
+        Trainer.Restore(head2, latest, moments: true);
+        var trainable = head2.Parameters.Trainable.ToList();
+        using (var outer = Amql.Safetensors.SafetensorsFile.Open(Path.Combine(latest, DataParallelRun.OuterFile)))
+        {
+            before = trainable.Select(p => outer.DecodeF32(outer.Tensors["u:" + p.Key])).ToArray();
+        }
+        Assert.Contains(before, u => u.Any(x => x != 0));
+        var state = Trainer.ReadState(latest);
+        state.StoppedBecause = null;
+        state.Options = o2;
+        var done = Train(head2, Path.Combine(keep.Scratch, "zero"), o2, dp2, rig2.Vocab, resume: state);
+        Assert.Equal(6, done.Step);
+        var after = dp2.Momentum!;
+        for (int i = 0; i < trainable.Count; i++)
+        {
+            var expected = before[i].Select(u => (float)(0.9 * u)).ToArray();
+            Assert.True(expected.AsSpan().SequenceEqual(after[i]), $"'{trainable[i].Key}': the momentum moved by more than its decay");
+        }
+        int clamped = 0;
+        var hb = head2.Backend;
+        foreach (var (p, i) in trainable.Select((p, i) => (p, i)).Where(x => x.p.Master is not null))
+        {
+            var basis = dp2.Base![i];
+            using var master = hb.Alloc(p.Master!.Rows, p.Master.Cols);
+            using var value = hb.Alloc(p.Value.Rows, p.Value.Cols);
+            hb.Upload(master, basis);
+            hb.Nvfp4Round(master, p.Fp4Scales!, p.Fp4Global, value);
+            Assert.Equal(basis, master.ToArray());   // rounding leaves the base as it is: it is already clamped
+            clamped++;
+        }
+        Assert.True(clamped > 0);
+    }
+
+    /// <summary>
+    /// Local SGD with Nesterov, K = 1, SGD inside, pinned against a reference worked out here: each round's outer
+    /// gradient is one node's SGD step from the base (g = base − step(base), which is what the target-weighted mean of
+    /// the replicas' steps is), u ← μ·u + g, base ← base − lr·(g + μ·u). Two rounds, constant rate, clipping off.
+    /// </summary>
+    [Fact]
+    public async Task Nesterov_Outer_Step_Matches_A_Hand_Reference()
+    {
+        const double outerLr = 0.7, mu = 0.9;
+        TrainOptions Make(DataParallelSettings? dp, int steps)
+        {
+            var o = Options(Optimizer.Sgd, 2, dp, steps);
+            o.ClipNorm = 0;
+            o.Schedule = LrSchedule.Constant;
+            o.WarmupSteps = 0;
+            o.EvalEvery = 0;
+            return o;
+        }
+        await using var rig = new Rig("qwen3");
+        // The reference: one node, a step at a time from the base.
+        using var reference = rig.Local(new CpuBackend(2), 12);
+        var keys = reference.Parameters.Trainable.ToList();
+        var b = reference.Backend;
+        var basis = keys.Select(p => p.Value.ToArray().Select(x => (double)x).ToArray()).ToArray();
+        var u = keys.Select(p => new double[p.Value.Length]).ToArray();
+        TrainState? state = null;
+        for (int round = 1; round <= 2; round++)
+        {
+            for (int i = 0; i < keys.Count; i++)
+            {
+                b.Upload(keys[i].Value, basis[i].Select(x => (float)x).ToArray());
+            }
+            var o = Make(null, round);
+            if (state is not null)
+            {
+                state.Options = o;
+                state.Finished = false;
+                state.StoppedBecause = null;
+            }
+            state = Train(reference, Path.Combine(rig.Scratch, $"ref-{round}"), o, null, rig.Vocab, resume: state);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                var stepped = keys[i].Value.ToArray();
+                var start = basis[i].Select(x => (float)x).ToArray();
+                for (int j = 0; j < stepped.Length; j++)
+                {
+                    double g = (double)start[j] - stepped[j];
+                    u[i][j] = mu * u[i][j] + g;
+                    basis[i][j] = start[j] - outerLr * (g + mu * u[i][j]);
+                }
+            }
+        }
+        var od = Make(new DataParallelSettings { LocalSteps = 1, Outer = "nesterov", OuterLearningRate = outerLr, OuterMomentum = mu }, 2);
+        var dp = await rig.Form(od, [Cpu]);
+        using var head = rig.Local(new CpuBackend(2), 12);
+        Train(head, Path.Combine(rig.Scratch, "dp"), od, dp, rig.Vocab);
+        double worst = 0;
+        for (int i = 0; i < keys.Count; i++)
+        {
+            var got = head.Parameters.Find(keys[i].Key)!.Value.ToArray();
+            double diff = 0, scale = 0;
+            for (int j = 0; j < got.Length; j++)
+            {
+                diff = Math.Max(diff, Math.Abs(got[j] - basis[i][j]));
+                scale = Math.Max(scale, Math.Abs(basis[i][j]));
+            }
+            worst = Math.Max(worst, diff / Math.Max(scale, 1e-30));
+            Assert.True(diff <= 1e-5 * scale + 1e-7, $"'{keys[i].Key}' differs from the reference by {diff:G3} of {scale:G3}");
+        }
+        _output.WriteLine($"Nesterov against the hand reference: worst difference {worst:G3} of a weight's largest value");
+    }
+
+    /// <summary>A worker's share larger than a message goes in several (8 KB messages, 300-token sequences: two messages a share), and the
+    /// run still matches one node's.</summary>
+    [Fact]
+    public async Task Shares_Larger_Than_A_Message_Go_In_Pieces()
+    {
+        await using var rig = new Rig("qwen3");
+        var o = Options(Optimizer.AdamW, 2, steps: 2);
+        o.SeqLen = 300;
+        o.EvalEvery = 0;
+        var data = TrainLocalIdentityTests.Sequences(9, 8, 300, rig.Vocab);
+        // A worker's share (2 sequences) is 1,202 values; an 8 KB message carries 1,008 after its headroom.
+        Assert.True(ReplicaCodec.EncodeSequences(data.Take(2).ToList()).Length > (8192 - 4096 - 64) / 4);
+        using var local = rig.Local(new CpuBackend(2), o.SeqLen);
+        var expected = new Trainer(local, new TrainState { Model = "dp-test", Options = o }, data, [], Path.Combine(rig.Scratch, "one"), (_, _) => { })
+            .Run(new PauseControl());
+        var od = Options(Optimizer.AdamW, 2, new DataParallelSettings(), steps: 2);
+        od.SeqLen = 300;
+        od.EvalEvery = 0;
+        var dp = await rig.Form(od, [Cpu], messageBytes: 8192);
+        using var head = rig.Local(new CpuBackend(2), od.SeqLen);
+        var got = new Trainer(head, new TrainState { Model = "dp-test", Options = od }, data, [], Path.Combine(rig.Scratch, "dp"), (_, _) => { }) { DataParallel = dp }
+            .Run(new PauseControl());
+        CompareLosses(expected, got, 1e-5, "8 KB messages");
+    }
+
+    /// <summary>
+    /// NVFP4-aware step mode with the head on the device and a worker on the managed backend: the worker rounds the
+    /// head's masters with its own kernel, so the two backends' rounding must agree bit for bit. Skipped (and said so)
+    /// only when no CUDA library is there.
+    /// </summary>
+    [Fact]
+    public async Task Nvfp4_Codes_Agree_Between_A_Cuda_Head_And_A_Cpu_Worker()
+    {
+        if (CudaBackend.TryCreate(out string? why) is not { } probe)
+        {
+            _output.WriteLine($"skipped: no CUDA backend ({why})");
+            return;
+        }
+        probe.Dispose();
+        await using var rig = new Rig("qwen3", nvfp4: true);
+        var o = Options(Optimizer.AdamW, 2, new DataParallelSettings());
+        o.Nvfp4Aware = true;
+        o.LearningRate = 0.05;
+        var dp = await rig.Form(o, [Cpu], nvfp4Aware: true);
+        using var head = rig.Local(CudaBackend.TryCreate(out _)!, o.SeqLen, nvfp4Aware: true);
+        Train(head, Path.Combine(rig.Scratch, "dp"), o, dp, rig.Vocab);
+        var worker = dp.WorkerValues(0);
+        var trainable = head.Parameters.Trainable.ToList();
+        int nvfp4 = 0;
+        for (int i = 0; i < trainable.Count; i++)
+        {
+            Assert.Equal(trainable[i].Value.ToArray(), worker[i]);
+            nvfp4 += trainable[i].Master is null ? 0 : 1;
+        }
+        Assert.True(nvfp4 > 0);
+        _output.WriteLine($"{nvfp4} NVFP4-aware weights: the CPU worker's codes equal the CUDA head's, bit for bit");
     }
 
     /// <summary>

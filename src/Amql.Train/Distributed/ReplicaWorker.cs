@@ -106,6 +106,8 @@ internal sealed class ReplicaWorker : ITpTrainingMember
     private readonly int _node;
     private readonly Action<string>? _log;
     private readonly Queue<(int Step, List<TrainSequence> Share)> _queued = new();
+    private float[]? _share;    // a share arriving in several messages
+    private int _shareFilled;
 
     // Local SGD: the replica's optimiser, its parts and state, and the base the head last sent.
     private readonly Trainer? _inner;
@@ -257,7 +259,21 @@ internal sealed class ReplicaWorker : ITpTrainingMember
                 {
                     throw new InvalidOperationException("this replica reads its own data; it is not sent sequences");
                 }
-                _queued.Enqueue((h.Step, ReplicaCodec.DecodeSequences(request.Payload, h.Count)));
+                if (h.Offset == 0)
+                {
+                    _share = new float[h.Total];
+                }
+                if (_share is null || h.Total != _share.Length || h.Offset != _shareFilled || h.Offset + request.Payload.Length > h.Total)
+                {
+                    throw new InvalidDataException($"step {h.Step}'s sequences arrived out of order (values {h.Offset} of {h.Total})");
+                }
+                request.Payload.CopyTo(_share.AsSpan(h.Offset));
+                _shareFilled = h.Offset + request.Payload.Length;
+                if (_shareFilled == h.Total)
+                {
+                    _queued.Enqueue((h.Step, ReplicaCodec.DecodeSequences(_share, h.Count)));
+                    (_share, _shareFilled) = (null, 0);
+                }
                 return ([], []);
             }
             case ReplicaOp.Prepare:
@@ -332,7 +348,8 @@ internal sealed class ReplicaWorker : ITpTrainingMember
             p.Round(_b);
             if (_base is not null)
             {
-                _base[index] = staged.Values;
+                // An NVFP4-aware master as rounding left it (clamped to its blocks' range): the head's base is the same.
+                _base[index] = p.Master is null ? staged.Values : p.Updated.ToArray();
             }
         }
     }

@@ -89,6 +89,7 @@ public sealed class DataParallelRun : IDisposable
     private FlatView _flat = null!;
     private float[][]? _base;      // local SGD: the base, on the host
     private float[][]? _momentum;  // local SGD with Nesterov: the outer optimiser's momentum
+    private float[][]? _outer;     // local SGD: the outer gradient of a round, checked finite before it is applied
     private List<DataParallelCursor>? _pending;   // --dp-data local: each worker's position after the step in flight
     private bool _prepared;                       // a step prepared on the workers' own data and not yet computed
 
@@ -370,6 +371,11 @@ public sealed class DataParallelRun : IDisposable
         }
         if (LocalSteps > 0)
         {
+            // An NVFP4-aware master as rounding leaves it (clamped to its blocks' range), as every later base is.
+            foreach (var p in _trainable.Where(p => p.Master is not null))
+            {
+                p.Round(model.Backend);
+            }
             _base = _trainable.Select(p => p.Updated.ToArray()).ToArray();
             if (_settings.Outer == "nesterov")
             {
@@ -483,6 +489,22 @@ public sealed class DataParallelRun : IDisposable
         return targets;
     }
 
+    /// <summary>A worker's share of a step, in messages of at most a message's values each (the worker joins them).</summary>
+    private void QueueShare(Peer peer, int step, List<TrainSequence> share)
+    {
+        var values = ReplicaCodec.EncodeSequences(share);
+        int chunk = Chunk(false);
+        int offset = 0;
+        do
+        {
+            int count = Math.Min(chunk, values.Length - offset);
+            Request(peer, ReplicaOp.Queue, new ReplicaSequences { Step = step, Count = share.Count, Offset = offset, Total = values.Length },
+                values.AsSpan(offset, count));
+            offset += count;
+        }
+        while (offset < values.Length);
+    }
+
     /// <summary>Every worker starts its share's gradients at <paramref name="weight"/> a target (1 / the step's targets),
     /// sent its sequences first unless it reads its own.</summary>
     internal void Compute(DataParallelStep s, float weight) => Guard(() =>
@@ -492,7 +514,7 @@ public sealed class DataParallelRun : IDisposable
         {
             for (int w = 0; w < _peers.Length; w++)
             {
-                Request(_peers[w], ReplicaOp.Queue, new ReplicaSequences { Step = s.Step, Count = shares[w].Count }, ReplicaCodec.EncodeSequences(shares[w]));
+                QueueShare(_peers[w], s.Step, shares[w]);
             }
         }
         var header = new ComputeHeader { Step = s.Step, Weight = BitConverter.SingleToInt32Bits(weight) };
@@ -673,6 +695,9 @@ public sealed class DataParallelRun : IDisposable
         /// <summary>Why each step was skipped on some replica (null: applied everywhere).</summary>
         public required string?[] Skips { get; init; }
 
+        /// <summary>Why the outer step was not applied (a non-finite outer gradient), or null.</summary>
+        public string? OuterSkip { get; init; }
+
         /// <summary>The dp line of the round (its step set by the caller).</summary>
         public required Func<int, object> Record { get; init; }
     }
@@ -710,7 +735,7 @@ public sealed class DataParallelRun : IDisposable
                 {
                     var share = all.GetRange(at, counts[w + 1]);
                     at += counts[w + 1];
-                    Request(_peers[w], ReplicaOp.Queue, new ReplicaSequences { Step = firstStep + j, Count = share.Count }, ReplicaCodec.EncodeSequences(share));
+                    QueueShare(_peers[w], firstStep + j, share);
                 }
                 own.Add(DataParallelAllocation.Batches(all.GetRange(0, counts[0]), o.Batch, o.SeqLen));
                 _roundCounts[j] = counts;
@@ -779,10 +804,7 @@ public sealed class DataParallelRun : IDisposable
         long total = tokens.Sum();
         var weights = tokens.Select(x => total > 0 ? x / (double)total : 0).ToArray();
         var clock = Stopwatch.StartNew();
-        if (total > 0)
-        {
-            OuterStep(weights);
-        }
+        string? outerSkip = total > 0 ? OuterStep(weights) : null;
         double outerSeconds = clock.Elapsed.TotalSeconds;
         clock.Restart();
         // Every replica back on the base: the head's own, then each worker by the same values.
@@ -790,7 +812,13 @@ public sealed class DataParallelRun : IDisposable
         for (int i = 0; i < _trainable.Count; i++)
         {
             b.Upload(_trainable[i].Updated, _base![i]);
-            _trainable[i].Round(b);
+            if (_trainable[i].Master is not null)
+            {
+                // Rounding keeps an NVFP4-aware master within its blocks' range: the base is what it became, so the
+                // next round's deltas carry no clamp, and a checkpoint (which saves it) resumes exactly.
+                _trainable[i].Round(b);
+                _base[i] = _trainable[i].Updated.ToArray();
+            }
         }
         b.Synchronize();
         SendWeights(i => _base![i]);
@@ -818,39 +846,49 @@ public sealed class DataParallelRun : IDisposable
             outerSeconds,
             broadcastSeconds,
         };
-        return new RoundOutcome { Losses = losses, Targets = targets, Norms = norms, Rates = rates, Skips = skips, Record = Record };
+        return new RoundOutcome { Losses = losses, Targets = targets, Norms = norms, Rates = rates, Skips = skips, OuterSkip = outerSkip, Record = Record };
     });
 
     /// <summary>
-    /// The outer step, weight by weight: d = Σ_r w_r·(replica_r − base) in double, the head's own replica first and the
-    /// workers after it in node order; the outer gradient g = −d. <c>avg</c>: base ← base − lr·g. <c>nesterov</c>
-    /// (DiLoCo's outer SGD with Nesterov momentum, in PyTorch's form): u ← μ·u + g, base ← base − lr·(g + μ·u).
+    /// The outer step, weight by weight: d = Σ_r w_r·(replica_r − base), summed in double with the head's own replica
+    /// first and the workers after it in node order (a replica of weight 0, which trained nothing in the round, is not
+    /// asked), kept as f32 in a scratch the size of the trained weights; the outer gradient g = −d. Only when every
+    /// value of g is finite is it applied, so a replica that diverged leaves the base and the momentum as they were and
+    /// the round is reported skipped (as step mode skips a non-finite step). <c>avg</c>: base ← base − lr·g.
+    /// <c>nesterov</c> (DiLoCo's outer SGD with Nesterov momentum, in PyTorch's form): u ← μ·u + g, base ← base − lr·(g + μ·u).
+    /// Returns why the step was skipped, or null.
     /// </summary>
-    private void OuterStep(double[] weights)
+    private string? OuterStep(double[] weights)
     {
         double lr = _settings.OuterLearningRate, mu = _settings.OuterMomentum;
         bool nesterov = _settings.Outer == "nesterov";
+        _outer ??= _trainable.Select(p => new float[p.Value.Length]).ToArray();
+        var asked = Enumerable.Range(0, _peers.Length).Where(w => weights[w + 1] != 0).ToList();
         (int Index, float[] Values)? mine = null;
+        string? bad = null;
         foreach (var (index, at, count) in _flat.Units(Chunk(Bf16)))
         {
             var range = new RangeHeader { Offset = at, Count = count, Bf16 = Bf16 };
-            foreach (var peer in _peers)
+            foreach (int w in asked)
             {
-                Post(peer, ReplicaOp.GetDelta, range, []);
-            }
-            if (mine is not { } c || c.Index != index)
-            {
-                mine = (index, _trainable[index].Updated.ToArray());
+                Post(_peers[w], ReplicaOp.GetDelta, range, []);
             }
             int offset = (int)(at - _flat.Start(index));
-            var replica = mine.Value.Values;
             var base0 = _base![index];
             var d = new double[count];
-            for (int i = 0; i < count; i++)
+            if (weights[0] != 0)
             {
-                d[i] = weights[0] * ((double)replica[offset + i] - base0[offset + i]);
+                if (mine is not { } c || c.Index != index)
+                {
+                    mine = (index, _trainable[index].Updated.ToArray());
+                }
+                var replica = mine.Value.Values;
+                for (int i = 0; i < count; i++)
+                {
+                    d[i] = weights[0] * ((double)replica[offset + i] - base0[offset + i]);
+                }
             }
-            for (int w = 0; w < _peers.Length; w++)
+            foreach (int w in asked)
             {
                 float[] delta;
                 try
@@ -867,23 +905,45 @@ public sealed class DataParallelRun : IDisposable
                     d[i] += weight * delta[i];
                 }
             }
-            var u = _momentum?[index];
+            var g = _outer[index];
             for (int i = 0; i < count; i++)
             {
-                double g = -d[i];
-                if (nesterov)
+                g[offset + i] = (float)-d[i];
+                if (bad is null && !float.IsFinite(g[offset + i]))
                 {
-                    float next = (float)(mu * u![offset + i] + g);
-                    u[offset + i] = next;
-                    base0[offset + i] = (float)(base0[offset + i] - lr * (g + mu * next));
-                }
-                else
-                {
-                    base0[offset + i] = (float)(base0[offset + i] - lr * g);
+                    bad = $"the outer step of '{_trainable[index].Key}' is not finite";
                 }
             }
         }
+        if (bad is not null)
+        {
+            return bad + ": the base is left as it was";
+        }
+        for (int index = 0; index < _trainable.Count; index++)
+        {
+            var base0 = _base![index];
+            var g = _outer[index];
+            var u = _momentum?[index];
+            for (int i = 0; i < g.Length; i++)
+            {
+                if (nesterov)
+                {
+                    float next = (float)(mu * u![i] + g[i]);
+                    u[i] = next;
+                    base0[i] = (float)(base0[i] - lr * (g[i] + mu * (double)next));
+                }
+                else
+                {
+                    base0[i] = (float)(base0[i] - lr * g[i]);
+                }
+            }
+        }
+        return null;
     }
+
+    /// <summary>For checks: local SGD's base and Nesterov momentum on the head (null in step mode).</summary>
+    internal float[][]? Base => _base;
+    internal float[][]? Momentum => _momentum;
 
     /// <summary>For checks: every trained weight as worker <paramref name="worker"/> (0 the first) holds the values its
     /// forward pass reads.</summary>

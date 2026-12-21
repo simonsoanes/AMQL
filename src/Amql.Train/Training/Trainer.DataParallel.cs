@@ -142,6 +142,10 @@ public sealed partial class Trainer
             {
                 State.History.RemoveRange(0, State.History.Count - 10000);
             }
+            if (round.OuterSkip is { } outerSkip)
+            {
+                _log("skip", new { step = last, reason = outerSkip });
+            }
             _log("dp", round.Record(last));
             if (O.MaxMinutes > 0 && session.Elapsed.TotalMinutes >= O.MaxMinutes)
             {
