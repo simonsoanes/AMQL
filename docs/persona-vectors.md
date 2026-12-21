@@ -70,6 +70,55 @@ has run them yet):
   limits), and what the rules cut is said.
 - Not built here: `bake`, `flag` (piece 10), the Studio pages, the training loss (pieces 2/3, the trainer).
 
+**The trainer side: pieces 2, 3, 5, 9 and the trainer part of 12** (`src/Amql.Train/Autograd/Ops.Persona.cs`,
+`Model/TrainableModel.Persona.cs`, `Persona/`, `src/Amql.Cli/Program.TrainPersona.cs`; tested on the small
+synthetic models and the tiny Qwen fixture only, never on a real checkpoint):
+
+- **Taps and the residual offset** (piece 2). Tap t is visit t's output after its residual join (never the
+  embeddings). `Ops.AddRow` adds a vector to every row (or to the masked rows); `TapHooks` carries the
+  offsets, a row mask, a reader and the tap to stop after. Off, nothing on the tape changes (bit-identical).
+- **The activation loss** (piece 3): A as section 4 writes it, shift form on anchors against the base's
+  stored projections, absolute form (the base's mean) on sampled or given replies, the dead zone of the
+  accepted band, the floor and ceiling (F) as one-sided terms; its gradient into H is dP·V̂, two GEMMs, so
+  no new kernel. Means are over the step's rows and sequences, fixed for the step.
+- **`train --persona`** (pieces 5 and 9), modes:
+  - `pin`: A on the anchors (the base's own greedy replies, made once at the start).
+  - `counter`: A, plus cross-entropy on the base's replies under −Δ on the reply rows (C′).
+  - `data`: cross-entropy and absolute A on one pass over `--persona-data` (persona generate's
+    `{prompt, completion}` lines: the steered base's replies, B′). Refused from an extraction-only folder.
+  - `teacher`: the student samples the persona prompts (`--persona-samples`, default 4, up to
+    `--persona-max-tokens`), the base steered to `--persona-teacher-scale` (0 < s ≤ 1, default 1) of the
+    targets grades every token (the `--teacher` machinery with a steered teacher; response-only residual
+    addends), the policy surrogate and absolute A on the sampled rows, the anchors as in `pin` beside them.
+    `rollout` lines are logged as `--teacher` logs them. `auto` (a judge picks the scale) is not built.
+  - holds: `both` (default) adds β·(the held trait's steering shift) on chat-shaped data batches and keeps
+    the trait in A; `offset`, `loss` and `none` as section 4. β follows κ(z − c) at each measurement, within
+    ±βmax.
+  - floors and ceilings resolve to raw projections at the start: `{z}` from the vectors' base mean and gap,
+    `{percentile}` from the base's projections on the neutral anchors; a resume with other bands logs
+    `persona-bounds`.
+  - `--persona-gate` keeps `best/` empty until every trait is inside its band on the held-out anchors.
+- **Run folder.** `<run>/persona/anchors/` holds `anchors.jsonl` (and `data.jsonl` in mode data) and the
+  base projections (`projections.bin`, with a manifest of their key and sha256), made once and checked on
+  resume; a resume with other anchors is refused. `run.json` gains a `persona` record and `state.json` a
+  `persona` state only when `--persona` is given: without it the run folder is byte-identical to before
+  (checked against the previous build, wall-clock fields aside). The spec, mode, share, taps, hold, data,
+  teacher scale and samples are fixed for the run; λ, μ, κ, βmax and the measuring interval may change on
+  resume.
+- **As an adapter.** `--lora-out <dir>` (with `--patch-only`; `--lora-rank`, default 8, `--lora-alpha`, default 16)
+  writes the finished run's patch as an amql-lora-v1 adapter through save-lora's truncated SVD; with
+  `--train-only` limited to some projections the adapter carries only those.
+- **What runs together.** Supported: every mode on the CPU and CUDA backends, layer recompute on or off,
+  looped (visit) models, the data micro-batches alongside (text, prompt/completion, classified data
+  excepted). Refused by name, in the command line and again in the trainer: `--tp`/`--tp-local`,
+  `--dp`/`--dp-local`, `--stream` (the hooks need the whole stack in one pass), `--classify`,
+  `--teacher` to another model (the persona's teacher is the steered base, one teacher a run),
+  `--optimizer sven`, multi-stream residual models, vectors of another model, a loss tap outside the
+  visits or in the spec's exclude list. Not refused and not tested: `--nvfp4` native or aware.
+- Not built: `--persona-teacher-scale auto`, `--persona-reextract-every`, the `persona-judge` lines (the
+  judge in training), the Studio controls.
+
+
 The aim: a persona is a **specified point** — "+1 on trait A, −0.5 on trait B, trait C where it is now" —
 and training **creates and holds** it, so that the model behaves that way with nothing added at
 inference, and stays there while other training (pre-training text, SFT, distillation,
@@ -901,10 +950,10 @@ amql-cli persona measure containers/qwen3.5-0.8b --spec … --patch runs/persona
   `--persona-hold-gain` (κ) and `--persona-hold-max`, `--persona-measure-every`,
   `--persona-reextract-every`, `--persona-data` (mode `data`), and the judge options. The spec, the
   mode, the taps and the share are fixed when a run starts; λ, μ, the hold gain and the measuring
-  intervals may change on resume. Refused, each by name: `--tp`/`--tp-local` (first version),
-  `--optimizer sven` with `teacher` (as `--teacher` is), `teacher` together with `--teacher` to another
-  model or with `--classify` (the data micro-batches of `pin`, `counter` and `data` do work with
-  `--classify`, since the persona's sequences do not come from the stream), vectors of another model.
+  intervals may change on resume. Refused, each by name (as built; the design allowed more):
+  `--tp`/`--tp-local`, `--dp`/`--dp-local`, `--stream`, `--classify`, `--optimizer sven`, `--teacher` to
+  another model, multi-stream residual models, vectors of another model. See "The trainer side" at the
+  top for what is built.
 - **`generate` / chat / the server** take `--steer <spec>[:scale]` once the residual addend exists, for
   trying a persona by hand. In the server it is a per-load option, off by default.
 
