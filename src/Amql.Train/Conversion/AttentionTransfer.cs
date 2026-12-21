@@ -11,10 +11,11 @@ public sealed record MixerActivations(float[] Input, float[] Output, int Windows
 public sealed record TransferOptions(int Steps = 200, int Batch = 4, double LearningRate = 1e-3, double MinLearningRate = 1e-4,
     int Warmup = 10, double ClipNorm = 1.0, int Seed = 1234);
 
-/// <summary>One layer's attention transfer: the mean squared error against the attention output before and after,
-/// each also relative to the output's mean square (the fraction of the attention output not reproduced).</summary>
+/// <summary>One layer's attention transfer on the held-out windows: the mean squared error against the attention output
+/// as initialised, after the output-scale fit (<see cref="FittedLoss"/>, where training starts) and after training,
+/// the first and last also relative to the output's mean square (the fraction of the attention output not reproduced).</summary>
 public sealed record TransferResult(int Layer, double InitialLoss, double FinalLoss, double InitialRelative, double FinalRelative,
-    int Steps, long Tokens, double Seconds);
+    int Steps, long Tokens, double Seconds, double FittedLoss = double.NaN);
 
 /// <summary>
 /// Attention transfer (LoLCATs, Zhang et al. 2024, stage 1; "The Mamba in the Llama", Wang et al. 2024): a converted
@@ -37,20 +38,31 @@ public static class AttentionTransfer
         var inputs = layers.ToDictionary(l => l, _ => new float[(long)windows.Count * seq * hidden]);
         var outputs = layers.ToDictionary(l => l, _ => new float[(long)windows.Count * seq * hidden]);
         // Nothing is trained: an include pattern that matches no key freezes every weight.
+        // The probe fires in the layer-major path only: a stack that runs by visit (a loop, a block residual, a
+        // row-exact layer) never calls it, and its layers have no gated-delta counterpart there anyway.
+        if (plan.RunsByVisit)
+            throw new InvalidOperationException("the stack runs by visit (a loop, a block residual or a row-exact layer); its mixers cannot be captured");
         using var model = new TrainableModel(plan, store, backend, TrainSelection.From(["^$"], []), seq) { RecomputeLayers = false };
+        var probed = layers.ToDictionary(l => l, _ => 0);
         for (int w0 = 0; w0 < windows.Count; w0 += batch)
         {
             int n = Math.Min(batch, windows.Count - w0);
             var ids = windows.Skip(w0).Take(n).SelectMany(w => w).ToArray();
             long offset = (long)w0 * seq * hidden;
+            foreach (int l in layers) probed[l] = 0;
             model.MixerProbe = (layer, h, mix) =>
             {
                 if (!inputs.TryGetValue(layer, out var input)) return;
+                probed[layer]++;
                 h.Value.ToArray().CopyTo(input, offset);
                 mix.Value.ToArray().CopyTo(outputs[layer], offset);
             };
             using var tape = new Tape(backend) { Recording = false };
             model.Hidden(tape, new TokenBatch { Ids = ids, Targets = new int[ids.Length], Batch = n, Seq = seq });
+            // Every requested layer exactly once per batch: anything else leaves zeros or overwritten rows behind.
+            foreach (var (l, times) in probed)
+                if (times != 1)
+                    throw new InvalidOperationException($"layer {l}'s mixer ran {times} times in a forward pass, not once; it cannot be captured");
         }
         return layers.ToDictionary(l => l, l => new MixerActivations(inputs[l], outputs[l], windows.Count, seq, hidden));
     }
@@ -154,18 +166,23 @@ public static class AttentionTransfer
         if (trainable.Count == 0) throw new InvalidOperationException($"layer {layer}: no gated-delta weight to train");
         model.Parameters.AllocateMoments();
 
-        // Held-out windows score the loss; the rest train (all of them when there is only one batch).
-        int held = data.Windows > options.Batch ? Math.Min(options.Batch, data.Windows / 4 + 1) : 0;
-        var heldOut = Enumerable.Range(data.Windows - held, held).ToArray();
+        // Held-out windows score the loss (and the ranking built on it); the rest train. At least one is held out.
+        if (data.Windows < 2)
+            throw new InvalidOperationException($"layer {layer}: attention transfer needs at least two calibration windows (one is held out)");
+        int held = Math.Clamp(data.Windows / 4 + 1, 1, Math.Min(options.Batch, data.Windows - 1));
+        var measure = Enumerable.Range(data.Windows - held, held).ToArray();
         var trainOn = Enumerable.Range(0, data.Windows - held).ToArray();
-        var measure = held > 0 ? heldOut : trainOn;
         double targetSquare = 0;
         foreach (int w in measure)
             for (long i = (long)w * data.Seq * data.Hidden, e = i + (long)data.Seq * data.Hidden; i < e; i++)
                 targetSquare += (double)data.Output[i] * data.Output[i];
-        targetSquare = Math.Max(targetSquare / ((double)measure.Length * data.Seq * data.Hidden), 1e-30);
+        targetSquare /= (double)measure.Length * data.Seq * data.Hidden;
+        // A silent target is a capture that did not happen, never a perfect fit.
+        if (!(targetSquare > 0))
+            throw new InvalidOperationException($"layer {layer}: the captured attention output is zero on the held-out windows");
         double initial = Loss(model, 0, data, measure, backward: false);
         FitOutputScale(model, layer, data, trainOn.Take(Math.Max(1, 2 * options.Batch)).ToArray());
+        double fitted = Loss(model, 0, data, measure, backward: false);
 
         var rng = new Random(options.Seed + layer);
         var order = trainOn.OrderBy(_ => rng.Next()).ToArray();
@@ -204,6 +221,6 @@ public static class AttentionTransfer
         string prefix = $"{layer}.linear_attn.";
         var weights = model.Parameters.Trainable.ToDictionary(p => p.Ref.TensorName[prefix.Length..], p => p.Value.ToArray());
         return (weights, new TransferResult(layer, initial, final, initial / targetSquare, final / targetSquare, options.Steps, tokens,
-            clock.Elapsed.TotalSeconds));
+            clock.Elapsed.TotalSeconds, fitted));
     }
 }

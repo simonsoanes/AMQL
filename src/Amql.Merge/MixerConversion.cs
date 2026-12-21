@@ -59,6 +59,10 @@ public static class MixerConversion
             return "a hyper-connection stack is not converted";
         if (plan.Layers.Any(l => l.Ngram is not null || l.MixerInputMix is not null || l.FfnInputMix is not null))
             return "a stack with depth-linked inputs is not converted";
+        // A row-exact layer anywhere (a selection-biased or packed MoE router, a conditioned attention, a q input norm,
+        // …) makes the whole stack run by visit, whose path has no gated-delta layer: a converted model would not run.
+        if (plan.RunsByVisit)
+            return "the stack runs by visit (it has row-exact layers); the visit path has no gated-delta layers";
         return null;
     }
 

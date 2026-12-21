@@ -284,9 +284,17 @@ public class MixerConversionTests
         {
             var act = AttentionTransfer.Capture(original, os, new CpuBackend(), Windows(64, 32), [2])[2];
             var (weights, result) = AttentionTransfer.Train(plan, s, new CpuBackend(), 2, act, new TransferOptions(Steps: 200, Batch: 4, LearningRate: 3e-3));
-            _output.WriteLine($"relative residual {result.InitialRelative:F4} -> {result.FinalRelative:F4}, loss {result.InitialLoss:G4} -> {result.FinalLoss:G4}");
-            Assert.True(result.FinalLoss < 0.7 * result.InitialLoss, $"{result.InitialLoss} -> {result.FinalLoss}");
+            _output.WriteLine($"relative residual {result.InitialRelative:F4} -> {result.FinalRelative:F4}, loss {result.InitialLoss:G4} " +
+                              $"-> {result.FittedLoss:G4} (output scale fitted) -> {result.FinalLoss:G4} (trained)");
+            // The output-scale fit alone is not training: AdamW must take the held-out loss well below where it starts.
+            Assert.True(result.FittedLoss <= result.InitialLoss, $"{result.InitialLoss} -> {result.FittedLoss}");
+            Assert.True(result.FinalLoss < 0.8 * result.FittedLoss, $"{result.FittedLoss} -> {result.FinalLoss}");
             Assert.Equal(MixerConversion.TensorNames.Order(StringComparer.Ordinal), weights.Keys.Order(StringComparer.Ordinal));
+
+            // A silent target is a capture that did not happen, not a perfect fit.
+            var silent = act with { Output = new float[act.Output.Length] };
+            Assert.Contains("zero", Assert.Throws<InvalidOperationException>(() =>
+                AttentionTransfer.Train(plan, s, new CpuBackend(), 2, silent, new TransferOptions(Steps: 1))).Message);
         }
     }
 
@@ -398,6 +406,34 @@ public class MixerConversionTests
         var (lc, ls, lp) = Open(looped);
         using (lc) using (ls)
             Assert.Contains("looped", MixerConversion.StackRefusal(lp));
+
+        // The same MoE stack without its loop and depth mixes (plain pre-norm layers keeping its attention and its
+        // selection-biased, packed router) still runs by visit, whose path never fires the mixer probe and has no
+        // gated-delta layer: refused, and capture throws rather than recording zeros.
+        var unlooped = new ComponentOpPlan
+        {
+            ComponentId = lp.ComponentId, Embedding = lp.Embedding, FinalNorm = lp.FinalNorm,
+            Output = lp.Output, ResidualScale = lp.ResidualScale,
+            Layers = lp.Layers.Select(l => new LayerPlan
+            {
+                Attention = l.Attention, PreAttentionNorm = l.PreAttentionNorm, PostAttentionNorm = l.PostAttentionNorm,
+                PreFfnNorm = l.PreFfnNorm, PostFfnNorm = l.PostFfnNorm, Ffn = l.Ffn,
+            }).ToList(),
+        };
+        Assert.All(unlooped.Layers, l => Assert.NotNull(l.Ffn?.Routed?.SelectionBias));
+        Assert.True(unlooped.RunsByVisit);
+        Assert.Contains("runs by visit", MixerConversion.StackRefusal(unlooped));
+        var (uc, us, _) = Open(looped);
+        using (uc) using (us)
+            Assert.Contains("by visit", Assert.Throws<InvalidOperationException>(() =>
+                AttentionTransfer.Capture(unlooped, us, new CpuBackend(), Windows(2, 4), [1])).Message);
+
+        // A layer the forward pass never reaches is an error, not a silent zero target.
+        string llama = Encode(dir, "llama", "llama");
+        var (mc, ms, mp) = Open(llama);
+        using (mc) using (ms)
+            Assert.Contains("ran 0 times", Assert.Throws<InvalidOperationException>(() =>
+                AttentionTransfer.Capture(mp, ms, new CpuBackend(), Windows(2, 4), [1, 7])).Message);
 
         // A hybrid whose linear layout differs from its attention heads (64-wide linear heads, 16-wide attention):
         // its linear layers are already recurrent and its attention layers do not fit the layout.
