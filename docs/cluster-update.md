@@ -111,7 +111,10 @@ request answers.
    `AMQL_CACHE_SOURCE` (read) and `AMQL_CACHE_DEST` (write) name the cache, defaulting to
    `<shared>/AMQL-cache` on the shared mount so both nodes and future builds reuse it;
    the launcher and `scripts/cluster-update.sh` export them and create the folder. A changed
-   native tree compiles once and repopulates the cache.
+   native tree compiles once and repopulates the cache. The compile itself is per file
+   (`build-objects.sh`, [native-build.md](native-build.md)): only the changed `.cu` files
+   recompile, against objects kept in `native/amql_cuda/obj/` or shared one per file under
+   `<cache>/<target>/obj/`, so a change outside `amql_engine.cu` no longer pays for the engine (untested on the nodes yet).
 
 2. **Drain**: the node sets `draining` — new inference requests (`/v1/chat/completions`,
    `/v1/responses`, `/v1/decisions`, `/v1/systemone`, `/v1/embeddings`, `/v1/classify`) get
