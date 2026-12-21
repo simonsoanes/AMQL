@@ -29,11 +29,13 @@ public sealed partial class ParameterStream
         long h2d = 0, d2h = 0, diskRead = 0, diskWrite = 0;
         if (overflow > 0)
         {
-            // Not all resident: each step reads the weights for the forward pass and again for the backward, and the
-            // state for the step; the step's new weights and state go back down.
+            // Not all resident: each micro-batch reads the weights for its forward pass and again for its backward,
+            // with the gradients (from the second micro-batch on, the sums so far), which go back down; the step
+            // reads the state and sends the new weights and state down.
+            int micros = Math.Max(1, _t.Accumulate);
             double fraction = Math.Min(1.0, overflow / (double)total);
-            h2d = (long)((2 * weights + state) * fraction);
-            d2h = (long)((weights + state) * fraction);
+            h2d = (long)((micros * 2.0 * weights + (micros - 1) * (double)grads + state) * fraction);
+            d2h = (long)(((micros - 1) * (double)grads + weights + state) * fraction);
             long belowHost = Math.Max(0, overflow - _o.HostBytes);
             if (belowHost > 0)
             {
