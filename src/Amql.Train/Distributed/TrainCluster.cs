@@ -112,13 +112,13 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     /// <summary>For status lines: each worker's address, host name and link.</summary>
     public IReadOnlyList<string> Describe() => _peers.Select(p => $"node {p.Node} {p.Link.Address} ({p.Link.Name}, {p.Link.Description})").ToList();
 
-    /// <summary>Weights held whole by more than one node, and the node that owns each.</summary>
     /// <summary>AdamW's moments on every node (<see cref="TrainClusterOptions.OptimizerState"/>).</summary>
     public StateFormat StateFormat { get; private init; }
 
     /// <summary>What native NVFP4 weights keep of their rounding error (None when not native).</summary>
     public Nvfp4Residual ResidualKind { get; private init; }
 
+    /// <summary>Weights held whole by more than one node, and the node that owns each.</summary>
     public IReadOnlyDictionary<string, int> Replicated { get; private set; } = new Dictionary<string, int>();
 
     // ── forming ─────────────────────────────────────────────────────────
