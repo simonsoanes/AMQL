@@ -101,7 +101,14 @@ rem (default 2), then all objects link into the library. The build is
 rem whole-program (no -rdc): every .cu is its own translation unit, so the
 rem device code is the same as one nvcc invocation over all the files.
 set NVCC_UNKEYED=
-if defined AMQL_NVCC_THREADS set NVCC_UNKEYED=--threads %AMQL_NVCC_THREADS%
+if not defined AMQL_NVCC_THREADS goto threads_done
+echo %AMQL_NVCC_THREADS%| findstr /r /x "[0-9][0-9]*" >nul
+if errorlevel 1 (
+    echo [amql-cuda] AMQL_NVCC_THREADS must be a number, not "%AMQL_NVCC_THREADS%"
+    exit /b 1
+)
+set NVCC_UNKEYED=--threads %AMQL_NVCC_THREADS%
+:threads_done
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build-objects.ps1" -Tag amql-cuda ^
     -Compiler "%CUDA_ROOT%\bin\nvcc.exe" ^
     -Sources "%AMQL_CUDA_SOURCES%" ^

@@ -84,6 +84,9 @@ echo "[amql-cuda] compiling -arch=$CUDA_ARCH (amql_engine.cu takes several minut
 # all objects link into the library. The build is whole-program (no -rdc): every .cu is
 # its own translation unit, so the device code is the same as one nvcc invocation.
 CUDA_ARGS="-arch=$CUDA_ARCH -O3 -std=c++17 -Xcompiler -fPIC"
+case "${AMQL_NVCC_THREADS:-}" in
+    *[!0-9]*) echo "[amql-cuda] AMQL_NVCC_THREADS must be a number, not \"$AMQL_NVCC_THREADS\"" >&2; exit 1 ;;
+esac
 bash ./build-objects.sh --tag amql-cuda \
     --compiler "$CUDA_ROOT/bin/nvcc" \
     --sources "$AMQL_CUDA_SOURCES" \
