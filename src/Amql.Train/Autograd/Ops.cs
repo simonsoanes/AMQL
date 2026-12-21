@@ -296,6 +296,31 @@ public static partial class Ops
     public static Var Delta(Tape tape, Var q, Var k, Var v, Var g, Var beta, DeltaShape s)
     {
         var b = tape.Backend;
+        int multiple = b.DeltaValueMultiple;
+        if (s.ValueDim % multiple != 0)
+        {
+            // The backend takes value heads in multiples of `multiple` columns: widen each head with copies of
+            // its first column and keep only the real columns of the output. Every value column has its own
+            // state column, so the extra ones never touch the real outputs; the dropped outputs get no
+            // gradient, so their columns give none back to q, k, v, g or β.
+            int wide = (s.ValueDim + multiple - 1) / multiple * multiple;
+            var widen = new int[s.Heads * wide];
+            var narrow = new int[s.Heads * s.ValueDim];
+            for (int h = 0; h < s.Heads; h++)
+            {
+                for (int c = 0; c < wide; c++)
+                {
+                    widen[h * wide + c] = h * s.ValueDim + (c < s.ValueDim ? c : 0);
+                }
+                for (int c = 0; c < s.ValueDim; c++)
+                {
+                    narrow[h * s.ValueDim + c] = h * wide + c;
+                }
+            }
+            var wideV = GatherCols(tape, v, tape.Own(b.Indices(widen)));
+            var wideO = Delta(tape, q, k, wideV, g, beta, s with { ValueDim = wide });
+            return GatherCols(tape, wideO, tape.Own(b.Indices(narrow)));
+        }
         var o = tape.Output(b.Alloc(q.Rows, s.Heads * s.ValueDim), Any(q, k, v, g, beta));
         int cpRows = s.Batch * s.Chunks * s.Heads;
         var checkpoints = b.Alloc(cpRows, s.KeyDim * s.ValueDim);
