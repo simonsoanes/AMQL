@@ -12,6 +12,12 @@
 #                the libraries are copied there, e.g. the folder
 #                scripts/publish-linux.sh writes
 #
+#   AMQL_NATIVE_JOBS  — files compiled at once (default 2)
+#   AMQL_NATIVE_CLEAN — 1: clean build (same as "build-cuda.sh clean"): drop the cached
+#                objects, skip the prebuilt library and compile every file
+#
+# Usage: build-cuda.sh [clean]
+#
 # A prebuilt engine is fetched from / shared to the binary cache (binary-cache.sh)
 # before compiling: AMQL_CACHE_SOURCE (fetch root) and AMQL_CACHE_DEST (upload root),
 # e.g. both a folder on the cluster's shared mount. AMQL_CACHE=0 always builds.
@@ -52,8 +58,15 @@ echo "[amql-cuda] target: $CUDA_ARCH ($(uname -m))"
 # ── Build ────────────────────────────────────────────────────────────
 mkdir -p bin
 
-# Prebuilt binary first (binary-cache.sh; AMQL_CACHE=0 always builds).
-if CUDA_ROOT="$CUDA_ROOT" ./binary-cache.sh fetch cuda "$CUDA_ARCH"; then
+# The library's sources (keep in step with binary-cache.sh / binary-cache.ps1).
+AMQL_CUDA_SOURCES="amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_audio.cu amql_speech.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu"
+
+# Prebuilt binary first (binary-cache.sh; AMQL_CACHE=0 always builds). A clean build
+# ("build-cuda.sh clean" or AMQL_NATIVE_CLEAN=1) compiles every file from source.
+case "${1:-}" in clean|--clean) export AMQL_NATIVE_CLEAN=1 ;; esac
+if [ "${AMQL_NATIVE_CLEAN:-0}" = 1 ]; then
+    fetched=0
+elif CUDA_ROOT="$CUDA_ROOT" ./binary-cache.sh fetch cuda "$CUDA_ARCH"; then
     fetched=1
 else
     fetched=0
@@ -61,16 +74,23 @@ fi
 
 if [ "$fetched" = 0 ]; then
 echo "[amql-cuda] nvcc: $("$CUDA_ROOT/bin/nvcc" --version | grep -i release || true)"
-echo "[amql-cuda] compiling amql_cuda.cu -arch=$CUDA_ARCH ..."
+echo "[amql-cuda] compiling -arch=$CUDA_ARCH (amql_engine.cu takes several minutes) ..."
 
-"$CUDA_ROOT/bin/nvcc" \
-    -arch="$CUDA_ARCH" \
-    -O3 -std=c++17 \
-    -Xcompiler -fPIC \
-    --shared \
-    -o bin/libamql_cuda.so \
-    amql_cuda.cu amql_engine.cu amql_moe.cu amql_vision.cu amql_audio.cu amql_speech.cu amql_graph.cu amql_depth.cu amql_train.cu amql_sparse.cu amql_hyper.cu amql_memory.cu amql_block_draft.cu amql_lora_train.cu \
-    -lcublasLt -lcublas -lcusolver -lcudart
+# Each file compiles to its own object in obj/amql_cuda/<arch>/ and is reused while its
+# source, the headers it includes, the flags and the toolchain are unchanged
+# (build-objects.sh); changed files compile AMQL_NATIVE_JOBS at once (default 2), then
+# all objects link into the library. The build is whole-program (no -rdc): every .cu is
+# its own translation unit, so the device code is the same as one nvcc invocation.
+CUDA_ARGS="-arch=$CUDA_ARCH -O3 -std=c++17 -Xcompiler -fPIC"
+bash ./build-objects.sh --tag amql-cuda \
+    --compiler "$CUDA_ROOT/bin/nvcc" \
+    --sources "$AMQL_CUDA_SOURCES" \
+    --compile-args "$CUDA_ARGS" \
+    --link-args "$CUDA_ARGS --shared" \
+    --libs "-lcublasLt -lcublas -lcusolver -lcudart" \
+    --output bin/libamql_cuda.so --objdir "obj/amql_cuda/$CUDA_ARCH" \
+    --cache-backend cuda --cache-arch "$CUDA_ARCH" \
+    || { echo "[amql-cuda] nvcc build FAILED for -arch=$CUDA_ARCH." >&2; exit 1; }
 
 echo "[amql-cuda] built bin/libamql_cuda.so"
 CUDA_ROOT="$CUDA_ROOT" ./binary-cache.sh upload cuda "$CUDA_ARCH" || true
