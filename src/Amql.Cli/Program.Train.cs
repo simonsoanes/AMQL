@@ -650,9 +650,14 @@ internal static partial class Program
             Console.WriteLine($"resumed:   step {state.Step} of {o.Steps} from {latest}");
         }
         // Across replicas (Program.TrainDataParallel.cs): this node is the head; each worker holds a whole replica.
-        // Streamed: every replica streams too, within the head's budgets (its spill in a directory of its own).
+        // Streamed: every replica streams too, within budgets it sizes on its own machine unless --stream-vram /
+        // --stream-ram were given (then those, on every replica); its spill in a directory of its own.
         using var replicas = FormDataParallel(args, containerDir, selection, maxSeq, o, eos is not null, resume ? latest : null,
-            stream is null ? null : new StreamReplicaSettings { DeviceBytes = stream.Options.DeviceBytes, HostBytes = stream.Options.HostBytes });
+            stream is null ? null : new StreamReplicaSettings
+            {
+                DeviceBytes = OptionValue(args, "--stream-vram") is not null ? stream.Options.DeviceBytes : 0,
+                HostBytes = OptionValue(args, "--stream-ram") is not null ? stream.Options.HostBytes : 0,
+            });
 
         var pause = new PauseControl();
         int presses = 0;

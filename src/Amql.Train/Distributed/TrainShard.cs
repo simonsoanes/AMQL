@@ -34,11 +34,73 @@ public sealed class TrainShardSettings
     public TrainSelection Selection() => TrainSelection.From(TrainPatterns, FreezePatterns);
 }
 
-/// <summary>A streamed data-parallel replica's budgets (<see cref="StreamOptions"/>); its disk spill is a directory of its own.</summary>
+/// <summary>
+/// A streamed data-parallel replica's budgets (<see cref="StreamOptions"/>). Zero (the default): the replica sizes it
+/// on its own machine, as a node sizes its own stream (<see cref="StreamOptions.DefaultDeviceBytes"/>,
+/// <see cref="StreamOptions.DefaultHostBytes"/>); a value given applies to every replica. Its disk spill is a directory
+/// of its own under <see cref="SpillRoot"/>, bounded by the free space there.
+/// </summary>
 public sealed class StreamReplicaSettings
 {
     public long DeviceBytes { get; set; }
     public long HostBytes { get; set; }
+
+    /// <summary>The budgets a replica on this machine, with this backend, streams within.</summary>
+    public (long Device, long Host) Resolve(IBackend backend) =>
+        (DeviceBytes > 0 ? DeviceBytes : StreamOptions.DefaultDeviceBytes(backend), HostBytes > 0 ? HostBytes : StreamOptions.DefaultHostBytes());
+
+    /// <summary>Where replicas spill: one directory per replica, named by its process, under the temp directory.</summary>
+    public static string SpillRoot => Path.Combine(Path.GetTempPath(), "amql-dp-stream");
+
+    /// <summary>
+    /// A new replica's spill directory, under <see cref="SpillRoot"/>. Directories there left by a replica process
+    /// that no longer runs (a crash: a replica that ends removes its own) are removed first.
+    /// </summary>
+    public static string NewSpillDirectory(Action<string>? log = null)
+    {
+        string root = SpillRoot;
+        Directory.CreateDirectory(root);
+        foreach (var dir in Directory.GetDirectories(root))
+        {
+            string name = Path.GetFileName(dir);
+            int dash = name.IndexOf('-');
+            if (dash <= 0 || !int.TryParse(name.AsSpan(0, dash), out int pid) || Running(pid))
+            {
+                continue;
+            }
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+                log?.Invoke($"removed {dir}, left by replica process {pid}");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                log?.Invoke($"could not remove {dir}: {e.Message}");
+            }
+        }
+        return Path.Combine(root, $"{Environment.ProcessId}-{Guid.NewGuid():N}");
+    }
+
+    /// <summary>Bytes a spill under <paramref name="directory"/> may hold: the drive's free space less a reserve (a
+    /// tenth of it, at least 4 GiB), never under 1 GiB.</summary>
+    public static long SpillBytes(string directory)
+    {
+        long free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(directory))!).AvailableFreeSpace;
+        return Math.Max(1L << 30, free - Math.Max(4L << 30, free / 10));
+    }
+
+    private static bool Running(int pid)
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
 }
 
 /// <summary>

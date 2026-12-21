@@ -142,10 +142,39 @@ public sealed class TrainStreamDataParallelTests
         long resident = head.Parameters.TrainableElements * 4L * workers * (od.Steps + 1);
         _output.WriteLine($"head: disk written {diskWrite:N0} B, read {diskRead:N0} B; weights sent to the replicas {dp.StreamedWeightBytes:N0} B " +
                           $"(a resident head: {resident:N0} B)");
+        _output.WriteLine($"replicas: disk written {dp.ReplicaDiskWrite:N0} B, read {dp.ReplicaDiskRead:N0} B; " +
+                          $"{dp.WorkerOnlyUnits} native units reached by a worker and not the head");
         Assert.True(diskWrite > 0 && diskRead > 0);
+        Assert.True(dp.ReplicaDiskWrite > 0 && dp.ReplicaDiskRead > 0, "the replicas' disk tier was not used");
         Assert.True(dp.StreamedWeightBytes > 0);
-        // Codes: stochastic rounding of a gradient summed in another order lands on another code only at a boundary.
-        Compare(one, oneWeights, state, Weights(head, stream), 1e-5, 1e-4, native ? 1e-3 : 0);
+        // Codes: every native case lands on one node's codes exactly (measured; the resident data-parallel native tests
+        // require the same): the gradients are summed in another order but no code lands on another side of a boundary.
+        Compare(one, oneWeights, state, Weights(head, stream), 1e-5, 1e-4, 0);
+    }
+
+    /// <summary>One three-token sequence a share, so a share reaches few experts: some native unit is reached by a
+    /// worker's share and not the head's (asserted), and the streamed run still ends on one node's losses and codes.</summary>
+    [Fact]
+    public async Task A_Native_Unit_Only_A_Worker_Reached_Is_Stepped_As_One_Node_Steps_It()
+    {
+        await using var rig = new TrainDataParallelTests.Rig("qwen3_moe", true);
+        TrainOptions Short()
+        {
+            var o = Options(true, StateFormat.Blockwise8, 3, 0.0, steps: 6);
+            (o.Batch, o.SeqLen) = (1, 3);
+            return o;
+        }
+        var (one, oneWeights) = OneNode(rig, Short(), Path.Combine(rig.Scratch, "one"));
+        var od = Short();
+        od.DataParallel = new DataParallelSettings();
+        var dp = await rig.Form(od, [Cpu, Cpu], stream: Replica);
+        using var head = Model(rig, od, streamed: true);
+        using var stream = new ParameterStream(head, Tiny(Path.Combine(rig.Scratch, "store")), od);
+        var state = TrainDataParallelTests.Train(head, Path.Combine(rig.Scratch, "dp"), od, dp, rig.Vocab);
+        Assert.True(state.Finished);
+        _output.WriteLine($"{dp.WorkerOnlyUnits} native units reached by a worker and not the head over 6 steps");
+        Assert.True(dp.WorkerOnlyUnits > 0, "no native unit was reached by a worker alone: the case does not test one");
+        Compare(one, oneWeights, state, Weights(head, stream), 1e-5, 1e-4, 0);
     }
 
     /// <summary>Paused at a checkpoint and resumed by a new head on new replicas: ends as an unbroken streamed
@@ -224,6 +253,76 @@ public sealed class TrainStreamDataParallelTests
         using var s = new ParameterStream(single, Tiny(store), state.Options);
         Trainer.Restore(single, latest, moments: true);
         Assert.True(TrainDataParallelTests.Train(single, run, state.Options, null, rig.Vocab, resume: state).Finished);
+    }
+
+    /// <summary>A head streaming from another node's store (--stream-head) is refused by the run itself, not only by
+    /// the command line: the head owns the step and the store the run checkpoints.</summary>
+    [Fact]
+    public async Task A_Head_Streaming_From_Another_Store_Is_Refused()
+    {
+        await using var rig = new TrainDataParallelTests.Rig("qwen3");
+        var o = Options(false, StateFormat.F32, 1, 0.0);
+        o.DataParallel = new DataParallelSettings();
+        var dp = await rig.Form(o, [Cpu], stream: Replica);
+        using var head = Model(rig, o, streamed: true);
+        using var stream = new ParameterStream(head, Tiny(Path.Combine(rig.Scratch, "store")), o);
+        stream.Options.Remote = new NoRemote();
+        try
+        {
+            var e = Assert.ThrowsAny<Exception>(() => TrainDataParallelTests.Train(head, Path.Combine(rig.Scratch, "run"), o, dp, rig.Vocab));
+            _output.WriteLine(e.Message);
+            Assert.Contains("not another node's", e.Message);
+        }
+        finally
+        {
+            stream.Options.Remote = null;
+        }
+    }
+
+    /// <summary>A replica sizes its own budgets unless given them, and spills under a root of its own where a directory
+    /// a crashed replica left (its process gone) is removed when the next replica starts.</summary>
+    [Fact]
+    public void A_Replica_Sizes_Its_Own_Budgets_And_Clears_A_Crashed_Spill()
+    {
+        using var cpu = new CpuBackend(1);
+        var own = new StreamReplicaSettings().Resolve(cpu);
+        Assert.Equal(StreamOptions.DefaultDeviceBytes(cpu), own.Device);
+        Assert.Equal(StreamOptions.DefaultHostBytes(), own.Host);
+        Assert.Equal((5L << 20, 7L << 20), new StreamReplicaSettings { DeviceBytes = 5L << 20, HostBytes = 7L << 20 }.Resolve(cpu));
+
+        // No process has the id int.MaxValue: its directory is a crashed replica's.
+        string stale = Path.Combine(StreamReplicaSettings.SpillRoot, $"{int.MaxValue}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stale);
+        File.WriteAllBytes(Path.Combine(stale, "part"), new byte[16]);
+        var notes = new List<string>();
+        string fresh = StreamReplicaSettings.NewSpillDirectory(notes.Add);
+        _output.WriteLine(string.Join("\n", notes));
+        Assert.False(Directory.Exists(stale));
+        Assert.StartsWith(StreamReplicaSettings.SpillRoot, fresh);
+        Assert.StartsWith($"{Environment.ProcessId}-", Path.GetFileName(fresh));
+        Assert.True(StreamReplicaSettings.SpillBytes(StreamReplicaSettings.SpillRoot) >= 1L << 30);
+    }
+
+    /// <summary>A weight of more values than an array holds is refused by name, not cut short by a cast.</summary>
+    [Fact]
+    public void A_Weight_Too_Large_To_Gather_Is_Refused_By_Name()
+    {
+        DataParallelRun.RefuseOversized([("small", 1024), ("edge", Array.MaxLength)]);
+        var e = Assert.Throws<NotSupportedException>(() => DataParallelRun.RefuseOversized([("small", 1024), ("huge", (long)Array.MaxLength + 1)]));
+        _output.WriteLine(e.Message);
+        Assert.Contains("'huge'", e.Message);
+    }
+
+    /// <summary>A remote store that is never reached: the refusal comes before any read.</summary>
+    private sealed class NoRemote : IStreamRemote
+    {
+        public RemotePartStatus Read(string key, StreamPart part, Span<float> into) => throw new InvalidOperationException("read");
+        public void Write(string key, StreamPart part, ReadOnlySpan<float> values) => throw new InvalidOperationException("write");
+        public void Checkpoint(string name, int step) => throw new InvalidOperationException("checkpoint");
+        public int Restore(string name) => throw new InvalidOperationException("restore");
+        public void Collect(IReadOnlyList<string> kept) => throw new InvalidOperationException("collect");
+        public (long Received, long Sent) Bytes => (0, 0);
+        public void Dispose() { }
     }
 
     /// <summary>Local SGD keeps a replica's own optimiser: streamed replicas are step mode only.</summary>

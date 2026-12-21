@@ -891,8 +891,13 @@ head; neither is built.
 amql-cli train containers/qwen3.5-4b-nvfp4 --data train.jsonl --out runs/s --nvfp4 native --optimizer-state 8bit --stream --stream-vram 4 --stream-ram 16 --dp host:7400 --dp-key K
 ```
 
-*Streamed, data-parallel (step mode).* The head and every replica stream (each replica within the head's
-`--stream-vram`/`--stream-ram`, spilling to a directory of its own). A replica computes its share's
+*Streamed, data-parallel (step mode).* The head and every replica stream. A replica sizes its device and
+host budgets on its own machine as a node sizes its own stream, unless the head's command gives
+`--stream-vram`/`--stream-ram` (then those, on every replica); it spills to a directory of its own under
+`%TEMP%/amql-dp-stream`, bounded by the free space there less a reserve (a tenth, at least 4 GiB), removed
+when the replica ends; one a crashed replica left (its process gone) is removed when the next replica
+starts. The head streams from its own store: a head with `--stream-head` is refused by the run itself, not
+only the command line. A weight of more values than one array holds (2^31) is refused by name. A replica computes its share's
 gradients through its stream and keeps them; with the data-parallel head every unit's gradient is taken
 after the share's backward (no fused step), when the head knows which weights any share reached. The head
 then adds, weight by weight, the gradients of the replicas whose shares reached it (node order), steps
@@ -911,7 +916,10 @@ moments on three replicas, 1e-3 loss and 1e-3 of the code bytes, where BF16 mome
 difference into a different code); the packed-expert native case is checked for two steps (a looped routed
 model turns sum-order differences into other expert choices from step 3, also with dense f32 weights). The
 streamed runs (one node) equal resident bit for bit on the CPU; a pause and resume of a streamed
-data-parallel run equals the unbroken run bit for bit.
+data-parallel run equals the unbroken run bit for bit. Streamed data-parallel native codes are held to one
+node's exactly as well (0 code bytes differing, every case). The native expert cases assert that some unit was
+reached by a worker's share and not the head's (stepped all the same), resident and streamed; the streamed
+cases assert the replicas' own disk tier was used.
 
 *Bytes.* At the start a resident head sends every trained weight (f32) to every replica, and again after
 every step; a streamed head sends nothing at a fresh start (the replicas read their containers) and after a

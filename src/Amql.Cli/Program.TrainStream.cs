@@ -37,14 +37,10 @@ internal static partial class Program
             }
             return gb;
         }
-        var memory = GC.GetGCMemoryInfo();
-        long freeRam = Math.Max(1L << 30, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes);
         var o = new StreamOptions
         {
-            DeviceBytes = Gb("--stream-vram") is { } v ? Gib(v)
-                : ComputeBudget.GpuMemoryBytes is > 0 and long cap ? cap / 2
-                : backend.Kind == DeviceKind.Cuda ? 8L << 30 : Math.Max(1L << 30, freeRam / 4),
-            HostBytes = Gb("--stream-ram") is { } r ? Gib(r) : Math.Clamp(freeRam / 3, 1L << 30, 64L << 30),
+            DeviceBytes = Gb("--stream-vram") is { } v ? Gib(v) : StreamOptions.DefaultDeviceBytes(backend),
+            HostBytes = Gb("--stream-ram") is { } r ? Gib(r) : StreamOptions.DefaultHostBytes(),
             Fuse = !HasOption(args, "--stream-no-fuse"),
         };
         // --stream-head HOST:PORT: a worker of a head's store (train serve-stream there); no disk store here.

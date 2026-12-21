@@ -7,6 +7,22 @@ namespace Amql.Train;
 /// </summary>
 public sealed class StreamOptions
 {
+    /// <summary>A node's device budget when none is given: half of --gpu-memory when that is set, 8 GiB on a GPU, a
+    /// quarter of the free RAM (at least 1 GiB) on the CPU.</summary>
+    public static long DefaultDeviceBytes(IBackend backend) =>
+        Amql.Inference.ComputeBudget.GpuMemoryBytes is > 0 and long cap ? cap / 2
+        : backend.Kind == DeviceKind.Cuda ? 8L << 30
+        : Math.Max(1L << 30, FreeRam() / 4);
+
+    /// <summary>A node's host budget when none is given: a third of the free RAM, from 1 to 64 GiB.</summary>
+    public static long DefaultHostBytes() => Math.Clamp(FreeRam() / 3, 1L << 30, 64L << 30);
+
+    private static long FreeRam()
+    {
+        var memory = GC.GetGCMemoryInfo();
+        return Math.Max(1L << 30, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes);
+    }
+
     /// <summary>Bytes of weights, gradients and optimiser state the device may hold at once (activations are extra).</summary>
     public long DeviceBytes { get; set; } = 8L << 30;
 

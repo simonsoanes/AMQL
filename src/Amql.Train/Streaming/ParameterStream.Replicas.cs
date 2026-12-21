@@ -15,6 +15,9 @@ public sealed partial class ParameterStream
         return p.Trainable && (sp.Native is { } u ? u.Reached : sp.Unit.Touched);
     }
 
+    /// <summary>The weight is held as native NVFP4 codes (one unit).</summary>
+    internal bool IsNative(Parameter p) => Of(p).Native is not null;
+
     /// <summary>The weight's gradient so far this step (zeros where nothing reached it).</summary>
     internal float[] ReadGradient(Parameter p) => ReadCurrent(Of(p).G ?? throw new InvalidOperationException($"'{p.Key}' is not trained"));
 

@@ -133,10 +133,40 @@ public class TrainDataParallelNativeTests
         }
         var (differ, total) = CodeDifference(Codes(local), headCodes);
         long moved = Moved(rig, o, headCodes);
-        _output.WriteLine($"{what}: {moved} of {total} code bytes moved by the run; {differ} differ from one node's");
+        _output.WriteLine($"{what}: {moved} of {total} code bytes moved by the run; {differ} differ from one node's; " +
+                          $"{dp.WorkerOnlyUnits} units reached by a worker and not the head");
         AssertLosses(expected, got, lossTolerance, _output, what);
         Assert.True(moved > 0, "the run moved no code");
         Assert.True(differ <= codeFraction * total, $"{differ} of {total} code bytes differ from one node's");
+    }
+
+    /// <summary>One sequence of three tokens a share, so a share reaches few experts: some unit is reached by a
+    /// worker's share and not the head's (asserted; the cases above, with longer shares, reach every expert on the
+    /// head too), and it is stepped on the workers' gradient alone, as one node steps it: losses and codes are one
+    /// node's.</summary>
+    [Fact]
+    public async Task A_Unit_Only_A_Worker_Reached_Is_Stepped_As_One_Node_Steps_It()
+    {
+        await using var rig = new Rig("qwen3_moe", nvfp4: true);
+        TrainOptions Short(DataParallelSettings? dp)
+        {
+            var o = NativeOptions(Nvfp4Residual.E4M3, StateFormat.Blockwise8, 3, dp, steps: 6);
+            (o.Batch, o.SeqLen) = (1, 3);
+            return o;
+        }
+        var o = Short(null);
+        using var local = Native(rig, new CpuBackend(2), o);
+        var expected = TrainDataParallelTests.Train(local, Path.Combine(rig.Scratch, "one"), o, null, rig.Vocab);
+        var od = Short(new DataParallelSettings());
+        var dp = await rig.Form(od, [Cpu, Cpu]);
+        using var head = Native(rig, new CpuBackend(2), od);
+        var got = TrainDataParallelTests.Train(head, Path.Combine(rig.Scratch, "dp"), od, dp, rig.Vocab);
+        AssertLosses(expected, got, 1e-5, _output, "qwen3_moe short shares x3");
+        var headCodes = Codes(head);
+        var (differ, total) = CodeDifference(Codes(local), headCodes);
+        _output.WriteLine($"{dp.WorkerOnlyUnits} units reached by a worker and not the head over 6 steps; {differ} of {total} code bytes differ from one node's");
+        Assert.True(dp.WorkerOnlyUnits > 0, "no unit was reached by a worker alone: the case does not test one");
+        Assert.Equal(0, differ);
     }
 
     /// <summary>Packed NVFP4 expert stacks (one unit an expert, inkling2_loop's layout): the replicas' shares reach
@@ -178,7 +208,8 @@ public class TrainDataParallelNativeTests
             Assert.Equal(0, CodeDifference(headCodes, dp.WorkerCodes(w)).Differ);
         }
         var (differ, total) = CodeDifference(Codes(local), headCodes);
-        _output.WriteLine($"{stacks} packed stacks; {reachedByUnion} units stepped over 2 steps; {differ} of {total} code bytes differ from one node's");
+        _output.WriteLine($"{stacks} packed stacks; {reachedByUnion} units stepped over 2 steps; {dp.WorkerOnlyUnits} reached by a " +
+                          $"worker and not the head; {differ} of {total} code bytes differ from one node's");
         Assert.Equal(0, differ);
         Assert.True(Moved(rig, o, headCodes) > 0);
     }

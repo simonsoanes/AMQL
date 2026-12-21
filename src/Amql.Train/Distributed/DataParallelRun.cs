@@ -421,6 +421,13 @@ public sealed class DataParallelRun : IDisposable
             {
                 throw new NotSupportedException("streamed training is data-parallel in step mode only (--dp-sync step), not under local SGD (every:K)");
             }
+            if (stream.Options.Remote is not null)
+            {
+                // The head owns the step and the store the run checkpoints: a head reading its weights from another
+                // node's store (--stream-head) would step weights it does not hold.
+                throw new NotSupportedException("a data-parallel head streams from its own store, not another node's (--stream-head)");
+            }
+            RefuseOversized(_trainable.Select(p => (p.Key, stream.WeightLength(p))));
             // Streamed: the replicas read what the container holds from their own copies; every weight the head's
             // store holds changed (a resumed run's) is sent to them.
             _streamed = stream;
@@ -436,10 +443,33 @@ public sealed class DataParallelRun : IDisposable
 
     // ── streamed (the head and every replica stream) ─────────────────────
 
+    /// <summary>A streamed weight is gathered whole on the host (its gradient's sum on the head, its new values on a
+    /// replica): one of more values than an array holds is refused by name.</summary>
+    internal static void RefuseOversized(IEnumerable<(string Key, long Length)> weights)
+    {
+        foreach (var (key, length) in weights)
+        {
+            if (length > Array.MaxLength)
+            {
+                throw new NotSupportedException($"'{key}' has {length:N0} values, more than a streamed data-parallel run gathers in one " +
+                                                $"piece ({Array.MaxLength:N0})");
+            }
+        }
+    }
+
     private ParameterStream? _streamed;
     private Dictionary<Parameter, int> _indexOf = [];
     private List<int>[] _touched = [];   // per trained weight: the workers whose share reached it this step
     private long _sentBytes;
+
+    /// <summary>Native NVFP4: (weight, unit) pairs a worker's share reached and the head's own share did not, summed
+    /// over the steps (each such unit is stepped on the workers' gradients alone, as one node would step it).</summary>
+    public long WorkerOnlyUnits { get; private set; }
+
+    /// <summary>Streamed replicas: bytes their streams read from and wrote to their disk tiers, summed over the
+    /// replicas and the steps.</summary>
+    public long ReplicaDiskRead { get; private set; }
+    public long ReplicaDiskWrite { get; private set; }
 
     /// <summary>
     /// After the head's share: the workers' losses and the weights their shares reached, which the head's stream then
@@ -470,7 +500,11 @@ public sealed class DataParallelRun : IDisposable
             }
             loss += BitConverter.Int64BitsToDouble(reply.Loss);
             _seconds[w + 1] = reply.Seconds;
+            ReplicaDiskRead += reply.DiskRead;
+            ReplicaDiskWrite += reply.DiskWrite;
         }
+        WorkerOnlyUnits += Enumerable.Range(0, _trainable.Count)
+            .Count(i => _touched[i].Count > 0 && stream.IsNative(_trainable[i]) && !stream.HasGradient(_trainable[i]));
         stream.Touch(Enumerable.Range(0, _trainable.Count).Where(i => _touched[i].Count > 0).Select(i => _trainable[i]));
         _computeSeconds += clock.Elapsed.TotalSeconds;
         _gatherSeconds = 0;
@@ -541,7 +575,7 @@ public sealed class DataParallelRun : IDisposable
             {
                 int count = (int)Math.Min(chunk, values.LongLength - at);
                 var header = new ParamHeader { Index = index[p], Offset = at, Count = count };
-                var payload = values.AsSpan((int)at, count);
+                var payload = values.AsSpan(checked((int)at), count);
                 foreach (var peer in _peers)
                 {
                     Post(peer, ReplicaOp.SetWeightPart, header, payload);
@@ -828,6 +862,10 @@ public sealed class DataParallelRun : IDisposable
             if (unit.Grad is null && from.Count == 0)
             {
                 continue;
+            }
+            if (unit.Grad is null)
+            {
+                WorkerOnlyUnits++;
             }
             _stepped.Add((index, k));
             var grad = unit.GradTensor(b);

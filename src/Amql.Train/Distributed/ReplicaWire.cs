@@ -163,6 +163,10 @@ internal sealed class ComputeReply
 
     /// <summary>A streamed replica: the trained weights (by index) its share's backward reached.</summary>
     public int[]? Touched { get; set; }
+
+    /// <summary>A streamed replica: bytes its stream read from and wrote to its disk tier since its last reply.</summary>
+    public long DiskRead { get; set; }
+    public long DiskWrite { get; set; }
 }
 
 /// <summary>A range of one trained weight (streamed replicas): its index, the range, the wire form.</summary>

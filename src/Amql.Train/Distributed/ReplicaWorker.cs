@@ -154,14 +154,17 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         _log = log;
         if (stream is not null)
         {
-            // Its budgets, its own spill directory; it never steps (the head does), so every unit's gradient is taken
-            // whole after the share's backward, for the head to read.
-            _spill = Path.Combine(Path.GetTempPath(), $"amql-dp-stream-{Environment.ProcessId}-{Guid.NewGuid():N}");
+            // Its budgets (sized on this machine unless the head gave them), its own spill directory (bounded by the free
+            // space there; one a crashed replica left is removed); it never steps (the head does), so every unit's
+            // gradient is taken whole after the share's backward, for the head to read.
+            var (device, host) = stream.Resolve(backend);
+            _spill = StreamReplicaSettings.NewSpillDirectory(log);
             _stream = new ParameterStream(model, new StreamOptions
             {
-                DeviceBytes = stream.DeviceBytes, HostBytes = stream.HostBytes, DiskDirectory = _spill, DiskBytes = long.MaxValue / 4,
+                DeviceBytes = device, HostBytes = host, DiskDirectory = _spill, DiskBytes = StreamReplicaSettings.SpillBytes(StreamReplicaSettings.SpillRoot),
                 Fuse = false, FinalizeAfterBackward = true,
             }, o);
+            log?.Invoke($"streamed replica: device {StreamOptions.Gb(device)}, host {StreamOptions.Gb(host)}, spill {_spill}");
         }
         _trainable = model.Parameters.Trainable.ToList();
         _flat = FlatView.Of(_trainable);
@@ -531,7 +534,7 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         {
             staged = (new float[checked((int)stream.WeightLength(p))], 0);
         }
-        payload.CopyTo(staged.Values.AsSpan((int)h.Offset));
+        payload.CopyTo(staged.Values.AsSpan(checked((int)h.Offset)));
         staged.Filled += h.Count;
         if (staged.Filled < staged.Values.LongLength)
         {
@@ -627,8 +630,10 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         _b.Synchronize();
         if (_stream is { } streamed)
         {
+            var traffic = streamed.ResetTraffic();
             return new ComputeReply
             {
+                DiskRead = traffic.DiskRead, DiskWrite = traffic.DiskWrite,
                 Loss = BitConverter.DoubleToInt64Bits(loss), Targets = batches.Sum(b => b.TargetCount), Sequences = share.Count,
                 Seconds = clock.Elapsed.TotalSeconds,
                 Touched = Enumerable.Range(0, _trainable.Count).Where(i => streamed.HasGradient(_trainable[i])).ToArray(),
