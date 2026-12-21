@@ -305,8 +305,42 @@ tie within 1e-4 of the largest (once, two positions of one weight), the host tak
 order, which f32 cannot resolve. Every matrix update has RMS 1 before the rate (within 1.3e-7); a run
 paused at step 2 and resumed is bit-identical to an unbroken one through two refreshes, and its
 checkpoint holds the four kinds of entry and t; options, refusals, defaults and an old state; in 30
-steps the small model's loss over its own training sequences falls from 8.77 to 0.07. Not measured:
-any real model, any comparison with AdamW or Sven, the learning rate to use, performance at scale.
+steps the small model's loss over its own training sequences falls from 8.77 to 0.07.
+
+On the device the eigendecomposition runs in f64 (cuSOLVER's f32 `syevd` is accurate only relative to
+the largest eigenvalue: its eigenvectors were 5e-2 off at 1e-6 of it), and matches the exact
+eigenvectors within 1e-7 down to there, as the CPU backend does. A whole device run on the small test
+model still parts from a CPU run (0.83 of the largest change after 7 steps, the same before and after
+that fix), through the null-space directions described above, which turn the two backends' different
+f32 rounding into different updates; that test is kept, skipped. On the real model below the device
+run trains normally.
+
+Measured against AdamW, 2026-12-21, RTX 5090, Qwen 3.5 0.8B with the embedding frozen (498M weights
+trained: 186 matrix weights with k from 16 to 1,024 under SOAP-Muon, 133 others under AdamW), the same
+data and settings as Sven's comparison above (`--warmup 5 --batch 2 --accumulate 4 --seq-len 512`,
+cosine to 1e-6, the published betas 0.95/0.98, refresh every 10), one run each (one seed); the held-out
+loss starts at 3.746:
+
+| | steps | held-out loss at the end | a step | the steps in all |
+|---|---|---|---|---|
+| AdamW, `--lr 1e-5` | 60 | 2.967 | 1.16 s | 70 s |
+| AdamW, `--lr 3e-5` | 60 | 2.930 | 1.15 s | 70 s |
+| AdamW, `--lr 1e-4` | 60 | 3.098 | 1.10 s | 65 s |
+| SOAP-Muon, `--lr 3e-6` | 60 | 3.065 | 1.56 s | 100 s |
+| SOAP-Muon, `--lr 1e-5` | 60 | 2.912 | 1.54 s | 101 s |
+| SOAP-Muon, `--lr 3e-5` | 60 | 2.993 | 1.56 s | 100 s |
+| SOAP-Muon, `--lr 1e-4` | 60 | 3.406 | 1.57 s | 102 s |
+| AdamW, `--lr 1e-5` | 84 | 2.919 | 1.08 s | 91 s |
+| AdamW, `--lr 3e-5` | 84 | 2.872 | 1.09 s | 91 s |
+
+Step for step, SOAP-Muon at its best rate ended 0.018 lower than AdamW at its best (2.912 against
+2.930). A SOAP-Muon step is about a third longer (the orthogonalisation runs on every matrix weight
+every step), and each refresh adds 0.5 to 0.8 s; given 84 steps, still less time (91 s against 101 s), AdamW ended 0.04
+lower (2.872). SOAP-Muon is also the more sensitive to the rate. So neither wins on both counts, and
+AdamW stays the default. It used 1.4 GB beside AdamW's moments; the run at 1e-5 had 20 GB of the GPU
+in use, 4 GB of it the desktop. Not measured: more than one seed (0.018 may be within the noise),
+longer runs, `--soap-frequency` above 10, the run without the square root, any task benchmark, and
+SOAP-Muon with NVFP4-aware weights.
 
 **Rowan (`--optimizer rowan`).** A third alternative to AdamW, designed in this repository against the
 trainer's own cost model (the design, its derivation and its review: `docs/rowan.md`): ROW-wise Adaptive
