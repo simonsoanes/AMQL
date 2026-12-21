@@ -25,6 +25,15 @@ public sealed class Var
 
     /// <summary>A constant: a value no gradient is wanted for.</summary>
     public static Var Constant(Tensor value) => new(value, false);
+
+    /// <summary>A weight held natively as NVFP4 codes: <see cref="Value"/> then has its shape but no storage, and only
+    /// the products that decode it (<see cref="Ops.Linear"/>, <see cref="Ops.LinearSlice"/>, <see cref="Ops.MatMul"/>)
+    /// may read it; its gradient collects in the units of <see cref="Native"/>, not in <see cref="Grad"/>.</summary>
+    public Nvfp4Native? Native { get; internal init; }
+
+    /// <summary>A natively held NVFP4 weight as a variable of <paramref name="rows"/> × <paramref name="cols"/>.</summary>
+    internal static Var OfNative(IBackend backend, Nvfp4Native native, int rows, int cols, bool requiresGrad) =>
+        new(new Tensor(backend, rows, cols, null, IntPtr.Zero) { IsView = true }, requiresGrad) { Native = native };
 }
 
 /// <summary>

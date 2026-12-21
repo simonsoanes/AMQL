@@ -465,6 +465,103 @@ On the Qwen 3.5 4B NVFP4 container, training the MLPs of the last two layers for
 So, for the 4-bit model that is served, training against the codes gains 0.350, against 0.182 for
 training in f32 and rounding, and close to the 0.402 that the f32 weights themselves gain.
 
+**Native NVFP4 training (`--nvfp4 native`).** The aware path above holds two f32 copies of every NVFP4
+weight (master and rounded value), and every NVFP4 weight it does not train is widened to f32 too. The
+native path holds each NVFP4 weight, trained or not, as its codes and E4M3 block scales alone (0.5625
+bytes a value) and has no f32 copy of it between operations:
+
+- *Forward and backward.* `Linear`, `LinearSlice` and `MatMul` decode the rows they read into a scratch
+  tensor and free it; the gradient goes to the weight's *unit* (the whole weight, or one expert of a
+  packed NVFP4 stack), made only when a backward reaches it. An expert no token chose holds no gradient,
+  no moments and takes no step.
+- *Step.* Each unit with a gradient is stepped alone, a pure function of its own bytes: decode (plus its
+  residual) into a transient f32 tensor, AdamW, encode back into the codes, free. Encoding is unbiased
+  stochastic rounding between the two neighbouring codes of the block's scale (`--nvfp4-round
+  stochastic`, the default) or to the nearest (`nearest`). The draw is counter-based (splitmix64 keyed by
+  seed, step, weight and element), so a run is deterministic, resumes on the same bytes, and the CUDA
+  kernels give the host's bits.
+- *Residual (`--nvfp4-residual none|e4m3|bf16`).* What rounding dropped, per value, in units of the
+  value's code step, added back before the next step. BF16 carries updates down to about 1/256 of a step;
+  E4M3 (stored as 128× the residual) is coarser and stalls for updates below about 1/16 of the residual
+  it holds.
+- *Scales.* The block and tensor scales are fixed (the container's). A value past its block's range is
+  held at the largest code and counted (`nvfp4-step` in the log: codes changed, saturated); a block whose
+  scale is zero stays zero.
+- *Optimiser state (`--optimizer-state f32|bf16|8bit`, any AdamW run).* BF16 moments (round to nearest
+  even), or 8 bits a value: blockwise dynamic quantisation in blocks of 256 with a signed map for the
+  first moment and an unsigned one for the second, after Dettmers et al., *8-bit Optimizers via
+  Block-wise Quantization* (ICLR 2022). As bitsandbytes does, a weight of fewer than 4096 values keeps
+  f32 moments, and so do the tables read by rows (the embedding, hashed n-gram tables) and the head, as
+  its StableEmbedding does: their rows see sparse gradients of wide range, none at all for a token not in
+  the batch (a native unit always takes the run's format). The 8-bit second-moment map has no 0: its
+  lowest code reads as its smallest positive value (3.25e-7 of the block's largest), so a v that falls
+  below it does not read back as 0 while m survives, which would step by m̂/ε. That floor only enlarges v:
+  such elements step less than with f32 moments. BF16 moments are refused when 1 − β2 is below 0.01
+  (β2 above 0.99): BF16's 8 significant bits round v·β2 back to v, so v would never decay (the default β2,
+  0.95, is fine). The default, f32, writes the same bytes as before this
+  existed (checked by hash).
+- *Checkpoints* hold the codes (U8) with the scales and globals beside them, and residuals and moments
+  as their packed bytes, unit after unit; a resume is byte-exact. A patch decodes the codes, so writing it
+  back as NVFP4 lands on exactly the codes trained (a zero may come back +0 where training kept −0).
+- *Across nodes (`--tp`)* each node holds its slices as codes (a slice of columns on blocks of 16) and
+  steps its own; packed state (moments, residuals) is saved node by node, as each node holds it, so a
+  resume needs the same plan (as every resume across nodes does). Unlike one node, the checkpoint holds a
+  native weight decoded, as f32 assembled from the nodes' slices, not as its codes: a resume rounds it
+  to the nearest code, which gives back every code but may turn a −0 into +0, and a patch exported from
+  it is that f32 (the same values one node's patch holds). Whether a weight keeps f32 moments for being
+  under 4096 values is judged per slice, so a weight split across nodes can take a different format than
+  on one node. Packed NVFP4 expert stacks are not sliced across nodes.
+- *Read whole.* Only projections (`Linear`, `LinearSlice`, `MatMul`) decode codes. An NVFP4 weight read
+  any other way (an embedding gathered by rows, the head's chunked product, a convolution kernel, a
+  per-channel scale, any vector) is held widened and, if trained, trained in f32 as without the flag.
+- *Not covered:* Sven, SOAP-Muon and Rowan (AdamW only), `--teacher`, `--train-rows`, a starting
+  `--patch` on a native weight, and packed experts stored in another scaled format (MXFP8 and the like,
+  refused by name). Bias correction uses the run's step count for every unit, also for an expert that
+  stepped less often; a unit with no gradient takes no step at all (no moment decay, no weight decay).
+
+The same experiment, native (one run each, CUDA on an RTX 5090; held-out loss is the
+4-bit model as trained, so as served; peak is the trainer's own allocations, step time the median):
+
+| | held-out loss | peak (trainer) | step |
+|---|---|---|---|
+| aware, above (not rerun: it does not fit in 16 GB) | 2.950 | – | – |
+| native, stochastic rounding, no residual, f32 moments | 2.907 | 6.58 GiB | 1.89 s |
+| native, stochastic, E4M3 residual, f32 moments | 2.970 | 6.72 GiB | 1.90 s |
+| native, stochastic, BF16 residual, f32 moments | 2.903 | 6.85 GiB | 1.90 s |
+| native, stochastic, no residual, BF16 moments | 2.907 | 6.06 GiB | 2.02 s |
+| native, stochastic, no residual, 8-bit moments | 2.906 | 5.80 GiB | 1.90 s |
+| native, nearest rounding, no residual, f32 moments | 3.300 (no code moved) | 6.58 GiB | 1.89 s |
+| native, nearest rounding, BF16 residual, f32 moments | 2.951 | 6.85 GiB | 1.90 s |
+| broader: MLPs of the last eight layers (566M values), stochastic, no residual, 8-bit moments | 2.851 (2.842 at step 150) | 8.23 GiB | 1.94 s |
+
+Of the 6.6 GiB, 4.46 GiB is held from the load (the codes of all 248 NVFP4 weights, 1.87 GiB, and the
+non-NVFP4 weights in f32) and the rest is activations, gradients and the head's chunks; the six trained
+weights' moments are 1.06 GiB in f32, 0.53 in BF16 and 0.27 in 8 bits, which is the difference between
+those rows. The whole process peaked at 14.4–15.5 GB: the CUDA context, and blocks the pool kept for reuse, which
+`--gpu-memory` did not bound in these runs (it does now: with `--gpu-memory 10` tensors and kept blocks
+stay within 10 GiB). The aware run reached 19.6 GB in its first steps and was stopped: it holds every NVFP4 weight of
+the model in f32 (14.3 GB) before any state.
+
+What this shows, on this one setting and seed:
+- Stochastic rounding is what makes native training work. Rounded to the nearest, no update reached half a
+  code step, so not one code moved in 300 steps. With it, the 4-bit model gained 0.393, more than the
+  aware path's 0.350 and close to the 0.402 of the f32 weights served as a patch.
+- The BF16 residual gained 0.004 more, inside what one run can tell apart, for 2 bytes a value. The E4M3
+  residual lost 0.063: it moved about a hundred times as many codes a step (20.8M against 33K), which
+  suggests the residual at that precision adds noise rather than carrying the update over (not tested further). Neither earns its bytes
+  here; `none` is the default.
+- Nearest rounding with a BF16 residual (in effect the aware path with a BF16 master) matched the aware
+  path: 2.951 against 2.950.
+- BF16 and 8-bit moments ended within 0.001 of f32 at a half and a quarter of the bytes (8-bit was 2.906).
+- Four times the weights, with 8-bit moments, fit in 8.2 GiB of tensors (10.5 GiB for the whole process
+  under `--gpu-memory 10`) and gained 0.449, with the held-out loss lowest at step 150 and flat after.
+- About 8.1M of the 141.6M trained values were held at their block's largest code each step (5.7%; 1.1M
+  with the BF16 residual). Rescaling blocks was not built, so whether it would help is not measured.
+
+Not measured: more than one seed, GPU runs repeated (two GPU runs of the same settings are not
+byte-identical, because device gradient sums are unordered; a host run is), rescaled scales, the fused
+step, a packed-expert model, and training across nodes on real hardware (tested on the loopback rig).
+
 ## On-policy distillation
 
 `--teacher <container>` trains the student (the container trained) toward a second model on the student's own
@@ -1020,4 +1117,33 @@ A looped model keeps each visit's input (and its bank of block inputs) rather th
 a loop of 4 layers run 3 times holds 12 visit inputs. Attention with a relative bias or a sparse
 key mask adds a `batch × seq × heads × extent` (or `× seq`) profile beside the probabilities. Routed
 experts allocate per step only for the rows each chosen expert runs, but every expert's weights,
-gradient and moments are held, used or not.
+gradient and moments are held, used or not, except under `--nvfp4 native`, where an expert of an NVFP4
+stack holds a gradient and moments only once a token has chosen it.
+
+Native NVFP4 training holds, per NVFP4 value: 0.5625 bytes of codes and scales for every weight, trained
+or not; for a trained one, the residual (0, 1 or 2 bytes), AdamW's moments (8 bytes in f32, 4 in BF16,
+2.03 in 8 bits) and, from its backward to its step, an f32 gradient (4 bytes; one unit's f32 copy at a
+time during the step). The aware path holds 4 bytes of value for every NVFP4 weight, trained or not, and
+4 more of master, 8 of moments and 4 of gradient for a trained one. Every weight not stored as NVFP4 is
+held in f32, trained or not.
+
+For scale, the Qwen4 35B-A3B NVFP4 container (sizes from its index, not loaded): 33.50B values in
+NVFP4 (32.21B of them in 10,240 experts of 3.1M values, 1.28B elsewhere), 22.02B in BF16 (20.48B of
+them the hashed n-gram tables, 0.51B the embedding, 0.51B the head), 2.09 GB of E4M3 block scales. All
+NVFP4 weights trained, everything else frozen except the n-gram tables, which are left out:
+
+| | NVFP4 weights | residual | moments | gradient (all experts reached) | other weights (f32) | total |
+|---|---|---|---|---|---|---|
+| aware (f32 value and master, f32 moments) | 268.0 GB | – | 268.0 GB | 134.0 GB | 6.2 GB | 676 GB |
+| native, f32 moments | 18.8 GB | – | 268.0 GB | 134.0 GB | 6.2 GB | 427 GB |
+| native, BF16 moments | 18.8 GB | – | 134.0 GB | 134.0 GB | 6.2 GB | 293 GB |
+| native, 8-bit moments | 18.8 GB | – | 68.0 GB | 134.0 GB | 6.2 GB | 227 GB |
+| native, 8-bit moments, E4M3 residual | 18.8 GB | 33.5 GB | 68.0 GB | 134.0 GB | 6.2 GB | 261 GB |
+| native, 8-bit moments, BF16 residual | 18.8 GB | 67.0 GB | 68.0 GB | 134.0 GB | 6.2 GB | 294 GB |
+
+The n-gram tables would add 81.9 GB in f32 (they are widened like any other non-NVFP4 weight; 41.0 GB if
+held in BF16, which is not built). Once native and compact, the gradient is the largest part: it is
+held for every unit a backward reached until the step, and an expert stack touched by a batch of
+thousands of tokens is reached almost whole. Stepping each layer's units as soon as its backward is
+done (the brief's fused step, not built) would hold one layer's gradient at a time: 3.4 GB for this
+model's largest layer (0.84B NVFP4 values).

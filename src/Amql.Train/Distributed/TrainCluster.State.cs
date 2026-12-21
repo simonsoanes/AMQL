@@ -51,15 +51,61 @@ public sealed partial class TrainCluster
             return new TensorFileWriter.Entry(prefix + k, new long[] { rows, cols }, () => Assemble(k, what));
         }).ToList();
 
-    /// <summary>Gives every node its part of each trained weight (and both moments) from a checkpoint.</summary>
-    internal void Restore(Func<string, float[]> weights, Func<string, float[]>? moments) => Guard(() =>
+    /// <summary>
+    /// Whether a weight's optimiser state is saved node by node, as each node holds it: packed state (compact moments,
+    /// a native NVFP4 weight's moments and residual), whose blocks follow each node's slice and so do not assemble into
+    /// the whole weight's. A run resumes on the same plan only, so each node gets its own back.
+    /// </summary>
+    private bool StatePerNode(string key) =>
+        _holders[key].Any(h => h.Param.Native || h.Param.LengthOf("m", StateFormat, ResidualKind) != (long)h.Param.Rows * h.Param.Cols);
+
+    private IEnumerable<string> StateKinds(string key) =>
+        _holders[key][0].Param.Native && ResidualKind != Nvfp4Residual.None ? ["m", "v", "residual"] : ["m", "v"];
+
+    /// <summary>The name of a node's own state in the optimizer file (a replicated weight's is its owner's).</summary>
+    private static string NodeStateName(string what, int node, string key) => $"{what}@{node}:{key}";
+
+    /// <summary>The optimizer file's entries: whole moments as one node's file has them (<c>m:</c>, <c>v:</c>), and
+    /// packed state per node (<see cref="StatePerNode"/>) as raw bytes.</summary>
+    internal List<TensorFileWriter.Entry> StateEntries()
+    {
+        var whole = Keys.Where(k => _holders[k][0].Param.Trainable && !StatePerNode(k)).ToList();
+        var entries = new List<TensorFileWriter.Entry>();
+        foreach (var what in new[] { "m", "v" })
+        {
+            entries.AddRange(whole.Select(k =>
+            {
+                var (rows, cols) = WholeShape(k);
+                return new TensorFileWriter.Entry(what + ":" + k, new long[] { rows, cols }, () => Assemble(k, what));
+            }));
+        }
+        foreach (var key in Keys.Where(k => _holders[k][0].Param.Trainable && StatePerNode(k)))
+        {
+            var holders = Replicated.ContainsKey(key) ? _holders[key].Take(1) : _holders[key];
+            foreach (var what in StateKinds(key))
+            {
+                foreach (var (node, p) in holders)
+                {
+                    long floats = p.LengthOf(what, StateFormat, ResidualKind);
+                    entries.Add(TensorFileWriter.Entry.U8(NodeStateName(what, node, key), floats * 4,
+                        () => System.Runtime.InteropServices.MemoryMarshal.AsBytes(Read(node, key, what).AsSpan()).ToArray()));
+                }
+            }
+        }
+        return entries;
+    }
+
+    /// <summary>Gives every node its part of each trained weight (and both moments) from a checkpoint; state saved
+    /// node by node (<see cref="StateEntries"/>) comes from <paramref name="nodeState"/>.</summary>
+    internal void Restore(Func<string, float[]> weights, Func<string, float[]>? moments, Func<string, byte[]>? nodeState = null) => Guard(() =>
     {
         foreach (var key in Keys.Where(k => _holders[k][0].Param.Trainable))
         {
             var (_, cols) = WholeShape(key);
             var w = weights(key);
-            var m = moments?.Invoke("m:" + key);
-            var v = moments?.Invoke("v:" + key);
+            bool perNode = StatePerNode(key);
+            var m = perNode ? null : moments?.Invoke("m:" + key);
+            var v = perNode ? null : moments?.Invoke("v:" + key);
             foreach (var (node, p) in _holders[key])
             {
                 Write(node, key, "master", Cut(w, cols, p));
@@ -67,6 +113,15 @@ public sealed partial class TrainCluster
                 {
                     Write(node, key, "m", Cut(m, cols, p));
                     Write(node, key, "v", Cut(v!, cols, p));
+                }
+                if (perNode && nodeState is not null)
+                {
+                    int from = Replicated.ContainsKey(key) ? _holders[key][0].Node : node;
+                    foreach (var what in StateKinds(key))
+                    {
+                        var bytes = nodeState(NodeStateName(what, from, key));
+                        Write(node, key, what, System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(bytes).ToArray());
+                    }
                 }
             }
         }

@@ -45,6 +45,9 @@ internal static partial class Program
         if (gpu is not null)
         {
             gpu.Tf32 = HasOption(args, "--tf32");
+            // --gpu-memory (read for every command in Main): GiB of device memory training may hold, tensors and the
+            // blocks kept for reuse.
+            gpu.CapBytes = Amql.Inference.ComputeBudget.GpuMemoryBytes is > 0 and var cap ? cap : null;
             return gpu;
         }
         if (device is "cuda" or "gpu")
@@ -298,9 +301,9 @@ internal static partial class Program
         {
             throw new CliException("--rowan-trust and --rowan-unit-gain are for --optimizer rowan");
         }
+        Nvfp4OptionsFrom(args, o, saved);
         if (saved is null)
         {
-            o.Nvfp4Aware = !HasOption(args, "--no-nvfp4-aware");
             o.Batch = I("--batch", o.Batch);
             o.Accumulate = I("--accumulate", o.Accumulate);
             o.SeqLen = I("--seq-len", o.SeqLen);
@@ -462,6 +465,12 @@ internal static partial class Program
         bool onPolicy = o.Teacher is not null;
         // --stream (Program.TrainStream.cs): weights, gradients and optimiser state in tiers, read in as the walk needs them.
         bool streamed = StreamRequested(args);
+        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && (streamed || DataParallelRequested(args)))
+        {
+            // Each feature's seam stays; joining them is later work.
+            throw new CliException($"{(o.Nvfp4Native ? "--nvfp4 native" : "--optimizer-state " + StateName(o.OptimizerState))} " +
+                                   $"does not run with {(streamed ? "--stream" : "--dp")} yet");
+        }
         if (streamed)
         {
             StreamRefusals(args, o);
@@ -590,8 +599,11 @@ internal static partial class Program
         // On-policy, a sequence is a prompt and the student's continuation, up to the whole sequence length.
         int maxSeq = onPolicy || classify is not null ? o.SeqLen : Math.Min(o.SeqLen, train.Max(s => s.Tokens.Length));
         // Across nodes (--tp / --tp-local, Program.TrainParallel.cs): node 0's shard is the model.
-        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware);
-        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, streamed)
+        var nativeSettings = o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null;
+        using var nodes = FormTrainNodes(args, containerDir, backend, selection, maxSeq, o.Batch * maxSeq, out _, resume ? latest : null, o.Nvfp4Aware,
+            nativeSettings, o.OptimizerState);
+        using var localModel = nodes is not null ? null : new TrainableModel(plan, store, backend, selection, maxSeq, startPatch, o.Nvfp4Aware, nativeSettings,
+            streamed)
         {
             RecomputeLayers = o.Recompute,
         };
@@ -604,7 +616,15 @@ internal static partial class Program
                 return 0;
             }
         }
-        if (localModel?.Parameters.Nvfp4.ToList() is { Count: > 0 } fp4)
+        if (localModel?.Parameters.Native.ToList() is { Count: > 0 } held)
+        {
+            var trainedHeld = held.Where(p => p.Trainable).ToList();
+            Console.WriteLine($"nvfp4:     native: {held.Count} weights ({held.Sum(p => p.Native!.Elements):N0} values) held as their FP4 codes, " +
+                              $"{trainedHeld.Count} trained ({trainedHeld.Sum(p => p.Native!.Units.Count)} units); rounding " +
+                              $"{o.Nvfp4Rounding.ToString().ToLowerInvariant()}, residual {o.Nvfp4Residual.ToString().ToLowerInvariant()}, " +
+                              $"moments {StateName(o.OptimizerState)}; {held.Sum(p => p.Native!.DeviceBytes) / 1e9:F2} GB on the device");
+        }
+        else if (localModel?.Parameters.Nvfp4.ToList() is { Count: > 0 } fp4)
         {
             Console.WriteLine($"nvfp4:     {fp4.Count} weights ({fp4.Sum(p => p.Elements):N0} values) trained against their FP4 codes; " +
                               "the weights written back are the codes trained");
@@ -694,6 +714,10 @@ internal static partial class Program
                         Console.WriteLine($"optimiser: rowan on {node["matrices"]} matrix weights, AdamW on {node["adamw"]} others; " +
                                           $"trust {(double)node["trust"]!:G3}, look-ahead {(node["unitGain"]?.GetValue<bool>() == true ? "unit-gain" : "standard")}, " +
                                           $"betas {o.Beta1:G3}/{o.Beta2:G3}, {(long)node["stateBytes"]! / (1024.0 * 1024):F1} MiB of optimiser state");
+                    }
+                    else if (node["optimizer"]?.GetValue<string>() == "adamw")
+                    {
+                        Console.WriteLine($"optimiser: adamw, moments {node["state"]}");
                     }
                     else
                     {
@@ -1107,5 +1131,75 @@ internal static partial class Program
         int best = 0;
         for (int i = 1; i < v.Length; i++) if (Math.Abs(v[i]) > Math.Abs(v[best])) best = i;
         return best;
+    }
+
+    private static string StateName(StateFormat f) => f switch
+    {
+        StateFormat.Bf16 => "bf16",
+        StateFormat.Blockwise8 => "8bit",
+        _ => "f32",
+    };
+
+    /// <summary>
+    /// <c>--nvfp4 aware|native|off</c> (default aware; <c>--no-nvfp4-aware</c> is off, <c>--nvfp4-native</c> is native),
+    /// <c>--nvfp4-residual none|e4m3|bf16</c>, <c>--nvfp4-round stochastic|nearest</c> and <c>--optimizer-state
+    /// f32|bf16|8bit</c>: all fixed when a run starts (a resume keeps them and refuses another value).
+    /// </summary>
+    private static void Nvfp4OptionsFrom(string[] args, TrainOptions o, TrainOptions? saved)
+    {
+        string? mode = OptionValue(args, "--nvfp4");
+        if (HasOption(args, "--nvfp4-native")) mode = mode is null or "native" ? "native" : throw new CliException("--nvfp4-native and --nvfp4 " + mode);
+        if (HasOption(args, "--no-nvfp4-aware")) mode = mode is null or "off" ? "off" : throw new CliException("--no-nvfp4-aware and --nvfp4 " + mode);
+        bool? native = mode?.ToLowerInvariant() switch
+        {
+            null => null,
+            "native" => true,
+            "aware" or "off" => false,
+            _ => throw new CliException($"--nvfp4 {mode}: aware, native or off"),
+        };
+        var residual = OptionValue(args, "--nvfp4-residual")?.ToLowerInvariant() switch
+        {
+            null => (Nvfp4Residual?)null,
+            "none" => Nvfp4Residual.None,
+            "e4m3" => Nvfp4Residual.E4M3,
+            "bf16" => Nvfp4Residual.Bf16,
+            var r => throw new CliException($"--nvfp4-residual {r}: none, e4m3 or bf16"),
+        };
+        var rounding = OptionValue(args, "--nvfp4-round")?.ToLowerInvariant() switch
+        {
+            null => (Nvfp4Rounding?)null,
+            "stochastic" => Nvfp4Rounding.Stochastic,
+            "nearest" => Nvfp4Rounding.Nearest,
+            var r => throw new CliException($"--nvfp4-round {r}: stochastic or nearest"),
+        };
+        var state = OptionValue(args, "--optimizer-state")?.ToLowerInvariant() switch
+        {
+            null => (StateFormat?)null,
+            "f32" => StateFormat.F32,
+            "bf16" => StateFormat.Bf16,
+            "8bit" => StateFormat.Blockwise8,
+            var r => throw new CliException($"--optimizer-state {r}: f32, bf16 or 8bit"),
+        };
+        if (saved is null)
+        {
+            o.Nvfp4Native = native == true;
+            o.Nvfp4Aware = mode is null || mode == "aware";
+            o.Nvfp4Residual = residual ?? Nvfp4Residual.None;
+            o.Nvfp4Rounding = rounding ?? Nvfp4Rounding.Stochastic;
+            o.OptimizerState = state ?? StateFormat.F32;
+            if (!o.Nvfp4Native && (residual is not null || rounding is not null))
+            {
+                throw new CliException("--nvfp4-residual and --nvfp4-round are for --nvfp4 native");
+            }
+            return;
+        }
+        bool changed = (native is { } n && (n != saved.Nvfp4Native || (!n && (mode == "aware") != saved.Nvfp4Aware))) ||
+                       (residual is { } r2 && r2 != saved.Nvfp4Residual) || (rounding is { } r3 && r3 != saved.Nvfp4Rounding) ||
+                       (state is { } s2 && s2 != saved.OptimizerState);
+        if (changed)
+        {
+            throw new CliException("--nvfp4, --nvfp4-residual, --nvfp4-round and --optimizer-state cannot change on a resumed run: they " +
+                                   "change what the saved weights and optimiser state mean. Start a new run instead.");
+        }
     }
 }

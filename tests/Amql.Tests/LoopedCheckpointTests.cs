@@ -34,8 +34,10 @@ public sealed class LoopedCheckpointTests
     private static string FormOf(int layer) => (layer % 3) switch { 0 => "plain", 1 => "NVFP4", _ => "MXFP8" };
 
     /// <summary>Writes the quantised checkpoint and its decoded twin.</summary>
-    internal static void WriteCheckpoints(string quantised, string decoded)
+    internal static void WriteCheckpoints(string quantised, string decoded, bool nvfp4Only = false)
     {
+        // nvfp4Only: every quantised layer NVFP4 (the plain layers stay plain), for what takes NVFP4 stacks alone.
+        string FormOf(int layer) => nvfp4Only && LoopedCheckpointTests.FormOf(layer) != "plain" ? "NVFP4" : LoopedCheckpointTests.FormOf(layer);
         Directory.CreateDirectory(quantised);
         Directory.CreateDirectory(decoded);
         File.Copy(Path.Combine(Tiny, "config.json"), Path.Combine(quantised, "config.json"));

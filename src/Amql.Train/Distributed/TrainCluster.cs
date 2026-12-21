@@ -38,6 +38,13 @@ public sealed class TrainClusterOptions
 
     /// <summary>NVFP4 weights train against their own codes on every node (TrainOptions.Nvfp4Aware).</summary>
     public bool Nvfp4Aware { get; init; }
+
+    /// <summary>NVFP4 weights held and trained as their codes on every node (TrainOptions.Nvfp4Native), with these
+    /// settings; null when not native.</summary>
+    public Nvfp4NativeSettings? Nvfp4Native { get; init; }
+
+    /// <summary>AdamW's moments on every node (TrainOptions.OptimizerState).</summary>
+    public StateFormat OptimizerState { get; init; }
 }
 
 /// <summary>
@@ -104,6 +111,12 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
 
     /// <summary>For status lines: each worker's address, host name and link.</summary>
     public IReadOnlyList<string> Describe() => _peers.Select(p => $"node {p.Node} {p.Link.Address} ({p.Link.Name}, {p.Link.Description})").ToList();
+
+    /// <summary>AdamW's moments on every node (<see cref="TrainClusterOptions.OptimizerState"/>).</summary>
+    public StateFormat StateFormat { get; private init; }
+
+    /// <summary>What native NVFP4 weights keep of their rounding error (None when not native).</summary>
+    public Nvfp4Residual ResidualKind { get; private init; }
 
     /// <summary>Weights held whole by more than one node, and the node that owns each.</summary>
     public IReadOnlyDictionary<string, int> Replicated { get; private set; } = new Dictionary<string, int>();
@@ -173,6 +186,10 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
                 FreezePatterns = selection.Exclude.Select(r => r.ToString()).ToList(),
                 MaxSeq = maxSeq,
                 Nvfp4Aware = options.Nvfp4Aware,
+                Nvfp4Native = options.Nvfp4Native is not null,
+                Nvfp4Residual = options.Nvfp4Native?.Residual ?? Nvfp4Residual.None,
+                Nvfp4Rounding = options.Nvfp4Native?.Rounding ?? Nvfp4Rounding.Stochastic,
+                OptimizerState = options.OptimizerState,
             });
             long messageBytes = Math.Max(16L << 20, TpTrainChannel.MessageBytes(4096, 2L * options.MaxRows * full.HiddenSize));
             var id = Guid.NewGuid();
@@ -187,8 +204,12 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
                 channels.AddRange(joins.Where(j => j.IsCompletedSuccessfully).Select(j => j.Result));
             }
             var peerList = links.Select((l, i) => new Peer { Node = l.Node, Link = l, Channel = joins[i].Result }).ToArray();
-            cluster = new TrainCluster(container, store, full, plan, peerList);
-            cluster.Model = TrainableModel.ForNode(full, plan, 0, store, backend, selection, maxSeq, cluster, options.Nvfp4Aware);
+            cluster = new TrainCluster(container, store, full, plan, peerList)
+            {
+                StateFormat = options.OptimizerState,
+                ResidualKind = options.Nvfp4Native?.Residual ?? Nvfp4Residual.None,
+            };
+            cluster.Model = TrainableModel.ForNode(full, plan, 0, store, backend, selection, maxSeq, cluster, options.Nvfp4Aware, options.Nvfp4Native);
             cluster.Model.Shard.Cluster = cluster;
             cluster.Catalog();
             return cluster;
@@ -716,11 +737,11 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     {
         if (node == 0)
         {
-            return ShardWorker.TensorOf(Model, key, what).ToArray();
+            return ShardWorker.ReadValues(Model, key, what);
         }
         var peer = PeerOf(node);
         var p = peer.Params.Find(x => x.Key == key) ?? throw new ArgumentException($"node {node} holds no '{key}'");
-        long length = (long)p.Rows * p.Cols;
+        long length = p.LengthOf(what, StateFormat, ResidualKind);
         var result = new float[length];
         int chunk = Chunk(peer);
         for (long at = 0; at < length; at += chunk)
@@ -743,23 +764,14 @@ public sealed partial class TrainCluster : IShardExchange, IDisposable
     {
         if (node == 0)
         {
-            var t = ShardWorker.TensorOf(Model, key, what);
-            if (values.LongLength != t.Length)
-            {
-                throw new ArgumentException($"{values.Length} values for '{key}' of {t.Length}");
-            }
-            Model.Backend.Upload(t, values);
-            if (what == "master")
-            {
-                Model.Parameters.Find(key)!.Round(Model.Backend);
-            }
+            ShardWorker.WriteValues(Model, key, what, values);
             return;
         }
         var peer = PeerOf(node);
         var p = peer.Params.Find(x => x.Key == key) ?? throw new ArgumentException($"node {node} holds no '{key}'");
-        if (values.LongLength != (long)p.Rows * p.Cols)
+        if (values.LongLength != p.LengthOf(what, StateFormat, ResidualKind))
         {
-            throw new ArgumentException($"{values.Length} values for '{key}' of {(long)p.Rows * p.Cols} on node {node}");
+            throw new ArgumentException($"{values.Length} values for '{key}' {what} of {p.LengthOf(what, StateFormat, ResidualKind)} on node {node}");
         }
         int chunk = Chunk(peer);
         for (long at = 0; at < values.LongLength; at += chunk)

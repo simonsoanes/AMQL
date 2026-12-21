@@ -54,8 +54,23 @@ public sealed class Parameter : IDisposable
     /// <summary>The container's tensor scale (<c>_scale_2</c>; with <see cref="Master"/>).</summary>
     public float Fp4Global { get; init; } = 1f;
 
+    /// <summary>Native NVFP4 training: the weight held as its codes, in units (whole, or one expert of a stack), with
+    /// their residuals, moments and gradients; <see cref="Value"/> then has no storage and <see cref="Grad"/>,
+    /// <see cref="M"/> and <see cref="V"/> are null. Null for every other weight.</summary>
+    public Nvfp4Native? Native { get; init; }
+
+    /// <summary>How <see cref="M"/> and <see cref="V"/> are held (packed unless f32; <see cref="ParameterSet.AllocateMoments"/>).</summary>
+    public StateFormat MomentFormat { get; set; }
+
+    /// <summary>A table read by rows (an embedding, a hashed n-gram table) or the output head: keeps f32 moments under a
+    /// compact <c>--optimizer-state</c>, as bitsandbytes' StableEmbedding keeps 32-bit state. Its rows see sparse,
+    /// widely ranging gradients (none at all for a token not in the batch), the case blockwise state handles worst.
+    /// Marked by the model (<see cref="ParameterSet.KeepFullMoments"/>).</summary>
+    public bool FullMoments { get; set; }
+
     /// <summary>What the optimiser updates: the master when there is one, else the weight itself.</summary>
-    public Tensor Updated => Master ?? Var.Value;
+    public Tensor Updated => Native is null ? Master ?? Var.Value
+        : throw new InvalidOperationException($"'{Key}' is held as NVFP4 codes: it has no f32 copy to update");
 
     /// <summary>Sets <see cref="Value"/> from <see cref="Master"/> (clamping the master to its blocks' range).</summary>
     public void Round(IBackend backend)
@@ -72,6 +87,7 @@ public sealed class Parameter : IDisposable
 
     public void Dispose()
     {
+        Native?.Dispose();
         Master?.Dispose();
         Fp4Scales?.Dispose();
         Var.Value.Dispose();
@@ -112,23 +128,29 @@ public sealed partial class ParameterSet : IDisposable
     private readonly WeightPatch? _startPatch;
     private readonly IReadOnlyDictionary<OperandRef, TensorSlice>? _slices;
 
-    public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, WeightPatch? startPatch, bool nvfp4Aware = false)
+    public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, WeightPatch? startPatch, bool nvfp4Aware = false,
+        Nvfp4NativeSettings? native = null)
     {
         _store = store;
         _backend = backend;
         _selection = selection;
         _startPatch = startPatch;
-        _nvfp4Aware = nvfp4Aware;
+        _nvfp4Aware = nvfp4Aware && native is null;
+        _native = native;
     }
 
     private readonly bool _nvfp4Aware;
+    private readonly Nvfp4NativeSettings? _native;
+
+    /// <summary>Native NVFP4 training's settings; null when NVFP4 weights are widened (with or without awareness).</summary>
+    public Nvfp4NativeSettings? NativeSettings => _native;
 
     /// <summary>A tensor-parallel node's weights: each operand in <paramref name="slices"/> is
     /// loaded as that slice of the stored tensor only (rows, columns, or elements of a
     /// vector), every other operand whole.</summary>
     public ParameterSet(OperandStore store, IBackend backend, TrainSelection selection, IReadOnlyDictionary<OperandRef, TensorSlice> slices,
-        bool nvfp4Aware = false)
-        : this(store, backend, selection, startPatch: null, nvfp4Aware)
+        bool nvfp4Aware = false, Nvfp4NativeSettings? native = null)
+        : this(store, backend, selection, startPatch: null, nvfp4Aware, native)
     {
         _slices = slices;
     }
@@ -161,6 +183,10 @@ public sealed partial class ParameterSet : IDisposable
         if (_slices is not null && _slices.TryGetValue(operand, out var slice))
         {
             return LoadSlice(operand, key, slice, rows, cols);
+        }
+        if (NativeLayout(operand, key, rows, (long)rows * cols) is { } layout)
+        {
+            return LoadNative(operand, key, layout, rows, cols, slice: null);
         }
         if (Deferred)
         {
@@ -230,6 +256,10 @@ public sealed partial class ParameterSet : IDisposable
     private Var LoadSlice(OperandRef operand, string key, TensorSlice slice, int rows, int cols)
     {
         var shape = _store.ShapeOf(operand.ObjectId, operand.TensorName);
+        if (shape.Length == 2 && NativeLayout(operand, key, (int)shape[0], shape[0] * shape[1]) is { } layout)
+        {
+            return LoadNative(operand, key, layout, rows, cols, slice);
+        }
         float[] values;
         if (shape.Length == 1)
         {
@@ -353,23 +383,248 @@ public sealed partial class ParameterSet : IDisposable
 
     private const int Nvfp4Block = 16;
 
-    private static Var ViewOf(Parameter p, int rows, int cols)
+    /// <summary>The layout of a weight that native NVFP4 training holds as codes: stored NVFP4 (not MXFP4) of
+    /// <paramref name="elements"/> values. Null when the run is not native or the weight is another form.</summary>
+    private RawFp4Layout? NativeLayout(OperandRef operand, string key, int rows, long elements) =>
+        _native is not null && rows > 1 && !_widened.Contains(key) &&
+        _store.RawFp4LayoutOf(operand.ObjectId, operand.TensorName, SegmentRead.Once) is { Mxfp4: false } layout &&
+        (long)layout.Rows * layout.Cols == elements ? layout : null;
+
+    private readonly HashSet<string> _widened = new();
+
+    /// <summary>
+    /// The weight as <see cref="Get"/> gives it, but never held as NVFP4 codes: for a weight read whole by something other
+    /// than a projection (an embedding gathered by rows, the head's chunked product, a convolution kernel, a per-channel
+    /// scale), which reads <see cref="Var.Value"/> itself. Under <c>--nvfp4 native</c> such a weight is widened (and
+    /// trained, if it is, in f32). A vector (one row) is never held as codes either. The first read decides: a weight
+    /// already held as codes is refused here by name.
+    /// </summary>
+    public Var GetWidened(OperandRef operand, int rows, int cols)
     {
+        string key = operand.ObjectId + "/" + operand.TensorName;
+        if (_byKey.TryGetValue(key, out var held) && held.Native is not null)
+        {
+            throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native) but is also read whole, not by a " +
+                                            "projection: only Linear, LinearSlice and MatMul decode codes");
+        }
+        _widened.Add(key);
+        return Get(operand, rows, cols);
+    }
+
+    /// <summary>
+    /// A weight stored as NVFP4, held as its codes (one unit), trained or frozen: never widened. A slice (tensor
+    /// parallelism) takes its rows of codes and scales, or for a slice of columns each row's bytes within it (which must
+    /// start and end on a block of 16).
+    /// </summary>
+    private Var LoadNative(OperandRef operand, string key, RawFp4Layout layout, int rows, int cols, TensorSlice? slice)
+    {
+        if (_startPatch is not null && _startPatch.TryGet(operand.ObjectId, operand.TensorName, out _))
+        {
+            throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native); a starting patch on it is not " +
+                                            "taken: bake the patch into the container first");
+        }
+        var raw = _store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
+        byte[] codes = raw.Elements, scales = raw.Scales;
+        int heldRows = layout.Rows, heldCols = layout.Cols;
+        if (slice is { } s)
+        {
+            int blocks = layout.Cols / Nvfp4Block;
+            if (!s.Columns)
+            {
+                codes = raw.Elements.AsSpan((int)((long)s.Start * layout.Cols / 2), (int)((long)s.Count * layout.Cols / 2)).ToArray();
+                scales = raw.Scales.AsSpan(s.Start * blocks, s.Count * blocks).ToArray();
+                heldRows = s.Count;
+            }
+            else
+            {
+                if (s.Start % Nvfp4Block != 0 || s.Count % Nvfp4Block != 0)
+                {
+                    throw new UnsupportedOperatorException(
+                        $"'{key}': native NVFP4 training needs a slice of columns on its blocks of {Nvfp4Block}, not {s}");
+                }
+                codes = new byte[(long)layout.Rows * s.Count / 2];
+                scales = new byte[(long)layout.Rows * s.Count / Nvfp4Block];
+                for (int r = 0; r < layout.Rows; r++)
+                {
+                    Array.Copy(raw.Elements, (long)r * layout.Cols / 2 + s.Start / 2, codes, (long)r * s.Count / 2, s.Count / 2);
+                    Array.Copy(raw.Scales, (long)r * blocks + s.Start / Nvfp4Block, scales, (long)r * (s.Count / Nvfp4Block), s.Count / Nvfp4Block);
+                }
+                heldCols = s.Count;
+            }
+        }
+        if ((long)heldRows * heldCols != (long)rows * cols)
+        {
+            throw new UnsupportedOperatorException($"'{key}' holds {heldRows}x{heldCols} NVFP4 values, read as {rows}x{cols}");
+        }
+        bool trainable = _selection.Trains(key);
+        var unit = NewUnit(0, rows, cols, codes, scales, raw.Global, trainable);
+        var native = new Nvfp4Native
+        {
+            Key = key, Rows = rows, Cols = cols, Units = [unit],
+            Salt = slice is { } cut ? Nvfp4Codec.Mix(((ulong)(uint)cut.Start << 1 | (cut.Columns ? 1UL : 0UL)) + 0x51CE51CE) : 0,
+        };
+        var parameter = new Parameter
+        {
+            Ref = operand,
+            Shape = _store.ShapeOf(operand.ObjectId, operand.TensorName),
+            Var = Var.OfNative(_backend, native, rows, cols, trainable),
+            Trainable = trainable,
+            Slice = slice,
+            Native = native,
+        };
+        _byKey[key] = parameter;
+        return parameter.Var;
+    }
+
+    private Nvfp4Unit NewUnit(int firstRow, int rows, int cols, ReadOnlySpan<byte> codes, ReadOnlySpan<byte> scales, float global, bool trainable)
+    {
+        long elements = (long)rows * cols;
+        var residual = trainable && _native!.Residual != Nvfp4Residual.None
+            ? PackedBytes.Zeros(_backend, Nvfp4Unit.ResidualBytes(_native.Residual, elements)) : null;
+        return new Nvfp4Unit
+        {
+            FirstRow = firstRow, Rows = rows, Cols = cols, Global = global, Residual = residual,
+            Codes = PackedBytes.Upload(_backend, codes), Scales = PackedBytes.Upload(_backend, scales),
+        };
+    }
+
+    /// <summary>
+    /// A stack of experts (one tensor a projection, [experts, rows, cols]) as a <c>experts·rows</c> × cols weight. Native
+    /// NVFP4 training holds a stack stored as NVFP4 (FP4 elements, an E4M3 scale per 16 and a global per expert of
+    /// amax / denominator, as <see cref="PackedExpertStack"/> reads it) as its codes, one unit an expert, each with its
+    /// own residual, moments and gradient, so an expert no token chose takes no step and holds no gradient or moments.
+    /// Any other stack, or a run that is not native, is read as <see cref="Get"/> reads it.
+    /// </summary>
+    public Var GetPacked(PackedOperand packed, int experts, int rows, int cols)
+    {
+        var e = packed.Elements;
+        string key = e.ObjectId + "/" + e.TensorName;
+        if (_byKey.TryGetValue(key, out var existing))
+        {
+            if (existing.Native is null)
+            {
+                // Widened: as any weight, so a streamed run makes it resident before it is read (Parameters.Stream.cs).
+                return Get(e, experts * rows, cols);
+            }
+            Use?.Invoke(existing);
+            return existing.Var;
+        }
+        if (_native is null || _store.DtypeOf(e.ObjectId, e.TensorName) != Amql.Safetensors.Dtype.FP4)
+        {
+            return Get(e, experts * rows, cols);
+        }
+        if (_slices is not null && _slices.ContainsKey(e))
+        {
+            throw new NotSupportedException($"'{key}': native NVFP4 training does not slice a packed expert stack across nodes");
+        }
+        var scale = _store.Resolve(packed.Scale ?? throw new UnsupportedOperatorException($"'{key}' is FP4 without its block scales"), SegmentRead.Once);
+        var amaxRead = _store.Resolve(packed.Amax ?? throw new UnsupportedOperatorException($"'{key}' is FP4 without its amax"), SegmentRead.Once);
+        var amax = Amql.Safetensors.BitPattern.WidenToF32(amaxRead.Dtype, amaxRead.Payload);
+        var den = _store.Resolve(packed.Denominator ?? throw new UnsupportedOperatorException($"'{key}' is FP4 without its denominator"), SegmentRead.Once);
+        var denominator = Amql.Safetensors.BitPattern.WidenToF32(den.Dtype, den.Payload);
+        var elements = _store.Resolve(e, SegmentRead.Once).Payload;
+        long per = (long)rows * cols;
+        if (cols % Nvfp4Block != 0 || elements.LongLength != experts * per / 2 || scale.Payload.LongLength != experts * per / Nvfp4Block ||
+            amax.Length != experts || denominator.Length != 1)
+        {
+            throw new UnsupportedOperatorException($"'{key}': an NVFP4 stack of [{experts}, {rows}, {cols}] does not fit its {elements.LongLength} " +
+                                                   $"element bytes, {scale.Payload.LongLength} scales, {amax.Length} amax and {denominator.Length} denominators");
+        }
+        if (_startPatch is not null && _startPatch.TryGet(e.ObjectId, e.TensorName, out _))
+        {
+            throw new NotSupportedException($"'{key}' is held as NVFP4 codes (--nvfp4 native); a starting patch on it is not taken");
+        }
+        bool trainable = _selection.Trains(key);
+        var units = new Nvfp4Unit[experts];
+        for (int x = 0; x < experts; x++)
+        {
+            units[x] = NewUnit(x * rows, rows, cols, elements.AsSpan((int)(x * per / 2), (int)(per / 2)),
+                scale.Payload.AsSpan((int)(x * per / Nvfp4Block), (int)(per / Nvfp4Block)), amax[x] / denominator[0], trainable);
+        }
+        var native = new Nvfp4Native { Key = key, Rows = experts * rows, Cols = cols, Units = units };
+        var parameter = new Parameter
+        {
+            Ref = e,
+            Shape = _store.ShapeOf(e.ObjectId, e.TensorName),
+            Var = Var.OfNative(_backend, native, experts * rows, cols, trainable),
+            Trainable = trainable,
+            Native = native,
+        };
+        _byKey[key] = parameter;
+        return parameter.Var;
+    }
+
+    private Var ViewOf(Parameter p, int rows, int cols)
+    {
+        if (p.Native is { } native)
+        {
+            // Decoded by element, so any shape of the same order reads it; rows must still fall within one unit.
+            if (native.Units.Count != 1)
+            {
+                throw new UnsupportedOperatorException($"'{p.Key}' is held as {native.Units.Count} NVFP4 units and read as {rows}x{cols}");
+            }
+            return Var.OfNative(_backend, native, rows, cols, p.Trainable);
+        }
         // The same weight read in another shape (a conv kernel as [channels, taps]).
         var view = p.Value.View(rows, cols);
         return p.Trainable ? new Var(view, true, p.Grad!.View(rows, cols)) : Var.Constant(view);
     }
 
-    /// <summary>Allocates the optimiser moments (zeros) for every trained weight.</summary>
+    /// <summary>Allocates the optimiser moments (zeros) for every trained weight. A weight held natively as NVFP4
+    /// keeps its moments in its units, made at their first step.</summary>
     public void AllocateMoments()
     {
-        foreach (var p in Trainable)
+        foreach (var p in Trainable.Where(p => p.Native is null))
         {
             // Streamed: storage-less shells, zeros until the stream first steps them (Parameters.Stream.cs).
             p.M ??= Deferred ? Shell(p.Value.Rows, p.Value.Cols) : _backend.Zeros(p.Value.Rows, p.Value.Cols);
             p.V ??= Deferred ? Shell(p.Value.Rows, p.Value.Cols) : _backend.Zeros(p.Value.Rows, p.Value.Cols);
         }
     }
+
+    /// <summary>
+    /// Allocates the moments in <paramref name="format"/> (<c>--optimizer-state</c>): every trained weight's, packed,
+    /// except a weight of fewer than <see cref="CompactMinimum"/> elements, which keeps f32 (as bitsandbytes keeps
+    /// small tensors at 32 bits). F32 is <see cref="AllocateMoments()"/>.
+    /// </summary>
+    public void AllocateMoments(StateFormat format)
+    {
+        if (format == StateFormat.F32)
+        {
+            AllocateMoments();
+            return;
+        }
+        foreach (var p in Trainable.Where(p => p.Native is not null))
+        {
+            p.MomentFormat = format;   // its units make theirs at their first step
+        }
+        foreach (var p in Trainable.Where(p => p.Native is null))
+        {
+            if (p.Elements < CompactMinimum || p.FullMoments)
+            {
+                p.M ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
+                p.V ??= _backend.Zeros(p.Value.Rows, p.Value.Cols);
+                continue;
+            }
+            p.MomentFormat = format;
+            int packed = checked((int)Nvfp4Codec.PackedFloats(format, p.Elements));
+            p.M ??= _backend.Zeros(1, packed);
+            p.V ??= _backend.Zeros(1, packed);
+        }
+    }
+
+    /// <summary>Marks <paramref name="operand"/>'s weight (once made) to keep f32 moments under a compact state format
+    /// (<see cref="Parameter.FullMoments"/>). Native NVFP4 units always take the run's format.</summary>
+    public void KeepFullMoments(OperandRef operand)
+    {
+        if (_byKey.TryGetValue(operand.ObjectId + "/" + operand.TensorName, out var p) && p.Native is null)
+        {
+            p.FullMoments = true;
+        }
+    }
+
+    /// <summary>A weight below this many elements keeps f32 moments under a compact <see cref="StateFormat"/>.</summary>
+    public const int CompactMinimum = 4096;
 
     public void ZeroGrads()
     {
@@ -381,9 +636,23 @@ public sealed partial class ParameterSet : IDisposable
         }
         foreach (var p in Trainable)
         {
+            if (p.Native is { } native)
+            {
+                // A unit's gradient exists only once a backward reached it in the step.
+                native.ReleaseGrads();
+                continue;
+            }
             _backend.Fill(p.Grad!, 0f);
         }
     }
+
+    /// <summary>Every gradient of the step: each trained weight's, and each unit's of a native NVFP4 weight that a
+    /// backward reached.</summary>
+    public IEnumerable<Tensor> Gradients => Trainable.SelectMany(p =>
+        p.Native is { } native ? native.Units.Where(u => u.Grad is not null).Select(u => u.Grad!) : [p.Grad!]);
+
+    /// <summary>Weights held natively as NVFP4 codes (trained or frozen).</summary>
+    public IEnumerable<Parameter> Native => All.Where(p => p.Native is not null);
 
     /// <summary>Weights trained against their NVFP4 codes (see <see cref="Parameter.Master"/>).</summary>
     public IEnumerable<Parameter> Nvfp4 => Trainable.Where(p => p.Master is not null);

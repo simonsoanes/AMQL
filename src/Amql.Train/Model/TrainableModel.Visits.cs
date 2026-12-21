@@ -15,7 +15,7 @@ namespace Amql.Train;
 public sealed partial class TrainableModel
 {
     /// <summary>Why the visit path cannot train this plan, or null.</summary>
-    private static string? VisitRefusal(ComponentOpPlan plan)
+    private static string? VisitRefusal(ComponentOpPlan plan, Amql.Vindex3.OperandStore? store = null, bool nvfp4Native = false)
     {
         if (GenericRuntime.RowPathRefusal(plan) is { } refusal)
         {
@@ -33,7 +33,7 @@ public sealed partial class TrainableModel
             {
                 return $"layer {l}: a residual convolution with dynamic taps on a sub-block's output";
             }
-            if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed) is { } why)
+            if (layer.Ffn?.Routed is { } routed && ExpertRefusal(routed, store, nvfp4Native) is { } why)
             {
                 return $"layer {l}: {why}";
             }
@@ -311,7 +311,7 @@ public sealed partial class TrainableModel
         }
         if (!op.Dynamic)
         {
-            var conv = Ops.CausalConv(tape, x, W(op.Weight!, c, kernel), null, batch, seq, kernel, silu: false);
+            var conv = Ops.CausalConv(tape, x, Wd(op.Weight!, c, kernel), null, batch, seq, kernel, silu: false);
             return Ops.Scale(tape, Ops.Add(tape, conv, x), (float)(1.0 / Math.Sqrt(kernel + 1)));
         }
         var input = tapInput ?? throw new InvalidOperationException("a dynamic residual conv needs the input its taps are projected from");
@@ -380,7 +380,7 @@ public sealed partial class TrainableModel
         }
         else
         {
-            W(op.Weight!, op.Channels, op.Kernel);
+            Wd(op.Weight!, op.Channels, op.Kernel);
         }
     }
 }

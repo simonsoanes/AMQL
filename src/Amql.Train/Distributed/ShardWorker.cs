@@ -76,13 +76,16 @@ internal sealed class ShardWorker : ITpTrainingMember
     private readonly int _node;
     private readonly Dictionary<(int Layer, bool Ffn), Open> _open = new();
     private readonly Action<string>? _log;
+    private readonly StateFormat _format;
+    private Tensor? _maps;
 
     /// <summary>A recorded operator awaiting its backward: its tape, inputs and output.</summary>
     private sealed record Open(Tape Tape, Var[] Inputs, Var Output);
 
     private ShardWorker(Vindex3Container container, OperandStore store, IBackend backend, TrainableModel model, int node, ShardPlan plan,
-        Action<string>? log)
+        Action<string>? log, StateFormat format = StateFormat.F32)
     {
+        _format = format;
         _container = container;
         _store = store;
         _b = backend;
@@ -118,11 +121,12 @@ internal sealed class ShardWorker : ITpTrainingMember
             {
                 throw new TpException($"node {join.Node} of a {plan.Nodes}-node plan");
             }
-            model = TrainableModel.ForNode(full, plan, join.Node, store, backend, selection, settings.MaxSeq, exchange: null, settings.Nvfp4Aware);
-            model.Parameters.AllocateMoments();
+            model = TrainableModel.ForNode(full, plan, join.Node, store, backend, selection, settings.MaxSeq, exchange: null, settings.Nvfp4Aware,
+                settings.Nvfp4Native ? new Nvfp4NativeSettings(settings.Nvfp4Residual, settings.Nvfp4Rounding) : null);
+            model.Parameters.AllocateMoments(settings.OptimizerState);
             join.Log?.Invoke($"tp: training shard of node {join.Node}: {model.Parameters.TrainableElements:N0} of " +
                              $"{model.Parameters.TotalElements:N0} weights trained, on {backend.Describe()}");
-            return new ShardWorker(container, store, backend, model, join.Node, plan, join.Log);
+            return new ShardWorker(container, store, backend, model, join.Node, plan, join.Log, settings.OptimizerState);
         }
         catch
         {
@@ -227,9 +231,9 @@ internal sealed class ShardWorker : ITpTrainingMember
                 // A replicated weight's gradient is zero here unless this node owns it
                 // (TrainCluster.ReduceReplicated), so each counts once across the nodes.
                 double sum = 0;
-                foreach (var p in _model.Parameters.Trainable)
+                foreach (var g in _model.Parameters.Gradients)
                 {
-                    sum += _b.SumSquares(p.Grad!);
+                    sum += _b.SumSquares(g);
                 }
                 return (ShardJson.Encode(new SumHeader { Bits = BitConverter.DoubleToInt64Bits(sum) }), []);
             }
@@ -241,27 +245,21 @@ internal sealed class ShardWorker : ITpTrainingMember
             case ShardOp.Get:
             {
                 var h = ShardJson.Decode<TensorHeader>(request.Header);
-                var t = TensorOf(_model, h.Key, h.What);
-                CheckRange(t, h);
-                var all = t.ToArray();
+                var all = ReadValues(_model, h.Key, h.What);
+                CheckRange(all.LongLength, h);
                 return ([], all.AsSpan((int)h.Offset, h.Count).ToArray());
             }
             case ShardOp.Set:
             {
                 var h = ShardJson.Decode<TensorHeader>(request.Header);
-                var t = TensorOf(_model, h.Key, h.What);
-                CheckRange(t, h);
+                var all = ReadValues(_model, h.Key, h.What);
+                CheckRange(all.LongLength, h);
                 if (request.Payload.Length != h.Count)
                 {
                     throw new InvalidDataException($"'{h.Key}' {h.What}: {request.Payload.Length} values for a range of {h.Count}");
                 }
-                var all = t.ToArray();
                 request.Payload.CopyTo(all, h.Offset);
-                _b.Upload(t, all);
-                if (h.What == "master")
-                {
-                    _model.Parameters.Find(h.Key)!.Round(_b);
-                }
+                WriteValues(_model, h.Key, h.What, all);
                 return ([], []);
             }
             case ShardOp.Release:
@@ -357,15 +355,38 @@ internal sealed class ShardWorker : ITpTrainingMember
         if (h.Clip)
         {
             float s = ApplyHeader.At(h.Scale);
-            foreach (var p in trainable)
+            foreach (var g in _model.Parameters.Gradients)
             {
-                _b.Axpby(0f, p.Grad!, s, p.Grad!);
+                _b.Axpby(0f, g, s, g);
             }
         }
         float lr = ApplyHeader.At(h.Lr), beta1 = ApplyHeader.At(h.Beta1), beta2 = ApplyHeader.At(h.Beta2);
         float eps = ApplyHeader.At(h.Eps), wd = ApplyHeader.At(h.WeightDecay), bias1 = ApplyHeader.At(h.Bias1), bias2 = ApplyHeader.At(h.Bias2);
+        if (_format != StateFormat.F32 && _maps is null)
+        {
+            _maps = _b.Alloc(1, 512);
+            _b.Upload(_maps, Nvfp4Codec.Maps());
+        }
+        using var stats = _model.Parameters.NativeSettings is not null ? _b.Zeros(1, 4) : null;
         foreach (var p in trainable)
         {
+            // As Trainer.Run steps each kind of weight on one node.
+            if (p.Native is { } native)
+            {
+                var hyper = new Nvfp4Step.Hyper(lr, beta1, beta2, eps, wd, bias1, bias2);
+                foreach (var unit in native.Units.Where(u => u.Grad is not null))
+                {
+                    Nvfp4Step.AdamW(_b, unit, native.Id, _model.Parameters.NativeSettings!, _format, _maps, hyper, h.Seed, h.Step, stats!);
+                    unit.ReleaseGrad();
+                }
+                continue;
+            }
+            if (p.MomentFormat != StateFormat.F32)
+            {
+                _b.AdamWCompact(p.Updated, p.Grad!, p.M!, p.V!, p.MomentFormat, _maps!, lr, beta1, beta2, eps, wd, bias1, bias2);
+                p.Round(_b);
+                continue;
+            }
             _b.AdamW(p.Updated, p.Grad!, p.M!, p.V!, lr, beta1, beta2, eps, wd, bias1, bias2);
             p.Round(_b);
         }
@@ -391,8 +412,41 @@ internal sealed class ShardWorker : ITpTrainingMember
         Columns = p.Slice?.Columns,
         Start = p.Slice?.Start ?? 0,
         Count = p.Slice?.Count ?? 0,
-        Nvfp4 = p.Master is not null,
+        Nvfp4 = p.Master is not null || p.Native is not null,
+        Native = p.Native is not null,
+        FullMoments = p.FullMoments,
     }).ToList();
+
+    /// <summary>A weight's <paramref name="what"/> on this node as floats (see <see cref="TensorOf"/>; a native NVFP4
+    /// weight's as <see cref="NativeWire"/> carries it).</summary>
+    internal static float[] ReadValues(TrainableModel model, string key, string what)
+    {
+        var p = model.Parameters.Find(key) ?? throw new InvalidDataException($"no weight '{key}' on this node");
+        return p.Native is not null ? NativeWire.Read(model.Backend, p, what, model.Parameters.NativeSettings!.Residual)
+            : TensorOf(model, key, what).ToArray();
+    }
+
+    /// <summary>Replaces a weight's <paramref name="what"/> on this node (<c>master</c> rounds an NVFP4-aware weight's value
+    /// again; a native NVFP4 weight's is encoded into its codes).</summary>
+    internal static void WriteValues(TrainableModel model, string key, string what, float[] values)
+    {
+        var p = model.Parameters.Find(key) ?? throw new InvalidDataException($"no weight '{key}' on this node");
+        if (p.Native is not null)
+        {
+            NativeWire.Write(model.Backend, p, what, values, model.Parameters.NativeSettings!.Residual);
+            return;
+        }
+        var t = TensorOf(model, key, what);
+        if (values.LongLength != t.Length)
+        {
+            throw new ArgumentException($"{values.Length} values for '{key}' {what} of {t.Length}");
+        }
+        model.Backend.Upload(t, values);
+        if (what == "master")
+        {
+            p.Round(model.Backend);
+        }
+    }
 
     internal static Tensor TensorOf(TrainableModel model, string key, string what)
     {
@@ -408,17 +462,18 @@ internal sealed class ShardWorker : ITpTrainingMember
         };
     }
 
-    private static void CheckRange(Tensor t, TensorHeader h)
+    private static void CheckRange(long length, TensorHeader h)
     {
-        if (h.Offset < 0 || h.Count < 0 || h.Offset + h.Count > t.Length)
+        if (h.Offset < 0 || h.Count < 0 || h.Offset + h.Count > length)
         {
-            throw new InvalidDataException($"'{h.Key}' {h.What}: [{h.Offset}, {h.Offset + h.Count}) of {t.Length}");
+            throw new InvalidDataException($"'{h.Key}' {h.What}: [{h.Offset}, {h.Offset + h.Count}) of {length}");
         }
     }
 
     public void Dispose()
     {
         DropOpen();
+        _maps?.Dispose();
         _model.Dispose();
         _store.Dispose();
         _container.Dispose();

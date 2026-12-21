@@ -16,6 +16,14 @@ public sealed class TrainShardSettings
     /// <summary>NVFP4 weights train against their own codes (TrainOptions.Nvfp4Aware).</summary>
     public bool Nvfp4Aware { get; set; }
 
+    /// <summary>NVFP4 weights held and trained as their codes (TrainOptions.Nvfp4Native), with these settings.</summary>
+    public bool Nvfp4Native { get; set; }
+    public Nvfp4Residual Nvfp4Residual { get; set; }
+    public Nvfp4Rounding Nvfp4Rounding { get; set; }
+
+    /// <summary>AdamW's moments (TrainOptions.OptimizerState).</summary>
+    public StateFormat OptimizerState { get; set; }
+
     /// <summary>A data-parallel replica (the whole model; <see cref="ReplicaWorker"/>) rather than a tensor-parallel
     /// shard. Null: a shard.</summary>
     public ReplicaSettings? Replica { get; set; }
