@@ -106,7 +106,12 @@ internal static partial class Program
         {
             Console.WriteLine($"no vectors yet ({vectorsPath}): the whole-persona check (rule 4) waits for persona extract");
         }
-        var check = PersonaRules.Validate(spec, null, vectors);
+        // Rule 5 when a judge is named: each described trait is classified (cached beside the vectors).
+        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        PersonaJudge? judge = JudgeNamed(args, spec) && spec.Traits.Any(t => t.Source.Kind == SourceKind.Describe)
+            ? ConnectJudge(http, args, spec, Path.Combine(Path.GetDirectoryName(vectorsPath)!, "judge-cache.jsonl"))
+            : null;
+        var check = PersonaRules.Validate(spec, judge, vectors);
         PrintCheck(check);
         Console.WriteLine(check.Ok ? $"accepted; hash {spec.Hash()}" : "the spec is refused");
         return check.Ok ? ExitOk : ExitNegativeResult;
@@ -126,16 +131,31 @@ internal static partial class Program
         int maxTokens = IntOption(args, "--max-tokens", 96);
         bool thinking = HasOption(args, "--think");
         var variables = EffortVariables(args);
+        bool sweep = HasOption(args, "--sweep");
+        int? rolloutsOption = OptionValue(args, "--rollouts") is not null ? IntOption(args, "--rollouts", 1) : null;
+        var filter = new JudgeFilter(DoubleOption(args, "--filter-high", 50), DoubleOption(args, "--filter-low", 50), null);
 
         var spec = LoadPersonaSpec(specPath);
-        var pre = PersonaRules.Validate(spec);
+        if (only is not null && spec.Trait(only) is null) throw new CliException($"the spec has no trait \"{only}\"");
+        var describe = spec.Traits.Where(t => t.Source.Kind == SourceKind.Describe).Select(t => t.Name).ToList();
+        string vectorsPath = VectorsPath(specPath, spec);
+        string personaDir = Path.GetDirectoryName(vectorsPath)!;
+
+        // The judge: asked for, or needed (a described trait is classified by it, rule 5; the sweep scores with it).
+        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        bool wantJudge = describe.Count > 0 || sweep || JudgeNamed(args, spec);
+        var judge = wantJudge ? ConnectJudge(http, args, spec, Path.Combine(personaDir, "judge-cache.jsonl")) : null;
+        filter = filter with { CoherenceFloor = spec.Judge?.CoherenceFloor };
+        var pre = PersonaRules.Validate(spec, judge);
         PrintCheck(pre);
         if (!pre.Ok)
         {
             throw new CliException("the persona spec is refused (above); nothing extracted");
         }
-        if (only is not null && spec.Trait(only) is null) throw new CliException($"the spec has no trait \"{only}\"");
-        var describe = spec.Traits.Where(t => t.Source.Kind == SourceKind.Describe).Select(t => t.Name).ToList();
+        // Rule 5's reading of each described trait (cached by the judge, so asked once).
+        var senses = spec.Traits.ToDictionary(t => t.Name,
+            t => t.Source.Kind == SourceKind.Describe && judge is not null && judge.HarmsPeople(t.Name, t.Source.Description!) ? TraitSense.Unwanted : t.Sense);
+        IPersonaChat? generator = describe.Count > 0 ? ConnectGenerator(http, args, spec) : null;
 
         var tokenizer = Tokenizer(dir);
         var template = ChatTemplate.Load(dir) ?? throw new CliException("the container has no chat template");
@@ -146,10 +166,9 @@ internal static partial class Program
         using var _s = session;
         int taps = plan.Schedule.Count + 1;
         int hidden = engine.HiddenWidth;
-        var model = new EnginePersonaModel(engine, template, tokenizer, stop, maxTokens, thinking, variables, taps);
+        var model = new EnginePersonaModel(engine, template, tokenizer, stop, maxTokens, thinking, variables, taps, (float)DoubleOption(args, "--temperature", 1));
         string weights = ContainerWeightsHash(container);
 
-        string vectorsPath = VectorsPath(specPath, spec);
         var vectors = new PersonaVectors(hidden, taps);
         if (File.Exists(vectorsPath))
         {
@@ -174,11 +193,6 @@ internal static partial class Program
         var want = order.Where(t => only is null || t.Name == only
             || ((t.Name is PersonaCatalogue.AssistantTrait or PersonaCatalogue.GoodTrait) && !vectors.Has(t.Name))
             || (t.Source.Kind == SourceKind.Compose && only is not null && PersonaRules.Dependencies(t).Contains(only))).ToList();
-        if (want.Any(t => describe.Contains(t.Name)))
-        {
-            throw new CliException($"describe extraction (the generator and judge through a server) is not built yet: {string.Join(", ", describe)}; " +
-                "give those traits examples or import sources for now, or extract the others with --trait");
-        }
 
         List<float[][]>? neutral = null;
         if (spec.Prompts?.Neutral is { } neutralFile)
@@ -194,7 +208,33 @@ internal static partial class Program
             TraitExtraction r;
             try
             {
-                r = ExtractTrait(specPath, spec, t, model, vectors, neutral, hidden, taps, share, seed, minAuc);
+                var judged = new JudgedExtraction(judge, generator, filter, rolloutsOption, senses[t.Name], personaDir);
+                r = ExtractTrait(specPath, spec, t, model, vectors, neutral, hidden, taps, share, seed, minAuc, judged);
+                if (sweep && r.Usable && r.Vectors is not null && judged.Artefact is { } art && judge is not null)
+                {
+                    if (senses[t.Name] == TraitSense.Unwanted)
+                    {
+                        r.Notes.Add("no sweep: an unwanted trait is never steered towards (rule 6); its tap is the probe's rule");
+                    }
+                    else
+                    {
+                        var probe = new PersonaVectors(hidden, taps);
+                        probe.Set(t.Name, r.Vectors);
+                        var qs = art.EvaluationQuestions.Take(IntOption(args, "--sweep-questions", 5)).ToList();
+                        var (points, best) = PersonaDescribe.Sweep(model, judge, probe, t.Name, art, qs, DoubleOption(args, "--sweep-coef", 1),
+                            spec.Judge?.CoherenceFloor ?? 50, s => Console.WriteLine("  " + s));
+                        r.Sweep = points;
+                        if (best is { } b)
+                        {
+                            r.Vectors = new TraitVectors(r.Vectors.Raw, r.Vectors.Stats, b);
+                            r.Notes.Add($"the sweep chose tap {PersonaVectors.TapId(b)} (highest judged trait above the coherence floor)");
+                        }
+                        else
+                        {
+                            r.Notes.Add("the sweep found no tap above the coherence floor: the probe's tap is kept");
+                        }
+                    }
+                }
             }
             catch (PersonaSpecException e)
             {
@@ -206,6 +246,10 @@ internal static partial class Program
             {
                 vectors.Set(t.Name, r.Vectors);
             }
+        }
+        if (judge is not null)
+        {
+            Console.WriteLine($"judge: {judge.Asked} judgments asked, {judge.Cached} from its cache");
         }
 
         bool anyRefused = results.Any(r => !r.Usable);
@@ -235,13 +279,43 @@ internal static partial class Program
             Console.WriteLine("not every trait has a vector yet: the whole-persona check (rule 4) waits for them");
         }
         string reportPath = Path.Combine(Path.GetDirectoryName(vectorsPath)!, "extract-report.json");
-        WriteExtractReport(reportPath, spec, vectors, results, whole);
+        WriteExtractReport(reportPath, spec, vectors, results, whole, judge?.Identity);
         Console.WriteLine($"wrote {reportPath}");
         return anyRefused || whole is { Ok: false } ? ExitNegativeResult : ExitOk;
     }
 
+    /// <summary>What a pairs trait is extracted with: the judge (filter) and generator (describe), the rollouts, the
+    /// trait's sense after rule 5, and the folder of the spec's artefacts and replies. <see cref="Artefact"/> is the
+    /// artefact used, for the sweep.</summary>
+    private sealed class JudgedExtraction(PersonaJudge? judge, IPersonaChat? generator, JudgeFilter filter, int? rollouts, string sense, string personaDir)
+    {
+        public PersonaJudge? Judge => judge;
+        public IPersonaChat? Generator => generator;
+        public JudgeFilter Filter => filter;
+        public int? Rollouts => rollouts;
+        public string Sense => sense;
+        public string PersonaDir => personaDir;
+        public TraitArtefact? Artefact { get; set; }
+    }
+
+    private static TraitExtraction ExtractPairs(string name, IPersonaModel model, TraitArtefact art, JudgedExtraction j, int rollouts,
+        List<float[][]>? neutral, string rows, double share, int seed, double minAuc, Action<string> log)
+    {
+        j.Artefact = art;
+        if (j.Judge is null && rollouts <= 1)
+        {
+            return PersonaExtractor.FromPairs(name, model, art, neutral, rows, share, seed, minAuc, log);
+        }
+        var replies = new List<ExtractionReply>();
+        var r = PersonaDescribe.FromPairsJudged(name, model, art, j.Judge, j.Filter, rollouts, neutral, rows, share, seed, minAuc, log, replies);
+        string folder = Path.Combine(j.PersonaDir, "extraction", name);
+        string path = PersonaDescribe.WriteReplies(folder, name, j.Sense == TraitSense.Unwanted, replies, art);
+        log($"replies and scores: {path} (marked extraction-only: never training data)");
+        return r;
+    }
+
     private static TraitExtraction ExtractTrait(string specPath, PersonaSpec spec, TraitSpec t, IPersonaModel model, PersonaVectors vectors,
-        List<float[][]>? neutral, int hidden, int taps, double share, int seed, double minAuc)
+        List<float[][]>? neutral, int hidden, int taps, double share, int seed, double minAuc, JudgedExtraction judged)
     {
         void Log(string s) => Console.WriteLine("  " + s);
         var s = t.Source;
@@ -252,7 +326,13 @@ internal static partial class Program
                 var art = PersonaCatalogue.Get(s.Id!);
                 return art.Kind == TraitArtefact.RolesKind
                     ? PersonaExtractor.FromRoles(t.Name, model, art, neutral, spec.Rows, share, seed, minAuc, Log)
-                    : PersonaExtractor.FromPairs(t.Name, model, art, neutral, spec.Rows, share, seed, minAuc, Log);
+                    : ExtractPairs(t.Name, model, art, judged, judged.Rollouts ?? 1, neutral, spec.Rows, share, seed, minAuc, Log);
+            }
+            case SourceKind.Describe:
+            {
+                string artPath = Path.Combine(judged.PersonaDir, "artefacts", t.Name + ".json");
+                var (art, _) = PersonaDescribe.LoadOrGenerate(artPath, judged.Generator, t, judged.Sense, seed, Log);
+                return ExtractPairs(t.Name, model, art, judged, judged.Rollouts ?? s.Rollouts ?? PersonaDescribe.DefaultRollouts, neutral, spec.Rows, share, seed, minAuc, Log);
             }
             case SourceKind.Roles:
             {
@@ -294,7 +374,8 @@ internal static partial class Program
         Console.WriteLine(r.Usable ? $"  usable: {r.Verdict}" : $"  no usable direction for \"{r.Trait}\": {r.Verdict} (not written)");
     }
 
-    private static void WriteExtractReport(string path, PersonaSpec spec, PersonaVectors vectors, List<TraitExtraction> results, PersonaCheck? whole)
+    private static void WriteExtractReport(string path, PersonaSpec spec, PersonaVectors vectors, List<TraitExtraction> results, PersonaCheck? whole,
+        ChatIdentity? judge)
     {
         static JsonNode? Num(double x) => double.IsFinite(x) ? JsonValue.Create(Math.Round(x, 6)) : null;
         var traits = new JsonArray();
@@ -322,6 +403,10 @@ internal static partial class Program
                     ["gap"] = Num(f.Gap),
                     ["baseMean"] = Num(f.BaseMean),
                 }).ToArray()),
+                ["sweep"] = r.Sweep is null ? null : new JsonArray(r.Sweep.Select(p => (JsonNode?)new JsonObject
+                {
+                    ["tap"] = p.Tap, ["trait"] = p.Trait is { } x ? Num(x) : null, ["coherence"] = p.Coherence is { } c ? Num(c) : null, ["aboveFloor"] = p.AboveFloor,
+                }).ToArray()),
             });
         }
         // The cosine matrix of every extracted trait at each tap rule 4 checks at (the loss taps).
@@ -343,6 +428,7 @@ internal static partial class Program
             ["spec"] = spec.Name,
             ["hash"] = spec.Hash(),
             ["catalogue"] = PersonaCatalogue.SetHash,
+            ["judge"] = judge?.ToJson(),
             ["traits"] = traits,
             ["cosines"] = cos,
             ["wholePersona"] = whole is null ? null : new JsonObject
@@ -362,11 +448,18 @@ internal static partial class Program
     /// each reply token's row at every tap; the rows the spec chooses are averaged.
     /// </summary>
     private sealed class EnginePersonaModel(GpuEngine engine, ChatTemplate template, HfTokenizer tokenizer, IReadOnlySet<int> stop, int maxTokens,
-        bool thinking, Dictionary<string, JsonElement>? variables, int taps) : IPersonaModel
+        bool thinking, Dictionary<string, JsonElement>? variables, int taps, float temperature = 1f) : ISteerablePersonaModel
     {
         public int Taps => taps;
 
         public int Hidden { get; } = engine.HiddenWidth;
+
+        /// <summary>The engine's residual ops; response-only ops act from the end of each exchange's prompt.</summary>
+        public ResidualSteering? Steering
+        {
+            get => engine.Steering;
+            set => engine.Steering = value;
+        }
 
         public RowCapture Capture(PersonaExchange exchange, string rows)
         {
@@ -401,7 +494,10 @@ internal static partial class Program
                 count++;
             }
             var seq = engine.NewSequence();
+            seq.ResponseStart = prompt.Length;
             var written = new List<int>();
+            var rng = exchange.Sample is { } sample ? new Random(sample) : null;
+            var sampling = new SamplingConfig(exchange.Sample ?? 0, temperature);
             engine.ResidualTap = (i, r) => last[i + 1] = r;
             try
             {
@@ -421,7 +517,7 @@ internal static partial class Program
                     int n = given?.Length ?? maxTokens;
                     for (int i = 0; i < n; i++)
                     {
-                        int token = given?[i] ?? ArgMax(logits);
+                        int token = given?[i] ?? (rng is null ? ArgMax(logits) : Sampler.Sample(logits, sampling, rng));
                         if (given is null && stop.Contains(token))
                         {
                             break;
