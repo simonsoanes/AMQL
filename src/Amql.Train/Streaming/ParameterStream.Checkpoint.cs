@@ -187,6 +187,7 @@ public sealed partial class ParameterStream
         }
         var bySlot = _params.Values.SelectMany(sp => new[] { sp.W }.Concat(sp.StateSlots()).Select(s => (sp, s)))
             .ToDictionary(x => (x.sp.P.Key, x.s.Part.ToString()), x => x);
+        ForgetEverything();
         // The other kept checkpoints' files stay too.
         foreach (var name in keptCheckpoints)
         {
@@ -519,5 +520,54 @@ public sealed partial class ParameterStream
             u.SteppedThrough = step;
         }
         _stepLog.Clear();
+    }
+
+    /// <summary>
+    /// Before a restore on a store that has been used (a head that served a run past the checkpoint): every copy on
+    /// the device and in host RAM dropped and every part's version moved on, so nothing from after the checkpoint can
+    /// be read; each part is then only where the manifest says (gradients zero, block scales from the container).
+    /// </summary>
+    private void ForgetEverything()
+    {
+        if (_scopes.Count > 0)
+        {
+            throw new InvalidOperationException("a stream restored inside a scope");
+        }
+        _fileRefs.Clear();
+        _unflushed.Clear();
+        foreach (var s in _slots)
+        {
+            if (s.Pending is { } pending)
+            {
+                pending.GetAwaiter().GetResult();
+            }
+            if (s.Resident)
+            {
+                Dematerialize(s);
+            }
+            lock (_gate)
+            {
+                if (s.Host is not null)
+                {
+                    DropHost(s);
+                }
+                s.Version++;
+                s.DiskFile = null;
+                s.DiskVersion = -1;
+                s.DerivedFrom = -1;
+                s.Origin = s.Part switch
+                {
+                    StreamPart.Grad => SlotOrigin.Zero,
+                    StreamPart.Scales => SlotOrigin.Source,
+                    StreamPart.Value => SlotOrigin.Derived,
+                    _ => SlotOrigin.None,
+                };
+                s.OriginVersion = s.Version;
+            }
+        }
+        foreach (var sp in _params.Values)
+        {
+            sp.RowWReady = false;
+        }
     }
 }

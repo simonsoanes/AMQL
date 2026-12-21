@@ -425,4 +425,46 @@ public class TrainStreamTests
             File.Copy(file, Path.Combine(to, Path.GetFileName(file)), overwrite: true);
         }
     }
+
+    /// <summary>A live head: a worker trains past a checkpoint and goes away; a new worker resumes from the checkpoint on
+    /// the same head (which still caches the later values) and ends equal to an unbroken resident run.</summary>
+    [Fact]
+    public void A_Live_Head_Restored_To_An_Earlier_Checkpoint_Serves_Only_That_Checkpoint()
+    {
+        using var f = new Fixture("qwen3_moe");
+        using var dir = new TempDir();
+        int vocab = f.Plan.Output!.VocabSize;
+        var o = Options(Optimizer.AdamW, 2, 0.0, steps: 5);
+        o.SaveEvery = 2;
+        o.Keep = 10;
+        var resident = Run(f, new CpuBackend(2), o, null, Path.Combine(dir.Path, "resident"), vocab);
+
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var link = new Amql.Cluster.Transport.LinkOptions { Transport = Amql.Cluster.Transport.TransportPreference.TcpOnly, Stripes = 2 };
+        string headDir = Path.Combine(dir.Path, "head");
+        using var headModel = f.Model(new CpuBackend(1), streamed: true);
+        // A host cache large enough to hold everything the worker writes: the later values stay in the head's RAM.
+        using var headStream = new ParameterStream(headModel, Tiny(Path.Combine(headDir, "store"), device: 0, host: 256L << 20), o);
+        var server = new StreamStoreServer(headStream, Path.Combine(headDir, Trainer.CheckpointDir), key,
+            new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0), link);
+        try
+        {
+            string worker = Path.Combine(dir.Path, "worker");
+            using (var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, link))
+            {
+                RunStreamed(f, o, "", worker, vocab, options: new StreamOptions { DeviceBytes = 64 << 10, HostBytes = 32 << 10, Remote = client });
+            }
+            string step2 = Path.Combine(worker, Trainer.CheckpointDir, "step-0000002");
+            using (var client = StreamRemoteClient.Connect(server.LocalEndPoint, key, link))
+            {
+                var resumed = RunStreamed(f, o, "", worker, vocab, resumeFrom: step2,
+                    options: new StreamOptions { DeviceBytes = 64 << 10, HostBytes = 32 << 10, Remote = client });
+                AssertSame(resident, resumed);
+            }
+        }
+        finally
+        {
+            server.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+    }
 }
