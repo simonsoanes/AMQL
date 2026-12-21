@@ -201,6 +201,10 @@ public sealed class DataParallelRun : IDisposable
                     FreezePatterns = selection.Exclude.Select(r => r.ToString()).ToList(),
                     MaxSeq = maxSeq,
                     Nvfp4Aware = options.Nvfp4Aware,
+                    Nvfp4Native = o.Nvfp4Native,
+                    Nvfp4Residual = o.Nvfp4Residual,
+                    Nvfp4Rounding = o.Nvfp4Rounding,
+                    OptimizerState = o.OptimizerState,
                     Replica = new ReplicaSettings
                     {
                         Options = optionsJson,
@@ -355,18 +359,25 @@ public sealed class DataParallelRun : IDisposable
     internal void Begin(TrainableModel model, TrainState state) => Guard(() =>
     {
         _trainable = model.Parameters.Trainable.ToList();
-        _flat = new FlatView(_trainable.Select(p => p.Value.Length).ToList());
-        var mine = _trainable.Select(p => (p.Key, p.Value.Length, p.Master is not null)).ToList();
+        _flat = FlatView.Of(_trainable);
+        if (LocalSteps > 0 && (model.Parameters.NativeSettings is not null || _trainable.Any(p => p.MomentFormat != StateFormat.F32)))
+        {
+            // docs/training.md, "What runs together": each replica would keep its own moments and residual in their
+            // packed forms, and the outer step needs an f32 base of every native weight on the head.
+            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state are data-parallel in step mode only (--dp-sync step), " +
+                                            "not under local SGD (every:K)");
+        }
+        var mine = _trainable.Select(p => ReplicaParam.Of(p).Describe()).ToList();
         foreach (var peer in _peers)
         {
             var theirs = ShardJson.Decode<List<ReplicaParam>>(Request(peer, ReplicaOp.Params, null, []).Header)
-                .Select(p => (p.Key, p.Elements, p.Nvfp4)).ToList();
+                .Select(p => p.Describe()).ToList();
             if (!theirs.SequenceEqual(mine))
             {
                 int n = Math.Min(mine.Count, theirs.Count);
                 int at = Enumerable.Range(0, n).FirstOrDefault(i => mine[i] != theirs[i], n);
                 throw Failed(peer, new TpException($"replica {peer.Node} trains other weights than the head: " +
-                                                   (at < n ? $"'{theirs[at].Key}' where '{mine[at].Key}' was due" : $"{theirs.Count} weights where {mine.Count} were due")));
+                                                   (at < n ? $"'{theirs[at]}' where '{mine[at]}' was due" : $"{theirs.Count} weights where {mine.Count} were due")));
             }
         }
         if (LocalSteps > 0)
@@ -401,7 +412,52 @@ public sealed class DataParallelRun : IDisposable
             state.DataParallelCursors = cursors;
         }
         SendWeights(i => _trainable[i].Updated.ToArray());
+        // Native NVFP4: every unit's codes (a resumed head's may not be the container's).
+        SendCodes(NativeUnits().ToList());
     });
+
+    /// <summary>Every trained native NVFP4 unit, as (trained weight's index, unit), in order.</summary>
+    private IEnumerable<(int Index, int Unit)> NativeUnits()
+    {
+        for (int i = 0; i < _trainable.Count; i++)
+        {
+            if (_trainable[i].Native is { } native)
+            {
+                for (int u = 0; u < native.Units.Count; u++)
+                {
+                    yield return (i, u);
+                }
+            }
+        }
+    }
+
+    /// <summary>The units the head stepped (or will step) this step: every unit a replica's share reached.</summary>
+    private List<(int Index, int Unit)> _stepped = [];
+
+    /// <summary>The units' codes, each in ranges of at most a message's bytes, each range to every worker.</summary>
+    private void SendCodes(IReadOnlyList<(int Index, int Unit)> units)
+    {
+        int chunk = Chunk(false) * 4;
+        foreach (var (index, k) in units)
+        {
+            var unit = _trainable[index].Native!.Units[k];
+            var codes = PackedBytes.Download(unit.Codes, unit.CodeBytes);
+            for (long at = 0; at < codes.LongLength; at += chunk)
+            {
+                int count = (int)Math.Min(chunk, codes.LongLength - at);
+                var payload = ReplicaCodec.EncodeBytes(codes.AsSpan((int)at, count));
+                var header = new UnitHeader { Index = index, Unit = k, Offset = at, Count = count };
+                foreach (var peer in _peers)
+                {
+                    Post(peer, ReplicaOp.SetCodes, header, payload);
+                }
+                foreach (var peer in _peers)
+                {
+                    Answer(peer, ReplicaOp.SetCodes);
+                }
+            }
+        }
+    }
 
     /// <summary>Sequences the head takes from its own data a step: every sequence of the step, or with the workers'
     /// own data its share alone.</summary>
@@ -551,9 +607,16 @@ public sealed class DataParallelRun : IDisposable
     {
         var clock = Stopwatch.StartNew();
         double loss = 0;
+        var reached = new HashSet<(int, int)>[_peers.Length];
         for (int w = 0; w < _peers.Length; w++)
         {
             var reply = ShardJson.Decode<ComputeReply>(Answer(_peers[w], ReplicaOp.Compute).Header);
+            reached[w] = [];
+            var pairs = reply.Reached ?? [];
+            for (int j = 0; j + 1 < pairs.Length; j += 2)
+            {
+                reached[w].Add((pairs[j], pairs[j + 1]));
+            }
             if (_step is { } s && reply.Targets != s.ReplicaTargets[w + 1])
             {
                 throw Failed(_peers[w], new TpException($"replica {_peers[w].Node} trained {reply.Targets} targets of its share's {s.ReplicaTargets[w + 1]}"));
@@ -600,15 +663,72 @@ public sealed class DataParallelRun : IDisposable
                 open = null;
             }
         }
+        CollectUnits(b, reached);
         _gatherSeconds = clock.Elapsed.TotalSeconds;
         return loss;
     });
+
+    /// <summary>
+    /// Native NVFP4: every unit some replica's share reached gets the step's gradient on the head, as one node would have
+    /// it: the head's own (zeros when its share did not reach the unit, as one node's first backward to reach a unit
+    /// starts from zeros), then each worker's that reached it added in node order, a range at a time. A unit no share
+    /// reached gets none and takes no step, as on one node. The head steps the units (Trainer.Update) with the same
+    /// keys one node uses, and <see cref="Broadcast"/> sends their codes back.
+    /// </summary>
+    private void CollectUnits(IBackend b, HashSet<(int, int)>[] reached)
+    {
+        _stepped = [];
+        int chunk = Chunk(Bf16);
+        foreach (var (index, k) in NativeUnits())
+        {
+            var unit = _trainable[index].Native!.Units[k];
+            var from = Enumerable.Range(0, _peers.Length).Where(w => reached[w].Contains((index, k))).ToList();
+            if (unit.Grad is null && from.Count == 0)
+            {
+                continue;
+            }
+            _stepped.Add((index, k));
+            var grad = unit.GradTensor(b);
+            if (from.Count == 0)
+            {
+                continue;
+            }
+            var sum = grad.ToArray();
+            for (long at = 0; at < unit.Elements; at += chunk)
+            {
+                int count = (int)Math.Min(chunk, unit.Elements - at);
+                var header = new UnitHeader { Index = index, Unit = k, Offset = at, Count = count, Bf16 = Bf16 };
+                foreach (int w in from)
+                {
+                    Post(_peers[w], ReplicaOp.GetUnitGrads, header, []);
+                }
+                foreach (int w in from)
+                {
+                    float[] values;
+                    try
+                    {
+                        values = ReplicaCodec.Decode(Answer(_peers[w], ReplicaOp.GetUnitGrads).Payload, count, Bf16);
+                    }
+                    catch (InvalidDataException e)
+                    {
+                        throw Failed(_peers[w], new TpException($"replica {_peers[w].Node}'s gradients of '{_trainable[index].Key}': {e.Message}"));
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        sum[at + i] += values[i];
+                    }
+                }
+            }
+            b.Upload(grad, sum);
+        }
+    }
 
     /// <summary>The head's new weights (its masters, f32) to every worker.</summary>
     internal void Broadcast(TrainableModel model) => Guard(() =>
     {
         var clock = Stopwatch.StartNew();
         SendWeights(i => _trainable[i].Updated.ToArray());
+        SendCodes(_stepped);   // native NVFP4: the codes of the units the step moved (scales never change)
         _broadcastSeconds = clock.Elapsed.TotalSeconds;
     });
 
@@ -945,11 +1065,32 @@ public sealed class DataParallelRun : IDisposable
     internal float[][]? Base => _base;
     internal float[][]? Momentum => _momentum;
 
+    /// <summary>For checks: every trained native NVFP4 unit's codes as worker <paramref name="worker"/> holds them, by
+    /// (trained weight's index, unit).</summary>
+    internal Dictionary<(int Index, int Unit), byte[]> WorkerCodes(int worker) => Guard(() =>
+    {
+        var result = new Dictionary<(int, int), byte[]>();
+        int chunk = Chunk(false) * 4;
+        foreach (var (index, k) in NativeUnits())
+        {
+            var unit = _trainable[index].Native!.Units[k];
+            var bytes = new byte[unit.CodeBytes];
+            for (long at = 0; at < bytes.LongLength; at += chunk)
+            {
+                int count = (int)Math.Min(chunk, bytes.LongLength - at);
+                var payload = Request(_peers[worker], ReplicaOp.GetCodes, new UnitHeader { Index = index, Unit = k, Offset = at, Count = count }, []).Payload;
+                ReplicaCodec.DecodeBytes(payload, count).CopyTo(bytes, at);
+            }
+            result[(index, k)] = bytes;
+        }
+        return result;
+    });
+
     /// <summary>For checks: every trained weight as worker <paramref name="worker"/> (0 the first) holds the values its
     /// forward pass reads.</summary>
     internal float[][] WorkerValues(int worker) => Guard(() =>
     {
-        var result = _trainable.Select(p => new float[p.Value.Length]).ToArray();
+        var result = _trainable.Select((_, i) => new float[_flat.Length(i)]).ToArray();   // a native weight's are its codes (WorkerCodes)
         foreach (var (index, at, count) in _flat.Units(Chunk(false)))
         {
             var values = Request(_peers[worker], ReplicaOp.GetValues, new RangeHeader { Offset = at, Count = count }, []).Payload;

@@ -52,16 +52,50 @@ internal enum ReplicaOp : byte
     /// codes of an NVFP4-aware weight. For checks.</summary>
     GetValues = 13,
 
+    /// <summary>A range of one native NVFP4 unit's gradient out (<see cref="UnitHeader"/>; f32 or bf16): a unit the
+    /// replica's share reached (<see cref="ComputeReply.Reached"/>).</summary>
+    GetUnitGrads = 14,
+
+    /// <summary>A range of one native NVFP4 unit's codes in (<see cref="UnitHeader"/>, bytes in float slots): the unit
+    /// as the head's step left it; the last range uploads it.</summary>
+    SetCodes = 15,
+
+    /// <summary>A range of one native NVFP4 unit's codes out (<see cref="UnitHeader"/>). For checks.</summary>
+    GetCodes = 16,
+
     Ok = 100,
     Error = 101,
 }
 
-/// <summary>A trained weight of a replica: its key, its elements, and whether it trains against NVFP4 codes.</summary>
+/// <summary>A trained weight of a replica: its key, its elements, whether it trains against NVFP4 codes, and whether it
+/// is held natively as codes (<c>--nvfp4 native</c>) with its units' first rows.</summary>
 internal sealed class ReplicaParam
 {
     public string Key { get; set; } = "";
     public long Elements { get; set; }
     public bool Nvfp4 { get; set; }
+    public bool Native { get; set; }
+    public int[]? Units { get; set; }
+
+    public static ReplicaParam Of(Parameter p) => new()
+    {
+        Key = p.Key, Elements = p.Elements, Nvfp4 = p.Master is not null, Native = p.Native is not null,
+        Units = p.Native?.Units.Select(u => u.FirstRow).ToArray(),
+    };
+
+    public string Describe() => $"{Key} {Elements}{(Nvfp4 ? " nvfp4" : "")}{(Native ? $" native [{string.Join(",", Units ?? [])}]" : "")}";
+}
+
+/// <summary>A range of one native NVFP4 unit (<see cref="ReplicaOp.GetUnitGrads"/>: elements of its gradient;
+/// <see cref="ReplicaOp.SetCodes"/>, <see cref="ReplicaOp.GetCodes"/>: bytes of its codes).</summary>
+internal sealed class UnitHeader
+{
+    /// <summary>The weight's index among the trained weights, and the unit's among its units.</summary>
+    public int Index { get; set; }
+    public int Unit { get; set; }
+    public long Offset { get; set; }
+    public int Count { get; set; }
+    public bool Bf16 { get; set; }
 }
 
 internal sealed class RangeHeader
@@ -115,6 +149,10 @@ internal sealed class ComputeReply
     public int Targets { get; set; }
     public int Sequences { get; set; }
     public double Seconds { get; set; }
+
+    /// <summary>Native NVFP4: the units the share's backward reached, as (trained weight's index, unit) pairs one after
+    /// another, in order; null when the replica holds none.</summary>
+    public int[]? Reached { get; set; }
 }
 
 internal sealed class RoundHeader
@@ -155,6 +193,10 @@ internal sealed class StateHeader
 internal sealed class FlatView
 {
     private readonly long[] _starts;
+
+    /// <summary>The flat vector of <paramref name="trained"/>: a weight held natively as NVFP4 codes has no f32 values
+    /// and takes no room in it (its units travel by <see cref="ReplicaOp.GetUnitGrads"/> and <see cref="ReplicaOp.SetCodes"/>).</summary>
+    public static FlatView Of(IEnumerable<Parameter> trained) => new(trained.Select(p => p.Native is null ? p.Value.Length : 0L).ToList());
 
     public FlatView(IReadOnlyList<long> lengths)
     {

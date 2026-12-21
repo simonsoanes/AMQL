@@ -41,8 +41,9 @@ public interface IReplicaWeightSource : IDisposable
 {
     string Describe();
 
-    /// <summary>The replica's whole model on <paramref name="backend"/>.</summary>
-    TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware);
+    /// <summary>The replica's whole model on <paramref name="backend"/>; with <paramref name="native"/>, NVFP4 weights held
+    /// as their codes (<c>--nvfp4 native</c>).</summary>
+    TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware, Nvfp4NativeSettings? native = null);
 }
 
 /// <summary>The weights from this node's copy of the container (checked against the head's by the join's identity).</summary>
@@ -72,8 +73,8 @@ public sealed class ContainerReplicaWeights : IReplicaWeightSource
 
     public string Describe() => $"loaded from {Path}";
 
-    public TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware) =>
-        new(Planner.Plan(_container, _component, _store), _store, backend, selection, maxSeq, startPatch: null, nvfp4Aware);
+    public TrainableModel Build(IBackend backend, TrainSelection selection, int maxSeq, bool nvfp4Aware, Nvfp4NativeSettings? native = null) =>
+        new(Planner.Plan(_container, _component, _store), _store, backend, selection, maxSeq, startPatch: null, nvfp4Aware, native);
 
     public void Dispose()
     {
@@ -124,6 +125,8 @@ internal sealed class ReplicaWorker : ITpTrainingMember
     // Host copies the flat ranges are read from and written to, one weight at a time.
     private (int Index, string What, float[] Values)? _read;
     private readonly Dictionary<int, (float[] Values, long Filled)> _staged = new();
+    private (int Index, int Unit, float[] Values)? _unitRead;
+    private readonly Dictionary<(int Index, int Unit), (byte[] Bytes, long Filled)> _codesStaged = new();
     private byte[]? _stateOut;
     private byte[]? _stateIn;
 
@@ -140,7 +143,7 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         _data = data;
         _log = log;
         _trainable = model.Parameters.Trainable.ToList();
-        _flat = new FlatView(_trainable.Select(p => p.Value.Length).ToList());
+        _flat = FlatView.Of(_trainable);
         if (settings.LocalSteps > 0)
         {
             _innerState = new TrainState { Options = o };
@@ -185,7 +188,15 @@ internal sealed class ReplicaWorker : ITpTrainingMember
                 }
             }
             source = weights?.Invoke(join) ?? new ContainerReplicaWeights(join.ContainerPath, join.Component);
-            model = source.Build(backend, shard.Selection(), shard.MaxSeq, shard.Nvfp4Aware);
+            if (settings.LocalSteps > 0 && (shard.Nvfp4Native || shard.OptimizerState != StateFormat.F32))
+            {
+                throw new TpException("--nvfp4 native and a compact --optimizer-state are data-parallel in step mode only (--dp-sync step)");
+            }
+            // Native NVFP4 in step mode: the replica holds the codes its forward pass decodes and the gradients of the
+            // units its share reaches. The head steps every unit (its residual and moments live there), so a replica
+            // keeps no residual: built with none, which leaves the codes and the forward pass as they are.
+            var native = shard.Nvfp4Native ? new Nvfp4NativeSettings(Nvfp4Residual.None, shard.Nvfp4Rounding) : null;
+            model = source.Build(backend, shard.Selection(), shard.MaxSeq, shard.Nvfp4Aware, native);
             model.RecomputeLayers = o.Recompute;
             join.Log?.Invoke($"dp: replica {join.Node}: {model.Parameters.TrainableElements:N0} of {model.Parameters.TotalElements:N0} weights " +
                              $"trained, {source.Describe()}, on {backend.Describe()}{(data is null ? "" : $", {data.Count} sequences of its own from {settings.DataPath}")}" +
@@ -248,7 +259,7 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         switch (op)
         {
             case ReplicaOp.Params:
-                return (ShardJson.Encode(_trainable.Select(p => new ReplicaParam { Key = p.Key, Elements = p.Value.Length, Nvfp4 = p.Master is not null }).ToList()), []);
+                return (ShardJson.Encode(_trainable.Select(ReplicaParam.Of).ToList()), []);
             case ReplicaOp.SetWeights:
                 SetWeights(ShardJson.Decode<RangeHeader>(request.Header), request.Payload);
                 return ([], []);
@@ -287,6 +298,21 @@ internal sealed class ReplicaWorker : ITpTrainingMember
             }
             case ReplicaOp.GetValues:
                 return ([], Gather(ShardJson.Decode<RangeHeader>(request.Header), "value"));
+            case ReplicaOp.GetUnitGrads:
+            {
+                var h = ShardJson.Decode<UnitHeader>(request.Header);
+                return ([], ReplicaCodec.Encode(UnitGrads(h), h.Bf16));
+            }
+            case ReplicaOp.SetCodes:
+                SetCodes(ShardJson.Decode<UnitHeader>(request.Header), request.Payload);
+                return ([], []);
+            case ReplicaOp.GetCodes:
+            {
+                var h = ShardJson.Decode<UnitHeader>(request.Header);
+                var codes = PackedBytes.Download(UnitOf(h).Codes, UnitOf(h).CodeBytes);
+                CheckRange(h, codes.LongLength);
+                return ([], ReplicaCodec.EncodeBytes(codes.AsSpan((int)h.Offset, h.Count)));
+            }
             case ReplicaOp.Round:
                 return (ShardJson.Encode(Round(ShardJson.Decode<RoundHeader>(request.Header))), []);
             case ReplicaOp.GetDelta:
@@ -384,6 +410,59 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         return result;
     }
 
+    // ── native NVFP4 units: gradients out, codes in ───────────────────────
+
+    private Nvfp4Unit UnitOf(UnitHeader h)
+    {
+        if (h.Index < 0 || h.Index >= _trainable.Count || _trainable[h.Index].Native is not { } native || h.Unit < 0 || h.Unit >= native.Units.Count)
+        {
+            throw new InvalidDataException($"unit {h.Unit} of trained weight {h.Index}: no such native NVFP4 unit");
+        }
+        return native.Units[h.Unit];
+    }
+
+    private static void CheckRange(UnitHeader h, long length)
+    {
+        if (h.Offset < 0 || h.Count < 0 || h.Offset + h.Count > length)
+        {
+            throw new InvalidDataException($"[{h.Offset}, {h.Offset + h.Count}) of a unit's {length}");
+        }
+    }
+
+    /// <summary>A range of a reached unit's gradient (the host copy kept while the head reads the unit's ranges).</summary>
+    private float[] UnitGrads(UnitHeader h)
+    {
+        var unit = UnitOf(h);
+        if (_unitRead is not { } cached || cached.Index != h.Index || cached.Unit != h.Unit)
+        {
+            var grad = unit.Grad ?? throw new InvalidOperationException($"unit {h.Unit} of '{_trainable[h.Index].Key}' was not reached by this replica's share");
+            _unitRead = (h.Index, h.Unit, grad.ToArray());
+        }
+        CheckRange(h, unit.Elements);
+        return _unitRead.Value.Values.AsSpan((int)h.Offset, h.Count).ToArray();
+    }
+
+    /// <summary>A range of a unit's codes, staged until the unit is whole, then uploaded.</summary>
+    private void SetCodes(UnitHeader h, float[] payload)
+    {
+        var unit = UnitOf(h);
+        CheckRange(h, unit.CodeBytes);
+        var key = (h.Index, h.Unit);
+        if (!_codesStaged.TryGetValue(key, out var staged))
+        {
+            staged = (new byte[unit.CodeBytes], 0);
+        }
+        ReplicaCodec.DecodeBytes(payload, h.Count).CopyTo(staged.Bytes.AsSpan((int)h.Offset));
+        staged.Filled += h.Count;
+        if (staged.Filled < unit.CodeBytes)
+        {
+            _codesStaged[key] = staged;
+            return;
+        }
+        _codesStaged.Remove(key);
+        PackedBytes.Upload(unit.Codes, staged.Bytes);
+    }
+
     // ── a step's share ───────────────────────────────────────────────────
 
     /// <summary>With its own data: each step's count of sequences taken (its own per-epoch shuffle) and queued.</summary>
@@ -427,6 +506,7 @@ internal sealed class ReplicaWorker : ITpTrainingMember
         float weight = BitConverter.Int32BitsToSingle(h.Weight);
         var batches = DataParallelAllocation.Batches(share, _o.Batch, _o.SeqLen);
         _read = null;
+        _unitRead = null;
         _model.ResetPolicyLogRatios();
         _model.Parameters.ZeroGrads();
         double loss = 0;
@@ -435,10 +515,25 @@ internal sealed class ReplicaWorker : ITpTrainingMember
             loss += _model.Step(batch, weight, backward: true);
         }
         _b.Synchronize();
+        List<int>? reached = null;
+        for (int i = 0; i < _trainable.Count; i++)
+        {
+            if (_trainable[i].Native is { } native)
+            {
+                reached ??= [];
+                for (int u = 0; u < native.Units.Count; u++)
+                {
+                    if (native.Units[u].Grad is not null)
+                    {
+                        reached.AddRange([i, u]);
+                    }
+                }
+            }
+        }
         return new ComputeReply
         {
             Loss = BitConverter.DoubleToInt64Bits(loss), Targets = batches.Sum(b => b.TargetCount), Sequences = share.Count,
-            Seconds = clock.Elapsed.TotalSeconds,
+            Seconds = clock.Elapsed.TotalSeconds, Reached = reached?.ToArray(),
         };
     }
 

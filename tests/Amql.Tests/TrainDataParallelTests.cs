@@ -35,11 +35,19 @@ public class TrainDataParallelTests
         public DataParallelRun? Run { get; private set; }
         public IReadOnlyList<TpNode> Nodes => _nodes;
 
-        public Rig(string family, bool nvfp4 = false)
+        /// <param name="write">Writes the container at the path given in place of the arch-zoo family's.</param>
+        public Rig(string family, bool nvfp4 = false, Action<string, string>? write = null)
         {
             Path = System.IO.Path.Combine(_dir.Path, "c");
-            ModelToContainer.Encode(System.IO.Path.Combine(Zoo, family), Path, family,
-                new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+            if (write is not null)
+            {
+                write(Path, _dir.Path);
+            }
+            else
+            {
+                ModelToContainer.Encode(System.IO.Path.Combine(Zoo, family), Path, family,
+                    new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+            }
             if (nvfp4)
             {
                 string f32 = Path + "-f32";

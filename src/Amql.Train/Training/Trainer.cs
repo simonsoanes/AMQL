@@ -105,8 +105,8 @@ public sealed partial class Trainer
         CheckNative(O, model);
         if (replica && (model.Parameters.NativeSettings is not null || O.OptimizerState != StateFormat.F32))
         {
-            // Each feature's seam stays; joining them is later work.
-            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state do not run data-parallel yet (--dp)");
+            // A replica's own optimiser is local SGD's: step mode keeps every moment and residual on the head.
+            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state are data-parallel in step mode only (--dp-sync step)");
         }
         if (model.Stream is not null && (model.Parameters.NativeSettings is not null || O.OptimizerState != StateFormat.F32))
         {
@@ -563,10 +563,6 @@ public sealed partial class Trainer
         if (dp is not null)
         {
             CheckDataParallel(dp);
-            if (_model.Parameters.NativeSettings is not null || O.OptimizerState != StateFormat.F32)
-            {
-                throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state do not run data-parallel yet (--dp)");
-            }
         }
         using var parts = MakeParts(trainable);
         _log("start", new
