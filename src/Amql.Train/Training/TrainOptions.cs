@@ -78,6 +78,11 @@ public sealed class TrainOptions
     /// algorithm's RMS floor); 0 lifts the cap. Inactive at the default rate; may change on resume (docs/rowan.md).</summary>
     public double RowanTrust { get; set; } = 0.01;
 
+    /// <summary>Rowan: divide the look-ahead numerator by 1 − β₁^(t+1) instead of 1 − β₁ᵗ, so a constant gradient
+    /// has unit gain at every step (the standard form overweights it by up to 1 + β₁ early). Fixed when a run
+    /// starts (docs/rowan.md).</summary>
+    public bool RowanUnitGain { get; set; }
+
     /// <summary>Sequences in one forward pass.</summary>
     public int Batch { get; set; } = 1;
 

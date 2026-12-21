@@ -205,10 +205,18 @@ public partial class ClassifyPage : UserControl
         }
         bool decisions = _editor.Rules.Classifier.IsDecisions;
         SaveWorking();
-        if (decisions != _listedForDecisions)
+        if (decisions != _listedForDecisions && !_editor.Rules.Classifier.IsNone)
         {
             _ = RefreshModelsAsync();
         }
+    }
+
+    /// <summary>Rules that ask no classifier need no server and no model: the card says so in their place.</summary>
+    private void ShowClassifierKind()
+    {
+        bool none = _editor.Rules.Classifier.IsNone;
+        ServerModelPanel.Visibility = none ? Visibility.Collapsed : Visibility.Visible;
+        NoClassifierText.Visibility = none ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void SaveWorking()
@@ -240,6 +248,7 @@ public partial class ClassifyPage : UserControl
     /// <summary>What follows from the settings: the run's folder, the command line, what stops a run.</summary>
     private void UpdateDerived()
     {
+        ShowClassifierKind();
         string dir = ClassifyTools.RunDirectory;
         RunPathText.Text = dir.Length == 0
             ? $"The run's folder (in {ClassifyTools.RunsFolder}) holds a folder of blocks for each output, failed/ for rows that could not be decided, the log and the rules it ran with."
@@ -298,11 +307,12 @@ public partial class ClassifyPage : UserControl
                 problems.Add($"{Path.GetFileName(file)} cannot be read: {error}");
             }
         }
-        if (Resolved() is null)
+        bool none = _editor.Rules.Classifier.IsNone;
+        if (!none && Resolved() is null)
         {
             problems.Add(Saved.Server == ClassifierServers.UrlId ? "Give the classifier's server address (http://… or https://…)." : "Choose the classifier's server.");
         }
-        if (Saved.Model.Trim().Length == 0)
+        if (!none && Saved.Model.Trim().Length == 0)
         {
             problems.Add("Choose the model that classifies.");
         }
@@ -1122,6 +1132,10 @@ public partial class ClassifyPage : UserControl
                 }
             }
             TrainOnPanel.Visibility = TrainOnButtons.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            // The report of a run that is not going: what each output holds, the labels, what was dropped, the lengths.
+            var report = done ? ClassifyReport.Of(s.RunDirectory!) : null;
+            ReportText.Text = report is null ? "" : string.Join(Environment.NewLine, report.Describe());
+            ReportExpander.Visibility = report is null ? Visibility.Collapsed : Visibility.Visible;
         }
     }
 
@@ -1140,23 +1154,29 @@ public partial class ClassifyPage : UserControl
                 ToolTip = files.Count > 0 ? $"Make these {files.Count} files the Train page's training data and open it" : "No block of this output is closed yet",
             };
             button.SetResourceReference(StyleProperty, "AccentButtonStyle");
-            button.Click += (_, _) => TrainOn(output, files);
+            button.Click += (_, _) => TrainOn(output, files, run);
             buttons.Add(button);
         }
         return buttons;
     }
 
-    private void TrainOn(string output, List<string> files)
+    private void TrainOn(string output, List<string> files, ClassifyRunInfo run)
     {
         var current = AppSettings.Current.Training.Form.DataList;
-        if (current.Count > 0 && !current.SequenceEqual(files, StringComparer.OrdinalIgnoreCase) &&
-            MessageBox.Show(Window.GetWindow(this),
-                $"The Train page's training data ({current.Count} file{(current.Count == 1 ? "" : "s")}) will be replaced by the {files.Count} block{(files.Count == 1 ? "" : "s")} of {output}. Go on?",
-                "Train on this", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.OK) != MessageBoxResult.OK)
+        var (heldOut, note) = ClassifyTrainOn.HeldOut(run, output);
+        if ((current.Count > 0 && !current.SequenceEqual(files, StringComparer.OrdinalIgnoreCase)) || note is not null)
         {
-            return;
+            string message = (current.Count > 0
+                ? $"The Train page's training data ({current.Count} file{(current.Count == 1 ? "" : "s")}) will be replaced by the {files.Count} block{(files.Count == 1 ? "" : "s")} of {output}."
+                : $"The Train page's training data will be the {files.Count} block{(files.Count == 1 ? "" : "s")} of {output}.") +
+                (note is null ? "" : "\n\n" + note) + "\n\nGo on?";
+            if (MessageBox.Show(Window.GetWindow(this), message, "Train on this", MessageBoxButton.OKCancel, MessageBoxImage.Question,
+                    MessageBoxResult.OK) != MessageBoxResult.OK)
+            {
+                return;
+            }
         }
-        ClassifyTools.TrainOn(files);
+        ClassifyTools.TrainOn(files, heldOut);
         _window.OpenFresh("train");
     }
 
@@ -1268,7 +1288,7 @@ public partial class ClassifyPage : UserControl
                         {
                             if (outputs.Count == 1)
                             {
-                                TrainOn(outputs[0], ClassifyTrainOn.Files(run, outputs[0]));
+                                TrainOn(outputs[0], ClassifyTrainOn.Files(run, outputs[0]), run);
                                 return;
                             }
                             var menu = new ContextMenu();

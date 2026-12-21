@@ -10,7 +10,7 @@ namespace Amql.Cli;
 
 internal static partial class Program
 {
-    private static readonly string[] ClassifyDataCommands = ["detect", "models", "preview", "run"];
+    private static readonly string[] ClassifyDataCommands = ["detect", "models", "preview", "run", "report"];
 
     /// <summary>The tests' stand-in for the network (a stub server); null in use.</summary>
     private static HttpMessageHandler? s_classifyHandler;
@@ -45,7 +45,8 @@ internal static partial class Program
         "models" => ClassifyModels(args[1..], output),
         "preview" => ClassifyPreview(args[1..], output),
         "run" => ClassifyRun(args[1..], output),
-        _ => throw new CliException("classify detect | models | preview | run, or classify <classifier-container> …"),
+        "report" => ClassifyReportCommand(args[1..], output),
+        _ => throw new CliException("classify detect | models | preview | run | report, or classify <classifier-container> …"),
     };
 
     private static int PositiveOption(string[] args, string name, int fallback)
@@ -250,7 +251,7 @@ internal static partial class Program
             w.WriteLine(PreviewJson(rules, data, routed).ToJsonString(ClassifyJson));
             return ExitOk;
         }
-        w.WriteLine($"rules:   {rules.Name ?? "(unnamed)"} ({rules.Hash()[..12]}), {rules.Classifier.Kind} with {rules.Classifier.Model ?? "the server's model"} at {ClassifierClient.BaseUrl(rules.Classifier.Server)}");
+        w.WriteLine($"rules:   {rules.Name ?? "(unnamed)"} ({rules.Hash()[..12]}), {DescribeClassifier(rules)}");
         w.WriteLine($"data:    {Path.GetFullPath(data)}, the first {routed.Count} rows");
         w.WriteLine($"  {"row",5}  {"label",-16} {"conf.",6}  {"rule",-20} {"output",-14} record");
         foreach (var r in routed)
@@ -266,7 +267,12 @@ internal static partial class Program
                     $"{(d.Kind == DedupeKind.Exact ? "same as" : "like")} row {d.Ordinal + 1}{(d.Kind == DedupeKind.Fuzzy ? $" ({d.Similarity:0.00})" : "")}",
                 _ => r.Match.RuleName,
             };
-            string output = r.Failed ? ClassifyRules.FailedOutput : r.Output ?? "(dropped)";
+            string output = r.Failed ? ClassifyRules.FailedOutput : r.Match.Fate switch
+            {
+                OutputFate.Unsampled => $"(not kept: {r.Match.Intended})",
+                OutputFate.OverLimit => $"(over limit: {r.Match.Intended})",
+                _ => r.Output ?? "(dropped)",
+            };
             string record = r.Output is null && !r.Failed ? "" : Clip(RecordJson(r.Match.Record).ToJsonString(new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }), 100);
             w.WriteLine($"  {r.Row.Ordinal + 1,5}  {Clip(label, 16),-16} {conf,6}  {Clip(rule, 20),-20} {Clip(output, 14),-14} {record}");
             if (r.Decision?.Error is { } error)
@@ -334,6 +340,14 @@ internal static partial class Program
                 ["rule"] = r.Match.Stage is RuleStage.Before or RuleStage.Rules ? r.Match.RuleName : null,
                 ["ruleIndex"] = r.Match.Stage is RuleStage.Before or RuleStage.Rules ? r.Match.RuleIndex : null,
                 ["output"] = r.Failed ? ClassifyRules.FailedOutput : r.Output,
+                ["fate"] = r.Match.Fate switch
+                {
+                    OutputFate.HeldOut => "heldOut",
+                    OutputFate.Unsampled => "unsampled",
+                    OutputFate.OverLimit => "overLimit",
+                    _ => "written",
+                },
+                ["intended"] = r.Match.Intended,
                 ["train"] = r.Train,
                 ["record"] = r.Output is null && !r.Failed ? null : RecordJson(r.Match.Record),
             }).ToArray()),
@@ -383,8 +397,8 @@ internal static partial class Program
         {
             throw new CliException(e.Message);
         }
-        w.WriteLine($"rules:     {rules.Name ?? "(unnamed)"} ({rules.Hash()[..12]}), {rules.Classifier.Kind} with {rules.Classifier.Model ?? "the server's model"} at " +
-                    $"{ClassifierClient.BaseUrl(rules.Classifier.Server)}, {rules.Classifier.RowsPerRequest} rows a request, {rules.Classifier.Concurrency} at once");
+        w.WriteLine($"rules:     {rules.Name ?? "(unnamed)"} ({rules.Hash()[..12]}), {DescribeClassifier(rules)}" +
+                    (rules.Classifier.IsNone ? "" : $", {rules.Classifier.RowsPerRequest} rows a request, {rules.Classifier.Concurrency} at once"));
         w.WriteLine($"data:      {string.Join(", ", data.Select(Path.GetFullPath))}");
         if (rules.Dedupe is { } dedupe)
         {
@@ -454,13 +468,26 @@ internal static partial class Program
         foreach (var (output, rows) in c.Outputs)
         {
             int blocks = result.Blocks.Count(b => b.Output == output);
-            w.WriteLine($"  {output,-16} {rows,12:N0} rows in {blocks} block(s){(rules.Outputs.TryGetValue(output, out var spec) && spec.Train ? " (trains)" : "")}");
+            string what = rules.Outputs.TryGetValue(output, out var spec) && spec.Train ? " (trains)"
+                : output.EndsWith(OutputSpec.HeldOutSuffix, StringComparison.Ordinal) && rules.Outputs.TryGetValue(output[..^OutputSpec.HeldOutSuffix.Length], out var of) && of.HeldOut is not null
+                    ? $" (held out of {output[..^OutputSpec.HeldOutSuffix.Length]})"
+                    : "";
+            w.WriteLine($"  {output,-16} {rows,12:N0} rows in {blocks} block(s){what}");
+        }
+        foreach (var (output, n) in c.Unsampled)
+        {
+            w.WriteLine($"  {output,-16} {n,12:N0} rows not kept by its sample of {rules.Outputs.GetValueOrDefault(output)?.Sample?.ToString("0.####", CultureInfo.InvariantCulture) ?? "?"}");
+        }
+        foreach (var (output, n) in c.OverLimit)
+        {
+            w.WriteLine($"  {output,-16} {n,12:N0} rows over its limit of {rules.Outputs.GetValueOrDefault(output)?.Limit?.ToString("N0", CultureInfo.InvariantCulture) ?? "?"}");
         }
         if (c.Labels.Count > 0)
         {
             w.WriteLine($"labels:    {string.Join(", ", c.Labels.Select(x => $"{x.Key} {x.Value:N0}"))}");
         }
         w.WriteLine($"time:      {TimeSpan.FromSeconds(result.Seconds):hh\\:mm\\:ss}");
+        w.WriteLine($"report:    {Path.Combine(result.Folder, ClassifyReport.FileName)} (amql-cli classify report {(result.Folder.Contains(' ') ? $"\"{result.Folder}\"" : result.Folder)})");
         switch (result.State)
         {
             case ClassifyRunState.Finished:
@@ -509,6 +536,34 @@ internal static partial class Program
             ? $"  duplicates {e.ExactDuplicates ?? 0:N0} exact {e.FuzzyDuplicates ?? 0:N0} fuzzy"
             : "";
         return $"rows {e.Read ?? 0,12:N0}{share}  {e.RowsPerSecond ?? 0,8:N0}/s{outputs}  dropped {e.Dropped ?? 0:N0}  failed {e.Failed ?? 0:N0}{duplicates}  in flight {e.InFlight ?? 0:N0}";
+    }
+
+    /// <summary>Who decides the rows, in words: the kind, model and server, or that no classifier is asked.</summary>
+    internal static string DescribeClassifier(ClassifyRules rules) => rules.Classifier.IsNone
+        ? "no classifier (kind none): the rules see the columns only, and no request is made"
+        : $"{rules.Classifier.Kind} with {rules.Classifier.Model ?? "the server's model"} at {ClassifierClient.BaseUrl(rules.Classifier.Server)}";
+
+    // ── report ───────────────────────────────────────────────────────────
+
+    private static int ClassifyReportCommand(string[] args, TextWriter w)
+    {
+        string folder = FirstPositional(args) ?? throw new CliException("classify report needs a run folder: amql-cli classify report <folder> [--json]");
+        if (!Directory.Exists(folder))
+        {
+            throw new CliException($"{folder}: no such folder");
+        }
+        var report = ClassifyReport.Of(folder)
+            ?? throw new CliException($"{folder} holds no classification run (it has no {ClassifyManifest.FileName})");
+        if (HasOption(args, "--json"))
+        {
+            w.WriteLine(report.ToJsonText());
+            return ExitOk;
+        }
+        foreach (var line in report.Describe())
+        {
+            w.WriteLine(line);
+        }
+        return ExitOk;
     }
 
     /// <summary>The rules' dedupe settings in a line.</summary>

@@ -561,8 +561,34 @@ public static class ClassifyTrainOn
     public static List<string> Files(ClassifyRunInfo run, string output) =>
         run.BlockPaths(output).Where(File.Exists).ToList();
 
-    /// <summary>Makes <paramref name="files"/> the training data of <paramref name="form"/> (the list is replaced).</summary>
-    public static void Into(Training.TrainingSettings form, IReadOnlyList<string> files) => form.DataFiles = files.ToList();
+    /// <summary>Makes <paramref name="files"/> the training data of <paramref name="form"/> (the list is replaced), and
+    /// <paramref name="heldOut"/>, when given, its held-out file.</summary>
+    public static void Into(Training.TrainingSettings form, IReadOnlyList<string> files, string? heldOut = null)
+    {
+        form.DataFiles = files.ToList();
+        if (heldOut is not null)
+        {
+            form.EvalFile = heldOut;
+        }
+    }
+
+    /// <summary>
+    /// The held-out file "Train on this" fills in for an output with a held-out twin: the twin's one closed block. With
+    /// several blocks the Train page's one held-out file cannot take them all, so none is chosen and
+    /// <c>Note</c> says what to do; with none, both are null and the held-out file is left as it was.
+    /// </summary>
+    public static (string? File, string? Note) HeldOut(ClassifyRunInfo run, string output)
+    {
+        string twin = OutputSpec.HeldOutName(output);
+        var blocks = Files(run, twin);
+        return blocks.Count switch
+        {
+            0 => (null, null),
+            1 => (blocks[0], $"The held-out file becomes {twin}'s block, so the Train page measures the loss on rows the run does not train on."),
+            _ => (null, $"{twin} has {blocks.Count} blocks and the Train page takes one held-out file, so the held-out file is left as it was: " +
+                        "join the blocks into one file (they are JSON lines) and choose it there, or make the run's blocks larger."),
+        };
+    }
 }
 
 /// <summary>A server the classifier can be on, as data.</summary>
@@ -734,7 +760,9 @@ public static class ClassifyText
     {
         var lines = new List<string>
         {
-            $"Classifier: {rules.Classifier.Model ?? "(no model)"} on {(rules.Classifier.Server.Length > 0 ? rules.Classifier.Server : "(no server)")}; {Input(rules.Classifier)}",
+            rules.Classifier.IsNone
+                ? "Classifier: none (no server, no model, no request): the rules sort on the columns alone"
+                : $"Classifier: {rules.Classifier.Model ?? "(no model)"} on {(rules.Classifier.Server.Length > 0 ? rules.Classifier.Server : "(no server)")}; {Input(rules.Classifier)}",
         };
         for (int i = 0; i < rules.Before.Count; i++)
         {
@@ -749,12 +777,18 @@ public static class ClassifyText
         {
             lines.Add($"Output {name}: {o.Format}, " +
                       (o.Record is { } r ? $"fields {string.Join(", ", r.Keys)}" : "every column, then label and confidence") +
-                      (o.Train ? "; trains" : ""));
+                      (o.Train ? "; trains" : "") + Shares(name, o));
         }
         lines.Add(Dedupe(rules.Dedupe));
         lines.Add($"Blocks of {rules.Block.Rows:N0} rows or {Num(rules.Block.Megabytes)} MB");
         return lines;
     }
+
+    /// <summary>An output's share, limit and held-out rows as a phrase: <c>; keeps 0.1; at most 50,000; holds out 0.02 by question</c>.</summary>
+    public static string Shares(string name, OutputSpec o) =>
+        (o.Sample is { } s ? $"; keeps {Num(s)} of its rows" : "") +
+        (o.Limit is { } l ? $"; at most {l.ToString("N0", CultureInfo.InvariantCulture)} rows" : "") +
+        (o.HeldOut is { } h ? $"; holds out {Num(h.Share)} into {OutputSpec.HeldOutName(name)}{(h.By.Count > 0 ? " by " + string.Join(", ", h.By) : "")}" : "");
 
     /// <summary>The duplicates settings in a line: <c>Duplicates: exact and fuzzy (0.9, word 3-shingles) on question, answer; case, whitespace, unicode; to duplicates; 512 MB</c>.</summary>
     public static string Dedupe(DedupeSpec? d)
@@ -791,7 +825,7 @@ public static class ClassifyText
         {
             ClassifyRunState.Running => "running",
             ClassifyRunState.Paused => "paused",
-            ClassifyRunState.Finished => "finished",
+            ClassifyRunState.Finished => run.EndedEarly is null ? "finished" : "finished early (every output full)",
             ClassifyRunState.Stopped => "stopped" + (run.Reason is { Length: > 0 } r ? $" ({r})" : ""),
             ClassifyRunState.Interrupted => "interrupted",
             _ => "not started",

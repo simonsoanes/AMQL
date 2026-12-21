@@ -174,8 +174,9 @@ public sealed class RulesEditor : StackPanel
         stack.Children.Add(Section("The classifier"));
 
         var kind = Combo(("Classify each row (a classifier model, /v1/classify)", "classify"),
-                         ("Ask a decision model questions about each row (/v1/decisions)", "decisions"));
-        Select(kind, c.IsDecisions ? "decisions" : "classify");
+                         ("Ask a decision model questions about each row (/v1/decisions)", "decisions"),
+                         ("No classifier: sort, filter and dedupe on the columns alone", "none"));
+        Select(kind, c.IsNone ? "none" : c.IsDecisions ? "decisions" : "classify");
         kind.SelectionChanged += (_, _) =>
         {
             if (_building) return;
@@ -183,10 +184,16 @@ public sealed class RulesEditor : StackPanel
             Restructure();
         };
         stack.Children.Add(Row("Kind", kind));
-        stack.Children.Add(Help(c.IsDecisions
+        stack.Children.Add(Help(c.IsNone
+            ? "No server and no model: no request is made. Duplicates, the before-rules, the rules and otherwise still sort the rows, on their columns only (a rule cannot test label, confidence, score: or answer:), and the outputs' samples, limits and held-out shares still apply."
+            : c.IsDecisions
             ? "A decision model answers questions about the row (a choice, true or false, or a score). One request is made for each row; the answer to the question you choose is the row's label."
             : "A classifier model scores the row's text against its labels. The row's label is the highest score's, and its confidence that score."));
 
+        if (c.IsNone)
+        {
+            return card;
+        }
         if (!c.IsDecisions)
         {
             bool pair = c.Premise is not null || c.Hypothesis is not null;
@@ -516,12 +523,14 @@ public sealed class RulesEditor : StackPanel
             "Tried first, on the columns alone. A row one of these decides is not sent to the classifier (for example, drop rows with an empty answer)."));
         AddRuleList(stack, _rules.Before, before: true);
 
-        stack.Children.Add(SubSection("After the classifier",
-            "Tried in order on the decision: label, confidence, score:<label> (classify) or answer:<question> (decisions), and the columns."));
+        bool none = _rules.Classifier.IsNone;
+        stack.Children.Add(SubSection(none ? "Then" : "After the classifier", none
+            ? "Tried in order on the columns (no classifier is asked): a column's value, or its length as chars:<column>, words:<column> or lines:<column>."
+            : "Tried in order on the decision: label, confidence, score:<label> (classify) or answer:<question> (decisions), and the columns, or their length as chars:<column>, words:<column> or lines:<column>."));
         AddRuleList(stack, _rules.Rules, before: false);
 
         stack.Children.Add(SubSection("Otherwise", "What becomes of a row no rule decides."));
-        stack.Children.Add(OutcomeEditor(_rules.Otherwise, decisionFields: true));
+        stack.Children.Add(OutcomeEditor(_rules.Otherwise, decisionFields: !none));
         return card;
     }
 
@@ -537,7 +546,7 @@ public sealed class RulesEditor : StackPanel
             list.Add(new RuleSpec
             {
                 Name = before ? $"before {list.Count + 1}" : $"rule {list.Count + 1}",
-                When = new ConditionGroup { Conditions = { new Condition { Field = before ? _columns.FirstOrDefault() ?? "" : "label", Op = before ? "empty" : "equals" } } },
+                When = new ConditionGroup { Conditions = { new Condition { Field = ColumnsOnly(before) ? _columns.FirstOrDefault() ?? "" : "label", Op = before ? "empty" : "equals" } } },
                 Then = new RuleOutcome { Output = before ? null : _outputs.FirstOrDefault()?.Name },
             });
             Restructure();
@@ -589,7 +598,7 @@ public sealed class RulesEditor : StackPanel
         var addCondition = new Button { Content = "Add a condition", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 6) };
         addCondition.Click += (_, _) =>
         {
-            conditions.Add(new Condition { Field = before ? _columns.FirstOrDefault() ?? "" : "confidence", Op = before ? "equals" : ">=" });
+            conditions.Add(new Condition { Field = ColumnsOnly(before) ? _columns.FirstOrDefault() ?? "" : "confidence", Op = ColumnsOnly(before) ? "equals" : ">=" });
             Restructure();
         };
         stack.Children.Add(addCondition);
@@ -597,20 +606,30 @@ public sealed class RulesEditor : StackPanel
         var thenLabel = new TextBlock { Text = "Then", Width = 60, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 4, 0, 0) };
         DockPanel.SetDock(thenLabel, Dock.Left);
         then.Children.Add(thenLabel);
-        then.Children.Add(OutcomeEditor(rule.Then, decisionFields: !before));
+        then.Children.Add(OutcomeEditor(rule.Then, decisionFields: !ColumnsOnly(before)));
         stack.Children.Add(then);
         return border;
     }
 
-    /// <summary>The fields a condition can test: the columns, then the decision's.</summary>
+    /// <summary>True when a rule sees the columns only: a before-rule, or any rule when no classifier is asked.</summary>
+    private bool ColumnsOnly(bool before) => before || _rules.Classifier.IsNone;
+
+    /// <summary>The fields a condition can test: the columns, their lengths, then the decision's.</summary>
     private List<string> ConditionFields(bool before)
     {
         var fields = new List<string>();
         foreach (var col in _columns)
         {
-            fields.Add(col is "label" or "confidence" || RuleEngine.IsDecisionField(col) ? "column:" + col : col);
+            fields.Add(col is "label" or "confidence" || RuleEngine.IsDecisionField(col) || RuleEngine.MeasureOf(col) is not null ? "column:" + col : col);
         }
-        if (!before)
+        foreach (var measure in RuleEngine.Measures)
+        {
+            foreach (var col in _columns)
+            {
+                fields.Add(measure + ":" + col);
+            }
+        }
+        if (!ColumnsOnly(before))
         {
             fields.Add("label");
             fields.Add("confidence");
@@ -635,7 +654,9 @@ public sealed class RulesEditor : StackPanel
         row.Children.Add(remove);
 
         var field = new ComboBox { IsEditable = true, Width = 200, Text = cond.Field,
-            ToolTip = before ? "A column (before-rules see the columns only)" : "A column, label, confidence, score:<label> (classify) or answer:<question> (decisions)" };
+            ToolTip = before ? "A column, or chars:, words: or lines: and a column for its length (before-rules see the columns only)"
+                : ColumnsOnly(before) ? "A column, or chars:, words: or lines: and a column for its length (no classifier is asked)"
+                : "A column, chars:/words:/lines: and a column for its length, label, confidence, score:<label> (classify) or answer:<question> (decisions)" };
         foreach (var f in ConditionFields(before))
         {
             field.Items.Add(f);
@@ -663,6 +684,7 @@ public sealed class RulesEditor : StackPanel
             {
                 "in" => "Values separated by commas: the field must equal one of them",
                 "matches" => "A regular expression (case is ignored)",
+                "not-matches" => "A regular expression (case is ignored): the rule holds when the field does not match it",
                 ">" or ">=" or "<" or "<=" => "A number",
                 _ => "Text (case is ignored), or a number",
             };
@@ -934,7 +956,7 @@ public sealed class RulesEditor : StackPanel
                 stack.Children.Add(PairEditor("", key, map[key],
                     (oldName, newName, template) => Rename(map, oldName, newName, template),
                     () => { map.Remove(key); Restructure(); },
-                    decisionFields: true));
+                    decisionFields: !_rules.Classifier.IsNone));
             }
             var addField = new Button { Content = "Add a field", HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(40, 4, 0, 0) };
             addField.Click += (_, _) => { map[Free(map.Keys, "field")] = ""; Restructure(); };
@@ -944,7 +966,73 @@ public sealed class RulesEditor : StackPanel
                 stack.Children.Add(Caption("To train on it, the record gives text, or prompt and completion: the trainer reads these fields."));
             }
         }
+
+        // Its share, limit and held-out rows (empty: none of these).
+        var shares = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        shares.Children.Add(Optional("Keep a share", spec.Sample, v => spec.Sample = v, whole: false,
+            "sample: the share of the rows sent here that is kept (0.1 keeps one in ten), chosen by a hash of the row so the same rows are kept every run; empty keeps every row"));
+        shares.Children.Add(Optional("At most", spec.Limit, v => spec.Limit = v is { } n ? (long)n : null, whole: true,
+            "limit: the most rows this output takes (with its held-out rows); later rows for it are dropped and counted. When every output has a limit and is full, the run finishes without reading the rest"));
+        var by = new TextBox { Text = string.Join(", ", spec.HeldOut?.By ?? []), Width = 200, IsEnabled = spec.HeldOut is not null,
+            ToolTip = "heldOut.by: the columns that decide the side, separated by commas: rows with the same values in them are held out together. Empty: the columns compared for duplicates, or every column" };
+        List<string> ByColumns() => by.Text.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
+        shares.Children.Add(Optional("Hold out", spec.HeldOut?.Share, v =>
+        {
+            if (v is { } share)
+            {
+                spec.HeldOut ??= new HeldOutSpec { By = ByColumns() };
+                spec.HeldOut.Share = share;
+            }
+            else
+            {
+                spec.HeldOut = null;
+            }
+            by.IsEnabled = spec.HeldOut is not null;
+        }, whole: false, $"heldOut.share: a share of the rows written to {entry.Name}{OutputSpec.HeldOutSuffix}/ instead, for checking a training run (0.02 is one in fifty); empty holds none out"));
+        by.TextChanged += (_, _) =>
+        {
+            if (spec.HeldOut is { } held)
+            {
+                held.By = ByColumns();
+                Edited();
+            }
+        };
+        var byPanel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 18, 4) };
+        byPanel.Children.Add(new TextBlock { Text = "by", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+        byPanel.Children.Add(by);
+        shares.Children.Add(byPanel);
+        stack.Children.Add(shares);
+        stack.Children.Add(Help($"Empty boxes keep every row, with no limit and nothing held out. Held-out rows go to {entry.Name}{OutputSpec.HeldOutSuffix}/, in the same format and record, and are never trained on; rows that share the \"by\" columns' values land on the same side, so near-identical rows cannot sit on both. The share kept is chosen first, then the limit, then the held-out share."));
         return border;
+    }
+
+    /// <summary>A box for a number that may be left empty (null).</summary>
+    private FrameworkElement Optional(string label, double? value, Action<double?> set, bool whole, string tip)
+    {
+        var panel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 18, 4) };
+        panel.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+        var box = new TextBox { Text = value?.ToString(whole ? "0" : "0.####", CultureInfo.InvariantCulture) ?? "", Width = 80, ToolTip = tip };
+        box.TextChanged += (_, _) =>
+        {
+            string t = box.Text.Trim();
+            if (t.Length == 0)
+            {
+                _extra.Remove(box);
+                set(null);
+            }
+            else if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && double.IsFinite(v) && (!whole || v == Math.Floor(v)))
+            {
+                _extra.Remove(box);
+                set(v);
+            }
+            else
+            {
+                _extra[box] = $"{label}: '{t}' is not {(whole ? "a whole number" : "a number")}; leave it empty for none.";
+            }
+            Edited();
+        };
+        panel.Children.Add(box);
+        return panel;
     }
 
     // ── blocks ──────────────────────────────────────────────────────────────

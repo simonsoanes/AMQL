@@ -3415,6 +3415,9 @@ internal static partial class Program
                               serves, by the rules (docs/classify.md), into output blocks in <folder>; Ctrl+C once
                               pauses (resume with --resume), twice stops at once; the key is --api-key or
                               $AMQL_CLASSIFY_API_KEY, never written; exit 0 finished or paused, 1 stopped on errors)
+              amql-cli classify report <run folder> [--json]
+                              what a run produced: rows, bytes and blocks per output and held-out twin, labels,
+                              duplicates, failures, rows dropped by each rule, and the lengths of each record field
               amql-cli decide <decision-container> --request <json | @file | ->
                               [--envelope none|jevai] [--attention auto|independent|full] [--compact]
                               answer a TypeSafe /v1/decisions request (choice / score / noul
@@ -3568,9 +3571,10 @@ internal static partial class Program
                               [--soap-frequency 10] [--soap-ns-steps 5] [--soap-no-sqrt] [--soap-max-dim 10000]
                               (soap-muon: one-sided SOAP then Newton-Schulz on 2-D weights up to --soap-max-dim a side,
                               AdamW on the rest; betas default to 0.95/0.98; --clip applies; one node only)
-                              [--rowan-trust 0.01]
+                              [--rowan-trust 0.01] [--rowan-unit-gain]
                               (rowan: row-wise second moments and Nesterov look-ahead on 2-D weights, AdamW on the rest;
                               one moment a matrix weight instead of two, a per-row trust cap --rowan-trust (0 lifts it);
+                              --rowan-unit-gain: unit constant-gradient gain instead of the standard early overweight;
                               AdamW's betas and lr; --clip applies; one node only; docs/rowan.md)
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--train-rows new|<ids file>: only these rows of the embedding and untied head learn, every

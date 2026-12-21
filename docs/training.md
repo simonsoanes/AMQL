@@ -313,8 +313,42 @@ tie within 1e-4 of the largest (once, two positions of one weight), the host tak
 order, which f32 cannot resolve. Every matrix update has RMS 1 before the rate (within 1.3e-7); a run
 paused at step 2 and resumed is bit-identical to an unbroken one through two refreshes, and its
 checkpoint holds the four kinds of entry and t; options, refusals, defaults and an old state; in 30
-steps the small model's loss over its own training sequences falls from 8.77 to 0.07. Not measured:
-any real model, any comparison with AdamW or Sven, the learning rate to use, performance at scale.
+steps the small model's loss over its own training sequences falls from 8.77 to 0.07.
+
+On the device the eigendecomposition runs in f64 (cuSOLVER's f32 `syevd` is accurate only relative to
+the largest eigenvalue: its eigenvectors were 5e-2 off at 1e-6 of it), and matches the exact
+eigenvectors within 1e-7 down to there, as the CPU backend does. A whole device run on the small test
+model still parts from a CPU run (0.83 of the largest change after 7 steps, the same before and after
+that fix), through the null-space directions described above, which turn the two backends' different
+f32 rounding into different updates; that test is kept, skipped. On the real model below the device
+run trains normally.
+
+Measured against AdamW, 2026-12-21, RTX 5090, Qwen 3.5 0.8B with the embedding frozen (498M weights
+trained: 186 matrix weights with k from 16 to 1,024 under SOAP-Muon, 133 others under AdamW), the same
+data and settings as Sven's comparison above (`--warmup 5 --batch 2 --accumulate 4 --seq-len 512`,
+cosine to 1e-6, the published betas 0.95/0.98, refresh every 10), one run each (one seed); the held-out
+loss starts at 3.746:
+
+| | steps | held-out loss at the end | a step | the steps in all |
+|---|---|---|---|---|
+| AdamW, `--lr 1e-5` | 60 | 2.967 | 1.16 s | 70 s |
+| AdamW, `--lr 3e-5` | 60 | 2.930 | 1.15 s | 70 s |
+| AdamW, `--lr 1e-4` | 60 | 3.098 | 1.10 s | 65 s |
+| SOAP-Muon, `--lr 3e-6` | 60 | 3.065 | 1.56 s | 100 s |
+| SOAP-Muon, `--lr 1e-5` | 60 | 2.912 | 1.54 s | 101 s |
+| SOAP-Muon, `--lr 3e-5` | 60 | 2.993 | 1.56 s | 100 s |
+| SOAP-Muon, `--lr 1e-4` | 60 | 3.406 | 1.57 s | 102 s |
+| AdamW, `--lr 1e-5` | 84 | 2.919 | 1.08 s | 91 s |
+| AdamW, `--lr 3e-5` | 84 | 2.872 | 1.09 s | 91 s |
+
+Step for step, SOAP-Muon at its best rate ended 0.018 lower than AdamW at its best (2.912 against
+2.930). A SOAP-Muon step is about a third longer (the orthogonalisation runs on every matrix weight
+every step), and each refresh adds 0.5 to 0.8 s; given 84 steps, still less time (91 s against 101 s), AdamW ended 0.04
+lower (2.872). SOAP-Muon is also the more sensitive to the rate. So neither wins on both counts, and
+AdamW stays the default. It used 1.4 GB beside AdamW's moments; the run at 1e-5 had 20 GB of the GPU
+in use, 4 GB of it the desktop. Not measured: more than one seed (0.018 may be within the noise),
+longer runs, `--soap-frequency` above 10, the run without the square root, any task benchmark, and
+SOAP-Muon with NVFP4-aware weights.
 
 **Rowan (`--optimizer rowan`).** A third alternative to AdamW, designed in this repository against the
 trainer's own cost model (the design, its derivation and its review: `docs/rowan.md`): ROW-wise Adaptive
@@ -341,9 +375,11 @@ AdamW); after an impulse the momentum tail decays by β₁/√β₂ ≈ 0.923 an
 ε = 0 with an underflowed r moves nothing rather than dividing by zero.
 
 Defaults are AdamW's (β₁ 0.9, β₂ 0.95, ε 1e-8, lr 1e-5), so a Rowan run is drop-in comparable; the
-trainer's clip, warm-up and schedule apply as under AdamW. The optimiser is fixed when a run starts;
-`--rowan-trust` may change on resume (it changes no saved state's meaning); `--rowan-trust` without
-`--optimizer rowan` is refused. Refused: across nodes (`--tp`, `--tp-local`; a column-sliced weight's row
+trainer's clip, warm-up and schedule apply as under AdamW. `--rowan-unit-gain` divides the look-ahead
+numerator by 1−β₁^(t+1) instead of 1−β₁ᵗ, so a constant gradient has unit gain at every step rather
+than the standard form's early overweight (up to 1+β₁); it is fixed when a run starts. The optimiser
+is fixed when a run starts; `--rowan-trust` may change on resume (it changes no saved state's meaning);
+`--rowan-trust` and `--rowan-unit-gain` without `--optimizer rowan` are refused. Refused: across nodes (`--tp`, `--tp-local`; a column-sliced weight's row
 statistics would need a cross-node reduction — not implemented). On-policy distillation and `--classify`
 streams are allowed: their gradients are ordinary ones. NVFP4-aware weights train as under AdamW (the
 update moves the master, which is rounded again; not measured under Rowan). An `optimiser` log line at
@@ -369,6 +405,36 @@ sequences falls from 8.870 to 0.033. On an ill-conditioned quadratic with curvat
 (32×64, 1→1000, goal 1% of the initial loss, best of four rates), uncapped Rowan reaches the goal in 5
 steps against AdamW's 35; the τ = 0.01 cap trades that transient for the relative bound (80 steps). The
 optimizer kernel alone is 1.15–1.43× faster than AdamW's on the CPU backend.
+
+Measured against AdamW, 2026-12-21, RTX 5090, the Sven protocol exactly (Qwen 3.5 0.8B, embedding
+frozen, 498M weights trained, 65 of these docs — the manifest frozen before this section existed, so
+the optimiser's own docs are not training data — and `kv-cache.md` + `server.md` held out, `--steps 60
+--warmup 5 --batch 2 --accumulate 4 --seq-len 512`, cosine to a tenth, one seed; the AdamW rows re-run
+on this revision, reproducing the published table to the third decimal):
+
+| | held-out loss, step 20 | step 60 | a step | GPU peak (4 GB of it the desktop) | optimizer file |
+|---|---|---|---|---|---|
+| AdamW, `--lr 1e-5` | 3.090 | 2.969 | 1.20 s | 22.7 GB | 3.98 GB |
+| AdamW, `--lr 3e-5` | 3.131 | **2.929** | 1.16 s | 23.4 GB | 3.98 GB |
+| Rowan, `--lr 1e-5` | 3.097 | 2.966 | 1.20 s | **21.4 GB** | **2.00 GB** |
+| Rowan, `--lr 3e-5` | 3.216 | 2.970 | 1.20 s | 21.4 GB | 2.00 GB |
+| Rowan, `--lr 1e-4` | 4.409 | 3.288 | 1.20 s | 20.8 GB | 2.00 GB |
+| Rowan, `--lr 3e-5 --rowan-unit-gain` | 3.197 | 2.960 | 1.09 s | 20.9 GB | 2.00 GB |
+| Rowan, `--lr 1e-4 --rowan-unit-gain` | 3.907 | 3.190 | 1.09 s | 20.9 GB | 2.00 GB |
+
+At the default rate Rowan is drop-in parity (2.966 against 2.969, one seed) with 1.3 GB less GPU peak
+and half the optimizer checkpoint, at the same step time — the forward/backward dominates, and the
+optimizer kernel alone is shape-dependent on the device: 1.32× AdamW on a tall embedding
+(16384×1024), 0.40× on a 2048×2048 square (the row reductions cost more than the saved traffic when
+the gradient stays in L2 between AdamW's single pass), 0.87× at 64×64. Raised rates hurt the standard
+look-ahead: its 1.9× constant-gradient gain early overshoots (the step-20 damage above).
+`--rowan-unit-gain` removes that overweight and halves the damage (4.409 → 3.907 at 1e-4), and at
+3e-5 ends a hair ahead of the default-rate runs (2.960) — but still short of tuned AdamW's 2.929, so
+no acceleration is claimed for either form. (The unit-gain runs' 1.09 s step is machine state, not
+the bias correction: the arithmetic is the same cost.) With the embedding trainable (30 steps, full 752M weights), Rowan
+ended slightly ahead — held-out 3.050 against AdamW's 3.062 — with 21.1 GB peak against 24.5 and a
+3.02 GB optimizer file against 6.02: the sparse per-token rows behave as the recurrence says. AdamW
+stays the default.
 
 **NVFP4 weights.** A weight the container stores as NVFP4 (FP4 codes, an E4M3 scale per 16 values
 and a tensor scale) trains against its own codes. It keeps an f32 master, and the forward pass reads

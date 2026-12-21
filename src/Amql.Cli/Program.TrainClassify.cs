@@ -46,8 +46,10 @@ internal static partial class Program
         }
 
         public string Summary =>
-            $"{Inputs.Count} file(s) of plain data classified as the run trains, by {Rules.Classifier.Model ?? "the server's model"} at " +
-            $"{ClassifierClient.BaseUrl(Rules.Classifier.Server)} with the rules {(Rules.Name is { Length: > 0 } n ? $"'{n}' " : "")}" +
+            (Rules.Classifier.IsNone
+                ? $"{Inputs.Count} file(s) of plain data sorted on their columns as the run trains (no classifier) with the rules {(Rules.Name is { Length: > 0 } none ? $"'{none}' " : "")}"
+                : $"{Inputs.Count} file(s) of plain data classified as the run trains, by {Rules.Classifier.Model ?? "the server's model"} at " +
+                  $"{ClassifierClient.BaseUrl(Rules.Classifier.Server)} with the rules {(Rules.Name is { Length: > 0 } n ? $"'{n}' " : "")}") +
             $"({Hash[..12]}); rows routed to {string.Join(", ", Rules.Outputs.Where(x => x.Value.Train).Select(x => x.Key))} are trained on, " +
             $"in arrival order first; read-ahead {Ahead:N0} sequences";
 

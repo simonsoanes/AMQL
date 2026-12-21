@@ -504,7 +504,7 @@ public static class TrainingArguments
         "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
-        "--rowan-trust",
+        "--rowan-trust", "--rowan-unit-gain",
     };
 
     private static readonly HashSet<string> PathOptions = new(StringComparer.Ordinal) { "--data", "--eval", "--out", "--patch", "--bake" };
@@ -817,15 +817,16 @@ public static class TrainingArguments
                 problems.Add($"The rules file {rulesFile} does not load: {e.Message}");
             }
         }
-        if (c.Server.Trim().Length == 0)
+        bool none = rules?.Classifier.IsNone == true;   // rules that ask no classifier need no server or model
+        if (!none && c.Server.Trim().Length == 0)
         {
             problems.Add("Choose the server whose model classifies the data.");
         }
-        else if (c.ResolvedServer is null)
+        else if (!none && c.ResolvedServer is null)
         {
             problems.Add($"The classifier's server '{c.Server.Trim()}' is not one Studio knows any more, nor an http:// or https:// address: choose it again.");
         }
-        if (c.Model.Trim().Length == 0)
+        if (!none && c.Model.Trim().Length == 0)
         {
             problems.Add("Choose the model that classifies the data.");
         }
@@ -1997,7 +1998,11 @@ public static class TrainingData
         var lines = new List<string>();
         var c = rules.Classifier;
         string shownTo;
-        if (c.IsDecisions)
+        if (c.IsNone)
+        {
+            shownTo = "No classifier (kind none): no server or model is used; the rules sort the rows on their columns alone.";
+        }
+        else if (c.IsDecisions)
         {
             int questions = c.Questions?.Count ?? 0;
             string state = c.StateColumns is { Count: > 0 } stateColumns ? "the columns " + string.Join(", ", stateColumns)
@@ -2018,7 +2023,8 @@ public static class TrainingData
         foreach (var (name, output) in rules.Outputs)
         {
             string record = output.Record is { Count: > 0 } r ? "fields " + string.Join(", ", r.Keys) : "every column, then label and confidence";
-            lines.Add($"Output {name}: {output.Format}, {record}" + (output.Train ? ", trained on." : ", kept, not trained on."));
+            lines.Add($"Output {name}: {output.Format}, {record}" + (output.Train ? ", trained on." : ", kept, not trained on.") +
+                      (output.HeldOut is { } held ? $" A share of {held.Share.ToString("0.####", CultureInfo.InvariantCulture)} is held out into {Amql.Classify.OutputSpec.HeldOutName(name)}, never trained on." : ""));
         }
         if (rules.Outputs.Count == 0)
         {

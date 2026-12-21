@@ -409,7 +409,7 @@ public sealed partial class Trainer
         using var rowan = O.Optimizer == Optimizer.Rowan ? new Rowan(_b, trainable, O) : null;
         if (rowan is not null)
         {
-            _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, stateBytes = rowan.StateBytes });
+            _log("optimiser", new { optimizer = "rowan", matrices = rowan.Matrices, adamw = rowan.AdamWWeights, trust = O.RowanTrust, unitGain = O.RowanUnitGain, stateBytes = rowan.StateBytes });
         }
         _log("start", new
         {
@@ -554,7 +554,7 @@ public sealed partial class Trainer
                 else if (rowan is not null)
                 {
                     // AdamW on the weights that are not matrices; Rowan on the rest (docs/rowan.md).
-                    rowan.Step(O, lr, bias1, bias2);
+                    rowan.Step(O, step, lr, bias1, bias2);
                 }
                 else
                 {

@@ -278,6 +278,64 @@ public sealed class StudioClassifyTests : IDisposable
         Assert.Equal(files, form.DataFiles);
 
         Assert.Empty(ClassifyTrainOn.TrainOutputs(Path.Combine(_dir, "no-such-run")));
+        Assert.Equal((null, null), ClassifyTrainOn.HeldOut(info, "keep"));   // no held-out twin: the held-out file is left alone
+    }
+
+    [Fact]
+    public void TrainOnThis_FillsTheHeldOutFile_WithTheTwinsOneBlock_AndSaysWhyNotWithSeveral()
+    {
+        string run = Path.Combine(_dir, "held");
+        var rules = ClassifyStarters.KeepOrDrop(new[] { "text" }, "http://h", "m", 0.5);
+        rules.Outputs["keep"].HeldOut = new HeldOutSpec { Share = 0.1 };
+        rules.Save(Path.Combine(run, ClassifyRuns.RulesFile));
+        foreach (var (folder, name) in new[] { ("keep", "block-000001.jsonl"), ("keep-heldout", "block-000001.jsonl") })
+        {
+            Directory.CreateDirectory(Path.Combine(run, folder));
+            File.WriteAllText(Path.Combine(run, folder, name), "{\"text\":\"a\"}\n");
+        }
+        var manifest = new ClassifyManifest
+        {
+            RulesHash = "h", Started = DateTime.UtcNow, Updated = DateTime.UtcNow, Finished = true,
+            Blocks =
+            {
+                new BlockInfo("keep", Path.Combine("keep", "block-000001.jsonl"), 1, 13),
+                new BlockInfo("keep-heldout", Path.Combine("keep-heldout", "block-000001.jsonl"), 1, 13),
+            },
+        };
+        manifest.Save(run);
+        var info = ClassifyRuns.Describe(run, _ => false);
+
+        // The twin is not itself an output to train on.
+        Assert.Equal(new[] { "keep" }, ClassifyTrainOn.TrainOutputs(run));
+        var (file, note) = ClassifyTrainOn.HeldOut(info, "keep");
+        Assert.Equal(Path.Combine(run, "keep-heldout", "block-000001.jsonl"), file);
+        Assert.Contains("keep-heldout's block", note);
+        var form = new TrainingSettings { DataFiles = { "old.jsonl" }, EvalFile = "old-eval.jsonl" };
+        ClassifyTrainOn.Into(form, ClassifyTrainOn.Files(info, "keep"), file);
+        Assert.Equal(file, form.EvalFile);
+
+        // Several blocks: the one held-out file cannot take them, so it is left as it was, and the note says what to do.
+        File.WriteAllText(Path.Combine(run, "keep-heldout", "block-000002.jsonl"), "{\"text\":\"b\"}\n");
+        manifest.Blocks.Add(new BlockInfo("keep-heldout", Path.Combine("keep-heldout", "block-000002.jsonl"), 1, 13));
+        manifest.Save(run);
+        info = ClassifyRuns.Describe(run, _ => false);
+        (file, note) = ClassifyTrainOn.HeldOut(info, "keep");
+        Assert.Null(file);
+        Assert.Contains("keep-heldout has 2 blocks", note);
+        Assert.Contains("held-out file is left as it was", note);
+        form = new TrainingSettings { EvalFile = "old-eval.jsonl" };
+        ClassifyTrainOn.Into(form, ClassifyTrainOn.Files(info, "keep"), file);
+        Assert.Equal("old-eval.jsonl", form.EvalFile);
+
+        // The summary says what each output keeps, and that a run with no classifier asks nothing.
+        var summary = ClassifyText.Summary(rules);
+        Assert.Contains(summary, l => l.Contains("holds out 0.1 into keep-heldout", StringComparison.Ordinal));
+        rules.Classifier.Kind = "none";
+        rules.Outputs["keep"].Sample = 0.5;
+        rules.Outputs["keep"].Limit = 1000;
+        summary = ClassifyText.Summary(rules);
+        Assert.StartsWith("Classifier: none (no server, no model, no request)", summary[0]);
+        Assert.Contains(summary, l => l.Contains("keeps 0.5 of its rows; at most 1,000 rows", StringComparison.Ordinal));
     }
 
     // ── preview output ──────────────────────────────────────────────────────

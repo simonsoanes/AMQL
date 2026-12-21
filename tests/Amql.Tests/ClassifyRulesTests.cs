@@ -116,7 +116,7 @@ public sealed class ClassifyRulesTests
         { """r.Version = 2;""", "version 2" },
         { """r.Input.Format = "xml";""", "input format must be" },
         { """r.Input.Delimiter = ";;";""", "delimiter must be one character" },
-        { """r.Classifier.Kind = "guess";""", "classifier kind must be classify or decisions" },
+        { """r.Classifier.Kind = "guess";""", "classifier kind must be classify, decisions or none" },
         { """r.Classifier.Server = "";""", "Choose the server" },
         { """r.Classifier.Server = "ftp://x";""", "is not an http:// or https:// address" },
         { """r.Classifier.Text = null;""", "Give the classifier's input" },
@@ -192,7 +192,7 @@ public sealed class ClassifyRulesTests
         },
         """;
 
-    private static ClassifyRules WithDedupe() => ClassifyRules.Parse(Example.Replace("\"block\":", DedupeBlock + "\"block\":", StringComparison.Ordinal));
+    internal static ClassifyRules WithDedupe() => ClassifyRules.Parse(Example.Replace("\"block\":", DedupeBlock + "\"block\":", StringComparison.Ordinal));
 
     [Fact]
     public void Dedupe_RoundTrips_AndRulesWithoutItAreWrittenAsBefore()

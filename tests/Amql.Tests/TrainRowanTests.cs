@@ -616,8 +616,8 @@ public class TrainRowanTests
             var record = (StepRecord)payload;
             int step = record.Step;
             double lr = record.Lr;
-            var q = new Rp(lr, o.Beta1, o.Beta2, 1 - Math.Pow(o.Beta1, step), 1 - Math.Pow(o.Beta2, step), o.Epsilon,
-                o.RowanTrust, Rowan.RmsFloor, 1 - lr * o.WeightDecay);
+            var q = new Rp(lr, o.Beta1, o.Beta2, 1 - Math.Pow(o.Beta1, o.RowanUnitGain ? step + 1 : step),
+                1 - Math.Pow(o.Beta2, step), o.Epsilon, o.RowanTrust, Rowan.RmsFloor, 1 - lr * o.WeightDecay);
             double worstUpdate = 0, worstR = 0, worstH = 0, worstAdam = 0;
             int bound = 0;
             double minLambda = 1;
@@ -628,13 +628,15 @@ public class TrainRowanTests
                 var grad = Array.ConvertAll(p.Grad!.ToArray(), x => (double)x);
                 if (hosts[i] is not { } h)
                 {
+                    // The AdamW-stepped weights keep the standard bias correction under either gain form.
+                    double adamBias1 = 1 - Math.Pow(o.Beta1, step);
                     double scale = 0;
                     var expected = new double[after.Length];
                     for (int e = 0; e < after.Length; e++)
                     {
                         adamM[i][e] = o.Beta1 * adamM[i][e] + (1 - o.Beta1) * grad[e];
                         adamV[i][e] = o.Beta2 * adamV[i][e] + (1 - o.Beta2) * grad[e] * grad[e];
-                        double change = lr * (adamM[i][e] / q.Bias1 / (Math.Sqrt(adamV[i][e] / q.Bias2) + o.Epsilon) + o.WeightDecay * before[i][e]);
+                        double change = lr * (adamM[i][e] / adamBias1 / (Math.Sqrt(adamV[i][e] / q.Bias2) + o.Epsilon) + o.WeightDecay * before[i][e]);
                         expected[e] = before[i][e] - change;
                         scale = Math.Max(scale, Math.Abs(change));
                     }
@@ -688,6 +690,20 @@ public class TrainRowanTests
             Assert.True(c.WorstR <= 1e-4, $"step {c.Step}: r differs from the host's by {c.WorstR:G3} of its largest");
             Assert.True(c.WorstH <= 1e-4, $"step {c.Step}: h differs from the host's by {c.WorstH:G3} of its largest");
             Assert.True(c.WorstAdamW <= 1e-4, $"step {c.Step}: an AdamW-stepped weight differs by {c.WorstAdamW:G3} of its largest change");
+        }
+    }
+
+    [Fact]
+    public void The_Unit_Gain_Look_Ahead_Also_Matches_The_Host()
+    {
+        var o = RowanOptions(steps: 8, lr: 2e-3);
+        o.WeightDecay = 0.1;
+        o.RowanUnitGain = true;
+        var checks = CheckAgainstHost(o);
+        foreach (var c in checks)
+        {
+            Assert.True(c.WorstUpdate <= 2e-3, $"step {c.Step}: an applied update differs from the host's by {c.WorstUpdate:G3} of lr");
+            Assert.True(c.WorstR <= 1e-4 && c.WorstH <= 1e-4 && c.WorstAdamW <= 1e-4);
         }
     }
 
@@ -862,6 +878,9 @@ public class TrainRowanTests
         var given = FromCli(null, "--optimizer", "rowan", "--rowan-trust", "0.05", "--lr", "3e-4");
         Assert.Equal((0.05, 3e-4), (given.RowanTrust, given.LearningRate));
         Assert.Equal(0, FromCli(null, "--optimizer", "rowan", "--rowan-trust", "0").RowanTrust);
+        Assert.False(rowan.RowanUnitGain);
+        Assert.True(FromCli(null, "--optimizer", "rowan", "--rowan-unit-gain").RowanUnitGain);
+        Assert.Contains("--optimizer rowan", Refused(null, "--rowan-unit-gain"));
 
         Assert.Contains("rowan", Refused(null, "--optimizer", "rowan-wrong"));
         Assert.Contains("--optimizer rowan", Refused(null, "--rowan-trust", "0.05"));
@@ -873,14 +892,18 @@ public class TrainRowanTests
         Assert.EndsWith("teacher-container", FromCli(null, "--optimizer", "rowan", "--teacher", "teacher-container").Teacher);
         Assert.Throws<NotSupportedException>(() => Trainer.CheckRowan(new TrainOptions { Optimizer = Optimizer.Rowan }, tensorParallel: true));
 
-        // On resume: the optimiser is fixed; the trust cap may change (it changes no saved state's meaning).
+        // On resume: the optimiser and the gain form are fixed; the trust cap may change (no saved state's meaning).
         var started = FromCli(null, "--optimizer", "rowan");
         Assert.Contains("cannot change", Refused(started, "--optimizer", "adamw"));
+        Assert.Contains("cannot change", Refused(started, "--rowan-unit-gain"));
         Assert.Equal(0.02, FromCli(started, "--rowan-trust", "0.02").RowanTrust);
+        var startedUnit = FromCli(null, "--optimizer", "rowan", "--rowan-unit-gain");
+        Assert.True(FromCli(startedUnit, "--steps", "5").RowanUnitGain);
 
         // A state saved before Rowan existed reads its options as their defaults.
         var old = JsonSerializer.Deserialize<TrainOptions>("{}", new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
         Assert.Equal(0.01, old.RowanTrust);
+        Assert.False(old.RowanUnitGain);
     }
 
     // ── 10. a short run learns ───────────────────────────────────────────

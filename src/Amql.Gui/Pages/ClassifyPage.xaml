@@ -104,6 +104,11 @@
                         <TextBlock x:Name="LabelsText" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,4"/>
                         <TextBlock x:Name="BlocksText" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,4"/>
                         <TextBlock x:Name="ErrorsText" Style="{StaticResource Caption}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                        <!-- A finished or paused run's report (classify report): per output, the labels, what was dropped, the lengths. -->
+                        <Expander x:Name="ReportExpander" Header="What the run produced" Margin="0,8,0,0" Visibility="Collapsed" IsExpanded="True">
+                            <TextBox x:Name="ReportText" IsReadOnly="True" TextWrapping="NoWrap" FontFamily="{StaticResource MonoFont}" FontSize="11.5"
+                                     MaxHeight="320" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Margin="0,6,0,0"/>
+                        </Expander>
                     </StackPanel>
 
                     <!-- What happened, in full: a pause, a stop, or everything amql-cli said when it failed. -->
@@ -187,6 +192,9 @@
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <TextBlock Text="Classifier" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock x:Name="NoClassifierText" Style="{StaticResource HelpText}" TextWrapping="Wrap" Visibility="Collapsed"
+                                   Text="The rules ask no classifier (their kind is none): no server and no model are needed, and no request is made. Duplicates, the before-rules, the rules and otherwise sort the rows on their columns, and the outputs' shares, limits and held-out rows apply. Choose a kind in the rules' Classifier card to use a model."/>
+                        <StackPanel x:Name="ServerModelPanel">
                         <DockPanel Margin="0,2">
                             <TextBlock Text="Server" Style="{StaticResource FieldLabel}" Width="188"/>
                             <Button DockPanel.Dock="Right" Click="OnRefreshModels" Margin="6,0,0,0" ToolTip="Ask the server for its models again">
@@ -207,6 +215,7 @@
                         </DockPanel>
                         <TextBlock x:Name="ModelInfo" Style="{StaticResource HelpText}" Margin="200,0,0,0"
                                    Text="The models on the server that can classify (or, for a decision model, answer decisions). The model can also be typed."/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 

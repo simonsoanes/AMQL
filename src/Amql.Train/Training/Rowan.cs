@@ -93,9 +93,11 @@ public sealed class Rowan : IDisposable
     /// <summary>
     /// One optimiser step from the gradients in place (clipped by the trainer): AdamW on the AdamW weights with the
     /// trainer's bias corrections, one fused kernel on each matrix weight. NVFP4-aware masters are rounded again
-    /// after their update, as under AdamW.
+    /// after their update, as under AdamW. <paramref name="step"/> is the trainer's step number, for the look-ahead's
+    /// bias correction: <see cref="TrainOptions.RowanUnitGain"/> divides by 1 − β₁^(t+1) (unit constant-gradient
+    /// gain) instead of the standard 1 − β₁ᵗ.
     /// </summary>
-    public void Step(TrainOptions o, double lr, float bias1, float bias2)
+    public void Step(TrainOptions o, int step, double lr, float bias1, float bias2)
     {
         foreach (var p in _adamw)
         {
@@ -104,10 +106,11 @@ public sealed class Rowan : IDisposable
             p.Round(_b);
         }
         float beta1 = (float)o.Beta1, beta2 = (float)o.Beta2;
+        float rowanBias1 = o.RowanUnitGain ? (float)(1 - Math.Pow(o.Beta1, step + 1)) : bias1;
         float decay = (float)(1 - lr * o.WeightDecay);
         foreach (var w in _matrices)
         {
-            _b.RowanStep(w.W, w.G, w.Mo, w.P.RowV!, w.P.RowW!, (float)lr, beta1, beta2, bias1, bias2,
+            _b.RowanStep(w.W, w.G, w.Mo, w.P.RowV!, w.P.RowW!, (float)lr, beta1, beta2, rowanBias1, bias2,
                 (float)o.Epsilon, (float)o.RowanTrust, RmsFloor, decay);
             w.P.Round(_b);
         }

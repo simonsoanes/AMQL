@@ -25,6 +25,8 @@ bounded queue, and outputs are written in large blocks.
 | C. Studio: Train page option, saved configuration and history | `src/Amql.Gui/Training`, `Pages/TrainPage.*`, `Tui/TrainPageTui.cs` | A, B's command line |
 | D. Studio: Classify page (bulk) and the rules editor | `src/Amql.Gui/Classify/*`, `Pages/ClassifyPage.*`, `Tui/ClassifyPageTui.cs` | A, B's command line |
 | E. Deduplication of input rows | `src/Amql.Classify/Dedupe*.cs`, `Deduper.cs`, and the stage in A–D | A |
+| F. Possible duplicates by meaning (proposal, not built) | – | E |
+| G. Preparing data without and beyond a classifier | `OutputGate.cs`, `ClassifyReport.cs`, measures in `RuleEngine.cs`, and the stage in A–D | A, E |
 
 Nothing here is specific to a model family. The classifier is whatever the server routes the request to.
 
@@ -78,7 +80,8 @@ saves and reloads, and what the CLI takes with `--rules`. The API key is never i
   `header` (true/false) override detection for delimited text. `recordPath` names the array inside a JSON
   document when the rows are not the top-level array (`data.items`). `columns` is what detection found
   when the rules were made; a file whose columns lack one the rules use is refused before any request.
-- **classifier** — `kind` is `classify` or `decisions`.
+- **classifier** — `kind` is `classify`, `decisions` or `none` (part G: no server, no model, no request; the rules
+  sort on the columns alone).
   - `classify`: `text` (one input), or `premise` and `hypothesis` (a pair). Each is a template.
   - `decisions`: `state` is a template (a string state) or a list of column names (an object state of
     those columns); `questions` is the request's `questions` verbatim; `answer` names the question whose
@@ -94,9 +97,10 @@ saves and reloads, and what the CLI takes with `--rules`. The API key is never i
   question's label is available, not only the one named by `answer`).
 - **Conditions** — `when` is `{ "all": [...] }` or `{ "any": [...] }`; an empty or missing `when` is always
   true. A condition is `{ field, op, value }`. `field` is `label`, `confidence`, `score:<label>`,
-  `answer:<question>` or a column name. `op` is `equals`, `not-equals`, `in` (value an array), `contains`,
-  `matches` (a regular expression), `empty`, `not-empty`, `>`, `>=`, `<`, `<=`. Text comparison ignores
-  case; numeric operators on a value that is not a number are false.
+  `answer:<question>`, a column name, or a measure of a column: `chars:<column>`, `words:<column>`,
+  `lines:<column>` (part G). `op` is `equals`, `not-equals`, `in` (value an array), `contains`,
+  `matches` (a regular expression), `not-matches` (part G), `empty`, `not-empty`, `>`, `>=`, `<`, `<=`. Text
+  comparison ignores case; numeric operators on a value that is not a number are false.
 - **before** — rules tried in order before the classifier is asked; they see columns only. The first that
   matches decides the row, and no request is made for it.
 - **rules** — tried in order on the decision; the first that matches decides the row. **otherwise**
@@ -104,7 +108,11 @@ saves and reloads, and what the CLI takes with `--rules`. The API key is never i
   replaces columns (templates) before the row is written.
 - **outputs** — `format` is `jsonl` or `csv`. `record` maps output field to template; null writes every
   input column, then `label` and `confidence`. `train: true` marks an output whose rows an in-flight run
-  learns from; its record must give `text`, or `prompt` and `completion`.
+  learns from; its record must give `text`, or `prompt` and `completion`. Optional, each only written when set
+  (part G): `sample` (a share, more than 0 and at most 1, of the rows sent to the output that are kept, chosen by a
+  hash of the row), `limit` (the most rows the output takes, with its held-out rows) and `heldOut`
+  (`{ "share": 0.02, "by": ["question"] }`: that share of its rows go to the twin output `<name>-heldout`, same
+  format and record, never trained on; rows with the same values in the `by` columns land on the same side).
 - **block** — a block is closed at `rows` rows or `megabytes`, whichever comes first.
 - **dedupe** (optional; absent or null: duplicates are not looked for) — rows that repeat an earlier row are found
   before the before-rules and the classifier, and cost no request (part E):
@@ -139,7 +147,10 @@ saves and reloads, and what the CLI takes with `--rules`. The API key is never i
   `batch`, `concurrency`, `timeoutSeconds` and `retries`: those change how a run goes, not what it writes, so a
   resume may change them (and the CLI's overrides of them do not block a resume). `model` is in the hash. So is
   `dedupe`, except its `memoryMegabytes`: what is a duplicate changes what a run writes, so changing it refuses a
-  resume (unless forced); the memory changes only how fast it goes.
+  resume (unless forced); the memory changes only how fast it goes. Part G's fields are all in the hash (`kind:
+  none`, each output's `sample`, `limit` and `heldOut`, measures and `not-matches` in conditions): every one changes
+  which rows go where. Rules without them write no trace of them, so they save and hash exactly as before (a test
+  holds two golden hashes computed from the code before part G).
 - **Fields.** `column:<name>` always means the column, for data with a column called `label` or `confidence`. In
   `set` and `record` templates a field is a decision field (`{label}`, `{confidence}`, `{score:x}`,
   `{answer:q}`), a value a rule's `set` gave, or a column; before-rules' templates take columns only. A template field
@@ -1015,3 +1026,115 @@ sample, embed, index, and report how many pairs fall above, between and below, b
 asked. Unlike parts A to E this needs every row's embedding kept (on disk), and it is not streaming in
 the strict sense: a row can only be compared with rows already seen, so the first of a group is kept,
 as in part E.
+
+## G. Preparing data without and beyond a classifier (built)
+
+Parts A–E assume a model judges every row. Much of preparing pre-training data needs none: drop the empty and the
+too long, dedupe, split off rows to check a run against, take a share, stop at a size. Part G does those with the
+same rules file, the same streaming run, the same folders and the same resume, and says afterwards what a run
+produced.
+
+### Runs that need no model (`kind: "none"`)
+
+`"classifier": { "kind": "none" }` asks nothing: no server, no model, no key, no request. Duplicates (part E), the
+before-rules, the rules and `otherwise` still run, in that order, on the columns (`RuleEngine.DecideWithoutClassifier`:
+the rules see columns and measures only, the decision is empty, the stage is `rules` or `otherwise`). Validation
+refuses a condition on `label`, `confidence`, `score:` or `answer:` ("… tests label, but no classifier is asked (its
+kind is none), so the rules can test columns only."), and a `{label}`-style field in a template the same way; it does not ask for a server, an input template, batch, concurrency, timeout or retries (any written are kept and
+ignored). The reader decides each row as it reads it, so the work queue carries decided rows only, 256 to an item.
+
+`amql-cli classify run`, `preview` and `train --classify` take such rules with no `--server`, `--model` or key: the
+run header reads "no classifier (kind none): the rules see the columns only, and no request is made". Studio's
+Classify page and its terminal twin hide the server and model for them and say what such a run does; the Train
+page hides its server and model when the rules file chosen asks no classifier, and its problems stop asking for them.
+
+### Held-out split with no leakage (`heldOut`)
+
+An output's `"heldOut": { "share": 0.02, "by": ["question"] }` sends that share of its rows to a twin output,
+`<output>-heldout`, written in the same format, record and blocks. Which side a row lands on is a function of the
+row alone: the fraction `(Murmur3_128(key).H1 >> 11) · 2⁻⁵³` (seed `0x48454C44`) below the share. The key is the
+`by` columns' text, normalised as part E normalises (the dedupe settings' `normalise`, or its defaults); with `by`
+empty, the fields dedupe compares; with no dedupe, every column. So the split is the same on every run, in any
+order and across any pause or crash, and rows that are the same after normalising (the near-duplicates part E would
+fold) cannot sit on both sides. Validation: the share is more than 0 and less than 1; the twin's name must not be
+another output's; `by` names columns of the data, never `label` and the like.
+
+In flight, the twin is written and never trained on: only rows routed to the training output itself become
+sequences. To measure a run's loss on them later, join the twin's blocks (they are JSON lines when the output is
+`jsonl`) into one file and pass it as `--eval <file>` on a new run; `--eval` was not changed. Studio's "Train on
+this" puts the output's blocks in the Train page's data and, when the twin has exactly one block, that block in the
+held-out file; with several, it leaves the held-out file as it was and says so in the confirmation ("join the blocks
+into one file … or make the run's blocks larger"), since the Train page takes one held-out file.
+
+### Caps and sampling (`sample`, `limit`)
+
+`"sample": 0.1` keeps that share of the rows sent to an output, chosen by a hash of the same key (seed `0x53414D50`,
+a different one, so sampling and holding out are independent); the rest are counted as `unsampled` and dropped.
+`"limit": 50000` caps the rows the output takes, its held-out rows included; later rows for it are counted as
+`overLimit` and dropped. The order, chosen so each number means one thing, is: **sample, then limit, then
+held-out**: a limit counts kept rows, and the held-out share is a share of what the output actually holds.
+
+When every output has a limit and each is full, nothing more could be written, so the run stops reading and
+finishes early: the manifest's `endedEarly` and the finished log line say "every output reached its limit, so the
+rest of the data was not read", and the totals print it. An output without a limit keeps the run reading.
+
+Validation: `sample` more than 0 and at most 1; `limit` at least 1. All three are in the rules' hash (a different
+sample, limit or split writes different rows, so it refuses a resume unless forced).
+
+### Length and shape (`chars:`, `words:`, `lines:`, `not-matches`)
+
+A condition's field may be `chars:<column>` (Unicode characters, a surrogate pair is one), `words:<column>` (runs of
+non-white space) or `lines:<column>` (a CRLF is one break; a last line without one counts; empty is 0). They are
+numbers: `equals`, `not-equals`, `in` and the comparisons apply; `contains`, `matches` and `empty` are refused with
+the list of operators that do. They work in before-rules, rules and templates (`{chars:answer}`). `not-matches` is
+`matches` negated (a pattern that times out is false for both). No tokens: a tokenizer would tie the rules to one
+model.
+
+### Report (`classify report`, `report.json`)
+
+At the end of every session (finished, paused or stopped) the run writes `report.json` beside the manifest, and
+`amql-cli classify report <run folder> [--json]` prints it (or builds it from the manifest of a run still going).
+It holds, per output and per held-out twin: rows, bytes, blocks, the share of all rows read, `unsampled` and
+`overLimit`; the labels; exact and fuzzy duplicates; failed rows; rows dropped by each rule (`droppedBy`, counted in
+the manifest's counts by rule name); and per output, for each record field, the length in characters: min, max
+(exact) and median and p95 (from a sample). The sample is a bottom-k of 512 rows per output keyed by a hash of
+(input, ordinal), so it is bounded, the same whatever order rows are written in, and kept in the manifest
+(`lengths`), so a resumed run reports exactly what an unbroken one does. Studio's Classify page shows the report of a
+finished or paused run under "What the run produced"; the terminal twin's Runs tab has a Report button.
+
+### What the files gained
+
+- manifest `counts`: `unsampled`, `overLimit` (output → rows) and `droppedBy` (rule name → rows), always written;
+  the manifest: `endedEarly` (null or the reason) and `lengths` (the report's sample).
+- the log's progress and finished lines: `unsampled`, `overLimit`, `endedEarly`.
+- `preview --json`: each row's `fate` (`written`, `heldOut`, `unsampled`, `overLimit`) and the `intended` output.
+
+### Tests
+
+- `ClassifyPrepareTests`: none needs no server and its rules see columns only; a none run sorts and dedupes with a
+  handler that throws on any request; old rules' hashes unchanged (two golden hashes from the code before part G) and
+  the new fields round-trip and change the hash; each validation sentence; held-out by key, stable across input order
+  and never trained on; sample and limit counts; early finish; a crash at request 90 then resume equal to an unbroken
+  run in counts, ids, lengths and report; measures and conditions on them; the report and its bounded, order-free
+  sample.
+- `CliClassifyTests`: `run`, `preview --json` and `report` (text and `--json`) with none and no server.
+- `StudioClassifyTests` and `StudioTrainingClassifyTests`: "Train on this" with one and with several held-out blocks;
+  the summary lines; the Train page's problems and rules description for none.
+- `TrainClassifyCommandTests`: the whole `train --classify` command on the tiny Qwen fixture (encoded into a
+  container), on the CPU, with a stub classifier and with none: an unbroken run against one paused after its first
+  step (the session limit) and resumed: the same stored sequences, losses, output rows, counts and held-out twin, and
+  `classify` lines in the log. With the stub, the pause comes part-way through the data. With none it does not: the
+  reader decides rows as it reads them, 256 to an item, and a pause stores every row already taken (below), so the
+  fixture's 120 rows are all stored in the first session and that test covers the training's resume, not the
+  classification's.
+
+### Not built, not looked at
+
+- Nobody has looked at the new controls in the window or the terminal: the rules editor's output row (keep a share,
+  at most, hold out, by), the Classify page's report box and the hidden server and model, the Train page's hidden
+  server and model. They build for both targets; the UI-free parts are tested.
+- Not measured on a large file: the gate is a hash per row; the report's sample is 512 entries an output.
+- `--eval` takes one file, so a held-out twin with several blocks must be joined by hand.
+- In flight with no classifier, the read-ahead is coarse: up to 16 items of 256 rows (with the default concurrency)
+  are read and decided past what training asked for, and a pause stores them all. Nothing is lost or repeated, it
+  is only more than `--classify-ahead` says; a smaller item for none in flight would tighten it.

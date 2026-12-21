@@ -25,7 +25,10 @@ public sealed record ManifestPosition(int Input, long Ordinal, long Offset, long
 /// <see cref="Decided"/> given a decision by the classifier, <see cref="Dropped"/> sent to no output,
 /// <see cref="Failed"/> that went to <c>failed/</c>; per output and per label. <see cref="ExactDuplicates"/> and
 /// <see cref="FuzzyDuplicates"/> count rows that repeat an earlier row (no request made; each also counted as dropped
-/// or under its output).
+/// or under its output). An output's held-out twin is counted under its own name (<c>refusals-heldout</c>).
+/// <see cref="Unsampled"/> and <see cref="OverLimit"/> count, per output, rows its sample or its limit dropped;
+/// <see cref="DroppedBy"/> counts the other dropped rows by the rule that dropped them (its name, <c>otherwise</c>,
+/// or <c>duplicate</c>). All three are among <see cref="Dropped"/>.
 /// </summary>
 public sealed class ClassifyCounts
 {
@@ -38,6 +41,9 @@ public sealed class ClassifyCounts
     public long FuzzyDuplicates { get; set; }
     public SortedDictionary<string, long> Outputs { get; set; } = new(StringComparer.Ordinal);
     public SortedDictionary<string, long> Labels { get; set; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> Unsampled { get; set; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> OverLimit { get; set; } = new(StringComparer.Ordinal);
+    public SortedDictionary<string, long> DroppedBy { get; set; } = new(StringComparer.Ordinal);
 
     public ClassifyCounts Clone() => new()
     {
@@ -45,6 +51,9 @@ public sealed class ClassifyCounts
         ExactDuplicates = ExactDuplicates, FuzzyDuplicates = FuzzyDuplicates,
         Outputs = new SortedDictionary<string, long>(Outputs, StringComparer.Ordinal),
         Labels = new SortedDictionary<string, long>(Labels, StringComparer.Ordinal),
+        Unsampled = new SortedDictionary<string, long>(Unsampled, StringComparer.Ordinal),
+        OverLimit = new SortedDictionary<string, long>(OverLimit, StringComparer.Ordinal),
+        DroppedBy = new SortedDictionary<string, long>(DroppedBy, StringComparer.Ordinal),
     };
 
     /// <summary>Counts one routed row.</summary>
@@ -81,6 +90,14 @@ public sealed class ClassifyCounts
         else if (row.Output is null)
         {
             Dropped++;
+            var by = row.Match.Fate switch
+            {
+                OutputFate.Unsampled => Unsampled,
+                OutputFate.OverLimit => OverLimit,
+                _ => DroppedBy,
+            };
+            string key = row.Match.Fate is OutputFate.Unsampled or OutputFate.OverLimit ? row.Match.Intended ?? "" : row.Match.RuleName;
+            by[key] = by.GetValueOrDefault(key) + 1;
         }
         else
         {
@@ -99,6 +116,9 @@ public sealed class ClassifyCounts
         ["fuzzyDuplicates"] = FuzzyDuplicates,
         ["outputs"] = Map(Outputs),
         ["labels"] = Map(Labels),
+        ["unsampled"] = Map(Unsampled),
+        ["overLimit"] = Map(OverLimit),
+        ["droppedBy"] = Map(DroppedBy),
     };
 
     public static ClassifyCounts FromJson(JsonNode? node)
@@ -117,6 +137,9 @@ public sealed class ClassifyCounts
         c.FuzzyDuplicates = Long(o["fuzzyDuplicates"]);
         c.Outputs = ReadMap(o["outputs"]);
         c.Labels = ReadMap(o["labels"]);
+        c.Unsampled = ReadMap(o["unsampled"]);
+        c.OverLimit = ReadMap(o["overLimit"]);
+        c.DroppedBy = ReadMap(o["droppedBy"]);
         return c;
     }
 
@@ -174,6 +197,12 @@ public sealed class ClassifyManifest
 
     /// <summary>Which duplicates the run looks for (<see cref="DedupeSpec.Kind"/>), or null when none.</summary>
     public string? Dedupe { get; set; }
+
+    /// <summary>Why the run finished before reading all its data (every output reached its limit); null otherwise.</summary>
+    public string? EndedEarly { get; set; }
+
+    /// <summary>The lengths of what each output's records hold, for the report (bounded in size).</summary>
+    public OutputLengths Lengths { get; set; } = new();
 
     public List<ManifestInput> Inputs { get; set; } = new();
     public ManifestPosition Position { get; set; } = new(0, 0, 0, 0);
@@ -243,6 +272,7 @@ public sealed class ClassifyManifest
             ["paused"] = Paused,
             ["stopped"] = Stopped,
             ["dedupe"] = Dedupe,
+            ["endedEarly"] = EndedEarly,
             ["seconds"] = Math.Round(Seconds, 3),
             ["inputs"] = new JsonArray(Inputs.Select(i => (JsonNode?)new JsonObject
             {
@@ -258,6 +288,7 @@ public sealed class ClassifyManifest
             ["blocks"] = BlockArray(Blocks),
             ["open"] = BlockArray(Open),
             ["columns"] = columns,
+            ["lengths"] = Lengths.ToJson(),
         };
     }
 
@@ -284,6 +315,8 @@ public sealed class ClassifyManifest
             Paused = B(o["paused"]),
             Stopped = S(o["stopped"]),
             Dedupe = S(o["dedupe"]),
+            EndedEarly = S(o["endedEarly"]),
+            Lengths = OutputLengths.FromJson(o["lengths"]),
             Seconds = o["seconds"] is JsonValue sv && sv.GetValueKind() == JsonValueKind.Number ? double.Parse(sv.ToJsonString(), CultureInfo.InvariantCulture) : 0,
             Counts = ClassifyCounts.FromJson(o["counts"]),
             Blocks = ReadBlocks(o["blocks"]),

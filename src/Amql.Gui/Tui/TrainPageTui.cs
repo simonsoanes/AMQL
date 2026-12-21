@@ -41,6 +41,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private List<ModelEntry> _models = new();
     private List<TrainingRunInfo> _runs = new();
     private string _dataInfo = "", _evalInfo = "", _rulesInfo = "", _modelsInfo = "";
+    private bool _rulesAskNoModel;   // the rules file's classifier kind is none: no server or model is shown
     private List<Amql.Classify.ServerModel> _classifyModels = new();
 
     /// <summary>The classifier server chosen: a ClassifierServers id, or <c>url</c> with the address in the settings.</summary>
@@ -291,7 +292,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                     TuiKit.GuardAsync(ListClassifyModelsAsync);
                 },
                 "The server whose model classifies the rows: this computer's, a remote server Studio knows (its key goes with the run, never on the command line), or an address.")
-                { IsEnabled = Idle, IsVisible = () => c.Enabled },
+                { IsEnabled = Idle, IsVisible = () => c.Enabled && !_rulesAskNoModel },
             new TextValueField("Server address", () => ClassifyTrainingSettings.IsAddress(c.Server) ? c.Server : "", v =>
                 {
                     c.Server = v.Trim();
@@ -299,13 +300,13 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
                 },
                 "--classify-server: http://host:port of an AMQL server.")
             {
-                IsEnabled = Idle, IsVisible = () => c.Enabled && _classifyChoice == ClassifierServers.UrlId, Placeholder = "http://host:port",
+                IsEnabled = Idle, IsVisible = () => c.Enabled && !_rulesAskNoModel && _classifyChoice == ClassifierServers.UrlId, Placeholder = "http://host:port",
                 Validate = v => v.Trim().Length == 0 || ClassifyTrainingSettings.IsAddress(v) ? null : "Write the address as http://host:port or https://host:port.",
             },
             new ActionField("Model", () => TuiKit.GuardAsync(ChooseClassifyModelAsync), null,
                 () => (c.Model.Length == 0 ? "(choose)" : c.Model) + "  ▸")
             {
-                IsEnabled = Idle, IsVisible = () => c.Enabled,
+                IsEnabled = Idle, IsVisible = () => c.Enabled && !_rulesAskNoModel,
                 HelpText = () => "--classify-model: a model on that server that classifies or decides. Enter lists them, or takes a name typed in. " + _modelsInfo,
             },
             new PathField("Rules file", directory: false, () => c.RulesFile, v => { c.RulesFile = v; DescribeRules(); })
@@ -593,6 +594,7 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
     private void DescribeRules()
     {
         string path = Form.Classify.RulesFile.Trim();
+        _rulesAskNoModel = false;
         if (path.Length == 0)
         {
             _rulesInfo = "No rules file yet: make one on the Classify page.";
@@ -605,7 +607,9 @@ internal sealed class TrainPageTui : ITuiPage, IDisposable
         {
             try
             {
-                _rulesInfo = TrainingData.DescribeRules(Amql.Classify.ClassifyRules.Load(path)).Replace(Environment.NewLine, " ");
+                var rules = Amql.Classify.ClassifyRules.Load(path);
+                _rulesAskNoModel = rules.Classifier.IsNone;
+                _rulesInfo = TrainingData.DescribeRules(rules).Replace(Environment.NewLine, " ");
             }
             catch (Exception e) when (e is Amql.Classify.ClassifyRulesException or IOException or UnauthorizedAccessException or
                                            InvalidOperationException or FormatException or System.Text.Json.JsonException)

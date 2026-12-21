@@ -221,13 +221,11 @@ public class TrainSoapMuonTests
     }
 
     /// <summary>Eigenvectors of a matrix whose eigenvalues fall geometrically from 1 to 1e-6 (relative gaps about a
-    /// fifth of each eigenvalue), against the exact ones of the same f32 matrix. The CPU backend (Jacobi in double)
-    /// resolves all of them; cuSOLVER's f32 <c>syevd</c> is backward stable in norm only, so a vector's error grows as
-    /// ε_f32·λ_max over its gap. Measured when written (RTX 5090): 1 − |cos| about 1e-7 down to λ = 5e-4, then 2.5e-5
-    /// at 1e-4, 7e-4 at 2e-5, 4e-3 at 5e-6 and 5e-2 at 1e-6. That is what makes a whole device run part from a CPU
-    /// run (see <see cref="Cuda_Run_Matches_Cpu_Run"/>): the gradients' Gram matrices here have such eigenvalues.</summary>
+    /// fifth of each eigenvalue), against the exact ones of the same f32 matrix, on both backends. The device kernel
+    /// runs syevd in f64: in f32 it was backward stable in norm only, 1 − |cos| reaching 5e-2 at λ = 1e-6 (measured,
+    /// RTX 5090); in f64 it is about 1e-8 over the whole spectrum, as the CPU backend's Jacobi in double.</summary>
     [Fact]
-    public void Cuda_Eigenvectors_Of_Small_Eigenvalues_Are_Only_Normwise_Accurate()
+    public void Cuda_Eigenvectors_Of_Small_Eigenvalues_Match_The_Exact_Ones()
     {
         using var gpu = CudaBackend.TryCreate(out _);
         if (gpu is null)
@@ -262,7 +260,7 @@ public class TrainSoapMuonTests
             _output.WriteLine(line.ToString());
         }
         Assert.True(worst["cpu"].Large <= 1e-7 && worst["cpu"].Small <= 1e-7, $"CPU eigenvectors: {worst["cpu"]}");
-        Assert.True(worst["gpu"].Large <= 1e-5, $"device eigenvectors with λ ≥ 1e-3: {worst["gpu"].Large:G3}");
+        Assert.True(worst["gpu"].Large <= 1e-7 && worst["gpu"].Small <= 1e-7, $"device eigenvectors: {worst["gpu"]}");
     }
 
     /// <summary>A symmetric matrix with eigenvalues <paramref name="lambda"/> and a random orthonormal basis.</summary>
@@ -1128,13 +1126,14 @@ public class TrainSoapMuonTests
     }
 
     /// <summary>The whole optimiser on the device against the managed backend, through two refreshes: the same data
-    /// and weights, so the final weights differ only by f32 rounding (and the bases' sensitivity to it). Skipped: it
-    /// fails with the f32 device eigendecomposition. Measured when written: after the first update (2 steps) most
-    /// weights agree within 1e-3 of their change, but layer 0's two projections from the embeddings (singular Gram
-    /// matrices, as on the CPU) differ by 0.80 and 0.70, layer 1's MLP up and down projections by 0.24 and 0.19 and
-    /// layer 2's in_proj_qkv by 0.16; the forward passes then part, and after 7 steps every weight differs by 0.04 to
-    /// 0.84. See <see cref="Cuda_Eigenvectors_Of_Small_Eigenvalues_Are_Only_Normwise_Accurate"/>.</summary>
-    [Fact(Skip = "fails: the device's f32 syevd does not resolve eigenvectors of small eigenvalues; see the summary")]
+    /// and weights. Skipped: it fails, by 0.83 of the largest change after 7 steps, and not because of the
+    /// eigendecomposition (in f64 on the device since, and as exact as the CPU's: see
+    /// <see cref="Cuda_Eigenvectors_Of_Small_Eigenvalues_Match_The_Exact_Ones"/>; the difference was the same 0.83
+    /// before and after). The update itself is sensitive to rounding where a Gram matrix has a null space: with
+    /// ε = 1e-15 every rotated component of the update is unit-sized, so directions whose eigenvalues are rounding
+    /// (layer 0's projections from the 40-token embeddings here) turn the two backends' different f32 products into
+    /// different updates, and the forward passes then part. Whether that matters on a real model is not known.</summary>
+    [Fact(Skip = "fails: the update amplifies f32 rounding in the null space of a Gram matrix; see the summary")]
     public void Cuda_Run_Matches_Cpu_Run()
     {
         const int CudaSteps = 7;
