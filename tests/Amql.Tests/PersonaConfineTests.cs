@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.AspNetCore.Hosting;
 using System.Text.Json.Nodes;
 using Amql.Persona;
 
@@ -199,5 +201,58 @@ public sealed class PersonaConfineTests : IDisposable
     {
         string spec = WriteSpec(Path.Combine(Run, "input"), o => o["guard"] = new JsonObject { ["suite"] = 7 });
         Assert.Contains("guard.suite", Refusal("check", "--spec", spec, "--confine", Run));
+    }
+
+    // ── a judge reached through the confined client ─────────────────────────
+
+    /// <summary>A judge on 127.0.0.1 (a random port): lists one model and answers every chat with a canned reply.</summary>
+    private static async Task<(Microsoft.AspNetCore.Builder.WebApplication App, string Url)> Judge()
+    {
+        var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+        Microsoft.AspNetCore.Builder.EndpointRouteBuilderExtensions.MapGet(app, "/v1/models",
+            () => Microsoft.AspNetCore.Http.Results.Text("""{ "object": "list", "data": [ { "id": "judge-1b", "object": "model" } ] }""", "application/json"));
+        Microsoft.AspNetCore.Builder.EndpointRouteBuilderExtensions.MapPost(app, "/v1/chat/completions",
+            () => Microsoft.AspNetCore.Http.Results.Text("""{ "choices": [ { "message": { "role": "assistant", "content": "SCORE: 87" } } ] }""", "application/json"));
+        await app.StartAsync();
+        string url = app.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
+            .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.First();
+        return (app, url);
+    }
+
+    [Fact]
+    public async Task A_listed_judge_answers_through_the_confined_client_and_an_unlisted_one_is_refused()
+    {
+        var (app, url) = await Judge();
+        bool quote = Amql.Cli.ServerChat.QuoteBodies;
+        var hosts = Amql.Cli.ServerChat.Hosts;
+        try
+        {
+            // As amql-cli persona … --confine <dir> --judge-hosts 127.0.0.0/8 sets them.
+            Amql.Cli.ServerChat.QuoteBodies = false;
+            Amql.Cli.ServerChat.Hosts = JudgeHosts.Parse("127.0.0.0/8");
+            using (var http = Amql.Cli.ServerChat.NewHttp())
+            {
+                var chat = Amql.Cli.ServerChat.Connect(http, Amql.Cli.ServerChoice.Parse(url), null);
+                Assert.Equal("judge-1b", chat.Identity.Model);
+                Assert.Equal("SCORE: 87", chat.Complete([new Amql.Cli.ChatTurn("user", "rate this")], 16, 0, 1));
+            }
+
+            // The same judge, not listed: refused before any connection, and the output names no reason of its own.
+            Amql.Cli.ServerChat.Hosts = JudgeHosts.Parse("10.0.0.0/8");
+            using (var http = Amql.Cli.ServerChat.NewHttp())
+            {
+                var e = Assert.ThrowsAny<HttpRequestException>(() => Amql.Cli.ServerChat.Connect(http, Amql.Cli.ServerChoice.Parse(url), null));
+                Assert.Contains("not one of", e.Message + e.InnerException?.Message);
+            }
+        }
+        finally
+        {
+            Amql.Cli.ServerChat.QuoteBodies = quote;
+            Amql.Cli.ServerChat.Hosts = hosts;
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
     }
 }
