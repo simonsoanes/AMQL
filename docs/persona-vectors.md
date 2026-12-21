@@ -684,6 +684,21 @@ which then has less far to go. It is first order: later layers respond, routed e
 multi-stream residuals are not written, and on its own it is as brittle as any closed-form edit
 (the Kaja-Ink suppression round broke copying, same document). It does not replace training.
 
+As built (`src/Amql.Cli/PersonaBake.cs`, `RankOneEdit.cs`, `MixerEdit.cs`; refuse now calls the same
+solve and layer choice). Δ is written per trait, ΔW = Σ_i d_i w_iᵀ with d_i the dual basis of the
+trait directions (v̂_j·d_i = δ_ij), every w_i from refuse's system. In the first round every row is short
+by Δ, holds ask nothing, and the edit is exactly refuse's rank-one Δ̂ wᵀ (tested). Later rounds
+re-measure each trait on each fitted row under the patch and ask for what is still short or over, so a
+hold that later layers pushed off is pulled back, which one direction could not do; a step that leaves
+the rows' mean shift further from Δ is halved, then taken back. The rounds stop when the mean shift is
+within `--tolerance` (2% of |Δ|), at most `--rounds 8`. The keep Gram is the neutral reply rows' keys
+under the current patch. By default only the editable layer nearest the tap is written (`--max-layers 1`):
+on the tiny Qwen 3.5 hybrid fixture three layers at once oscillated (halving kept it to 0.96 of target
+but holds drifted 0.2–0.6 gaps) where layer 1 or 2 alone met every target within 0.01 gaps in three
+rounds; on the tiny llama three layers converged to 0.97. Measured on those fixtures only. Each row's
+own distance from its target stays far larger than the mean's (the "a row" figure in the log, 5–55% of
+|Δ|): one edit moves rows by different amounts, which steering at the tap does not.
+
 ### E. Data by projection
 
 `persona flag` scores a data file: each row's projection difference (the paper's §6, with the base's own
@@ -692,6 +707,11 @@ reply generated, or `--proxy` for the last-prompt-token form of its Appendix I) 
 (docs/classify.md, part G), so "drop rows above 0.5 on sycophancy" or "keep the top 2% on optimistic"
 is an ordinary rules file and `train --classify` takes it in flight. This selects; it is the paper's
 tool and a useful input to the others (less pressure on a hold means a smaller β), not enforcement.
+
+As built (`src/Amql.Cli/PersonaFlag.cs`): `amql-cli persona flag <data> --spec <file> --container <dir>
+[--out] [--trait a,b] [--tap] [--proxy] [--prompt|--reply|--system <column>]`, the data positional. Each
+trait is read at its best tap unless `--tap`; values are in gap units, null where a row has no prompt or
+reply. A folder with `EXTRACTION-ONLY.txt` (rule 6) is refused as input or output.
 
 ### F. Bounds trained in: the floor
 

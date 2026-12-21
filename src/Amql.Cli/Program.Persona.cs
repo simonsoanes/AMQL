@@ -27,9 +27,11 @@ internal static partial class Program
     {
         "extract" => PersonaExtractCommand(args[1..]),
         "check" => PersonaCheckCommand(args[1..]),
-        "measure" or "generate" or "bake" or "flag" or "profile" or "spec" =>
-            throw new CliException($"persona {args[0]} is not built yet (docs/persona-vectors.md, section 8); extract and check are"),
-        _ => throw new CliException("persona takes extract or check (see --help)"),
+        "bake" => PersonaBakeCommand(args[1..]),
+        "flag" => PersonaFlagCommand(args[1..]),
+        "measure" or "generate" or "profile" or "spec" =>
+            throw new CliException($"persona {args[0]} is not built yet (docs/persona-vectors.md, section 8); extract, check, bake and flag are"),
+        _ => throw new CliException("persona takes extract, check, bake or flag (see --help)"),
     };
 
     /// <summary>A spec read, with rule 3's built-ins added (and said).</summary>
