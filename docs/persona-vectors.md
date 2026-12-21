@@ -80,27 +80,44 @@ synthetic models and the tiny Qwen fixture only, never on a real checkpoint):
 - **The activation loss** (piece 3): A as section 4 writes it, shift form on anchors against the base's
   stored projections, absolute form (the base's mean) on sampled or given replies, the dead zone of the
   accepted band, the floor and ceiling (F) as one-sided terms; its gradient into H is dP·V̂, two GEMMs, so
-  no new kernel. Means are over the step's rows and sequences, fixed for the step.
+  no new kernel. Means are over the step's rows and sequences, fixed for the step. Neutral prompts left at
+  the base have their own band, ±d (the rules' drift allowance, 0.25 gap units; 0 raw) on every trait,
+  holds included: a wanted trait open above may rise on persona prompts but not drift on neutral ones.
 - **`train --persona`** (pieces 5 and 9), modes:
-  - `pin`: A on the anchors (the base's own greedy replies, made once at the start).
-  - `counter`: A, plus cross-entropy on the base's replies under −Δ on the reply rows (C′).
+  - `pin`: A on the anchors (the base's own greedy replies, made once at the start, ending with the stop
+    token they ended on; a prompt longer than half the sequence is shortened in the middle of its user text,
+    so BOS, a system prompt and the assistant opener are kept).
+  - `counter`: A, plus cross-entropy on the base's replies under −Δ on the reply rows (C′): the rows whose
+    input is a reply token, as response-only steering adds it, whatever `rows` the loss reads.
   - `data`: cross-entropy and absolute A on one pass over `--persona-data` (persona generate's
     `{prompt, completion}` lines: the steered base's replies, B′). Refused from an extraction-only folder.
   - `teacher`: the student samples the persona prompts (`--persona-samples`, default 4, up to
     `--persona-max-tokens`), the base steered to `--persona-teacher-scale` (0 < s ≤ 1, default 1) of the
     targets grades every token (the `--teacher` machinery with a steered teacher; response-only residual
-    addends), the policy surrogate and absolute A on the sampled rows, the anchors as in `pin` beside them.
+    addends), the policy surrogate and absolute A on the sampled rows (chosen by the spec's `rows` as on the
+    anchors), the anchors as in `pin` beside them. Tested on the toy model only: reverse KL to the steered
+    self falls, and held-out z moves to the teacher's side (0.07 gap units in 150 steps with λ 0).
     `rollout` lines are logged as `--teacher` logs them. `auto` (a judge picks the scale) is not built.
   - holds: `both` (default) adds β·(the held trait's steering shift) on chat-shaped data batches and keeps
-    the trait in A; `offset`, `loss` and `none` as section 4. β follows κ(z − c) at each measurement, within
-    ±βmax.
+    the trait in A; `offset`, `loss` and `none` as section 4. β ← clamp(β + κ(z − c), ±βmax) at multiples of
+    `--persona-measure-every` only (not at the extra measurements `--eval-every` adds), and not at all while
+    no chat-shaped data batch ran since the last update (the offset could not act) or while clamped with the
+    error pushing out; each update is a `persona-hold` line with β before and after and why it idled.
   - floors and ceilings resolve to raw projections at the start: `{z}` from the vectors' base mean and gap,
     `{percentile}` from the base's projections on the neutral anchors; a resume with other bands logs
     `persona-bounds`.
-  - `--persona-gate` keeps `best/` empty until every trait is inside its band on the held-out anchors.
+  - `--persona-gate` keeps `best/` empty until every trait is inside its band on the held-out anchors; the
+    base itself is measured first and is the best so far only if it is inside.
+  - the rules where the run uses them: rule 4 at the resolved loss taps (after `--persona-taps`) and, in
+    modes counter and teacher, at the steering taps; rule 5 as extraction applied it (persona extract
+    records each trait's sense in the vectors file; a spec that changes it is refused); the spec's recorded
+    `vectors.sha256` must be the file's.
+  - the `persona` line gives `z` (anchors: the shift from the base) and `zAbsolute` (data or rollouts:
+    from the base's mean) apart, each null where it has no rows.
 - **Run folder.** `<run>/persona/anchors/` holds `anchors.jsonl` (and `data.jsonl` in mode data) and the
   base projections (`projections.bin`, with a manifest of their key and sha256), made once and checked on
-  resume; a resume with other anchors is refused. `run.json` gains a `persona` record and `state.json` a
+  resume; the key covers the anchors, vectors, taps, rows and a hash of the weights the run started from,
+  and a store made for others is refused. `run.json` gains a `persona` record and `state.json` a
   `persona` state only when `--persona` is given: without it the run folder is byte-identical to before
   (checked against the previous build, wall-clock fields aside). The spec, mode, share, taps, hold, data,
   teacher scale and samples are fixed for the run; λ, μ, κ, βmax and the measuring interval may change on
@@ -114,7 +131,9 @@ synthetic models and the tiny Qwen fixture only, never on a real checkpoint):
   `--dp`/`--dp-local`, `--stream` (the hooks need the whole stack in one pass), `--classify`,
   `--teacher` to another model (the persona's teacher is the steered base, one teacher a run),
   `--optimizer sven`, multi-stream residual models, vectors of another model, a loss tap outside the
-  visits or in the spec's exclude list. Not refused and not tested: `--nvfp4` native or aware.
+  visits or in the spec's exclude list, `--nvfp4 native` (not tested yet). NVFP4-aware (the default for an
+  NVFP4 container) is tested in pin, counter and data on a quantised toy model: the persona's loss and
+  gradients equal the plain model's bit for bit on the loaded weights, and a run resumes bit-identically.
 - Not built: `--persona-teacher-scale auto`, `--persona-reextract-every`, the `persona-judge` lines (the
   judge in training), the Studio controls.
 
