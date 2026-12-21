@@ -42,7 +42,8 @@ All routes need the server's API key like the other `/amql` management routes. R
 (`--epochs --steps --lr --seq-len --batch --accumulate --eos --freeze --train-only --device --warmup
 --schedule --min-lr --weight-decay --clip --eval-every --save-every --save-minutes --keep --seed
 --tf32 --no-recompute --threads --max-minutes --component --data-mix --optimizer --sven-rank --sven-rtol
---sven-kappa --soap-frequency --soap-ns-steps --soap-no-sqrt --soap-max-dim --rowan-trust`); anything else, or anything naming a
+--sven-kappa --soap-frequency --soap-ns-steps --soap-no-sqrt --soap-max-dim --rowan-trust
+--rowan-unit-gain`); anything else, or anything naming a
 path (`--data --eval --out --patch --tp*`), is 400 `invalid_argument` naming it.
 
 RunInfo: `{ name, state: new|starting|running|pausing|paused|finished|failed|stopped|interrupted,

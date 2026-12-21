@@ -31,7 +31,7 @@ internal static partial class TrainingRoutes
         "--seed", "--tf32", "--no-recompute", "--threads", "--max-minutes", "--component", "--data-mix",
         "--optimizer", "--sven-rank", "--sven-rtol", "--sven-kappa",
         "--soap-frequency", "--soap-ns-steps", "--soap-no-sqrt", "--soap-max-dim",
-        "--rowan-trust",
+        "--rowan-trust", "--rowan-unit-gain",
     };
 
     private const string LogFile = "train.log.jsonl";

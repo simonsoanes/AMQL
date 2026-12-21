@@ -1,7 +1,11 @@
 # Rowan — a row-wise adaptive Nesterov optimiser
 
-Status: design, implementation and synthetic measurements done; the real-model screen is the remaining
-arbiter. `--optimizer rowan`, opt-in; AdamW stays the default until a run says otherwise.
+Status: built, checked and screened on the real model. `--optimizer rowan`, opt-in; **AdamW stays the
+default**: at the default rate Rowan is drop-in parity with ~1.3 GB less GPU peak and half the
+optimizer checkpoint, but no acceleration is claimed — raised rates hurt the standard look-ahead
+(the unit-gain variant, `--rowan-unit-gain`, is the follow-up experiment). An external design review
+(2026-12-21) is incorporated: the cost model, the sparse-row contract, the cap's semantics and the
+memory labels below were corrected by it, and its P0/P1 tests are built.
 
 ## Why another optimiser
 
@@ -159,8 +163,10 @@ r and h are not worth compressing (0.002 B a parameter at width 4096).
 - Refused: across nodes (`--tp`, `--tp-local` — row statistics of a column-sliced weight would need a
   cross-node reduction; not implemented, the Sven/SOAP precedent). On-policy distillation and
   `--classify` streams are allowed: their gradients are ordinary ones.
-- CLI `--optimizer rowan`, `--rowan-trust`; the remote-training whitelists (server `TrainingRoutes`,
-  Studio `RemoteOptions`) accept `--rowan-trust`.
+- CLI `--optimizer rowan`, `--rowan-trust`, `--rowan-unit-gain` (the look-ahead's bias correction:
+  ÷1−β₁^(t+1) for unit constant-gradient gain instead of the standard early overweight; fixed when a
+  run starts). The remote-training whitelists (server `TrainingRoutes`, Studio `RemoteOptions`) accept
+  `--rowan-trust` and `--rowan-unit-gain`.
 
 ## Phases
 
@@ -168,8 +174,8 @@ r and h are not worth compressing (0.002 B a parameter at width 4096).
 |---|---|---|
 | 1 | design doc; CPU kernel; `Rowan`; trainer/CLI/checkpoints; tests against independent host references | built, passing |
 | 2 | CUDA kernel; CPU/device parity (incl. the wide-row fallback) | built |
-| 3 | measurements: kernel microbenchmark, quadratics A/B, the real-model protocol below | synthetic done; real-model screen next |
-| 4 | iterate on what phase 3 shows (candidates: a factored column moment if within-row outliers hurt; BF16 M; τ/ω defaults; the unit-gain look-ahead if a real run prefers it) | open |
+| 3 | measurements: kernel microbenchmark, quadratics A/B, the real-model protocol below | done — numbers below and in `docs/training.md` |
+| 4 | iterate on what phase 3 shows (candidates: a factored column moment if within-row outliers hurt; BF16 M; τ/ω defaults; the unit-gain look-ahead — now `--rowan-unit-gain`, motivated by the raised-rate screen) | in progress |
 
 ## Measurements so far (synthetic, CPU, `TrainRowanTests`)
 
@@ -199,19 +205,42 @@ r and h are not worth compressing (0.002 B a parameter at width 4096).
 - **Short run** (the small hybrid model, 30 steps, lr 2e-3): loss 8.870 → 0.033 (ln 40 = 3.689;
   SOAP-Muon's published fixture run ended at 0.07).
 
-## Measurement plan (real model)
+## Real-model screen (2026-12-21, RTX 5090)
 
-The Sven protocol (`docs/training.md`), re-run on this revision and device: RTX 5090, Qwen 3.5 0.8B,
-embedding frozen, a **frozen manifest** of these docs (excluding the held-out `kv-cache.md` and
-`server.md`, and excluding `rowan.md`/`rowan-review.md` so the optimiser's own docs are not training
-data), `--steps 60 --warmup 5 --batch 2 --accumulate 4 --seq-len 512`, cosine to a tenth, one seed.
-AdamW at 1e-5 and 3e-5 (the published baseline rows, re-run), Rowan at 1e-5 (drop-in) and raised rates
-with τ = 0.01. Report held-out loss at 20/60, step seconds, GPU in use by phase, checkpoint bytes and
-save time. Then, if the screen is promising: a trainable-embedding run (the frozen-embedding screen
-cannot validate sparse embedding behaviour), longer runs and paired seeds. Decision rule (from the
-review, agreed before looking): keep Rowan as a memory-saving option if quality is within a tolerable
-margin of tuned AdamW and peak memory materially drops; claim acceleration only if time to the same
-held-out target improves; AdamW stays the default pending repeatable evidence.
+The Sven protocol (`docs/training.md`), re-run on this revision and device: Qwen 3.5 0.8B, embedding
+frozen, a **frozen manifest** of 65 docs (excluding the held-out `kv-cache.md` and `server.md`, and
+this doc and the review, so the optimiser's own docs are not training data), `--steps 60 --warmup 5
+--batch 2 --accumulate 4 --seq-len 512`, cosine to a tenth, one seed. The AdamW baselines re-run
+reproduced the published table to the third decimal (2.969 / 2.929 at step 60).
+
+| | held-out @20 | @60 | a step | GPU peak | optimizer file |
+|---|---|---|---|---|---|
+| AdamW 1e-5 | 3.090 | 2.969 | 1.20 s | 22.7 GB | 3.98 GB |
+| AdamW 3e-5 | 3.131 | **2.929** | 1.16 s | 23.4 GB | 3.98 GB |
+| Rowan 1e-5 | 3.097 | 2.966 | 1.20 s | **21.4 GB** | **2.00 GB** |
+| Rowan 3e-5 | 3.216 | 2.970 | 1.20 s | 21.4 GB | 2.00 GB |
+| Rowan 1e-4 | 4.409 | 3.288 | 1.20 s | 20.8 GB | 2.00 GB |
+| Rowan 3e-5, unit-gain | 3.197 | 2.960 | 1.09 s | 20.9 GB | 2.00 GB |
+| Rowan 1e-4, unit-gain | 3.907 | 3.190 | 1.09 s | 20.9 GB | 2.00 GB |
+
+**Decision (the review's rule, agreed before looking):** Rowan stays an opt-in memory saving — parity
+at the default rate (2.966 vs 2.969, one seed), 1.3 GB less peak, half the checkpoint, same step time.
+**No acceleration claim**: raised rates hurt the standard look-ahead, whose 1.9× constant-gradient
+gain early overshoots (the step-20 damage). `--rowan-unit-gain` removes that overweight and halves the
+damage (4.409 → 3.907 at 1e-4), and at 3e-5 ends a hair ahead of the default-rate runs (2.960) — but
+still short of tuned AdamW's 2.929. Neither form beats tuned AdamW's time to a held-out target on this
+protocol; longer paired-seed runs and a tuned τ are the remaining levers, not claimed results.
+
+With the embedding trainable (30 steps, all 752M weights — the frozen screen cannot validate sparse
+rows): Rowan held-out 3.050 against AdamW's 3.062, GPU peak 21.1 vs 24.5 GB, optimizer file 3.02 vs
+6.02 GB. The per-token rows behave as the recurrence says.
+
+Device kernel microbenchmark (optimizer only, 40 iterations, synchronised): Rowan 1.32× AdamW on
+16384×1024 (a tall embedding), **0.40× on 2048×2048** — the row reductions cost more than the saved
+traffic when the gradient stays in L2 between AdamW's single pass — and 0.87× at 64×64. CPU: 1.20× /
+1.23× / 0.65× on the same shapes. Whole-step time is unchanged either way: the forward/backward
+dominates. A multi-row-per-block or warp-per-row device kernel for short rows is the phase-4 candidate
+if optimizer latency ever matters.
 
 ## Risks and limitations (what is not verified)
 

@@ -281,9 +281,19 @@ internal static partial class Program
         }
         // Rowan's trust cap changes no saved state's meaning, so it may change on resume (as --clip may).
         o.RowanTrust = D("--rowan-trust", o.RowanTrust);
-        if (o.Optimizer != Optimizer.Rowan && HasOption(args, "--rowan-trust"))
+        // The look-ahead's bias correction is fixed when a run starts (it changes what an update is).
+        bool unitGain = HasOption(args, "--rowan-unit-gain");
+        if (saved is not null && unitGain && !saved.RowanUnitGain)
         {
-            throw new CliException("--rowan-trust is for --optimizer rowan");
+            throw new CliException("--rowan-unit-gain cannot change on a resumed run: it would change what the saved optimiser state means. Start a new run instead.");
+        }
+        if (saved is null)
+        {
+            o.RowanUnitGain = unitGain;
+        }
+        if (o.Optimizer != Optimizer.Rowan && (HasOption(args, "--rowan-trust") || unitGain))
+        {
+            throw new CliException("--rowan-trust and --rowan-unit-gain are for --optimizer rowan");
         }
         if (saved is null)
         {
@@ -618,8 +628,8 @@ internal static partial class Program
                     if (node["optimizer"]?.GetValue<string>() == "rowan")
                     {
                         Console.WriteLine($"optimiser: rowan on {node["matrices"]} matrix weights, AdamW on {node["adamw"]} others; " +
-                                          $"trust {(double)node["trust"]!:G3}, betas {o.Beta1:G3}/{o.Beta2:G3}, " +
-                                          $"{(long)node["stateBytes"]! / (1024.0 * 1024):F1} MiB of optimiser state");
+                                          $"trust {(double)node["trust"]!:G3}, look-ahead {(node["unitGain"]?.GetValue<bool>() == true ? "unit-gain" : "standard")}, " +
+                                          $"betas {o.Beta1:G3}/{o.Beta2:G3}, {(long)node["stateBytes"]! / (1024.0 * 1024):F1} MiB of optimiser state");
                     }
                     else
                     {

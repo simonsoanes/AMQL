@@ -3536,9 +3536,10 @@ internal static partial class Program
                               [--soap-frequency 10] [--soap-ns-steps 5] [--soap-no-sqrt] [--soap-max-dim 10000]
                               (soap-muon: one-sided SOAP then Newton-Schulz on 2-D weights up to --soap-max-dim a side,
                               AdamW on the rest; betas default to 0.95/0.98; --clip applies; one node only)
-                              [--rowan-trust 0.01]
+                              [--rowan-trust 0.01] [--rowan-unit-gain]
                               (rowan: row-wise second moments and Nesterov look-ahead on 2-D weights, AdamW on the rest;
                               one moment a matrix weight instead of two, a per-row trust cap --rowan-trust (0 lifts it);
+                              --rowan-unit-gain: unit constant-gradient gain instead of the standard early overweight;
                               AdamW's betas and lr; --clip applies; one node only; docs/rowan.md)
                               [--train-only <regex>]… [--freeze <regex>]… [--patch <start.safetensors>] [--eos]
                               [--save-every 100] [--save-minutes 30] [--keep 2] [--eval-every 50] [--pause-grace 30]
