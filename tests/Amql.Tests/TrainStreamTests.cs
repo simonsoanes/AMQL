@@ -703,9 +703,10 @@ public class TrainStreamTests
         Assert.True(want.AsSpan().SequenceEqual(got), "the master read back is not the clamped one a resident load holds");
     }
 
-    /// <summary>A streamed model is refused data-parallel, local SGD (--dp-sync every:K) included.</summary>
+    /// <summary>A streamed model is data-parallel in step mode only (TrainStreamDataParallelTests): local SGD
+    /// (--dp-sync every:K) is refused.</summary>
     [Fact]
-    public async Task Streamed_Training_Refuses_Data_Parallel_Including_Local_Sgd()
+    public async Task Streamed_Training_Refuses_Local_Sgd()
     {
         await using var rig = new TrainDataParallelTests.Rig("qwen3_moe");
         using var dir = new TempDir();
@@ -715,7 +716,7 @@ public class TrainStreamTests
         using var model = new TrainableModel(rig.Plan, rig.Store, new CpuBackend(1), new TrainSelection(), 64, streamed: true) { RecomputeLayers = true };
         using var stream = new ParameterStream(model, Tiny(Path.Combine(dir.Path, "store")), o);
         var e = Assert.Throws<NotSupportedException>(() => TrainDataParallelTests.Train(model, Path.Combine(dir.Path, "run"), o, dp, rig.Vocab));
-        Assert.Contains("--stream with --dp", e.Message);
+        Assert.Contains("step mode only", e.Message);
     }
 
     /// <summary>A checkpoint path given with a trailing separator resumes as without one, and the other kept

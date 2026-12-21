@@ -39,13 +39,11 @@ public class TrainTensorParallelStepTests
     internal const double UpdateTolerance = 3e-2;
 
     /// <summary>
-    /// The weights a family's runs freeze: gemma4-moe's per-layer output scale, which is read
-    /// on the host (never differentiated, as on one node) and first loaded during a forward
-    /// pass, after the moments are allocated, so a single-node checkpoint of it fails with a
-    /// null first moment (a defect of single-node training at 2ee3fab, outside this work).
+    /// The weights a family's runs freeze: none. (gemma4-moe's per-layer output scale was frozen while it was read on
+    /// the host and first loaded during a step; it is now made before the first step and differentiated.)
     /// </summary>
     internal static TrainSelection SelectionFor(string family) =>
-        family == "gemma4-moe" ? TrainSelection.From([], ["layer_scalar"]) : new TrainSelection();
+        new TrainSelection();
 
     internal static TrainState RunTrainer(TrainableModel model, string family, string outDir, bool recompute, PauseControl? pause = null,
         TrainState? resume = null, Action<string, object>? log = null, int vocab = 120, Action<TrainOptions>? adjust = null)

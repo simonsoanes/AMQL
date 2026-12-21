@@ -59,11 +59,6 @@ public sealed partial class TrainableModel : IDisposable
         _b = backend;
         _maxSeq = maxSeq;
         _store = store;
-        if (nvfp4Native is not null && streamed)
-        {
-            // Each feature's seam stays; joining them is later work.
-            throw new NotSupportedException("--nvfp4 native does not run with --stream yet");
-        }
         // Streamed (TrainableModel.Stream.cs): the weights as shells, read when the stream first needs them.
         Parameters = new ParameterSet(store, backend, selection, startPatch, nvfp4Aware, nvfp4Native) { Deferred = streamed };
         LoadAll();
@@ -212,7 +207,58 @@ public sealed partial class TrainableModel : IDisposable
         {
             LoadExpertWeights(routed);
         }
+        // A layer's output scale (gemma 4's layer_scalar): touched here like every other weight, so it is made (with
+        // its moments, and its unit under streaming) before the first step. Trained, it is differentiated (OutputScale).
+        if (layer.OutputScale is { } scale)
+        {
+            W(scale, 1, 1);
+        }
     }
+
+    /// <summary>
+    /// x times a layer's one-value output scale. Trained, the scale is a differentiated operand (spread across a row,
+    /// then each row times it: ∂s = Σ dy·x), so it takes a gradient and is stepped like any weight; frozen, it is read
+    /// as a constant. Either way the product is the same float multiply.
+    /// </summary>
+    /// <summary>
+    /// Tests: for each trained output scale, Σ|dy·x| over its backward (the magnitudes its gradient Σ dy·x sums),
+    /// accumulated while set. A scale whose terms cancel (one feeding a norm that ignores its input's scale) has a
+    /// gradient far below them, and its rounding error is a fraction of these, not of the gradient.
+    /// </summary>
+    internal Dictionary<string, double>? ScaleMagnitudes { get; set; }
+
+    private Var OutputScale(Tape tape, Var x, OperandRef os)
+    {
+        var s = W(os, 1, 1);
+        var y = OutputScale(tape, x, s);
+        if (ScaleMagnitudes is { } magnitudes && s.RequiresGrad)
+        {
+            // Recorded after the product, so it runs before the product's backward frees dy; on the scale (a
+            // parameter, whose gradient is never freed), so the tape runs it.
+            string key = os.ObjectId + "/" + os.TensorName;
+            tape.Record(s, () =>
+            {
+                if (y.Grad is null)
+                {
+                    return;
+                }
+                var dy = y.Grad.ToArray();
+                var xv = x.Value.ToArray();
+                double sum = 0;
+                for (int i = 0; i < dy.Length; i++)
+                {
+                    sum += Math.Abs((double)dy[i] * xv[i]);
+                }
+                magnitudes[key] = magnitudes.GetValueOrDefault(key) + sum;
+            });
+        }
+        return y;
+    }
+
+    internal static Var OutputScale(Tape tape, Var x, Var scale) =>
+        scale.RequiresGrad
+            ? Ops.MulRow(tape, x, Ops.BroadcastCol(tape, scale, x.Cols))
+            : Ops.Scale(tape, x, scale.Value.ToArray()[0]);
 
     private (Var W, Var? Bias) NormWeights(NormOp n) => (W(n.Weight, 1, n.Width), Wo(n.Bias, 1, n.Width));
 
@@ -380,8 +426,7 @@ public sealed partial class TrainableModel : IDisposable
         }
         if (lp.OutputScale is { } os)
         {
-            float s = W(os, 1, 1).Value.ToArray()[0];
-            x = Ops.Scale(tape, x, s);
+            x = OutputScale(tape, x, os);
         }
         return x;
     }

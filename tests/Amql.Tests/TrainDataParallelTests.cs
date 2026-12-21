@@ -35,11 +35,19 @@ public class TrainDataParallelTests
         public DataParallelRun? Run { get; private set; }
         public IReadOnlyList<TpNode> Nodes => _nodes;
 
-        public Rig(string family, bool nvfp4 = false)
+        /// <param name="write">Writes the container at the path given in place of the arch-zoo family's.</param>
+        public Rig(string family, bool nvfp4 = false, Action<string, string>? write = null)
         {
             Path = System.IO.Path.Combine(_dir.Path, "c");
-            ModelToContainer.Encode(System.IO.Path.Combine(Zoo, family), Path, family,
-                new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+            if (write is not null)
+            {
+                write(Path, _dir.Path);
+            }
+            else
+            {
+                ModelToContainer.Encode(System.IO.Path.Combine(Zoo, family), Path, family,
+                    new ArchMapper.EncodeOptions { IncludeVision = false, IncludeMtp = false });
+            }
             if (nvfp4)
             {
                 string f32 = Path + "-f32";
@@ -58,7 +66,7 @@ public class TrainDataParallelTests
 
         /// <summary>Starts a node per worker backend and forms the run over them.</summary>
         public async Task<DataParallelRun> Form(TrainOptions o, IReadOnlyList<Func<IBackend>> workers, ReplicaDataReader? reader = null,
-            bool nvfp4Aware = false, long messageBytes = 1L << 20)
+            bool nvfp4Aware = false, long messageBytes = 1L << 20, StreamReplicaSettings? stream = null)
         {
             foreach (var make in workers)
             {
@@ -68,7 +76,7 @@ public class TrainDataParallelTests
                 }));
             }
             Run = await DataParallelRun.FormAsync(Path, new TrainSelection(), o.SeqLen,
-                new DataParallelFormOptions { Options = o, Link = Tcp, Nvfp4Aware = nvfp4Aware, MessageBytes = messageBytes },
+                new DataParallelFormOptions { Options = o, Link = Tcp, Nvfp4Aware = nvfp4Aware, MessageBytes = messageBytes, Stream = stream },
                 _nodes.Select(n => new TpPeer { EndPoint = n.EndPoint }).ToList(), "sesame");
             return Run;
         }

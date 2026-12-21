@@ -17,7 +17,8 @@ public sealed partial class ParameterStream
 {
     private static long Weights(StreamUnit u) => u.Bytes(StreamPart.Weight) + u.Bytes(StreamPart.Scales) + u.Bytes(StreamPart.Value);
 
-    private static long State(StreamUnit u) => u.Bytes(StreamPart.M) + u.Bytes(StreamPart.V) + u.Bytes(StreamPart.RowV) + u.Bytes(StreamPart.RowW);
+    private static long State(StreamUnit u) =>
+        u.Bytes(StreamPart.M) + u.Bytes(StreamPart.V) + u.Bytes(StreamPart.RowV) + u.Bytes(StreamPart.RowW) + u.Bytes(StreamPart.Residual);
 
     public StreamPlan Plan()
     {

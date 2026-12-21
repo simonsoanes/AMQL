@@ -70,7 +70,16 @@ public sealed class Nvfp4Unit : IDisposable
         return y;
     }
 
-    public Tensor GradTensor(IBackend b) => Grad ??= b.Zeros(Rows, Cols);
+    public Tensor GradTensor(IBackend b)
+    {
+        Reached = true;
+        return Grad ??= b.Zeros(Rows, Cols);
+    }
+
+    /// <summary>A backward reached the unit in the step being taken (<see cref="GradTensor"/> was asked for). Resident,
+    /// the same as a gradient existing; streamed, the gradient is a part the stream holds whether or not anything
+    /// reached it, and this says whether the unit steps.</summary>
+    public bool Reached { get; set; }
 
     /// <summary>The unit's state as bytes: codes, the residual and both moments (empty when not made yet). The scales
     /// and global do not change and are the container's.</summary>
@@ -111,6 +120,7 @@ public sealed class Nvfp4Unit : IDisposable
     {
         Grad?.Dispose();
         Grad = null;
+        Reached = false;
     }
 
     public void Dispose()

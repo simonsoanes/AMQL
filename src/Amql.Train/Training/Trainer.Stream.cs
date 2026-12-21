@@ -15,7 +15,8 @@ public sealed partial class Trainer
     /// rule), the gradient norm in the resident order, the clip, and the update unit by unit (or fused into the last
     /// micro-batch's backward pass when nothing clips).
     /// </summary>
-    private StreamOutcome StreamStep(ParameterStream stream, int step, List<TokenBatch> batches, int targets, PauseControl pause)
+    private StreamOutcome StreamStep(ParameterStream stream, int step, List<TokenBatch> batches, int targets, PauseControl pause,
+        DataParallelRun? dp = null)
     {
         double lr = LearningRateAt(step);
         stream.BeginStep(step, batches.Count, lr);
@@ -37,6 +38,11 @@ public sealed partial class Trainer
                     return new StreamOutcome(true, null, 0, 0, 0);
                 }
             }
+        }
+        if (dp is not null)
+        {
+            // The replicas' losses and the weights their shares reached; their gradients are added as each weight's is taken.
+            loss += dp.CollectStreamed();
         }
         double norm = stream.FinishGradients();
         if (!double.IsFinite(norm) || !double.IsFinite(loss))

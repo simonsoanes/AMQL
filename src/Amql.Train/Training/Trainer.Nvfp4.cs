@@ -138,7 +138,7 @@ public sealed partial class Trainer
     }
 
     /// <summary>Codes decoded on the host, the elements split evenly over the globals (one a unit).</summary>
-    private static float[] DecodeHost(ReadOnlySpan<byte> codes, ReadOnlySpan<byte> scales, IReadOnlyList<float> globals)
+    internal static float[] DecodeHost(ReadOnlySpan<byte> codes, ReadOnlySpan<byte> scales, IReadOnlyList<float> globals)
     {
         var values = new float[codes.Length * 2L];
         long perUnit = values.LongLength / globals.Count;
@@ -152,7 +152,7 @@ public sealed partial class Trainer
     /// <summary>A native weight as the container stores it: its own codes, read raw, decoded under the trained weight's
     /// scales and globals (training does not change them), so an element the training did not move has a delta of
     /// exactly zero.</summary>
-    private static float[] ContainerValues(OperandStore store, OperandRef operand, ReadOnlySpan<byte> scales, IReadOnlyList<float> globals)
+    internal static float[] ContainerValues(OperandStore store, OperandRef operand, ReadOnlySpan<byte> scales, IReadOnlyList<float> globals)
     {
         var codes = store.Resolve(operand, SegmentRead.Once).Payload;
         if (codes.LongLength != scales.Length * (long)Nvfp4Codec.Block / 2)

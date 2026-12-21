@@ -48,7 +48,7 @@ public sealed partial class ParameterStream
         _bias1 = Bias1(step);
         _bias2 = Bias2(step);
         // Fused only without the clip: the clip's scale needs the norm of every gradient first.
-        _fuse = _o.Fuse && !(_t.ClipNorm > 0);
+        _fuse = _o.Fuse && !(_t.ClipNorm > 0) && !_o.FinalizeAfterBackward;
         FusedAny = false;
         _lossSoFar = 0;
         _sum = new double[_trained.Count];
@@ -60,7 +60,23 @@ public sealed partial class ParameterStream
             u.Finalized = false;
             u.Stepped = false;
         }
+        ClearReached();
     }
+
+    /// <summary>Native NVFP4: no unit reached yet (a unit steps only when a backward reaches it, as resident).</summary>
+    private void ClearReached()
+    {
+        foreach (var sp in _trained)
+        {
+            if (sp.Native is { } u)
+            {
+                u.Reached = false;
+            }
+        }
+    }
+
+    /// <summary>A native unit no backward reached this step: no gradient, no step, no decay (as resident).</summary>
+    private static bool Unreached(StreamParam sp) => sp.Native is { Reached: false };
 
     private float Bias1(int step) => (float)(1 - Math.Pow(_t.Beta1, step));
     private float Bias2(int step) => (float)(1 - Math.Pow(_t.Beta2, step));
@@ -141,7 +157,7 @@ public sealed partial class ParameterStream
     /// </summary>
     private void LayerBackwardDone(Scope scope)
     {
-        if (!_inStep || _micro != _micros - 1)
+        if (!_inStep || _micro != _micros - 1 || _o.FinalizeAfterBackward)
         {
             return;
         }
@@ -174,13 +190,18 @@ public sealed partial class ParameterStream
         using var scope = Open(ScopeKind.Internal, -1, grads: false, backward: false, position: _position);
         foreach (var sp in Trained(unit))
         {
+            if (Unreached(sp))
+            {
+                _sum[sp.TrainIndex] = 0;   // resident leaves it out of the norm: adding +0 changes no sum
+                continue;
+            }
             Acquire(sp.G!, scope);
             if (_o.ReduceGradient is { } reduce)
             {
-                reduce(sp.P, sp.P.Grad!);
+                reduce(sp.P, sp.G.Shell);
                 Modified(sp.G!);
             }
-            _sum[sp.TrainIndex] = _b.SumSquares(sp.P.Grad!);
+            _sum[sp.TrainIndex] = _b.SumSquares(sp.G.Shell);
         }
         unit.Finalized = true;
     }
@@ -223,6 +244,10 @@ public sealed partial class ParameterStream
             {
                 StepUnit(unit, clip, clipScale);
             }
+            else if (unit.Trainable && !unit.Touched)
+            {
+                TotalNativeUnreached += Trained(unit).Count(sp => sp.Native is not null);
+            }
         }
         _lastApplied = _step;
         _stepLog.Add((_step, _lr));
@@ -246,6 +271,7 @@ public sealed partial class ParameterStream
                 ResetToZero(sp.G);
             }
         }
+        ClearReached();
         _inStep = false;
     }
 
@@ -256,15 +282,21 @@ public sealed partial class ParameterStream
         using var scope = Open(ScopeKind.Internal, -1, grads: false, backward: false, position: _position);
         foreach (var sp in Trained(unit))
         {
+            if (Unreached(sp))
+            {
+                TotalNativeUnreached++;
+                continue;
+            }
             AcquireForStep(sp, scope);
             Acquire(sp.G!, scope);
             if (clip)
             {
-                _b.Axpby(0f, sp.P.Grad!, clipScale, sp.P.Grad!);
+                _b.Axpby(0f, sp.G.Shell, clipScale, sp.G.Shell);
             }
-            StepParam(sp, _step, _lr, _bias1, _bias2, sp.P.Grad!);
+            StepParam(sp, _step, _lr, _bias1, _bias2, sp.G.Shell);
             Stepped(sp);
             ResetToZero(sp.G!);
+            sp.Native?.Reached = false;
         }
         unit.Stepped = true;
         unit.SteppedThrough = _step;
@@ -276,7 +308,10 @@ public sealed partial class ParameterStream
         if (sp.Scales is not null)
         {
             Acquire(sp.Scales, scope);
-            AcquireValue(sp, scope);
+            if (sp.Value is not null)
+            {
+                AcquireValue(sp, scope);
+            }
         }
         foreach (var s in sp.StateSlots())
         {
@@ -309,6 +344,21 @@ public sealed partial class ParameterStream
     {
         var p = sp.P;
         var o = _t;
+        if (sp.Native is { } unit)
+        {
+            // Native NVFP4 (Nvfp4Step): decoded with its residual, AdamW with the run's moments, encoded back with the
+            // keys a resident run draws (the run's seed, the step, the weight).
+            Nvfp4Step.AdamW(_b, unit, p.Native!.Id, _set.NativeSettings!, o.OptimizerState, Maps, new Nvfp4Step.Hyper((float)lr, (float)o.Beta1,
+                (float)o.Beta2, (float)o.Epsilon, (float)o.WeightDecay, bias1, bias2), o.Seed, step, _stats ??= _b.Zeros(1, 4));
+            return;
+        }
+        if (p.MomentFormat != StateFormat.F32)
+        {
+            _b.AdamWCompact(p.Updated, grad, p.M!, p.V!, p.MomentFormat, Maps!, (float)lr, (float)o.Beta1, (float)o.Beta2, (float)o.Epsilon,
+                (float)o.WeightDecay, bias1, bias2);
+            p.Round(_b);
+            return;
+        }
         if (!sp.RowanMatrix)
         {
             _b.AdamW(p.Updated, grad, p.M!, p.V!, (float)lr, (float)o.Beta1, (float)o.Beta2, (float)o.Epsilon, (float)o.WeightDecay, bias1, bias2);
@@ -330,6 +380,28 @@ public sealed partial class ParameterStream
         p.Round(_b);
     }
 
+    private Tensor? _maps;
+    private Tensor? _stats;
+
+    /// <summary>The dynamic maps of 8-bit moments on the backend (as the resident trainer uploads them), for a compact
+    /// state format.</summary>
+    private Tensor? Maps
+    {
+        get
+        {
+            if (_t.OptimizerState == StateFormat.F32)
+            {
+                return null;
+            }
+            if (_maps is null)
+            {
+                _maps = _b.Alloc(1, 512);
+                _b.Upload(_maps, Nvfp4Codec.Maps());
+            }
+            return _maps;
+        }
+    }
+
     private static Tensor As(Tensor t, int rows, int cols) => t.Rows == rows && t.Cols == cols ? t : t.View(rows, cols);
 
     /// <summary>
@@ -342,7 +414,8 @@ public sealed partial class ParameterStream
         if (missed.Count > 0)
         {
             using var scope = Open(ScopeKind.Internal, -1, grads: false, backward: false, position: _position);
-            foreach (var sp in Trained(unit))
+            // A native unit takes no step it was not reached in (resident leaves it as it is): nothing to replay.
+            foreach (var sp in Trained(unit).Where(sp => sp.Native is null))
             {
                 AcquireForStep(sp, scope);
                 using var zero = _b.Zeros(sp.P.Grad!.Rows, sp.P.Grad.Cols);
@@ -378,6 +451,10 @@ public sealed partial class ParameterStream
 
     /// <summary>Zero-gradient replays done since the stream was made.</summary>
     public long TotalCatchUpSteps { get; private set; }
+
+    /// <summary>Native NVFP4 units passed over by a step because no backward reached them (no step, no decay), summed
+    /// over the steps.</summary>
+    public long TotalNativeUnreached { get; private set; }
 
     /// <summary>Units that have missed at least one applied step.</summary>
     public int Lagging => Units.Count(u => u.Trainable && u.SteppedThrough < _lastApplied);

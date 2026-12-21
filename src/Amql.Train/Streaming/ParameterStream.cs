@@ -67,6 +67,10 @@ public sealed partial class ParameterStream : IDisposable
         {
             throw new NotSupportedException("streamed training does not take --train-rows");
         }
+        if ((model.Parameters.NativeSettings is not null || train.OptimizerState != StateFormat.F32) && train.Optimizer != Optimizer.AdamW)
+        {
+            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state stream with AdamW only");
+        }
         _model = model;
         _b = model.Backend;
         _o = options;
@@ -141,6 +145,11 @@ public sealed partial class ParameterStream : IDisposable
                 units.Add(unit);
             }
             unit.Parameters.Add(p);
+            if (p.Native is { } held)
+            {
+                _params[p] = NativeParam(unit, p, held, ref trainIndex);
+                continue;
+            }
             bool fp4 = p.Master is not null;
             var w = Slot(unit, p, StreamPart.Weight, p.Updated, SlotOrigin.Source);
             var sp = new StreamParam
@@ -159,6 +168,15 @@ public sealed partial class ParameterStream : IDisposable
                 // for the weights it steps with AdamW, and two rows of a matrix weight.
                 bool matrix = _t.Optimizer == Optimizer.Rowan && Rowan.IsMatrix(p);
                 sp.RowanMatrix = matrix;
+                if (_t.OptimizerState != StateFormat.F32 && !(p.Elements < ParameterSet.CompactMinimum || p.FullMoments))
+                {
+                    // A compact --optimizer-state, by ParameterSet.AllocateMoments' rule: packed, unless the weight is small
+                    // or a table read by rows.
+                    p.MomentFormat = _t.OptimizerState;
+                    int packed = checked((int)Nvfp4Codec.PackedFloats(_t.OptimizerState, p.Elements));
+                    p.M ??= _set.Shell(1, packed);
+                    p.V ??= _set.Shell(1, packed);
+                }
                 p.M ??= _set.Shell(p.Value.Rows, p.Value.Cols);
                 sp.M = Slot(unit, p, StreamPart.M, p.M, SlotOrigin.Zero);
                 if (!matrix)
@@ -181,6 +199,45 @@ public sealed partial class ParameterStream : IDisposable
             _params[p] = sp;
         }
         return units;
+    }
+
+    /// <summary>
+    /// A weight held natively as NVFP4 codes: its codes are the weight part (from the container until stepped), its
+    /// block scales the container's always; trained, its gradient, its moments in the run's state format and its
+    /// residual, each a part of its own, zero until the unit's first step.
+    /// </summary>
+    private StreamParam NativeParam(StreamUnit unit, Parameter p, Nvfp4Native held, ref int trainIndex)
+    {
+        if (held.Units.Count != 1)
+        {
+            throw new NotSupportedException($"'{p.Key}': a weight of {held.Units.Count} NVFP4 units (a packed expert stack) does not stream");
+        }
+        var u = held.Units[0];
+        var sp = new StreamParam
+        {
+            P = p,
+            Unit = unit,
+            W = Slot(unit, p, StreamPart.Weight, u.Codes, SlotOrigin.Source),
+            Scales = Slot(unit, p, StreamPart.Scales, u.Scales, SlotOrigin.Source),
+            G = p.Trainable ? Slot(unit, p, StreamPart.Grad, u.Grad!, SlotOrigin.Zero) : null,
+            TrainIndex = p.Trainable ? trainIndex++ : -1,
+            Native = u,
+        };
+        if (p.Trainable)
+        {
+            int packed = checked((int)Nvfp4Codec.PackedFloats(_t.OptimizerState, u.Elements));
+            p.MomentFormat = _t.OptimizerState;
+            u.M ??= _set.Shell(1, packed);
+            u.V ??= _set.Shell(1, packed);
+            sp.M = Slot(unit, p, StreamPart.M, u.M, SlotOrigin.Zero);
+            sp.V = Slot(unit, p, StreamPart.V, u.V, SlotOrigin.Zero);
+            if (u.Residual is { } residual)
+            {
+                sp.Residual = Slot(unit, p, StreamPart.Residual, residual, SlotOrigin.Zero);
+            }
+            _trained.Add(sp);
+        }
+        return sp;
     }
 
     private StreamSlot Slot(StreamUnit unit, Parameter p, StreamPart part, Tensor shell, SlotOrigin origin)
@@ -370,7 +427,10 @@ public sealed partial class ParameterStream : IDisposable
         if (sp.Scales is not null)
         {
             Acquire(sp.Scales, scope);
-            AcquireValue(sp, scope);
+            if (sp.Value is not null)
+            {
+                AcquireValue(sp, scope);   // NVFP4-aware; a native weight's codes are decoded by the product that reads them
+            }
         }
         if (scope.Grads && sp.G is not null)
         {
@@ -482,7 +542,8 @@ public sealed partial class ParameterStream : IDisposable
         float[] values;
         lock (_sourceGate)
         {
-            values = s.Part == StreamPart.Scales ? _set.SourceScales(s.P) : _set.SourceValues(s.P);
+            values = s.P.Native is not null ? _set.SourceNative(s.P, scales: s.Part == StreamPart.Scales)
+                : s.Part == StreamPart.Scales ? _set.SourceScales(s.P) : _set.SourceValues(s.P);
         }
         if (values.LongLength != s.Shell.Length)
         {
@@ -1051,6 +1112,8 @@ public sealed partial class ParameterStream : IDisposable
             _spare.Clear();
         }
         _engine?.Dispose();
+        _maps?.Dispose();
+        _stats?.Dispose();
         _set.Use = null;
         _set.ResetGrads = null;
         _model.Stream = null;

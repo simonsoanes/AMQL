@@ -198,8 +198,7 @@ public sealed partial class TrainableModel
         }
         if (lp.OutputScale is { } os)
         {
-            float s = W(os, 1, 1).Value.ToArray()[0];
-            x = Ops.Scale(tape, x, s);
+            x = OutputScale(tape, x, os);
         }
         return x;
     }

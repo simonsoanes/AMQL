@@ -465,11 +465,11 @@ internal static partial class Program
         bool onPolicy = o.Teacher is not null;
         // --stream (Program.TrainStream.cs): weights, gradients and optimiser state in tiers, read in as the walk needs them.
         bool streamed = StreamRequested(args);
-        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && (streamed || DataParallelRequested(args)))
+        if ((o.Nvfp4Native || o.OptimizerState != StateFormat.F32) && o.DataParallel is { LocalSteps: > 0 })
         {
-            // Each feature's seam stays; joining them is later work.
+            // docs/training.md, "What runs together": step mode only.
             throw new CliException($"{(o.Nvfp4Native ? "--nvfp4 native" : "--optimizer-state " + StateName(o.OptimizerState))} " +
-                                   $"does not run with {(streamed ? "--stream" : "--dp")} yet");
+                                   "is data-parallel in step mode only (--dp-sync step), not under local SGD (every:K)");
         }
         if (streamed)
         {
@@ -650,7 +650,14 @@ internal static partial class Program
             Console.WriteLine($"resumed:   step {state.Step} of {o.Steps} from {latest}");
         }
         // Across replicas (Program.TrainDataParallel.cs): this node is the head; each worker holds a whole replica.
-        using var replicas = FormDataParallel(args, containerDir, selection, maxSeq, o, eos is not null, resume ? latest : null);
+        // Streamed: every replica streams too, within budgets it sizes on its own machine unless --stream-vram /
+        // --stream-ram were given (then those, on every replica); its spill in a directory of its own.
+        using var replicas = FormDataParallel(args, containerDir, selection, maxSeq, o, eos is not null, resume ? latest : null,
+            stream is null ? null : new StreamReplicaSettings
+            {
+                DeviceBytes = OptionValue(args, "--stream-vram") is not null ? stream.Options.DeviceBytes : 0,
+                HostBytes = OptionValue(args, "--stream-ram") is not null ? stream.Options.HostBytes : 0,
+            });
 
         var pause = new PauseControl();
         int presses = 0;

@@ -105,12 +105,8 @@ public sealed partial class Trainer
         CheckNative(O, model);
         if (replica && (model.Parameters.NativeSettings is not null || O.OptimizerState != StateFormat.F32))
         {
-            // Each feature's seam stays; joining them is later work.
-            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state do not run data-parallel yet (--dp)");
-        }
-        if (model.Stream is not null && (model.Parameters.NativeSettings is not null || O.OptimizerState != StateFormat.F32))
-        {
-            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state do not run with --stream yet");
+            // A replica's own optimiser is local SGD's: step mode keeps every moment and residual on the head.
+            throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state are data-parallel in step mode only (--dp-sync step)");
         }
         if (O.Optimizer == Optimizer.Sgd && model.Cluster is not null)
         {
@@ -537,10 +533,10 @@ public sealed partial class Trainer
 
     public TrainState Run(PauseControl pause)
     {
-        if (DataParallel is not null && _model.Stream is not null)
+        if (DataParallel is { LocalSteps: > 0 } && _model.Stream is not null)
         {
-            // The seam is StreamOptions.ReduceGradient (docs/training.md, "Streaming"); not wired yet.
-            throw new NotSupportedException("streamed training does not run data-parallel yet (--stream with --dp)");
+            // Each replica would keep (and stream) its own optimiser state, and the outer step a base of every weight.
+            throw new NotSupportedException("streamed training is data-parallel in step mode only (--dp-sync step), not under local SGD (every:K)");
         }
         if (DataParallel is { LocalSteps: > 0 })
         {
@@ -563,10 +559,6 @@ public sealed partial class Trainer
         if (dp is not null)
         {
             CheckDataParallel(dp);
-            if (_model.Parameters.NativeSettings is not null || O.OptimizerState != StateFormat.F32)
-            {
-                throw new NotSupportedException("--nvfp4 native and a compact --optimizer-state do not run data-parallel yet (--dp)");
-            }
         }
         using var parts = MakeParts(trainable);
         _log("start", new
@@ -656,10 +648,13 @@ public sealed partial class Trainer
             }
             else if (_model.Stream is { } stream)
             {
-                // Streamed (Trainer.Stream.cs): the same step through the tiered store.
-                var streamed = StreamStep(stream, step, batches, targets, pause);
+                // Streamed (Trainer.Stream.cs): the same step through the tiered store; across replicas, each starts on
+                // its share first, and the head's stream adds their gradients and steps.
+                dp?.Compute(shares!, 1f / targets);
+                var streamed = StreamStep(stream, step, batches, targets, pause, dp);
                 if (streamed.Dropped)
                 {
+                    dp?.Abandon();
                     break;
                 }
                 if (streamed.Skip is { } why)
@@ -668,9 +663,12 @@ public sealed partial class Trainer
                     State.Epoch = epoch;
                     State.Cursor = cursor;
                     State.Step = step;
+                    dp?.Commit(State);
                     continue;
                 }
                 (loss, norm, lr) = (streamed.Loss, streamed.Norm, streamed.Lr);
+                // The weights the step changed, to every replica.
+                dp?.BroadcastStreamed();
             }
             else
             {

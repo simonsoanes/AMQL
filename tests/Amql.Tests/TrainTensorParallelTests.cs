@@ -183,11 +183,14 @@ public class TrainTensorParallelTests
         local.Parameters.ZeroGrads();
         cluster.Model.Parameters.ZeroGrads();
         cluster.ZeroGrads();
+        local.ScaleMagnitudes = [];
         double expected = local.Step(batch, w, backward: true);
+        var magnitudes = local.ScaleMagnitudes;   // left set: a further pass accumulates into it
         double got = cluster.Model.Step(batch, w, backward: true);
         cluster.ReduceReplicated();
         Assert.True(Math.Abs(expected - got) <= LossTolerance * Math.Abs(expected), $"{what}: loss {got:R} across nodes, {expected:R} on one");
         double worstRel = 0, worstAbs = 0;
+        int scalesHeldToOld = 0;
         int compared = 0;
         foreach (var p in local.Parameters.Trainable)
         {
@@ -200,7 +203,22 @@ public class TrainTensorParallelTests
             {
                 worstRel = Math.Max(worstRel, rel);
             }
+            if (reference.Length == 1 && magnitudes.TryGetValue(p.Key, out double summed))
+            {
+                // A one-value reduction (an output scale): the error model is 1e-4 of the magnitudes summed, Σ|dy·x|,
+                // which |g| understates where the terms cancel (a scale feeding a norm that ignores its input's scale).
+                output.WriteLine($"{what}: '{p.Key}' g {reference[0]:G4}, Σ|dy·x| {summed:G4}, Δ {abs:G3}");
+                Assert.True(abs <= tolerance * summed + 1e-7, $"{what}: '{p.Key}' gradient differs by {abs:G3} (Σ|dy·x| {summed:G3})");
+                scalesHeldToOld += abs <= tolerance * scale + 1e-7 ? 1 : 0;
+                continue;
+            }
             Assert.True(abs <= tolerance * scale + 1e-7, $"{what}: '{p.Key}' gradient differs by {abs:G3} (largest |g| {scale:G3}, relative {rel:G3})");
+        }
+        if (magnitudes.Count > 0)
+        {
+            // The rule is not vacuous: every output scale but the last layer's (which the final norm cancels) still
+            // meets the old bound.
+            Assert.True(scalesHeldToOld >= magnitudes.Count - 1, $"{what}: only {scalesHeldToOld} of {magnitudes.Count} output scales meet the old bound");
         }
         // A replicated weight's reduced gradient is on its owner (compared above); the other
         // copies' are zero, so the norm counts it once.
@@ -260,7 +278,9 @@ public class TrainTensorParallelTests
             foreach (var p in local.Parameters.Trainable)
             {
                 var (abs, _, scale) = Diff(p.Grad!.ToArray(), DistributedGrad(cluster, p.Key));
-                Assert.True(abs <= GradTolerance * scale + 1e-7, $"accumulated '{p.Key}' differs by {abs:G3} of {scale:G3}");
+                // An output scale: 1e-4 of the magnitudes its gradient sums over both passes (see CompareGradients).
+                double bound = local.ScaleMagnitudes!.TryGetValue(p.Key, out double summed) ? summed : scale;
+                Assert.True(abs <= GradTolerance * bound + 1e-7, $"accumulated '{p.Key}' differs by {abs:G3} of {bound:G3}");
             }
         }
         if (family == "gemma4-moe")

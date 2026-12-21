@@ -83,6 +83,10 @@ public sealed partial class ParameterStream
             ["step"] = _lastApplied,
             ["optimizer"] = _t.Optimizer.ToString(),
             ["nvfp4Aware"] = new JsonArray(_trained.Where(sp => sp.P.Master is not null).Select(sp => (JsonNode)sp.P.Key).ToArray()),
+            // Native NVFP4: the weight parts of these are codes, decoded under the container's scales and global.
+            ["nvfp4Native"] = new JsonArray(_trained.Where(sp => sp.Native is not null).Select(sp => (JsonNode)sp.P.Key).ToArray()),
+            ["nvfp4Residual"] = _set.NativeSettings?.Residual.ToString(),
+            ["stateFormat"] = _t.OptimizerState.ToString(),
             ["parts"] = parts,
         };
         File.WriteAllText(Path.Combine(checkpointDir, ManifestFile), manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = false }));
@@ -201,6 +205,16 @@ public sealed partial class ParameterStream
         if (root["format"]?.GetValue<string>() != ManifestFormat)
         {
             throw new InvalidDataException($"{checkpointDir}: not a streamed checkpoint ({ManifestFile} of another format)");
+        }
+        // Codes or f32, the residual kept and the moments' format are fixed when a run starts.
+        string savedFormat = root["stateFormat"]?.GetValue<string>() ?? nameof(StateFormat.F32);
+        bool savedNative = root["nvfp4Native"] is JsonArray { Count: > 0 };
+        string? savedResidual = root["nvfp4Residual"]?.GetValue<string>();
+        if (savedFormat != _t.OptimizerState.ToString() || savedNative != _trained.Any(sp => sp.Native is not null) ||
+            (savedNative && savedResidual != _set.NativeSettings?.Residual.ToString()))
+        {
+            throw new InvalidDataException($"{checkpointDir} was trained with moments {savedFormat}{(savedNative ? $", NVFP4 native (residual {savedResidual})" : "")}; " +
+                                           $"this run has {_t.OptimizerState}{(_set.NativeSettings is { } n ? $", NVFP4 native (residual {n.Residual})" : "")}: a run keeps them as it started");
         }
         string store = root["store"]!.GetValue<string>();
         if (!string.Equals(Path.GetFullPath(store), _dir, StringComparison.OrdinalIgnoreCase))
@@ -340,8 +354,21 @@ public sealed partial class ParameterStream
     public IReadOnlyList<TensorFileWriter.Entry> WeightEntries()
     {
         CatchUpAll();
-        return _trained.Select(sp => new TensorFileWriter.Entry(sp.P.Key, new long[] { sp.P.Value.Rows, sp.P.Value.Cols }, () => ReadCurrent(sp.W)))
-            .ToList();
+        var entries = new List<TensorFileWriter.Entry>();
+        foreach (var sp in _trained)
+        {
+            if (sp.Native is { } u)
+            {
+                // As a resident native checkpoint writes it (Trainer.WeightEntries): the codes, the scales, the global.
+                entries.Add(TensorFileWriter.Entry.U8(sp.P.Key, u.CodeBytes, () => Nvfp4Codec.Bytes(ReadCurrent(sp.W))[..(int)u.CodeBytes].ToArray()));
+                entries.Add(TensorFileWriter.Entry.U8(Trainer.Nvfp4ScalesPrefix + sp.P.Key, u.ScaleBytes,
+                    () => Nvfp4Codec.Bytes(ReadCurrent(sp.Scales!))[..(int)u.ScaleBytes].ToArray()));
+                entries.Add(new TensorFileWriter.Entry(Trainer.Nvfp4GlobalPrefix + sp.P.Key, [1], () => [u.Global]));
+                continue;
+            }
+            entries.Add(new TensorFileWriter.Entry(sp.P.Key, new long[] { sp.P.Value.Rows, sp.P.Value.Cols }, () => ReadCurrent(sp.W)));
+        }
+        return entries;
     }
 
     /// <summary>
@@ -359,6 +386,7 @@ public sealed partial class ParameterStream
         }
         string dir = root["store"]!.GetValue<string>();
         var aware = root["nvfp4Aware"]!.AsArray().Select(n => n!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+        var native = (root["nvfp4Native"]?.AsArray() ?? []).Select(n => n!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
         var parts = root["parts"]!.AsArray();
         // A trained weight is one with optimiser state in the manifest.
         var trained = parts.Where(n => n!["part"]!.GetValue<string>() == nameof(StreamPart.M)).Select(n => n!["key"]!.GetValue<string>())
@@ -374,6 +402,26 @@ public sealed partial class ParameterStream
             var shape = store.ShapeOf(operand.ObjectId, operand.TensorName);
             entries.Add(new TensorFileWriter.Entry(key, shape, () =>
             {
+                if (native.Contains(key))
+                {
+                    // Codes: decoded under the container's scales and global (training does not change them), against
+                    // the container's own codes, so an element never moved has a delta of exactly zero.
+                    var raw = store.ResolveRawFp4(operand.ObjectId, operand.TensorName, SegmentRead.Once)!.Value;
+                    float[] globals = [raw.Global];
+                    var before = Trainer.ContainerValues(store, operand, raw.Scales, globals);
+                    if (node["file"]?.GetValue<string>() is not { } codesFile)
+                    {
+                        return new float[before.LongLength];
+                    }
+                    var codes = Nvfp4Codec.Bytes(ReadStoreFile(Path.Combine(dir, codesFile), node["bytes"]!.GetValue<long>(),
+                        Convert.ToUInt64(node["checksum"]!.GetValue<string>(), 16)))[..raw.Elements.Length];
+                    var after = Trainer.DecodeHost(codes, raw.Scales, globals);
+                    for (long i = 0; i < after.LongLength; i++)
+                    {
+                        after[i] -= before[i];
+                    }
+                    return after;
+                }
                 var baseValues = store.ResolveWidened(operand, SegmentRead.Once).Values;
                 if (node["file"]?.GetValue<string>() is not { } file)
                 {

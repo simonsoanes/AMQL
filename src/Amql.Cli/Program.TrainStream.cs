@@ -37,14 +37,10 @@ internal static partial class Program
             }
             return gb;
         }
-        var memory = GC.GetGCMemoryInfo();
-        long freeRam = Math.Max(1L << 30, memory.TotalAvailableMemoryBytes - memory.MemoryLoadBytes);
         var o = new StreamOptions
         {
-            DeviceBytes = Gb("--stream-vram") is { } v ? Gib(v)
-                : ComputeBudget.GpuMemoryBytes is > 0 and long cap ? cap / 2
-                : backend.Kind == DeviceKind.Cuda ? 8L << 30 : Math.Max(1L << 30, freeRam / 4),
-            HostBytes = Gb("--stream-ram") is { } r ? Gib(r) : Math.Clamp(freeRam / 3, 1L << 30, 64L << 30),
+            DeviceBytes = Gb("--stream-vram") is { } v ? Gib(v) : StreamOptions.DefaultDeviceBytes(backend),
+            HostBytes = Gb("--stream-ram") is { } r ? Gib(r) : StreamOptions.DefaultHostBytes(),
             Fuse = !HasOption(args, "--stream-no-fuse"),
         };
         // --stream-head HOST:PORT: a worker of a head's store (train serve-stream there); no disk store here.
@@ -96,9 +92,13 @@ internal static partial class Program
         {
             throw new CliException("--stream trains on one node (its network tier is not built yet); not with --tp / --tp-local");
         }
-        if (DataParallelRequested(args))
+        if (DataParallelRequested(args) && o.DataParallel is { LocalSteps: > 0 })
         {
-            throw new CliException("--stream does not run data-parallel yet; not with --dp (docs/training.md, \"Streaming\")");
+            throw new CliException("--stream is data-parallel in step mode only (--dp-sync step), not under local SGD (every:K)");
+        }
+        if (DataParallelRequested(args) && OptionValue(args, "--stream-head") is not null)
+        {
+            throw new CliException("--stream-head is one worker of a head's store; a data-parallel run's head holds the store itself (not with --dp)");
         }
         if (o.Teacher is not null)
         {
@@ -154,7 +154,7 @@ internal static partial class Program
 
     /// <summary>
     /// train serve-stream CONTAINER --out DIR --listen PORT [--tp-key K] [the run's --optimizer, --freeze, --train-only,
-    /// --no-nvfp4-aware] [--stream-ram GB] [--stream-disk DIR [GB]]: the head of a streamed run. Its store is the canonical
+    /// --no-nvfp4-aware, --nvfp4 native, --nvfp4-residual, --optimizer-state] [--stream-ram GB] [--stream-disk DIR [GB]]: the head of a streamed run. Its store is the canonical
     /// copy (read from the container, changed parts in DIR/stream), its checkpoints the run's (DIR/checkpoints);
     /// workers (train ... --stream-head HOST:PORT) read every part from it and write every change back. Until Ctrl+C.
     /// </summary>
@@ -188,7 +188,7 @@ internal static partial class Program
         var startPatch = OptionValue(args, "--patch") is { } pp ? WeightPatch.Load(pp) : null;
         var backend = new CpuBackend(1);
         using var model = new TrainableModel(plan, store, backend, TrainSelection.From(o.TrainPatterns, o.FreezePatterns), 1, startPatch,
-            o.Nvfp4Aware, streamed: true);
+            o.Nvfp4Aware, o.Nvfp4Native ? new Nvfp4NativeSettings(o.Nvfp4Residual, o.Nvfp4Rounding) : null, streamed: true);
         var so = StreamOptionsFrom(args.Where(a => a != "--stream-head").ToArray(), outDir, backend);
         so.DeviceBytes = 0;
         using var stream = new ParameterStream(model, so, o);
